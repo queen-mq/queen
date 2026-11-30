@@ -1,0 +1,102 @@
+<script setup>
+// The three charts of the Overview and of a queue's page, the same for both:
+// what comes in and is acked, what waits, and how long a message waits from
+// its push to its read. Each says the number it ends on. A queue's page also
+// draws the acks that failed, when some did. The lines come from
+// console/trafficCharts.js.
+import { computed } from 'vue'
+import QChart from '@/ui/QChart.vue'
+import QIcon from '@/ui/QIcon.vue'
+import QSkel from '@/ui/QSkel.vue'
+import QState from '@/ui/QState.vue'
+import { plainValue } from '@/ui/chartMath'
+import { plural, wait, whole } from '@/ui/numbers'
+import { rate } from '@/console/words'
+
+const props = defineProps({
+  charts: { type: Object, required: true },
+  win: { type: Object, required: true },
+  loading: { type: Boolean, default: false },
+  error: { type: String, default: '' },
+  waiting: { type: Number, default: null },     // what waits now
+  queues: { type: Number, default: null },      // in how many queues; null on a queue's own page
+  trafficTo: { type: [String, Object], default: null },
+  fails: { type: Boolean, default: false },     // also the acks that failed, when some did
+})
+const emit = defineEmits(['zoom', 'retry'])
+
+const during = computed(() => (props.win.custom ? 'in that time' : `in the ${props.win.long.replace(', live', '')}`))
+const failing = computed(() => props.fails && !!props.charts.failed)
+const traffic = computed(() => [
+  { id: 'in', label: 'a second in', points: props.charts.pushed },
+  { id: 'acked', label: 'acked', points: props.charts.acked, second: true },
+  ...(failing.value ? [{ id: 'failed', label: 'acks failed', points: props.charts.failed, second: true, dashed: true }] : []),
+])
+const waits = computed(() => [{ id: 'waiting', label: 'waiting', points: props.charts.waiting }])
+const delay = computed(() => [{ id: 'delay', label: 'from push to read', points: props.charts.delay }])
+const unit = computed(() => props.charts.delayUnit)
+const inUnit = (v) => wait(v * unit.value.ms)
+const zoom = (a, b) => emit('zoom', a, b)
+</script>
+
+<template>
+  <section class="card chart" aria-labelledby="c-traffic">
+    <div class="card-h">
+      <QIcon name="workload" />
+      <h2 id="c-traffic" class="t-title">
+        <RouterLink v-if="trafficTo" class="tlink" :to="trafficTo" title="Traffic by namespace, in Workload">Traffic<QIcon name="right" sm /></RouterLink>
+        <template v-else>Traffic</template>
+      </h2>
+    </div>
+    <QState v-if="error" title="The history could not be read" failed :retry="() => emit('retry')">{{ error }}</QState>
+    <div v-else class="card-b">
+      <div class="figs">
+        <template v-if="loading"><QSkel :w="150" /></template>
+        <template v-else>
+          <span class="fig"><i /><b>{{ rate(charts.pushedNow) }}</b> a second in</span>
+          <span class="fig s2"><i /><b>{{ rate(charts.ackedNow) }}</b> acked<template v-if="!win.live && !failing">, on average</template></span>
+          <span v-if="failing" class="fig dashed" title="Acks that said the work failed, a second"><i /><b>{{ rate(charts.failedNow) }}</b> failed</span>
+        </template>
+      </div>
+      <QChart
+        :series="traffic" :from="win.from" :to="win.to" :live="win.live" :loading="loading" :format="rate" :axis="plainValue" :label="`Messages in${failing ? ', acked, and acks that failed,' : ' and acked'} a second, ${win.long}`"
+        :empty="`Nothing came in or was acked ${during}`" @zoom="zoom"
+      />
+    </div>
+  </section>
+
+  <section class="card chart" aria-labelledby="c-waiting">
+    <div class="card-h"><QIcon name="queues" /><h2 id="c-waiting" class="t-title">Waiting</h2></div>
+    <QState v-if="error" title="The history could not be read" failed />
+    <div v-else class="card-b">
+      <div class="figs">
+        <template v-if="loading"><QSkel :w="120" /></template>
+        <span v-else-if="win.live" class="fig"><i /><b>{{ whole(waiting) }}</b> {{ queues == null ? 'waiting now' : waiting ? `in ${plural(queues, 'queue')}` : 'in every queue' }}</span>
+        <span v-else class="fig"><i /><b>{{ whole(charts.waitingMost) }}</b> at most</span>
+      </div>
+      <QChart
+        :series="waits" :from="win.from" :to="win.to" :live="win.live" :loading="loading" :min="4" :format="whole" :axis="plainValue" :label="`Messages waiting, ${win.long}`"
+        :empty="`No count was kept ${during}`" @zoom="zoom"
+      />
+    </div>
+  </section>
+
+  <section class="card chart under low" aria-labelledby="c-delay">
+    <div class="card-h">
+      <QIcon name="clock" /><h2 id="c-delay" class="t-title">Delay</h2>
+      <span v-if="!loading && charts.delay.length" class="meta">{{ unit.long }}</span>
+    </div>
+    <QState v-if="error" title="The history could not be read" failed />
+    <div v-else class="card-b">
+      <div class="figs">
+        <template v-if="loading"><QSkel :w="170" /></template>
+        <span v-else-if="charts.delayNow != null" class="fig"><i /><b>{{ wait(charts.delayNow) }}</b> from push to read, on average</span>
+        <span v-else>from push to read</span>
+      </div>
+      <QChart
+        :series="delay" :from="win.from" :to="win.to" :live="win.live" :loading="loading" :format="inUnit" :axis="plainValue" :label="`Average time from push to read, ${win.long}`"
+        :empty="`Nothing was read ${during}`" @zoom="zoom"
+      />
+    </div>
+  </section>
+</template>

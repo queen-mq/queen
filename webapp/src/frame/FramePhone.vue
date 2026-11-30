@@ -1,0 +1,117 @@
+<script setup>
+// The frame on a phone: the word and the tools at the top, and under the
+// thumb the pages you go to most, then Menu. Menu holds everything the
+// sidebar does, in the same tiles: every page, what you can make, the
+// cluster with its numbers, and you.
+import { computed, nextTick, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
+import word from '@/assets/queenmq-wordmark.svg?raw'
+import QIcon from '@/ui/QIcon.vue'
+import { focusables, useEscape, useScrollLock } from '@/ui/overlay'
+import { useFrame } from './useFrame'
+import { ACTIONS } from './sections'
+import NavTiles from './NavTiles.vue'
+import SystemTiles from './SystemTiles.vue'
+import ClusterPick from './ClusterPick.vue'
+import YouMenu from './YouMenu.vue'
+import HeadTools from './HeadTools.vue'
+
+const frame = useFrame()
+const route = useRoute()
+const bar = computed(() => ['overview', 'queues', 'workload', frame.canOperate.value ? 'cluster' : 'state'])
+// Menu is lit on the pages the bar does not have.
+const other = computed(() => !!route.meta?.section && !bar.value.includes(route.meta.section))
+const actions = computed(() => ACTIONS.filter((a) => a.can.some((c) => frame.can(c))))
+
+const open = ref(false)
+const panel = ref(null)
+const button = ref(null)
+function close(back = true) {
+  if (!open.value) return
+  open.value = false
+  if (back) nextTick(() => button.value?.focus({ preventScroll: true }))
+}
+useEscape(open, () => close())
+useScrollLock(open)
+watch(() => route.fullPath, () => close(false))
+watch(open, async (on) => { if (on) { await nextTick(); panel.value?.focus({ preventScroll: true }) } })
+function keys(e) {
+  if (e.key !== 'Tab') return
+  const all = focusables(panel.value)
+  const at = all.indexOf(document.activeElement)
+  if (e.shiftKey ? at <= 0 : at === all.length - 1) { e.preventDefault(); all[e.shiftKey ? all.length - 1 : 0]?.focus() }
+}
+</script>
+
+<template>
+  <header class="pbar">
+    <RouterLink to="/" class="pbar-word" aria-label="QueenMQ: overview" draggable="false"><span v-html="word" /></RouterLink>
+    <span class="grow" />
+    <HeadTools phone />
+  </header>
+
+  <nav class="ptabs" aria-label="Main pages">
+    <NavTiles bar :only="bar" />
+    <button ref="button" class="tile bar" type="button" aria-haspopup="dialog" :aria-expanded="open" :aria-current="other ? 'true' : undefined" @click="open = !open">
+      <QIcon name="menu" /><span class="nm">Menu</span>
+    </button>
+  </nav>
+
+  <Teleport to="body">
+    <Transition name="pmenu">
+      <div v-if="open" class="pmenu">
+        <div class="pmenu-scrim" @click="close()" />
+        <section ref="panel" class="pmenu-in" role="dialog" aria-modal="true" aria-label="Menu" tabindex="-1" @keydown="keys">
+          <header class="pmenu-h">
+            <span class="pmenu-word" aria-hidden="true" v-html="word" />
+            <button class="iconbtn" type="button" aria-label="Close" @click="close()"><QIcon name="close" /></button>
+          </header>
+          <nav class="pmenu-pages" aria-label="Pages"><NavTiles /></nav>
+          <div v-if="actions.length" class="pmenu-acts">
+            <RouterLink v-for="a in actions" :key="a.id" :to="a.to" class="go">
+              <QIcon :name="a.id" /><span class="tx"><span class="t">{{ a.label }}</span><span class="w">{{ a.where }}</span></span><QIcon name="to" sm />
+            </RouterLink>
+          </div>
+          <section class="pmenu-sys" aria-label="Cluster"><ClusterPick /><SystemTiles /></section>
+          <YouMenu inline />
+        </section>
+      </div>
+    </Transition>
+  </Teleport>
+</template>
+
+<style scoped>
+.pbar { position: sticky; top: 0; z-index: 20; display: flex; align-items: center; gap: 4px; height: calc(52px + env(safe-area-inset-top)); padding: env(safe-area-inset-top) 6px 0 16px; background: var(--bg); }
+.pbar-word { flex: none; display: block; padding: 10px 6px 10px 0; color: var(--ink); transform: translateY(2.4px); border-radius: var(--inner); }
+.pbar-word:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ink3); }
+.pbar-word :deep(svg) { width: 100px; height: auto; }
+.ptabs {
+  --tile-h: 64px;
+  position: fixed; inset: auto 0 0; z-index: 30; display: grid; grid-template-columns: repeat(5, minmax(0, 1fr));
+  padding-bottom: env(safe-area-inset-bottom); background: var(--card); box-shadow: 0 -1px var(--line);
+}
+.ptabs :deep(.tile) { border-radius: 0; }
+.ptabs .tile[aria-expanded='true'] { color: var(--ink); }
+
+.pmenu { position: fixed; inset: 0; z-index: 50; }
+.pmenu-scrim { position: absolute; inset: 0; background: var(--scrim); }
+.pmenu-in {
+  --tile-h: 64px;
+  position: absolute; inset: auto 0 0; max-height: calc(100dvh - 20px); padding: 6px 16px calc(20px + env(safe-area-inset-bottom));
+  display: grid; gap: 14px; overflow: hidden auto; overscroll-behavior: contain; border-radius: 16px 16px 0 0; background: var(--card); outline: none;
+}
+.pmenu-h { display: flex; align-items: center; justify-content: space-between; height: 48px; margin-right: -10px; }
+.pmenu-word { color: var(--ink); transform: translateY(2.4px); }
+.pmenu-word :deep(svg) { width: 108px; height: auto; }
+.pmenu-pages { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; margin-top: -6px; }
+/* eight pages, with no Cluster: the last one fills its row */
+.pmenu-pages > :deep(.tile:last-child:nth-child(3n + 2)) { grid-column: span 2; }
+.pmenu-acts { display: grid; margin: 0 -8px; }
+.pmenu-sys { display: grid; gap: 4px; }
+.pmenu-sys :deep(.stats) { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.pmenu-sys :deep(.srow) { min-height: 40px; }
+.pmenu-enter-active, .pmenu-leave-active { transition: opacity .18s ease; }
+.pmenu-enter-active .pmenu-in, .pmenu-leave-active .pmenu-in { transition: transform .24s var(--rise); }
+.pmenu-enter-from, .pmenu-leave-to { opacity: 0; }
+.pmenu-enter-from .pmenu-in, .pmenu-leave-to .pmenu-in { transform: translateY(48px); }
+</style>
