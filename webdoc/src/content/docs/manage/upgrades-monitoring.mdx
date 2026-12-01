@@ -24,15 +24,17 @@ sourceOfTruth:
   - app/src/router/index.js
   - app/src/composables/settingsDoc.js
   - app/src/composables/useSeverity.js
-  - app/src/console/queues/QueuesWorkers.vue
+  - app/src/pages/queues/WorkersTab.vue
   - app/src/console/queues/workersView.js
   - app/src/composables/supervisorGroups.js
   - app/src/composables/supervisorStatus.js
   - app/src/composables/consumerStatus.js
-  - app/src/views/ClusterPage.vue
+  - app/src/pages/cluster/ClusterPage.vue
+  - app/src/pages/cluster/NodeDetail.vue
+  - app/src/console/cluster/clusterRows.js
   - app/src/console/cluster/clusterViews.js
-  - app/src/console/ClusterChip.vue
-  - app/src/console/useConsoleFrame.js
+  - app/src/frame/SystemTiles.vue
+  - app/src/frame/useFrame.js
   - app/src/console/useOverview.js
   - app/src/console/overviewPanels.js
   - app/src/composables/useTraffic.js
@@ -138,6 +140,12 @@ sourceOfTruth:
 # console: ClusterPage.vue takes the console's one title size; ClusterChip.vue gives each figure a
 # fixed width; useConsoleFrame.js keeps the chip's last reading of the same cluster while a new page
 # reads, so the chip keeps its size between pages. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-01 (the new console replaces the first): the Cluster page is
+# pages/cluster/ClusterPage.vue, with a Log and store tab and charts of connections, commits and
+# transactions, and NodeDetail.vue. The cluster chip is now the sidebar's six tiles
+# (frame/SystemTiles.vue, useFrame.js). Every problem has a red ring and the worse come first
+# (useOverview.js, useBrokerStatus.js): the limits did not change, and the table names its two
+# levels. "The cluster underneath" is gone from the Overview. The dashboard paragraphs say so.
 ---
 
 ## Upgrade one node at a time
@@ -187,24 +195,25 @@ To keep the way back open while a new release proves itself, set `QUEEN_RAFT_CLU
 
 Every node serves three things on port 6632: the dashboard at `/`, its health at `/health`, and its metrics at `/metrics/prometheus`. Each one describes the node that answered, so probe and scrape every node at its own address, never through a load balancer.
 
-**The dashboard.** Its Cluster page says which node leads and in which term, then lists every node: its role, its version, its CPU, memory and disk, how far it is behind the leader and when the leader last heard from it. Under that, each node's log and store: the last entry it applied, its Raft log's size and files, and how much of its store's map is used (from 85% the node refuses writes). A node's detail says the same in sentences, with how much is committed or durable behind the entry it applied. On every page, the cluster chip at the top shows the highest CPU and memory of any node, the fullest disk and the network of all nodes; the disk number turns red when a node refuses writes because its disk is full.
+**The dashboard.** For an operator, its Cluster page says which node leads and in which term, then lists every node: its role, how long it has been up (or its version, while the nodes run more than one), its CPU, memory and disk, how far it is behind the leader and when the leader last heard from it. Its **Log and store** tab lists, for each node, the last entry it applied, its Raft log's size and files, the size of its store's map, how much of it is used (from 85% the node refuses writes) and how many readers it has. A node's details add its version and addresses, what fills its disk, and how much is committed or durable behind the entry it applied. An operator also has six tiles in the sidebar of every page (in the menu on a phone): the highest CPU and memory of any node, the fullest disk, the network of all nodes, the commits a second and how many voters vote. A red ring marks the CPU, memory, disk or voting tile when it needs you, and every tile opens Cluster.
 
-Cluster also charts each node over the time window: its CPU, memory, disk use, network in and out (Linux only), the bytes on its Raft port, its Raft log's size and its store's map. A node's detail adds its disk reads and writes, and its Raft traffic by channel: `replication` (the leader's appends), `forward` (client commands a follower hands to the leader), `snapshot`, `link` (a standby cluster's reads) and `control` (votes, membership). The figures are averages over the metrics interval (`METRICS_FLUSH_MS`, 60 s), and the Raft traffic counts message bodies, so it reads a little below the network.
+Cluster also charts each node over the time window, the leader's line bright: its CPU, memory, disk use, network in and out (Linux only), the bytes on its Raft port and its connections. The **Log and store** tab charts its commits, its transactions, its Raft log's size and how full its store's map is. A node's details add its disk reads and writes, and its Raft traffic by channel: `replication` (the leader's appends), `forward` (client commands a follower hands to the leader), `snapshot`, `link` (a standby cluster's reads) and `control` (votes, membership). The figures are averages over the metrics interval (`METRICS_FLUSH_MS`, 60 s), and the Raft traffic counts message bodies, so it reads a little below the network.
 
-For an operator, the Overview also covers the cell, not only the queues. What is wrong under them comes first in its Needs you list, as a Cell card that opens Cluster:
+For an operator, the Overview also covers the cell, not only the queues. What is wrong in it is in the list of what needs you, as a **Cluster** entry that opens the Cluster page. Every entry has a red ring. The list puts the worse ones first, and the cell before the queues when they are equally bad:
 
-| Problem | Amber | Red |
+| Problem | Needs you | Worse |
 | --- | --- | --- |
 | A member is being sent a snapshot | any snapshot bytes in the last interval | |
 | A follower is behind the leader | 5,000 log entries | |
 | A follower stopped answering the leader | 500 ms | 2 s |
 | Voters unreachable | one down, quorum holds | quorum lost |
+| No leader | an election is running | |
 | A node's disk | past the gate's low line | at its high line, where writes answer 507 |
 | A node's memory or CPU | 80% of its limit, 90% of its cores | 90% of its limit |
 
-These are the lines that colour the cluster chip, so the two never disagree. The chip's panel lists each node with its CPU, memory, disk and how far it is behind. Under its lists, the Overview's The cluster underneath shows each node too, with its disk and how far it is behind (or how long it has been up), the version every node runs, or the versions while a roll is under way, and where a disk stops writes.
+The same problems head the Cluster page, over its rows, each with why. The tiles use the same limits for CPU, memory and disk, and the voting tile is marked as soon as one voter is down.
 
-<Why>a cell in trouble is trouble for every queue on it. A follower that falls behind or a snapshot that runs for minutes shows in the verdict before it shows as latency.</Why>
+<Why>a cell in trouble is trouble for every queue on it. A follower that falls behind or a snapshot that runs for minutes shows here before it shows as latency.</Why>
 
 **/health.** It answers 200 `healthy` when the node knows a leader, is less than two seconds behind, and the leader has heard from a majority in the last five seconds. Otherwise it answers 503 `settling`.
 

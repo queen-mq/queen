@@ -177,6 +177,9 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-11-26 (partition counts in Prometheus, 3b92550f6): phase2/reads.rs counts each
 # queue's partitions and each group's positions in the group lag walk (group_lags); phase2.rs hands
 # them to the collector with the group lag (group_lags_of). Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-01 (the new console replaces the first): app/src/router/index.js keeps
+# /queues/{queue} and sends /messages?queue=…&status=… to the messages of Queues, so the links this
+# page names still work. Dead letters are a tab of Queues: "Retry" says so.
 ---
 
 The Laravel panel shows what this application's QueenMQ supervisors are doing. It reads the state the
@@ -418,7 +421,7 @@ to `/queen/failed-jobs/{id}/retry` with the CSRF token and the same authorizatio
 panel. A job that goes back onto its queue leaves the list; a retry that cannot run keeps the job
 and shows Laravel's reason. Forgetting, flushing and pruning have no button: use the commands.
 
-Do not retry a Laravel job from the dead-letter page of the
+Do not retry a Laravel job from the dead letters (Queues › Dead letters) of the
 [QueenMQ dashboard](/manage/upgrades-monitoring/): that replay knows nothing about
 `failed_jobs`, the attempt count or the cleanup. The two dashboards cover different ground on
 purpose:

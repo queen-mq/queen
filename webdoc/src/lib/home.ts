@@ -241,8 +241,8 @@ export const guideSteps: GuideStep[] = [
       "The ack, the order's new state, the next event and tomorrow's reminder commit as one log " +
         "entry, or none of them does. That one call replaces the outbox table, the idempotency " +
         "table and the cron job.",
-      "Then open the dashboard: its KV page holds the order's new state, and its Timers page " +
-        "holds tomorrow's reminder.",
+      "Then open the dashboard's State page: its keys hold the order's new state, and its timers " +
+        "hold tomorrow's reminder.",
     ],
     code: [{ id: "transaction", caption: "Ack, KV, push and timer in one transaction" }],
     links: [
@@ -320,9 +320,10 @@ export const dashboardShot = {
   image: "dashboard-queue",
   caption: "The dashboard, served on the same port as the API.",
   alt:
-    "The dashboard's page for one queue under load, orders.created: its 600 partitions and two " +
-    "consumer groups, a status line (flowing, every group keeps up), messages in and acked per " +
-    "second over 15 minutes, and each group's backlog and oldest unread message.",
+    "The dashboard's page for one queue under load, orders.created. It is flowing: its two " +
+    "consumer groups keep up. Under them are its newest messages, and beside them what it holds " +
+    "(600 partitions) and its settings. Below, the last 15 minutes: messages in and acked per " +
+    "second, how many wait, and how long a message waits to be read.",
 };
 
 export const proofSection = {

@@ -14,8 +14,8 @@ sourceOfTruth:
   - supervisor/src/main.rs
   - supervisor/src/coordination.rs
   - app/src/composables/supervisorStatus.js
-  - app/src/console/queues/QueuesWorkers.vue
-  - app/src/console/queues/WorkersDetail.vue
+  - app/src/pages/queues/WorkersTab.vue
+  - app/src/pages/queues/WorkerDetail.vue
   - app/src/console/queues/workersView.js
   - app/src/console/queues/useWorkers.js
   - app/src/composables/supervisorGroups.js
@@ -40,8 +40,7 @@ verifiedBy:
   - clients/client-php/tests/RemoteStatusDocumentTest.php
   - clients/client-php/tests/RemoteStatusPublisherTest.php
   - app/test/supervisor-status.test.js
-  - app/test/supervisor-queue-metrics.test.js
-  - app/test/supervisor-activity.test.js
+  - app/test/queues-workers.test.js
   - clients/client-php/tests/LaravelSupervisorCommandTest.php
   - clients/client-php/tests/LaravelSupervisorTest.php
   - clients/client-js/test-v2/consumer-unit/supervision.test.js
@@ -131,6 +130,11 @@ verifiedBy:
 # sourceOfTruth re-read 2026-11-18 (JS client 2.9.2): ConsumerManager.js no longer waits out a
 # request undici refuses before sending it (fetch failed with UND_ERR_INVALID_ARG): consume()
 # rejects with it. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-01 (the new console replaces the first): Queues › Workers is
+# pages/queues/WorkersTab.vue and WorkerDetail.vue, with the same rules (workersView.js, useWorkers.js,
+# supervisorGroups.js). A mark is a red ring or a grey one, the header counts the groups that need
+# you, and "Read another place" replaces the Source setting. "Application overview" and the
+# namespace row say so. verifiedBy names the tests that are there (queues-workers.test.js).
 ---
 
 The broker dashboard discovers published supervisor status in the `queen-supervisor` KV namespace.
@@ -143,23 +147,25 @@ integration.
 ## Application overview
 
 The dashboard's Workers view (Queues › Workers) lists every publication group, across all SDK
-languages and the PHP/Rust process supervisors, in name order, each with its pools under it: the
-queue a pool reads, its state, its workers running against those wanted, its instances, what
-waits in its queue and that queue's last hour. A line above the list names the groups that need
-you. A queue's menu opens the view narrowed to the pools that read that queue.
+languages and the PHP/Rust process supervisors, by name, so no row moves. Under each group are its
+pools: the queue a pool reads, its state, its workers running against those wanted, its instances,
+what waits in its queue, and what arrived there in the last hour. The header names the group that
+needs you, or counts them when there are more, and pressing it shows them. A queue's menu opens the
+view narrowed to the pools that read that queue.
 
-Picking a group opens its details beside the list: current worker capacity, free process slots,
-heartbeat age and every loaded instance. Picking an instance or a pool opens its own: heartbeat,
-uptime, PIDs, versions, readiness and the process budget for process supervisors; busy workers and
-cumulative handler failures for SDK consumers; a pool's settings and restart failures. The filter
-matches a group, host, instance id, engine, pool, queue or consumer group, and the switch above
-the list shows the pools that need you, drain, stopped, or whose instances stopped reporting.
+Picking a group opens its details beside the list (a sheet on a phone or a tablet): its workers
+running against those wanted, busy handlers and failures for SDK consumers, draining workers and
+free process slots for process supervisors, and every loaded instance with how long ago it was
+heard. Picking an instance or a pool opens its own: an instance's heartbeat, uptime, PID, versions,
+readiness and process budget, or its handler's figures for an SDK consumer; a pool's settings, its
+instances, its queue's last hour and its failed restarts. The filter matches a group, host,
+instance id, engine, pool, queue or consumer group. The switch above the list shows what needs
+you, and, when there is any, what drains, stopped or no longer reports.
 
-Healthy groups and pools carry no mark. An amber mark means attention or incomplete status and a
-red one a critical issue, each with its word. The KV read is bounded: when more reports are
-stored than were read, the view says so and **Read more** reads the next page, and the counts
-cover the instances read so far. The dashboard cannot infer missing replicas after their publications
-have expired and disappeared.
+A red ring marks what needs you and a grey one what does not, each with its word. The KV read is
+bounded: when more reports are stored than were read, **Read more reports** reads the next page. A
+group's details then say so, and the counts cover the instances read so far. The dashboard cannot
+infer missing replicas after their publications have expired and disappeared.
 
 Worker totals are available only when every loaded instance in the group has a fresh,
 running observation and supplies the count. Shortfalls add per instance; excess workers
@@ -211,7 +217,7 @@ coordination/v1/<scope>/<instance_id>
 
 | Part | Contract |
 | --- | --- |
-| Namespace | `queen-supervisor` by convention. Custom namespaces remain supported through the dashboard's Source setting. |
+| Namespace | `queen-supervisor` by convention. Custom namespaces remain supported: in the Workers view, **Read another place** reads one. |
 | Group | The first segment, a stable application/deployment name. In Laravel this is `supervisor.remote_status.key`, whose default is a slug of `APP_NAME` and `APP_ENV`. |
 | Group syntax | 1–255 ASCII letters, digits, dots, underscores or hyphens; the first character is a letter or digit. Case-sensitive; lowercase is recommended. No slashes or automatic normalization. The exact name `coordination` is reserved. |
 | Instance | 16–128 lowercase hexadecimal characters. Generate an ID for each observed runtime lifetime: a master process, executed SDK consume loop or application-owned scheduler. Keep it for heartbeats; generate another when that runtime starts again. Hostname and PID are descriptive fields, not identity. |

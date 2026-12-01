@@ -433,7 +433,7 @@ entry, and keeps them in step ([failed jobs](/integrations/laravel/concepts/#fai
   They remove the dead-letter entry and the Laravel row together.
 - Do not delete `failed_jobs` rows with SQL. Their dead-letter entries stay, until the queue's
   retention passes them if the queue has any.
-- Do not retry a Laravel job from the dead-letter page of the QueenMQ dashboard. Laravel owns the
+- Do not retry a Laravel job from the QueenMQ dashboard's dead letters. Laravel owns the
   failed index, the attempt reset and the cleanup.
 - With more than one process or host, set `failed_jobs_lock_store` in `config/queen.php` to a cache
   store whose locks every host can see.
