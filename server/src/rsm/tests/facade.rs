@@ -3236,7 +3236,11 @@ fn framed_records(b: &[u8]) -> Vec<(u8, Vec<u8>)> {
         *p += 4;
         v
     };
-    let mut p = 0usize;
+    // The answer's first line: "QPF1", the version, the JSON keys.
+    assert_eq!(&b[..5], b"QPF1\x01");
+    let mut p = 5usize;
+    let keys = u32_at(&mut p);
+    p += keys;
     for _ in 0..3 {
         // queue, leaseId, consumerGroup
         let n = u16_at(&mut p);
@@ -4328,6 +4332,98 @@ async fn a_transaction_answer_says_whether_it_committed() {
     let gone: Result<TxnOut, ()> = Err(());
     assert_eq!(TxnOut::outcome_of(&gone), TxnOutcome::Error);
 
+    facade.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 2.12 (fix C): a queue or group name whose store key cannot fit is a
+/// client's mistake, answered `413 name_too_long` (naming the field and the
+/// room names have, as a pop of such a name always was) BEFORE any store
+/// read. Measured on 2.11: a push or a
+/// transaction to a 70 KB queue name, on a node that encrypts, answered
+/// `500 internal` ("queue encryption read: store: queues key of 70040 B
+/// exceeds the 511 B limit"), and a transaction's ack of a 70 KB group `500`
+/// ("ack resolve read: ... cursors key"). Names at the limit still work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_name_too_long_for_the_store_answers_413_before_any_read() {
+    let dir = scratch("name-too-long");
+    let mut facade = RaftFacade::open(&build_ctx(&dir)).expect("open facade");
+    facade.set_encryption_for_test(crate::encryption::Encryption::for_test([7; 32]));
+    let too_long = |e: crate::rsm::facade::RsmError, field: &str| {
+        let text = e.to_string();
+        assert!(
+            matches!(&e, crate::rsm::facade::RsmError::NameTooLong { .. }),
+            "{e:?}"
+        );
+        assert_eq!(e.code(), "name_too_long");
+        assert_eq!(
+            crate::handlers::raft::err_response(e).status(),
+            axum::http::StatusCode::PAYLOAD_TOO_LARGE
+        );
+        assert!(text.contains(field), "{text}");
+        assert!(
+            text.contains(&crate::rsm::facade::NAME_BUDGET_BYTES.to_string()),
+            "{text}"
+        );
+    };
+    let push = |queue: &str| PushReq {
+        raw: serde_json::to_vec(&serde_json::json!({
+            "items":[{"queue":queue,"partition":"p","payload":{"n":1}}]
+        }))
+        .unwrap(),
+    };
+    let txn = |op: Value| crate::rsm::facade::TxnReq {
+        raw: serde_json::to_vec(&serde_json::json!({ "operations": [op] })).unwrap(),
+    };
+    for long in ["q".repeat(70_000), "q".repeat(600), "é".repeat(300)] {
+        // Push.
+        let e = facade.push(ctx(), push(&long)).await.expect_err("refused");
+        too_long(e, "queue");
+        // Transaction: a push operation, and an ack of a group.
+        let e = facade
+            .transaction(
+                ctx(),
+                txn(serde_json::json!({
+                    "type":"push","items":[{"queue":long,"partition":"p","payload":{"n":1}}]
+                })),
+            )
+            .await
+            .expect_err("refused");
+        too_long(e, "queue");
+        let e = facade
+            .transaction(
+                ctx(),
+                txn(serde_json::json!({
+                    "type":"ack","transactionId":"t","partitionId":"1",
+                    "consumerGroup":long,"status":"completed"
+                })),
+            )
+            .await
+            .expect_err("refused");
+        too_long(e, "group");
+        // Ack, the route's group.
+        let e = facade
+            .ack(
+                ctx(),
+                crate::rsm::facade::AckReq {
+                    queue: None,
+                    group: long.clone(),
+                    raw: br#"{"transactionId":"t","partitionId":"1","status":"completed"}"#
+                        .to_vec(),
+                },
+            )
+            .await
+            .expect_err("refused");
+        too_long(e, "group");
+    }
+    // At the limit: the tenant, the queue and the partition fill the room.
+    let room = crate::rsm::facade::NAME_BUDGET_BYTES - crate::config::DEFAULT_TENANT.len() - 1;
+    let at_limit = "q".repeat(room);
+    let out = facade
+        .push(ctx(), push(&at_limit))
+        .await
+        .expect("a name at the limit is pushed");
+    assert!(out.body.contains("queued"), "{}", out.body);
     facade.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -27,8 +27,9 @@ use std::time::{Duration, Instant};
 
 use futures_util::FutureExt;
 use queen_kafka::core::{
-    BoxFuture, Broker, ClusterView, FetchEntry, FetchedFrom, LocalAnswer, LocalRequest,
-    LocalResponse, Node, OrderedLocal, Permit, Pushed, RawFetched, RawPush, RawRecord,
+    AnswerHold, BoxFuture, Broker, ClusterView, FetchEntry, FetchRead, FetchedFrom, Holds,
+    LocalAnswer, LocalRequest, LocalResponse, Node, OrderedLocal, Permit, Pushed, RawFetched,
+    RawPush, RawRecord,
 };
 use tower::ServiceExt;
 
@@ -47,6 +48,85 @@ const KV_BUDGET: Duration = Duration::from_secs(10);
 
 /// The deadline of a typed push or fetch (plus the fetch's own wait).
 const RECORDS_BUDGET: Duration = Duration::from_secs(30);
+
+// ---------------------------------------------------------------------------
+// A fetch's share of the answers budget (2.12).
+// ---------------------------------------------------------------------------
+
+/// A Kafka fetch answer's permit of the answers budget, handed to the facade
+/// with the records ([`RecordsHeld`](crate::rsm::facade::RecordsHeld)): it is
+/// dropped once the answer's frame has been written to the client's socket.
+struct AnswerPermit(crate::membudget::Permit);
+
+impl AnswerHold for AnswerPermit {
+    fn bytes(&self) -> usize {
+        self.0.bytes() as usize
+    }
+
+    fn fit(&mut self, bytes: usize) {
+        crate::rsm::facade::answer_permit::fit(&mut self.0, bytes);
+    }
+}
+
+/// Kafka fetches that waited for room in the answers budget, and those
+/// answered empty (with `throttle_time_ms`) because none came within their
+/// wait.
+static FETCH_WAITED_FOR_ROOM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FETCH_EMPTY_NO_ROOM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `(waited, answered empty)` Kafka fetches, for the metrics.
+pub fn fetch_room_counts() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        FETCH_WAITED_FOR_ROOM.load(Relaxed),
+        FETCH_EMPTY_NO_ROOM.load(Relaxed),
+    )
+}
+
+/// The facade's view of one read: the records as Kafka records, the permit
+/// as an opaque hold, no room as a throttle.
+fn fetch_read(read: crate::rsm::facade::RecordsHeld) -> FetchRead {
+    use std::sync::atomic::Ordering::Relaxed;
+    if read.waited {
+        FETCH_WAITED_FOR_ROOM.fetch_add(1, Relaxed);
+    }
+    if read.no_room.is_some() {
+        FETCH_EMPTY_NO_ROOM.fetch_add(1, Relaxed);
+    }
+    let mut hold = Holds::default();
+    hold.push(
+        read.held
+            .map(|p| Box::new(AnswerPermit(p)) as Box<dyn AnswerHold>),
+    );
+    FetchRead {
+        parts: read
+            .entries
+            .into_iter()
+            .map(|f| RawFetched {
+                records: f
+                    .records
+                    .into_iter()
+                    .map(|r| RawRecord {
+                        offset: r.offset as i64,
+                        payload: if r.payload.is_empty() {
+                            bytes::Bytes::from_static(b"null")
+                        } else {
+                            r.payload
+                        },
+                        timestamp_ms: Some(r.created_at_us.div_euclid(1000)),
+                    })
+                    .collect(),
+                high_watermark: f.high_watermark as i64,
+                log_start_offset: f.log_start_offset as i64,
+                error: f.error.map(str::to_string),
+            })
+            .collect(),
+        hold,
+        throttle_ms: read
+            .no_room
+            .map_or(0, |w| w.as_millis().min(i32::MAX as u128) as i32),
+    }
+}
 
 // ---------------------------------------------------------------------------
 // The door.
@@ -319,7 +399,7 @@ impl Broker for RouterDispatch {
         max_wait_ms: i64,
         min_bytes: i64,
         max_bytes: Option<i64>,
-    ) -> BoxFuture<'static, Result<LocalAnswer<Vec<RawFetched>>, String>> {
+    ) -> BoxFuture<'static, Result<LocalAnswer<FetchRead>, String>> {
         let (rsm, auth) = (Arc::clone(&self.rsm), Arc::clone(&self.auth));
         let task = self.broker.spawn(async move {
             if let Err(refused) = authorize(&auth, "/api/v1/fetch", bearer.as_deref()).await {
@@ -354,28 +434,7 @@ impl Broker for RouterDispatch {
                 .fetch_records(ctx, asks, max_wait_ms, min_bytes.max(0) as usize)
                 .await
             {
-                Ok(read) => LocalAnswer::Done(
-                    read.into_iter()
-                        .map(|f| RawFetched {
-                            records: f
-                                .records
-                                .into_iter()
-                                .map(|r| RawRecord {
-                                    offset: r.offset as i64,
-                                    payload: if r.payload.is_empty() {
-                                        bytes::Bytes::from_static(b"null")
-                                    } else {
-                                        r.payload
-                                    },
-                                    timestamp_ms: Some(r.created_at_us.div_euclid(1000)),
-                                })
-                                .collect(),
-                            high_watermark: f.high_watermark as i64,
-                            log_start_offset: f.log_start_offset as i64,
-                            error: f.error.map(str::to_string),
-                        })
-                        .collect(),
-                ),
+                Ok(read) => LocalAnswer::Done(fetch_read(read)),
                 Err(e) => LocalAnswer::Refused(refusal(e).await),
             }
         });
@@ -517,7 +576,37 @@ fn kafka_nodes(cfg: &queen_kafka::Config) -> (u64, BTreeMap<u64, (String, i32)>)
 /// The facade's configuration, resolved at BOOT so a missing
 /// `QUEEN_KAFKA_ADVERTISED_ADDR` fails the broker's boot with its own sentence.
 pub fn preflight() -> Result<queen_kafka::Config, String> {
+    // The request frames the listener may hold at once, by default a share
+    // of this node's memory (2.12, `membudget.rs`): a fixed 256 MiB was half
+    // of a 512 MiB node. `QUEEN_KAFKA_INFLIGHT_BYTES` still wins.
+    queen_kafka::config::set_default_inflight_bytes(kafka_inflight_default(
+        crate::membudget::plan_limit_bytes(),
+    ));
     queen_kafka::Config::from_env()
+}
+
+/// The Kafka listener's in-flight default on a node with `limit` bytes of
+/// memory: 12% of it, at least 16 MiB, never more than the 256 MiB it was.
+fn kafka_inflight_default(limit: u64) -> u64 {
+    crate::membudget::share_of(limit, 12, 16 << 20, 256 << 20)
+}
+
+#[cfg(test)]
+mod inflight_tests {
+    #[test]
+    fn the_kafka_inflight_default_fits_the_node() {
+        let mib = 1u64 << 20;
+        assert_eq!(
+            super::kafka_inflight_default(512 * mib),
+            512 * mib / 100 * 12
+        );
+        assert_eq!(super::kafka_inflight_default(64 * mib), 16 * mib);
+        assert_eq!(
+            super::kafka_inflight_default(6 << 30),
+            256 * mib,
+            "never raised"
+        );
+    }
 }
 
 /// `QUEEN_KAFKA_THREADS`, default `min(4, cores / 2)`, at least 1.

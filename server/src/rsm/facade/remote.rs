@@ -221,6 +221,14 @@ fn encode_reply(r: Result<Reply, RsmError>, seen: u64) -> Vec<u8> {
             at: at.map(|a| (a.index, a.term)),
             seen,
         },
+        // Short of memory for it (`Refusal::overloaded`): sent as the error a
+        // follower of any 2.x release answers `429` + `Retry-After`. As a
+        // refusal, a 2.11 follower would answer it `503 retry`.
+        Ok(Reply::Refused(r)) if r.is_overloaded() => WireReply::Error {
+            code: crate::rsm::planner::OVERLOADED_CODE.to_string(),
+            message: r.message,
+            retry_after_s: Some(crate::memguard::retry_after_s()),
+        },
         Ok(Reply::Refused(r)) => WireReply::Refused(r),
         Ok(Reply::Retry { hint }) => WireReply::Retry { hint },
         Err(e) => WireReply::Error {
@@ -280,6 +288,7 @@ pub(super) async fn serve(
     engine: Arc<Engine>,
     cmd_tx: tokio::sync::mpsc::WeakSender<Submission>,
     admit: Option<&'static crate::rsm::admit::AdmitGate>,
+    gate: Option<Arc<super::gate::WriteGate>>,
     applied: Arc<dyn Fn() -> u64 + Send + Sync>,
     from: crate::rsm::admit::Source,
     body: bytes::Bytes,
@@ -305,7 +314,16 @@ pub(super) async fn serve(
         }
     };
     let deadline = Instant::now() + Duration::from_millis(req.budget_ms.clamp(1, 120_000));
-    let reply = submit_local(&engine, cmd_tx, admit, from, req.command, deadline).await;
+    let reply = submit_local(
+        &engine,
+        cmd_tx,
+        admit,
+        gate.as_deref(),
+        from,
+        req.command,
+        deadline,
+    )
+    .await;
     Ok(bytes::Bytes::from(encode_reply(reply, applied())))
 }
 
@@ -313,10 +331,22 @@ async fn submit_local(
     engine: &Engine,
     cmd_tx: tokio::sync::mpsc::WeakSender<Submission>,
     admit: Option<&'static crate::rsm::admit::AdmitGate>,
+    gate: Option<&super::gate::WriteGate>,
     from: crate::rsm::admit::Source,
     command: Command,
     deadline: Instant,
 ) -> Result<Reply, RsmError> {
+    // The leader's own disk and memory, BEFORE the admission budget: a
+    // command waits there up to its deadline with its bytes already in this
+    // node's memory. The follower's edge checked only the follower's
+    // (2026-11-30: leader 87% full refused its own clients' pushes and took
+    // every follower's; at the hard level it took ~20,000 messages through
+    // the followers in ~12 s, then the kernel killed it). Both refusals are
+    // ones a 2.11 follower decodes (`overloaded` with its seconds,
+    // `storage_full`).
+    if let Some(gate) = gate {
+        gate.check(engine, &command, super::gate::Origin::Forwarded)?;
+    }
     // The follower's own edge admitted the request as its memory guard; the
     // leader decides how the planner's budget is shared, and answers an
     // explicit overload (the follower's 429) well within the caller's time.
@@ -350,6 +380,7 @@ pub(super) fn handler(
     engine: Arc<Engine>,
     cmd_tx: &CommandTx,
     admit: Option<&'static crate::rsm::admit::AdmitGate>,
+    gate: Option<Arc<super::gate::WriteGate>>,
     applied: Arc<dyn Fn() -> u64 + Send + Sync>,
 ) -> crate::rsm::replicator::raft::RemoteHandler {
     type Answer =
@@ -362,6 +393,7 @@ pub(super) fn handler(
             engine.clone(),
             weak.clone(),
             admit,
+            gate.clone(),
             applied.clone(),
             from,
             body,
@@ -389,6 +421,60 @@ pub(super) fn handler(
 /// (`replicator::raft`, `QUEEN_RAFT_RT_THREADS`).
 fn on_raft_runtime() -> bool {
     std::thread::current().name() == Some("queen-raft")
+}
+
+/// A test's faults on a follower's forwards, by request id: the first
+/// answer the leader gives is lost (as if the connection broke after the
+/// leader ran it), and every later one is replaced by the leader's
+/// `overloaded` refusal (what its admission budget answers a retry it has
+/// no room for, before its request-id lookup).
+#[cfg(test)]
+pub(crate) mod fwd_faults {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    use crate::rsm::replicator::raft::RemoteError;
+
+    static PLAN: Mutex<Option<HashMap<[u8; 16], u32>>> = Mutex::new(None);
+
+    /// Lose the first answer to `id`'s forward, then refuse the rest.
+    pub(crate) fn lose_then_refuse(id: [u8; 16]) {
+        PLAN.lock()
+            .unwrap()
+            .get_or_insert_with(HashMap::new)
+            .insert(id, 0);
+    }
+
+    /// How many answers to `id` the faults took.
+    pub(crate) fn seen(id: &[u8; 16]) -> u32 {
+        PLAN.lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|m| m.get(id).copied())
+            .unwrap_or(0)
+    }
+
+    /// `forwarded` as the faults planned for `id`.
+    pub(crate) fn apply(
+        id: &[u8; 16],
+        forwarded: Result<bytes::Bytes, RemoteError>,
+    ) -> Result<bytes::Bytes, RemoteError> {
+        let mut g = PLAN.lock().unwrap();
+        let Some(n) = g.as_mut().and_then(|m| m.get_mut(id)) else {
+            return forwarded;
+        };
+        if forwarded.is_err() {
+            return forwarded;
+        }
+        *n += 1;
+        if *n == 1 {
+            return Err(RemoteError::Lost("a test lost the answer".into()));
+        }
+        Ok(bytes::Bytes::from(super::encode_reply(
+            Err(super::RsmError::Overloaded { retry_after_s: 1 }),
+            0,
+        )))
+    }
 }
 
 #[cfg(test)]
@@ -431,7 +517,7 @@ mod tests {
             .expect("store"),
         );
         let engine = Engine::new(store);
-        let h = clients.block_on(async { handler(engine, &tx, None, Arc::new(|| 7)) });
+        let h = clients.block_on(async { handler(engine, &tx, None, None, Arc::new(|| 7)) });
         let reached = Arc::new(AtomicBool::new(false));
         let seen = reached.clone();
         clients.spawn(async move {
@@ -506,7 +592,7 @@ mod tests {
             .expect("store"),
         );
         let engine = Engine::new(store);
-        let h = clients.block_on(async { handler(engine, &tx, None, Arc::new(|| 7)) });
+        let h = clients.block_on(async { handler(engine, &tx, None, None, Arc::new(|| 7)) });
         // A batcher that takes the command and never answers: a command that
         // waits, as a pop does in its long poll.
         let held: Arc<Mutex<Option<Submission>>> = Arc::new(Mutex::new(None));
@@ -593,6 +679,7 @@ mod tests {
                     engine.clone(),
                     tx.downgrade(),
                     None,
+                    None,
                     Arc::new(|| 5),
                     crate::rsm::admit::Source::Forwarded,
                     body,
@@ -605,6 +692,171 @@ mod tests {
         }
         drop(tx);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn scratch_engine(
+        tag: &str,
+    ) -> (
+        std::path::PathBuf,
+        Arc<crate::rsm::store::HeedStore>,
+        Arc<Engine>,
+    ) {
+        let dir = std::env::temp_dir().join(format!(
+            "queen-remote-{tag}-{}-{}",
+            std::process::id(),
+            crate::frames::uuid_bytes_to_string(&crate::util::uuidv7_bytes())
+        ));
+        let store = Arc::new(
+            crate::rsm::store::HeedStore::open(
+                &dir.join("store"),
+                &crate::rsm::store::StoreOpts {
+                    map_bytes: Some(64 << 20),
+                    ..Default::default()
+                },
+            )
+            .expect("store"),
+        );
+        let engine = Engine::new(store.clone());
+        (dir, store, engine)
+    }
+
+    /// 2.12 W1: the leader checks a forwarded command that adds data against
+    /// ITS OWN memory and disk, before its admission budget, and answers the
+    /// refusals a 2.11 follower decodes. Until 2.12 only the follower's edge
+    /// looked (its own memory and disk), and a leader at the hard memory
+    /// level or over the disk mark took every follower's push (2026-11-30).
+    /// What drains (an ack, a delete) and a retry of a command that
+    /// committed (its request id is recorded) still pass.
+    #[test]
+    fn the_leader_refuses_a_forwarded_write_it_has_no_room_for() {
+        use crate::rsm::facade::gate::{DiskCfg, WriteGate};
+        use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let (dir, store, engine) = scratch_engine("gate");
+        let gate = Arc::new(WriteGate::new(
+            DiskCfg {
+                enabled: false,
+                interval_us: 0,
+                high_pct: 85.0,
+                low_pct: 80.0,
+            },
+            Arc::new(|| 0.0),
+            Arc::new(|| 0.0),
+        ));
+        let level = Arc::new(AtomicU8::new(crate::memguard::LEVEL_OK));
+        let disk = Arc::new(AtomicBool::new(false));
+        let (l, d) = (level.clone(), disk.clone());
+        gate.set_memory_probe(Arc::new(move || l.load(Ordering::SeqCst)));
+        gate.set_disk_probe(Arc::new(move || d.load(Ordering::SeqCst)));
+        let push = |id: u8| {
+            Command::Push(crate::rsm::planner::PushCommand {
+                request_id: [id; 16],
+                tenant: "t".into(),
+                queue: "q".into(),
+                partition: "p".into(),
+                items: Vec::new(),
+                create_cfg: crate::rsm::tests::samples::queue_config(),
+                links: Default::default(),
+            })
+        };
+        let delete = Command::Kv(crate::rsm::planner::KvCommand {
+            request_id: [20; 16],
+            tenant: "t".into(),
+            ops: vec![crate::rsm::planner::KvOp::Delete {
+                ns: "n".into(),
+                key: "k".into(),
+                expect: None,
+                required: false,
+            }],
+        });
+        let ack = Command::Ack(crate::rsm::planner::AckCommand {
+            request_id: [21; 16],
+            targets: Vec::new(),
+        });
+        // A push recorded as committed (the planner answers its retry from
+        // the record, I6).
+        {
+            use crate::rsm::store::{Store, TypedWrites, Writes};
+            let mut w = store.write().expect("write");
+            w.put_request_outcome(&[9; 16], 1_000, b"outcome")
+                .expect("put");
+            w.commit().expect("commit");
+        }
+        rt.block_on(async {
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<Submission>(8);
+            tokio::spawn(async move {
+                while let Some(sub) = rx.recv().await {
+                    let _ = sub.reply.send(Reply::Retry { hint: Some(3) });
+                }
+            });
+            let ask = |cmd: Command| {
+                let body = bytes::Bytes::from(
+                    encode_request(&cmd, Duration::from_millis(300), &[]).unwrap(),
+                );
+                let fut = serve(
+                    engine.clone(),
+                    tx.downgrade(),
+                    None,
+                    Some(gate.clone()),
+                    Arc::new(|| 5),
+                    crate::rsm::admit::Source::Forwarded,
+                    body,
+                );
+                async move { decode_reply(&fut.await.expect("an answer")) }
+            };
+            let planned = |r: &Result<(Reply, u64), RsmError>| {
+                matches!(r, Ok((Reply::Retry { hint: Some(3) }, _)))
+            };
+            let refused = |r: &Result<(Reply, u64), RsmError>| {
+                matches!(r, Err(RsmError::Overloaded { .. } | RsmError::StorageFull))
+            };
+            assert!(planned(&ask(push(1)).await), "room: planned");
+
+            level.store(crate::memguard::LEVEL_HARD, Ordering::SeqCst);
+            let r = ask(push(1)).await;
+            assert!(matches!(r, Err(RsmError::Overloaded { .. })), "{r:?}");
+            assert!(planned(&ask(push(9)).await), "a recorded command passes");
+            assert!(planned(&ask(delete.clone()).await), "a delete passes");
+            assert!(!refused(&ask(ack.clone()).await), "an ack passes");
+
+            level.store(crate::memguard::LEVEL_OK, Ordering::SeqCst);
+            disk.store(true, Ordering::SeqCst);
+            let r = ask(push(1)).await;
+            assert!(matches!(r, Err(RsmError::StorageFull)), "{r:?}");
+            assert!(planned(&ask(push(9)).await), "a recorded command passes");
+            assert!(planned(&ask(delete.clone()).await), "a delete passes");
+            assert!(!refused(&ask(ack.clone()).await), "an ack passes");
+
+            disk.store(false, Ordering::SeqCst);
+            assert!(planned(&ask(push(1)).await), "room again: planned");
+        });
+        let st = crate::rsm::facade::gate::stats();
+        assert!(st.refused[1][0] >= 1 && st.refused[1][1] >= 1, "counted");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 2.12 W1: after a forward's answer was lost, the leader's refusal for
+    /// lack of room is not taken for "not stored" (the first send may have
+    /// committed, and the leader refuses before its request-id lookup).
+    #[test]
+    fn a_refusal_for_room_is_told_apart() {
+        use crate::rsm::facade::real::RaftFacade;
+        use crate::rsm::replicator::raft::RemoteError;
+        let answer = |e: RsmError| Ok(bytes::Bytes::from(encode_reply(Err(e), 1)));
+        assert!(RaftFacade::refused_for_room(&answer(
+            RsmError::Overloaded { retry_after_s: 2 }
+        )));
+        assert!(RaftFacade::refused_for_room(&answer(RsmError::StorageFull)));
+        assert!(!RaftFacade::refused_for_room(&answer(RsmError::NoLeader)));
+        assert!(!RaftFacade::refused_for_room(&Ok(bytes::Bytes::from(
+            encode_reply(Ok(Reply::Retry { hint: None }), 1)
+        ))));
+        assert!(!RaftFacade::refused_for_room(&Err(RemoteError::Lost(
+            "gone".into()
+        ))));
     }
 
     /// A follower's prepared transaction reaches the leader with its positions

@@ -59,8 +59,11 @@ mod apply;
 mod apply_crash;
 mod apply_shards;
 mod batcher;
+#[cfg(feature = "kafka")]
+mod body_router;
 mod cluster_version;
 mod dedup_txns;
+mod delete_facade;
 mod delete_race;
 mod dlq_caps;
 mod edge;
@@ -117,3 +120,4 @@ mod traces;
 mod txn_reads;
 mod txn_reserved;
 mod txns_refill;
+mod write_gate;

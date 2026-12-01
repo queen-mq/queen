@@ -14,14 +14,36 @@
 //! the cgroup too, but is dropped before anyone is killed.
 //!
 //! Two levels, in percent of the limit:
-//! - soft (`QUEEN_MEMGUARD_SOFT_PCT`, 80): heavy reads are refused
-//!   (`503 memory_pressure` + `Retry-After`);
-//! - hard (`QUEEN_MEMGUARD_HARD_PCT`, 90): writes that grow the stored state
-//!   are refused too.
+//! - soft (`QUEEN_MEMGUARD_SOFT_PCT`, 70): heavy reads go one at a time on
+//!   this node ([`pressure_reads`]; one that waits too long for its turn is
+//!   answered `429 overloaded` + `Retry-After`);
+//! - hard (`QUEEN_MEMGUARD_HARD_PCT`, 80): writes that grow the stored state
+//!   are refused (`429 overloaded` + `Retry-After`), a pop that finds
+//!   nothing does not wait (`429` too, `handlers::raft::pop_skips_wait`), and
+//!   a dead letter is not filed (`rsm::consume::dlq_budget`): nothing new is
+//!   kept in memory.
+//!
+//! They were 80 and 90 until 2.12. The memory above the hard level is the
+//! room for everything that still grows there: answers being sent, open
+//! connections and their waiting pops, the deletes and acks that are never
+//! refused. 10% of the limit did not hold them (five ways to take a node
+//! past its limit from the hard level, 2026-12-01); 20% does, with the
+//! budgets of [`crate::membudget`] sized against it. The price is stored
+//! state: a node refuses growth 10 points earlier. Raise both for a node
+//! that only stores, lower them for one with many connections.
 //!
 //! What drains memory is never refused: pops, acks, lease renewals, every
 //! DELETE, health, metrics, raft and auth routes ([`classify`]). The HTTP
 //! middleware is `handlers::raft::memory_guard`.
+//!
+//! A level is entered at once and left only after memory has stayed below it
+//! for `QUEEN_MEMGUARD_HOLD_MS` (10 s, [`held_level`]). Without the hold the
+//! guard flickered: refusing work frees memory within a tick, the level
+//! dropped, the work came back, and the node was killed between two ticks
+//! (2026-11-30: hard, soft, ok and hard again within 5 s, on a 2 GiB node).
+//!
+//! Work that grows this node's memory by itself, outside any budget of
+//! [`crate::membudget`], asks [`headroom_bytes`] before it starts.
 
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::time::Duration;
@@ -85,24 +107,24 @@ fn env_u64(key: &str) -> Option<u64> {
         .and_then(|v| v.trim().parse::<u64>().ok())
 }
 
-/// `QUEEN_MEMGUARD_SOFT_PCT` (default 80, 1 to 100).
+/// `QUEEN_MEMGUARD_SOFT_PCT` (default 70, 1 to 100).
 pub fn soft_pct() -> u64 {
     static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
         env_u64("QUEEN_MEMGUARD_SOFT_PCT")
             .filter(|v| *v > 0)
-            .unwrap_or(80)
+            .unwrap_or(70)
             .min(100)
     })
 }
 
-/// `QUEEN_MEMGUARD_HARD_PCT` (default 90, never under the soft level).
+/// `QUEEN_MEMGUARD_HARD_PCT` (default 80, never under the soft level).
 pub fn hard_pct() -> u64 {
     static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
         env_u64("QUEEN_MEMGUARD_HARD_PCT")
             .filter(|v| *v > 0)
-            .unwrap_or(90)
+            .unwrap_or(80)
             .clamp(soft_pct(), 100)
     })
 }
@@ -120,6 +142,17 @@ pub fn heavy_reads_max() -> usize {
 
 /// How long a heavy read waits for a slot before it is refused `busy`.
 pub const HEAVY_READ_WAIT: Duration = Duration::from_secs(2);
+
+/// The one turn of the heavy reads while the node is at the soft level or
+/// above: they run one at a time, each for as long as it holds its slot. One
+/// page at a time is what a node short of memory can afford, and it is what
+/// lets an operator still list the queues of a full cluster to choose what
+/// to delete (until 2.12 every heavy read was refused there).
+pub fn pressure_reads() -> &'static std::sync::Arc<tokio::sync::Semaphore> {
+    static S: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    S.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(1)))
+}
 
 /// The node's heavy-read slots ([`heavy_reads_max`]).
 pub fn heavy_reads() -> &'static std::sync::Arc<tokio::sync::Semaphore> {
@@ -154,6 +187,65 @@ pub fn next_level(prev: u8, rss: u64, limit: u64, soft: u64, hard: u64) -> u8 {
     }
 }
 
+/// `QUEEN_MEMGUARD_HOLD_MS` (default 10,000; `0`: no hold): how long memory
+/// must stay below a level before the guard leaves it ([`held_level`]).
+pub fn hold() -> Duration {
+    static V: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *V.get_or_init(|| Duration::from_millis(env_u64("QUEEN_MEMGUARD_HOLD_MS").unwrap_or(10_000)))
+}
+
+/// The level the guard publishes, from the one it is at (`prev`) and the one
+/// this tick measured ([`next_level`]): a higher level is taken at once, a
+/// lower one only once every measurement since `below_since` (kept by the
+/// caller, `None` at start) was below `prev` for `hold`.
+pub fn held_level(
+    prev: u8,
+    measured: u8,
+    below_since: &mut Option<std::time::Instant>,
+    now: std::time::Instant,
+    hold: Duration,
+) -> u8 {
+    if measured >= prev {
+        *below_since = None;
+        return measured;
+    }
+    let since = *below_since.get_or_insert(now);
+    if now.saturating_duration_since(since) >= hold {
+        *below_since = None;
+        measured
+    } else {
+        prev
+    }
+}
+
+/// Bytes left before `pct` percent of `limit`, with `rss` in use.
+pub fn headroom_of(rss: u64, limit: u64, pct: u64) -> u64 {
+    ((u128::from(limit) * u128::from(pct) / 100) as u64).saturating_sub(rss)
+}
+
+/// How many bytes this node's anonymous memory may still grow before the
+/// guard's HARD level, as of the last tick (up to [`TICK`] old). `None`: the
+/// guard is off (no limit known), and nothing is known. Work that allocates
+/// a lot outside a [`crate::membudget::ByteBudget`] (loading a consumer
+/// group's state, a cache that grows) asks this before it starts and while
+/// it runs, and stops or sheds when it would not fit.
+pub fn headroom_bytes() -> Option<u64> {
+    let limit = limit_bytes();
+    (limit > 0).then(|| headroom_of(rss_bytes(), limit, hard_pct()))
+}
+
+/// [`headroom_bytes`] to the SOFT level: the room for work that can wait.
+pub fn soft_headroom_bytes() -> Option<u64> {
+    let limit = limit_bytes();
+    (limit > 0).then(|| headroom_of(rss_bytes(), limit, soft_pct()))
+}
+
+/// Whether the node is at the soft level or above: the moment to give memory
+/// back (drop idle state sooner, stop filling caches).
+pub fn under_pressure() -> bool {
+    level() >= LEVEL_SOFT
+}
+
 /// The cgroup v2 limit (`/sys/fs/cgroup/memory.max`), `None` when unlimited
 /// or not readable.
 fn cgroup_limit() -> Option<u64> {
@@ -167,7 +259,7 @@ fn cgroup_limit() -> Option<u64> {
 
 /// The limit the guard works against: the cgroup's, else
 /// `QUEEN_MEMORY_LIMIT_BYTES`.
-fn memory_limit() -> Option<u64> {
+pub(crate) fn memory_limit() -> Option<u64> {
     cgroup_limit().or_else(|| env_u64("QUEEN_MEMORY_LIMIT_BYTES").filter(|n| *n > 0))
 }
 
@@ -211,11 +303,14 @@ pub fn spawn() {
             soft_pct = soft,
             hard_pct = hard,
             heavy_reads_max = heavy_reads_max(),
+            hold_ms = hold().as_millis() as u64,
             "memory guard on"
         );
         tokio::spawn(async move {
             let mut ticks = 0u64;
             let mut limit = limit;
+            let hold = hold();
+            let mut below_since: Option<std::time::Instant> = None;
             loop {
                 tokio::time::sleep(TICK).await;
                 ticks = ticks.wrapping_add(1);
@@ -231,8 +326,18 @@ pub fn spawn() {
                     continue;
                 };
                 RSS_BYTES.store(rss, Ordering::Relaxed);
+                // Every byte budget hands out less while memory is short
+                // (membudget.rs, "A budget follows the free memory").
+                crate::membudget::follow_memory(rss, limit);
                 let prev = LEVEL.load(Ordering::Relaxed);
-                let next = next_level(prev, rss, limit, soft, hard);
+                let measured = next_level(prev, rss, limit, soft, hard);
+                let next = held_level(
+                    prev,
+                    measured,
+                    &mut below_since,
+                    std::time::Instant::now(),
+                    hold,
+                );
                 if next == prev {
                     continue;
                 }
@@ -281,8 +386,9 @@ pub enum RouteClass {
     Free,
     /// A write that grows the stored state: refused at the hard level.
     Grows,
-    /// A read whose answer can be large (pages, scans, states): refused from
-    /// the soft level, and served [`heavy_reads_max`] at a time.
+    /// A read whose answer can be large (pages, scans, states): served
+    /// [`heavy_reads_max`] at a time, and one at a time from the soft level
+    /// ([`pressure_reads`]).
     HeavyRead,
 }
 
@@ -365,6 +471,71 @@ mod tests {
         assert_eq!(next_level(LEVEL_SOFT, l / 100 * 77, l, 80, 90), LEVEL_OK);
         assert_eq!(next_level(LEVEL_HARD, 9 * gib, 0, 80, 90), LEVEL_OK);
         assert_eq!(next_level(LEVEL_OK, u64::MAX, u64::MAX, 80, 90), LEVEL_HARD);
+    }
+
+    #[test]
+    fn a_level_is_left_only_after_the_hold() {
+        use std::time::Instant;
+        let hold = Duration::from_secs(10);
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut since = None;
+        // Up at once.
+        assert_eq!(
+            held_level(LEVEL_OK, LEVEL_HARD, &mut since, at(0), hold),
+            LEVEL_HARD
+        );
+        // Memory dropped: still hard for the whole hold.
+        assert_eq!(
+            held_level(LEVEL_HARD, LEVEL_OK, &mut since, at(1), hold),
+            LEVEL_HARD
+        );
+        assert_eq!(
+            held_level(LEVEL_HARD, LEVEL_SOFT, &mut since, at(6), hold),
+            LEVEL_HARD
+        );
+        // Back over the line: the clock starts again.
+        assert_eq!(
+            held_level(LEVEL_HARD, LEVEL_HARD, &mut since, at(8), hold),
+            LEVEL_HARD
+        );
+        assert_eq!(
+            held_level(LEVEL_HARD, LEVEL_OK, &mut since, at(9), hold),
+            LEVEL_HARD
+        );
+        assert_eq!(
+            held_level(LEVEL_HARD, LEVEL_OK, &mut since, at(18), hold),
+            LEVEL_HARD
+        );
+        // Ten seconds below it: left, for what is measured now.
+        assert_eq!(
+            held_level(LEVEL_HARD, LEVEL_SOFT, &mut since, at(19), hold),
+            LEVEL_SOFT
+        );
+        // And soft is held in its turn.
+        assert_eq!(
+            held_level(LEVEL_SOFT, LEVEL_OK, &mut since, at(20), hold),
+            LEVEL_SOFT
+        );
+        assert_eq!(
+            held_level(LEVEL_SOFT, LEVEL_OK, &mut since, at(30), hold),
+            LEVEL_OK
+        );
+        // No hold: the measured level, as before 2.12.
+        let mut since = None;
+        assert_eq!(
+            held_level(LEVEL_HARD, LEVEL_OK, &mut since, at(0), Duration::ZERO),
+            LEVEL_OK
+        );
+    }
+
+    #[test]
+    fn headroom_is_what_is_left_below_the_line() {
+        let gib = 1u64 << 30;
+        assert_eq!(headroom_of(4 * gib, 10 * gib, 90), 5 * gib);
+        assert_eq!(headroom_of(9 * gib, 10 * gib, 90), 0);
+        assert_eq!(headroom_of(12 * gib, 10 * gib, 90), 0);
+        assert_eq!(headroom_of(0, u64::MAX, 100), u64::MAX);
     }
 
     #[test]

@@ -68,6 +68,7 @@ mod admin;
 pub use admin::QuiesceHook;
 pub mod cluster;
 pub(crate) mod forward;
+mod health;
 /// The source side of a cluster link: a node's log as a standby reads it.
 pub mod link;
 pub(crate) mod log_store;
@@ -870,7 +871,8 @@ pub struct RaftOpts {
     pub log_keep: u64,
     /// Purge in steps of at least this many entries (1024).
     pub purge_batch: u64,
-    /// `QUEEN_RAFT_LOG_CACHE_MB` (default 512 MiB): over this many cached
+    /// `QUEEN_RAFT_LOG_CACHE_MB` (default 512 MiB within 10% of the memory,
+    /// `log_store::default_cache_cap`): over this many cached
     /// bytes, applied entries leave memory even if a follower still needs them.
     pub cache_cap: usize,
     /// `QUEEN_RAFT_JOIN` (default off): this node joins a cluster that already
@@ -3028,6 +3030,11 @@ pub(crate) struct NodeState {
     /// 2.0.0-beta.2, which reads the baseline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kinds: Option<u32>,
+    /// This node's own storage health (2.12, [`health`]): what the leader's
+    /// write gate counts. Absent from an older node, which counts as healthy;
+    /// an older node reading it ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage: Option<crate::rsm::facade::gate::StorageReport>,
 }
 
 impl NodeState {
@@ -3043,6 +3050,7 @@ impl NodeState {
                 || m.current_term > 0
                 || mem.nodes().next().is_some(),
             kinds,
+            storage: Some(crate::rsm::facade::gate::local_report()),
         }
     }
 }

@@ -50,6 +50,9 @@ pub(super) fn knobs() -> Knobs {
             .unwrap_or(0),
         // The production default ([`super::dlq_budget`]).
         dlq_max_bytes: 512 << 20,
+        dlq_max_rows_per_queue: 100_000,
+        loads_max: 2,
+        load_reserve_bytes: 64 << 20,
     }
 }
 
@@ -353,8 +356,8 @@ impl H {
                 retry_count,
                 failed_at_us,
                 headers,
-            } => w
-                .put_dlq(
+            } => {
+                w.put_dlq(
                     tenant,
                     queue,
                     dlq_id,
@@ -371,7 +374,19 @@ impl H {
                         headers: headers.clone(),
                     },
                 )
-                .expect("dlq"),
+                .expect("dlq");
+                // The queue's `DlqCount`, as apply keeps it: the dead-letter
+                // ceiling reads it (`dlq_budget`).
+                w.add_counter(
+                    &crate::rsm::store::keys::counter_queue(
+                        tenant,
+                        queue,
+                        crate::rsm::store::keys::Counter::DlqCount,
+                    ),
+                    1,
+                )
+                .expect("dlq count");
+            }
             Effect::GroupUpsert {
                 tenant,
                 queue,

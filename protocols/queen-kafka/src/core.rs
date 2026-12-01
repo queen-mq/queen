@@ -79,6 +79,106 @@ pub struct RawFetched {
     pub error: Option<String>,
 }
 
+/// What one fetch answer holds of the broker's memory for answers (2.12),
+/// opaque to the facade. Held until the answer's frame has been written to
+/// the client's socket, or the connection is gone: the records, the batches
+/// encoded from them and the frame are all memory of that answer, and 500
+/// consumers of 1 MB records once took a node down with it.
+pub trait AnswerHold: Send + Sync {
+    /// The bytes held now.
+    fn bytes(&self) -> usize;
+    /// Hold `bytes` from now on: give back what the answer no longer needs,
+    /// or take more if it is free now (never waits).
+    fn fit(&mut self, bytes: usize);
+}
+
+/// The holds of one fetch answer ([`AnswerHold`]): one per broker read, and
+/// a fetch split over several reads holds them all.
+#[derive(Default)]
+pub struct Holds(Vec<Box<dyn AnswerHold>>);
+
+impl Holds {
+    pub fn push(&mut self, hold: Option<Box<dyn AnswerHold>>) {
+        self.0.extend(hold);
+    }
+
+    pub fn extend(&mut self, other: Holds) {
+        self.0.extend(other.0);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The bytes held now, all reads together.
+    pub fn bytes(&self) -> usize {
+        self.0.iter().map(|h| h.bytes()).sum()
+    }
+
+    /// Hold `total` bytes from now on, all reads together: each keeps what
+    /// it holds while the total lasts, and the first takes what is missing,
+    /// if it is free.
+    pub fn fit(&mut self, total: usize) {
+        let mut left = total;
+        for h in &mut self.0 {
+            let keep = h.bytes().min(left);
+            h.fit(keep);
+            left -= keep;
+        }
+        if left > 0 {
+            if let Some(first) = self.0.first_mut() {
+                let had = first.bytes();
+                first.fit(had + left);
+            }
+        }
+    }
+
+    /// `frame`, holding these until its last reference goes (no copy): fitted
+    /// to the frame first, since the records and batches it was built from
+    /// are gone by now.
+    pub fn ride(mut self, frame: Bytes) -> Bytes {
+        if self.0.is_empty() {
+            return frame;
+        }
+        self.fit(frame.len());
+        Bytes::from_owner(Riding {
+            frame,
+            _holds: self,
+        })
+    }
+}
+
+impl std::fmt::Debug for Holds {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Holds({} B in {})", self.bytes(), self.0.len())
+    }
+}
+
+/// A frame and the holds that pay for it.
+struct Riding {
+    frame: Bytes,
+    _holds: Holds,
+}
+
+impl AsRef<[u8]> for Riding {
+    fn as_ref(&self) -> &[u8] {
+        &self.frame
+    }
+}
+
+/// One broker read ([`Broker::fetch`]): the partitions in the order asked,
+/// what they hold of the broker's memory, and how long the broker waited
+/// for room for them and found none.
+#[derive(Debug, Default)]
+pub struct FetchRead {
+    pub parts: Vec<RawFetched>,
+    pub hold: Holds,
+    /// Non-zero: the broker had no room for a single record within the
+    /// fetch's wait, and `parts` carry their bounds only. The answer's
+    /// `throttle_time_ms`: a client that honours it slows down.
+    pub throttle_ms: i32,
+}
+
 /// One route call, as an HTTP client would make it, minus the socket.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalRequest {
@@ -174,7 +274,9 @@ pub trait Broker: Send + Sync + 'static {
         Box::pin(async { Ok(None) })
     }
 
-    /// Read partitions from offsets, long poll included.
+    /// Read partitions from offsets, long poll included. No room for the
+    /// answer is not a refusal: the read waits up to `max_wait_ms` (at least
+    /// 100 ms) and answers what fitted ([`FetchRead::throttle_ms`]).
     fn fetch(
         &self,
         bearer: Option<String>,
@@ -182,7 +284,7 @@ pub trait Broker: Send + Sync + 'static {
         max_wait_ms: i64,
         min_bytes: i64,
         max_bytes: Option<i64>,
-    ) -> BoxFuture<'static, Result<LocalAnswer<Vec<RawFetched>>, String>>;
+    ) -> BoxFuture<'static, Result<LocalAnswer<FetchRead>, String>>;
 
     /// The raft cluster now.
     fn cluster(&self) -> ClusterView;
@@ -563,7 +665,10 @@ impl Queen {
         }
     }
 
-    /// Delete a queue; `false` when there was none.
+    /// Delete a queue; `false` when there was none. A delete still running
+    /// when the broker answers (`202 deleting`: from 2.12 a queue with many
+    /// partitions is deleted in steps, and goes on after the answer) is a
+    /// topic being deleted, as Kafka's own DeleteTopics leaves one.
     pub async fn delete_queue(&self, bearer: Option<&str>, name: &str) -> Result<bool, CallError> {
         match self
             .call(
@@ -574,7 +679,7 @@ impl Queen {
             )
             .await
         {
-            Ok(v) => Ok(v.get("deleted").and_then(Value::as_bool).unwrap_or(true)),
+            Ok(v) => Ok(deleted_or_deleting(&v)),
             Err(CallError::Status { code: 404, .. }) => Ok(false),
             Err(e) => Err(e),
         }
@@ -963,5 +1068,36 @@ mod tests {
     fn segments_are_percent_encoded() {
         assert_eq!(encode_segment("a b/c"), "a%20b%2Fc");
         assert_eq!(encode_segment("orders-1.x_y~"), "orders-1.x_y~");
+    }
+}
+
+/// A queue delete's answer: gone (`deleted`), or going (`deleting`, the `202`
+/// of a delete in steps). An answer that says neither is an older broker's
+/// success.
+fn deleted_or_deleting(answer: &Value) -> bool {
+    let flag = |k: &str| answer.get(k).and_then(Value::as_bool);
+    flag("deleted").unwrap_or(true) || flag("deleting").unwrap_or(false)
+}
+
+#[cfg(test)]
+mod delete_answer_tests {
+    use super::deleted_or_deleting;
+    use serde_json::json;
+
+    #[test]
+    fn a_delete_still_running_is_a_topic_being_deleted() {
+        assert!(deleted_or_deleting(
+            &json!({"deleted": true, "existed": true})
+        ));
+        // 2.12: the delete of a large queue goes on after its `202`.
+        assert!(deleted_or_deleting(
+            &json!({"deleted": false, "deleting": true, "partitionsLeft": 12})
+        ));
+        // No such queue.
+        assert!(!deleted_or_deleting(
+            &json!({"deleted": false, "existed": false})
+        ));
+        // An older broker's bare success.
+        assert!(deleted_or_deleting(&json!({})));
     }
 }

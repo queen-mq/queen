@@ -1096,6 +1096,10 @@ struct Numbering {
     /// The next partition id and KV version once the run is numbered: the
     /// kept overlay's counters after it (`None`: the run drew none).
     next: Option<(u64, u64)>,
+    /// Set while the answer of a command that logged nothing is numbered
+    /// ([`Numbering::outcome_of_nothing`]): what a placeholder with no create
+    /// in the entry takes.
+    void: Option<(u64, u64)>,
 }
 
 /// Not handed out (yet).
@@ -1133,6 +1137,7 @@ impl Numbering {
             kvs: vec![Vec::new(); groups],
             ok: true,
             next: None,
+            void: None,
         }
     }
 
@@ -1182,7 +1187,7 @@ impl Numbering {
 
     fn pid(&mut self, n: &mut u64) {
         if is_placeholder(*n) {
-            match real_of(&self.pids, *n) {
+            match real_of(&self.pids, *n).or(self.void.map(|v| v.0)) {
                 Some(v) => *n = v,
                 None => self.ok = false,
             }
@@ -1191,11 +1196,26 @@ impl Numbering {
 
     fn kv(&mut self, n: &mut u64) {
         if is_placeholder(*n) {
-            match real_of(&self.kvs, *n) {
+            match real_of(&self.kvs, *n).or(self.void.map(|v| v.1)) {
                 Some(v) => *n = v,
                 None => self.ok = false,
             }
         }
+    }
+
+    /// The outcome of a command that logged NOTHING. It may still name what
+    /// the command would have made: a transaction that rolls back after its
+    /// first push created a partition answers that push's verdict with the
+    /// others (a replay whose second push is a duplicate). That partition's
+    /// placeholder has no create in the entry, so no real number: it takes
+    /// `next`, the number the next create would get, which is what the single
+    /// planner's answer carries too (the id it drew and gave back). Without
+    /// this the whole run was planned again on one thread for an answer that
+    /// creates nothing.
+    fn outcome_of_nothing(&mut self, o: &mut Outcome, next: (u64, u64)) {
+        self.void = Some(next);
+        self.outcome(o);
+        self.void = None;
     }
 
     /// Every pid and KV version an effect carries. Every variant is named.
@@ -2332,7 +2352,7 @@ fn assemble<R: Reads + ?Sized>(
     }
     for i in empties {
         if let Some(Slot::Empty(o)) = &mut slots[i] {
-            num.outcome(o);
+            num.outcome_of_nothing(o, next);
         }
     }
     num.ok.then_some(num)

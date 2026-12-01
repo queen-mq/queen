@@ -12,8 +12,7 @@ use std::time::Duration;
 use bytes::{BufMut, Bytes, BytesMut};
 use kafka_protocol::messages::*;
 use kafka_protocol::protocol::{Decodable, Encodable};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::tcp::OwnedWriteHalf;
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, Semaphore, SemaphorePermit};
 
@@ -64,6 +63,9 @@ pub async fn serve(ctx: Arc<Ctx>, stream: TcpStream, peer: SocketAddr) {
         client_host: format!("/{}", peer.ip()),
     };
     let (idle, frame_timeout) = (config::idle_timeout(), config::frame_read_timeout());
+    // 2.12: at most FETCH_ANSWERS_PER_CONN Fetch answers built and not yet
+    // written; the permit rides the answer's bytes until they are written.
+    let fetches = Arc::new(Semaphore::new(config::FETCH_ANSWERS_PER_CONN));
     loop {
         // Until the login, a frame is a login's size: nobody known yet makes
         // the broker allocate `max_request_bytes`.
@@ -84,8 +86,25 @@ pub async fn serve(ctx: Arc<Ctx>, stream: TcpStream, peer: SocketAddr) {
         // `_room` (the frame's share of QUEEN_KAFKA_INFLIGHT_BYTES) is held
         // until the request is handled: an answer still in flight after this
         // holds the broker's own admission instead (Produce).
+        let is_fetch =
+            frame.len() >= 2 && i16::from_be_bytes([frame[0], frame[1]]) == ApiKey::Fetch as i16;
+        let fetch_slot = if is_fetch {
+            match fetches.clone().acquire_owned().await {
+                Ok(p) => Some(p),
+                Err(_) => break,
+            }
+        } else {
+            None
+        };
         match handle(&ctx, &mut conn, frame).await {
             Step::Reply(r) => {
+                let r: Reply = match fetch_slot {
+                    Some(slot) => Box::pin(async move {
+                        r.await
+                            .map(|bytes| Bytes::from_owner(Held { bytes, _slot: slot }))
+                    }),
+                    None => r,
+                };
                 if tx.send(r).await.is_err() {
                     break;
                 }
@@ -102,11 +121,27 @@ pub async fn serve(ctx: Arc<Ctx>, stream: TcpStream, peer: SocketAddr) {
     let _ = writer.await;
 }
 
-async fn write_loop(mut wr: OwnedWriteHalf, mut rx: mpsc::Receiver<Reply>) {
+/// An answer's bytes and the Fetch slot they hold until written.
+struct Held {
+    bytes: Bytes,
+    _slot: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl AsRef<[u8]> for Held {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+/// Writes each answer in turn. An answer's bytes, and whatever rides them
+/// (a Fetch's slot and its share of the broker's answers budget), are
+/// dropped once written, or with the loop when the connection goes.
+async fn write_loop<W: AsyncWrite + Unpin>(mut wr: W, mut rx: mpsc::Receiver<Reply>) {
+    let stall = config::write_stall();
     while let Some(reply) = rx.recv().await {
         match reply.await {
             Some(bytes) => {
-                if wr.write_all(&bytes).await.is_err() {
+                if write_all_progressing(&mut wr, &bytes, stall).await.is_err() {
                     break;
                 }
             }
@@ -114,6 +149,33 @@ async fn write_loop(mut wr: OwnedWriteHalf, mut rx: mpsc::Receiver<Reply>) {
         }
     }
     let _ = wr.shutdown().await;
+}
+
+/// `write_all`, failing when the client takes none of the bytes for `stall`
+/// (2.12, `QUEEN_KAFKA_WRITE_STALL_MS`); each write that takes some resets
+/// the clock, so a slow client that reads is never cut.
+async fn write_all_progressing<W: AsyncWrite + Unpin>(
+    wr: &mut W,
+    mut bytes: &[u8],
+    stall: Option<Duration>,
+) -> std::io::Result<()> {
+    let Some(stall) = stall else {
+        return wr.write_all(bytes).await;
+    };
+    while !bytes.is_empty() {
+        match tokio::time::timeout(stall, wr.write(bytes)).await {
+            Ok(Ok(0)) => return Err(std::io::ErrorKind::WriteZero.into()),
+            Ok(Ok(n)) => bytes = &bytes[n..],
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "the client took none of its answer: connection closed",
+                ))
+            }
+        }
+    }
+    Ok(())
 }
 
 /// One request frame, and its room in the in-flight frame budget.
@@ -180,10 +242,17 @@ pub fn encode<R: Encodable>(
     correlation_id: i32,
     body: &R,
 ) -> Option<Bytes> {
-    let mut buf = BytesMut::with_capacity(256);
-    buf.put_i32(0);
     let header = ResponseHeader::default().with_correlation_id(correlation_id);
-    if let Err(e) = header.encode(&mut buf, key.response_header_version(version)) {
+    let header_version = key.response_header_version(version);
+    // Sized before it is written: a buffer grown by doubling keeps up to
+    // twice a large Fetch answer's bytes for as long as it is in flight.
+    let size = header
+        .compute_size(header_version)
+        .and_then(|h| body.compute_size(version).map(|b| 4 + h + b))
+        .unwrap_or(256);
+    let mut buf = BytesMut::with_capacity(size);
+    buf.put_i32(0);
+    if let Err(e) = header.encode(&mut buf, header_version) {
         tracing::error!(target: "kafka", ?key, version, error = %e, "cannot encode a response header");
         return None;
     }
@@ -255,8 +324,13 @@ async fn handle(ctx: &Arc<Ctx>, conn: &mut Conn, frame: Bytes) -> Step {
         }
         ApiKey::Fetch => {
             let req = decode!(FetchRequest, buf, version, key);
-            let out = fetch::fetch(ctx, conn, req, version).await;
-            reply(encode(key, version, correlation, &out))
+            let (out, hold) = fetch::fetch(ctx, conn, req, version).await;
+            // The records and their batches go with `out`: from here the
+            // frame is the answer's only memory, and its holds ride it until
+            // the write loop has written it (2.12).
+            let frame = encode(key, version, correlation, &out);
+            drop(out);
+            reply(frame.map(|f| hold.ride(f)))
         }
         ApiKey::ListOffsets => {
             let req = decode!(ListOffsetsRequest, buf, version, key);
@@ -379,5 +453,318 @@ async fn handle(ctx: &Arc<Ctx>, conn: &mut Conn, frame: Bytes) -> Step {
             }
         }
         _ => Step::Close,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! A Fetch answer's share of the broker's answers budget (2.12): held from
+    //! the read to the end of the write, through the real handler and the
+    //! real write loop, against a broker that answers from memory.
+
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    use std::task::{Context, Poll};
+
+    use kafka_protocol::messages::fetch_request::{FetchPartition, FetchTopic};
+    use kafka_protocol::protocol::StrBytes;
+
+    use super::*;
+    use crate::core::{
+        AnswerHold, Broker, ClusterView, FetchEntry, FetchRead, Holds, LocalAnswer, LocalRequest,
+        LocalResponse, OrderedLocal, Permit, RawFetched, RawPush, RawRecord,
+    };
+
+    /// What the test sees of a hold: its bytes, and whether it was dropped.
+    #[derive(Default)]
+    struct Seen {
+        bytes: AtomicUsize,
+        dropped: AtomicBool,
+    }
+
+    struct TestHold(Arc<Seen>);
+
+    impl AnswerHold for TestHold {
+        fn bytes(&self) -> usize {
+            self.0.bytes.load(Ordering::SeqCst)
+        }
+        fn fit(&mut self, bytes: usize) {
+            self.0.bytes.store(bytes, Ordering::SeqCst);
+        }
+    }
+
+    impl Drop for TestHold {
+        fn drop(&mut self) {
+            self.0.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// One topic `t` of one partition; every fetch answers `records` (and
+    /// `throttle_ms`), holding a [`TestHold`] of twice their bytes, as the
+    /// broker reserves for the records and their encoded copy.
+    struct Memory {
+        records: Vec<RawRecord>,
+        throttle_ms: i32,
+        seen: Mutex<Vec<Arc<Seen>>>,
+    }
+
+    impl Broker for Memory {
+        fn call(&self, req: LocalRequest) -> BoxFuture<'static, Result<LocalResponse, String>> {
+            let body = if req.path.starts_with("/api/v1/resources/queues") {
+                r#"{"queues":[{"name":"t","partitions":1}]}"#
+            } else if req.path == "/api/v1/kv" {
+                r#"{"ok":true,"results":[{"index":0,"rows":[]}]}"#
+            } else {
+                panic!("a route this broker does not answer: {}", req.path)
+            };
+            Box::pin(async move {
+                Ok(LocalResponse {
+                    status: 200,
+                    retry_after: None,
+                    body: body.to_string(),
+                })
+            })
+        }
+
+        fn push(&self, _: Option<String>, _: Vec<RawPush>, _: Option<Permit>) -> OrderedLocal {
+            unreachable!("the test does not produce")
+        }
+
+        fn fetch(
+            &self,
+            _: Option<String>,
+            entries: Vec<FetchEntry>,
+            _: i64,
+            _: i64,
+            _: Option<i64>,
+        ) -> BoxFuture<'static, Result<LocalAnswer<FetchRead>, String>> {
+            let records = self.records.clone();
+            let bytes: usize = records.iter().map(|r| r.payload.len()).sum();
+            let seen = Arc::new(Seen::default());
+            seen.bytes.store(2 * bytes, Ordering::SeqCst);
+            self.seen.lock().unwrap().push(Arc::clone(&seen));
+            let mut hold = Holds::default();
+            hold.push(Some(Box::new(TestHold(seen))));
+            let parts = entries
+                .iter()
+                .map(|_| RawFetched {
+                    records: records.clone(),
+                    high_watermark: records.len() as i64,
+                    log_start_offset: 0,
+                    error: None,
+                })
+                .collect();
+            let throttle_ms = self.throttle_ms;
+            Box::pin(async move {
+                Ok(LocalAnswer::Done(FetchRead {
+                    parts,
+                    hold,
+                    throttle_ms,
+                }))
+            })
+        }
+
+        fn cluster(&self) -> ClusterView {
+            ClusterView {
+                node_id: 1,
+                leader: Some(1),
+                nodes: Vec::new(),
+            }
+        }
+    }
+
+    fn ctx_of(broker: Arc<Memory>) -> Arc<Ctx> {
+        let cfg = crate::config::Config {
+            listen: "127.0.0.1:0".into(),
+            advertised_host: "localhost".into(),
+            advertised_port: 9092,
+            default_partitions: 1,
+            join_delay: Duration::from_millis(10),
+            dedup_window_seconds: 0,
+            auto_create: false,
+            sasl_required: false,
+            max_connections: 10,
+            max_request_bytes: 1 << 20,
+        };
+        let broker: Arc<dyn Broker> = broker;
+        let queen = crate::core::Queen::new(Arc::clone(&broker));
+        Arc::new(Ctx {
+            topics: crate::topics::Topics::new(queen.clone(), 1, 0),
+            groups: crate::groups::Coordinator::new(cfg.join_delay),
+            txns: crate::txn::Txns::new(queen.clone()),
+            producer_ids: std::sync::atomic::AtomicU64::new(0),
+            indexed: crate::presence::Indexed::default(),
+            frame_bytes: Semaphore::new(1 << 20),
+            logins: crate::handlers::sasl::Logins::default(),
+            queen,
+            broker,
+            cfg,
+        })
+    }
+
+    fn conn() -> Conn {
+        Conn {
+            bearer: None,
+            authenticated: false,
+            handshaken: false,
+            client_id: String::new(),
+            client_host: "/127.0.0.1".into(),
+        }
+    }
+
+    /// A Fetch v4 of partition 0 of `t` from offset 0, as its frame (no
+    /// length prefix).
+    fn fetch_frame() -> Bytes {
+        const V: i16 = 4;
+        let header = RequestHeader::default()
+            .with_request_api_key(ApiKey::Fetch as i16)
+            .with_request_api_version(V)
+            .with_correlation_id(7)
+            .with_client_id(Some(StrBytes::from_static_str("t")));
+        let req = FetchRequest::default()
+            .with_replica_id(BrokerId(-1))
+            .with_max_wait_ms(500)
+            .with_min_bytes(1)
+            .with_max_bytes(50 << 20)
+            .with_topics(vec![FetchTopic::default()
+                .with_topic(TopicName(StrBytes::from_static_str("t")))
+                .with_partitions(vec![FetchPartition::default()
+                    .with_partition(0)
+                    .with_fetch_offset(0)
+                    .with_partition_max_bytes(8 << 20)])]);
+        let mut buf = BytesMut::new();
+        header
+            .encode(&mut buf, ApiKey::Fetch.request_header_version(V))
+            .unwrap();
+        req.encode(&mut buf, V).unwrap();
+        buf.freeze()
+    }
+
+    fn records(n: usize, size: usize) -> Vec<RawRecord> {
+        (0..n)
+            .map(|i| RawRecord {
+                offset: i as i64,
+                payload: Bytes::from(format!("\"{}\"", "x".repeat(size))),
+                timestamp_ms: Some(1),
+            })
+            .collect()
+    }
+
+    async fn answer_of(ctx: &Arc<Ctx>) -> Bytes {
+        match handle(ctx, &mut conn(), fetch_frame()).await {
+            Step::Reply(r) => r.await.expect("an answer"),
+            _ => panic!("a Fetch is answered"),
+        }
+    }
+
+    /// A socket that takes `chunk` bytes per write, one write every `every`.
+    struct Slow {
+        chunk: usize,
+        every: Duration,
+        nap: Option<Pin<Box<tokio::time::Sleep>>>,
+        taken: Arc<AtomicUsize>,
+    }
+
+    impl AsyncWrite for Slow {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            let every = self.every;
+            let nap = self
+                .nap
+                .get_or_insert_with(|| Box::pin(tokio::time::sleep(every)));
+            if nap.as_mut().poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            self.nap = None;
+            let n = buf.len().min(self.chunk);
+            self.taken.fetch_add(n, Ordering::SeqCst);
+            Poll::Ready(Ok(n))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    use std::future::Future;
+
+    /// The answer's hold outlives the encode, is fitted to the frame (the
+    /// records and their batches are gone by then), and is dropped only once
+    /// a slow client has taken the frame's last byte.
+    #[tokio::test]
+    async fn a_fetch_answer_holds_its_room_until_it_is_written() {
+        let broker = Arc::new(Memory {
+            records: records(50, 2000),
+            throttle_ms: 0,
+            seen: Mutex::new(Vec::new()),
+        });
+        let ctx = ctx_of(Arc::clone(&broker));
+        let frame = answer_of(&ctx).await;
+        let seen = Arc::clone(&broker.seen.lock().unwrap()[0]);
+        assert!(
+            !seen.dropped.load(Ordering::SeqCst),
+            "the hold outlives the encode"
+        );
+        assert_eq!(
+            seen.bytes.load(Ordering::SeqCst),
+            frame.len(),
+            "fitted to the frame"
+        );
+        assert!(frame.len() > 100_000, "{}", frame.len());
+        let taken = Arc::new(AtomicUsize::new(0));
+        let slow = Slow {
+            chunk: 16 * 1024,
+            every: Duration::from_millis(5),
+            nap: None,
+            taken: Arc::clone(&taken),
+        };
+        let (tx, rx) = mpsc::channel::<Reply>(1);
+        let len = frame.len();
+        let writer = tokio::spawn(write_loop(slow, rx));
+        tx.send(Box::pin(async move { Some(frame) })).await.unwrap();
+        // Part way through the write: still held.
+        while taken.load(Ordering::SeqCst) < len / 2 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(taken.load(Ordering::SeqCst) < len);
+        assert!(
+            !seen.dropped.load(Ordering::SeqCst),
+            "held while the client reads"
+        );
+        drop(tx);
+        writer.await.unwrap();
+        assert_eq!(taken.load(Ordering::SeqCst), len);
+        assert!(
+            seen.dropped.load(Ordering::SeqCst),
+            "given back once written"
+        );
+    }
+
+    /// The broker found no room within the fetch's wait: the answer carries
+    /// the bounds, no records, no error, and the wait as `throttle_time_ms`.
+    #[tokio::test]
+    async fn a_fetch_without_room_is_answered_empty_with_its_throttle() {
+        let broker = Arc::new(Memory {
+            records: Vec::new(),
+            throttle_ms: 500,
+            seen: Mutex::new(Vec::new()),
+        });
+        let ctx = ctx_of(broker);
+        let frame = answer_of(&ctx).await;
+        let mut buf = frame.slice(4..);
+        let header =
+            ResponseHeader::decode(&mut buf, ApiKey::Fetch.response_header_version(4)).unwrap();
+        assert_eq!(header.correlation_id, 7);
+        let out = FetchResponse::decode(&mut buf, 4).unwrap();
+        assert_eq!(out.throttle_time_ms, 500);
+        let p = &out.responses[0].partitions[0];
+        assert_eq!(p.error_code, crate::errors::NONE);
+        assert_eq!(p.records.as_ref().map(|r| r.len()), Some(0));
     }
 }

@@ -70,6 +70,9 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
             ));
         }
 
+        // D4: not into a queue this leader is deleting (`deleting.rs`).
+        self.check_not_deleting(&cmd.tenant, &cmd.queue)?;
+
         // Resolve the queue, remembering whether it must be created (003 first
         // contact provisions the queue and the partition).
         let existing_cfg = self.queue_cfg(ov, &cmd.tenant, &cmd.queue)?;
@@ -116,7 +119,9 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                 );
                 Some(pid)
             }
-            _ => self.pid_of(ov, &cmd.tenant, &cmd.queue, &cmd.partition)?,
+            // D2: a partition is created only under a name no delete is
+            // still sweeping (`deleting.rs`).
+            _ => self.pid_or_free_name(ov, &cmd.tenant, &cmd.queue, &cmd.partition)?,
         };
 
         let (pid, part_last_offset, part_last_created): (Pid, i64, i64) = match existing_pid {

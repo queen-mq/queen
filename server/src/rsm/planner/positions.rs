@@ -237,6 +237,9 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                     let Some(_) = op.offset else {
                         continue;
                     };
+                    // D2: not under a name a delete is still sweeping
+                    // (`deleting.rs`).
+                    self.check_name_free(ov, tenant, &op.queue, &op.partition)?;
                     let pid = next_pid;
                     next_pid += 1;
                     effects.push(Effect::PartitionCreate {

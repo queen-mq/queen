@@ -95,6 +95,8 @@ pub mod apply;
 /// Push admission: the byte budget that holds, then refuses, storage-growing
 /// commands when the planner falls behind.
 pub mod admit;
+/// Room for request bodies before they are read (2.12, `body_edge.rs`).
+pub mod body_edge;
 
 /// The committed view: what the planner reads of the store. Owner: WP-1.2.
 pub mod state;
@@ -177,6 +179,9 @@ pub mod digest {}
 
 /// Crash points (§13.5), from the pgless `native/faults.rs`. Owner: WP-1.8.
 pub mod fasthash;
+/// A storage error that stops the node: restart (exit 75) or stay stopped
+/// (2.12, `fatal.rs`).
+pub mod fatal;
 pub mod faults;
 
 /// A KV call's reads, rendered by apply at the call's own position (Jepsen W4).

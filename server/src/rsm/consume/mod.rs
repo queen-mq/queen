@@ -59,7 +59,11 @@ mod tests;
 #[cfg(test)]
 mod tests_ack;
 #[cfg(test)]
+mod tests_light;
+#[cfg(test)]
 mod tests_pop;
+#[cfg(test)]
+mod tests_stress;
 #[cfg(test)]
 mod tests_unload;
 
@@ -81,6 +85,31 @@ use crate::rsm::store::HeedStore;
 
 pub use idle::{IdleClaim, IdleClaimCommand};
 use state::{lock, read, write, Answers, Held, Registry, Shard, Tickets, SHARDS};
+pub use unload::EngineStats;
+
+/// The engines of this process (one per facade), for the Prometheus families
+/// of the 2.12 light loads ([`engines_stats`]).
+static ENGINES: Mutex<Vec<Weak<Engine>>> = Mutex::new(Vec::new());
+
+/// The stats of every live engine of this process, summed (only a leader's
+/// holds anything).
+pub fn engines_stats() -> EngineStats {
+    let engines: Vec<Arc<Engine>> = {
+        let mut v = ENGINES.lock().unwrap_or_else(|p| p.into_inner());
+        v.retain(|w| w.strong_count() > 0);
+        v.iter().filter_map(|w| w.upgrade()).collect()
+    };
+    let mut all = EngineStats::default();
+    for e in engines {
+        let s = e.engine_stats();
+        all.cold += s.cold;
+        all.loads_running += s.loads_running;
+        all.loads_waiting += s.loads_waiting;
+        all.loads_refused_total += s.loads_refused_total;
+        all.load_refusals_total += s.load_refusals_total;
+    }
+    all
+}
 
 /// What the engine did with a command.
 pub enum Served {
@@ -166,6 +195,11 @@ pub fn in_doubt() -> Refusal {
 /// node does not lead; `ZERO` for a single voter).
 pub type LeaderLease = Arc<dyn Fn() -> Option<Duration> + Send + Sync>;
 
+/// The memory probe of the group loads: the bytes the node may still grow
+/// before the memory guard's hard level (`None`: unknown, nothing checked).
+/// [`crate::memguard::headroom_bytes`] unless a test sets one.
+pub type MemProbe = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
+
 /// Wakes the pops a facade parked itself on `(tenant, queue, group)`.
 pub type Waker = Arc<dyn Fn(&str, &str, &str) + Send + Sync>;
 
@@ -204,10 +238,33 @@ pub(crate) struct Knobs {
     /// µs: how long a whole-queue group's part must have held nothing before
     /// it is dropped from memory ([`unload`]).
     pub idle_unload_us: i64,
-    /// `QUEEN_DLQ_MAX_BYTES_TOTAL` (default 512 MiB, `0` off): past this many
-    /// bytes of dead letters, a new one is filed without its body
-    /// ([`dlq_budget`]).
+    /// `QUEEN_DLQ_MAX_BYTES_TOTAL` (default 512 MiB, `0` off): what the dead
+    /// letters may hold in each node's memory, each counted at its value plus
+    /// its row overhead. Past it a new one is filed without its body, or, when
+    /// not even its bare row fits, not filed ([`dlq_budget`]). Cost: past it,
+    /// dead letters lose their bodies, then are not kept at all (the message
+    /// stays in its queue until retention).
     pub dlq_max_bytes: u64,
+    /// `QUEEN_DLQ_MAX_ROWS_PER_QUEUE` (default 100,000, `0` off), read where
+    /// the maintenance passes read it: a queue already holding twice this many
+    /// dead letters files no new one ([`dlq_budget`]). Cost: past it, the
+    /// message of a `dlq` ack stays in its queue until retention, with no
+    /// dead letter to list or replay.
+    pub dlq_max_rows_per_queue: u64,
+    /// `QUEEN_CONSUME_LOADS_MAX` (default 2, at least 1): how many group loads
+    /// (a group's first wildcard pop on this leader) run at once; the others
+    /// wait their turn, their pops held as during a load. Why: every group of
+    /// a new leader used to load at once, each on its own thread with its own
+    /// memory (2026-11-30: two groups of a 2.3 M-partition queue killed a 6 GiB
+    /// leader, then the next one). Cost: a group waits for the loads ahead
+    /// of it (seconds on a queue of millions of partitions).
+    pub loads_max: usize,
+    /// `QUEEN_CONSUME_LOAD_RESERVE_MB` (default 0 = the larger of 64 MiB and
+    /// 5% of the memory limit): the memory a group load leaves free below the
+    /// guard's hard level. A load stops, and its group's pops are refused
+    /// with `429 overloaded`, when the rest of it would not fit above this
+    /// ([`load`]). Cost: that group cannot read until memory is back.
+    pub load_reserve_bytes: u64,
 }
 
 fn env_u64(name: &str, default: u64) -> u64 {
@@ -250,6 +307,9 @@ impl Knobs {
             txn_ttl_us: env_u64("QUEEN_CONSUME_TXN_TTL_MS", 30_000) as i64 * 1000,
             idle_unload_us: env_u64("QUEEN_CONSUME_IDLE_UNLOAD_S", 600) as i64 * SEC_US,
             dlq_max_bytes: env_u64("QUEEN_DLQ_MAX_BYTES_TOTAL", 512 << 20),
+            dlq_max_rows_per_queue: crate::rsm::maintenance::DlqCaps::from_env().max_rows,
+            loads_max: env_u64("QUEEN_CONSUME_LOADS_MAX", 2).max(1) as usize,
+            load_reserve_bytes: env_u64("QUEEN_CONSUME_LOAD_RESERVE_MB", 0) << 20,
         }
     }
 }
@@ -351,8 +411,22 @@ pub struct Engine {
     /// which holds the engine only by a `Weak` while it waits).
     pub(crate) waking: Arc<wait::Waking>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
-    /// Group loads running (each re-runs the commands it held when it ends).
+    /// Group loads running (each re-runs the commands it held when it ends),
+    /// plus those waiting their turn in `load_wait`... counted apart: this is
+    /// the running ones only, at most `QUEEN_CONSUME_LOADS_MAX`.
     pub(crate) loading: std::sync::atomic::AtomicUsize,
+    /// Group loads waiting for a free run ([`Knobs::loads_max`]); taken in
+    /// order by the load threads as they end.
+    pub(crate) load_wait: Mutex<std::collections::VecDeque<Arc<state::Group>>>,
+    /// The memory probe of the loads ([`MemProbe`]; `None`: the guard's).
+    mem_probe: RwLock<Option<MemProbe>>,
+    /// The memory guard's level probe (`None`: the guard's), for the idle
+    /// windows under pressure ([`Engine::idle_window_now`]).
+    level_probe: RwLock<Option<Arc<dyn Fn() -> u8 + Send + Sync>>>,
+    /// Loads stopped short of memory, and the commands they held that were
+    /// refused `overloaded` (the gauges).
+    pub(crate) loads_refused: AtomicU64,
+    pub(crate) load_refusals: AtomicU64,
     /// The idle-part unloader's pacing and counters ([`unload`]).
     pub(crate) unload: unload::Unload,
     /// The dead-letter budget's count and its drops ([`dlq_budget`]).
@@ -373,12 +447,17 @@ impl Engine {
     /// The engine of one facade (every node builds one; it serves only while
     /// its node leads).
     pub fn new(store: Arc<HeedStore>) -> Arc<Engine> {
-        Engine::with_knobs(store, Knobs::from_env())
+        let e = Engine::with_knobs(store, Knobs::from_env());
+        ENGINES
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(Arc::downgrade(&e));
+        e
     }
 
     pub(crate) fn with_knobs(store: Arc<HeedStore>, k: Knobs) -> Arc<Engine> {
         let idle_us = k.idle_unload_us.max(0);
-        let dlq_max = k.dlq_max_bytes;
+        let (dlq_max, dlq_rows) = (k.dlq_max_bytes, k.dlq_max_rows_per_queue);
         Arc::new_cyclic(|me| Engine {
             me: me.clone(),
             store,
@@ -421,8 +500,13 @@ impl Engine {
             waking: Arc::new(wait::Waking::default()),
             thread: Mutex::new(None),
             loading: std::sync::atomic::AtomicUsize::new(0),
+            load_wait: Mutex::new(std::collections::VecDeque::new()),
+            mem_probe: RwLock::new(None),
+            level_probe: RwLock::new(None),
+            loads_refused: AtomicU64::new(0),
+            load_refusals: AtomicU64::new(0),
             unload: unload::Unload::default(),
-            dlq_budget: dlq_budget::Budget::new(dlq_max),
+            dlq_budget: dlq_budget::Budget::new(dlq_max, dlq_rows),
         })
     }
 
@@ -430,6 +514,61 @@ impl Engine {
     /// serves only while it answers an age within `QUEEN_CONSUME_LEADER_LEASE_MS`.
     pub fn set_leader_lease(&self, f: LeaderLease) {
         *write(&self.lease) = Some(f);
+    }
+
+    /// Replace the memory probe of the group loads (tests: the guard is off
+    /// where they run, and its level is the whole process's).
+    #[cfg(test)]
+    pub(crate) fn set_mem_probe(&self, f: MemProbe) {
+        *write(&self.mem_probe) = Some(f);
+    }
+
+    /// The bytes the node may still grow (the loads' memory check).
+    pub(crate) fn headroom(&self) -> Option<u64> {
+        let probe = read(&self.mem_probe).clone();
+        match probe {
+            Some(f) => f(),
+            None => crate::memguard::headroom_bytes(),
+        }
+    }
+
+    /// The memory guard's level (0 ok, 1 soft, 2 hard), the guard's unless a
+    /// test sets a probe.
+    pub(crate) fn mem_level(&self) -> u8 {
+        let probe = read(&self.level_probe).clone();
+        match probe {
+            Some(f) => f(),
+            None => crate::memguard::level(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_level_probe(&self, f: Arc<dyn Fn() -> u8 + Send + Sync>) {
+        *write(&self.level_probe) = Some(f);
+    }
+
+    /// The idle window that applies now (L5): `QUEEN_CONSUME_IDLE_UNLOAD_S`,
+    /// at most 30 s at the guard's soft level, none at the hard level (a part
+    /// that holds nothing goes, and one waiting unclaimed turns cold, at the
+    /// next tick). Why: the window is memory a node short of it gives back.
+    pub(crate) fn idle_window_now(&self) -> i64 {
+        let full = self.k.idle_unload_us.max(0);
+        if full == 0 {
+            return 0;
+        }
+        match self.mem_level() {
+            0 => full,
+            1 => full.min(30 * SEC_US),
+            _ => 0,
+        }
+    }
+
+    /// The memory a load leaves free ([`Knobs::load_reserve_bytes`]).
+    pub(crate) fn load_reserve(&self) -> u64 {
+        if self.k.load_reserve_bytes > 0 {
+            return self.k.load_reserve_bytes;
+        }
+        (64u64 << 20).max(crate::memguard::limit_bytes() / 20)
     }
 
     /// Install the waker of the pops a facade parks itself (the engine calls
@@ -919,6 +1058,8 @@ impl Engine {
         for a in self.appends.iter() {
             lock(a).clear();
         }
+        // Their groups are dead and their held commands answered above.
+        lock(&self.load_wait).clear();
         self.appends_pending.store(false, Ordering::Release);
         lock(&self.cat_dirty).clear();
         {

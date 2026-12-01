@@ -1224,12 +1224,40 @@ impl RaftFacade {
         let deadline = Instant::now() + Duration::from_millis(max_wait);
         let mut armed = false;
         let mut watch: Option<crate::notify::PartitionWatch> = None;
+        // The last empty page: what a re-read that gets no slot answers.
+        let mut last: Option<String> = None;
         loop {
-            let page = self.feed_once(&ctx.tenant, &ask, &qlog).await?;
+            // 2.12: a heavy-read slot around the read only, not the wait
+            // (`heavy_slot`).
+            let Some(slot) = crate::rsm::facade::heavy_slot::for_read().await else {
+                let Some(json) = last else {
+                    return Err(crate::rsm::facade::heavy_slot::busy());
+                };
+                tokio::time::sleep_until(deadline.into()).await;
+                return Ok(ApiOut::json(200, json));
+            };
+            // 2.12: and its answer paid from the answers budget, the page's
+            // limit reserved before the read (wait, then `429`), fitted after.
+            let permit =
+                match crate::rsm::facade::answer_permit::reserve(&ctx, 2 * ask.max_bytes).await {
+                    Ok(p) => p,
+                    // A re-read with no room answers the empty page it has.
+                    Err(_) if last.is_some() => {
+                        return Ok(ApiOut::json(200, last.unwrap_or_default()));
+                    }
+                    Err(e) => return Err(e),
+                };
+            let page = self.feed_once(&ctx.tenant, &ask, &qlog).await;
+            drop(slot);
+            let page = page?;
             let now = Instant::now();
             if !page.empty || !page.caught_up || max_wait == 0 || now >= deadline {
-                return Ok(ApiOut::json(200, page.json));
+                let mut out = ApiOut::json(200, page.json);
+                crate::rsm::facade::answer_permit::attach(&mut out, permit);
+                return Ok(out);
             }
+            drop(permit);
+            last = Some(page.json);
             // Caught up with nothing to send: wait for a push to a selected
             // queue on this node, from where this read ended.
             ask.start = Start::At(page.next);

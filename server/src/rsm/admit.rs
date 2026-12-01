@@ -48,7 +48,8 @@
 //! `QUEEN_RAFT_ADMIT_MAX_MB` (default: `QUEEN_RAFT_PIPELINE` + 2 planner
 //! drains of `QUEEN_RAFT_BATCH_MAX_BYTES`, and at least 128 MiB — 40 MiB left
 //! the budget full while the planner had room, because a command holds its
-//! bytes until its answer, a forwarded one across its hop too; 0 = off),
+//! bytes until its answer, a forwarded one across its hop too — but at most
+//! 12% of the node's memory (2.12, the memory plan in `membudget.rs`); 0 = off),
 //! `QUEEN_RAFT_ADMIT_HOLD_MS` (default 15000, under the SDKs' 30 s request
 //! timeout) and `QUEEN_RAFT_ADMIT_FWD_HOLD_MS` (default 2000).
 
@@ -68,8 +69,10 @@ const DEFAULT_FWD_HOLD_MS: u64 = 2_000;
 /// source's turn: a few typical pushes, well under one planner drain.
 const QUANTUM: u64 = 256 * 1024;
 
-/// The size charged to a request that has no `Content-Length` (chunked).
-pub const UNKNOWN_LEN_BYTES: usize = 64 * 1024;
+/// The size charged to a push or a transaction of unknown length (chunked),
+/// and the most such a body may carry: `rsm/body_edge.rs` cuts it here
+/// (`413`). Until 2.12 it was charged 64 KiB and could read 64 MiB.
+pub const UNKNOWN_LEN_BYTES: usize = 1024 * 1024;
 
 /// Commands admitted after waiting for room / refused after the hold.
 static WAITED: AtomicU64 = AtomicU64::new(0);
@@ -206,7 +209,11 @@ pub fn forwarded_from() -> Source {
 const DEFAULT_MIN_CAP_BYTES: u64 = 128 << 20;
 
 /// `QUEEN_RAFT_ADMIT_MAX_MB` unset: room for every pipeline slot and two
-/// drains more, in bytes, and never less than [`DEFAULT_MIN_CAP_BYTES`].
+/// drains more, in bytes, and never less than [`DEFAULT_MIN_CAP_BYTES`]; but
+/// (2.12) never more than the memory plan's share for commands in the
+/// pipeline ([`crate::membudget::push_admission_cap_bytes`]: 12% of the
+/// node's memory, at least 16 MiB). Until 2.12 a 512 MiB node had a 128 MiB
+/// push budget, a quarter of its memory, beside everything else it holds.
 fn default_cap_bytes() -> u64 {
     let pipeline = env_u64("QUEEN_RAFT_PIPELINE")
         .filter(|v| *v > 0)
@@ -214,6 +221,12 @@ fn default_cap_bytes() -> u64 {
     let drain = env_u64("QUEEN_RAFT_BATCH_MAX_BYTES")
         .filter(|v| *v > 0)
         .unwrap_or(crate::rsm::entry::BATCH_MAX_BYTES_DEFAULT as u64);
+    crate::membudget::push_admission_cap_bytes(wanted_cap_bytes(pipeline, drain))
+}
+
+/// What the pipeline's own arithmetic asks for: every slot and two drains
+/// more, never under [`DEFAULT_MIN_CAP_BYTES`].
+fn wanted_cap_bytes(pipeline: u64, drain: u64) -> u64 {
     (pipeline + 2)
         .saturating_mul(drain)
         .max(DEFAULT_MIN_CAP_BYTES)
@@ -549,6 +562,27 @@ mod tests {
         assert!(g.admit(1).await.is_err(), "nothing else fits while it runs");
         drop(big);
         assert!(g.admit(1).await.is_ok());
+    }
+
+    #[test]
+    fn the_default_budget_is_the_pipelines_room_within_the_memory_plan() {
+        let mib = 1u64 << 20;
+        let drain = crate::rsm::entry::BATCH_MAX_BYTES_DEFAULT as u64;
+        let wanted = wanted_cap_bytes(8, drain);
+        // The 2026-09-30 reasoning: never under 128 MiB on a node with room.
+        assert!(wanted >= DEFAULT_MIN_CAP_BYTES);
+        let within =
+            |limit: u64| wanted.min(crate::membudget::share_of(limit, 12, 16 * mib, u64::MAX));
+        // A large node (6 GiB, prod): 12% is 737 MiB, the 128 MiB stands.
+        assert_eq!(within(6 << 30), wanted);
+        assert!(within(6 << 30) >= 128 * mib);
+        // A small node (512 MiB): 12%, not a quarter of its memory.
+        assert_eq!(within(512 * mib), 512 * mib / 100 * 12);
+        assert!(within(512 * mib) < 64 * mib);
+        // A tiny one: the 16 MiB floor.
+        assert_eq!(within(64 * mib), 16 * mib);
+        // An explicit pipeline asks for more, still within the plan.
+        assert_eq!(wanted_cap_bytes(100, 4 * mib), 102 * 4 * mib);
     }
 
     #[tokio::test]

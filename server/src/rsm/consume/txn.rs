@@ -177,8 +177,9 @@ impl Engine {
                 if files_unread(&acked) {
                     return Ok(Err(unread_refusal()));
                 }
-                // Past the dead-letter budget, without its body (`dlq_budget`).
-                self.budget_dlq(&mut acked.dlq);
+                // Past the dead-letter budget, without its body or not filed;
+                // past its queue's ceiling, not filed (`dlq_budget`).
+                self.budget_dlq(r, &mut acked.dlq);
                 s.3.extend(acked.dlq);
                 if let Some(at) = retry_hold(&cfg.queue, now).filter(|_| acked.released) {
                     holds.insert((t.pid, g.id), at);
@@ -539,8 +540,8 @@ impl Engine {
                         if let Some(p) = gs.parts.get(&pid) {
                             if p.reserved == Some(id) && delete {
                                 if p.queued {
-                                    gs.ready.retain(|x| *x != pid);
-                                    gs.g.unready();
+                                    let gone: std::collections::HashSet<Pid> = [pid].into();
+                                    super::hooks::filter_ready(gs, &gone);
                                 }
                                 gs.parts.remove(&pid);
                             }

@@ -195,6 +195,95 @@ fn front_verdicts_match_baseline_across_window_and_restart() {
     );
 }
 
+/// 2.12: a partition the front forgot for being quiet (a small front, no push
+/// for `QUEEN_RAFT_DEDUP_FRONT_QUIET_S`) still finds a duplicate in its
+/// window: its next push seeds it from its committed rows. Same verdicts as
+/// the front off.
+#[test]
+fn a_forgotten_quiet_partition_still_finds_its_duplicate() {
+    let mut cfg = qcfg();
+    cfg.dedup_window_seconds = 3600;
+    let workload = |enable: bool| -> (Vec<Vec<PushVerdict>>, u64) {
+        let mut c = Cell::new(if enable { "quiet-on" } else { "quiet-off" });
+        if enable {
+            c.enable_front(64);
+            c.front().set_quiet_us(60_000_000);
+        }
+        let mut out = Vec::new();
+        out.push(
+            verdicts(
+                &c.run(&[push_cfg(1, "q", "p0", &["a", "b"], cfg.clone())])
+                    .outcome(0),
+            )
+            .clone(),
+        );
+        c.advance(61_000_000);
+        let now = c.now();
+        c.front().sweep_all(now);
+        let forgotten = c.front().stats().forgotten_quiet;
+        out.push(
+            verdicts(
+                &c.run(&[push_cfg(2, "q", "p0", &["a", "c"], cfg.clone())])
+                    .outcome(0),
+            )
+            .clone(),
+        );
+        (out, forgotten)
+    };
+    let (base, _) = workload(false);
+    let (front, forgotten) = workload(true);
+    assert_eq!(forgotten, 1, "the partition was forgotten");
+    assert_eq!(base, front, "the verdicts changed");
+    assert!(
+        matches!(front[1][0], PushVerdict::Duplicate { .. }),
+        "the repeat of a: {:?}",
+        front[1]
+    );
+}
+
+/// 2.12: a queue's `dedupWindowSeconds` raised after a message left the
+/// window (and its generation of the front aged out): the message is in the
+/// window again, and a push of the same transaction id is a duplicate, as
+/// with the front off. The front answered "absent" before (in 2.11 too).
+#[test]
+fn a_raised_dedup_window_still_finds_a_message_that_had_left_it() {
+    let workload = |enable: bool| -> Vec<PushVerdict> {
+        let mut small = qcfg();
+        small.dedup_window_seconds = 10;
+        let mut big = small.clone();
+        big.dedup_window_seconds = 3600;
+        let mut c = Cell::new(if enable { "raise-on" } else { "raise-off" });
+        if enable {
+            c.enable_front(64);
+        }
+        c.run(&[push_cfg(1, "q", "p0", &["a"], small.clone())]);
+        c.advance(20_000_000);
+        // `a` has left the 10 s window: its generation ages out here.
+        c.run(&[push_cfg(2, "q", "p0", &["x"], small.clone())]);
+        c.run(&[super::planner_harness::effects(
+            3,
+            vec![crate::rsm::effect::Effect::QueueUpsert {
+                tenant: TENANT.to_string(),
+                queue: "q".to_string(),
+                cfg: big.clone(),
+            }],
+        )]);
+        assert_eq!(c.queue("q").map(|q| q.dedup_window_seconds), Some(3600));
+        c.advance(1_000_000);
+        verdicts(
+            &c.run(&[push_cfg(4, "q", "p0", &["a"], big.clone())])
+                .outcome(0),
+        )
+        .clone()
+    };
+    let base = workload(false);
+    assert!(
+        matches!(base[0], PushVerdict::Duplicate { .. }),
+        "the baseline finds it: {base:?}"
+    );
+    assert_eq!(workload(true), base, "the front must agree");
+}
+
 /// The front must actually engage: a run of unique pushes to a partition minted
 /// this front-lifetime is BORN seeded (no scan), and the per-message committed
 /// probe is skipped for the new hashes.

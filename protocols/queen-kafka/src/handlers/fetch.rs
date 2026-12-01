@@ -22,8 +22,8 @@ use kafka_protocol::records::{Record, TimestampType, NO_PRODUCER_EPOCH, NO_PRODU
 
 use crate::conn::Conn;
 use crate::core::{
-    FetchEntry, FetchedFrom, LocalAnswer, RawFetched, RawRecord, TimeLookup, MAX_FETCH_ENTRIES,
-    MAX_TIME_LOOKUPS,
+    FetchEntry, FetchedFrom, Holds, LocalAnswer, RawFetched, RawRecord, TimeLookup,
+    MAX_FETCH_ENTRIES, MAX_TIME_LOOKUPS,
 };
 use crate::errors::*;
 use crate::records;
@@ -37,7 +37,23 @@ struct Want {
     entry: Option<usize>,
 }
 
-pub async fn fetch(ctx: &Arc<Ctx>, conn: &Conn, req: FetchRequest, _version: i16) -> FetchResponse {
+/// What one broker read, or the reads of a split fetch, answered.
+#[derive(Default)]
+struct Read {
+    parts: Vec<RawFetched>,
+    hold: Holds,
+    throttle_ms: i32,
+}
+
+/// The answer, and what it holds of the broker's memory for answers: the
+/// caller keeps the holds until the encoded answer has been written
+/// ([`Holds::ride`]), so a fetch is paid for until it leaves this node.
+pub async fn fetch(
+    ctx: &Arc<Ctx>,
+    conn: &Conn,
+    req: FetchRequest,
+    _version: i16,
+) -> (FetchResponse, Holds) {
     let bearer = conn.bearer.clone();
     let leads = ctx.broker.cluster().leads();
     let snap = if leads {
@@ -81,8 +97,8 @@ pub async fn fetch(ctx: &Arc<Ctx>, conn: &Conn, req: FetchRequest, _version: i16
         shape.push((t.topic, name, wants));
     }
 
-    let read: Result<Vec<RawFetched>, i16> = if entries.is_empty() {
-        Ok(Vec::new())
+    let read: Result<Read, i16> = if entries.is_empty() {
+        Ok(Read::default())
     } else {
         let asked = entries.len();
         // An error in the answer is news for the client: do not park on it.
@@ -104,13 +120,17 @@ pub async fn fetch(ctx: &Arc<Ctx>, conn: &Conn, req: FetchRequest, _version: i16
         } else {
             read_split(ctx, &bearer, entries, wait, min_bytes, max_bytes).await
         }
-        .and_then(|v| {
-            if v.len() == asked {
-                Ok(v)
+        .and_then(|r| {
+            if r.parts.len() == asked {
+                Ok(r)
             } else {
                 Err(UNKNOWN_SERVER_ERROR)
             }
         })
+    };
+    let (read, hold, throttle_ms) = match read {
+        Ok(r) => (Ok(r.parts), r.hold, r.throttle_ms),
+        Err(code) => (Err(code), Holds::default(), 0),
     };
 
     let mut counts: HashMap<String, FetchedFrom> = HashMap::new();
@@ -185,7 +205,10 @@ pub async fn fetch(ctx: &Arc<Ctx>, conn: &Conn, req: FetchRequest, _version: i16
         let from: Vec<FetchedFrom> = counts.into_values().collect();
         ctx.broker.note_fetched(bearer.as_deref(), &from);
     }
-    FetchResponse::default().with_responses(responses)
+    let out = FetchResponse::default()
+        .with_throttle_time_ms(throttle_ms)
+        .with_responses(responses);
+    (out, hold)
 }
 
 /// One read of the broker, at most [`MAX_FETCH_ENTRIES`] partitions.
@@ -196,14 +219,18 @@ async fn read_once(
     wait: i64,
     min_bytes: i64,
     max_bytes: i64,
-) -> Result<Vec<RawFetched>, i16> {
+) -> Result<Read, i16> {
     let asked = entries.len();
     match ctx
         .broker
         .fetch(bearer.clone(), entries, wait, min_bytes, Some(max_bytes))
         .await
     {
-        Ok(LocalAnswer::Done(v)) if v.len() == asked => Ok(v),
+        Ok(LocalAnswer::Done(r)) if r.parts.len() == asked => Ok(Read {
+            parts: r.parts,
+            hold: r.hold,
+            throttle_ms: r.throttle_ms,
+        }),
         Ok(LocalAnswer::Done(_)) => Err(UNKNOWN_SERVER_ERROR),
         Ok(LocalAnswer::Refused(r)) => Err(fetch_refusal(&r)),
         Err(e) => {
@@ -226,7 +253,8 @@ fn fetch_refusal(r: &crate::core::LocalResponse) -> i16 {
 /// [`MAX_FETCH_ENTRIES`], one after the other, sharing the answer's
 /// `max_bytes`. When none of them has anything to answer, every slice parks
 /// at once, and the first that wakes answers for all: the others keep what
-/// the first round read (their bounds, no records) and stop parking.
+/// the first round read (their bounds, no records) and stop parking. The
+/// answer holds what every read of it holds.
 async fn read_split(
     ctx: &Arc<Ctx>,
     bearer: &Option<String>,
@@ -234,13 +262,15 @@ async fn read_split(
     wait: i64,
     min_bytes: i64,
     max_bytes: i64,
-) -> Result<Vec<RawFetched>, i16> {
+) -> Result<Read, i16> {
     let slices: Vec<Vec<FetchEntry>> = entries
         .chunks(MAX_FETCH_ENTRIES)
         .map(<[FetchEntry]>::to_vec)
         .collect();
     drop(entries);
     let mut out: Vec<RawFetched> = Vec::new();
+    let mut hold = Holds::default();
+    let mut throttle_ms = 0;
     let mut left = max_bytes;
     for slice in &slices {
         if left <= 0 {
@@ -254,25 +284,33 @@ async fn read_split(
                 })
                 .collect();
             let mut got = read_once(ctx, bearer, bounds, 0, 0, 1).await?;
-            for f in &mut got {
+            for f in &mut got.parts {
                 f.records.clear();
             }
-            out.extend(got);
+            out.extend(got.parts);
             continue;
         }
         let got = read_once(ctx, bearer, slice.clone(), 0, 0, left).await?;
         left -= got
+            .parts
             .iter()
             .flat_map(|f| f.records.iter())
             .map(|r| r.payload.len().max(1) as i64)
             .sum::<i64>();
-        out.extend(got);
+        out.extend(got.parts);
+        hold.extend(got.hold);
+        throttle_ms = throttle_ms.max(got.throttle_ms);
     }
+    let done = |parts, hold, throttle_ms| Read {
+        parts,
+        hold,
+        throttle_ms,
+    };
     let news = out
         .iter()
         .any(|f| !f.records.is_empty() || f.error.is_some());
-    if news || wait <= 0 || min_bytes <= 0 {
-        return Ok(out);
+    if news || throttle_ms > 0 || wait <= 0 || min_bytes <= 0 {
+        return Ok(done(out, hold, throttle_ms));
     }
     let mut parked = tokio::task::JoinSet::new();
     for (i, slice) in slices.into_iter().enumerate() {
@@ -284,13 +322,15 @@ async fn read_split(
     // The first slice to answer; dropping the set stops the others.
     if let Some(Ok((i, got))) = parked.join_next().await {
         match got {
-            Ok(LocalAnswer::Done(v)) => {
+            Ok(LocalAnswer::Done(r)) => {
                 let at = i * MAX_FETCH_ENTRIES;
-                if at + v.len() <= out.len() {
-                    for (k, f) in v.into_iter().enumerate() {
+                if at + r.parts.len() <= out.len() {
+                    for (k, f) in r.parts.into_iter().enumerate() {
                         out[at + k] = f;
                     }
                 }
+                hold.extend(r.hold);
+                throttle_ms = throttle_ms.max(r.throttle_ms);
             }
             Ok(LocalAnswer::Refused(r)) => return Err(fetch_refusal(&r)),
             Err(e) => {
@@ -299,7 +339,7 @@ async fn read_split(
             }
         }
     }
-    Ok(out)
+    Ok(done(out, hold, throttle_ms))
 }
 
 /// The records as one v2 batch. Offsets may have holes (the batch carries
@@ -434,8 +474,8 @@ pub async fn list_offsets(
             .await;
         for (k, &i) in bounds_of.iter().enumerate() {
             let r = match &got {
-                Ok(LocalAnswer::Done(v)) if v.len() == n => {
-                    let f = &v[k];
+                Ok(LocalAnswer::Done(r)) if r.parts.len() == n => {
+                    let f = &r.parts[k];
                     match f.error.as_deref() {
                         Some("UNKNOWN_TOPIC_OR_PARTITION") => Ok((0, 0)),
                         _ => Ok((f.high_watermark.max(0), f.log_start_offset.max(0))),

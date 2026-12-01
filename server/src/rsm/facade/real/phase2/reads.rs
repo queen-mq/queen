@@ -316,12 +316,15 @@ impl RaftFacade {
         // default total (`QUEEN_FETCH_MAX_BYTES`, 50 MiB, Kafka's
         // `fetch.max.bytes` ballpark): 1,024 entries of 8 MiB each were 8 GiB
         // in one answer.
+        // 2.12: and never above `QUEEN_FETCH_CEILING_BYTES`, whatever the
+        // body asks (it had no ceiling: 1,024 entries of 8 MiB).
         let ctx = ReqCtx {
             fetch_max_bytes: Some(
                 request
                     .max_bytes
                     .map(|b| b.max(1) as usize)
-                    .unwrap_or_else(fetch_default_max_bytes),
+                    .unwrap_or_else(fetch_default_max_bytes)
+                    .min(fetch_ceiling_bytes()),
             ),
             ..ctx
         };
@@ -346,15 +349,14 @@ impl RaftFacade {
                 }
             }
         }
-        let answers = self
-            .fetch_wait(&ctx, &asks, max_wait, min_bytes, true)
+        let read = self
+            .fetch_wait(&ctx, &asks, max_wait, min_bytes, true, FetchRoom::ROUTE)
             .await?;
         // Each payload written as it is stored (json_out): a tree of an
         // 8 MiB answer took about 19 times that.
-        Ok(ApiOut::json(
-            200,
-            super::json_out::fetch_answer(&asks, &answers),
-        ))
+        let mut out = ApiOut::json(200, super::json_out::fetch_answer(&asks, &read.entries));
+        crate::rsm::facade::answer_permit::attach(&mut out, read.held);
+        Ok(out)
     }
 
     /// [`crate::rsm::facade::Rsm::fetch_records`]: the read of `POST
@@ -366,14 +368,18 @@ impl RaftFacade {
     /// trims it to its client's budget and reads the rest again on the next
     /// poll. Its reads are counted where its answer is final
     /// (`queen_kafka::queen::LocalDispatch::note_fetched`, crate::kafka_inproc).
+    ///
+    /// 2.12: the answer keeps its permit ([`crate::rsm::facade::RecordsHeld`])
+    /// and pays for two copies of what it read ([`FetchRoom::kafka`]).
     pub(in crate::rsm::facade::real) async fn fetch_records_impl(
         &self,
         ctx: ReqCtx,
         entries: Vec<crate::rsm::facade::RecordFetch>,
         max_wait_ms: u64,
         min_bytes: usize,
-    ) -> Result<Vec<crate::rsm::facade::RecordsFetched>, RsmError> {
-        self.fetch_typed(ctx, entries, max_wait_ms, min_bytes, false)
+    ) -> Result<crate::rsm::facade::RecordsHeld, RsmError> {
+        let room = FetchRoom::kafka(max_wait_ms);
+        self.fetch_typed(ctx, entries, max_wait_ms, min_bytes, false, room)
             .await
     }
 
@@ -386,8 +392,9 @@ impl RaftFacade {
         max_wait_ms: u64,
         min_bytes: usize,
     ) -> Result<Vec<crate::rsm::facade::RecordsFetched>, RsmError> {
-        self.fetch_typed(ctx, entries, max_wait_ms, min_bytes, true)
+        self.fetch_typed(ctx, entries, max_wait_ms, min_bytes, true, FetchRoom::ROUTE)
             .await
+            .map(|read| read.entries)
     }
 
     /// The typed fetches: the route's count ceiling and wait cap, then the
@@ -399,15 +406,23 @@ impl RaftFacade {
         max_wait_ms: u64,
         min_bytes: usize,
         want_txn: bool,
-    ) -> Result<Vec<crate::rsm::facade::RecordsFetched>, RsmError> {
+        room: FetchRoom,
+    ) -> Result<crate::rsm::facade::RecordsHeld, RsmError> {
         if entries.len() > 1024 {
             return Err(RsmError::Rejected {
                 code: "bad_body".into(),
                 message: "too many entries".into(),
             });
         }
-        self.fetch_wait(&ctx, &entries, max_wait_ms.min(30_000), min_bytes, want_txn)
-            .await
+        self.fetch_wait(
+            &ctx,
+            &entries,
+            max_wait_ms.min(30_000),
+            min_bytes,
+            want_txn,
+            room,
+        )
+        .await
     }
 
     /// The long poll of a fetch: read, and while the answer carries fewer than
@@ -437,7 +452,8 @@ impl RaftFacade {
         max_wait: u64,
         min_bytes: usize,
         want_txn: bool,
-    ) -> Result<Vec<crate::rsm::facade::RecordsFetched>, RsmError> {
+        room: FetchRoom,
+    ) -> Result<crate::rsm::facade::RecordsHeld, RsmError> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(max_wait);
         // A long-poll watches exactly the partitions it reads, registered
         // BEFORE the first read: apply wakes it on an append to one of them,
@@ -469,12 +485,50 @@ impl RaftFacade {
         let early = std::time::Instant::now() + floor;
         // The topic was written on this node since the fetch arrived.
         let mut moved = false;
+        // The last answer that did not end the wait: what a re-read that
+        // gets no slot answers.
+        let mut last: Option<crate::rsm::facade::RecordsHeld> = None;
+        // Whether any read of this call waited for room in the budget.
+        let mut waited = false;
         loop {
-            let (answers, bytes) = self.fetch_once(ctx, asks, want_txn).await?;
-            if max_wait == 0 || min_bytes == 0 {
-                return Ok(answers);
+            // 2.12: a heavy-read slot around the read only, not the wait
+            // (`heavy_slot`). The Kafka facade's fetches take one too.
+            let Some(slot) = crate::rsm::facade::heavy_slot::for_read().await else {
+                let Some(had) = last else {
+                    return Err(crate::rsm::facade::heavy_slot::busy());
+                };
+                tokio::time::sleep_until(deadline.into()).await;
+                return Ok(had);
+            };
+            let read = self.fetch_once(ctx, asks, want_txn, room).await;
+            drop(slot);
+            let read = match (read, last) {
+                // A re-read that finds no room in the answers budget answers
+                // what the call has, as one that finds no slot does.
+                (Err(RsmError::Overloaded { .. }), Some(had)) => return Ok(had),
+                (Ok(r), Some(had)) if r.no_room.is_some() => {
+                    return Ok(crate::rsm::facade::RecordsHeld {
+                        waited: true,
+                        ..had
+                    })
+                }
+                (read, _) => read?,
+            };
+            waited |= read.waited;
+            let bytes = read.bytes;
+            let answer = crate::rsm::facade::RecordsHeld {
+                entries: read.entries,
+                held: read.held,
+                waited,
+                no_room: read.no_room,
+            };
+            // No room for a record within the wait: answered now, empty. A
+            // long poll that parked on top of its wait for room would hold
+            // its client longer than it asked.
+            if max_wait == 0 || min_bytes == 0 || answer.no_room.is_some() {
+                return Ok(answer);
             }
-            let error = answers.iter().any(|a| a.error.is_some());
+            let error = answer.entries.iter().any(|a| a.error.is_some());
             let now = std::time::Instant::now();
             // The early answer is an EMPTY one: a fetch holding some bytes keeps
             // waiting for its `min_bytes`, which is how a client asks for batches.
@@ -483,8 +537,9 @@ impl RaftFacade {
                 || now >= deadline
                 || (moved && bytes == 0 && now >= early)
             {
-                return Ok(answers);
+                return Ok(answer);
             }
+            last = Some(answer);
             // Capped at a second: the wake is the fast path, and the re-read on
             // the cap is the floor if one is ever missed.
             let wait = deadline
@@ -534,14 +589,33 @@ impl RaftFacade {
         ctx: &ReqCtx,
         asks: &[crate::rsm::facade::RecordFetch],
         want_txn: bool,
-    ) -> Result<(Vec<crate::rsm::facade::RecordsFetched>, usize), RsmError> {
+        room_rule: FetchRoom,
+    ) -> Result<FetchRead, RsmError> {
         use crate::rsm::facade::{RecordRead, RecordsFetched};
         let store = self.store.clone();
         let tenant = ctx.tenant.clone();
         let qlog = self.qlog_reader.clone();
         let reader = self.reader.clone();
         let encryption = self.encryption.clone();
-        let max_total = ctx.fetch_max_bytes.map(|total| total.max(1));
+        // 2.12: every call has a ceiling, in-process ones too (the S3 sink
+        // asked for 1,024 entries of 1 MiB with none): what it reserves from
+        // the answers budget is what it may read.
+        let max_total = Some(
+            ctx.fetch_max_bytes
+                .unwrap_or(usize::MAX)
+                .min(fetch_ceiling_bytes())
+                .max(1),
+        );
+        // 2.12: the read pays the answers budget for what it reads, in
+        // doubling steps before each record is kept (`Growing`): a fetch
+        // allowed 50 MiB that finds 2 KB holds nothing, one that finds 5 MiB
+        // holds about 5 MiB. No room within the wait: nothing read is `429`
+        // (the Kafka facade's read: an empty answer, `FetchRoom::kafka`),
+        // something read is answered as it is (the client asks again).
+        let mut room = crate::rsm::facade::answer_permit::Growing::new(
+            crate::rsm::facade::answer_permit::budget_of(ctx),
+            room_rule.wait.min(ctx.deadline.remaining()),
+        );
         let asks: Vec<(String, String, u64, usize)> = asks
             .iter()
             .map(|a| (a.queue.clone(), a.partition.clone(), a.offset, a.max_bytes))
@@ -579,6 +653,9 @@ impl RaftFacade {
                 .map_err(read_error)?;
             let mut out = Vec::with_capacity(asks.len());
             let mut bytes = 0usize;
+            // The budget had no room for the next record: the rest is not read.
+            let mut short = false;
+            let mut waited = false;
             for ((queue, _partition, offset, max_bytes), (queue_exists, part)) in
                 asks.into_iter().zip(parts)
             {
@@ -604,7 +681,7 @@ impl RaftFacade {
                 // is less than its own. The ceiling is at least a byte, so
                 // none left means something was read.
                 let max_bytes = match max_total {
-                    Some(total) if bytes >= total => {
+                    Some(total) if bytes >= total || short => {
                         out.push(RecordsFetched {
                             records: Vec::new(),
                             high_watermark: high,
@@ -642,6 +719,13 @@ impl RaftFacade {
                         if !records.is_empty() && used.saturating_add(weight) > max_bytes {
                             return false;
                         }
+                        let covered =
+                            room.cover((bytes + used + weight).saturating_mul(room_rule.copies));
+                        waited |= room.waited();
+                        if !covered {
+                            short = true;
+                            return false;
+                        }
                         used = used.saturating_add(weight);
                         records.push(RecordRead {
                             offset,
@@ -661,7 +745,19 @@ impl RaftFacade {
                     error: None,
                 });
             }
-            Ok((out, bytes))
+            let no_room = short && bytes == 0;
+            if no_room && !room_rule.empty_when_full {
+                return Err(RsmError::Overloaded {
+                    retry_after_s: crate::memguard::retry_after_s(),
+                });
+            }
+            Ok(FetchRead {
+                entries: out,
+                bytes,
+                held: room.into_permit(),
+                waited,
+                no_room: no_room.then_some(room_rule.wait),
+            })
         })
         .await
         .map_err(|e| RsmError::Internal(format!("fetch read task: {e}")))?
@@ -1027,9 +1123,18 @@ impl RaftFacade {
         let reader = self.reader.clone();
         let tenant = ctx.tenant.clone();
         let status_filter = status.clone();
-        let (picked, cands) = tokio::task::spawn_blocking(move || {
+        // 2.12: the answer is paid from the answers budget, its page limit
+        // reserved before the read (wait, then `429`) and fitted after.
+        let page_max = read_page_max_bytes();
+        // 2.12: paid in steps as the rows are read (`Growing`), not the
+        // page's whole limit up front.
+        let mut room = crate::rsm::facade::answer_permit::Growing::new(
+            crate::rsm::facade::answer_permit::budget_of(&ctx),
+            crate::rsm::facade::answer_permit::RESERVE_WAIT.min(ctx.deadline.remaining()),
+        );
+        let (picked, cands, read_cut, permit) = tokio::task::spawn_blocking(move || {
             if let Some(qlog) = qlog.as_ref() {
-                let picked = messages::indexed_page(
+                let (picked, read_cut) = messages::indexed_page(
                     qlog,
                     &tenant,
                     &cands,
@@ -1040,9 +1145,17 @@ impl RaftFacade {
                         status: status_filter.as_deref(),
                         offset,
                         limit,
+                        max_bytes: page_max,
                     },
+                    &mut |w| room.cover(w),
                 )?;
-                return Ok((picked, cands));
+                if picked.is_empty() && read_cut {
+                    // Not one row could be held.
+                    return Err(RsmError::Overloaded {
+                        retry_after_s: crate::memguard::retry_after_s(),
+                    });
+                }
+                return Ok((picked, cands, read_cut, room.into_permit()));
             }
             // (created_at, offset, candidate, status, consumedBy, totalGroups, record),
             // kept sorted newest first and at most `need` long.
@@ -1114,7 +1227,12 @@ impl RaftFacade {
                     high = lo;
                 }
             }
-            Ok::<_, RsmError>((best.into_iter().skip(offset).take(limit).collect(), cands))
+            Ok::<_, RsmError>((
+                best.into_iter().skip(offset).take(limit).collect(),
+                cands,
+                false,
+                None,
+            ))
         })
         .await
         .map_err(|e| RsmError::Internal(format!("message list walk: {e}")))??;
@@ -1123,10 +1241,12 @@ impl RaftFacade {
         // stored (twice: `data` and `payload`), and the page cut at
         // `QUEEN_READ_PAGE_MAX_BYTES`: a cut page says where the next one
         // starts (`pagination.nextOffset`, `hasMore`).
-        let budget = read_page_max_bytes();
+        let budget = page_max;
         let mut out = String::from("{\"messages\":[");
         let mut total = 0usize;
-        let mut cut = false;
+        // The read stopped at the page's weight: what it did not read is the
+        // next page's.
+        let mut cut = read_cut;
         for mut p in picked {
             if total > 0 && out.len() >= budget {
                 cut = true;
@@ -1179,7 +1299,9 @@ impl RaftFacade {
         out.push_str(",\"total\":");
         out.push_str(&total.to_string());
         out.push('}');
-        Ok(ApiOut::json(200, out))
+        let mut out = ApiOut::json(200, out);
+        crate::rsm::facade::answer_permit::attach(&mut out, permit);
+        Ok(out)
     }
 
     pub(super) async fn api_message(
@@ -1297,9 +1419,15 @@ impl RaftFacade {
             ),
         ));
         fields.push(("consumerGroups", Field::Json(Value::Array(groups))));
+        // 2.12: the answer is paid from the answers budget before it is
+        // written (the message itself is read already: one row).
+        let permit =
+            crate::rsm::facade::answer_permit::reserve(&ctx, 2 * rec.payload.len() + 1024).await?;
         let mut out = String::with_capacity(2 * rec.payload.len() + 1024);
         push_object(&mut out, fields);
-        Ok(ApiOut::json(200, out))
+        let mut out = ApiOut::json(200, out);
+        crate::rsm::facade::answer_permit::attach(&mut out, permit);
+        Ok(out)
     }
 
     pub(super) async fn api_dlq(
@@ -1322,12 +1450,19 @@ impl RaftFacade {
         let store = self.store.clone();
         let tenant = ctx.tenant.clone();
         let budget = read_page_max_bytes();
+        // 2.12: the page is paid from the answers budget in steps, as its
+        // rows are written (`Growing`), not its whole limit up front.
+        let mut room = crate::rsm::facade::answer_permit::Growing::new(
+            crate::rsm::facade::answer_permit::budget_of(&ctx),
+            crate::rsm::facade::answer_permit::RESERVE_WAIT.min(ctx.deadline.remaining()),
+        );
         let encryption = self.encryption.clone();
         // Ranked without payloads (the whole DLQ with its payloads was
         // copied on every call), then only the page's rows are read whole,
         // one at a time, until the page's byte budget.
-        let (total, out) = tokio::task::spawn_blocking(move || {
-            store.read(|r| {
+        let (total, out, short, permit) = tokio::task::spawn_blocking(move || {
+            let mut short = false;
+            let res = store.read(|r| {
                 // The newest `offset + limit`, newest first, ties in scan
                 // order (the stable sort this replaces): a bounded heap, not
                 // every head of the DLQ.
@@ -1378,6 +1513,15 @@ impl RaftFacade {
                     if let Some(payload) = encryption.decrypt_payload_bytes(&row.payload) {
                         row.payload = payload;
                     }
+                    // Paid before it is written; no room ends the page here.
+                    if !room.cover(out.len() + 2 * row.payload.len() + 1024) {
+                        if n == 0 {
+                            short = true;
+                            break;
+                        }
+                        cut = true;
+                        break;
+                    }
                     if !partitions.contains_key(&head.pid) {
                         if let Some(part) = r.partition(head.pid)? {
                             partitions.insert(head.pid, (part.partition, part.uuid));
@@ -1403,13 +1547,21 @@ impl RaftFacade {
                 out.push_str(&total.to_string());
                 out.push('}');
                 Ok((total, out))
-            })
+            });
+            res.map(|(total, out)| (total, out, short, room.into_permit()))
         })
         .await
         .map_err(|e| RsmError::Internal(format!("dlq read: {e}")))?
         .map_err(read_error)?;
         let _ = total;
-        Ok(ApiOut::json(200, out))
+        if short {
+            return Err(RsmError::Overloaded {
+                retry_after_s: crate::memguard::retry_after_s(),
+            });
+        }
+        let mut out = ApiOut::json(200, out);
+        crate::rsm::facade::answer_permit::attach(&mut out, permit);
+        Ok(out)
     }
 
     pub(super) async fn api_groups(
@@ -1688,7 +1840,15 @@ impl RaftFacade {
         let name = name.map(str::to_string);
         let store = self.store.clone();
         let traces = self.traces.clone();
-        let (total, events, cut) = tokio::task::spawn_blocking(move || {
+        // 2.12: the answer is paid from the answers budget (its page limit
+        // reserved before the read, fitted after).
+        let budget = read_page_max_bytes();
+        // (In steps, as the events are written: `Growing`.)
+        let mut room = crate::rsm::facade::answer_permit::Growing::new(
+            crate::rsm::facade::answer_permit::budget_of(&ctx),
+            crate::rsm::facade::answer_permit::RESERVE_WAIT.min(ctx.deadline.remaining()),
+        );
+        let (total, events, cut, permit) = tokio::task::spawn_blocking(move || {
             // Newest first; traces of one instant in the order the legacy read
             // gave them (its stable sort over the primary key order). Only the
             // page is kept: every other match is counted from the index.
@@ -1707,69 +1867,78 @@ impl RaftFacade {
             })?;
             legacy.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
             let mut legacy = legacy.into_iter().peekable();
-            let (total, page) = traces.read(|t| {
-                let mut pager: crate::rsm::traces::Pager<FoundTrace> =
-                    crate::rsm::traces::Pager::new(offset, limit);
-                {
-                    let mut feed = |created: i64, tie: &[u8], id| {
-                        while let Some((at, _, _)) = legacy.peek() {
-                            if *at < created {
-                                break;
-                            }
-                            if let Some((at, tie, e)) = legacy.next() {
-                                pager.push(at, &tie, FoundTrace::Legacy(e));
-                            }
-                        }
-                        pager.push(created, tie, FoundTrace::Disk(id));
-                        true
-                    };
-                    match (wanted_pid, txn.as_deref(), name.as_deref()) {
-                        (Some(p), Some(x), _) => t.message_rev(&tenant, Some(p), x, &mut feed)?,
-                        (None, None, Some(n)) => t.name_rev(&tenant, n, &mut feed)?,
-                        _ => {}
-                    }
-                }
-                for (at, tie, e) in legacy.by_ref() {
-                    pager.push(at, &tie, FoundTrace::Legacy(e));
-                }
-                let (total, found) = pager.finish();
-                // The page's bodies, in this same read: a trim between the
-                // index walk and the bodies cannot take one away.
-                let mut page = Vec::with_capacity(found.len());
-                for f in found {
-                    match f {
-                        FoundTrace::Legacy(e) => page.push(e),
-                        FoundTrace::Disk(id) => page.extend(t.body(id)?),
-                    }
-                }
-                Ok((total, page))
-            })?;
             // Each event written once, its `data` as stored, and the page
             // cut at `QUEEN_READ_PAGE_MAX_BYTES` (the answer carries the list
-            // twice, `traces` and `events`).
-            let budget = read_page_max_bytes();
-            let (events, cut) = store.read(|r| {
-                let mut list = String::new();
-                let mut n = 0usize;
-                let mut cut = false;
-                for e in page {
-                    if n > 0 && 2 * list.len() >= budget {
-                        cut = true;
-                        break;
+            // twice, `traces` and `events`). 2.12: a body is read when its
+            // event is written, so a page past the limit never had every
+            // body of its up to 1,000 events in memory at once.
+            let (total, events, cut) = store.read(|r| {
+                traces.read(|t| {
+                    let mut pager: crate::rsm::traces::Pager<FoundTrace> =
+                        crate::rsm::traces::Pager::new(offset, limit);
+                    {
+                        let mut feed = |created: i64, tie: &[u8], id| {
+                            while let Some((at, _, _)) = legacy.peek() {
+                                if *at < created {
+                                    break;
+                                }
+                                if let Some((at, tie, e)) = legacy.next() {
+                                    pager.push(at, &tie, FoundTrace::Legacy(e));
+                                }
+                            }
+                            pager.push(created, tie, FoundTrace::Disk(id));
+                            true
+                        };
+                        match (wanted_pid, txn.as_deref(), name.as_deref()) {
+                            (Some(p), Some(x), _) => {
+                                t.message_rev(&tenant, Some(p), x, &mut feed)?
+                            }
+                            (None, None, Some(n)) => t.name_rev(&tenant, n, &mut feed)?,
+                            _ => {}
+                        }
                     }
-                    let location = e
-                        .pid
-                        .and_then(|pid| r.partition(pid).ok().flatten())
-                        .map(|p| (p.queue, p.partition));
-                    if n > 0 {
-                        list.push(',');
+                    for (at, tie, e) in legacy.by_ref() {
+                        pager.push(at, &tie, FoundTrace::Legacy(e));
                     }
-                    push_object(&mut list, trace_fields(&e, location));
-                    n += 1;
-                }
-                Ok((list, if cut { Some(n) } else { None }))
+                    let (total, found) = pager.finish();
+                    // The page's bodies, in this same read: a trim between
+                    // the index walk and the bodies cannot take one away.
+                    let mut list = String::new();
+                    let mut n = 0usize;
+                    let mut cut = false;
+                    for f in found {
+                        if n > 0 && 2 * list.len() >= budget {
+                            cut = true;
+                            break;
+                        }
+                        let e = match f {
+                            FoundTrace::Legacy(e) => e,
+                            FoundTrace::Disk(id) => match t.body(id)? {
+                                Some(e) => e,
+                                None => continue,
+                            },
+                        };
+                        let location = e
+                            .pid
+                            .and_then(|pid| r.partition(pid).ok().flatten())
+                            .map(|p| (p.queue, p.partition));
+                        if n > 0 {
+                            list.push(',');
+                        }
+                        push_object(&mut list, trace_fields(&e, location));
+                        n += 1;
+                        // The answer carries the list twice, and its
+                        // buffers double: paid as it grows. No room ends
+                        // the page after this event (the one row past).
+                        if !room.cover(3 * list.len()) {
+                            cut = true;
+                            break;
+                        }
+                    }
+                    Ok((total, list, if cut { Some(n) } else { None }))
+                })
             })?;
-            Ok::<_, crate::rsm::store::StoreError>((total, events, cut))
+            Ok::<_, crate::rsm::store::StoreError>((total, events, cut, room.into_permit()))
         })
         .await
         .map_err(|e| RsmError::Internal(format!("traces: {e}")))?
@@ -1790,7 +1959,10 @@ impl RaftFacade {
         out.push_str(",\"traces\":[");
         out.push_str(&events);
         out.push_str("]}");
-        Ok(ApiOut::json(200, out))
+        drop(events);
+        let mut out = ApiOut::json(200, out);
+        crate::rsm::facade::answer_permit::attach(&mut out, permit);
+        Ok(out)
     }
 
     pub(super) async fn resolve_pid(
@@ -2095,6 +2267,51 @@ pub(super) fn walk_records(
 /// The most records one fetch entry answers, whatever its byte budget.
 const FETCH_RECORDS_PER_ENTRY: usize = 10_000;
 
+/// How a typed fetch pays the answers budget (2.12).
+#[derive(Clone, Copy, Debug)]
+struct FetchRoom {
+    /// The longest the read waits for room before it stops reading.
+    wait: std::time::Duration,
+    /// Budget bytes per payload byte read: 1 for an answer rendered as it is
+    /// read, 2 for the Kafka facade's, whose records and the record batches
+    /// encoded from them exist together until its frame is built.
+    copies: usize,
+    /// No room for a single record within `wait`: answer the entries' bounds
+    /// and no records ([`crate::rsm::facade::RecordsHeld::no_room`]) instead
+    /// of `429`.
+    empty_when_full: bool,
+}
+
+impl FetchRoom {
+    /// The JSON route and the in-process S3 sink: as before 2.12's Kafka fix.
+    const ROUTE: FetchRoom = FetchRoom {
+        wait: crate::rsm::facade::answer_permit::RESERVE_WAIT,
+        copies: 1,
+        empty_when_full: false,
+    };
+
+    /// The Kafka facade: a Kafka client has no "busy" answer it understands,
+    /// so the read waits for room up to the client's own `max_wait_ms` (never
+    /// under 100 ms, never over the route's 30 s), and answers what fitted.
+    fn kafka(max_wait_ms: u64) -> FetchRoom {
+        FetchRoom {
+            wait: std::time::Duration::from_millis(max_wait_ms.clamp(100, 30_000)),
+            copies: 2,
+            empty_when_full: true,
+        }
+    }
+}
+
+/// One read of a typed fetch ([`RaftFacade::fetch_once`]).
+struct FetchRead {
+    entries: Vec<crate::rsm::facade::RecordsFetched>,
+    /// The payload bytes read, each record counted as at least one.
+    bytes: usize,
+    held: Option<crate::membudget::Permit>,
+    waited: bool,
+    no_room: Option<std::time::Duration>,
+}
+
 /// [`walk_records`] for a reader that wants only the payloads: each record's
 /// offset, its segment's write time, its transaction id when `want_txn`, its
 /// payload as a slice of the segment it was read from (no copy) and whether that
@@ -2194,6 +2411,15 @@ fn env_limit(name: &str, default: usize) -> usize {
 
 /// `POST /api/v1/fetch`'s call total when the body names none
 /// (`QUEEN_FETCH_MAX_BYTES`, default 50 MiB).
+/// `QUEEN_FETCH_CEILING_BYTES` (default 64 MiB): the most one fetch may
+/// return, whatever its body's `maxBytes` says. It protects the node from a
+/// call that asks for 1,024 entries of 8 MiB; a client that wants more reads
+/// it in several calls.
+fn fetch_ceiling_bytes() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| env_limit("QUEEN_FETCH_CEILING_BYTES", 64 << 20))
+}
+
 fn fetch_default_max_bytes() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *V.get_or_init(|| env_limit("QUEEN_FETCH_MAX_BYTES", 50 << 20))

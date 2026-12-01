@@ -951,16 +951,18 @@ fn dead_letter(
 #[test]
 fn past_the_dead_letter_budget_a_dead_letter_is_filed_without_its_body() {
     use std::sync::atomic::Ordering;
+    // A dead letter of 600 B costs about 1,190 B whole and 655 without its
+    // body (its row overhead counted, `dlq_budget::DLQ_ROW_OVERHEAD`).
     let mut h = H::with(
         "dlq-budget",
         super::Knobs {
-            dlq_max_bytes: 1_000,
+            dlq_max_bytes: 2_000,
             ..super::tests::knobs()
         },
     );
     let pid = lease(&mut h, "q", "p0", &["a", "b", "c"], "w1");
     assert_eq!(dead_letter(&mut h, pid, "w1", "a", 600).dlq, 1);
-    // The next message: 600 bytes more would pass the budget.
+    // The next message: whole, it would pass the budget; bare, it fits.
     h.advance(1000);
     only(h.pinned("q", "p0", "g", "w2"));
     h.advance(1000);
@@ -985,7 +987,7 @@ fn past_the_dead_letter_budget_a_dead_letter_is_filed_without_its_body() {
 #[test]
 fn after_a_failover_the_dead_letter_budget_counts_what_the_store_holds() {
     let k = || super::Knobs {
-        dlq_max_bytes: 1_000,
+        dlq_max_bytes: 2_000,
         ..super::tests::knobs()
     };
     let mut h = H::with("dlq-budget-failover", k());
@@ -1013,7 +1015,8 @@ fn past_the_dead_letter_budget_the_dlq_head_is_filed_without_its_body() {
     let mut h = H::with(
         "dlq-budget-head",
         super::Knobs {
-            dlq_max_bytes: 100,
+            // About 780 B whole, 650 without its body.
+            dlq_max_bytes: 700,
             ..super::tests::knobs()
         },
     );
@@ -1059,7 +1062,8 @@ fn past_the_dead_letter_budget_a_transaction_files_its_dead_letter_without_its_b
     let mut h = H::with(
         "dlq-budget-txn",
         super::Knobs {
-            dlq_max_bytes: 100,
+            // About 790 B whole, 655 without its body.
+            dlq_max_bytes: 700,
             ..super::tests::knobs()
         },
     );
@@ -1111,4 +1115,263 @@ fn a_dead_letter_budget_of_zero_keeps_every_body() {
     let rows = h.dlq_rows();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].payload.len(), 64 << 10);
+}
+
+// ---------------------------------------------------------------------------
+// Dead letters not filed (`super::dlq_budget`): the total budget and the
+// queue's ceiling. The ack goes on as ever; only the `DlqInsert` is left out.
+// ---------------------------------------------------------------------------
+
+/// The `DlqInsert` effects the engine logged (what apply stored).
+fn filed(h: &H) -> usize {
+    h.logged
+        .iter()
+        .filter(|e| matches!(e, crate::rsm::effect::Effect::DlqInsert { .. }))
+        .count()
+}
+
+/// One ack of `txns`, every one `Dlq`, their message ids known.
+fn dead_letter_all(
+    h: &mut H,
+    pid: Pid,
+    worker: &str,
+    txns: &[String],
+) -> crate::rsm::entry::AckResult {
+    let items: Vec<(&str, crate::rsm::planner::AckStatus)> =
+        txns.iter().map(|t| (t.as_str(), Dlq)).collect();
+    let mut t = h.ack_target(pid, "q", "g", worker, &items);
+    for it in &mut t.items {
+        if let Some(s) = it.snapshot.as_mut() {
+            s.message_id = Some([7; 16]);
+        }
+    }
+    let c = crate::rsm::planner::AckCommand {
+        request_id: h.rid(),
+        targets: vec![t],
+    };
+    super::tests::one_ack(&h.outcome(crate::rsm::batcher::Command::Ack(c)))
+}
+
+/// The measured kill (2026-12-01): consumers popping 1,000 messages a call
+/// and acking every one `dlq`. With the default caps, 300,000 such acks on
+/// one queue leave at most twice `QUEEN_DLQ_MAX_ROWS_PER_QUEUE` (200,000) dead
+/// letters filed, while every ack succeeds as before: the cursor moves past
+/// the batch, the lease is released, the answer counts the batch.
+#[test]
+fn a_dead_letter_storm_files_at_most_twice_the_queue_cap() {
+    use std::sync::atomic::Ordering;
+    let mut h = H::new("dlq-storm");
+    let k = super::tests::knobs();
+    assert_eq!(
+        (k.dlq_max_rows_per_queue, k.dlq_max_bytes),
+        (100_000, 512 << 20),
+        "the production defaults"
+    );
+    const BATCH: usize = 1_000;
+    const ROUNDS: usize = 300;
+    let mut pid = 0;
+    for round in 0..ROUNDS {
+        let txns: Vec<String> = (0..BATCH).map(|i| format!("m{round}-{i}")).collect();
+        let refs: Vec<&str> = txns.iter().map(String::as_str).collect();
+        pid = h.push("q", "p0", &refs);
+        h.advance(1000);
+        let claims = h.pinned_with("q", "p0", "g", "w1", |c| c.budget = BATCH as i32);
+        assert_eq!(claims.len(), 1, "round {round}");
+        h.advance(1000);
+        let r = dead_letter_all(&mut h, pid, "w1", &txns);
+        let end = ((round + 1) * BATCH) as i64 - 1;
+        assert_eq!(
+            (r.committed, r.acked, r.dlq, r.lease_released),
+            (end, BATCH as u32, BATCH as u32, true),
+            "round {round}: the ack moves the cursor and answers as ever"
+        );
+        assert!(r.stale_hashes.is_empty(), "round {round}");
+    }
+    h.checkpoint();
+    assert_eq!(
+        h.cursor(pid, "g").expect("cursor").committed,
+        (ROUNDS * BATCH) as i64 - 1
+    );
+    let n = filed(&h);
+    assert!(n <= 200_000, "{n} dead letters filed, past twice the cap");
+    assert!(
+        n >= 199_000,
+        "{n}: the ceiling stops filing only at twice the cap"
+    );
+    assert_eq!(
+        h.e.dlq_budget.not_filed_queue.load(Ordering::Relaxed),
+        (ROUNDS * BATCH - n) as u64
+    );
+    assert_eq!(h.e.dlq_budget.not_filed_total.load(Ordering::Relaxed), 0);
+    assert_eq!(h.dlq_rows().len(), n, "every node stores what was filed");
+}
+
+/// The total budget counts what a small dead letter really holds (its row
+/// overhead), so it is reached: 1,000 dead letters of 10 B bodies against a
+/// budget of 100,000 B. In 2.11 they counted 10 B each and were all filed.
+#[test]
+fn the_total_dead_letter_budget_triggers_on_small_dead_letters() {
+    use std::sync::atomic::Ordering;
+    let mut h = H::with(
+        "dlq-budget-small",
+        super::Knobs {
+            dlq_max_bytes: 100_000,
+            ..super::tests::knobs()
+        },
+    );
+    let txns: Vec<String> = (0..1_000).map(|i| format!("m{i}")).collect();
+    let refs: Vec<&str> = txns.iter().map(String::as_str).collect();
+    h.push("q", "p0", &refs);
+    h.advance(1_000_000);
+    let claims = h.pinned_with("q", "p0", "g", "w1", |c| c.budget = 1_000);
+    assert_eq!(claims.len(), 1);
+    h.advance(1000);
+    let pid = h.pid_of("q", "p0");
+    let r = dead_letter_all(&mut h, pid, "w1", &txns);
+    assert_eq!((r.committed, r.dlq, r.lease_released), (999, 1_000, true));
+    h.checkpoint();
+    let n = filed(&h);
+    // About 600 B each: some 160 fit, and no more than 100,000 B allow.
+    assert!(
+        (100..=200).contains(&n),
+        "{n} of 1,000 small dead letters filed under a 100,000 B budget"
+    );
+    assert_eq!(
+        h.e.dlq_budget.not_filed_total.load(Ordering::Relaxed),
+        (1_000 - n) as u64
+    );
+    assert_eq!(h.dlq_rows().len(), n);
+}
+
+/// A `failed` ack past the retry limit dead-letters its message: past the
+/// budget the dead letter is not filed, and the message is passed over all
+/// the same.
+#[test]
+fn past_the_budget_a_failed_ack_past_its_retries_files_nothing_and_moves_on() {
+    use std::sync::atomic::Ordering;
+    let mut h = H::with(
+        "dlq-budget-failed",
+        super::Knobs {
+            dlq_max_bytes: 100,
+            ..super::tests::knobs()
+        },
+    );
+    let pid = lease_cfg(&mut h, &["a", "b"], 0, true);
+    let r = h.ack(pid, "q", "g", "w1", &[("a", Failed)]);
+    assert_eq!((r.committed, r.dlq, r.lease_released), (0, 1, true));
+    h.checkpoint();
+    assert_eq!(filed(&h), 0);
+    assert!(h.dlq_rows().is_empty());
+    assert_eq!(h.cursor(pid, "g").expect("cursor").committed, 0);
+    assert_eq!(h.e.dlq_budget.not_filed_total.load(Ordering::Relaxed), 1);
+}
+
+/// At the memory guard's hard level nothing new is kept: a dead letter is not
+/// filed, whatever room its budgets have, and the ack goes on as ever. One
+/// level below, the same ack files it.
+#[test]
+fn at_the_hard_level_a_dead_letter_is_not_filed_and_the_ack_goes_on() {
+    use std::sync::atomic::Ordering;
+    for (level, files) in [
+        (crate::memguard::LEVEL_HARD, 0usize),
+        (crate::memguard::LEVEL_SOFT, 1),
+    ] {
+        let mut h = H::with(&format!("dlq-level-{level}"), super::tests::knobs());
+        h.e.set_level_probe(std::sync::Arc::new(move || level));
+        let pid = lease_cfg(&mut h, &["a", "b"], 0, true);
+        let r = h.ack(pid, "q", "g", "w1", &[("a", Failed)]);
+        // The ack's own answer is the same at both levels.
+        assert_eq!((r.committed, r.dlq, r.lease_released), (0, 1, true));
+        h.checkpoint();
+        assert_eq!(filed(&h), files, "level {level}");
+        assert_eq!(h.dlq_rows().len(), files, "level {level}");
+        assert_eq!(h.cursor(pid, "g").expect("cursor").committed, 0);
+        assert_eq!(
+            h.e.dlq_budget.not_filed_memory.load(Ordering::Relaxed),
+            1 - files as u64,
+            "level {level}"
+        );
+        assert_eq!(h.e.dlq_budget.not_filed_total.load(Ordering::Relaxed), 0);
+    }
+}
+
+/// A transaction's dead letter past the budget: the bundle commits its ack
+/// without it.
+#[test]
+fn past_the_budget_a_transaction_files_no_dead_letter_and_still_acks() {
+    use std::sync::atomic::Ordering;
+    let mut h = H::with(
+        "dlq-budget-txn-none",
+        super::Knobs {
+            dlq_max_bytes: 100,
+            ..super::tests::knobs()
+        },
+    );
+    let pid = lease_cfg(&mut h, &["a", "b"], 0, true);
+    let id = h.rid();
+    let mut txn = h.txn(id);
+    let mut t = h.ack_target(pid, "q", "g", "w1", &[("a", Dlq)]);
+    if let Some(s) = t.items[0].snapshot.as_mut() {
+        s.message_id = Some([7; 16]);
+    }
+    txn.acks.push(t);
+    let part =
+        h.e.txn_prepare(&txn, h.now)
+            .expect("prepare")
+            .expect("a part");
+    assert!(
+        !part
+            .effects
+            .iter()
+            .any(|e| matches!(e, crate::rsm::effect::Effect::DlqInsert { .. })),
+        "{:?}",
+        part.effects
+    );
+    assert!(
+        part.effects
+            .iter()
+            .any(|e| matches!(e, crate::rsm::effect::Effect::CursorSet { .. })),
+        "the ack itself commits: {:?}",
+        part.effects
+    );
+    assert_eq!(h.e.dlq_budget.not_filed_total.load(Ordering::Relaxed), 1);
+}
+
+/// A DLQ head past the budget: the head is passed over, its dead letter not
+/// filed, and the answer is the same.
+#[test]
+fn past_the_budget_the_dlq_head_files_nothing_and_moves_on() {
+    use std::sync::atomic::Ordering;
+    let mut h = H::with(
+        "dlq-budget-head-none",
+        super::Knobs {
+            dlq_max_bytes: 100,
+            ..super::tests::knobs()
+        },
+    );
+    let pid = lease(&mut h, "q", "p0", &["poison", "b"], "w1");
+    let c = crate::rsm::planner::DlqHeadCommand {
+        request_id: h.rid(),
+        pid,
+        tenant: super::tests::T.into(),
+        queue: "q".into(),
+        group: "g".into(),
+        worker: "w1".into(),
+        offset: 0,
+        error: "boom".into(),
+        snapshot: crate::rsm::planner::DlqSnapshot {
+            message_id: Some([7; 16]),
+            txn: "poison".into(),
+            payload: vec![b'x'; 200],
+            headers: Vec::new(),
+        },
+    };
+    match h.outcome(crate::rsm::batcher::Command::DlqHead(c)) {
+        Outcome::DlqHead(o) => assert_eq!((o.offset, o.committed, o.lease_released), (0, 0, true)),
+        o => panic!("{o:?}"),
+    }
+    h.checkpoint();
+    assert!(h.dlq_rows().is_empty());
+    assert_eq!(h.cursor(pid, "g").expect("cursor").committed, 0);
+    assert_eq!(h.e.dlq_budget.not_filed_total.load(Ordering::Relaxed), 1);
 }

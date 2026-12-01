@@ -97,21 +97,9 @@ impl Engine {
             }
         };
         let mut woken: Vec<Gid> = Vec::new();
-        let mut reload: Vec<(Arc<Group>, Pid)> = Vec::new();
-        self.append_locked(
-            &mut sh,
-            pid,
-            last,
-            self.now_us(),
-            self.grace(),
-            &mut woken,
-            &mut reload,
-        );
+        self.append_locked(&mut sh, pid, last, self.now_us(), self.grace(), &mut woken);
         drop(sh);
         let t_wake = Instant::now();
-        if !reload.is_empty() {
-            self.reload_parts(reload);
-        }
         for gid in woken {
             self.wake_group(gid);
         }
@@ -129,7 +117,6 @@ impl Engine {
         let now = self.now_us();
         let grace = self.grace();
         let mut woken: Vec<Gid> = Vec::new();
-        let mut reload: Vec<(Arc<Group>, Pid)> = Vec::new();
         for si in 0..self.appends.len() {
             let queued = std::mem::take(&mut *lock(&self.appends[si]));
             if queued.is_empty() {
@@ -137,11 +124,8 @@ impl Engine {
             }
             let mut sh = lock(&self.shards[si]);
             for (pid, last) in queued {
-                self.append_locked(&mut sh, pid, last, now, grace, &mut woken, &mut reload);
+                self.append_locked(&mut sh, pid, last, now, grace, &mut woken);
             }
-        }
-        if !reload.is_empty() {
-            self.reload_parts(reload);
         }
         woken.sort_unstable();
         woken.dedup();
@@ -151,10 +135,15 @@ impl Engine {
     }
 
     /// One append under its shard's lock: the tail, and the groups that hold
-    /// the partition arm it (`woken`: those whose parked pops may now claim;
-    /// `reload`: those whose part the unloader dropped, loaded back once the
-    /// shard is released, [`Engine::reload_parts`]). Also a part's load that
-    /// finds the tail past what the watchers saw ([`Engine::ensure_part`]).
+    /// the partition arm it (`woken`: those whose parked pops may now claim).
+    /// A watcher without a part (the unloader dropped it, or a light load
+    /// left only the watch) gets a cold entry queued here, under the lock
+    /// already held: the group's next pop builds the part from its committed
+    /// row ([`super::state::GroupShard::cold`]). Until 2.12 such a partition
+    /// went on the group's `late` list, which every append scanned whole
+    /// (`contains`) on apply's thread and only pops drained: a group nobody
+    /// read made each append slower than the one before. Also a part's load
+    /// that finds the tail past what the watchers saw ([`Engine::ensure_part`]).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn append_locked(
         &self,
@@ -164,7 +153,6 @@ impl Engine {
         now: i64,
         grace: i64,
         woken: &mut Vec<Gid>,
-        reload: &mut Vec<(Arc<Group>, Pid)>,
     ) {
         let Some(pi) = sh.pids.get_mut(&pid) else {
             return;
@@ -177,12 +165,14 @@ impl Engine {
         pi.last_append_us = now;
         let watchers = pi.watchers.clone();
         for gid in watchers {
-            match sh.groups.get(&gid) {
+            match sh.groups.get_mut(&gid) {
                 None => continue,
-                // Dropped while idle ([`super::unload`]): its group still
-                // follows the partition.
+                // Dropped while idle ([`super::unload`]), or never built (a
+                // light load): its group still follows the partition.
                 Some(gs) if !gs.parts.contains_key(&pid) => {
-                    reload.push((gs.g.clone(), pid));
+                    if !gs.g.dead.load(Ordering::Acquire) && gs.push_cold(pid) {
+                        woken.push(gid);
+                    }
                     continue;
                 }
                 Some(_) => {}
@@ -326,8 +316,8 @@ impl Engine {
                 let grace = self.grace();
                 let mut woken = None;
                 {
-                    let mut sh = lock(&self.shards[shard_of(*pid)]);
-                    let sh = &mut *sh;
+                    let mut guard = lock(&self.shards[shard_of(*pid)]);
+                    let sh = &mut *guard;
                     let Some(gid) = sh.pids.get(pid).and_then(|pi| {
                         pi.watchers
                             .iter()
@@ -336,13 +326,62 @@ impl Engine {
                     }) else {
                         return;
                     };
-                    let Some(p) = sh.groups.get_mut(&gid).and_then(|gs| gs.parts.get_mut(pid))
-                    else {
+                    let Some(gs) = sh.groups.get_mut(&gid) else {
                         return;
                     };
+                    if !gs.parts.contains_key(pid) {
+                        // A watch without a part (idle, or a cold entry): a
+                        // row of an earlier term may move the cursor back, and
+                        // nothing else would look at the partition before its
+                        // next append. The part is built from THIS row, as the
+                        // adoption below rebuilds one that exists: apply
+                        // reports the effect before its store commit, so a pop
+                        // that built the part from the store now could read
+                        // the row before it (2.12).
+                        let mut cur = super::state::Cur::from_row(row, term);
+                        if let Some(l) = cur.lease.as_mut() {
+                            // As below: this node's clock, no delivered set.
+                            l.foreign = false;
+                        }
+                        if cur.lease.as_ref().is_some_and(|l| l.worker.is_empty()) {
+                            cur.lease = None;
+                        }
+                        let mut part = super::state::Part::new(cur, true);
+                        // Adopted, durable: never "untouched" for a stopped load.
+                        part.ver = 1;
+                        part.durable_ver = 1;
+                        if gs.cold.remove(pid) {
+                            // The cold entry's slot stays, stale ([`Engine::ensure_part`]).
+                            part.queued = true;
+                            part.ready_stale = true;
+                        }
+                        let worker = part.cur.lease.as_ref().map(|l| l.worker.clone());
+                        gs.parts.insert(*pid, Box::new(part));
+                        self.unload.loaded.fetch_add(1, Ordering::Relaxed);
+                        if let Some(w) = worker {
+                            sh.index_lease(&w, *pid, gid);
+                        }
+                        let woke = super::pop::arm(sh, gid, *pid, now, grace);
+                        drop(guard);
+                        if woke {
+                            self.wake_group(gid);
+                        }
+                        return;
+                    }
+                    let p = gs.parts.get_mut(pid).expect("present");
                     // Ours (a checkpoint or a transaction in flight, or the
-                    // state we hold already): nothing to adopt.
-                    if p.in_flight() || p.reserved.is_some() || p.cur.row() == *row {
+                    // state we hold already): nothing to adopt. Also a change
+                    // of ours no checkpoint carried yet (2.12, found by the
+                    // concurrency stress): it is newer than any row of an
+                    // earlier term, and adopting over it lost it and left
+                    // the answers waiting on it unanswered for good (the
+                    // adopted part looked durable, so no checkpoint took it).
+                    if p.in_flight()
+                        || p.dirty
+                        || !p.waiters.is_empty()
+                        || p.reserved.is_some()
+                        || p.cur.row() == *row
+                    {
                         return;
                     }
                     let old_worker = p.cur.worker().map(str::to_string);
@@ -489,7 +528,7 @@ impl Engine {
             }
             for (gid, gone) in unready {
                 if let Some(gs) = sh.groups.get_mut(&gid) {
-                    gs.ready.retain(|x| !gone.contains(x));
+                    filter_ready(gs, &gone);
                 }
             }
         }
@@ -556,26 +595,50 @@ fn remove_part(sh: &mut super::state::Shard, gid: Gid, pid: Pid) -> Vec<u64> {
     remove_part_with(sh, gid, pid, None)
 }
 
+/// Take every slot of the `gone` pids out of the group shard's ready list and
+/// count them all out of `ready_n` (2.12): every slot counts once in it, so
+/// the count stays exact when a pid had two slots (a ghost or stale slot left
+/// in place, [`super::state::GroupShard::forget_cold`], and a new one).
+pub(super) fn filter_ready(
+    gs: &mut super::state::GroupShard,
+    gone: &std::collections::HashSet<Pid>,
+) {
+    let before = gs.ready.len();
+    gs.ready.retain(|x| !gone.contains(x));
+    for _ in gs.ready.len()..before {
+        gs.g.unready();
+    }
+}
+
 /// [`remove_part`], with the ready-list filtering deferred into `unready` when
 /// the caller removes many parts and filters each list once ([`Engine::drop_pids`]).
 fn remove_part_with(
     sh: &mut super::state::Shard,
     gid: Gid,
     pid: Pid,
-    unready: Option<&mut std::collections::HashMap<Gid, std::collections::HashSet<Pid>>>,
+    mut unready: Option<&mut std::collections::HashMap<Gid, std::collections::HashSet<Pid>>>,
 ) -> Vec<u64> {
     let mut settled = Vec::new();
     if let Some(gs) = sh.groups.get_mut(&gid) {
+        // A cold entry: filtered out with the others by a bulk caller, else
+        // left as a ghost slot the walk drops (no search of the list).
+        if gs.forget_cold(pid) {
+            if let Some(m) = unready.as_deref_mut() {
+                m.entry(gid).or_default().insert(pid);
+            }
+        }
         if let Some(p) = gs.parts.remove(&pid) {
             settled.extend(p.waiters.iter().map(|(a, _)| *a));
             if p.queued {
-                match unready {
+                match unready.as_deref_mut() {
                     Some(m) => {
                         m.entry(gid).or_default().insert(pid);
                     }
-                    None => gs.ready.retain(|x| *x != pid),
+                    None => {
+                        let gone: std::collections::HashSet<Pid> = [pid].into();
+                        filter_ready(gs, &gone);
+                    }
                 }
-                gs.g.unready();
             }
             if let Some(w) = p.cur.worker() {
                 let w = w.to_string();

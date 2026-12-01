@@ -68,7 +68,7 @@
 // that make it deterministic.
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 
 use crate::rsm::fasthash::FxBuild;
 use std::rc::Rc;
@@ -82,6 +82,8 @@ use crate::rsm::state::Committed;
 use crate::rsm::store::rows::GroupRow;
 use crate::rsm::store::{keys, Keyspace, Reads, StoreError, TypedReads};
 
+/// Queue deletes that cannot kill the cluster, names never taken twice (2.12).
+pub mod deleting;
 /// Homes: the shard of a key's in-flight state, by its name.
 pub(crate) mod homes;
 /// KEEP_OVERLAY: the overlay kept between cycles on the planner thread.
@@ -157,6 +159,9 @@ pub struct PlanConfig {
     /// would refuse. `None` (tests, a planner built outside a cycle) reads the
     /// committed value.
     pub cycle_cluster_version: Option<u32>,
+    /// The queues this leader is deleting ([`deleting::Deleting`]): one per
+    /// batcher, shared by every copy of this config.
+    pub deleting: std::sync::Arc<deleting::Deleting>,
 }
 
 impl Default for PlanConfig {
@@ -167,6 +172,7 @@ impl Default for PlanConfig {
             slow_command_ms: SLOW_COMMAND_MS_DEFAULT,
             index_mode: IndexMode::Rows,
             cycle_cluster_version: None,
+            deleting: Default::default(),
         }
     }
 }
@@ -174,6 +180,10 @@ impl Default for PlanConfig {
 // ---------------------------------------------------------------------------
 // Refusal and the plan result
 // ---------------------------------------------------------------------------
+
+/// The code of [`Refusal::overloaded`]: the same word `RsmError::Overloaded`
+/// answers (`429` + `Retry-After`), which every 2.x follower decodes.
+pub const OVERLOADED_CODE: &str = "overloaded";
 
 /// A whole-command refusal: no effects, no outcome recorded, an error answer to
 /// the client (§5.4, I14). `retryable` is what the receiver turns into a 5xx
@@ -200,6 +210,21 @@ impl Refusal {
             message: message.into(),
             retryable: true,
         }
+    }
+
+    /// This node is short of memory for the command (a consumer group whose
+    /// state would not fit, a budget that stayed full): nothing of it ran.
+    /// Every path answers it as `429` + `Retry-After`
+    /// ([`OVERLOADED_CODE`]), never as the plain `503 retry` of a leader
+    /// change: the SDKs wait on a 429 and stay on the node, and a 503 sends
+    /// their request round every node at once.
+    pub fn overloaded(message: impl Into<String>) -> Refusal {
+        Refusal::retry(OVERLOADED_CODE, message)
+    }
+
+    /// Whether this is [`Refusal::overloaded`].
+    pub fn is_overloaded(&self) -> bool {
+        self.retryable && self.code == OVERLOADED_CODE
     }
 
     /// The store could not answer a read the planner needs. I14: refuse with a
@@ -732,7 +757,9 @@ pub struct Overlay {
     /// them from the entry that deletes them, as it ignores committed garbage
     /// (§5.2): once that entry applies, a chunk may already have removed the
     /// partition row, and an `Append` or a `CursorSet` to it is fatal in apply.
-    gone: HashMap<Pid, Tagged<()>, FxBuild>,
+    /// `true`: a queue's or tenant's `GarbageAdd`, after which the name row
+    /// stays until the pid's last chunk ([`Overlay::gone_keeps_name`]).
+    gone: HashMap<Pid, Tagged<bool>, FxBuild>,
     /// `(tenant, queue)` of a `QueueDelete` in flight. Its partition names and
     /// its groups are swept when it applies, so the committed ones are dead
     /// already; only what the overlay writes after it counts (a push that
@@ -838,7 +865,7 @@ pub(crate) struct Saved {
     pids_by_key: HashMap<(String, String, String), Tagged<Pid>, FxBuild>,
     kv: HashMap<(String, String, String), Tagged<Option<crate::rsm::store::rows::KvRow>>, FxBuild>,
     timers: HashMap<(String, String, String), TimerSlot, FxBuild>,
-    gone: HashMap<Pid, Tagged<()>, FxBuild>,
+    gone: HashMap<Pid, Tagged<bool>, FxBuild>,
     dropped_queues: HashMap<(String, String), Tagged<()>, FxBuild>,
     purged_tenants: HashMap<String, Tagged<()>, FxBuild>,
 }
@@ -1838,11 +1865,12 @@ impl Overlay {
                 if !matches!(scope, crate::rsm::effect::GarbageScope::Group { .. }) =>
             {
                 for pid in pids {
-                    self.gone.insert(*pid, Tagged { v: (), tag });
+                    self.gone.insert(*pid, Tagged { v: true, tag });
                 }
             }
+            // The partition row and its name go together, in this entry.
             Effect::PartitionDelete { pid } => {
-                self.gone.insert(*pid, Tagged { v: (), tag });
+                self.gone.insert(*pid, Tagged { v: false, tag });
             }
             Effect::GroupUpsert {
                 tenant,
@@ -2009,6 +2037,17 @@ impl Overlay {
     fn is_gone(&self, pid: Pid) -> bool {
         (!self.gone.is_empty() && self.gone.contains_key(&pid))
             || self.base().is_some_and(|b| b.is_gone(pid))
+    }
+
+    /// Whether a queue's or tenant's `GarbageAdd` in flight takes the pid
+    /// away: its name row stays until its last chunk, and that chunk deletes
+    /// the row whichever pid it points at by then (D2,
+    /// [`Planner::check_name_free`]).
+    fn gone_keeps_name(&self, pid: Pid) -> bool {
+        if let Some(t) = self.gone.get(&pid) {
+            return t.v;
+        }
+        self.base().is_some_and(|b| b.gone_keeps_name(pid))
     }
 
     /// Whether a delete in flight dropped the queue's names and groups: its
@@ -2465,8 +2504,12 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         self.check_effect_keys(ov, &c.effects)?;
         self.check_planned_size(&c.effects)?;
         self.check_partition_rows(ov, &c.effects)?;
+        self.check_drops_are_empty(ov, &c.effects)?;
+        // Before anything folds: a store error here refuses the command whole.
+        self.note_delete_steps(ov, &c.effects)?;
         let mut effects = c.effects.clone();
-        self.cover_dropped_partitions(ov, &mut effects)?;
+        // A delete's page names no partition a delete is sweeping already.
+        self.drop_pids_already_swept(ov, &mut effects)?;
         // Routing's other side of a catalog change (route.rs).
         self.complete_routes(ov, &mut effects)?;
         ov.apply_effects(&effects);
@@ -2604,129 +2647,6 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
             }
         }
         Ok(())
-    }
-
-    /// A queue delete or a tenant purge takes away every partition of what it
-    /// drops, and the receiver named them from committed state BEFORE the
-    /// command was planned. A partition created since — still in flight, or
-    /// committed after that read — loses its names with the queue but would
-    /// never become garbage: its rows and payload would stay for ever, and
-    /// nothing could read its messages. Every live partition the command does
-    /// not name joins its `GarbageAdd` and its first `DeleteChunk`; the chunks
-    /// that follow (the receiver's, or the leader's resume) finish them.
-    fn cover_dropped_partitions(
-        &self,
-        ov: &Overlay,
-        effects: &mut Vec<Effect>,
-    ) -> Result<(), Refusal> {
-        use crate::rsm::effect::GarbageScope;
-        let mut drops: Vec<(&str, Option<&str>)> = Vec::new();
-        let mut scope = GarbageScope::Queue;
-        for e in effects.iter() {
-            match e {
-                Effect::QueueDelete { tenant, queue } => drops.push((tenant, Some(queue))),
-                Effect::TenantPurge { tenant } => {
-                    drops.push((tenant, None));
-                    scope = GarbageScope::Tenant;
-                }
-                _ => {}
-            }
-        }
-        if drops.is_empty() {
-            return Ok(());
-        }
-        let named: std::collections::HashSet<Pid> = effects
-            .iter()
-            .filter_map(|e| match e {
-                Effect::GarbageAdd { pids, scope, .. }
-                    if !matches!(scope, GarbageScope::Group { .. }) =>
-                {
-                    Some(pids.iter().copied())
-                }
-                _ => None,
-            })
-            .flatten()
-            .collect();
-        let mut missing: Vec<Pid> = Vec::new();
-        for (tenant, queue) in drops {
-            for pid in self.live_partitions(ov, tenant, queue)? {
-                if !named.contains(&pid) && !missing.contains(&pid) {
-                    missing.push(pid);
-                }
-            }
-        }
-        if missing.is_empty() {
-            return Ok(());
-        }
-        let wide = |s: &GarbageScope| !matches!(s, GarbageScope::Group { .. });
-        match effects
-            .iter_mut()
-            .find(|e| matches!(e, Effect::GarbageAdd { scope, .. } if wide(scope)))
-        {
-            Some(Effect::GarbageAdd { pids, .. }) => pids.extend_from_slice(&missing),
-            _ => effects.push(Effect::GarbageAdd {
-                pids: missing.clone(),
-                scope: scope.clone(),
-                deleted_at_us: self.now_us,
-            }),
-        }
-        match effects
-            .iter_mut()
-            .find(|e| matches!(e, Effect::DeleteChunk { scope, .. } if wide(scope)))
-        {
-            Some(Effect::DeleteChunk { pids, .. }) => pids.extend_from_slice(&missing),
-            _ => effects.push(Effect::DeleteChunk {
-                pids: missing,
-                scope,
-                resume: Vec::new(),
-                limit: 1_000,
-            }),
-        }
-        Ok(())
-    }
-
-    /// Every partition of a queue (`Some`) or of a whole tenant (`None`) that
-    /// is live in the merged view: committed and not garbage or going away,
-    /// or created in flight. In pid order.
-    fn live_partitions(
-        &self,
-        ov: &Overlay,
-        tenant: &str,
-        queue: Option<&str>,
-    ) -> Result<Vec<Pid>, Refusal> {
-        let mut queues: Vec<String> = Vec::new();
-        match queue {
-            Some(q) => queues.push(q.to_string()),
-            None => {
-                self.reads()
-                    .scan_queues(tenant, usize::MAX, &mut |name, _| {
-                        queues.push(name.to_string());
-                        true
-                    })
-                    .map_err(store_err)?;
-            }
-        }
-        let mut pids: BTreeSet<Pid> = BTreeSet::new();
-        for q in &queues {
-            let mut found: Vec<Pid> = Vec::new();
-            self.reads()
-                .scan_queue_partitions(tenant, q, None, usize::MAX, &mut |pid| {
-                    found.push(pid);
-                    true
-                })
-                .map_err(store_err)?;
-            for pid in found {
-                if self.partition(ov, pid)?.is_some() {
-                    pids.insert(pid);
-                }
-            }
-        }
-        for (pid, c) in ov.created_parts() {
-            if c.tenant == tenant && queue.is_none_or(|q| c.queue == q) && !ov.is_gone(pid) {
-                pids.insert(pid);
-            }
-        }
-        Ok(pids.into_iter().collect())
     }
 
     fn reads(&self) -> &'a R {
