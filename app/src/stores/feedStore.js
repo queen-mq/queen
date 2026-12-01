@@ -19,7 +19,7 @@
 // (the same cross-tenant reason queuesStore states).
 //
 // API:
-//   const { rows, exact, error, lastFetched, fetchFeed } = useFeedStore()
+//   const { rows, exact, error, lastFetched, settled, fetchFeed } = useFeedStore()
 //   await fetchFeed()                 // the cache when fresh
 //   await fetchFeed({ force: true })  // always read
 import { ref, shallowRef } from 'vue'
@@ -37,11 +37,16 @@ import {
 const DEFAULT_TTL_MS = 30_000
 // Values read at once: a stream in many shards is one GET per shard.
 const READS_AT_ONCE = 6
+// Its reads come one after the other, so nothing waits for them longer.
+const WAIT_MS = 8_000
 
 const rows = shallowRef([])
 const exact = ref(true)
 const error = ref(null)
 const lastFetched = ref(0)
+// Its first read is over: it answered, failed, or took too long to wait for
+// (stores/judged.js).
+const settled = ref(false)
 // Each key's value by the version it was read at.
 const values = new Map()
 let inflight = null
@@ -95,9 +100,11 @@ function fetchFeed({ force = false, ttlMs = DEFAULT_TTL_MS } = {}) {
   if (inflight && inflightEpoch === currentEpoch()) return inflight
   const epoch = currentEpoch()
   inflightEpoch = epoch
+  const over = () => { if (epoch === currentEpoch()) settled.value = true }
+  if (!settled.value) setTimeout(over, WAIT_MS)
   inflight = load(epoch)
     .then(() => rows.value)
-    .finally(() => { inflight = null })
+    .finally(() => { inflight = null; over() })
   return inflight
 }
 
@@ -109,11 +116,12 @@ function reset() {
   exact.value = true
   error.value = null
   lastFetched.value = 0
+  settled.value = false
   values.clear()
 }
 
 onClusterChange(reset)
 
 export function useFeedStore() {
-  return { rows, exact, error, lastFetched, fetchFeed, reset }
+  return { rows, exact, error, lastFetched, settled, fetchFeed, reset }
 }

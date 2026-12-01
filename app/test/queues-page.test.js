@@ -1,6 +1,6 @@
-// The Queues page of the new console (console/queues/queuesView.js): each
-// queue's row from the shared stores' answers, its namespace, the segments,
-// the order a header click froze, the line on top and the New queue draft.
+// The Queues list (console/queues/queuesView.js): each queue's row from the
+// shared stores' answers, what is listed and in which order, what namespaces
+// store, the queues that keep every message, and the New queue draft.
 // Shapes cut from stage on 2026-10-31: 123 queues in 9 namespaces, with
 // channel.opsync_fetch failing every ack and tf.traces 100 s behind.
 
@@ -8,8 +8,8 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
 import {
-  HOUR_S, inSegment, namespaceGroups, namespaceTotals, newQueueDraft, nextSort, perSecond, queueRows, queuesVerdict,
-  readerOf, segmentCounts, snapshotOrder, sparkValues, stateOf, sumSparks, hasNews,
+  HOUR_S, inOrder, inShow, keepsEverything, listed, namespaceTotals, newQueueDraft, nextSort, perSecond, queueRows, queuesVerdict,
+  readerOf, snapshotOrder, sparkValues, stateOf, storedBy, sumSparks, usualOrder,
 } from '../src/console/queues/queuesView.js'
 import { opsByQueue, seriesByQueue } from '../src/composables/queueOps.js'
 
@@ -126,28 +126,57 @@ test('readerOf names the group that stands for a queue', () => {
   assert.deepEqual(readerOf([g('x', 'a', 5), g('x', 'b', 50)], [g('x', 'a', 5), g('x', 'b', 50)]), { label: 'b', mono: true })
 })
 
-test('segments: needs you, waiting, dead letters, with counts over every queue', () => {
-  assert.deepEqual(segmentCounts(rows, 2), { all: 7, needs: 3, waiting: 3, dead: 2, eph: 2 })
-  assert.equal(inSegment(row('smartpms.iot'), 'dead'), true)
-  assert.equal(inSegment(row('smartpms.iot'), 'waiting'), false)
-  assert.equal(inSegment(row('smartpms.iot'), 'all'), true)
-})
-
-test('namespaces by name, the default one last; a filter hides the empty ones', () => {
-  const all = namespaceGroups(rows)
-  assert.deepEqual(all.map((x) => x.ns), ['channel', 'smartpms', 'traceflow', ''])
-  assert.deepEqual(all[0].rows.map((r) => r.name), ['channel.metric_sample', 'channel.opsync_fetch'])
-  assert.deepEqual(all[0].counts, { failing: 1, behind: 0, noReader: 0, feedDown: 0, catching: 0 })
+test('what is listed: a search, the switch and a namespace, together', () => {
+  assert.equal(inShow(row('tf.events'), 'waiting'), true)
+  assert.equal(inShow(row('smartpms.iot'), 'waiting'), false)
+  assert.equal(inShow(row('smartpms.iot'), 'all'), true)
+  const names = (o) => listed(rows, o).map((r) => r.name)
+  assert.equal(names({}).length, 7)
+  assert.deepEqual(names({ show: 'needs' }), ['channel.opsync_fetch', 'tf.traces', 'orphan'])
   // A term matches a name, a namespace or a task (navigation.queueMatches).
-  const byTask = namespaceGroups(rows, { find: 'iot' })
-  assert.deepEqual(byTask.map((x) => [x.ns, x.rows.length, x.total]), [['smartpms', 1, 2]])
-  const needs = namespaceGroups(rows, { seg: 'needs' })
-  assert.deepEqual(needs.map((x) => x.ns), ['channel', 'smartpms', 'traceflow'])
-  assert.equal(hasNews(all[0]), true)
-  assert.equal(hasNews(all[3]), false)
+  assert.deepEqual(names({ find: 'iot' }), ['smartpms.iot'])
+  assert.deepEqual(names({ ns: 'traceflow', show: 'waiting' }), ['tf.events'])
+  // '' is the queues with no namespace; null is every namespace.
+  assert.deepEqual(names({ ns: '' }), ['queen-alerts.probe'])
+  assert.equal(names({ ns: null }).length, 7)
 })
 
-test('a namespace row adds up its queues: sums, the oldest, each group once', () => {
+test('the usual order: what needs you, what is catching up, then the busiest', () => {
+  const r = (name, o) => ({ name, sev: null, state: null, pending: 0, inHour: 0, ...o })
+  const list = [
+    r('quiet'), r('busy', { inHour: 500 }), r('busier', { inHour: 900 }),
+    r('catching', { state: { kind: 'catching' }, pending: 3 }),
+    r('warn', { sev: 'warn', pending: 9000 }), r('bad', { sev: 'bad', pending: 1 }), r('bad-more', { sev: 'bad', pending: 50 }),
+  ]
+  const rank = usualOrder(list)
+  assert.deepEqual(inOrder(list, rank).map((x) => x.name), ['bad-more', 'bad', 'warn', 'catching', 'busier', 'busy', 'quiet'])
+  // It was taken once: a queue that now needs you stays where it is.
+  const later = list.map((x) => (x.name === 'quiet' ? { ...x, sev: 'bad' } : x))
+  assert.equal(inOrder(later, rank).at(-1).name, 'quiet')
+})
+
+test('what each namespace stores, the most first', () => {
+  const r = (ns, stored) => ({ ns, stored })
+  assert.deepEqual(storedBy([r('a', 5), r('b', 10), r('a', 6), r('', null), r('c', null)]), [
+    { ns: 'a', queues: 2, bytes: 11 },
+    { ns: 'b', queues: 1, bytes: 10 },
+    { ns: 'c', queues: 1, bytes: null },
+    { ns: '', queues: 1, bytes: null },
+  ])
+})
+
+test('a queue keeps every message when no rule ever deletes one', () => {
+  const keeps = (options, more = {}) => keepsEverything({ name: 'x', options, ...more })
+  assert.equal(keeps({ retentionEnabled: false, retentionSeconds: 3600 }), true, 'the switch is off')
+  assert.equal(keeps({ retentionEnabled: true, retentionSeconds: 0, completedRetentionSeconds: 0 }), true, 'on, with no time set')
+  assert.equal(keeps({ retentionEnabled: true, completedRetentionSeconds: 60 }), false)
+  assert.equal(keeps({ retentionEnabled: true, retentionSeconds: 60 }), false)
+  assert.equal(keeps({ retentionEnabled: false, maxWaitTimeSeconds: 60 }), false, 'age eviction needs no switch')
+  assert.equal(keepsEverything({ name: 'x' }), false, 'its options are not known')
+  assert.equal(keeps({ retentionEnabled: false }, { route: { from: [{ queue: 'orders' }] } }), false, 'a reading queue keeps what its sources keep')
+})
+
+test('the queues listed, added up: sums, the oldest, each group once', () => {
   const r = (o) => ({ pending: 0, dead: 0, partitions: 1, lag: null, inHour: 0, ackHour: 0, groupsKnown: true, groupNames: [], spark: null, ...o })
   const t = namespaceTotals([
     r({ pending: 5, dead: 2, partitions: 8, lag: 30, inHour: 3600, ackHour: 1800, groupNames: ['billing', 'audit'], spark: [1, 2, 3] }),
@@ -161,32 +190,31 @@ test('a namespace row adds up its queues: sums, the oldest, each group once', ()
   assert.deepEqual([none.pending, none.inHour, none.dead, none.partitions, none.groups, none.lag, none.spark], [null, null, null, null, null, null, null])
   assert.deepEqual(sumSparks([[1], null, [2, 3, 4]]), [2, 3, 5])
   assert.equal(sumSparks([null, []]), null)
-  // Every namespace carries its row, over the queues it shows.
-  const all = namespaceGroups(rows)
-  const tf = all.find((x) => x.ns === 'traceflow')
-  assert.equal(tf.totals.pending, tf.rows.reduce((s, x) => s + (x.feedOnly ? 0 : x.pending || 0), 0))
-  assert.equal(tf.totals.partitions, tf.rows.reduce((s, x) => s + (x.partitions || 0), 0))
 })
 
-test('a header click freezes the order: the numbers move, the rows do not', () => {
+test('a click on a column freezes the order: the numbers move, the rows do not', () => {
   assert.deepEqual(nextSort(null, 'waiting'), { key: 'waiting', dir: 'desc' })
   assert.deepEqual(nextSort({ key: 'waiting', dir: 'desc' }, 'waiting'), { key: 'waiting', dir: 'asc' })
   assert.equal(nextSort({ key: 'waiting', dir: 'asc' }, 'waiting'), null)
   assert.deepEqual(nextSort({ key: 'waiting', dir: 'asc' }, 'dead'), { key: 'dead', dir: 'desc' })
+  // Names start from A.
+  assert.deepEqual(nextSort(null, 'name'), { key: 'name', dir: 'asc' })
+  assert.deepEqual(nextSort({ key: 'name', dir: 'asc' }, 'name'), { key: 'name', dir: 'desc' })
+  assert.equal(nextSort({ key: 'name', dir: 'desc' }, 'name'), null)
 
+  const of = (list, rank) => inOrder(list.filter((x) => x.ns === 'traceflow'), rank).map((r) => r.name)
   const rank = snapshotOrder(rows, { key: 'waiting', dir: 'desc' })
-  const before = namespaceGroups(rows, { rank }).find((x) => x.ns === 'traceflow').rows.map((r) => r.name)
-  assert.deepEqual(before, ['tf.events', 'tf.traces'])
+  assert.deepEqual(of(rows, rank), ['tf.events', 'tf.traces'])
   // A refresh: tf.traces now holds far more. Same rank, same order.
   const later = rows.map((r) => (r.name === 'tf.traces' ? { ...r, pending: 99_999 } : r))
-  const after = namespaceGroups(later, { rank }).find((x) => x.ns === 'traceflow').rows.map((r) => r.name)
-  assert.deepEqual(after, before)
+  assert.deepEqual(of(later, rank), ['tf.events', 'tf.traces'])
   // A queue the snapshot never saw goes after the ones it did.
   const added = [...later, { ...row('tf.events'), name: 'tf.aaa' }]
-  assert.deepEqual(namespaceGroups(added, { rank }).find((x) => x.ns === 'traceflow').rows.map((r) => r.name), ['tf.events', 'tf.traces', 'tf.aaa'])
+  assert.deepEqual(of(added, rank), ['tf.events', 'tf.traces', 'tf.aaa'])
   // Unknown values go last, whichever the direction.
   const byIn = snapshotOrder(rows, { key: 'in', dir: 'asc' })
   assert.equal(byIn.get('queen-alerts.probe') > byIn.get('channel.metric_sample'), true)
+  assert.deepEqual([...snapshotOrder(rows, { key: 'name', dir: 'desc' }).keys()].slice(0, 2), ['tf.traces', 'tf.events'])
   assert.equal(snapshotOrder(rows, { key: 'nope', dir: 'asc' }), null)
 })
 

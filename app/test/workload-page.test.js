@@ -8,10 +8,11 @@ import assert from 'node:assert/strict'
 
 import { enrichRows, trimOpenBucket } from '../src/composables/useWorkload.js'
 import {
-  bytes, compact, compareWindow, compareWords, countsModel, delta, findingsOf, fmt, groupsModel, inOrder,
-  mapModel, marksOf, parts, pct, rankRows, rate, readCall, readParams, rowName, scopeName, scopeOf, span,
-  stableKeys, tableRows, trimHeadBucket, verdictOf, wait, windowWords, workCharts,
+  bytes, compact, compareWindow, compareWords, countsModel, delta, findingsOf, fmt,
+  groupsModel, inOrder, mapModel, marksOf, parts, pct, rankRows, readCall, readParams,
+  rowName, scopeOf, stableKeys, tableRows, trimHeadBucket, wait, windowWords,
 } from '../src/console/workload/workloadViews.js'
+import { span } from '../src/console/words.js'
 import {
   baselineModel, bucketWords, bytesModel, costModel, deadModel, deeperNotes, livenessModel, livenessSum,
   retentionModel, weekModel,
@@ -80,9 +81,6 @@ test('numbers in words: en-US integers, shares that never round to 100% while on
   assert.equal(bytes(240), '240 B')
   assert.equal(compact(8650), '8.7k')
   assert.equal(compact(395569), '396k')
-  assert.equal(rate(4.88), '4.88')
-  assert.equal(rate(0.03), '0.03')
-  assert.equal(rate(1234.4), '1,234')
   assert.equal(span(38), '38 s')
   assert.equal(span(125 * 60), '2 h 5 min')
   assert.equal(wait(541), '541 ms')
@@ -110,14 +108,12 @@ test('the scope: a pick is groupBy=queue with the namespace (or task) as a filte
 
   const none = scopeOf('task', '')
   assert.deepEqual(readParams(none, iso2), { ...iso2, groupBy: 'queue', task: '' })
-  assert.equal(scopeName(none), 'No task')
   assert.notEqual(none.sig, scopeOf('task', null).sig)
 
   // grouped by queue, the list still names namespaces: a pick narrows by namespace
   const q = scopeOf('queue', 'smartpms')
   assert.equal(q.listBy, 'namespace')
   assert.deepEqual(readParams(q, iso2), { ...iso2, groupBy: 'queue', namespace: 'smartpms' })
-  assert.equal(scopeName(scopeOf('queue', null)), 'All queues')
   assert.equal(scopeOf('bogus', null).by, 'namespace')
 
   // All queues beside a list of tasks: every queue a row, the list stays on tasks
@@ -202,9 +198,11 @@ test('what needs you: the console\'s one ack rule, a minute\'s wait for a pop, a
   const rows = nsRows()
   const keys = stableKeys(null, rows, 'x').keys
   const { needs, notes } = findingsOf(rows, keys, { inThe: 'in the last hour' })
-  assert.deepEqual(needs.map((f) => [f.key, f.kind, f.tone]), [['channel', 'acks', 'red'], ['channel', 'slow', 'amber']])
+  assert.deepEqual(needs.map((f) => [f.key, f.kind, f.tone]), [['channel', 'acks', 'red']])
   assert.equal(needs[0].text, '`channel`: 2,157 of 3,761 acks failed in the last hour.')
-  assert.equal(needs[1].text, 'A message on `channel` waited 2 min for a pop.')
+  // a long wait for a pop is worth a look, not a need: a note, and no mark
+  const slow = notes.filter((n) => n.kind === 'slow')
+  assert.deepEqual(slow.map((n) => [n.key, n.tone || '', n.text]), [['channel', '', 'A message on `channel` waited 2 min for a pop.']])
   // pmsintool: 7 of 31 acks failed, under the floor: nothing, as on the Overview
   assert.ok(!needs.some((f) => f.key === 'pmsintool'))
   assert.equal(marksOf(needs).get('channel'), 'red')
@@ -253,54 +251,7 @@ test('what needs you: no reader and a group behind need the consumer groups, jud
   assert.ok(!off.some((f) => f.kind === 'behind' || f.kind === 'noReader'))
 })
 
-test('the verdict: one finding said whole, several counted, none says who works; the scope is named', () => {
-  const rows = nsRows()
-  const keys = stableKeys(null, rows, 'x').keys
-  const scope = scopeOf('namespace', null)
-  const { needs } = findingsOf(rows, keys, {})
-  const many = verdictOf({ loaded: true, needs, rows, keys, scope })
-  assert.deepEqual([many.tone, many.badge, many.text, many.list.length], ['red', 'Failing', '2 things need you.', 2])
-  const one = verdictOf({ loaded: true, needs: needs.slice(1), rows, keys, scope })
-  assert.deepEqual([one.tone, one.badge, one.list.length], ['amber', 'Slow pops', 0])
-  assert.equal(one.sub, 'On average a message waited 2.1 s.')
-  const fine = verdictOf({ loaded: true, needs: [], rows, keys, scope })
-  assert.equal(fine.text, 'Nothing is stuck. The busiest are `traceflow` and `channel`.')
-  const quiet = verdictOf({ loaded: true, needs: [], rows: [rows[3]], keys, scope: scopeOf('namespace', ''), inThe: 'in the last hour' })
-  assert.equal(quiet.text, 'Nothing was pushed or read in the queues without a namespace in the last hour.')
-  assert.equal(verdictOf({ loaded: true, needs: needs.concat(needs), rows, keys, scope: scopeOf('task', 'core') }).text, '4 things need you in `core`.')
-  assert.equal(verdictOf({ loaded: false, error: 'HTTP 503' }).text, 'The broker did not answer: HTTP 503.')
-  assert.equal(verdictOf({ loaded: false }).loading, true)
-})
-
 // ---- the charts, the table, the map -----------------------------------------------------------------
-
-test('work over time: a second, gaps drawn as 0, the busiest few and the rest as one, the compared window moved over this one', () => {
-  const p = trimHeadBucket(nsPayload())
-  const rows = nsRows(p)
-  const keys = stableKeys(null, rows, 'm', (r) => r.window.popMessages).keys
-  const prevP = trimHeadBucket(nsPayload())
-  const m = workCharts(rows, keys, {
-    buckets: p.buckets, bucketMinutes: 1, measure: 'pop', scopeLabel: 'All namespaces', compareLabel: 'the hour before', limit: 2,
-    prev: { rows: nsRows(prevP), buckets: prevP.buckets.map((b) => iso(Date.parse(b) - 60 * MIN)), shift: 60 * MIN },
-  })
-  assert.equal(m.series[0].label, 'All namespaces')
-  assert.deepEqual(m.series[0].points[0], [T0 + MIN + 30_000, 240 / 60])
-  assert.equal(m.series[1].label, 'The hour before')
-  assert.equal(m.series[1].dashed, true)
-  assert.deepEqual(m.series[1].points.map((x) => x[0]), m.series[0].points.map((x) => x[0]), 'moved over this window')
-  assert.deepEqual(m.small.map((s) => s.label), ['traceflow', 'channel', 'pmsintool'], 'one left over is named, not "1 others"')
-  assert.equal(m.small[2].points[0][1], 0, 'a minute without a row is 0')
-  assert.equal(m.quiet, 2)
-  assert.equal(m.peak, 283 / 60)
-  const five = workCharts(rows, keys, { buckets: p.buckets, bucketMinutes: 1, measure: 'pop', limit: 1 })
-  assert.equal(five.small[1].label, '2 others')
-  assert.deepEqual(five.small[1].names, ['channel', 'pmsintool'])
-  const gone = workCharts(rows, keys, { buckets: p.buckets, measure: 'pop', compareLabel: 'the same time last week', prev: { rows: [], buckets: [], shift: 1 } })
-  assert.equal(gone.series.length, 1)
-  assert.equal(gone.prevNote, 'Nothing was recorded the same time last week, so it is not drawn.')
-  const parked = workCharts(rows, keys, { buckets: p.buckets, measure: 'parked' })
-  assert.equal(parked.measure.rate, false)
-})
 
 test('the table: every cell of every tab, in the kept order, coloured only where a rule says so', () => {
   const p = nsPayload()

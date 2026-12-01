@@ -3,10 +3,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 
-import {
-  deeperFindings, efficiency, enrichRows, findings, flowSeries, heatCells, lagBudget,
-  rollupFromQueueOps, sameHourBaseline, severity, weeklyProfile,
-} from '../src/composables/useWorkload.js'
+import { efficiency, enrichRows, lagBudget, rollupFromQueueOps, sameHourBaseline, severity, weeklyProfile } from '../src/composables/useWorkload.js'
 import { THRESHOLDS } from '../src/composables/useSeverity.js'
 
 const fixture = (name) =>
@@ -68,16 +65,6 @@ test('the no-consumer-group rule fires for smartads, and is suspended without th
   assert.ok(smartads.now.pendingWithoutGroup > 0)
   assert.equal(smartads.sev, 'bad')
 
-  const f = findings(rows, 'namespace', 'last 1h')
-  const hit = f.find((x) => x.key === 'smartads' && x.text.includes('no consumer group'))
-  assert.ok(hit, 'expected a finding about pending messages with no consumer group')
-  assert.equal(hit.sev, 'bad')
-  assert.match(hit.text, /pending messages on queues with no consumer group$/)
-
-  // Consumer groups unavailable: the rule cannot tell "no group" from
-  // "we could not read the groups", so it must not fire.
-  const blind = findings(rows, 'namespace', 'last 1h', { hasGroups: false })
-  assert.equal(blind.filter((x) => x.text.includes('no consumer group')).length, 0)
 })
 
 test('severity precedence: the worst rule wins, quiet rows are not alarming', () => {
@@ -103,17 +90,6 @@ test('severity precedence: the worst rule wins, quiet rows are not alarming', ()
   assert.equal(severity(w({ acks: 20, ackOk: 0.4 })), 'bad')
 })
 
-test('findings come back worst first', () => {
-  const rows = enrichRows(NS, groupsByQueue(), queueMeta(), 'namespace')
-  const f = findings(rows, 'namespace', 'last 1h')
-  assert.ok(f.length > 0)
-  const rank = { bad: 3, warn: 2, ok: 1, ice: 0.5, mute: 0 }
-  for (let i = 1; i < f.length; i++) {
-    assert.ok(rank[f[i - 1].sev] >= rank[f[i].sev], `finding ${i} outranks the one before it`)
-  }
-  assert.equal(f[0].sev, 'bad')
-})
-
 test("a group is judged by the lag lines of its own queue, on every level", () => {
   const groups = new Map([
     ['batch', [{ name: 'g', queueName: 'batch', maxTimeLag: 400, partitionsWithLag: 1, members: 1, state: 'Lagging' }]],
@@ -135,7 +111,6 @@ test("a group is judged by the lag lines of its own queue, on every level", () =
   const ns = enrichRows(payload(['ns']), groups, meta, 'namespace', linesFor)
   assert.equal(ns[0].oldest, 400)
   assert.equal(ns[0].sev, 'warn')
-  assert.deepEqual(findings(ns, 'namespace', 'last 1h', { linesFor }).map((f) => [f.sev, f.text]), [['warn', 'g on live is 1m 30s behind']])
 })
 
 test('messages with no consumer group are not an alarm where no reader is expected', () => {
@@ -152,7 +127,6 @@ test('messages with no consumer group are not an alarm where no reader is expect
   assert.equal(enrichRows(payload(['ns']), groups, meta, 'namespace', flagged('archive'))[0].sev, 'bad')
   const all = enrichRows(payload(['ns']), groups, meta, 'namespace', flagged('archive', 'spool'))
   assert.equal(all[0].sev, 'ok')
-  assert.deepEqual(findings(all, 'namespace', 'last 1h', { linesFor: flagged('archive', 'spool') }), [])
   // With no settings at all the rule is what it was.
   assert.equal(enrichRows(payload(['ns']), groups, meta, 'namespace')[0].sev, 'bad')
 })
@@ -188,10 +162,6 @@ test('an inactive Kafka group is a group of its row and none of its lag', () => 
       ['restart', 400, 'bad', 1, 0, 1, 'bad'],
     ],
   )
-  assert.deepEqual(findings(rows, 'queue', 'last 1h').map((f) => f.text), [
-    'away on restart is 6m 40s behind',
-    'native on orders is 1m 30s behind',
-  ])
   // A namespace row holding both queues: the oldest message is the live group's.
   const ns = enrichRows(payload(['ns']), groups, meta, 'namespace')
   assert.deepEqual([ns[0].oldest, ns[0].groupsN, ns[0].groupsInactive], [90, 3, 2])
@@ -216,7 +186,6 @@ test("a Kafka topic's messages are not pending with no consumer group", () => {
   assert.deepEqual(enrichRows(payload(['topic', 'spool']), new Map(), meta, 'queue').map((r) => r.sev), ['ok', 'bad'])
   // A namespace of Kafka topics only is let off; one with a native queue too is not.
   assert.deepEqual(enrichRows(payload(['k', 'mixed']), new Map(), meta, 'namespace').map((r) => r.sev), ['ok', 'bad'])
-  assert.deepEqual(findings(enrichRows(payload(['k']), new Map(), meta, 'namespace'), 'namespace', 'last 1h'), [])
 })
 
 test("a queue a feed stream reads has no messages pending with no consumer group", () => {
@@ -231,43 +200,6 @@ test("a queue a feed stream reads has no messages pending with no consumer group
   const payload = (keys) => ({ tenant: { window: w }, rows: keys.map((key) => ({ key, queues: 2, window: { ...w }, now: { ...n }, series: {} })) })
   assert.deepEqual(enrichRows(payload(['feed-0', 'spool']), new Map(), meta, 'queue').map((r) => r.sev), ['ok', 'bad'])
   assert.deepEqual(enrichRows(payload(['f', 'mixed']), new Map(), meta, 'namespace').map((r) => r.sev), ['ok', 'bad'])
-})
-
-test('flowSeries: at most five series, Other last, gaps preserved', () => {
-  const rows = enrichRows(Q, groupsByQueue(), queueMeta(), 'queue')
-  assert.ok(rows.length > 5, 'the queue fixture should have more than five rows')
-  const s = flowSeries(rows, Q.buckets, 'pop')
-  assert.equal(s.length, 5)
-  assert.match(s[4].label, /^Other \(\d+\)$/)
-  assert.equal(s[4].key, null)
-  for (const one of s) assert.equal(one.data.length, Q.buckets.length)
-  // A bucket where every folded row is null must stay null, not become 0.
-  const rest = [...rows].sort((a, b) => b.window.popMessages - a.window.popMessages).slice(4)
-  for (let i = 0; i < Q.buckets.length; i++) {
-    if (rest.every((r) => r.series.pop[i] === null)) assert.equal(s[4].data[i], null)
-  }
-  // The top four are the four biggest by deliveries, in order.
-  const top = [...rows].sort((a, b) => b.window.popMessages - a.window.popMessages).slice(0, 4)
-  assert.deepEqual(s.slice(0, 4).map((x) => x.label), top.map((r) => r.name))
-})
-
-test('heatCells: sqrt scale, 100% on the busiest cell, null stays null', () => {
-  const rows = enrichRows(NS, groupsByQueue(), queueMeta(), 'namespace')
-  const heat = heatCells(rows)
-  assert.equal(heat.rows.length, rows.length)
-  let sawMax = false
-  for (const r of heat.rows) {
-    assert.equal(r.values.length, NS.buckets.length)
-    for (let i = 0; i < r.values.length; i++) {
-      const c = r.values[i]
-      if (c.value === null) { assert.equal(c.percent, null); continue }
-      assert.ok(c.percent >= 0 && c.percent <= 100)
-      if (c.value === heat.max && heat.max > 0) { assert.equal(c.percent, 100); sawMax = true }
-      // sqrt, not linear: a cell at a quarter of the max reads at half ink.
-      assert.equal(c.percent, heat.max ? Math.round(Math.sqrt(c.value / heat.max) * 100) : 0)
-    }
-  }
-  assert.ok(sawMax, 'the busiest cell should be in the grid')
 })
 
 test('lagBudget counts only buckets that actually delivered', () => {
@@ -379,42 +311,6 @@ test('efficiency: every ratio is null when its denominator is zero', () => {
   assert.ok(one, 'at least one queue should have a consumer group')
 })
 
-test('deeperFindings: the two collector rules are consolidated into one line each', () => {
-  const eff = efficiency(Q24)
-  const f = deeperFindings({ efficiency: eff })
-  const fed = f.filter((x) => x.text.includes('/transaction'))
-  assert.equal(fed.length, 1, 'transaction-fed queues must be ONE finding')
-  const n = eff.filter((e) => e.push === 0 && e.trx > 0 && e.pop >= 1000).length
-  assert.ok(n > 1, 'the fixture should carry several transaction-fed queues')
-  assert.match(fed[0].text, new RegExp(`^${n} queues are fed through /transaction`))
-
-  const elsewhere = f.filter((x) => x.text.includes('acked by the counters'))
-  assert.ok(elsewhere.length <= 1, 'acked-elsewhere must be at most ONE finding')
-
-  const rank = { bad: 3, warn: 2, ok: 1, ice: 0.5, mute: 0 }
-  for (let i = 1; i < f.length; i++) assert.ok(rank[f[i - 1].sev] >= rank[f[i].sev])
-})
-
-test('deeperFindings: a missing endpoint contributes no rule, not a clean bill', () => {
-  // Nothing loaded at all: no findings, and in particular no "0 evicted".
-  assert.deepEqual(deeperFindings({}), [])
-  const f = deeperFindings({
-    retention: [{ key: 'q.a', eviction: 12, retention: 3 }],
-    dlq: [{ queue: 'q.b', rowsNow: 400, sample: 200, avgBytes: 250_000, signatures: [{ text: 'boom <id>', n: 180, share: 0.9 }] }],
-    baseline: { rows: [{ key: '*', ratio: 9 }, { key: 'ns', ratio: 3.2, current: 320, mean: 100, min: 80, max: 120, days: 6 }] },
-    partitions: [{ queue: 'q.a', partitions: 100, live24h: 10, created24h: 40 }],
-  })
-  assert.equal(f.filter((x) => x.text.includes('evicted')).length, 1)
-  assert.equal(f.filter((x) => x.text.includes('mostly one error')).length, 1)
-  assert.equal(f.filter((x) => x.text.startsWith('Dead-letter rows of up to')).length, 1)
-  // The tenant row is not a namespace: it must not produce a "3× its usual" line.
-  const ratio = f.filter((x) => x.text.includes('its usual deliveries'))
-  assert.equal(ratio.length, 1)
-  assert.match(ratio[0].text, /^ns: 3.2×/)
-  assert.equal(f[f.length - 1].sev, 'mute')
-  assert.match(f[f.length - 1].text, /^10 of 100 partitions were touched/)
-})
-
 // ---------------------------------------------------------------------------
 // The client-side fallback: the same payload, rolled up from queue-ops
 // ---------------------------------------------------------------------------
@@ -497,14 +393,10 @@ test('rollupFromQueueOps: groupBy=queue carries namespace/task, filters narrow t
   assert.equal(rows[0].share, 30 / 70)
   assert.equal(rows[0].acks, 30)
   assert.equal(rows[0].ackOk, 28 / 30)
-  assert.equal(heatCells(rows).max, 20)
   assert.deepEqual(lagBudget(p.rows[0]), { buckets: 2, under10s: 2, from10to60: 0, over60s: 0 })
 })
 
 import { comparisonRange, totalSeries, windowDeltas } from '../src/composables/useWorkload.js'
-import {
-  CATEGORY_SLOTS, categorySlot, entitySlots, heldSlot, resetCategorySlots, splitBySlot,
-} from '../src/composables/useCategoryColors.js'
 
 test('comparisonRange: previous = same length before; yesterday / lastWeek = same clock window', () => {
   const from = new Date('2026-09-09T09:00:00Z')
@@ -539,57 +431,6 @@ test('totalSeries: sums per bucket and keeps a bucket null only when every row i
   ]
   assert.deepEqual(totalSeries(rows, [0, 1, 2], 'pop'), [1, null, 7])
   assert.deepEqual(totalSeries(rows, [0, 1, 2], 'push'), [null, null, null])
-})
-
-test('categorySlot: first sight assigns in order, per kind, grey past the palette, reset forgets', () => {
-  resetCategorySlots('t')
-  assert.equal(categorySlot('t', 'smartchat'), 0)
-  assert.equal(categorySlot('t', 'channel'), 1)
-  assert.equal(categorySlot('t', 'smartchat'), 0, 'a refresh keeps the colour')
-  for (let i = 2; i < CATEGORY_SLOTS; i++) categorySlot('t', `k${i}`)
-  assert.equal(categorySlot('t', 'sixth'), null)
-  assert.equal(categorySlot('u', 'sixth'), 0, 'another kind starts over')
-  resetCategorySlots('t')
-  assert.equal(categorySlot('t', 'channel'), 0)
-})
-
-test('entitySlots: the busy ones take the hues in rank order, an idle one takes none, a filter repaints nobody', () => {
-  resetCategorySlots('ns')
-  const ranked = (keys, idle = []) => keys.map((key) => ({ key, active: !idle.includes(key) }))
-  // First sight: busiest first; the idle one is grey and holds no slot.
-  const first = entitySlots('ns', ranked(['traceflow', 'channel', 'smartchat', 'quiet'], ['quiet']))
-  assert.deepEqual([...first.values()], [0, 1, 2, null])
-  assert.equal(heldSlot('ns', 'quiet'), null, 'an idle entity does not burn a slot')
-  // Another window drops two and reorders: the survivors keep their hues.
-  const narrow = entitySlots('ns', ranked(['smartchat', 'traceflow']))
-  assert.equal(narrow.get('smartchat'), 2)
-  assert.equal(narrow.get('traceflow'), 0)
-  // Idle now, still its hue: a held slot is read, never given away.
-  assert.equal(entitySlots('ns', ranked(['channel'], ['channel'])).get('channel'), 1)
-  // The quiet one wakes up and takes the next free hue; past five, grey.
-  const wide = entitySlots('ns', ranked(['quiet', 'a', 'b', 'c', 'traceflow']))
-  assert.equal(wide.get('quiet'), 3)
-  assert.equal(wide.get('a'), 4)
-  assert.equal(wide.get('b'), null)
-  assert.equal(wide.get('traceflow'), 0)
-  resetCategorySlots('ns')
-})
-
-test('splitBySlot: hued in slot order whatever the row order, the rest apart', () => {
-  const slot = new Map([['c', 2], ['a', 0], ['x', null], ['b', 1]])
-  const { hued, rest } = splitBySlot(['x', 'c', 'y', 'b', 'a'], (k) => slot.get(k))
-  assert.deepEqual(hued, ['a', 'b', 'c'])
-  assert.deepEqual(rest, ['x', 'y'], 'null and unknown both fold into Other, in their order')
-})
-
-test('resetCategorySlots without a kind forgets every kind (another cluster)', () => {
-  categorySlot('k1', 'a')
-  categorySlot('k2', 'b')
-  resetCategorySlots()
-  assert.equal(heldSlot('k1', 'a'), null)
-  assert.equal(heldSlot('k2', 'b'), null)
-  assert.equal(categorySlot('k2', 'c'), 0)
-  resetCategorySlots()
 })
 
 import { trimOpenBucket } from '../src/composables/useWorkload.js'
@@ -650,10 +491,6 @@ test('a topic only Kafka clients read is read: share, severity and order count i
   assert.equal(topic.window.avgLagMs, null)
   assert.equal(topic.sev, 'ok')
   assert.equal(native.kafkaOnly, false)
-  // The four biggest by reads lead the flow chart, and a fetch is its own metric.
-  const flow = flowSeries(enrichRows(kafkaPayload(), new Map(), new Map(), 'queue'), kafkaPayload().buckets, 'fetch')
-  assert.deepEqual(flow.map((s) => s.key), ['topic', 'native'])
-  assert.deepEqual(flow[0].data, [1500, 1400])
 })
 
 test('a broker that does not count fetches reads as 0, never as NaN', () => {
@@ -667,8 +504,6 @@ test('a broker that does not count fetches reads as 0, never as NaN', () => {
   for (const g of [legacy.tenant, ...legacy.rows]) { delete g.window.fetchMessages; delete g.series.fetch }
   const before = enrichRows(NS, groupsByQueue(), queueMeta(), 'namespace').map((r) => r.share)
   assert.deepEqual(enrichRows(legacy, groupsByQueue(), queueMeta(), 'namespace').map((r) => r.share), before)
-  assert.ok(flowSeries(enrichRows(legacy, new Map(), queueMeta(), 'namespace'), legacy.buckets, 'fetch')
-    .every((s) => s.data.every((v) => v === null)))
 })
 
 test('efficiency: a Kafka topic fans out by its fetches, and is ordered by reads', () => {

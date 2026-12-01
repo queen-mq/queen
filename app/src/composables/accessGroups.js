@@ -1,11 +1,7 @@
-// The sub sidebars of the Access pages (Members, API keys, Users): the groups
-// each list falls into, with counts, and the filter a pick applies. Plain
-// functions over the payloads the pages already read — proxy/src/console.rs
-// list_members ({ user_id, email, role, granted_at }) and list_keys ({ id,
-// name, scopes, created_at, last_used_at, revoked_at }), proxy/src/operator.rs
-// list_users ({ cell, tenants, clusters, users[].roles[] }) — so the counts
-// in the column and the rows on the page come from one rule. Pure:
-// test/access-groups.test.js.
+// The roles and scopes there are (proxy/src/console.rs), and the users of the
+// cell by tenant and role, with counts (proxy/src/operator.rs list_users:
+// { cell, tenants, clusters, users[].roles[] }). One rule makes the groups and
+// the rows, so they agree. Pure: test/access-groups.test.js.
 
 const list = value => (Array.isArray(value) ? value : [])
 
@@ -20,9 +16,6 @@ export const ROLES = Object.freeze([
   { name: 'viewer', can: 'Read only' },
 ])
 export const ROLE_ORDER = ROLES.map(r => r.name)
-
-/** What a role may do, in one short line; '' for a role this file does not know. */
-export const roleCan = role => ROLES.find(r => r.name === role)?.can || ''
 
 // proxy/src/console.rs VALID_SCOPES, in the order a key's scopes are listed.
 export const SCOPES = Object.freeze([
@@ -49,70 +42,6 @@ const byRole = (a, b) => roleRank(a) - roleRank(b) || String(a).localeCompare(St
 
 /** A role as a row says it: "admin" -> "Admins". */
 export const roleLabel = role => (role ? `${role[0].toUpperCase()}${role.slice(1)}s` : '')
-
-// ---------------------------------------------------------------------------
-// Members: one role per member on the acting cluster.
-// ---------------------------------------------------------------------------
-
-/** The roles the members really have, most privileged first, each with its
- * count. A picked role nobody has any more stays, at 0, so the column still
- * shows why the list is empty. */
-export function memberGroups(members, picked = '') {
-  const rows = list(members)
-  const counts = new Map()
-  for (const m of rows) if (m?.role) counts.set(m.role, (counts.get(m.role) || 0) + 1)
-  if (picked && !counts.has(picked)) counts.set(picked, 0)
-  return {
-    all: rows.length,
-    roles: [...counts.keys()].sort(byRole).map(role => ({ role, count: counts.get(role) })),
-  }
-}
-
-export function filterMembers(members, role = '') {
-  const rows = list(members)
-  return role ? rows.filter(m => m?.role === role) : rows
-}
-
-/** The page's title for a pick: "All members", "Admins". */
-export const memberPickTitle = role => (role ? roleLabel(role) : 'All members')
-
-// ---------------------------------------------------------------------------
-// API keys: list_keys answers revoked_at and nothing about expiry, so a key
-// is active or revoked — there is no "expired" to show.
-// ---------------------------------------------------------------------------
-
-export const KEY_STATES = [
-  { state: 'active', name: 'Active' },
-  { state: 'revoked', name: 'Revoked' },
-]
-
-export const keyState = key => (key?.revoked_at ? 'revoked' : 'active')
-
-/** A state from the address, or '' (all keys) for anything else. */
-export const pickKeyState = raw => (KEY_STATES.some(s => s.state === raw) ? raw : '')
-
-export function keyGroups(keys) {
-  const rows = list(keys)
-  return {
-    all: rows.length,
-    states: KEY_STATES.map(({ state, name }) => {
-      const mine = rows.filter(k => keyState(k) === state)
-      return { state, name, count: mine.length, neverUsed: mine.filter(k => !k?.last_used_at).length }
-    }),
-  }
-}
-
-export function filterKeys(keys, state = '') {
-  const rows = list(keys)
-  const pick = pickKeyState(state)
-  return pick ? rows.filter(k => keyState(k) === pick) : rows
-}
-
-/** The page's title for a pick: "All keys", "Active keys", "Revoked keys". */
-export function keyPickTitle(state) {
-  const pick = KEY_STATES.find(s => s.state === pickKeyState(state))
-  return pick ? `${pick.name} keys` : 'All keys'
-}
 
 // ---------------------------------------------------------------------------
 // Users (operator, whole cell): one tenant per user; roles are per cluster,
@@ -144,15 +73,7 @@ export function filterUsers(users, { search = '', tenant = '', role = '' } = {})
     (!role || userHasRole(u, role)))
 }
 
-/** The page's title for a pick: a tenant's slug, "Admins", "No access", "All users". */
-export function userPickTitle({ tenant = '', role = '' } = {}) {
-  if (tenant) return tenant
-  if (role === NO_ACCESS) return 'No access'
-  if (role) return roleLabel(role)
-  return 'All users'
-}
-
-/** The column's rows: tenants (by slug) and roles held on the cell. The rows
+/** The groups: tenants (by slug) and roles held on the cell. The rows
  * come from the whole list, so they stay put while the search narrows; the
  * counts follow the search. One pick at a time, so each count is what a
  * click on that row shows. */

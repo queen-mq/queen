@@ -1,14 +1,14 @@
-// Settings, in the new console: a fixed list of four pages (?view=) and, for
-// the Alerts page, the lines this console judges by.
+// Settings: its four tabs (?view=) and, for Alerts, the lines this console
+// judges by.
 //
 // Alerts reads ONE document, every 30 s (the app's ticker):
 //   GET /api/v1/kv/queen.console/settings   { found, value, version, updatedAt }
 // and saves it whole with a compare-and-set on the version it read:
 //   PUT /api/v1/kv/queen.console/settings   { value, forever: true, expect }
-// exactly as stores/settingsStore.js does, but quiet (the page says what went
-// wrong in its own toast), and then asks the store to read it again so every
-// page judges by the new lines. The draft is what was typed and nothing else
-// (console/settings/alertLines.js), so a page switch keeps it and a save by
+// exactly as stores/settingsStore.js does, but quiet (the dialog says what
+// went wrong), and then asks the store to read it again so every page judges
+// by the new lines. The draft is what was typed and nothing else
+// (console/settings/alertLines.js), so another tab keeps it and a save by
 // somebody else moves only the fields nobody touched.
 import { computed, reactive, ref, shallowRef, watch } from 'vue'
 import { kv as kvApi } from '@/api'
@@ -29,8 +29,8 @@ import {
 } from './settings/alertLines'
 
 export const VIEWS = Object.freeze([
-  { id: 'access', label: 'Access' },
   { id: 'alerts', label: 'Alerts' },
+  { id: 'access', label: 'Access' },
   { id: 'users', label: 'Users and tenants', cell: true },
   { id: 'audit', label: 'Audit log' },
 ])
@@ -93,7 +93,7 @@ export function useAlertLines(where) {
   // Another cluster is another document: what was typed belonged to the old one.
   watch(id.epoch, () => { discard(); doc.value = null; state.value = 'unread'; error.value = null; read() })
 
-  const raw = computed(() => doc.value?.value ?? null)
+  const raw = computed(() => doc.value?.value ?? null) // the saved value
   const r = computed(() => readDraft(raw.value, draft))
   const changed = computed(() => new Set(r.value.rows.map((x) => `${x.scope}\u0000${x.key}`)))
   const isChanged = (scope, key) => changed.value.has(`${scope}\u0000${key}`)
@@ -185,7 +185,6 @@ export function useAlertLines(where) {
   }
   function keep(queue, key) { forget(queue, key) }
 
-  const typedAnything = computed(() => Object.keys(draft.tenant).length > 0 || Object.keys(draft.queues).length > 0)
   const count = computed(() => r.value.rows.length)
   const bad = computed(() => r.value.bad)
   const note = computed(() => {
@@ -247,14 +246,16 @@ export function useAlertLines(where) {
     }
     return out.sort((a, b) => (a.scope === '' ? -1 : b.scope === '' ? 1 : a.scope.localeCompare(b.scope)))
   })
-  const moves = computed(() => (asking.value
+  const moves = computed(() => (count.value && !bad.value
     ? overviewMoves(qs.queues.value, gs.groups.value, os.ops.value, raw.value, next.value)
     : []))
-  function openSave() { if (count.value && !bad.value && canEdit.value) asking.value = true }
+  const saveError = ref('')
+  function openSave() { if (count.value && !bad.value && canEdit.value) { saveError.value = ''; asking.value = true } }
 
   async function save() {
     if (busy.value || !count.value || bad.value) return
     busy.value = true
+    saveError.value = ''
     const epoch = currentEpoch()
     const n = count.value
     const sent = body.value
@@ -263,18 +264,19 @@ export function useAlertLines(where) {
       if (epoch !== currentEpoch()) return
       const d = res?.data || {}
       if (d.applied === false) {
-        toast('Not saved: somebody saved first', 'The page now shows what they saved. What you typed is still in its fields; check it and save again.', 'red')
+        // What they saved is read now; the list of changes is against it.
+        await read()
+        saveError.value = 'Somebody saved these lines first. The page now has what they saved, and your own changes are still here. Look at them, then save again.'
       } else {
         doc.value = { value: sent.value, version: Number(d.version) || doc.value?.version || 0, updatedAt: new Date().toISOString() }
         discard()
-        toast(`Saved ${n === 1 ? 'one change' : `${n} changes`} on ${where.value}`,
-          `The broker answered ${res?.status || 200}${d.version ? `, version ${d.version}` : ''}. Every page judges by these from its next read, within a minute.`)
+        asking.value = false
+        toast(`Saved ${n === 1 ? 'one change' : `${n} changes`}`, 'Every page goes by these lines within a minute.')
+        await read()
       }
-      asking.value = false
-      await read()
       ss.fetchSettings?.({ force: true })?.catch?.(() => {})
     } catch (e) {
-      toast('Not saved', describeApiError(e), 'red')
+      if (epoch === currentEpoch()) saveError.value = describeApiError(e)
     } finally {
       busy.value = false
     }
@@ -284,8 +286,9 @@ export function useAlertLines(where) {
     doc, state, verdict, error, draft, canEdit, read,
     groups, blocks, queueChoices,
     setTenant, setQueue, tidy, remove, keep, discard,
-    typedAnything, count, bad, note,
+    count, bad, note,
     adding, addCheck, addOptions, openAdd, confirmAdd,
-    asking, busy, put, body, diff, moves, openSave, save,
+    asking, busy, put, body, diff, moves, saveError, openSave, save, raw, rows: computed(() => r.value.rows),
+    queueNames: computed(() => r.value.queues.map((q) => q.name)),
   }
 }

@@ -1,6 +1,6 @@
-// The Overview's broker strip: the machine under each node of the cell and the
-// replicated log across them, from the read System's Raft source already makes
-// — GET /api/v1/raft/members, whose members carry `host`
+// The machine under each node of the cell and the replicated log across them
+// (Cluster, the sidebar's numbers), from the read useRaftCluster also uses:
+// GET /api/v1/raft/members, whose members carry `host`
 // (server/src/rsm/facade/real/phase2/admin.rs host_json):
 //
 //   cpuPct, cpuWindowSeconds  the process's CPU over the metrics collector's
@@ -21,9 +21,8 @@
 // the connections open now on each listener (broker, proxy).
 //
 // A member nobody could reach, or a broker older than `host`, has none of it:
-// its readings are null, which the strip says as "—", never as idle. A measure
-// is summed up by its fullest node, the one that runs out first; the meters
-// show every node. Pure, like useRaftCluster: test/broker-status.test.js.
+// its readings are null, which the console says as "–", never as idle. A
+// measure is summed up by its fullest node, the one that runs out first. Pure, like useRaftCluster: test/broker-status.test.js.
 
 import { clusterAlert, clusterView } from './useRaftCluster.js'
 import {
@@ -151,8 +150,8 @@ export function perSecond(v) {
 const byNodeId = (a, b) => (num(a?.nodeId) ?? Infinity) - (num(b?.nodeId) ?? Infinity)
 
 /**
- * GET /api/v1/raft/members → the strip's model, or null when the payload is
- * not one. Nodes are in node-id order, like System's members table.
+ * GET /api/v1/raft/members → the nodes as they are now, or null when the
+ * payload is not one. Nodes are in node-id order, as on the Cluster page.
  */
 export function brokerStatus(payload) {
   const view = clusterView(payload)
@@ -219,41 +218,12 @@ const commitsTitle = (w) =>
   (w.perCommit ? `, ${perSecond(w.perCommit)} commands each` : '') +
   '. One entry is one atomic commit of a batch of commands; every node sees the same.'
 
-/** The band chip's commits a second, or null when no node says it yet. */
+/** The cluster's commits a second, or null when no node says it yet. */
 export function workChip(work) {
   if (!work || work.commits === null) return null
   return { id: 'commits', label: 'Commits', value: `${perSecond(work.commits)}/s`, tone: '', title: `Commits: ${commitsTitle(work)}` }
 }
 
-/**
- * "In this cluster"'s two live rows: the connections open now and the
- * commits a second. None for a broker older than `work`; the commits read
- * "–" until the first interval closes.
- */
-export function workRows(work) {
-  if (!work) return []
-  const rows = []
-  if (work.connections !== null) {
-    const viaProxy = work.byListener.proxy
-    rows.push({
-      id: 'connections',
-      label: 'Connections',
-      value: count(work.connections),
-      sub: viaProxy ? `${count(viaProxy)} via the proxy` : `on ${work.nodes} node${work.nodes === 1 ? '' : 's'}`,
-      title: "Open now, on every node: its port (apps in the cluster and the other nodes) and the proxy's port (clients from outside)",
-      to: '/cluster',
-    })
-  }
-  rows.push({
-    id: 'commits',
-    label: 'Commits',
-    value: perSecond(work.commits),
-    sub: 'a second',
-    title: commitsTitle(work).replace(/^./, (c) => c.toUpperCase()),
-    to: '/cluster',
-  })
-  return rows
-}
 const ms = (v) => (v < 1000 ? `${Math.round(v)} ms` : `${(v / 1000).toFixed(1)} s`)
 
 /**
@@ -280,12 +250,12 @@ export function cellIssues(status) {
   const receiving = live.filter((n) => (n.traffic.snapshot?.received || 0) > 0)
   for (const n of receiving) {
     add(`${n.name}:snapshot`, SEV_WARN, n.name, `${n.name} is being sent a snapshot`,
-      `Receiving the whole store · ${formatRate(n.traffic.snapshot.received)} over the ${window(n)}`)
+      `Receiving the whole store, ${formatRate(n.traffic.snapshot.received)} over the ${window(n)}`)
   }
   if (!receiving.length) {
     for (const n of live.filter((x) => (x.traffic.snapshot?.sent || 0) > 0)) {
       add(`${n.name}:snapshot`, SEV_WARN, n.name, `${n.name} is sending a snapshot`,
-        `Sending the whole store to a member · ${formatRate(n.traffic.snapshot.sent)} over the ${window(n)}`)
+        `Sending the whole store to a member, ${formatRate(n.traffic.snapshot.sent)} over the ${window(n)}`)
     }
   }
 
@@ -302,8 +272,8 @@ export function cellIssues(status) {
     const d = n.disk
     if (d.usedPct !== null) {
       add(`${n.name}:disk`, d.sev, n.name,
-        d.refused ? `${n.name} refuses writes: its disk is full` : `${n.name}'s disk is nearly full`,
-        d.refused ? `Disk ${Math.round(d.usedPct)}% used · writes answer 507` : `Disk ${Math.round(d.usedPct)}% used${d.gate && d.highPct !== null ? ` · stops taking writes at ${d.highPct}%` : ''}`)
+        d.refused ? `${n.name} refuses writes: its disk is full` : `${n.name}’s disk is nearly full`,
+        d.refused ? `Disk ${Math.round(d.usedPct)}% used, and writes answer 507` : `Disk ${Math.round(d.usedPct)}% used${d.gate && d.highPct !== null ? `, and it stops taking writes at ${d.highPct}%` : ''}`)
     }
     if (n.mem.share !== null) add(`${n.name}:memory`, n.mem.sev, n.name, `${n.name} is short of memory`, `Memory ${share(n.mem.share)} of its limit`)
     if (n.cpu.share !== null) add(`${n.name}:cpu`, n.cpu.sev, n.name, `${n.name} is busy`, `CPU ${share(n.cpu.share)} of the cores it may use`)
@@ -316,7 +286,7 @@ const PLURAL = {
   snapshot: (n) => `${n} nodes are moving a snapshot`,
   heartbeat: (n) => `${n} followers stopped answering the leader`,
   lag: (n) => `${n} followers are falling behind the leader`,
-  disk: (n, i) => (/writes answer 507/.test(i.why) ? `${n} nodes refuse writes: their disks are full` : `${n} nodes' disks are nearly full`),
+  disk: (n, i) => (/writes answer 507/.test(i.why) ? `${n} nodes refuse writes: their disks are full` : `${n} nodes’ disks are nearly full`),
   memory: (n) => `${n} nodes are short of memory`,
   cpu: (n) => `${n} nodes are busy`,
 }

@@ -90,17 +90,13 @@ let inflightEpoch = -1
 // ---------------------------------------------------------------------------
 const kvRows = ref(null)
 const kvBytes = ref(null)
-const timerRows = ref(null)
-const timerBytes = ref(null)
 
-/** The four usage fields off a listing root, each null where it was absent. */
+/** The two usage fields off a listing root, each null where it was absent. */
 export const readUsage = (payload) => {
   const root = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : null
   return {
     kvRows: toNum(root?.kvRows),
     kvBytes: toNum(root?.kvBytes),
-    timerRows: toNum(root?.timerRows),
-    timerBytes: toNum(root?.timerBytes),
   }
 }
 
@@ -108,8 +104,6 @@ const applyUsage = (payload) => {
   const usage = readUsage(payload)
   kvRows.value = usage.kvRows
   kvBytes.value = usage.kvBytes
-  timerRows.value = usage.timerRows
-  timerBytes.value = usage.timerBytes
 }
 
 // ---------------------------------------------------------------------------
@@ -175,8 +169,6 @@ const reset = () => {
   // cross-tenant lie the rows are reset to prevent.
   kvRows.value = null
   kvBytes.value = null
-  timerRows.value = null
-  timerBytes.value = null
 }
 
 onClusterChange(reset)
@@ -205,10 +197,6 @@ const tasks = computed(() => {
   return [...set].sort()
 })
 
-const isFresh = computed(() =>
-  listed.value.length > 0 && Date.now() - lastFetched.value < DEFAULT_TTL_MS
-)
-
 /** Last load failed and what is on screen predates it. */
 const isStale = computed(() => error.value !== null && lastFetched.value > 0)
 
@@ -222,17 +210,14 @@ export function useQueuesStore() {
     loading,
     error,
     lastFetched,
-    isFresh,
     isStale,
     queueMeta,
     namespaces,
     tasks,
-    // The tenant's KV / timer footprint from the listing's root — `≈`, and
-    // null when this cell did not report it.
+    // The tenant's KV footprint from the listing's root — `≈`, and null when
+    // this cell did not report it.
     kvRows,
     kvBytes,
-    timerRows,
-    timerBytes,
     fetchQueues,
     invalidate,
     reset,

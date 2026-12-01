@@ -1,7 +1,6 @@
-// The Consumer groups view of the Queues section (console/queues/groupsView.js):
-// each (group, queue) row from the shared stores' answers, what needs you by
-// the app's one rule, how fast what waits drains, the namespaces, the order a
-// header click froze, the line on top, the partitions behind, and the calls
+// Consumer groups (console/queues/groupsView.js): each (group, queue) row from
+// the shared stores' answers, what needs you by the app's one rule, how fast
+// what waits drains, what is listed and in which order, the line on top, the partitions behind, and the calls
 // the actions send. Shapes cut from stage on 2026-10-31: 74 rows of 57 groups
 // over 55 queues, smartpms on 14 queues, channel.opsync_fetch failing every
 // ack, tf.traces read by tf-archiver alone, smartchat.router.outgoing by 10.
@@ -10,9 +9,9 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
 import {
-  addSamples, behindRows, deleteCall, deleteOutcome, groupLabel, groupRows, groupsVerdict, hasNews, keepPlaces,
-  matches, namespaceGroups, nextSort, parseWhen, partitionCall, pickedRow, rateTrend, restartOf, rowKey, sampleTrend,
-  seekCall, seekOutcome, segmentCounts, sendCall, snapshotOrder, statusOf, whenText, QUEUE_MODE,
+  addSamples, behindRows, clearsIn, deleteCall, deleteOutcome, groupLabel, groupRows, groupsVerdict, inOrder, keepPlaces,
+  listed, matches, nextSort, parseWhen, partitionCall, pickedRow, rateTrend, restartOf, rowKey, sampleTrend,
+  seekCall, seekOutcome, sendCall, snapshotOrder, stateCell, stateTitle, stateWords, statusOf, usualOrder, whenText, QUEUE_MODE,
 } from '../src/console/queues/groupsView.js'
 import { opsByQueue, seriesByQueue } from '../src/composables/queueOps.js'
 
@@ -94,7 +93,8 @@ test('what needs you is the one rule: past the lag lines, or reading a queue who
   assert.equal(byKey(rows, QUEUE_MODE, 'smartchat.router.history').state, 'mute')
   assert.equal(byKey(rows, 'kafka-reader', 'loose').need, null)
   assert.equal(byKey(rows, 'kafka-reader', 'loose').state, 'inactive')
-  assert.deepEqual(segmentCounts(rows), { all: 9, needs: 3 })
+  assert.equal(listed(rows, { show: 'needs' }).length, 3)
+  assert.equal(listed(rows).length, 9)
 })
 
 test('a queue failing its acks flags every live reader, and says the count is shared', () => {
@@ -184,33 +184,74 @@ test('statusOf says the verdict and the drain in one cell', () => {
   assert.deepEqual(statusOf({ ...flagged, need: null, tone: '' }), { kind: 'steady', tone: '' })
 })
 
-test('namespaces as the Queues list draws them, the default one last, with what a closed one hides', () => {
+test('a state says little in the list, and how long in its title', () => {
   const rows = build()
-  const ns = namespaceGroups(rows)
-  assert.deepEqual(ns.map((x) => x.ns), ['channel', 'smartchat', 'smartpms', 'traceflow', ''])
-  const channel = ns.find((x) => x.ns === 'channel')
-  assert.deepEqual(channel.counts, { failing: 1, behind: 0 })
-  assert.equal(hasNews(channel), true)
-  assert.equal(hasNews(ns.find((x) => x.ns === 'smartpms')), false)
-  // Inside one: group, then queue; queue mode under q.
-  assert.deepEqual(ns.find((x) => x.ns === 'smartchat').rows.map((r) => r.label), ['email-outbox', 'push-notification-sender', 'queue mode'])
-  // Narrowed, an empty namespace goes; the filter finds groups, queues, namespaces and "queue mode".
-  assert.deepEqual(namespaceGroups(rows, { seg: 'needs' }).map((x) => x.ns), ['channel', 'smartchat', 'traceflow'])
-  assert.deepEqual(namespaceGroups(rows, { find: 'queue mode' }).map((x) => x.rows.length), [1, 1])
-  assert.deepEqual(namespaceGroups(rows, { find: 'smartpms.sync' }).flatMap((x) => x.rows.map((r) => r.queue)), ['smartpms.sync'])
+  const tf = byKey(rows, 'tf-archiver', 'tf.traces')
+  const st = statusOf(tf)
+  assert.equal(stateWords(st), 'Catching up')
+  // 54 waiting, read 3 a minute faster than they come: 18 minutes.
+  assert.equal(clearsIn(st), 'clears in about 18 min')
+  assert.equal(stateTitle(tf, st), 'Clears in about 18 min, at the pace of tf.traces over the last five minutes.')
+  assert.equal(clearsIn({ kind: 'clearing', eta: 12 }), 'clears in under a minute')
+  assert.equal(clearsIn({ kind: 'growing' }), '')
+  // One that keeps up says nothing.
+  assert.equal(stateWords({ kind: 'caught' }), '')
+  assert.equal(stateWords({ kind: 'steady' }), '')
+})
+
+test('the state cell: its words, whether it needs you, and why in its title', () => {
+  const rows = build()
+  const cell = (name, queue, more = {}) => stateCell({ ...byKey(rows, name, queue), ...more })
+  const failing = cell('channel.opsync_fetch.worker', 'channel.opsync_fetch')
+  assert.deepEqual([failing.words, failing.needs], ['Failing', true])
+  assert.match(failing.title, /^2,118 of 2,118 acks failed \(100%\) on channel\.opsync_fetch in the last hour\.$/)
+  // It catches up, within its line: worth a look, and nothing to do.
+  const clearing = cell('tf-archiver', 'tf.traces', { need: null, tone: '' })
+  assert.deepEqual([clearing.words, clearing.needs], ['Catching up', false])
+  // Past its line it needs you also while it catches up: Behind, and the title says when it clears.
+  const late = cell('tf-archiver', 'tf.traces', { need: { reason: 'lag', sev: 'warn', lag: 89 }, tone: 'amber' })
+  assert.deepEqual([late.words, late.needs], ['Behind', true])
+  assert.match(late.title, /^Clears in about 18 min/)
+  // One that keeps up says nothing at all.
+  assert.deepEqual([cell('email-outbox', 'smartchat.router.outgoing').words, cell('email-outbox', 'smartchat.router.outgoing').needs], ['', false])
+  assert.deepEqual(stateCell(null), { words: '', needs: false, title: '' })
+})
+
+test('what is listed: a search and the switch, together', () => {
+  const rows = build()
+  const labels = (o) => listed(rows, o).map((r) => r.label)
+  assert.deepEqual(labels({ show: 'needs' }), ['channel.opsync_fetch.worker', 'tf-archiver', 'push-notification-sender'])
+  assert.deepEqual(labels({ show: 'waiting' }), ['channel.opsync_fetch.worker', 'tf-archiver', 'push-notification-sender', 'smartpms', 'kafka-reader'])
+  // It finds groups, queues, namespaces and "queue mode".
+  assert.equal(labels({ find: 'queue mode' }).length, 2)
+  assert.deepEqual(listed(rows, { find: 'smartpms.sync' }).map((r) => r.queue), ['smartpms.sync'])
+  assert.deepEqual(labels({ find: 'smartchat', show: 'needs' }), ['push-notification-sender'])
   assert.equal(matches(byKey(rows, 'tf-archiver', 'tf.traces'), 'TRACEFLOW'), true)
 })
 
-test('a header click freezes an order; a refresh only updates numbers', () => {
+test('the usual order: what needs you, the worst first, then what waits most', () => {
+  const rows = build()
+  assert.deepEqual(inOrder(rows, usualOrder(rows)).slice(0, 5).map((r) => r.label), [
+    'push-notification-sender', 'channel.opsync_fetch.worker', 'tf-archiver', 'kafka-reader', 'smartpms',
+  ])
+})
+
+test('a click on a column freezes an order; a refresh only updates numbers', () => {
   const rows = build()
   const s = nextSort(null, 'oldest')
   assert.deepEqual(s, { key: 'oldest', dir: 'desc' })
+  assert.deepEqual(nextSort(s, 'oldest'), { key: 'oldest', dir: 'asc' })
+  assert.equal(nextSort({ key: 'oldest', dir: 'asc' }, 'oldest'), null)
+  // Names start from A.
+  assert.deepEqual(nextSort(null, 'group'), { key: 'group', dir: 'asc' })
   const rank = snapshotOrder(rows, s)
-  const smartchat = (rs) => namespaceGroups(rs, { rank }).find((x) => x.ns === 'smartchat').rows.map((r) => r.label)
+  const smartchat = (rs) => inOrder(rs.filter((x) => x.ns === 'smartchat'), rank).map((r) => r.label)
   assert.deepEqual(smartchat(rows), ['push-notification-sender', 'email-outbox', 'queue mode'])
   // email-outbox falls far behind later: it keeps its place until the next click.
   const later = rows.map((r) => (r.name === 'email-outbox' ? { ...r, lag: 9999 } : r))
   assert.deepEqual(smartchat(later), ['push-notification-sender', 'email-outbox', 'queue mode'])
+  // One the order never saw goes last.
+  assert.equal(inOrder([{ ...rows[0], key: 'new', label: 'aaa' }, ...rows], rank).at(-1).label, 'aaa')
   assert.equal(snapshotOrder(rows, { key: 'nope', dir: 'desc' }), null)
 })
 

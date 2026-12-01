@@ -389,7 +389,7 @@ export function stepWords(step, open = {}, held = {}) {
   let detail
   if (step.kind === 'window') {
     label = 'window'
-    detail = [windowWords(step.window), reducerWords(step.reducer)].filter(Boolean).join(' · ')
+    detail = [windowWords(step.window), reducerWords(step.reducer)].filter(Boolean).join(': ')
   } else if (step.kind === 'pattern') {
     label = 'pattern'
     detail = [c.within ? `within ${secs(c.within)}` : null, c.timeout ? 'with a deadline' : null].filter(Boolean).join(', ')

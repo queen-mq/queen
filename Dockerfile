@@ -30,11 +30,10 @@ RUN npm ci
 
 # Copy frontend source
 COPY app/ ./
-COPY shared/ /app/shared/
 
-# Build frontend. vite writes to ../server/webapp/dist relative to the app
-# source root (app/vite.config.js) — the one path both Rust binaries embed —
-# which with this WORKDIR lands at /app/server/webapp/dist.
+# Build frontend. vite writes to ../server/webapp/dist, relative to its config
+# (app/vite.config.js): the one path both Rust binaries embed. With this
+# WORKDIR that is /app/server/webapp/dist.
 RUN npm run build
 
 # Stage 1b: Build the proxy console

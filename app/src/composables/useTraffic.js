@@ -26,7 +26,7 @@ const num = (v) => {
  * (server/src/rsm/replicator/raft/traffic.rs).
  */
 export const RAFT_CHANNELS = [
-  { key: 'replication', label: 'Replication', note: "the leader's appends to its followers" },
+  { key: 'replication', label: 'Replication', note: 'the leader’s appends to its followers' },
   { key: 'forward', label: 'Forwarding', note: 'client commands a follower hands to the leader' },
   { key: 'snapshot', label: 'Snapshots', note: 'a whole store sent to a member too far behind' },
   { key: 'link', label: 'Standby link', note: 'a standby cluster reading this one' },
@@ -49,16 +49,10 @@ export function rateUnit(max) {
   return unit
 }
 
-/** `v` bytes per second in `unit`, two decimals at most; null stays null. */
-export function inUnit(v, unit) {
-  const n = num(v)
-  return n === null ? null : Math.round((n / unit.div) * 100) / 100
-}
-
-/** "0 B/s", "812 B/s", "12.4 KB/s", "3.21 MB/s"; an em dash when unknown. */
+/** "0 B/s", "812 B/s", "12.4 KB/s", "3.21 MB/s"; "–" when not known. */
 export function formatRate(v) {
   const n = num(v)
-  if (n === null) return '—'
+  if (n === null) return '–'
   const unit = rateUnit(n)
   const x = n / unit.div
   const digits = unit.div === 1 || x >= 100 ? 0 : x >= 10 ? 1 : 2
@@ -91,16 +85,4 @@ export function memberTraffic(member) {
     network: t.network ? { received: num(t.network.receivedBytesPerSec), sent: num(t.network.sentBytesPerSec) } : null,
     disk: t.disk ? { read: num(t.disk.readBytesPerSec), written: num(t.disk.writtenBytesPerSec) } : null,
   }
-}
-
-/** The tooltip of a Traffic cell: the window, then each channel that moved anything. */
-export function trafficTitle(traffic) {
-  if (!traffic) return ''
-  const window = traffic.windowSeconds ? `last ${traffic.windowSeconds} s` : 'last interval'
-  const busy = traffic.channels.filter((c) => (c.sent || 0) + (c.received || 0) > 0)
-  if (!busy.length) return `Nothing crossed the Raft port (${window})`
-  return [
-    `Raft port, ${window}:`,
-    ...busy.map((c) => `${c.label}: ${formatRate(c.sent)} sent, ${formatRate(c.received)} received`),
-  ].join('\n')
 }

@@ -1,5 +1,5 @@
 // Pushing a message from the console — the rules a form around
-// `POST /api/v1/push` needs, as pure functions so `app/test/push.test.js` can
+// `POST /api/v1/push` needs, as pure functions so `test/push.test.js` can
 // hold them against the wire instead of a browser holding them by eye.
 //
 // THE HTTP STATUS IS NOT THE OUTCOME. The broker answers 201 with a bare JSON
@@ -61,10 +61,10 @@ const VERDICTS = {
   },
   duplicate: {
     kind: 'warning',
-    title: 'Duplicate — nothing was written',
+    title: 'Duplicate: nothing was written',
     detail:
-      'A message with this transaction id is already inside the queue’s dedup window, ' +
-      'so this push stored nothing. The ids below belong to that existing message, not to a new one.',
+      'A message with this transactionId is already in this partition, inside the queue’s dedup window, ' +
+      'so this push stored nothing. To push a new one, give it another transactionId, or none.',
   },
   error: {
     kind: 'error',
@@ -146,40 +146,12 @@ export function pushVerdict(results) {
 }
 
 /**
- * The statuses where the broker took responsibility for the message, and so
- * the only ones whose ids name anything at all.
- *
- * Exported rather than repeated in the modal because the rule is the point: a
- * message id printed beside “the message is lost” names a message that does
- * not exist, which is the class of lie this form exists to remove.
- */
-export const ACCEPTED_STATUSES = ['queued', 'duplicate']
-
-/** Does this status carry ids worth rendering? */
-export function showsIds(status) {
-  return ACCEPTED_STATUSES.includes(status)
-}
-
-/**
- * The offset to render for a result, or `null` when the broker allocated none.
- *
- * `render_push` OMITS the key rather than sending null whenever no offset
- * exists (an `error` item, and every broker older than the field), so the
- * absent case must not fall through to `0` — position 0 is the head of the
- * partition, which is a claim about where the message landed.
- */
-export function offsetLine(item) {
-  const off = item?.offset
-  return off === null || off === undefined ? null : off
-}
-
-/**
  * Is this stored payload an encryption envelope the broker could not open?
  *
  * `/messages/:pid/:txid` decrypts `{encrypted,iv,authTag}` before answering,
  * but only when a key is configured AND it is the right one
  * (server/src/encryption.rs `decrypt_payload_bytes` returns None otherwise);
- * with no key, the raw envelope is what the drawer receives as `payload`.
+ * with no key, the raw envelope is what a message's detail receives as `payload`.
  * Copying that would push the envelope as a plaintext payload — on an
  * encrypted queue, an envelope that decrypts to an envelope.
  *
@@ -247,10 +219,9 @@ export function parsePayload(text) {
 /**
  * A stored payload as the text to edit and push back.
  *
- * Deliberately NOT the drawer's display formatter (`formatPayload` in
- * Messages.vue), which parses a payload that is itself a JSON string so a
- * double-encoded body reads nicely. That is right for reading and wrong for
- * copying: re-parsing would turn a message whose payload is the STRING
+ * Deliberately NOT a formatter that parses a payload that is itself a JSON
+ * string, so a double-encoded body reads nicely. That is right for reading
+ * and wrong for copying: re-parsing would turn a message whose payload is the STRING
  * `"{\"a\":1}"` into one whose payload is the OBJECT `{a:1}` — a copy that
  * carries something the original never did. Round-tripping through
  * `parsePayload` here returns exactly the JSON VALUE that came off the wire.
@@ -325,7 +296,7 @@ export function filtersForPushedMessage(current, pushed, now) {
 export function describePushRefusal(err) {
   switch (refusalCode(err)) {
     case 'storage_quota_exceeded':
-      return 'Storage quota exceeded on this cluster — pushes stay blocked until retained bytes fall back under the plan’s cap.'
+      return 'Storage quota exceeded on this cluster. Pushes stay blocked until what it keeps is under the plan’s limit again.'
     case 'push_blocked':
       return 'Pushes are blocked on this cluster (billing hold). Nothing was written.'
     case 'cluster_suspended':

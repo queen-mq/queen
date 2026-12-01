@@ -384,6 +384,16 @@
         "cd app && PATH=/Users/alice/.nvm/versions/node/v24.15.0/bin:$PATH QUEEN_DEV_UPSTREAM=http://localhost:6650 exec npx vite --port 4012 --strictPort"
       ],
       "port": 4012
+    },
+    {
+      "name": "queen-console-local",
+      "runtimeExecutable": "/bin/sh",
+      "runtimeArgs": [
+        "-c",
+        "cd app && PATH=/Users/alice/.nvm/versions/node/v24.15.0/bin:$PATH QUEEN_DEV_UPSTREAM=http://localhost:6660 exec npx vite --port 4022 --strictPort"
+      ],
+      "port": 4022,
+      "autoPort": false
     }
   ]
 }

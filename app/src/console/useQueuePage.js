@@ -5,257 +5,229 @@
 //   stores: resources/queues (with each queue's `route`), consumer-groups, workload?groupBy=queue, alert lines
 //   GET /api/v1/analytics/queue-ops?queue=&from&to    its traffic and waiting, the window
 //   GET /api/v1/resources/partitions?queue=&limit=500 the partitions holding the most
+//   GET /api/v1/timers/:queue?limit=50                its timers, the first 50 by key
 //   GET /api/v1/analytics/dlq-signatures?queue=       why its dead letters failed (when it has some)
 //   GET /api/v1/resources/queues/:queue               its route's ages and catch-up (when it takes part in one)
-// The tabs read their own lists (messages, dead letters, timers, options).
+// The tabs read their own lists (messages, dead letters, options).
 import { computed, ref, shallowRef, watch } from 'vue'
-import { queues as queuesApi, system } from '@/api'
+import { queues as queuesApi, system, timers as timersApi } from '@/api'
 import { describeApiError } from '@/api/errors'
-import { readSinceRefresh, useAutoRefresh } from '@/composables/useRefresh'
-import { queueAttention, groupAttention } from '@/composables/useAttention'
-import { rollupQueueOps } from '@/composables/overviewViews'
-import { trimIncompleteBuckets } from '@/composables/useApi'
+import { groupAttention, queueAttention } from '@/composables/useAttention'
+import { gatedVerdict } from '@/composables/useGatedVerdict'
 import { acksText } from '@/composables/queueOps'
+import { readSinceRefresh, useAutoRefresh } from '@/composables/useRefresh'
 import { SEV_BAD, SEV_WARN } from '@/composables/useSeverity'
 import { currentEpoch } from '@/stores/identity'
-import { useQueuesStore } from '@/stores/queuesStore'
 import { useGroupsStore } from '@/stores/groupsStore'
+import { useJudged } from '@/stores/judged'
 import { useQueueOpsStore } from '@/stores/queueOpsStore'
+import { useQueuesStore } from '@/stores/queuesStore'
 import { useSettingsStore } from '@/stores/settingsStore'
-import { rate, span } from './useOverview'
-import { liveMean, perSecond, windowMean } from './words'
-import { feedQueueState } from './streams/feedStreams'
+import { plural, whole } from '@/ui/numbers'
+import { spreadOver } from './alertFact.js'
 import { holdLines, readByLine, readsLine, routeOf } from './queues/routeView'
+import { timerRows } from './state/stateViews'
+import { feedQueueState } from './streams/feedStreams'
+import { trafficCharts } from './trafficCharts.js'
+import { clock, nowMs } from './useWindow'
+import { perSecond, rate, span } from './words.js'
 
 export const QUEUE_MODE = '__QUEUE_MODE__'
-export const fmt = (n) => (n == null || !Number.isFinite(Number(n)) ? '–' : Math.round(Number(n)).toLocaleString('en-US'))
+export const TIMERS = 50
+const PARTITIONS = 500
 export const tone = (sev) => (sev === SEV_BAD ? 'red' : sev === SEV_WARN ? 'amber' : '')
-export const groupLabel = (name) => (name === QUEUE_MODE ? 'queue mode' : name)
-
+const capital = (s) => (s ? s[0].toUpperCase() + s.slice(1) : s)
 
 export function useQueuePage(name, win) {
   const qs = useQueuesStore()
   const gs = useGroupsStore()
   const os = useQueueOpsStore()
   const ss = useSettingsStore()
-  const linesFor = (q) => (typeof ss.linesFor === 'function' ? ss.linesFor(q) : undefined)
+  const linesFor = (q) => ss.linesFor(q)
 
   const ops = shallowRef(null)
   const opsKey = ref('')
+  const opsError = ref('')
   const parts = shallowRef(null)
+  const partsError = ref('')
+  const timers = shallowRef(null)       // { rows, more }
+  const timersOff = ref(null)           // 'absent' | 'gated' | 'paused': none here, or not for now
+  const timersError = ref('')
   const sig = shallowRef(null)
   const sigAt = ref(0)
   // Its own read, for a queue in a route: the list's `route` without the ages
   // of its readers and holders and a catch-up's progress, which only one
   // queue's read pays for.
   const detail = shallowRef(null)
-  const loading = ref(true)
-  const failed = ref(null)
   const missing = ref(false)
 
   const row = computed(() => (qs.queues.value || []).find((q) => q.name === name.value) || null)
   const groups = computed(() => (gs.groups.value || []).filter((g) => g.queueName === name.value))
+  const groupsKnown = computed(() => gs.groups.value != null)
   const hour = computed(() => os.ops.value?.get(name.value) || null)
   const minutes = computed(() => os.series.value?.get(name.value) || null)
   // Read by feed streams and by no consumer group: what it holds waits for nobody.
   const feedOnly = computed(() => groups.value.length === 0 && Array.isArray(row.value?.feedReaders) && row.value.feedReaders.length > 0)
-  const issue = computed(() => {
-    if (!row.value || gs.groups.value == null) return null
-    return queueAttention([row.value], gs.groups.value, linesFor, os.ops.value)[0] || null
-  })
+  const known = useJudged().judged
+  const judged = computed(() => !!row.value && known.value)
+  const issue = computed(() => (judged.value ? queueAttention([row.value], gs.groups.value, linesFor, os.ops.value)[0] || null : null))
+  const winKey = () => `${name.value}|${win.value.custom ? `${win.value.from}-${win.value.to}` : win.value.id}`
 
-  async function refresh() {
+  async function readTimers(q, epoch) {
+    if (timersOff.value && timersOff.value !== 'paused') return
+    try {
+      const r = await timersApi.list(q, { limit: TIMERS }, { quiet: true, probe: true })
+      if (epoch !== currentEpoch() || q !== name.value) return
+      const read = timerRows([{ queue: q, rows: r.data?.rows || [], truncated: r.data?.truncated === true }])
+      timers.value = { rows: read.rows, more: read.more }
+      timersError.value = ''
+      timersOff.value = null
+    } catch (e) {
+      if (epoch !== currentEpoch() || q !== name.value) return
+      const v = gatedVerdict(e)
+      timersOff.value = v === 'transient' ? null : v
+      if (v === 'transient' || v === 'paused') timersError.value = describeApiError(e)
+    }
+  }
+
+  async function refresh(force = false) {
     const epoch = currentEpoch()
     const q = name.value
     const w = win.value
-    loading.value = true
-    const key = `${q}|${w.custom ? `${w.from}-${w.to}` : w.id}`
-    const jobs = [
-      qs.fetchQueues({ ttlMs: 25_000 }),
-      gs.fetchGroups(),
+    const key = winKey()
+    const mine = () => epoch === currentEpoch() && q === name.value
+    const fresh = force === true ? { force: true } : { ttlMs: 25_000 }
+    await Promise.allSettled([
+      qs.fetchQueues(fresh),
+      gs.fetchGroups(fresh),
       os.fetchOps(),
-      ss.fetchSettings?.(),
-      (!ops.value || opsKey.value !== key || !w.custom)
+      ss.fetchSettings(),
+      !ops.value || opsKey.value !== key || !w.custom
         ? system.getQueueOps({ queue: q, from: w.iso.from, to: w.iso.to }, { quiet: true }).then((r) => {
-          if (epoch !== currentEpoch() || q !== name.value) return
-          ops.value = r.data; opsKey.value = key
-        })
+          if (!mine() || key !== winKey()) return
+          ops.value = r.data
+          opsKey.value = key
+          opsError.value = ''
+        }, (e) => { if (mine() && key === winKey()) opsError.value = describeApiError(e) })
         : null,
-      queuesApi.partitions({ queue: q, limit: 500 }, { quiet: true, probe: true }).then((r) => {
-        if (epoch === currentEpoch() && q === name.value) parts.value = r.data
-      }),
-    ]
-    const done = await Promise.allSettled(jobs)
-    if (epoch !== currentEpoch() || q !== name.value) return
-    const bad = done.find((d) => d.status === 'rejected')
-    failed.value = bad ? describeApiError(bad.reason) : null
+      queuesApi.partitions({ queue: q, limit: PARTITIONS }, { quiet: true, probe: true }).then(
+        (r) => { if (mine()) { parts.value = r.data; partsError.value = '' } },
+        (e) => { if (mine()) partsError.value = describeApiError(e) },
+      ),
+      readTimers(q, epoch),
+    ])
+    if (!mine()) return
     if (row.value?.route) {
-      queuesApi.get(q, { quiet: true, probe: true })
-        .then((r) => { if (epoch === currentEpoch() && q === name.value) detail.value = r.data })
-        .catch(() => {})
+      queuesApi.get(q, { quiet: true, probe: true }).then((r) => { if (mine()) detail.value = r.data }).catch(() => {})
     } else detail.value = null
     // Not in the listing: ask for it by name, so a deleted or mistyped queue says so.
-    if (!row.value && qs.queues.value?.length) {
-      try { await queuesApi.get(q, { quiet: true, probe: true }); missing.value = false } catch (e) { missing.value = e?.status === 404 || e?.response?.status === 404 || /404|not found/i.test(String(e?.message)) }
+    if (!row.value && qs.lastFetched.value) {
+      try {
+        await queuesApi.get(q, { quiet: true, probe: true })
+        if (mine()) missing.value = false
+      } catch (e) {
+        if (mine()) missing.value = e?.status === 404
+      }
     } else missing.value = false
     // The causes of its dead letters, at most once a minute.
     if ((row.value?.messages?.deadLetter || 0) > 0 && (Date.now() - sigAt.value > 60_000 || !readSinceRefresh(sigAt.value))) {
       sigAt.value = Date.now()
-      system.getDlqSignatures({ queue: q }, { quiet: true, probe: true }).then((r) => { if (q === name.value) sig.value = r.data }).catch(() => {})
+      system.getDlqSignatures({ queue: q }, { quiet: true, probe: true }).then((r) => { if (mine()) sig.value = r.data }).catch(() => {})
     }
-    loading.value = false
   }
-  useAutoRefresh(refresh)
+  useAutoRefresh(() => refresh())
   refresh()
-  watch(name, () => { ops.value = null; parts.value = null; sig.value = null; sigAt.value = 0; detail.value = null; refresh() })
-  watch(() => (win.value.custom ? `${win.value.from}-${win.value.to}` : win.value.id), () => refresh())
+  watch(() => winKey(), () => refresh())
 
-  // ---- the window: what arrived, what was acked, what waited ----
-  const traffic = computed(() => {
-    const d = ops.value
-    const bm = d?.bucketMinutes || 1
-    const lo = win.value.from - 1000
-    const hi = win.value.to + 1000
-    const inside = (b) => { const t = Date.parse(b); return t >= lo && t + bm * 60_000 <= hi }
-    const rows = d ? trimIncompleteBuckets(rollupQueueOps(d.series, new Set([name.value])), { bucketMinutes: bm }).filter((r) => inside(r.bucket)) : []
-    const mid = (b) => Date.parse(b) + (bm * 60_000) / 2
-    const inPts = rows.map((r) => [mid(r.bucket), r.pushPerSecond])
-    const ackPts = rows.map((r) => [mid(r.bucket), r.ackSuccess / (bm * 60)])
-    const failPts = rows.map((r) => [mid(r.bucket), r.ackFailed / (bm * 60)])
-    const anyFail = failPts.some((p) => p[1] > 0)
-    const backlog = (d?.backlog || []).filter((b) => inside(b.bucket)).map((b) => [mid(b.bucket), b.pending == null ? null : Number(b.pending)])
-    // "In a second": on a live window the rate now (the last five minutes,
-    // words.liveMean); on a past one the window's mean (words.windowMean).
-    // Both count the buckets with nothing as 0.
-    const avg = (pts) => (win.value.live
-      ? liveMean(pts, { bucketMs: bm * 60_000 })
-      : windowMean(pts, { from: win.value.from, to: win.value.to, bucketMs: bm * 60_000 }))
-    const series = [
-      { id: 'in', label: 'In', ink: 'in', area: true, points: inPts },
-      { id: 'acked', label: 'Acked', ink: 'out', points: ackPts },
-    ]
-    if (anyFail) series.push({ id: 'failed', label: 'Failed', ink: 'out', dashed: true, points: failPts })
-    const legend = [
-      { id: 'in', label: 'In a second', ink: 'var(--ink-in)', value: rate(avg(inPts)) },
-      { id: 'acked', label: 'Acked', ink: 'var(--ink-out)', value: rate(avg(ackPts)) },
-    ]
-    if (anyFail) legend.push({ id: 'failed', label: 'Failed', ink: 'var(--ink-out)', dashed: true, value: rate(avg(failPts)) })
-    const lastWait = backlog.length ? backlog[backlog.length - 1][1] : null
-    return {
-      series, legend,
-      waiting: [{ id: 'waiting', label: 'Waiting', ink: 'in', points: backlog }],
-      waitingNow: lastWait,
-      ready: d != null,
-    }
-  })
+  // ---- its charts ----
+  const pendingNow = computed(() => row.value?.messages?.pending ?? null)
+  const charts = computed(() => trafficCharts(opsKey.value === winKey() ? ops.value : null, win.value, { pendingNow: pendingNow.value }))
+  const chartsLoading = computed(() => opsKey.value !== winKey() && !opsError.value)
+  const chartsError = computed(() => (opsKey.value !== winKey() ? opsError.value : ''))
 
-  // ---- the verdict, in one line ----
+  // ---- is it all right ----
+  const inS = computed(() => perSecond(minutes.value?.push))
+  const outS = computed(() => perSecond(minutes.value?.pop))
   const worstGroup = computed(() => {
     const live = groups.value.filter((g) => groupAttention(g, linesFor) !== 'mute')
     return [...live].sort((a, b) => (b.maxTimeLag || 0) - (a.maxTimeLag || 0))[0] || null
   })
+  /** { word, needs, text, feed? }: the header's word, and the sentence under the tabs. */
   const verdict = computed(() => {
     const r = row.value
-    if (!r) return null
+    if (!r || !judged.value) return null
     const pending = r.messages?.pending || 0
     const i = issue.value
-    const inS = perSecond(minutes.value?.push)
-    const outS = perSecond(minutes.value?.pop)
-    if (i?.reason === 'acks') {
-      return { tone: tone(i.sev), badge: 'Failing', text: `${acksText(i.ops)} in the last hour.` }
-    }
+    if (i?.reason === 'acks') return { needs: true, word: 'Failing', text: `${capital(acksText(i.ops))} in the last hour.` }
     if (i?.reason === 'lag') {
       const g = worstGroup.value
-      const growing = inS != null && outS != null && outS < inS
-      return {
-        tone: tone(i.sev), badge: growing ? 'Not draining' : 'Behind',
-        text: `${g ? groupLabel(g.name) : 'A group'} is ${span(i.lag)} behind, with ${fmt(pending)} waiting.`,
-      }
+      const growing = inS.value != null && outS.value != null && outS.value < inS.value
+      return { needs: true, word: growing ? 'Not draining' : 'Behind', text: `${!g ? 'A group' : g.name === QUEUE_MODE ? 'Queue mode' : g.name} is ${span(i.lag)} behind, with ${whole(pending)} waiting.` }
     }
     if (i?.reason === 'noReader') {
-      if (i.unread) return { tone: 'amber', badge: 'No reader', text: `${fmt(i.unread)} waiting on partitions that no group or reader takes.` }
-      return { tone: 'amber', badge: 'No reader', text: `${fmt(pending)} waiting, and no consumer group reads it.` }
+      return { needs: true, word: 'No reader', text: i.unread ? `${whole(i.unread)} waiting on partitions that no group or reader takes.` : `${whole(pending)} waiting, and no consumer group reads it.` }
     }
     // Read by feed streams and no consumer group: nothing is acked, nothing waits.
     const feed = groups.value.length === 0 ? feedQueueState(r.feedReaders, pending) : null
-    if (feed) return { tone: feed.tone, badge: feed.word, text: feed.title, feed: r.feedReaders }
-    if (pending > 0 && inS != null && outS != null && outS > inS) {
-      const eta = pending / (outS - inS)
-      return { tone: '', badge: 'Draining', text: `${fmt(pending)} waiting, ${eta < 60 ? 'clears in under a minute' : `clears in about ${span(eta)}`}.` }
+    if (feed) return { needs: !!feed.tone, word: feed.word, text: feed.title, feed: r.feedReaders }
+    if (pending > 0 && inS.value != null && outS.value != null && outS.value > inS.value) {
+      const eta = pending / (outS.value - inS.value)
+      if (eta >= 10) return { word: 'Catching up', text: `${whole(pending)} waiting. At this pace it clears in ${eta < 60 ? 'under a minute' : `about ${span(eta)}`}.` }
     }
     const h = hour.value
-    if (!h || (!h.pushMessages && !h.popMessages)) return { tone: '', badge: 'Quiet', text: 'Nothing arrived or left in the last hour.' }
-    return { tone: '', badge: 'Flowing', text: 'Every group keeps up.' }
-  })
-  const caughtUp = computed(() => {
-    const i = issue.value
-    const named = groups.value.filter((g) => (g.totalLag || 0) === 0 && groupAttention(g, linesFor) !== 'mute')
-    if (!i || !named.length || named.length === groups.value.length) return ''
-    const names = named.slice(0, 3).map((g) => groupLabel(g.name))
-    const more = named.length > 3 ? ` and ${named.length - 3} more` : ''
-    return `${names.join(', ')}${more} ${named.length === 1 ? 'is' : 'are'} caught up.`
+    if (!h || (!h.pushMessages && !h.popMessages)) return { word: 'Quiet', text: 'Nothing arrived or left in the last hour.' }
+    return { word: 'Flowing', text: 'Every group keeps up.' }
   })
 
-  // ---- why it needs you ----
+  // ---- why it needs you: its sentence, and what stands under it ----
+  const pace = computed(() => {
+    const i = inS.value
+    const o = outS.value
+    if (i == null || o == null) return ''
+    if (o < i) return `${rate(i)} a second arrive and it takes ${rate(o)}, so the pile grows. `
+    if (o > i) return `It takes ${rate(o - i)} a second more than arrive. `
+    return ''
+  })
   const why = computed(() => {
     const i = issue.value
     if (!i) return null
     const r = row.value || {}
     if (i.reason === 'acks') {
       const s = sig.value
-      const newest = s?.newest ? Date.parse(s.newest) : null
-      const still = newest && Date.now() - newest < 10 * 60_000
+      const newest = Date.parse(s?.newest) || null
+      const dead = r.messages?.deadLetter ?? s?.rowsNow ?? 0
+      const still = newest && nowMs.value - newest < 600_000
+      const last = !newest ? '' : still ? ` The last one failed ${nowMs.value - newest < 5000 ? 'just now' : `${span((nowMs.value - newest) / 1000)} ago`}, so a replay now would fail the same way.` : ` The last one failed at ${clock(newest)}.`
       return {
-        kind: 'acks', tone: tone(i.sev),
-        title: 'Its acks are failing',
-        causes: (s?.signatures || []).slice(0, 4).map((c) => ({ text: c.text, n: c.n, share: c.share })),
-        sample: s?.sample || null,
-        dead: r.messages?.deadLetter ?? s?.rowsNow ?? null,
-        line: newest
-          ? (still
-            ? `Still happening: the last one failed ${Date.now() - newest < 5000 ? 'just now' : `${span((Date.now() - newest) / 1000)} ago`}, so a replay now would fail the same way.`
-            : `The last one failed at ${new Date(newest).toLocaleTimeString()}.`)
-          : '',
-        groups: s?.groups || [],
+        kind: 'acks',
+        causes: (s?.signatures || []).map((c) => ({ text: String(c.text ?? ''), n: Number(c.n) || 0, share: Number(c.share) || 0 })),
+        line: dead ? `It has ${plural(dead, 'dead letter')}.${last}` : 'A failed ack is tried again until the retry limit, then it is a dead letter.',
       }
     }
     if (i.reason === 'lag') {
       const list = parts.value?.partitions || []
       const pending = r.messages?.pending || list.reduce((s, p) => s + (p.pending || 0), 0)
       const total = r.partitions || parts.value?.walked || list.length
-      const top = list.slice(0, 3)
-      const topSum = top.reduce((s, p) => s + (p.pending || 0), 0)
-      const share = pending ? Math.min(1, topSum / pending) : 0
-      const stuck = share >= 0.6 && total >= 5
-      return {
-        kind: 'lag', tone: tone(i.sev),
-        title: `${worstGroup.value ? groupLabel(worstGroup.value.name) : 'A group'} is behind`,
-        share, topCount: top.length, topSum, total, othersSum: Math.max(0, pending - topSum),
-        line: stuck
-          ? `${top.length} of ${fmt(total)} partitions hold ${Math.round(share * 100)}% of what waits. Those entities are stuck on their oldest message: more workers will not help.`
-          : `What waits is spread over ${fmt(total)} partitions: more workers, or faster ones, would help.`,
-        rows: list.slice(0, 5),
-      }
+      const top = list.slice(0, 3).reduce((s, p) => s + (p.pending || 0), 0)
+      const share = pending ? Math.min(1, top / pending) : 0
+      const line = !parts.value && !partsError.value ? null : !list.length ? ''
+        : share >= 0.6 && total >= 5
+          ? `${Math.min(3, list.length)} of ${whole(total)} partitions hold ${top < pending ? Math.min(99, Math.round(share * 100)) : 100}% of what waits. Those are stuck on their oldest message: more workers will not help.`
+          : `What waits is spread over ${spreadOver(list, PARTITIONS)}: more workers, or faster ones, would help.`
+      return { kind: 'lag', group: worstGroup.value?.name || '', line: line === null ? null : `${pace.value}${line}`.trim() }
     }
     if (i.reason === 'feedDown') {
       const names = (i.readers || []).map((x) => x.name)
-      return {
-        kind: 'feedDown', tone: 'amber', title: names.length === 1 ? `Its feed stream ${names[0]} does not run` : 'Its feed streams do not run',
-        line: `${names.length === 1 ? 'A feed stream reads this queue' : `${names.length} feed streams read this queue`} without a consumer group, and nothing runs ${names.length === 1 ? 'it' : 'them'} now: start ${names.length === 1 ? 'it' : 'them'} again. The Streams page says why ${names.length === 1 ? 'it' : 'they'} stopped.`,
-        streams: names,
-      }
-    }
-    if (i.unread) {
-      return {
-        kind: 'noReader', tone: 'amber', title: 'Nobody reads part of it',
-        line: 'Its readers and filtered groups leave some partitions out, and no group of its own reads them. Add a group or a reader for them, or say in its alert lines that nobody reads it.',
-      }
+      const one = names.length === 1
+      return { kind: 'feedDown', streams: names, line: `${one ? 'A feed stream reads' : `${names.length} feed streams read`} it without a consumer group, and nothing runs ${one ? 'it' : 'them'} now. Start ${one ? 'it' : 'them'} again: its page says why it stopped.` }
     }
     return {
-      kind: 'noReader', tone: 'amber', title: 'Nobody reads it',
-      line: i.deadOnly
-        ? 'Queue mode has a cursor here, but it has never consumed. Start its workers, or say in its alert lines that nobody reads it.'
-        : 'No consumer group reads this queue. Start its workers, or say in its alert lines that nobody reads it.',
+      kind: 'noReader',
+      line: i.unread
+        ? 'Its readers and filtered groups leave some partitions out, and no group of its own reads them. Add a reader for them, or say in its alert lines that nobody reads it.'
+        : i.deadOnly
+          ? 'It has been read without a group before, but nothing was ever consumed. Start its workers, or say in its alert lines that nobody reads it.'
+          : 'Start its workers, or say in its alert lines that nobody reads it.',
     }
   })
 
@@ -270,28 +242,17 @@ export function useQueuePage(name, win) {
       readByLine(r, { queue: name.value, queues: qs.queues.value || [], groups: gs.groups.value || [], unread: row.value?.messages?.unread }),
     ].filter(Boolean)
   })
-  // The holders that hold back its retention: amber, each with its oldest unconsumed message's age.
-  const holds = computed(() => holdLines(route.value, { queue: name.value, options: row.value?.options }))
-
-  const facts = computed(() => {
-    const r = row.value
-    if (!r) return []
-    const o = r.options || {}
-    const out = []
-    if (r.namespace) out.push(r.namespace)
-    out.push(`${fmt(r.partitions)} partition${r.partitions === 1 ? '' : 's'}`)
-    const named = groups.value.filter((g) => g.name !== QUEUE_MODE).length
-    if (named) out.push(`${named} group${named === 1 ? '' : 's'}`)
-    else if (groups.value.length) out.push('queue mode')
-    if (o.leaseTime != null) out.push(`lease ${o.leaseTime} s`)
-    if (r.kafkaTopic) out.push('Kafka topic')
-    const fr = Array.isArray(r.feedReaders) ? r.feedReaders : []
-    if (fr.length) out.push(fr.length === 1 ? `read by feed stream ${fr[0].name}` : `read by ${fr.length} feed streams`)
-    return out
-  })
+  // The holders that hold back its retention, each with the age of its oldest unconsumed message.
+  const holds = computed(() => holdLines(route.value, { queue: name.value, options: row.value?.options, now: nowMs.value }))
 
   return {
-    row, groups, hour, minutes, issue, verdict, caughtUp, why, facts, traffic, parts, sig, feedOnly,
-    route, routeLines, holds, loading, failed, missing, refresh, linesFor,
+    row, groups, groupsKnown, hour, minutes, judged, issue, verdict, why, feedOnly,
+    charts, chartsLoading, chartsError, pendingNow,
+    parts, partsError, sig, timers, timersOff, timersError,
+    readTimers: () => readTimers(name.value, currentEpoch()),
+    retryTimers: () => { timersOff.value = null; return readTimers(name.value, currentEpoch()) },
+    route, routeLines, holds, missing, refresh, linesFor,
+    error: computed(() => (qs.error.value && !qs.queues.value?.length ? describeApiError(qs.error.value) : '')),
+    groupsError: computed(() => (gs.error.value && !groupsKnown.value ? describeApiError(gs.error.value) : '')),
   }
 }

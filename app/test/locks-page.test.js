@@ -1,22 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
-import {
-  LOCKS_NAMESPACE,
-  describeLocksEnd,
-  formatAgo,
-  formatExpiresIn,
-  formatHeldFor,
-  formatSpan,
-  guardOf,
-  lifetimeSeconds,
-  locksListBody,
-  permitOf,
-  permitsOf,
-  releaseBody,
-  releaseCommand,
-  splitPermitKey,
-} from '../src/composables/useLocks.js'
+import { LOCKS_NAMESPACE, locksListBody, permitOf, permitsOf, splitPermitKey } from '../src/composables/useLocks.js'
 
 // The Locks page's pure half. A permit is a KV row (server/src/locks.rs), so
 // everything here is how a row of the console's KV listing reads as one, and
@@ -33,7 +18,6 @@ const row = (over = {}) => ({
   expired: false,
   ...over,
 })
-const NOW = Date.parse('2026-10-08T09:35:30.871Z')
 
 // ---------------------------------------------------------------------------
 // The request body
@@ -99,8 +83,6 @@ test('a renewed permit keeps the acquire in its value', () => {
   const p = permitOf(row({ value: { owner: 'cron-7', since: '2026-10-08T03:21:07.5+00:00' } }))
   assert.equal(p.since, '2026-10-08T03:21:07.5+00:00')
   assert.equal(p.renewedAt, '2026-10-08T09:35:22.87144+00:00')
-  assert.equal(formatHeldFor(p.since, NOW), '6h 14m')
-  assert.equal(formatAgo(p.renewedAt, NOW), '8s ago')
 })
 
 test('a permit without an owner is held all the same', () => {
@@ -118,9 +100,6 @@ test('a row somebody wrote by hand is listed as a row, not as a lock', () => {
   const noOwner = permitOf(row({ value: 'written by hand' }))
   assert.equal(noOwner.foreign, true)
   assert.equal(noOwner.owner, null)
-  // And the locks route cannot address either of them.
-  assert.equal(releaseBody(noSlot), null)
-  assert.equal(releaseBody(noOwner), null)
 })
 
 test('a page tells a semaphore by what it can see of it', () => {
@@ -138,81 +117,4 @@ test('a page tells a semaphore by what it can see of it', () => {
   ])
   assert.deepEqual(permitsOf(null), [])
   assert.deepEqual(permitsOf([null, {}, { key: 7 }]), [])
-})
-
-// ---------------------------------------------------------------------------
-// Time, against the load instant
-// ---------------------------------------------------------------------------
-
-test('a span has two units at most, the larger first', () => {
-  assert.equal(formatSpan(0), '0s')
-  assert.equal(formatSpan(47_000), '47s')
-  assert.equal(formatSpan(60_000), '1m')
-  assert.equal(formatSpan(725_000), '12m 5s')
-  assert.equal(formatSpan(2 * 3_600_000 + 14 * 60_000 + 9_000), '2h 14m')
-  assert.equal(formatSpan(3 * 86_400_000 + 4 * 3_600_000), '3d 4h')
-  assert.equal(formatSpan(2 * 86_400_000), '2d')
-  assert.equal(formatSpan(-1), '—')
-  assert.equal(formatSpan(NaN), '—')
-})
-
-test('every relative cell is rendered against the instant it is given', () => {
-  const p = permitOf(row())
-  assert.equal(formatHeldFor(p.since, NOW), '8s')
-  assert.equal(formatAgo(p.renewedAt, NOW), '8s ago')
-  assert.equal(formatExpiresIn(p.expiresAt, NOW), 'in 1m 52s')
-  // A clock a little behind the broker's must not print a negative span.
-  assert.equal(formatHeldFor(p.since, NOW - 60_000), '0s')
-  assert.equal(formatAgo(p.renewedAt, NOW - 60_000), 'just now')
-  assert.equal(formatExpiresIn(p.expiresAt, NOW + 600_000), 'now')
-  for (const bad of [null, undefined, '', 'not a time']) {
-    assert.equal(formatHeldFor(bad, NOW), '—')
-    assert.equal(formatAgo(bad, NOW), '—')
-    assert.equal(formatExpiresIn(bad, NOW), '—')
-  }
-})
-
-test('the lifetime is the distance from the last write to its expiry', () => {
-  assert.equal(lifetimeSeconds(permitOf(row())), 120)
-  assert.equal(lifetimeSeconds(permitOf(row({ expiresAt: null }))), null)
-  assert.equal(lifetimeSeconds(null), null)
-})
-
-// ---------------------------------------------------------------------------
-// The machine behind a row
-// ---------------------------------------------------------------------------
-
-test('the guard is the check of the permit’s row at its token', () => {
-  assert.deepEqual(guardOf(permitOf(row())), {
-    op: 'check', ns: 'queen-locks', key: 'daily-report#0', expect: 210, required: true,
-  })
-  assert.equal(guardOf(permitOf(row({ version: undefined }))), null)
-})
-
-test('the release names the lease period on screen, and the slot of a semaphore', () => {
-  // The token is the one the page read: a holder that renewed since answers
-  // `lost` and keeps its lock.
-  assert.deepEqual(releaseBody(permitOf(row())), {
-    operations: [{ op: 'release', name: 'daily-report', token: 210 }],
-  })
-  assert.deepEqual(releaseBody(permitOf(row({ key: 'gpu#3' }))), {
-    operations: [{ op: 'release', name: 'gpu', token: 210, slot: 3 }],
-  })
-})
-
-test('the curl line survives a quote in a lock’s name', () => {
-  const line = releaseCommand(permitOf(row({ key: "bob's-job#0" })), 'https://queen.example')
-  assert.equal(
-    line,
-    `curl -s -X POST https://queen.example/api/v1/locks -H 'content-type: application/json' ` +
-      `-d '{"operations":[{"op":"release","name":"bob'\\''s-job","token":210}]}'`,
-  )
-  assert.equal(releaseCommand(permitOf(row({ key: 'scratch' }))), null)
-})
-
-test('the foot of the page says where the walk ends', () => {
-  assert.equal(describeLocksEnd({ rowCount: 3, truncated: false }), 'every held lock')
-  assert.equal(describeLocksEnd({ rowCount: 3, truncated: false, prefixed: true }), 'end of the prefix')
-  assert.equal(describeLocksEnd({ rowCount: 3, truncated: true }), '')
-  assert.equal(describeLocksEnd({ rowCount: 0 }), '')
 })

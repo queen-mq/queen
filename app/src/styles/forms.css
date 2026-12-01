@@ -1,0 +1,54 @@
+/* Forms and dialogs: what several pages ask with, so it is always there. */
+
+.form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; align-items: start; }
+.frow { display: flex; flex-direction: column; align-items: flex-start; gap: 7px; min-width: 0; }
+.frow.wide { grid-column: 1 / -1; }
+.frow > :is(.field, .area, .sug) { width: 100%; flex: none; }
+.frow-l { font-size: var(--t-sec); font-weight: 500; color: var(--ink); }
+.frow-n { font-size: var(--t-label); line-height: 1.45; color: var(--ink3); overflow-wrap: anywhere; }
+.frow-n.bad { display: flex; gap: 7px; color: var(--ink); }
+.frow-n .ring { width: 9px; height: 9px; margin-top: 4px; }
+.field .unit { flex: none; color: var(--ink3); }
+@media (max-width: 719.98px) { .form { grid-template-columns: minmax(0, 1fr); } }
+
+/* a choice of yes or no: a box that is a ring when it is off and a disc when it is on */
+.check { display: flex; align-items: flex-start; gap: 10px; font-size: var(--t-sec); line-height: 20px; cursor: pointer; }
+.check input { appearance: none; flex: none; width: 18px; height: 18px; margin: 1px 0 0; border: 2px solid var(--ink3); border-radius: 5px; background: none; cursor: pointer; display: grid; place-items: center; }
+.check input:checked { border-color: var(--ink); background: var(--ink); }
+.check input:checked::after { content: ''; width: 9px; height: 5px; margin-top: -2px; border: solid var(--bg); border-width: 0 0 2px 2px; transform: rotate(-45deg); }
+.check input:focus-visible { outline: 2px solid var(--ink3); outline-offset: 2px; }
+.check input:disabled { opacity: .5; cursor: default; }
+.check .sub { display: block; font-size: var(--t-label); color: var(--ink3); }
+
+/* one option: its name and what it does, its control, its error */
+.opt-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 6px 24px; padding: 12px 0; border-top: 1px solid var(--line); }
+.opt-row .field { width: 136px; flex: none; }
+.opt-row > .frow-n { grid-column: 1 / -1; }
+.opt-name { min-width: 0; font-size: var(--t-sec); }
+.opt-name .opt-key { margin-left: 6px; font-size: var(--t-label); color: var(--ink3); overflow-wrap: anywhere; }
+.opt-name p { margin-top: 2px; font-size: var(--t-label); line-height: 1.45; color: var(--ink3); }
+@media (max-width: 719.98px) { .opt-row .field { width: 112px; } .opt-row { gap: 6px 14px; } }
+
+/* what changes, before it does: the thing, what it was, what it will be */
+.diff { margin-top: 14px; border-radius: var(--inner); background: var(--ctl2); font-size: var(--t-sec); overflow: hidden; }
+.diff > div { display: flex; align-items: baseline; gap: 12px; padding: 9px 14px; }
+.diff > div + div { border-top: 1px solid var(--line); }
+.diff .k { flex: 1 1 0; min-width: 0; color: var(--ink2); overflow-wrap: anywhere; }
+.diff .was { color: var(--ink3); }
+.diff .to { color: var(--ink3); }
+.diff .is { font-weight: 500; text-align: right; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.diff .ico { align-self: center; color: var(--ink3); }
+
+/* one of a few, each with what it means: a ring that fills */
+.choices { display: grid; gap: 2px; margin: 18px 0 0; padding: 0; border: 0; min-width: 0; }
+.choices.ticks { gap: 10px; }
+.choices > legend:not(.vh) { margin-bottom: 6px; padding: 0; }
+.choice { display: flex; align-items: flex-start; gap: 12px; padding: 9px 12px; margin: 0 -12px; border-radius: var(--inner); font-size: var(--t-sec); line-height: 20px; cursor: pointer; }
+.choice:hover { background: var(--hover); }
+.choice:has(input:checked) { background: var(--ctl2); }
+.choice input { appearance: none; flex: none; width: 16px; height: 16px; margin: 2px 0 0; border: 2px solid var(--ink3); border-radius: 50%; cursor: pointer; }
+.choice input:checked { border-color: var(--ink); background: var(--ink); box-shadow: inset 0 0 0 2.5px var(--ctl2); }
+.choice input:focus-visible { outline: 2px solid var(--ink3); outline-offset: 2px; }
+.choice > span { font-weight: 500; }
+.choice .sub { display: block; font-size: var(--t-label); font-weight: 400; color: var(--ink3); line-height: 17px; }
+.choices + p { margin-top: 14px; }

@@ -8,10 +8,11 @@
  *   2. `@theme` block exposes them to Tailwind so utilities like
  *      `bg-card`, `text-foreground`, `border-border` work
  *   3. Dark mode uses the `[data-mode="dark"]` attribute
- *   4. The look comes from the console's (app/src/console/console.css):
- *      Light for light, with Tone areas. Dark is Night (2026-11-26): the
- *      logo's own dark ground #151311, warm like the light page, darker
- *      than the console's Soft grey, with the same Tone steps above it
+ *   4. The look started as the console's of October 2026: its Light, with
+ *      Tone areas (the console has its own look since, in
+ *      app/src/styles/tokens.css). Dark is Night (2026-11-26): the logo's
+ *      own dark ground #151311, warm like the light page, darker than the
+ *      console's Soft grey, with the same Tone steps above it
  *
  * Naming convention:
  *   - Surfaces paired with foregrounds: `card` / `card-foreground`

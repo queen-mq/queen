@@ -18,9 +18,10 @@ import { createHash } from 'node:crypto'
 import { STATUS_FORMAT, readSupervisorPage, supervisorObservations } from '../src/composables/supervisorStatus.js'
 import { supervisorGroups } from '../src/composables/supervisorGroups.js'
 import {
-  NAMESPACE, POOL_ROWS, appDetail, breakable, appRows, appSummary, instanceDetail, instanceState, listCall, poolDetail, poolRows,
-  segmentCounts, sourceError, span, workersVerdict,
+  NAMESPACE, POOL_ROWS, appDetail, appRows, appSummary, instanceDetail, instanceState,
+  listCall, poolDetail, poolRows, segmentCounts, sourceError, workersVerdict,
 } from '../src/console/queues/workersView.js'
+import { span } from '../src/console/words.js'
 
 const NOW = 1_793_456_000 // seconds
 // Instance ids as the publishers make them: 32 lowercase hex digits.
@@ -94,7 +95,7 @@ const DOCS = [
 const byteOrder = (a, b) => Buffer.compare(Buffer.from(a.key), Buffer.from(b.key))
 const ROWS = DOCS.flatMap(([group, id, doc]) => wire(doc, `${group}/${id}`)).sort(byteOrder)
 
-// The view's read: one page of the KV listing, decoded by the old page's reader.
+// The view's read: one page of the KV listing, decoded by readSupervisorPage.
 async function readAll(rows = ROWS, { group = '' } = {}) {
   const asked = []
   const list = async (body) => {
@@ -109,7 +110,7 @@ async function readAll(rows = ROWS, { group = '' } = {}) {
 }
 const app = (groups, name) => groups.find((g) => g.name === name)
 
-test('the read is the old page\'s one bounded page, and the view states the same call', async () => {
+test('the read is one bounded page, and the view states the same call', async () => {
   const { asked, rows } = await readAll()
   assert.equal(rows.length, 10)
   assert.deepEqual(asked, [{ namespace: 'queen-supervisor', limit: 100, includeExpired: true }])
@@ -262,8 +263,8 @@ test('the right side: an application, a pool and an instance in words', async ()
     ['Workers', '11 running of 12 wanted'], ['Draining', '0 workers'], ['Free slots', '26 process slots the shared budgets can still fit'],
   ])
   assert.deepEqual(a.instances.map((i) => [i.host, i.word, i.tone, i.workers, i.subId, i.sub]), [
-    ['pmsintool-worker-5c8d9b7f4-k2xlq', 'At target', '', '6 / 6', `…${ID.pmsA.slice(-8)}`, 'Rust · heard 5 s ago'],
-    ['pmsintool-worker-5c8d9b7f4-r7m2n', 'Below target', 'amber', '5 / 6', `…${ID.pmsB.slice(-8)}`, 'Rust · heard 5 s ago'],
+    ['pmsintool-worker-5c8d9b7f4-k2xlq', 'At target', '', '6 / 6', `…${ID.pmsA.slice(-8)}`, 'Rust, heard 5 s ago'],
+    ['pmsintool-worker-5c8d9b7f4-r7m2n', 'Below target', 'amber', '5 / 6', `…${ID.pmsB.slice(-8)}`, 'Rust, heard 5 s ago'],
   ])
 
   const p = poolDetail(pms, poolRows(pms).find((x) => x.name === 'default').id)
@@ -301,7 +302,7 @@ test('the right side: an application, a pool and an instance in words', async ()
   assert.equal(c.onePool, true)
 
   // A consumer's numbers on its row: busy handlers and failed calls, only when not zero.
-  assert.deepEqual(poolDetail(ch, poolRows(ch).find((x) => x.queueName === 'channel.opsync_fetch').id).hosts.map((h) => h.sub.split(' · ').slice(1)), [
+  assert.deepEqual(poolDetail(ch, poolRows(ch).find((x) => x.queueName === 'channel.opsync_fetch').id).hosts.map((h) => h.sub.split(', ').slice(1)), [
     ['1 busy', '2,154 failed calls'], ['1 busy', '2,101 failed calls'],
   ])
   const sm = app(groups, 'smartpms-stage')
@@ -310,6 +311,4 @@ test('the right side: an application, a pool and an instance in words', async ()
   assert.deepEqual([stopped.word, stopped.last.startsWith('Its final report')], ['Stopped', true])
   assert.deepEqual(poolDetail(sm, poolRows(sm).find((x) => x.name === 'notifications').id).failures, [{ host: 'smartpms-worker-6f7c4d-9qz4t', failures: 5, retryIn: 30 }])
   assert.equal(span(273_600), '3 d 4 h')
-  assert.deepEqual(breakable('channel.opsync_fetch.worker'), ['channel.', 'opsync_', 'fetch.', 'worker'])
-  assert.deepEqual(breakable('pmsintool-worker-5c8d9b7f4-k2xlq'), ['pmsintool-', 'worker-', '5c8d9b7f4-', 'k2xlq'])
 })

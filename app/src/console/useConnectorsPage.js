@@ -7,8 +7,8 @@
 //                            pointer and lease (server/src/handlers/connectors.rs)
 // A broker built without the `pg` feature, or older than the route, answers
 // 404; behind queen-proxy the route needs the admin role (it names a
-// database and its login), so another role reads 403.
-import { computed, ref, shallowRef } from 'vue'
+// database and its login), so for another role it is not read (`allowed`).
+import { computed, ref, shallowRef, watch } from 'vue'
 import client from '@/api/client'
 import { describeApiError } from '@/api/errors'
 import { useAutoRefresh } from '@/composables/useRefresh'
@@ -16,7 +16,7 @@ import { isMissingRoute } from '@/stores/routeSupport'
 import { currentEpoch } from '@/stores/identity'
 import { rowOf, verdictOf, detailOf } from './connectors/connectorsView'
 
-export function useConnectorsPage() {
+export function useConnectorsPage({ allowed = ref(true) } = {}) {
   const list = shallowRef(null) // the entries as the broker answered them
   const absent = ref(false)
   const refused = ref(false)
@@ -25,6 +25,7 @@ export function useConnectorsPage() {
   const readAt = ref(0)
 
   async function refresh() {
+    if (!allowed.value) return
     const epoch = currentEpoch()
     loading.value = true
     try {
@@ -44,7 +45,7 @@ export function useConnectorsPage() {
     } finally { loading.value = false }
   }
   useAutoRefresh(refresh)
-  refresh()
+  watch(allowed, refresh, { immediate: true })
 
   const rows = computed(() => (list.value || []).map((c) => rowOf(c)).sort((a, b) => a.name.localeCompare(b.name)))
   const verdict = computed(() => verdictOf(rows.value))

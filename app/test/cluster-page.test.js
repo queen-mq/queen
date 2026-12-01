@@ -100,7 +100,7 @@ test('a node nobody reached is red, with its error, and no readings', () => {
   const v = verdictOf({ status, view, issues })
   assert.equal(v.tone, 'amber')
   assert.equal(v.text, '1 of 3 voters unreachable.')
-  assert.match(v.sub, /^Quorum holds with 2 up and 2 needed — one more loss stops writes\.$/)
+  assert.match(v.sub, /^Quorum holds with 2 up and 2 needed: one more loss stops writes\.$/)
 })
 
 test('the verdict when all is well: who votes and who leads, and what one loss does', () => {
@@ -159,10 +159,10 @@ test('versions: one is said once, several are listed', () => {
   assert.deepEqual(versionsOf(clusterView(stage())), { list: ['2.7.0-beta.2'], mixed: false, text: '2.7.0-beta.2' })
   const v = versionsOf(clusterView(stage({ members: [member(1, { version: '2.7.0-beta.1' }), member(2), member(3)] })))
   assert.equal(v.mixed, true)
-  assert.equal(v.text, '2.7.0-beta.1 · 2.7.0-beta.2')
+  assert.equal(v.text, '2.7.0-beta.1, 2.7.0-beta.2')
 })
 
-test('one node in the drawer: addresses, log and store, the disk by what fills it, each Raft channel', () => {
+test('one node in its detail: addresses, log and store, the disk by what fills it, each Raft channel', () => {
   const { status, view } = read(stage())
   const d = nodeDetail(status, view, 'queen-mq-v2-0', { now: 100_000_000, when: (t) => `at ${t}` })
   assert.equal(d.nodeId, 1)
@@ -307,7 +307,7 @@ test('the standby link, as each role says it', () => {
   assert.equal(linkModel({ data: { role: 'primary', leader: true } }).text, 'No standby reads this cluster, and it follows no other.')
   assert.equal(linkModel({ data: { role: 'primary', leader: true } }).canPromote, false)
   const reading = linkModel({ data: { role: 'primary', readers: [{ name: 'queen-dr', after: 120022000, idleMs: 2000 }], holding: true } }, { selfApplied: 120022615 })
-  assert.equal(reading.text, "`queen-dr` reads this cluster's log: `queen-dr` last said where it was 2 s ago, 615 entries behind.")
+  assert.equal(reading.text, "`queen-dr` reads this cluster’s log: `queen-dr` last said where it was 2 s ago, 615 entries behind.")
   assert.equal(reading.canPromote, false)
   const standby = linkModel({ data: { role: 'standby', source: 'prod-a:6632', follower: { state: 'following', lagEntries: 12, lagMs: 400, lastAnswerMs: 80 } } })
   assert.equal(standby.text, 'This cluster is a standby of `prod-a:6632`, 12 entries behind (400 ms). The source answered 80 ms ago.')
@@ -325,7 +325,7 @@ test('a sentence with a call in backticks is split for the template', () => {
   assert.deepEqual(segments('plain'), [{ t: 'plain', mono: false }])
 })
 
-test('a node nobody reached is named by the host its address names, in the table, the drawer and the charts', () => {
+test('a node nobody reached is named by the host its address names, in the table, its detail and the charts', () => {
   assert.equal(hostLabel('queen-mq-v2-1.queen-mq-v2-headless.queen.svc.cluster.local:6632'), 'queen-mq-v2-1')
   assert.equal(hostLabel('10.0.0.12:6632'), null)
   assert.equal(hostLabel('localhost:6633'), null)
@@ -334,7 +334,7 @@ test('a node nobody reached is named by the host its address names, in the table
     raftAddr: 'queen-mq-v2-1.queen-mq-v2-headless.queen.svc.cluster.local:7400', httpAddr: 'queen-mq-v2-1.queen-mq-v2-headless.queen.svc.cluster.local:6632' }
   const p = stage({ members: [member(1), down, member(3)] })
   const { status, view } = read(p)
-  assert.equal(status.nodes[1].name, 'node-2')   // brokerStatus's name, which the band's chip shows
+  assert.equal(status.nodes[1].name, 'node-2')   // brokerStatus's name, which the sidebar's numbers use
   assert.deepEqual(nodeRows(status, view).map((r) => r.name), ['queen-mq-v2-0', 'queen-mq-v2-1', 'queen-mq-v2-2'])
   assert.equal(nodeDetail(status, view, 'queen-mq-v2-1').nodeId, 2)
   assert.equal(nodeDetail(status, view, 'node-2').name, 'queen-mq-v2-1')

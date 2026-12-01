@@ -31,29 +31,15 @@ export function missingNodes(...payloads) {
   return [...out].sort((a, b) => (Number(a) - Number(b)) || String(a).localeCompare(String(b)))
 }
 
-const listOf = (ids) => {
-  const names = ids.map(String)
-  if (names.length <= 1) return names.join('')
-  return `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`
-}
+const listOf = (ids) => (ids.length < 2 ? ids.join('') : `${ids.slice(0, -1).join(', ')} and ${ids[ids.length - 1]}`)
 
-/**
- * The chip's words: which nodes did not answer and what that does to the
- * numbers. Empty when nothing is missing.
- *
- * @param {Array<number|string>} ids from {@link missingNodes}
- * @returns {string}
- */
+/** What that does to the numbers, as a sentence; '' when every node answered. */
 export function partialText(ids) {
   if (!ids?.length) return ''
   return ids.length === 1
-    ? `Partial: node ${ids[0]} did not answer — its traffic is missing from these numbers`
-    : `Partial: nodes ${listOf(ids)} did not answer — their traffic is missing from these numbers`
+    ? `Node ${ids[0]} did not answer: its traffic is missing.`
+    : `Nodes ${listOf(ids)} did not answer: their traffic is missing.`
 }
 
-/** The chip's tooltip: why a node's absence is a hole and not a dip. */
-export const PARTIAL_TITLE = 'Each broker node keeps the metrics of the traffic it served itself, and '
-  + 'this read gathers them from every node. The nodes named did not answer in time (restarting, '
-  + 'unreachable or slow), so what they counted is not in these numbers: a Kafka produce is counted '
-  + 'on the node that led the cluster, so its absence can take most of the push rate with it. '
-  + 'The next refresh asks them again.'
+/** The same beside a title: "without node 2". */
+export const withoutText = (ids) => (!ids?.length ? '' : `without ${ids.length === 1 ? 'node' : 'nodes'} ${listOf(ids)}`)

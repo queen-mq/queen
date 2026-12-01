@@ -1,6 +1,6 @@
-// The Raft cluster as System's Raft source renders it: what each member row
-// says, whether the voters still make a quorum, and what the page must warn
-// about. Read from two broker routes (api/index.js operator.getRaft*):
+// The Raft cluster as the console shows it (Cluster, the sidebar's numbers):
+// what each member says, whether the voters still make a quorum, and what
+// must be said about it. Read from two broker routes (api/index.js operator.getRaft*):
 //
 //   GET /api/v1/raft/members  {clusterId, leaderId, term, self, members:[…]}
 //   GET /api/v1/raft/status   the answering node's member object, plus
@@ -18,10 +18,7 @@
 // holds the rows against the contract's own payloads.
 
 import { describeApiError, refusalCode } from '../api/errors.js'
-import {
-  SEV_BAD, SEV_NONE, SEV_WARN,
-  quorumSeverity, raftHeartbeatSeverity, raftLagSeverity, storeMapSeverity,
-} from './useSeverity.js'
+import { SEV_BAD, SEV_WARN, quorumSeverity, raftHeartbeatSeverity, raftLagSeverity, storeMapSeverity } from './useSeverity.js'
 import { memberTraffic } from './useTraffic.js'
 
 /** Finite number or null: a missing field must never format as 0. */
@@ -31,9 +28,6 @@ const num = (v) => {
   return Number.isFinite(x) ? x : null
 }
 
-const RANK = { [SEV_NONE]: 0, [SEV_WARN]: 1, [SEV_BAD]: 2 }
-const worst = (...tones) => tones.reduce((a, b) => ((RANK[b] || 0) > (RANK[a] || 0) ? b : a), SEV_NONE)
-
 /**
  * A log index, in full. formatNumber abbreviates from a million up, and
  * "58.9M / 58.9M / 58.9M" would hide the very gap the applied, committed and
@@ -41,7 +35,7 @@ const worst = (...tones) => tones.reduce((a, b) => ((RANK[b] || 0) > (RANK[a] ||
  */
 export function formatIndex(v) {
   const x = num(v)
-  return x === null ? '—' : Math.trunc(x).toLocaleString('en-US')
+  return x === null ? '–' : Math.trunc(x).toLocaleString('en-US')
 }
 
 /**
@@ -51,7 +45,7 @@ export function formatIndex(v) {
  */
 export function formatMapPct(v) {
   const x = num(v)
-  if (x === null) return '—'
+  if (x === null) return '–'
   if (x === 0) return '0%'
   if (x < 0.01) return '<0.01%'
   return `${x < 1 ? x.toFixed(2) : x.toFixed(1)}%`
@@ -198,57 +192,24 @@ export function clusterAlert(view) {
     return {
       level: SEV_BAD,
       title: 'Quorum lost',
-      detail: `${q.up} of ${q.voters} voters reachable, ${q.majority} needed — no leader can be elected and every write is refused until a voter comes back`,
+      detail: `${q.up} of ${q.voters} voters reachable, ${q.majority} needed: no leader can be elected, and every write is refused until a voter comes back`,
     }
   }
   if (view.leaderId === null && !view.leader) {
     return {
       level: SEV_WARN,
       title: 'No leader',
-      detail: `an election is running and writes wait for it — ${q.up} of ${q.voters} voters reachable, ${q.majority} needed`,
+      detail: `an election is running and writes wait for it, with ${q.up} of ${q.voters} voters reachable and ${q.majority} needed`,
     }
   }
   if (q.down > 0) {
     return {
       level: SEV_WARN,
       title: `${q.down} of ${q.voters} voters unreachable`,
-      detail: `quorum holds with ${q.up} up and ${q.majority} needed — ${q.spare === 0 ? 'one more loss stops writes' : `${q.spare} more can fail before writes stop`}`,
+      detail: `quorum holds with ${q.up} up and ${q.majority} needed: ${q.spare === 0 ? 'one more loss stops writes' : `${q.spare} more can fail before writes stop`}`,
     }
   }
   return null
-}
-
-/**
- * GET /api/v1/raft/status → the Replicated log card: this node's row, plus
- * where it stands in the cluster and one tone for the card's border.
- */
-export function nodeView(payload) {
-  if (!payload || typeof payload !== 'object') return null
-  const row = memberRow(payload, { leaderId: payload.leaderId, self: payload.self })
-  const nodeId = row.nodeId ?? num(payload.self)
-  const leaderId = num(payload.leaderId)
-  const voters = num(payload.voters)
-  const singleNode = payload.singleNode === true || voters === 1
-  const stateSeverity =
-    row.state === 'shutdown' || row.state === 'unreachable' ? SEV_BAD
-      : row.state === 'candidate' || leaderId === null ? SEV_WARN
-        : SEV_NONE
-  return {
-    ...row,
-    nodeId,
-    clusterId: payload.clusterId || null,
-    leaderId,
-    voters,
-    singleNode,
-    clusterNote: singleNode
-      ? 'single node, not replicated'
-      : voters !== null ? `${voters} voters in the cluster` : '',
-    leaderNote: leaderId === null
-      ? 'no leader known'
-      : leaderId === nodeId ? 'this node leads' : `leader is node ${leaderId}`,
-    leaderSeverity: leaderId === null ? SEV_WARN : SEV_NONE,
-    severity: worst(stateSeverity, row.mapSeverity),
-  }
 }
 
 /** 503 no_leader: the broker had no leader to answer for the cluster. */
@@ -257,7 +218,7 @@ export const isNoLeaderError = (err) => refusalCode(err) === 'no_leader'
 /** The sentence for a failed raft read. no_leader is a cluster state, not a fault. */
 export function describeRaftFailure(err) {
   if (isNoLeaderError(err)) {
-    return 'no leader is elected (503 no_leader) — writes are refused until a majority of voters elects one'
+    return 'no leader is elected (503 no_leader), so writes are refused until a majority of voters elects one'
   }
   return describeApiError(err)
 }

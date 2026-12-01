@@ -1,0 +1,323 @@
+/* The parts every page is made of. A page's own layout lives in the page. */
+
+/* ---- controls ------------------------------------------------------------ */
+.btn {
+  height: 32px; padding: 0 15px; border-radius: var(--inner); flex: none;
+  display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+  font-size: var(--t-sec); font-weight: 500; white-space: nowrap; text-align: center;
+}
+.btn.primary { background: var(--ink); color: var(--bg); }
+.btn.second { background: var(--ctl2); color: var(--ink); }
+.btn.quiet { padding: 0 12px; color: var(--ink2); }
+.btn.quiet:hover { background: var(--hover); color: var(--ink); filter: none; }
+/* what cannot be undone: a red ring in front of its words */
+.btn.danger .ring { margin-right: 1px; }
+.btn:hover { filter: brightness(1.08); }
+:root[data-theme='light'] .btn:hover { filter: brightness(.97); }
+:root[data-theme='light'] .btn.quiet:hover { filter: none; }
+.btn:disabled { color: var(--ink3); background: var(--ctl2); filter: none; }
+.btn.quiet:disabled { background: none; }
+.btn:focus-visible, .iconbtn:focus-visible, .link:focus-visible, .seg button:focus-visible, .pick:focus-visible {
+  outline: none; box-shadow: inset 0 0 0 2px var(--ink3);
+}
+
+.iconbtn { width: 32px; height: 32px; flex: none; display: grid; place-items: center; border-radius: var(--inner); color: var(--ink2); }
+.iconbtn:hover, .iconbtn[aria-expanded='true'] { background: var(--hover); color: var(--ink); }
+.iconbtn:disabled { color: var(--ink3); background: none; }
+
+.link { display: inline-flex; align-items: center; gap: 4px; border-radius: 4px; font-size: var(--t-sec); font-weight: 500; color: var(--ink2); white-space: nowrap; }
+.link:hover { color: var(--ink); }
+.link:disabled { color: var(--ink3); }
+.link.soft { color: var(--ink3); font-weight: 400; }
+.link.soft:hover { color: var(--ink); }
+.card-f :is(.link, .api) { color: var(--ink3); }
+.card-f .link:hover { color: var(--ink); }
+/* a link inside a sentence: the words themselves */
+.in { color: var(--ink2); text-decoration: underline; text-decoration-color: var(--ink3); text-decoration-thickness: 1px; text-underline-offset: 3px; }
+.in:hover { text-decoration-color: var(--ink2); }
+button.in { display: inline; }
+
+.kbd { font: 400 var(--t-label)/1 var(--mono); font-feature-settings: var(--code); color: var(--ink3); }
+
+/* a field: its icon, the words, the key that focuses it */
+.field {
+  height: 34px; min-width: 0; flex: 1 1 0; display: flex; align-items: center; gap: 10px;
+  padding: 0 12px 0 14px; border-radius: var(--inner); background: var(--ctl2);
+  color: var(--ink3); font-size: var(--t-sec); cursor: text;
+}
+.field input {
+  flex: 1 1 0; width: 0; min-width: 0; height: 100%; padding: 0; border: 0; border-radius: 0; outline: 0;
+  background: none; font-size: var(--t-sec); color: var(--ink); appearance: none;
+}
+.field input.mono { font-family: var(--mono); font-feature-settings: var(--code); }
+.field input::placeholder, textarea::placeholder { color: var(--ink3); opacity: 1; }
+.field input.mono::placeholder { font-family: var(--text); }
+.field input::-webkit-search-cancel-button { display: none; }
+.field input:placeholder-shown { text-overflow: ellipsis; }
+.field:focus-within { box-shadow: inset 0 0 0 2px var(--ink3); }
+.field.bad { box-shadow: inset 0 0 0 1.5px var(--red); }
+.area {
+  display: block; width: 100%; min-height: 150px; padding: 11px 14px; border: 0; border-radius: var(--inner); outline: 0;
+  background: var(--ctl2); color: var(--ink); font: 400 var(--t-sec)/1.6 var(--mono); font-feature-settings: var(--code); resize: vertical;
+}
+.area:focus { box-shadow: inset 0 0 0 2px var(--ink3); }
+.area.bad { box-shadow: inset 0 0 0 1.5px var(--red); }
+
+/* a switch between a few choices */
+.seg { display: inline-flex; align-items: center; gap: 2px; height: 34px; padding: 3px; border-radius: var(--inner); background: var(--ctl2); flex: none; max-width: 100%; }
+.seg button { height: 28px; padding: 0 12px; border-radius: 6px; font-size: var(--t-sec); font-weight: 500; color: var(--ink3); white-space: nowrap; }
+.seg button:hover { color: var(--ink); }
+.seg button[aria-pressed='true'] { --ink3: var(--ink2); background: var(--sel); color: var(--ink); box-shadow: var(--sel-shadow); }
+.seg button[aria-pressed='true']:focus-visible { box-shadow: inset 0 0 0 2px var(--ink3); }
+.seg .n { margin-left: 6px; font-weight: 400; color: var(--ink3); font-variant-numeric: tabular-nums; }
+
+/* a choice that opens its list: "Measure pushed" */
+.pick {
+  height: 34px; min-width: 0; display: inline-flex; align-items: center; gap: 12px; padding: 0 12px 0 16px;
+  border-radius: var(--inner); background: var(--ctl2); font-size: var(--t-sec); white-space: nowrap;
+}
+.pick:hover, .pick[aria-expanded='true'] { filter: brightness(1.08); }
+:root[data-theme='light'] .pick:hover { filter: brightness(.97); }
+.pick .k { color: var(--ink3); margin-right: 4px; }
+.pick > .ico { color: var(--ink2); margin-left: auto; }
+/* the one queue a list is about: pressing it shows every queue again */
+.pick.within { flex: 0 1 auto; max-width: 240px; }
+.pick.within .mono { font-size: var(--t-sec); }
+
+/* ---- a card: one thing --------------------------------------------------- */
+/* Its edge is a ring just outside it, in the 1 px gap, where its neighbour's
+   is too: one line, never two. */
+.card { position: relative; min-width: 0; background: var(--card); box-shadow: 0 0 0 1px var(--rule); display: flex; flex-direction: column; }
+.card-h { flex: none; display: flex; align-items: center; gap: 12px; min-height: 58px; padding: 16px var(--pad) 8px; }
+.card-h > .ico { color: var(--ink3); }
+.card-h .count, .card-h .meta { font-size: var(--t-sec); color: var(--ink3); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.card-h .count { margin-left: -2px; }
+.card-h h2 { min-width: 0; }
+/* a card's title says what it holds; a detail's, what you opened */
+.card-h:not(.detail-h) .t-title { color: var(--ink2); }
+.card-b { padding: 4px var(--pad) 20px; }
+.card-f {
+  flex: none; display: flex; align-items: center; gap: 14px; min-height: 42px; margin-top: auto; padding: 10px var(--pad) 11px;
+  border-top: 1px solid transparent; font-size: var(--t-sec); color: var(--ink3);
+}
+/* under what scrolls, or under what you would press it for */
+:is(.list-s, .scroll, .d-scroll, .d-cols, .detail-in) ~ .card-f { border-top-color: var(--line); }
+.card-f:has(.btn) { padding-top: 8px; padding-bottom: 8px; }
+.card-f > span { min-width: 0; }
+/* a title that opens a page: a chevron after it */
+.tlink { display: inline-flex; align-items: center; gap: 5px; margin: -6px -8px; padding: 6px 8px; border-radius: var(--inner); }
+.tlink .ico { color: var(--ink3); transform: translateY(1px); }
+.tlink:hover { background: var(--hover); }
+.tlink:hover .ico { color: var(--ink); }
+.tlink:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ink3); }
+@media (max-height: 863px) and (min-width: 1180px) {
+  .card-h { min-height: 50px; padding-top: 12px; }
+}
+
+/* ---- rows ---------------------------------------------------------------- */
+/* the names of a list's columns */
+.lab { flex: none; height: 28px; padding: 0 var(--pad) 6px; display: grid; align-items: end; column-gap: 14px; font-size: var(--t-label); line-height: 1.3; color: var(--ink3); }
+.lab > * { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.lab .n { margin-left: 6px; font-variant-numeric: tabular-nums; }
+.lab.top { height: 36px; }
+.lab.apart { height: 38px; border-top: 1px solid var(--line); }
+/* A row: its fill is 12 px wider than its words, so the words keep the card's
+   edge. Rows are apart by space; those of a list that scrolls are a table to
+   read across, so they have lines. */
+.line {
+  position: relative; isolation: isolate; flex: none; min-height: 38px; margin: 0 var(--pad);
+  display: grid; align-items: center; column-gap: 14px; border-top: 1px solid transparent;
+  font-size: var(--t-sec); text-align: left; color: var(--ink2);
+}
+.line > * { min-width: 0; }
+.line::before { content: ''; position: absolute; inset: 2px -12px; z-index: -1; border-radius: var(--inner); }
+.list-s .line { border-top-color: var(--line); }
+.line.first, .line.bare { border-top-color: transparent; }
+a.line, button.line, .line.click { cursor: pointer; }
+a.line:hover::before, button.line:hover::before, .line.click:hover::before { background: var(--hover); }
+.line[aria-current='true']::before, .line[aria-pressed='true']::before { background: var(--row-on); }
+/* labels are too faint on what is picked: there they are in the second ink */
+.line[aria-current='true'], .line[aria-pressed='true'] { --ink3: var(--ink2); }
+a.line:focus-visible, button.line:focus-visible, .line.click:focus-visible { outline: none; }
+a.line:focus-visible::before, button.line:focus-visible::before, .line.click:focus-visible::before, .line.click:has(.open:focus-visible)::before { box-shadow: inset 0 0 0 2px var(--ink3); }
+.line .open { outline: none; text-align: left; }
+.line .name, .line .open { color: var(--ink2); font: 500 var(--t-sec)/1.45 var(--mono); font-feature-settings: var(--code); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.line .name.soft, .line .open.soft { color: var(--ink3); font-weight: 400; }
+/* a name is in the full ink when its row needs you, is open, or is pointed at */
+.line:has(.ring:not(.grey)) :is(.name, .open):not(.soft),
+.line:is([aria-current='true'], [aria-pressed='true']) :is(.name, .open):not(.soft),
+:is(a.line, button.line, .line.click):hover :is(.name, .open):not(.soft) { color: var(--ink); }
+.line .name.words, .line .open.words { font-family: var(--text); font-feature-settings: 'cv11' 1; }
+.line .r, .lab .r { text-align: right; justify-self: end; max-width: 100%; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.line .level { width: 100%; }
+.line .plot { height: 20px; }
+/* a row that is one button: a button does not stretch by itself */
+button.line { width: calc(100% - 2 * var(--pad)); }
+/* on a phone, a row of a table in two lines: its name and its main number, then its state and the rest */
+.small-row { grid-template-columns: minmax(0, 1fr) auto; row-gap: 1px; align-content: center; min-height: 60px; padding: 8px 0; line-height: 20px; }
+.small-sub { display: flex; align-items: center; gap: 12px; min-width: 0; white-space: nowrap; overflow: hidden; }
+/* a name with its number, and its level under both, so the name has the room */
+.bar-row { grid-template-columns: minmax(0, 1fr) auto; column-gap: 14px; row-gap: 3px; align-content: center; }
+.bar-row > .level { grid-column: 1 / -1; }
+.list-b > .line.bar-row { flex-basis: 44px; max-height: 54px; }
+.list-s > .line.bar-row { min-height: 48px; }
+/* a small ring before a number */
+.mark { display: inline-block; width: 9px; height: 9px; margin-right: 7px; vertical-align: -1px; }
+/* the button that opens a row, as wide as its place: its name cuts in the middle */
+.line .open:has(> .mid) { display: flex; width: 100%; }
+/* quiet words after a name */
+.tag { flex: 0 10 auto; color: var(--ink3); font-size: var(--t-label); }
+.with-tag { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
+/* a name inside a sentence, at the sentence's size */
+.code-in { font-size: inherit; }
+/* in a detail: what it is, then its value, with a note under it */
+.fact-row { grid-template-columns: max-content minmax(0, 1fr); column-gap: 20px; }
+.detail .line.fact-row { padding: 6px 0; align-items: baseline; }
+.fact-v { display: grid; justify-items: end; text-align: right; line-height: 20px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.fact-v .ink3 { font-size: var(--t-label); line-height: 17px; }
+/* the name of a column that sorts */
+.sort-by { display: inline-flex; align-items: baseline; gap: 3px; border-radius: 4px; color: var(--ink3); }
+.sort-by:hover, .sort-by.on { color: var(--ink); }
+.sort-by:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--ink3); }
+/* two lines in one cell */
+.two-l { display: grid; line-height: 18px; min-width: 0; }
+.two-l > * { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.two-l .sub { display: flex; align-items: center; gap: 6px; font-size: var(--t-label); color: var(--ink3); font-weight: 400; }
+.two-l .sub .ring { width: 9px; height: 9px; }
+/* a share and its level in one cell */
+.share { display: flex; align-items: center; gap: 10px; }
+.share .level { flex: 1 1 0; width: auto; }
+.share .pc { width: 34px; flex: none; text-align: right; color: var(--ink2); font-variant-numeric: tabular-nums; }
+
+/* a table whose columns its page says (ui/grid.js): one set for a wide card,
+   and one for a narrow one, where a column of class c-wide goes */
+.has-cols { container: cols / inline-size; }
+.cols { grid-template-columns: var(--w); }
+.cols > .share { padding-left: 12px; }
+.cols .share .pc { width: auto; min-width: var(--pc, 34px); white-space: nowrap; }
+.share .level > b { position: absolute; inset: 0 auto 0 0; width: 2px; background: var(--ink3); }
+@container cols (max-width: 800px) {
+  .cols { grid-template-columns: var(--n); column-gap: 12px; }
+  .cols > .c-wide { display: none; }
+}
+
+/* a list that scrolls inside its card, under its column names; every box
+   that scrolls has a position, so a hidden label in it is cut with it */
+.scroll { scrollbar-width: thin; scrollbar-color: var(--track) transparent; overscroll-behavior: contain; }
+.list-s { position: relative; flex: 1 1 0; min-height: 0; overflow: hidden auto; outline: none; padding-bottom: 6px; }
+.list-s > .lab { position: sticky; top: 0; z-index: 1; background: var(--card); }
+.list-s .line { scroll-margin: 32px 0 4px; }
+/* right under the tabs, the first row needs no line of its own */
+.tabs + .list-s > .line:first-child { border-top-color: transparent; }
+/* a list that shows the rows that fit whole (ui/fit.js); rows share what is left */
+.list-b { flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.list-b:last-child { padding-bottom: 8px; }
+.list-b > .line { flex: 10000 0 36px; min-height: 36px; max-height: 48px; }
+.list-b > .line.two-rows { flex-basis: 48px; max-height: 60px; }
+.list-b > .line:first-child { border-top-color: transparent; }
+
+/* what was read before, while another choice is read */
+.dim { opacity: .45; }
+@media (prefers-reduced-motion: no-preference) { .dim { transition: opacity .15s ease .2s; } }
+
+/* words where rows would be */
+.none { padding: 14px var(--pad) 18px; color: var(--ink2); font-size: var(--t-sec); line-height: 1.45; }
+.note { padding: 2px var(--pad) 10px; font-size: var(--t-sec); line-height: 1.45; color: var(--ink2); }
+
+/* what is so, one sentence a line */
+.rules { position: relative; flex: 1 1 auto; min-height: 0; overflow: hidden auto; margin: 0; padding: 2px var(--pad) 16px; list-style: none; font-size: var(--t-sec); line-height: 1.5; color: var(--ink2); }
+.rules li + li { margin-top: 14px; }
+
+/* a filter row inside a card */
+.fbar { flex: none; display: flex; align-items: center; gap: 10px; padding: 12px var(--pad) 10px; min-width: 0; }
+
+/* ---- numbers: a label, a value, a note ------------------------------------ */
+.kv { flex: 1 1 auto; display: flex; flex-direction: column; justify-content: space-between; padding: 4px var(--pad) 14px; }
+.kv.tight { justify-content: flex-start; }
+.kv .grp { padding: 6px 0; }
+.kv .tr { position: relative; isolation: isolate; display: grid; grid-template-columns: minmax(0, 1fr) auto 120px; column-gap: 14px; align-items: baseline; padding: 5px 0; font-size: var(--t-sec); white-space: nowrap; }
+.kv .l { color: var(--ink3); overflow: hidden; text-overflow: ellipsis; }
+.kv .v { color: var(--ink2); font-weight: 500; text-align: right; font-variant-numeric: tabular-nums; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.kv .n { color: var(--ink3); text-align: right; font-variant-numeric: tabular-nums; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.kv .tr.zero .l, .kv .tr.zero .v { color: var(--ink3); font-weight: 400; }
+.kv .tr:has(.ring:not(.grey)) :is(.v, .n) { color: var(--ink); }
+/* a number that opens its page: the chevron sits in the card's margin, so the notes keep their edge */
+.kv a.tr::before, .kv button.tr::before { content: ''; position: absolute; inset: 1px -10px; z-index: -1; border-radius: var(--inner); }
+.kv a.tr:hover::before, .kv button.tr:hover::before { background: var(--hover); }
+.kv :is(a, button).tr:hover :is(.l, .v, .n, .chev) { color: var(--ink); }
+.kv a.tr:focus-visible, .kv button.tr:focus-visible { outline: none; }
+.kv a.tr:focus-visible::before, .kv button.tr:focus-visible::before { box-shadow: inset 0 0 0 2px var(--ink3); }
+.kv .chev { position: absolute; right: -16px; top: calc(50% - 7px); color: var(--ink3); }
+.kv .n .ring { display: inline-block; width: 9px; height: 9px; margin-right: 6px; vertical-align: -1px; }
+@media (max-width: 1319px) and (min-width: 1180px) {
+  .kv { padding-left: 16px; padding-right: 16px; }
+  .kv .tr { grid-template-columns: minmax(0, 1fr) auto 112px; column-gap: 6px; }
+}
+@media (max-width: 719.98px) {
+  .kv .tr { padding: 8px 0; grid-template-columns: minmax(0, 1fr) auto 108px; column-gap: 12px; }
+  .kv .chev { right: -13px; }
+}
+
+/* a detail's facts, or a form's labels: a label, then what it is */
+.dl { display: grid; grid-template-columns: 84px minmax(0, 1fr); gap: 7px 12px; font-size: var(--t-sec); line-height: 20px; }
+.dl dt { color: var(--ink3); overflow-wrap: anywhere; }
+.dl dd { color: var(--ink2); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; min-width: 0; }
+:is(.detail, .dlg) .dl dd { color: var(--ink); }   /* of what you opened */
+
+/* a value as it is: JSON, a payload, an error, the HTTP call behind a change */
+.code {
+  margin: 0; padding: 12px 14px; border-radius: var(--inner); background: var(--ctl2); color: var(--ink2);
+  font: 400 var(--t-label)/1.6 var(--mono); font-feature-settings: var(--code); white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.code b { font-weight: 500; color: var(--ink); }
+.api { font: 400 var(--t-sec)/1.45 var(--mono); font-feature-settings: var(--code); color: var(--ink2); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ---- what is coming, while it comes (QSkel.vue, QSkelRows.vue) -------------- */
+.sk { display: inline-block; max-width: 100%; border-radius: 4px; background: var(--skel); vertical-align: middle; animation: sk-show 0s .2s both; }
+.sk.right { display: block; margin-left: auto; }
+@keyframes sk-show { from { visibility: hidden; } to { visibility: visible; } }
+/* its delay is not motion: it stays for someone who asked for less of it */
+@media (prefers-reduced-motion: reduce) { .sk { animation-delay: .2s !important; } }
+
+/* ---- charts -------------------------------------------------------------- */
+.figs { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 18px; font-size: var(--t-sec); color: var(--ink3); min-height: 20px; }
+.fig { display: inline-flex; align-items: baseline; gap: 7px; white-space: nowrap; }
+.fig > i { display: inline-block; width: 12px; height: 2px; background: var(--ink3); transform: translateY(-4px); }
+.fig.s2 > i { background: var(--series2); }
+.fig.dashed > i { height: 0; background: none; border-top: 2px dashed var(--series2); }
+.fig b { font-weight: 500; color: var(--ink2); font-variant-numeric: tabular-nums; }
+.plot { display: block; width: 100%; overflow: visible; }
+.plot path { fill: none; stroke: var(--ink3); stroke-width: 1.5px; stroke-linecap: butt; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
+/* in a row it stands back, until the row is open */
+.line .plot path { stroke: var(--series2); }
+.line:is([aria-current='true'], [aria-pressed='true']) .plot path { stroke: var(--ink3); }
+
+/* ---- touch: rows and controls a finger can hit, and fields iOS does not zoom -- */
+@media (max-width: 1179.98px) {
+  .btn { height: 36px; }
+  .iconbtn { width: 36px; height: 36px; }
+  .field, .pick, .seg { height: 40px; }
+  .seg button { height: 34px; }
+  .line { min-height: 44px; }
+  /* words that are a link have a finger's room around them, which moves nothing */
+  .link { position: relative; }
+  .link::after { content: ''; position: absolute; inset: -12px -6px; }
+  .list-b, .list-s { flex: none; overflow: visible; }
+  .list-b > .line { flex: none; min-height: 44px; max-height: none; }
+  .list-s > .lab { position: static; }
+  .card-f { min-height: 48px; }
+}
+@media (max-width: 719.98px) {
+  /* a search and what narrows it: one row each */
+  .fbar { flex-wrap: wrap; }
+  .fbar > .field { flex: 1 1 60%; }
+  .fbar > .seg { flex: 1 0 100%; overflow: auto hidden; scrollbar-width: none; }
+  .fbar > .seg button { flex: 1 1 auto; padding: 0 8px; text-align: center; }
+  .pick.within { max-width: 46%; }
+  .card-h { min-height: 54px; padding-top: 14px; }
+  .btn { height: 40px; }
+  .iconbtn { width: 40px; height: 40px; }
+}
+@media (pointer: coarse) {
+  .field input, .area { font-size: 16px; }
+}

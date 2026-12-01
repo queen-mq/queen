@@ -34,6 +34,8 @@ export function ago(ms, now = Date.now()) {
   if (h < 48) return `${h} h ago`
   return `${Math.round(h / 24)} d ago`
 }
+/** "1 push", "4 pushes". */
+const plural = (n, one, many = `${one}s`) => `${count(n)} ${num(n) === 1 ? one : many}`
 const at = (iso) => { const t = Date.parse(iso || ''); return Number.isFinite(t) ? t : null }
 const unprefixed = (err) => {
   const msg = String(err?.message || ''); const code = String(err?.code || '')
@@ -133,7 +135,7 @@ export function verdictOf(rows) {
   const needs = rows.filter((r) => r.tone)
   if (!needs.length) {
     const off = rows.filter((r) => r.phase === 'disabled').length
-    const all = rows.length === 1 ? 'It runs' : `All ${rows.length} run`
+    const all = rows.length === 1 ? 'It runs' : rows.length === 2 ? 'Both run' : `All ${rows.length} run`
     return { tone: '', names: [], text: off === rows.length ? (rows.length === 1 ? 'It is off.' : 'Every one is off.') : off ? `${rows.length - off} of ${rows.length} run; ${off} ${off === 1 ? 'is' : 'are'} off.` : `${all}.` }
   }
   const worst = needs.find((r) => r.tone === 'red') || needs[0]
@@ -142,7 +144,7 @@ export function verdictOf(rows) {
   return { tone: worst.tone, names: needs.slice(0, 2).map((r) => r.name), more: Math.max(0, needs.length - 2), text: 'need you.' }
 }
 
-/** Key and value pairs for the drawer, in the order a reader asks. */
+/** Key and value pairs for its detail, in the order a reader asks. */
 export function detailOf(c, now = Date.now()) {
   if (!c) return null
   const r = rowOf(c, now)
@@ -150,7 +152,7 @@ export function detailOf(c, now = Date.now()) {
   const k = c.connection || {}
   const facts = [
     { k: 'Kind', v: r.kind === 'Sink' ? 'Sink: a queue into a table' : r.engine === 'MySQL' ? 'Source: a MySQL table’s changes into a queue, from the binlog' : 'Source: a table’s changes into a queue' },
-    { k: 'State', v: r.word + (st.since ? `, since ${ago(at(st.since), now)}` : ''), tone: r.tone },
+    { k: 'State', v: r.word + (st.since ? `, for ${ago(at(st.since), now).replace(/ ago$/, '')}` : ''), tone: r.tone },
   ]
   if (r.owner) facts.push({ k: 'Runs on', v: r.owner, mono: true })
   facts.push({ k: 'Database', v: r.database, mono: true })
@@ -163,7 +165,7 @@ export function detailOf(c, now = Date.now()) {
     if (st.serverUuid) work.push({ k: 'Server', v: st.serverUuid, mono: true, sub: st.serverVersion ? `MySQL ${st.serverVersion}` : '' })
     if (num(st.serverId) != null) work.push({ k: 'Replica id', v: String(st.serverId), mono: true })
     if (!r.elsewhere) {
-      if (num(st.messages) != null) work.push({ k: 'Messages', v: count(st.messages), sub: `${count(st.transactions)} transactions, ${count(st.bundles)} pushes` })
+      if (num(st.messages) != null) work.push({ k: 'Messages', v: count(st.messages), sub: `${plural(st.transactions, 'transaction')}, ${plural(st.bundles, 'push', 'pushes')}` })
       if (num(st.lagSeconds) != null) work.push({ k: 'Lag', v: `${count(st.lagSeconds)} s`, sub: st.binlog?.file ? `at ${st.binlog.file}:${st.binlog.position}` : '' })
       if (st.pointerGtids) work.push({ k: 'Pointer', v: st.pointerGtids, mono: true, sub: 'the GTIDs in Queen' })
       if (st.lastCommitAt) work.push({ k: 'Last commit', v: ago(at(st.lastCommitAt), now) })
@@ -175,7 +177,7 @@ export function detailOf(c, now = Date.now()) {
     if (st.slot || s.slot) work.push({ k: 'Slot', v: st.slot || s.slot, mono: true })
     if (st.publication || s.publication) work.push({ k: 'Publication', v: st.publication || s.publication, mono: true })
     if (!r.elsewhere) {
-      if (num(st.messages) != null) work.push({ k: 'Messages', v: count(st.messages), sub: `${count(st.transactions)} transactions, ${count(st.bundles)} pushes` })
+      if (num(st.messages) != null) work.push({ k: 'Messages', v: count(st.messages), sub: `${plural(st.transactions, 'transaction')}, ${plural(st.bundles, 'push', 'pushes')}` })
       if (num(st.slotLagBytes) != null) work.push({ k: 'Slot lag', v: bytes(st.slotLagBytes), sub: st.walStatus ? `WAL ${st.walStatus}` : '' })
       if (st.pointerLsn) work.push({ k: 'Pointer', v: st.pointerLsn, mono: true, sub: st.confirmedFlushLsn ? `confirmed ${st.confirmedFlushLsn}` : '' })
       if (st.lastCommitAt) work.push({ k: 'Last commit', v: ago(at(st.lastCommitAt), now) })
@@ -186,7 +188,7 @@ export function detailOf(c, now = Date.now()) {
     const s = c.sink || {}
     work.push({ k: 'Group', v: st.group || s.consumerGroup || '–', mono: true })
     work.push({ k: 'Mode', v: s.mode || st.mode || '–', mono: true, sub: s.key?.length ? `key ${s.key.join(', ')}` : '' })
-    if (num(st.applied) != null) work.push({ k: 'Applied', v: count(st.applied), sub: `${count(st.batches)} batches, ${count(st.skipped)} skipped, ${count(st.dlq)} dead-lettered` })
+    if (num(st.applied) != null) work.push({ k: 'Applied', v: count(st.applied), sub: `${plural(st.batches, 'batch', 'batches')}, ${count(st.skipped)} skipped, ${count(st.dlq)} dead-lettered` })
     if (st.lastAppliedAt) work.push({ k: 'Last apply', v: ago(at(st.lastAppliedAt), now) })
     if (num(st.workers) != null) work.push({ k: 'Workers', v: count(st.workers) })
   }

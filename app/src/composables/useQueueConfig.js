@@ -1,7 +1,7 @@
 // Creating and editing a queue's configuration from the console
 // (PLAN_DASHBOARD_ACTIONS.md §2.2) — the option catalogue and the four rules a
 // form around `POST /api/v1/configure` needs, as pure functions so
-// `app/test/queue-config.test.js` can hold them against the wire instead of a
+// `test/queue-config.test.js` can hold them against the wire instead of a
 // browser holding them by eye.
 //
 // WHAT THE BROKER DOES, and therefore what this file has to get right:
@@ -128,17 +128,17 @@ export const OPTIONS = [
     default: true,
     group: 'common',
     help:
-      'Where a message that exhausts the retry budget goes. The ack path ORs this with ' +
-      'dlqAfterMaxRetries: both must be off before an exhausted message is DROPPED instead, ' +
-      'which is silent data loss.',
+      'Keeps a message that used all its retries as a dead letter. It works together with ' +
+      'dlqAfterMaxRetries: only with both off is the message dropped instead, and nothing ' +
+      'says so.',
   },
   {
     key: 'dlqAfterMaxRetries',
-    label: 'DLQ after max retries',
+    label: 'Dead letter after max retries',
     type: 'bool',
     default: true,
     group: 'common',
-    help: 'The second, compatibility spelling of the flag above. The two are combined with OR.',
+    help: 'The older name of the option above. One of the two on is enough.',
   },
   {
     key: 'dedupWindowSeconds',
@@ -207,8 +207,8 @@ export const OPTIONS = [
     default: 0,
     group: 'advanced',
     help:
-      'Deletes whole segments older than this, consumed or not — it will delete a backlog nobody ' +
-      'read. Needs retentionEnabled and a positive value. Consumers inside a deleted range ' +
+      'Deletes whole segments older than this, read or not: a backlog nobody read goes too. ' +
+      'Needs retentionEnabled and a positive value. Consumers inside a deleted range ' +
       'resume at the next existing offset and silently skip what went.',
   },
   {
@@ -231,8 +231,8 @@ export const OPTIONS = [
     default: 0,
     group: 'advanced',
     help:
-      'Deletes whole segments older than the cutoff for every consumer group, IN-FLIGHT LEASES ' +
-      'INCLUDED, and it ignores retentionEnabled. No dead letter, no notice. Use it only where ' +
+      'Deletes whole segments older than this for every consumer group, even what a worker ' +
+      'holds, and it ignores retentionEnabled. No dead letter, no notice. Use it only where ' +
       'stale data is worse than lost data.',
   },
   {
@@ -256,7 +256,7 @@ export const OPTIONS = [
     help:
       'Stores new payloads as an AES-256-GCM envelope. It needs a valid QUEEN_ENCRYPTION_KEY on ' +
       'the broker: with no key, pushes to a queue flagged here still succeed and store ' +
-      'PLAINTEXT, and nothing in the response says so.',
+      'plain text, and nothing in the response says so.',
   },
   {
     key: 'retentionSinkHold',
@@ -267,7 +267,7 @@ export const OPTIONS = [
     help:
       'Name of the data-lake sink retention waits for: segments are held until that sink reports ' +
       'them committed. Blank is off. Letters, digits, dot, underscore and hyphen only, up to 64 ' +
-      'characters — the name is a segment of the KV key the cycle probes.',
+      'characters: the name is part of a KV key.',
   },
   {
     key: 'retentionSinkHoldMaxSeconds',
@@ -324,9 +324,6 @@ export const EDITABLE_OPTIONS = OPTIONS.filter(o => !o.inert)
 
 /** The three the broker stores and never reads — hidden from the editor (D2). */
 export const INERT_OPTIONS = OPTIONS.filter(o => o.inert)
-
-/** The editable options of one group, for the two sections of the form. */
-export const optionsInGroup = (group) => EDITABLE_OPTIONS.filter(o => o.group === group)
 
 // ---------------------------------------------------------------------------
 // Form values <-> wire values
@@ -468,7 +465,7 @@ export function validate(edited = {}) {
 
     if (meta.type === 'int') {
       if (typeof value !== 'number' || !Number.isInteger(value)) {
-        errors[key] = `${meta.label} must be a whole number${meta.unit ? ` of ${meta.unit === 'ms' ? 'milliseconds' : 'seconds'}` : ''} — got “${value}”.`
+        errors[key] = `${meta.label} must be a whole number${meta.unit ? ` of ${meta.unit === 'ms' ? 'milliseconds' : 'seconds'}` : ''}, not “${value}”.`
         continue
       }
       if (value < 0) {
@@ -490,8 +487,7 @@ export function validate(edited = {}) {
     if (key === 'retentionSinkHold' && !SINK_HOLD_RE.test(String(value))) {
       errors[key] =
         'The sink name may only contain letters, digits, dot, underscore and hyphen, up to 64 ' +
-        'characters — the broker rejects anything else, because the name is a segment of the KV ' +
-        'key the retention cycle probes.'
+        'characters. The broker refuses anything else, because the name is part of a KV key.'
       continue
     }
 
@@ -598,7 +594,7 @@ export function buildBody({ queue, namespace, task, options = {}, mode } = {}) {
 export function formatOptionValue(meta, value) {
   if (!meta) return String(value)
   if (meta.type === 'bool') return value ? 'on' : 'off'
-  if (value === null || value === undefined) return '—'
+  if (value === null || value === undefined) return '–'
   if (meta.type === 'text') return value === '' ? 'none' : String(value)
   return meta.unit ? `${value} ${meta.unit}` : String(value)
 }
@@ -623,7 +619,7 @@ export function summariseEffective(echo, keys = []) {
     if (value === undefined) continue
     parts.push(`${meta.label} ${formatOptionValue(meta, value)}`)
   }
-  return parts.join(' · ')
+  return parts.join(', ')
 }
 
 /**

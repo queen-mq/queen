@@ -33,12 +33,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 
 import { ApiError } from '../src/api/errors.js'
-import {
-  dlqRowKey,
-  replayRequest,
-  replayTransactionId,
-  replayVerdict,
-} from '../src/composables/useDlqReplay.js'
+import { dlqRowKey, replayVerdict } from '../src/composables/useDlqReplay.js'
 
 /** One dead-letter row as `get_dlq_messages_v1` returns it (010_log_admin.sql). */
 const row = (extra = {}) => ({
@@ -293,7 +288,7 @@ test('a plan refusal is worded as a plan refusal, not as a role refusal', () => 
 
   // 429 keeps its Retry-After, and the two sentences do not run together.
   const limited = replayVerdict(apiError(429, { error: 'rate limited' }, { retryAfter: 30 }))
-  assert.match(limited.detail, /retry in 30s\. Nothing was replayed/)
+  assert.match(limited.detail, /retry in 30 s\. Nothing was replayed/)
 })
 
 test('500: the row is untouched, and the verdict says so', () => {
@@ -355,70 +350,6 @@ test('no answer at all: the outcome is unknown, so nothing is claimed', () => {
 })
 
 // ---------------------------------------------------------------------------
-// The request the button sends
-// ---------------------------------------------------------------------------
-
-test('an untouched Advanced section sends an empty body', () => {
-  const r = replayRequest(row())
-  assert.deepEqual(r.body, {})
-  assert.equal(r.namesDestination, false, 'nothing to admit: the broker resolves the row’s own address')
-  // Both halves fall back to the source row, which is what the confirm modal
-  // has to name — the broker resolves the same way.
-  assert.equal(r.queue, 'orders.created')
-  assert.equal(r.partition, 'eu-1')
-  assert.equal(r.moved, false)
-
-  // Blank and whitespace are the same as untouched: sending `""` would ask the
-  // broker to provision a queue nobody can name (and it refuses, with a 400).
-  assert.deepEqual(replayRequest(row(), { queue: '', partition: '   ' }).body, {})
-  assert.equal(replayRequest(row(), { queue: '', partition: '   ' }).namesDestination, false)
-})
-
-test('either half filled sends BOTH halves — a destination is admitted as a pair', () => {
-  // The coordination this pins: the proxy admits a named replay destination
-  // against the plan's caps through the registry (gateway.rs
-  // `admit_replay_dest`), and the registry takes (queue, partition) pairs only.
-  // A body naming one half is refused 400 before the broker sees it, so the
-  // omitted half is filled in HERE from the row — with the same value the
-  // handler would have resolved it to.
-  const queueOnly = replayRequest(row(), { queue: 'orders.retry' })
-  assert.deepEqual(queueOnly.body, { queue: 'orders.retry', partition: 'eu-1' })
-  assert.equal(queueOnly.partition, 'eu-1', 'an omitted half keeps the source partition')
-  assert.equal(queueOnly.namesDestination, true)
-  assert.equal(queueOnly.moved, true)
-
-  const partitionOnly = replayRequest(row(), { partition: ' eu-2 ' })
-  assert.deepEqual(partitionOnly.body, { queue: 'orders.created', partition: 'eu-2' })
-  assert.equal(partitionOnly.queue, 'orders.created')
-  assert.equal(partitionOnly.moved, true)
-
-  // Both typed: trimmed, and sent exactly as typed.
-  const both = replayRequest(row(), { queue: ' orders.retry ', partition: ' eu-2 ' })
-  assert.deepEqual(both.body, { queue: 'orders.retry', partition: 'eu-2' })
-
-  // Typing the row's own address back in is not a move, but it is still a named
-  // destination — the pair travels, and the proxy admits the pair it already
-  // carries.
-  const same = replayRequest(row(), { queue: 'orders.created', partition: 'eu-1' })
-  assert.deepEqual(same.body, { queue: 'orders.created', partition: 'eu-1' })
-  assert.equal(same.namesDestination, true)
-  assert.equal(same.moved, false)
-
-  // A half the ROW cannot supply is the one case that still goes out alone: the
-  // refusal then names the missing half, under the input that has to fill it,
-  // where dropping the override would replay the message somewhere nobody asked
-  // for — silently.
-  assert.deepEqual(
-    replayRequest(row({ partition: null }), { queue: 'orders.retry' }).body,
-    { queue: 'orders.retry' },
-  )
-  assert.deepEqual(
-    replayRequest(row({ queue: undefined }), { partition: 'eu-2' }).body,
-    { partition: 'eu-2' },
-  )
-})
-
-// ---------------------------------------------------------------------------
 // Which row the page is talking about
 // ---------------------------------------------------------------------------
 
@@ -435,9 +366,6 @@ test('a row is identified by its DLQ row id, never by the transaction id alone',
   assert.notEqual(dlqRowKey(billing), dlqRowKey(ledger))
   assert.equal(dlqRowKey(billing), 'row-billing')
 
-  // The id is the address `POST /api/v1/dlq/:id/replay` takes, so the identity
-  // and the thing the replay sends are the same string.
-  assert.equal(replayRequest(billing).id, dlqRowKey(billing))
 })
 
 test('a listing with no row id falls back to transaction id PLUS group', () => {
@@ -468,15 +396,4 @@ test('the Dead letters page replays by the row identity, and discards by the add
   assert.doesNotMatch(actions, /dlqApi\.replay\(m\.transactionId/)
   assert.match(actions, /dlqApi\.delete\(m\.partitionId, m\.transactionId/)
   assert.match(actions, /dlqApi\.purge\(\{ queue \}/)
-})
-
-test('the transaction id is the row id, every time', () => {
-  // Deterministic by construction: this is what makes a second replay a
-  // `duplicate` instead of a second copy of the message.
-  assert.equal(replayTransactionId('abc'), 'dlq:abc')
-  assert.equal(replayRequest(row()).transactionId, `dlq:${row().id}`)
-  // A list that carries no row id cannot be replayed by id at all — the button
-  // has nothing to address.
-  assert.equal(replayRequest(row({ id: undefined })).transactionId, null)
-  assert.equal(replayRequest(row({ id: undefined })).id, null)
 })

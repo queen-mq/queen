@@ -1,77 +1,53 @@
 // The Overview's reads and words. One rule of what needs you, the app's own
-// (useAttention.queueAttention over the last hour, and the cell's issues),
-// so the new page and the old one never disagree. Then, for each thing that
-// needs you, the few facts that say why: the cause of its dead letters, how
-// its waiting messages are spread over its partitions, its last hour.
+// (useAttention.queueAttention over the last hour, and the cluster's own
+// issues), so no two pages disagree. Each thing that needs you is a row with
+// one fact (alertFact.js) and its last hour. Why is on the page it opens, and
+// in the row's tooltip.
 //
 // Reads, every 30 s (the app's ticker, paused while the tab is hidden):
-//   stores: resources/queues, consumer-groups, workload?groupBy=queue,
-//           the alert lines, ephemeral queues (shared with every page)
+//   the frame's: resources/queues, consumer-groups, analytics/workload
+//                by queue, the alert lines, the nodes (frame/useFrame.js)
 //   GET /api/v1/resources/overview
-//   GET /api/v1/analytics/queue-ops?from&to      (the window's traffic)
-// and at most once a minute for each thing that needs you:
-//   GET /api/v1/analytics/dlq-signatures?queue=  (failing acks)
-//   GET /api/v1/resources/partitions?queue=      (behind)
-//   GET /api/v1/analytics/queue-ops?queue=&from&to (behind: waiting, last hour)
+//   GET /api/v1/analytics/queue-ops?from&to      (the three charts)
+//   GET /api/v1/ephemeral/queues                 (ephemeralStore)
+// and at most once a minute for each queue:
+//   GET /api/v1/analytics/queue-ops?queue=&from&to (behind: its line)
+//   when you point at its row, for the tooltip:
+//   GET /api/v1/analytics/dlq-signatures?queue=    (failing acks: their causes)
+//   GET /api/v1/resources/partitions?queue=        (behind: where it waits)
 import { computed, ref, shallowRef, watch } from 'vue'
 import { resources, system, queues as queuesApi, kv } from '@/api'
 import { describeApiError } from '@/api/errors'
-import { liveMean, perSecond, windowMean } from './words'
+import { acksFact, cellFact, everyAckFact, failingRun, feedFact, lagFact, readerFact, spreadOver } from './alertFact.js'
+import { trafficCharts } from './trafficCharts.js'
+import { perSecond, rate, span } from './words.js'
 import { useAutoRefresh } from '@/composables/useRefresh'
 import { queueAttention, groupAttention } from '@/composables/useAttention'
-import { rollupQueueOps } from '@/composables/overviewViews'
-import { trimIncompleteBuckets } from '@/composables/useApi'
 import { ackFailureSeverity, SEV_BAD, SEV_WARN } from '@/composables/useSeverity'
 import { acksText } from '@/composables/queueOps'
-import { workRows } from '@/composables/useBrokerStatus'
-import { rate, span } from './words.js'
-import { currentEpoch } from '@/stores/identity'
+import { bytes, plural, short, wait, whole } from '@/ui/numbers'
+import { makeSteady } from '@/ui/steady'
+import { currentEpoch, useIdentity } from '@/stores/identity'
 import { useQueuesStore } from '@/stores/queuesStore'
 import { useGroupsStore } from '@/stores/groupsStore'
+import { useJudged } from '@/stores/judged'
 import { useQueueOpsStore } from '@/stores/queueOpsStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { useEphemeralStore } from '@/stores/ephemeralStore'
 import { nowMs, clock } from './useWindow'
+import { sparkValues } from './queues/queuesView'
 
 const QUEUE_MODE = '__QUEUE_MODE__'
-const MAX_CARDS = 3
-const MAX_BEHIND = 3
+const MAX_NEEDS = 5
+const PARTITIONS = 50   // the most read for one tooltip
 
-// ---- words ----
-const fmt = (n) => (n == null || !Number.isFinite(Number(n)) ? '–' : Math.round(Number(n)).toLocaleString('en-US'))
-export { rate, span }
-function bytes(b) {
-  if (b == null) return '–'
-  const u = ['B', 'KB', 'MB', 'GB', 'TB']
-  let v = Number(b); let i = 0
-  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++ }
-  return `${v < 10 && i > 0 ? v.toFixed(1).replace(/\.0$/, '') : Math.round(v)} ${u[i]}`
-}
-const tone = (sev) => (sev === SEV_BAD ? 'red' : sev === SEV_WARN ? 'amber' : '')
 const RANK = { [SEV_BAD]: 2, [SEV_WARN]: 1 }
-const clip = (s, n = 120) => (s && s.length > n ? s.slice(0, n - 1).trimEnd() + '…' : s || '')
+const clip = (s, n = 120) => (s && s.length > n ? `${s.slice(0, n - 1).trimEnd()}…` : s || '')
 const enc = encodeURIComponent
 const toMs = (b) => (typeof b === 'number' ? (b < 1e12 ? b * 1000 : b) : Date.parse(b))
-
-// The last `n` complete minutes' mean of a per-minute count, as a rate a second: words.js.
-
-// The first minute of the run of non-zero minutes that ends now (a gap of
-// up to two quiet minutes keeps the run going). null: nothing now.
-function runStart(minutes, buckets) {
-  const done = (minutes || []).slice(0, -1)
-  let i = done.length - 1
-  let quiet = 0
-  let start = null
-  while (i >= 0) {
-    if ((done[i] || 0) > 0) { start = i; quiet = 0 } else if (start !== null && ++quiet > 2) break
-    else if (start === null && done.length - 1 - i > 2) return null
-    i--
-  }
-  if (start === null) return null
-  // The run reaches back to the hour's first measured minute: it is older.
-  const first = done.findIndex((v) => v != null)
-  return { ms: toMs(buckets[start]), sinceStart: start <= Math.max(0, first) + 1 }
-}
+const capital = (s) => (s ? s[0].toUpperCase() + s.slice(1) : s)
+const queuePage = (name, query) => (query ? { path: `/queues/${enc(name)}`, query } : `/queues/${enc(name)}`)
+const deadPage = (name) => ({ path: '/queues', query: { view: 'dlq', ...(name ? { queue: name } : {}) } })
 
 export function useOverview(win, frame) {
   const qs = useQueuesStore()
@@ -79,32 +55,40 @@ export function useOverview(win, frame) {
   const os = useQueueOpsStore()
   const ss = useSettingsStore()
   const es = useEphemeralStore()
+  const { epoch } = useIdentity()
 
   const overview = shallowRef(null)
   const ops = shallowRef(null)           // the window's queue-ops answer
   const opsKey = ref('')
+  const opsError = ref(null)
   const failed = ref(null)               // a read that failed, in words
   const loading = ref(true)
+  const asked = ref(false)               // the first reads have all answered, or failed
   const kvNamespaces = ref(null)
-  const extras = shallowRef(new Map())   // 'sig:q' | 'parts:q' | 'wait:q' -> { at, data }
+  const extras = shallowRef(new Map())   // 'wait:q' | 'sig:q' | 'parts:q' -> { at, data }
 
+  const winKey = () => (win.value.custom ? `${win.value.from}-${win.value.to}` : win.value.id)
   async function refresh() {
-    const epoch = currentEpoch()
+    const at = currentEpoch()
     loading.value = true
     const w = win.value
-    const key = w.custom ? `${w.from}-${w.to}` : `${w.id}`
-    const fetchOps = !ops.value || opsKey.value !== key || !w.custom
+    const key = winKey()
     const jobs = [
       qs.fetchQueues({ ttlMs: 25_000 }),
       gs.fetchGroups(),
       os.fetchOps(),
-      ss.fetchSettings?.(),
-      es.fetchQueues?.(),
-      resources.getOverview({ quiet: true }).then((r) => { if (epoch === currentEpoch()) overview.value = r.data }),
-      fetchOps
+      ss.fetchSettings(),
+      es.fetchQueues(),
+      resources.getOverview({ quiet: true }).then((r) => { if (at === currentEpoch()) overview.value = r.data }),
+      !ops.value || opsKey.value !== key || !w.custom
         ? system.getQueueOps({ from: w.iso.from, to: w.iso.to }, { quiet: true }).then((r) => {
-          if (epoch !== currentEpoch()) return
-          ops.value = r.data; opsKey.value = key
+          if (at !== currentEpoch() || key !== winKey()) return
+          ops.value = r.data
+          opsKey.value = key
+          opsError.value = null
+        }, (e) => {
+          if (at === currentEpoch() && key === winKey()) opsError.value = e
+          throw e
         })
         : null,
     ]
@@ -112,19 +96,24 @@ export function useOverview(win, frame) {
       jobs.push(kv.namespaces({ quiet: true, probe: true }).then((r) => { kvNamespaces.value = (r.data?.namespaces || []).length }).catch(() => {}))
     }
     const done = await Promise.allSettled(jobs)
-    if (epoch !== currentEpoch()) return
+    if (at !== currentEpoch()) return
     const bad = done.find((d) => d.status === 'rejected')
-    failed.value = bad ? describeApiError(bad.reason) : (qs.error.value ? describeApiError(qs.error.value) : null)
+    failed.value = bad ? describeApiError(bad.reason) : qs.error.value ? describeApiError(qs.error.value) : gs.error.value ? describeApiError(gs.error.value) : null
     loading.value = false
-    fetchExtras(epoch)
+    asked.value = true
+    await readLines(at)
   }
   useAutoRefresh(refresh)
   refresh()
-  // A new window: its traffic only.
-  watch(() => (win.value.custom ? `${win.value.from}-${win.value.to}` : win.value.id), () => refresh())
+  watch(winKey, () => refresh())
+  watch(epoch, () => {
+    overview.value = null; ops.value = null; opsKey.value = ''; opsError.value = null; failed.value = null
+    kvNamespaces.value = null; extras.value = new Map(); loading.value = true; asked.value = false
+    steadyNeeds = makeSteady(); steadyCatching = makeSteady(); steadyBusy = makeSteady()
+  })
 
   // ---- what needs you ----
-  const linesFor = (name) => (typeof ss.linesFor === 'function' ? ss.linesFor(name) : undefined)
+  const linesFor = (name) => ss.linesFor(name)
   const groupsOf = computed(() => {
     const m = new Map()
     for (const g of gs.groups.value || []) {
@@ -136,9 +125,14 @@ export function useOverview(win, frame) {
   })
   const queueRows = computed(() => qs.queues.value || [])
   const queueByName = computed(() => new Map(queueRows.value.map((q) => [q.name, q])))
+  const { judged, settled } = useJudged()
+  // The first reads are over: what is not here could not be read.
+  const over = computed(() => asked.value && settled.value)
+  // Read, and there may be none: a new cluster has no queue yet.
+  const ready = computed(() => (queueRows.value.length > 0 || qs.lastFetched.value > 0) && judged.value)
 
   const queueIssues = computed(() => {
-    if (!queueRows.value.length || gs.groups.value == null) return []
+    if (!ready.value) return []
     const byDepth = [...queueRows.value].sort((a, b) => (b.messages?.pending || 0) - (a.messages?.pending || 0))
     return queueAttention(byDepth, gs.groups.value, linesFor, os.ops.value)
   })
@@ -146,48 +140,52 @@ export function useOverview(win, frame) {
     if (queueIssues.value.some((i) => i.reason === 'acks') || !os.ops.value) return null
     let f = 0; let s = 0; let k = 0
     for (const o of os.ops.value.values()) { f += o.ackFailed || 0; s += o.ackSuccess || 0; if (o.ackFailed) k++ }
-    const sev = ackFailureSeverity({ failed: f, succeeded: s }, ss.lines?.value)
+    const sev = ackFailureSeverity({ failed: f, succeeded: s }, ss.lines.value)
     return sev ? { sev, failed: f, succeeded: s, queues: k } : null
   })
-  const cellIssues = computed(() => (frame?.cell?.value?.issues || []))
+  const cellIssues = computed(() => frame.cell.value.issues || [])
 
+  // The worst first; among equals, the order they were first seen in.
+  let steadyNeeds = makeSteady()
   const allIssues = computed(() => {
     const out = []
     for (const c of cellIssues.value) out.push({ kind: 'cell', sev: c.sev, key: c.key, issue: c })
-    for (const q of queueIssues.value) out.push({ kind: 'queue', sev: q.sev, key: 'q:' + q.name, issue: q })
+    for (const q of queueIssues.value) out.push({ kind: 'queue', sev: q.sev, key: `q:${q.name}`, issue: q })
     if (tenantAcks.value) out.push({ kind: 'tenant', sev: tenantAcks.value.sev, key: 'acks', issue: tenantAcks.value })
     const order = { cell: 0, queue: 1, tenant: 2 }
-    return out.sort((a, b) => (RANK[b.sev] || 0) - (RANK[a.sev] || 0) || order[a.kind] - order[b.kind])
+    const ranked = out.sort((a, b) => (RANK[b.sev] || 0) - (RANK[a.sev] || 0) || order[a.kind] - order[b.kind])
+    return (ready.value ? steadyNeeds(ranked, (x) => x.key) : ranked)
+      .sort((a, b) => (RANK[b.sev] || 0) - (RANK[a.sev] || 0) || order[a.kind] - order[b.kind])
   })
 
-  function extra(kind, name) {
-    const e = extras.value.get(`${kind}:${name}`)
-    return e ? e.data : null
+  // What only one queue's row says, read at most once a minute.
+  const READS = {
+    wait: (queue) => {
+      const to = new Date()
+      const from = new Date(to.getTime() - 3600_000)
+      return system.getQueueOps({ queue, from: from.toISOString(), to: to.toISOString() }, { quiet: true }).then((r) => r.data?.backlog || [])
+    },
+    sig: (queue) => system.getDlqSignatures({ queue }, { quiet: true, probe: true }).then((r) => r.data),
+    parts: (queue) => queuesApi.partitions({ queue, limit: PARTITIONS }, { quiet: true, probe: true }).then((r) => r.data),
   }
-  async function fetchExtras(epoch) {
-    const wanted = allIssues.value.slice(0, MAX_CARDS).filter((i) => i.kind === 'queue')
-    const now = Date.now()
-    const next = new Map(extras.value)
-    const jobs = []
-    const want = (k, fn) => {
-      const e = next.get(k)
-      if (e && now - e.at < 60_000) return
-      jobs.push(fn().then((data) => { next.set(k, { at: Date.now(), data }) }).catch(() => { next.set(k, { at: Date.now(), data: null }) }))
-    }
-    for (const { issue } of wanted) {
-      const name = issue.name
-      if (issue.reason === 'acks') {
-        want(`sig:${name}`, () => system.getDlqSignatures({ queue: name }, { quiet: true, probe: true }).then((r) => r.data))
-      } else if (issue.reason === 'lag') {
-        want(`parts:${name}`, () => queuesApi.partitions({ queue: name, limit: 50 }, { quiet: true, probe: true }).then((r) => r.data))
-        const to = new Date(); const from = new Date(to.getTime() - 3600_000)
-        want(`wait:${name}`, () => system.getQueueOps({ queue: name, from: from.toISOString(), to: to.toISOString() }, { quiet: true }).then((r) => r.data?.backlog || []))
-      }
-    }
-    if (!jobs.length) return
-    await Promise.allSettled(jobs)
-    if (epoch !== currentEpoch()) return
-    extras.value = next
+  const reading = new Set()
+  const extra = (kind, name) => extras.value.get(`${kind}:${name}`)?.data ?? null
+  async function readExtras(kind, names, at = currentEpoch()) {
+    const due = names.map((name) => [`${kind}:${name}`, name]).filter(([k]) => !reading.has(`${at}:${k}`) && !(Date.now() - extras.value.get(k)?.at < 60_000))
+    await Promise.all(due.map(async ([k, name]) => {
+      reading.add(`${at}:${k}`)
+      const data = await READS[kind](name).catch(() => null)
+      reading.delete(`${at}:${k}`)
+      if (at === currentEpoch()) extras.value = new Map(extras.value).set(k, { at: Date.now(), data })
+    }))
+  }
+  const shownIssues = computed(() => allIssues.value.slice(0, MAX_NEEDS))
+  const readLines = (at) => readExtras('wait', shownIssues.value.filter((i) => i.kind === 'queue' && i.issue.reason === 'lag').map((i) => i.issue.name), at)
+  // The first rows are known before the page's own reads are back.
+  watch(() => shownIssues.value.map((i) => i.key).join(), () => { if (ready.value) readLines(currentEpoch()) })
+  // Why, for the tooltip of the row you point at.
+  function explain(need) {
+    if (need.ask) readExtras(need.ask, [need.queue])
   }
 
   // The group that stands for a queue: its worst live one by lag, else the
@@ -203,242 +201,204 @@ export function useOverview(win, frame) {
     return { label: 'queue mode', mono: false, group: worst || null }
   }
 
-  function card(entry) {
-    const now = nowMs.value
-    if (entry.kind === 'cell') {
-      const c = entry.issue
-      return {
-        key: entry.key, tone: tone(c.sev), badge: 'Cell', heading: c.words, sentence: c.why,
-        detail: 'It is the broker under every tenant of this cell.',
-        actions: [{ label: 'Open Cluster', to: '/cluster' }],
-      }
-    }
+  // One row: its name, one fact, its last hour, and where it opens. `state` is
+  // its word in the Queues list; `more` is the rest of what is known, for the
+  // tooltip, and `ask` what is read for it when you point at the row.
+  function need(entry) {
+    const { key, issue: a } = entry
+    if (entry.kind === 'cell') return { key, state: 'Cluster', name: a.words, fact: cellFact(a), more: ['It is under every queue.'], to: '/cluster' }
     if (entry.kind === 'tenant') {
-      const t = entry.issue
-      const total = t.failed + t.succeeded
-      return {
-        key: entry.key, tone: tone(t.sev), badge: 'Failing', heading: 'Acks across your queues',
-        sentence: `${fmt(t.failed)} of ${fmt(total)} acks failed in the last hour${total ? ` (${Math.round((t.failed / total) * 1000) / 10}%)` : ''}, over ${t.queues} queues.`,
-        detail: 'No single queue explains it: look at the dead letters by cause.',
-        actions: [{ label: 'Open dead letters', to: '/dlq' }],
-      }
+      return { key, state: 'Failing', name: 'Acks across your queues', fact: everyAckFact(a), more: ['No single queue explains it: it opens the dead letters, by cause.'], to: deadPage() }
     }
-    const a = entry.issue
     const name = a.name
     const q = queueByName.value.get(name) || {}
-    const reader = readerOf(name)
     const minutes = os.series.value?.get(name) || null
-    const buckets = os.buckets.value || []
-    const base = {
-      key: entry.key, tone: tone(a.sev), queue: name, link: `/queues/${enc(name)}`,
-      group: reader.label, groupMono: reader.mono,
-    }
+    const base = { key, queue: name, name, to: queuePage(name) }
+    const arriving = minutes ? { values: sparkValues(minutes.push), caption: 'in, last hour' } : null
+
     if (a.reason === 'acks') {
+      const run = minutes ? failingRun(minutes.ackFailed, (os.buckets.value || []).map(toMs)) : null
+      const since = run ? clock(run.ms) : ''
       const sig = extra('sig', name)
+      const top = sig?.signatures?.[0]
       const dead = q.messages?.deadLetter
-      let detail = ''
-      if (sig?.signatures?.length) {
-        const top = sig.signatures[0]
-        detail = sig.signatures.length === 1
-          ? `${fmt(dead ?? sig.rowsNow)} dead letters, all one cause: “${clip(top.text)}”.`
-          : `${fmt(dead ?? sig.rowsNow)} dead letters, ${sig.signatures.length} causes; most of them: “${clip(top.text, 90)}”.`
-        const newest = sig.newest ? Date.parse(sig.newest) : null
-        if (newest) {
-          detail += now - newest < 10 * 60_000
-            ? ` Still happening, the last one ${span((now - newest) / 1000)} ago, so a replay now would fail the same way.`
-            : ` The last one came at ${clock(newest)}.`
-        }
-      } else if (dead) {
-        detail = `${fmt(dead)} dead letters wait in it.`
-      }
-      const run = minutes ? runStart(minutes.ackFailed, buckets) : null
+      const newest = sig?.newest ? Date.parse(sig.newest) : null
       return {
-        ...base, badge: 'Failing',
-        sentence: a.ops ? `${acksText(a.ops)[0].toUpperCase()}${acksText(a.ops).slice(1)} in the last hour.` : 'Its acks are failing.',
-        detail,
-        since: run ? (run.sinceStart ? 'all of the last hour' : `since ${clock(run.ms)} · ${span((now - run.ms) / 1000)}`) : '',
-        spark: minutes ? { kind: 'bars', values: minutes.ackFailed.slice(0, -1).map((v) => v ?? 0), caption: 'failed acks a minute, last hour' } : null,
-        actions: [
-          { label: 'Open its dead letters', to: { path: '/dlq', query: { queue: name } } },
-          { label: 'Open the queue', to: `/queues/${enc(name)}` },
+        ...base, state: 'Failing', fact: acksFact(a.ops, run, since), ask: dead ? 'sig' : null,
+        more: [
+          a.ops ? `${capital(acksText(a.ops))} in the last hour.${run && !run.older ? ` The latest failures began at ${since}.` : ''}` : '',
+          dead ? `${plural(dead, 'dead letter')}${!top ? '' : sig.signatures.length === 1 ? `, all one cause: “${clip(top.text)}”` : `, ${sig.signatures.length} causes; most of them: “${clip(top.text, 90)}”`}.` : '',
+          newest && nowMs.value - newest < 600_000 ? 'A replay now would fail the same way.' : '',
         ],
+        spark: minutes ? { values: sparkValues(minutes.ackFailed), caption: 'failed acks, last hour' } : null,
       }
     }
     if (a.reason === 'lag') {
+      const reader = readerOf(name)
       const inS = minutes ? perSecond(minutes.push) : null
       const outS = minutes ? perSecond(minutes.pop) : null
       const pending = a.pending || q.messages?.pending || 0
-      const growing = inS != null && outS != null && outS < inS
-      let sentence = `${fmt(pending)} message${pending === 1 ? '' : 's'} waiting; the oldest has waited ${span(a.lag)}.`
-      if (inS != null && outS != null) {
-        sentence += growing
-          ? ` ${rate(inS)} a second arrive and ${reader.mono ? reader.label : 'its readers'} take ${rate(outS)}, so the pile grows.`
-          : ` It drains ${rate(outS - inS)} a second faster than it fills.`
-      }
-      let detail = ''
       const parts = extra('parts', name)
       const list = parts?.partitions || []
       const total = q.partitions || parts?.walked || list.length
+      let where = ''
       if (list.length && pending > 0 && total >= 5) {
         const top = list.slice(0, 3).reduce((s, p) => s + (p.pending || 0), 0)
         const share = top / Math.max(pending, list.reduce((s, p) => s + (p.pending || 0), 0))
-        if (share >= 0.6) detail = `${Math.min(3, list.length)} of ${fmt(total)} partitions hold ${Math.round(share * 100)}% of them: those entities are stuck, and more workers will not help.`
-        else detail = `They are spread over ${fmt(total)} partitions: more workers would help.`
+        where = share >= 0.6
+          ? `${Math.min(3, list.length)} of ${whole(total)} partitions hold ${share < 1 ? Math.min(99, Math.round(share * 100)) : 100}% of them. Those are stuck: more workers will not help.`
+          : `They are spread over ${spreadOver(list, PARTITIONS)}: more workers would help.`
       }
-      const wait = extra('wait', name)
-      const values = (wait || []).map((r) => (r.pending == null ? null : Number(r.pending)))
+      const takes = `${reader.label} ${reader.mono || reader.label === 'queue mode' ? 'takes' : 'take'}`
+      const values = (extra('wait', name) || []).map((r) => (r.pending == null ? null : Number(r.pending)))
       return {
-        ...base, badge: growing ? 'Not draining' : 'Behind', sentence, detail,
-        since: a.lag ? `oldest since ${clock(now - a.lag * 1000)}` : '',
-        spark: values.length > 1 ? { kind: 'line', values, caption: 'waiting, last hour' } : null,
-        actions: [
-          { label: 'Open the queue', to: `/queues/${enc(name)}` },
-          { label: 'Its partitions', to: { path: `/queues/${enc(name)}`, query: { tab: 'partitions' } } },
+        ...base, state: inS != null && outS != null && outS < inS ? 'Not draining' : 'Behind', fact: lagFact({ pending, lag: a.lag, inS, outS }), ask: total >= 5 ? 'parts' : null,
+        more: [
+          inS == null || outS == null ? '' : inS || outS ? `${rate(inS)} a second arrive, and ${takes} ${rate(outS)}.` : `Nothing arrives, and ${takes} nothing.`,
+          where,
         ],
+        coming: !extras.value.has(`wait:${name}`),
+        spark: values.length > 1 ? { values: [...values.slice(0, -1), pending], caption: 'waiting, last hour' } : null,
       }
     }
     if (a.reason === 'feedDown') {
-      const names = (a.readers || []).map((r) => r.name)
-      const who = names.length === 1 ? `its feed stream ${names[0]}` : `its ${names.length} feed streams`
-      return {
-        ...base, badge: 'Feed down', group: '',
-        sentence: `${fmt(a.pending)} message${a.pending === 1 ? '' : 's'} held, and ${who} ${names.length === 1 ? 'has' : 'have'} no runner.`,
-        detail: 'A feed stream reads without a consumer group: start it again. The Streams page says why it stopped.',
-        spark: minutes ? { kind: 'line', values: minutes.push.slice(0, -1).map((v) => v ?? 0), caption: 'arriving a minute, last hour' } : null,
-        actions: [
-          { label: 'Open Streams', to: names.length === 1 ? { path: '/streams', query: { name: `feed:${names[0]}` } } : { path: '/streams' } },
-          { label: 'Open the queue', to: `/queues/${enc(name)}` },
-        ],
-      }
+      return { ...base, state: 'Feed down', fact: feedFact(a.pending, (a.readers || []).length), more: ['It is read without a consumer group. Its page says why its feed stream stopped.'], spark: arriving }
     }
-    // noReader
     return {
-      ...base, badge: 'No reader', group: '',
-      sentence: `${fmt(a.pending)} message${a.pending === 1 ? '' : 's'} waiting, and no consumer group reads it.`,
-      detail: a.deadOnly ? 'Queue mode has a cursor here, but it has never consumed.' : 'Start its workers, or mark it as read by nobody in its alert lines.',
-      spark: minutes ? { kind: 'line', values: minutes.push.slice(0, -1).map((v) => v ?? 0), caption: 'arriving a minute, last hour' } : null,
-      actions: [
-        { label: 'Open the queue', to: `/queues/${enc(name)}` },
-        { label: 'Alert lines', to: { path: '/settings', query: { queue: name } } },
-      ],
+      ...base, state: 'No reader', fact: readerFact(a), spark: arriving,
+      more: [a.deadOnly ? 'It has been read without a group before, but nothing was ever consumed.' : 'Start its workers, or say in its alert lines that nobody reads it.'],
     }
   }
+  const needs = computed(() => shownIssues.value.map(need))
+  const moreNeeds = computed(() => Math.max(0, allIssues.value.length - MAX_NEEDS))
 
-  const needs = computed(() => allIssues.value.slice(0, MAX_CARDS).map(card))
-  const moreNeeds = computed(() => Math.max(0, allIssues.value.length - MAX_CARDS))
-  const moreLink = computed(() => ({ path: '/queues' }))
+  // ---- each queue's hour: what arrives and leaves a second, and the line ----
+  const flow = computed(() => {
+    const out = new Map()
+    for (const q of queueRows.value) {
+      const m = os.series.value?.get(q.name)
+      if (!m) continue
+      const hour = os.ops.value?.get(q.name)
+      out.set(q.name, { inS: perSecond(m.push), outS: perSecond(m.pop), hour: hour?.pushMessages || 0, line: m.push })
+    }
+    return out
+  })
 
-  // ---- behind, and draining on their own ----
-  const behindAll = computed(() => {
+  // Behind, and draining faster than they fill: nothing to do.
+  let steadyCatching = makeSteady()
+  const catching = computed(() => {
     const flagged = new Set(queueIssues.value.map((i) => i.name))
     const out = []
     for (const q of queueRows.value) {
       const pending = q.messages?.pending || 0
-      if (pending <= 0 || flagged.has(q.name)) continue
-      const m = os.series.value?.get(q.name)
-      const inS = m ? perSecond(m.push) : null
-      const outS = m ? perSecond(m.pop) : null
-      if (inS == null || outS == null || outS <= inS) continue
-      const eta = pending / (outS - inS)
-      const r = readerOf(q.name)
+      const f = flow.value.get(q.name)
+      if (pending <= 0 || flagged.has(q.name) || !f || f.inS == null || f.outS == null || f.outS <= f.inS) continue
+      const eta = pending / (f.outS - f.inS)
+      // A few messages on their way through are not a pile.
+      if (eta < 10) continue
       out.push({
-        key: q.name, queue: q.name, link: `/queues/${enc(q.name)}`, group: r.label, groupMono: r.mono, pending,
-        waiting: `${fmt(pending)} waiting`,
+        key: q.name, queue: q.name, to: queuePage(q.name), pending,
+        waiting: `${whole(pending)} waiting`,
         eta: eta < 60 ? 'clears in under a minute' : `clears in about ${span(eta)}`,
       })
     }
-    return out.sort((a, b) => b.pending - a.pending)
-  })
-  const behind = computed(() => behindAll.value.slice(0, MAX_BEHIND))
-
-  // ---- the window's traffic ----
-  const hero = computed(() => {
-    const d = ops.value
-    const bm = d?.bucketMinutes || 1
-    // A bucket the window cuts reads low (its count over the whole bucket):
-    // keep only the buckets wholly inside it.
-    const lo = win.value.from - 1000
-    const hi = win.value.to + 1000
-    const rows = d
-      ? trimIncompleteBuckets(rollupQueueOps(d.series), { bucketMinutes: bm }).filter((r) => {
-        const t = Date.parse(r.bucket)
-        return t >= lo && t + bm * 60_000 <= hi
-      })
-      : []
-    const inPts = rows.map((r) => [Date.parse(r.bucket) + (bm * 60_000) / 2, r.pushPerSecond])
-    const ackPts = rows.map((r) => [Date.parse(r.bucket) + (bm * 60_000) / 2, r.ackSuccess / (bm * 60)])
-    // "In a second": on a live window the rate now (the last five minutes,
-    // words.liveMean); on a past one the window's mean (words.windowMean).
-    // Both count the buckets with nothing as 0.
-    const avg = (pts) => (win.value.live
-      ? liveMean(pts, { bucketMs: bm * 60_000 })
-      : windowMean(pts, { from: win.value.from, to: win.value.to, bucketMs: bm * 60_000 }))
-    const created = rows.reduce((s, r) => s + (r.partitionsCreated || 0), 0)
-    const deleted = rows.reduce((s, r) => s + (r.partitionsDeleted || 0), 0)
-    return {
-      series: [
-        { id: 'in', label: 'In', ink: 'in', area: true, points: inPts },
-        { id: 'acked', label: 'Acked', ink: 'out', points: ackPts },
-      ],
-      legend: [
-        { id: 'in', label: 'In a second', ink: 'var(--ink-in)', value: rate(avg(inPts)) },
-        { id: 'acked', label: 'Acked', ink: 'var(--ink-out)', value: rate(avg(ackPts)) },
-      ],
-      partitions: { created, deleted },
-      aria: `Messages arriving and acked each second, ${win.value.long}.`,
-      empty: d != null && !rows.length,
-    }
+    const ranked = out.sort((a, b) => b.pending - a.pending)
+    return ready.value && os.series.value ? steadyCatching(ranked, (x) => x.key) : ranked
   })
 
-  // ---- what the cluster holds ----
-  const inventory = computed(() => {
-    const o = overview.value || {}
+  // The busiest by the last hour, so the list does not shuffle with each minute.
+  let steadyBusy = makeSteady()
+  const busy = computed(() => {
+    const above = new Set([...needs.value.map((n) => n.queue), ...catching.value.map((c) => c.queue)])
+    const ranked = queueRows.value
+      .map((q) => ({ key: q.name, queue: q.name, to: queuePage(q.name), pending: q.messages?.pending || 0, ...flow.value.get(q.name) }))
+      .sort((a, b) => (b.hour || 0) - (a.hour || 0) || b.pending - a.pending || a.queue.localeCompare(b.queue))
+      .map((b) => ({ ...b, line: sparkValues(b.line) }))
+    return (ready.value && os.series.value ? steadyBusy(ranked, (x) => x.key) : ranked).filter((b) => !above.has(b.queue))
+  })
+
+  // ---- the three charts ----
+  const pendingNow = computed(() => (qs.lastFetched.value ? queueRows.value.reduce((s, q) => s + (q.messages?.pending || 0), 0) : null))
+  const waitingQueues = computed(() => queueRows.value.filter((q) => (q.messages?.pending || 0) > 0).length)
+  const charts = computed(() => trafficCharts(opsKey.value === winKey() ? ops.value : null, win.value, { pendingNow: pendingNow.value }))
+  const chartsLoading = computed(() => opsKey.value !== winKey() && !opsError.value)
+  const chartsError = computed(() => (opsKey.value !== winKey() && opsError.value ? describeApiError(opsError.value) : ''))
+
+  // ---- what the cluster holds: a label, a value, a note ----
+  // A value that is null is still being read. A row that is not for this
+  // broker, or this role, is left out once that is known.
+  const holds = computed(() => {
+    const o = overview.value
     const qrows = queueRows.value
-    const groups = gs.groups.value || []
-    const behindGroups = groups.filter((g) => {
-      const s = groupAttention(g, linesFor)
-      return s === 'warn' || s === 'bad'
-    }).length
-    const nss = new Set(qrows.map((q) => q.namespace).filter((n) => typeof n === 'string' && n))
-    const retained = qrows.reduce((s, q) => s + (Number(q.retainedBytes) || 0), 0)
-    const dlqQueues = qrows.filter((q) => (q.messages?.deadLetter || 0) > 0).length
-    const p = hero.value.partitions
-    const rows = [
-      // Live first: the connections open now and the commits a second (the band's chip says the same).
-      ...workRows(frame?.cell?.value?.status?.work),
-      { id: 'queues', label: 'Queues', value: fmt(qrows.length || o.queues), sub: `${nss.size} namespace${nss.size === 1 ? '' : 's'}`, to: '/queues' },
-      { id: 'partitions', label: 'Partitions', value: fmt(o.partitions), sub: p.created || p.deleted ? `+${fmt(p.created)} −${fmt(p.deleted)}` : '', title: `Made and removed, ${win.value.long}`, to: '/queues' },
-      { id: 'groups', label: 'Consumer groups', value: fmt(groups.length), sub: behindGroups ? `${behindGroups} behind` : 'none behind', to: { path: '/queues', query: { view: 'groups' } } },
-      { id: 'stored', label: 'Messages stored', value: fmt(o.messages?.total), sub: retained ? bytes(retained) : '', to: { path: '/queues', query: { view: 'messages' } } },
-      { id: 'dlq', label: 'Dead letters', value: fmt(o.messages?.deadLetter), sub: dlqQueues ? `in ${dlqQueues} queue${dlqQueues === 1 ? '' : 's'}` : '', to: '/dlq' },
-      { id: 'ephemeral', label: 'Ephemeral queues', value: es.count?.value == null ? '–' : fmt(es.count.value), sub: es.totals?.value?.depth != null ? `${fmt(es.totals.value.depth)} waiting` : '', to: { path: '/queues', query: { show: 'eph' } } },
-      { id: 'kv', label: 'KV keys', value: fmt(qs.kvRows.value), sub: qs.kvBytes.value != null ? bytes(qs.kvBytes.value) : '', title: kvNamespaces.value ? `In ${kvNamespaces.value} KV namespaces` : '', to: '/state' },
-      { id: 'timers', label: 'Timers', value: qs.timerRows.value ? fmt(qs.timerRows.value) : '0', sub: '', to: { path: '/state', query: { view: 'timers' } } },
+    const groups = gs.groups.value
+    const st = frame.cell.value.status
+    const got = qs.lastFetched.value > 0
+    const behind = (groups || []).filter((g) => ['warn', 'bad'].includes(groupAttention(g, linesFor))).length
+    const spaces = new Set(qrows.map((q) => q.namespace).filter((n) => typeof n === 'string' && n)).size
+    const stored = qrows.reduce((s, q) => s + (Number(q.retainedBytes) || 0), 0)
+    const deadIn = qrows.filter((q) => (q.messages?.deadLetter || 0) > 0).length
+    const dead = o?.messages?.deadLetter ?? (got ? qrows.reduce((s, q) => s + (q.messages?.deadLetter || 0), 0) : null)
+    const opsNow = opsKey.value === winKey() ? charts.value.rows : null
+    const made = opsNow?.reduce((s, r) => s + r.partitionsCreated, 0)
+    const gone = opsNow?.reduce((s, r) => s + r.partitionsDeleted, 0)
+    const work = st?.work
+    const viaProxy = work?.byListener?.proxy
+    const unread = over.value ? '–' : null
+    const num = (v, f = whole) => (v == null ? unread : f(v))
+    const first = []
+    if (frame.canOperate.value && (!st || work?.connections != null)) {
+      first.push({
+        label: 'Connections', value: work ? whole(work.connections) : frame.cell.value.error ? '–' : null,
+        note: viaProxy ? `${whole(viaProxy)} via the proxy` : work ? `on ${plural(work.nodes, 'node')}` : '', to: '/cluster',
+        title: 'Open now, on every node: the apps’, the other nodes’, and the proxy’s',
+      })
+    }
+    first.push(
+      { label: 'Namespaces', value: got ? whole(spaces) : unread, note: '', to: '/workload' },
+      { label: 'New partitions', value: opsNow ? short(made) : opsError.value ? '–' : null, note: gone ? `${short(gone)} removed` : '', title: `Made and removed, ${win.value.long}`, to: '/queues' },
+    )
+    return [
+      first,
+      [
+        { label: 'Consumer groups', value: num(groups?.length), note: groups ? `${whole(behind)} behind` : '', to: { path: '/queues', query: { view: 'groups' } } },
+        { label: 'Messages stored', value: num(o?.messages?.total), note: stored ? bytes(stored) : '', to: { path: '/queues', query: { view: 'messages' } } },
+        { label: 'Dead letters', value: num(dead), note: deadIn ? `in ${plural(deadIn, 'queue')}` : '', to: deadPage(), chevron: !!dead, title: 'Their causes, in Queues' },
+      ],
+      [
+        ...(['absent', 'gated'].includes(es.support.value) ? [] : [{
+          label: 'Ephemeral queues', value: es.available.value ? whole(es.count.value) : es.error.value ? '–' : null,
+          note: es.available.value && es.totals.value.depth != null ? `${whole(es.totals.value.depth)} waiting` : '',
+          to: { path: '/queues', query: { view: 'ephemeral' } },
+        }]),
+        { label: 'KV keys', value: got ? whole(qs.kvRows.value) : unread, note: qs.kvBytes.value != null ? bytes(qs.kvBytes.value) : '', title: kvNamespaces.value ? `In ${plural(kvNamespaces.value, 'KV namespace')}` : '', to: '/state' },
+      ],
     ]
-    return rows
   })
 
-  // ---- the verdict ----
-  const ready = computed(() => queueRows.value.length > 0 && gs.groups.value != null)
-  const verdict = computed(() => {
+  // ---- the answer ----
+  const answer = computed(() => {
+    if (!ready.value) return over.value ? false : null
     const n = allIssues.value.length
-    const worst = allIssues.value[0]
-    const st = frame?.cell?.value?.status
-    const title = n === 0 ? 'Nothing needs you' : n === 1 ? '1 thing needs you' : `${n} things need you`
-    let sentence = n ? 'Everything else is flowing' : 'Everything is flowing'
-    if (st && !cellIssues.value.length) {
-      const voters = st.raft.voters || st.nodes.length
-      const up = st.raft.up ?? st.nodes.length
-      sentence += st.raft.single ? ', on one node.' : up === voters ? `, and all ${voters} nodes are voting.` : `, with ${up} of ${voters} nodes voting.`
-    } else sentence += '.'
-    return { title, sentence, tone: worst ? tone(worst.sev) : '', count: n }
+    if (!n) return { text: 'Nothing needs you' }
+    const onlyCell = allIssues.value.every((i) => i.kind === 'cell')
+    return { text: n === 1 ? '1 thing needs you' : `${n} things need you`, needs: true, to: onlyCell ? '/cluster' : { path: '/queues', query: { show: 'needs' } } }
   })
-
-  const error = computed(() => (failed.value && !ready.value ? `The broker did not answer: ${failed.value}` : null))
+  // With the queues but not their groups, nothing says what needs you.
+  const error = computed(() => {
+    if (ready.value || !over.value) return null
+    const groups = gs.groups.value == null && (queueRows.value.length > 0 || qs.lastFetched.value > 0)
+    const e = groups ? gs.error.value : qs.error.value
+    const text = e ? describeApiError(e) : failed.value
+    return text ? { title: `The ${groups ? 'consumer groups' : 'queues'} could not be read`, text } : null
+  })
 
   return {
-    loading, ready, error, verdict, needs, moreNeeds, moreLink, behind,
-    moreBehind: computed(() => Math.max(0, behindAll.value.length - MAX_BEHIND)),
-    hero, inventory, refresh,
+    loading, settled: over, ready, error, answer, refresh,
+    needs, moreNeeds, explain, catching, busy,
+    total: computed(() => queueRows.value.length),
+    partitions: computed(() => overview.value?.partitions ?? null),
+    charts, chartsLoading, chartsError, pendingNow, waitingQueues,
+    holds,
+    wait,
   }
 }

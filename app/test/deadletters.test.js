@@ -10,8 +10,9 @@ import { replayOrder } from '../src/console/deadletters/replayOrder.js'
 import assert from 'node:assert/strict'
 
 import {
-  apportion, breakable, buildCauses, countedLine, countText, errorSignature, fenced, fileName,
-  isLive, LIVE_MS, markdownHead, mergeSeen, rankNew, retriesWords, roughly, rowsOf, summaryLine, summaryParts,
+  apportion, breakable, buildCauses, countedLine, countText, errorSignature, fenced,
+  fileName, isLive, LIVE_MS, markdownHead, mergeSeen, rankNew, retriesWords, roughly,
+  rowsOf,
 } from '../src/console/deadletters/dlCauses.js'
 
 const NOW = Date.parse('2026-10-31T08:11:00Z')
@@ -138,18 +139,6 @@ test('mergeSeen keeps a vanished cause as none left, or as out of the sample', (
   assert.equal(opsync.count, null)
   const scoped = mergeSeen(seen, [], sigs, new Set(), new Set(['smartpms.channel-sync']))
   assert.equal(scoped.get(cs[0].key).gone, undefined, 'a queue this read did not cover stays as it was')
-})
-
-test('the one line at the top', () => {
-  const cs = buildCauses(queues, sigs, read)
-  assert.equal(summaryLine(cs, { total: 8642, queues: 2, now: NOW }), '8,642 dead letters in 2 queues, 3 causes. One is still happening.')
-  assert.equal(summaryLine(cs, { total: 8642, queues: 2, now: NOW + LIVE_MS }), '8,642 dead letters in 2 queues, 3 causes. All have stopped.')
-  const one = cs.filter((c) => c.queue === 'channel.opsync_fetch')
-  assert.equal(summaryLine(one, { total: 8639, queue: 'channel.opsync_fetch', now: NOW }), '8,639 dead letters in channel.opsync_fetch, all of one cause. It is still happening.')
-  assert.deepEqual(summaryParts(one, { total: 8639, queue: 'channel.opsync_fetch', now: NOW })[2], { t: 'channel.opsync_fetch', mono: true }, 'the queue is mono')
-  assert.equal(summaryLine([], { total: 0, queues: 0 }), 'No dead letters.')
-  assert.equal(summaryLine([], { total: 0, queue: 'tf.audit-history' }), 'No dead letters in tf.audit-history.')
-  assert.equal(summaryLine([{ unknown: true, key: 'q' }], { total: 10, queues: 1 }), '10 dead letters in 1 queue. Their causes could not be read.')
 })
 
 test('how a count was made, in words', () => {

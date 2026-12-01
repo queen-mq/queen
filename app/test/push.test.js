@@ -16,21 +16,11 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 
 import { ApiError } from '../src/api/errors.js'
 import {
-  ACCEPTED_STATUSES,
-  MAX_PAYLOAD_TEXT_BYTES,
-  describePushRefusal,
-  filtersForPushedMessage,
-  isEncryptedEnvelope,
-  offsetLine,
-  parsePayload,
-  payloadToText,
-  pushVerdict,
-  showsIds,
-  worstResult,
+  MAX_PAYLOAD_TEXT_BYTES, describePushRefusal, filtersForPushedMessage, isEncryptedEnvelope,
+  parsePayload, payloadToText, pushVerdict, worstResult,
 } from '../src/composables/usePushVerdict.js'
 
 /** One result in the shape `render_push` emits. */
@@ -122,29 +112,6 @@ test('verdict: the item the ids come from is the one the verdict is about', () =
   assert.equal(worstResult([first, result('duplicate', { index: 1 })]), first)
   assert.equal(worstResult([]), null)
   assert.equal(worstResult(null), null)
-})
-
-test('verdict: an absent offset is not offset 0', () => {
-  // `render_push` OMITS the key when the broker allocated none (an `error`
-  // item), as does every broker older than the field. Rendering 0 there would
-  // claim the head of the partition, so the renderer asks `offsetLine`, which
-  // answers null for absent AND for an explicit null.
-  assert.equal(offsetLine(result('error')), null)
-  assert.equal(offsetLine(result('queued', { offset: null })), null)
-  assert.equal(offsetLine(result('queued', { offset: 0 })), 0)
-  assert.equal(offsetLine(result('queued', { offset: 41 })), 41)
-  assert.equal(offsetLine(null), null)
-  assert.equal(offsetLine(undefined), null)
-})
-
-test('verdict: ids are rendered only where the broker took the message', () => {
-  // A message id printed beside "the broker did not store the message" names a
-  // message that does not exist.
-  assert.deepEqual(ACCEPTED_STATUSES, ['queued', 'duplicate'])
-  for (const status of ACCEPTED_STATUSES) assert.equal(showsIds(status), true, status)
-  for (const status of ['error', 'buffered', 'failed', 'deferred', undefined, null, '']) {
-    assert.equal(showsIds(status), false, `${status} must show no ids`)
-  }
 })
 
 // ---------------------------------------------------------------------------
@@ -239,8 +206,8 @@ test('copy: the textarea round-trips the stored payload VALUE', () => {
 })
 
 test('copy: a payload that IS a JSON string stays a string', () => {
-  // The drawer's display formatter parses a double-encoded payload so it reads
-  // nicely. Doing that here would push an OBJECT where the original carried a
+  // Parsing a double-encoded payload makes it read nicely. Doing that here
+  // would push an OBJECT where the original carried a
   // STRING — a copy that is not a copy.
   const stored = '{"a":1}'
   const parsed = parsePayload(payloadToText(stored))
@@ -333,16 +300,16 @@ test('refusal: `quota_exceeded` is OVERLOADED, so the proxy keeps the wording', 
   assert.equal(describePushRefusal(coded), 'The plan on this cluster refused it')
 })
 
-test('refusal: a real 403 keeps the shell’s wording', () => {
+test('refusal: a real 403 keeps the shared wording', () => {
   const forbidden = new ApiError('forbidden', { status: 403, code: 'forbidden' })
   assert.equal(describePushRefusal(forbidden), 'Not permitted for your role on this cluster')
 })
 
-test('refusal: 429 keeps the Retry-After the shell already renders', () => {
+test('refusal: 429 keeps its Retry-After', () => {
   const limited = new ApiError('message rate limit exceeded', {
     status: 429, code: 'rate_limited', retryAfter: 12,
   })
-  assert.match(describePushRefusal(limited), /retry in 12s/)
+  assert.match(describePushRefusal(limited), /retry in 12 s/)
 })
 
 test('refusal: a 413 repeats the cap the proxy named', () => {
@@ -378,10 +345,6 @@ test('copy: an undecryptable envelope is recognised, and a plain payload is not'
     assert.equal(isEncryptedEnvelope(value), false, `${JSON.stringify(value)} is not an envelope`)
   }
 })
-
-// ---------------------------------------------------------------------------
-// Where the message is written
-// ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
 // The list the operator lands on afterwards

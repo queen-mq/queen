@@ -1,19 +1,11 @@
 /* Sober, hand-rolled styling — no UI framework (task brief: "niente librerie
    UI/chart esterne").
  *
- * The palette is the product's, not this page's: the same neutral near-black
- * ladder as app/src/style.css and the sign-in page in src/oauth.rs, which in
- * turn comes from the documentation site (webdoc/src/styles/globals.css). A
- * tenant meets all three surfaces in one session — sign in, land on the
- * console, open the dashboard — and they have to read as one product.
- *
- * This file used to carry a light-first blue theme with a
- * prefers-color-scheme override. Both are gone: the app is dark-only by
- * decision (app/src/composables/useTheme.js), so a console that flipped to
- * white on a light-mode laptop was the odd one out. Token NAMES are unchanged
- * so the 480 lines below did not have to move.
- *
- * Keep these values in step with app/src/style.css by hand — nothing checks. */
+ * The palette is a neutral near-black ladder, dark only. It is the one the
+ * dashboard and the sign-in page had before their redesigns: both have their
+ * own colours and themes now (app/src/styles/tokens.css, SIGN_IN_CSS in
+ * src/oauth.rs), and this page has not followed them yet. The "app --…" notes
+ * below name that older palette's tokens, which no file has any more. */
 
 :root {
   color-scheme: dark;

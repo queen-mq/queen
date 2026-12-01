@@ -39,6 +39,7 @@ sourceOfTruth:
   - clients/client-js/client-v2/streams/operators/_windowCommon.js
   - clients/client-js/client-v2/streams/runtime/feed/about.js
   - app/src/console/streams/feedStreams.js
+  - app/src/pages/streams/streamWords.js
   - clients/client-py/queen/streams/runtime/feed_runner.py
   - clients/client-go/streams/feedrt/runner.go
   - clients/client-rust/src/streams/feed/runner.rs
@@ -115,6 +116,10 @@ verifiedBy:
 # requests through undici's diagnostics channels instead of a wrapper around globalThis.fetch,
 # which the JS client stopped calling in 2.9.2; its regions are unchanged. Nothing this page
 # states changes.
+# sourceOfTruth re-read 2026-12-01 (the new console replaces the first): the Streams page says each
+# state with a word and a ring (pages/streams/streamWords.js), red when it needs you; the rules
+# (feedStreams.js) also say Part stopped, Starting and, for a queue, Feed stopped. This page: In the
+# console.
 ---
 
 A stream reads a queue and writes its results to another. The partition is the key, so each customer gets its own windows. Streams are in the JavaScript, Python, Go and Rust clients; PHP and C++ have none, and a stream reads any queue, whoever pushes to it. Like a new group it starts at the tail: push a few more orders and a result arrives a minute later.
@@ -553,18 +558,21 @@ in KV, in the namespace `queen-feed`, and its lock. It never asks the running pr
 | `<queryId>#about` | What the stream reads, its steps and where its results go. The first commit of each runner that becomes active writes it. |
 | `<queryId>#layout` | How many shards. |
 
-| The page says | When |
+| The State column says | When |
 |---|---|
-| caught up, or the time behind | A runner holds the lock and writes. The time behind is from its last commit. |
-| no writes (amber) | A runner holds the lock and has written nothing for a minute at least: its reads fail, or a function does not return. A runner that reads writes its position every `positionCommitMillis` (5 s). |
-| stopped (amber) | It stopped on a message that kept failing. The page names the message, the error and the tries. |
-| stopped | Its process stopped it: `stop()` or the abort signal. |
-| no runner (amber) | Its lock is free and its record does not say it stopped: a crash or a kill. |
+| nothing, with the time behind beside it | A runner holds the lock and writes. The time behind is from its last commit, and "–" when it has caught up. |
+| No writes, with a red ring | A runner holds the lock and has written nothing for a minute at least: its reads fail, or a function does not return. A runner that reads writes its position every `positionCommitMillis` (5 s). |
+| Stopped, with a red ring | It stopped on a message that kept failing. Its details name the message, the error and the tries. |
+| Stopped, with a grey ring | Its process stopped it: `stop()` or the abort signal. |
+| Part stopped | Some of its shards were stopped by their process. The others run, or are starting. |
+| Starting | A runner holds the lock and has not written a position yet. After a minute at least, that is No writes. |
+| No runner, with a red ring | Its lock is free and its record does not say it stopped: a crash or a kill. |
 
-A runner that has not committed yet has a lock and no key, and shows too. A runner of an older
-client writes no description: the page shows its position and its lock only. On the Queues page, a queue
-a feed stream reads says so (Feed stream, or Feed down when nothing runs it) instead of No reader:
-the stream reads without a consumer group, so nothing there is acked or waits.
+A red ring means it needs you. A runner of an older client writes no description: the page shows
+its position and its lock only. On the Queues page, a queue a feed stream reads says so instead of
+No reader: Feed stream; Feed stopped when its process stopped it; or Feed down when nothing runs
+it, which needs you while the queue holds messages. The stream reads without a consumer group, so
+nothing there is acked or waits.
 
 <Why>a feed stream runs in a process the broker does not know. Its records and its lock are enough
 for the console to tell whether it runs, where, how far behind, and why it stopped.</Why>

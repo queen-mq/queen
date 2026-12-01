@@ -42,7 +42,7 @@ const SWEEP_EVERY = 10
 
 const byteOrder = (a, b) => (a < b ? -1 : a > b ? 1 : 0)
 
-// Both KV reads are one route family, as on the old pages: a cell that lacks
+// Both KV reads are one route family: a cell that lacks
 // one lacks the other, and routeSupport remembers a 404 for the cluster epoch.
 const listKv = routeSupport.guard('kv', (body, config) => kvApi.list(body, { ...config, probe: true, quiet: true }))
 const listNs = routeSupport.guard('kv', (config) => kvApi.namespaces({ ...config, probe: true, quiet: true }))
@@ -51,7 +51,6 @@ const listTimers = routeSupport.guard('timers', (q, params, config) => timersApi
 // timers route, and the sweep below needs them.
 const ONE_READ = 'timers-all'
 const listAllTimers = routeSupport.guard(ONE_READ, (params, config) => timersApi.listAll(params, { ...config, probe: true, quiet: true }))
-const peekCall = routeSupport.guard('timers', (q, k, config) => timersApi.peek(q, k, { ...config, probe: true, quiet: true }))
 
 /** The broker's own sentence for a KV refusal, else the shared one. */
 export const refusal = (e) => kvRefusalText(e) || describeApiError(e)
@@ -65,14 +64,14 @@ export function useStatePage({ view, nsAsked }) {
   const nsData = shallowRef(null) // [{namespace, keys}], the broker's byte order
   const nsError = ref(null)
   const kvVerdict = ref(null)     // absent | gated | paused: KV is not served here
-  async function loadNamespaces() {
+  async function loadNamespaces({ again = false } = {}) {
     const at = currentEpoch()
     try {
       const r = await listNs()
       if (at !== currentEpoch()) return
       nsData.value = namespaceOptions(r.data)
       nsError.value = null
-      if (kvVerdict.value === 'paused') kvVerdict.value = null
+      if (again || kvVerdict.value === 'paused') kvVerdict.value = null
     } catch (e) {
       if (at !== currentEpoch()) return
       const v = gatedVerdict(e)
@@ -136,7 +135,8 @@ export function useStatePage({ view, nsAsked }) {
   const locksError = ref(null)
   async function loadLocks() {
     if (kvVerdict.value && kvVerdict.value !== 'paused') return
-    if (!nsData.value) return
+    // The namespaces say whether there are any: if they were not read, neither were the locks.
+    if (!nsData.value) { locksError.value = nsError.value; return }
     const at = currentEpoch()
     // No row in queen-locks: nothing is held, and there is nothing to ask.
     if (!nsData.value.some((o) => o.namespace === LOCKS_NAMESPACE && (o.keys == null || o.keys > 0))) {
@@ -155,6 +155,12 @@ export function useStatePage({ view, nsAsked }) {
       if (v !== 'transient') kvVerdict.value = v
       locksError.value = refusal(e)
     }
+  }
+  /** Try again, whatever was said before: the namespaces lead to the rest. */
+  async function retry() {
+    routeSupport.forget('kv')
+    await loadNamespaces({ again: true })
+    await Promise.all([loadKeys(), loadLocks()])
   }
   const lockList = computed(() => (locks.value ? lockRows(locks.value.permits) : null))
 
@@ -188,9 +194,9 @@ export function useStatePage({ view, nsAsked }) {
       if (e?.status === 405) routeSupport.remember(ONE_READ, e)
       if (routeSupport.missing(ONE_READ)) return false
       const v = gatedVerdict(e)
-      // The family is not here (or not in the plan): the per-queue reads say the same.
-      if (v === 'absent' || v === 'gated') timersVerdict.value = v
-      else sweepError.value = describeApiError(e)
+      // The family is not here, not in the plan, or paused: the per-queue reads say the same.
+      timersVerdict.value = v === 'transient' ? null : v
+      if (v === 'transient' || v === 'paused') sweepError.value = describeApiError(e)
       return true
     }
   }
@@ -220,8 +226,8 @@ export function useStatePage({ view, nsAsked }) {
           results.push({ queue: q, rows: r.data?.rows || [], truncated: r.data?.truncated === true })
         } catch (e) {
           const v = gatedVerdict(e)
-          // The family is not here (or not in the plan): one answer for every queue.
-          if (v === 'absent' || v === 'gated') stop = v
+          // The family is not here, not in the plan, or paused: one answer for every queue.
+          if (v !== 'transient') stop = v
           else results.push({ queue: q, error: describeApiError(e) })
         }
         sweepDone.value += 1
@@ -232,7 +238,15 @@ export function useStatePage({ view, nsAsked }) {
     sweeping.value = false
     if (stop) { timersVerdict.value = stop; return }
     timersVerdict.value = null
+    sweepError.value = null
     sweep.value = { results, at: Date.now(), total: names.length, read: list.length }
+  }
+  /** Try again, whatever was said before. */
+  function retryTimers() {
+    routeSupport.forget('timers')
+    routeSupport.forget(ONE_READ)
+    timersVerdict.value = null
+    return sweepTimers()
   }
   const timerList = computed(() => (sweep.value ? timerRows(sweep.value.results, { complete: sweep.value.complete !== false }) : null))
 
@@ -250,15 +264,14 @@ export function useStatePage({ view, nsAsked }) {
     } catch { /* the next sweep says */ }
   }
 
-  async function peekTimer(queue, key) {
-    const r = await peekCall(queue, key)
-    return r.data
-  }
+  // ---- not served here: absent, gated, or paused ------------------------------
+  // Paused is for now: what was read before stays on screen.
+  const kvOff = computed(() => (kvVerdict.value === 'paused' && (nsData.value || keys.value) ? '' : kvVerdict.value || ''))
+  const timersOff = computed(() => (timersVerdict.value === 'paused' && sweep.value ? '' : timersVerdict.value || ''))
 
   // ---- the summary's figures -------------------------------------------------
-  const kvOff = computed(() => kvVerdict.value === 'absent' || kvVerdict.value === 'gated')
   const kvTotals = computed(() => {
-    if (kvOff.value) return { unavailable: true }
+    if (kvOff.value && kvOff.value !== 'paused') return { unavailable: true }
     const opts = nsData.value
     if (!opts && qs.kvRows.value == null) return null
     // The listing's root is the source (kvRows, kvBytes); the namespace list is
@@ -269,7 +282,7 @@ export function useStatePage({ view, nsAsked }) {
   })
   const lockSum = computed(() => (kvOff.value ? { unavailable: true } : lockList.value ? lockTotals(lockList.value.rows) : null))
   const timerSum = computed(() => {
-    if (timersVerdict.value === 'absent' || timersVerdict.value === 'gated') return { unavailable: true }
+    if (timersOff.value) return { unavailable: true }
     const t = timerList.value
     if (!t) return { reading: true, total: sweepTotal.value || (qs.queues.value || []).length }
     return { count: t.count, queues: t.queues, more: t.more, reading: false }
@@ -278,7 +291,6 @@ export function useStatePage({ view, nsAsked }) {
   // ---- writes ------------------------------------------------------------
   const putKey = (nsName, key, body) => kvApi.put(nsName, key, body, { quiet: true })
   const deleteKey = (nsName, key, body) => client.delete(kvPath(nsName, key), body ? { data: body, quiet: true } : { quiet: true })
-  const cancelTimer = (queue, key) => timersApi.cancel(queue, key, { quiet: true })
   async function afterKvWrite() {
     qs.invalidate?.()
     await loadNamespaces()
@@ -318,11 +330,11 @@ export function useStatePage({ view, nsAsked }) {
 
   return {
     canWrite,
-    nsData, nsError, kvVerdict, ns, listed, loadNamespaces,
+    nsData, nsError, kvOff, ns, listed,
     prefix, pageNo, keysPage, keysError, keysLoading, nextPage, firstPage, loadKeys,
-    locks, locksError, lockList, loadLocks,
-    sweep, sweeping, sweepDone, sweepTotal, sweepError, timersVerdict, timerList, sweepTimers, rereadQueue, peekTimer,
+    locks, locksError, lockList, retry,
+    sweep, sweeping, sweepDone, sweepTotal, sweepError, timersOff, timerList, retryTimers, rereadQueue,
     kvTotals, lockSum, timerSum,
-    putKey, deleteKey, cancelTimer, afterKvWrite,
+    putKey, deleteKey, afterKvWrite,
   }
 }

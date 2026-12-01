@@ -1,7 +1,7 @@
-// The Consumer groups view of the Queues section, as data: every row the
-// broker lists (one group on one queue), the namespace it sits under, whether
-// it needs you, how fast what waits for it drains, the order a header click
-// froze, the line on top, and the calls its actions send.
+// Consumer groups, as data: every row the broker lists (one group on one
+// queue), whether it needs you, how fast what waits for it drains, what a
+// search and the switch leave of them, the order they stay in, and the calls
+// their actions send.
 //
 // What needs you is the app's one rule (useAttention): a group past its
 // queue's lag lines (groupAttention), or a reader of a queue whose acks fail
@@ -15,16 +15,16 @@
 import { ackAttention, groupAttention, groupPresence, groupState } from '../../composables/useAttention.js'
 import { groupActivity, SEV_BAD, SEV_WARN } from '../../composables/useSeverity.js'
 import { isConflating } from '../../composables/useConflation.js'
-import { nextSort, perSecond, QUEUE_MODE, toneOf } from './queuesView.js'
-import { LAG_THRESHOLDS } from '../../../../shared/timeRanges.mjs'
+import { perSecond, QUEUE_MODE, toneOf } from './queuesView.js'
 import { acksText } from '../../composables/queueOps.js'
 import { span } from '../words.js'
 import { groupFilterOf, shownQueueName } from './routeView.js'
 
-export { nextSort, QUEUE_MODE }
+export { QUEUE_MODE }
 
-/** The ages the partitions-behind panel offers (the old page's choices), in seconds; the first is the default. */
-export const AGES = LAG_THRESHOLDS.map((t) => t.seconds)
+/** The ages the partitions-behind card offers, in seconds, and the one it starts with. */
+export const AGES = [60, 600, 3600]
+export const AGE = 600
 
 const num = (v) => {
   if (v === null || v === undefined || v === '') return null
@@ -239,14 +239,22 @@ export function statusOf(row) {
 // a look. Shared by the Consumer groups view and a queue's Groups tab.
 export const STATE_WORDS = Object.freeze({
   failing: 'Failing', never: 'Never consumed', off: 'Not running', empty: 'No members',
-  caught: '', growing: 'Not draining', steady: '', behind: 'Behind',
+  caught: '', clearing: 'Catching up', growing: 'Not draining', steady: '', behind: 'Behind',
 })
-export const QUIET_STATES = new Set(['never', 'off', 'empty'])
-export function stateWords(st) {
-  if (st?.kind === 'clearing') return st.eta < 60 ? 'Clears in under a minute' : `Clears in about ${span(st.eta)}`
-  return STATE_WORDS[st?.kind] || ''
-}
+export const stateWords = (st) => STATE_WORDS[st?.kind] || ''
+/** How long it takes to clear, when it does: "clears in about 5 min". */
+export const clearsIn = (st) => (st?.kind !== 'clearing' ? '' : st.eta < 60 ? 'clears in under a minute' : `clears in about ${span(st.eta)}`)
 const sentence = (s) => s.charAt(0).toUpperCase() + s.slice(1)
+/**
+ * The state cell: its words, whether it needs you, and its title. A group past
+ * its line needs you also while it catches up: that is "Behind", as its queue
+ * says on the Queues list, and the title says when it clears.
+ */
+export function stateCell(r) {
+  const st = statusOf(r)
+  const needs = !!r?.need
+  return { words: needs && st.kind === 'clearing' ? STATE_WORDS.behind : stateWords(st), needs, title: r ? stateTitle(r, st) : '' }
+}
 export function stateTitle(r, st) {
   if (st.kind === 'failing') return `${sentence(acksText(r.need.hour))} on ${r.queue} in the last hour.`
   if (st.kind === 'off' || st.kind === 'empty') {
@@ -255,46 +263,58 @@ export function stateTitle(r, st) {
   }
   if (st.kind === 'never') return 'It has a cursor here, but it has never consumed.'
   const from = r.trend?.from
+  const how = clearsIn(st)
+  if (how) return `${sentence(how)}, ${from === 'rates' ? `at the pace of ${r.queue} over the last five minutes` : 'from how its waiting count moved over the last reads'}.`
   if (from === 'rates') return `At the pace of ${r.queue} over the last five minutes, which only this group reads.`
   if (from === 'samples') return 'From how its waiting count moved over this view’s last reads.'
   if (st.kind === 'behind') return 'How it moves is known after a minute of reads.'
   return ''
 }
 
-// ---- the list: segments, filter, namespaces, order -----------------------------
+// ---- the list: what is listed, and its order -------------------------------------
 
-export const SEGMENTS = [
-  { value: 'all', label: 'All' },
-  { value: 'needs', label: 'Needs you' },
-]
-export const SEGMENT_VALUES = SEGMENTS.map((s) => s.value)
-export const inSegment = (row, seg) => (seg === 'needs' ? !!row.need : true)
-export const segmentCounts = (rows = []) => ({ all: rows.length, needs: rows.filter((r) => r.need).length })
+export const SHOWS = ['all', 'needs', 'waiting']
+export const inShow = (row, show) => (show === 'needs' ? !!row.need : show === 'waiting' ? (row.waiting || 0) > 0 : true)
 
-/** The filter box: a group's name ("queue mode" finds the groupless pop), its queue or its namespace. */
+/** The search: a group's name ("queue mode" finds the groupless pop), its queue or its namespace. */
 export function matches(row, term) {
   const t = String(term ?? '').trim().toLowerCase()
   if (!t) return true
   return [row.label, row.name, row.queue, row.ns].some((v) => typeof v === 'string' && v.toLowerCase().includes(t))
 }
 
+/** The rows a search and the switch leave. */
+export const listed = (rows = [], { find = '', show = 'all' } = {}) => rows.filter((r) => inShow(r, show) && matches(r, find))
+
 const byName = (a, b) => a.label.localeCompare(b.label) || a.queue.localeCompare(b.queue)
 
-/** The columns a header click sorts by. */
+/** What the list can be sorted by, and how each reads its row. */
 export const SORTS = {
-  oldest: { label: 'Oldest unread', get: (r) => r.lag },
+  group: { label: 'Group', get: (r) => r.label, text: true },
+  queue: { label: 'Queue', get: (r) => r.queue, text: true },
+  waiting: { label: 'Waiting', get: (r) => r.waiting },
+  oldest: { label: 'Oldest', get: (r) => r.lag },
+}
+
+/** A click on a column: largest first (names from A), then the other way, then the usual order. */
+export function nextSort(current, key) {
+  const first = SORTS[key]?.text ? 'asc' : 'desc'
+  if (!current || current.key !== key) return { key, dir: first }
+  if (current.dir === first) return { key, dir: first === 'asc' ? 'desc' : 'asc' }
+  return null
 }
 
 /**
- * The order of a sort as it stood at the click: rowKey → rank. The view keeps
- * it until the next click, so a refresh updates numbers in place and never
- * moves a row. Unknown values go last either way.
+ * The order of a sort as it stood at the click: rowKey → rank. It is kept
+ * until the next click, so a refresh updates numbers in place and never moves
+ * a row. Unknown values go last either way.
  */
 export function snapshotOrder(rows = [], { key, dir } = {}) {
-  const get = SORTS[key]?.get
+  const { get, text } = SORTS[key] || {}
   if (!get) return null
   const sign = dir === 'asc' ? 1 : -1
   const list = [...rows].sort((a, b) => {
+    if (text) return sign * String(get(a)).localeCompare(String(get(b))) || byName(a, b)
     const va = num(get(a)); const vb = num(get(b))
     if (va == null && vb == null) return byName(a, b)
     if (va == null) return 1
@@ -304,47 +324,22 @@ export function snapshotOrder(rows = [], { key, dir } = {}) {
   return new Map(list.map((r, i) => [r.key, i]))
 }
 
-const byRank = (rank) => (a, b) => {
-  if (rank) {
-    const ra = rank.has(a.key) ? rank.get(a.key) : Infinity
-    const rb = rank.has(b.key) ? rank.get(b.key) : Infinity
-    if (ra !== rb) return ra - rb
-  }
-  return byName(a, b)
+/** The usual order: what needs you, the worst first, then what waits most. Taken once and kept, as a sort is. */
+export function usualOrder(rows = []) {
+  const list = [...rows].sort((a, b) => (b.need ? 1 : 0) - (a.need ? 1 : 0)
+    || (a.need && b.need ? worstFirst(a, b) : 0)
+    || (b.waiting || 0) - (a.waiting || 0) || byName(a, b))
+  return new Map(list.map((r, i) => [r.key, i]))
 }
 
-/**
- * The rows by their queue's namespace, as the Queues list draws its queues:
- * namespaces by name, the default one ('') last; inside each, the frozen
- * order (`rank`) or group then queue. While a filter or a segment narrows
- * them, a namespace with nothing left is not shown.
- *   [{ ns, rows, total, counts: { failing, behind }, flagged }]
- */
-export function namespaceGroups(rows = [], { find = '', seg = 'all', rank = null } = {}) {
-  const narrowed = !!String(find || '').trim() || (seg && seg !== 'all')
-  const byNs = new Map()
-  for (const r of rows) {
-    if (!byNs.has(r.ns)) byNs.set(r.ns, [])
-    byNs.get(r.ns).push(r)
-  }
-  const names = [...byNs.keys()].sort((a, b) => (a === '') - (b === '') || a.localeCompare(b))
-  const out = []
-  for (const ns of names) {
-    const mine = byNs.get(ns)
-    const shown = mine.filter((r) => inSegment(r, seg) && matches(r, find)).sort(byRank(rank))
-    if (narrowed && !shown.length) continue
-    const counts = { failing: 0, behind: 0 }
-    for (const r of shown) {
-      if (r.need?.reason === 'acks') counts.failing++
-      else if (r.need) counts.behind++
-    }
-    out.push({ ns, rows: shown, total: mine.length, counts, flagged: shown.some((r) => r.need) })
-  }
-  return out
+/** The rows in a kept order; one it does not know goes last, by name. */
+export function inOrder(rows = [], rank = null) {
+  const at = (r) => (rank?.has(r.key) ? rank.get(r.key) : Infinity)
+  return [...rows].sort((a, b) => {
+    const x = at(a); const y = at(b)
+    return x === y ? byName(a, b) : x - y
+  })
 }
-
-/** Whether a namespace opens by default: it holds a group that needs you. */
-export const hasNews = (ns) => ns.rows.some((r) => r.need)
 
 // ---- the line on top -------------------------------------------------------------
 
@@ -535,7 +530,7 @@ export function sendCall(api, call, config = { quiet: true }) {
 
 /**
  * What a seek's answer says. A 2xx that moved no partition did nothing, and
- * saying "done" there would be a lie (the old page's rule).
+ * saying "done" there would be a lie.
  *   { ok, moved, problem }
  */
 export function seekOutcome(data) {

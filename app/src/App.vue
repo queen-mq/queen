@@ -1,51 +1,26 @@
-<template>
-  <!-- Boot gate: nothing renders until /auth/me says who this is. A shell
-       drawn before identity is a shell that has to guess a permission. -->
-  <div v-if="status === 'loading' || status === 'idle'" class="boot-screen">
-    <span class="boot-mark" aria-hidden="true" v-html="mark" />
-    <p>Starting session…</p>
-  </div>
-
-  <div v-else-if="status === 'error'" class="boot-screen boot-error">
-    <span class="boot-mark" aria-hidden="true" v-html="mark" />
-    <h2>Cannot start the dashboard</h2>
-    <p>
-      <code>/auth/me</code> did not answer ({{ loadError }}). The server may be
-      down, or this session may no longer be valid.
-    </p>
-    <div class="boot-actions">
-      <button class="boot-btn" @click="retry">Retry</button>
-      <a class="boot-btn" href="/auth/login">Sign in again</a>
-    </div>
-  </div>
-
-  <!-- Until the router has resolved the first page (its chunk is loading),
-       the mark rather than an empty window. -->
-  <div v-else-if="!route.matched.length" class="boot-screen">
-    <span class="boot-mark" aria-hidden="true" v-html="mark" />
-  </div>
-
-  <!-- Every page is the console's: it draws its own rail and band (app/src/console). -->
-  <router-view v-else />
-</template>
-
 <script setup>
-import { onUnmounted, provide, watch } from 'vue'
+// Nothing is drawn until /auth/me says who this is: a frame drawn before that
+// has to guess what you may do. Until then, the boot frame index.html painted
+// first stays up, so the page never goes empty and nothing is drawn twice.
+import { computed, onUnmounted, provide, watch } from 'vue'
 import { useRoute } from 'vue-router'
-
-import mark from '@/assets/queenmq-icon.svg?raw'
-import { toast } from '@/console/toasts'
+import word from '@/assets/queenmq-wordmark.svg?raw'
 import { markRefreshNow } from '@/composables/useRefresh'
+import { toast } from '@/console/toasts'
 import { useIdentity } from '@/stores/identity'
 import { useUiStore } from '@/stores/ui'
+import AppFrame from '@/frame/AppFrame.vue'
 
+const props = defineProps({ boot: { type: String, default: '' } })
 const route = useRoute()
 const { status, loadError, epoch, ensureIdentity } = useIdentity()
-const { toasts: notices } = useUiStore()
+const retry = () => { ensureIdentity().catch(() => {}) }
+// Inside the frame, while the first page's own code arrives: the boot frame's cards.
+const bootPage = computed(() => (/<div class="boot-page">[\s\S]*?<\/div>/.exec(props.boot) || [''])[0])
 
-// The app's own notices (a page refused by the guard, a failed call nobody
-// caught, an interface error) show as console toasts: one place for them.
-// The store keeps its dedupe and expiry; only new ones are passed on.
+// The app's own notices (a page you may not open, a failed call nobody
+// caught) show as the console's toasts. The store keeps its dedupe.
+const { toasts: notices } = useUiStore()
 const TONE = { error: 'red', warn: 'amber' }
 const passed = new Set()
 watch(notices, (list) => {
@@ -56,53 +31,70 @@ watch(notices, (list) => {
   }
 }, { deep: true })
 
-const retry = () => { ensureIdentity().catch(() => {}) }
-
-// ---------------------------------------------------------------------------
-// Refresh registry. Keyed by a per-instance Symbol handed over by useRefresh —
-// never by route path, which is already the destination's by the time a view
-// unmounts.
-// ---------------------------------------------------------------------------
+// ---- what refreshes: each page and part says how, by its own key -----------
 const AUTO_REFRESH_MS = 30_000
-const refreshCallbacks = new Map()
-
-const registerRefreshCallback = (key, callback, opts = {}) => {
-  refreshCallbacks.set(key, { callback, auto: opts.auto === true })
-}
-const unregisterRefreshCallback = (key) => { refreshCallbacks.delete(key) }
-provide('registerRefreshCallback', registerRefreshCallback)
-provide('unregisterRefreshCallback', unregisterRefreshCallback)
-
-const fire = (onlyAuto) => {
+const parts = new Map()
+provide('registerRefreshCallback', (key, callback, opts = {}) => { parts.set(key, { callback, auto: opts.auto === true }) })
+provide('unregisterRefreshCallback', (key) => { parts.delete(key) })
+function fire(onlyAuto) {
   const runs = []
-  for (const entry of refreshCallbacks.values()) {
-    if (onlyAuto && !entry.auto) continue
-    try { runs.push(entry.callback()) } catch (e) { console.error('[refresh] callback failed', e) }
+  for (const part of parts.values()) {
+    if (onlyAuto && !part.auto) continue
+    try { runs.push(part.callback()) } catch (e) { console.error('[refresh]', e) }
   }
   return runs
 }
-
-// "Refresh now" (the band's button, or R): everything on screen reads again,
-// past every time to live (markRefreshNow). Settles when the reads the pages
-// hand back have settled, so the button can say it is working.
-const refreshNow = () => {
+// "Refresh now": everything on screen again, past every time to live. It
+// settles when the reads have, so the button can say it is working.
+provide('refreshNow', () => {
   markRefreshNow()
   return Promise.allSettled(fire(false))
-}
-provide('refreshNow', refreshNow)
-
-// A cluster switch invalidates everything on screen. The stores have already
-// cleared themselves (identity's reset hooks); this pulls the new tenant's
-// data in, so the user never sits looking at an empty panel wondering whether
-// that is the answer or just the absence of one.
+})
+// Another cluster: the stores have already cleared themselves; this reads the
+// new one, so nobody looks at an empty page and wonders.
 watch(epoch, () => fire(false))
 
-// One ticker for the whole app, suspended while the tab is hidden: under the
-// proxy every poll is rate-limited and metered, so a backgrounded tab must not
-// keep spending the tenant's budget.
-const ticker = setInterval(() => {
-  if (document.hidden) return
-  fire(true)
-}, AUTO_REFRESH_MS)
-onUnmounted(() => clearInterval(ticker))
+// One ticker for the whole app, and none while the tab is hidden: behind the
+// proxy every read counts against the cluster's limits. Back in view, what is
+// older than one tick is read at once.
+let last = Date.now()
+const tick = () => { last = Date.now(); fire(true) }
+const ticker = setInterval(() => { if (!document.hidden) tick() }, AUTO_REFRESH_MS)
+const seen = () => { if (!document.hidden && Date.now() - last > AUTO_REFRESH_MS) tick() }
+document.addEventListener('visibilitychange', seen)
+onUnmounted(() => {
+  clearInterval(ticker)
+  document.removeEventListener('visibilitychange', seen)
+})
 </script>
+
+<template>
+  <div v-if="status === 'loading' || status === 'idle'" aria-busy="true">
+    <span class="vh" role="status">Starting the console</span>
+    <div v-html="boot" />
+  </div>
+
+  <main v-else-if="status === 'error'" class="sorry">
+    <span class="sorry-word" aria-label="QueenMQ" v-html="word" />
+    <h1 class="t-head">The console cannot start</h1>
+    <p class="t-sec"><span class="mono">/auth/me</span> did not answer ({{ loadError }}). The server may be down, or your session may have ended.</p>
+    <p class="sorry-acts">
+      <button class="btn primary" type="button" @click="retry">Try again</button>
+      <a class="btn second" href="/auth/login">Sign in again</a>
+    </p>
+  </main>
+
+  <AppFrame v-else>
+    <div v-if="!route.matched.length" class="boot boot-in" aria-hidden="true" v-html="bootPage" />
+    <RouterView v-else />
+  </AppFrame>
+</template>
+
+<style>
+.boot-in .boot-page { margin: 0 !important; padding: 0; }
+.sorry { min-height: 100dvh; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 32px; text-align: center; }
+.sorry-word svg { width: 148px; height: auto; margin-bottom: 24px; }
+.sorry .t-head { font-size: 22px; }
+.sorry .t-sec { max-width: 440px; }
+.sorry-acts { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 14px; }
+</style>

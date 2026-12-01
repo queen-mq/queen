@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 
 import { createApiClient } from '../src/api/httpClient.js'
 import { ApiError, isGatedVerdictError } from '../src/api/errors.js'
-import { describeVerdict, gatedVerdict, refusalCode } from '../src/composables/useGatedVerdict.js'
+import { gatedVerdict, refusalCode } from '../src/composables/useGatedVerdict.js'
 
 // The errors are built the way the app builds them — through the real HTTP
 // client, from the real envelopes — because the whole point of this helper is
@@ -100,16 +100,6 @@ test('everything else is transient and keeps the last-good rows', async () => {
 
   assert.equal(gatedVerdict(null), 'transient')
   assert.equal(gatedVerdict(new Error('offline')), 'transient')
-})
-
-test('the copy names the family and says whose fault it is', () => {
-  assert.equal(describeVerdict('absent', 'timers').title, 'Timers are not available on this broker')
-  assert.equal(describeVerdict('gated', 'kv').title, 'The KV browser is not enabled for this cluster')
-  assert.match(describeVerdict('paused', 'timers').title, /not being served right now/)
-  assert.match(describeVerdict('paused', 'timers').detail, /503/)
-  assert.match(describeVerdict('transient', 'timers').title, /Cannot load timers/)
-  // An unregistered family still reads as English rather than as "undefined".
-  assert.equal(describeVerdict('absent', 'dlq signatures').title, 'dlq signatures is not available on this broker')
 })
 
 // ---------------------------------------------------------------------------

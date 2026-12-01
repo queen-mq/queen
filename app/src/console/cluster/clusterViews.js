@@ -24,7 +24,7 @@ export const toneOf = (sev) => SEV_TONE[sev] || ''
 
 export const count = (v) => (num(v) === null ? '–' : Math.round(num(v)).toLocaleString('en-US'))
 
-/** 1024-based, as the band's cluster chip says it: "190 MB", "8 GB", "1.1 GB". */
+/** 1024-based, as everywhere in the console: "190 MB", "8 GB", "1.1 GB". */
 export function size(b) {
   const v0 = num(b)
   if (v0 === null) return '–'
@@ -123,7 +123,7 @@ export function roleOf(node) {
 export function versionsOf(view) {
   const rows = view?.rows || []
   const list = [...new Set(rows.map((r) => r.version).filter(Boolean))].sort()
-  return { list, mixed: list.length > 1, text: list.join(' · ') }
+  return { list, mixed: list.length > 1, text: list.join(', ') }
 }
 
 /**
@@ -184,14 +184,14 @@ function spareLine(q) {
 }
 
 /** An issue's second sentence: its why, without saying its title twice. */
-function issueWhy(issue, status) {
+export function issueWhy(issue, status) {
   if (issue.key === 'cell:quorum' && status?.raft?.alert) return capital(status.raft.alert.detail) + '.'
   return issue.why ? `${issue.why}.` : ''
 }
 
 /**
- * The line under the title: the cell's issues (cellIssues, the band's chip
- * reads the same), else who votes and who leads. `tone` is amber or red only
+ * The line under the title: the cell's issues (cellIssues, as the sidebar's
+ * numbers read them), else who votes and who leads. `tone` is amber or red only
  * for a real issue. `list` holds the issues when there are several.
  */
 export function verdictOf({ status, view, issues = [], error = null, absent = false }) {
@@ -230,8 +230,8 @@ export function verdictOf({ status, view, issues = [], error = null, absent = fa
  * order, from the same members read as the table above: the last entry it
  * applied (how much is committed or durable behind it goes in `appliedNote`),
  * the log on its disk, and how much of the store's map is used (from 85% the
- * node refuses new writes). The term is the verdict's; the drawer says the
- * same for one node, in sentences.
+ * node refuses new writes). The term is the verdict's; a node's detail says
+ * the same for one node, in sentences.
  */
 export function storeRows(status, view) {
   if (!status) return []
@@ -246,7 +246,7 @@ export function storeRows(status, view) {
       ...row,
       applied: r.applied == null ? '–' : formatIndex(r.applied),
       appliedNote: [ahead ? `${count(ahead)} committed, not applied yet` : '', notDurable ? `${count(notDurable)} not durable yet` : '']
-        .filter(Boolean).join(' · ') || (r.applied == null ? '' : 'Committed and durable'),
+        .filter(Boolean).join(', ') || (r.applied == null ? '' : 'Committed and durable'),
       log: r.logBytes == null ? '–' : size(r.logBytes),
       files: r.logFiles == null ? '' : `${count(r.logFiles)} ${r.logFiles === 1 ? 'file' : 'files'}`,
       map: r.mapPct == null ? '–' : formatMapPct(r.mapPct),
@@ -258,7 +258,7 @@ export function storeRows(status, view) {
   })
 }
 
-// ---- one node, in the drawer -------------------------------------------------
+// ---- one node, in its detail -------------------------------------------------
 
 const DATE = (() => {
   try { return new Intl.DateTimeFormat(undefined, { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) } catch { return null }
@@ -301,16 +301,16 @@ export function nodeDetail(status, view, name, { now = Date.now(), when = defaul
       k: 'Applied',
       v: formatIndex(r.applied),
       sub: [ahead ? `${count(ahead)} committed, not applied yet` : '', notDurable ? `${count(notDurable)} not durable yet` : '']
-        .filter(Boolean).join(' · ') || 'committed and durable',
+        .filter(Boolean).join(', ') || 'committed and durable',
     })
   }
   if (r.inflight) out.log.push({ k: 'In flight', v: `${count(r.inflight)} appended, not applied yet` })
-  if (r.logBytes != null) out.log.push({ k: 'Log', v: `${size(r.logBytes)}${r.logFiles != null ? ` in ${count(r.logFiles)} files` : ''}` })
+  if (r.logBytes != null) out.log.push({ k: 'Log', v: `${size(r.logBytes)}${r.logFiles != null ? ` in ${count(r.logFiles)} ${r.logFiles === 1 ? 'file' : 'files'}` : ''}` })
   if (r.mapPct != null) {
     out.log.push({
       k: 'Store',
       v: `${formatMapPct(r.mapPct)} of its ${size(r.mapBytes)} map`,
-      sub: [r.mapUsed != null ? `${size(r.mapUsed)} used` : '', r.readers != null && r.maxReaders != null ? `${count(r.readers)} of ${count(r.maxReaders)} readers` : ''].filter(Boolean).join(' · '),
+      sub: [r.mapUsed != null ? `${size(r.mapUsed)} used` : '', r.readers != null && r.maxReaders != null ? `${count(r.readers)} of ${count(r.maxReaders)} readers` : ''].filter(Boolean).join(', '),
       tone: toneOf(r.mapSeverity),
     })
   }
@@ -340,7 +340,7 @@ export function nodeDetail(status, view, name, { now = Date.now(), when = defaul
 
   // The machine under it.
   if (n.cpu?.pct != null) out.machine.push({ k: 'CPU', v: `${Math.round(n.cpu.pct)}% of one core${n.cpu.cpus ? `, of the ${n.cpu.cpus} it may use` : ''}` })
-  if (n.mem?.rss != null) out.machine.push({ k: 'Resident', v: size(n.mem.rss), sub: n.mem.anon != null ? "With the store's file pages, which the kernel drops first." : '' })
+  if (n.mem?.rss != null) out.machine.push({ k: 'Resident', v: size(n.mem.rss), sub: n.mem.anon != null ? `It holds ${size(n.mem.anon)}. The rest is the store’s file pages, which the kernel drops first.` : '' })
 
   // What crossed its Raft port, by what it carries.
   if (t) {
@@ -506,7 +506,7 @@ export function chartsOf(metrics, status, { from, to, view = null } = {}) {
     { id: 'log', title: 'Raft log', sub: 'size on its disk', unit: 'bytes', value: (m) => leafOf(m, ['raft', 'log_bytes']), none: 'No log samples in this window.' },
     {
       // `map_used_pct` is a percentage already: 0.99 is 0.99 %
-      id: 'store', title: 'Store', sub: "used of the store's map", floor: 10, unit: 'pct',
+      id: 'store', title: 'Store', sub: 'used of the store’s map', floor: 10, unit: 'pct',
       value: (m) => leafOf(m, ['raft', 'map_used_pct']), none: 'No store samples in this window.',
     },
   ]
@@ -549,7 +549,7 @@ export function chartsOf(metrics, status, { from, to, view = null } = {}) {
       ({ top, text: topText } = scaleIn(RATE_UNITS, max, 1))
       format = formatRate
     }
-    return { id: meas.id, title: meas.title, sub: meas.sub, top, topText, format, series, has, none: meas.none }
+    return { id: meas.id, title: meas.title, sub: meas.sub, unit: meas.unit, top, topText, format, series, has, none: meas.none }
   })
 
   const missingIds = Array.isArray(metrics?.nodesMissing) ? metrics.nodesMissing : []
@@ -613,8 +613,8 @@ export function linkModel({ data, error } = {}, { selfApplied = null } = {}) {
     const behind = selfApplied != null && num(r.after) != null ? Math.max(0, selfApplied - num(r.after)) : null
     return `\`${r.name}\` last said where it was ${duration((num(r.idleMs) ?? 0) / 1000)} ago${behind != null ? `, ${count(behind)} ${plural(behind, 'entry', 'entries')} behind` : ''}`
   })
-  let text = `${names(readers.map((r) => `\`${r.name}\``))} ${readers.length === 1 ? 'reads' : 'read'} this cluster's log: ${parts.join('; ')}.`
+  let text = `${names(readers.map((r) => `\`${r.name}\``))} ${readers.length === 1 ? 'reads' : 'read'} this cluster’s log: ${parts.join('; ')}.`
   let tone = ''
-  if (data.holding === false) { text += " This node's disk is too full to keep its log for them."; tone = 'amber' }
+  if (data.holding === false) { text += ' This node’s disk is too full to keep its log for them.'; tone = 'amber' }
   return { text, tone, canPromote: false, role: 'primary', readers: readers.map((r) => r.name) }
 }

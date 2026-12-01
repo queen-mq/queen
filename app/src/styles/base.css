@@ -1,0 +1,83 @@
+/* The ground under every part: resets, the type, and the two shapes the
+   word is made of, a ring and a pipe. */
+
+*, *::before, *::after { box-sizing: border-box; }
+html, body { margin: 0; }
+html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; background: var(--bg); }
+/* The bars that stay while the page scrolls: what the keyboard reaches, or what
+   is brought into view, stops beside them and not under them. */
+html { scroll-padding-top: var(--top); }
+@media (max-width: 719.98px) {
+  html { scroll-padding: calc(60px + env(safe-area-inset-top)) 0 calc(72px + env(safe-area-inset-bottom)); }
+}
+body {
+  background: var(--bg); color: var(--ink);
+  font: 400 var(--t-body)/1.5 var(--text);
+  font-feature-settings: 'cv11' 1;        /* Inter's round a, like the word */
+  -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale;
+  -webkit-tap-highlight-color: transparent;
+  overflow-wrap: break-word;
+}
+h1, h2, h3, h4, p, ul, ol, dl, dd, figure { margin: 0; padding: 0; font: inherit; }
+ul, ol { list-style: none; }
+a { color: inherit; text-decoration: none; }
+button { font: inherit; font-feature-settings: inherit; color: inherit; background: none; border: 0; padding: 0; text-align: inherit; cursor: pointer; }
+button:disabled { cursor: default; }
+input, select, textarea { font: inherit; font-feature-settings: inherit; color: inherit; }
+svg { display: block; }
+i { font-style: normal; }
+[hidden] { display: none !important; }
+
+/* Focus is drawn by each part, inside its own edge. This is for the rest. */
+:focus { outline: none; }
+:focus-visible { outline: 2px solid var(--ink3); outline-offset: 2px; }
+
+/* only for screen readers */
+.vh { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+/* ---- type ---------------------------------------------------------------- */
+.t-label { font-size: var(--t-label); line-height: 1.4; color: var(--ink3); }
+.t-sec { font-size: var(--t-sec); line-height: 1.45; color: var(--ink2); }
+.t-body { font-size: var(--t-body); line-height: 1.5; }
+.t-title { font: 500 var(--t-title)/1.25 var(--display); }
+/* no letter-spacing: QMid counts its characters, and `ch` leaves it out */
+.t-page { font: 500 calc(var(--t-page) - 1px)/1.25 var(--mono); font-feature-settings: var(--code); }
+.t-head { font: 500 var(--t-page)/1.25 var(--display); }
+.mono { font-family: var(--mono); font-size: var(--t-sec); font-feature-settings: var(--code); }
+.num { font-variant-numeric: tabular-nums; }
+.ink { color: var(--ink); }
+.ink2 { color: var(--ink2); }
+.ink3 { color: var(--ink3); }
+.strong { font-weight: 500; }
+.ell { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nowrap { white-space: nowrap; }
+.grow { flex: 1 1 0; min-width: 0; }
+
+/* ---- the shapes ---------------------------------------------------------- */
+/* an icon: rings and pipes, a tenth of its size thick (2.4 on the 24 grid) */
+.ico { width: 20px; height: 20px; flex: none; fill: none; stroke: currentColor; stroke-width: 2.4; stroke-linecap: butt; stroke-linejoin: round; }
+.ico.sm { width: 14px; height: 14px; }
+/* a ring: how something is. Red needs you, grey is fine. */
+.ring { width: 11px; height: 11px; flex: none; fill: none; stroke: currentColor; stroke-width: 2.6; color: var(--red); }
+.ring.grey { color: var(--ink3); }
+/* a level: a pipe filled to a share */
+.level { position: relative; display: block; width: 28px; height: 4px; background: var(--track); flex: none; overflow: hidden; }
+.level > i { position: absolute; inset: 0 auto 0 0; background: var(--ink3); }
+
+/* a state: its ring and its word */
+.state { display: inline-flex; align-items: center; gap: 8px; font-size: var(--t-sec); font-weight: 500; color: var(--ink); white-space: nowrap; }
+.state.calm { color: var(--ink2); font-weight: 400; }
+/* a flow: a queue, and the group that reads it */
+.flow { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 2px 9px; min-width: 0; }
+.flow .q { font: 500 var(--t-sec)/1.45 var(--mono); font-feature-settings: var(--code); color: var(--ink); }
+.flow .g { font: 400 var(--t-sec)/1.45 var(--mono); font-feature-settings: var(--code); color: var(--ink2); }
+.flow .g.words { font-family: var(--text); font-feature-settings: 'cv11' 1; }
+.flow .to { color: var(--ink3); }
+.flow .to-g { display: inline-flex; align-items: center; gap: 9px; min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+
+/* ---- what moves: little, short, and never for someone who asked for less --- */
+.fade-enter-active, .fade-leave-active { transition: opacity .12s ease; }
+.fade-enter-from, .fade-leave-to { opacity: 0; }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition-duration: 0s !important; transition-delay: 0s !important; animation-duration: 0s !important; scroll-behavior: auto !important; }
+}

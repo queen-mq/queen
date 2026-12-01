@@ -1,11 +1,10 @@
 /* Figures drawn from specs (src/components/Figure.astro, src/lib/figures.ts).
  *
  * Every colour here is a theme token, so a figure follows the theme toggle
- * with no second file. The data colours are the dashboard's own chart tokens
- * (app/src/style.css, --series-* and --cat-*): a grey ramp whose first slot is
- * the ink, amber for attention, coral for failure. A chart about Queen draws
- * Queen in the ink and everything else in grey, the way the dashboard draws
- * one queue against the rest. */
+ * with no second file. The data colours started as the first dashboard's chart
+ * tokens: a grey ramp whose first slot is the ink, amber for attention, coral
+ * for failure. The dashboard has its own since (app/src/styles/tokens.css). A
+ * chart about Queen draws Queen in the ink and everything else in grey. */
 
 :root {
 	--qf-s1: #1f1d1a;

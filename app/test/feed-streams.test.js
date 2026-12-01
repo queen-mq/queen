@@ -144,7 +144,7 @@ test('readsOf, sinkOf, whereText: what the description says it reads and writes'
 
 test('stepWords: each kind of step, with what it holds', () => {
   assert.deepEqual(stepWords(about.steps[1], { perMinute: 231 }), {
-    kind: 'window', name: 'perMinute', label: 'window', detail: 'tumbling 1 min · aggregate count', clock: 'feed clock', open: 231, held: null,
+    kind: 'window', name: 'perMinute', label: 'window', detail: 'tumbling 1 min: aggregate count', clock: 'feed clock', open: 231, held: null,
   })
   const p = stepWords(about.steps[2], { unanswered: 912 }, { unanswered: 3 })
   assert.deepEqual([p.label, p.detail, p.clock, p.open, p.held], ['pattern', 'within 15 min, with a deadline', 'event time', 912, 3])
@@ -153,7 +153,7 @@ test('stepWords: each kind of step, with what it holds', () => {
   assert.equal(stepWords({ kind: 'join', name: 'j', config: { parts: ['a', 'b', 'c'], within: 300_000 } }).detail, 'of a, b, c, within 5 min')
   assert.equal(stepWords({ kind: 'table', name: 'settings', config: { queues: ['settings'] } }).detail, 'of settings')
   assert.equal(stepWords({ kind: 'window', name: 's', window: { kind: 'window-session', gap: 30, gracePeriod: 5 }, reducer: { kind: 'reduce' } }).detail,
-    'session, gap 30 s, grace 5 s · reduce')
+    'session, gap 30 s, grace 5 s: reduce')
   assert.deepEqual(stepWords({ kind: 'ops', ops: ['where', 'map'], where: [{ field: 'data.n', op: '>', value: 3 }] }).detail, 'data.n > 3')
 })
 

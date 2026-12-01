@@ -18,6 +18,7 @@
 //     nothing else on the page repeats them.
 import { parseBrokerInstant } from '../../composables/useTimers.js'
 import { valueBytes } from '../../composables/useKvView.js'
+import { span } from '../words.js'
 
 /** The broker's default ceiling on one value's compact JSON. */
 export const VALUE_CAP = 65_536
@@ -37,7 +38,6 @@ const enc = encodeURIComponent
 // ---- words ----------------------------------------------------------------
 
 export const fmt = (n) => (n == null || !Number.isFinite(Number(n)) ? '–' : Math.round(Number(n)).toLocaleString('en-US'))
-export const plural = (n, one, many = `${one}s`) => (n === 1 ? one : many)
 export const clip = (s, n = 120) => {
   const t = String(s ?? '')
   return t.length > n ? `${t.slice(0, n - 1)}…` : t
@@ -54,23 +54,24 @@ export function bytes(b) {
 }
 
 /**
- * The console's span (console/useOverview.js), here so node --test can reach
- * it. Rounded once, then split, so 1 d 23 h 59 min reads `2 d`, never `1 d 24 h`.
+ * What is said where a family (KV, or timers) is not served: 'absent' (an
+ * older broker, or a proxy that does not pass it), 'gated' (not in the plan)
+ * or 'paused' (a 503: an operator turned it off, or there is no leader).
  */
-export function span(seconds) {
-  const s = Math.max(0, Math.round(seconds))
-  if (s < 60) return `${s} s`
-  const mins = Math.round(s / 60)
-  if (mins < 60) return `${mins} min`
-  if (mins < 24 * 60) {
-    const h = Math.floor(mins / 60)
-    const mm = mins % 60
-    return mm ? `${h} h ${mm} min` : `${h} h`
+export function offWords(family, off) {
+  const kv = family === 'kv'
+  const it = kv ? 'it' : 'them'
+  if (off === 'gated') return { title: `This cluster’s plan has no ${kv ? 'KV' : 'timers'}`, text: `An administrator can add ${it}.` }
+  if (off === 'paused') {
+    return {
+      title: kv ? 'KV is paused on this cluster' : 'Timers are paused on this cluster',
+      text: `An operator turned ${it} off, or the cluster has no leader right now. ${kv ? 'What is in it' : 'What is scheduled'} is kept.`,
+    }
   }
-  const hours = Math.round(s / 3600)
-  const d = Math.floor(hours / 24)
-  const hh = hours % 24
-  return hh ? `${d} d ${hh} h` : `${d} d`
+  return {
+    title: kv ? 'This broker does not list KV' : 'This broker has no timers',
+    text: `It is older than the release that brought ${it}, or the proxy in front of it does not pass ${it}.`,
+  }
 }
 
 /** A broker stamp (six fractional digits) → epoch ms, or null. */
@@ -85,13 +86,6 @@ export function inOrAgo(ms, now = Date.now()) {
   const d = ms - now
   if (Math.abs(d) < 1000) return 'now'
   return d > 0 ? `in ${span(d / 1000)}` : `${span(-d / 1000)} ago`
-}
-
-/** `just now`, `4 min ago`. */
-export function ago(ms, now = Date.now()) {
-  if (ms == null) return ''
-  const d = now - ms
-  return d < 1000 ? 'just now' : `${span(d / 1000)} ago`
 }
 
 /** A timer's time against now: `in 4 min`, `4 min late`, `now`. */
@@ -204,63 +198,9 @@ export function flagLine(rows, cap = VALUE_CAP) {
   return {
     tone: stays ? 'amber' : '',
     badge: `${n === 1 ? 'One value' : `${fmt(n)} values`} near ${bytes(cap)}`,
-    text: `${n === 1 ? 'That is' : 'Each is'} close to the broker's default limit for one value: a write that makes ${them} bigger is refused.` +
+    text: `${n === 1 ? 'That is' : 'Each is'} close to the broker’s default limit for one value: a write that makes ${them} bigger is refused.` +
       (stays ? '' : ` ${n === 1 ? 'It expires' : 'They expire'}, so ${n === 1 ? 'it goes' : 'they go'} by ${n === 1 ? 'itself' : 'themselves'}.`),
   }
-}
-
-// ---- the summary line -----------------------------------------------------
-
-const cap1 = (s) => (s ? s[0].toUpperCase() + s.slice(1) : s)
-
-/**
- * The page's one line of totals, each number once (rule 3).
- *   kv      {keys, bytes, namespaces} | {unavailable} | null while the namespaces are read
- *   locks   {locks, semaphores} | {unavailable} | null while they are read
- *   timers  {count, queues, more} | {reading, total} | {unavailable} | null
- * A family the broker does not serve is left out of the line: its view says why.
- */
-export function summaryLine({ kv = null, locks = null, timers = null } = {}) {
-  let first
-  if (!kv) first = 'Reading the KV namespaces…'
-  else if (kv.unavailable) first = 'KV is not available on this broker.'
-  else if (!kv.namespaces || !kv.keys) first = 'Nothing is kept in KV yet.'
-  else {
-    first = `${fmt(kv.keys)} ${plural(kv.keys, 'key')} in ${fmt(kv.namespaces)} ${plural(kv.namespaces, 'namespace')}` +
-      (kv.bytes != null ? `, ${bytes(kv.bytes)} in all.` : '.')
-  }
-  const lockOff = Boolean(locks?.unavailable)
-  const timerOff = Boolean(timers?.unavailable)
-  if (lockOff && timerOff) return first
-  let l = null
-  if (locks && !lockOff) {
-    const n = locks.locks || 0
-    const m = locks.semaphores || 0
-    if (!n && !m) l = 'no locks are held'
-    else {
-      const parts = []
-      if (n) parts.push(`${fmt(n)} ${plural(n, 'lock')}`)
-      if (m) parts.push(`${fmt(m)} ${plural(m, 'semaphore')}`)
-      l = `${parts.join(' and ')} ${n + m === 1 ? 'is' : 'are'} held`
-    }
-  }
-  let t = null
-  if (timers && !timers.reading && !timerOff) {
-    if (!timers.count) t = 'no timers are waiting'
-    else {
-      const one = timers.count === 1 && !timers.more
-      t = `${timers.more ? 'over ' : ''}${fmt(timers.count)} ${plural(timers.count, 'timer')} ${one ? 'waits' : 'wait'} in ${fmt(timers.queues)} ${plural(timers.queues, 'queue')}`
-    }
-  }
-  const queues = timers?.total ? ` of ${fmt(timers.total)} ${plural(timers.total, 'queue')}` : ''
-  if (lockOff) return `${first} ${t ? `${cap1(t)}.` : `Reading the timers${queues}…`}`
-  if (timerOff) return `${first} ${l ? `${cap1(l)}.` : 'Reading the locks…'}`
-  let second
-  if (l && t) second = `${cap1(l)}, and ${t}.`
-  else if (l) second = `${cap1(l)}. Reading the timers${queues}…`
-  else if (t) second = `Reading the locks. ${cap1(t)}.`
-  else second = `Reading the locks and the timers${queues}…`
-  return `${first} ${second}`
 }
 
 // ---- locks ----------------------------------------------------------------
@@ -463,7 +403,7 @@ export function editPlan({ ns, row, text, asText = false, ifUnchanged = true, ca
   return {
     ok: !same && !tooBig,
     same,
-    error: tooBig ? `It is ${bytes(size)}: over ${bytes(cap)}, the broker's default limit for one value.` : '',
+    error: tooBig ? `It is ${bytes(size)}: over ${bytes(cap)}, the broker’s default limit for one value.` : '',
     call: call(body, parsed.compact),
     changes,
     effect,
@@ -492,7 +432,7 @@ export function putPlan({ ns = '', key = '', text = '', expiry = 'never', absent
   else if (utf8(k) > KEY_MAX_BYTES) problems.push(`The key is ${fmt(utf8(k))} bytes; the broker takes ${KEY_MAX_BYTES} at most.`)
   if (!parsed.ok && String(text ?? '').trim()) problems.push(`Not valid JSON yet: ${parsed.error}.`)
   const size = parsed.ok ? utf8(parsed.compact) : 0
-  if (parsed.ok && size > cap) problems.push(`The value is ${bytes(size)}: over ${bytes(cap)}, the broker's default limit for one value.`)
+  if (parsed.ok && size > cap) problems.push(`The value is ${bytes(size)}: over ${bytes(cap)}, the broker’s default limit for one value.`)
   const body = parsed.ok ? { value: parsed.value, ...(exp.seconds ? { ttlSeconds: exp.seconds } : { forever: true }) } : null
   if (body && absent) body.expect = 0
   const ready = Boolean(n && k && parsed.ok && !problems.length)

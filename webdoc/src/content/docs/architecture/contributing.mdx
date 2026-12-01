@@ -62,6 +62,17 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-11-27 (2.11.0, 98ccc7afd): server/Cargo.toml's version moves to
 # 2.11.0, server/server.json with it. The page names server.json as the version's source and 1.88
 # as the minimum Rust version: neither changes.
+# sourceOfTruth re-read 2026-12-01: the Dockerfile builds the dashboard from webapp/ and no longer
+# copies shared/ into that stage. The table and "Build and run" say so.
+# sourceOfTruth re-read 2026-12-01 (2.11.1-rc.1): server/Cargo.toml's version moves to 2.11.1-rc.1,
+# server/server.json with it. The page names server.json as the version's source and 1.88 as the
+# minimum Rust version: neither changes.
+# sourceOfTruth re-read 2026-12-01 (the new console replaces the first): the Dockerfile builds app/,
+# which is the new console, with its default output. The table and "Build and run" say so. The test
+# of shared/timeRanges.mjs is in proxy/console/test, which CI now runs.
+# sourceOfTruth re-read 2026-12-01 (2.11.1-rc.2): server/Cargo.toml's version moves to 2.11.1-rc.2,
+# server/server.json with it. The page names server.json as the version's source and 1.88 as the
+# minimum Rust version: neither changes.
 ---
 
 QueenMQ is one repository with one Rust binary at its center: the broker, which links the proxy and
@@ -91,7 +102,7 @@ its contributors had the right to give. How the project is run and who runs it a
 | `protocols/queen-kafka/` | The Kafka wire facade, linked by the `kafka` feature. |
 | `proxy/` | The multi-tenant proxy, linked by the `server` feature; `proxy/console/` is its operator console. |
 | `app/` | The dashboard (Vue and Vite). It builds into `server/webapp/dist`, which the binary embeds. |
-| `shared/` | JavaScript time-range presets and conversions used by the dashboard and proxy console. |
+| `shared/` | JavaScript time-range presets and conversions used by the proxy console. |
 | `crates/queen-protocol/` | Shared wire types for the Rust client and the embedded library API. |
 | `test/` | `run.sh` (the Docker test matrix), `jepsen/`, `recovery/` (failure rehearsals), `raft/` (the determinism lint and harnesses). |
 | `benchmark-queen/` | Archived benchmark sessions: harness, raw output, results. |
@@ -111,11 +122,11 @@ npm --prefix app ci && npm --prefix app run build
 cargo build --release --manifest-path server/Cargo.toml
 ```
 
-When changing `shared/timeRanges.mjs`, rebuild both frontends before the broker:
-run `npm --prefix proxy/console ci && npm --prefix proxy/console run build` alongside
-the dashboard build above. The common hourly presets feed every picker; extended
-periods, system metrics, lag thresholds and console usage add their choices in the
-same module. The Dockerfile copies `shared/` into both frontend build stages.
+When changing `shared/timeRanges.mjs`, rebuild the proxy console before the broker:
+run `npm --prefix proxy/console ci && npm --prefix proxy/console run build`. The common
+hourly presets feed every picker; extended periods, system metrics, lag thresholds and
+console usage add their choices in the same module. The Dockerfile copies `shared/` into
+the proxy console's build stage.
 
 Run one node on a throwaway data directory and check it:
 

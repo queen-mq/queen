@@ -160,19 +160,6 @@ export function ensureIdentity() {
   return bootstrapping
 }
 
-/** Re-read /auth/me (membership or operator state may have changed). */
-export async function reloadIdentity() {
-  status.value = 'idle'
-  bootstrapping = null
-  const keep = acting.value?.id
-  const me = await ensureIdentity()
-  if (keep) {
-    const same = (me.clusters || []).find(c => c.id === keep)
-    if (same) acting.value = same
-  }
-  return me
-}
-
 // ---------------------------------------------------------------------------
 // acting cluster
 // ---------------------------------------------------------------------------
@@ -225,11 +212,9 @@ export function currentEpoch() { return epoch.value }
 const clusters = computed(() => identity.value?.clusters || [])
 const email = computed(() => identity.value?.email || null)
 // Broker-direct with auth off (server/src/handlers/standalone.rs): one
-// synthetic cluster, no session behind the identity — the shell hides the
+// synthetic cluster, no session behind the identity — the frame hides the
 // session UI (logout, cluster selector) because both would be lies here.
 const standalone = computed(() => identity.value?.standalone === true)
-const isOperator = computed(() => identity.value?.is_operator === true)
-const operatorEnabled = computed(() => identity.value?.operator_enabled === true)
 /** Operator AND the cell honours it — the only flag that grants anything. */
 const operatorLive = computed(() => identity.value?.operator_live === true)
 
@@ -288,9 +273,6 @@ export function useIdentity() {
     clusters,
     email,
     standalone,
-    isOperator,
-    operatorEnabled,
-    operatorLive,
     actingCluster,
     actingClusterSlug,
     actingTenantSlug,
@@ -300,7 +282,6 @@ export function useIdentity() {
     can,
     setActingCluster,
     ensureIdentity,
-    reloadIdentity,
     logout,
   }
 }

@@ -417,20 +417,3 @@ export const operator = {
   getPrometheus: (config) =>
     client.get('/metrics/prometheus', { responseType: 'text', ...config }),
 }
-
-export default {
-  resources,
-  queues,
-  ephemeral,
-  messages,
-  traces,
-  analytics,
-  consumers,
-  dlq,
-  kv,
-  timers,
-  system,
-  operator,
-}
-
-export { ApiError, describeApiError } from './errors'
