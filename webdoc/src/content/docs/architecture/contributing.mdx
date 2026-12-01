@@ -70,6 +70,9 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-12-01 (the new console replaces the first): the Dockerfile builds app/,
 # which is the new console, with its default output. The table and "Build and run" say so. The test
 # of shared/timeRanges.mjs is in proxy/console/test, which CI now runs.
+# sourceOfTruth re-read 2026-12-01 (2.11.1-rc.2): server/Cargo.toml's version moves to 2.11.1-rc.2,
+# server/server.json with it. The page names server.json as the version's source and 1.88 as the
+# minimum Rust version: neither changes.
 ---
 
 QueenMQ is one repository with one Rust binary at its center: the broker, which links the proxy and
