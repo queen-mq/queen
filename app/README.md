@@ -155,5 +155,6 @@ every name a file uses is there: the build does not.
 **The sign-in page is the proxy's** (`proxy/src/oauth.rs`), drawn before any
 of this is served. It restates the colours of `tokens.css` and the theme rule
 of `useLook.js`, and two of the proxy's tests fail when either differs, so
-change them together. It also inlines `public/queen-wordmark.svg` and
+change them together. It also inlines `public/queen-wordmark.svg`, the same
+word as the console's and no icon (a test compares them), and
 `public/favicon.svg`: keep those names.

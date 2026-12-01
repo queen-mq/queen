@@ -2061,9 +2061,7 @@ var error=document.querySelector('[role=alert]');if(error)error.focus();
 /// there. The heading is set in Futura, or Jost where there is none (the
 /// console's own two, but its Jost is out of reach here).
 ///
-/// The brand is the logo the README shows, the box and then the word,
-/// centred over the card. Its stem is the ground showing through the box, so
-/// `.brand` gives it the ground's tone as its `--bg`.
+/// The brand is the word alone, as the console shows it, centred over the card.
 const SIGN_IN_CSS: &str = "\
 :root{--bg:#181818;--side:#1f1f1f;--rule:#363636;--ink:#ebebeb;--ink2:#ababab;--ink3:#919191;\
 --line:rgba(255,255,255,.07);--ctl2:#2a2a2a;--hover:rgba(255,255,255,.05);--red:#ef6553;--inner:8px;\
@@ -2080,8 +2078,8 @@ text-rendering:optimizeLegibility;color:var(--ink)}\
 ::selection{background:var(--rule)}\
 :focus-visible{outline:2px solid var(--ink3);outline-offset:2px}\
 .sign{width:100%;max-width:400px}\
-.brand{--bg:var(--side);display:flex;justify-content:center;margin-bottom:28px}\
-.mark svg{display:block;height:40px;max-width:100%;width:auto}\
+.brand{display:flex;justify-content:center;margin-bottom:28px}\
+.mark svg{display:block;height:38px;max-width:100%;width:auto}\
 h1,.word{margin:0;font:500 18px/1.25 Futura,Jost,'Futura PT',ui-sans-serif,system-ui,sans-serif}\
 .card{background:var(--bg);box-shadow:0 0 0 1px var(--rule)}\
 .card-header{padding:26px 28px 0;text-align:center}\
@@ -2125,19 +2123,17 @@ font:inherit;font-size:12px;font-weight:500;background:transparent;color:var(--i
 .sign-in-status{margin:0;text-align:center;color:var(--ink2);font-size:12px}\
 @media(max-width:480px){body{padding:24px 16px}.card-header{padding:24px 20px 0}.card-body{padding:20px 20px 24px}input{font-size:16px}}";
 
-/// The brand: the README's logo, the box and the word "queenmq", as SVG
-/// markup (`app/public/queen-wordmark.svg`, written by
-/// `assets/redesign/src/web.py` with the console's other brand files), pulled
+/// The brand: the word "queenmq" alone, with no icon, as SVG markup
+/// (`app/public/queen-wordmark.svg`, written by `assets/redesign/src/web.py`
+/// and the same as the console's `app/src/assets/queenmq-wordmark.svg`), pulled
 /// out of the embedded webapp, so replacing it (+ `npm run build`) updates this
 /// page too.
 ///
 /// It is inlined rather than linked for two reasons. webapp.rs's gate is
 /// deliberately absolute — not one byte without a live session — so a plain
 /// `<img src="/queen-wordmark.svg">` here would 302 back to this very page. And
-/// its box and letters are `currentColor` and the sunflower's stem is filled
-/// with `--bg`, which the page sets to the ground it stands on: inline, the box
-/// is dark with the ground showing through it on a light page and light on a
-/// dark one, so one file serves every theme.
+/// its letters are `currentColor`: inline, they are dark on a light page and
+/// light on a dark one, so one file serves every theme.
 ///
 /// Empty when the webapp is not built. The page then spells the name in plain
 /// type rather than showing nothing; `the_login_brand_is_embedded` fails the
@@ -3119,20 +3115,18 @@ mod tests {
             "the wordmark is SVG markup, with no prolog for the page to print"
         );
         assert!(wordmark.ends_with("</svg>"), "and nothing after it either");
-        // One file for every look: its box and letters take the page's text
-        // colour, and the stem shows the page's own ground through the box.
-        assert!(
-            wordmark.contains("fill=\"currentColor\""),
-            "the letters follow the scheme"
+        // The word alone, the one the console shows, with no icon beside it.
+        assert_eq!(
+            wordmark,
+            include_str!("../../app/src/assets/queenmq-wordmark.svg").trim(),
+            "the page shows the console's own word and nothing else"
         );
+        // One file for every look: every colour in it is the page's text colour.
         assert!(
-            wordmark.contains("var(--bg,") && SIGN_IN_CSS.contains(":root{--bg:"),
-            "the stem is filled with a colour this page declares"
-        );
-        assert!(
-            SIGN_IN_CSS.contains("html,body{background:var(--side)}")
-                && SIGN_IN_CSS.contains(".brand{--bg:var(--side);"),
-            "and where the logo stands, that colour is the ground"
+            wordmark.contains("fill=\"currentColor\"")
+                && wordmark.matches("fill").count()
+                    == wordmark.matches("fill=\"currentColor\"").count(),
+            "the letters follow the theme, and nothing has a colour of its own"
         );
         assert!(
             !wordmark.contains("<script"),
