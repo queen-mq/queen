@@ -115,17 +115,17 @@ async function done({ timer, cancelled }) {
         <div ref="box" class="list-s scroll" :role="isPhone ? undefined : 'table'" aria-label="Timers, the next to fire first" tabindex="-1" v-bind="hold">
           <template v-if="isPhone">
             <button v-for="t in rows" :key="t.id" class="line small-row" type="button" :data-key="t.id" :aria-current="open.is(t.id)" aria-haspopup="dialog" @click="open.toggle(t.id)">
-              <QMid class="name" :text="t.key" /><span class="r ink">{{ t.claimed ? 'firing' : fires(t.atMs, nowMs) }}</span>
+              <QMid class="name" :text="t.key" /><span class="r ink2">{{ t.claimed ? 'firing' : fires(t.atMs, nowMs) }}</span>
               <span class="small-sub"><QRing v-if="t.lastError" /><span class="mono ink3 ell">{{ t.queue }}</span></span><span class="r ink3">{{ shortWhen(t.atMs) }}</span>
             </button>
           </template>
           <template v-else>
             <div class="lab st" role="row"><span role="columnheader">Fires</span><span role="columnheader">Timer, and its queue</span><span role="columnheader" class="c-part">Partition</span><span role="columnheader" class="r" title="Deliveries that failed">Tries</span></div>
             <div v-for="t in rows" :key="t.id" class="line click st" role="row" :data-key="t.id" :aria-current="open.is(t.id)" @click="open.toggle(t.id)">
-              <span class="two-l" role="cell"><span class="ink num">{{ t.claimed ? 'firing now' : fires(t.atMs, nowMs) }}</span><span class="sub num">{{ shortWhen(t.atMs) }}</span></span>
+              <span class="two-l" role="cell"><span class="ink2 num">{{ t.claimed ? 'firing now' : fires(t.atMs, nowMs) }}</span><span class="sub num">{{ shortWhen(t.atMs) }}</span></span>
               <span class="two-l" role="rowheader"><button class="open" type="button" :aria-expanded="open.is(t.id)"><QMid :text="t.key" /></button><span class="sub"><QMid class="mono st-q" :text="t.queue" /></span></span>
               <span class="c-part" role="cell"><QMid class="name soft" :text="t.partition || 'Default'" /></span>
-              <span class="r" role="cell" :class="t.attempts ? 'ink' : 'ink3'" :title="t.lastError || undefined"><QRing v-if="t.lastError" class="mark" />{{ whole(t.attempts) }}</span>
+              <span class="r" role="cell" :class="t.lastError ? 'ink' : t.attempts ? 'ink2' : 'ink3'" :title="t.lastError || undefined"><QRing v-if="t.lastError" class="mark" />{{ whole(t.attempts) }}</span>
             </div>
           </template>
           <p v-if="!list.length" class="none">{{ find.trim() ? `No timer that was read matches “${find.trim()}”.` : 'No timer of this queue was read.' }}</p>
@@ -149,7 +149,7 @@ async function done({ timer, cancelled }) {
         <p v-else-if="!perQueue.length" class="none">No queue has any now.</p>
         <div v-else :key="String(allQueues)" v-fit="(o) => { out = o }" :class="allQueues && !isStacked ? 'list-s scroll' : 'list-b'">
           <button v-for="q in shownQueues" :key="q.name" class="line bare bar-row" type="button" data-kind="q" :aria-pressed="queue === q.name" :title="queue === q.name ? 'Show every queue' : 'Show only its timers'" @click="queue = queue === q.name ? '' : q.name">
-            <QMid class="name" :class="{ soft: queue && queue !== q.name }" :text="q.name" /><span class="r ink">{{ short(q.n) }}</span><span class="level"><i :style="{ width: `${(q.n / most) * 100}%` }" /></span>
+            <QMid class="name" :class="{ soft: queue && queue !== q.name }" :text="q.name" /><span class="r ink2">{{ short(q.n) }}</span><span class="level"><i :style="{ width: `${(q.n / most) * 100}%` }" /></span>
           </button>
         </div>
         <div v-if="perQueue.length" class="card-f"><span>A click filters the list</span><span class="grow" /><button v-if="left > 0" class="link" type="button" @click="allQueues = true">{{ whole(left) }} more <QIcon name="right" sm /></button></div>

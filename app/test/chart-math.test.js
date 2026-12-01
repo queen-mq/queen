@@ -6,6 +6,21 @@ import assert from 'node:assert/strict'
 
 const { nearest, niceScale, niceUnit, plainValue, runs, sparkPath, stops, timeTicks, valueLines } = await import('../src/ui/chartMath.js')
 
+test('a chart has three value lines, whatever its highest value: 0, the middle and the top, and the line reaches at least half way', () => {
+  for (let e = -3; e < 9; e++) {
+    for (let m = 1; m < 10; m += 0.13) {
+      const max = m * 10 ** e
+      const scale = niceScale(max, 2)
+      const lines = valueLines(scale)
+      assert.equal(lines.length, 3, `${max}: ${lines}`)
+      assert.ok(scale.top >= max * (1 - 1e-9) && scale.top <= 2 * max * (1 + 1e-9), `${max} of ${scale.top}`)
+    }
+  }
+  assert.deepEqual(valueLines(niceScale(100, 2)), [0, 50, 100])
+  assert.deepEqual(valueLines(niceScale(15, 2)), [0, 10, 20])
+  assert.deepEqual(valueLines(niceScale(0, 2)), [0, 1, 2], 'nothing to draw')
+})
+
 test('the value lines are round, start at 0 and end over the highest value', () => {
   assert.deepEqual(niceScale(1600), { step: 500, top: 2000 })
   assert.deepEqual(niceScale(17.2), { step: 5, top: 20 })

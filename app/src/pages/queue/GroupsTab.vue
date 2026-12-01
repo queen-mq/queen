@@ -90,7 +90,7 @@ async function acted({ call }) {
       <div v-else class="list-s scroll" :role="isPhone ? undefined : 'table'" aria-label="Consumer groups" tabindex="-1">
         <template v-if="isPhone">
           <button v-for="c in rows" :key="c.key" class="line small-row" type="button" :data-key="c.key" :aria-current="open.is(c.key)" aria-haspopup="dialog" @click="open.toggle(c.key)">
-            <QMid class="name" :class="{ words: c.r.queueMode }" :text="c.r.label" /><span class="r" :class="c.r.waiting ? 'ink' : 'ink3'">{{ c.r.waiting ? `${short(c.r.waiting)} waiting` : '' }}</span>
+            <QMid class="name" :class="{ words: c.r.queueMode }" :text="c.r.label" /><span class="r" :class="c.r.waiting ? (c.needs ? 'ink' : 'ink2') : 'ink3'">{{ c.r.waiting ? `${short(c.r.waiting)} waiting` : '' }}</span>
             <span class="small-sub"><span class="state" :class="{ calm: !c.needs }"><QRing :grey="!c.needs" />{{ c.words || 'Keeps up' }}</span><span v-if="c.tags" class="ink3">{{ c.tags }}</span></span>
             <span class="r ink2">{{ c.r.lag > 0 ? span(c.r.lag) : '' }}</span>
           </button>
@@ -106,7 +106,7 @@ async function acted({ call }) {
               <span v-if="c.under" class="sub" :title="c.under"><span class="ell">{{ c.under }}</span></span>
             </span>
             <span role="cell"><span class="state" :class="{ calm: !c.needs }" :title="c.title || undefined"><QRing :grey="!c.needs" />{{ c.words || 'Keeps up' }}</span></span>
-            <span class="r" role="cell" :class="c.r.waiting ? 'ink' : 'ink3'">{{ short(c.r.waiting) }}</span>
+            <span class="r" role="cell" :class="c.r.waiting ? (c.needs ? 'ink' : 'ink2') : 'ink3'">{{ short(c.r.waiting) }}</span>
             <span class="r" role="cell" :class="c.r.lag > 0 ? 'ink2' : 'ink3'">{{ c.r.lag > 0 ? span(c.r.lag) : '–' }}</span>
             <span class="r c-more" role="cell" :class="c.r.behind ? 'ink2' : 'ink3'">{{ c.r.behind ? `${short(c.r.behind)} of ${short(c.r.members)}` : '0' }}</span>
             <span class="c-more ink2 ell" role="cell">{{ c.from }}</span>

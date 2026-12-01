@@ -175,7 +175,7 @@ const call = computed(() => {
             <RouterLink v-for="(p, i) in shownParts" :key="p.id || p.partition" class="line qm-p" :class="{ first: !i }" data-kind="part" :to="to('messages', { mpart: p.partition })" title="Its messages">
               <QMid class="name" :text="String(p.partition)" />
               <span class="level c-level"><i :style="{ width: `${(p.pending / most) * 100}%` }" /></span>
-              <span class="r ink">{{ short(p.pending) }}</span><span class="r ink2">{{ p.lagSeconds ? span(p.lagSeconds) : '–' }}</span>
+              <span class="r ink2">{{ short(p.pending) }}</span><span class="r ink2">{{ p.lagSeconds ? span(p.lagSeconds) : '–' }}</span>
             </RouterLink>
           </div>
         </template>
@@ -197,7 +197,7 @@ const call = computed(() => {
             <button v-for="r in groups.slice(0, GROUPS)" :key="r.key" class="line qm-g" type="button" data-kind="group" :data-key="`g${r.name}`" :aria-current="open.is(`g${r.name}`)" @click="open.toggle(`g${r.name}`)">
               <QMid class="name" :class="{ words: r.queueMode }" :text="r.label" />
               <span><span class="state" :class="{ calm: !stateCell(r).needs }" :title="stateCell(r).title"><QRing :grey="!stateCell(r).needs" />{{ stateCell(r).words || 'Keeps up' }}</span></span>
-              <span class="r" :class="r.waiting ? 'ink' : 'ink3'">{{ short(r.waiting) }}</span><span class="r c-old" :class="r.lag ? 'ink2' : 'ink3'">{{ r.lag > 0 ? span(r.lag) : '–' }}</span>
+              <span class="r" :class="r.waiting ? (stateCell(r).needs ? 'ink' : 'ink2') : 'ink3'">{{ short(r.waiting) }}</span><span class="r c-old" :class="r.lag ? 'ink2' : 'ink3'">{{ r.lag > 0 ? span(r.lag) : '–' }}</span>
               <span class="c-from ink2 ell">{{ readsFrom(r) }}</span>
             </button>
           </template>

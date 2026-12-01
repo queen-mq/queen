@@ -1,4 +1,4 @@
-// The Raft cluster as the console shows it (Cluster, the sidebar's tiles):
+// The Raft cluster as the console shows it (Cluster, the sidebar's numbers):
 // what each member says, whether the voters still make a quorum, and what
 // must be said about it. Read from two broker routes (api/index.js operator.getRaft*):
 //

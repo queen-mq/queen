@@ -42,7 +42,7 @@ provide('board', board)
   .board > .chart:nth-child(3n + 2) { grid-column: 3; }
 
   .board.charts, .board.cell { min-height: calc(100dvh - var(--top)); grid-template-rows: var(--list) minmax(0, 1fr); }
-  /* one height for each window size, tall enough for three alerts: a narrow window wraps their words */
+  /* one height for each window size: room for five alerts (four in a short window), and in a narrow one for words that wrap */
   .board.charts { --list: 480px; }
   .board.cell { --list: 284px; grid-template-rows: var(--list) repeat(2, minmax(0, 1fr)); }
   .board.charts > .card, .board.cell > .card { min-height: 0; }

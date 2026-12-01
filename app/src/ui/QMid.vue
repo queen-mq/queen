@@ -7,6 +7,7 @@ import { computed } from 'vue'
 const props = defineProps({
   text: { type: String, default: '' },
   end: { type: Number, default: 8 },   // how many characters always show
+  noTip: { type: Boolean, default: false },  // what it is in has a tooltip
 })
 // Not in the middle of a character made of two.
 const at = computed(() => {
@@ -18,7 +19,7 @@ const at = computed(() => {
 </script>
 
 <template>
-  <span class="mid" :title="text"><span class="vh">{{ text }}</span><span class="mid-a" aria-hidden="true" :style="{ '--mid-b': text.length - at }">{{ text.slice(0, at) }}</span><span v-if="at < text.length" class="mid-b" aria-hidden="true">{{ text.slice(at) }}</span></span>
+  <span class="mid" :title="noTip ? undefined : text"><span class="vh">{{ text }}</span><span class="mid-a" aria-hidden="true" :style="{ '--mid-b': text.length - at }">{{ text.slice(0, at) }}</span><span v-if="at < text.length" class="mid-b" aria-hidden="true">{{ text.slice(at) }}</span></span>
 </template>
 
 <style>

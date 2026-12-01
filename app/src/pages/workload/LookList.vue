@@ -38,7 +38,7 @@ const { shown, on } = useHold(all)
     >
       <QRing :grey="!f.needs" />
       <span class="wlk-w">
-        <span class="ink"><span v-for="(p, k) in f.words" :key="k" :class="{ mono: p.mono }">{{ p.t }}</span></span>
+        <span :class="f.needs ? 'ink' : 'ink2'"><span v-for="(p, k) in f.words" :key="k" :class="{ mono: p.mono }">{{ p.t }}</span></span>
         <span v-if="f.more.length" class="ink3"><span v-for="(p, k) in f.more" :key="k" :class="{ mono: p.mono }">{{ p.t }}</span></span>
       </span>
       <QIcon v-if="f.to || f.key" name="right" sm class="ink3" />

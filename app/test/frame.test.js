@@ -1,14 +1,12 @@
 // What every page shares: the time window that goes with you from page to
-// page (src/router/keepWindow.js), the sidebar's small lines (src/frame/hour.js),
-// the letter that stands for you (src/frame/you.js) and what a search finds
-// (src/frame/searchItems.js).
+// page (src/router/keepWindow.js), the letter that stands for you
+// (src/frame/you.js) and what a search finds (src/frame/searchItems.js).
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readdirSync, readFileSync } from 'node:fs'
 
 import { ICONS } from '../src/ui/icons.js'
 import { windowFor } from '../src/router/keepWindow.js'
-import { addReading, hourOf, lineOf, MINUTES, newest } from '../src/frame/hour.js'
 import { findItems, looksLikeId } from '../src/frame/searchItems.js'
 import { inkMiddle, letterOf } from '../src/frame/you.js'
 
@@ -41,50 +39,6 @@ test('a link with its own time keeps it, and the same page may go back to live',
   assert.equal(windowFor(page('/queues'), { path: '/', query: { range: '6h' }, matched: [] }), null, 'the first page opened')
   assert.equal(windowFor(page('/queues'), page('/', { range: '' })), null)
   assert.equal(windowFor(page('/queues'), page('/', { range: ['6h', '1h'] })), null)
-})
-
-// ---- the sidebar's small lines ----
-const MIN = 60_000
-const T = Date.parse('2026-11-30T10:30:00Z')
-const point = (ago, net, commits) => ({
-  timestamp: new Date(T - ago * MIN + 5000).toISOString(),
-  metrics: { network: net == null ? {} : { received_bytes_per_sec: { avg: net }, sent_bytes_per_sec: { avg: 1 } }, work: commits == null ? {} : { commits_per_sec: { avg: commits } } },
-})
-
-test('the network is every node’s, added; a minute one of them did not report is left out', () => {
-  const h = hourOf({ replicas: [{ timeSeries: [point(2, 10, 5), point(1, 20, 6), point(0, 30, 7)] }, { timeSeries: [point(2, 100, 5), point(0, 300, 9)] }, { timeSeries: [] }] })
-  const of = (m, ago) => m.get(Math.floor((T - ago * MIN) / MIN))
-  assert.equal(of(h.net, 2), 112)
-  assert.equal(of(h.net, 1), undefined, 'it would read as a dip')
-  assert.equal(of(h.net, 0), 332)
-  assert.deepEqual([2, 1, 0].map((ago) => of(h.commits, ago)), [5, 6, 9], 'every node sees the same commits')
-  assert.deepEqual(hourOf(null), { net: new Map(), commits: new Map() })
-  assert.deepEqual(hourOf({ replicas: [{ timeSeries: [{ timestamp: 'x' }, null] }] }).net.size, 0)
-})
-
-test('a new reading is a minute more, and the hour stays an hour', () => {
-  let h = { net: new Map(), commits: new Map() }
-  const first = h
-  for (let i = 0; i <= 70; i++) h = addReading(h, T + i * MIN, { net: i, commits: null })
-  assert.equal(h.net.size, MINUTES)
-  assert.equal(Math.min(...h.net.values()), 11)
-  assert.equal(h.commits.size, 0, 'nothing known adds nothing')
-  assert.equal(first.net.size, 0, 'the one it was given is as it was')
-  assert.equal(newest(h), T + 70 * MIN)
-  assert.equal(newest({ net: new Map(), commits: new Map() }), null)
-  assert.equal(addReading(null, T, { net: 3 }).net.size, 1)
-})
-
-test('the line is the hour up to now, with its gaps, and needs a quarter of it', () => {
-  const end = Math.floor(T / MIN)
-  const some = [[end - 59, 1], [end - 10, 2], ...Array.from({ length: 12 }, (_, i) => [end - 30 + i, 4]), [end - 1, 3]]
-  const line = lineOf(new Map(some), T)
-  assert.equal(line.length, 59, 'what has not come yet is no gap')
-  assert.deepEqual([line[0], line[1], line[49], line[58]], [1, null, 2, 3])
-  assert.equal(some.length, 15)
-  assert.deepEqual(lineOf(new Map(some.slice(1)), T), [], 'fourteen minutes are not enough')
-  assert.deepEqual(lineOf(new Map([[end, 1]]), T), [])
-  assert.deepEqual(lineOf(null, T), [])
 })
 
 // ---- you ----

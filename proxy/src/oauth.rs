@@ -2068,7 +2068,7 @@ const SIGN_IN_CSS: &str = "\
 --text:'Inter',ui-sans-serif,system-ui,-apple-system,sans-serif;color-scheme:dark}\
 :root[data-theme='soft']{--bg:#202020;--side:#2b2b2b;--rule:#414141;--ink:#f3f3f3;--ink2:#bdbdbd;--ink3:#a1a1a1;\
 --line:rgba(255,255,255,.08);--ctl2:#363636;--hover:rgba(255,255,255,.06);--red:#f26a59;color-scheme:dark}\
-:root[data-theme='light']{--bg:#ffffff;--side:#ececec;--rule:#d4d4d4;--ink:#1c1c1c;--ink2:#555555;--ink3:#646464;\
+:root[data-theme='light']{--bg:#ffffff;--side:#ececec;--rule:#d4d4d4;--ink:#1c1c1c;--ink2:#4a4a4a;--ink3:#646464;\
 --line:rgba(20,20,20,.075);--ctl2:#f1f1f1;--hover:rgba(20,20,20,.045);--red:#c4381f;color-scheme:light}\
 *{box-sizing:border-box}\
 html,body{background:var(--side)}\

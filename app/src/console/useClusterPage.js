@@ -3,7 +3,7 @@
 // can do to the cell today.
 //
 // Reads (every source is cell-level):
-//   GET /api/v1/raft/members              the frame's read (the sidebar's tiles draw it too)
+//   GET /api/v1/raft/members              the frame's read (the sidebar's numbers come from it too)
 //   GET /api/v1/analytics/system-metrics  the window, a point a minute per node
 //   GET /api/v1/system/link               the standby link
 // on the app's 30 s ticker; the metrics again only when a minute has passed

@@ -19,6 +19,17 @@
      yellow  the page you are on. Its icon, and the line under its tab.
    A grey ring says "fine". Everything else is ink and greys.
 
+   Words are in three inks, so what needs you is seen first:
+     ink     what needs you, the page you are on, and what you open, pick,
+             type or point at
+     ink2    names, numbers and titles
+     ink3    what they are: labels, notes, a chart's line. On the page itself
+             it is a step fainter (--page-ink3). What stands on the page with
+             a tone of its own, or opens over it, is not (AppFrame.vue).
+
+   Lines part the cards, and the rows of a list that scrolls. A few rows, and
+   groups of numbers, are apart by space.
+
    Widths, the same everywhere (useLayout.js has them for the scripts):
      up to 719     a phone: a bar at the top, the main pages at the bottom
      720 - 1179    the rail, and pages that scroll; a detail is a sheet
@@ -31,9 +42,11 @@
   --side: #1f1f1f;            /* the frame: the sidebar, a phone's bars */
   --card: #1f1f1f;            /* what opens over the page */
   --rule: #363636;            /* the line two cards share */
-  --ink: #ebebeb;             /* what needs you, values, titles */
-  --ink2: #ababab;            /* secondary words, chart lines */
+  --ink: #ebebeb;             /* what needs you, the page you are on, what you open or point at */
+  --ink2: #ababab;            /* names, numbers, titles */
   --ink3: #919191;            /* labels: 4.5:1 or more on all of these but --tile-on, --row-on and --sel */
+  --label: var(--ink3);       /* the same, where the page has made --ink3 fainter */
+  --page-ink3: #8b8b8b;       /* labels on the page itself: 4.5:1 there, and on a row the pointer is on */
   --line: rgba(255, 255, 255, .07);    /* a divider inside a card */
   --edge: rgba(255, 255, 255, .07);    /* the edge of what floats */
   --ctl: #2a2a2a;             /* a control on the page, which takes it as its --ctl2 */
@@ -41,16 +54,15 @@
   --hover: rgba(255, 255, 255, .05);
   --red: #ef6553;
   --yellow: #fcc620;
-  --series2: #6b6b6b;         /* a chart's second line */
+  --series2: #6b6b6b;         /* a chart's second line: 3:1 or more; its first is --ink3 */
+  --page-series2: #646464;    /* the same, on the page itself */
   --track: rgba(255, 255, 255, .1);    /* a level's empty part */
-  --grid: rgba(255, 255, 255, .06);    /* a chart's value lines */
-  --grid2: rgba(255, 255, 255, .035);  /* its time lines */
-  --axis: rgba(255, 255, 255, .16);    /* its zero line */
+  --grid: rgba(255, 255, 255, .06);    /* a chart's three value lines */
   --brush: rgba(255, 255, 255, .07);   /* the span you drag across a chart */
   --tip: #2a2a2a;             /* what floats: menus, readouts, dialogs */
   --sel: #3a3a3a;             /* the picked choice of a switch */
   --sel-shadow: none;
-  --tile: #252525;            /* a tile on a card: the pages, the system data */
+  --tile: #252525;            /* a block in the sidebar: the pages, the numbers */
   --tile-hover: #2a2a2a;
   --tile-on: #313131;         /* the page you are on */
   --row-on: #313131;          /* the row whose detail is open */
@@ -73,7 +85,7 @@
   --gap: 1px;                 /* between two cards: the line they share */
   --pad: 22px;                /* inside a card */
   --radius: 12px;             /* what floats over the page: menus, dialogs */
-  --inner: 8px;               /* what is on a card: rows, tiles, fields */
+  --inner: 8px;               /* what is on a card or in the sidebar: rows, fields, blocks */
   --head: 48px;               /* the header */
   --top: calc(var(--head) + var(--gap));
   --rise: cubic-bezier(.2, .8, .2, 1);
@@ -88,6 +100,7 @@
   --ink: #f3f3f3;
   --ink2: #bdbdbd;
   --ink3: #a1a1a1;
+  --page-ink3: #949494;
   --line: rgba(255, 255, 255, .08);
   --edge: rgba(255, 255, 255, .08);
   --ctl: #363636;
@@ -96,10 +109,9 @@
   --red: #f26a59;
   --yellow: #fcc620;
   --series2: #7c7c7c;
+  --page-series2: #6a6a6a;
   --track: rgba(255, 255, 255, .12);
   --grid: rgba(255, 255, 255, .07);
-  --grid2: rgba(255, 255, 255, .045);
-  --axis: rgba(255, 255, 255, .18);
   --brush: rgba(255, 255, 255, .08);
   --tip: #363636;
   --sel: #474747;
@@ -120,8 +132,9 @@
   --card: #ffffff;
   --rule: #d4d4d4;
   --ink: #1c1c1c;
-  --ink2: #555555;
+  --ink2: #4a4a4a;
   --ink3: #646464;
+  --page-ink3: #707070;
   --line: rgba(20, 20, 20, .075);
   --edge: rgba(20, 20, 20, .075);
   --ctl: #f1f1f1;
@@ -130,10 +143,9 @@
   --red: #c4381f;
   --yellow: #e9a80b;          /* gold on paper: #fcc620 fades there */
   --series2: #858585;
+  --page-series2: #949494;
   --track: rgba(20, 20, 20, .1);
   --grid: rgba(20, 20, 20, .07);
-  --grid2: rgba(20, 20, 20, .045);
-  --axis: rgba(20, 20, 20, .2);
   --brush: rgba(20, 20, 20, .06);
   --tip: #ffffff;
   --sel: #ffffff;

@@ -91,7 +91,8 @@ watch(list, (el) => {
 .you:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ink3); }
 .you-w { flex: 1 1 0; min-width: 0; font-size: var(--t-label); line-height: 16px; color: var(--ink3); }
 .you-w > * { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.you-w > b { margin-bottom: 1px; font-size: var(--t-sec); font-weight: 500; line-height: 18px; color: var(--ink); }
+.you-w > b { margin-bottom: 1px; font-size: var(--t-sec); font-weight: 500; line-height: 18px; color: var(--ink2); }
+.you:is(:hover, [aria-expanded='true']) .you-w > b { color: var(--ink); }
 
 .you-say { font-size: var(--t-label); line-height: 1.5; color: var(--ink3); overflow-wrap: anywhere; }
 .you-say .ink { font-size: var(--t-sec); }

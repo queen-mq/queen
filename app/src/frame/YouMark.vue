@@ -32,7 +32,7 @@ watch(letter, center, { flush: 'post' })
 </template>
 
 <style>
-.you-mark { flex: none; width: 30px; height: 30px; display: grid; place-items: center; border-radius: 50%; background: var(--tile-on); color: var(--ink); }
+.you-mark { flex: none; width: 30px; height: 30px; display: grid; place-items: center; border-radius: 50%; background: var(--tile-on); color: var(--ink2); }
 .you-mark > svg:not(.ico) { width: 100%; height: 100%; }
 .you-mark text { fill: currentColor; font: 500 var(--t-title)/1 var(--display); }
 .you-mark > .ico { width: 60%; height: 60%; color: var(--ink2); }

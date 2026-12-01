@@ -96,8 +96,12 @@ const notice = computed(() => {
 </template>
 
 <style>
-/* the page's cards have its tone, and its controls stand on that */
-.page { --card: var(--bg); --ctl2: var(--ctl); margin-left: 192px; outline: none; }
+/* The page's cards have its tone, and its controls stand on that. Its labels, and
+   a chart's second line, can be fainter there than on what opens over it. What
+   has a tone of its own on the page keeps the labels it would have over it:
+   test/theme.test.js finds one that is not in the list. */
+.page { --card: var(--bg); --ctl2: var(--ctl); --ink3: var(--page-ink3); --series2: var(--page-series2); margin-left: 192px; outline: none; }
+.page :is(.btn, .field, .area, .seg, .pick, .code, .diff, .choice, .live.away, .tip, .d-err) { --ink3: var(--label); }
 .frame.rail .page { margin-left: 88px; }
 .frame.phone .page { margin: 0; padding-bottom: calc(64px + env(safe-area-inset-bottom)); }
 .notice { flex-direction: row; gap: 10px; padding: 11px var(--pad); margin-bottom: var(--gap); font-size: var(--t-sec); line-height: 1.45; color: var(--ink2); }

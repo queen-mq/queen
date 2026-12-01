@@ -127,7 +127,7 @@ const CALL = 'GET /api/operator/users'
         <div v-else class="list-s scroll" tabindex="-1">
           <p class="lab us-n"><span>Tenant, and its clusters</span><span class="r">Users</span></p>
           <button v-for="t in u.tenants.value" :key="t.id" class="line bare two-rows us-n" type="button" :aria-pressed="tenant === t.slug" :title="tenant === t.slug ? 'Show everyone' : `Show the users of ${t.slug}`" @click="tenant = tenant === t.slug ? '' : t.slug">
-            <span class="two-l"><span class="mono ink ell">{{ t.slug }}</span><span class="sub"><span class="ell">{{ clustersOf(t) || 'no cluster here' }}</span></span></span><span class="r ink2">{{ whole(usersOf(t)) }}</span>
+            <span class="two-l"><span class="mono ink2 ell">{{ t.slug }}</span><span class="sub"><span class="ell">{{ clustersOf(t) || 'no cluster here' }}</span></span></span><span class="r ink2">{{ whole(usersOf(t)) }}</span>
           </button>
           <p v-if="!u.tenants.value.length" class="none">There are none on this cell.</p>
         </div>

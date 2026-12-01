@@ -1,5 +1,5 @@
 // The machine under each node of the cell and the replicated log across them
-// (Cluster, the sidebar's tiles), from the read useRaftCluster also uses:
+// (Cluster, the sidebar's numbers), from the read useRaftCluster also uses:
 // GET /api/v1/raft/members, whose members carry `host`
 // (server/src/rsm/facade/real/phase2/admin.rs host_json):
 //

@@ -9,24 +9,21 @@
 //                      analytics/workload?groupBy=queue, the alert lines
 //   operators only:
 //   GET /api/v1/raft/members              the nodes
-//   GET /api/v1/analytics/system-metrics  the last hour, once (hour.js)
-import { computed, inject, provide, shallowRef, watch } from 'vue'
+import { computed, inject, provide, watch } from 'vue'
 import { operator } from '@/api'
 import { useApi } from '@/composables/useApi'
-import { readSinceRefresh, useAutoRefresh } from '@/composables/useRefresh'
+import { useAutoRefresh } from '@/composables/useRefresh'
 import { brokerStatus, cellIssues, workChip } from '@/composables/useBrokerStatus'
 import { formatRate } from '@/composables/useTraffic'
 import { SEV_BAD, SEV_WARN } from '@/composables/useSeverity'
 import { queueAttention } from '@/composables/useAttention'
-import { currentEpoch, useIdentity } from '@/stores/identity'
+import { useIdentity } from '@/stores/identity'
 import { routeSupport } from '@/stores/routeSupport'
 import { useQueuesStore } from '@/stores/queuesStore'
 import { useGroupsStore } from '@/stores/groupsStore'
 import { useJudged } from '@/stores/judged'
 import { useQueueOpsStore } from '@/stores/queueOpsStore'
 import { useSettingsStore } from '@/stores/settingsStore'
-import { nowMs } from '@/console/useWindow'
-import { addReading, hourOf, lineOf, newest } from './hour'
 
 const KEY = Symbol('frame')
 
@@ -96,55 +93,23 @@ export function provideFrame() {
     }
   })
 
-  // ---- their last hour: read once, then a minute at a time ----
-  const hour = shallowRef(null)
-  let hourEpoch = -1
-  let hourAt = 0
-  let reading = false
-  async function readHour() {
-    const now = Date.now()
-    const gap = hour.value ? now - (newest(hour.value) ?? 0) : Infinity
-    const asked = hourAt > 0 && !readSinceRefresh(hourAt) && now - hourAt > 60_000
-    if (reading || (hourEpoch === currentEpoch() && gap < 4 * 60_000 && !asked)) return
-    const epoch = currentEpoch()
-    reading = true
-    try {
-      const from = new Date(now - 3600_000).toISOString()
-      const to = new Date(now).toISOString()
-      const { data } = await operator.getSystemMetrics({ from, to }, { quiet: true, probe: true })
-      if (epoch === currentEpoch()) hour.value = hourOf(data)
-    } catch { /* the lines start empty, and fill from here */ } finally {
-      reading = false
-      if (epoch === currentEpoch()) { hourEpoch = epoch; hourAt = Date.now() }
-    }
-  }
   const netOf = (st) => st.nodes.reduce((sum, n) => (n.traffic?.network ? (sum ?? 0) + (n.traffic.network.received || 0) + (n.traffic.network.sent || 0) : sum), null)
-  watch(status, (st) => {
-    if (!st) { hour.value = null; return }
-    hour.value = addReading(hour.value, Date.now(), { net: netOf(st), commits: st.work?.commits ?? null })
-  })
-
-  const refreshCell = () => {
-    if (!canOperate.value) return undefined
-    return Promise.allSettled([members.refresh(), readHour()])
-  }
+  const refreshCell = () => (canOperate.value ? members.refresh() : undefined)
   refreshCell()
   useAutoRefresh(refreshCell)
   watch(canOperate, (live) => { if (live) refreshCell() })
 
-  // The six tiles. A share is the node that runs out first; its level is how
-  // full it is. A rate has its last hour. Voting has a ring for each node.
-  const tiles = computed(() => {
+  // The six numbers. A share is the node that runs out first.
+  const system = computed(() => {
     if (!canOperate.value) return []
     const st = status.value
     if (!st) {
       // Not read yet: their names, so the numbers land where they will stay.
-      // A broker without the route says nothing, and there are no tiles.
+      // A broker without the route says nothing, and there are none.
       return members.error.value ? [] : ['CPU', 'Mem', 'Disk', 'Net', 'Commits', 'Voting'].map((label) => ({ id: label, label, value: null }))
     }
-    const now = nowMs.value
     const out = []
-    const share = (key, label, s, title, sev) => out.push({ id: key, label, value: pct(s), level: s, tone: tone(sev), title })
+    const share = (key, label, s, title, sev) => out.push({ id: key, label, value: pct(s), tone: tone(sev), title })
     const c = st.cpu.top
     const m = st.mem.top
     const d = st.disk.top
@@ -152,16 +117,13 @@ export function provideFrame() {
     if (m) share('mem', 'Mem', m.share, `${m.name} holds the most memory: ${size(m.held)} of ${size(m.limit)}`, st.mem.sev)
     if (d && d.usedPct != null) share('disk', 'Disk', d.usedPct / 100, `${d.name} has the fullest disk: ${Math.round(d.usedPct)}% used${d.gate && d.highPct != null ? `. Writes stop at ${d.highPct}%` : ''}`, st.disk.sev)
     const net = netOf(st)
-    if (net != null) out.push({ id: 'net', label: 'Net', value: formatRate(net), line: lineOf(hour.value?.net, now), title: 'Every node’s network, in and out' })
-    else if (st.raft.wire != null) out.push({ id: 'net', label: 'Raft', value: formatRate(st.raft.wire), line: [], title: 'The Raft port of every node. This broker does not measure its network' })
+    if (net != null) out.push({ id: 'net', label: 'Net', value: formatRate(net), title: 'Every node’s network, in and out' })
+    else if (st.raft.wire != null) out.push({ id: 'net', label: 'Raft', value: formatRate(st.raft.wire), title: 'The Raft port of every node. This broker does not measure its network' })
     const commits = workChip(st.work)
-    if (commits) out.push({ id: 'commits', label: 'Commits', value: commits.value, line: lineOf(hour.value?.commits, now), title: commits.title.replace('Commits: e', 'E') })
+    if (commits) out.push({ id: 'commits', label: 'Commits', value: commits.value, title: commits.title.replace('Commits: e', 'E') })
     const voters = st.raft.voters || st.nodes.length
     const up = st.raft.up ?? voters
-    out.push({
-      id: 'voting', label: 'Voting', value: `${up} of ${voters}`, tone: up < voters ? 'red' : '', title: cell.value.summary,
-      rings: Array.from({ length: Math.min(voters, 9) }, (_, i) => i < up),
-    })
+    out.push({ id: 'voting', label: 'Voting', value: `${up} of ${voters}`, tone: up < voters ? 'red' : '', title: cell.value.summary })
     return out
   })
 
@@ -233,7 +195,7 @@ export function provideFrame() {
     clusters,
     switchCluster: (c) => id.setActingCluster(c),
     cell,
-    tiles,
+    system,
     refreshCell,
     attention,
     canOperate,

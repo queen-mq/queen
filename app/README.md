@@ -80,21 +80,25 @@ A list's columns follow the width of its card, not of the window.
 - The page is `--bg`, and its cards have that tone too (`.page` in
   `src/frame/AppFrame.vue`).
 - The word's row in the sidebar is as tall as the header. Its letters stand on
-  the baseline of the page's name, and the first tile starts at the header's
+  the baseline of the page's name, and the first block starts at the header's
   line.
-- Under the word, everything in the sidebar is a tile. The last one is you and
-  the cluster you are on. Its menu has your other clusters, the theme, help
-  and sign out. The phone's menu and the narrow sidebar's panel show the same
-  at their end.
+- Under the word, the sidebar is a few blocks: the pages, **Actions**, the
+  system numbers (one link, to Cluster), and you with the cluster you are on.
+  Of the pages, only the one you are on is filled. The last block's menu has
+  your other clusters, the theme, help and sign out. The phone's menu and the
+  narrow sidebar's panel show the same at their end.
 - Cards have no gap and no corners. Each draws a 1 px ring in the space
   beside it, where its neighbour draws one too, so two cards share one line
   (`--rule`). There is no line beside the sidebar: its tone is the edge.
 - Cards beside each other are as tall as each other, so a line has no holes.
+- Inside a card, lines part the rows of a list that scrolls, which is a table
+  to read across. A few rows, and groups of numbers, are apart by space.
 - The boot frame in `index.html` draws the lines the page will have, and no
   others, so none moves when the app starts. `test/theme.test.js` checks its
-  colours, the height of its first row and that of its tiles.
-- In a short window the sidebar's tiles get smaller, then its system tiles go
-  a row at a time, each only where it no longer fits (the same test).
+  colours, the height of its first row and that of the block of pages.
+- In a short window the sidebar's pages get smaller, then its numbers go a row
+  at a time, each only where it no longer fits (the same test). Then the pages
+  scroll. The narrow sidebar shows only the numbers that fit whole.
 - The bars never hide what the keyboard reaches (`scroll-padding`, in
   `src/styles/base.css`).
 
@@ -107,6 +111,21 @@ A list's columns follow the width of its card, not of the window.
 - Words have a contrast of 4.5:1 or more on what they stand on, in each theme.
 
 `test/theme.test.js` checks all of it but the meanings.
+
+**Words have three inks**, so what needs you is seen first
+- `--ink` is for what needs you, the page you are on, and what you open, pick,
+  type or point at. A row with a red ring has its name in it.
+- `--ink2` is for names, numbers and titles. `--ink3` is for what they are:
+  labels, notes and a chart's line.
+- On the page itself, labels are a step fainter (`--page-ink3`). What has a
+  tone of its own there, or opens over it, keeps the normal grey
+  (`src/frame/AppFrame.vue`).
+
+**An alert is a name and one fact** (`src/console/alertFact.js`), with its
+last hour beside it. The whole row opens the page that shows the rest. Its
+state and its causes are in its tooltip, and the causes are read only when
+you point at it or focus it. The Overview shows five at most, then how many
+more need you.
 
 **Loading**
 - A placeholder stands where the words will be, in the same columns, so
@@ -134,7 +153,8 @@ shows the exact call, with any password hidden. What cannot be undone asks for
 a name first, or for how many queues when there are several. A change that
 failed says why in the dialog, which stays open and brings it into view.
 
-**Charts** have round lines from 0. A quiet minute is 0. A minute nobody
+**Charts** have three value lines, at round numbers: 0, the middle and the
+top. They have none for the time. A quiet minute is 0. A minute nobody
 recorded is a gap. The number beside a chart never counts the minute that is
 still filling.
 

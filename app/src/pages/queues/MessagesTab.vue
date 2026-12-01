@@ -95,7 +95,7 @@ const facts = computed(() => [
             :aria-label="`${r.name}, ${whole(r.n)}, ${percent(r.n / total)}`" :title="m.filters.value.queue === r.name ? 'Show every queue' : 'Show only its messages'" @click="only(r.name)"
           >
             <QMid class="name" :class="{ soft: m.filters.value.queue && m.filters.value.queue !== r.name }" :text="r.name" />
-            <span class="r ink">{{ short(r.n) }}</span>
+            <span class="r ink2">{{ short(r.n) }}</span>
             <span class="level"><i :style="{ width: `${(r.n / top) * 100}%` }" /></span>
           </button>
         </div>

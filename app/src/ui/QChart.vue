@@ -1,7 +1,8 @@
 <script setup>
-// A time chart: a grid at round values and round times, lines from 0, and a
-// grey dot at now. It fills the height its card has left (or `height`), and is
-// drawn at its own pixel size, so nothing is stretched.
+// A time chart: lines from 0, on three value lines (0, the middle and the
+// top, all round numbers), round times under them, and a grey dot at now. It
+// fills the height its card has left (or `height`), and is drawn at its own
+// pixel size, so nothing is stretched.
 //
 //   Point at it, or focus it and use the arrow keys, to read every line at one
 //   moment; Home and End go to its ends. On a phone, drag a finger along it.
@@ -62,13 +63,13 @@ function textWidth(s) {
 
 // ---- its grid ----
 const nothing = computed(() => props.loading || !props.series.some((s) => s.points?.some((p) => p[1] != null && Number.isFinite(p[1]) && p[0] >= props.from && p[0] <= props.to)))
-const lines = computed(() => Math.max(3, Math.min(7, Math.round(H.value / 45))))
+const STEPS = 2             // from 0 to the top: three value lines, at every height
 const scale = computed(() => {
-  if (nothing.value) return { step: 1, top: lines.value }
-  if (props.top) return niceScale(props.top, lines.value)
+  if (nothing.value) return { step: 1, top: STEPS }
+  if (props.top) return niceScale(props.top, STEPS)
   let m = props.min
   for (const s of props.series) for (const [t, v] of s.points || []) if (t >= props.from && t <= props.to && v > m) m = v
-  return niceScale(m, lines.value)
+  return niceScale(m, STEPS)
 })
 const onAxis = (v) => (props.axis || props.format)(v)
 const values = computed(() => valueLines(scale.value))
@@ -223,9 +224,8 @@ const descId = useId('chart')
     @pointerdown="down" @pointermove="move" @pointerup="up" @pointercancel="cancel" @pointerleave="leave" @focus="focus" @blur="blur" @keydown="key"
   >
     <svg v-if="W && H" :width="W" :height="H" :viewBox="`0 0 ${W} ${H}`" aria-hidden="true">
-      <line v-for="k in ticks" :key="`v${k.t}`" class="gv" :x1="Math.round(X(k.t)) + .5" :x2="Math.round(X(k.t)) + .5" :y1="geo.y0" :y2="geo.y1" />
       <template v-for="v in values" :key="`h${v}`">
-        <line :class="v ? 'gh' : 'g0'" :x1="geo.x0" :x2="W" :y1="Math.round(Y(v)) + .5" :y2="Math.round(Y(v)) + .5" />
+        <line class="gh" :x1="geo.x0" :x2="W" :y1="Math.round(Y(v)) + .5" :y2="Math.round(Y(v)) + .5" />
         <text v-if="!nothing || (!v && !loading)" :x="geo.x0 - 10" :y="Math.round(Y(v)) + 4.5" text-anchor="end">{{ onAxis(v) }}</text>
       </template>
       <text v-for="k in tickLabels" :key="`t${k.t}`" :x="X(k.t)" :y="H - 7" text-anchor="middle">{{ k.label }}</text>
@@ -273,16 +273,14 @@ const descId = useId('chart')
 .chart-box:focus-visible { box-shadow: 0 0 0 2px var(--card), 0 0 0 4px var(--ink3); border-radius: 4px; }
 svg { position: absolute; inset: 0; overflow: visible; }
 .gh { stroke: var(--grid); }
-.gv { stroke: var(--grid2); }
-.g0 { stroke: var(--axis); }
 text { fill: var(--ink3); font: 400 var(--t-label) var(--text); font-variant-numeric: tabular-nums; }
-.s1, .s2 { fill: none; stroke-width: 2px; stroke-linecap: butt; stroke-linejoin: round; }
+.s1, .s2 { fill: none; stroke-width: 1.5px; stroke-linecap: butt; stroke-linejoin: round; }
 .alone { stroke-width: 4px; stroke-linecap: round; }
-.s1 { stroke: var(--ink2); }
+.s1 { stroke: var(--ink3); }
 .s2 { stroke: var(--series2); }
 .dashed { stroke-dasharray: 4 4; }
 .halo { fill: var(--card); }
-.d1 { fill: var(--ink2); }
+.d1 { fill: var(--ink3); }
 .d2 { fill: var(--series2); }
 .xh { stroke: var(--ink3); }
 .span { fill: var(--brush); }
@@ -292,7 +290,7 @@ text { fill: var(--ink3); font: 400 var(--t-label) var(--text); font-variant-num
 .tip .t { margin-bottom: 3px; font-size: var(--t-label); color: var(--ink3); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .tip .r { display: flex; align-items: baseline; gap: 7px; white-space: nowrap; color: var(--ink2); line-height: 1.6; }
 .tip .r i { display: inline-block; width: 12px; height: 2px; background: var(--ink2); transform: translateY(-4px); }
-.tip .r i.s2 { background: var(--series2); }
-.tip .r i.dashed { height: 0; background: none; border-top: 2px dashed var(--series2); }
+.tip .r i.s2 { background: var(--ink3); }
+.tip .r i.dashed { height: 0; background: none; border-top: 2px dashed var(--ink3); }
 .tip .r b { font-weight: 500; color: var(--ink); font-variant-numeric: tabular-nums; }
 </style>

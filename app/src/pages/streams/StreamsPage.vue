@@ -215,7 +215,7 @@ const picked = computed(() => all.value.find((r) => r.key === open.key.value) ||
       <p v-else-if="!bars.length" class="none">{{ noList ? 'Nothing says what is open in them.' : 'Nothing is open now.' }}</p>
       <div v-else v-fit class="list-b">
         <button v-for="r in isStacked ? bars.slice(0, 6) : bars" :key="r.key" class="line bare sr-b" type="button" data-kind="b" @click="open.show(r.key)">
-          <QMid class="name" :text="r.name" /><span class="level"><i :style="{ width: `${(r.windows / most) * 100}%` }" /></span><span class="r ink">{{ short(r.windows) }}{{ r.exact ? '' : '+' }}</span>
+          <QMid class="name" :text="r.name" /><span class="level"><i :style="{ width: `${(r.windows / most) * 100}%` }" /></span><span class="r ink2">{{ short(r.windows) }}{{ r.exact ? '' : '+' }}</span>
         </button>
       </div>
     </section>

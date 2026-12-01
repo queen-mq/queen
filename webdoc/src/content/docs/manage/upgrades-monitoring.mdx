@@ -33,7 +33,7 @@ sourceOfTruth:
   - app/src/pages/cluster/NodeDetail.vue
   - app/src/console/cluster/clusterRows.js
   - app/src/console/cluster/clusterViews.js
-  - app/src/frame/SystemTiles.vue
+  - app/src/frame/SystemNumbers.vue
   - app/src/frame/useFrame.js
   - app/src/console/useOverview.js
   - app/src/console/overviewPanels.js
@@ -149,6 +149,12 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-12-01 (one tile for you and your cluster): useFrame.js starts "No
 # sign-in" and "You" with a capital. The sidebar still has the six tiles, and a phone has them in its
 # menu. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-01 (a quieter console): the six tiles are six numbers in one block,
+# one link to Cluster, and no longer draw their last hour (frame/SystemNumbers.vue, useFrame.js). An
+# entry of what needs you is a name and one fact: the cell's names its problem, and "Cluster" is in
+# its tooltip (useOverview.js). The limits did not change. clusterRows.js, clusterViews.js,
+# useBrokerStatus.js and WorkersTab.vue change only greys, a bolder cell and comments. The dashboard
+# paragraphs say so.
 ---
 
 ## Upgrade one node at a time
@@ -198,11 +204,11 @@ To keep the way back open while a new release proves itself, set `QUEEN_RAFT_CLU
 
 Every node serves three things on port 6632: the dashboard at `/`, its health at `/health`, and its metrics at `/metrics/prometheus`. Each one describes the node that answered, so probe and scrape every node at its own address, never through a load balancer.
 
-**The dashboard.** For an operator, its Cluster page says which node leads and in which term, then lists every node: its role, how long it has been up (or its version, while the nodes run more than one), its CPU, memory and disk, how far it is behind the leader and when the leader last heard from it. Its **Log and store** tab lists, for each node, the last entry it applied, its Raft log's size and files, the size of its store's map, how much of it is used (from 85% the node refuses writes) and how many readers it has. A node's details add its version and addresses, what fills its disk, and how much is committed or durable behind the entry it applied. An operator also has six tiles in the sidebar of every page (in the menu on a phone): the highest CPU and memory of any node, the fullest disk, the network of all nodes, the commits a second and how many voters vote. A red ring marks the CPU, memory, disk or voting tile when it needs you, and every tile opens Cluster.
+**The dashboard.** For an operator, its Cluster page says which node leads and in which term, then lists every node: its role, how long it has been up (or its version, while the nodes run more than one), its CPU, memory and disk, how far it is behind the leader and when the leader last heard from it. Its **Log and store** tab lists, for each node, the last entry it applied, its Raft log's size and files, the size of its store's map, how much of it is used (from 85% the node refuses writes) and how many readers it has. A node's details add its version and addresses, what fills its disk, and how much is committed or durable behind the entry it applied. An operator also has six numbers in the sidebar of every page (in the menu on a phone): the highest CPU and memory of any node, the fullest disk, the network of all nodes, the commits a second and how many voters vote. A red ring marks the CPU, memory, disk or voting number when it needs you, and the six open Cluster.
 
 Cluster also charts each node over the time window, the leader's line bright: its CPU, memory, disk use, network in and out (Linux only), the bytes on its Raft port and its connections. The **Log and store** tab charts its commits, its transactions, its Raft log's size and how full its store's map is. A node's details add its disk reads and writes, and its Raft traffic by channel: `replication` (the leader's appends), `forward` (client commands a follower hands to the leader), `snapshot`, `link` (a standby cluster's reads) and `control` (votes, membership). The figures are averages over the metrics interval (`METRICS_FLUSH_MS`, 60 s), and the Raft traffic counts message bodies, so it reads a little below the network.
 
-For an operator, the Overview also covers the cell, not only the queues. What is wrong in it is in the list of what needs you, as a **Cluster** entry that opens the Cluster page. Every entry has a red ring. The list puts the worse ones first, and the cell before the queues when they are equally bad:
+For an operator, the Overview also covers the cell, not only the queues. What is wrong in it is in the list of what needs you, as an entry that names the problem and opens the Cluster page. Every entry has a red ring. The list puts the worse ones first, and the cell before the queues when they are equally bad:
 
 | Problem | Needs you | Worse |
 | --- | --- | --- |

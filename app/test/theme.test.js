@@ -98,21 +98,59 @@ test('the first row of the boot frame is as tall as the page\'s in every window,
 const side = read('src/frame/FrameSide.vue')
 const fixed = Number(/--side-fixed: (\d+)px/.exec(side)[1])
 
-test('the tiles of the boot frame are as tall as the sidebar\'s, wide and narrow, so none moves', () => {
+const pages = /export const SECTIONS = \[([\s\S]*?)\n\]/.exec(read('src/frame/sections.js'))[1].match(/\bid: /g).length
+const rows = { wide: 1 + Math.ceil((pages - 1) / 2), rail: pages }   // the first page has a row of its own
+const around = {
+  wide: 2 * Number(/\.side-pages, \.rail-end \{ padding: (\d+)px;/.exec(side)[1]),
+  rail: 2 * Number(/\.rail \.side-pages, \.rail \.rail-end \{ padding: (\d+)px;/.exec(side)[1]),
+}
+
+test('the boot frame\'s block of pages is as tall as the sidebar\'s, wide and narrow, so nothing moves', () => {
   const heights = (text, of) => [...text.matchAll(of)].map((m) => m[1].replace('var(--side-fixed)', `${fixed}px`))
   const real = heights(side, /--tile-h: (clamp\([^;]+\));/g)
   assert.equal(real.length, 3, 'the wide sidebar, the same in whole pixels, and the narrow one')
-  assert.deepEqual(heights(html, /\.boot-tiles b \{ height: (clamp\([^;]+\));/g), real)
+  assert.deepEqual(heights(html, /--row: (clamp\([^;]+\));/g), real)
+  const blocks = [...html.matchAll(/\.boot-nav \{[^}]*height: calc\((\d+) \* var\(--row\) \+ (\d+)px\)/g)].map((m) => [Number(m[1]), Number(m[2])])
+  assert.deepEqual(blocks, [[rows.wide, around.wide], [rows.rail, around.rail]], 'its rows, and the block\'s padding')
 })
 
-test('the sidebar hides its system tiles a row at a time, each only where it no longer fits', () => {
-  const tile = Number(/--tile-h: clamp\((\d+)px, calc\(\(100dvh - var\(--side-fixed\)\) \/ 8\)/.exec(side)[1])
-  const stats = read('src/frame/SystemTiles.vue')
-  const row = tile + Number(/height: calc\(var\(--tile-h, 58px\) \+ (\d+)px\)/.exec(stats)[1]) + Number(/\.stats \{[^}]*\bgap: (\d+)px/.exec(stats)[1])
-  // The last height where 8 rows of the smallest tiles do not fit, then one row less each time.
-  const last = fixed + 8 * tile - 1
+test('what is not a row of pages is counted once: everything in the sidebar adds up to it', () => {
+  const numbers = read('src/frame/SystemNumbers.vue')
+  const px = (text, of) => Number(of.exec(text)[1])
+  const head = px(tokens, /--head: (\d+)px/)
+  const acts = 2 * px(side, /\.side-acts \{[^}]*margin: (\d+)px 0/) + px(read('src/frame/ActionsMenu.vue'), /\.acts \{[^}]*height: (\d+)px/)
+  const system = 2 * px(numbers, /\.stats \{[^}]*padding: (\d+)px/) + 3 * px(numbers, /\.stat \{[^}]*height: (\d+)px/)
+  const you = px(side, /\.side-you \{[^}]*margin-top: (\d+)px/) + px(read('src/frame/YouMenu.vue'), /\.you \{[^}]*height: (\d+)px/)
+  const end = px(side, /width: 192px; padding: 0 10px (\d+)px/)
+  assert.equal(fixed, head + around.wide + acts + system + you + end)
+
+  // In a low window the pages shrink instead, by what the rest needs: with no numbers, and on the rail with Actions and Menu.
+  const room = [...html.matchAll(/max-height: calc\(100dvh - (\d+)px\)/g)].map((m) => Number(m[1]))
+  const least = px(side, /\.rail \{ --tile-h: clamp\((\d+)px/)
+  const gap = px(side, /\.rail-sys \{[^}]*margin-top: (\d+)px/) + px(side, /\.rail-end \{ flex: none; display: grid; margin-top: (\d+)px/)
+  assert.deepEqual(room, [head + acts + (you - px(side, /\.side-you \{[^}]*margin-top: (\d+)px/)) + end, head + gap + around.rail + 2 * least + px(side, /width: 88px; padding: 0 8px (\d+)px/)])
+  // Its rows share what is left of the window, up to their full height.
+  const rest = px(side, /\.rail \{ --tile-h: clamp\(\d+px, calc\(\(100dvh - (\d+)px\)/)
+  assert.equal(rest, head + gap + 2 * around.rail + px(side, /width: 88px; padding: 0 8px (\d+)px/))
+})
+
+const stat = Number(/\.stat \{[^}]*height: (\d+)px/.exec(read('src/frame/SystemNumbers.vue'))[1])
+
+test('the sidebar hides its system numbers a row at a time, each only where it no longer fits', () => {
+  const [, tile, of] = /--tile-h: clamp\((\d+)px, calc\(\(100dvh - var\(--side-fixed\)\) \/ (\d+)\)/.exec(side).map(Number)
+  assert.equal(of, rows.wide)
+  const row = stat
+  // The last height where its rows of pages, as low as they go, do not fit, then one row of numbers less each time.
+  const last = fixed + of * tile - 1
   const steps = [...side.matchAll(/@media \(max-height: (\d+)px\) \{ \.side-sys/g)].map((m) => Number(m[1]))
   assert.deepEqual(steps, [last, last - row, last - 2 * row])
+})
+
+test('the rail shows only whole numbers: each one more from the height it fits in', () => {
+  const block = 2 * Number(/\.rail-sys :deep\(\.stats\) \{[^}]*padding: (\d+)px 0/.exec(side)[1])
+  const steps = [...side.matchAll(/@container \(max-height: (\d+)px\) \{ \.rail-sys :deep\((\.stats|\.stat:nth-child\(n \+ (\d+)\))\)/g)]
+    .map((m) => [Number(m[1]), m[3] ? Number(m[3]) : 1])
+  assert.deepEqual(steps, [1, 2, 3, 4, 5, 6].map((n) => [block + n * stat - 1, n]))
 })
 
 // ---- the colours ----
@@ -180,8 +218,27 @@ test('words can be read on everything they stand on (4.5:1), and marks can be se
       const row = on(t['--hover'], t[under])
       for (const ink of ['--ink', '--ink2', '--ink3']) assert.ok(contrast(t[ink], row) >= 4.5, `${theme}: ${ink} on a hovered row on ${under} is ${contrast(t[ink], row).toFixed(2)}:1`)
     }
+    // The page's own labels and second line stand on it alone, and on a row the pointer is on.
+    for (const on_ of [t['--bg'], on(t['--hover'], t['--bg'])]) assert.ok(contrast(t['--page-ink3'], on_) >= 4.5, `${theme}: --page-ink3 on ${on_} is ${contrast(t['--page-ink3'], on_).toFixed(2)}:1`)
+    assert.ok(contrast(t['--page-series2'], t['--bg']) >= 3, `${theme}: --page-series2 is ${contrast(t['--page-series2'], t['--bg']).toFixed(2)}:1`)
     for (const mark of ['--red', '--series2']) for (const on of ['--bg', '--side', '--card']) assert.ok(contrast(t[mark], t[on]) >= 3, `${theme}: ${mark} on ${on} is ${contrast(t[mark], t[on]).toFixed(2)}:1`)
   }
+})
+
+test('what has a tone of its own on the page keeps its labels: the page\'s are too faint there', () => {
+  const kept = /\.page :is\(([^)]+)\) \{ --ink3: var\(--label\); \}/.exec(read('src/frame/AppFrame.vue'))[1].split(', ').flatMap((s) => s.slice(1).split('.'))
+  // These are never on the page: they open over it (a Teleport to the body), or are the frame's own.
+  const over = /^(dlg|menu|toast|search|ch-find|ch$|rt-list|tile|stats?|acts|you|rail|side|side-pages|pmenu|pbar|ptabs|boot|mi|wp-i|find)/
+  // On a picked row or choice, labels take the second ink (parts.css).
+  const missing = files('src').flatMap((f) => {
+    const css = (f.endsWith('.css') ? read(f) : [...read(f).matchAll(/<style[^>]*>([\s\S]*?)<\/style>/g)].map((m) => m[1]).join('\n')).replace(/\/\*[\s\S]*?\*\//g, '')
+    return [...css.matchAll(/([^{};]+)\{([^{}]*background: ?var\(--(?:ctl2?|tip)\)[^{}]*)\}/g)]
+      .map((m) => [...m[1].matchAll(/\.([A-Za-z][\w-]*)/g)].map((c) => c[1]))
+      .filter((c) => c.length && !c.some((x) => kept.includes(x)) && !c.some((x) => over.test(x)))
+      .map((c) => `${f}: .${c.join('.')}`)
+  })
+  assert.deepEqual(missing, [])
+  assert.ok(kept.includes('field') && kept.includes('tip'), 'the list is read')
 })
 
 test('the boot frame has the word the app shows: its drawing is a copy of the file the brand script writes', () => {

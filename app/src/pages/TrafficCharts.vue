@@ -38,6 +38,9 @@ const waits = computed(() => [{ id: 'waiting', label: 'waiting', points: props.c
 const delay = computed(() => [{ id: 'delay', label: 'from push to read', points: props.charts.delay }])
 const unit = computed(() => props.charts.delayUnit)
 const inUnit = (v) => wait(v * unit.value.ms)
+// The least its scale reaches: a few messages on their way through are no
+// peak. Every queue together has more of them than one.
+const leastWaiting = computed(() => (props.queues == null ? 4 : 100))
 const zoom = (a, b) => emit('zoom', a, b)
 </script>
 
@@ -78,7 +81,7 @@ const zoom = (a, b) => emit('zoom', a, b)
         <span v-else class="fig"><i /><b>{{ whole(charts.waitingMost) }}</b> at most</span>
       </div>
       <QChart
-        :series="waits" :from="win.from" :to="win.to" :live="win.live" :loading="loading" :min="4" :format="whole" :axis="plainValue" :label="`Messages waiting, ${win.long}`"
+        :series="waits" :from="win.from" :to="win.to" :live="win.live" :loading="loading" :min="leastWaiting" :format="whole" :axis="plainValue" :label="`Messages waiting, ${win.long}`"
         :empty="`No count was kept ${during}`" @zoom="zoom"
       />
     </div>

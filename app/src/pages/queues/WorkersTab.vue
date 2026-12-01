@@ -243,7 +243,7 @@ function readPlace(ns, group) {
                 <span class="sub"><QMid class="mono wl-q" :text="p.queue" :end="14" /></span>
               </span>
               <span role="cell" class="wl-state"><span class="state" :class="{ calm: !p.tone }" :title="p.next || undefined"><QRing :grey="!p.tone" /><span class="ell">{{ p.word }}</span></span><span v-if="p.note" class="ink3">{{ p.note }}</span></span>
-              <span class="r" role="cell" :class="p.running == null ? 'ink3' : 'ink'">{{ p.workers }}</span>
+              <span class="r" role="cell" :class="p.running == null ? 'ink3' : 'ink2'">{{ p.workers }}</span>
               <span class="r c-inst" role="cell" :class="p.ongoing ? 'ink2' : 'ink3'">{{ p.instances }}</span>
               <span class="r c-wait" role="cell" :class="p.waiting ? 'ink2' : 'ink3'">{{ short(p.waiting) }}</span>
               <span class="c-line" role="cell"><QSpark v-if="p.line" :values="p.line" :top="Math.max(6, Math.max(...p.line) * 1.08)" /></span>
@@ -288,7 +288,7 @@ function readPlace(ns, group) {
       </section>
       <section class="card under" aria-labelledby="wl-place">
         <div class="card-h"><QIcon name="state" /><h2 id="wl-place" class="t-title">Where they report</h2></div>
-        <p class="note">Each instance writes its report into KV, with an expiry: one that stops is seen to stop. These are the reports in <span class="mono ink">{{ w.namespace.value }}</span><template v-if="w.group.value">, group <span class="mono ink">{{ w.group.value }}</span></template>.</p>
+        <p class="note">Each instance writes its report into KV, with an expiry: one that stops is seen to stop. These are the reports in <span class="mono">{{ w.namespace.value }}</span><template v-if="w.group.value">, group <span class="mono">{{ w.group.value }}</span></template>.</p>
         <div class="card-f">
           <button class="btn second" type="button" aria-haspopup="dialog" @click="place = true">Read another place</button>
           <span class="grow" />
@@ -325,7 +325,7 @@ function readPlace(ns, group) {
 .wl-state { display: flex; flex-wrap: wrap; gap: 0 10px; height: 20px; line-height: 20px; }
 .wl-state > .state { max-width: 100%; }
 .wl-app { grid-template-columns: auto minmax(0, 1fr); column-gap: 20px; min-height: 42px; }
-.wl-app ~ .wl-app { border-top-color: var(--axis); }
+.wl-app ~ .wl-app { border-top-color: var(--rule); }
 .wl-app :is(.name, .open) { font-weight: 600; }
 .wl-orphan .open { color: inherit; font-weight: 400; }
 .wl-facts { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 0 18px; height: 20px; line-height: 20px; overflow: hidden; font-variant-numeric: tabular-nums; }

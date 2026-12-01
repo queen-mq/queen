@@ -1,14 +1,14 @@
 <script setup>
 // The Overview: does anything need you? One screen that never moves. Its list
-// is always full: what needs you, then what is behind and catching up on its
-// own, then the busiest queues, as many rows as fit. The first of the three
-// that has something names the card. Beside it, what the cluster holds; under
-// them, its traffic, what waits and how long a message waits to be read.
+// is always full: what needs you, a name and one fact each, then what is
+// behind and catching up on its own, then the busiest queues, as many rows as
+// fit. The first of the three that has something names the card. Beside it,
+// what the cluster holds; under them, its traffic, what waits and how long a
+// message waits to be read.
 import { computed, ref } from 'vue'
-import { useRouter } from 'vue-router'
 import PageHead from '@/frame/PageHead.vue'
 import { useFrame } from '@/frame/useFrame'
-import { isPhone, isStacked } from '@/frame/useLayout'
+import { isStacked } from '@/frame/useLayout'
 import QBoard from '@/ui/QBoard.vue'
 import QIcon from '@/ui/QIcon.vue'
 import QMid from '@/ui/QMid.vue'
@@ -18,7 +18,6 @@ import QSkel from '@/ui/QSkel.vue'
 import QSkelRows from '@/ui/QSkelRows.vue'
 import QSpark from '@/ui/QSpark.vue'
 import QState from '@/ui/QState.vue'
-import QWords from '@/ui/QWords.vue'
 import TrafficCharts from '@/pages/TrafficCharts.vue'
 import { vFit } from '@/ui/fit'
 import { whole } from '@/ui/numbers'
@@ -29,7 +28,6 @@ import { useInside } from '@/console/useInside'
 
 const { win, range } = useWindow()
 const frame = useFrame()
-const router = useRouter()
 const ov = useOverview(win, frame)
 const inside = useInside()
 
@@ -56,11 +54,6 @@ const head = computed(() => {
 const moreNeeds = computed(() => ov.moreNeeds.value + (out.value.need || 0))
 const moreCatching = computed(() => ov.catching.value.length - catching.value.length + (out.value.catch || 0))
 const perS = (v) => (v == null ? '–' : v > 0 && v < 0.01 ? '<0.01' : rate(v))
-// A press anywhere on an alert opens it, except on one of its links or while selecting its words.
-function open(e, to) {
-  if (e.target.closest('a, button') || String(window.getSelection() || '')) return
-  router.push(to)
-}
 </script>
 
 <template>
@@ -75,9 +68,9 @@ function open(e, to) {
 
       <QState v-if="ov.error.value" :title="ov.error.value.title" failed :retry="ov.refresh" :busy="ov.loading.value">{{ ov.error.value.text }}</QState>
 
-      <div v-else-if="!ov.ready.value" class="list-b" aria-busy="true">
+      <div v-else-if="!ov.ready.value" class="list-b ov-list" aria-busy="true">
         <p class="lab ov-busy"><span><QSkel :w="60" :h="8" /></span></p>
-        <QSkelRows :rows="isStacked ? 14 : 8" line="ov-busy" :cols="['64%', { r: 30 }, { r: 30 }, { r: 34 }, '100%']" />
+        <QSkelRows :rows="isStacked ? 10 : 7" line="ov-busy" :cols="['64%', { r: 30 }, { r: 30 }, { r: 34 }, '100%']" />
       </div>
 
       <QState v-else-if="!ov.total.value" title="There are no queues yet">
@@ -88,33 +81,23 @@ function open(e, to) {
         </template>
       </QState>
 
-      <div v-else v-fit="(o) => { out = o }" class="list-b" :class="{ roomy: ov.needs.value.length < 3 }">
-        <article v-for="(n, i) in ov.needs.value" :key="n.key" class="need" :class="{ first: !i }" data-kind="need" @click="open($event, n.to)">
-          <div class="need-words">
-            <h3 class="need-top">
-              <span class="state"><QRing />{{ n.badge }}</span>
-              <span class="flow">
-                <RouterLink v-if="n.queue" class="q" :to="n.to">{{ n.queue }}</RouterLink>
-                <span v-else class="g words ink">{{ n.heading }}</span>
-                <span v-if="n.group" class="to-g"><QIcon name="to" sm class="to" /><span class="g" :class="{ words: !n.groupMono }">{{ n.group }}</span></span>
-              </span>
-            </h3>
-            <p class="t-body say" :title="n.sentence">{{ n.sentence }}</p>
-            <p v-if="n.why.length" class="t-sec why" :title="n.why.map((w) => w.t).join('')"><QWords :parts="n.why" /></p>
-            <p v-else-if="n.reading" class="t-sec why" aria-busy="true"><QSkel w="86%" :h="9" /><template v-if="isPhone"><br><QSkel w="48%" :h="9" /></template></p>
-          </div>
-          <div v-if="n.spark && n.spark.values.length > 1" class="need-line">
-            <QSpark :values="n.spark.values" :height="40" dot :label="`${n.spark.caption}: now ${whole(n.spark.values[n.spark.values.length - 1])}`" />
-            <p class="t-label">{{ n.spark.caption }}</p>
-          </div>
-          <div v-else-if="n.coming" class="need-line" aria-busy="true"><span class="need-wait"><QSkel w="100%" :h="2" /></span><p class="t-label">{{ n.coming }}</p></div>
-          <span v-else class="need-line" />
-          <RouterLink class="iconbtn need-go" :to="n.to" :aria-label="n.queue ? `Open ${n.queue}` : 'Open'" :title="n.queue ? 'Open the queue' : 'Open'"><QIcon name="to" /></RouterLink>
-        </article>
+      <div v-else v-fit="(o) => { out = o }" class="list-b ov-list">
+        <RouterLink
+          v-for="n in ov.needs.value" :key="n.key" class="need" data-kind="need" :to="n.to" :title="[n.state, ...n.more].filter(Boolean).join('\n')"
+          @pointerenter="ov.explain(n)" @focus="ov.explain(n)"
+        >
+          <QRing />
+          <span class="need-w">
+            <span class="need-n" :class="{ words: !n.queue }"><span class="vh">{{ n.state }}: </span><QMid v-if="n.queue" :text="n.name" no-tip /><template v-else>{{ n.name }}</template></span>
+            <span class="need-f">{{ n.fact }}</span>
+          </span>
+          <QSpark v-if="n.spark && n.spark.values.length > 1" class="opt" :values="n.spark.values" :height="28" :label="`${n.spark.caption}: now ${whole(n.spark.values[n.spark.values.length - 1])}`" />
+          <span v-else-if="n.coming" class="need-wait opt" aria-busy="true"><QSkel w="100%" :h="2" /></span>
+        </RouterLink>
 
         <p v-if="catching.length && ov.needs.value.length" class="lab apart"><span>Catching up on their own</span></p>
         <RouterLink v-for="c in catching" :key="c.key" class="line ov-catch" data-kind="catch" :to="c.to">
-          <span class="flow ov-flow"><span class="name">{{ c.queue }}</span><span class="to-g"><QIcon name="to" sm class="to" /><span class="g ell" :class="{ words: !c.groupMono }">{{ c.group }}</span></span></span>
+          <QMid class="name" :text="c.queue" />
           <span class="r ink2">{{ c.waiting }}</span>
           <span class="r ink3">{{ c.eta }}</span>
         </RouterLink>
@@ -154,56 +137,45 @@ function open(e, to) {
 </template>
 
 <style scoped>
-/* an alert: what is so, its last hour, and the way to it */
-.need { position: relative; isolation: isolate; flex: none; display: grid; grid-template-columns: minmax(0, 1fr) 128px 36px; gap: 0 24px; align-items: center; padding: 15px var(--pad) 16px; border-top: 1px solid var(--line); cursor: pointer; }
-.need.first { border-top-color: transparent; }
-.need::before { content: ''; position: absolute; inset: 5px 8px; z-index: -1; border-radius: var(--inner); }
+/* What needs you: its ring under the title's icon, its name and one fact under
+   the title, its last hour in the list's last column. The whole row opens it. */
+.need {
+  position: relative; isolation: isolate; flex: none; min-height: 64px; padding: 0 var(--pad);
+  display: grid; grid-template-columns: 20px minmax(0, 1fr) 144px; align-items: center; column-gap: 12px;
+  font-size: var(--t-sec); line-height: 20px;
+}
+.need::before { content: ''; position: absolute; inset: 2px 10px; z-index: -1; border-radius: var(--inner); }
 .need:hover::before { background: var(--hover); }
-/* with no room for a row below them, the alerts take the rest */
+.need:focus-visible { outline: none; }
+.need:focus-visible::before { box-shadow: inset 0 0 0 2px var(--ink3); }
+.need > .ring { justify-self: center; transform: translateY(-11px); }   /* level with the name */
+.need-w { min-width: 0; }
+.need-w > * { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.need-n { margin-bottom: 2px; font: 500 var(--t-sec)/20px var(--mono); font-feature-settings: var(--code); color: var(--ink); }
+.need-n.words { font-family: var(--text); font-feature-settings: 'cv11' 1; }
+.need-f { color: var(--ink2); }
+.need :deep(.plot path) { stroke: var(--ink2); }
+.need-wait { display: flex; align-items: flex-end; height: 28px; }
+/* with no room for a row below them, they take the rest */
 .list-b > .need { flex: 1 0 auto; }
-.need-words { min-width: 0; }
-.need-top { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 12px; }
-.need-top .q:hover { text-decoration: underline; text-underline-offset: 3px; }
-.need .say { margin-top: 6px; }
-.need .why { margin-top: 2px; }
-.need-line { min-width: 0; padding-right: 4px; }
-.need-line .t-label { margin-top: 6px; white-space: nowrap; }
-.need-wait { display: flex; align-items: flex-end; height: 40px; }
-.need-go { width: 36px; height: 36px; }
+.list-b > .need:has(+ .lab) { margin-bottom: 8px; }
 
-/* its rows keep one height for each window size, so the words of an alert keep to it too */
-@media (min-width: 1180px) {
-  .need .say { display: -webkit-box; -webkit-line-clamp: 2; line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
-  .need .why { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .roomy .need .why { display: -webkit-box; -webkit-line-clamp: 2; line-clamp: 2; -webkit-box-orient: vertical; white-space: normal; }
-  .need-top, .need .flow { flex-wrap: nowrap; }
-  .need .flow, .need .flow > *, .need .flow .g { min-width: 0; }
-  .need .flow .q { flex-shrink: 0; max-width: 100%; }      /* the group gives way before the queue */
-  .need .flow :is(.q, .g) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-}
-@media (min-width: 1180px) and (max-height: 863px) {
-  .need { padding-top: calc(10px - var(--tight, 0px)); padding-bottom: calc(11px - var(--tight, 0px)); }
-}
-@media (min-width: 1180px) and (max-height: 863px) and (max-width: 1375px) { .need { --tight: 1px; } }
 @media (min-width: 1180px) and (max-width: 1319px) {
-  .need { grid-template-columns: minmax(0, 1fr) 104px 36px; }
+  .need { grid-template-columns: 20px minmax(0, 1fr) 116px; }
 }
-
 @media (max-width: 719.98px) {
-  /* a phone: an alert is one column, its hour under its words; a press anywhere opens it */
-  .need { grid-template-columns: minmax(0, 1fr); gap: 12px 0; padding-top: 16px; padding-bottom: 18px; }
-  .need-go, span.need-line { display: none; }
-  .need-line { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 14px; padding-right: 0; }
-  .need-line .t-label { margin: 0; }
-  .need-line :deep(.plot) { height: 28px !important; }
-  .need-wait { height: 28px; }
+  /* a phone has no room for the line, and the fact takes a second line when it must */
+  .need { grid-template-columns: 20px minmax(0, 1fr); align-items: start; padding-top: 12px; padding-bottom: 12px; }
+  .need > .opt { display: none; }
+  .need > .ring { transform: translateY(4.5px); }
+  .need-f { white-space: normal; }
 }
 </style>
 
-<!-- A list's columns are its skeleton's too (QSkelRows.vue draws those rows), so they are not scoped. -->
+<!-- A list's columns, and how tall its rows are, are its skeleton's too (QSkelRows.vue draws those rows), so they are not scoped. -->
 <style>
-.ov-flow { flex-wrap: nowrap; }
-.ov-flow .name { flex: 0 1 auto; }
+/* room between the rows, and fewer of them */
+@media (min-width: 1180px) { .ov-list > .line, .ov-list > .sk-rows > .line { flex-basis: 44px; min-height: 44px; } }
 .ov-catch { grid-template-columns: minmax(0, 1fr) auto 170px; column-gap: 20px; }
 .ov-busy { grid-template-columns: minmax(0, 1fr) 56px 56px 64px 144px; column-gap: 20px; }
 @media (min-width: 1180px) and (max-width: 1319px) {
@@ -213,7 +185,7 @@ function open(e, to) {
   .ov-busy { grid-template-columns: minmax(0, 1fr) 52px 64px; column-gap: 12px; }
   .ov-busy > .opt, .sk-rows > .ov-busy > :is(:nth-child(3), :nth-child(5)) { display: none; }
   .ov-catch { grid-template-columns: minmax(0, 1fr) auto; row-gap: 0; padding: 9px 0; line-height: 20px; }
-  .ov-catch > .ov-flow { grid-column: 1 / -1; }
+  .ov-catch > .name { grid-column: 1 / -1; }
   .ov-catch > .r { justify-self: start; }
   .ov-catch > .r:last-child { justify-self: end; }
 }

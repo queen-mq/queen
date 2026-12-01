@@ -212,7 +212,7 @@ const said = computed(() => {
         <template v-if="isPhone">
           <button v-for="c in cells" :key="c.key" class="line small-row" type="button" :data-key="c.key" :aria-current="open.is(c.key)" aria-haspopup="dialog" @click="open.toggle(c.key)">
             <span class="name" :class="{ words: c.r.queueMode }">{{ c.r.label }}</span>
-            <span class="r" :class="c.r.waiting ? 'ink' : 'ink3'">{{ c.r.waiting ? `${short(c.r.waiting)} waiting` : '' }}</span>
+            <span class="r" :class="c.r.waiting ? (c.words ? 'ink' : 'ink2') : 'ink3'">{{ c.r.waiting ? `${short(c.r.waiting)} waiting` : '' }}</span>
             <span class="small-sub"><span v-if="c.words" class="state" :class="{ calm: !c.needs }"><QRing :grey="!c.needs" />{{ c.words }}</span><QMid class="mono ink3" :text="c.r.queue" :end="10" /></span>
             <span class="r ink2">{{ c.r.lag > 0 ? c.old : '' }}</span>
           </button>
@@ -257,7 +257,7 @@ const said = computed(() => {
             @click="open.show(rowKey(p.group, p.queue))"
           >
             <span class="two-l"><span class="name" :class="{ soft: p.gone }">{{ midCut(p.partition, 40) }}</span><span class="sub"><span class="ell" :class="{ mono: !p.queueMode }" style="font-size: inherit">{{ p.label }}</span></span></span>
-            <span class="r" :class="p.gone ? 'ink3' : 'ink'">{{ p.gone ? '–' : short(p.waiting) }}</span>
+            <span class="r" :class="p.gone ? 'ink3' : 'ink2'">{{ p.gone ? '–' : short(p.waiting) }}</span>
             <span class="r" :class="p.gone ? 'ink3' : 'ink2'">{{ p.gone ? 'caught up' : span(p.lag) }}</span>
           </button>
         </div>

@@ -1,6 +1,7 @@
 <script setup>
-// The pages, as tiles: an icon over its name. The one you are on has a yellow
-// icon. The Overview has a red dot while something needs you, on every page.
+// The pages, each an icon over its name, on the block they stand on. The one
+// you are on is filled, with a yellow icon. The Overview has a red dot while
+// something needs you, on every page.
 import { computed } from 'vue'
 import { useRoute } from 'vue-router'
 import QIcon from '@/ui/QIcon.vue'
@@ -36,7 +37,7 @@ const title = (s) => (s.key ? `${s.label} (G, then ${s.key})` : `${s.label} (⌘
 <style>
 .tile {
   position: relative; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; min-width: 0;
-  height: var(--tile-h, 58px); border-radius: var(--inner); background: var(--tile); color: var(--ink2);
+  height: var(--tile-h, 58px); border-radius: 6px; color: var(--ink2);
 }
 .tile:hover { background: var(--tile-hover); color: var(--ink); }
 .tile:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ink3); }

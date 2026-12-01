@@ -101,8 +101,8 @@ const sampled = computed(() => d.causes.value.some((c) => !c.exact && !c.gone &&
       <p class="lab apart dl-q"><span>By queue<span class="n">{{ whole(queues.length) }}</span></span><span class="r">Dead</span><span class="r c-h">Last hour</span><span class="r">Newest</span></p>
       <RouterLink v-for="q in queues" :key="q.name" class="line dl-q" :to="page(q.name)" title="Its dead letters, on its own page">
         <QMid class="name" :text="q.name" />
-        <span class="r ink">{{ short(q.dead) }}</span>
-        <span class="r c-h" :class="q.hour ? 'ink' : 'ink3'">{{ q.hour == null ? '–' : `${whole(q.hour)}${q.more ? '+' : ''}` }}</span>
+        <span class="r ink2">{{ short(q.dead) }}</span>
+        <span class="r c-h" :class="q.hour ? 'ink2' : 'ink3'">{{ q.hour == null ? '–' : `${whole(q.hour)}${q.more ? '+' : ''}` }}</span>
         <span class="r ink2">{{ shortTime(q.newest) }}</span>
       </RouterLink>
     </template>
@@ -140,6 +140,8 @@ const sampled = computed(() => d.causes.value.some((c) => !c.exact && !c.gone &&
 .dl-err { display: block; width: 100%; min-height: 20px; margin-top: 6px; outline: none; text-align: left; font: 500 var(--t-sec)/20px var(--mono); font-feature-settings: var(--code); color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dl-err wbr { display: none; }
 .dl-err.words { font-family: var(--text); font-feature-settings: 'cv11' 1; }
+/* a cause that still arrives needs you; one that has stopped is bright only when it is open, or pointed at */
+.dl-c:not(:has(.ring:not(.grey)), :hover, [aria-current='true']) :is(.dl-err, .q) { color: var(--ink2); }
 .dl-told { min-height: 18px; margin-top: 2px; color: var(--ink2); }
 .dl-c.off :is(.dl-err, .dl-told, .q) { color: var(--ink3); }
 .dl-line { width: 128px; }

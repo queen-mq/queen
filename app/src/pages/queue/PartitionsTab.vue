@@ -68,7 +68,7 @@ const said = computed(() => {
           <div v-for="p in more.shown.value" :key="p.id || p.partition" class="line click qp" role="row" @click="rowClick($event, to(p))">
             <span role="rowheader"><RouterLink class="open" :to="to(p)" title="Its messages"><QMid :text="String(p.partition)" /></RouterLink></span>
             <span class="c-level" role="cell"><span v-if="p.pending" class="level"><i :style="{ width: `${((p.pending || 0) / most) * 100}%` }" /></span></span>
-            <span class="r" role="cell" :class="p.pending ? 'ink' : 'ink3'">{{ short(p.pending) }}</span>
+            <span class="r" role="cell" :class="p.pending ? 'ink2' : 'ink3'">{{ short(p.pending) }}</span>
             <span class="r c-lease" role="cell" :class="p.processing ? 'ink2' : 'ink3'">{{ short(p.processing) }}</span>
             <span class="r" role="cell" :class="p.lagSeconds ? 'ink2' : 'ink3'">{{ p.lagSeconds ? span(p.lagSeconds) : '–' }}</span>
           </div>

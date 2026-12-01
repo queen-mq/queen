@@ -199,7 +199,7 @@ function acted({ kind, applied }) { if (kind === 'delete' && applied) open.close
             v-for="o in spaces" :key="o.namespace" class="line bare ky-s" type="button" data-kind="ns" :aria-pressed="s.ns.value === o.namespace" :title="`${plural(o.keys, 'key')}, with the expired ones not swept yet`"
             @click="pickNs(o.namespace)"
           >
-            <QMid class="name" :text="o.namespace" /><span class="level"><i :style="{ width: `${((o.keys || 0) / most) * 100}%` }" /></span><span class="r ink">{{ short(o.keys) }}</span>
+            <QMid class="name" :text="o.namespace" /><span class="level"><i :style="{ width: `${((o.keys || 0) / most) * 100}%` }" /></span><span class="r ink2">{{ short(o.keys) }}</span>
           </button>
         </div>
         <div v-if="spaces.length" class="card-f"><span>A click lists its keys</span><span class="grow" /><button v-if="spacesLeft" class="link" type="button" @click="allSpaces = true">{{ whole(spacesLeft) }} more <QIcon name="right" sm /></button></div>
@@ -213,7 +213,7 @@ function acted({ kind, applied }) { if (kind === 'delete' && applied) open.close
         <QSkelRows v-if="!s.lockList.value && !s.locksError.value" :rows="HELD" line="two-rows ky-l" bare :cols="['60%', { r: 48 }, { r: 40, cls: 'c-left' }]" />
         <button v-for="l in locks.slice(0, HELD)" :key="l.name" class="line bare two-rows ky-l" type="button" :data-key="`l${l.name}`" :aria-current="open.is(`l${l.name}`)" @click="open.toggle(`l${l.name}`)">
           <span class="two-l"><QMid class="name" :text="l.name" /><span class="sub"><span class="ell">{{ l.kind }}, {{ who(l) }}</span></span></span>
-          <span class="r ink">{{ l.sinceMs == null ? '–' : span((nowMs - l.sinceMs) / 1000) }}</span><span class="r ink2 c-left">{{ leaseLeft(l.endsMs, nowMs) }}</span>
+          <span class="r ink2">{{ l.sinceMs == null ? '–' : span((nowMs - l.sinceMs) / 1000) }}</span><span class="r ink2 c-left">{{ leaseLeft(l.endsMs, nowMs) }}</span>
         </button>
         <div v-if="s.lockList.value ? locks.length : !s.locksError.value" class="card-f"><span>Not renewed, a lease ends by itself</span><span class="grow" /><RouterLink v-if="locks.length > HELD" class="link" :to="to('locks')">{{ whole(locks.length - HELD) }} more <QIcon name="right" sm /></RouterLink></div>
       </section>

@@ -49,10 +49,9 @@
       .boot-side { position: fixed; inset: 0 auto 0 0; z-index: 1; width: 192px; box-sizing: border-box; padding: 0 10px; background: var(--b-side); overflow: hidden; }
       .boot-word { display: flex; align-items: center; justify-content: center; height: 48px; color: var(--b-ink); }
       .boot-word svg { display: block; width: 84px; height: auto; }
-      .boot-tiles { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
-      .boot-tiles b { height: clamp(50px, calc((100dvh - 272px) / 8), 58px); border-radius: 8px; background: var(--b-tile); }
-      @supports (width: round(down, 1.5px, 1px)) { .boot-tiles b { height: clamp(50px, round(down, calc((100dvh - 272px) / 8), 1px), 58px); } }
-      .boot-tiles b:first-child { grid-column: 1 / -1; }
+      /* the pages' block: their 5 rows, one column of 9 on the rail */
+      .boot-nav { --row: clamp(50px, calc((100dvh - 350px) / 5), 58px); height: calc(5 * var(--row) + 8px); max-height: calc(100dvh - 178px); border-radius: 8px; background: var(--b-tile); }
+      @supports (width: round(down, 1.5px, 1px)) { .boot-nav { --row: clamp(50px, round(down, calc((100dvh - 350px) / 5), 1px), 58px); } }
       .boot-page { box-sizing: border-box; min-height: 100dvh; margin-left: 192px; display: grid; grid-template: 48px minmax(0, 1fr) / repeat(3, minmax(0, 1fr)); gap: 1px; }
       .boot-page > :nth-child(1) { grid-column: span 2; }
       .boot-page > :nth-child(3) { grid-column: span 2; }
@@ -74,8 +73,7 @@
       @media (max-width: 1279.98px) {
         .boot-side { width: 88px; padding: 0 8px; }
         .boot-word svg { width: 60px; transform: translateY(1.36px); }
-        .boot-tiles { grid-template-columns: 1fr; }
-        .boot-tiles b { height: clamp(48px, calc((100dvh - 158px) / 11), 58px); }
+        .boot-nav { --row: clamp(48px, calc((100dvh - 92px) / 11), 58px); height: calc(9 * var(--row) + 4px); max-height: calc(100dvh - 184px); }
         .boot-page { margin-left: 88px; }
       }
       @media (max-width: 1179.98px) {
@@ -90,7 +88,7 @@
         .boot-side { inset: 0 0 auto; width: auto; height: calc(52px + env(safe-area-inset-top)); padding: env(safe-area-inset-top) 16px 0; }
         .boot-word { justify-content: flex-start; height: 52px; margin: 0; }
         .boot-word svg { width: 100px; transform: translateY(2.4px); }
-        .boot-tiles { display: none; }
+        .boot-nav { display: none; }
         .boot-page, html[data-boot] .boot-page { margin: 0; padding: calc(52px + env(safe-area-inset-top)) 0 calc(64px + env(safe-area-inset-bottom)); display: block; }
         .boot-page > * { display: none !important; }
         .boot-bar { display: block; position: fixed; inset: auto 0 0; height: calc(64px + env(safe-area-inset-bottom)); background: var(--b-side); }
@@ -102,7 +100,7 @@
       <div class="boot" aria-hidden="true">
         <div class="boot-side">
           <div class="boot-word"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 -138 825 176"><path fill="currentColor" d="M103,-50A51.5,51.5 0 1 0 79,-6.46L79,38L103,38ZM24,-50A27.5,27.5 0 0 1 79,-50A27.5,27.5 0 0 1 24,-50ZM211,-100L211,-45.5A47,47 0 0 1 117,-45.5L117,-100L141,-100L141,-45.5A23,23 0 0 0 187,-45.5L187,-100ZM312.42,-13.58L295.45,-30.55A27.5,27.5 0 1 1 302.5,-57.36L270.5,-57.36L270.5,-38.64L315.49,-38.64A12,12 0 0 0 327.49,-50.83A51.5,51.5 0 1 0 312.42,-13.58ZM423.92,-13.58L406.95,-30.55A27.5,27.5 0 1 1 414,-57.36L382,-57.36L382,-38.64L426.99,-38.64A12,12 0 0 0 438.99,-50.83A51.5,51.5 0 1 0 423.92,-13.58ZM452.5,0L452.5,-54.5A47,47 0 0 1 546.5,-54.5L546.5,0L522.5,0L522.5,-54.5A23,23 0 0 0 476.5,-54.5L476.5,0ZM564.5,0L564.5,-59.5A42,42 0 0 1 636.5,-88.89A42,42 0 0 1 708.5,-59.5L708.5,0L684.5,0L684.5,-59.5A18,18 0 0 0 648.5,-59.5L648.5,0L624.5,0L624.5,-59.5A18,18 0 0 0 588.5,-59.5L588.5,0ZM825,-50A51.5,51.5 0 1 0 801,-6.46L801,38L825,38ZM746,-50A27.5,27.5 0 0 1 801,-50A27.5,27.5 0 0 1 746,-50Z"/></svg></div>
-          <div class="boot-tiles"><b></b><b></b><b></b><b></b><b></b><b></b><b></b><b></b><b></b></div>
+          <div class="boot-nav"></div>
         </div>
         <div class="boot-page"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
         <div class="boot-bar"></div>

@@ -50,7 +50,7 @@ const cells = computed(() => m.rows.value.map((r) => ({
   time: r.at == null ? '–' : clock(r.at, true),
   day: r.at == null || today(r.at) ? '' : DAY.format(new Date(r.at)),
   says: r.word.charAt(0).toUpperCase() + r.word.slice(1),
-  tone: r.status === 'completed' ? 'ink3' : r.status === 'dead_letter' ? 'ink' : 'ink2',
+  tone: r.status === 'completed' ? 'ink3' : 'ink2',
 })))
 const box = ref(null)
 watch([() => m.offset.value, () => JSON.stringify(m.filters.value)], () => { if (box.value) box.value.scrollTop = 0 })

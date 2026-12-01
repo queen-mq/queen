@@ -148,7 +148,7 @@ const doing = (p) => {
           >
             <span class="ink3 num">{{ x.at ? clock(x.at, true) : '–' }}</span>
             <span class="et-m" aria-hidden="true"><QRing :grey="!x.needs" class="et-o" /></span>
-            <span class="et-w"><span class="ell"><span class="strong ink">{{ type(x) }}</span> <span class="ink2">{{ x.says }}</span></span><QMid v-if="isPhone" class="mono et-s" :text="x.queue" /></span>
+            <span class="et-w"><span class="ell"><span class="strong">{{ type(x) }}</span> <span class="ink2">{{ x.says }}</span></span><QMid v-if="isPhone" class="mono et-s" :text="x.queue" /></span>
             <span class="c-q"><QMid class="name soft" :text="x.queue" /></span>
             <span class="c-t"><QMid class="name soft" :text="x.txn" /></span>
           </button>
@@ -171,7 +171,7 @@ const doing = (p) => {
         <p v-else-if="!e.now.value.length" class="none">No event says a partition.</p>
         <RouterLink v-for="p in e.now.value" :key="p.key" class="line bare two-rows et-p" :to="{ path: `/queues/${encodeURIComponent(p.queue)}`, query: { tab: 'messages', mpart: p.partition } }" :title="`Its messages in partition ${p.partition}`">
           <span class="two-l"><QMid class="name" :text="p.queue" /><span class="sub"><QRing v-if="p.late" /><QMid v-if="several(p)" class="mono et-at" :text="p.partition" :end="6" />{{ doing(p) }}</span></span>
-          <span class="r" :class="p.waiting ? 'ink' : 'ink3'">{{ p.known ? short(p.waiting) : '–' }}</span><span class="r" :class="p.lag ? 'ink2' : 'ink3'">{{ p.lag ? span(p.lag) : '–' }}</span>
+          <span class="r" :class="p.waiting ? (p.late ? 'ink' : 'ink2') : 'ink3'">{{ p.known ? short(p.waiting) : '–' }}</span><span class="r" :class="p.lag ? 'ink2' : 'ink3'">{{ p.lag ? span(p.lag) : '–' }}</span>
         </RouterLink>
         <p v-if="e.more.value" class="none">and {{ plural(e.more.value, 'more partition') }} its events were in</p>
         <div v-if="others.length" class="card-f"><span class="ell">Also traced as <RouterLink class="in mono" :to="to(others[0])">{{ others[0] }}</RouterLink><template v-if="others.length > 1"> and {{ whole(others.length - 1) }} more</template></span></div>

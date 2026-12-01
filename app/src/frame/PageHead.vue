@@ -78,7 +78,7 @@ const shownFacts = computed(() => props.facts.slice(0, props.facts.length - drop
       <RouterLink v-if="up" class="up" :to="up.to">{{ up.label }} /</RouterLink>
       <h1 :class="name ? 't-page' : 't-head'"><QMid v-if="name && !isPhone" :text="title" :end="12" /><template v-else>{{ title }}</template></h1>
       <component
-        :is="answerTag" v-if="answer" class="state ans" :to="answer.to" :type="answer.act ? 'button' : undefined" :title="answer.title || undefined"
+        :is="answerTag" v-if="answer" class="state ans" :class="{ fine: !answer.needs }" :to="answer.to" :type="answer.act ? 'button' : undefined" :title="answer.title || undefined"
         @click="answer.act?.()"
       ><QRing :grey="!answer.needs" /><span class="ans-w">{{ answer.text }}</span></component>
       <span v-else-if="answer === null" class="ans" aria-label="Looking"><QSkel :w="150" :h="12" /></span>
@@ -111,11 +111,13 @@ const shownFacts = computed(() => props.facts.slice(0, props.facts.length - drop
 .hname.tight > .hico { display: none; }
 .hname.tight h1.t-page { font-size: var(--t-sec); }
 .ans { flex: none; display: inline-flex; align-items: center; gap: 9px; margin: -6px -8px -6px 0; padding: 6px 8px; border-radius: var(--inner); font: 500 var(--t-sec)/1.5 var(--text); color: var(--ink); white-space: nowrap; }
+/* when nothing needs you, it says so quietly */
+.ans.fine { color: var(--ink2); }
 a.ans:hover, button.ans:hover { background: var(--hover); }
 a.ans:focus-visible, button.ans:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ink3); }
 .facts { flex: none; display: flex; align-items: center; gap: 24px; font-size: var(--t-sec); color: var(--ink3); white-space: nowrap; }
-.facts b { font-weight: 500; color: var(--ink); font-variant-numeric: tabular-nums; }
-a.fact:hover { color: var(--ink); }
+.facts b { font-weight: 500; color: var(--ink2); font-variant-numeric: tabular-nums; }
+a.fact:hover, a.fact:hover b { color: var(--ink); }
 /* the last button ends on the edge of the column under it; of one that is only an icon, the icon does */
 .hacts { flex: none; display: flex; align-items: center; gap: 4px; }
 .hacts:has(> .menu-root:last-child) { margin-right: -8px; }

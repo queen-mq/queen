@@ -1,8 +1,8 @@
 // The Overview's reads and words. One rule of what needs you, the app's own
 // (useAttention.queueAttention over the last hour, and the cluster's own
-// issues), so no two pages disagree. Then, for each thing that needs you, the
-// few facts that say why: the cause of its dead letters, how its waiting
-// messages are spread over its partitions, its last hour.
+// issues), so no two pages disagree. Each thing that needs you is a row with
+// one fact (alertFact.js) and its last hour. Why is on the page it opens, and
+// in the row's tooltip.
 //
 // Reads, every 30 s (the app's ticker, paused while the tab is hidden):
 //   the frame's: resources/queues, consumer-groups, analytics/workload
@@ -10,13 +10,15 @@
 //   GET /api/v1/resources/overview
 //   GET /api/v1/analytics/queue-ops?from&to      (the three charts)
 //   GET /api/v1/ephemeral/queues                 (ephemeralStore)
-// and at most once a minute for each thing that needs you:
-//   GET /api/v1/analytics/dlq-signatures?queue=  (failing acks)
-//   GET /api/v1/resources/partitions?queue=      (behind)
-//   GET /api/v1/analytics/queue-ops?queue=&from&to (behind: waiting, last hour)
+// and at most once a minute for each queue:
+//   GET /api/v1/analytics/queue-ops?queue=&from&to (behind: its line)
+//   when you point at its row, for the tooltip:
+//   GET /api/v1/analytics/dlq-signatures?queue=    (failing acks: their causes)
+//   GET /api/v1/resources/partitions?queue=        (behind: where it waits)
 import { computed, ref, shallowRef, watch } from 'vue'
 import { resources, system, queues as queuesApi, kv } from '@/api'
 import { describeApiError } from '@/api/errors'
+import { acksFact, cellFact, everyAckFact, failingRun, feedFact, lagFact, readerFact, spreadOver } from './alertFact.js'
 import { trafficCharts } from './trafficCharts.js'
 import { perSecond, rate, span } from './words.js'
 import { useAutoRefresh } from '@/composables/useRefresh'
@@ -36,7 +38,8 @@ import { nowMs, clock } from './useWindow'
 import { sparkValues } from './queues/queuesView'
 
 const QUEUE_MODE = '__QUEUE_MODE__'
-const MAX_CARDS = 3
+const MAX_NEEDS = 5
+const PARTITIONS = 50   // the most read for one tooltip
 
 const RANK = { [SEV_BAD]: 2, [SEV_WARN]: 1 }
 const clip = (s, n = 120) => (s && s.length > n ? `${s.slice(0, n - 1).trimEnd()}…` : s || '')
@@ -45,24 +48,6 @@ const toMs = (b) => (typeof b === 'number' ? (b < 1e12 ? b * 1000 : b) : Date.pa
 const capital = (s) => (s ? s[0].toUpperCase() + s.slice(1) : s)
 const queuePage = (name, query) => (query ? { path: `/queues/${enc(name)}`, query } : `/queues/${enc(name)}`)
 const deadPage = (name) => ({ path: '/queues', query: { view: 'dlq', ...(name ? { queue: name } : {}) } })
-
-// The first minute of the run of non-zero minutes that ends now (a gap of
-// up to two quiet minutes keeps the run going). null: nothing now.
-function runStart(minutes, buckets) {
-  const done = (minutes || []).slice(0, -1)
-  let i = done.length - 1
-  let quiet = 0
-  let start = null
-  while (i >= 0) {
-    if ((done[i] || 0) > 0) { start = i; quiet = 0 } else if (start !== null && ++quiet > 2) break
-    else if (start === null && done.length - 1 - i > 2) return null
-    i--
-  }
-  if (start === null) return null
-  // The run reaches back to the hour's first measured minute: it is older.
-  const first = done.findIndex((v) => v != null)
-  return { ms: toMs(buckets[start]), sinceStart: start <= Math.max(0, first) + 1 }
-}
 
 export function useOverview(win, frame) {
   const qs = useQueuesStore()
@@ -80,7 +65,7 @@ export function useOverview(win, frame) {
   const loading = ref(true)
   const asked = ref(false)               // the first reads have all answered, or failed
   const kvNamespaces = ref(null)
-  const extras = shallowRef(new Map())   // 'sig:q' | 'parts:q' | 'wait:q' -> { at, data }
+  const extras = shallowRef(new Map())   // 'wait:q' | 'sig:q' | 'parts:q' -> { at, data }
 
   const winKey = () => (win.value.custom ? `${win.value.from}-${win.value.to}` : win.value.id)
   async function refresh() {
@@ -116,7 +101,7 @@ export function useOverview(win, frame) {
     failed.value = bad ? describeApiError(bad.reason) : qs.error.value ? describeApiError(qs.error.value) : gs.error.value ? describeApiError(gs.error.value) : null
     loading.value = false
     asked.value = true
-    await fetchExtras(at)
+    await readLines(at)
   }
   useAutoRefresh(refresh)
   refresh()
@@ -173,36 +158,35 @@ export function useOverview(win, frame) {
       .sort((a, b) => (RANK[b.sev] || 0) - (RANK[a.sev] || 0) || order[a.kind] - order[b.kind])
   })
 
-  const extra = (kind, name) => extras.value.get(`${kind}:${name}`)?.data ?? null
-  // Still to be read: its words have a bar in their place (`reading`, `coming`).
-  const waits = (kind, name) => !extras.value.has(`${kind}:${name}`)
-  async function fetchExtras(at) {
-    const wanted = allIssues.value.slice(0, MAX_CARDS).filter((i) => i.kind === 'queue')
-    const now = Date.now()
-    const next = new Map(extras.value)
-    const jobs = []
-    const want = (k, fn) => {
-      const e = next.get(k)
-      if (e && now - e.at < 60_000) return
-      jobs.push(fn().then((data) => { next.set(k, { at: Date.now(), data }) }).catch(() => { next.set(k, { at: Date.now(), data: null }) }))
-    }
-    for (const { issue } of wanted) {
-      const name = issue.name
-      if (issue.reason === 'acks') {
-        want(`sig:${name}`, () => system.getDlqSignatures({ queue: name }, { quiet: true, probe: true }).then((r) => r.data))
-      } else if (issue.reason === 'lag') {
-        want(`parts:${name}`, () => queuesApi.partitions({ queue: name, limit: 50 }, { quiet: true, probe: true }).then((r) => r.data))
-        const to = new Date(); const from = new Date(to.getTime() - 3600_000)
-        want(`wait:${name}`, () => system.getQueueOps({ queue: name, from: from.toISOString(), to: to.toISOString() }, { quiet: true }).then((r) => r.data?.backlog || []))
-      }
-    }
-    if (!jobs.length) return
-    await Promise.allSettled(jobs)
-    if (at !== currentEpoch()) return
-    extras.value = next
+  // What only one queue's row says, read at most once a minute.
+  const READS = {
+    wait: (queue) => {
+      const to = new Date()
+      const from = new Date(to.getTime() - 3600_000)
+      return system.getQueueOps({ queue, from: from.toISOString(), to: to.toISOString() }, { quiet: true }).then((r) => r.data?.backlog || [])
+    },
+    sig: (queue) => system.getDlqSignatures({ queue }, { quiet: true, probe: true }).then((r) => r.data),
+    parts: (queue) => queuesApi.partitions({ queue, limit: PARTITIONS }, { quiet: true, probe: true }).then((r) => r.data),
   }
-  // The first alerts are known before the page's own reads are back.
-  watch(() => allIssues.value.slice(0, MAX_CARDS).map((i) => i.key).join(), () => { if (ready.value) fetchExtras(currentEpoch()) })
+  const reading = new Set()
+  const extra = (kind, name) => extras.value.get(`${kind}:${name}`)?.data ?? null
+  async function readExtras(kind, names, at = currentEpoch()) {
+    const due = names.map((name) => [`${kind}:${name}`, name]).filter(([k]) => !reading.has(`${at}:${k}`) && !(Date.now() - extras.value.get(k)?.at < 60_000))
+    await Promise.all(due.map(async ([k, name]) => {
+      reading.add(`${at}:${k}`)
+      const data = await READS[kind](name).catch(() => null)
+      reading.delete(`${at}:${k}`)
+      if (at === currentEpoch()) extras.value = new Map(extras.value).set(k, { at: Date.now(), data })
+    }))
+  }
+  const shownIssues = computed(() => allIssues.value.slice(0, MAX_NEEDS))
+  const readLines = (at) => readExtras('wait', shownIssues.value.filter((i) => i.kind === 'queue' && i.issue.reason === 'lag').map((i) => i.issue.name), at)
+  // The first rows are known before the page's own reads are back.
+  watch(() => shownIssues.value.map((i) => i.key).join(), () => { if (ready.value) readLines(currentEpoch()) })
+  // Why, for the tooltip of the row you point at.
+  function explain(need) {
+    if (need.ask) readExtras(need.ask, [need.queue])
+  }
 
   // The group that stands for a queue: its worst live one by lag, else the
   // first named one, else queue mode.
@@ -217,102 +201,76 @@ export function useOverview(win, frame) {
     return { label: 'queue mode', mono: false, group: worst || null }
   }
 
-  // One alert: its state, what it is about, what is so, why (`why` is words
-  // and links, in order), its last hour, and where it opens.
-  function card(entry) {
-    const now = nowMs.value
-    if (entry.kind === 'cell') {
-      const c = entry.issue
-      return { key: entry.key, badge: 'Cluster', heading: c.words, sentence: `${c.why}.`, why: [{ t: 'It is under every queue: ' }, { t: 'see its nodes', to: '/cluster' }, { t: '.' }], to: '/cluster' }
-    }
+  // One row: its name, one fact, its last hour, and where it opens. `state` is
+  // its word in the Queues list; `more` is the rest of what is known, for the
+  // tooltip, and `ask` what is read for it when you point at the row.
+  function need(entry) {
+    const { key, issue: a } = entry
+    if (entry.kind === 'cell') return { key, state: 'Cluster', name: a.words, fact: cellFact(a), more: ['It is under every queue.'], to: '/cluster' }
     if (entry.kind === 'tenant') {
-      const t = entry.issue
-      const total = t.failed + t.succeeded
-      return {
-        key: entry.key, badge: 'Failing', heading: 'acks across your queues',
-        sentence: `${whole(t.failed)} of ${whole(total)} acks failed in the last hour${total ? ` (${Math.round((t.failed / total) * 1000) / 10}%)` : ''}, over ${plural(t.queues, 'queue')}.`,
-        why: [{ t: 'No single queue explains it: see the ' }, { t: 'dead letters by cause', to: deadPage() }, { t: '.' }],
-        to: deadPage(),
-      }
+      return { key, state: 'Failing', name: 'Acks across your queues', fact: everyAckFact(a), more: ['No single queue explains it: it opens the dead letters, by cause.'], to: deadPage() }
     }
-    const a = entry.issue
     const name = a.name
     const q = queueByName.value.get(name) || {}
-    const reader = readerOf(name)
     const minutes = os.series.value?.get(name) || null
-    const base = { key: entry.key, queue: name, group: reader.label, groupMono: reader.mono, to: queuePage(name) }
+    const base = { key, queue: name, name, to: queuePage(name) }
     const arriving = minutes ? { values: sparkValues(minutes.push), caption: 'in, last hour' } : null
 
     if (a.reason === 'acks') {
+      const run = minutes ? failingRun(minutes.ackFailed, (os.buckets.value || []).map(toMs)) : null
+      const since = run ? clock(run.ms) : ''
       const sig = extra('sig', name)
+      const top = sig?.signatures?.[0]
       const dead = q.messages?.deadLetter
-      const run = minutes ? runStart(minutes.ackFailed, os.buckets.value || []) : null
-      const since = run ? (run.sinceStart ? ' all of the last hour' : ` since ${clock(run.ms)}`) : ' in the last hour'
-      const why = []
-      const reading = !!dead && waits('sig', name)
-      if (dead && !reading) {
-        why.push({ t: plural(dead, 'dead letter'), to: deadPage(name) })
-        const top = sig?.signatures?.[0]
-        if (top) why.push({ t: sig.signatures.length === 1 ? `, all one cause: “${clip(top.text)}”.` : `, ${sig.signatures.length} causes; most of them: “${clip(top.text, 90)}”.` })
-        else why.push({ t: ' in it.' })
-        const newest = sig?.newest ? Date.parse(sig.newest) : null
-        if (newest && now - newest < 600_000) why.push({ t: ' A replay now would fail the same way.' })
-      }
+      const newest = sig?.newest ? Date.parse(sig.newest) : null
       return {
-        ...base, badge: 'Failing',
-        sentence: a.ops ? `${capital(acksText(a.ops))}${since}.` : 'Its acks are failing.',
-        why, reading,
+        ...base, state: 'Failing', fact: acksFact(a.ops, run, since), ask: dead ? 'sig' : null,
+        more: [
+          a.ops ? `${capital(acksText(a.ops))} in the last hour.${run && !run.older ? ` The latest failures began at ${since}.` : ''}` : '',
+          dead ? `${plural(dead, 'dead letter')}${!top ? '' : sig.signatures.length === 1 ? `, all one cause: “${clip(top.text)}”` : `, ${sig.signatures.length} causes; most of them: “${clip(top.text, 90)}”`}.` : '',
+          newest && nowMs.value - newest < 600_000 ? 'A replay now would fail the same way.' : '',
+        ],
         spark: minutes ? { values: sparkValues(minutes.ackFailed), caption: 'failed acks, last hour' } : null,
       }
     }
     if (a.reason === 'lag') {
+      const reader = readerOf(name)
       const inS = minutes ? perSecond(minutes.push) : null
       const outS = minutes ? perSecond(minutes.pop) : null
       const pending = a.pending || q.messages?.pending || 0
-      const growing = inS != null && outS != null && outS < inS
-      let sentence = `${plural(pending, 'message')} waiting; the oldest has waited ${span(a.lag)}.`
-      if (growing) sentence += ` ${rate(inS)} a second arrive and ${reader.mono ? reader.label : 'its readers'} ${reader.mono ? 'takes' : 'take'} ${rate(outS)}, so the pile grows.`
-      else if (inS != null && outS != null) sentence += outS > inS ? ` It drains ${rate(outS - inS)} a second faster than it fills.` : ' It drains no faster than it fills.'
-      const why = []
       const parts = extra('parts', name)
       const list = parts?.partitions || []
       const total = q.partitions || parts?.walked || list.length
-      const partitions = queuePage(name, { tab: 'partitions' })
+      let where = ''
       if (list.length && pending > 0 && total >= 5) {
         const top = list.slice(0, 3).reduce((s, p) => s + (p.pending || 0), 0)
         const share = top / Math.max(pending, list.reduce((s, p) => s + (p.pending || 0), 0))
-        if (share >= 0.6) why.push({ t: `${Math.min(3, list.length)} of ${whole(total)} partitions`, to: partitions }, { t: ` hold ${share < 1 ? Math.min(99, Math.round(share * 100)) : 100}% of them. Those are stuck: more workers will not help.` })
-        else why.push({ t: 'They are spread over ' }, { t: plural(list.length >= 50 ? total : list.length, 'partition'), to: partitions }, { t: ': more workers would help.' })
+        where = share >= 0.6
+          ? `${Math.min(3, list.length)} of ${whole(total)} partitions hold ${share < 1 ? Math.min(99, Math.round(share * 100)) : 100}% of them. Those are stuck: more workers will not help.`
+          : `They are spread over ${spreadOver(list, PARTITIONS)}: more workers would help.`
       }
+      const takes = `${reader.label} ${reader.mono || reader.label === 'queue mode' ? 'takes' : 'take'}`
       const values = (extra('wait', name) || []).map((r) => (r.pending == null ? null : Number(r.pending)))
       return {
-        ...base, badge: growing ? 'Not draining' : 'Behind', sentence, why, reading: total >= 5 && waits('parts', name),
-        coming: waits('wait', name) ? 'waiting, last hour' : '',
+        ...base, state: inS != null && outS != null && outS < inS ? 'Not draining' : 'Behind', fact: lagFact({ pending, lag: a.lag, inS, outS }), ask: total >= 5 ? 'parts' : null,
+        more: [
+          inS == null || outS == null ? '' : inS || outS ? `${rate(inS)} a second arrive, and ${takes} ${rate(outS)}.` : `Nothing arrives, and ${takes} nothing.`,
+          where,
+        ],
+        coming: !extras.value.has(`wait:${name}`),
         spark: values.length > 1 ? { values: [...values.slice(0, -1), pending], caption: 'waiting, last hour' } : null,
       }
     }
     if (a.reason === 'feedDown') {
-      const names = (a.readers || []).map((r) => r.name)
-      const one = names.length === 1
-      return {
-        ...base, group: '', badge: 'Feed down',
-        sentence: `${plural(a.pending, 'message')} held, and ${one ? `its feed stream ${names[0]} has` : `its ${names.length} feed streams have`} no runner.`,
-        why: [{ t: 'It reads without a consumer group, so start it again: ' }, { t: one ? 'why it stopped' : 'why they stopped', to: one ? { path: '/streams', query: { name: `feed:${names[0]}` } } : '/streams' }, { t: '.' }],
-        spark: arriving,
-      }
+      return { ...base, state: 'Feed down', fact: feedFact(a.pending, (a.readers || []).length), more: ['It is read without a consumer group. Its page says why its feed stream stopped.'], spark: arriving }
     }
-    // noReader
     return {
-      ...base, group: '', badge: 'No reader',
-      sentence: `${plural(a.pending, 'message')} waiting, and no consumer group reads ${a.unread ? 'their partitions' : 'it'}.`,
-      why: a.deadOnly
-        ? [{ t: 'It has been read without a group before, but nothing was ever consumed.' }]
-        : [{ t: 'Start its workers, or say in its ' }, { t: 'alert lines', to: { path: '/settings', query: { queue: name } } }, { t: ' that nobody reads it.' }],
-      spark: arriving,
+      ...base, state: 'No reader', fact: readerFact(a), spark: arriving,
+      more: [a.deadOnly ? 'It has been read without a group before, but nothing was ever consumed.' : 'Start its workers, or say in its alert lines that nobody reads it.'],
     }
   }
-  const needs = computed(() => allIssues.value.slice(0, MAX_CARDS).map(card))
-  const moreNeeds = computed(() => Math.max(0, allIssues.value.length - MAX_CARDS))
+  const needs = computed(() => shownIssues.value.map(need))
+  const moreNeeds = computed(() => Math.max(0, allIssues.value.length - MAX_NEEDS))
 
   // ---- each queue's hour: what arrives and leaves a second, and the line ----
   const flow = computed(() => {
@@ -338,9 +296,8 @@ export function useOverview(win, frame) {
       const eta = pending / (f.outS - f.inS)
       // A few messages on their way through are not a pile.
       if (eta < 10) continue
-      const r = readerOf(q.name)
       out.push({
-        key: q.name, queue: q.name, to: queuePage(q.name), group: r.label, groupMono: r.mono, pending,
+        key: q.name, queue: q.name, to: queuePage(q.name), pending,
         waiting: `${whole(pending)} waiting`,
         eta: eta < 60 ? 'clears in under a minute' : `clears in about ${span(eta)}`,
       })
@@ -437,7 +394,7 @@ export function useOverview(win, frame) {
 
   return {
     loading, settled: over, ready, error, answer, refresh,
-    needs, moreNeeds, catching, busy,
+    needs, moreNeeds, explain, catching, busy,
     total: computed(() => queueRows.value.length),
     partitions: computed(() => overview.value?.partitions ?? null),
     charts, chartsLoading, chartsError, pendingNow, waitingQueues,

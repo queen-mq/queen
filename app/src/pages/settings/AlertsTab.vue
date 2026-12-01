@@ -127,7 +127,7 @@ const YES_NO = [{ value: true, label: 'Yes' }, { value: false, label: 'No' }]
                 @input="a.setTenant(row.key, $event.target.value)" @blur="a.tidy('', row.key)" @keydown.enter.prevent="enter"
               />
             </span>
-            <span v-else :id="`al-${row.key}`" class="al-v" :class="row.own ? 'ink' : 'ink3'">{{ row.inForce }}</span>
+            <span v-else :id="`al-${row.key}`" class="al-v" :class="row.own ? 'ink2' : 'ink3'">{{ row.inForce }}</span>
             <span class="two-l al-k"><span class="mono" :title="row.key">{{ row.key }}</span><span v-if="row.changed" class="sub">was {{ row.was }}</span></span>
             <p v-if="row.error" :id="`al-e-${row.key}`" class="frow-n bad al-e" role="alert"><QRing /><span>{{ row.error }}</span></p>
           </div>
@@ -150,7 +150,7 @@ const YES_NO = [{ value: true, label: 'Yes' }, { value: false, label: 'No' }]
         <p v-else-if="!count" class="none">Nothing: no queue and no node is past a line.</p>
         <div v-else class="list-s scroll" tabindex="-1" v-bind="hold">
           <RouterLink v-for="c in caughtRows || []" :key="c.key" class="line bare two-rows al-c" :to="c.to">
-            <span class="two-l"><QMid v-if="c.mono" class="mono ink" :text="c.name" /><span v-else>{{ c.name }}</span><span class="sub"><QRing /><span class="ell">{{ c.line }}</span></span></span>
+            <span class="two-l"><QMid v-if="c.mono" class="mono ink" :text="c.name" /><span v-else class="ink">{{ c.name }}</span><span class="sub"><QRing /><span class="ell">{{ c.line }}</span></span></span>
             <span class="r ink" :title="c.value">{{ c.value }}</span>
           </RouterLink>
         </div>
@@ -169,7 +169,7 @@ const YES_NO = [{ value: true, label: 'Yes' }, { value: false, label: 'No' }]
           <p v-if="!lines.length" class="none">None: the lines of the cluster judge every queue. A queue’s own line takes their place, for that queue only.</p>
           <div v-for="l in lines" :key="l.id" class="line bare al-q" :class="{ on: focus === l.queue, gone: l.removed || (l.kind === 'flag' && !l.on) }" :data-queue="l.queue">
             <span class="two-l">
-              <RouterLink v-if="!l.missing" class="al-ql" :to="`/queues/${encodeURIComponent(l.queue)}`"><QMid class="mono ink" :text="l.queue" /></RouterLink><QMid v-else class="mono ink3" :text="l.queue" />
+              <RouterLink v-if="!l.missing" class="al-ql" :to="`/queues/${encodeURIComponent(l.queue)}`"><QMid class="mono ink2" :text="l.queue" /></RouterLink><QMid v-else class="mono ink3" :text="l.queue" />
               <span class="sub"><span class="ell">{{ l.missing ? 'Not a queue of this cluster. ' : '' }}{{ sayOf(l.key) }}{{ l.added ? ', new' : l.changed && l.was ? `, was ${l.was}` : l.changed ? ', was yes' : '' }}</span></span>
             </span>
             <template v-if="l.kind === 'line'">
@@ -179,10 +179,10 @@ const YES_NO = [{ value: true, label: 'Yes' }, { value: false, label: 'No' }]
                   @input="a.setQueue(l.queue, l.key, $event.target.value)" @blur="a.tidy(l.queue, l.key)" @keydown.enter.prevent="enter"
                 />
               </span>
-              <span v-else class="al-v ink">{{ l.text || l.inherit }}</span>
+              <span v-else class="al-v ink2">{{ l.text || l.inherit }}</span>
             </template>
             <QSeg v-else-if="a.canEdit" :model-value="l.on" :options="YES_NO" :label="`${l.queue}: ${sayOf(l.key)}`" @update:model-value="(v) => a.setQueue(l.queue, l.key, v)" />
-            <span v-else class="al-v ink">yes</span>
+            <span v-else class="al-v ink2">yes</span>
             <button v-if="a.canEdit && l.removed" class="link" type="button" :aria-label="`Keep the line of ${l.queue}`" @click="a.keep(l.queue, l.key)">Keep</button>
             <button v-else-if="a.canEdit" class="iconbtn" type="button" :aria-label="`Remove the line of ${l.queue}`" title="Remove it" @click="a.remove(l.queue, l)"><QIcon name="close" sm /></button>
             <p v-if="l.error" class="frow-n bad al-e" role="alert"><QRing /><span>{{ l.error }}</span></p>

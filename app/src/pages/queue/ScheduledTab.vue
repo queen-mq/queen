@@ -60,17 +60,17 @@ function done({ timer, cancelled }) {
       <div v-else class="list-s scroll" :role="isPhone ? undefined : 'table'" aria-label="Timers, the next to fire first" tabindex="-1">
         <template v-if="isPhone">
           <button v-for="t in rows" :key="t.id" class="line small-row" type="button" :data-key="t.key" :aria-current="open.is(t.key)" aria-haspopup="dialog" @click="open.toggle(t.key)">
-            <QMid class="name" :text="t.key" /><span class="r ink">{{ t.claimed ? 'firing' : fires(t.atMs, nowMs) }}</span>
+            <QMid class="name" :text="t.key" /><span class="r ink2">{{ t.claimed ? 'firing' : fires(t.atMs, nowMs) }}</span>
             <span class="small-sub"><QRing v-if="t.lastError" /><span class="mono ink3 ell">{{ t.partition || 'Default' }}</span></span><span class="r ink3">{{ shortWhen(t.atMs) }}</span>
           </button>
         </template>
         <template v-else>
           <div class="lab top qt" role="row"><span role="columnheader">Fires</span><span role="columnheader">Timer</span><span role="columnheader" class="c-part">Partition</span><span role="columnheader" class="r" title="Deliveries that failed">Tries</span></div>
           <div v-for="t in rows" :key="t.id" class="line click qt" role="row" :data-key="t.key" :aria-current="open.is(t.key)" @click="open.toggle(t.key)">
-            <span class="qt-at" role="cell"><span class="ink num">{{ t.claimed ? 'firing now' : fires(t.atMs, nowMs) }}</span><span class="ink3 num">{{ shortWhen(t.atMs) }}</span></span>
+            <span class="qt-at" role="cell"><span class="ink2 num">{{ t.claimed ? 'firing now' : fires(t.atMs, nowMs) }}</span><span class="ink3 num">{{ shortWhen(t.atMs) }}</span></span>
             <span role="rowheader"><button class="open" type="button" :aria-expanded="open.is(t.key)"><QMid :text="t.key" /></button></span>
             <span class="c-part" role="cell"><QMid class="name soft" :text="t.partition || 'Default'" /></span>
-            <span class="r" role="cell" :class="t.attempts ? 'ink' : 'ink3'" :title="t.lastError || undefined"><QRing v-if="t.lastError" class="mark" />{{ whole(t.attempts) }}</span>
+            <span class="r" role="cell" :class="t.lastError ? 'ink' : t.attempts ? 'ink2' : 'ink3'" :title="t.lastError || undefined"><QRing v-if="t.lastError" class="mark" />{{ whole(t.attempts) }}</span>
           </div>
         </template>
       </div>

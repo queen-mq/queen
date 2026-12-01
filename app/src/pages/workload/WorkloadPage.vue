@@ -242,7 +242,7 @@ const during = computed(() => w.words.value.inThe)
     <section v-if="tab === 'deep'" class="card b-side under" aria-labelledby="wo-adds">
       <div class="card-h"><QIcon name="entities" /><h2 id="wo-adds" class="t-title">What it adds up to</h2></div>
       <ul v-if="notes.length" class="rules scroll">
-        <li v-for="(n, i) in notes" :key="i"><span class="ink"><span v-for="(p, k) in parts(n.text)" :key="k" :class="{ 'mono code-in': p.mono }">{{ p.t }}</span></span>{{ n.evidence ? ' ' : '' }}<span v-for="(p, k) in parts(n.evidence)" :key="`e${k}`" :class="{ 'mono code-in': p.mono }">{{ p.t }}</span></li>
+        <li v-for="(n, i) in notes" :key="i"><span v-for="(p, k) in parts(n.text)" :key="k" :class="{ 'mono code-in': p.mono }">{{ p.t }}</span>{{ n.evidence ? ' ' : '' }}<span class="ink3"><span v-for="(p, k) in parts(n.evidence)" :key="k" :class="{ 'mono code-in': p.mono }">{{ p.t }}</span></span></li>
       </ul>
       <p v-else-if="w.deeper.value.loading || !w.deeper.value.at" class="note"><QSkel w="92%" /><br><QSkel w="70%" /><br><QSkel w="84%" /></p>
       <p v-else class="note">Nothing stands out: no message was lost, nothing keeps waiting, and the hour is as usual.</p>

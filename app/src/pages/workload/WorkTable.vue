@@ -61,7 +61,7 @@ const ariaSort = (key) => ({ asc: 'ascending', desc: 'descending' })[props.sort.
     <template v-if="isPhone">
       <button v-for="c in cells" :key="c.key" class="line small-row" type="button" :data-key="c.key" :aria-current="open.is(c.key)" aria-haspopup="dialog" @click="open.toggle(c.key)">
         <span v-if="c.words" class="name words">{{ c.name }}</span><QMid v-else class="name" :text="c.name" />
-        <span class="r" :class="c.small.dim ? 'ink3' : 'ink'"><QRing v-if="c.small.mark" class="mark" />{{ c.small.main }}</span>
+        <span class="r" :class="c.small.dim ? 'ink3' : c.small.mark ? 'ink' : 'ink2'"><QRing v-if="c.small.mark" class="mark" />{{ c.small.main }}</span>
         <span class="small-sub ink3">{{ c.small.sub }}</span><span class="r ink2">{{ c.small.side }}</span>
       </button>
     </template>

@@ -34,7 +34,7 @@ const words = (row) => JSON.stringify(row)
 test('a node in its cells: levels from 0 to 1, and where its disk stops taking writes', () => {
   const { status, view } = read()
   const [leader, follower] = nodeCells(status, view)
-  assert.deepEqual([leader.needs, leader.leader, leader.cells.role.strong], [false, true, true])
+  assert.deepEqual([leader.needs, leader.leader, leader.cells.role.bold], [false, true, true])
   assert.deepEqual([leader.cells.behind, leader.cells.heard], [{ text: '0', dim: true }, { text: 'now', dim: true }], 'a leader is behind nobody')
   assert.equal(leader.cells.cpu.level, 0.1)
   assert.equal(leader.cells.memory.text, '2 GB')

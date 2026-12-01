@@ -22,7 +22,7 @@ export function nodeCells(status, view) {
     const held = num(n.mem?.held)
     const limit = num(n.mem?.limit)
     const cells = {
-      role: { text: row.role.toLowerCase(), strong: row.leader, mark: !!row.roleTone },
+      role: { text: row.role.toLowerCase(), bold: row.leader, mark: !!row.roleTone },
       version: { text: row.version },
       up: { text: row.up },
       cpu: num(n.cpu?.share) === null ? none : { text: row.cpu, level: n.cpu.share, mark: !!row.cpuTone, title: n.cpu.cpus ? `Of its ${n.cpu.cpus} cores` : '' },
@@ -48,7 +48,7 @@ export function storeCells(status, view) {
     return {
       ...base, needs: !!row.mapTone,
       cells: {
-        applied: cell(r.applied, row.applied, { strong: true, title: row.appliedNote }),
+        applied: cell(r.applied, row.applied, { bold: true, title: row.appliedNote }),
         log: cell(r.logBytes, row.log),
         files: cell(r.logFiles, count(r.logFiles)),
         map: cell(r.mapBytes, size(r.mapBytes)),

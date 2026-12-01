@@ -1,7 +1,7 @@
 <script setup>
 // The frame on a phone: the word and the tools at the top, and under the
 // thumb the pages you go to most, then Menu. Menu holds everything the
-// sidebar does, in the same tiles: every page, what you can make, the
+// sidebar does, in the same blocks: every page, what you can make, the
 // cluster with its numbers, and you.
 import { computed, nextTick, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
@@ -11,7 +11,7 @@ import { focusables, useEscape, useScrollLock } from '@/ui/overlay'
 import { useFrame } from './useFrame'
 import { ACTIONS } from './sections'
 import NavTiles from './NavTiles.vue'
-import SystemTiles from './SystemTiles.vue'
+import SystemNumbers from './SystemNumbers.vue'
 import YouMenu from './YouMenu.vue'
 import HeadTools from './HeadTools.vue'
 
@@ -71,7 +71,7 @@ function keys(e) {
               <QIcon :name="a.id" /><span class="tx"><span class="t">{{ a.label }}</span><span class="w">{{ a.where }}</span></span><QIcon name="to" sm />
             </RouterLink>
           </div>
-          <section v-if="frame.tiles.value.length" class="pmenu-sys" aria-label="Cluster"><SystemTiles /></section>
+          <div v-if="frame.system.value.length" class="pmenu-sys"><SystemNumbers /></div>
           <YouMenu inline />
         </section>
       </div>
@@ -102,7 +102,7 @@ function keys(e) {
 .pmenu-h { display: flex; align-items: center; justify-content: space-between; height: 48px; margin-right: -10px; }
 .pmenu-word { color: var(--ink); transform: translateY(2.4px); }
 .pmenu-word :deep(svg) { width: 108px; height: auto; }
-.pmenu-pages { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; margin-top: -6px; }
+.pmenu-pages { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); margin-top: -6px; padding: 4px; border-radius: var(--inner); background: var(--tile); }
 /* eight pages, with no Cluster: the last one fills its row */
 .pmenu-pages > :deep(.tile:last-child:nth-child(3n + 2)) { grid-column: span 2; }
 .pmenu-acts { display: grid; margin: 0 -8px; }

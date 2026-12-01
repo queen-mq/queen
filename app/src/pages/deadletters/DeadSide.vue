@@ -50,7 +50,7 @@ const canMore = computed(() => all.value && d.newest.value.length + d.newer.valu
           <QSkel v-if="!known" :w="170" />
           <template v-else>
             <span class="fig"><i /><b>{{ rate(perMinute) }}</b> a minute now</span>
-            <span><b class="ink">{{ whole(d.hour.value.n) }}</b>{{ d.hour.value.more ? ' or more' : '' }} in the last hour</span>
+            <span><b class="ink2">{{ whole(d.hour.value.n) }}</b>{{ d.hour.value.more ? ' or more' : '' }} in the last hour</span>
           </template>
         </div>
         <QChart

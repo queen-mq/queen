@@ -191,7 +191,7 @@ export function issueWhy(issue, status) {
 
 /**
  * The line under the title: the cell's issues (cellIssues, as the sidebar's
- * tiles read them), else who votes and who leads. `tone` is amber or red only
+ * numbers read them), else who votes and who leads. `tone` is amber or red only
  * for a real issue. `list` holds the issues when there are several.
  */
 export function verdictOf({ status, view, issues = [], error = null, absent = false }) {

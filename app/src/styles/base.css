@@ -62,7 +62,7 @@ i { font-style: normal; }
 .ring.grey { color: var(--ink3); }
 /* a level: a pipe filled to a share */
 .level { position: relative; display: block; width: 28px; height: 4px; background: var(--track); flex: none; overflow: hidden; }
-.level > i { position: absolute; inset: 0 auto 0 0; background: var(--ink2); }
+.level > i { position: absolute; inset: 0 auto 0 0; background: var(--ink3); }
 
 /* a state: its ring and its word */
 .state { display: inline-flex; align-items: center; gap: 8px; font-size: var(--t-sec); font-weight: 500; color: var(--ink); white-space: nowrap; }

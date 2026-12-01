@@ -334,7 +334,7 @@ test('a node nobody reached is named by the host its address names, in the table
     raftAddr: 'queen-mq-v2-1.queen-mq-v2-headless.queen.svc.cluster.local:7400', httpAddr: 'queen-mq-v2-1.queen-mq-v2-headless.queen.svc.cluster.local:6632' }
   const p = stage({ members: [member(1), down, member(3)] })
   const { status, view } = read(p)
-  assert.equal(status.nodes[1].name, 'node-2')   // brokerStatus's name, which the sidebar's tiles use
+  assert.equal(status.nodes[1].name, 'node-2')   // brokerStatus's name, which the sidebar's numbers use
   assert.deepEqual(nodeRows(status, view).map((r) => r.name), ['queen-mq-v2-0', 'queen-mq-v2-1', 'queen-mq-v2-2'])
   assert.equal(nodeDetail(status, view, 'queen-mq-v2-1').nodeId, 2)
   assert.equal(nodeDetail(status, view, 'node-2').name, 'queen-mq-v2-1')

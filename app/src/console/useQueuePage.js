@@ -24,6 +24,7 @@ import { useQueueOpsStore } from '@/stores/queueOpsStore'
 import { useQueuesStore } from '@/stores/queuesStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { plural, whole } from '@/ui/numbers'
+import { spreadOver } from './alertFact.js'
 import { holdLines, readByLine, readsLine, routeOf } from './queues/routeView'
 import { timerRows } from './state/stateViews'
 import { feedQueueState } from './streams/feedStreams'
@@ -33,6 +34,7 @@ import { perSecond, rate, span } from './words.js'
 
 export const QUEUE_MODE = '__QUEUE_MODE__'
 export const TIMERS = 50
+const PARTITIONS = 500
 export const tone = (sev) => (sev === SEV_BAD ? 'red' : sev === SEV_WARN ? 'amber' : '')
 const capital = (s) => (s ? s[0].toUpperCase() + s.slice(1) : s)
 
@@ -108,7 +110,7 @@ export function useQueuePage(name, win) {
           opsError.value = ''
         }, (e) => { if (mine() && key === winKey()) opsError.value = describeApiError(e) })
         : null,
-      queuesApi.partitions({ queue: q, limit: 500 }, { quiet: true, probe: true }).then(
+      queuesApi.partitions({ queue: q, limit: PARTITIONS }, { quiet: true, probe: true }).then(
         (r) => { if (mine()) { parts.value = r.data; partsError.value = '' } },
         (e) => { if (mine()) partsError.value = describeApiError(e) },
       ),
@@ -211,7 +213,7 @@ export function useQueuePage(name, win) {
       const line = !parts.value && !partsError.value ? null : !list.length ? ''
         : share >= 0.6 && total >= 5
           ? `${Math.min(3, list.length)} of ${whole(total)} partitions hold ${top < pending ? Math.min(99, Math.round(share * 100)) : 100}% of what waits. Those are stuck on their oldest message: more workers will not help.`
-          : `What waits is spread over ${plural(total, 'partition')}: more workers, or faster ones, would help.`
+          : `What waits is spread over ${spreadOver(list, PARTITIONS)}: more workers, or faster ones, would help.`
       return { kind: 'lag', group: worstGroup.value?.name || '', line: line === null ? null : `${pace.value}${line}`.trim() }
     }
     if (i.reason === 'feedDown') {

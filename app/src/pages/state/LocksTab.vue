@@ -64,7 +64,7 @@ const call = computed(() => (s.locks.value?.absent ? 'GET /api/v1/resources/kv/n
       <div v-else class="list-s scroll" :role="isPhone ? undefined : 'table'" aria-label="Locks and semaphores held" tabindex="-1" v-bind="hold">
         <template v-if="isPhone">
           <button v-for="l in rows" :key="l.name" class="line small-row" type="button" :data-key="`l${l.name}`" :aria-current="open.is(`l${l.name}`)" aria-haspopup="dialog" @click="open.toggle(`l${l.name}`)">
-            <QMid class="name" :text="l.name" /><span class="r ink">{{ l.sinceMs == null ? '–' : span((nowMs - l.sinceMs) / 1000) }}</span>
+            <QMid class="name" :text="l.name" /><span class="r ink2">{{ l.sinceMs == null ? '–' : span((nowMs - l.sinceMs) / 1000) }}</span>
             <span class="small-sub"><span class="ink3">{{ l.kind }}</span><QMid v-if="l.kind === 'lock' && l.holders[0]?.owner" class="mono ink2" :text="who(l)" /><span v-else class="ink2 ell">{{ who(l) }}</span></span><span class="r ink3">{{ leaseLeft(l.endsMs, nowMs) }}</span>
           </button>
         </template>
@@ -74,7 +74,7 @@ const call = computed(() => (s.locks.value?.absent ? 'GET /api/v1/resources/kv/n
             <span role="rowheader"><button class="open" type="button" :aria-expanded="open.is(`l${l.name}`)"><QMid :text="l.name" /></button></span>
             <span role="cell" class="ink2">{{ l.kind }}</span>
             <span role="cell" class="c-who"><QMid v-if="l.kind === 'lock' && l.holders[0]?.owner" class="name soft" :text="who(l)" /><span v-else class="ink3">{{ who(l) }}</span></span>
-            <span role="cell" class="r ink" :title="l.sinceMs ? `Since ${fullTime(l.sinceMs)}` : undefined">{{ l.sinceMs == null ? '–' : span((nowMs - l.sinceMs) / 1000) }}</span>
+            <span role="cell" class="r ink2" :title="l.sinceMs ? `Since ${fullTime(l.sinceMs)}` : undefined">{{ l.sinceMs == null ? '–' : span((nowMs - l.sinceMs) / 1000) }}</span>
             <span role="cell" class="r ink2" :title="l.kind === 'lock' ? undefined : 'Of the holder whose lease ends first'">{{ leaseLeft(l.endsMs, nowMs) }}</span>
           </div>
         </template>

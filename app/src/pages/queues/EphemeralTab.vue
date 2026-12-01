@@ -138,14 +138,14 @@ function deleted() { open.close(); readAgain() }
           </div>
           <template v-if="isPhone">
             <button v-for="r in rows" :key="r.name" class="line small-row" type="button" :data-key="r.name" :aria-current="open.is(r.name)" aria-haspopup="dialog" @click="open.toggle(r.name)">
-              <QMid class="name" :text="r.name" /><span class="r" :class="r.depth ? 'ink' : 'ink3'">{{ r.depth ? `${short(r.depth)} waiting` : '' }}</span>
+              <QMid class="name" :text="r.name" /><span class="r" :class="r.depth ? 'ink2' : 'ink3'">{{ r.depth ? `${short(r.depth)} waiting` : '' }}</span>
               <span class="small-sub"><span class="ink3">{{ kind(r) }}</span><span v-if="r.dropped" class="ink2">{{ short(r.dropped) }} dropped</span></span><span class="r ink3">{{ size(r.bytes) }}</span>
             </button>
           </template>
           <div v-for="r in isPhone ? [] : rows" :key="r.name" class="line click ep" role="row" :data-key="r.name" :aria-current="open.is(r.name)" @click="open.toggle(r.name)">
             <span role="rowheader"><button class="open" type="button" :aria-expanded="open.is(r.name)"><QMid :text="r.name" /></button></span>
             <span class="c-kind ink3" role="cell">{{ kind(r) }}</span>
-            <span class="r" role="cell" :class="r.depth ? 'ink' : 'ink3'">{{ short(r.depth) }}</span>
+            <span class="r" role="cell" :class="r.depth ? 'ink2' : 'ink3'">{{ short(r.depth) }}</span>
             <span class="r" role="cell" :class="r.bytes ? 'ink2' : 'ink3'">{{ size(r.bytes) }}</span>
             <span class="r c-part" role="cell" :class="r.parts ? 'ink2' : 'ink3'">{{ whole(r.parts) }}</span>
             <span class="r c-part" role="cell" :class="r.groups ? 'ink2' : 'ink3'">{{ whole(r.groups) }}</span>
@@ -174,7 +174,7 @@ function deleted() { open.close(); readAgain() }
       <section class="card under" aria-labelledby="ep-lasts">
         <div class="card-h"><QIcon name="clock" /><h2 id="ep-lasts" class="t-title">What happens to the messages</h2></div>
         <p class="note">They are never written to disk. There are no dead letters and no replay.</p>
-        <div class="ep-lasts"><div v-for="(s, i) in lasts" :key="s.when" class="line ep-2 ep-words" :class="{ first: !i }"><span>{{ s.when }}<span class="sub">{{ s.why }}</span></span><span class="r" :class="s.kept ? 'ink' : 'ink2'">{{ s.kept ? 'kept' : 'lost' }}</span></div></div>
+        <div class="ep-lasts"><div v-for="(s, i) in lasts" :key="s.when" class="line ep-2 ep-words" :class="{ first: !i }"><span>{{ s.when }}<span class="sub">{{ s.why }}</span></span><span class="r" :class="s.kept ? 'strong' : 'ink3'">{{ s.kept ? 'kept' : 'lost' }}</span></div></div>
       </section>
     </div>
 

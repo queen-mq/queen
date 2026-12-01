@@ -230,6 +230,7 @@ const linesSay = computed(() => {
 <style>
 .qo-card { container: options / inline-size; }
 .qo-h { margin: 22px var(--pad) 8px; font: 500 var(--t-title)/1.25 var(--display); }
+.qo-h, .qo-row .strong { color: var(--ink2); }
 .qo-h.first { margin-top: 8px; }
 .opt-row.qo-row { margin: 0 var(--pad); }
 .qo-row.changed .field:not(:focus-within, .bad) { box-shadow: inset 0 0 0 1.5px var(--ink3); }
@@ -241,7 +242,7 @@ const linesSay = computed(() => {
   .opt-row.qo-row { grid-template-columns: minmax(0, 1fr); }
   .qo-row > .seg { justify-self: start; }
   .qo-row .field, .qo-row .field.wide, .qo-row .qo-label { width: 100%; }
-  .qo-v { text-align: left; color: var(--ink); }
+  .qo-v { text-align: left; }
   .qo-api { display: none; }
 }
 </style>

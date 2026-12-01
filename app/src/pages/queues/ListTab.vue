@@ -204,7 +204,7 @@ const keptBytes = computed(() => q.keepers.value.reduce((s, r) => s + (r.stored 
             @click="q.visited.value = r.name"
           >
             <QMid class="name" :text="r.name" />
-            <span class="r" :class="r.pending ? 'ink' : 'ink3'">{{ r.feedOnly ? '' : r.pending ? `${short(r.pending)} waiting` : '' }}</span>
+            <span class="r" :class="r.pending ? (r.state ? 'ink' : 'ink2') : 'ink3'">{{ r.feedOnly ? '' : r.pending ? `${short(r.pending)} waiting` : '' }}</span>
             <span class="small-sub">
               <span v-if="r.state" class="state" :class="{ calm: !r.state.tone }"><QRing :grey="!r.state.tone" />{{ r.state.word }}</span>
               <span v-else class="ink3">{{ r.inHour ? `${perS(r.inHour)} a second in` : 'quiet' }}</span>
@@ -241,7 +241,7 @@ const keptBytes = computed(() => q.keepers.value.reduce((s, r) => s + (r.stored 
             <span class="r c-in" role="cell" :class="dim(r.inHour)">{{ perS(r.inHour) }}</span>
             <span class="r c-more" role="cell" :class="dim(r.ackHour)">{{ perS(r.ackHour) }}</span>
             <span class="r c-in" role="cell">
-              <RouterLink v-if="r.dead" class="in ink" :to="{ path: '/queues', query: { view: 'dlq', queue: r.name } }" title="Its dead letters">{{ short(r.dead) }}</RouterLink>
+              <RouterLink v-if="r.dead" class="in" :to="{ path: '/queues', query: { view: 'dlq', queue: r.name } }" title="Its dead letters">{{ short(r.dead) }}</RouterLink>
               <span v-else class="ink3">{{ r.dead === 0 ? '0' : '–' }}</span>
             </span>
             <span class="r c-more" role="cell" :class="dim(r.partitions)">{{ short(r.partitions) }}</span>
@@ -281,7 +281,7 @@ const keptBytes = computed(() => q.keepers.value.reduce((s, r) => s + (r.stored 
           >
             <span class="ql-nsn"><span class="name" :class="{ words: !s.ns }">{{ s.ns || 'no namespace' }}</span><span class="ink3">{{ whole(s.queues) }}</span></span>
             <span class="level"><i :style="{ width: `${((s.bytes || 0) / most) * 100}%` }" /></span>
-            <span class="r ink">{{ bytes(s.bytes) }}</span>
+            <span class="r ink2">{{ bytes(s.bytes) }}</span>
           </button>
         </div>
         <div v-if="q.loaded.value && q.spaces.value.length" class="card-f">
@@ -294,7 +294,7 @@ const keptBytes = computed(() => q.keepers.value.reduce((s, r) => s + (r.stored 
         <div class="card-h"><QIcon name="clock" /><h2 id="ql-keep" class="t-title">Keep every message</h2><span class="count">{{ whole(q.keepers.value.length) }}</span></div>
         <p class="note">No rule ever deletes a message of {{ q.keepers.value.length === 1 ? 'this queue, so it' : 'these, so they' }} never {{ q.keepers.value.length === 1 ? 'shrinks' : 'shrink' }}: {{ bytes(keptBytes) }} now.</p>
         <RouterLink v-for="r in q.keepers.value.slice(0, KEEP)" :key="r.name" class="line bare ql-keep" :to="to(r.name, 'settings')">
-          <QMid class="name" :text="r.name" /><span class="r ink">{{ bytes(r.stored) }}</span>
+          <QMid class="name" :text="r.name" /><span class="r ink2">{{ bytes(r.stored) }}</span>
         </RouterLink>
         <div class="card-f">
           <button v-if="canMake" class="btn second" type="button" aria-haspopup="dialog" @click="retaining = true">Set a retention</button>

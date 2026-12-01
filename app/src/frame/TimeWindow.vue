@@ -68,13 +68,14 @@ const tz = timeZone()
 
 <style scoped>
 .tw { flex: none; display: inline-flex; align-items: center; gap: 2px; min-width: 0; max-width: 62%; }
-.live { min-width: 0; height: 32px; display: inline-flex; align-items: center; gap: 8px; padding: 0 8px; border-radius: var(--inner); font-size: var(--t-sec); white-space: nowrap; }
+.live { min-width: 0; height: 32px; display: inline-flex; align-items: center; gap: 8px; padding: 0 8px; border-radius: var(--inner); font-size: var(--t-sec); color: var(--ink2); white-space: nowrap; }
 .live:hover, .live[aria-expanded='true'] { background: var(--hover); }
 .live:focus-visible, .back:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ink3); }
-.live .v { color: var(--ink2); font-variant-numeric: tabular-nums; }
+.live .v { color: var(--ink3); font-variant-numeric: tabular-nums; }
 .live > .ico { color: var(--ink3); }
 .live .w { font-variant-numeric: tabular-nums; }
-.live.away { background: var(--ctl2); }
+/* a time of your own, not now */
+.live.away { background: var(--ctl2); color: var(--ink); }
 .back { flex: none; display: grid; place-items: center; width: 28px; height: 32px; border-radius: var(--inner); color: var(--ink2); }
 .back:hover { background: var(--hover); color: var(--ink); }
 .mi[aria-pressed='true'] { background: var(--hover); }

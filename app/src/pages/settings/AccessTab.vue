@@ -134,7 +134,7 @@ const CALLS = { members: 'GET /api/console/members', keys: 'GET /api/console/key
               </button>
               <div v-else class="line click ax-m" role="row" :data-key="r.key" :aria-current="open.is(r.key)" @click="open.toggle(r.key)">
                 <span role="rowheader" class="with-tag"><button class="open words" type="button" :aria-expanded="open.is(r.key)" :title="r.row.email">{{ r.row.email }}</button><span v-if="r.row.me" class="tag">you</span></span>
-                <span role="cell" :class="r.row.role === 'admin' ? 'ink' : 'ink2'">{{ r.row.role }}</span><span role="cell" class="r ink2">{{ dayMonth(r.row.granted_at) }}</span>
+                <span role="cell" class="ink2" :class="{ strong: r.row.role === 'admin' }">{{ r.row.role }}</span><span role="cell" class="r ink2">{{ dayMonth(r.row.granted_at) }}</span>
               </div>
             </template>
             <p v-if="!rows.length" class="none">Nobody is a member of {{ where }} yet.</p>
@@ -184,12 +184,12 @@ const CALLS = { members: 'GET /api/console/members', keys: 'GET /api/console/key
       <section class="card under" aria-labelledby="ax-what">
         <template v-if="kind === 'members'">
           <div class="card-h"><QIcon name="user" /><h2 id="ax-what" class="t-title">What a role can do</h2></div>
-          <dl class="dl ax-dl"><template v-for="r in ROLES" :key="r.name"><dt class="ink">{{ r.name }}</dt><dd class="ink2">{{ roleCan(r.name) }}</dd></template></dl>
+          <dl class="dl ax-dl"><template v-for="r in ROLES" :key="r.name"><dt>{{ r.name }}</dt><dd>{{ roleCan(r.name) }}</dd></template></dl>
           <p class="note ax-last">A cluster keeps at least one admin.</p>
         </template>
         <template v-else-if="kind === 'keys'">
           <div class="card-h"><QIcon name="key" /><h2 id="ax-what" class="t-title">What a key can do</h2></div>
-          <dl class="dl ax-dl"><template v-for="s in SCOPES" :key="s.name"><dt class="ink">{{ s.name }}</dt><dd class="ink2">{{ s.can.replace(/^./, (c) => c.toLowerCase()) }}</dd></template></dl>
+          <dl class="dl ax-dl"><template v-for="s in SCOPES" :key="s.name"><dt>{{ s.name }}</dt><dd>{{ s.can.replace(/^./, (c) => c.toLowerCase()) }}</dd></template></dl>
           <p class="note ax-last">A scoped key reaches only what its grants name: some queues, partitions, KV keys or timers. Your backend mints a token with it for each device or user.</p>
         </template>
         <template v-else>

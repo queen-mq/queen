@@ -122,7 +122,7 @@ async function run() {
           <QSkelRows v-if="!parts && !failed" :rows="2" line="ep-3" :cols="['60%', { r: 24 }, { r: 40 }]" />
           <p v-else-if="parts && !parts.length" class="none">The node that answered holds none of them now.</p>
           <div v-for="p in parts || []" :key="p.name" class="line ep-3">
-            <QMid class="name soft" :text="p.name" /><span class="r" :class="p.depth ? 'ink' : 'ink3'">{{ whole(p.depth) }}</span><span class="r" :class="p.bytes ? 'ink2' : 'ink3'">{{ size(p.bytes) }}</span>
+            <QMid class="name soft" :text="p.name" /><span class="r" :class="p.depth ? 'ink2' : 'ink3'">{{ whole(p.depth) }}</span><span class="r" :class="p.bytes ? 'ink2' : 'ink3'">{{ size(p.bytes) }}</span>
           </div>
         </div>
 
@@ -132,20 +132,20 @@ async function run() {
           <p v-else-if="groups && !groups.length" class="none">No group has read from the partitions here.</p>
           <div v-for="g in groups || []" :key="g.name" class="line ep-3">
             <QMid class="name soft" :class="{ words: g.label !== g.name }" :text="g.label" />
-            <span class="r" :class="g.pending ? 'ink' : 'ink3'">{{ whole(g.pending) }}</span>
-            <span class="r" :class="g.skipped ? 'ink' : 'ink3'"><QRing v-if="needs(g)" class="mark" />{{ whole(g.skipped) }}</span>
+            <span class="r" :class="g.pending ? 'ink2' : 'ink3'">{{ whole(g.pending) }}</span>
+            <span class="r" :class="needs(g) ? 'ink' : g.skipped ? 'ink2' : 'ink3'"><QRing v-if="needs(g)" class="mark" />{{ whole(g.skipped) }}</span>
           </div>
           <p v-if="fewer" class="none ep-fewer">The list counts every group that ever read it. Only those with a place on the node that answered show here.</p>
         </div>
 
         <div class="d-blk">
           <p class="lab ep-2"><span>What it drops</span><span class="r">So far</span></p>
-          <div v-for="l in loss" :key="l.key" class="line ep-2 ep-words"><span>{{ l.label }}<span v-if="l.rule" class="sub">{{ l.rule }}</span></span><span class="r" :class="l.n ? 'ink' : 'ink3'">{{ whole(l.n) }}</span></div>
+          <div v-for="l in loss" :key="l.key" class="line ep-2 ep-words"><span>{{ l.label }}<span v-if="l.rule" class="sub">{{ l.rule }}</span></span><span class="r" :class="l.n ? 'ink2' : 'ink3'">{{ whole(l.n) }}</span></div>
         </div>
 
         <div class="d-blk">
           <p class="lab ep-2"><span>What happens to its messages</span><span /></p>
-          <div v-for="s in lasts" :key="s.when" class="line ep-2 ep-words"><span>{{ s.when }}<span class="sub">{{ s.why }}</span></span><span class="r" :class="s.kept ? 'ink' : 'ink2'">{{ s.kept ? 'kept' : 'lost' }}</span></div>
+          <div v-for="s in lasts" :key="s.when" class="line ep-2 ep-words"><span>{{ s.when }}<span class="sub">{{ s.why }}</span></span><span class="r" :class="s.kept ? 'strong' : 'ink3'">{{ s.kept ? 'kept' : 'lost' }}</span></div>
         </div>
       </template>
     </div>

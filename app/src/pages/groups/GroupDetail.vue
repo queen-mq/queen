@@ -130,7 +130,7 @@ function act(kind, extra = {}) { menu.value = false; emit('act', { kind, row: r.
           <span class="name" :class="{ soft: p.gone }">{{ midCut(p.partition, 44) }}</span>
           <span v-if="p.worker && !p.gone" class="sub" :title="`The worker that holds it: ${p.worker}`"><span class="ell">held by {{ midCut(p.worker, 30) }}</span></span>
         </span>
-        <span class="r" :class="p.gone ? 'ink3' : 'ink'">{{ p.gone ? '–' : short(p.waiting) }}</span>
+        <span class="r" :class="p.gone ? 'ink3' : 'ink2'">{{ p.gone ? '–' : short(p.waiting) }}</span>
         <span class="r gd-old" :class="p.gone ? 'ink3' : 'ink2'" :title="p.oldestAt && !p.gone ? `Its oldest was pushed at ${clock(Date.parse(p.oldestAt), true)}` : undefined">{{ p.gone ? 'caught up' : span(p.lag) }}</span>
         <span v-if="canAct" class="gd-seek"><button v-if="!p.gone" class="link soft" type="button" :aria-label="`Seek partition ${p.partition}`" @click="act('partition', { partition: p.partition, waiting: p.waiting, worker: p.worker })">Seek…</button></span>
       </div>
