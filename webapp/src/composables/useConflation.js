@@ -17,7 +17,7 @@
 // surface that renders one of them has to say which of the two it is, and three
 // copies of that rule is three chances to disagree — hence this module.
 //
-// Pure functions, no imports: the views consume them and `app/test` exercises
+// Pure functions, no imports: the views consume them and `test/` exercises
 // them directly under `node --test`.
 
 /**

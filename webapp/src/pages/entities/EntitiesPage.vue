@@ -77,6 +77,7 @@ const answer = computed(() => {
   return e.now.value.length && e.now.value.every((p) => p.known) ? { text: 'Nothing waits' } : false
 })
 const facts = computed(() => {
+  if (name.value ? e.error.value && !e.timeline.value : e.namesError.value && !e.names.value) return []
   if (!name.value) return [{ value: e.names.value ? whole(e.names.value.total) : null, label: 'traced' }]
   const t = e.timeline.value
   return [
@@ -88,11 +89,13 @@ const facts = computed(() => {
 // ---- the open event ----
 const open = useOpen('event', () => shown.value.map((x) => x.key))
 const picked = computed(() => events.value.find((x) => x.key === open.key.value) || null)
+// An entity that is in several partitions of a queue says which one each is.
+const several = (p) => e.now.value.some((x) => x.key !== p.key && x.queue === p.queue)
 const doing = (p) => {
   if (p.gone) return 'the queue is not there any more'
   if (p.waiting > 0) return p.state ? p.state.word.toLowerCase() : 'on its way'
   if (p.leased > 0) return 'held by a worker now'
-  return p.known ? 'nothing waits' : p.reading ? '' : 'not among its fullest partitions'
+  return p.known ? 'nothing waits' : p.reading ? '' : p.failed ? 'could not be read' : 'not among its fullest partitions'
 }
 </script>
 
@@ -167,7 +170,7 @@ const doing = (p) => {
         <template v-if="!e.timeline.value && !e.error.value"><div v-for="i in 3" :key="i" class="line bare two-rows et-p" aria-hidden="true"><span><QSkel w="70%" /></span><span class="r"><QSkel :w="20" /></span><span class="r"><QSkel :w="40" /></span></div></template>
         <p v-else-if="!e.now.value.length" class="none">No event says a partition.</p>
         <RouterLink v-for="p in e.now.value" :key="p.key" class="line bare two-rows et-p" :to="{ path: `/queues/${encodeURIComponent(p.queue)}`, query: { tab: 'messages', mpart: p.partition } }" :title="`Its messages in partition ${p.partition}`">
-          <span class="two-l"><QMid class="name" :text="p.queue" /><span class="sub"><QRing v-if="p.late" />{{ doing(p) }}</span></span>
+          <span class="two-l"><QMid class="name" :text="p.queue" /><span class="sub"><QRing v-if="p.late" /><QMid v-if="several(p)" class="mono et-at" :text="p.partition" :end="6" />{{ doing(p) }}</span></span>
           <span class="r" :class="p.waiting ? 'ink' : 'ink3'">{{ p.known ? short(p.waiting) : '–' }}</span><span class="r" :class="p.lag ? 'ink2' : 'ink3'">{{ p.lag ? span(p.lag) : '–' }}</span>
         </RouterLink>
         <p v-if="e.more.value" class="none">and {{ plural(e.more.value, 'more partition') }} its events were in</p>
@@ -201,6 +204,7 @@ const doing = (p) => {
 .et-w { display: grid; min-width: 0; }
 .et-p { grid-template-columns: minmax(0, 1fr) 56px 76px; column-gap: 8px; }
 .line.et-p { min-height: 50px; }
+.et-at { font-size: inherit; color: var(--ink2); }
 .et-gap { height: 12px; }
 @container timeline (max-width: 760px) { .line.et-r { grid-template-columns: 66px 22px minmax(0, 1fr) minmax(0, 1fr); } .et-r > .c-t, .et-api { display: none; } }
 @media (max-width: 719.98px) {

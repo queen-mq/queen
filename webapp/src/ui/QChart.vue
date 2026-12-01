@@ -136,12 +136,16 @@ const read = computed(() => {
   const time = props.live && t === last ? `now, ${clock(t)}` : stamp(t, long.value)
   return { x, rows, time }
 })
-watch(read, async (r) => { if (r) { await nextTick(); tipW.value = tip.value?.offsetWidth || 0 } })
+watch(read, async (r) => { tipW.value = 0; if (r) { await nextTick(); tipW.value = tip.value?.offsetWidth || 0 } })
 const tipStyle = computed(() => {
   const r = read.value
   if (!r) return null
+  const top = `${geo.value.y0 - 2}px`
+  // Until its width is known it waits, unseen, at the left edge. Past the right
+  // one it makes the page wider, and a phone then zooms out for a moment.
+  if (!tipW.value) return { left: 0, top, visibility: 'hidden' }
   const over = r.x + 16 + tipW.value > W.value
-  return { left: `${Math.max(0, over ? r.x - 16 - tipW.value : r.x + 16)}px`, top: `${geo.value.y0 - 2}px` }
+  return { left: `${Math.max(0, over ? r.x - 16 - tipW.value : r.x + 16)}px`, top }
 })
 
 // ---- pointing, dragging, the keys ----

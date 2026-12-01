@@ -85,7 +85,8 @@ async function readNewest() {
 }
 useAutoRefresh(readNewest)
 watch([showsMessages, () => (win.value.custom ? win.value.from : win.value.id)], readNewest, { immediate: true })
-const { shown: still, on: hold } = useHold(newest)
+const { shown: still, on: hold, sync } = useHold(newest)
+async function changed() { q.refresh(true); await readNewest(); sync() }
 const messages = computed(() => (still.value || []).slice(0, isStacked.value ? 6 : 10).map((m) => ({
   key: `m${keyOf(m.pid, m.txn)}`, row: m, at: m.at == null ? '–' : clock(m.at, true),
   says: m.word.charAt(0).toUpperCase() + m.word.slice(1), dim: m.status === 'completed',
@@ -135,11 +136,13 @@ const call = computed(() => {
       <QTabs :tabs="tabs" current="summary" label="Parts of this queue" />
 
       <QState v-if="q.error.value" title="The queue could not be read" failed :retry="() => q.refresh(true)">{{ q.error.value }}</QState>
+      <QState v-else-if="q.groupsError.value" title="Its consumer groups could not be read" failed :retry="() => q.refresh(true)">Without them nothing says whether it is all right. {{ q.groupsError.value }}</QState>
       <template v-else>
         <div v-if="q.why.value" class="qm-why">
           <div class="qm-says">
             <p class="t-body">{{ q.verdict.value.text }}</p>
-            <p v-if="q.why.value.line" class="t-sec ink2">{{ q.why.value.line }}</p>
+            <p v-if="q.why.value.line === null" class="t-sec"><QSkel w="72%" /></p>
+            <p v-else-if="q.why.value.line" class="t-sec ink2">{{ q.why.value.line }}</p>
           </div>
           <div class="qm-acts">
             <RouterLink v-if="q.why.value.kind !== 'feedDown'" class="btn second" :to="{ path: '/queues', query: { view: 'workers', queue: name } }">Its workers</RouterLink>
@@ -149,7 +152,7 @@ const call = computed(() => {
             <RouterLink v-for="s in (q.why.value.streams || []).slice(0, 2)" v-else :key="s" class="btn second" :to="{ path: '/streams', query: { name: `feed:${s}` } }">Open {{ s }}</RouterLink>
           </div>
         </div>
-        <div v-if="q.routeLines.value.length || q.holds.value.length" class="qm-route">
+        <div v-if="q.judged.value && (q.routeLines.value.length || q.holds.value.length)" class="qm-route">
           <p v-for="(line, i) in q.routeLines.value" :key="i" class="t-sec ink2" :title="line.map((p) => p.t).join('')"><QWords :parts="line" /></p>
           <p v-for="(h, i) in q.holds.value" :key="`h${i}`" class="t-sec qm-hold"><QRing /><span><QWords :parts="h.parts" /></span></p>
         </div>
@@ -227,7 +230,7 @@ const call = computed(() => {
       v-if="group" here :row="group" :also="also" :lagging="g.lagging.value" :lag-error="g.lagError.value" :can-act="frame.can('queueAdmin')"
       @close="open.close()" @act="act" @go="go"
     />
-    <MessageDetail v-else-if="pick" here :pick="pick" :row="kept?.raw || null" @close="open.close()" @copy="emit('copy', $event)" @changed="q.refresh(true)" />
+    <MessageDetail v-else-if="pick" here :pick="pick" :row="kept?.raw || null" @close="open.close()" @copy="emit('copy', $event)" @changed="changed" />
   </QBoard>
 
   <GroupAct :act="acting" :where="where" @close="acting = null" @done="acted" />

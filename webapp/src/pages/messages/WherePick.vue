@@ -71,10 +71,10 @@ function pick(o, close) {
           autocomplete="off" autocapitalize="off" spellcheck="false" @keydown.enter.prevent="text && options[0] && pick(options[0], close)"
         />
       </label>
-      <button class="mi" type="button" :aria-current="!on || undefined" @click="pick(null, close)">Every queue</button>
+      <button class="mi wp-i" type="button" :aria-current="!on || undefined" @click="pick(null, close)">Every queue</button>
       <span class="sep" aria-hidden="true" />
       <button
-        v-for="(o, i) in options" :key="`${o.kind}:${o.value}`" class="mi" :class="{ next: text && i === 0 }" type="button"
+        v-for="(o, i) in options" :key="`${o.kind}:${o.value}`" class="mi wp-i" :class="{ next: text && i === 0 }" type="button"
         :aria-current="isOn(o) || undefined" @click="pick(o, close)"
       >
         <span v-if="text && o.kind !== 'queue'" class="wp-kind">{{ o.kind }}</span>
@@ -92,5 +92,5 @@ function pick(o, close) {
 .wp .mono { font-size: var(--t-sec); }
 .wp-find { margin: 2px 2px 6px; }
 .wp-kind { flex: none; font-weight: 400; color: var(--ink3); }
-.menu .mi.next:not(:hover), .menu .mi[aria-current] { background: var(--hover); }
+.menu .wp-i.next:not(:hover), .menu .wp-i[aria-current] { background: var(--hover); }
 </style>

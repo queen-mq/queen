@@ -206,8 +206,8 @@ test('copy: the textarea round-trips the stored payload VALUE', () => {
 })
 
 test('copy: a payload that IS a JSON string stays a string', () => {
-  // The drawer's display formatter parses a double-encoded payload so it reads
-  // nicely. Doing that here would push an OBJECT where the original carried a
+  // Parsing a double-encoded payload makes it read nicely. Doing that here
+  // would push an OBJECT where the original carried a
   // STRING — a copy that is not a copy.
   const stored = '{"a":1}'
   const parsed = parsePayload(payloadToText(stored))
@@ -300,12 +300,12 @@ test('refusal: `quota_exceeded` is OVERLOADED, so the proxy keeps the wording', 
   assert.equal(describePushRefusal(coded), 'The plan on this cluster refused it')
 })
 
-test('refusal: a real 403 keeps the shell’s wording', () => {
+test('refusal: a real 403 keeps the shared wording', () => {
   const forbidden = new ApiError('forbidden', { status: 403, code: 'forbidden' })
   assert.equal(describePushRefusal(forbidden), 'Not permitted for your role on this cluster')
 })
 
-test('refusal: 429 keeps the Retry-After the shell already renders', () => {
+test('refusal: 429 keeps its Retry-After', () => {
   const limited = new ApiError('message rate limit exceeded', {
     status: 429, code: 'rate_limited', retryAfter: 12,
   })
@@ -345,10 +345,6 @@ test('copy: an undecryptable envelope is recognised, and a plain payload is not'
     assert.equal(isEncryptedEnvelope(value), false, `${JSON.stringify(value)} is not an envelope`)
   }
 })
-
-// ---------------------------------------------------------------------------
-// Where the message is written
-// ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
 // The list the operator lands on afterwards

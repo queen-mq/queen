@@ -25,7 +25,7 @@ import { useSettingsStore } from '@/stores/settingsStore'
 import { useFeedStore } from '@/stores/feedStore'
 import { tone } from './useQueuePage'
 import { perSecond } from './words'
-import { feedNeedsText, matchQueues } from './streams/feedStreams'
+import { matchQueues } from './streams/feedStreams'
 
 const PREFIX = 'streams.'
 
@@ -171,30 +171,11 @@ export function useStreamsPage() {
     return list.sort((a, b) => a.name.localeCompare(b.name) || (a.kind < b.kind ? -1 : 1))
   })
 
-  const verdict = computed(() => {
-    const rs = rows.value
-    if (!rs.length) return null
-    const needs = rs.filter((r) => r.needs)
-    if (!needs.length) {
-      // Without the list the windows are not seen, so say only what is.
-      const windows = rs.some((r) => r.kind === 'queue' && r.state) ? ', and every window closes' : ''
-      return { tone: '', text: rs.length === 1 ? `It keeps up${windows}.` : `Every stream keeps up${windows}.` }
-    }
-    const worst = needs.find((r) => r.needs === 'red') || needs[0]
-    const names = needs.slice(0, 2).map((r) => r.name)
-    let one
-    if (worst.kind === 'feed') one = feedNeedsText(worst)
-    else one = worst.overdue ? `has ${worst.overdue} window${worst.overdue === 1 ? '' : 's'} past their end that never closed.` : 'is behind.'
-    return {
-      tone: worst.needs,
-      names,
-      text: needs.length === 1 ? one : `${needs.length > 2 ? `and ${needs.length - 2} more ` : ''}need you.`,
-    }
-  })
-
   return {
-    rows, verdict, absent, off, refused, error, loading, refresh,
+    rows, absent, off, refused, error, loading, refresh,
     feedError: fs.error,
+    feedRead: computed(() => fs.lastFetched.value > 0),
+    listed: computed(() => data.value != null),
     feedExact: computed(() => fs.exact.value !== false),
     overdueAfterMs: computed(() => data.value?.overdue_after_ms ?? 300_000),
   }

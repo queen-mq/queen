@@ -27,7 +27,6 @@ export function useApi(fetchFn, options = {}) {
   const data = ref(null)
   const loading = ref(false)
   const error = ref(null)
-  const lastUpdated = ref(null)
 
   let controller = null
 
@@ -51,7 +50,6 @@ export function useApi(fetchFn, options = {}) {
       // Discard anything that belongs to a cluster we are no longer on.
       if (signal.aborted || epochAtStart !== currentEpoch()) return data.value
       data.value = response.data
-      lastUpdated.value = new Date()
       if (onSuccess) onSuccess(response.data)
       return response.data
     } catch (err) {
@@ -70,7 +68,6 @@ export function useApi(fetchFn, options = {}) {
   const stopClusterWatch = onClusterChange(() => {
     abort()
     data.value = null
-    lastUpdated.value = null
     error.value = null
   })
 
@@ -85,10 +82,8 @@ export function useApi(fetchFn, options = {}) {
     data,
     loading,
     error,
-    lastUpdated,
     /** True once a load failed and nothing newer succeeded. */
     failed: computed(() => error.value !== null),
-    execute,
     refresh,
     abort,
   }

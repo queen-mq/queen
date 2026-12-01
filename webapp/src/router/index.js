@@ -151,8 +151,8 @@ router.beforeEach(async (to, from) => {
 
 router.afterEach((to) => { document.title = `${to.params.queueName || to.meta.title || 'Console'} · QueenMQ` })
 
-// A new version was deployed while this tab was open: the old pages' files
-// are gone from the server. Load the new console where you were going.
+// A new version was deployed while this tab was open: the files of its pages
+// are gone from the server. Load the new version where you were going.
 router.onError((error, to) => {
   if (!/dynamically imported module|Importing a module script failed|error loading dynamically/i.test(error?.message || '')) return
   const key = 'queen.reloaded'

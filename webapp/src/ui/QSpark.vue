@@ -25,7 +25,7 @@ const last = computed(() => {
 
 <template>
   <span class="spark" :role="label ? 'img' : undefined" :aria-label="label || undefined" :aria-hidden="label ? undefined : 'true'">
-    <svg class="plot" :viewBox="`0 0 ${W} ${height}`" preserveAspectRatio="none" :style="{ height: `${height}px` }"><path v-if="d" :d="d" /></svg>
+    <svg class="plot" aria-hidden="true" :viewBox="`0 0 ${W} ${height}`" preserveAspectRatio="none" :style="{ height: `${height}px` }"><path v-if="d" :d="d" /></svg>
     <i v-if="last !== null" class="spark-now" :style="{ top: `${last}%` }" />
   </span>
 </template>

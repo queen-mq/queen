@@ -1,6 +1,6 @@
 // The Workload page's models, from what the broker answers. Pure: no Vue, no
-// '@/', so test/workload-page.test.js holds them against payloads shaped like
-// stage's answers of 2026-10-31.
+// '@/', so test/workload-page.test.js holds them against payloads shaped like a
+// real cluster's answers.
 //
 //   GET /api/v1/analytics/workload   the window, by namespace, task or queue;
 //                                    a pick is groupBy=queue with the
@@ -9,8 +9,7 @@
 //                                    groups and never says how far behind
 //   GET /api/v1/resources/queues     queue -> namespace and task
 //
-// The rules are the old page's (composables/useWorkload.js enrichRows and
-// findings): the same lines and floors, said in the console's words. A
+// The lines and floors are the first console's, said in this one's words. A
 // reading nobody gave is '–', never a 0.
 
 import { comparisonRange, fetchedOf, windowDeltas } from '../../composables/useWorkload.js'
@@ -45,7 +44,7 @@ export function pct(share) {
   return `${Math.round(p)}%`
 }
 
-/** 1024-based, as the band's cluster chip says it: "176 MB", "1.1 GB", "240 B". */
+/** 1024-based, as everywhere in the console: "176 MB", "1.1 GB", "240 B". */
 export function bytes(b) {
   const v0 = num(b)
   if (v0 === null) return '–'
@@ -339,8 +338,8 @@ function some(names, max = 4) {
 }
 
 /**
- * What needs you in the rows, and what is worth a look. The old page's rules
- * (useWorkload findings), with the console's colour policy:
+ * What needs you in the rows, and what is worth a look, by the first
+ * console's rules and this one's colours:
  *   no reader     messages no consumer group reads (amber, as useAttention says it)
  *   behind        a group past its queue's lag lines (amber, red)
  *   failing       acks failing as a share, past a floor (ackToneOf: amber, red)

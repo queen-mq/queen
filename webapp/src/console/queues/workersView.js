@@ -4,7 +4,7 @@
 // (PHP or Rust engine) with QUEEN_SUPERVISOR_REMOTE_STATUS=true, and an SDK
 // consumer whose consume has supervision on. Every instance writes its own
 // slot, <group>/<instance>/head plus chunks, in the queen-supervisor namespace,
-// at each heartbeat and with a TTL. The old Supervisors page's composables read
+// at each heartbeat and with a TTL. Other modules read
 // and judge those reports (supervisorStatus, supervisorGroups, supervisorsSide);
 // this file turns their answer into the view's rows and words:
 //   - one row per pool (a pool name, the queue it reads, and for an SDK
@@ -53,7 +53,7 @@ const ENGINES = { php: 'PHP', rust: 'Rust', js: 'JS', go: 'Go', python: 'Python'
 export const engineName = (e) => (e ? ENGINES[e] || String(e).toUpperCase() : '')
 const MODELS = { 'async-tasks': 'async tasks', goroutines: 'goroutines', threads: 'threads', cooperative: 'cooperative tasks' }
 
-// The old page's labels (supervisorStatus, consumerStatus), in the console's words.
+// The labels of supervisorStatus and consumerStatus, in the console's words.
 const WORDS = {
   'At desired capacity': 'At target',
   'Consumers running': 'At target',

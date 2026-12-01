@@ -14,9 +14,8 @@
 //       / ephemeral_*                           answer right now
 //   anything else                               TRANSIENT
 //
-// The first three are states to RENDER — one quiet card, no poll, no toast
-// storm. The fourth keeps the last-good rows and lets the global surface carry
-// the failure, exactly as views/Ephemeral.vue does for its own family.
+// The first three are states to RENDER — one quiet card, no poll, no notice.
+// The fourth keeps the last-good rows and says that the last read failed.
 //
 // WHERE THE CODE LIVES IS NOT ONE PLACE — the proxy names it in `code`, the
 // broker's own handlers put it in `error` — and api/errors.js `refusalCode`

@@ -2,7 +2,7 @@
 // This queue's timers, the next to fire first: each fires as a message of it.
 // One opens beside the list, with the message it carries.
 import { computed, ref } from 'vue'
-import { fires } from '@/console/state/stateViews'
+import { fires, offWords } from '@/console/state/stateViews'
 import { TIMERS } from '@/console/useQueuePage'
 import { nowMs } from '@/console/useWindow'
 import { useFrame } from '@/frame/useFrame'
@@ -30,6 +30,9 @@ const frame = useFrame()
 const where = computed(() => frame.cluster.value.name)
 const rows = computed(() => props.q.timers.value?.rows || [])
 const more = computed(() => !!props.q.timers.value?.more)
+// Paused is for now: what was read before stays.
+const paused = computed(() => props.q.timersOff.value === 'paused')
+const off = computed(() => (props.q.timersOff.value && !(paused.value && props.q.timers.value) ? offWords('timers', props.q.timersOff.value) : null))
 
 // Its key is not in the address: a key can say whose it is.
 const open = useOpen({ local: 'timer' }, () => rows.value.map((t) => t.key))
@@ -45,8 +48,7 @@ function done({ timer, cancelled }) {
   <QBoard shape="list">
     <section class="card b-main qt-card" :aria-label="`Timers of ${name}`">
       <QTabs :tabs="tabs" current="scheduled" label="Parts of this queue" />
-      <QState v-if="q.timersOff.value === 'gated'" title="This cluster’s plan has no timers" />
-      <QState v-else-if="q.timersOff.value" title="This broker has no timers">It is older than the release that brought them, or the proxy in front of it does not pass them.</QState>
+      <QState v-if="off" :title="off.title" :retry="q.timersOff.value === 'gated' ? null : q.retryTimers">{{ off.text }}</QState>
       <QState v-else-if="q.timersError.value && !q.timers.value" title="Its timers could not be read" failed :retry="q.readTimers">{{ q.timersError.value }}</QState>
       <div v-else-if="!q.timers.value" class="list-s" aria-busy="true">
         <p v-if="!isPhone" class="lab top qt"><span>Fires</span><span>Timer</span><span class="c-part">Partition</span><span class="r">Tries</span></p>

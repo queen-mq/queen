@@ -138,7 +138,7 @@ async function save() {
 </template>
 
 <style>
-.rt-list { width: 100%; max-height: 208px; padding: 4px 14px; border-radius: var(--inner); background: var(--ctl2); overflow: hidden auto; }
+.rt-list { position: relative; width: 100%; max-height: 208px; padding: 4px 14px; border-radius: var(--inner); background: var(--ctl2); overflow: hidden auto; }
 .rt-list .check { padding: 8px 0; align-items: center; }
 .rt-list .check input { margin: 0; }
 .rt-list .check + .check { border-top: 1px solid var(--line); }

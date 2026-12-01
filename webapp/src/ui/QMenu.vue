@@ -142,6 +142,10 @@ function keys(e) {
 
 <style>
 .menu-root { display: contents; }
+/* The level is the layer's, not only the menu's. While the layer fades it is a
+   group of its own, and a level inside it counts for nothing outside: the
+   sidebar was drawn over the menu until the fade ended. */
+.menu-layer { position: relative; z-index: 60; }
 .menu { position: fixed; z-index: 60; padding: 5px; border-radius: var(--radius); background: var(--tip); box-shadow: var(--float); overflow: hidden auto; outline: none; color: var(--ink); text-align: left; white-space: normal; }
 .menu .mi {
   display: flex; align-items: center; gap: 12px; width: 100%; min-height: 36px; padding: 6px 12px; border-radius: var(--inner);
@@ -158,7 +162,7 @@ function keys(e) {
 .menu .field { background: var(--ctl2); }
 
 /* on a phone: a sheet, with room for a thumb */
-.menu-layer.sheet { position: fixed; inset: 0; z-index: 60; }
+.menu-layer.sheet { position: fixed; inset: 0; }
 .menu-scrim { position: absolute; inset: 0; background: var(--scrim); }
 .menu-layer.sheet .menu {
   position: absolute; inset: auto 0 0; width: auto; max-height: 85dvh; padding: 6px 10px calc(14px + env(safe-area-inset-bottom));

@@ -65,6 +65,17 @@ export function listedCauses(groups = [], { find = '', show = 'all', now = Date.
   })
 }
 
+/**
+ * The causes a replay can take something of, to pick one. One that stopped
+ * goes first, the newest of them first: what broke may be fixed by now. One
+ * that is still arriving would only fail again.
+ */
+export function replayChoices(groups = [], { now = Date.now() } = {}) {
+  const arriving = (g) => (isLive(g, now) ? 1 : 0)
+  return groups.filter((g) => !g.gone && !g.dropped && !g.unknown && plan(g).length)
+    .sort((a, b) => arriving(a) - arriving(b) || (b.newest ?? 0) - (a.newest ?? 0) || a.key.localeCompare(b.key))
+}
+
 export const MINUTES = 60
 
 /**

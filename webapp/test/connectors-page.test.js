@@ -102,7 +102,7 @@ test('a phase the console does not know is said as the broker wrote it; no statu
   assert.equal(rowOf({ ...sink, status: undefined }, NOW).tone, 'amber')
 })
 
-test('the drawer: facts, then the work, by kind', () => {
+test('a detail: facts, then the work, by kind', () => {
   const d = detailOf(source(), NOW)
   assert.deepEqual(d.facts.map((f) => f.k), ['Kind', 'State', 'Runs on', 'Database', 'Login', 'TLS'])
   assert.equal(d.facts.find((f) => f.k === 'Login').v, 'postgres, no password')

@@ -185,7 +185,6 @@ export function useAlertLines(where) {
   }
   function keep(queue, key) { forget(queue, key) }
 
-  const typedAnything = computed(() => Object.keys(draft.tenant).length > 0 || Object.keys(draft.queues).length > 0)
   const count = computed(() => r.value.rows.length)
   const bad = computed(() => r.value.bad)
   const note = computed(() => {
@@ -287,7 +286,7 @@ export function useAlertLines(where) {
     doc, state, verdict, error, draft, canEdit, read,
     groups, blocks, queueChoices,
     setTenant, setQueue, tidy, remove, keep, discard,
-    typedAnything, count, bad, note,
+    count, bad, note,
     adding, addCheck, addOptions, openAdd, confirmAdd,
     asking, busy, put, body, diff, moves, saveError, openSave, save, raw, rows: computed(() => r.value.rows),
     queueNames: computed(() => r.value.queues.map((q) => q.name)),

@@ -3,7 +3,7 @@
 // `w` is a column's width on a wide card and `n` on a narrow one, where a
 // column without it goes. The first is the row's name. `level` is a share,
 // drawn as a level with its number; `left` is words, not a number.
-// Pure: test/grid.test.js.
+// Pure: test/ui-lists.test.js.
 
 /** A column: its widths in px, the same on both cards unless told. */
 export const col = (key, label, w, n = w, more = {}) => ({ key, label, title: '', w: `${w}px`, n: n ? `${n}px` : null, ...more })

@@ -1,41 +1,12 @@
-// The Overview page (views/Dashboard.vue) and its nine views, picked in its
-// sub sidebar and kept in the address as ?view= (OVERVIEW_VIEWS):
-//
-//   Summary (no ?view=), Issues        the answer, and everything that needs you
-//   Cell                               the cell compact: its verdict, its issues
-//                                      and each node now (System has the rest);
-//                                      a live operator's only
-//   Throughput, Backlog, Consumer      the tenant's queues, one namespace or
-//   groups, Dead letters               all of them
-//
-// Everything here is a pure function over the payloads the page already
-// reads. No Vue, no '@/': test/overview-views.test.js pins it.
+// The traffic of several queues as one, by time bucket: what the Traffic
+// charts draw (console/trafficCharts.js). Pure: no Vue, no '@/' imports
+// (test/overview-views.test.js).
 
 const num = (v) => {
   if (v === null || v === undefined || v === '') return null
   const x = Number(v)
   return Number.isFinite(x) ? x : null
 }
-
-// ---------------------------------------------------------------------------
-// The views
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// The verdict: the Overview's title, its mark and its word
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// The sub sidebar: the nine views under their groups, a fixed list
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// Numbers in words
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// Queues: one namespace, or all of them
-// ---------------------------------------------------------------------------
 
 /**
  * queue-ops `series` (one row per queue and bucket) → one row per bucket,
@@ -91,18 +62,3 @@ export function rollupQueueOps(series, names = null) {
   for (const b of rows) b.avgLagMs = b.lagPops > 0 ? b.lagWeighted / b.lagPops : null
   return rows
 }
-
-// ---------------------------------------------------------------------------
-// Server: the cell's nodes
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// Server: per-node charts over time, from GET /api/v1/analytics/system-metrics
-// (`replicas[].timeSeries[].metrics`, every leaf `{avg, min, max, last}`), as
-// the System page draws its "Per server" view.
-//
-// Replicas do not share a bucket grid: one may start later, restart or miss a
-// tick. The timeline is the UNION of every replica's timestamps, and each line
-// is read BY timestamp, so a shorter series is a gap in its line rather than a
-// shift onto another replica's clock.
-// ---------------------------------------------------------------------------

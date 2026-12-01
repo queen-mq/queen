@@ -1,6 +1,6 @@
-// The Overview's broker strip: the machine under each node of the cell and the
-// replicated log across them, from the read System's Raft source already makes
-// — GET /api/v1/raft/members, whose members carry `host`
+// The machine under each node of the cell and the replicated log across them
+// (Cluster, the sidebar's tiles), from the read useRaftCluster also uses:
+// GET /api/v1/raft/members, whose members carry `host`
 // (server/src/rsm/facade/real/phase2/admin.rs host_json):
 //
 //   cpuPct, cpuWindowSeconds  the process's CPU over the metrics collector's
@@ -21,9 +21,8 @@
 // the connections open now on each listener (broker, proxy).
 //
 // A member nobody could reach, or a broker older than `host`, has none of it:
-// its readings are null, which the strip says as "—", never as idle. A measure
-// is summed up by its fullest node, the one that runs out first; the meters
-// show every node. Pure, like useRaftCluster: test/broker-status.test.js.
+// its readings are null, which the console says as "–", never as idle. A
+// measure is summed up by its fullest node, the one that runs out first. Pure, like useRaftCluster: test/broker-status.test.js.
 
 import { clusterAlert, clusterView } from './useRaftCluster.js'
 import {
@@ -151,8 +150,8 @@ export function perSecond(v) {
 const byNodeId = (a, b) => (num(a?.nodeId) ?? Infinity) - (num(b?.nodeId) ?? Infinity)
 
 /**
- * GET /api/v1/raft/members → the strip's model, or null when the payload is
- * not one. Nodes are in node-id order, like System's members table.
+ * GET /api/v1/raft/members → the nodes as they are now, or null when the
+ * payload is not one. Nodes are in node-id order, as on the Cluster page.
  */
 export function brokerStatus(payload) {
   const view = clusterView(payload)
@@ -219,7 +218,7 @@ const commitsTitle = (w) =>
   (w.perCommit ? `, ${perSecond(w.perCommit)} commands each` : '') +
   '. One entry is one atomic commit of a batch of commands; every node sees the same.'
 
-/** The band chip's commits a second, or null when no node says it yet. */
+/** The cluster's commits a second, or null when no node says it yet. */
 export function workChip(work) {
   if (!work || work.commits === null) return null
   return { id: 'commits', label: 'Commits', value: `${perSecond(work.commits)}/s`, tone: '', title: `Commits: ${commitsTitle(work)}` }

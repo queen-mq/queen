@@ -63,5 +63,5 @@ const save = computed(() => (props.a.count ? `Save ${plural(props.a.count, 'chan
 .dlg-b > p.sh-move { margin-top: 12px; }
 .sh-doc { margin-top: 12px; }
 .sh-doc summary { cursor: pointer; }
-.sh-doc .code { margin-top: 8px; max-height: 30vh; overflow: auto; }
+.sh-doc .code { position: relative; margin-top: 8px; max-height: 30vh; overflow: auto; }
 </style>

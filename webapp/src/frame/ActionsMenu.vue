@@ -1,6 +1,6 @@
 <script setup>
-// Actions: what you can make. A choice goes to the page where it is done, and
-// opens it there. Only what your role allows; with nothing, no button.
+// Actions: what you can do from anywhere. A choice goes to the page where it is
+// done, and opens it there. Only what your role allows; with nothing, no button.
 import { computed, ref } from 'vue'
 import QIcon from '@/ui/QIcon.vue'
 import QMenu from '@/ui/QMenu.vue'
@@ -16,7 +16,7 @@ const list = computed(() => ACTIONS.filter((a) => a.can.some((c) => frame.can(c)
 </script>
 
 <template>
-  <QMenu v-if="list.length" v-model:open="open" :side="tile ? 'right-end' : 'bottom-start'" :width="244" label="Actions">
+  <QMenu v-if="list.length" v-model:open="open" :side="tile ? 'right-end' : 'bottom-start'" :width="268" label="Actions">
     <template #trigger="{ toggle, attrs }">
       <button v-if="tile" class="tile" type="button" v-bind="attrs" @click="toggle"><QIcon name="plus" /><span class="nm">Actions</span></button>
       <button v-else class="acts" type="button" v-bind="attrs" @click="toggle">

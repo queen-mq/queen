@@ -145,8 +145,8 @@ function act(kind, extra = {}) { menu.value = false; emit('act', { kind, row: r.
     <p v-if="left > 0" class="gd-more"><button class="link" type="button" @click="all = true">{{ whole(left) }} more <QIcon name="right" sm /></button></p>
 
     <template v-if="canAct" #foot>
-      <button class="btn second" type="button" :disabled="!(r.waiting > 0)" @click="act('skip')">Skip what waits…</button>
-      <button class="btn second" type="button" @click="act('seek')">Seek to a time…</button>
+      <button class="btn second gd-b" type="button" :disabled="!(r.waiting > 0)" @click="act('skip')">Skip what waits…</button>
+      <button class="btn second gd-b" type="button" @click="act('seek')">Seek to a time…</button>
       <span class="grow" />
       <QMenu v-model:open="menu" side="top-end" :width="240" label="More for this group">
         <template #trigger="{ toggle, attrs }"><button class="iconbtn" type="button" v-bind="attrs" aria-label="More for this group" title="More" @click="toggle"><QIcon name="more" /></button></template>
@@ -175,6 +175,6 @@ function act(kind, extra = {}) { menu.value = false; emit('act', { kind, row: r.
   .line.gd > .gd-seek { position: absolute; right: 0; top: 0; bottom: 0; display: flex; align-items: center; padding-left: 14px; opacity: 0; background: var(--card); }
   .line.gd:is(:hover, :focus-within) > .gd-seek { opacity: 1; }
   .line.gd:is(:hover, :focus-within):has(.gd-seek .link) > .gd-old { visibility: hidden; }
-  .detail .detail-f .btn { padding: 0 9px; }
+  .detail .gd-b { padding: 0 9px; }
 }
 </style>

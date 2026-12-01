@@ -34,7 +34,6 @@ const nsAsked = computed(() => (view.value === 'keys' && typeof query.value.ns =
 const s = useStatePage({ view, nsAsked })
 const to = (v, ns = '') => ({ path: '/state', query: v === 'keys' ? (ns ? { ns } : {}) : { view: v } })
 
-const kvOff = computed(() => s.kvVerdict.value === 'absent' || s.kvVerdict.value === 'gated')
 const tabs = computed(() => {
   const l = s.lockSum.value
   const t = s.timerSum.value
@@ -51,12 +50,13 @@ const tabs = computed(() => {
 // where it is; the header only says that there is one.
 const answer = computed(() => {
   if (view.value === 'timers') {
+    if (s.timersOff.value === 'paused') return { text: 'Timers are paused' }
     const rows = s.timerList.value?.rows
-    if (!rows) return s.timersVerdict.value || s.sweepError.value ? false : null
+    if (!rows) return s.timersOff.value || s.sweepError.value ? false : null
     const bad = rows.filter((t) => t.lastError).length
     return bad ? { text: bad === 1 ? 'One timer fails to fire' : `${whole(bad)} timers fail to fire`, needs: true } : { text: rows.length ? 'They fire on time' : 'None waiting' }
   }
-  if (kvOff.value) return false
+  if (s.kvOff.value) return s.kvOff.value === 'paused' ? { text: 'KV is paused' } : false
   if (view.value === 'locks') {
     const l = s.lockSum.value
     if (!l) return s.locksError.value ? false : null
@@ -65,7 +65,7 @@ const answer = computed(() => {
     const oldest = Math.min(...rows.map((r) => r.sinceMs ?? Infinity))
     return { text: Number.isFinite(oldest) ? `Held for up to ${span((nowMs.value - oldest) / 1000)}` : 'Held now' }
   }
-  if (s.keysError.value && !s.keysPage.value) return false
+  if ((s.keysError.value || (s.nsError.value && !s.ns.value)) && !s.keysPage.value) return false
   if (!s.keysPage.value) return s.nsData.value && !s.nsData.value.length ? { text: 'Nothing kept yet' } : null
   const f = flagLine(keyRows(s.keysPage.value))
   return f?.tone ? { text: f.badge, needs: true, title: f.text } : { text: 'Nothing needs you' }
@@ -73,12 +73,12 @@ const answer = computed(() => {
 const facts = computed(() => {
   const t = s.kvTotals.value
   // Their size comes with the queues, after the namespaces.
-  if (!t || (!t.unavailable && t.bytes == null && !qs.lastFetched.value)) return [{ value: null, label: 'in keys' }]
+  if (!t || (!t.unavailable && t.bytes == null && !qs.lastFetched.value)) return qs.error.value ? [] : [{ value: null, label: 'in keys' }]
   return t.bytes ? [{ value: bytes(t.bytes), label: 'in keys' }] : []
 })
 
 // ---- put a key (also ?do=put, from the Actions menu) ----
-const canPut = computed(() => s.canWrite.value && !kvOff.value)
+const canPut = computed(() => s.canWrite.value && !s.kvOff.value)
 const putting = ref(false)
 watch(() => route.query.do, (what) => {
   if (what !== 'put') return

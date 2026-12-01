@@ -14,6 +14,7 @@ import { useRouteState } from '@/composables/useRouteState'
 import { onClusterChange } from '@/stores/identity'
 import { useQueuesStore } from '@/stores/queuesStore'
 import { useGroupsStore } from '@/stores/groupsStore'
+import { useJudged } from '@/stores/judged'
 import { useQueueOpsStore } from '@/stores/queueOpsStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { useEphemeralStore } from '@/stores/ephemeralStore'
@@ -65,8 +66,8 @@ export function useQueuesPage() {
   refresh()
 
   const loaded = computed(() => qs.lastFetched.value > 0 || qs.queues.value.length > 0)
-  // What needs you is known once the groups are read and the hour was asked for.
-  const judged = computed(() => loaded.value && gs.groups.value != null && os.lastFetched.value > 0)
+  const known = useJudged().judged
+  const judged = computed(() => loaded.value && known.value)
   const rows = computed(() => queueRows({
     queues: qs.queues.value, groups: gs.groups.value, ops: os.ops.value, series: os.series.value, linesFor,
   }))

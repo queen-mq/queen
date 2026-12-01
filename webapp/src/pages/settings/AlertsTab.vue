@@ -12,6 +12,7 @@ import { when } from '@/console/useSettingsPage'
 import { useFrame } from '@/frame/useFrame'
 import { isPhone } from '@/frame/useLayout'
 import { useGroupsStore } from '@/stores/groupsStore'
+import { useJudged } from '@/stores/judged'
 import { useQueueOpsStore } from '@/stores/queueOpsStore'
 import { useQueuesStore } from '@/stores/queuesStore'
 import QApi from '@/ui/QApi.vue'
@@ -71,10 +72,16 @@ const saved = computed(() => {
 const enter = (e) => { e.target.blur(); props.a.openSave() }
 
 // ---- what they catch now, and what the changes would do ----
+const { judged } = useJudged()
 const caught = computed(() => caughtNow({
-  queues: qs.lastFetched.value ? qs.queues.value : null, groups: gs.groups.value, ops: os.ops.value,
+  queues: judged.value && qs.lastFetched.value ? qs.queues.value : null, groups: gs.groups.value, ops: os.ops.value,
   raw: props.a.raw, cell: frame.cell.value.issues,
 }))
+const unread = computed(() => {
+  if (caught.value) return ''
+  if (qs.error.value && !qs.lastFetched.value) return 'The queues could not be read.'
+  return gs.error.value && !gs.groups.value ? 'The consumer groups could not be read.' : ''
+})
 const { shown: caughtRows, on: hold } = useHold(caught)
 const count = computed(() => caught.value?.length ?? null)
 
@@ -138,7 +145,8 @@ const YES_NO = [{ value: true, label: 'Yes' }, { value: false, label: 'No' }]
     <div class="b-side even">
       <section class="card" aria-labelledby="al-now">
         <div class="card-h"><QIcon name="needs" /><h2 id="al-now" class="t-title">What they catch now</h2><span v-if="count" class="count">{{ whole(count) }}</span></div>
-        <div v-if="!caught" class="list-s" aria-busy="true"><QSkelRows :rows="4" line="al-c" bare :cols="['64%', { r: 72 }]" /></div>
+        <p v-if="unread" class="none" role="alert">{{ unread }}</p>
+        <div v-else-if="!caught" class="list-s" aria-busy="true"><QSkelRows :rows="4" line="al-c" bare :cols="['64%', { r: 72 }]" /></div>
         <p v-else-if="!count" class="none">Nothing: no queue and no node is past a line.</p>
         <div v-else class="list-s scroll" tabindex="-1" v-bind="hold">
           <RouterLink v-for="c in caughtRows || []" :key="c.key" class="line bare two-rows al-c" :to="c.to">
@@ -220,7 +228,8 @@ const YES_NO = [{ value: true, label: 'Yes' }, { value: false, label: 'No' }]
 .al-q > .seg + .iconbtn { display: none; }
 .al-q > .link { justify-self: end; }
 .al-q:has(> .link) { grid-template-columns: minmax(0, 1fr) 84px 40px; }
-.al-q.on::before { background: var(--tile-on); }
+.al-q.on { --ink3: var(--ink2); }
+.al-q.on::before { background: var(--row-on); }
 .al-q.gone .mono { color: var(--ink3); text-decoration: line-through; }
 .al-ql:hover { text-decoration: underline; text-underline-offset: 3px; }
 .al-add { margin-bottom: 16px; }
@@ -230,5 +239,5 @@ const YES_NO = [{ value: true, label: 'Yes' }, { value: false, label: 'No' }]
   .al > .al-k { display: none; }
   .al-api { display: none; }
 }
-@media (max-width: 1179.98px) { .al-q { grid-template-columns: minmax(0, 1fr) 112px 36px; } .al-q > .iconbtn { width: 36px; height: 36px; } .line .sub .ell { white-space: normal; } .line.al { padding: 8px 0; } }
+@media (max-width: 1179.98px) { .al-q { grid-template-columns: minmax(0, 1fr) 112px 36px; } .al-q > .iconbtn { width: 36px; height: 36px; } .al .sub .ell, .al-c .sub .ell, .al-q .sub .ell { white-space: normal; } .line:is(.al-c, .al-q) { padding: 6px 0; } .line.al { padding: 8px 0; } }
 </style>

@@ -10,7 +10,7 @@ export function provideOverlayRoot(el) { provide(ROOT, el) }
 export function useOverlayRoot() { return inject(ROOT, null) || shallowRef('body') }
 
 // ---- Escape: one thing at a time ----
-const stack = []
+const stack = []   // [{ close, modal }], the last one on top
 function onKey(e) {
   if (e.key !== 'Escape' || e.defaultPrevented || !stack.length) return
   // A field that holds words, or a chart with a span picked, has its own use for it.
@@ -18,11 +18,16 @@ function onKey(e) {
   const top = stack[stack.length - 1]
   e.preventDefault()
   e.stopPropagation()
-  top()
+  top.close()
 }
-/** While `open` is true, Escape calls `close` (if nothing was opened after it). */
-export function useEscape(open, close) {
-  const entry = () => close()
+/**
+ * While `open` is true, Escape calls `close` (if nothing was opened after it).
+ * `modal`: a dialog. It has to be here too: what is under it would close in its
+ * place. `under`: a part of the page, which goes below an open dialog even
+ * when it opens after it.
+ */
+export function useEscape(open, close, { modal = false, under = false } = {}) {
+  const entry = { close: () => close(), modal }
   const off = () => {
     const i = stack.indexOf(entry)
     if (i >= 0) stack.splice(i, 1)
@@ -31,7 +36,8 @@ export function useEscape(open, close) {
   watch(open, (on) => {
     off()
     if (!on) return
-    stack.push(entry)
+    const over = under ? stack.findIndex((x) => x.modal) : -1
+    stack.splice(over < 0 ? stack.length : over, 0, entry)
     document.addEventListener('keydown', onKey, true)
   }, { immediate: true })
   onBeforeUnmount(off)

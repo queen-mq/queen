@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
-import { ApiError, describeApiError } from '../src/api/errors.js'
+import { ApiError, describeApiError, failureNotices } from '../src/api/errors.js'
 import { createApiClient } from '../src/api/httpClient.js'
 
 const jsonResponse = (body, init = {}) => new Response(JSON.stringify(body), {
@@ -299,7 +299,7 @@ test('a 403 is worded by its CODE, and only a real one blames the role', async (
 
 test('a 503 that names a gated family is the family, not a broken cell', async () => {
   // The pages with a quiet card for it never reach `describeApiError`; the ones
-  // that report inline (views/Ephemeral.vue's banner) would otherwise say
+  // that report inline would otherwise say
   // "Server error (HTTP 503)" about a cell whose durable queues are healthy.
   const paused = await refusal({ error: 'kv_disabled', reason: 'switch' }, 503)
   assert.equal(describeApiError(paused), 'Not being served on this cell right now')
@@ -357,4 +357,21 @@ test('a caller that renders the gated verdicts itself gets no toast on top', asy
   body = { code: 'feature_gated', error: 'not in your plan' }
   await assert.rejects(ask(), (err) => err.status === 403)
   assert.equal(failures, 3)
+})
+
+test('calls that fail together for one reason are one notice, which names the first two', () => {
+  const failed = (path, status = 500) => new ApiError('Internal Server Error', { status, path })
+  assert.deepEqual(failureNotices([]), [])
+  const [one] = failureNotices([failed('/api/v1/a')])
+  assert.deepEqual([one.title, one.detail], ['/api/v1/a failed', 'Server error (HTTP 500)'])
+  assert.deepEqual(failureNotices([failed('/api/v1/a'), failed('/api/v1/a')]).map((n) => n.title), ['/api/v1/a failed'], 'the same call twice is one')
+  const [five] = failureNotices(['a', 'b', 'c', 'd', 'e'].map((x) => failed(x)))
+  assert.deepEqual([five.title, five.detail], ['5 requests failed', 'Server error (HTTP 500): a, b and 3 more'])
+  assert.equal(failureNotices([failed('a'), failed('b')])[0].detail, 'Server error (HTTP 500): a, b')
+  // Another reason is another notice, and one with no path still shows.
+  assert.deepEqual(failureNotices([failed('a'), failed('b', 502)]).map((n) => n.title), ['a failed', 'b failed'])
+  assert.deepEqual(failureNotices([failed(null)]).map((n) => n.title), ['Request failed'])
+  // The keys tell apart what may be shown again.
+  const keys = [...failureNotices([failed('a')]), ...failureNotices([failed('b')]), ...failureNotices([failed('a'), failed('b')])].map((n) => n.key)
+  assert.equal(new Set(keys).size, 3)
 })

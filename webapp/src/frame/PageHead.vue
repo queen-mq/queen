@@ -45,10 +45,10 @@ async function fit() {
     const el = head.value
     const h1 = el?.querySelector('h1')
     if (!h1 || isPhone.value) break
-    // Its last part stops where its padding starts (the buttons, 4 px from the edge).
+    // Its last part stops where its padding starts (a button that is only an icon, a little after).
     const cut = () => {
       const last = el.lastElementChild
-      const inset = last.classList.contains('hacts') ? 4 : parseFloat(getComputedStyle(el).paddingRight)
+      const inset = parseFloat(getComputedStyle(el).paddingRight) + (last.classList.contains('hacts') ? parseFloat(getComputedStyle(last).marginRight) : 0)
       const words = h1.querySelector('.mid-a') || h1
       return words.scrollWidth > words.clientWidth + 1 || last.getBoundingClientRect().right > el.getBoundingClientRect().right - inset + 1
     }
@@ -97,46 +97,48 @@ const shownFacts = computed(() => props.facts.slice(0, props.facts.length - drop
 </template>
 
 <style>
-.phead { position: sticky; top: 0; z-index: 9; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--gap); padding: var(--m) 0 var(--gap); background: var(--bg); }
+.phead { position: sticky; top: 0; z-index: 9; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--gap); padding-bottom: var(--gap); background: var(--bg); }
 .phead > .card { height: var(--head); flex-direction: row; align-items: center; }
 .hname { grid-column: span 2; gap: 12px; padding: 0 var(--pad); }
 .hname > .hico { color: var(--ink3); }
 .hname h1 { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.hname h1.t-head { flex: none; }
+/* Futura sits a pixel lower in its line than the rest: up, its baseline is theirs, and the word's */
+.hname h1.t-head { flex: none; position: relative; top: -1px; }
 .hname .up { flex: none; border-radius: 4px; font-size: var(--t-sec); color: var(--ink3); white-space: nowrap; }
 .hname .up:hover { color: var(--ink); }
 .hname .up:focus-visible, .fact:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--ink3); border-radius: 4px; }
 .hname.tight .up { display: none; }
 .hname.tight > .hico { display: none; }
-.hname.tight h1.t-page { font-size: 18px; }
-.ans { flex: none; display: inline-flex; align-items: center; gap: 9px; margin: -6px -8px -6px 0; padding: 6px 8px; border-radius: var(--inner); font: 500 var(--t-title)/1.25 var(--display); color: var(--ink); white-space: nowrap; }
-.ans .ring { transform: translateY(1px); }
+.hname.tight h1.t-page { font-size: var(--t-sec); }
+.ans { flex: none; display: inline-flex; align-items: center; gap: 9px; margin: -6px -8px -6px 0; padding: 6px 8px; border-radius: var(--inner); font: 500 var(--t-sec)/1.5 var(--text); color: var(--ink); white-space: nowrap; }
 a.ans:hover, button.ans:hover { background: var(--hover); }
 a.ans:focus-visible, button.ans:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ink3); }
 .facts { flex: none; display: flex; align-items: center; gap: 24px; font-size: var(--t-sec); color: var(--ink3); white-space: nowrap; }
 .facts b { font-weight: 500; color: var(--ink); font-variant-numeric: tabular-nums; }
 a.fact:hover { color: var(--ink); }
-/* a 32 px button, 4 px inside the block: 8 px corners in its 12 px ones */
-.hacts { flex: none; display: flex; align-items: center; gap: 4px; margin-right: calc(4px - var(--pad)); }
+/* the last button ends on the edge of the column under it; of one that is only an icon, the icon does */
+.hacts { flex: none; display: flex; align-items: center; gap: 4px; }
+.hacts:has(> .menu-root:last-child) { margin-right: -8px; }
 .hacts .btn { height: 32px; }
 .hacts .btn .bi { display: none; }
 .hacts .btn .bi.always { display: inline-flex; }
 .hname.short .hacts .btn .bi { display: inline-flex; }
 .hname.short .hacts .btn .bt { display: none; }
 .hname.short .hacts .btn:has(.bi) { width: 32px; padding: 0; }
-.tools { gap: 6px; padding: 0 4px 0 18px; }
+.tools { gap: 6px; padding: 0 14px 0 var(--pad); }
 .tools > .tw { margin-right: -6px; }
 .tools .iconbtn { width: 32px; height: 32px; }
 
 /* the tools take what they need, the name the rest */
 @media (max-width: 1179.98px) {
   .phead { grid-template-columns: minmax(0, 1fr) clamp(236px, 32%, 320px); }
-  .hname { grid-column: auto; padding: 0 16px; }
-  .hacts { margin-right: -12px; }
+  .hname { grid-column: auto; }
+  .hname .up, a.fact { position: relative; }
+  .hname .up::after, a.fact::after { content: ''; position: absolute; inset: -8px -6px; }
 }
 @media (max-width: 899.98px) {
   .phead { grid-template-columns: minmax(0, 1fr) auto; }
-  .tools { gap: 0; padding: 0 4px; }
+  .tools { gap: 0; padding: 0 14px; }
   .facts { display: none; }
 }
 
@@ -145,16 +147,17 @@ a.fact:hover { color: var(--ink); }
   .phead { position: static; display: block; padding: 0 0 var(--gap); }
   .phead > .hname { height: auto; min-height: 52px; flex-wrap: wrap; gap: 0 10px; padding: 12px 16px 14px; }
   .hname > .grow { order: 1; flex: 1 1 0; }
-  .hname > .hacts { order: 2; margin: -6px -10px -6px 0; }
-  .hname > .ans { order: 3; flex: 1 0 100%; min-height: 32px; margin: 8px -8px -6px; padding: 6px 8px; white-space: normal; align-items: baseline; }
+  .hname > .hacts { order: 2; margin: -6px 0; }
+  .hname > .hacts:has(> .menu-root:last-child) { margin-right: -12px; }
+  .hname > .ans { order: 3; flex: 1 0 100%; min-height: 32px; margin: 8px -8px -6px; padding: 6px 8px; font-size: var(--t-body); white-space: normal; align-items: baseline; }
   .hname > .ans:has(> .sk) { align-items: center; }
-  .hname > .ans .ring { transform: none; }
+  .hname h1.t-head { top: 0; }
   .hname > .facts { order: 4; flex: 1 0 100%; display: flex; flex-wrap: wrap; gap: 2px 16px; margin-top: 8px; }
-  .hname h1.t-page { font-size: 18px; white-space: normal; overflow-wrap: anywhere; flex: 0 1 auto; max-width: 100%; }
+  .hname h1.t-page { white-space: normal; overflow-wrap: anywhere; flex: 0 1 auto; max-width: 100%; }
   .hname:has(.t-page) > .hico { display: none; }
   .hname > .up { flex: 1 1 0; }
   .hname:has(> .up) > .grow { display: none; }
-  .hname:has(> .up) > .hacts { order: 1; margin: -6px -10px -2px 0; }
+  .hname:has(> .up) > .hacts { order: 1; margin-bottom: -2px; }
   .hname:has(> .up) > h1.t-page { order: 2; flex: 1 0 100%; margin-top: 2px; }
   .hname.tight .up { display: inline; }
   .hacts .btn, .hacts .iconbtn { height: 40px; min-width: 40px; }

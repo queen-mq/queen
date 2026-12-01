@@ -530,7 +530,7 @@ export function sendCall(api, call, config = { quiet: true }) {
 
 /**
  * What a seek's answer says. A 2xx that moved no partition did nothing, and
- * saying "done" there would be a lie (the old page's rule).
+ * saying "done" there would be a lie.
  *   { ok, moved, problem }
  */
 export function seekOutcome(data) {

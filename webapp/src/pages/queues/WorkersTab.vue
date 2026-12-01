@@ -82,6 +82,8 @@ function showAll() { find.value = ''; seg.value = 'all'; queue.value = '' }
 const verdict = computed(() => workersVerdict({
   groups: w.groups.value, loaded: w.loaded.value, failure: w.failure.value, refusal: w.loaded.value ? null : w.stable.value, queue: queue.value,
 }))
+// With no report read, the list says why, and there is nothing to say beside it.
+const unread = computed(() => verdict.value.kind === 'failed' || verdict.value.kind === 'refused')
 const answer = computed(() => {
   const v = verdict.value
   if (v.kind === 'issues') return { text: v.count === 1 ? `${v.names[0]} needs you` : `${whole(v.count)} need you`, needs: true, title: 'Show what needs you', act: () => { showAll(); seg.value = 'needs' } }
@@ -109,7 +111,7 @@ const totals = computed(() => {
 const facts = computed(() => {
   const ok = w.loaded.value
   const t = totals.value
-  return ok && !w.groups.value.length ? [] : [
+  return unread.value || (ok && !w.groups.value.length) ? [] : [
     { value: ok ? whole(t.running) : null, label: t.running === 1 ? 'worker' : 'workers' },
     { value: ok ? whole(t.instances) : null, label: t.instances === 1 ? 'instance' : 'instances' },
   ]
@@ -196,7 +198,7 @@ function readPlace(ns, group) {
       <QState v-else-if="verdict.kind === 'refused'" title="The workers’ reports cannot be read here" :retry="w.checkAgain">
         <template v-if="verdict.refusal === 'absent'">They are kept in KV, and this broker does not list KV.</template>
         <template v-else-if="verdict.refusal === 'gated'">They are kept in KV, which this cluster’s plan does not include.</template>
-        <template v-else>KV answers 503 for now: an operator turned it off, or the cluster has no leader.</template>
+        <template v-else>They are kept in KV, which is paused: an operator turned it off, or the cluster has no leader right now.</template>
       </QState>
       <QState v-else-if="verdict.kind === 'empty' && !queue" :title="custom ? `Nothing reports in ${w.namespace.value}${w.group.value ? `, group ${w.group.value}` : ''}` : 'No worker reports itself here yet'">
         Each pool would be here, with its workers against what is wanted and how old its report is. A Laravel supervisor reports with
@@ -222,13 +224,13 @@ function readPlace(ns, group) {
             <span role="columnheader" class="r c-wait" title="Waiting in its queue">Waiting</span><span role="columnheader" class="c-line">In, last hour</span>
           </div>
           <template v-for="a in table" :key="a.name">
-            <button class="line wl-app" type="button" :data-key="appId(a.name)" :aria-current="open.is(appId(a.name))" @click="open.toggle(appId(a.name))">
-              <span class="name" :title="a.name">{{ a.name }}</span>
-              <span class="wl-facts ink3">
+            <div class="line click wl-app" :role="isPhone ? undefined : 'row'" :data-key="appId(a.name)" :aria-current="open.is(appId(a.name))" @click="open.toggle(appId(a.name))">
+              <span class="name" :role="isPhone ? undefined : 'rowheader'" :title="a.name"><button class="open" type="button" :aria-expanded="open.is(appId(a.name))">{{ a.name }}</button></span>
+              <span class="wl-facts ink3" :role="isPhone ? undefined : 'cell'">
                 <span v-if="a.issues.length" class="state"><QRing />{{ a.issues.join(', ') }}</span>
                 <span>{{ a.instances }}</span><span class="c-kind">{{ a.kindText }}</span><span v-if="a.heard" class="c-kind">{{ a.heard }}</span>
               </span>
-            </button>
+            </div>
             <template v-if="isPhone">
               <button v-for="p in a.rows" :key="p.id" class="line small-row" type="button" :data-key="p.id" :aria-current="open.is(p.id)" aria-haspopup="dialog" @click="open.toggle(p.id)">
                 <span class="name">{{ p.name }}</span><span class="r ink2">{{ p.workers }}</span>
@@ -240,16 +242,16 @@ function readPlace(ns, group) {
                 <button class="open" type="button" :aria-expanded="open.is(p.id)" :title="p.consumer ? `Consumer group ${p.name}` : `Pool ${p.name}`">{{ p.name }}</button>
                 <span class="sub"><QMid class="mono wl-q" :text="p.queue" :end="14" /></span>
               </span>
-              <span role="cell" class="wl-state"><span class="state" :class="{ calm: !p.tone }" :title="p.next || undefined"><QRing :grey="!p.tone" />{{ p.word }}</span><span v-if="p.note" class="ink3">{{ p.note }}</span></span>
+              <span role="cell" class="wl-state"><span class="state" :class="{ calm: !p.tone }" :title="p.next || undefined"><QRing :grey="!p.tone" /><span class="ell">{{ p.word }}</span></span><span v-if="p.note" class="ink3">{{ p.note }}</span></span>
               <span class="r" role="cell" :class="p.running == null ? 'ink3' : 'ink'">{{ p.workers }}</span>
               <span class="r c-inst" role="cell" :class="p.ongoing ? 'ink2' : 'ink3'">{{ p.instances }}</span>
               <span class="r c-wait" role="cell" :class="p.waiting ? 'ink2' : 'ink3'">{{ short(p.waiting) }}</span>
               <span class="c-line" role="cell"><QSpark v-if="p.line" :values="p.line" :top="Math.max(6, Math.max(...p.line) * 1.08)" /></span>
             </div>
-            <button v-for="o in a.orphans" :key="o.id" class="line wl-orphan" type="button" :data-key="o.id" :aria-current="open.is(o.id)" @click="open.toggle(o.id)">
-              <span class="name soft">{{ o.host }}</span><span class="state" :class="{ calm: !o.tone && !o.issue }"><QRing :grey="!o.tone && !o.issue" />{{ o.word }}</span>
-            </button>
-            <p v-if="a.hidden" class="wl-more"><button class="link" type="button" @click="expanded.add(a.name)">{{ plural(a.hidden, 'more pool') }} of {{ a.name }} <QIcon name="down" sm /></button></p>
+            <div v-for="o in a.orphans" :key="o.id" class="line click wl-orphan" :role="isPhone ? undefined : 'row'" :data-key="o.id" :aria-current="open.is(o.id)" @click="open.toggle(o.id)">
+              <span class="name soft" :role="isPhone ? undefined : 'rowheader'"><button class="open" type="button" :aria-expanded="open.is(o.id)">{{ o.host }}</button></span><span class="state" :role="isPhone ? undefined : 'cell'" :class="{ calm: !o.tone && !o.issue }"><QRing :grey="!o.tone && !o.issue" />{{ o.word }}</span>
+            </div>
+            <div v-if="a.hidden" class="wl-more" :role="isPhone ? undefined : 'row'"><span :role="isPhone ? undefined : 'cell'"><button class="link" type="button" @click="expanded.add(a.name)">{{ plural(a.hidden, 'more pool') }} of {{ a.name }} <QIcon name="down" sm /></button></span></div>
           </template>
           <p v-if="!table.length" class="none">
             {{ find.trim() ? `Nothing matches “${find.trim()}”.` : queue ? `No pool that reports here reads ${queue}.` : seg === 'needs' ? 'Nothing needs you.' : 'There is nothing here.' }}
@@ -268,11 +270,11 @@ function readPlace(ns, group) {
     </section>
 
     <div class="b-side pair mid">
-      <section class="card under" aria-labelledby="wl-all">
+      <section v-if="!unread" class="card under" aria-labelledby="wl-all">
         <div class="card-h"><QIcon name="entities" /><h2 id="wl-all" class="t-title">In every application</h2></div>
         <QNumbers :groups="numbers" tight />
       </section>
-      <section class="card under" aria-labelledby="wl-inst">
+      <section v-if="!unread" class="card under" aria-labelledby="wl-inst">
         <div class="card-h"><QIcon name="cluster" /><h2 id="wl-inst" class="t-title">Instances</h2><span v-if="w.loaded.value" class="count">{{ whole(instances.length) }}</span><span class="grow" /><span class="meta">workers</span></div>
         <div v-if="!w.loaded.value" class="list-b" aria-busy="true"><QSkelRows :rows="4" line="wl-i" bare :cols="['70%', { r: 36 }]" /></div>
         <div v-else :key="String(allInst)" v-fit="(o) => { out = o }" :class="allInst && !isStacked ? 'list-s scroll' : 'list-b'">
@@ -312,24 +314,27 @@ function readPlace(ns, group) {
 
 <style>
 .wl-card { container: workers / inline-size; }
-.wl { grid-template-columns: minmax(0, 1fr) 150px 68px 62px 52px 96px; }
+.wl { grid-template-columns: minmax(0, 1fr) 178px 68px 62px 52px 96px; }
 .wl > * { overflow: hidden; }
 .line.wl { min-height: 50px; }
 .wl-q { font-size: inherit; }
 .wl-i { grid-template-columns: minmax(0, 1fr) auto; }
 .list-s > .line.wl-i { min-height: 48px; }
+@media (max-width: 1179.98px) { .wl-i .sub .ell { white-space: normal; } }
 .lab.wl > * { overflow: visible; }
 .wl-state { display: flex; flex-wrap: wrap; gap: 0 10px; height: 20px; line-height: 20px; }
+.wl-state > .state { max-width: 100%; }
 .wl-app { grid-template-columns: auto minmax(0, 1fr); column-gap: 20px; min-height: 42px; }
 .wl-app ~ .wl-app { border-top-color: var(--axis); }
-.wl-app .name { font-weight: 600; }
+.wl-app :is(.name, .open) { font-weight: 600; }
+.wl-orphan .open { color: inherit; font-weight: 400; }
 .wl-facts { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 0 18px; height: 20px; line-height: 20px; overflow: hidden; font-variant-numeric: tabular-nums; }
 .wl:not(.lab) > :first-child, .wl-orphan > :first-child, .wl-card .small-row > :is(:first-child, .small-sub) { padding-left: 14px; }
 .wl-orphan { grid-template-columns: minmax(0, 1fr) auto; }
 .wl-more { margin: 0 var(--pad); padding: 10px 0 12px 14px; border-top: 1px solid var(--line); }
 @container workers (min-width: 1240px) { .wl { grid-template-columns: minmax(0, 1fr) 190px 90px 90px 80px 150px; column-gap: 20px; } }
 @container workers (max-width: 900px) {
-  .wl { grid-template-columns: minmax(0, 1fr) 140px 64px 62px 52px; }
+  .wl { grid-template-columns: minmax(0, 1fr) 172px 64px 62px 52px; }
   .wl > .c-line, .wl-api { display: none; }
 }
 @container workers (max-width: 600px) {

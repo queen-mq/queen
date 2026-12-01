@@ -22,6 +22,7 @@ import { currentEpoch, useIdentity } from '@/stores/identity'
 import { routeSupport } from '@/stores/routeSupport'
 import { useQueuesStore } from '@/stores/queuesStore'
 import { useGroupsStore } from '@/stores/groupsStore'
+import { useJudged } from '@/stores/judged'
 import { useQueueOpsStore } from '@/stores/queueOpsStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { nowMs } from '@/console/useWindow'
@@ -179,10 +180,10 @@ export function provideFrame() {
   useAutoRefresh(tick)
 
   // What needs you, for the Overview's dot on every page: the Overview's rule.
+  const { judged } = useJudged()
   const attention = computed(() => {
     const cellSevs = cell.value.issues.map((i) => i.sev)
-    const known = qs.queues.value?.length && gs.groups.value != null
-    const queues = known ? queueAttention(qs.queues.value, gs.groups.value, ss.linesFor, os.ops.value).map((i) => i.sev) : []
+    const queues = judged.value && qs.queues.value?.length ? queueAttention(qs.queues.value, gs.groups.value, ss.linesFor, os.ops.value).map((i) => i.sev) : []
     return { count: cellSevs.length + queues.length }
   })
 

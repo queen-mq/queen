@@ -19,6 +19,7 @@ import { readSinceRefresh, useAutoRefresh } from '@/composables/useRefresh'
 import { SEV_BAD, SEV_WARN } from '@/composables/useSeverity'
 import { currentEpoch } from '@/stores/identity'
 import { useGroupsStore } from '@/stores/groupsStore'
+import { useJudged } from '@/stores/judged'
 import { useQueueOpsStore } from '@/stores/queueOpsStore'
 import { useQueuesStore } from '@/stores/queuesStore'
 import { useSettingsStore } from '@/stores/settingsStore'
@@ -48,7 +49,7 @@ export function useQueuePage(name, win) {
   const parts = shallowRef(null)
   const partsError = ref('')
   const timers = shallowRef(null)       // { rows, more }
-  const timersOff = ref(null)           // 'absent' | 'gated': no timers here
+  const timersOff = ref(null)           // 'absent' | 'gated' | 'paused': none here, or not for now
   const timersError = ref('')
   const sig = shallowRef(null)
   const sigAt = ref(0)
@@ -65,24 +66,25 @@ export function useQueuePage(name, win) {
   const minutes = computed(() => os.series.value?.get(name.value) || null)
   // Read by feed streams and by no consumer group: what it holds waits for nobody.
   const feedOnly = computed(() => groups.value.length === 0 && Array.isArray(row.value?.feedReaders) && row.value.feedReaders.length > 0)
-  // Known once its groups are read and the hour was asked for.
-  const judged = computed(() => !!row.value && groupsKnown.value && os.lastFetched.value > 0)
+  const known = useJudged().judged
+  const judged = computed(() => !!row.value && known.value)
   const issue = computed(() => (judged.value ? queueAttention([row.value], gs.groups.value, linesFor, os.ops.value)[0] || null : null))
   const winKey = () => `${name.value}|${win.value.custom ? `${win.value.from}-${win.value.to}` : win.value.id}`
 
   async function readTimers(q, epoch) {
-    if (timersOff.value) return
+    if (timersOff.value && timersOff.value !== 'paused') return
     try {
       const r = await timersApi.list(q, { limit: TIMERS }, { quiet: true, probe: true })
       if (epoch !== currentEpoch() || q !== name.value) return
       const read = timerRows([{ queue: q, rows: r.data?.rows || [], truncated: r.data?.truncated === true }])
       timers.value = { rows: read.rows, more: read.more }
       timersError.value = ''
+      timersOff.value = null
     } catch (e) {
       if (epoch !== currentEpoch() || q !== name.value) return
       const v = gatedVerdict(e)
-      if (v === 'absent' || v === 'gated') timersOff.value = v
-      else timersError.value = describeApiError(e)
+      timersOff.value = v === 'transient' ? null : v
+      if (v === 'transient' || v === 'paused') timersError.value = describeApiError(e)
     }
   }
 
@@ -206,11 +208,11 @@ export function useQueuePage(name, win) {
       const total = r.partitions || parts.value?.walked || list.length
       const top = list.slice(0, 3).reduce((s, p) => s + (p.pending || 0), 0)
       const share = pending ? Math.min(1, top / pending) : 0
-      const line = !list.length ? ''
+      const line = !parts.value && !partsError.value ? null : !list.length ? ''
         : share >= 0.6 && total >= 5
           ? `${Math.min(3, list.length)} of ${whole(total)} partitions hold ${top < pending ? Math.min(99, Math.round(share * 100)) : 100}% of what waits. Those are stuck on their oldest message: more workers will not help.`
           : `What waits is spread over ${plural(total, 'partition')}: more workers, or faster ones, would help.`
-      return { kind: 'lag', group: worstGroup.value?.name || '', line: `${pace.value}${line}`.trim() }
+      return { kind: 'lag', group: worstGroup.value?.name || '', line: line === null ? null : `${pace.value}${line}`.trim() }
     }
     if (i.reason === 'feedDown') {
       const names = (i.readers || []).map((x) => x.name)
@@ -244,8 +246,11 @@ export function useQueuePage(name, win) {
   return {
     row, groups, groupsKnown, hour, minutes, judged, issue, verdict, why, feedOnly,
     charts, chartsLoading, chartsError, pendingNow,
-    parts, partsError, sig, timers, timersOff, timersError, readTimers: () => readTimers(name.value, currentEpoch()),
+    parts, partsError, sig, timers, timersOff, timersError,
+    readTimers: () => readTimers(name.value, currentEpoch()),
+    retryTimers: () => { timersOff.value = null; return readTimers(name.value, currentEpoch()) },
     route, routeLines, holds, missing, refresh, linesFor,
     error: computed(() => (qs.error.value && !qs.queues.value?.length ? describeApiError(qs.error.value) : '')),
+    groupsError: computed(() => (gs.error.value && !groupsKnown.value ? describeApiError(gs.error.value) : '')),
   }
 }

@@ -8,7 +8,7 @@ import { computed, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import PageHead from '@/frame/PageHead.vue'
 import { useFrame } from '@/frame/useFrame'
-import { isStacked } from '@/frame/useLayout'
+import { isPhone, isStacked } from '@/frame/useLayout'
 import QBoard from '@/ui/QBoard.vue'
 import QIcon from '@/ui/QIcon.vue'
 import QMid from '@/ui/QMid.vue'
@@ -43,8 +43,12 @@ const out = ref({})          // rows that did not fit, by kind (ui/fit.js)
 const MANY = 6               // rows of each kind when the page scrolls
 const catching = computed(() => (isStacked.value ? ov.catching.value.slice(0, MANY) : ov.catching.value.slice(0, 20)))
 const busy = computed(() => (isStacked.value ? ov.busy.value.slice(0, MANY) : ov.busy.value.slice(0, 20)))
+const facts = computed(() => [
+  { value: ov.ready.value ? whole(ov.total.value) : null, label: ov.total.value === 1 ? 'queue' : 'queues', to: '/queues' },
+  { value: ov.partitions.value != null ? whole(ov.partitions.value) : null, label: ov.partitions.value === 1 ? 'partition' : 'partitions', to: '/queues' },
+].filter((f) => f.value !== null || !ov.settled.value))
 const head = computed(() => {
-  if (!ov.ready.value) return null
+  if (!ov.ready.value) return ov.error.value ? { title: 'What needs you', icon: 'needs' } : null
   if (ov.needs.value.length) return { title: 'What needs you', icon: 'needs' }
   if (catching.value.length) return { title: 'Catching up on their own', icon: 'clock' }
   return { title: ov.total.value ? 'Busiest queues' : 'Queues', icon: 'queues' }
@@ -60,13 +64,7 @@ function open(e, to) {
 </script>
 
 <template>
-  <PageHead
-    icon="overview" title="Overview" :answer="ov.answer.value"
-    :facts="[
-      { value: ov.ready.value ? whole(ov.total.value) : null, label: ov.total.value === 1 ? 'queue' : 'queues', to: '/queues' },
-      { value: ov.partitions.value != null ? whole(ov.partitions.value) : null, label: ov.partitions.value === 1 ? 'partition' : 'partitions', to: '/queues' },
-    ]"
-  />
+  <PageHead icon="overview" title="Overview" :answer="ov.answer.value" :facts="facts" />
 
   <QBoard shape="charts">
     <section class="card b-main" aria-labelledby="ov-list">
@@ -75,7 +73,7 @@ function open(e, to) {
         <h2 id="ov-list" class="t-title"><template v-if="head">{{ head.title }}</template><QSkel v-else :w="132" :h="12" /></h2>
       </div>
 
-      <QState v-if="ov.error.value" title="The queues could not be read" failed :retry="ov.refresh" :busy="ov.loading.value">{{ ov.error.value }}</QState>
+      <QState v-if="ov.error.value" :title="ov.error.value.title" failed :retry="ov.refresh" :busy="ov.loading.value">{{ ov.error.value.text }}</QState>
 
       <div v-else-if="!ov.ready.value" class="list-b" aria-busy="true">
         <p class="lab ov-busy"><span><QSkel :w="60" :h="8" /></span></p>
@@ -103,7 +101,7 @@ function open(e, to) {
             </h3>
             <p class="t-body say" :title="n.sentence">{{ n.sentence }}</p>
             <p v-if="n.why.length" class="t-sec why" :title="n.why.map((w) => w.t).join('')"><QWords :parts="n.why" /></p>
-            <p v-else-if="n.reading" class="t-sec why" aria-busy="true"><QSkel w="86%" :h="9" /><template v-if="isStacked"><br><QSkel w="48%" :h="9" /></template></p>
+            <p v-else-if="n.reading" class="t-sec why" aria-busy="true"><QSkel w="86%" :h="9" /><template v-if="isPhone"><br><QSkel w="48%" :h="9" /></template></p>
           </div>
           <div v-if="n.spark && n.spark.values.length > 1" class="need-line">
             <QSpark :values="n.spark.values" :height="40" dot :label="`${n.spark.caption}: now ${whole(n.spark.values[n.spark.values.length - 1])}`" />

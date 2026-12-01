@@ -4,13 +4,23 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
 import {
-  change, changeWords, chartsOf, comparable, comparedWords, linePoints, moverKeys, rateOver, recordedSpan, sumRows, valuesOf, workAnswer,
+  change, changeWords, chartsOf, comparable, comparedWords, countGroups, linePoints, moverKeys, rateOver, recordedSpan, sumRows, valuesOf, workAnswer,
 } from '../src/console/workload/workloadTrend.js'
 
 const MIN = 60_000
 const T = Date.parse('2026-11-30T10:00:00Z')
 const iso = (i) => new Date(T + i * MIN).toISOString()
 const row = (key, push, o = {}) => ({ key, level: 'namespace', queues: 1, window: { pushMessages: push, ...o }, now: {}, series: {} })
+
+// ---- how many groups ----
+test('the groups are those of the groups list: the workload read leaves out filtered ones', () => {
+  const rows = [{ ...row('shop', 1), now: { groups: 7, pending: 3 }, groupsN: 8 }, { ...row('audit', 1), now: { groups: 1 }, groupsN: 1 }]
+  const counted = countGroups(rows)
+  assert.deepEqual(counted.map((r) => r.now.groups), [8, 1])
+  assert.equal(counted[0].now.pending, 3, 'the rest is as it was')
+  assert.equal(sumRows(counted).now.groups, 9)
+  assert.equal(rows[0].now.groups, 7, 'and so are the rows it was given')
+})
 
 // ---- what was recorded ----
 test('a window is recorded from its first minute with anything in it', () => {

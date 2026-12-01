@@ -7,8 +7,10 @@
 import { computed } from 'vue'
 import QChart from '@/ui/QChart.vue'
 import QIcon from '@/ui/QIcon.vue'
+import QRing from '@/ui/QRing.vue'
 import QSkel from '@/ui/QSkel.vue'
 import QState from '@/ui/QState.vue'
+import { partialText, withoutText } from '@/composables/usePartial'
 import { plainValue } from '@/ui/chartMath'
 import { plural, wait, whole } from '@/ui/numbers'
 import { rate } from '@/console/words'
@@ -47,6 +49,7 @@ const zoom = (a, b) => emit('zoom', a, b)
         <RouterLink v-if="trafficTo" class="tlink" :to="trafficTo" title="Traffic by namespace, in Workload">Traffic<QIcon name="right" sm /></RouterLink>
         <template v-else>Traffic</template>
       </h2>
+      <template v-if="charts.missing.length"><span class="grow" /><span class="meta ell" :title="partialText(charts.missing)"><QRing class="mark" />{{ withoutText(charts.missing) }}</span></template>
     </div>
     <QState v-if="error" title="The history could not be read" failed :retry="() => emit('retry')">{{ error }}</QState>
     <div v-else class="card-b">

@@ -11,7 +11,7 @@ import assert from 'node:assert/strict'
 import {
   addSamples, behindRows, clearsIn, deleteCall, deleteOutcome, groupLabel, groupRows, groupsVerdict, inOrder, keepPlaces,
   listed, matches, nextSort, parseWhen, partitionCall, pickedRow, rateTrend, restartOf, rowKey, sampleTrend,
-  seekCall, seekOutcome, sendCall, snapshotOrder, stateTitle, stateWords, statusOf, usualOrder, whenText, QUEUE_MODE,
+  seekCall, seekOutcome, sendCall, snapshotOrder, stateCell, stateTitle, stateWords, statusOf, usualOrder, whenText, QUEUE_MODE,
 } from '../src/console/queues/groupsView.js'
 import { opsByQueue, seriesByQueue } from '../src/composables/queueOps.js'
 
@@ -197,6 +197,24 @@ test('a state says little in the list, and how long in its title', () => {
   // One that keeps up says nothing.
   assert.equal(stateWords({ kind: 'caught' }), '')
   assert.equal(stateWords({ kind: 'steady' }), '')
+})
+
+test('the state cell: its words, whether it needs you, and why in its title', () => {
+  const rows = build()
+  const cell = (name, queue, more = {}) => stateCell({ ...byKey(rows, name, queue), ...more })
+  const failing = cell('channel.opsync_fetch.worker', 'channel.opsync_fetch')
+  assert.deepEqual([failing.words, failing.needs], ['Failing', true])
+  assert.match(failing.title, /^2,118 of 2,118 acks failed \(100%\) on channel\.opsync_fetch in the last hour\.$/)
+  // It catches up, within its line: worth a look, and nothing to do.
+  const clearing = cell('tf-archiver', 'tf.traces', { need: null, tone: '' })
+  assert.deepEqual([clearing.words, clearing.needs], ['Catching up', false])
+  // Past its line it needs you also while it catches up: Behind, and the title says when it clears.
+  const late = cell('tf-archiver', 'tf.traces', { need: { reason: 'lag', sev: 'warn', lag: 89 }, tone: 'amber' })
+  assert.deepEqual([late.words, late.needs], ['Behind', true])
+  assert.match(late.title, /^Clears in about 18 min/)
+  // One that keeps up says nothing at all.
+  assert.deepEqual([cell('email-outbox', 'smartchat.router.outgoing').words, cell('email-outbox', 'smartchat.router.outgoing').needs], ['', false])
+  assert.deepEqual(stateCell(null), { words: '', needs: false, title: '' })
 })
 
 test('what is listed: a search and the switch, together', () => {

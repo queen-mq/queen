@@ -95,7 +95,7 @@ const DOCS = [
 const byteOrder = (a, b) => Buffer.compare(Buffer.from(a.key), Buffer.from(b.key))
 const ROWS = DOCS.flatMap(([group, id, doc]) => wire(doc, `${group}/${id}`)).sort(byteOrder)
 
-// The view's read: one page of the KV listing, decoded by the old page's reader.
+// The view's read: one page of the KV listing, decoded by readSupervisorPage.
 async function readAll(rows = ROWS, { group = '' } = {}) {
   const asked = []
   const list = async (body) => {
@@ -110,7 +110,7 @@ async function readAll(rows = ROWS, { group = '' } = {}) {
 }
 const app = (groups, name) => groups.find((g) => g.name === name)
 
-test('the read is the old page\'s one bounded page, and the view states the same call', async () => {
+test('the read is one bounded page, and the view states the same call', async () => {
   const { asked, rows } = await readAll()
   assert.equal(rows.length, 10)
   assert.deepEqual(asked, [{ namespace: 'queen-supervisor', limit: 100, includeExpired: true }])

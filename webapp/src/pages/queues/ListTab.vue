@@ -52,6 +52,7 @@ const answer = computed(() => {
   return q.listError.value || q.groupsError.value ? false : null
 })
 const facts = computed(() => {
+  if (q.listError.value) return []
   const ok = q.loaded.value
   const sum = (pick) => (ok ? q.rows.value.reduce((s, r) => s + (r[pick] || 0), 0) : null)
   const parts = sum('partitions')
@@ -235,7 +236,7 @@ const keptBytes = computed(() => q.keepers.value.reduce((s, r) => s + (r.stored 
               <span v-if="r.from" class="tag ell" :title="`Reads ${r.sources.join(', ')}`">{{ r.from }}</span>
             </span>
             <span class="c-state" role="cell"><span v-if="r.state" class="state" :class="{ calm: !r.state.tone }" :title="why(r)"><QRing :grey="!r.state.tone" />{{ r.state.word }}</span></span>
-            <span class="r" role="cell" :class="r.pending ? (r.state ? 'ink' : 'ink2') : 'ink3'" :title="r.pending > 99999 ? whole(r.pending) : undefined">{{ r.feedOnly ? '–' : short(r.pending) }}</span>
+            <span class="r" role="cell" :class="r.pending && !r.feedOnly ? (r.state ? 'ink' : 'ink2') : 'ink3'" :title="r.pending > 99999 && !r.feedOnly ? whole(r.pending) : undefined">{{ r.feedOnly ? '–' : short(r.pending) }}</span>
             <span class="r" role="cell" :class="dim(r.lag)">{{ r.lag ? span(r.lag) : '–' }}</span>
             <span class="r c-in" role="cell" :class="dim(r.inHour)">{{ perS(r.inHour) }}</span>
             <span class="r c-more" role="cell" :class="dim(r.ackHour)">{{ perS(r.ackHour) }}</span>
@@ -315,6 +316,7 @@ const keptBytes = computed(() => q.keepers.value.reduce((s, r) => s + (r.stored 
 .ql > .c-more { display: none; }
 .ql > .c-name { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 10px; min-width: 0; height: 20px; overflow: hidden; }
 .ql > .c-name > * { max-width: 100%; line-height: 20px; }
+.sk-rows > .ql > .c-name { align-items: center; }
 .lab.ql > .c-name { height: auto; }
 .lab.ql > .c-name > * { line-height: inherit; }
 .ql > .c-state { overflow: hidden; }

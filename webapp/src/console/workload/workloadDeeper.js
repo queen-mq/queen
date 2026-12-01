@@ -9,8 +9,8 @@
 //   GET /api/v1/analytics/partition-liveness  partitions, and how many were written to
 //   GET /api/v1/analytics/dlq-signatures      why one queue's dead letters failed
 //
-// The rules are the old page's (useWorkload sameHourBaseline, efficiency,
-// deeperFindings), said in the console's words. Hours here are UTC: the
+// The rules are the first console's (useWorkload sameHourBaseline and
+// efficiency), said in this one's words. Hours here are UTC: the
 // buckets are, and a week that crosses a clock change would smear a daily job
 // over two local hours.
 
@@ -80,7 +80,7 @@ export function weekModel(payload7d, key = null) {
  * The last complete hour against the same hour on the earlier days of the
  * week (useWorkload sameHourBaseline), the tenant first. A group with nothing
  * then and nothing now is left out: 0 against 0 says nothing. Amber at twice
- * or half its usual, the old page's line.
+ * or half its usual, the first console's line.
  *
  * @returns {{ label: string, rows: Array<object>, days: number }}
  */
@@ -116,8 +116,8 @@ export function baselineModel(payload7d, { listBy = 'namespace' } = {}) {
 // ---- what one push costs ------------------------------------------------------------------
 
 /**
- * The queues read the most over the last 24 hours, as the old page's four
- * cost charts in one table: reads per pushed message, acks per delivery,
+ * The queues read the most over the last 24 hours, and what their reads
+ * cost, in one table: reads per pushed message, acks per delivery,
  * messages per request, and the share of busy buckets a message waited a
  * while for its pop. `keep` narrows them to the queues of the pick. Amber
  * where a push costs more than it should: more reads than its groups account
@@ -288,7 +288,7 @@ export function bytesModel(eff = [], queues = [], keep = all, limit = 10) {
 // ---- what the deeper layer adds up to ---------------------------------------------------------
 
 /**
- * The old page's deeper findings, in words: loss by policy, chronic waits,
+ * The deeper findings, in words: loss by policy, chronic waits,
  * dead-letter queues that are mostly one error or heavy rows, an hour far
  * from its usual (amber); and, in grey, what the counters cannot attribute
  * (pushes and acks made inside transactions) and how many partitions are

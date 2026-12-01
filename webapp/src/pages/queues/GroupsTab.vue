@@ -5,12 +5,13 @@
 // and no row moves while you look. A row opens the group beside the list;
 // with none open, that column has the partitions behind for more than an age,
 // of every group, furthest first.
-import { computed, ref, shallowRef, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { computed, nextTick, ref, shallowRef, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import PageHead from '@/frame/PageHead.vue'
 import { useFrame } from '@/frame/useFrame'
 import { isPhone, isStacked } from '@/frame/useLayout'
 import QBoard from '@/ui/QBoard.vue'
+import QChoose from '@/ui/QChoose.vue'
 import QFind from '@/ui/QFind.vue'
 import QIcon from '@/ui/QIcon.vue'
 import QMid from '@/ui/QMid.vue'
@@ -39,6 +40,7 @@ import { useGroups } from '@/pages/groups/useGroups'
 import { useQueuesTabs } from './tabs'
 
 const route = useRoute()
+const router = useRouter()
 const frame = useFrame()
 const tabs = useQueuesTabs()
 const g = useGroups()
@@ -94,6 +96,7 @@ const answer = computed(() => {
   return g.error.value ? false : null
 })
 const facts = computed(() => {
+  if (g.error.value) return []
   const rows = g.loaded.value ? g.rows.value : null
   const queues = rows && new Set(rows.map((r) => r.queue)).size
   return [
@@ -134,6 +137,33 @@ async function acted({ call }) {
   // Closed before its row goes: without the row there is no key to close.
   if (call.method === 'DELETE') open.close()
   await g.refresh(true)
+}
+
+// ---- seek, from the Actions menu (?do=seek): first, which group ----
+const choosing = ref(false)
+watch(() => route.query.do, (what) => {
+  if (what !== 'seek') return
+  if (canAct.value) choosing.value = true
+  const query = { ...route.query }
+  delete query.do
+  router.replace({ query })
+}, { immediate: true })
+const choices = computed(() => (choosing.value && g.judged.value ? ordered.value.map((r) => {
+  const s = stateCell(r)
+  return {
+    key: r.key, name: r.label, as: r.queueMode ? 'words' : '', sub: r.queue, state: s.words, needs: s.needs,
+    value: r.waiting ? `${short(r.waiting)} waiting` : '', note: r.lag > 0 ? span(r.lag) : '',
+  }
+}) : null))
+// It opens beside the list too, so what it does is seen. Its row has the focus
+// before the dialog opens: that is where it goes back.
+async function chose(key) {
+  choosing.value = false
+  const row = g.rows.value.find((r) => r.key === key)
+  if (!row) return
+  open.show(key)
+  await nextTick()
+  act({ kind: 'seek', row })
 }
 
 const HEADS = [
@@ -244,6 +274,10 @@ const said = computed(() => {
     />
   </QBoard>
 
+  <QChoose
+    :open="choosing" title="Seek which group?" :where="where" hint="Find a group, or a queue" :rows="choices" none="No consumer group has read a queue yet."
+    :failed="g.error.value ? `The consumer groups could not be read. ${g.error.value}` : ''" @pick="chose" @cancel="choosing = false"
+  />
   <GroupAct :act="acting" :where="where" @close="acting = null" @done="acted" />
 </template>
 

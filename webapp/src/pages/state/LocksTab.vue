@@ -4,7 +4,7 @@
 // One opens beside the list; with none open, that column says how they work.
 import { computed } from 'vue'
 import { LOCKS_NAMESPACE } from '@/composables/useLocks'
-import { leaseLeft } from '@/console/state/stateViews'
+import { leaseLeft, offWords } from '@/console/state/stateViews'
 import { nowMs } from '@/console/useWindow'
 import { fullTime } from '@/console/when'
 import { span } from '@/console/words'
@@ -29,19 +29,21 @@ const props = defineProps({
   where: { type: String, default: '' },
 })
 const s = props.s
-const kvOff = computed(() => ({ absent: 'absent', gated: 'gated' })[s.kvVerdict.value] || '')
+const kvOff = s.kvOff
+const off = computed(() => (kvOff.value ? offWords('kv', kvOff.value) : null))
 const all = computed(() => s.lockList.value?.rows || [])
 const { shown: rows, on: hold } = useHold(all)
 const open = useOpen({ local: 'state' }, () => rows.value.map((l) => `l${l.name}`))
 const lock = computed(() => all.value.find((l) => `l${l.name}` === open.key.value) || null)
 const who = (l) => (l.kind === 'lock' ? l.holders[0]?.owner || 'no owner given' : plural(l.holders.length, 'holder'))
 const numbers = computed(() => {
-  const known = !!s.lockList.value
+  // Not read is not none: a dash, once it is known that they can't be.
+  const say = (n) => (s.lockList.value ? whole(n) : kvOff.value || s.locksError.value ? '–' : null)
   const of = (kind) => all.value.filter((l) => l.kind === kind)
   return [[
-    { label: 'Locks', value: known ? whole(of('lock').length) : null },
-    { label: 'Semaphores', value: known ? whole(of('semaphore').length) : null },
-    { label: 'Holders', value: known ? whole(all.value.reduce((n, l) => n + l.holders.length, 0)) : null },
+    { label: 'Locks', value: say(of('lock').length) },
+    { label: 'Semaphores', value: say(of('semaphore').length) },
+    { label: 'Holders', value: say(all.value.reduce((n, l) => n + l.holders.length, 0)) },
   ]]
 })
 const call = computed(() => (s.locks.value?.absent ? 'GET /api/v1/resources/kv/namespaces' : 'POST /api/v1/resources/kv/list'))
@@ -51,8 +53,8 @@ const call = computed(() => (s.locks.value?.absent ? 'GET /api/v1/resources/kv/n
   <QBoard shape="list">
     <section class="card b-main lo-card" aria-label="Locks and semaphores">
       <QTabs :tabs="tabs" current="locks" label="What is kept" />
-      <QState v-if="kvOff" :title="kvOff === 'gated' ? 'This cluster’s plan has no KV' : 'This broker does not list KV'">Locks and semaphores are kept there.</QState>
-      <QState v-else-if="s.locksError.value && !s.locks.value" title="The locks could not be read" failed :retry="s.loadLocks">{{ s.locksError.value }}</QState>
+      <QState v-if="off" :title="off.title" :retry="kvOff === 'gated' ? null : s.retry">Locks and semaphores are kept there.{{ kvOff === 'paused' ? ` ${off.text}` : '' }}</QState>
+      <QState v-else-if="s.locksError.value && !s.locks.value" title="The locks could not be read" failed :retry="s.retry">{{ s.locksError.value }}</QState>
       <div v-else-if="!s.locks.value" class="list-s" aria-busy="true">
         <p v-if="!isPhone" class="lab top lo"><span>Name</span><span>Kind</span><span class="c-who">Held by</span><span class="r">Held for</span><span class="r">Lease left</span></p>
         <QSkelRows v-if="isPhone" :rows="4" line="small-row" :cols="['70%', { r: 50 }, '60%', { r: 40 }]" call="POST /api/v1/resources/kv/list" />

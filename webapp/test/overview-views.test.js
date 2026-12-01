@@ -46,8 +46,3 @@ test('rollupQueueOps: a namespace is the rows of its queues only', () => {
   assert.deepEqual(rollupQueueOps(ops, new Set()), [])
   assert.deepEqual(rollupQueueOps(null), [])
 })
-
-// ---------------------------------------------------------------------------
-// Server
-// ---------------------------------------------------------------------------
-

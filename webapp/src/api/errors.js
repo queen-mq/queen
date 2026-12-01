@@ -192,13 +192,38 @@ export function describeApiError(err) {
     // A 5xx carrying one of the family switch codes is not a broken cell in
     // general — it is this OPTIONAL FAMILY not being served, which is the same
     // fact the quiet cards render. The pages that own a card for it never reach
-    // this line; the ones that report the failure inline (views/Ephemeral.vue's
-    // banner) would otherwise say "Server error (HTTP 503)" about a cell whose
-    // durable queues are perfectly healthy.
+    // this line; the ones that report the failure inline would otherwise say
+    // "Server error (HTTP 503)" about a cell whose durable queues are
+    // perfectly healthy.
     if (isPausedFamilyError(err)) return 'Not being served on this cell right now'
     return `Server error (HTTP ${err.status})`
   }
   return err.message
+}
+
+/**
+ * Failed calls as notices, one a reason: [{ title, detail, key }]. When a
+ * broker fails, every read of a page fails at once: that is one notice, which
+ * names the first two, and not one that covers the screen for each.
+ */
+export function failureNotices(errors) {
+  const reasons = new Map()
+  for (const err of errors) {
+    const detail = describeApiError(err)
+    const key = `error|api|${err.status ?? ''}|${detail}`
+    if (!reasons.has(key)) reasons.set(key, { key, detail, paths: new Set() })
+    reasons.get(key).paths.add(err.path || '')
+  }
+  return [...reasons.values()].map(({ key, detail, paths }) => {
+    const named = [...paths].filter(Boolean)
+    if (paths.size < 2) return { key: `${key}|${named[0] || ''}`, title: named[0] ? `${named[0]} failed` : 'Request failed', detail }
+    const more = paths.size - Math.min(2, named.length)
+    return {
+      key,
+      title: `${paths.size} requests failed`,
+      detail: named.length ? `${detail}: ${named.slice(0, 2).join(', ')}${more ? ` and ${more} more` : ''}` : detail,
+    }
+  })
 }
 
 function describeForbidden(err) {

@@ -206,7 +206,7 @@ const height = computed(() => (issues.value.length && !isStacked.value ? { '--li
           <QSkel v-if="waiting" :w="150" />
           <template v-else-if="x.has">
             <span v-if="x.lead" class="fig"><i /><b>{{ x.lead }}</b> leader</span>
-            <span v-if="x.rest.length" class="fig s2"><i /><template v-for="(v, k) in x.rest" :key="k"><span v-if="k"> {{ x.between }} </span><b>{{ v }}</b></template></span>
+            <span v-if="x.rest.length" class="fig s2"><i /><template v-for="(v, k) in x.rest" :key="k"><span v-if="k" class="cn-by"> {{ x.between }} </span><b>{{ v }}</b></template></span>
             <span v-if="x.extra" class="fig cn-extra">{{ x.extra }}</span>
           </template>
         </div>
@@ -231,9 +231,9 @@ const height = computed(() => (issues.value.length && !isStacked.value ? { '--li
 .cn-gone { grid-column: 2 / -1; color: var(--ink3); }
 .cn-extra { color: var(--ink3); }
 .cn-extra::before { content: none; }
-.fig > span { margin: 0 -3px; }
+.cn-by { margin: 0 -3px; }
 /* what needs you, over the rows */
-.cn-needs { flex: none; max-height: 162px; margin: 0; padding: 6px var(--pad) 4px; overflow: hidden auto; list-style: none; border-bottom: 1px solid var(--line); }
+.cn-needs { position: relative; flex: none; max-height: 162px; margin: 0; padding: 6px var(--pad) 4px; overflow: hidden auto; list-style: none; border-bottom: 1px solid var(--line); }
 .cn-needs li { display: flex; gap: 10px; min-height: 48px; padding: 4px 0; font-size: var(--t-sec); line-height: 20px; }
 .cn-needs .ring { margin-top: 4px; }
 .cn-needs p { min-width: 0; display: grid; }

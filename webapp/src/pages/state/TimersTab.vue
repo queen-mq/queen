@@ -5,7 +5,7 @@
 // list stands still while you are on it.
 import { computed, ref, watch } from 'vue'
 import { useRouteState } from '@/composables/useRouteState'
-import { fires } from '@/console/state/stateViews'
+import { fires, offWords } from '@/console/state/stateViews'
 import { nowMs } from '@/console/useWindow'
 import { ago, shortWhen } from '@/console/when'
 import { isPhone, isStacked } from '@/frame/useLayout'
@@ -34,7 +34,8 @@ const props = defineProps({
   where: { type: String, default: '' },
 })
 const s = props.s
-const off = computed(() => ({ absent: 'absent', gated: 'gated' })[s.timersVerdict.value] || '')
+const timersOff = s.timersOff
+const off = computed(() => (timersOff.value ? offWords('timers', timersOff.value) : null))
 const queue = ref('')
 const find = ref('')
 useRouteState({ tq: queue })
@@ -93,8 +94,8 @@ async function done({ timer, cancelled }) {
   <QBoard shape="list">
     <section class="card b-main st-card" aria-label="Timers">
       <QTabs :tabs="tabs" current="timers" label="What is kept" />
-      <QState v-if="off" :title="off === 'gated' ? 'This cluster’s plan has no timers' : 'This broker has no timers'">{{ off === 'gated' ? 'An administrator can add them.' : 'It is older than the release that brought them, or the proxy in front of it does not pass them.' }}</QState>
-      <QState v-else-if="!s.timerList.value && s.sweepError.value && !s.sweeping.value" title="The timers could not be read" failed :retry="s.sweepTimers">{{ s.sweepError.value }}</QState>
+      <QState v-if="off" :title="off.title" :retry="timersOff === 'gated' ? null : s.retryTimers">{{ off.text }}</QState>
+      <QState v-else-if="!s.timerList.value && s.sweepError.value && !s.sweeping.value" title="The timers could not be read" failed :retry="s.retryTimers">{{ s.sweepError.value }}</QState>
       <template v-else-if="!s.timerList.value">
         <div class="list-s" aria-busy="true">
           <p v-if="!isPhone" class="lab top st"><span>Fires</span><span>Timer, and its queue</span><span class="c-part">Partition</span><span class="r">Tries</span></p>
@@ -142,8 +143,9 @@ async function done({ timer, cancelled }) {
     <div class="b-side">
       <section class="card under" aria-labelledby="st-by">
         <div class="card-h"><QIcon name="queues" /><h2 id="st-by" class="t-title">By queue</h2><span v-if="s.timerList.value" class="count">{{ whole(perQueue.length) }}</span><span class="grow" /><span class="meta">timers</span></div>
-        <p v-if="off" class="none">There are none here.</p>
-        <div v-else-if="!s.timerList.value" class="list-b" aria-busy="true"><QSkelRows v-if="!s.sweepError.value" :rows="isStacked ? 4 : 8" line="bar-row" bare :cols="['70%', { r: 30 }, { w: '100%', cls: 'level' }]" /></div>
+        <p v-if="off" class="none">{{ timersOff === 'paused' ? 'They can’t be read now.' : 'There are none here.' }}</p>
+        <p v-else-if="!s.timerList.value && s.sweepError.value && !s.sweeping.value" class="none">They could not be read.</p>
+        <div v-else-if="!s.timerList.value" class="list-b" aria-busy="true"><QSkelRows :rows="isStacked ? 4 : 8" line="bar-row" bare :cols="['70%', { r: 30 }, { w: '100%', cls: 'level' }]" /></div>
         <p v-else-if="!perQueue.length" class="none">No queue has any now.</p>
         <div v-else :key="String(allQueues)" v-fit="(o) => { out = o }" :class="allQueues && !isStacked ? 'list-s scroll' : 'list-b'">
           <button v-for="q in shownQueues" :key="q.name" class="line bare bar-row" type="button" data-kind="q" :aria-pressed="queue === q.name" :title="queue === q.name ? 'Show every queue' : 'Show only its timers'" @click="queue = queue === q.name ? '' : q.name">

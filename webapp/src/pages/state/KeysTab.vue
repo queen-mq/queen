@@ -6,7 +6,7 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { roughly } from '@/console/deadletters/dlCauses'
-import { PAGE, expiresText, keyRows, leaseLeft } from '@/console/state/stateViews'
+import { PAGE, expiresText, keyRows, leaseLeft, offWords } from '@/console/state/stateViews'
 import { clock, nowMs } from '@/console/useWindow'
 import { ago, fullTime, shortTime } from '@/console/when'
 import { span } from '@/console/words'
@@ -54,7 +54,8 @@ function escape(e) { if (draft.value) { e.stopPropagation(); clear() } else e.ta
 onBeforeUnmount(() => clearTimeout(timer))
 
 // ---- the namespaces ----
-const kvOff = computed(() => ({ absent: 'absent', gated: 'gated' })[s.kvVerdict.value] || '')
+const kvOff = s.kvOff
+const off = computed(() => (kvOff.value ? offWords('kv', kvOff.value) : null))
 const steady = makeSteady()
 const spaces = computed(() => steady([...(s.nsData.value || [])].sort((a, b) => (b.keys || 0) - (a.keys || 0) || (a.namespace < b.namespace ? -1 : 1)), (o) => o.namespace))
 const most = computed(() => Math.max(1, ...spaces.value.map((o) => o.keys || 0)))
@@ -123,10 +124,8 @@ function acted({ kind, applied }) { if (kind === 'delete' && applied) open.close
     <section class="card b-main ky-card" aria-label="Keys">
       <QTabs :tabs="tabs" current="keys" label="What is kept" />
 
-      <QState v-if="kvOff" :title="kvOff === 'gated' ? 'This cluster’s plan has no KV' : 'This broker does not list KV'" :retry="kvOff === 'gated' ? null : s.loadNamespaces">
-        {{ kvOff === 'gated' ? 'An administrator can add it.' : 'It is older than the release that brought it, or the proxy in front of it does not pass it.' }}
-      </QState>
-      <QState v-else-if="s.nsError.value && !s.nsData.value && !s.ns.value" title="The keys could not be read" failed :retry="s.loadNamespaces">{{ s.nsError.value }}</QState>
+      <QState v-if="off" :title="off.title" :retry="kvOff === 'gated' ? null : s.retry">{{ off.text }}</QState>
+      <QState v-else-if="s.nsError.value && !s.nsData.value && !s.ns.value" title="The keys could not be read" failed :retry="s.retry">{{ s.nsError.value }}</QState>
       <QState v-else-if="s.nsData.value && !s.nsData.value.length && !s.ns.value" title="Nothing is kept in KV yet">A namespace appears with its first key. An app writes keys in the transactions of its steps.</QState>
 
       <template v-else>
@@ -191,8 +190,9 @@ function acted({ kind, applied }) { if (kind === 'delete' && applied) open.close
     <div class="b-side" :class="{ two: !kvOff && !isStacked }">
       <section v-if="!isStacked" class="card under" aria-labelledby="ky-nss">
         <div class="card-h"><QIcon name="state" /><h2 id="ky-nss" class="t-title">Namespaces</h2><span v-if="s.nsData.value" class="count">{{ whole(spaces.length) }}</span><span class="grow" /><span class="meta">keys</span></div>
-        <p v-if="kvOff" class="none">There are none here.</p>
-        <div v-else-if="!s.nsData.value" class="list-b" aria-busy="true"><QSkelRows v-if="!s.nsError.value" :rows="7" line="ky-s" bare :cols="['60%', { w: '100%' }, { r: 40 }]" call="GET /api/v1/resources/kv/namespaces" /></div>
+        <p v-if="kvOff" class="none">{{ kvOff === 'paused' ? 'They can’t be read now.' : 'There are none here.' }}</p>
+        <p v-else-if="!s.nsData.value && s.nsError.value" class="none">They could not be read.</p>
+        <div v-else-if="!s.nsData.value" class="list-b" aria-busy="true"><QSkelRows :rows="7" line="ky-s" bare :cols="['60%', { w: '100%' }, { r: 40 }]" call="GET /api/v1/resources/kv/namespaces" /></div>
         <p v-else-if="!spaces.length" class="none">None yet.</p>
         <div v-else :key="String(allSpaces)" v-fit="(o) => { out = o }" :class="allSpaces ? 'list-s scroll' : 'list-b'">
           <button
@@ -215,7 +215,7 @@ function acted({ kind, applied }) { if (kind === 'delete' && applied) open.close
           <span class="two-l"><QMid class="name" :text="l.name" /><span class="sub"><span class="ell">{{ l.kind }}, {{ who(l) }}</span></span></span>
           <span class="r ink">{{ l.sinceMs == null ? '–' : span((nowMs - l.sinceMs) / 1000) }}</span><span class="r ink2 c-left">{{ leaseLeft(l.endsMs, nowMs) }}</span>
         </button>
-        <div v-if="!s.lockList.value || locks.length" class="card-f"><span>Not renewed, a lease ends by itself</span><span class="grow" /><RouterLink v-if="locks.length > HELD" class="link" :to="to('locks')">{{ whole(locks.length - HELD) }} more <QIcon name="right" sm /></RouterLink></div>
+        <div v-if="s.lockList.value ? locks.length : !s.locksError.value" class="card-f"><span>Not renewed, a lease ends by itself</span><span class="grow" /><RouterLink v-if="locks.length > HELD" class="link" :to="to('locks')">{{ whole(locks.length - HELD) }} more <QIcon name="right" sm /></RouterLink></div>
       </section>
     </div>
 

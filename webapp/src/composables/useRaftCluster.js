@@ -1,6 +1,6 @@
-// The Raft cluster as System's Raft source renders it: what each member row
-// says, whether the voters still make a quorum, and what the page must warn
-// about. Read from two broker routes (api/index.js operator.getRaft*):
+// The Raft cluster as the console shows it (Cluster, the sidebar's tiles):
+// what each member says, whether the voters still make a quorum, and what
+// must be said about it. Read from two broker routes (api/index.js operator.getRaft*):
 //
 //   GET /api/v1/raft/members  {clusterId, leaderId, term, self, members:[…]}
 //   GET /api/v1/raft/status   the answering node's member object, plus

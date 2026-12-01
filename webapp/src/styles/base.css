@@ -4,6 +4,12 @@
 *, *::before, *::after { box-sizing: border-box; }
 html, body { margin: 0; }
 html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; background: var(--bg); }
+/* The bars that stay while the page scrolls: what the keyboard reaches, or what
+   is brought into view, stops beside them and not under them. */
+html { scroll-padding-top: var(--top); }
+@media (max-width: 719.98px) {
+  html { scroll-padding: calc(60px + env(safe-area-inset-top)) 0 calc(72px + env(safe-area-inset-bottom)); }
+}
 body {
   background: var(--bg); color: var(--ink);
   font: 400 var(--t-body)/1.5 var(--text);
@@ -35,8 +41,8 @@ i { font-style: normal; }
 .t-body { font-size: var(--t-body); line-height: 1.5; }
 .t-title { font: 500 var(--t-title)/1.25 var(--display); }
 /* no letter-spacing: QMid counts its characters, and `ch` leaves it out */
-.t-page { font: 500 var(--t-page)/1.2 var(--mono); font-feature-settings: var(--code); }
-.t-head { font: 500 var(--t-page)/1.2 var(--display); letter-spacing: -.005em; }
+.t-page { font: 500 calc(var(--t-page) - 1px)/1.25 var(--mono); font-feature-settings: var(--code); }
+.t-head { font: 500 var(--t-page)/1.25 var(--display); }
 .mono { font-family: var(--mono); font-size: var(--t-sec); font-feature-settings: var(--code); }
 .num { font-variant-numeric: tabular-nums; }
 .ink { color: var(--ink); }

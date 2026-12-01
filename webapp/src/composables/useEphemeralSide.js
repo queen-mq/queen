@@ -1,20 +1,5 @@
-// The Ephemeral page's sub sidebar and head — PURE functions, no Vue, no DOM,
-// so `npm test` can assert them without a browser.
-//
-// THE LIST IS EVERY EPHEMERAL QUEUE, BY NAME, WITH ITS DEPTH: the rows of
-// `GET /api/v1/ephemeral/queues` (the answering node's own map walk:
-// name, tier, depth, bytes, partitions, groups, drops, options), normalized by
-// stores/ephemeralStore.js. A fixed list: a click shows that queue on the
-// right and moves the highlight, and the order never follows the depth, so a
-// 2 s poll cannot move rows under the pointer.
-//
-// NO MARKS. The payload carries no verdict, and its drops are the queue's
-// policy at work (bounds, ttl, retry exhaustion): a count of them says nothing
-// without knowing what the queue was asked to hold, so a non-zero count is
-// shown in ink, never in amber.
-//
-// The search matches the way the page's table does (matchesSearch is shared by
-// both), so the column and the table always show the same queues.
+// One ephemeral queue's partitions, and the refusal that says it is gone.
+// Pure: no Vue (test/ephemeral-side.test.js).
 
 const num = (v) => {
   if (v === null || v === undefined || v === '') return null

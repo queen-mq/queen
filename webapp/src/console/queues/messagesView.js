@@ -1,6 +1,6 @@
 // The Messages view of the Queues section, as data: its filters from the
 // address (?mq= ?mns= ?mtask= ?mpart= ?mstatus=, the pick ?mpid= ?mtx=), the
-// query GET /api/v1/messages gets with the band's window, its rows in the
+// query GET /api/v1/messages gets with the time window, its rows in the
 // console's words, what a refresh may change (the list holds still: a row's
 // status updates in place, newer messages are counted until you ask for
 // them), the picked message's story, and the requests its actions send.

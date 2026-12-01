@@ -36,7 +36,7 @@
 // for one queue, from the Settings page (composables/settingsDoc.js lists
 // which); the functions below judge by the lines in force, see `current`.
 //
-// Pure functions, no imports: the views consume them and `app/test` exercises
+// Pure functions, no imports: the views consume them and `test/` exercises
 // them without a DOM, exactly as useConflation / useWorkload already do.
 
 /** Tone vocabulary. '' = no verdict, so the value keeps its default ink. */
@@ -135,7 +135,7 @@ export const THRESHOLDS = Object.freeze({
   // storage_full, and service resumes only below MAP_LOW_PCT.
   storeMapWarnPct: 80,          // MAP_LOW_PCT
   storeMapBadPct: 85,           // MAP_HIGH_PCT
-  // --- The machine under a node (the Overview's broker strip) -------------
+  // --- The machine under a node -------------------------------------------
   // Shares, so proportional by construction. CPU is the process's share of
   // the CPUs it may use (its cgroup quota or affinity): at 90% a burst has
   // nowhere to go, which is saturation, not failure, so never red. Memory is
@@ -150,7 +150,7 @@ export const THRESHOLDS = Object.freeze({
 // saved lines over it: stores/settingsStore.js hands in a reader of its own
 // table, and every function below asks it on each call, so a verdict computed
 // inside a Vue computed follows a saved change by itself. Nothing is installed
-// under `app/test`, where the lines are the built-in ones.
+// under `test/`, where the lines are the built-in ones.
 let current = () => THRESHOLDS
 
 /** Install (or, with nothing, remove) the reader of the lines in force. */

@@ -13,6 +13,7 @@ import { useAutoRefresh } from '@/composables/useRefresh'
 import { addSamples, groupRows } from '@/console/queues/groupsView'
 import { currentEpoch, onClusterChange } from '@/stores/identity'
 import { useGroupsStore } from '@/stores/groupsStore'
+import { useJudged } from '@/stores/judged'
 import { useQueueOpsStore } from '@/stores/queueOpsStore'
 import { useQueuesStore } from '@/stores/queuesStore'
 import { useSettingsStore } from '@/stores/settingsStore'
@@ -64,8 +65,7 @@ export function useGroups() {
   return {
     rows,
     loaded,
-    // What needs you is known once the hour's acks were asked for too.
-    judged: computed(() => loaded.value && os.lastFetched.value > 0),
+    judged: useJudged().judged,
     error: computed(() => (gs.error.value && !loaded.value ? describeApiError(gs.error.value) : '')),
     stale: computed(() => (gs.error.value && loaded.value ? { error: describeApiError(gs.error.value), at: gs.lastFetched.value } : null)),
     lagging,

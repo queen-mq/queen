@@ -3,8 +3,7 @@ import assert from 'node:assert/strict'
 
 import { isQueueGone, partitionRows } from '../src/composables/useEphemeralSide.js'
 
-// The Ephemeral sub sidebar's pure half: every queue by name with its depth,
-// a list a 2 s poll cannot reorder.
+// One ephemeral queue's partitions, and the refusal that says it is gone.
 
 test('partitionRows: the depth route\'s partitions by name, unreported figures kept null', () => {
   // As GET /api/v1/ephemeral/queues/:queue/depth answers it.

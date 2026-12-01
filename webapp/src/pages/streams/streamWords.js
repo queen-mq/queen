@@ -4,7 +4,8 @@ import { feedNeedsText, matchQueues } from '../../console/streams/feedStreams.js
 
 /**
  * The State cell: { word, needs } or null when there is nothing to say (it
- * runs and keeps up). `needs` is the page's own verdict on the row.
+ * runs and keeps up), as in the lists of queues and groups. `needs` is the
+ * page's own verdict on the row.
  */
 export function streamState(r) {
   const needs = !!r.needs
@@ -22,11 +23,14 @@ export function behindOf(r) {
   return r.status === 'running' && r.behindMs != null ? r.behindMs / 1000 : null
 }
 
-/** What the header says, from the rows: { text, needs? }, null when there are none. */
-export function streamsAnswer(rows) {
+/**
+ * What the header says, from the rows: { text, needs? }, null when there are
+ * none. `part`: some streams could not be read, so it does not speak for all.
+ */
+export function streamsAnswer(rows, part = false) {
   if (!rows.length) return null
   const bad = rows.filter((r) => r.needs)
-  if (!bad.length) return { text: rows.length === 1 ? 'It keeps up' : 'All of them keep up' }
+  if (!bad.length) return { text: part ? 'What was read keeps up' : rows.length === 1 ? 'It keeps up' : 'All of them keep up' }
   const n = bad.length
   if (bad.every((r) => streamState(r)?.word === 'Behind')) return { text: `${n} ${n === 1 ? 'is' : 'are'} behind`, needs: true }
   if (n === 1) return { text: bad[0].kind === 'feed' ? `One ${feedNeedsText(bad[0]).replace(/\.$/, '')}` : 'One has windows that never closed', needs: true }

@@ -3,7 +3,7 @@
 // its order holds, and one stuck message stops it. The order is the one they
 // were first read in. One opens its messages.
 import { computed, ref } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { useRouteState } from '@/composables/useRouteState'
 import { span } from '@/console/words'
 import { isPhone } from '@/frame/useLayout'
@@ -16,7 +16,7 @@ import QSkelRows from '@/ui/QSkelRows.vue'
 import QState from '@/ui/QState.vue'
 import QTabs from '@/ui/QTabs.vue'
 import { plural, short, whole } from '@/ui/numbers'
-import { useMore } from '@/ui/rows'
+import { makeRowClick, useMore } from '@/ui/rows'
 import { makeSteady } from '@/ui/steady'
 import QueueSide from './QueueSide.vue'
 import { tabTo } from './tabs'
@@ -40,6 +40,7 @@ const more = useMore(list, () => find.value)
 const total = computed(() => props.q.row.value?.partitions ?? props.q.parts.value?.walked ?? null)
 const cut = computed(() => total.value != null && all.value.length < total.value)
 const to = (p) => tabTo(props.name, 'messages', route.query, { mpart: String(p.partition) })
+const rowClick = makeRowClick(useRouter())
 const said = computed(() => {
   if (find.value.trim()) return `${whole(list.value.length)} of ${cut.value ? `the ${whole(all.value.length)} holding the most` : plural(all.value.length, 'partition')}`
   return cut.value ? `The ${whole(all.value.length)} holding the most, of ${whole(total.value)}` : 'The fullest first, as the slowest group sees them'
@@ -64,13 +65,13 @@ const said = computed(() => {
             <span role="columnheader" class="r" title="Not read yet by the slowest group">Waiting</span><span role="columnheader" class="r c-lease" title="Held by a worker now">Leased</span>
             <span role="columnheader" class="r" title="How old the oldest message not read is">Oldest</span>
           </div>
-          <RouterLink v-for="p in more.shown.value" :key="p.id || p.partition" class="line qp" role="row" :to="to(p)" :title="`${p.partition}: its messages`">
-            <span role="rowheader"><QMid class="name" :text="String(p.partition)" /></span>
+          <div v-for="p in more.shown.value" :key="p.id || p.partition" class="line click qp" role="row" @click="rowClick($event, to(p))">
+            <span role="rowheader"><RouterLink class="open" :to="to(p)" title="Its messages"><QMid :text="String(p.partition)" /></RouterLink></span>
             <span class="c-level" role="cell"><span v-if="p.pending" class="level"><i :style="{ width: `${((p.pending || 0) / most) * 100}%` }" /></span></span>
             <span class="r" role="cell" :class="p.pending ? 'ink' : 'ink3'">{{ short(p.pending) }}</span>
             <span class="r c-lease" role="cell" :class="p.processing ? 'ink2' : 'ink3'">{{ short(p.processing) }}</span>
             <span class="r" role="cell" :class="p.lagSeconds ? 'ink2' : 'ink3'">{{ p.lagSeconds ? span(p.lagSeconds) : '–' }}</span>
-          </RouterLink>
+          </div>
           <p v-if="!list.length" class="none">{{ cut ? `None of the ${whole(all.length)} holding the most matches “${find.trim()}”.` : `No partition matches “${find.trim()}”.` }}</p>
           <QMore :more="more" noun="partitions" />
         </div>

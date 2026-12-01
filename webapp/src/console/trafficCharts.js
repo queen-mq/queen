@@ -2,6 +2,7 @@
 // answer. Pure: no Vue, no '@/' imports (test/traffic-charts.test.js).
 import { trimIncompleteBuckets } from '../composables/buckets.js'
 import { rollupQueueOps } from '../composables/overviewViews.js'
+import { missingNodes } from '../composables/usePartial.js'
 import { waitUnit } from '../ui/numbers.js'
 import { liveMean, windowMean } from './words.js'
 
@@ -23,9 +24,16 @@ export function trafficCharts(data, win, { pendingNow = null } = {}) {
   }
   const rows = data ? trimIncompleteBuckets(rollupQueueOps(data.series), { bucketMinutes: bm }).filter((r) => inside(r.bucket)) : []
   const mid = (r) => Date.parse(r.bucket) + bucketMs / 2
-  const pushed = rows.map((r) => [mid(r), r.pushPerSecond])
-  const acked = rows.map((r) => [mid(r), r.ackSuccess / (bm * 60)])
-  const failed = rows.map((r) => [mid(r), r.ackFailed / (bm * 60)])
+  // What waits is counted in every minute that is recorded. One without that
+  // count, in which nothing was pushed, read, acked or polled, was not: a new
+  // partition alone can still leave a row in it. Drawn, it would look like an
+  // outage.
+  const counted = new Set((data?.backlog || []).map((b) => Date.parse(b.bucket)))
+  const did = (r) => r.pushMessages + r.popMessages + r.popEmpty + r.fetchMessages + r.ackSuccess + r.ackFailed > 0
+  const lines = counted.size ? rows.filter((r) => did(r) || counted.has(Date.parse(r.bucket))) : rows
+  const pushed = lines.map((r) => [mid(r), r.pushPerSecond])
+  const acked = lines.map((r) => [mid(r), r.ackSuccess / (bm * 60)])
+  const failed = lines.map((r) => [mid(r), r.ackFailed / (bm * 60)])
   // A minute in which nothing happened has no row, but what waited in it was
   // counted: it is a 0. Without it a line would run straight from one burst to
   // the next, as if the traffic had climbed. A minute with neither was not
@@ -55,6 +63,8 @@ export function trafficCharts(data, win, { pendingNow = null } = {}) {
   }
   return {
     rows,
+    // The nodes that did not answer: what they counted is in none of these.
+    missing: missingNodes(data),
     pushed: whole(pushed),
     acked: whole(acked),
     // Acks that failed: null when none did, and then the chart does not say it.

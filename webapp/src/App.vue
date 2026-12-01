@@ -91,9 +91,10 @@ onUnmounted(() => {
 </template>
 
 <style>
-.boot-in .boot-page { margin: 0 !important; padding-left: 0; padding-right: 0; min-height: calc(100dvh - var(--m)); }
+.boot-in .boot-page { margin: 0 !important; padding: 0; }
 .sorry { min-height: 100dvh; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 32px; text-align: center; }
 .sorry-word svg { width: 148px; height: auto; margin-bottom: 24px; }
+.sorry .t-head { font-size: 22px; }
 .sorry .t-sec { max-width: 440px; }
 .sorry-acts { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 14px; }
 </style>

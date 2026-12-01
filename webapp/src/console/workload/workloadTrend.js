@@ -51,6 +51,13 @@ export function change(now, then) {
   return { text: p === 0 ? '0%' : `${p > 0 ? '+' : '−'}${Math.abs(p)}%`, by: r - 1 }
 }
 
+/**
+ * The rows, with their groups counted from the groups list (enrichRows'
+ * groupsN), as every other page counts them. The workload read leaves out a
+ * filtered group: it reads its queue through a hidden one.
+ */
+export const countGroups = (rows) => rows.map((r) => ({ ...r, now: { ...r.now, groups: r.groupsN } }))
+
 /** The rows added up: what a scope did over the window, and what it holds now. */
 export function sumRows(rows) {
   const out = { queues: 0, window: {}, now: {} }

@@ -100,7 +100,7 @@ test('an uncompressed payload decodes to its text', () => {
   assert.equal(r.storedBytes, r.bytes)
 })
 
-test('payloadZstd is a FLAG on `payload`, and the drawer decompresses it', () => {
+test('payloadZstd is a FLAG on `payload`, and the detail decompresses it', () => {
   const r = decodeTimerPayload({ payload: PAYLOAD_ZSTD_B64, payloadZstd: true, encrypted: false })
   assert.equal(r.state, 'text')
   assert.equal(r.text, PAYLOAD_TEXT)

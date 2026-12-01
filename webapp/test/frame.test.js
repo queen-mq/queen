@@ -3,10 +3,26 @@
 // and what a search finds (src/frame/searchItems.js).
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { readdirSync, readFileSync } from 'node:fs'
 
+import { ICONS } from '../src/ui/icons.js'
 import { windowFor } from '../src/router/keepWindow.js'
 import { addReading, hourOf, lineOf, MINUTES, newest } from '../src/frame/hour.js'
 import { findItems, looksLikeId } from '../src/frame/searchItems.js'
+
+// ---- the Actions menu ----
+test('every action has an icon, someone who may do it, and a page that opens it', () => {
+  const read = (path) => readFileSync(new URL(`../src/${path}`, import.meta.url), 'utf8')
+  const list = /export const ACTIONS = \[\n([\s\S]*?)\n\]/.exec(read('frame/sections.js'))[1]
+  const actions = [...list.matchAll(/id: '(\w+)'.*?do: '(\w+)'.*?can: \[([^\]]*)\]/g)]
+  assert.equal(actions.length, list.split('\n').length, 'each line is one action')
+  const pages = readdirSync(new URL('../src/pages', import.meta.url), { recursive: true }).filter((f) => f.endsWith('.vue')).map((f) => read(`pages/${f}`))
+  for (const [, id, what, can] of actions) {
+    assert.ok(ICONS[id], `${id} has no icon`)
+    assert.ok(can.trim(), `${id}: who may do it?`)
+    assert.ok(pages.some((p) => p.includes(`what !== '${what}'`)), `no page opens ?do=${what}`)
+  }
+})
 
 // ---- the time window ----
 const page = (path, query = {}) => ({ path, query, matched: [{}] })
@@ -57,11 +73,14 @@ test('a new reading is a minute more, and the hour stays an hour', () => {
   assert.equal(addReading(null, T, { net: 3 }).net.size, 1)
 })
 
-test('the line is the hour up to now, with its gaps, and needs two values', () => {
+test('the line is the hour up to now, with its gaps, and needs a quarter of it', () => {
   const end = Math.floor(T / MIN)
-  const line = lineOf(new Map([[end - 59, 1], [end - 10, 2], [end - 1, 3]]), T)
+  const some = [[end - 59, 1], [end - 10, 2], ...Array.from({ length: 12 }, (_, i) => [end - 30 + i, 4]), [end - 1, 3]]
+  const line = lineOf(new Map(some), T)
   assert.equal(line.length, 59, 'what has not come yet is no gap')
   assert.deepEqual([line[0], line[1], line[49], line[58]], [1, null, 2, 3])
+  assert.equal(some.length, 15)
+  assert.deepEqual(lineOf(new Map(some.slice(1)), T), [], 'fourteen minutes are not enough')
   assert.deepEqual(lineOf(new Map([[end, 1]]), T), [])
   assert.deepEqual(lineOf(null, T), [])
 })

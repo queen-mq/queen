@@ -5,8 +5,10 @@ import { useWindow } from '@/console/useWindow'
 import { rate } from '@/console/words'
 import QChart from '@/ui/QChart.vue'
 import QIcon from '@/ui/QIcon.vue'
+import QRing from '@/ui/QRing.vue'
 import QSkel from '@/ui/QSkel.vue'
 import QState from '@/ui/QState.vue'
+import { partialText, withoutText } from '@/composables/usePartial'
 import { plainValue } from '@/ui/chartMath'
 import QueueFacts from './QueueFacts.vue'
 
@@ -27,7 +29,7 @@ const series = computed(() => [
   <div class="b-side top">
     <QueueFacts :q="q" :name="name" tight />
     <section class="card chart under qs-chart" aria-labelledby="qs-traffic">
-      <div class="card-h"><QIcon name="workload" /><h2 id="qs-traffic" class="t-title">Traffic</h2></div>
+      <div class="card-h"><QIcon name="workload" /><h2 id="qs-traffic" class="t-title">Traffic</h2><template v-if="c.missing.length"><span class="grow" /><span class="meta ell" :title="partialText(c.missing)"><QRing class="mark" />{{ withoutText(c.missing) }}</span></template></div>
       <QState v-if="q.chartsError.value" title="The history could not be read" failed :retry="q.refresh">{{ q.chartsError.value }}</QState>
       <div v-else class="card-b">
         <div class="figs">

@@ -41,14 +41,14 @@ provide('board', board)
   .board > .chart:nth-child(3n + 1) { grid-column: 2; }
   .board > .chart:nth-child(3n + 2) { grid-column: 3; }
 
-  .board.charts, .board.cell { min-height: calc(100dvh - var(--top) - var(--m)); grid-template-rows: var(--list) minmax(0, 1fr); }
+  .board.charts, .board.cell { min-height: calc(100dvh - var(--top)); grid-template-rows: var(--list) minmax(0, 1fr); }
   /* one height for each window size, tall enough for three alerts: a narrow window wraps their words */
   .board.charts { --list: 480px; }
   .board.cell { --list: 284px; grid-template-rows: var(--list) repeat(2, minmax(0, 1fr)); }
   .board.charts > .card, .board.cell > .card { min-height: 0; }
   .board.charts > :is(.b-main, .b-side), .board.cell > :is(.b-main, .b-side) { overflow: hidden; }
 
-  .board.list { height: calc(100dvh - var(--top) - var(--m)); min-height: 560px; grid-template-rows: minmax(0, 1fr); }
+  .board.list { height: calc(100dvh - var(--top)); min-height: 560px; grid-template-rows: minmax(0, 1fr); }
   .board.list > .card { min-height: 0; overflow: hidden; }
   .board.list > .b-side { grid-template-rows: minmax(0, 1fr); }
   .board.list > .b-side.even { grid-template-rows: repeat(2, minmax(0, 1fr)); }
@@ -73,7 +73,7 @@ provide('board', board)
 @media (min-width: 1180px) and (max-height: 863px) { .board.charts { --list: 440px; } }
 @media (min-width: 1180px) and (max-height: 863px) and (max-width: 1435px) { .board.charts { --list: 460px; } }
 @media (min-width: 1180px) and (max-height: 863px) and (max-width: 1375px) { .board.charts { --list: 480px; } }
-@media (min-width: 1180px) and (max-height: 767px) { .board.charts { --list: clamp(360px, calc(100dvh - 290px), 480px); } }
+@media (min-width: 1180px) and (max-height: 767px) { .board.charts { --list: clamp(360px, calc(100dvh - 252px), 480px); } }
 
 /* the charts' cards */
 .board .chart { display: flex; flex-direction: column; }
@@ -87,11 +87,15 @@ provide('board', board)
 
 /* stacked: the main card, what is beside it, then the charts */
 @media (max-width: 1179.98px) {
-  .board { grid-template-columns: repeat(6, minmax(0, 1fr)); align-items: start; }
+  .board { grid-template-columns: repeat(6, minmax(0, 1fr)); }
   .board > .b-main, .board > .b-side { grid-column: 1 / -1; }
   .board > .chart { grid-column: span 2; }
   .board > .chart .chart-box:not(.fixed) { flex: none; height: 220px; }
-  .b-side.pair { grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); align-items: start; }
+}
+/* two beside each other, as tall as each other, so the line between them is whole; the odd one has its row */
+@media (min-width: 780px) and (max-width: 1179.98px) {
+  .b-side.pair { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .b-side.pair > :last-child:nth-child(odd) { grid-column: 1 / -1; }
 }
 @media (max-width: 999.98px) {
   .board > .chart { grid-column: span 3; }

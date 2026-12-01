@@ -214,7 +214,7 @@ const CALLS = { members: 'GET /api/console/members', keys: 'GET /api/console/key
 .ax-m { grid-template-columns: minmax(0, 1fr) 120px 110px; }
 .ax-k { grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr) 80px 96px; }
 .ax-b { grid-template-columns: minmax(0, 1fr) minmax(0, .8fr) minmax(0, 1.2fr) 96px; }
-.line .open.soft { color: var(--ink3); font-weight: 400; text-decoration: line-through; }
+.line.ax-k .open.soft { color: var(--ink3); font-weight: 400; text-decoration: line-through; }
 @container access (max-width: 640px) {
   .ax-k { grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr) 88px; }
   .ax-k > .ax-made { display: none; }

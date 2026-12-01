@@ -14,6 +14,7 @@
 // is open), ?wview= (what is open in depth).
 import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { partialText } from '@/composables/usePartial'
 import { clock, stamp, useWindow } from '@/console/useWindow'
 import { FALLBACK_TITLE, useWorkloadPage } from '@/console/useWorkloadPage'
 import { COMPARE, MEASURES, TABS, emptyName, measureOf, parts, readCall, rootName, scopeOf } from '@/console/workload/workloadViews'
@@ -92,6 +93,7 @@ const answer = computed(() => (failed.value ? false : w.answer.value))
 const facts = computed(() => {
   const named = (k) => (w.listed.value ? w.names.value[k].filter(Boolean).length : null)
   const n = (v) => (v === null ? null : whole(v))
+  if (here.value === null ? w.listFailed.value : failed.value) return []
   if (here.value !== null) {
     const queues = loaded.value && !w.stale.value ? w.rows.value.length : null
     return [{ value: n(queues), label: queues === 1 ? 'queue' : 'queues' }]
@@ -106,7 +108,7 @@ const facts = computed(() => {
 const looks = computed(() => w.found.value.needs.length + w.found.value.notes.length)
 const tabs = computed(() => ALL_TABS.map((t) => ({
   ...t, to: at({ wt: t.id === 'work' ? undefined : t.id, wdeep: undefined, wview: undefined }),
-  ...(t.id === 'look' && loaded.value ? { n: looks.value ? whole(looks.value) : '', ring: w.found.value.needs.length > 0 } : {}),
+  ...(t.id === 'look' && loaded.value && w.known.value ? { n: looks.value ? whole(looks.value) : '', ring: w.found.value.needs.length > 0 } : {}),
 })))
 const put = (next) => router.replace(at(next))
 const bys = computed(() => ['namespace', 'task', 'queue'].map((v) => ({ value: v, label: isPhone.value ? v.charAt(0).toUpperCase() + v.slice(1) : `By ${v}` })))
@@ -171,8 +173,7 @@ const notes = computed(() => w.deeper.value.notes)
 // ---- what is missing from the numbers, else the order of the rows ----
 const says = computed(() => {
   if (w.error.value) return { needs: true, text: `The last read failed: ${w.errorText.value} These are the numbers of ${clock(w.readAt.value)}.` }
-  const ids = w.partial.value
-  if (ids.length) return { needs: true, text: ids.length === 1 ? `Node ${ids[0]} did not answer: its traffic is missing.` : `Nodes ${ids.join(', ')} did not answer: their traffic is missing.` }
+  if (w.partial.value.length) return { needs: true, text: partialText(w.partial.value) }
   if (!w.hasGroups.value && w.groupsError.value && tab.value !== 'activity') return { needs: true, text: 'The consumer groups could not be read: nothing says who is behind.' }
   if (w.prevError.value) return { text: `${cap(w.compareLabel.value)} could not be read: ${w.prevError.value}` }
   const r = w.recorded.value
@@ -191,7 +192,7 @@ const charts = computed(() => {
   const list = failed.value ? [] : w.charts.value
   return [0, 1, 2].map((i) => {
     const c = list?.[i]
-    if (!c) return { id: `wait${i}`, title: i ? '' : rootOr.value, words: i > 0 || here.value === null, wait: true }
+    if (!c) return { id: `wait${i}`, title: !i ? rootOr.value : failed.value ? MEASURE_WORDS[['push', 'pop', 'popEmpty'][i]].noun : '', words: i > 0 || here.value === null, wait: true }
     return {
       ...c, title: c.name ? c.name.text : c.id === 'all' ? rootOr.value : measureOf(c.measure).label,
       words: c.name ? !c.name.mono : c.id !== 'all' || !here.value, words_: MEASURE_WORDS[c.measure],
@@ -251,7 +252,7 @@ const during = computed(() => w.words.value.inThe)
         <QIcon :name="tab === 'footprint' ? 'queues' : 'clock'" /><h2 id="wo-sum" class="t-title">{{ tab === 'footprint' ? 'Held now' : span }}</h2><span class="grow" />
         <span v-if="tab !== 'footprint' && compared && w.prevDrawn.value" class="meta">against {{ w.against.value.short }}</span>
       </div>
-      <QState v-if="failed" title="Nothing to add up" />
+      <QState v-if="failed" title="The totals could not be read" failed />
       <QNumbers v-else :class="{ dim: w.stale.value }" :groups="numbers" halves />
     </section>
 
@@ -293,7 +294,7 @@ const during = computed(() => w.words.value.inThe)
   /* the choices without the words before them */
   .wo-bar .pick .k { display: none; }
   .wo-bar .pick .ell > span:last-child { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; vertical-align: top; }
-  .wo-bar .pick .ell > span:last-child::first-letter { text-transform: uppercase; }
+  .wo-bar .pick .ell > span:last-child:not(.mono)::first-letter { text-transform: uppercase; }
   .wo-api { display: none; }
 }
 @media (max-width: 719.98px) {

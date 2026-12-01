@@ -24,6 +24,6 @@ defineExpose({ pushed: m.pushed })
       <MessageList :m="m" here />
     </section>
     <QueueSide :q="q" :name="name" />
-    <MessageDetail v-if="m.pick.value" here :pick="m.pick.value" :row="m.row.value" @close="m.open.close()" @copy="emit('copy', $event)" @changed="m.refresh()" />
+    <MessageDetail v-if="m.pick.value" here :pick="m.pick.value" :row="m.row.value" @close="m.open.close()" @copy="emit('copy', $event)" @changed="m.again(); q.refresh(true)" />
   </QBoard>
 </template>

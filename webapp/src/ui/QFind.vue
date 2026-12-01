@@ -24,7 +24,7 @@ function key(e) {
   }
   if (e.key === 'Enter') emit('enter')
 }
-function slash(e) {
+function toField(e) {
   if (e.key !== '/' || e.metaKey || e.ctrlKey || e.altKey || overlayOpen(document.querySelector('.detail') ? 1 : 0)) return
   const t = e.target
   if (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)) return
@@ -32,8 +32,8 @@ function slash(e) {
   input.value?.focus()
   input.value?.select()
 }
-onMounted(() => { if (props.slash) document.addEventListener('keydown', slash) })
-onBeforeUnmount(() => document.removeEventListener('keydown', slash))
+onMounted(() => { if (props.slash) document.addEventListener('keydown', toField) })
+onBeforeUnmount(() => document.removeEventListener('keydown', toField))
 </script>
 
 <template>

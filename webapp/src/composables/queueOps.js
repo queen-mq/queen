@@ -3,7 +3,7 @@
 // and its dead letters now. Read by stores/queueOpsStore for the one rule of
 // what needs you (useAttention), which judges a queue's acks over that hour.
 //
-// Pure: no Vue, no '@/' imports (test/queue-ops.test.js).
+// Pure: no Vue, no '@/' imports (test/queue-acks.test.js).
 
 const num = (v) => {
   const x = Number(v)

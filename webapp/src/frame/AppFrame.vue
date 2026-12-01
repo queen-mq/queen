@@ -96,13 +96,13 @@ const notice = computed(() => {
 </template>
 
 <style>
-.page { margin-left: calc(var(--m) + 192px + var(--gap)); padding: 0 var(--m) var(--m) 0; max-width: 1776px; outline: none; }
-.frame.rail .page { margin-left: calc(var(--m) + 88px + var(--gap)); }
-.frame.phone .page { margin: 0; padding: 0 var(--m) calc(64px + env(safe-area-inset-bottom) + var(--m)); }
-.notice { flex-direction: row; gap: 10px; padding: 11px var(--pad); margin-top: var(--m); font-size: var(--t-sec); line-height: 1.45; color: var(--ink2); }
+/* the page's cards have its tone, and its controls stand on that */
+.page { --card: var(--bg); --ctl2: var(--ctl); margin-left: 192px; outline: none; }
+.frame.rail .page { margin-left: 88px; }
+.frame.phone .page { margin: 0; padding-bottom: calc(64px + env(safe-area-inset-bottom)); }
+.notice { flex-direction: row; gap: 10px; padding: 11px var(--pad); margin-bottom: var(--gap); font-size: var(--t-sec); line-height: 1.45; color: var(--ink2); }
 .notice .ring { margin-top: 5px; }
 .notice b { font-weight: 500; color: var(--ink); }
-.frame.phone .notice { margin: 0 0 var(--gap); }
-.skip { position: fixed; left: var(--m); top: -60px; z-index: 90; padding: 10px 16px; border-radius: var(--inner); background: var(--ink); color: var(--bg); font-size: var(--t-sec); font-weight: 500; }
-.skip:focus { top: var(--m); }
+.skip { position: fixed; left: 12px; top: -60px; z-index: 90; padding: 10px 16px; border-radius: var(--inner); background: var(--ink); color: var(--bg); font-size: var(--t-sec); font-weight: 500; }
+.skip:focus { top: 12px; }
 </style>

@@ -3,9 +3,7 @@ import assert from 'node:assert/strict'
 
 import { namespaceTotal } from '../src/composables/useKvSide.js'
 
-// The KV sub sidebar's pure half: a fixed list of the tenant's namespaces, by
-// name, from the listing the page read. No key prefixes: those filter the keys
-// on the right.
+// How many keys the KV namespaces hold, from their exact counts.
 
 const opt = (namespace, keys) => ({ namespace, keys, label: namespace })
 

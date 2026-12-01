@@ -1,4 +1,4 @@
-// What a search finds, in order. Pure: test/search-items.test.js.
+// What a search finds, in order. Pure: test/frame.test.js.
 
 const TITLES = { page: 'Pages', queue: 'Queues', group: 'Consumer groups', look: 'Look it up' }
 const MOST = { page: 8, queue: 10, group: 8 }

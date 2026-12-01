@@ -24,7 +24,7 @@ export const toneOf = (sev) => SEV_TONE[sev] || ''
 
 export const count = (v) => (num(v) === null ? '–' : Math.round(num(v)).toLocaleString('en-US'))
 
-/** 1024-based, as the band's cluster chip says it: "190 MB", "8 GB", "1.1 GB". */
+/** 1024-based, as everywhere in the console: "190 MB", "8 GB", "1.1 GB". */
 export function size(b) {
   const v0 = num(b)
   if (v0 === null) return '–'
@@ -190,8 +190,8 @@ export function issueWhy(issue, status) {
 }
 
 /**
- * The line under the title: the cell's issues (cellIssues, the band's chip
- * reads the same), else who votes and who leads. `tone` is amber or red only
+ * The line under the title: the cell's issues (cellIssues, as the sidebar's
+ * tiles read them), else who votes and who leads. `tone` is amber or red only
  * for a real issue. `list` holds the issues when there are several.
  */
 export function verdictOf({ status, view, issues = [], error = null, absent = false }) {
@@ -230,8 +230,8 @@ export function verdictOf({ status, view, issues = [], error = null, absent = fa
  * order, from the same members read as the table above: the last entry it
  * applied (how much is committed or durable behind it goes in `appliedNote`),
  * the log on its disk, and how much of the store's map is used (from 85% the
- * node refuses new writes). The term is the verdict's; the drawer says the
- * same for one node, in sentences.
+ * node refuses new writes). The term is the verdict's; a node's detail says
+ * the same for one node, in sentences.
  */
 export function storeRows(status, view) {
   if (!status) return []
@@ -258,7 +258,7 @@ export function storeRows(status, view) {
   })
 }
 
-// ---- one node, in the drawer -------------------------------------------------
+// ---- one node, in its detail -------------------------------------------------
 
 const DATE = (() => {
   try { return new Intl.DateTimeFormat(undefined, { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) } catch { return null }

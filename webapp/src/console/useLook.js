@@ -23,8 +23,8 @@ export function themeOf(pick, systemLight) {
   return pick === 'system' ? (systemLight ? 'light' : 'dark') : pick
 }
 
-// The address bar of a phone takes the page's tone.
-export const BAR = { dark: '#181818', soft: '#202020', light: '#ececec' }
+// The address bar of a phone takes the tone of the console's own bar.
+export const BAR = { dark: '#1f1f1f', soft: '#2b2b2b', light: '#ececec' }
 
 function readLook() {
   try { return JSON.parse(localStorage.getItem(KEY) || '{}') || {} } catch { return {} }

@@ -28,6 +28,7 @@ import { makeSteady } from '@/ui/steady'
 import { currentEpoch, useIdentity } from '@/stores/identity'
 import { useQueuesStore } from '@/stores/queuesStore'
 import { useGroupsStore } from '@/stores/groupsStore'
+import { useJudged } from '@/stores/judged'
 import { useQueueOpsStore } from '@/stores/queueOpsStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { useEphemeralStore } from '@/stores/ephemeralStore'
@@ -77,6 +78,7 @@ export function useOverview(win, frame) {
   const opsError = ref(null)
   const failed = ref(null)               // a read that failed, in words
   const loading = ref(true)
+  const asked = ref(false)               // the first reads have all answered, or failed
   const kvNamespaces = ref(null)
   const extras = shallowRef(new Map())   // 'sig:q' | 'parts:q' | 'wait:q' -> { at, data }
 
@@ -113,6 +115,7 @@ export function useOverview(win, frame) {
     const bad = done.find((d) => d.status === 'rejected')
     failed.value = bad ? describeApiError(bad.reason) : qs.error.value ? describeApiError(qs.error.value) : gs.error.value ? describeApiError(gs.error.value) : null
     loading.value = false
+    asked.value = true
     await fetchExtras(at)
   }
   useAutoRefresh(refresh)
@@ -120,7 +123,7 @@ export function useOverview(win, frame) {
   watch(winKey, () => refresh())
   watch(epoch, () => {
     overview.value = null; ops.value = null; opsKey.value = ''; opsError.value = null; failed.value = null
-    kvNamespaces.value = null; extras.value = new Map(); loading.value = true
+    kvNamespaces.value = null; extras.value = new Map(); loading.value = true; asked.value = false
     steadyNeeds = makeSteady(); steadyCatching = makeSteady(); steadyBusy = makeSteady()
   })
 
@@ -137,12 +140,11 @@ export function useOverview(win, frame) {
   })
   const queueRows = computed(() => qs.queues.value || [])
   const queueByName = computed(() => new Map(queueRows.value.map((q) => [q.name, q])))
-  // What needs you is judged by the last hour's acks and the alert lines too.
-  // Before they are read it could say "nothing", and take it back a moment
-  // later. One that could not be read counts as read, and holds nothing up.
-  const judged = computed(() => os.lastFetched.value > 0 && ss.state.value !== 'unread')
+  const { judged, settled } = useJudged()
+  // The first reads are over: what is not here could not be read.
+  const over = computed(() => asked.value && settled.value)
   // Read, and there may be none: a new cluster has no queue yet.
-  const ready = computed(() => (queueRows.value.length > 0 || qs.lastFetched.value > 0) && gs.groups.value != null && judged.value)
+  const ready = computed(() => (queueRows.value.length > 0 || qs.lastFetched.value > 0) && judged.value)
 
   const queueIssues = computed(() => {
     if (!ready.value) return []
@@ -384,7 +386,8 @@ export function useOverview(win, frame) {
     const gone = opsNow?.reduce((s, r) => s + r.partitionsDeleted, 0)
     const work = st?.work
     const viaProxy = work?.byListener?.proxy
-    const num = (v, f = whole) => (v == null ? null : f(v))
+    const unread = over.value ? '–' : null
+    const num = (v, f = whole) => (v == null ? unread : f(v))
     const first = []
     if (frame.canOperate.value && (!st || work?.connections != null)) {
       first.push({
@@ -394,7 +397,7 @@ export function useOverview(win, frame) {
       })
     }
     first.push(
-      { label: 'Namespaces', value: got ? whole(spaces) : null, note: '', to: '/workload' },
+      { label: 'Namespaces', value: got ? whole(spaces) : unread, note: '', to: '/workload' },
       { label: 'New partitions', value: opsNow ? short(made) : opsError.value ? '–' : null, note: gone ? `${short(gone)} removed` : '', title: `Made and removed, ${win.value.long}`, to: '/queues' },
     )
     return [
@@ -410,23 +413,30 @@ export function useOverview(win, frame) {
           note: es.available.value && es.totals.value.depth != null ? `${whole(es.totals.value.depth)} waiting` : '',
           to: { path: '/queues', query: { view: 'ephemeral' } },
         }]),
-        { label: 'KV keys', value: got ? whole(qs.kvRows.value) : null, note: qs.kvBytes.value != null ? bytes(qs.kvBytes.value) : '', title: kvNamespaces.value ? `In ${plural(kvNamespaces.value, 'KV namespace')}` : '', to: '/state' },
+        { label: 'KV keys', value: got ? whole(qs.kvRows.value) : unread, note: qs.kvBytes.value != null ? bytes(qs.kvBytes.value) : '', title: kvNamespaces.value ? `In ${plural(kvNamespaces.value, 'KV namespace')}` : '', to: '/state' },
       ],
     ]
   })
 
   // ---- the answer ----
   const answer = computed(() => {
-    if (!ready.value) return null
+    if (!ready.value) return over.value ? false : null
     const n = allIssues.value.length
     if (!n) return { text: 'Nothing needs you' }
     const onlyCell = allIssues.value.every((i) => i.kind === 'cell')
     return { text: n === 1 ? '1 thing needs you' : `${n} things need you`, needs: true, to: onlyCell ? '/cluster' : { path: '/queues', query: { show: 'needs' } } }
   })
-  const error = computed(() => (failed.value && !ready.value && !loading.value ? failed.value : null))
+  // With the queues but not their groups, nothing says what needs you.
+  const error = computed(() => {
+    if (ready.value || !over.value) return null
+    const groups = gs.groups.value == null && (queueRows.value.length > 0 || qs.lastFetched.value > 0)
+    const e = groups ? gs.error.value : qs.error.value
+    const text = e ? describeApiError(e) : failed.value
+    return text ? { title: `The ${groups ? 'consumer groups' : 'queues'} could not be read`, text } : null
+  })
 
   return {
-    loading, ready, error, answer, refresh,
+    loading, settled: over, ready, error, answer, refresh,
     needs, moreNeeds, catching, busy,
     total: computed(() => queueRows.value.length),
     partitions: computed(() => overview.value?.partitions ?? null),

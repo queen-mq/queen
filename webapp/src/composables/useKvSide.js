@@ -1,14 +1,6 @@
-// The KV page's sub sidebar — PURE functions, no Vue, no DOM (the useKvView.js
-// convention), so `npm test` can assert them without a browser.
-//
-// THE LIST IS THE TENANT'S NAMESPACES, AND ONLY THAT. A fixed list, by name,
-// each with the exact key count `GET /api/v1/resources/kv/namespaces` gives
-// (every row, expired ones awaiting sweep included). A click opens one on the
-// right and moves the highlight; nothing is ever inserted under it. The key
-// prefix is a filter of the keys on the right (the page's tools row), not a
-// level of this list.
-//
-// The column adds no request of its own: the namespace listing is the page's.
+// How many keys the KV namespaces hold, from the exact counts that
+// `GET /api/v1/resources/kv/namespaces` gives (every row, expired ones
+// awaiting sweep included). Pure: no Vue (test/kv-side.test.js).
 
 /**
  * Every key of every namespace: the sum of the listing's exact counts, or null

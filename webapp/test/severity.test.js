@@ -70,10 +70,6 @@ test('ack severity is total for missing and malformed inputs', () => {
 })
 
 // ---------------------------------------------------------------------------
-// Dead letters
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
 // Backlog and drift — counts turned into verdicts by a rate
 // ---------------------------------------------------------------------------
 
@@ -94,11 +90,6 @@ test('a backlog with no measured drain has no verdict here', () => {
   assert.equal(backlogSeverity({ pending: 50, drainPerSec: 0.01 }), '')  // under the floor
   assert.equal(backlogSeverity(), '')
 })
-
-// ---------------------------------------------------------------------------
-// Measures that are already proportional — kept, because they describe real
-// degradation at any scale
-// ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
 // Keeping up, loss, consumer groups

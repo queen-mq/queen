@@ -76,20 +76,24 @@ export function useEntities(name) {
 
   // ---- where it is now ----
   const places = computed(() => placesOf(timeline.value?.events || []))
-  const read = shallowRef(new Map())   // queue → { at, partitions: Map(name → row), all }
+  const read = shallowRef(new Map())   // queue → { at, partitions: Map(name → row), all, failed? }
   async function loadPlaces() {
     const at = currentEpoch()
     const todo = [...new Set(places.value.slice(0, PLACES).map((p) => p.queue))].filter((q) => {
       const r = read.value.get(q)
       return !r || Date.now() - r.at > MINUTE || !readSinceRefresh(r.at)
     })
-    await Promise.allSettled(todo.map(async (queue) => {
-      const r = await queuesApi.partitions({ queue, limit: 500 }, { quiet: true, probe: true })
-      if (at !== currentEpoch()) return
-      const list = r.data?.partitions || []
-      const next = new Map(read.value)
-      next.set(queue, { at: Date.now(), all: r.data?.truncated !== true && list.length < 500, partitions: new Map(list.map((p) => [String(p.partition), p])) })
-      read.value = next
+    await Promise.all(todo.map(async (queue) => {
+      let got
+      try {
+        const r = await queuesApi.partitions({ queue, limit: 500 }, { quiet: true, probe: true })
+        const list = r.data?.partitions || []
+        got = { at: Date.now(), all: r.data?.truncated !== true && list.length < 500, partitions: new Map(list.map((p) => [String(p.partition), p])) }
+      } catch {
+        // Asked again at the next refresh; what was read before stays.
+        got = { ...(read.value.get(queue) || { failed: true, all: false, partitions: new Map() }), at: 0 }
+      }
+      if (at === currentEpoch()) read.value = new Map(read.value).set(queue, got)
     }))
   }
   // Its queues' own states, by the one rule of what needs you.
@@ -109,6 +113,7 @@ export function useEntities(name) {
     return {
       ...p,
       reading: !r,
+      failed: !!r?.failed,
       known,
       waiting: known ? Number(hit?.pending) || 0 : null,
       leased: known ? Number(hit?.processing) || 0 : null,

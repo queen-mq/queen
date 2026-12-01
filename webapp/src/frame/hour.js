@@ -3,7 +3,7 @@
 //
 // The history (GET /api/v1/analytics/system-metrics) is a large answer, some
 // 700 KB for three nodes, so it is read once; after that each reading of the
-// nodes, which the frame makes anyway, adds its minute. Pure: test/hour.test.js.
+// nodes, which the frame makes anyway, adds its minute. Pure: test/frame.test.js.
 
 const MIN = 60_000
 export const MINUTES = 60
@@ -55,12 +55,16 @@ export function addReading(hour, at, { net = null, commits = null } = {}) {
   return out
 }
 
-/** The hour up to `at` as values, oldest first; null where there is none. Empty with fewer than 2. */
+/**
+ * The hour up to `at` as values, oldest first; null where there is none.
+ * Empty until there are `LEAST`: less is a scratch in the tile's corner.
+ */
+const LEAST = 15
 export function lineOf(minutes, at) {
   const end = Math.floor(at / MIN)
   const out = Array.from({ length: MINUTES }, (_, i) => minutes?.get(end - MINUTES + 1 + i) ?? null)
   while (out.length && out[out.length - 1] === null) out.pop()
-  return out.filter((v) => v !== null).length > 1 ? out : []
+  return out.filter((v) => v !== null).length >= LEAST ? out : []
 }
 
 /** The newest minute there is, or null: how long nothing was added. */

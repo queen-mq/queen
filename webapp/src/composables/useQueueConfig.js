@@ -1,7 +1,7 @@
 // Creating and editing a queue's configuration from the console
 // (PLAN_DASHBOARD_ACTIONS.md §2.2) — the option catalogue and the four rules a
 // form around `POST /api/v1/configure` needs, as pure functions so
-// `app/test/queue-config.test.js` can hold them against the wire instead of a
+// `test/queue-config.test.js` can hold them against the wire instead of a
 // browser holding them by eye.
 //
 // WHAT THE BROKER DOES, and therefore what this file has to get right:

@@ -32,11 +32,3 @@ test('badge: only an explicit true conflates', () => {
   assert.equal(isConflating({ conflation: 'true' }), false)
   assert.equal(isConflating({ conflation: 1 }), false)
 })
-
-// ---------------------------------------------------------------------------
-// The advisory
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// End to end over one payload shape, the way the page sees it
-// ---------------------------------------------------------------------------

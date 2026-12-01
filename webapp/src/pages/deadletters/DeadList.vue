@@ -83,8 +83,9 @@ const sampled = computed(() => d.causes.value.some((c) => !c.exact && !c.gone &&
         <p class="dl-top">
           <span v-if="c.state.word" class="state" :class="{ calm: !c.state.needs }"><QRing :grey="!c.state.needs" />{{ c.state.word }}</span>
           <span class="flow">
-            <span class="q"><QMid :text="c.flow.queue" /></span>
-            <span v-if="c.flow.group" class="to-g"><QIcon name="to" sm class="to" /><span class="g" :class="{ words: c.flow.words }"><template v-if="c.flow.words">{{ c.flow.group }}</template><QMid v-else :text="c.flow.group" /></span></span>
+            <span v-if="!x.here" class="q"><QMid :text="c.flow.queue" /></span>
+            <span v-if="c.flow.group" class="to-g" :class="{ only: x.here }"><QIcon v-if="!x.here" name="to" sm class="to" /><span class="g" :class="{ words: c.flow.words }"><template v-if="c.flow.words">{{ c.flow.group }}</template><QMid v-else :text="c.flow.group" /></span></span>
+            <span v-else-if="x.here && c.c.groups.length > 1" class="t-sec ink3">{{ plural(c.c.groups.length, 'group') }}</span>
             <span v-else-if="c.flow.more > 0" class="t-sec ink3">and {{ plural(c.flow.more, 'more queue') }}</span>
           </span>
         </p>
@@ -124,7 +125,8 @@ const sampled = computed(() => d.causes.value.some((c) => !c.exact && !c.gone &&
 .dl-c.first { border-top-color: transparent; }
 .dl-c::before { content: ''; position: absolute; inset: 4px 10px; z-index: -1; border-radius: var(--inner); }
 .dl-c:hover::before { background: var(--hover); }
-.dl-c[aria-current='true']::before { background: var(--tile-on); }
+.dl-c[aria-current='true'] { --ink3: var(--ink2); }
+.dl-c[aria-current='true']::before { background: var(--row-on); }
 .dl-c:has(.open:focus-visible)::before { box-shadow: inset 0 0 0 2px var(--ink3); }
 .dl-c[aria-hidden] { cursor: default; pointer-events: none; }
 .dl-w { min-width: 0; }
@@ -150,7 +152,7 @@ const sampled = computed(() => d.causes.value.some((c) => !c.exact && !c.gone &&
   /* the error in full, on as many as three lines */
   .dl-top { flex-wrap: wrap; }
   .dl-err wbr { display: inline; }
-  .dl-top .to-g { display: none; }
+  .dl-top .to-g:not(.only) { display: none; }
   .dl-err { display: -webkit-box; -webkit-line-clamp: 3; line-clamp: 3; -webkit-box-orient: vertical; white-space: normal; overflow-wrap: anywhere; }
   .dl-c { grid-template-columns: minmax(0, 1fr); gap: 12px; }
   .dl-line { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 14px; width: auto; }

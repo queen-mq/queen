@@ -53,6 +53,26 @@ export function bytes(b) {
   return `${v < 10 && i > 0 ? v.toFixed(1).replace(/\.0$/, '') : Math.round(v)} ${u[i]}`
 }
 
+/**
+ * What is said where a family (KV, or timers) is not served: 'absent' (an
+ * older broker, or a proxy that does not pass it), 'gated' (not in the plan)
+ * or 'paused' (a 503: an operator turned it off, or there is no leader).
+ */
+export function offWords(family, off) {
+  const kv = family === 'kv'
+  const it = kv ? 'it' : 'them'
+  if (off === 'gated') return { title: `This cluster’s plan has no ${kv ? 'KV' : 'timers'}`, text: `An administrator can add ${it}.` }
+  if (off === 'paused') {
+    return {
+      title: kv ? 'KV is paused on this cluster' : 'Timers are paused on this cluster',
+      text: `An operator turned ${it} off, or the cluster has no leader right now. ${kv ? 'What is in it' : 'What is scheduled'} is kept.`,
+    }
+  }
+  return {
+    title: kv ? 'This broker does not list KV' : 'This broker has no timers',
+    text: `It is older than the release that brought ${it}, or the proxy in front of it does not pass ${it}.`,
+  }
+}
 
 /** A broker stamp (six fractional digits) → epoch ms, or null. */
 export function msOf(v) {
@@ -182,8 +202,6 @@ export function flagLine(rows, cap = VALUE_CAP) {
       (stays ? '' : ` ${n === 1 ? 'It expires' : 'They expire'}, so ${n === 1 ? 'it goes' : 'they go'} by ${n === 1 ? 'itself' : 'themselves'}.`),
   }
 }
-
-// ---- the summary line -----------------------------------------------------
 
 // ---- locks ----------------------------------------------------------------
 

@@ -1,4 +1,4 @@
-// System's traffic figures, held against the broker contract's own payloads:
+// The nodes' traffic figures, held against the broker contract's own payloads:
 // the `traffic` block of GET /api/v1/raft/members.
 
 import { test } from 'node:test'

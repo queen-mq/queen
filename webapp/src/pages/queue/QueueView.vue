@@ -4,6 +4,7 @@ import { computed, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import PageHead from '@/frame/PageHead.vue'
 import { useFrame } from '@/frame/useFrame'
+import { isPhone } from '@/frame/useLayout'
 import { useQueuePage } from '@/console/useQueuePage'
 import { useWindow } from '@/console/useWindow'
 import PushMessage from '@/pages/messages/PushMessage.vue'
@@ -36,24 +37,26 @@ const tabs = computed(() => TABS.map((t) => ({ ...t, to: tabTo(props.name, t.id,
 
 // ---- the header ----
 const answer = computed(() => {
-  if (q.missing.value || q.error.value) return false
+  if (q.missing.value || q.error.value || q.groupsError.value) return false
   const v = q.verdict.value
   return v ? { text: v.word, needs: v.needs, title: v.text } : null
 })
 const facts = computed(() => {
   const r = q.row.value
   const out = []
-  if (!r) return out
+  if (!r) return q.missing.value || q.error.value ? out : [{ value: null, label: 'task', after: true }]
   if (r.task) out.push({ value: r.task, label: 'task', after: true })
   if (r.kafkaTopic) out.push({ value: 'Kafka', label: 'topic' })
   const feeds = Array.isArray(r.feedReaders) ? r.feedReaders : []
   if (feeds.length) out.push({ value: feeds.length, label: feeds.length === 1 ? 'feed stream' : 'feed streams', to: feeds.length === 1 ? { path: '/streams', query: { name: `feed:${feeds[0].name}` } } : '/streams' })
+  // On a phone they are a line of their own, which stays.
+  if (!out.length && isPhone.value) out.push({ value: 'no', label: 'task' })
   return out
 })
 
 // ---- what you can do ----
 // A reading queue takes no push: what it holds comes from its sources.
-const canPush = computed(() => frame.can('produce') && !!q.row.value && !q.route.value?.reading)
+const canPush = computed(() => frame.can('produce') && !q.missing.value && !q.error.value && !q.route.value?.reading)
 const pushing = ref(false)
 const copy = ref(null)
 function push(c = null) { copy.value = c; pushing.value = true }
@@ -65,7 +68,7 @@ const deleting = ref(false)
 
 <template>
   <PageHead icon="queues" :title="name" name :up="{ label: 'Queues', to: '/queues' }" :answer="answer" :facts="facts">
-    <button v-if="canPush" class="btn second" type="button" aria-haspopup="dialog" aria-label="Push a message" @click="push()"><span class="bi"><QIcon name="plus" sm /></span><span class="bt">Push a message</span></button>
+    <button v-if="canPush" class="btn second" type="button" aria-haspopup="dialog" aria-label="Push a message" :disabled="!q.row.value" @click="push()"><span class="bi"><QIcon name="plus" sm /></span><span class="bt">Push a message</span></button>
     <QMenu v-if="!q.missing.value" v-model:open="menu" side="bottom-end" :width="232" label="More for this queue">
       <template #trigger="{ toggle, attrs }"><button class="iconbtn" type="button" v-bind="attrs" aria-label="More for this queue" title="More" @click="toggle"><QIcon name="more" /></button></template>
       <RouterLink class="mi" role="menuitem" :to="{ path: '/queues', query: { view: 'workers', queue: name } }">The workers that read it</RouterLink>

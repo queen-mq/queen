@@ -1,11 +1,7 @@
-// The sub sidebars of the Access pages (Members, API keys, Users): the groups
-// each list falls into, with counts, and the filter a pick applies. Plain
-// functions over the payloads the pages already read — proxy/src/console.rs
-// list_members ({ user_id, email, role, granted_at }) and list_keys ({ id,
-// name, scopes, created_at, last_used_at, revoked_at }), proxy/src/operator.rs
-// list_users ({ cell, tenants, clusters, users[].roles[] }) — so the counts
-// in the column and the rows on the page come from one rule. Pure:
-// test/access-groups.test.js.
+// The roles and scopes there are (proxy/src/console.rs), and the users of the
+// cell by tenant and role, with counts (proxy/src/operator.rs list_users:
+// { cell, tenants, clusters, users[].roles[] }). One rule makes the groups and
+// the rows, so they agree. Pure: test/access-groups.test.js.
 
 const list = value => (Array.isArray(value) ? value : [])
 
@@ -48,15 +44,6 @@ const byRole = (a, b) => roleRank(a) - roleRank(b) || String(a).localeCompare(St
 export const roleLabel = role => (role ? `${role[0].toUpperCase()}${role.slice(1)}s` : '')
 
 // ---------------------------------------------------------------------------
-// Members: one role per member on the acting cluster.
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// API keys: list_keys answers revoked_at and nothing about expiry, so a key
-// is active or revoked — there is no "expired" to show.
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
 // Users (operator, whole cell): one tenant per user; roles are per cluster,
 // so a user holds none, one or several.
 // ---------------------------------------------------------------------------
@@ -86,7 +73,7 @@ export function filterUsers(users, { search = '', tenant = '', role = '' } = {})
     (!role || userHasRole(u, role)))
 }
 
-/** The column's rows: tenants (by slug) and roles held on the cell. The rows
+/** The groups: tenants (by slug) and roles held on the cell. The rows
  * come from the whole list, so they stay put while the search narrows; the
  * counts follow the search. One pick at a time, so each count is what a
  * click on that row shows. */

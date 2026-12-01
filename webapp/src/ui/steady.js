@@ -1,7 +1,7 @@
 // Rows that never move while you look. The first order there is stays: a row
 // that comes later goes last, one that leaves leaves its place to nobody, and
 // one that comes back has its old place. A new page view starts over.
-// Pure: test/steady.test.js.
+// Pure: test/ui-lists.test.js.
 
 /** @returns {(list: any[], key: (x: any) => string) => any[]} the list, in its steady order */
 export function makeSteady() {

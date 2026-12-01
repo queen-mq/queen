@@ -66,7 +66,7 @@ watch(() => props.expand, (can) => { if (!can) wide.value = false })
 // ---- a sheet: the page behind it waits ----
 useScrollLock(isStacked)
 const always = ref(true)
-useEscape(always, () => { if (wide.value) wide.value = false; else emit('close') })
+useEscape(always, () => { if (wide.value) wide.value = false; else emit('close') }, { under: true })
 watch([isStacked, el], async ([stacked, box]) => {
   if (!stacked || !box) return
   await nextTick()
@@ -147,7 +147,7 @@ const across = computed(() => wide.value && !isStacked.value)
 .d-api { display: flex; margin-top: 12px; }
 .d-api .api { font-size: var(--t-label); color: var(--ink3); }
 /* it scrolls when it is longer than its place */
-.d-scroll { flex: 1 1 0; min-height: 0; overflow: hidden auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--track) transparent; }
+.d-scroll { position: relative; flex: 1 1 0; min-height: 0; overflow: hidden auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--track) transparent; }
 /* a block under the facts: a small table, or a chart */
 .d-blk { flex: none; border-top: 1px solid var(--line); padding-bottom: 6px; }
 .d-blk > .lab { height: 38px; }
@@ -156,14 +156,14 @@ const across = computed(() => wide.value && !isStacked.value)
 .d-blk.chart-in > .lab { padding: 0 0 6px; }
 
 /* a value: its facts keep their height, the value takes the rest and scrolls */
-.d-cols { flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--track) transparent; }
+.d-cols { position: relative; flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--track) transparent; }
 .d-l { flex: none; min-width: 0; }
 .d-pay { flex: 1 1 0; min-height: 200px; min-width: 0; display: flex; flex-direction: column; border-top: 1px solid var(--line); }
 .d-pay-h { flex: none; display: flex; align-items: center; gap: 12px; min-height: 40px; padding: 4px var(--pad); font-size: var(--t-label); color: var(--ink3); }
 .d-pay-h .n { margin-left: 6px; }
 .d-pay > .code { flex: 0 1 auto; min-height: 0; margin: 0 12px 12px; }
 .detail.wide .d-cols { flex-direction: row; overflow: hidden; }
-.detail.wide .d-l { width: calc((100% - 2 * var(--gap)) / 3); overflow: hidden auto; scrollbar-width: thin; scrollbar-color: var(--track) transparent; }
+.detail.wide .d-l { position: relative; width: calc((100% - 2 * var(--gap)) / 3); overflow: hidden auto; scrollbar-width: thin; scrollbar-color: var(--track) transparent; }
 .detail.wide .d-pay { border-top: 0; border-left: 1px solid var(--line); }
 .detail.wide .d-pay > .code { font-size: var(--t-sec); }
 
@@ -174,7 +174,7 @@ const across = computed(() => wide.value && !isStacked.value)
 .detail-slot.full .detail { flex: 1 1 auto; box-shadow: none; padding-top: env(safe-area-inset-top); }
 .detail-slot.full .detail-h { gap: 6px; padding-left: 8px; border-bottom: 1px solid var(--line); padding-bottom: 12px; margin-bottom: 12px; }
 .detail-slot.sheet .detail-f { flex-wrap: wrap; padding-bottom: calc(10px + env(safe-area-inset-bottom)); }
-.detail-slot.sheet :is(.d-cols, .detail-in) { overflow-y: auto; }
+.detail-slot.sheet :is(.d-cols, .detail-in) { position: relative; overflow-y: auto; }
 .detail-slot.sheet .detail-in > * { flex-shrink: 0; }
 .detail-slot.sheet .detail-in > :is(.d-cols, .d-scroll) { flex: 1 0 auto; overflow: visible; }
 .detail-slot.sheet .d-pay { flex: 1 0 auto; min-height: 0; }

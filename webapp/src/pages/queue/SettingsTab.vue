@@ -45,6 +45,7 @@ const where = computed(() => frame.cluster.value.name)
 const canEdit = computed(() => frame.can('queueAdmin'))
 
 // ---- as the broker has them, and as they are here ----
+const ALL = OPTION_SECTIONS.flatMap((s) => s.options)
 const current = shallowRef(null)
 const form = ref({})
 const failed = ref('')
@@ -154,12 +155,19 @@ const linesSay = computed(() => {
       <template v-else>
         <div class="fbar"><QFind v-model="find" label="Find an option" slash /></div>
         <div v-if="!current" class="list-s" aria-busy="true">
-          <p class="lab">How it is read</p>
-          <div v-for="i in 7" :key="i" class="opt-row qo-row"><div class="opt-name"><span><QSkel :w="[96, 80, 108][i % 3]" /></span><p><QSkel :w="['70%', '82%', '58%'][i % 3]" :h="9" /></p></div><QSkel :w="136" :h="34" /></div>
+          <template v-for="(s, i) in OPTION_SECTIONS" :key="s.title">
+            <h2 class="qo-h" :class="{ first: !i }">{{ s.title }}</h2>
+            <div v-for="o in s.options" :key="o.key" class="opt-row qo-row">
+              <div class="opt-name"><span class="strong">{{ o.label }}</span><span class="mono opt-key">{{ o.key }}</span><p>{{ first(o.help) }}</p></div>
+              <span v-if="!canEdit" class="qo-v"><QSkel :w="56" /></span>
+              <span v-else-if="o.type === 'bool'" class="seg" aria-hidden="true"><button v-for="x in ON_OFF" :key="x.label" type="button" tabindex="-1" disabled>{{ x.label }}</button></span>
+              <span v-else class="field qo-wait" :class="{ wide: o.type === 'text' }"><QSkel w="46%" /></span>
+            </div>
+          </template>
         </div>
         <div v-else class="list-s scroll" tabindex="-1">
           <template v-for="(s, i) in sections" :key="s.title">
-            <h3 class="qo-h" :class="{ first: !i }">{{ s.title }}</h3>
+            <h2 class="qo-h" :class="{ first: !i }">{{ s.title }}</h2>
             <div v-for="o in s.options" :key="o.key" class="opt-row qo-row" :class="{ changed: o.key in diff }">
               <div class="opt-name">
                 <component :is="o.type === 'bool' ? 'span' : 'label'" :id="`qo-l-${o.key}`" class="strong" :for="o.type === 'bool' ? undefined : `qo-${o.key}`">{{ o.label }}</component>
@@ -199,6 +207,7 @@ const linesSay = computed(() => {
       <section class="card" aria-labelledby="qo-rules">
         <div class="card-h"><QIcon name="settings" /><h2 id="qo-rules" class="t-title">What they mean</h2></div>
         <ul v-if="rules" class="rules scroll"><li v-for="r in rules" :key="r">{{ r }}</li></ul>
+        <p v-else-if="failed" class="none">Its options could not be read.</p>
         <ul v-else class="rules" aria-busy="true"><li v-for="i in 4" :key="i"><QSkel w="92%" /><br><QSkel :w="['54%', '70%', '40%', '62%'][i - 1]" /></li></ul>
         <div v-if="rules && changed.length" class="card-f"><span>As it is now, before you save</span></div>
       </section>
@@ -225,6 +234,7 @@ const linesSay = computed(() => {
 .opt-row.qo-row { margin: 0 var(--pad); }
 .qo-row.changed .field:not(:focus-within, .bad) { box-shadow: inset 0 0 0 1.5px var(--ink3); }
 .qo-row .field.wide, .qo-row .qo-label { width: 220px; }
+.qo-wait { cursor: default; }
 .qo-row .qo-label .field { width: 100%; }
 .qo-v { font-size: var(--t-sec); color: var(--ink2); text-align: right; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 @container options (max-width: 560px) {

@@ -11,6 +11,7 @@ import { plural, whole } from '@/ui/numbers'
 const props = defineProps({
   row: { type: Object, required: true },
   overdueMs: { type: Number, default: 300_000 },   // a window is past its end this long after it
+  unlisted: { type: String, default: '' },         // why the streams of the queues are not listed
 })
 const emit = defineEmits(['close'])
 const r = computed(() => props.row)
@@ -43,7 +44,7 @@ const says = computed(() => {
         <template v-if="r.hash"><dt>Config</dt><dd class="mono">{{ r.hash }}</dd></template>
         <template v-if="r.queryId"><dt>Query id</dt><dd class="mono">{{ r.queryId }}</dd></template>
       </dl>
-      <p v-if="r.derived" class="d-why sd-note">This broker does not list its streams, so this one is known only by its group: not where it writes, nor its windows.</p>
+      <p v-if="r.derived" class="d-why sd-note">{{ unlisted }}, so this one is known only by its group: not where it writes, nor its windows.</p>
     </div></div>
     <template #foot>
       <RouterLink class="btn second" :to="queue(r.source)">Open its queue</RouterLink>

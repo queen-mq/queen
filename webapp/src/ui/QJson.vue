@@ -27,6 +27,6 @@ const parts = computed(() => {
 </template>
 
 <style scoped>
-.code { overflow: auto; }
+.code { position: relative; overflow: auto; }
 .code:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ink3); }
 </style>

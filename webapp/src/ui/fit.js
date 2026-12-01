@@ -4,7 +4,7 @@
 //
 //   <div class="list-b" v-fit="(out) => …">   out: { [kind]: rows left out }
 //
-// The arithmetic is `pickRows`, pure: test/fit.test.js.
+// The arithmetic is `pickRows`, pure: test/ui-lists.test.js.
 
 /**
  * @param {{ kind: string, cost: number, label?: number }[]} rows  in order: a
@@ -32,7 +32,8 @@ function fit(el) {
   const state = el._fit
   if (!state || !el.isConnected) return
   const items = [...el.children].filter((x) => x.classList.contains('lab') || x.dataset.kind)
-  const off = el.clientHeight < 1 || getComputedStyle(el).overflowY === 'visible'
+  const { overflowY, paddingTop, paddingBottom } = getComputedStyle(el)
+  const off = el.clientHeight < 1 || overflowY === 'visible'
   for (const x of items) x.hidden = false
   if (off) { report(state, {}); return }
   const rows = []
@@ -44,7 +45,7 @@ function fit(el) {
     rows.push({ el: x, lab: label, kind: x.dataset.kind, cost: Number.isFinite(basis) ? basis : x.offsetHeight, label: label?.offsetHeight || 0 })
     label = null
   }
-  const { shown, out } = pickRows(rows, el.clientHeight)
+  const { shown, out } = pickRows(rows, el.clientHeight - parseFloat(paddingTop) - parseFloat(paddingBottom))
   const labs = new Map()
   let owner = null
   rows.forEach((r, i) => {

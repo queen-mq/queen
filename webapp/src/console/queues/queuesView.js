@@ -334,7 +334,7 @@ export function queuesVerdict({ rows = [], loaded = false, groupsKnown = false, 
 
 /**
  * The New queue form as the call it makes. `/configure` creates and merges in
- * one route: `mode: 'merge'` (the old QueueConfigModal's create) keeps a race
+ * one route: `mode: 'merge'` keeps a race
  * with someone creating the same name from resetting that queue, and a name
  * the listing already has is refused here rather than turned into an edit.
  * The form's own fields go on the wire explicitly; every other option takes

@@ -3,7 +3,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
-import { groupCauses, groupKey, lastHour, listedCauses, MINUTES, plan } from '../src/console/deadletters/dlGroups.js'
+import { groupCauses, groupKey, lastHour, listedCauses, MINUTES, plan, replayChoices } from '../src/console/deadletters/dlGroups.js'
 import { errorSignature } from '../src/console/deadletters/dlCauses.js'
 
 const NOW = Date.parse('2026-11-30T12:00:00Z')
@@ -91,6 +91,18 @@ test('a queue read only in part makes it a lowest bound, and one not read yet ma
   assert.equal(old.more, false, 'what was not read is older than the hour')
   assert.equal(lastHour(['mail', 'orders'], new Map([['mail', { messages: [], total: 0 }]]), { now: NOW }).known, false)
   assert.equal(lastHour([], new Map(), { now: NOW }).n, 0)
+})
+
+// ---- which ones to replay, from the Actions menu ----
+test('a replay is offered for what it can take: what stopped first, the newest first, then what still arrives', () => {
+  const of = (text, o) => groupCauses([cause('mail', text, o)])[0]
+  const list = [
+    of('still', { newest: ago(0) }), of('stopped long ago', { newest: ago(600) }), of('stopped', { newest: ago(120) }),
+    of('none left', { gone: true }), of('not counted', { dropped: true }), of('', { unknown: true }), of('nothing to take', { count: 0, n: 0 }),
+  ]
+  assert.deepEqual(replayChoices(list, { now: NOW }).map((g) => g.text), ['stopped', 'stopped long ago', 'still'])
+  assert.deepEqual(list.map((g) => g.text)[0], 'still', 'the list it was given keeps its order')
+  assert.deepEqual(replayChoices([], { now: NOW }), [])
 })
 
 // ---- what an action takes ----

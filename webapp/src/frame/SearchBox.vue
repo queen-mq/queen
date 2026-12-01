@@ -5,7 +5,7 @@
 import { computed, nextTick, ref, shallowRef, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import QIcon from '@/ui/QIcon.vue'
-import { useScrollLock } from '@/ui/overlay'
+import { useEscape, useScrollLock } from '@/ui/overlay'
 import { useFrame } from './useFrame'
 import { findItems } from './searchItems'
 
@@ -26,6 +26,7 @@ const flat = computed(() => groups.value.flatMap((g) => g.rows))
 watch(q, () => { at.value = 0; if (list.value) list.value.scrollTop = 0 })
 
 const close = () => emit('update:open', false)
+useEscape(computed(() => props.open), close, { modal: true })
 function go(item) {
   if (!item) return
   close()
@@ -95,13 +96,13 @@ watch([() => props.open, box], async ([open, el]) => {
 .search-q { flex: none; display: flex; align-items: center; gap: 12px; height: 54px; padding: 0 11px 0 20px; border-bottom: 1px solid var(--line); color: var(--ink3); }
 .search-q input { flex: 1 1 0; min-width: 0; height: 100%; padding: 0; border: 0; outline: 0; background: none; font-size: 16px; color: var(--ink); }
 .search-q input::placeholder { color: var(--ink3); opacity: 1; }
-.search-list { flex: 1 1 auto; min-height: 0; padding: 6px 8px 10px; overflow: hidden auto; }
+.search-list { position: relative; flex: 1 1 auto; min-height: 0; padding: 6px 8px 10px; overflow: hidden auto; }
 .search-g { padding: 10px 12px 4px; font-size: var(--t-label); color: var(--ink3); }
 .search-r { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 40px; padding: 0 12px; border-radius: var(--inner); font-size: var(--t-sec); text-align: left; }
 .search-r > .ico { color: var(--ink3); }
 .search-r > .ell:not(.sub) { flex: 0 1 auto; font-weight: 500; }
 .search-r .sub { flex: 1 1 60px; text-align: right; color: var(--ink3); }
-.search-r[aria-selected='true'] { background: var(--tile-on); }
+.search-r[aria-selected='true'] { --ink3: var(--ink2); background: var(--row-on); }
 .search-r[aria-selected='true'] > .ico { color: var(--ink); }
 .none { padding: 16px 12px; }
 @media (max-width: 719.98px) {

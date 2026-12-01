@@ -81,14 +81,14 @@ function keys(e) {
 </template>
 
 <style scoped>
-.pbar { position: sticky; top: 0; z-index: 20; display: flex; align-items: center; gap: 4px; height: calc(52px + env(safe-area-inset-top)); padding: env(safe-area-inset-top) 6px 0 16px; background: var(--bg); }
+.pbar { position: sticky; top: 0; z-index: 20; display: flex; align-items: center; gap: 4px; height: calc(52px + env(safe-area-inset-top)); padding: env(safe-area-inset-top) 6px 0 16px; background: var(--side); }
 .pbar-word { flex: none; display: block; padding: 10px 6px 10px 0; color: var(--ink); transform: translateY(2.4px); border-radius: var(--inner); }
 .pbar-word:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ink3); }
 .pbar-word :deep(svg) { width: 100px; height: auto; }
 .ptabs {
   --tile-h: 64px;
   position: fixed; inset: auto 0 0; z-index: 30; display: grid; grid-template-columns: repeat(5, minmax(0, 1fr));
-  padding-bottom: env(safe-area-inset-bottom); background: var(--card); box-shadow: 0 -1px var(--line);
+  padding-bottom: env(safe-area-inset-bottom); background: var(--side);
 }
 .ptabs :deep(.tile) { border-radius: 0; }
 .ptabs .tile[aria-expanded='true'] { color: var(--ink); }
@@ -98,7 +98,7 @@ function keys(e) {
 .pmenu-in {
   --tile-h: 64px;
   position: absolute; inset: auto 0 0; max-height: calc(100dvh - 20px); padding: 6px 16px calc(20px + env(safe-area-inset-bottom));
-  display: grid; gap: 14px; overflow: hidden auto; overscroll-behavior: contain; border-radius: 16px 16px 0 0; background: var(--card); outline: none;
+  display: grid; gap: 14px; overflow: hidden auto; overscroll-behavior: contain; border-radius: 16px 16px 0 0; background: var(--side); outline: none;
 }
 .pmenu-h { display: flex; align-items: center; justify-content: space-between; height: 48px; margin-right: -10px; }
 .pmenu-word { color: var(--ink); transform: translateY(2.4px); }

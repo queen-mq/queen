@@ -12,14 +12,21 @@ const props = defineProps({
 })
 const box = ref(null)
 
-function reveal() {
+// Brings a tab into view, whole. The one the keys reach too: where a little of
+// it already shows, the browser leaves it there.
+function show(tab) {
   const el = box.value
-  const on = el?.querySelector('[aria-current]')
-  if (!on) return
-  const left = on.offsetLeft - 16
-  const right = on.offsetLeft + on.offsetWidth + 16
+  if (!el || !tab) return
+  const left = tab.offsetLeft - 16
+  const right = tab.offsetLeft + tab.offsetWidth + 16
   if (left < el.scrollLeft) el.scrollLeft = left
   else if (right > el.scrollLeft + el.clientWidth) el.scrollLeft = right - el.clientWidth
+}
+const reveal = () => show(box.value?.querySelector('[aria-current]'))
+function inView() {
+  const el = box.value
+  const on = el?.querySelector('[aria-current]')
+  return !on || (on.offsetLeft >= el.scrollLeft && on.offsetLeft + on.offsetWidth <= el.scrollLeft + el.clientWidth)
 }
 let watcher = null
 onMounted(() => {
@@ -28,11 +35,14 @@ onMounted(() => {
   document.fonts?.ready?.then(reveal)
 })
 onBeforeUnmount(() => watcher?.disconnect())
-watch(() => [props.current, props.tabs.map((t) => t.n).join()], () => nextTick(reveal))
+watch(() => props.current, () => nextTick(reveal))
+// A count makes the tabs longer and can push out the one you are on. It comes
+// back only if it was in view: otherwise someone is looking at the others.
+watch(() => props.tabs.map((t) => t.n).join(), () => { if (inView()) nextTick(reveal) })
 </script>
 
 <template>
-  <nav ref="box" class="tabs" :class="{ many: tabs.length > 5 }" :aria-label="label">
+  <nav ref="box" class="tabs" :class="{ many: tabs.length > 5 }" :aria-label="label" @focusin="show($event.target.closest('.tab'))">
     <RouterLink v-for="t in tabs" :key="t.id" class="tab" :to="t.to" :aria-current="t.id === current ? 'page' : undefined" :title="t.title || undefined" draggable="false">
       <QRing v-if="t.ring" />{{ t.label }}<span v-if="t.n != null && t.n !== ''" class="n">{{ t.n }}</span>
     </RouterLink>

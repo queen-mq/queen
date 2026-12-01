@@ -34,7 +34,7 @@ const rows = computed(() => {
     ],
     [
       { label: 'Dead letters', value: r ? num(r.messages?.deadLetter ?? 0) : null, to: to('dead'), chevron: !!r?.messages?.deadLetter },
-      ...(props.q.timersOff.value ? [] : [{ label: 'Scheduled', value: t ? `${whole(t.rows.length)}${t.more ? '+' : ''}` : props.q.timersError.value ? '–' : null, title: t?.more ? `The first ${whole(t.rows.length)} by key were read` : '', to: to('scheduled') }]),
+      ...(['absent', 'gated'].includes(props.q.timersOff.value) ? [] : [{ label: 'Scheduled', value: t ? `${whole(t.rows.length)}${t.more ? '+' : ''}` : props.q.timersError.value ? '–' : null, title: t?.more ? `The first ${whole(t.rows.length)} by key were read` : '', to: to('scheduled') }]),
     ],
     [
       { label: 'Namespace', value: r ? r.namespace || 'none' : null, mono: !!r?.namespace, to: to('settings') },
@@ -51,6 +51,6 @@ const rows = computed(() => {
 <template>
   <section class="card under" aria-labelledby="qf-title">
     <div class="card-h"><QIcon name="entities" /><h2 id="qf-title" class="t-title">In this queue</h2></div>
-    <QNumbers :groups="rows" :tight="tight" halves />
+    <QNumbers :groups="rows" :tight="tight" halves :settled="!!(q.error.value || q.groupsError.value)" />
   </section>
 </template>

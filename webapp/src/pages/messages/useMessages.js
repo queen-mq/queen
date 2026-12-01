@@ -148,7 +148,9 @@ export function useMessages(queue = '') {
   return {
     filters, setFilters, rows, loaded, pending, error, stale, newer, offset, call,
     when: computed(() => windowWords(win.value)),
-    olderNext, goOlder, goNewer, first, refresh: () => load(true), pushed,
+    olderNext, goOlder, goNewer, first, pushed,
+    /** The page again, whole, after a change of yours: a refresh only merges into it. */
+    again: () => load(),
     open, pick, row: computed(() => kept.value?.raw || null),
   }
 }

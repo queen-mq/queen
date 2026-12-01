@@ -112,7 +112,7 @@ const queues = computed(() => (qs.queues.value || []).map((q) => q?.name).filter
         </div>
         <div v-else class="list-s scroll" :role="isPhone ? undefined : 'table'" aria-label="Connectors" tabindex="-1">
           <template v-if="isPhone">
-            <button v-for="r in rows" :key="r.key" class="line small-row" type="button" :data-key="r.name" :aria-current="open.is(r.name)" aria-haspopup="dialog" @click="open.toggle(r.name)">
+            <button v-for="r in rows" :key="r.key" class="line small-row cx-s" type="button" :data-key="r.name" :aria-current="open.is(r.name)" aria-haspopup="dialog" @click="open.toggle(r.name)">
               <QMid class="name" :text="r.name" /><span class="state" :class="{ calm: !r.tone }"><QRing :grey="!r.tone" />{{ r.word }}</span>
               <span class="small-sub ink3"><span class="ell">{{ moves(r)[0] }}</span></span><span class="r ink2">{{ r.behind === '–' ? '' : `${r.behind} behind` }}</span>
             </button>
@@ -202,7 +202,7 @@ const queues = computed(() => (qs.queues.value || []).map((q) => q?.name).filter
 }
 /* the kinds, when there are none: they share the height there is */
 .cx-intro { flex: none; max-width: 640px; padding: 2px var(--pad) 20px; color: var(--ink2); }
-.cx-kinds { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; overflow: hidden auto; }
+.cx-kinds { position: relative; flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; overflow: hidden auto; }
 .cx-kind { flex: 1 0 auto; display: flex; align-items: center; justify-content: space-between; gap: 24px; padding: 16px var(--pad); border-top: 1px solid var(--line); }
 .cx-kind > div { min-width: 0; max-width: 540px; }
 .cx-kind h3 { margin-top: 12px; }
@@ -220,6 +220,6 @@ const queues = computed(() => (qs.queues.value || []).map((q) => q?.name).filter
 .cx-kw::first-letter { text-transform: uppercase; }
 @media (max-width: 719.98px) {
   .cx-kind { flex-direction: column; align-items: stretch; gap: 14px; }
-  .small-row > .state { justify-self: end; }
+  .cx-s > .state { justify-self: end; }
 }
 </style>

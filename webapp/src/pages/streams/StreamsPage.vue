@@ -13,6 +13,7 @@ import { rate, span } from '@/console/words'
 import PageHead from '@/frame/PageHead.vue'
 import { isPhone, isStacked } from '@/frame/useLayout'
 import { useQueueOpsStore } from '@/stores/queueOpsStore'
+import { useJudged } from '@/stores/judged'
 import QBoard from '@/ui/QBoard.vue'
 import QChart from '@/ui/QChart.vue'
 import QIcon from '@/ui/QIcon.vue'
@@ -37,7 +38,8 @@ const os = useQueueOpsStore()
 
 // The order is taken once all of it was read: what needs you, then the busiest.
 const ready = ref(false)
-watch([s.loading, os.lastFetched], ([loading, ops]) => { if (!loading && ops) ready.value = true }, { immediate: true })
+const { settled } = useJudged()
+watch([s.loading, settled], ([loading, known]) => { if (!loading && known) ready.value = true }, { immediate: true })
 const steady = makeSteady()
 const all = computed(() => {
   const list = [...s.rows.value].sort((a, b) => !!b.needs - !!a.needs || (b.inS || 0) - (a.inS || 0) || (a.name < b.name ? -1 : 1))
@@ -46,11 +48,17 @@ const all = computed(() => {
 const show = ref('all')
 useRouteState({ sshow: show })
 watch(show, (v) => { if (!['all', 'feed', 'queue'].includes(v)) show.value = 'all' }, { immediate: true })
+// Those of the feed have their own read. When it fails, how many they are is not known.
+const noFeeds = computed(() => ready.value && !s.feedRead.value)
 const feeds = computed(() => all.value.filter((r) => r.kind === 'feed'))
 const ofQueue = computed(() => all.value.filter((r) => r.kind !== 'feed'))
+// Nor is what the windows of a queue's streams do, when those can't be listed:
+// they are found by their groups. The footer and the detail say why.
+const noList = computed(() => ready.value && !s.listed.value && ofQueue.value.length > 0)
+const unlisted = computed(() => (s.refused.value ? 'Your role can’t list the streams of a queue' : s.absent.value ? 'This broker does not list its streams' : 'The streams of the queues could not be listed'))
 const shows = computed(() => [
   { value: 'all', label: 'All' },
-  { value: 'feed', label: isPhone.value ? 'Feed' : 'Read the feed', n: ready.value ? whole(feeds.value.length) : null },
+  { value: 'feed', label: isPhone.value ? 'Feed' : 'Read the feed', n: ready.value && !noFeeds.value ? whole(feeds.value.length) : null },
   { value: 'queue', label: isPhone.value ? 'Queue' : 'Read a queue', n: ready.value ? whole(ofQueue.value.length) : null },
 ])
 const list = computed(() => (show.value === 'feed' ? feeds.value : show.value === 'queue' ? ofQueue.value : all.value))
@@ -72,37 +80,39 @@ const bare = computed(() => ready.value && !all.value.length)
 const failed = computed(() => s.error.value && !all.value.length)
 const answer = computed(() => {
   if (failed.value || (bare.value && s.off.value)) return false
-  return ready.value ? streamsAnswer(all.value) || { text: s.refused.value ? 'None found' : 'None yet' } : null
+  return ready.value ? streamsAnswer(all.value, noFeeds.value) || { text: s.refused.value ? 'None found' : 'None yet' } : null
 })
 const openNow = computed(() => all.value.reduce((n, r) => n + (r.windows || 0), 0))
 const facts = computed(() => (bare.value ? [] : [
   { value: ready.value ? whole(all.value.length) : null, label: all.value.length === 1 ? 'stream' : 'streams' },
-  { value: ready.value ? `${whole(openNow.value)}${all.value.some((r) => !r.exact) ? '+' : ''}` : null, label: 'open' },
+  ...(noList.value ? [] : [{ value: ready.value ? `${whole(openNow.value)}${all.value.some((r) => !r.exact) ? '+' : ''}` : null, label: 'open' }]),
 ]))
 
 // ---- in every stream ----
 const numbers = computed(() => {
   const ok = ready.value
   const v = (n) => (ok ? whole(n) : null)
+  const f = (n) => (noFeeds.value ? '–' : v(n))
+  const l = (n) => (noList.value ? '–' : v(n))
   const rows = all.value
   const bad = rows.filter((r) => r.needs).length
   const far = Math.max(0, ...rows.map((r) => behindOf(r) || 0))
   const kept = rows.reduce((n, r) => n + (r.snapshot?.bytes || 0), 0)
   return [
     [
-      { label: 'Read the feed', value: v(feeds.value.length) },
+      { label: 'Read the feed', value: f(feeds.value.length) },
       { label: 'Read a queue', value: v(ofQueue.value.length) },
-      { label: 'Write to a queue', value: v(rows.filter((r) => (r.kind === 'feed' ? r.sink?.kind === 'queues' : r.sink)).length) },
+      { label: 'Write to a queue', value: l(rows.filter((r) => (r.kind === 'feed' ? r.sink?.kind === 'queues' : r.sink)).length) },
     ],
     [
       { label: 'Need you', value: v(bad), needs: bad > 0 },
       { label: 'The furthest behind', value: ok ? (far >= 1 ? span(far) : 'none') : null },
-      { label: 'In shards', value: v(feeds.value.filter((r) => r.shardCount > 1).length) },
+      { label: 'In shards', value: f(feeds.value.filter((r) => r.shardCount > 1).length) },
     ],
     [
-      { label: 'Past their end', value: v(rows.reduce((n, r) => n + (r.overdue || 0), 0)), note: 'never closed' },
-      { label: 'Partitions with state', value: v(ofQueue.value.reduce((n, r) => n + (r.state?.partitions || 0), 0)) },
-      { label: 'State kept by feeds', value: ok ? (kept ? bytes(kept) : 'none') : null },
+      { label: 'Past their end', value: l(rows.reduce((n, r) => n + (r.overdue || 0), 0)), note: noList.value ? '' : 'never closed' },
+      { label: 'Partitions with state', value: l(ofQueue.value.reduce((n, r) => n + (r.state?.partitions || 0), 0)) },
+      { label: 'State kept by feeds', value: noFeeds.value ? '–' : ok ? (kept ? bytes(kept) : 'none') : null },
     ],
   ]
 })
@@ -164,10 +174,10 @@ const picked = computed(() => all.value.find((r) => r.key === open.key.value) ||
             <span class="r" role="cell" :class="c.r.windows ? 'ink2' : 'ink3'">{{ c.r.windows == null ? '–' : `${short(c.r.windows)}${c.r.exact ? '' : '+'}` }}</span>
           </div>
         </template>
-        <p v-if="!cells.length" class="none">{{ show === 'feed' ? 'None reads the feed.' : 'None reads a queue.' }}</p>
+        <p v-if="!cells.length" class="none">{{ show !== 'feed' ? 'None reads a queue.' : noFeeds ? 'Those that read the feed could not be read.' : 'None reads the feed.' }}</p>
       </div>
       <div v-if="ready && all.length && (s.error.value || s.absent.value || s.off.value || s.refused.value || s.feedError.value || !s.feedExact.value)" class="card-f">
-        <span v-if="s.error.value" class="ink2"><QRing class="mark" />The last read of the queues’ streams failed. This is how they were before.</span>
+        <span v-if="s.error.value" class="ink2"><QRing class="mark" />{{ s.listed.value ? 'The last read of the queues’ streams failed. This is how they were before.' : 'The streams of the queues could not be listed. These are found by their groups, without their windows.' }}</span>
         <span v-else-if="s.feedError.value" class="ink2"><QRing class="mark" />The feed streams could not be read: {{ s.feedError.value }}</span>
         <span v-else-if="s.absent.value">This broker does not list its streams: those of a queue are found by their groups, without their windows.</span>
         <span v-else-if="s.refused.value">Your role can’t list the streams of a queue: these are found by their groups, without their windows.</span>
@@ -202,8 +212,8 @@ const picked = computed(() => all.value.find((r) => r.key === open.key.value) ||
     <section class="card chart" aria-labelledby="sr-open">
       <div class="card-h"><QIcon name="streams" /><h2 id="sr-open" class="t-title">Open in each</h2><span class="grow" /><span class="meta">now</span></div>
       <div v-if="!ready" class="list-b" aria-busy="true"><QSkelRows :rows="isStacked ? 4 : 6" line="sr-b" bare :cols="['66%', { w: '100%' }, { r: 30 }]" /></div>
-      <p v-else-if="!bars.length" class="none">Nothing is open now.</p>
-      <div v-else v-fit class="list-b sr-bars">
+      <p v-else-if="!bars.length" class="none">{{ noList ? 'Nothing says what is open in them.' : 'Nothing is open now.' }}</p>
+      <div v-else v-fit class="list-b">
         <button v-for="r in isStacked ? bars.slice(0, 6) : bars" :key="r.key" class="line bare sr-b" type="button" data-kind="b" @click="open.show(r.key)">
           <QMid class="name" :text="r.name" /><span class="level"><i :style="{ width: `${(r.windows / most) * 100}%` }" /></span><span class="r ink">{{ short(r.windows) }}{{ r.exact ? '' : '+' }}</span>
         </button>
@@ -215,18 +225,19 @@ const picked = computed(() => all.value.find((r) => r.key === open.key.value) ||
       <p v-if="!ready" class="note"><QSkel w="90%" /><br><QSkel w="62%" /></p>
       <template v-else-if="late.length">
         <p class="note">Their windows ended more than {{ span(s.overdueAfterMs.value / 1000) }} ago and never closed, so their results were never sent.</p>
-        <div v-fit class="list-b sr-bars">
+        <div v-fit class="list-b">
           <button v-for="r in late" :key="r.key" class="line bare two-rows sr-l" type="button" data-kind="l" @click="open.show(r.key)">
             <span class="two-l"><QMid class="name" :text="r.name" /><span class="sub"><QRing />{{ plural(r.overdue, 'window') }}</span></span><span class="r ink">{{ r.oldestOverdue ? ago(r.oldestOverdue) : '' }}</span>
           </button>
         </div>
       </template>
+      <p v-else-if="noList" class="note">Not known: the streams of a queue can’t be listed here.</p>
       <p v-else class="note">{{ ofQueue.some((r) => r.state) ? 'None: every window closes on time.' : 'None. Only streams of a queue say when a window is late.' }}</p>
     </section>
     </template>
 
     <FeedDetail v-if="picked?.kind === 'feed'" :row="picked" @close="open.close()" />
-    <StreamDetail v-else-if="picked" :row="picked" :overdue-ms="s.overdueAfterMs.value" @close="open.close()" />
+    <StreamDetail v-else-if="picked" :row="picked" :overdue-ms="s.overdueAfterMs.value" :unlisted="unlisted" @close="open.close()" />
   </QBoard>
 </template>
 
@@ -236,7 +247,6 @@ const picked = computed(() => all.value.find((r) => r.key === open.key.value) ||
 .sr { grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr) 110px 70px 46px 46px 50px; }
 .sr-b { grid-template-columns: minmax(0, 1fr) 24% 50px; column-gap: 14px; }
 .sr-l { grid-template-columns: minmax(0, 1fr) auto; }
-.sr-bars { padding-bottom: 10px; }
 @container streams (max-width: 800px) {
   .sr { grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) 106px 66px 50px; }
   .sr > .c-rate { display: none; }

@@ -1,7 +1,7 @@
 // The time window (?range=, or ?from= and ?to=) goes with you from page to
 // page: a link with no window of its own takes the one you are in. Going back
 // to live on the same page drops it, and Back and Forward keep their own
-// addresses. Pure: test/keep-window.test.js.
+// addresses. Pure: test/frame.test.js.
 
 const FIELDS = ['range', 'from', 'to']
 const has = (query) => FIELDS.some((k) => typeof query?.[k] === 'string' && query[k] !== '')

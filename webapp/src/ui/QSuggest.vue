@@ -43,7 +43,7 @@ function key(e) {
       <slot />
       <input
         :id="id" class="mono" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" role="combobox" aria-autocomplete="list" :value="modelValue" :placeholder="placeholder"
-        :aria-label="label" :aria-describedby="noteId" :aria-invalid="bad || undefined" :aria-expanded="shown" :aria-controls="listId" :aria-activedescendant="shown && at >= 0 ? `${listId}-${at}` : undefined"
+        :aria-label="label" :aria-describedby="noteId" :aria-invalid="bad || undefined" :aria-expanded="shown" :aria-controls="shown ? listId : undefined" :aria-activedescendant="shown && at >= 0 ? `${listId}-${at}` : undefined"
         @input="type" @focus="open = true" @blur="open = false" @keydown="key"
       />
     </span>

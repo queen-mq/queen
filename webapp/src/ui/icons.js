@@ -38,6 +38,8 @@ export const ICONS = {
   push: '<path d="M10.8 18H3.6V5.6h16.8v3.8"/><path d="m4 6.4 8 4.8 8-4.8" stroke-linejoin="miter"/><path d="M17.4 11.8v8M13.4 15.8h8"/>',
   newqueue: '<path d="M3.6 6.5h16.8M3.6 12h7.2M3.6 17.5h7.2"/><path d="M17.4 11.8v8M13.4 15.8h8"/>',
   putkey: '<circle cx="6.6" cy="15.4" r="3.6"/><path d="M10.2 15.4h10.3M16.4 15.4v3.8"/><path d="M17.4 2.6v8M13.4 6.6h8"/>',
+  seek: '<path d="M3 17.4h2.6M11.4 17.4H21"/><circle cx="8.5" cy="17.4" r="2.9"/><path d="M20.5 7H5.6M10 2.8 5.6 7l4.4 4.2" stroke-linejoin="miter"/>',
+  replay: '<path d="M9.4 4.6 4.6 9.4l4.8 4.8" stroke-linejoin="miter"/><path d="M5.2 9.4h9.2a5.2 5.2 0 0 1 0 10.4H8"/>',
   out: '<path d="M10 4.5H4.5v15H10" stroke-linejoin="miter"/><path d="M9.5 12h10M14.8 6.8 20 12l-5.2 5.2" stroke-linejoin="miter"/>',
 
   // which way

@@ -65,7 +65,8 @@ button.in { display: inline; }
 .seg { display: inline-flex; align-items: center; gap: 2px; height: 34px; padding: 3px; border-radius: var(--inner); background: var(--ctl2); flex: none; max-width: 100%; }
 .seg button { height: 28px; padding: 0 12px; border-radius: 6px; font-size: var(--t-sec); font-weight: 500; color: var(--ink3); white-space: nowrap; }
 .seg button:hover { color: var(--ink); }
-.seg button[aria-pressed='true'] { background: var(--sel); color: var(--ink); box-shadow: var(--sel-shadow); }
+.seg button[aria-pressed='true'] { --ink3: var(--ink2); background: var(--sel); color: var(--ink); box-shadow: var(--sel-shadow); }
+.seg button[aria-pressed='true']:focus-visible { box-shadow: inset 0 0 0 2px var(--ink3); }
 .seg .n { margin-left: 6px; font-weight: 400; color: var(--ink3); font-variant-numeric: tabular-nums; }
 
 /* a choice that opens its list: "Measure pushed" */
@@ -82,7 +83,9 @@ button.in { display: inline; }
 .pick.within .mono { font-size: var(--t-sec); }
 
 /* ---- a card: one thing --------------------------------------------------- */
-.card { position: relative; min-width: 0; border-radius: var(--radius); background: var(--card); box-shadow: var(--shadow); display: flex; flex-direction: column; }
+/* Its edge is a ring just outside it, in the 1 px gap, where its neighbour's
+   is too: one line, never two. */
+.card { position: relative; min-width: 0; background: var(--card); box-shadow: 0 0 0 1px var(--rule); display: flex; flex-direction: column; }
 .card-h { flex: none; display: flex; align-items: center; gap: 12px; min-height: 58px; padding: 16px var(--pad) 8px; }
 .card-h > .ico { color: var(--ink3); }
 .card-h .count, .card-h .meta { font-size: var(--t-sec); color: var(--ink3); font-variant-numeric: tabular-nums; white-space: nowrap; }
@@ -123,7 +126,9 @@ button.in { display: inline; }
 .line.first, .line.bare { border-top-color: transparent; }
 a.line, button.line, .line.click { cursor: pointer; }
 a.line:hover::before, button.line:hover::before, .line.click:hover::before { background: var(--hover); }
-.line[aria-current='true']::before, .line[aria-pressed='true']::before { background: var(--tile-on); }
+.line[aria-current='true']::before, .line[aria-pressed='true']::before { background: var(--row-on); }
+/* labels are too faint on what is picked: there they are in the second ink */
+.line[aria-current='true'], .line[aria-pressed='true'] { --ink3: var(--ink2); }
 a.line:focus-visible, button.line:focus-visible, .line.click:focus-visible { outline: none; }
 a.line:focus-visible::before, button.line:focus-visible::before, .line.click:focus-visible::before, .line.click:has(.open:focus-visible)::before { box-shadow: inset 0 0 0 2px var(--ink3); }
 .line .open { outline: none; text-align: left; }
@@ -183,15 +188,17 @@ button.line { width: calc(100% - 2 * var(--pad)); }
   .cols > .c-wide { display: none; }
 }
 
-/* a list that scrolls inside its card, under its column names */
+/* a list that scrolls inside its card, under its column names; every box
+   that scrolls has a position, so a hidden label in it is cut with it */
 .scroll { scrollbar-width: thin; scrollbar-color: var(--track) transparent; overscroll-behavior: contain; }
-.list-s { flex: 1 1 0; min-height: 0; overflow: hidden auto; outline: none; padding-bottom: 6px; }
+.list-s { position: relative; flex: 1 1 0; min-height: 0; overflow: hidden auto; outline: none; padding-bottom: 6px; }
 .list-s > .lab { position: sticky; top: 0; z-index: 1; background: var(--card); }
 .list-s .line { scroll-margin: 32px 0 4px; }
 /* right under the tabs, the first row needs no line of its own */
 .tabs + .list-s > .line:first-child { border-top-color: transparent; }
-/* a list that shows the rows that fit whole (useFit.js); rows share what is left */
+/* a list that shows the rows that fit whole (ui/fit.js); rows share what is left */
 .list-b { flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.list-b:last-child { padding-bottom: 8px; }
 .list-b > .line { flex: 10000 0 36px; min-height: 36px; max-height: 48px; }
 .list-b > .line.two-rows { flex-basis: 48px; max-height: 60px; }
 .list-b > .line:first-child { border-top-color: transparent; }
@@ -205,7 +212,7 @@ button.line { width: calc(100% - 2 * var(--pad)); }
 .note { padding: 2px var(--pad) 10px; font-size: var(--t-sec); line-height: 1.45; color: var(--ink2); }
 
 /* what is so, one sentence a line */
-.rules { flex: 1 1 auto; min-height: 0; overflow: hidden auto; margin: 0; padding: 2px var(--pad) 16px; list-style: none; font-size: var(--t-sec); line-height: 1.5; color: var(--ink2); }
+.rules { position: relative; flex: 1 1 auto; min-height: 0; overflow: hidden auto; margin: 0; padding: 2px var(--pad) 16px; list-style: none; font-size: var(--t-sec); line-height: 1.5; color: var(--ink2); }
 .rules li + li { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
 
 /* a filter row inside a card */
@@ -275,6 +282,9 @@ button.line { width: calc(100% - 2 * var(--pad)); }
   .field, .pick, .seg { height: 40px; }
   .seg button { height: 34px; }
   .line { min-height: 44px; }
+  /* words that are a link have a finger's room around them, which moves nothing */
+  .link { position: relative; }
+  .link::after { content: ''; position: absolute; inset: -12px -6px; }
   .list-b, .list-s { flex: none; overflow: visible; }
   .list-b > .line { flex: none; min-height: 44px; max-height: none; }
   .list-s > .lab { position: static; }

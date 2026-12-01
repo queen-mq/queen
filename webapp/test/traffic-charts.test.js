@@ -17,6 +17,14 @@ const row = (ago, o = {}) => ({
 })
 const at = (points, ago) => points.find((p) => p[0] === Date.parse(minute(ago)) + MIN / 2)
 
+test('a node that did not answer is said: its traffic is in none of the numbers', () => {
+  const of = (nodesMissing) => trafficCharts({ bucketMinutes: 1, series: [], backlog: [], nodesMissing }, live).missing
+  assert.deepEqual(of([3, 1]), [1, 3])
+  assert.deepEqual(of([]), [], 'every node answered')
+  assert.deepEqual(of(undefined), [], 'an older broker does not say')
+  assert.deepEqual(trafficCharts(null, live).missing, [], 'nothing read yet')
+})
+
 test('nothing read yet is not zero traffic', () => {
   const c = trafficCharts(null, live, { pendingNow: 5 })
   assert.deepEqual([c.pushed, c.acked, c.failed, c.waiting, c.delay], [[], [], null, [], []])
@@ -45,6 +53,20 @@ test('a quiet minute that was recorded is a 0; one nobody recorded stays out', (
   const times = c.pushed.map((p) => p[0])
   assert.deepEqual(times, [...times].sort((a, b) => a - b), 'in order')
   assert.equal(new Set(times).size, times.length, 'a minute is there once')
+})
+
+test('a minute nobody recorded is no 0, even with a new partition in it', () => {
+  const busy = (ago) => row(ago, { pushPerSecond: 3, pushMessages: 180 })
+  const backlog = [8, 7, 5, 4].map((ago) => ({ bucket: minute(ago), pending: 2 }))
+  const c = trafficCharts({ bucketMinutes: 1, series: [busy(8), busy(7), row(6, { partitionsCreated: 12 }), busy(5), busy(4)], backlog }, live)
+  assert.equal(at(c.pushed, 6), undefined, 'no count of what waits: not recorded')
+  assert.equal(at(c.acked, 6), undefined)
+  assert.deepEqual(c.pushed.map((p) => p[1]), [3, 3, 3, 3])
+  // Counted, it was quiet. With something done in it, it was recorded. And a
+  // broker that never counts what waits cannot say either way.
+  assert.equal(at(trafficCharts({ bucketMinutes: 1, series: [busy(8), row(6, { partitionsCreated: 12 })], backlog: [...backlog, { bucket: minute(6), pending: 2 }] }, live).pushed, 6)[1], 0)
+  assert.equal(at(trafficCharts({ bucketMinutes: 1, series: [busy(8), row(6, { popEmpty: 1 })], backlog }, live).pushed, 6)[1], 0)
+  assert.equal(at(trafficCharts({ bucketMinutes: 1, series: [busy(8), row(6, { partitionsCreated: 12 })], backlog: [] }, live).pushed, 6)[1], 0)
 })
 
 test('the figures come from the rows alone: the minutes filled in change none', () => {

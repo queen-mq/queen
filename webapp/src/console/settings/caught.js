@@ -47,7 +47,8 @@ const whole = (n) => Math.round(Number(n) || 0).toLocaleString('en-US')
 export function caughtNow({ queues, groups, ops, raw, cell = [] }) {
   if (!Array.isArray(queues) || !Array.isArray(groups)) return null
   const own = readSettings(raw).queues
-  const out = queueAttention(queues, groups, linesForDoc(raw), ops).map((i) => {
+  const worstFirst = queueAttention(queues, groups, linesForDoc(raw), ops).sort((a, b) => (b.sev === 'bad') - (a.sev === 'bad'))
+  const out = worstFirst.map((i) => {
     const key = i.reason === 'lag' ? LAG[i.sev] : i.reason === 'acks' ? ACKS[i.sev] : null
     const mine = key ? own.get(i.name)?.[key] : undefined
     return {

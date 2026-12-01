@@ -1,5 +1,5 @@
 // Pushing a message from the console — the rules a form around
-// `POST /api/v1/push` needs, as pure functions so `app/test/push.test.js` can
+// `POST /api/v1/push` needs, as pure functions so `test/push.test.js` can
 // hold them against the wire instead of a browser holding them by eye.
 //
 // THE HTTP STATUS IS NOT THE OUTCOME. The broker answers 201 with a bare JSON
@@ -151,7 +151,7 @@ export function pushVerdict(results) {
  * `/messages/:pid/:txid` decrypts `{encrypted,iv,authTag}` before answering,
  * but only when a key is configured AND it is the right one
  * (server/src/encryption.rs `decrypt_payload_bytes` returns None otherwise);
- * with no key, the raw envelope is what the drawer receives as `payload`.
+ * with no key, the raw envelope is what a message's detail receives as `payload`.
  * Copying that would push the envelope as a plaintext payload — on an
  * encrypted queue, an envelope that decrypts to an envelope.
  *
@@ -219,10 +219,9 @@ export function parsePayload(text) {
 /**
  * A stored payload as the text to edit and push back.
  *
- * Deliberately NOT the drawer's display formatter (`formatPayload` in
- * Messages.vue), which parses a payload that is itself a JSON string so a
- * double-encoded body reads nicely. That is right for reading and wrong for
- * copying: re-parsing would turn a message whose payload is the STRING
+ * Deliberately NOT a formatter that parses a payload that is itself a JSON
+ * string, so a double-encoded body reads nicely. That is right for reading
+ * and wrong for copying: re-parsing would turn a message whose payload is the STRING
  * `"{\"a\":1}"` into one whose payload is the OBJECT `{a:1}` — a copy that
  * carries something the original never did. Round-tripping through
  * `parsePayload` here returns exactly the JSON VALUE that came off the wire.

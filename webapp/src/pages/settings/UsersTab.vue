@@ -122,7 +122,8 @@ const CALL = 'GET /api/operator/users'
     <div v-if="!off" class="b-side">
       <section class="card under" aria-labelledby="us-tenants">
         <div class="card-h"><QIcon name="group" /><h2 id="us-tenants" class="t-title">Tenants</h2><span v-if="read" class="count">{{ whole(u.tenants.value.length) }}</span></div>
-        <div v-if="!read" class="list-s" aria-busy="true"><QSkelRows :rows="3" line="us-n" bare :cols="['54%', { r: 24 }]" /></div>
+        <p v-if="!read && u.failed.value" class="none">They could not be read.</p>
+        <div v-else-if="!read" class="list-s" aria-busy="true"><QSkelRows :rows="3" line="us-n" bare :cols="['54%', { r: 24 }]" /></div>
         <div v-else class="list-s scroll" tabindex="-1">
           <p class="lab us-n"><span>Tenant, and its clusters</span><span class="r">Users</span></p>
           <button v-for="t in u.tenants.value" :key="t.id" class="line bare two-rows us-n" type="button" :aria-pressed="tenant === t.slug" :title="tenant === t.slug ? 'Show everyone' : `Show the users of ${t.slug}`" @click="tenant = tenant === t.slug ? '' : t.slug">

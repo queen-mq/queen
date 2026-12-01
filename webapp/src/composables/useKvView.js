@@ -100,7 +100,7 @@ export function sweeperUsageIsMeasured(kvRows, namespaces) {
  * proxy's `{error:<message>, code:<code>}` envelope — so on a 400
  * `kv_bad_namespace` the sentence that names what to fix is in a field the
  * shared formatter never reads. Views call this first and fall back to
- * describeApiError, exactly as views/Timers.vue does for the count route.
+ * describeApiError.
  */
 export function kvRefusalText(err) {
   const body = err && typeof err.body === 'object' ? err.body : null

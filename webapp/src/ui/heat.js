@@ -1,6 +1,6 @@
 // A row of cells that says how much by its shade: five steps of grey over the
 // ground, so a few paths draw it however many cells it has.
-// Pure: test/heat.test.js.
+// Pure: test/ui-lists.test.js.
 
 export const STEPS = 5
 

@@ -106,7 +106,7 @@ const facts = computed(() => [
       </section>
     </div>
 
-    <MessageDetail v-if="m.pick.value" :pick="m.pick.value" :row="m.row.value" @close="m.open.close()" @copy="push" @changed="m.refresh()" />
+    <MessageDetail v-if="m.pick.value" :pick="m.pick.value" :row="m.row.value" @close="m.open.close()" @copy="push" @changed="m.again()" />
   </QBoard>
 
   <PushMessage :open="pushing" :where="where" :queue="m.filters.value.queue" :copy="copy" @close="pushing = false" @pushed="m.pushed($event)" />

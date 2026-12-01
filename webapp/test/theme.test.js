@@ -67,6 +67,34 @@ test('the boot frame has the shape of the page that is coming, under a prefix to
   for (const path of ['/queues', '/state', '/settings', '/connectors', '/entities']) assert.equal(boot({ path }).boot, 'list', path)
 })
 
+/** Every rule that sets --list, in order: the page's shape, the window it is for, its value. */
+function listHeights(text) {
+  const out = []
+  const open = []
+  let since = ''
+  const css = [...text.matchAll(/<style[^>]*>([\s\S]*?)<\/style>/g)].map((m) => m[1]).join('\n').replace(/\/\*[\s\S]*?\*\//g, '')
+  for (const c of css) {
+    if (c === '{') {
+      open.push(since.trim())
+      since = ''
+    } else if (c === '}') {
+      const selector = open.pop()
+      const value = /--list:\s*([^;]+)/.exec(since)?.[1].trim()
+      const when = open.map((o) => o.replace('@media ', '').replace(/\(min-width: 1180px\)( and )?/, '')).join(' ')
+      if (value) out.push([/cell/.test(selector) ? 'cell' : 'board', when, value])
+      since = ''
+    } else since += c
+  }
+  return out
+}
+
+test('the first row of the boot frame is as tall as the page\'s in every window, so no line moves', () => {
+  const page = listHeights(read('src/ui/QBoard.vue'))
+  const booted = listHeights(html)
+  assert.equal(page.length, 8, 'the page has a height for each shape and window')
+  for (const shape of ['board', 'cell']) assert.deepEqual(booted.filter((r) => r[0] === shape), page.filter((r) => r[0] === shape), shape)
+})
+
 // ---- the colours ----
 function block(selector) {
   const from = tokens.indexOf(`${selector} {`)
@@ -114,17 +142,29 @@ const contrast = (a, b) => {
   return (x + 0.05) / (y + 0.05)
 }
 
+/** A see-through colour, on what is under it. */
+const on = (rgba, hex) => {
+  const [c, , , a] = rgba.match(/[\d.]+/g).map(Number)
+  const v = Math.round(parseInt(hex.slice(1, 3), 16) * (1 - a) + c * a).toString(16).padStart(2, '0')
+  return `#${v}${v}${v}`
+}
+
 test('words can be read on everything they stand on (4.5:1), and marks can be seen (3:1)', () => {
   for (const [theme, t] of Object.entries(themes)) {
     const reads = (ink, on) => assert.ok(contrast(t[ink], t[on]) >= 4.5, `${theme}: ${ink} on ${on} is ${contrast(t[ink], t[on]).toFixed(2)}:1`)
-    for (const ink of ['--ink', '--ink2', '--ink3']) for (const on of ['--bg', '--card', '--tile', '--tile-hover', '--ctl', '--ctl2', '--tip']) reads(ink, on)
+    for (const ink of ['--ink', '--ink2', '--ink3']) for (const on of ['--bg', '--side', '--card', '--tile', '--tile-hover', '--ctl', '--ctl2', '--tip']) reads(ink, on)
     // On what is picked, labels take the second ink (parts.css).
-    for (const ink of ['--ink', '--ink2']) for (const on of ['--tile-on', '--sel']) reads(ink, on)
-    for (const mark of ['--red', '--series2']) assert.ok(contrast(t[mark], t['--card']) >= 3, `${theme}: ${mark} on a card is ${contrast(t[mark], t['--card']).toFixed(2)}:1`)
+    for (const ink of ['--ink', '--ink2']) for (const on of ['--tile-on', '--row-on', '--sel']) reads(ink, on)
+    // A row the pointer is on, wherever it is.
+    for (const under of ['--bg', '--side', '--card']) {
+      const row = on(t['--hover'], t[under])
+      for (const ink of ['--ink', '--ink2', '--ink3']) assert.ok(contrast(t[ink], row) >= 4.5, `${theme}: ${ink} on a hovered row on ${under} is ${contrast(t[ink], row).toFixed(2)}:1`)
+    }
+    for (const mark of ['--red', '--series2']) for (const on of ['--bg', '--side', '--card']) assert.ok(contrast(t[mark], t[on]) >= 3, `${theme}: ${mark} on ${on} is ${contrast(t[mark], t[on]).toFixed(2)}:1`)
   }
 })
 
-test('the boot frame, the address bar of a phone and the page have the same colours', () => {
+test('the boot frame and the page have the same colours, and the address bar of a phone has its bar\'s', () => {
   const rule = (selector) => {
     const m = html.match(new RegExp(`${selector.replace(/[[\]]/g, '\\$&')} \\{ background: (#\\w+); ([^}]+)\\}`))
     assert.ok(m, selector)
@@ -135,11 +175,11 @@ test('the boot frame, the address bar of a phone and the page have the same colo
   for (const [theme, b] of Object.entries(booted)) {
     const t = themes[theme]
     assert.equal(b['--bg'], t['--bg'], theme)
-    assert.equal(b['--b-card'], t['--card'], theme)
+    assert.equal(b['--b-side'], t['--side'], theme)
     assert.equal(b['--b-tile'], t['--tile'], theme)
     assert.equal(b['--b-ink'], t['--ink'], theme)
-    assert.equal(b['--b-shadow'], t['--shadow'], theme)
-    assert.equal(BAR[theme], t['--bg'], theme)
+    assert.equal(b['--b-rule'], t['--rule'], theme)
+    assert.equal(BAR[theme], t['--side'], theme)
   }
   assert.match(html, /<html[^>]*data-theme="soft"/)
   assert.match(html, new RegExp(`name="theme-color" content="${BAR.soft}"`))

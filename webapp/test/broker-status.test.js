@@ -1,4 +1,4 @@
-// The Overview's broker strip, held against GET /api/v1/raft/members payloads
+// The nodes as they are now, held against GET /api/v1/raft/members payloads
 // whose members carry `host` (server/src/rsm/facade/real/phase2/admin.rs).
 
 import { test } from 'node:test'

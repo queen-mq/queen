@@ -84,8 +84,10 @@ const blocks = computed(() => {
 
 <style>
 .wd { grid-template-columns: minmax(0, 1fr) 70px; column-gap: 12px; }
-.detail .line.wd { min-height: 50px; }
-.two-l .wd-sub { gap: 10px; }
+.detail .line.wd { min-height: 50px; padding: 7px 0; }
+.two-l .wd-sub { flex-wrap: wrap; gap: 0 10px; }
+.wd-sub > .mid { flex: none; max-width: 100%; }
+.wd-sub > .ell { white-space: normal; }
 .wd-sub .state { flex: none; gap: 6px; font-size: inherit; color: inherit; }
 .wd-dl { padding: 2px var(--pad) 14px; }
 </style>

@@ -61,11 +61,11 @@ const needs = computed(() => frame.tiles.value.some((t) => t.tone))
 /* Its rows share the window's height: tiles go from 58 to 50 px, then the
    system tiles go two at a time, then the pages scroll. */
 .side {
-  --side-fixed: 334px;   /* everything that is not one of its 8 rows of tiles */
+  --side-fixed: 282px;   /* everything that is not one of its 8 rows of tiles */
   --tile-h: clamp(50px, calc((100dvh - var(--side-fixed)) / 8), 58px);
   --mid: 12px;           /* a system tile's level and rings: their middle, above its bottom edge */
-  position: fixed; inset: var(--m) auto var(--m) var(--m); z-index: 12; width: 192px; padding: 0 10px 10px;
-  display: flex; flex-direction: column; border-radius: var(--radius); background: var(--card); box-shadow: var(--shadow);
+  position: fixed; inset: 0 auto 0 0; z-index: 12; width: 192px; padding: 0 10px 10px;
+  display: flex; flex-direction: column; background: var(--side);
 }
 @supports (width: round(down, 1.5px, 1px)) {
   .side {
@@ -73,12 +73,13 @@ const needs = computed(() => frame.tiles.value.some((t) => t.tone))
     --mid: round(down, calc((var(--tile-h) - 34px) / 2), 1px);
   }
 }
-.side-home { flex: none; display: flex; align-items: center; justify-content: center; height: 64px; margin-bottom: 12px; border-radius: var(--radius); color: var(--ink); }
+.side-home { flex: none; display: flex; align-items: center; justify-content: center; height: var(--head); border-radius: var(--inner); color: var(--ink); }
 .side-home:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ink3); }
-/* the same space above its letters as below its tails */
-.side-word { display: block; transform: translateY(3.6px); }
-.side-word :deep(svg) { width: 108px; height: auto; }
-.side-pages { flex: 0 1 auto; min-height: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; overflow-y: auto; scrollbar-width: none; }
+/* Its row is as tall as the header, so the first tile starts at the header's
+   line, and its letters stand on the baseline of the page's name: 29 px down. */
+.side-word { display: block; }
+.side-word :deep(svg) { width: 84px; height: auto; }
+.side-pages { position: relative; flex: 0 1 auto; min-height: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; overflow-y: auto; scrollbar-width: none; }
 .side-pages > :deep(.tile:first-child) { grid-column: 1 / -1; }
 /* with one page less (no Cluster), the last one fills its row */
 .side-pages > :deep(.tile:last-child:nth-child(even)) { grid-column: 1 / -1; }
@@ -90,10 +91,9 @@ const needs = computed(() => frame.tiles.value.some((t) => t.tone))
 @media (max-height: 663px) { .side-sys :deep(.stat:nth-child(n + 3)) { display: none; } }
 @media (max-height: 593px) { .side-sys :deep(.stats) { display: none; } }
 
-.rail { --tile-h: clamp(48px, calc((100dvh - 190px) / 11), 58px); width: 88px; padding: 0 8px 8px; }
-.rail .side-home { height: 48px; margin-bottom: 8px; }
-.rail .side-word { transform: translateY(2px); }
-.rail .side-word :deep(svg) { width: 64px; }
+.rail { --tile-h: clamp(48px, calc((100dvh - 158px) / 11), 58px); width: 88px; padding: 0 8px 8px; }
+.rail .side-word { transform: translateY(1.36px); }
+.rail .side-word :deep(svg) { width: 60px; }
 .rail .side-pages { grid-template-columns: minmax(0, 1fr); align-content: start; }
 /* Only whole tiles: in a column that wraps, one that does not fit goes to a second column, out of sight. */
 .rail .side-pages { flex: 0 1 auto; }

@@ -43,15 +43,16 @@ const cls = (c) => [c && typeof c === 'object' ? c.cls : '', { r: c && typeof c 
 <style>
 .sk-rows { display: contents; }
 .sk-rows > .line { pointer-events: none; }
-/* a read that takes longer than 3 s says what it is waiting for */
-.sk-slow { padding: 12px var(--pad); font-size: var(--t-label); color: var(--ink3); }
+/* a read that takes longer than 3 s says what it is waiting for, under its
+   rows, or over the last one when there are more rows than fit */
+.sk-slow { position: sticky; bottom: -8px; font-size: var(--t-label); color: var(--ink3); }
 .sk-slow .mono { font-size: inherit; overflow-wrap: anywhere; }
-.sk-slow .late { animation: sk-show 0s 3s both; }
+.sk-slow .late { display: block; padding: 12px var(--pad) 20px; background: var(--card); animation: sk-show 0s 3s both; }
 @media (prefers-reduced-motion: reduce) { .sk-slow .late { animation-delay: 3s !important; } }
 /* where the cards stack it takes no room, or what is under the list would
    move once it is read: it stands on the last row instead */
 @media (max-width: 1179.98px) {
-  .sk-slow { height: 0; padding-top: 0; padding-bottom: 0; }
-  .sk-slow .late { display: block; position: relative; margin: 0 calc(-1 * var(--pad)); padding: 14px var(--pad) 12px; transform: translateY(-100%); background: var(--card); }
+  .sk-slow { position: static; height: 0; }
+  .sk-slow .late { position: relative; padding: 14px var(--pad) 12px; transform: translateY(-100%); }
 }
 </style>

@@ -4,7 +4,7 @@
 // browser's own dialog, so the page behind it is out of reach; on a phone it
 // is a sheet, its buttons always in view.
 import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
-import { provideOverlayRoot, useId, useScrollLock } from './overlay'
+import { provideOverlayRoot, useEscape, useId, useScrollLock } from './overlay'
 import { isTouch } from '@/frame/useLayout'
 import QIcon from './QIcon.vue'
 import QRing from './QRing.vue'
@@ -34,6 +34,7 @@ useScrollLock(computed(() => props.open))
 
 let before = null
 function shut() { if (!props.busy) emit('cancel') }
+useEscape(computed(() => props.open), shut, { modal: true })
 watch([() => props.open, box], async ([open, el]) => {
   if (!el) return
   if (open && !el.open) {
@@ -48,6 +49,10 @@ watch([() => props.open, box], async ([open, el]) => {
     before?.focus?.({ preventScroll: true })
   }
 }, { flush: 'post', immediate: true })
+// What the broker refused comes into view: a long form on a phone hides it.
+watch(() => props.busy, (busy) => {
+  if (!busy && box.value?.open) box.value.querySelector('.dlg-bad')?.scrollIntoView({ block: 'nearest' })
+}, { flush: 'post' })
 onBeforeUnmount(() => { if (box.value?.open) { box.value.close(); before?.focus?.({ preventScroll: true }) } })
 
 // A press that starts on the page behind it closes it; one that ends there
@@ -56,12 +61,14 @@ let pressed = false
 function down(e) { pressed = e.target === box.value }
 function up(e) { if (pressed && e.target === box.value) shut(); pressed = false }
 function submit() { if (ready.value && !props.plain) emit('confirm') }
+// Enter still held from the button that opened it is no yes.
+function held(e) { if (e.repeat && e.target.tagName !== 'TEXTAREA') e.preventDefault() }
 </script>
 
 <template>
   <Teleport to="body">
-    <dialog ref="box" class="dlg" :class="{ wide }" :aria-labelledby="id" @cancel.prevent="shut" @pointerdown="down" @click="up">
-      <form v-if="open" class="dlg-in" method="dialog" novalidate @submit.prevent="submit">
+    <dialog ref="box" class="dlg" :class="{ wide }" :aria-labelledby="open ? id : undefined" @cancel.prevent="shut" @pointerdown="down" @click="up">
+      <form v-if="open" class="dlg-in" method="dialog" novalidate @submit.prevent="submit" @keydown.enter="held">
         <header class="dlg-h">
           <h2 :id="id" class="t-title ell">{{ title }}</h2>
           <span v-if="where" class="dlg-where">on <span class="mono">{{ where }}</span></span>
@@ -97,15 +104,15 @@ function submit() { if (ready.value && !props.plain) emit('confirm') }
 .dlg-h { flex: none; display: flex; align-items: center; gap: 12px; min-height: 58px; padding: 14px 14px 8px var(--pad); }
 .dlg-where { flex: none; max-width: 45%; padding: 3px 9px; border-radius: 6px; background: var(--ctl2); font-size: var(--t-label); color: var(--ink2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dlg-where .mono { font-size: inherit; color: var(--ink); }
-.dlg-b { flex: 1 1 auto; min-height: 0; overflow: hidden auto; padding: 4px var(--pad) 20px; }
+.dlg-b { position: relative; flex: 1 1 auto; min-height: 0; overflow: hidden auto; padding: 4px var(--pad) 20px; }
 .dlg-b > p { font-size: var(--t-body); }
 .dlg-b > p + p { margin-top: 10px; }
 .dlg-b > p.t-sec { font-size: var(--t-sec); }
 .dlg-b > p.code { font-size: var(--t-label); }
 .dlg-typed { display: grid; gap: 8px; margin-top: 18px; }
-.dlg-call { margin-top: 18px !important; max-height: 30vh; overflow: auto; }
+.dlg-call { position: relative; margin-top: 18px !important; max-height: 30vh; overflow: auto; }
 /* a change the broker refused: what it said, above the buttons */
-.dlg-bad { display: flex; gap: 9px; margin-top: 16px !important; padding: 11px 14px; border-radius: var(--inner); background: var(--ctl2); font-size: var(--t-sec) !important; line-height: 1.45; overflow-wrap: anywhere; }
+.dlg-bad { display: flex; gap: 9px; scroll-margin: 12px; margin-top: 16px !important; padding: 11px 14px; border-radius: var(--inner); background: var(--ctl2); font-size: var(--t-sec) !important; line-height: 1.45; overflow-wrap: anywhere; }
 .dlg-bad .ring { margin-top: 4px; }
 .dlg-f { flex: none; display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; padding: 12px var(--pad) 14px; border-top: 1px solid var(--line); }
 .dlg .btn.primary:disabled { background: var(--ctl2); color: var(--ink3); }

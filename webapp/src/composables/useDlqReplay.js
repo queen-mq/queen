@@ -1,12 +1,9 @@
 // Replaying ONE dead-letter row from the console (PLAN_DASHBOARD_ACTIONS.md §2.3).
 //
-// The dashboard dropped its replay button in 8d357fa4 because the old retry
-// route could not verify its own outcome: it minted a fresh transaction id, it
-// pushed and deleted in two statements outside any transaction, and it resolved
-// an address that can name one row PER CONSUMER GROUP to a single snapshot. The
-// button comes back on the move primitive — lock, push, delete, one transaction,
-// transaction id `dlq:<row id>` — so every answer below is a fact about the
-// dead-letter row rather than a guess.
+// A replay is a move — lock, push, delete, one transaction, transaction id
+// `dlq:<row id>` — so every answer below is a fact about the dead-letter row
+// rather than a guess. A retry that pushed and deleted outside a transaction,
+// under a fresh id, could not verify its own outcome.
 //
 // WHAT THE BROKER ANSWERS (server/src/handlers/messages.rs, `move_response`):
 //
@@ -88,13 +85,12 @@ const offsetOf = (replayedAs) =>
 const at = (offset) => (offset === null ? '' : ` at offset ${offset}`)
 
 /**
- * The identity of ONE dead-letter row: what the list keys, what the drawer
- * selects, and what a replay addresses.
+ * The identity of ONE dead-letter row: what the list keys, what a detail
+ * opens, and what a replay addresses.
  *
  * NOT the message's address. queen.log_dlq holds one row PER CONSUMER GROUP for
  * the same frame, so `transactionId` names a SET of rows that routinely sit next
- * to each other on the page — the collision the old retry route replayed blind
- * (§1.3). A surface that picks a row by it opens on whichever sibling the list
+ * to each other on the page — so a retry by the message's address picks blindly. A surface that picks a row by it opens on whichever sibling the list
  * happened to put first, and every button on that surface then acts on a
  * different consumer group's record than the one that was clicked.
  *

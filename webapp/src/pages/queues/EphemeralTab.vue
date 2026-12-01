@@ -38,11 +38,10 @@ const find = ref('')
 const tier = ref('')
 useRouteState({ efind: find, etier: tier })
 watch(tier, (v) => { if (!['', 'declared', 'implicit'].includes(v)) tier.value = '' }, { immediate: true })
-// Declared or not: offered only when there are both.
+// Declared or not. It is there from the start, so nothing moves when they come.
 const tiers = computed(() => {
-  const d = all.value.filter((q) => q.declared === true).length
-  const i = all.value.filter((q) => q.declared === false).length
-  return (d && i) || tier.value ? [{ value: '', label: 'All' }, { value: 'declared', label: 'Declared', n: whole(d) }, { value: 'implicit', label: 'Not declared', n: whole(i) }] : null
+  const n = (declared) => (known.value ? whole(all.value.filter((q) => q.declared === declared).length) : null)
+  return [{ value: '', label: 'All' }, { value: 'declared', label: 'Declared', n: n(true) }, { value: 'implicit', label: 'Not declared', n: n(false) }]
 })
 const sort = ref(null)   // { key, dir, at, rank }: the order a click took
 function take(next) { sort.value = next ? { ...next, at: Date.now(), rank: snapshotOrder(all.value, next) } : null }
@@ -123,7 +122,7 @@ function deleted() { open.close(); readAgain() }
         <div class="fbar">
           <QFind v-model="find" label="Find an ephemeral queue" :placeholder="isPhone ? 'Find a queue' : 'Find an ephemeral queue'" slash />
           <QPick v-if="isStacked" v-model="sortKey" :options="sortOptions" label="Order" icon="sort" />
-          <QSeg v-if="tiers" v-model="tier" :options="tiers" label="Show" />
+          <QSeg v-model="tier" :options="tiers" label="Show" />
         </div>
         <div v-if="reading" class="list-s" aria-busy="true">
           <p v-if="!isPhone" class="lab ep"><span v-for="h in HEADS" :key="h.label" :class="h.cls">{{ h.label }}</span></p>
@@ -169,7 +168,7 @@ function deleted() { open.close(); readAgain() }
     <div class="b-side pair top">
       <section class="card under" aria-labelledby="ep-all">
         <div class="card-h"><QIcon name="queues" /><h2 id="ep-all" class="t-title">On the node that answered</h2></div>
-        <QNumbers :groups="numbers" tight solo />
+        <QNumbers :groups="numbers" tight solo :settled="!!failed" />
         <p class="note">Each node counts only the partitions it holds.</p>
       </section>
       <section class="card under" aria-labelledby="ep-lasts">

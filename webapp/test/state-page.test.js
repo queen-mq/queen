@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import {
   VALUE_CAP, bytes, inOrAgo, fires, looksBinary, valueView, sizeFlag, keyRows,
   expiresText, flagLine, lockRows, lockTotals, leaseLeft, timerRows, parseJson, valueChanges,
-  lifetimeOf, editPlan, putPlan, deletePlan, writeAnswer,
+  lifetimeOf, editPlan, putPlan, deletePlan, writeAnswer, offWords,
 } from '../src/console/state/stateViews.js'
 import { span } from '../src/console/words.js'
 import { permitsOf } from '../src/composables/useLocks.js'
@@ -193,6 +193,24 @@ test('delete carries the version it was read at, except for an expired row', () 
     call: 'DELETE /api/v1/kv/accounts/acct-0093%2Fplan {"expect":331}',
   })
   assert.equal(deletePlan({ ns: 'a', row: { key: 'k', version: 2, expired: true } }).body, null)
+})
+
+test('a family that is off says why: not here, not in the plan, or paused for now', () => {
+  for (const family of ['kv', 'timers']) {
+    const said = ['absent', 'gated', 'paused'].map((off) => offWords(family, off))
+    assert.equal(new Set(said.map((w) => w.title)).size, 3, `${family}: three reasons, three titles`)
+    for (const w of said) assert.ok(w.title.length > 10 && /\.$/.test(w.text), `${family}: ${w.title}`)
+    // Only a pause passes by itself, and it loses nothing.
+    assert.match(said[2].text, /turned (it|them) off, or the cluster has no leader/)
+    assert.match(said[2].text, /is kept\.$/)
+    assert.match(said[1].text, /administrator/)
+    assert.doesNotMatch(`${said[0].text} ${said[1].text}`, /kept/)
+  }
+  // Each says what it is about: one KV, and the timers.
+  assert.equal(offWords('kv', 'paused').title, 'KV is paused on this cluster')
+  assert.equal(offWords('timers', 'paused').title, 'Timers are paused on this cluster')
+  assert.match(offWords('kv', 'gated').text, /add it\.$/)
+  assert.match(offWords('timers', 'gated').text, /add them\.$/)
 })
 
 test('the broker answer reads as what is stored now', () => {

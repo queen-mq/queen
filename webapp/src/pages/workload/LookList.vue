@@ -29,7 +29,7 @@ const { shown, on } = useHold(all)
 </script>
 
 <template>
-  <div v-if="!w.payload.value" class="list-s" aria-busy="true"><QSkelRows :rows="6" line="wlk" :cols="[{ c: 11 }, '84%', null]" :call="call" /></div>
+  <div v-if="!w.payload.value || !w.known.value" class="list-s" aria-busy="true"><QSkelRows :rows="6" line="wlk" :cols="[{ c: 11 }, '84%', null]" :call="call" /></div>
   <p v-else-if="!all.length" class="none">Nothing here needs you, and nothing is worth a look.</p>
   <div v-else class="list-s scroll" :class="{ dim: w.stale.value }" tabindex="-1" v-bind="on">
     <component

@@ -30,3 +30,16 @@ export function missingNodes(...payloads) {
   }
   return [...out].sort((a, b) => (Number(a) - Number(b)) || String(a).localeCompare(String(b)))
 }
+
+const listOf = (ids) => (ids.length < 2 ? ids.join('') : `${ids.slice(0, -1).join(', ')} and ${ids[ids.length - 1]}`)
+
+/** What that does to the numbers, as a sentence; '' when every node answered. */
+export function partialText(ids) {
+  if (!ids?.length) return ''
+  return ids.length === 1
+    ? `Node ${ids[0]} did not answer: its traffic is missing.`
+    : `Nodes ${listOf(ids)} did not answer: their traffic is missing.`
+}
+
+/** The same beside a title: "without node 2". */
+export const withoutText = (ids) => (!ids?.length ? '' : `without ${ids.length === 1 ? 'node' : 'nodes'} ${listOf(ids)}`)

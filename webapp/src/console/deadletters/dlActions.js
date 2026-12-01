@@ -1,6 +1,6 @@
 // What the Dead letters page sends, and the files it saves.
 //
-//   replay   POST /api/v1/dlq/{id}/replay {}, one per row: the old page's move
+//   replay   POST /api/v1/dlq/{id}/replay {}, one per row: a move
 //            (lock, push, delete in one transaction, as dlq:<row id>), so a
 //            second replay of the same row writes nothing; each partition's
 //            rows go back oldest first, one at a time (replayOrder)
@@ -9,7 +9,7 @@
 //            one per message (it takes every consumer group's row of it)
 //   download JSON as the broker returned the rows, or Markdown (useDlqMarkdown)
 //
-// The answers are judged as the old page judges them (useDlqReplay).
+// useDlqReplay judges the answers.
 import { dlq as dlqApi } from '@/api'
 import { describeApiError } from '@/api/errors'
 import { replayVerdict } from '@/composables/useDlqReplay'
@@ -103,7 +103,7 @@ export async function deleteRows(rows, onProgress) {
   return out
 }
 
-/** The rows as Markdown, one report each (the old page's "Copy as Markdown"). */
+/** The rows as Markdown, one report each. */
 export function markdownOf(rows, context = {}, head = '') {
   const parts = (rows || []).map((m) => formatDlqMarkdown(m, context))
   return [head, ...parts].filter(Boolean).join('\n\n---\n\n')

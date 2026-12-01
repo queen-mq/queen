@@ -36,6 +36,9 @@ test('the header says how many need you, or that they keep up', () => {
   assert.equal(streamsAnswer([]), null)
   assert.deepEqual(streamsAnswer([ofQueue()]), { text: 'It keeps up' })
   assert.deepEqual(streamsAnswer([ofQueue(), feed()]), { text: 'All of them keep up' })
+  // When some could not be read it does not speak for them.
+  assert.deepEqual(streamsAnswer([ofQueue()], true), { text: 'What was read keeps up' })
+  assert.deepEqual(streamsAnswer([ofQueue({ needs: 'red', lag: 900 })], true), { text: '1 is behind', needs: true })
   const behind = ofQueue({ needs: 'red', lag: 900 })
   assert.deepEqual(streamsAnswer([behind, feed()]), { text: '1 is behind', needs: true })
   assert.deepEqual(streamsAnswer([behind, behind]), { text: '2 are behind', needs: true })

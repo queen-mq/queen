@@ -162,7 +162,7 @@ test('versions: one is said once, several are listed', () => {
   assert.equal(v.text, '2.7.0-beta.1, 2.7.0-beta.2')
 })
 
-test('one node in the drawer: addresses, log and store, the disk by what fills it, each Raft channel', () => {
+test('one node in its detail: addresses, log and store, the disk by what fills it, each Raft channel', () => {
   const { status, view } = read(stage())
   const d = nodeDetail(status, view, 'queen-mq-v2-0', { now: 100_000_000, when: (t) => `at ${t}` })
   assert.equal(d.nodeId, 1)
@@ -325,7 +325,7 @@ test('a sentence with a call in backticks is split for the template', () => {
   assert.deepEqual(segments('plain'), [{ t: 'plain', mono: false }])
 })
 
-test('a node nobody reached is named by the host its address names, in the table, the drawer and the charts', () => {
+test('a node nobody reached is named by the host its address names, in the table, its detail and the charts', () => {
   assert.equal(hostLabel('queen-mq-v2-1.queen-mq-v2-headless.queen.svc.cluster.local:6632'), 'queen-mq-v2-1')
   assert.equal(hostLabel('10.0.0.12:6632'), null)
   assert.equal(hostLabel('localhost:6633'), null)
@@ -334,7 +334,7 @@ test('a node nobody reached is named by the host its address names, in the table
     raftAddr: 'queen-mq-v2-1.queen-mq-v2-headless.queen.svc.cluster.local:7400', httpAddr: 'queen-mq-v2-1.queen-mq-v2-headless.queen.svc.cluster.local:6632' }
   const p = stage({ members: [member(1), down, member(3)] })
   const { status, view } = read(p)
-  assert.equal(status.nodes[1].name, 'node-2')   // brokerStatus's name, which the band's chip shows
+  assert.equal(status.nodes[1].name, 'node-2')   // brokerStatus's name, which the sidebar's tiles use
   assert.deepEqual(nodeRows(status, view).map((r) => r.name), ['queen-mq-v2-0', 'queen-mq-v2-1', 'queen-mq-v2-2'])
   assert.equal(nodeDetail(status, view, 'queen-mq-v2-1').nodeId, 2)
   assert.equal(nodeDetail(status, view, 'node-2').name, 'queen-mq-v2-1')

@@ -1,7 +1,5 @@
-// The Workload page, in the new console: who does the work, how much, and
-// what is stuck, for the tenant, by namespace, task or queue. The old page's
-// reads and rules (views/Workload.vue, composables/useWorkload.js), in the
-// console's frame and words.
+// The Workload page: who does the work, how much, and what is stuck, for the
+// tenant, by namespace, task or queue. Its rules are in workload/.
 //
 // Reads, on the app's 30 s ticker:
 //   GET /api/v1/analytics/workload   the window at the scope's level (a pick is
@@ -25,12 +23,13 @@ import { currentEpoch, onClusterChange } from '@/stores/identity'
 import { isMissingRoute, routeSupport } from '@/stores/routeSupport'
 import { useQueuesStore } from '@/stores/queuesStore'
 import { useGroupsStore } from '@/stores/groupsStore'
+import { useJudged } from '@/stores/judged'
 import { useSettingsStore } from '@/stores/settingsStore'
 import {
   compareWindow, compareWords, countsModel, findingsOf, groupsModel, mapModel, marksOf, measureOf, measureTotal,
   rankRows, readParams, rowName, scopeOf, stableKeys, tableRows, trimHeadBucket, windowWords,
 } from './workload/workloadViews'
-import { change, chartsOf, comparable, comparedWords, linePoints, moverKeys, rateOver, recordedSpan, sumRows, valuesOf, workAnswer } from './workload/workloadTrend'
+import { change, chartsOf, comparable, comparedWords, countGroups, linePoints, moverKeys, rateOver, recordedSpan, sumRows, valuesOf, workAnswer } from './workload/workloadTrend'
 import {
   baselineModel, bytesModel, costModel, deadModel, deeperNotes, livenessModel, livenessSum, retentionModel, weekModel,
 } from './workload/workloadDeeper'
@@ -233,7 +232,8 @@ export function useWorkloadPage({ win, scope, measure, compare, deep, picked, gr
   const tenant = computed(() => tenantTotals(shown.value))
   const buckets = computed(() => shown.value?.buckets || [])
   const bucketMinutes = computed(() => shown.value?.bucketMinutes || 1)
-  const rows = computed(() => enrichRows(shown.value, groupsByQueue.value, queueMeta.value, shownScope.value.level, linesFor))
+  const counted = (list) => (hasGroups.value ? countGroups(list) : list)
+  const rows = computed(() => counted(enrichRows(shown.value, groupsByQueue.value, queueMeta.value, shownScope.value.level, linesFor)))
 
   let rowOrder = null
   const order = computed(() => {
@@ -270,9 +270,10 @@ export function useWorkloadPage({ win, scope, measure, compare, deep, picked, gr
   const measureNow = computed(() => (measure.value === 'fetch' && !fetchSeen.value ? 'pop' : measure.value))
 
   // ---- what needs you -----------------------------------------------------------------------
-  const found = computed(() => findingsOf(rows.value, order.value, {
+  const { settled: known } = useJudged()
+  const found = computed(() => (known.value ? findingsOf(rows.value, order.value, {
     listBy: listBy.value, hasGroups: hasGroups.value, linesFor, inThe: words.value.inThe,
-  }))
+  }) : { needs: [], notes: [] }))
   const marks = computed(() => marksOf(found.value.needs))
   const errorText = computed(() => (error.value ? describeApiError(error.value) : ''))
 
@@ -341,7 +342,6 @@ export function useWorkloadPage({ win, scope, measure, compare, deep, picked, gr
     tenantNow: tenant.value?.now || null,
     marks: marks.value,
   }))
-  const anyFetched = computed(() => rows.value.some((r) => r.fetched > 0))
 
   const map = computed(() => mapModel(rows.value, order.value, {
     buckets: buckets.value, bucketMinutes: bucketMinutes.value, listBy: listBy.value,
@@ -351,6 +351,7 @@ export function useWorkloadPage({ win, scope, measure, compare, deep, picked, gr
 
   // ---- every namespace and every task, by name ---------------------------------------------------
   const listed = computed(() => qs.lastFetched.value > 0 || (qs.queues.value || []).length > 0)
+  const listFailed = computed(() => !listed.value && !!qs.error.value)
   const names = computed(() => {
     const of = (key) => {
       const all = new Set((qs.queues.value || []).map((q) => q?.[key] || ''))
@@ -547,8 +548,8 @@ export function useWorkloadPage({ win, scope, measure, compare, deep, picked, gr
     // what was recorded, and what it is compared with
     recorded, seconds, settled, against, prevDrawn: computed(() => !!prevShown.value), prevKnown: computed(() => !!prevAll.value),
     // the parts
-    rows, order, found, sum, prevSum, counts, charts, table, anyFetched, map, fetchSeen, measureNow, answer, trendOf, linesOf,
-    words, compareLabel, listed, names, queuesWith, insideQueues, groups, pickedRow, bucketMinutes,
+    rows, order, found, known, sum, prevSum, counts, charts, table, map, fetchSeen, measureNow, answer, trendOf, linesOf,
+    words, compareLabel, listed, listFailed, names, queuesWith, insideQueues, groups, pickedRow, bucketMinutes,
     // the deeper layer
     deeper, readDeeper,
     linesFor, refresh,

@@ -144,7 +144,7 @@ export function verdictOf(rows) {
   return { tone: worst.tone, names: needs.slice(0, 2).map((r) => r.name), more: Math.max(0, needs.length - 2), text: 'need you.' }
 }
 
-/** Key and value pairs for the drawer, in the order a reader asks. */
+/** Key and value pairs for its detail, in the order a reader asks. */
 export function detailOf(c, now = Date.now()) {
   if (!c) return null
   const r = rowOf(c, now)
