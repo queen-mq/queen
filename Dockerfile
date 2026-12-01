@@ -23,19 +23,18 @@ FROM node:24-alpine AS frontend-builder
 WORKDIR /app/webapp
 
 # Copy frontend package files
-COPY app/package*.json ./
+COPY webapp/package*.json ./
 
 # Install dependencies
 RUN npm ci
 
 # Copy frontend source
-COPY app/ ./
-COPY shared/ /app/shared/
+COPY webapp/ ./
 
-# Build frontend. vite writes to ../server/webapp/dist relative to the app
-# source root (app/vite.config.js) — the one path both Rust binaries embed —
-# which with this WORKDIR lands at /app/server/webapp/dist.
-RUN npm run build
+# Build frontend. QUEEN_APP_OUT, relative to the console's root, is the one
+# path both Rust binaries embed: with this WORKDIR, /app/server/webapp/dist.
+# (app/ is the console before this one, and is not in the image.)
+RUN QUEEN_APP_OUT=../server/webapp/dist npm run build
 
 # Stage 1b: Build the proxy console
 #

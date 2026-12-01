@@ -24,9 +24,9 @@ export default defineConfig({
     },
   },
   build: {
-    // Its own dist, while app/ is still the console that ships. The swap sets
-    // this to ../server/webapp/dist, the folder both binaries embed (README.md,
-    // "The swap").
+    // Its own dist, unless QUEEN_APP_OUT says another: the Dockerfile gives
+    // ../server/webapp/dist, the folder both binaries embed. The swap makes
+    // that the default (README.md, "The swap").
     outDir: process.env.QUEEN_APP_OUT || 'dist',
     emptyOutDir: true,
   },

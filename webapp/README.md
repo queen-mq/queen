@@ -3,8 +3,9 @@
 QueenMQ's web console: what needs you, the queues and their messages,
 streams, connectors, the work, entities, state, the nodes and the settings.
 
-It is not the console that ships yet. That is [`app/`](../app), until
-[the swap](#the-swap).
+It is the console in the image: the Dockerfile builds it into the folder both
+binaries embed. The one before it is still in [`app/`](../app), for reference,
+until [the swap](#the-swap).
 
 It is Vue 3 and Vite, with no component or chart library: every list, chart
 and dialog is in `src/ui`.
@@ -144,13 +145,14 @@ every name a file uses is there: the build does not.
 
 ## The swap
 
-`webapp/` takes the place of `app/`. The Dockerfile and `tests.yml` name the
-console only as `app/`, so if the new one takes that name they stay as they
-are.
+`webapp/` takes the place of `app/`. The Dockerfile already builds `webapp/`,
+and `tests.yml` names the console only as `app/`.
 
-1. Remove `app/`, then rename `webapp/` to `app/`.
+1. Remove `app/`, then rename `webapp/` to `app/`, in the Dockerfile and
+   `.dockerignore` too. The contributing page names both folders.
 2. In `vite.config.js`, make `../server/webapp/dist` the default `outDir`,
-   relative to the config file, as the old console does. Both binaries embed
+   relative to the config file, as the old console does. Then the Dockerfile
+   needs no `QUEEN_APP_OUT`. Both binaries embed
    that folder: the broker (`server/src/handlers/static_files.rs`) and the
    proxy (`proxy/src/webapp.rs`).
 3. The sign-in page (`proxy/src/oauth.rs`) copies the old console's look, and
