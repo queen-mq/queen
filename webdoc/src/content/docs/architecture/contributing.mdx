@@ -64,6 +64,9 @@ sourceOfTruth:
 # as the minimum Rust version: neither changes.
 # sourceOfTruth re-read 2026-12-01: the Dockerfile builds the dashboard from webapp/ and no longer
 # copies shared/ into that stage. The table and "Build and run" say so.
+# sourceOfTruth re-read 2026-12-01 (2.11.1-rc.1): server/Cargo.toml's version moves to 2.11.1-rc.1,
+# server/server.json with it. The page names server.json as the version's source and 1.88 as the
+# minimum Rust version: neither changes.
 ---
 
 QueenMQ is one repository with one Rust binary at its center: the broker, which links the proxy and
