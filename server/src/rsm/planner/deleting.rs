@@ -30,7 +30,7 @@
 //!   "queued" for a message that is deleted a moment later.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::rsm::batcher::Reply;
@@ -71,15 +71,22 @@ pub const EXTRA_PAGES_DEFAULT: u64 = 8;
 /// [`Deleting::hold_us`] after the last step (a delete whose request went
 /// away). A new leader starts empty; the names stay right without it
 /// ([`Planner::check_name_free`], [`Planner::check_drops_are_empty`]).
-/// The check is on every push: an atomic count first, the lock only while a
-/// delete runs.
+/// The check is on every push: an atomic count first, the lock and one map
+/// lookup only while a delete runs.
 #[derive(Debug)]
 pub struct Deleting {
     count: AtomicUsize,
     hold_us: i64,
     /// `(tenant, queue) → the planner's stamp until which pushes are refused`.
     marks: Mutex<HashMap<(String, String), i64>>,
+    /// The planner's stamp from which a push drops the marks past their hold
+    /// ([`Deleting::holds`]): never later than the earliest one's end.
+    sweep_at: AtomicI64,
 }
+
+/// The least time between two sweeps of the marks past their hold: however
+/// many deletes run, a push walks the marks at most this often.
+const SWEEP_EVERY_US: i64 = 1_000_000;
 
 impl Default for Deleting {
     fn default() -> Self {
@@ -93,6 +100,7 @@ impl Deleting {
             count: AtomicUsize::new(0),
             hold_us: (hold_ms.min(i64::MAX as u64 / 1_000) as i64).saturating_mul(1_000),
             marks: Mutex::new(HashMap::new()),
+            sweep_at: AtomicI64::new(i64::MAX),
         }
     }
 
@@ -103,12 +111,12 @@ impl Deleting {
 
     /// A step of the delete of `tenant/queue` was planned at `now_us`.
     pub(crate) fn mark(&self, tenant: &str, queue: &str, now_us: i64) {
+        let until = now_us.saturating_add(self.hold_us);
         let mut m = self.marks();
-        m.insert(
-            (tenant.to_string(), queue.to_string()),
-            now_us.saturating_add(self.hold_us),
-        );
+        m.insert((tenant.to_string(), queue.to_string()), until);
         self.count.store(m.len(), Ordering::Release);
+        // Under the lock, like every other write of it.
+        self.sweep_at.fetch_min(until, Ordering::Relaxed);
     }
 
     /// The delete of `tenant/queue` ended (`queue: None`: every queue of the
@@ -128,13 +136,25 @@ impl Deleting {
             return false;
         }
         let mut m = self.marks();
-        // A mark past its hold goes at the next push to ANY queue, not only
-        // to its own: one left by a delete nobody ended (its request went
-        // away on a node that forwards its commands) would otherwise keep
-        // every push of this leader on this lock for as long as it leads.
-        m.retain(|_, until| *until > now_us);
-        self.count.store(m.len(), Ordering::Release);
-        m.keys().any(|(t, q)| t == tenant && q == queue)
+        // The marks past their hold go at a push to ANY queue, not only to
+        // their own: one left by a delete nobody ended (its request went away
+        // on a node that forwards its commands) would otherwise keep every
+        // push of this leader on this lock for as long as it leads. A walk of
+        // the marks only once the earliest has ended, and at most every
+        // [`SWEEP_EVERY_US`]: thousands of deletes at once cost a push one
+        // lookup, not a walk.
+        if now_us >= self.sweep_at.load(Ordering::Relaxed) {
+            m.retain(|_, until| *until > now_us);
+            let earliest = m.values().copied().min().unwrap_or(i64::MAX);
+            self.sweep_at.store(
+                earliest.max(now_us.saturating_add(SWEEP_EVERY_US)),
+                Ordering::Relaxed,
+            );
+            self.count.store(m.len(), Ordering::Release);
+        }
+        // A mark past its hold that no sweep has taken yet holds nothing.
+        m.get(&(tenant.to_string(), queue.to_string()))
+            .is_some_and(|until| *until > now_us)
     }
 }
 
@@ -696,8 +716,36 @@ mod tests {
         assert_eq!(d.count.load(Ordering::Acquire), 1, "a's mark is gone");
         assert!(d.holds("t", "b", 1_200_000));
         assert!(!d.holds("t", "a", 1_200_000));
-        // 2 s: both have passed.
-        assert!(!d.holds("t", "other", 2_000_000));
+        // 2 s: b's hold has passed too. It holds nothing, swept or not (the
+        // marks are walked at most once a second).
+        assert!(!d.holds("t", "b", 2_000_000));
+        assert!(!d.holds("t", "other", 2_300_000));
         assert_eq!(d.count.load(Ordering::Acquire), 0, "no mark is left");
+        // A new delete after that is seen, and swept in its turn.
+        d.mark("t", "c", 3_000_000);
+        assert!(d.holds("t", "c", 3_999_999));
+        assert!(!d.holds("t", "other", 4_000_000));
+        assert_eq!(d.count.load(Ordering::Acquire), 0, "c's mark is gone");
+    }
+
+    /// Many deletes at once: a push looks its own queue up and walks the
+    /// marks at most once a second, whatever their number.
+    #[test]
+    fn a_push_walks_the_marks_at_most_once_a_second() {
+        let d = Deleting::new(1_000);
+        for i in 0..1_000 {
+            d.mark("t", &format!("q{i}"), i);
+        }
+        // The first mark's hold ends at 1 s: that push walks them (q0 goes).
+        assert!(!d.holds("t", "other", 1_000_000));
+        assert_eq!(d.count.load(Ordering::Acquire), 999);
+        let next = d.sweep_at.load(Ordering::Relaxed);
+        assert_eq!(next, 2_000_000, "not before a second has passed");
+        // Until then a push drops nothing, and an ended mark holds nothing.
+        assert!(!d.holds("t", "q5", 1_000_500));
+        assert!(d.holds("t", "q999", 1_000_500));
+        assert_eq!(d.count.load(Ordering::Acquire), 999, "no walk in between");
+        assert!(!d.holds("t", "other", 2_000_000));
+        assert_eq!(d.count.load(Ordering::Acquire), 0);
     }
 }
