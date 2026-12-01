@@ -1,6 +1,7 @@
 // What every page shares: the time window that goes with you from page to
-// page (src/router/keepWindow.js), the sidebar's small lines (src/frame/hour.js)
-// and what a search finds (src/frame/searchItems.js).
+// page (src/router/keepWindow.js), the sidebar's small lines (src/frame/hour.js),
+// the letter that stands for you (src/frame/you.js) and what a search finds
+// (src/frame/searchItems.js).
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readdirSync, readFileSync } from 'node:fs'
@@ -9,6 +10,7 @@ import { ICONS } from '../src/ui/icons.js'
 import { windowFor } from '../src/router/keepWindow.js'
 import { addReading, hourOf, lineOf, MINUTES, newest } from '../src/frame/hour.js'
 import { findItems, looksLikeId } from '../src/frame/searchItems.js'
+import { inkMiddle, letterOf } from '../src/frame/you.js'
 
 // ---- the Actions menu ----
 test('every action has an icon, someone who may do it, and a page that opens it', () => {
@@ -83,6 +85,20 @@ test('the line is the hour up to now, with its gaps, and needs a quarter of it',
   assert.deepEqual(lineOf(new Map(some.slice(1)), T), [], 'fourteen minutes are not enough')
   assert.deepEqual(lineOf(new Map([[end, 1]]), T), [])
   assert.deepEqual(lineOf(null, T), [])
+})
+
+// ---- you ----
+test('the letter that stands for you is the first letter or number of your name, small', () => {
+  const names = ['ada', 'Ada', '_ada', '"ada b"', '42nd', 'Émile', 'Ωmega', '李雷', '𐐀x']
+  assert.deepEqual(names.map((n) => letterOf(n)), ['a', 'a', 'a', 'a', '4', 'é', 'ω', '李', '𐐨'])
+  for (const none of ['', '...', null, undefined]) assert.equal(letterOf(none), '', 'a person stands for you')
+})
+
+test('the middle of a letter is the middle of its ink, right of its start and above its line', () => {
+  const ink = (left, right, up, down) => inkMiddle({ actualBoundingBoxLeft: left, actualBoundingBoxRight: right, actualBoundingBoxAscent: up, actualBoundingBoxDescent: down })
+  assert.deepEqual(ink(-1, 9, 8, 0), { x: 5, y: 4 }, 'an a: its ink starts 1 px after it does')
+  assert.deepEqual(ink(-1, 3, 12, 0), { x: 2, y: 6 }, 'an l is tall: its middle is higher')
+  assert.deepEqual(ink(2, 4, 12, 4), { x: 1, y: 4 }, 'a j starts before it does, and goes below its line')
 })
 
 // ---- search ----

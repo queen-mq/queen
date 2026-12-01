@@ -12,7 +12,6 @@ import { useFrame } from './useFrame'
 import { ACTIONS } from './sections'
 import NavTiles from './NavTiles.vue'
 import SystemTiles from './SystemTiles.vue'
-import ClusterPick from './ClusterPick.vue'
 import YouMenu from './YouMenu.vue'
 import HeadTools from './HeadTools.vue'
 
@@ -72,7 +71,7 @@ function keys(e) {
               <QIcon :name="a.id" /><span class="tx"><span class="t">{{ a.label }}</span><span class="w">{{ a.where }}</span></span><QIcon name="to" sm />
             </RouterLink>
           </div>
-          <section class="pmenu-sys" aria-label="Cluster"><ClusterPick /><SystemTiles /></section>
+          <section v-if="frame.tiles.value.length" class="pmenu-sys" aria-label="Cluster"><SystemTiles /></section>
           <YouMenu inline />
         </section>
       </div>
@@ -98,7 +97,7 @@ function keys(e) {
 .pmenu-in {
   --tile-h: 64px;
   position: absolute; inset: auto 0 0; max-height: calc(100dvh - 20px); padding: 6px 16px calc(20px + env(safe-area-inset-bottom));
-  display: grid; gap: 14px; overflow: hidden auto; overscroll-behavior: contain; border-radius: 16px 16px 0 0; background: var(--side); outline: none;
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; overflow: hidden auto; overscroll-behavior: contain; border-radius: 16px 16px 0 0; background: var(--side); outline: none;
 }
 .pmenu-h { display: flex; align-items: center; justify-content: space-between; height: 48px; margin-right: -10px; }
 .pmenu-word { color: var(--ink); transform: translateY(2.4px); }
@@ -107,9 +106,7 @@ function keys(e) {
 /* eight pages, with no Cluster: the last one fills its row */
 .pmenu-pages > :deep(.tile:last-child:nth-child(3n + 2)) { grid-column: span 2; }
 .pmenu-acts { display: grid; margin: 0 -8px; }
-.pmenu-sys { display: grid; gap: 4px; }
 .pmenu-sys :deep(.stats) { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-.pmenu-sys :deep(.srow) { min-height: 40px; }
 .pmenu-enter-active, .pmenu-leave-active { transition: opacity .18s ease; }
 .pmenu-enter-active .pmenu-in, .pmenu-leave-active .pmenu-in { transition: transform .24s var(--rise); }
 .pmenu-enter-from, .pmenu-leave-to { opacity: 0; }

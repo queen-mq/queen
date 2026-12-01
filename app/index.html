@@ -50,8 +50,8 @@
       .boot-word { display: flex; align-items: center; justify-content: center; height: 48px; color: var(--b-ink); }
       .boot-word svg { display: block; width: 84px; height: auto; }
       .boot-tiles { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
-      .boot-tiles b { height: clamp(50px, calc((100dvh - 282px) / 8), 58px); border-radius: 8px; background: var(--b-tile); }
-      @supports (width: round(down, 1.5px, 1px)) { .boot-tiles b { height: clamp(50px, round(down, calc((100dvh - 282px) / 8), 1px), 58px); } }
+      .boot-tiles b { height: clamp(50px, calc((100dvh - 272px) / 8), 58px); border-radius: 8px; background: var(--b-tile); }
+      @supports (width: round(down, 1.5px, 1px)) { .boot-tiles b { height: clamp(50px, round(down, calc((100dvh - 272px) / 8), 1px), 58px); } }
       .boot-tiles b:first-child { grid-column: 1 / -1; }
       .boot-page { box-sizing: border-box; min-height: 100dvh; margin-left: 192px; display: grid; grid-template: 48px minmax(0, 1fr) / repeat(3, minmax(0, 1fr)); gap: 1px; }
       .boot-page > :nth-child(1) { grid-column: span 2; }

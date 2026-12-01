@@ -82,13 +82,19 @@ A list's columns follow the width of its card, not of the window.
 - The word's row in the sidebar is as tall as the header. Its letters stand on
   the baseline of the page's name, and the first tile starts at the header's
   line.
+- Under the word, everything in the sidebar is a tile. The last one is you and
+  the cluster you are on. Its menu has your other clusters, the theme, help
+  and sign out. The phone's menu and the narrow sidebar's panel show the same
+  at their end.
 - Cards have no gap and no corners. Each draws a 1 px ring in the space
   beside it, where its neighbour draws one too, so two cards share one line
   (`--rule`). There is no line beside the sidebar: its tone is the edge.
 - Cards beside each other are as tall as each other, so a line has no holes.
 - The boot frame in `index.html` draws the lines the page will have, and no
   others, so none moves when the app starts. `test/theme.test.js` checks its
-  colours and the height of its first row.
+  colours, the height of its first row and that of its tiles.
+- In a short window the sidebar's tiles get smaller, then its system tiles go
+  a row at a time, each only where it no longer fits (the same test).
 - The bars never hide what the keyboard reaches (`scroll-padding`, in
   `src/styles/base.css`).
 

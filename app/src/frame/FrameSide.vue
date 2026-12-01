@@ -1,10 +1,10 @@
 <script setup>
 // The frame's left side, in two widths.
-//   1280 px and up: one panel with the word, the nine pages, Actions, the
-//   cluster with its six tiles, and you.
+//   1280 px and up: one panel with the word, the nine pages, Actions, the six
+//   system tiles, and one tile for you and the cluster you are on.
 //   720 to 1279 px, the rail: the word, the pages in one column, as many of
 //   the system tiles as fit whole, Actions, and Menu, whose panel holds the
-//   cluster, its six tiles and you.
+//   six tiles, then you and the cluster.
 import { computed, ref } from 'vue'
 import word from '@/assets/queenmq-wordmark.svg?raw'
 import QIcon from '@/ui/QIcon.vue'
@@ -14,7 +14,6 @@ import { useFrame } from './useFrame'
 import NavTiles from './NavTiles.vue'
 import SystemTiles from './SystemTiles.vue'
 import ActionsMenu from './ActionsMenu.vue'
-import ClusterPick from './ClusterPick.vue'
 import YouMenu from './YouMenu.vue'
 
 const frame = useFrame()
@@ -27,10 +26,7 @@ const needs = computed(() => frame.tiles.value.some((t) => t.tone))
     <RouterLink to="/" class="side-home" aria-label="QueenMQ: overview" draggable="false"><span class="side-word" v-html="word" /></RouterLink>
     <nav class="side-pages" aria-label="Pages"><NavTiles /></nav>
     <div class="side-acts"><ActionsMenu /></div>
-    <section class="side-sys" aria-label="Cluster">
-      <ClusterPick />
-      <SystemTiles />
-    </section>
+    <section v-if="frame.tiles.value.length" class="side-sys" aria-label="Cluster"><SystemTiles /></section>
     <div class="side-you"><YouMenu /></div>
   </aside>
 
@@ -47,9 +43,7 @@ const needs = computed(() => frame.tiles.value.some((t) => t.tone))
           </button>
         </template>
         <div class="rail-panel">
-          <ClusterPick />
-          <SystemTiles />
-          <span class="sep" aria-hidden="true" />
+          <template v-if="frame.tiles.value.length"><SystemTiles /><span class="sep" aria-hidden="true" /></template>
           <YouMenu inline />
         </div>
       </QMenu>
@@ -61,7 +55,7 @@ const needs = computed(() => frame.tiles.value.some((t) => t.tone))
 /* Its rows share the window's height: tiles go from 58 to 50 px, then the
    system tiles go two at a time, then the pages scroll. */
 .side {
-  --side-fixed: 282px;   /* everything that is not one of its 8 rows of tiles */
+  --side-fixed: 272px;   /* everything that is not one of its 8 rows of tiles */
   --tile-h: clamp(50px, calc((100dvh - var(--side-fixed)) / 8), 58px);
   --mid: 12px;           /* a system tile's level and rings: their middle, above its bottom edge */
   position: fixed; inset: 0 auto 0 0; z-index: 12; width: 192px; padding: 0 10px 10px;
@@ -83,13 +77,18 @@ const needs = computed(() => frame.tiles.value.some((t) => t.tone))
 .side-pages > :deep(.tile:first-child) { grid-column: 1 / -1; }
 /* with one page less (no Cluster), the last one fills its row */
 .side-pages > :deep(.tile:last-child:nth-child(even)) { grid-column: 1 / -1; }
-.side-acts { flex: none; margin-top: 14px; }
-.side-sys { flex: none; display: grid; gap: 4px; margin-top: auto; }
-.side-you { flex: none; margin-top: 8px; }
+.side-acts { flex: none; margin: 14px 0; }
+/* both at the bottom; you are as far from the system tiles as Actions is from the pages */
+.side-sys { flex: none; margin-top: auto; }
+.side-you { flex: none; margin-top: 14px; }
+.side-acts + .side-you { margin-top: auto; }
 .side:not(.rail) > :is(.side-sys, .side-you) { position: relative; }
-@media (max-height: 733px) { .side-sys :deep(.stat:nth-child(n + 5)) { display: none; } }
-@media (max-height: 663px) { .side-sys :deep(.stat:nth-child(n + 3)) { display: none; } }
-@media (max-height: 593px) { .side-sys :deep(.stats) { display: none; } }
+/* Each step is the tallest window where a row does not fit: a pixel less than
+   --side-fixed and 8 rows of 50 px, then 70 px less for each row gone
+   (test/theme.test.js). */
+@media (max-height: 671px) { .side-sys :deep(.stat:nth-child(n + 5)) { display: none; } }
+@media (max-height: 601px) { .side-sys :deep(.stat:nth-child(n + 3)) { display: none; } }
+@media (max-height: 531px) { .side-sys { display: none; } .side-sys + .side-you { margin-top: auto; } }
 
 .rail { --tile-h: clamp(48px, calc((100dvh - 158px) / 11), 58px); width: 88px; padding: 0 8px 8px; }
 .rail .side-word { transform: translateY(1.36px); }
@@ -103,8 +102,9 @@ const needs = computed(() => frame.tiles.value.some((t) => t.tone))
 .rail-sys :deep(.stat) { flex: none; width: 72px; }
 .rail-sys :deep(.stat b) { font-size: var(--t-sec); }
 .rail-end { flex: none; display: grid; gap: 6px; padding-top: 14px; }
-.rail-panel { --tile-h: 58px; padding: 5px; display: grid; gap: 6px; }
+.rail-panel { --tile-h: 58px; padding: 5px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
 .rail-panel .sep { margin: 4px 3px; }
-.rail-panel :deep(.stat) { background: var(--hover); }
+/* on the panel, a fill of its own; labels are too faint there, so they take the second ink */
+.rail-panel :deep(:is(.stat, .pick, .you-mark)) { --ink3: var(--ink2); background: var(--hover); }
 .rail-panel :deep(.you-in) { padding: 0 5px; }
 </style>

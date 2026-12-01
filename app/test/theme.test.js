@@ -95,6 +95,26 @@ test('the first row of the boot frame is as tall as the page\'s in every window,
   for (const shape of ['board', 'cell']) assert.deepEqual(booted.filter((r) => r[0] === shape), page.filter((r) => r[0] === shape), shape)
 })
 
+const side = read('src/frame/FrameSide.vue')
+const fixed = Number(/--side-fixed: (\d+)px/.exec(side)[1])
+
+test('the tiles of the boot frame are as tall as the sidebar\'s, wide and narrow, so none moves', () => {
+  const heights = (text, of) => [...text.matchAll(of)].map((m) => m[1].replace('var(--side-fixed)', `${fixed}px`))
+  const real = heights(side, /--tile-h: (clamp\([^;]+\));/g)
+  assert.equal(real.length, 3, 'the wide sidebar, the same in whole pixels, and the narrow one')
+  assert.deepEqual(heights(html, /\.boot-tiles b \{ height: (clamp\([^;]+\));/g), real)
+})
+
+test('the sidebar hides its system tiles a row at a time, each only where it no longer fits', () => {
+  const tile = Number(/--tile-h: clamp\((\d+)px, calc\(\(100dvh - var\(--side-fixed\)\) \/ 8\)/.exec(side)[1])
+  const stats = read('src/frame/SystemTiles.vue')
+  const row = tile + Number(/height: calc\(var\(--tile-h, 58px\) \+ (\d+)px\)/.exec(stats)[1]) + Number(/\.stats \{[^}]*\bgap: (\d+)px/.exec(stats)[1])
+  // The last height where 8 rows of the smallest tiles do not fit, then one row less each time.
+  const last = fixed + 8 * tile - 1
+  const steps = [...side.matchAll(/@media \(max-height: (\d+)px\) \{ \.side-sys/g)].map((m) => Number(m[1]))
+  assert.deepEqual(steps, [last, last - row, last - 2 * row])
+})
+
 // ---- the colours ----
 function block(selector) {
   const from = tokens.indexOf(`${selector} {`)

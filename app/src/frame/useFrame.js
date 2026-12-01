@@ -58,7 +58,7 @@ export function provideFrame() {
 
   const user = computed(() => {
     const email = id.email.value
-    const name = email ? email.replace(/@.*/, '') : (id.standalone.value ? 'no sign-in' : 'you')
+    const name = email ? email.replace(/@.*/, '') : (id.standalone.value ? 'No sign-in' : 'You')
     return { name, email, role: id.role.value }
   })
 
