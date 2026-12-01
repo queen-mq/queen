@@ -165,17 +165,17 @@ test('the Queues list says "from" on a reading queue, and nothing on the others'
 test('a reading queue\'s line: what it reads, what it keeps, how it is keyed, whether it catches up', () => {
   const route = routeOf({ route: ROUTE_IT })
   assert.equal(text(readsLine(route, { options: { retentionEnabled: true, retentionSeconds: 86400, maxWaitTimeSeconds: 0 } })),
-    "Reads orders where data.country = 'IT' · keeps what orders keeps (1 d)")
+    "Reads orders where data.country = 'IT'. It keeps what orders keeps (1 d)")
   const parts = readsLine(route)
   assert.deepEqual(parts[1], { t: 'orders', mono: true, to: '/queues/orders' })
   assert.deepEqual(parts[3], { t: "data.country = 'IT'", mono: true })
-  assert.equal(text(parts), "Reads orders where data.country = 'IT' · keeps what orders keeps")
+  assert.equal(text(parts), "Reads orders where data.country = 'IT'. It keeps what orders keeps")
   // Several sources with one where say it once; with their own, each says its own.
   assert.equal(text(readsLine(routeOf({ route: { from: [{ queue: 'a', where: 'data.x = 1' }, { queue: 'b', where: 'data.x = 1' }] } }))),
-    'Reads a and b where data.x = 1 · keeps what its sources keep')
+    'Reads a and b where data.x = 1. It keeps what its sources keep')
   assert.equal(text(readsLine(routeOf({ route: { from: [{ queue: 'a', where: 'data.x = 1' }, { queue: 'b', where: '' }, { queue: 'c', where: 'data.y = 2' }], partitionBy: 'data.customerId', catchingUp: true } }))),
-    'Reads a where data.x = 1, b and c where data.y = 2 · keeps what its sources keep · partitioned by data.customerId · catching up')
-  assert.equal(text(readsLine(routeOf({ route: { from: ['orders'] } }))), 'Reads orders · keeps what orders keeps')
+    'Reads a where data.x = 1, b and c where data.y = 2. It keeps what its sources keep. Its partitions are data.customerId. Catching up')
+  assert.equal(text(readsLine(routeOf({ route: { from: ['orders'] } }))), 'Reads orders. It keeps what orders keeps')
   assert.equal(readsLine(routeOf({ route: ROUTE_ORDERS })), null)
   assert.equal(readsLine(null), null)
 })
@@ -192,13 +192,13 @@ test('a source\'s line: its reading queues with their where, its filtered groups
   const route = routeOf({ route: ROUTE_ORDERS })
   const queues = [{ name: 'orders-it', route: ROUTE_IT }, { name: 'orders', route: ROUTE_ORDERS }]
   const parts = readByLine(route, { queue: 'orders', queues })
-  assert.equal(text(parts), "Read by orders-it (where data.country = 'IT') and billing (filtered group) · also in manual-review")
+  assert.equal(text(parts), "Read by orders-it (where data.country = 'IT') and billing (filtered group). Also in manual-review")
   // A filtered group opens on its queue's page, on its row.
   assert.deepEqual(parts.find((p) => p.t === 'billing').to, { path: '/queues/orders', query: { group: 'billing' } })
   // A group row that says its where is quoted.
   const groups = [{ name: 'billing', queueName: 'orders', where: "data.kind = 'paid'" }]
   assert.equal(text(readByLine(route, { queue: 'orders', queues, groups })),
-    "Read by orders-it (where data.country = 'IT') and billing (filtered group, where data.kind = 'paid') · also in manual-review")
+    "Read by orders-it (where data.country = 'IT') and billing (filtered group, where data.kind = 'paid'). Also in manual-review")
   // Holders only: a queue its messages were linked into.
   assert.equal(text(readByLine(routeOf({ route: { holders: [{ queue: 'review' }] } }), { queue: 'orders' })), 'Its messages are also in review')
   // Past four readers, how many more.
@@ -207,7 +207,7 @@ test('a source\'s line: its reading queues with their where, its filtered groups
   assert.equal(readByLine(routeOf({ route: ROUTE_IT }), { queue: 'orders-it' }), null)
   assert.equal(readByLine(null), null)
   // What is on partitions none of them takes (the broker's messages.unread).
-  assert.equal(text(readByLine(many, { queue: 'orders', unread: 1200 })), 'Read by a, b, c, d and 2 more · 1,200 on partitions none of them takes')
+  assert.equal(text(readByLine(many, { queue: 'orders', unread: 1200 })), 'Read by a, b, c, d and 2 more. 1,200 are on partitions none of them takes')
   assert.equal(text(readByLine(many, { queue: 'orders', unread: 0 })), 'Read by a, b, c, d and 2 more')
 })
 
@@ -277,9 +277,9 @@ test('catching up says how far: messages read of those its sources kept', () => 
   const catching = { ...ROUTE_IT, catchingUp: true }
   const route = routeOf({ route: { ...catching, catchUp: { read: 4210, total: 12000 } } })
   assert.deepEqual(route.catchUp, { read: 4210, total: 12000 })
-  assert.match(text(readsLine(route)), / · catching up: 4,210 of 12,000$/)
+  assert.match(text(readsLine(route)), /\. Catching up: 4,210 of 12,000$/)
   // The list says only that it does.
-  assert.match(text(readsLine(routeOf({ route: catching }))), / · catching up$/)
+  assert.match(text(readsLine(routeOf({ route: catching }))), /\. Catching up$/)
   assert.equal(routeOf({ route: { ...ROUTE_IT, catchUp: { read: 'x' } } }).catchUp, null)
   assert.deepEqual(routeOf({ route: { ...ROUTE_IT, catchUp: { read: 13, total: 12 } } }).catchUp, { read: 12, total: 12 }, 'never past the total')
 })
@@ -298,7 +298,7 @@ test('a reader\'s lag is the age of its oldest unconsumed message; none behind s
   })
   assert.equal(route.readers[0].oldestAt, NOW - 120_000)
   assert.equal(text(readByLine(route, { queue: 'orders', now: NOW })),
-    "Read by orders-it (where data.country = 'IT', 2 min behind) and billing (filtered group, where data.kind = 'paid') · also in manual-review")
+    "Read by orders-it (where data.country = 'IT', 2 min behind) and billing (filtered group, where data.kind = 'paid'). Also in manual-review")
 })
 
 test('a holder turns amber once it holds back what the source\'s completed retention would delete', () => {

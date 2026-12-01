@@ -1,14 +1,12 @@
-// The Workload page, in the new console: who does the work, how much, and
-// what is stuck, for the tenant, by namespace, task or queue. The old page's
-// reads and rules (views/Workload.vue, composables/useWorkload.js), in the
-// console's frame and words.
+// The Workload page: who does the work, how much, and what is stuck, for the
+// tenant, by namespace, task or queue. Its rules are in workload/.
 //
 // Reads, on the app's 30 s ticker:
 //   GET /api/v1/analytics/workload   the window at the scope's level (a pick is
 //                                    groupBy=queue with it as a filter), and the
-//                                    window compared with, at most every 5 min
-//   stores: resources/queues, consumer-groups, the hour's queue-ops (the side
-//   list's marks) and the alert lines
+//                                    window compared with, at most every 5 min;
+//                                    with a group's detail open, its queues
+//   stores: resources/queues, consumer-groups and the alert lines
 // When someone asks (the deeper layer), never on the ticker:
 //   the same read over 7 days by namespace (or task) and 24 hours by queue,
 //   GET /api/v1/analytics/retention, partition-liveness and dlq-signatures
@@ -21,17 +19,17 @@ import { describeApiError } from '@/api/errors'
 import { readSinceRefresh, useAutoRefresh } from '@/composables/useRefresh'
 import { enrichRows, fetchedOf, readsOf, rollupFromQueueOps, tenantTotals, trimOpenBucket } from '@/composables/useWorkload'
 import { missingNodes } from '@/composables/usePartial'
-import { workloadList } from '@/composables/workloadSide'
 import { currentEpoch, onClusterChange } from '@/stores/identity'
 import { isMissingRoute, routeSupport } from '@/stores/routeSupport'
 import { useQueuesStore } from '@/stores/queuesStore'
 import { useGroupsStore } from '@/stores/groupsStore'
-import { useQueueOpsStore } from '@/stores/queueOpsStore'
+import { useJudged } from '@/stores/judged'
 import { useSettingsStore } from '@/stores/settingsStore'
 import {
-  compareWindow, compareWords, countsModel, findingsOf, groupsModel, mapModel, marksOf, measureTotal,
-  readParams, scopeName, stableKeys, tableRows, trimHeadBucket, verdictOf, windowWords, workCharts,
+  compareWindow, compareWords, countsModel, findingsOf, groupsModel, mapModel, marksOf, measureOf, measureTotal,
+  rankRows, readParams, rowName, scopeOf, stableKeys, tableRows, trimHeadBucket, windowWords,
 } from './workload/workloadViews'
+import { change, chartsOf, comparable, comparedWords, countGroups, linePoints, moverKeys, rateOver, recordedSpan, sumRows, valuesOf, workAnswer } from './workload/workloadTrend'
 import {
   baselineModel, bytesModel, costModel, deadModel, deeperNotes, livenessModel, livenessSum, retentionModel, weekModel,
 } from './workload/workloadDeeper'
@@ -56,13 +54,12 @@ export const FALLBACK_TITLE = 'This broker has no /api/v1/analytics/workload: th
  * @param {import('vue').ComputedRef} o.measure  what the charts draw
  * @param {import('vue').ComputedRef} o.compare  previous | yesterday | lastWeek | off
  * @param {import('vue').ComputedRef} o.deep     the deeper layer was asked for
- * @param {import('vue').ComputedRef} o.picked   the queue whose consumer groups are open
- * @param {import('vue').Ref<string>} o.search   the side list's filter
+ * @param {import('vue').ComputedRef} o.picked   the queue whose consumer groups are open ('': none)
+ * @param {import('vue').ComputedRef} o.group    the namespace (or task) whose queues are open (null: none)
  */
-export function useWorkloadPage({ win, scope, measure, compare, deep, picked, search }) {
+export function useWorkloadPage({ win, scope, measure, compare, deep, picked, group }) {
   const qs = useQueuesStore()
   const gs = useGroupsStore()
-  const os = useQueueOpsStore()
   const ss = useSettingsStore()
   const linesFor = (q) => (typeof ss.linesFor === 'function' ? ss.linesFor(q) : undefined)
   const winKey = () => (win.value.custom ? `${win.value.from}-${win.value.to}` : win.value.id)
@@ -70,7 +67,7 @@ export function useWorkloadPage({ win, scope, measure, compare, deep, picked, se
   // ---- the window, at the scope ----------------------------------------------------
   const fallback = ref(routeSupport.missing('workload') !== null)
   const payload = shallowRef(null)
-  const shownAt = shallowRef({ sig: '', win: '', scope: null, at: 0 }) // what the payload on screen was read for
+  const shownAt = shallowRef({ sig: '', win: '', scope: null, at: 0, from: 0, to: 0 }) // what the payload on screen was read for
   const error = ref(null)
   let seq = 0
 
@@ -131,7 +128,7 @@ export function useWorkloadPage({ win, scope, measure, compare, deep, picked, se
       const data = await read(readParams(s, w.iso))
       if (my !== seq || epoch !== currentEpoch()) return
       payload.value = data
-      shownAt.value = { sig: s.sig, win: key, scope: s, at: Date.now() }
+      shownAt.value = { sig: s.sig, win: key, scope: s, at: Date.now(), from: w.from, to: w.to }
       error.value = null
     } catch (e) {
       if (my !== seq || epoch !== currentEpoch()) return
@@ -141,10 +138,10 @@ export function useWorkloadPage({ win, scope, measure, compare, deep, picked, se
 
   // ---- the window compared with ------------------------------------------------------
   // The same read, shifted (useWorkload comparisonRange): its totals are the
-  // counts' changes, its rows the ticks on the share bars, its total the
-  // dashed line. A day or a week back is not a cheap read, so it is asked
-  // again only when the scope or the window changes, or every 5 minutes.
-  const prev = shallowRef(null) // { data, sig, shift } | { data: null, sig, error }
+  // changes, its series the second line of each chart. A day or a week back is
+  // not a cheap read, so it is asked again only when the scope or the window
+  // changes, or every 5 minutes.
+  const prev = shallowRef(null) // { data, sig, shift, from, to } | { data: null, sig, error }
   let prevSig = ''
   let prevAt = 0
   let prevSeq = 0
@@ -163,7 +160,7 @@ export function useWorkloadPage({ win, scope, measure, compare, deep, picked, se
     try {
       const data = await read(readParams(s, cw.iso))
       if (my !== prevSeq || epoch !== currentEpoch()) return
-      prev.value = { data, sig, shift: cw.shift }
+      prev.value = { data, sig, shift: cw.shift, from: cw.from, to: cw.to }
     } catch (e) {
       if (my !== prevSeq || epoch !== currentEpoch()) return
       prev.value = { data: null, sig, error: e }
@@ -171,22 +168,40 @@ export function useWorkloadPage({ win, scope, measure, compare, deep, picked, se
     }
   }
 
+  // ---- the queues of the group whose detail is open -----------------------------------
+  const inside = shallowRef(null) // { sig, data } | { sig, error }
+  let insideSeq = 0
+  const insideSig = () => (group.value === null ? '' : `${scope.value.listBy}|${group.value}|${winKey()}`)
+  async function readInside() {
+    const sig = insideSig()
+    const my = ++insideSeq
+    if (!sig) { inside.value = null; return }
+    const epoch = currentEpoch()
+    try {
+      const data = await read(readParams(scopeOf(scope.value.listBy, group.value), win.value.iso))
+      if (my === insideSeq && epoch === currentEpoch()) inside.value = { sig, data }
+    } catch (e) {
+      if (my === insideSeq && epoch === currentEpoch() && inside.value?.sig !== sig) inside.value = { sig, error: e }
+    }
+  }
+
   function refreshStores() {
     qs.fetchQueues({ ttlMs: 25_000 }).catch(() => {})
     gs.fetchGroups().catch(() => {})
-    os.fetchOps().catch(() => {})
     Promise.resolve(ss.fetchSettings?.()).catch(() => {})
   }
   function refresh() {
     refreshStores()
     readNow()
     readPrev()
+    if (group.value !== null) readInside()
   }
   useAutoRefresh(refresh)
   refresh()
   watch(() => scope.value.sig, () => { readNow(); readPrev(true) })
   watch(winKey, () => { readNow(); readPrev(true); if (deep.value) readRetention() })
   watch(compare, () => readPrev(true))
+  watch(insideSig, (sig, old) => { if (sig !== old) readInside() })
 
   // ---- what the rows are -----------------------------------------------------------------
   const hasGroups = computed(() => Array.isArray(gs.groups.value) && !gs.error.value)
@@ -217,7 +232,8 @@ export function useWorkloadPage({ win, scope, measure, compare, deep, picked, se
   const tenant = computed(() => tenantTotals(shown.value))
   const buckets = computed(() => shown.value?.buckets || [])
   const bucketMinutes = computed(() => shown.value?.bucketMinutes || 1)
-  const rows = computed(() => enrichRows(shown.value, groupsByQueue.value, queueMeta.value, shownScope.value.level, linesFor))
+  const counted = (list) => (hasGroups.value ? countGroups(list) : list)
+  const rows = computed(() => counted(enrichRows(shown.value, groupsByQueue.value, queueMeta.value, shownScope.value.level, linesFor)))
 
   let rowOrder = null
   const order = computed(() => {
@@ -225,62 +241,97 @@ export function useWorkloadPage({ win, scope, measure, compare, deep, picked, se
     return rowOrder.keys
   })
 
-  const prevShown = computed(() => {
-    const p = prev.value
-    if (!p || !p.data || p.sig !== `${compare.value}|${shownAt.value.sig}|${shownAt.value.win}`) return null
-    return { payload: trimHeadBucket(trimOpenBucket(p.data)), shift: p.shift }
+  // How much of each window was recorded. One that was recorded only in part
+  // is not compared with: its totals would be too small.
+  const prevRead = computed(() => (prev.value && prev.value.sig === `${compare.value}|${shownAt.value.sig}|${shownAt.value.win}` ? prev.value : null))
+  const prevAll = computed(() => {
+    const p = prevRead.value
+    if (!p?.data) return null
+    const trimmed = trimHeadBucket(trimOpenBucket(p.data))
+    return { payload: trimmed, shift: p.shift, recorded: recordedSpan(p.data, p) }
   })
+  const prevShown = computed(() => (comparable(prevAll.value?.recorded) ? prevAll.value : null))
+  /** The window compared with is known: read, failed, or not asked for. */
+  const settled = computed(() => compare.value === 'off' || !!prevRead.value)
+  const recorded = computed(() => (payload.value ? recordedSpan(payload.value, shownAt.value) : null))
+  const seconds = computed(() => recorded.value?.seconds || Math.max(1, (shownAt.value.to - shownAt.value.from) / 1000))
   const prevRows = computed(() => (prevShown.value
     ? enrichRows(prevShown.value.payload, groupsByQueue.value, queueMeta.value, shownScope.value.level, linesFor)
     : []))
   const prevByKey = computed(() => new Map(prevRows.value.map((r) => [r.key, r])))
   const prevTenant = computed(() => (prevShown.value ? tenantTotals(prevShown.value.payload) : null))
-  const prevError = computed(() => (prev.value?.error ? describeApiError(prev.value.error) : ''))
+  const prevError = computed(() => (prevRead.value?.error ? describeApiError(prevRead.value.error) : ''))
 
   // ---- words ------------------------------------------------------------------------------
   const words = computed(() => windowWords(win.value))
   const compareLabel = computed(() => compareWords(compare.value, win.value))
+  const against = computed(() => comparedWords(compare.value, win.value))
   const fetchSeen = computed(() => fetchedOf(tenant.value?.window) > 0 || fetchedOf(prevTenant.value?.window) > 0)
   const measureNow = computed(() => (measure.value === 'fetch' && !fetchSeen.value ? 'pop' : measure.value))
 
   // ---- what needs you -----------------------------------------------------------------------
-  const found = computed(() => findingsOf(rows.value, order.value, {
+  const { settled: known } = useJudged()
+  const found = computed(() => (known.value ? findingsOf(rows.value, order.value, {
     listBy: listBy.value, hasGroups: hasGroups.value, linesFor, inThe: words.value.inThe,
-  }))
+  }) : { needs: [], notes: [] }))
   const marks = computed(() => marksOf(found.value.needs))
   const errorText = computed(() => (error.value ? describeApiError(error.value) : ''))
-  const verdict = computed(() => {
-    if (stale.value) {
-      const s = scope.value
-      const what = s.key === null ? scopeName(s).toLowerCase() : s.key ? `\`${s.key}\`` : `the queues without a ${s.listBy}`
-      return { tone: '', badge: '', text: `Reading ${what}…`, sub: '', list: [], loading: true }
-    }
-    return verdictOf({
-      loaded: !!payload.value, error: errorText.value, needs: found.value.needs,
-      rows: rows.value, keys: order.value, scope: shownScope.value, inThe: words.value.inThe,
-    })
-  })
 
   // ---- the parts -----------------------------------------------------------------------------
-  const counts = computed(() => countsModel(tenant.value, prevTenant.value?.window || null, {
-    seconds: Math.max(1, (win.value.to - win.value.from) / 1000),
-  }))
+  // What the rows add up to: the tenant, or the group the page is narrowed to.
+  const sum = computed(() => (payload.value ? sumRows(rows.value) : null))
+  const prevSum = computed(() => (prevShown.value ? sumRows(prevRows.value) : null))
+  const counts = computed(() => countsModel(sum.value, prevSum.value?.window || null, { seconds: seconds.value, fetched: fetchSeen.value }))
 
-  let measureOrder = null
-  const measureKeys = computed(() => {
+  /** How one row (null: all of them) changed by a measure: { now, then, change } as rates and words. */
+  function trendOf(key, m = measureNow.value) {
+    const one = (list, total) => (key === null ? total : list.get(key))
+    const row = key === null ? sum.value : rows.value.find((r) => r.key === key)
+    const was = prevShown.value ? one(prevByKey.value, prevSum.value) : null
+    return {
+      now: rateOver(row, m, seconds.value),
+      then: was || prevShown.value ? rateOver(was, m, prevShown.value.recorded.seconds) : null,
+      change: prevShown.value ? change(measureTotal(row, m), measureTotal(was, m)) : null,
+    }
+  }
+  /** Its lines: this window, and the one compared with moved over it. */
+  function linesOf(key, m = measureNow.value) {
+    const label = measureOf(m).rate ? 'a second' : 'parked'
+    const out = [{ id: 'now', label, points: linePoints(valuesOf(rows.value, key, buckets.value, m), { buckets: buckets.value, bucketMinutes: bucketMinutes.value, measure: m, from: recorded.value?.whole }) }]
+    const p = prevShown.value
+    if (p) {
+      const bs = p.payload?.buckets || []
+      out.push({ id: 'then', label: against.value.short, second: true, points: linePoints(valuesOf(prevRows.value, key, bs, m), { buckets: bs, bucketMinutes: p.payload?.bucketMinutes, measure: m, from: p.recorded.whole, shift: p.shift }) })
+    }
+    return out
+  }
+  // Which rows have a chart: taken once the window compared with is known, and
+  // kept, so no chart changes its place or its name while you look.
+  let movers = { sig: '', keys: [] }
+  const charts = computed(() => {
+    if (!payload.value || !settled.value) return null
     const m = measureNow.value
-    measureOrder = stableKeys(measureOrder, rows.value, `${shownAt.value.sig}|${shownAt.value.win}|${m}`, (r) => measureTotal(r, m))
-    return measureOrder.keys
+    const sig = `${shownAt.value.sig}|${shownAt.value.win}|${compare.value}|${m}|${!!prevShown.value}`
+    if (movers.sig !== sig || movers.keys.some((k) => !rows.value.some((r) => r.key === k))) {
+      movers = { sig, keys: moverKeys(rows.value, prevShown.value ? prevByKey.value : null, { measure: m }) }
+    }
+    return chartsOf(rows.value, movers.keys, m).map((c) => {
+      const r = c.key === null ? null : rows.value.find((x) => x.key === c.key)
+      return { ...c, name: r ? rowName(r, listBy.value) : null, ...trendOf(c.key, c.measure), series: linesOf(c.key, c.measure) }
+    })
   })
-  const charts = computed(() => workCharts(rows.value, measureKeys.value, {
-    buckets: buckets.value,
-    bucketMinutes: bucketMinutes.value,
-    measure: measureNow.value,
-    prev: prevShown.value ? { rows: prevRows.value, buckets: prevShown.value.payload?.buckets || [], shift: prevShown.value.shift } : null,
-    scopeLabel: scopeName(shownScope.value),
-    compareLabel: compareLabel.value,
-    listBy: listBy.value,
-  }))
+  const answer = computed(() => {
+    if (!payload.value || stale.value || !settled.value) return null
+    const m = measureNow.value
+    const first = rankRows(rows.value)[0]
+    return {
+      text: workAnswer({
+        measure: m, now: measureTotal(sum.value, m), then: prevSum.value ? measureTotal(prevSum.value, m) : null,
+        words: against.value, inThe: words.value.inThe,
+        top: first && rows.value.length > 1 ? { name: rowName(first, listBy.value).text, share: first.reads / Math.max(1, readsOf(sum.value.window)) } : null,
+      }),
+    }
+  })
 
   const table = computed(() => tableRows(rows.value, order.value, {
     listBy: listBy.value,
@@ -291,7 +342,6 @@ export function useWorkloadPage({ win, scope, measure, compare, deep, picked, se
     tenantNow: tenant.value?.now || null,
     marks: marks.value,
   }))
-  const anyFetched = computed(() => rows.value.some((r) => r.fetched > 0))
 
   const map = computed(() => mapModel(rows.value, order.value, {
     buckets: buckets.value, bucketMinutes: bucketMinutes.value, listBy: listBy.value,
@@ -299,19 +349,40 @@ export function useWorkloadPage({ win, scope, measure, compare, deep, picked, se
 
   const partial = computed(() => missingNodes(shown.value, prevShown.value?.payload))
 
-  // ---- the side list: every namespace (or task), fixed, a click picks one ----------------------
-  const list = computed(() => workloadList({
-    queues: qs.queues.value || [],
-    groups: hasGroups.value ? gs.groups.value : null,
-    groupBy: scope.value.listBy,
-    focus: scope.value.key,
-    keys: shownScope.value.level === shownScope.value.listBy && shownScope.value.by === scope.value.by ? rows.value.map((r) => r.key ?? '') : [],
-    search: search?.value || '',
-    linesFor,
-    ops: os.ops.value,
-  }))
+  // ---- every namespace and every task, by name ---------------------------------------------------
   const listed = computed(() => qs.lastFetched.value > 0 || (qs.queues.value || []).length > 0)
-  const listError = computed(() => (qs.error.value && !listed.value ? describeApiError(qs.error.value) : ''))
+  const listFailed = computed(() => !listed.value && !!qs.error.value)
+  const names = computed(() => {
+    const of = (key) => {
+      const all = new Set((qs.queues.value || []).map((q) => q?.[key] || ''))
+      // The queues without one go last.
+      return [...all].sort((a, b) => (a === '') - (b === '') || a.localeCompare(b))
+    }
+    return { namespace: of('namespace'), task: of('task') }
+  })
+  // In how many queues something waits, or is a dead letter.
+  const queuesWith = computed(() => {
+    const s = shownScope.value
+    const mine = (qs.queues.value || []).filter((q) => s.key === null || (q[s.listBy] || '') === s.key)
+    return listed.value ? {
+      waiting: mine.filter((q) => q.messages?.pending > 0).length,
+      dead: mine.filter((q) => q.messages?.deadLetter > 0).length,
+    } : null
+  })
+
+  // ---- the open group's queues, the busiest first ---------------------------------------------------
+  const insideQueues = computed(() => {
+    const got = inside.value && inside.value.sig === insideSig() ? inside.value : null
+    if (!got) return null
+    if (got.error) return { error: describeApiError(got.error), rows: [] }
+    const m = measureNow.value
+    const list = enrichRows(trimHeadBucket(trimOpenBucket(got.data)), groupsByQueue.value, queueMeta.value, 'queue', linesFor)
+    return {
+      error: '',
+      rows: rankRows(list, (r) => measureTotal(r, m)).filter((r) => measureTotal(r, m) > 0)
+        .map((r) => ({ key: r.key, rate: rateOver(r, m, seconds.value) })),
+    }
+  })
 
   // ---- the consumer groups of the queue picked -------------------------------------------------
   let groupKeys = { queue: '', keys: [] }
@@ -444,23 +515,25 @@ export function useWorkloadPage({ win, scope, measure, compare, deep, picked, se
       partial: missingNodes(weekP, dDay.data.value),
     }
   })
-  /** A panel's state in words: '' when it has its read. */
+  /** How a part's read is: null once it is there, else { failed } or { busy }. */
   function state(s, data) {
-    if (data) return ''
-    if (s.error.value) return isMissingRoute(s.error.value) ? 'Not available on this broker.' : `The broker did not answer: ${describeApiError(s.error.value)}.`
-    return 'Reading…'
+    if (data) return null
+    if (s.error.value) return { failed: isMissingRoute(s.error.value) ? 'This broker does not have it.' : describeApiError(s.error.value) }
+    return { busy: true }
   }
 
   const off = onClusterChange(() => {
     seq++
     prevSeq++
+    insideSeq++
     payload.value = null
-    shownAt.value = { sig: '', win: '', scope: null, at: 0 }
+    shownAt.value = { sig: '', win: '', scope: null, at: 0, from: 0, to: 0 }
     error.value = null
     prev.value = null
     prevSig = ''
+    inside.value = null
     rowOrder = null
-    measureOrder = null
+    movers = { sig: '', keys: [] }
     fallback.value = routeSupport.missing('workload') !== null
     decided = fallback.value
     probe = null
@@ -471,10 +544,12 @@ export function useWorkloadPage({ win, scope, measure, compare, deep, picked, se
   return {
     // reads
     fallback, payload, error, errorText, stale, shownScope, shownAt, readAt: computed(() => shownAt.value.at),
-    hasGroups, groupsError, prevError, prevDrawn: computed(() => !!prevShown.value), partial,
+    hasGroups, groupsError, prevError, partial,
+    // what was recorded, and what it is compared with
+    recorded, seconds, settled, against, prevDrawn: computed(() => !!prevShown.value), prevKnown: computed(() => !!prevAll.value),
     // the parts
-    rows, order, verdict, found, counts, charts, table, anyFetched, map, fetchSeen, measureNow,
-    words, compareLabel, list, listed, listError, groups, pickedRow, bucketMinutes,
+    rows, order, found, known, sum, prevSum, counts, charts, table, map, fetchSeen, measureNow, answer, trendOf, linesOf,
+    words, compareLabel, listed, listFailed, names, queuesWith, insideQueues, groups, pickedRow, bucketMinutes,
     // the deeper layer
     deeper, readDeeper,
     linesFor, refresh,

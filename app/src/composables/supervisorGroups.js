@@ -88,18 +88,3 @@ export function supervisorGroups(rows, { partial = false } = {}) {
     }
   }).sort((a, b) => rank[b.tone] - rank[a.tone] || a.name.localeCompare(b.name))
 }
-
-// Filters select whole groups. Searching for a healthy host must never hide its
-// unhealthy siblings. Summaries remain scoped to the reporting instances.
-export function filterSupervisorGroups(groups, { search = '', filter = 'all', group = null } = {}) {
-  const term = search.trim().toLocaleLowerCase()
-  return groups.filter(item => {
-    if (group !== null && item.name !== group) return false
-    return item.rows.some(row => {
-      if (term && ![row.group, row.hostname, row.instance, ...row.pools.map(pool => `${pool.name} ${pool.queue}`)]
-        .join(' ').toLocaleLowerCase().includes(term)) return false
-      return filter === 'all' || (filter === 'attention' && ['bad', 'warn'].includes(item.tone))
-        || (filter === 'stale' && !row.fresh && !row.terminal) || (filter === 'stopped' && row.terminal) || filter === `engine:${row.engine}`
-    })
-  })
-}

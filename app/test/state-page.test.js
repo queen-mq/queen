@@ -2,10 +2,11 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
 import {
-  VALUE_CAP, bytes, span, inOrAgo, fires, looksBinary, valueView, sizeFlag, keyRows, expiresText, flagLine,
-  summaryLine, lockRows, lockTotals, leaseLeft, timerRows, parseJson, valueChanges, lifetimeOf, editPlan,
-  putPlan, deletePlan, writeAnswer,
+  VALUE_CAP, bytes, inOrAgo, fires, looksBinary, valueView, sizeFlag, keyRows,
+  expiresText, flagLine, lockRows, lockTotals, leaseLeft, timerRows, parseJson, valueChanges,
+  lifetimeOf, editPlan, putPlan, deletePlan, writeAnswer, offWords,
 } from '../src/console/state/stateViews.js'
+import { span } from '../src/console/words.js'
 import { permitsOf } from '../src/composables/useLocks.js'
 
 // The State page's pure half: its words, the large-value line, and the bodies
@@ -22,6 +23,10 @@ test('span rounds once, so a unit never reads 60 or 24', () => {
   assert.equal(span(2 * 86400 - 30), '2 d')
   assert.equal(span(86400 + 5 * 3600), '1 d 5 h')
   assert.equal(span(3600 + 25 * 60), '1 h 25 min')
+  assert.equal(span(7199), '2 h', 'never 1 h 60 min')
+  assert.equal(span(0), '0 s')
+  assert.equal(span(null), '–')
+  assert.equal(span(undefined), '–')
 })
 
 test('relative times say in, ago and late, and now near zero', () => {
@@ -86,33 +91,6 @@ test('the Expires cell is the broker verdict first, then the time left', () => {
   assert.equal(expiresText(c, T), '')
 })
 
-test('the summary says each total once, in words, and the empty states', () => {
-  const kv = { keys: 809, bytes: 161_809, namespaces: 13 }
-  assert.equal(
-    summaryLine({ kv, locks: { locks: 0, semaphores: 0 }, timers: { count: 1, queues: 1, more: false } }),
-    '809 keys in 13 namespaces, 158 KB in all. No locks are held, and 1 timer waits in 1 queue.',
-  )
-  assert.equal(
-    summaryLine({ kv, locks: { locks: 2, semaphores: 1 }, timers: { count: 0, queues: 0 } }),
-    '809 keys in 13 namespaces, 158 KB in all. 2 locks and 1 semaphore are held, and no timers are waiting.',
-  )
-  assert.equal(
-    summaryLine({ kv, locks: { locks: 0, semaphores: 0 }, timers: { reading: true, total: 123 } }),
-    '809 keys in 13 namespaces, 158 KB in all. No locks are held. Reading the timers of 123 queues…',
-  )
-  assert.match(summaryLine({ kv: { keys: 0, bytes: 0, namespaces: 0 }, locks: null, timers: null }), /^Nothing is kept in KV yet\. Reading the locks and the timers…$/)
-})
-
-test('a family the broker does not serve leaves the summary instead of reading forever', () => {
-  const kv = { keys: 9, bytes: 2048, namespaces: 2 }
-  assert.equal(summaryLine({ kv, locks: { locks: 1, semaphores: 0 }, timers: { unavailable: true } }), '9 keys in 2 namespaces, 2 KB in all. 1 lock is held.')
-  assert.equal(
-    summaryLine({ kv: { unavailable: true }, locks: { unavailable: true }, timers: { count: 2, queues: 1 } }),
-    'KV is not available on this broker. 2 timers wait in 1 queue.',
-  )
-  assert.equal(summaryLine({ kv: { unavailable: true }, locks: { unavailable: true }, timers: { unavailable: true } }), 'KV is not available on this broker.')
-})
-
 test('permits become one row per lock name; a semaphore has a holder per permit', () => {
   const at = (s) => iso(T + s * 1000)
   const permits = permitsOf([
@@ -158,14 +136,9 @@ test('the one read counts every timer, past the hundred a queue shows', () => {
   assert.deepEqual([r.count, r.queues, r.more], [5001, 2, false])
   assert.equal(r.perQueue.get('emails.send'), 5000, 'the picker says what the queue holds')
   const kv = { keys: 9, bytes: 2048, namespaces: 2 }
-  assert.equal(
-    summaryLine({ kv, locks: { locks: 0, semaphores: 0 }, timers: r }),
-    '9 keys in 2 namespaces, 2 KB in all. No locks are held, and 5,001 timers wait in 2 queues.',
-  )
   // a walk the broker stopped at its budget counts what it saw: a floor
   const cut = timerRows(one, { complete: false })
   assert.deepEqual([cut.count, cut.more], [5001, true])
-  assert.match(summaryLine({ kv, locks: { locks: 0, semaphores: 0 }, timers: cut }), /and over 5,001 timers wait in 2 queues\.$/)
 })
 
 test('parseJson answers in the parser words, without its prefix', () => {
@@ -220,6 +193,24 @@ test('delete carries the version it was read at, except for an expired row', () 
     call: 'DELETE /api/v1/kv/accounts/acct-0093%2Fplan {"expect":331}',
   })
   assert.equal(deletePlan({ ns: 'a', row: { key: 'k', version: 2, expired: true } }).body, null)
+})
+
+test('a family that is off says why: not here, not in the plan, or paused for now', () => {
+  for (const family of ['kv', 'timers']) {
+    const said = ['absent', 'gated', 'paused'].map((off) => offWords(family, off))
+    assert.equal(new Set(said.map((w) => w.title)).size, 3, `${family}: three reasons, three titles`)
+    for (const w of said) assert.ok(w.title.length > 10 && /\.$/.test(w.text), `${family}: ${w.title}`)
+    // Only a pause passes by itself, and it loses nothing.
+    assert.match(said[2].text, /turned (it|them) off, or the cluster has no leader/)
+    assert.match(said[2].text, /is kept\.$/)
+    assert.match(said[1].text, /administrator/)
+    assert.doesNotMatch(`${said[0].text} ${said[1].text}`, /kept/)
+  }
+  // Each says what it is about: one KV, and the timers.
+  assert.equal(offWords('kv', 'paused').title, 'KV is paused on this cluster')
+  assert.equal(offWords('timers', 'paused').title, 'Timers are paused on this cluster')
+  assert.match(offWords('kv', 'gated').text, /add it\.$/)
+  assert.match(offWords('timers', 'gated').text, /add them\.$/)
 })
 
 test('the broker answer reads as what is stored now', () => {

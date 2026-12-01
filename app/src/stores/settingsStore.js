@@ -102,7 +102,7 @@ const fetchSettings = async ({ force = false, ttlMs = DEFAULT_TTL_MS } = {}) => 
  * Store `change(value as stored)`. Resolves `{ saved: true }`, or
  * `{ saved: false }` when somebody else saved first — the store then holds
  * their document, and the caller's form has to be redone on top of it. A
- * failed call rejects, and the shell's toast carries the reason.
+ * failed call rejects, and a notice carries the reason.
  */
 const save = async (change) => {
   const epochAtStart = currentEpoch()

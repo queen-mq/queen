@@ -205,7 +205,7 @@ test('the clusters a user may have access to: their tenant’s on this cell, by 
   assert.deepEqual(accessRows(user('u-ada'), L.clusters).map((r) => [r.cluster.slug, r.role]), [['dev', 'viewer'], ['dev-2', 'admin']])
   assert.deepEqual(accessRows(user('u-bob'), L.clusters).map((r) => [r.cluster.slug, r.role]), [['dev', ''], ['dev-2', '']])
   assert.deepEqual(accessRows(user('u-carol'), L.clusters).map((r) => r.cluster.slug), ['acme-prod'])
-  assert.equal(grantsText(user('u-ada')), 'dev viewer · dev-2 admin')
+  assert.equal(grantsText(user('u-ada')), 'dev viewer, dev-2 admin')
   assert.equal(grantsText(user('u-bob')), '')
   assert.equal(roleOn(user('u-ada'), C_DEV2), 'admin')
   assert.equal(whoOf(user('u-ada')), 'Ada Lovelace')
@@ -285,5 +285,5 @@ test('the proxy’s answer as a toast, and its refusal', () => {
     text: 'Not removed', sub: 'The proxy answered 400: Cannot remove or demote the last admin of this cluster.',
   })
   assert.deepEqual(failWords('add', 409, 'a user with this email already exists'), { text: 'Not added', sub: 'The proxy answered 409: A user with this email already exists.' })
-  assert.deepEqual(failWords('rename', 0, 'Cannot reach the API — the proxy or the broker is unreachable'), { text: 'Not renamed', sub: 'Cannot reach the API — the proxy or the broker is unreachable.' })
+  assert.deepEqual(failWords('rename', 0, 'Cannot reach the API: the proxy or the broker is unreachable'), { text: 'Not renamed', sub: 'Cannot reach the API: the proxy or the broker is unreachable.' })
 })

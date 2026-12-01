@@ -6,16 +6,8 @@ import assert from 'node:assert/strict'
 
 import { createApiClient } from '../src/api/httpClient.js'
 import {
-  clusterAlert,
-  clusterView,
-  describeRaftFailure,
-  formatIndex,
-  formatMapPct,
-  isNoLeaderError,
-  memberRow,
-  nodeView,
-  quorumHealth,
-  stateChip,
+  clusterAlert, clusterView, describeRaftFailure, formatIndex, formatMapPct, isNoLeaderError,
+  memberRow, quorumHealth, stateChip,
 } from '../src/composables/useRaftCluster.js'
 
 // One member as the contract spells it; `over` changes what a case is about.
@@ -267,37 +259,6 @@ const status = (over = {}) => ({
   ...over,
 })
 
-test('the Replicated log card: this node, where it stands, one tone', () => {
-  const node = nodeView(status())
-  assert.equal(node.nodeId, 2)
-  assert.equal(node.hostname, 'node-2')
-  assert.deepEqual(node.chip, { cls: 'chip-mute', label: 'follower' })
-  assert.equal(node.leaderNote, 'leader is node 1')
-  assert.equal(node.clusterNote, '3 voters in the cluster')
-  assert.equal(node.applied, 58972)
-  assert.equal(node.committed, 58972)
-  assert.equal(node.durable, 58960)
-  assert.equal(node.inflight, 0)
-  assert.equal(node.logFiles, 708)
-  assert.equal(node.mapBytes, 68719476736)
-  assert.equal(node.severity, '')
-})
-
-test('the card warns without a leader and at the store gate, and says single node plainly', () => {
-  const leaderless = nodeView(status({ leaderId: null, state: 'candidate' }))
-  assert.equal(leaderless.leaderNote, 'no leader known')
-  assert.equal(leaderless.leaderSeverity, 'warn')
-  assert.equal(leaderless.severity, 'warn')
-
-  assert.equal(nodeView(status({ store: { mapUsedPct: 85.2 } })).severity, 'bad')
-
-  const single = nodeView(status({ nodeId: 1, self: 1, leaderId: 1, state: 'leader', voters: 1, singleNode: true }))
-  assert.equal(single.leaderNote, 'this node leads')
-  assert.equal(single.clusterNote, 'single node, not replicated')
-  assert.deepEqual(single.chip, { cls: 'chip-ok', label: 'leader' })
-  assert.equal(nodeView(null), null)
-})
-
 // ---------------------------------------------------------------------------
 // Formatting and failures
 // ---------------------------------------------------------------------------
@@ -307,15 +268,15 @@ test('log indexes never abbreviate; a small map share stays visible', () => {
   // formatNumber would print 123M for all three columns.
   assert.equal(formatIndex(123_456_789), '123,456,789')
   assert.equal(formatIndex(0), '0')
-  assert.equal(formatIndex(null), '—')
-  assert.equal(formatIndex('x'), '—')
+  assert.equal(formatIndex(null), '–')
+  assert.equal(formatIndex('x'), '–')
 
   assert.equal(formatMapPct(0.038), '0.04%')
   assert.equal(formatMapPct(0.004), '<0.01%')
   assert.equal(formatMapPct(0), '0%')
   assert.equal(formatMapPct(12.345), '12.3%')
   assert.equal(formatMapPct(85), '85.0%')
-  assert.equal(formatMapPct(null), '—')
+  assert.equal(formatMapPct(null), '–')
 })
 
 test('503 no_leader reads as a cluster state; anything else as the failure it is', async () => {

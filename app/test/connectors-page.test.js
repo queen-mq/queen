@@ -86,7 +86,7 @@ test('a standby source runs elsewhere: its node is named, and this node says no 
 })
 
 test('the verdict when all is well, when some are off, and when there are none', () => {
-  assert.equal(verdictOf([rowOf(source(), NOW), rowOf(sink, NOW)]).text, 'All 2 run.')
+  assert.equal(verdictOf([rowOf(source(), NOW), rowOf(sink, NOW)]).text, 'Both run.')
   assert.equal(verdictOf([rowOf(sink, NOW)]).text, 'It runs.')
   const off = rowOf({ ...sink, enabled: false }, NOW)
   assert.equal(off.word, 'Off')
@@ -102,12 +102,12 @@ test('a phase the console does not know is said as the broker wrote it; no statu
   assert.equal(rowOf({ ...sink, status: undefined }, NOW).tone, 'amber')
 })
 
-test('the drawer: facts, then the work, by kind', () => {
+test('a detail: facts, then the work, by kind', () => {
   const d = detailOf(source(), NOW)
   assert.deepEqual(d.facts.map((f) => f.k), ['Kind', 'State', 'Runs on', 'Database', 'Login', 'TLS'])
   assert.equal(d.facts.find((f) => f.k === 'Login').v, 'postgres, no password')
   assert.deepEqual(d.work.map((f) => f.k), ['Slot', 'Publication', 'Messages', 'Slot lag', 'Pointer', 'Last commit'])
-  assert.equal(d.work.find((f) => f.k === 'Messages').sub, '1 transactions, 4 pushes')
+  assert.equal(d.work.find((f) => f.k === 'Messages').sub, '1 transaction, 4 pushes')
   const k = detailOf(sink, NOW)
   assert.deepEqual(k.work.map((f) => f.k), ['Group', 'Mode', 'Applied', 'Last apply', 'Workers'])
   assert.equal(k.work.find((f) => f.k === 'Applied').sub, '4 batches, 0 skipped, 0 dead-lettered')

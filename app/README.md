@@ -1,312 +1,153 @@
-# Queen Dashboard
+# The console
 
-A beautiful, modern dashboard for monitoring and managing Queen message queues.
+QueenMQ's web console: what needs you, the queues and their messages,
+streams, connectors, the work, entities, state, the nodes and the settings.
 
-## Features
+Both binaries carry it. `npm run build` writes it to
+[`server/webapp/dist`](../server/webapp/dist), which the broker
+(`server/src/handlers/static_files.rs`) and the proxy (`proxy/src/webapp.rs`)
+embed when they are compiled, so compile them again after a build. Git keeps
+only that folder's `index.html` and icons, so that a clone compiles without
+Node. The image and CI build the console themselves.
 
-Three theme preferences in the header: **System**, **Light** and **Dark**.
-System is the default and follows changes to the device's colour scheme live
-(falling back to dark when no preference is available). Light and Dark stay fixed
-and persist on this device; choosing System clears that override.
+It is Vue 3 and Vite, with no component or chart library: every list, chart
+and dialog is in `src/ui`.
 
-- **Real-time charts** — throughput, lag and resource series, on a shared ticker
-- **Queues** — the list, **create a queue**, and a detail page that reads all 21 options and
-  edits the eighteen this broker enforces. An edit sends only the fields that changed
-  (`/configure` merges) and a cleared field sends `null`, which restores that option's
-  default. `ttl`, `maxSize` and `retryDelay` are shown read-only: the broker stores and
-  echoes them and reads them nowhere
-- **Messages** — browse, filter, inspect one message, delete a dead-letter record, and
-  **push**: one modal behind three entry points (the listing, a queue's detail page with the
-  queue fixed, and **Push a copy** in the message drawer). A copy is a new message, never a
-  retry; the original is untouched
-- **Dead Letter** — the listing with a failure breakdown, per-row **replay** and purge, and a
-  bulk purge by queue and consumer group. Replay runs on the broker's move primitive
-  (`POST /api/v1/dlq/:id/replay`): it moves exactly the record it addressed, leaves any
-  sibling consumer group's record alone, and the confirmation names the destination and the
-  `dlq:<row id>` transaction id the replayed message will carry. An Advanced fold retargets it
-  to another queue and partition, always as a whole pair
-- **KV** — a read-only browser over one namespace at a time: a prefix box, a keyset pager
-  rather than page numbers, and expired-but-unswept rows shown greyed rather than hidden. No
-  writes, by design
-- **Timers** — scheduled messages per queue: keyset list, exact count for a key prefix, a peek
-  drawer that decodes the payload in the browser, and cancel. No auto-refresh, because every
-  row is a database read on a metered route
-- **Locks** — who holds each lock and semaphore permit: the holder, since when, its last
-  renewal and when it expires. A permit is a KV row, so the page is the KV listing asked for
-  the namespace `queen-locks` and a viewer can open it. Read-only: the drawer shows the guard
-  a transaction carries and the release call for the lease period on screen, and sends neither
-- **Consumer Groups** — health, lag, subscription changes, seek, delete
-- **Message Tracing** — cross-message trace timeline viewer
-- **Workload** — who is doing the work, grouped by namespace or task and drilled down to a
-  queue: flow, lag, acks, dead letters, retention
-- **Settings** — the lines the console judges by, for the tenant and per queue: one JSON
-  document in the tenant's KV (`queen.console` / `settings`)
-- **Ephemeral** — the in-memory queue class, on its own page
-- **System** and **Users** — cell-level health, PostgreSQL internals (or, on a raft-mode broker,
-  the replicated log and the Raft cluster's members) and account management (operators only;
-  both say "cell" on screen)
+## Run it
 
-There is **no pop inspector**, and there will not be one: a pop from a console takes a lease,
-steals from a real consumer and burns a retry attempt with nobody to ack it.
+Node 24 or later.
 
-The sidebar groups the views by activity: Overview; **Messaging** (Queues, Ephemeral,
-Messages, Dead letter, Timers, KV, Locks); **Workers** (Consumer groups, Supervisors);
-**Analysis** (Workload, Traces, Settings); **Access** (Members, API keys); and **Cell**
-(System). Users has no row of its own: it is reached from Members.
-
-## Navigation paths
-
-The sidebar opens each section's general view. Opening a queue starts a contextual
-journey: the queue stays visible above the page, and its tabs switch between views
-of that same queue. The return link leads to the original list or analysis, with its
-filters intact. A direct queue URL returns to Queues.
-
-```mermaid
-flowchart TD
-  overview[Overview] --> queues[Queues and filtered lists]
-  search[Global search] --> queue[Queue overview]
-  search --> consumer[Exact consumer group and queue]
-  queues --> queue
-  overview --> consumer
-  queue <-->|Queue tabs| messages[Messages]
-  queue <-->|Queue tabs| failed[Failed messages]
-  queue <-->|Queue tabs| timers[Scheduled messages]
-  queue <-->|Queue tabs| consumer
-  queue <-->|Queue tabs| supervisors[Supervisors]
-  workload[Workload] -->|Selected queue and period| queue
-  workload -->|Selected queue| consumer
-  consumer -->|Queue's workers| supervisors
-  supervisors -->|Reported queue| queue
-  messages --> message[Message detail]
-  message <-->|Partition and transaction IDs| traces[Message trace events]
-  named[Trace-name search] --> traces
-  failed -->|Replay destination| messages
-  queue -->|Push result| messages
-  locks[Locks] -->|queen-locks namespace| kv[KV]
-```
-
-Ephemeral queues, access management and cell administration remain separate sidebar
-destinations because they describe different resources or scopes. Trace-name searches
-can span multiple queues; queue investigations reach traces through an actual message.
-Operations labels its tenant/cell panels separately from the selected queue's charts.
-
-Links use `composables/navigation.js` for encoded identities, the investigation period
-and a dashboard-only `returnTo`. `useRouteState` restores list filters on initial load,
-same-page navigation and browser Back/Forward. Page-local filters such as status and
-pagination stay local; queue tabs carry the queue, applied period and origin. Analysis
-pages use `useRouteRange` so custom inputs enter the URL only after Apply. KV prefixes
-and keyset cursors are deliberately not stored in the URL. Paged record lists start at
-25 items; the Queues count distinguishes matching queues from the loaded total.
-
-## Tech Stack
-
-- **Vue 3** - Progressive JavaScript framework
-- **Vite** - Lightning fast build tool
-- **Tailwind CSS** - Utility-first CSS framework
-- **Chart.js** - Beautiful responsive charts
-- **Vue Router** - Client-side routing
-- **Ky** - Fetch-based HTTP client
-
-## Getting Started
-
-### Prerequisites
-
-- Node.js 24+ (the rest of the monorepo targets Node 24; we recommend using nvm)
-- npm
-
-### Installation
-
-```bash
-# Navigate to the app directory
-cd app
-
-# Install dependencies
-npm install
-
-# Start development server
-npm run dev
-```
-
-The app will be available at `http://localhost:4000`, proxying `/api`, `/auth`,
-`/health` and `/metrics` to the queen-proxy dev cell on `:6711`
-(`proxy/scripts/dev-cell.sh up`). Set `QUEEN_DEV_UPSTREAM=http://localhost:6632`
-to talk to a broker directly instead — the STANDALONE mode: the broker answers
-`/auth/me` itself with a fixed operator identity (`standalone: true`, one
-synthetic `local` cluster; server/src/handlers/standalone.rs) and the shell
-hides the session UI. It exercises no sessions, no tenancy, no role checks and
-no 429s, so develop against the proxy unless standalone is the thing you are
-working on.
-
-### Build for Production
-
-```bash
-npm run build
-```
-
-The output goes straight to `server/webapp/dist` — the ONE artifact both Rust
-binaries embed at compile time:
-
-* `server/src/handlers/static_files.rs` — `#[folder = "webapp/dist"]`
-* `proxy/src/webapp.rs` — `#[folder = "../server/webapp/dist"]`
-
-Because the bytes are baked in, **a source change ships only after
-`npm run build` AND a `cargo build` of whichever binary serves it.** Debug
-builds of rust-embed read from disk, so locally the npm build alone is usually
-enough; release builds are not.
-
-### Tests
-
-```bash
+```sh
+npm ci
+npm run dev       # http://localhost:4020, with its API on http://localhost:6711
 npm test
+npm run build     # into ../server/webapp/dist
 ```
 
-Node's own runner (`node --test test/*.test.js`), no framework and no extra
-dependency — the same shape as `clients/client-js/test-v2/*-unit`. It covers the
-rules views share rather than the markup around them: the pure modules under
-`src/composables`, which is where a rule belongs the moment a second view needs
-it. Rendering tests would need `@vue/test-utils` and a DOM in devDependencies;
-there are none today.
+`QUEEN_DEV_UPSTREAM` picks another API:
 
-## Configuration
+| API | What you get |
+|---|---|
+| the proxy (`http://localhost:6711`, the default) | sign-in, roles, plans and limits, as in production |
+| a broker (`http://localhost:6632`) | no sign-in: everything the broker serves |
 
-### Environment Variables
+Use an API on this machine to try changes. The proxy refuses a change whose
+`Origin` is not its `Host`. For an API on this machine, the dev server passes
+the browser's own host along, so the two match. Through the dev server, an API
+elsewhere only takes reads. Reads also cost it memory and CPU: do not open
+many pages at once against a cluster other people use.
 
-Create a `.env` file in the app directory:
+`QUEEN_APP_BASE=/console/ npm run build` makes a build that is served under a
+prefix. `QUEEN_APP_OUT` changes where the build goes.
 
-```env
-# API Base URL (defaults to '' which uses the proxy)
-VITE_API_BASE_URL=
+## Where things are
 
-# Optional: Override API endpoint for production
-VITE_API_BASE_URL=http://your-queen-server:6632
-```
+| Folder | What is in it |
+|---|---|
+| `src/pages` | A folder a page: its tabs, details and dialogs |
+| `src/console` | What each page reads (`use…Page.js`), and its rules and words in plain modules |
+| `src/composables` | What the pages judge by: alert lines, acks, dead letters, groups, nodes |
+| `src/stores` | What several pages share: who you are, queues, groups, settings |
+| `src/api` | The HTTP client, the API calls, and what each error means |
+| `src/frame` | Around every page: sidebar, phone bars, header, search, time |
+| `src/ui` | The parts pages are made of: cards, lists, charts, details, dialogs |
+| `src/styles` | Colours, type and space (`tokens.css`), then the shared styles |
+| `index.html` | The theme, and the empty frame shown until the app starts |
+| `test` | Tests of the plain modules, which need no browser |
 
-### API Proxy
+Addresses of the first console redirect to their page here (`src/router`).
 
-In development the Vite dev server proxies to the queen-proxy (`:6711`), not the
-broker: auth, tenancy, role checks and rate limits all live there. Override with
-`QUEEN_DEV_UPSTREAM`. `QUEEN_APP_BASE` sets the router/asset base if the app is
-ever mounted under a path prefix.
+## How it works
 
-## Shell contract
+The rules that hold on every page. When you change one, change it everywhere.
 
-The shell owns identity, errors and the acting cluster. Views must not
-re-implement any of it.
+**Four widths** (`src/frame/useLayout.js`, `tokens.css`)
 
-| Need | Use | Never |
-|---|---|---|
-| Who am I / what may I show | `useIdentity()` from `@/stores/identity`, `can('read'\|'produce'\|'consume'\|'queueAdmin'\|'operator')` | parse a role, infer from a 403 |
-| Acting tenant / cluster | `actingCluster`, `actingTenantSlug`, `actingClusterSlug` | read a header, a hostname |
-| Report a local outcome | `useToast()` from `@/composables/useToast` | `alert()` / `confirm()` |
-| API failure | catch the `ApiError` (`status`, `code`, `retryAfter`) and render an inline state | swallow it — it is already on the global surface |
-| Panel state | `useApi()` from `@/composables/useApi` (`data/loading/error/lastUpdated`) | render `0` for an unknown |
-| Polling | `useAutoRefresh(cb)` from `@/composables/useRefresh` | a private `setInterval` |
-| Cell-level numbers | `operator.*` in `@/api`, and say "cell" on screen | present them as the tenant's |
+| Window | Layout |
+|---|---|
+| up to 719 px | a phone: a bar at the top, the main pages at the bottom, rows of two lines |
+| 720 to 1179 px | a narrow sidebar; cards stack and the page scrolls; a detail is a sheet |
+| 1180 to 1279 px | a narrow sidebar; each page fits on one screen |
+| from 1280 px | the full sidebar; each page fits on one screen |
 
-`x-queen-act-cluster` is attached by the shared HTTP request hook, once, for
-every `/api/v1/*` call. No view sends it.
+A list's columns follow the width of its card, not of the window.
 
-## Project Structure
+**The frame has a tone, the page has lines**
+- The sidebar and a phone's bars stand on `--side`, and what opens over the
+  page (a dialog, a sheet, search) on `--card`. In dark and soft those are
+  one tone, lighter than the page. In light the frame is grey and the page
+  white.
+- The page is `--bg`, and its cards have that tone too (`.page` in
+  `src/frame/AppFrame.vue`).
+- The word's row in the sidebar is as tall as the header. Its letters stand on
+  the baseline of the page's name, and the first tile starts at the header's
+  line.
+- Cards have no gap and no corners. Each draws a 1 px ring in the space
+  beside it, where its neighbour draws one too, so two cards share one line
+  (`--rule`). There is no line beside the sidebar: its tone is the edge.
+- Cards beside each other are as tall as each other, so a line has no holes.
+- The boot frame in `index.html` draws the lines the page will have, and no
+  others, so none moves when the app starts. `test/theme.test.js` checks its
+  colours and the height of its first row.
+- The bars never hide what the keyboard reaches (`scroll-padding`, in
+  `src/styles/base.css`).
 
-```
-app/
-├── public/                       # Static assets
-├── src/
-│   ├── api/                      # API client and endpoints
-│   ├── components/               # Reusable Vue components
-│   │   ├── Autocomplete.vue      # opt-in commit-on-blur for write forms
-│   │   ├── BaseChart.vue
-│   │   ├── ConsumerHealthGrid.vue
-│   │   ├── DataTable.vue
-│   │   ├── DetailDrawer.vue
-│   │   ├── Header.vue
-│   │   ├── JsonViewer.vue
-│   │   ├── MetricCard.vue
-│   │   ├── MetricRow.vue
-│   │   ├── MultiSelect.vue
-│   │   ├── PushMessageModal.vue  # the one push form, three entry points
-│   │   ├── QueueConfigModal.vue  # create and edit, diffed against the echo
-│   │   ├── QueueHealthGrid.vue
-│   │   ├── RaftCluster.vue       # System's Raft source: quorum strip + members
-│   │   ├── RowChart.vue
-│   │   └── Sidebar.vue
-│   ├── composables/              # Vue composables (pure rules live here)
-│   │   ├── useApi.js             # panel state: data/loading/error/lastUpdated
-│   │   ├── useChartTheme.js
-│   │   ├── useConflation.js      # last-value groups: log depth vs work depth
-│   │   ├── useDlqReplay.js       # replay request + the broker's verdict
-│   │   ├── useEngine.js          # Postgres or raft, from the /health answer
-│   │   ├── useGatedVerdict.js    # absent / gated / paused / transient
-│   │   ├── useKeysetPager.js     # cursor stack: no page numbers, no totals
-│   │   ├── useKvView.js          # KV list body, expiry and state copy
-│   │   ├── useLocks.js           # a KV row as a permit; the guard and release it prints
-│   │   ├── usePushVerdict.js     # PushStatus -> what the modal says
-│   │   ├── useQueueConfig.js     # the 21-option catalogue, diff, validate
-│   │   ├── useRaftCluster.js     # member rows, quorum, the raft alert
-│   │   ├── useRefresh.js         # shell refresh registry + shared ticker
-│   │   ├── useTheme.js           # System, Light and Dark preferences
-│   │   ├── useTimers.js          # broker instants, payload decode, verdicts
-│   │   └── useToast.js           # notifications
-│   ├── stores/                   # module singletons
-│   │   ├── engine.js             # the acting cell's engine, shared /health
-│   │   ├── identity.js           # /auth/me, roles, acting cluster
-│   │   ├── queuesStore.js        # tenant-keyed queue cache
-│   │   ├── routeSupport.js       # remembers a route this broker does not serve
-│   │   └── ui.js                 # global error / toast surface
-│   ├── router/                   # routes + nav groups + role metadata + guard
-│   ├── views/                    # Page components
-│   │   ├── Consumers.vue
-│   │   ├── Dashboard.vue
-│   │   ├── DeadLetter.vue
-│   │   ├── Ephemeral.vue
-│   │   ├── Kv.vue
-│   │   ├── Locks.vue
-│   │   ├── Messages.vue
-│   │   ├── QueueDetail.vue
-│   │   ├── Queues.vue
-│   │   ├── System.vue
-│   │   ├── Timers.vue
-│   │   ├── Traces.vue
-│   │   ├── Users.vue
-│   │   └── Workload.vue
-│   ├── App.vue                   # Root component
-│   ├── main.js                   # Entry point
-│   ├── shell.css                 # Console shell; Gate and Traceflow copy it
-│   └── style.css                 # Global styles & design system
-├── test/                         # node --test unit tests (npm test)
-├── index.html
-├── package.json
-├── tailwind.config.js
-└── vite.config.js
-```
+**Colour says one thing**
+- Red is a ring or a dot that means something needs you. It is never words.
+- Yellow is the page and the tab you are on.
+- Everything else is a pure grey (R = G = B), and there is no green for
+  "fine". Colours are written only in `tokens.css` (the boot frame in
+  `index.html` and the address bar's in `useLook.js` are checked against it).
+- Words have a contrast of 4.5:1 or more on what they stand on, in each theme.
 
-## Design System
+`test/theme.test.js` checks all of it but the meanings.
 
-### Colors
+**Loading**
+- A placeholder stands where the words will be, in the same columns, so
+  nothing moves when they come. Titles, labels and buttons are there at once.
+- It shows after 0.2 s and stays still. After 3 s a list says what it is
+  still reading.
+- It is for the first read only: a refresh keeps what is on screen.
+- It ends when its read fails. Then the page says why, with **Try again**
+  where that can help. What could not be read is "–", never 0.
+- A page gives its answer once everything the answer depends on was read, or
+  failed, so it never says one thing and then another. `stores/judged.js`
+  says when that is for what needs you.
 
-Tokens live in `src/style.css` — use the CSS variables, not hex literals.
+**Lists stay still.** The order is taken once. Numbers change in place, and a
+new row goes last, or waits behind "3 newer" in a list that has the newest
+first. A list that changes by itself stands still while the pointer is on it.
 
-- `--brand` / `--accent` — sunflower yellow from the logo (`#fcc620`), with black text on primary buttons
-- `--accent-text` / `--crown-*` — yellow in dark mode, dark gold in light mode for readable text and focus rings
-- `--ice-*` / `--ok-*` — neutral idle and healthy states
-- `--ember-*` — coral for failures
-- `--warn-*` — amber for warnings
-- `--scope-*` — neutral operator/cell-level indicators
+**One thing opens at a time.** The list does not move: a detail covers the
+card beside it, or is a sheet when the cards stack. The address keeps what is
+open and Back closes it, except for what can say who somebody is: names of
+keys, locks and timers, emails, and searches for users.
 
-Keep the brand and surface tokens aligned with `webdoc/src/styles/globals.css`.
+**Changes say what they do.** A dialog names the cluster and what changes, and
+shows the exact call, with any password hidden. What cannot be undone asks for
+a name first, or for how many queues when there are several. A change that
+failed says why in the dialog, which stays open and brings it into view.
 
-### Components
+**Charts** have round lines from 0. A quiet minute is 0. A minute nobody
+recorded is a gap. The number beside a chart never counts the minute that is
+still filling.
 
-The app includes several reusable components:
+**Long names** are cut in the middle, so names that start the same still
+differ (`QMid`).
 
-- `MetricCard` - Display metrics with icons, trends, and progress bars
-- `BaseChart` - Wrapper for Chart.js with theme support
-- `DataTable` - Sortable, paginated tables with custom templates
-- `Sidebar` - Navigation (derived from route meta + identity), cell health
-- `ClusterSelector` - Acting tenant / cluster, present on every route
-- `ToastHost` - The one place a failure becomes visible
-- `Header` - Search and refresh
+**A box that scrolls** has a `position`. Without one, a label only screen
+readers get is placed outside the box, and what is around it can scroll too:
+on a phone, a dialog's buttons left the screen.
 
-## License
+**A page's style has a class of its own.** The browser fetches every page's
+code, with its styles, once the first page is up. So one made only of shared
+classes (`.line .sub .ell`) changes the other pages a moment after they open.
 
-Apache 2.0 — see [`../LICENSE.md`](../LICENSE.md).
+`test/styles.test.js` checks these last two, and `test/names.test.js` that
+every name a file uses is there: the build does not.
+
+**The sign-in page is the proxy's** (`proxy/src/oauth.rs`), drawn before any
+of this is served. It restates the colours of `tokens.css` and the theme rule
+of `useLook.js`, and two of the proxy's tests fail when either differs, so
+change them together. It also inlines `public/queen-wordmark.svg` and
+`public/favicon.svg`: keep those names.

@@ -4,9 +4,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
-import {
-  byLagInactiveLast, groupAttention, groupPresence, groupState, queueAttention, summarize,
-} from '../src/composables/useAttention.js'
+import { byLagInactiveLast, groupAttention, groupPresence, groupState, queueAttention } from '../src/composables/useAttention.js'
 import { THRESHOLDS } from '../src/composables/useSeverity.js'
 
 const q = (name, pending) => ({ name, messages: { pending } })
@@ -187,8 +185,8 @@ test('a Kafka group with nothing to date it by is inactive, whatever its state',
 test("an inactive Kafka group's presence is said, on the broker's clock", () => {
   assert.equal(groupPresence(kafka('orders', 2, 0)), '')
   assert.equal(groupPresence(g('orders', 2)), '')
-  assert.equal(groupPresence(kafka('orders', 5, 240)), 'last seen 4m ago')
-  assert.equal(groupPresence(kafka('orders', 5, 10_800)), 'last seen 3h ago')
+  assert.equal(groupPresence(kafka('orders', 5, 240)), 'last seen 4 min ago')
+  assert.equal(groupPresence(kafka('orders', 5, 10_800)), 'last seen 3 h ago')
   assert.equal(groupPresence(kafka('orders', 5, null, { state: 'Empty', liveMembers: 0, lastSeenAt: null })),
     'not subscribed by its members')
   assert.equal(groupPresence(kafka('orders', 5, null, { state: 'Dead', liveMembers: null, lastSeenAt: null })),
@@ -224,9 +222,4 @@ test('a list by lag puts the inactive Kafka groups last, each part still by lag'
   assert.deepEqual(byLagInactiveLast([away, behind], short).map((x) => x.name), ['behind', 'away'])
   assert.deepEqual(byLagInactiveLast([fine, away], short).map((x) => x.name), ['fine', 'away'])
   assert.deepEqual(byLagInactiveLast(undefined), [])
-})
-
-test('summarize reports the worst and counts only what needs you', () => {
-  assert.deepEqual(summarize(['ok', 'warn', 'mute', 'bad', 'warn']), { sev: 'bad', count: 3 })
-  assert.deepEqual(summarize(['ok', 'mute']), { sev: null, count: 0 })
 })

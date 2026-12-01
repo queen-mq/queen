@@ -58,17 +58,20 @@ export function liveMean(pts, { bucketMs, now = Date.now(), spanMs = 300_000 } =
   return sum / count
 }
 
-// A rate a second: whole above 100, one decimal above 10, else two.
+// A rate a second: whole above 100, one decimal above 10, else two, so the
+// numbers of a column line up. "<0.01" is little, and "0" is none.
 export function rate(v) {
   if (v == null || !Number.isFinite(v)) return '–'
   const a = Math.abs(v)
-  if (a >= 100) return Math.round(v).toLocaleString('en-US')
-  if (a >= 10) return v.toFixed(1)
   if (a === 0) return '0'
-  return v.toFixed(2).replace(/0$/, '')
+  if (a < 0.005) return '<0.01'
+  if (a < 9.995) return v.toFixed(2)
+  return a < 99.95 ? v.toFixed(1) : Math.round(v).toLocaleString('en-US')
 }
+/** Seconds as the console says them: "38 s", "12 min", "2 h 5 min", "3 d 4 h"; "–" when not known. */
 export function span(seconds) {
-  const s = Math.max(0, Math.round(seconds))
+  if (seconds == null || !Number.isFinite(Number(seconds))) return '–'
+  const s = Math.max(0, Math.round(Number(seconds)))
   if (s < 60) return `${s} s`
   const m = Math.round(s / 60)
   if (m < 60) return `${m} min`

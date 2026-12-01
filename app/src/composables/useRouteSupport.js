@@ -11,9 +11,9 @@
 // HTTP client's `probe` option, which keeps those answers off the toast
 // surface for a call that declared itself a probe.)
 //
-// Every call the shell makes and loses is a toast (stores/ui.js
-// reportApiFailure), so a page that re-asks on each mount, pill click or
-// refresh tick turns an older broker into a stream of them. A remembered
+// Every call that fails is a notice (stores/ui.js reportApiFailure), so a
+// page that asks again on each visit, click or refresh turns an older broker
+// into a stream of them. A remembered
 // verdict makes the second ask free: the wrapped call rejects at once with
 // the error that established the verdict, no request leaves, and the panel
 // renders the same quiet "not available" state it would have rendered anyway.

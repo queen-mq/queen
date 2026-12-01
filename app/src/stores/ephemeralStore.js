@@ -200,8 +200,8 @@ const fetchQueues = async ({ force = false, probe = false, ttlMs = DEFAULT_TTL_M
     try {
       // `probe: true` on the TRANSPORT (not this function's `probe` argument,
       // which is about clearing a remembered verdict): the stable answers below
-      // are rendered by views/Ephemeral.vue as one quiet card, so the global
-      // toast must not report the same fact a second time.
+      // are one quiet card on the Ephemeral tab, so no notice says the same
+      // fact a second time.
       const r = await ephemeralApi.queues({ probe: true })
       // Switched cluster mid-flight: these rows are the tenant we left.
       if (epochAtStart !== currentEpoch()) return queues.value
@@ -233,23 +233,6 @@ const fetchQueues = async ({ force = false, probe = false, ttlMs = DEFAULT_TTL_M
     }
   })()
   return inflight
-}
-
-/**
- * One queue's gauges, straight from the per-queue status route — the authority
- * for its per-group cursors while a row is expanded. Resolves to a normalized
- * row, or null when the call failed (the caller renders that inline; a stable
- * verdict is recorded so the family stops being polled at all).
- */
-const fetchDepth = async (name, config) => {
-  try {
-    const r = await ephemeralApi.depth(name, { ...config, probe: true })
-    return normalizeEphemeralQueue(r.data, name)
-  } catch (err) {
-    const verdict = verdictFor(err)
-    if (verdict) support.value = verdict
-    return null
-  }
 }
 
 const invalidate = () => { lastFetched.value = 0 }
@@ -309,7 +292,6 @@ export function useEphemeralStore() {
     count,
     totals,
     fetchQueues,
-    fetchDepth,
     invalidate,
     reset,
   }

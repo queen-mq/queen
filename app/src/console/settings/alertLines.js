@@ -17,6 +17,7 @@ import {
 import { THRESHOLDS } from '../../composables/useSeverity.js'
 import { groupAttention, queueAttention } from '../../composables/useAttention.js'
 import { acksText } from '../../composables/queueOps.js'
+import { span } from '../words.js'
 
 export const DOC_PATH = '/api/v1/kv/queen.console/settings'
 
@@ -229,7 +230,7 @@ export function nextDocument(raw, read) {
   return doc
 }
 
-/** A diff row's two sides as words: '90 s', 'built-in 1 min', 'the tenant’s 1 min', 'yes'. */
+/** A diff row's two sides as words: '90 s', 'built-in 1 min', 'the cluster’s 1 min', 'yes'. */
 export function sideText(row, side, read) {
   const v = row[side]
   if (row.flag) return v ? 'yes' : 'no'
@@ -238,7 +239,7 @@ export function sideText(row, side, read) {
   if (!row.scope) return `built-in ${lineText(meta, THRESHOLDS[meta.key])}`
   // A queue's blank inherits the tenant's line: as it is now before, as the draft makes it after.
   const tenant = side === 'before' ? { ...THRESHOLDS, ...read.settings.defaults } : read.tenant.inForce
-  return `the tenant’s ${lineText(meta, tenant[meta.key])}`
+  return `the cluster’s ${lineText(meta, tenant[meta.key])}`
 }
 
 /** The PUT a save sends, as the dialog shows it before it runs. */
@@ -261,24 +262,12 @@ export function linesForDoc(raw) {
 
 const fmt = (n) => Math.round(Number(n) || 0).toLocaleString('en-US')
 
-/** Seconds as the console says them: "38 s", "12 min", "2 h 5 min" (console/useOverview span). */
-export function spanWords(seconds) {
-  const s = Math.max(0, Math.round(Number(seconds) || 0))
-  if (s < 60) return `${s} s`
-  const m = Math.round(s / 60)
-  if (m < 60) return `${m} min`
-  const h = Math.floor(s / 3600); const mm = Math.round((s % 3600) / 60)
-  if (h < 24) return mm ? `${h} h ${mm} min` : `${h} h`
-  const d = Math.floor(s / 86400); const hh = Math.round((s % 86400) / 3600)
-  return hh ? `${d} d ${hh} h` : `${d} d`
-}
-
 const waiting = (n) => `${fmt(n)} waiting message${Math.round(Number(n) || 0) === 1 ? '' : 's'}`
 
 /** Why a queue is on the Overview, as the end of a sentence. */
 export function issueWords(i) {
   if (!i) return ''
-  if (i.reason === 'lag') return `its slowest group is ${spanWords(i.lag)} behind`
+  if (i.reason === 'lag') return `its slowest group is ${span(i.lag)} behind`
   if (i.reason === 'acks') return `${acksText(i.ops)} in the last hour`
   return `nothing reads its ${waiting(i.pending)}`
 }
@@ -294,7 +283,7 @@ export function queueNow(row, groups, linesFor, ops) {
   const [i] = queueAttention([row], mine, linesFor, ops)
   if (i) {
     const tone = i.sev === 'bad' ? 'red' : 'amber'
-    if (i.reason === 'lag') return { text: `slowest group ${spanWords(i.lag)} behind`, tone }
+    if (i.reason === 'lag') return { text: `slowest group ${span(i.lag)} behind`, tone }
     if (i.reason === 'acks') return { text: `${acksText(i.ops)} in the last hour`, tone }
     return { text: `nothing reads its ${waiting(i.pending)}`, tone }
   }
@@ -302,7 +291,7 @@ export function queueNow(row, groups, linesFor, ops) {
   const pending = Number(row.messages?.pending) || 0
   if (!live.length) return { text: pending ? `${waiting(pending)}, no group reads it` : 'no group reads it', tone: '' }
   const lag = Math.max(0, ...live.map((g) => Number(g.maxTimeLag) || 0))
-  return { text: lag > 0 ? `slowest group ${spanWords(lag)} behind` : 'every group caught up', tone: '' }
+  return { text: lag > 0 ? `slowest group ${span(lag)} behind` : 'every group caught up', tone: '' }
 }
 
 const and = (names) => (names.length < 2 ? names.join('') : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`)
@@ -312,8 +301,8 @@ const listed = (items) => {
 }
 
 /**
- * The queues that go on the Overview, leave it or change colour when the
- * lines move from `beforeRaw` to `afterRaw`, as sentences (names in
+ * The queues that go on the Overview, leave it, or get worse or better when
+ * the lines move from `beforeRaw` to `afterRaw`, as sentences (names in
  * backticks, for mono). Judged by the one rule (useAttention.queueAttention)
  * on the numbers the console holds now.
  */
@@ -332,8 +321,8 @@ export function overviewMoves(queues, groups, ops, beforeRaw, afterRaw) {
   if (on.length === 1) out.push(`${listed(on)} goes on the Overview: ${issueWords(on[0])}.`)
   else if (on.length) out.push(`${listed(on)} go on the Overview.`)
   if (off.length) out.push(`${listed(off)} ${off.length === 1 ? 'leaves' : 'leave'} the Overview.`)
-  if (red.length) out.push(`${listed(red)} ${red.length === 1 ? 'turns' : 'turn'} from amber to red.`)
-  if (amber.length) out.push(`${listed(amber)} ${amber.length === 1 ? 'turns' : 'turn'} from red to amber.`)
+  if (red.length) out.push(`${listed(red)} ${red.length === 1 ? 'counts' : 'count'} as failing.`)
+  if (amber.length) out.push(`${listed(amber)} no longer ${amber.length === 1 ? 'counts' : 'count'} as failing, but still ${amber.length === 1 ? 'needs' : 'need'} you.`)
   return out
 }
 

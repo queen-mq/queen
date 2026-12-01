@@ -105,11 +105,22 @@ test('mergeRefresh: the list holds still, statuses update in place, arrivals are
   const moved = messageRows([row({ id: 'm5', createdAt: '2026-10-31T10:00:05Z' }), row({ id: 'm4', createdAt: '2026-10-31T10:00:04Z' }), row({ id: 'm3', createdAt: '2026-10-31T10:00:03Z', status: 'dead_letter' })])
   const b = mergeRefresh(shown, moved)
   assert.equal(b.newer, 2, 'two arrived since')
-  assert.deepEqual(b.rows.map((r) => r.key), ['m3', 'm2', 'm1'], 'nothing moved')
+  assert.deepEqual(b.rows.map((r) => r.raw.id), ['m3', 'm2', 'm1'], 'nothing moved')
+  assert.deepEqual(b.rows.map((r) => r.key), shown.map((r) => r.key), 'and every row is the same one')
   assert.equal(b.rows[0].word, 'dead letter', 'a row still on the page takes its fresh status')
   assert.equal(b.rows[1].word, 'waiting', 'a row that fell off keeps the last it said')
 
   assert.deepEqual(mergeRefresh([], moved), { rows: moved, newer: 0 }, 'nothing on screen: the fresh page')
+})
+
+test('a queue that reads another holds its message with the same id: two rows, not one', () => {
+  const pair = messageRows([row({ id: 'm1', partitionId: 'p-source', queue: 'orders' }), row({ id: 'm1', partitionId: 'p-reader', queue: 'loyalty' })])
+  assert.equal(new Set(pair.map((r) => r.key)).size, 2)
+  // Each keeps its own state when the page is read again.
+  const again = messageRows([row({ id: 'm1', partitionId: 'p-source', queue: 'orders', status: 'completed' }), row({ id: 'm1', partitionId: 'p-reader', queue: 'loyalty' })])
+  const r = mergeRefresh(pair, again)
+  assert.deepEqual([r.rows[0].word, r.rows[1].word], ['done', 'waiting'])
+  assert.equal(r.newer, 0)
 })
 
 test('older: a full page goes on, a cut page goes where the broker says, 10,000 is the floor', () => {

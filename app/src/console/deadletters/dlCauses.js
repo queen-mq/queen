@@ -15,8 +15,6 @@ export const REST = '\u0000rest' // the kinds past the broker's top 8
 
 const fmt = (n) => (n == null || !Number.isFinite(Number(n)) ? '–' : Math.round(Number(n)).toLocaleString('en-US'))
 const plural = (n, one, many) => `${fmt(n)} ${n === 1 ? one : many}`
-const WORDS = ['None', 'One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight', 'Nine', 'Ten']
-const word = (n) => WORDS[n] || fmt(n)
 const time = (v) => {
   const t = typeof v === 'number' ? v : Date.parse(v)
   return Number.isFinite(t) ? t : null
@@ -228,28 +226,6 @@ export function mergeSeen(seen, fresh, sigs = new Map(), dead = new Set(), scope
 
 // ---- words ----------------------------------------------------------------------
 
-/**
- * The page's one line, in parts (a queue's name is mono):
- * "8,902 dead letters in 4 queues, 8 causes. One is still happening."
- */
-export function summaryParts(causes = [], { total = 0, queues = 0, queue = '', now = Date.now() } = {}) {
-  const shown = causes.filter((c) => !c.gone && !c.unknown)
-  const unread = causes.filter((c) => c.unknown).length
-  const where = queue ? [{ t: ' in ' }, { t: queue, mono: true }] : [{ t: ` in ${plural(queues, 'queue', 'queues')}` }]
-  if (!total && !unread) return [{ t: 'No dead letters' }, ...(queue ? where : []), { t: '.' }]
-  const head = [{ t: plural(total, 'dead letter', 'dead letters') }, ...where]
-  if (!shown.length) return [...head, { t: '. Their causes could not be read.' }]
-  const one = shown.length === 1
-  const live = shown.filter((c) => isLive(c, now)).length
-  let tail
-  if (one) tail = live ? 'It is still happening.' : 'It has stopped.'
-  else if (!live) tail = 'All have stopped.'
-  else tail = `${word(live)} ${live === 1 ? 'is' : 'are'} still happening.`
-  const miss = unread ? ` The causes of ${plural(unread, 'queue', 'queues')} could not be read.` : ''
-  return [...head, { t: `, ${one ? 'all of one cause' : plural(shown.length, 'cause', 'causes')}. ${tail}${miss}` }]
-}
-export const summaryLine = (causes, opts) => summaryParts(causes, opts).map((p) => p.t).join('')
-
 /** The count in the list: "8,639", "≈ 8,639" when scaled from the sample, "–" when not known. */
 export function countText(c) {
   if (!c) return '–'
@@ -282,21 +258,6 @@ export function retriesWords(retries = []) {
   return `after ${fmt(lo)} to ${fmt(hi)} retries`
 }
 
-/** Which rows a replay or a discard acts on, and by which call. */
-export function actionPlan(c, { dead = 0 } = {}) {
-  if (!c || c.gone || c.unknown) return null
-  // Every dead letter of the queue is this cause, as far as was read: one purge.
-  const whole = c.single && !c.rest
-  return {
-    whole,
-    discardCall: whole
-      ? `DELETE /api/v1/dlq?queue=${encodeURIComponent(c.queue)}`
-      : 'DELETE /api/v1/messages/{partitionId}/{transactionId}',
-    replayCall: 'POST /api/v1/dlq/{id}/replay {}',
-    dead,
-  }
-}
-
 /** A fence longer than any run of backticks in `text`, so any error stays one block. */
 export function fenced(text, lang = 'text') {
   const t = String(text ?? '')
@@ -308,7 +269,7 @@ export function fenced(text, lang = 'text') {
 /** The head of a Markdown file of one cause's dead letters. */
 export function markdownHead(cause, n, { where = '', at = Date.now() } = {}) {
   const q = cause?.queue || ''
-  const sig = cause?.rest ? 'other causes than the queue\'s eight named ones' : (cause?.text || '')
+  const sig = cause?.rest ? 'other causes than the queue’s eight named ones' : (cause?.text || '')
   return [
     `# Dead letters of ${q}`,
     '',

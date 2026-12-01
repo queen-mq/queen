@@ -1,5 +1,4 @@
-// The Workers view's reads: the old Supervisors page's (views/Supervisors.vue),
-// without its drawing.
+// The Workers view's reads.
 //
 //   POST /api/v1/resources/kv/list  {namespace: 'queen-supervisor', limit: 100,
 //        includeExpired: true, prefix?: '<group>/', after?}
@@ -37,7 +36,7 @@ export function useWorkers() {
   const loading = ref(false)
   const error = shallowRef(null)
   const verdict = ref(null)
-  // quiet: the view says a failed read in its own line, so the old toast host stays silent.
+  // quiet: the view says a failed read in its own line, so no notice does.
   const list = routeSupport.guard('kv', async (body, config) => (await kv.list(body, { ...config, quiet: true })).data)
 
   let controller = null
@@ -78,7 +77,8 @@ export function useWorkers() {
     }
   }
   function refresh(explicit = false) {
-    if (loading.value || (verdict.value && verdict.value !== 'transient' && !explicit)) return
+    // Absent and gated do not change by themselves; paused does.
+    if (loading.value || (['absent', 'gated'].includes(verdict.value) && !explicit)) return
     read()
   }
   function readMore() { if (!loading.value && after.value) read(true) }
@@ -101,7 +101,7 @@ export function useWorkers() {
   useAutoRefresh(() => refresh())
   onBeforeUnmount(() => { sequence++; controller?.abort() })
 
-  // Ages are at the read, by this browser's clock, as on the old page. After a
+  // Ages are at the read, by this browser's clock. After a
   // failed refresh the last read stays as it was, and the view says so once.
   const rows = computed(() => supervisorObservations(entries.value, readAt.value || Date.now(), false))
   const groups = computed(() => supervisorGroups(rows.value, { partial: Boolean(after.value) }))

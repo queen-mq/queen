@@ -39,22 +39,21 @@ export function grantKind(grant) {
   return named.length === 1 ? named[0].kind : ''
 }
 
-/** One grant in one line: "queue telemetry · partition {sub} · produce". */
+/** One grant in one line: "queue telemetry, partition {sub}: produce". */
 export function grantText(grant) {
   const kind = grantKind(grant)
   if (!kind) return 'a grant this page cannot read'
   const parts = [`${kind} ${grant[kind]}`]
   for (const f of ['partition', 'group', 'key']) if (grant[f]) parts.push(`${f} ${grant[f]}`)
   const ops = list(grant.ops)
-  parts.push(ops.length ? ops.join(', ') : 'nothing')
-  return parts.join(' · ')
+  return `${parts.join(', ')}: ${ops.length ? ops.join(', ') : 'nothing'}`
 }
 
 /** A key's grants for a table cell: the first, and how many more. */
 export function grantsSummary(grants) {
   const all = list(grants)
   if (!all.length) return 'nothing'
-  return all.length === 1 ? grantText(all[0]) : `${grantText(all[0])} · +${all.length - 1} more`
+  return all.length === 1 ? grantText(all[0]) : `${grantText(all[0])}, and ${all.length - 1} more`
 }
 
 /** Does any grant name `{sub}`, so each client reaches only its own names? */
@@ -80,7 +79,7 @@ export function patternProblem(field, raw) {
   }
   const next = body.slice(at + SUB.length, at + SUB.length + 1)
   if (prefix && (!next || SUB_CHAR.test(next))) {
-    return `The ${field} ${s}: put a separator such as / or : between {sub} and *, as in {sub}/*, or one client reaches another's names.`
+    return `The ${field} ${s}: put a separator such as / or : between {sub} and *, as in {sub}/*, or one client reaches another’s names.`
   }
   return ''
 }

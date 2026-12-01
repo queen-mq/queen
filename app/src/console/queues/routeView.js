@@ -146,9 +146,9 @@ export function keepWindow(options) {
 }
 
 /**
- * A reading queue's one line: "Reads orders where data.country = 'IT' ·
- * keeps what orders keeps (1 d)", "· partitioned by data.customerId" when it
- * re-keys, "· catching up: 4,210 of 12,000" while it reads its sources'
+ * A reading queue's one line: "Reads orders where data.country = 'IT'. It
+ * keeps what orders keeps (1 d)", "Its partitions are data.customerId" when it
+ * re-keys, "Catching up: 4,210 of 12,000" while it reads its sources'
  * history (its messages read, of those the sources kept when it started; one
  * queue's read says how far, the list only that it does). null for a queue
  * that reads no other. `options` is the queue's own (its keep settings are
@@ -163,14 +163,14 @@ export function readsLine(route, { options = null } = {}) {
     ? [queueRef(s.queue), { t: ' where ' }, { t: s.where, mono: true }]
     : [queueRef(s.queue)])), Infinity)
   if (shared) parts.push({ t: ' where ' }, { t: shared, mono: true })
-  parts.push({ t: ' · keeps what ' })
+  parts.push({ t: '. It keeps what ' })
   if (route.from.length === 1) parts.push(queueRef(route.from[0].queue), { t: ' keeps' })
   else parts.push({ t: 'its sources keep' })
   const keep = keepWindow(options)
   if (keep) parts.push({ t: ` (${span(keep)})` })
-  if (route.partitionBy !== 'same') parts.push({ t: ' · partitioned by ' }, { t: route.partitionBy, mono: true })
+  if (route.partitionBy !== 'same') parts.push({ t: '. Its partitions are ' }, { t: route.partitionBy, mono: true })
   if (route.catchingUp) {
-    parts.push({ t: route.catchUp ? ` · catching up: ${fmt(route.catchUp.read)} of ${fmt(route.catchUp.total)}` : ' · catching up' })
+    parts.push({ t: route.catchUp ? `. Catching up: ${fmt(route.catchUp.read)} of ${fmt(route.catchUp.total)}` : '. Catching up' })
   }
   return parts
 }
@@ -183,7 +183,7 @@ export function behindText(oldestAt, now = Date.now()) {
 
 /**
  * A source's one line: "Read by orders-it (where …, 2 min behind) and
- * billing (filtered group, where …)", then "· also in manual-review" for the
+ * billing (filtered group, where …)", then "Also in manual-review" for the
  * queues that hold links to its messages without reading it. A reader's
  * where is its entry's; else a reading queue's own row in `queues` (its
  * `route.from` entry for this queue), a filtered group's row in `groups`. How
@@ -222,12 +222,12 @@ export function readByLine(route, { queue = '', queues = [], groups = [], max = 
     }), max)
   }
   if (also.length) {
-    parts.push({ t: readers.length ? ' · also in ' : 'Its messages are also in ' })
+    parts.push({ t: readers.length ? '. Also in ' : 'Its messages are also in ' })
     listInto(parts, also.map((h) => [h.group ? groupRef(h.queue, h.group) : queueRef(h.queue)]), max)
   }
   const left = Number(unread)
   if (readers.length && Number.isFinite(left) && left > 0) {
-    parts.push({ t: ` · ${fmt(left)} on partitions none of them takes` })
+    parts.push({ t: `. ${fmt(left)} ${left === 1 ? 'is' : 'are'} on partitions none of them takes` })
   }
   return parts
 }

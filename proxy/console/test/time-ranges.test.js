@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import {
   DEFAULT_TIME_RANGE, TIME_RANGES, EXTENDED_TIME_RANGES, SYSTEM_TIME_RANGES,
   LAG_THRESHOLDS, USAGE_TIME_RANGES, rangeMinutes, rangeSeconds, relativeTimeRange,
-} from '../../shared/timeRanges.mjs'
+} from '../../../shared/timeRanges.mjs'
 
 test('all picker families include the same hourly presets, including 12h', () => {
   assert.deepEqual(TIME_RANGES.map(range => range.value), ['1h', '6h', '12h', '24h'])

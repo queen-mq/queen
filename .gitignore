@@ -13,6 +13,7 @@ webapp/node_modules
 webapp/dist
 app/dist
 app/node_modules
+app/.vite
 
 server/vendor
 server/build

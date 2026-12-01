@@ -22,23 +22,11 @@ import { readFileSync } from 'node:fs'
 
 import { ApiError } from '../src/api/errors.js'
 import {
-  ALL_OPTIONS,
-  EDITABLE_OPTIONS,
-  INERT_OPTIONS,
-  OPTION_DEFAULTS,
-  OPTION_META,
-  buildBody,
-  configDiff,
-  describeConfigureRefusal,
-  existingQueueName,
-  formatOptionValue,
-  optionsInGroup,
-  queueNameError,
-  readFormValues,
-  summariseEffective,
-  toFormValues,
-  validate,
+  ALL_OPTIONS, EDITABLE_OPTIONS, INERT_OPTIONS, OPTION_DEFAULTS, OPTION_META, buildBody,
+  configDiff, describeConfigureRefusal, existingQueueName, formatOptionValue, queueNameError,
+  readFormValues, summariseEffective, toFormValues, validate,
 } from '../src/composables/useQueueConfig.js'
+import { OPTION_SECTIONS } from '../src/console/queues/optionSections.js'
 
 /** A queue as `get_queue_v2` describes it: 19 options plus the two labels. */
 const current = {
@@ -96,23 +84,23 @@ test('the two knobs the broker never reads are hidden from the editor (D2)', () 
   assert.deepEqual(INERT_OPTIONS.map(o => o.key).sort(), ['maxSize', 'ttl'])
   for (const key of ['ttl', 'maxSize']) {
     assert.equal(EDITABLE_OPTIONS.some(o => o.key === key), false, `${key} must not be editable`)
-    assert.equal(optionsInGroup('common').some(o => o.key === key), false)
-    assert.equal(optionsInGroup('advanced').some(o => o.key === key), false)
+    assert.equal(OPTION_SECTIONS.some(s => s.options.some(o => o.key === key)), false)
   }
   // …and they are still described, because Queue Detail renders them read-only.
   for (const meta of INERT_OPTIONS) assert.match(meta.help, /not enforced by this broker/)
 })
 
 test('retry delay is editable beside the retry limit, now that the broker enforces it', () => {
-  const common = optionsInGroup('common').map(o => o.key)
-  assert.equal(common.indexOf('retryDelay'), common.indexOf('retryLimit') + 1)
+  const read = OPTION_SECTIONS[0].options.map(o => o.key)
+  assert.equal(read.indexOf('retryDelay'), read.indexOf('retryLimit') + 1)
   assert.equal(EDITABLE_OPTIONS.some(o => o.key === 'retryDelay'), true)
   assert.doesNotMatch(OPTION_META.retryDelay.help, /not enforced/)
 })
 
-test('every editable option sits in exactly one rendered group', () => {
-  const grouped = [...optionsInGroup('common'), ...optionsInGroup('advanced')]
-  assert.deepEqual(grouped.map(o => o.key).sort(), EDITABLE_OPTIONS.map(o => o.key).sort())
+test('every editable option, and the two labels, sit in exactly one section', () => {
+  const shown = OPTION_SECTIONS.flatMap(s => s.options.map(o => o.key))
+  assert.equal(new Set(shown).size, shown.length, 'none twice')
+  assert.deepEqual([...shown].sort(), ['namespace', 'task', ...EDITABLE_OPTIONS.map(o => o.key)].sort())
 })
 
 test('the option list matches the keys the broker\'s configure path parses', (t) => {
@@ -352,7 +340,7 @@ test('the toast states the EFFECTIVE values from the echo, not what was sent', (
   // 120000 was asked for; the SP clamped it to 60000 and the echo says so.
   assert.equal(
     summariseEffective(echo, ['leaseTime', 'minPopWaitTime', 'namespace']),
-    'Lease time 120 s · Batch fill wait 60000 ms · Namespace orders',
+    'Lease time 120 s, Batch fill wait 60000 ms, Namespace orders',
   )
   assert.equal(summariseEffective(echo, []), '')
   assert.equal(summariseEffective(null, ['leaseTime']), '')
@@ -429,11 +417,11 @@ test('a role refusal, a rate limit and an unreachable proxy keep the shared word
   )
   assert.equal(
     describeConfigureRefusal(apiError('slow down', { status: 429, retryAfter: 30 })),
-    'Rate limited — retry in 30s',
+    'Rate limited: retry in 30 s',
   )
   assert.equal(
     describeConfigureRefusal(apiError('', { status: 0 })),
-    'Cannot reach the API — the proxy or the broker is unreachable',
+    'Cannot reach the API: the proxy or the broker is unreachable',
   )
 })
 

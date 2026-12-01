@@ -7,18 +7,8 @@ import { decompress } from 'fzstd'
 import { createApiClient } from '../src/api/httpClient.js'
 import { timerAddr, timerQueueAddr } from '../src/api/timerPath.js'
 import {
-  TIMER_PAYLOAD_BUDGET_BYTES,
-  decodeTimerPayload,
-  describeCancel,
-  formatDeliverIn,
-  moveUnwinds,
-  normalizeBrokerStamp,
-  parseBrokerInstant,
-  rowsForQueue,
-  timerListParams,
-  timerUsageIsMeasured,
-  zstdDeclaredSize,
-  zstdWindowSize,
+  TIMER_PAYLOAD_BUDGET_BYTES, decodeTimerPayload, describeCancel, normalizeBrokerStamp,
+  parseBrokerInstant, timerListParams, zstdDeclaredSize, zstdWindowSize,
 } from '../src/composables/useTimers.js'
 
 // A real zstd frame, produced once with Node 24's
@@ -92,24 +82,6 @@ test('the broker stamp parses, microseconds and all', () => {
   }
 })
 
-test('deliverAt is relative in both directions — and the past is "overdue"', () => {
-  const now = Date.parse('2026-09-11T10:00:00.000Z')
-  const at = (ms) => new Date(now + ms).toISOString().replace('Z', '000Z')
-
-  assert.equal(formatDeliverIn(at(4_000), now), 'in 4s')
-  assert.equal(formatDeliverIn(at(180_000), now), 'in 3m')
-  assert.equal(formatDeliverIn(at(2 * 3_600_000), now), 'in 2h')
-  assert.equal(formatDeliverIn(at(3 * 86_400_000), now), 'in 3d')
-
-  // Not "3m ago": nothing has happened yet. The sweeper has not reached it.
-  assert.equal(formatDeliverIn(at(-180_000), now), '3m overdue')
-  assert.equal(formatDeliverIn(at(-12_000), now), '12s overdue')
-
-  assert.equal(formatDeliverIn(at(500), now), 'due now')
-  assert.equal(formatDeliverIn(at(-500), now), 'due now')
-  assert.equal(formatDeliverIn(null, now), '—')
-})
-
 // ---------------------------------------------------------------------------
 // Payloads
 // ---------------------------------------------------------------------------
@@ -128,7 +100,7 @@ test('an uncompressed payload decodes to its text', () => {
   assert.equal(r.storedBytes, r.bytes)
 })
 
-test('payloadZstd is a FLAG on `payload`, and the drawer decompresses it', () => {
+test('payloadZstd is a FLAG on `payload`, and the detail decompresses it', () => {
   const r = decodeTimerPayload({ payload: PAYLOAD_ZSTD_B64, payloadZstd: true, encrypted: false })
   assert.equal(r.state, 'text')
   assert.equal(r.text, PAYLOAD_TEXT)
@@ -322,88 +294,6 @@ test('the first page omits `after` — a null cursor would travel as the string 
   assert.deepEqual(timerListParams('', 100), { after: '', limit: 100 })
 })
 
-test('rows belong to the queue they were fetched for, or there are none', () => {
-  const data = { rows: [{ timerKey: 'a' }], truncated: false, nextAfter: null }
-  assert.deepEqual(rowsForQueue('orders', 'orders', data), data.rows)
-  // The pick has moved on and the answer has not landed: the previous queue's
-  // timers under the new queue's name is the lie this prevents.
-  assert.deepEqual(rowsForQueue('orders', 'payments', data), [])
-  assert.deepEqual(rowsForQueue(null, 'orders', data), [])
-  assert.deepEqual(rowsForQueue('orders', 'orders', null), [])
-  assert.deepEqual(rowsForQueue('orders', 'orders', {}), [])
-  assert.deepEqual(rowsForQueue('orders', 'orders', { rows: 'nope' }), [])
-})
-
-test('a move only walks the cursor stack back while it still owns the walk', () => {
-  // The marks the view takes off useKeysetPager: two REPLACED-not-mutated refs,
-  // so identity is what tells "untouched" from "someone else moved it".
-  const cursors = ['a']
-  const tail = { truncated: true, nextAfter: 'b' }
-  const moved = { cursors, tail }
-  const untouched = { cursors, tail }
-
-  // The page landed: there is nothing to undo, whatever else happened.
-  assert.equal(moveUnwinds({ landed: true, seqAtMove: 3, seqNow: 3, movedMark: moved, nowMark: untouched }), false)
-
-  // The plain failure this undo exists for — the move's own load (one token)
-  // came back empty-handed and nothing else touched the stack.
-  assert.equal(moveUnwinds({ landed: false, seqAtMove: 3, seqNow: 4, movedMark: moved, nowMark: untouched }), true)
-
-  // A reload that refused to send at all (a stable gated verdict returns before
-  // taking a token): nothing is in flight, so the undo is still safe.
-  assert.equal(moveUnwinds({ landed: false, seqAtMove: 3, seqNow: 3, movedMark: moved, nowMark: untouched }), true)
-
-  // THE RACE. Refresh pressed during a Next starts a second load, which
-  // supersedes the move's own and is still fetching the MOVED cursor: it has
-  // written nothing, so both marks are identical and identity alone would
-  // happily walk the stack back underneath it. The token is what sees it.
-  assert.equal(moveUnwinds({ landed: false, seqAtMove: 3, seqNow: 5, movedMark: moved, nowMark: untouched }), false)
-  assert.equal(moveUnwinds({ landed: false, seqAtMove: 0, seqNow: 9, movedMark: moved, nowMark: untouched }), false)
-
-  // A load that already LANDED, or a reset: the refs were replaced, and the
-  // marks catch it even when the token count looks like ours alone.
-  assert.equal(
-    moveUnwinds({
-      landed: false, seqAtMove: 3, seqNow: 4,
-      movedMark: moved,
-      nowMark: { cursors: ['a'], tail },
-    }),
-    false,
-    'an equal-looking cursor array is a different walk',
-  )
-  assert.equal(
-    moveUnwinds({
-      landed: false, seqAtMove: 3, seqNow: 4,
-      movedMark: moved,
-      nowMark: { cursors, tail: { truncated: true, nextAfter: 'b' } },
-    }),
-    false,
-    'a tail recorded by another load is another load’s page',
-  )
-
-  // Nothing to compare against, or a counter that is not a counter: leave the
-  // walk alone. "Page 3" over page 2 costs one Previous; an unwind under a live
-  // load mislabels its rows with no way to tell.
-  assert.equal(moveUnwinds({ landed: false, seqAtMove: 3, seqNow: 4, movedMark: moved, nowMark: null }), false)
-  assert.equal(moveUnwinds({ landed: false, seqAtMove: undefined, seqNow: 4, movedMark: moved, nowMark: untouched }), false)
-  assert.equal(moveUnwinds(), false)
-})
-
-test('a tenant total the page contradicts is not a measurement', () => {
-  const rows = [{ timerKey: 'a' }]
-  // handlers/queues.rs sends 0 for a tenant the sweeper has not reached yet
-  // (kv_usage_snapshot -> unwrap_or), so a zero over a full page is certainly
-  // wrong and the chip says nothing at all.
-  assert.equal(timerUsageIsMeasured(0, rows), false)
-  // A genuinely empty tenant: the two figures agree, so `≈ 0` is honest.
-  assert.equal(timerUsageIsMeasured(0, []), true)
-  assert.equal(timerUsageIsMeasured(4321, rows), true)
-  assert.equal(timerUsageIsMeasured(4321, []), true)
-  // Omitted entirely (the read failed): nothing to render.
-  assert.equal(timerUsageIsMeasured(null, []), false)
-  assert.equal(timerUsageIsMeasured(undefined, rows), false)
-})
-
 test('the cancel carries the txn echo, on a DELETE, through the real transport', async () => {
   // The cancel route reads exactly one query parameter and the SP hands it back
   // on `absent` "so the check needs no second API" (025_log_timers.sql). Two
@@ -426,10 +316,10 @@ test('the cancel carries the txn echo, on a DELETE, through the real transport',
   assert.equal(seen, 'https://queen.test/api/v1/timers/orders/retry%3AA-1177?txn=txn-9')
 
   // And the verdict that comes back names it, which is the whole point of
-  // sending it: without the echo this sentence degrades to "the timer's txn".
+  // sending it: without the echo this sentence degrades to "its message".
   const verdict = describeCancel(res.data, { queue: 'orders', timerKey: 'retry:A-1177' })
   assert.equal(verdict.status, 'absent')
-  assert.match(verdict.sentence, /txn "txn-9"/)
+  assert.match(verdict.sentence, /the message “txn-9” in orders/)
 })
 
 // ---------------------------------------------------------------------------
@@ -450,7 +340,7 @@ test('the cancel verdict is the stored procedure\'s, not the button\'s', () => {
 
   const tooLate = describeCancel({ ok: false, status: 'too_late', queue: 'orders', timerKey: 'retry:A-1177' }, ctx)
   assert.equal(tooLate.tone, 'warn')
-  assert.match(tooLate.sentence, /NOT cancelled/)
+  assert.match(tooLate.sentence, /was not cancelled/)
   // too_late means "a claim is live right now", NOT "this delivery is
   // unstoppable": log_timers_fail_v1 pushes claimed_until out and NULLs the
   // token, so a failed attempt puts the row back where a cancel takes it

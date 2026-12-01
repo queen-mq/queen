@@ -65,8 +65,8 @@ test('untouched lines show what is stored; a blank inherits; only real changes a
   // A queue's blank inherits the tenant's line as the draft makes it (2 min, not the built-in 1 min).
   assert.deepEqual(r.rows.map((x) => [sideText(x, 'before', r), sideText(x, 'after', r)]), [
     ['built-in 1 min', '2 min'],
-    ['the tenant’s 5 min', '10 min'],
-    ['500 s', 'the tenant’s 2 min'],
+    ['the cluster’s 5 min', '10 min'],
+    ['500 s', 'the cluster’s 2 min'],
     ['yes', 'no'],
   ])
 })
@@ -123,7 +123,7 @@ test('what a save moves on the Overview, judged by the one rule', () => {
   const raise = { defaults: { lagWarnSeconds: 180, lagBadSeconds: 600 } }
   assert.deepEqual(overviewMoves(queues, groups, null, null, raise), [
     '`orders` leaves the Overview.',
-    '`mail` turns from red to amber.',
+    '`mail` no longer counts as failing, but still needs you.',
   ])
   const own = { queues: { 'tf.traces': { lagWarnSeconds: 20, lagBadSeconds: 40 } } }
   assert.deepEqual(overviewMoves(queues, groups, null, null, own), [

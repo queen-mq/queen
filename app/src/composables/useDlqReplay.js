@@ -1,12 +1,9 @@
 // Replaying ONE dead-letter row from the console (PLAN_DASHBOARD_ACTIONS.md §2.3).
 //
-// The dashboard dropped its replay button in 8d357fa4 because the old retry
-// route could not verify its own outcome: it minted a fresh transaction id, it
-// pushed and deleted in two statements outside any transaction, and it resolved
-// an address that can name one row PER CONSUMER GROUP to a single snapshot. The
-// button comes back on the move primitive — lock, push, delete, one transaction,
-// transaction id `dlq:<row id>` — so every answer below is a fact about the
-// dead-letter row rather than a guess.
+// A replay is a move — lock, push, delete, one transaction, transaction id
+// `dlq:<row id>` — so every answer below is a fact about the dead-letter row
+// rather than a guess. A retry that pushed and deleted outside a transaction,
+// under a fresh id, could not verify its own outcome.
 //
 // WHAT THE BROKER ANSWERS (server/src/handlers/messages.rs, `move_response`):
 //
@@ -88,24 +85,12 @@ const offsetOf = (replayedAs) =>
 const at = (offset) => (offset === null ? '' : ` at offset ${offset}`)
 
 /**
- * The transaction id a replay of this row will carry, every time.
- *
- * Deterministic by construction (`dlq:<log_dlq row id>`, minted by the handler,
- * not by the client): a second replay of the same row is a `duplicate` inside
- * the destination's dedup window rather than a second copy of the message. It
- * is in the confirm copy because an operator who later greps the destination
- * queue for this message needs to know what to grep for.
- */
-export const replayTransactionId = (dlqId) => `dlq:${dlqId}`
-
-/**
- * The identity of ONE dead-letter row: what the list keys, what the drawer
- * selects, and what a replay addresses.
+ * The identity of ONE dead-letter row: what the list keys, what a detail
+ * opens, and what a replay addresses.
  *
  * NOT the message's address. queen.log_dlq holds one row PER CONSUMER GROUP for
  * the same frame, so `transactionId` names a SET of rows that routinely sit next
- * to each other on the page — the collision the old retry route replayed blind
- * (§1.3). A surface that picks a row by it opens on whichever sibling the list
+ * to each other on the page — so a retry by the message's address picks blindly. A surface that picks a row by it opens on whichever sibling the list
  * happened to put first, and every button on that surface then acts on a
  * different consumer group's record than the one that was clicked.
  *
@@ -122,72 +107,6 @@ export const dlqRowKey = (row) => {
   const tx = text(row?.transactionId)
   const group = text(row?.consumerGroup)
   return tx || group ? `${tx}::${group}` : null
-}
-
-/**
- * What to send and what to say about it: the request body for `dlq.replay`,
- * plus the destination the confirm modal has to name.
- *
- * The two Advanced inputs are independent; THE BODY IS NOT. A replay body names
- * a whole (queue, partition) pair or it names no destination at all:
- *
- *   * the proxy admits a named destination against the tenant's plan caps the
- *     way it admits a first-contact push (gateway.rs `admit_replay_dest`),
- *     because the replay SP provisions what it does not find. The registry can
- *     only admit a PAIR, so a body carrying one half is refused with a 400 that
- *     names the missing half, and the operator's edit never reaches the broker;
- *   * the half left blank is not unknown here — the row carries the queue and
- *     the partition it failed on (`get_dlq_messages_v1`), which is exactly what
- *     the handler resolves an omitted override to
- *     (messages.rs: `queue_override.unwrap_or_else(|| row.queue.clone())`).
- *
- * So filling EITHER input sends BOTH halves, the untouched one filled in from
- * the row, and filling neither sends `{}` — the plain "replay where it failed",
- * which names no destination and is admitted without a pair. A blank is never
- * sent as `""`: an empty name is refused by the route and, past it, would
- * provision a queue nobody can name.
- *
- * The one body that can still go out half-named is a row whose own listing
- * carries no queue or no partition name. Sending the typed half alone is the
- * honest answer there — the refusal names the missing half, under the input
- * that has to supply it — where dropping the override would quietly replay the
- * message somewhere the operator did not ask for.
- *
- * `moved` is the difference between "replay this where it failed" and "move it
- * somewhere else", which is the sentence the confirm modal changes;
- * `namesDestination` is whether the body carries a destination at all, which is
- * the clause the modal adds to it.
- */
-export function replayRequest(row, overrides = {}) {
-  const sourceQueue = text(row?.queue)
-  const sourcePartition = text(row?.partition)
-
-  const queueOverride = text(overrides.queue)
-  const partitionOverride = text(overrides.partition)
-
-  // What the message will land on either way: the override if there is one, the
-  // row's own value if there is not. This is the pair the modal names AND — as
-  // soon as either half was typed — the pair the body carries.
-  const queue = queueOverride || sourceQueue
-  const partition = partitionOverride || sourcePartition
-
-  const body = {}
-  if (queueOverride || partitionOverride) {
-    if (queue) body.queue = queue
-    if (partition) body.partition = partition
-  }
-
-  const id = row?.id ?? null
-
-  return {
-    id,
-    body,
-    queue,
-    partition,
-    namesDestination: Boolean(body.queue || body.partition),
-    transactionId: id ? replayTransactionId(id) : null,
-    moved: Boolean((queue && queue !== sourceQueue) || (partition && partition !== sourcePartition)),
-  }
 }
 
 /** The caveat that is true of every successful replay, wherever it landed. */
@@ -235,7 +154,7 @@ export function replayVerdict(answer) {
       kind: 'error',
       title: 'The broker answered with no verdict',
       detail:
-        'A replay answers with a result — moved, duplicate or gone — and this response carried none, ' +
+        'A replay answers with a result (moved, duplicate or gone), and this response carried none, ' +
         'so nothing can be said about the message or the dead-letter record. Reload the list before trying again.',
       removeRow: false,
       refresh: true,
@@ -279,8 +198,8 @@ export function replayVerdict(answer) {
       detail:
         `Nothing was written and nothing was removed: ${where} already carries a message${at(offset)} under ` +
         `${transactionId || 'this replay’s transaction id'}, which is the id every replay of this row uses. ` +
-        `The broker cannot verify that copy is this dead letter, so the record was kept — open the ` +
-        `destination at that offset, then replay elsewhere or purge the row.`,
+        `The broker cannot verify that copy is this dead letter, so the record was kept. Open the ` +
+        `destination at that offset, then replay elsewhere or delete the row.`,
       removeRow: false,
       refresh: false,
       field: null,
@@ -332,7 +251,7 @@ function failureVerdict(err) {
       detail:
         'The broker has no dead-letter row with this id any more: a second click, another operator, a ' +
         'purge or the retention sweeper got there first. Nothing was written by this attempt, and the ' +
-        'list on screen was out of date — it has been refreshed.',
+        'list on screen was out of date, and has been refreshed.',
       removeRow: true,
       refresh: true,
       field: null,
@@ -349,9 +268,9 @@ function failureVerdict(err) {
       kind: 'warning',
       title: 'Replay is not available here',
       detail:
-        'The replay route is not served on this cell — the broker predates it, or the proxy in front does ' +
-        'not classify it. Asking again cannot change that; the dead-letter record is untouched and can ' +
-        'still be purged or replayed with queenctl.',
+        'This cell does not serve the replay route: its broker is older than it, or the proxy in front does ' +
+        'not know it. Asking again cannot change that. The dead-letter record is untouched, and can ' +
+        'still be deleted or replayed with queenctl.',
       removeRow: false,
       refresh: false,
       field: null,
@@ -391,7 +310,7 @@ function failureVerdict(err) {
   if (err.status === 0) {
     return {
       kind: 'error',
-      title: 'No answer — the outcome is unknown',
+      title: 'No answer, so the outcome is unknown',
       detail:
         `${sentence(describeApiError(err))} The replay may or may not have been applied, so nothing here can ` +
         'say whether the message was written. Reload the list: if the row is gone, the move happened.',
@@ -429,7 +348,7 @@ function failureVerdict(err) {
     }
     return {
       kind: 'error',
-      title: 'The replay failed — the outcome is unknown',
+      title: 'The replay failed, and the outcome is unknown',
       detail:
         `${sentence(text(body?.error) || describeApiError(err))} The broker could not say whether the move ` +
         'was applied, so nothing here can. Reload the list: if the row is gone, the move happened; if it ' +

@@ -1,6 +1,6 @@
 // The Workload page's models, from what the broker answers. Pure: no Vue, no
-// '@/', so test/workload-page.test.js holds them against payloads shaped like
-// stage's answers of 2026-10-31.
+// '@/', so test/workload-page.test.js holds them against payloads shaped like a
+// real cluster's answers.
 //
 //   GET /api/v1/analytics/workload   the window, by namespace, task or queue;
 //                                    a pick is groupBy=queue with the
@@ -9,13 +9,13 @@
 //                                    groups and never says how far behind
 //   GET /api/v1/resources/queues     queue -> namespace and task
 //
-// The rules are the old page's (composables/useWorkload.js enrichRows and
-// findings): the same lines and floors, said in the console's words. A
+// The lines and floors are the first console's, said in this one's words. A
 // reading nobody gave is '–', never a 0.
 
-import { comparisonRange, fetchedOf, totalSeries, windowDeltas } from '../../composables/useWorkload.js'
+import { comparisonRange, fetchedOf, windowDeltas } from '../../composables/useWorkload.js'
 import { ackFailureSeverity, backlogSeverity, THRESHOLDS } from '../../composables/useSeverity.js'
 import { byLagInactiveLast, groupAttention, groupPresence, groupState } from '../../composables/useAttention.js'
+import { span } from '../words.js'
 
 const num = (v) => {
   if (v === null || v === undefined || v === '') return null
@@ -44,7 +44,7 @@ export function pct(share) {
   return `${Math.round(p)}%`
 }
 
-/** 1024-based, as the band's cluster chip says it: "176 MB", "1.1 GB", "240 B". */
+/** 1024-based, as everywhere in the console: "176 MB", "1.1 GB", "240 B". */
 export function bytes(b) {
   const v0 = num(b)
   if (v0 === null) return '–'
@@ -64,35 +64,6 @@ export function compact(n) {
   if (a >= 1e4) return `${Math.round(x / 1e3)}k`
   if (a >= 1e3) return `${Number((x / 1e3).toFixed(1))}k`
   return String(Math.round(x))
-}
-
-/** A rate a second, as the Overview says it: "1,234", "12.5", "0.42", "0". */
-export function rate(v) {
-  const x = num(v)
-  if (x === null) return '–'
-  const a = Math.abs(x)
-  if (a >= 100) return Math.round(x).toLocaleString('en-US')
-  if (a >= 10) return x.toFixed(1)
-  if (a === 0) return '0'
-  if (a < 0.01) return '<0.01'
-  return x.toFixed(2).replace(/0$/, '')
-}
-
-/** "38 s", "12 min", "2 h 5 min", "3 d 4 h": rounded once, then split. */
-export function span(seconds) {
-  const s = Math.max(0, Math.round(num(seconds) ?? 0))
-  if (s < 60) return `${s} s`
-  const m = Math.round(s / 60)
-  if (m < 60) return `${m} min`
-  if (m < 24 * 60) {
-    const h = Math.floor(m / 60)
-    const mm = m % 60
-    return mm ? `${h} h ${mm} min` : `${h} h`
-  }
-  const hours = Math.round(s / 3600)
-  const d = Math.floor(hours / 24)
-  const hh = hours % 24
-  return hh ? `${d} d ${hh} h` : `${d} d`
 }
 
 /** A wait in milliseconds: "540 ms", "5.1 s", "42 s", "2 min". */
@@ -122,11 +93,6 @@ export const toneOf = (sev) => (sev === 'bad' ? 'red' : sev === 'warn' ? 'amber'
 
 // ---- the scope: group by, and the one picked ----------------------------------
 
-/** The side list's switch: what the list lists. */
-export const GROUP_BY = [
-  { value: 'namespace', label: 'Namespace' },
-  { value: 'task', label: 'Task' },
-]
 // What a scope's `by` may be: the switch's two, or every queue at once.
 const BY = ['namespace', 'task', 'queue']
 
@@ -152,8 +118,6 @@ export function scopeOf(by, key, list = null) {
 export const emptyName = (listBy) => (listBy === 'task' ? 'No task' : 'No namespace')
 /** The list's first row, and the page's word for no pick. */
 export const rootName = (by) => (by === 'task' ? 'All tasks' : by === 'queue' ? 'All queues' : 'All namespaces')
-/** What the scope is called: "All namespaces", "channel", "No namespace". */
-export const scopeName = (scope) => (scope.key === null ? rootName(scope.by) : (scope.key || emptyName(scope.listBy)))
 /** A row's name on screen, and whether it is an id (mono). */
 export function rowName(row, listBy) {
   if (row.level === 'queue') return { text: String(row.key), mono: true }
@@ -276,7 +240,7 @@ export function inOrder(rows, keys) {
 // ---- the counts: the tenant now, and over the window --------------------------------
 
 /** Kafka clients read by fetch: a read, not a delivery. Said wherever the number is. */
-export const FETCHED_TITLE = 'Records Kafka clients fetched through the broker\'s Kafka facade. A fetch is a read, not a delivery: '
+export const FETCHED_TITLE = 'Records Kafka clients fetched through the broker’s Kafka facade. A fetch is a read, not a delivery: '
   + 'it takes no lease and nothing acks it, a client that seeks back reads again, and two Kafka consumer groups '
   + 'reading one topic count every record twice.'
 
@@ -309,10 +273,10 @@ export function countsModel(tenant, prevWindow, { seconds = null, fetched = fals
       { k: 'partitions', label: 'Partitions', v: fmt(n.partitions) },
       {
         k: 'pending', label: 'Pending', v: fmt(n.pending), tone: pendingTone,
-        title: pendingTone ? 'At the window\'s ack rate this backlog is more work than the lines allow' : '',
+        title: pendingTone ? 'At the window’s ack rate this backlog is more work than the lines allow' : '',
       },
       { k: 'processing', label: 'In flight', v: fmt(n.processing), title: 'Leased to a worker and not acked yet' },
-      { k: 'dlq', label: 'In DLQ', v: fmt(n.deadLetter), title: 'Dead letters held now; nothing purges them' },
+      { k: 'dlq', label: 'Dead letters', v: fmt(n.deadLetter), title: 'Dead letters held now. Nothing deletes them on its own' },
       { k: 'retained', label: 'Retained', v: bytes(n.retainedBytes), title: 'On disk, for every queue' },
     ],
     window: [
@@ -345,55 +309,6 @@ export const measureOf = (id) => MEASURES.find((m) => m.id === id) || MEASURES[0
 /** What one row did of a measure over the window. */
 export const measureTotal = (row, id) => num(row?.window?.[measureOf(id).total]) || 0
 
-/**
- * The charts of one measure: the scope's total (with the window compared
- * with, dashed, moved over this one) and one small chart for each of the
- * busiest rows, the rest summed in one "others". A rate is a second; a
- * bucket with no metrics row is drawn as 0, since a queue writes one only for
- * a minute something happened. A compared window that recorded nothing at
- * all is not drawn as a flat line: `prevNote` says so instead.
- *
- * @param {Array<object>} rows enriched rows of this window
- * @param {string[]} keys their order for this measure (stableKeys by measureTotal)
- */
-export function workCharts(rows, keys, {
-  buckets = [], bucketMinutes = 1, measure = 'pop', prev = null, scopeLabel = '', compareLabel = '', limit = 5, listBy = 'namespace',
-} = {}) {
-  const m = measureOf(measure)
-  const width = Math.max(1, num(bucketMinutes) || 1) * 60_000
-  const div = m.rate ? width / 1000 : 1
-  const timesOf = (bs, shift = 0) => (bs || []).map((b) => Date.parse(b) + width / 2 + shift)
-  const at = timesOf(buckets)
-  const line = (vals, times = at) => times.map((t, i) => [t, (vals[i] ?? 0) / div])
-  const peakOf = (points) => points.reduce((mx, p) => Math.max(mx, p[1] || 0), 0)
-  const nothing = (vals) => !vals.some((v) => v !== null && v !== undefined)
-
-  const total = { id: 'total', label: scopeLabel, ink: 'in', area: true, points: line(totalSeries(rows || [], buckets, m.id)) }
-  const series = [total]
-  let prevNote = ''
-  if (prev) {
-    const pv = totalSeries(prev.rows || [], prev.buckets || [], m.id)
-    if (nothing(pv)) prevNote = `Nothing was recorded ${compareLabel}, so it is not drawn.`
-    else series.push({ id: 'prev', label: cap(compareLabel), ink: 'out', dashed: true, points: line(pv, timesOf(prev.buckets, prev.shift || 0)) })
-  }
-
-  const busy = inOrder(rows, keys).filter((r) => measureTotal(r, m.id) > 0)
-  const top = busy.slice(0, limit)
-  const rest = busy.slice(limit)
-  const one = (r) => {
-    const points = line(r.series?.[m.id] || [])
-    const name = rowName(r, listBy)
-    return { key: r.key, label: name.text, mono: name.mono, row: r, points, peak: peakOf(points) }
-  }
-  const small = top.map(one)
-  if (rest.length === 1) small.push(one(rest[0]))
-  else if (rest.length > 1) {
-    const points = line(totalSeries(rest, buckets, m.id))
-    small.push({ key: '\u0000others', label: `${rest.length} others`, mono: false, others: true, names: rest.map((r) => rowName(r, listBy).text), points, peak: peakOf(points) })
-  }
-  return { measure: m, series, peak: peakOf(total.points), small, quiet: (rows || []).length - busy.length, prevNote }
-}
-
 // ---- what needs you -----------------------------------------------------------------------
 
 const lagLines = (linesFor, q) => (typeof linesFor === 'function' && linesFor(q)) || THRESHOLDS
@@ -423,15 +338,15 @@ function some(names, max = 4) {
 }
 
 /**
- * What needs you in the rows, and what is worth a look. The old page's rules
- * (useWorkload findings), with the console's colour policy:
+ * What needs you in the rows, and what is worth a look, by the first
+ * console's rules and this one's colours:
  *   no reader     messages no consumer group reads (amber, as useAttention says it)
  *   behind        a group past its queue's lag lines (amber, red)
  *   failing       acks failing as a share, past a floor (ackToneOf: amber, red)
- *   slow pops     a message waited a minute or more for its pop (amber)
- * and, in grey, since none is news: a dead-letter queue past 1,000 (its depth
- * is history, nothing purges it), polls that mostly find nothing, and groups
- * where nothing happened at all. A note that fits several rows is one line.
+ * and, in grey, since none is news: a message that waited a minute or more
+ * for its pop, a dead-letter queue past 1,000 (its depth is history, nothing
+ * purges it), polls that mostly find nothing, and groups where nothing
+ * happened at all. A note that fits several rows is one line.
  * Without the consumer groups the rules that need them stay off (`hasGroups`):
  * a queue with no group looks just like one whose groups did not load.
  *
@@ -465,7 +380,7 @@ export function findingsOf(rows, keys, { listBy = 'namespace', hasGroups = true,
         if (!v) continue
         const cursors = num(g.partitionCursors ?? g.members)
         needs.push({
-          ...base, kind: 'behind', tone: toneOf(v), badge: 'Behind', queue: q,
+          ...base, kind: 'behind', tone: toneOf(v), badge: 'Behind', queue: q, group: g.name,
           text: `\`${groupLabel(g.name)}\` on \`${q}\` is ${span(g.maxTimeLag)} behind.`,
           evidence: `${fmt(g.partitionsWithLag)} of ${plural(cursors, 'partition')} behind, ${plural(g.totalLag || 0, 'message')} waiting.`,
         })
@@ -480,8 +395,8 @@ export function findingsOf(rows, keys, { listBy = 'namespace', hasGroups = true,
       })
     }
     if (num(w.maxLagMs) !== null && w.maxLagMs >= 60_000) {
-      needs.push({
-        ...base, kind: 'slow', tone: 'amber', badge: 'Slow pops',
+      notes.push({
+        ...base, kind: 'slow', tone: '',
         text: `A message on ${said(r, listBy)} waited ${wait(w.maxLagMs)} for a pop.`,
         evidence: `On average a message waited ${wait(w.avgLagMs)}.`,
       })
@@ -534,33 +449,6 @@ export function marksOf(needs) {
   return out
 }
 
-/**
- * The line under the title: is anything stuck, and who does the work.
- *
- * @returns {{ tone, badge, text, sub, list, loading? }}
- */
-export function verdictOf({ loaded = false, error = '', needs = [], rows = [], keys = [], scope, inThe = 'in the window' } = {}) {
-  if (!loaded) {
-    if (error) return { tone: 'red', badge: 'No answer', text: `The broker did not answer: ${error}.`, sub: '', list: [] }
-    return { tone: '', badge: '', text: 'Reading the workload…', sub: '', list: [], loading: true }
-  }
-  const listBy = scope?.listBy || 'namespace'
-  const where = scope && scope.key !== null ? ` in ${scope.key ? `\`${scope.key}\`` : `the queues without a ${listBy}`}` : ''
-  if (needs.length === 1) {
-    const f = needs[0]
-    return { tone: f.tone, badge: f.badge, text: f.text, sub: f.evidence, list: [], finding: f }
-  }
-  if (needs.length > 1) {
-    const tone = needs[0].tone
-    return { tone, badge: tone === 'red' ? 'Failing' : 'Needs you', text: `${needs.length} things need you${where}.`, sub: '', list: needs }
-  }
-  const busy = inOrder(rows, keys).filter((r) => r.reads > 0 || (r.window?.pushMessages || 0) > 0)
-  if (!busy.length) return { tone: '', badge: 'Quiet', text: `Nothing was pushed or read${where} ${inThe}.`, sub: '', list: [] }
-  const top = rankRows(busy).slice(0, 2).map((r) => said(r, listBy))
-  const who = top.length === 1 ? `The busiest is ${top[0]}.` : `The busiest are ${top[0]} and ${top[1]}.`
-  return { tone: '', badge: 'Flowing', text: `Nothing is stuck${where}. ${who}`, sub: '', list: [] }
-}
-
 // ---- the table: one row per group or queue, three sets of columns --------------------
 
 export const TABS = [
@@ -595,7 +483,7 @@ export function tableRows(rows, keys, { listBy = 'namespace', hasGroups = true, 
     let oldest
     if (!hasGroups) oldest = { text: '–', dim: true, title: 'The consumer groups did not load' }
     else if (r.oldest !== null) oldest = { text: r.oldest > 0 ? span(r.oldest) : '0 s', dim: !(r.oldest > 0), tone: toneOf(r.lagSev), title: `${r.groupsLagging} of ${plural(r.groupsN, 'group')} behind${r.groupsInactive ? `; ${r.groupsInactive} not running` : ''}` }
-    else if (r.groupsN) oldest = { text: 'not running', dim: true, title: 'Every group of it is a Kafka group nobody runs: their lag is nobody\'s alarm' }
+    else if (r.groupsN) oldest = { text: 'not running', dim: true, title: 'Every group of it is a Kafka group nobody runs: their lag is nobody’s alarm' }
     else oldest = { text: 'no group', dim: true, title: 'No consumer group reads it' }
     const created = num(w.partitionsCreated)
     const deleted = num(w.partitionsDeleted)

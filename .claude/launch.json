@@ -386,21 +386,11 @@
       "port": 4012
     },
     {
-      "name": "webapp-stage",
+      "name": "queen-console-local",
       "runtimeExecutable": "/bin/sh",
       "runtimeArgs": [
         "-c",
-        "cd webapp && PATH=/Users/alice/.nvm/versions/node/v24.15.0/bin:$PATH QUEEN_DEV_UPSTREAM=http://localhost:16632 exec npx vite --port 4021 --strictPort"
-      ],
-      "port": 4021,
-      "autoPort": false
-    },
-    {
-      "name": "webapp-local",
-      "runtimeExecutable": "/bin/sh",
-      "runtimeArgs": [
-        "-c",
-        "cd webapp && PATH=/Users/alice/.nvm/versions/node/v24.15.0/bin:$PATH QUEEN_DEV_UPSTREAM=http://localhost:6660 exec npx vite --port 4022 --strictPort"
+        "cd app && PATH=/Users/alice/.nvm/versions/node/v24.15.0/bin:$PATH QUEEN_DEV_UPSTREAM=http://localhost:6660 exec npx vite --port 4022 --strictPort"
       ],
       "port": 4022,
       "autoPort": false

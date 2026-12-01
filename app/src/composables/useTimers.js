@@ -73,33 +73,6 @@ export function parseBrokerInstant(value) {
   return Number.isNaN(date.getTime()) ? null : date
 }
 
-/** Coarse span, seconds up to a minute and never more precision than the unit. */
-const span = (ms) => {
-  const sec = Math.floor(ms / 1000)
-  if (sec < 60) return `${sec}s`
-  if (sec < 3600) return `${Math.floor(sec / 60)}m`
-  if (sec < 86_400) return `${Math.floor(sec / 3600)}h`
-  return `${Math.floor(sec / 86_400)}d`
-}
-
-/**
- * "in 4m" / "12s overdue" / "due now" — the relative half of the deliverAt
- * column. `now` is passed in rather than read from the clock so the whole
- * column is rendered against ONE instant (the load), which is what the card's
- * freshness stamp above it claims.
- *
- * Past is "overdue", never "ago": the timer has not been delivered yet, it is
- * late. The sweeper cycle, a claim in backoff and a paused cell all land here,
- * and all three are things an operator wants to see as lateness.
- */
-export function formatDeliverIn(value, now = Date.now()) {
-  const date = parseBrokerInstant(value)
-  if (!date) return '—'
-  const delta = date.getTime() - now
-  if (Math.abs(delta) < 1000) return 'due now'
-  return delta > 0 ? `in ${span(delta)}` : `${span(-delta)} overdue`
-}
-
 /** base64 → bytes, without assuming a DOM (atob exists in Node 24 too). */
 function base64ToBytes(b64) {
   const binary = atob(b64)
@@ -334,33 +307,31 @@ export function describeCancel(result, { queue = '', timerKey = '' } = {}) {
   if (status === 'cancelled') {
     return {
       status, ok, tone: 'ok',
-      sentence: `Cancelled — "${key}" is gone from ${q} and will not fire.`,
+      sentence: `Cancelled: “${key}” is gone from ${q} and will not fire.`,
     }
   }
   if (status === 'too_late') {
     return {
       status, ok, tone: 'warn',
       sentence:
-        `Too late — a broker holds the claim on "${key}" and is committing this delivery, so it ` +
-        `was NOT cancelled. The claim is bounded by the lease: if that attempt fails the timer ` +
-        `goes back to pending in backoff (attempts +1) and a cancel works again — reopen the row ` +
-        `to check.`,
+        `Too late: a node is delivering “${key}” right now, so it was not cancelled. If that ` +
+        `attempt fails, the timer goes into backoff before it tries again, and it can be ` +
+        `cancelled then. Open it again to check.`,
     }
   }
   if (status === 'absent') {
     return {
       status, ok, tone: 'warn',
       sentence:
-        `No longer pending — and a cancelled timer leaves no tombstone, so this MAY mean it has ` +
-        `already been delivered. The log is the authority: look for ` +
-        `${txn ? `txn "${txn}"` : 'the timer’s txn'} on ${q}.`,
+        `It no longer waits. A cancelled timer leaves no trace, so this can also mean it has ` +
+        `already been delivered: look for ${txn ? `the message “${txn}”` : 'its message'} in ${q}.`,
     }
   }
   return {
     status, ok, tone: 'warn',
     sentence: status
-      ? `The broker answered "${status}", which this console does not recognise.`
-      : 'The broker answered nothing this control can verify — treat the timer as still pending.',
+      ? `The broker answered “${status}”, which this console does not know.`
+      : 'The broker did not say what happened, so take the timer as still pending.',
   }
 }
 
@@ -379,83 +350,4 @@ export function describeCancel(result, { queue = '', timerKey = '' } = {}) {
  */
 export function timerListParams(after, limit) {
   return after === null || after === undefined ? { limit } : { after, limit }
-}
-
-/**
- * Whether a page move whose own answer never landed may walk the cursor stack
- * back — the pure half of Timers.vue's `movePage`.
- *
- * `next()` has to push the cursor BEFORE the request can be sent (it is what
- * produces the cursor to send), so a page that does not land leaves the stack
- * one deeper than the rows on screen and the footer counts a page nobody is
- * looking at. The undo is therefore necessary. It is also dangerous: the walk
- * is shared state, and a load that is STILL IN FLIGHT already owns it.
- *
- * Two different tests, because there are two different ways to lose the walk:
- *
- *   the marks     a load that has already LANDED, or a reset (a new queue, a
- *                 new page size, a cluster switch), REPLACED `cursors` and
- *                 `tail` rather than mutating them, so reference identity sees
- *                 it. This is the completed-work test.
- *   the sequence  a load that is still IN FLIGHT has touched nothing yet, so
- *                 the marks are identical and identity says "nothing happened"
- *                 — wrongly. Pressing the header's Refresh during a Next starts
- *                 a second load, which supersedes the move's own (useApi
- *                 RESOLVES the superseded call with the previous data, so the
- *                 move sees `landed:false` and reaches here) and asks for the
- *                 MOVED cursor, because that is what the pager held when it
- *                 built its params. Unwinding under it prints "Page 2" over
- *                 page 3's rows the moment it lands. This is the work-in-
- *                 progress test, and it is the one identity cannot make.
- *
- * `seqAtMove` is the load counter read before the move's own load was started,
- * `seqNow` the same counter after its answer came back. At most ONE load may
- * have started in between — the move's own — and the move only owns the walk
- * while that holds. (A move whose reload refused to send at all, on a stable
- * gated verdict, leaves the counter untouched: nothing is in flight and the
- * undo is safe, which is why the test is `<= 1` and not `=== 1`.)
- *
- * A counter that is not a number means the caller cannot say what has been
- * started, and the walk stays where it is: "Page 3" over page 2 costs one press
- * of Previous, while an unwind under a live load mislabels rows silently.
- */
-export function moveUnwinds({ landed, seqAtMove, seqNow, movedMark, nowMark } = {}) {
-  if (landed) return false
-  if (!Number.isFinite(seqAtMove) || !Number.isFinite(seqNow)) return false
-  if (seqNow - seqAtMove > 1) return false
-  if (!movedMark || !nowMark) return false
-  return nowMark.cursors === movedMark.cursors && nowMark.tail === movedMark.tail
-}
-
-/**
- * The rows that belong to the queue on screen, or none.
- *
- * A page of timers is only ever rendered under the name it was fetched for:
- * between picking a new queue and its answer landing, the previous queue's rows
- * under the new queue's title is the same class of lie the tenant-keyed stores
- * exist to prevent, one scope down.
- */
-export function rowsForQueue(loadedQueue, queue, data) {
-  if (loadedQueue !== queue) return []
-  const rows = data?.rows
-  return Array.isArray(rows) ? rows : []
-}
-
-/**
- * Whether the tenant-wide `timerRows` figure is a MEASUREMENT, given the page
- * on screen (the same rule useKvView.js applies to `kvRows`, with the page as
- * the witness instead of the namespace listing).
- *
- * `handlers/queues.rs` sends `timerRows: 0` for a tenant the sweeper has not
- * reached — `kv_usage_snapshot` returning no row is `unwrap_or((0,0,0,0))` —
- * and omits the four fields only when the query itself FAILED. So a freshly
- * booted cell answers a confident zero, and `≈ 0 timers pending` over a full
- * page of timers is a number that is certainly wrong. A zero the page
- * contradicts is not a measurement, and the honest rendering of "this cell has
- * not measured yet" is silence: `—` would be a claim of its own.
- */
-export function timerUsageIsMeasured(timerRows, rowsOnPage) {
-  if (!Number.isFinite(timerRows)) return false
-  if (timerRows > 0) return true
-  return !(Array.isArray(rowsOnPage) && rowsOnPage.length > 0)
 }

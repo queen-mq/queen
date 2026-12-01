@@ -1,10 +1,10 @@
-// The Overview's broker strip, held against GET /api/v1/raft/members payloads
+// The nodes as they are now, held against GET /api/v1/raft/members payloads
 // whose members carry `host` (server/src/rsm/facade/real/phase2/admin.rs).
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
-import { brokerStatus, cellIssues, hostReading, perSecond, workChip, workRows } from '../src/composables/useBrokerStatus.js'
+import { brokerStatus, cellIssues, hostReading, perSecond, workChip } from '../src/composables/useBrokerStatus.js'
 
 const GiB = 1024 ** 3
 
@@ -215,7 +215,7 @@ test('a problem several nodes share is one row naming them, not one per node', (
   }))
   assert.equal(list.length, 1)
   assert.equal(list[0].name, 'node-1, node-2, node-3')
-  assert.equal(list[0].title, "3 nodes' disks are nearly full")
+  assert.equal(list[0].title, '3 nodes’ disks are nearly full')
   assert.match(list[0].why, /Disk 84% used/)
   // Different words (84% and 86%) stay two rows: they are not the same reading.
   const apart = issuesOf(three({
@@ -251,25 +251,17 @@ test('work: commits are the node that saw the most, connections and commands are
     id: 'commits', label: 'Commits', value: '18/s', tone: '',
     title: 'Commits: entries committed to the log a second, over the last 60 s, 1.1 commands each. One entry is one atomic commit of a batch of commands; every node sees the same.',
   })
-  const rows = workRows(s.work)
-  assert.deepEqual(rows.map((r) => [r.id, r.label, r.value, r.sub, r.to]), [
-    ['connections', 'Connections', '16', '5 via the proxy', '/cluster'],
-    ['commits', 'Commits', '18', 'a second', '/cluster'],
-  ])
-  assert.match(rows[1].title, /^Entries committed to the log a second, over the last 60 s, 1\.1 commands each\./)
 })
 
 test('work: a broker older than it shows no rows, a first minute shows "–", no proxy names the nodes', () => {
   const old = brokerStatus({ leaderId: 1, term: 3, self: 1, members: [member(1, { state: 'leader' })] })
   assert.equal(old.work, null)
   assert.equal(workChip(old.work), null)
-  assert.deepEqual(workRows(old.work), [])
 
   const first = brokerStatus({ leaderId: 1, term: 3, self: 1, members: [member(1, {
     state: 'leader', work: { windowSeconds: null, commitsPerSec: null, commandsPerSec: null, transactionsPerSec: null, connections: { broker: 3 } },
   })] })
   assert.equal(workChip(first.work), null, 'no commits yet: nothing on the chip')
-  assert.deepEqual(workRows(first.work).map((r) => [r.value, r.sub]), [['3', 'on 1 node'], ['–', 'a second']])
 })
 
 test('a rate a second, short', () => {

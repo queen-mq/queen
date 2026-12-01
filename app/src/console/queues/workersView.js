@@ -4,7 +4,7 @@
 // (PHP or Rust engine) with QUEEN_SUPERVISOR_REMOTE_STATUS=true, and an SDK
 // consumer whose consume has supervision on. Every instance writes its own
 // slot, <group>/<instance>/head plus chunks, in the queen-supervisor namespace,
-// at each heartbeat and with a TTL. The old Supervisors page's composables read
+// at each heartbeat and with a TTL. Other modules read
 // and judge those reports (supervisorStatus, supervisorGroups, supervisorsSide);
 // this file turns their answer into the view's rows and words:
 //   - one row per pool (a pool name, the queue it reads, and for an SDK
@@ -18,6 +18,7 @@
 //
 // Pure: no Vue, no '@/' imports, so test/queues-workers.test.js holds it.
 import { supervisorGroupPrefix } from '../../composables/supervisorStatus.js'
+import { span } from '../words.js'
 
 export const NAMESPACE = 'queen-supervisor'
 export const QUEUE_MODE = '__QUEUE_MODE__'
@@ -44,30 +45,15 @@ export function hms(ms) {
   const d = new Date(ms)
   return `${two(d.getHours())}:${two(d.getMinutes())}:${two(d.getSeconds())}`
 }
-/** 4 s, 38 min, 2 h 5 min, 3 d 4 h (the console's span). */
-export function span(seconds) {
-  if (seconds == null || !Number.isFinite(seconds)) return '–'
-  const s = Math.max(0, Math.round(seconds))
-  if (s < 60) return `${s} s`
-  const m = Math.round(s / 60)
-  if (m < 60) return `${m} min`
-  if (m < 24 * 60) { const h = Math.floor(m / 60); const mm = m % 60; return mm ? `${h} h ${mm} min` : `${h} h` }
-  const hours = Math.round(s / 3600)
-  const d = Math.floor(hours / 24); const hh = hours % 24
-  return hh ? `${d} d ${hh} h` : `${d} d`
-}
 const DAY = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short' })
 const dayTime = (ms) => `${DAY.format(new Date(ms))} ${hms(ms).slice(0, 5)}`
 const list = (xs) => (xs.length < 2 ? xs.join('') : `${xs.slice(0, -1).join(', ')} and ${xs.at(-1)}`)
-
-/** A long name in pieces after . - _ / : so it wraps at a joint, never mid-word. */
-export const breakable = (text) => String(text ?? '').split(/(?<=[._\-/:])/)
 
 const ENGINES = { php: 'PHP', rust: 'Rust', js: 'JS', go: 'Go', python: 'Python', cpp: 'C++', cli: 'CLI' }
 export const engineName = (e) => (e ? ENGINES[e] || String(e).toUpperCase() : '')
 const MODELS = { 'async-tasks': 'async tasks', goroutines: 'goroutines', threads: 'threads', cooperative: 'cooperative tasks' }
 
-// The old page's labels (supervisorStatus, consumerStatus), in the console's words.
+// The labels of supervisorStatus and consumerStatus, in the console's words.
 const WORDS = {
   'At desired capacity': 'At target',
   'Consumers running': 'At target',
@@ -377,7 +363,7 @@ function poolExtras(row, pool) {
 /** The heartbeat in words: "14:02:09, 4 s before the read". */
 export function heartbeatText(row) {
   if (!row?.updatedAt) return 'not in the report'
-  if (row.age != null && row.age < -5) return `${hms(row.updatedAt)}, ahead of this browser's clock`
+  if (row.age != null && row.age < -5) return `${hms(row.updatedAt)}, ahead of this browser’s clock`
   return `${hms(row.updatedAt)}, ${span(Math.max(0, row.age ?? 0))} before the read`
 }
 
@@ -404,7 +390,7 @@ export function appDetail(group) {
     const st = instanceState(r)
     return {
       id: instanceId(r.slot), slot: r.slot, host: host(r), word: st.word, tone: st.tone, terminal: r.terminal,
-      subId: shortId(r), sub: [engineName(r.engine), heardAgo(r)].filter(Boolean).join(' · '),
+      subId: shortId(r), sub: [engineName(r.engine), heardAgo(r)].filter(Boolean).join(', '),
       workers: r.workers == null ? '–' : `${fmt(r.workers)} / ${fmt(r.desired)}`,
     }
   })
@@ -442,7 +428,7 @@ export function poolDetail(group, id) {
       word: now ? say(pool.label) : st.word, tone: now ? toneOf(pool.severity) : st.tone,
       workers: pool.running == null ? '–' : `${fmt(pool.running)} / ${fmt(pool.desired)}`,
       // Laravel: the queue depth it measured and its draining workers; an SDK consumer: busy handlers and failed calls.
-      subId: shortId(row), sub: [heardAgo(row), ...poolExtras(row, pool)].filter(Boolean).join(' · '),
+      subId: shortId(row), sub: [heardAgo(row), ...poolExtras(row, pool)].filter(Boolean).join(', '),
       terminal: row.terminal, now,
     }
   })
@@ -493,7 +479,7 @@ export function instanceDetail(group, slot) {
       queue: pool.queue, queueName: queueNameOf(row, pool),
       word: now ? say(pool.label) : row.terminal ? 'Stopped' : 'Last reported', tone: now ? toneOf(pool.severity) : '',
       workers: pool.running == null ? '–' : `${fmt(pool.running)} / ${fmt(pool.desired)}`,
-      subId: pool.queue, sub: poolExtras(row, pool).join(' · '),
+      subId: pool.queue, sub: poolExtras(row, pool).join(', '),
       pids: pool.pids || [], failures: pool.failures || 0, retryIn: pool.retryIn,
     }
   })

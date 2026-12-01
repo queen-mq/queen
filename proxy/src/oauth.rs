@@ -1971,13 +1971,14 @@ Sign in through the control plane that operates it, then return here.</p>{link}"
         svg => format!("<span class=\"mark\" role=\"img\" aria-label=\"QueenMQ\">{svg}</span>"),
     };
     format!(
-        "<!doctype html><html lang=\"en\" class=\"soft tone\"><head><meta charset=\"utf-8\">\
+        "<!doctype html><html lang=\"en\" data-theme=\"soft\"><head><meta charset=\"utf-8\">\
 <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+<meta name=\"theme-color\" content=\"#2b2b2b\">\
 <title>Sign in · QueenMQ</title>\
 <link rel=\"icon\" type=\"image/svg+xml\" href=\"{favicon}\">\
 <link rel=\"preconnect\" href=\"https://fonts.googleapis.com\">\
 <link rel=\"preconnect\" href=\"https://fonts.gstatic.com\" crossorigin>\
-<link href=\"https://fonts.googleapis.com/css2?family=Google+Sans:wght@500&amp;family=Inter:wght@100..900&amp;display=swap\" rel=\"stylesheet\">\
+<link href=\"https://fonts.googleapis.com/css2?family=Google+Sans:wght@500&amp;family=Inter:wght@100..900&amp;family=Jost:wght@500&amp;display=swap\" rel=\"stylesheet\">\
 <script>{SIGN_IN_THEME}</script><style>{SIGN_IN_CSS}</style></head><body><main class=\"sign\">\
 <div class=\"brand\">{mark}</div>\
 <div class=\"card\"><div class=\"card-header\"><h1>Welcome to QueenMQ</h1><p>Sign in to your account to continue.</p></div>\
@@ -1986,23 +1987,24 @@ Sign in through the control plane that operates it, then return here.</p>{link}"
     )
 }
 
-/// The console's look, resolved the way `app/src/console/useLook.js` resolves
-/// it, before the first paint. The theme (dark, soft, light or the system's)
-/// and the areas (tone or lines) the console's theme chip saved in this browser
-/// win; with nothing saved it is the console's first-visit look, soft with tone
-/// areas, or light when the old design's `queen-theme` asked for light. This
+/// The console's theme, picked the way `app/src/console/useLook.js` picks it,
+/// before the first paint: the one its theme menu saved in this browser (dark,
+/// soft, light or the system's). With none saved it is soft, or light when the
+/// console before 2026-10-31 was told to be light (its `queen-theme`). This
 /// page and the SPA are one origin, so they read the same keys, and signing out
-/// of a light console lands on a light page.
+/// of a light console lands on a light page. A phone's address bar takes the
+/// ground's tone, as the console's does.
 ///
-/// The `<html>` tag already carries `soft tone`, so the page has the console's
-/// default look without JavaScript too; the script only swaps it.
-const SIGN_IN_THEME: &str = "(function(){var l={},t,a='tone';\
+/// The `<html>` tag already says `soft`, so the page has the console's
+/// first-visit theme without JavaScript too; the script only changes it.
+const SIGN_IN_THEME: &str = "(function(){var l={},t;\
 try{l=JSON.parse(localStorage.getItem('queen-console-look')||'{}')||{}}catch(e){}t=l.theme;\
 if(t!=='dark'&&t!=='soft'&&t!=='light'&&t!=='system'){t='soft';\
 try{if(localStorage.getItem('queen-theme')==='light')t='light'}catch(e){}}\
 if(t==='system'){t='dark';try{if(window.matchMedia('(prefers-color-scheme: light)').matches)t='light'}catch(e){}}\
-if(l.areas==='lines')a='lines';var r=document.documentElement;\
-r.className=t+(a==='tone'?' tone':'');r.style.colorScheme=t==='light'?'light':'dark'})();";
+var r=document.documentElement,b=document.querySelector('meta[name=\"theme-color\"]');\
+r.dataset.theme=t;r.style.colorScheme=t==='light'?'light':'dark';\
+if(b)b.setAttribute('content',{dark:'#1f1f1f',soft:'#2b2b2b',light:'#ececec'}[t])})();";
 
 // Progressive enhancement: both sign-in methods work without JavaScript.
 // Reset pending UI on pageshow, including when Back restores the page from BFCache.
@@ -2035,95 +2037,93 @@ var error=document.querySelector('[role=alert]');if(error)error.focus();
 /// The sign-in page's stylesheet. The page is plain server-rendered HTML: it
 /// exists BEFORE the SPA (and, under mandatory auth, before any of its assets
 /// are reachable), so it cannot import the console's stylesheet. It restates
-/// it instead: the console's tokens in its three themes and its tone areas,
-/// and its parts (a field, the white primary button, the outlined button),
-/// with more room for the standalone sign-in card.
+/// it instead: the console's tokens in its three themes, and its parts (a
+/// field, the primary button, the second button, a failure's red ring), with
+/// more room for the standalone sign-in card.
 ///
-/// THE TOKENS ARE A COPY BY NECESSITY, NOT BY CHOICE. `:root`, `html.soft`,
-/// `html.light` and `html.tone` here repeat `.qn`, `.qn.soft`, `.qn.light` and
-/// `.qn.tone` in app/src/console/console.css, value for value;
+/// THE TOKENS ARE A COPY BY NECESSITY, NOT BY CHOICE. The three blocks here
+/// repeat those of app/src/styles/tokens.css, value for value;
 /// `the_sign_in_tokens_are_the_consoles` fails when one of them drifts.
 ///
-/// Colour follows the console's rule: yellow lives in the logo only, the one
-/// action is white on the page, red is a failed sign-in. Google's button keeps
-/// its official light palette and logo in every theme.
+/// The console's two rules hold here too. The frame has a tone and the page has
+/// lines: the ground is the frame's tone (`--side`), and the card is a page on
+/// it, in the page's own colour inside one line. Colour says one thing: yellow
+/// lives in the logo only, the one action is the ink on the page, and red is the
+/// ring beside a failed sign-in, never its words. Google's button keeps its
+/// official light palette and logo in every theme.
 ///
 /// What is this page's own: the buttons run the width of the card, since they
 /// are its one action and its provider choices, not a row at the foot of a
-/// dialog; fields and buttons are 44 px tall, for a finger on a phone; and an
+/// dialog; fields and buttons are 44 px tall, for a finger on a phone; an
 /// autofilled field keeps the field's surface, where a browser would paint its
-/// own blue over the two fields this page has.
+/// own blue over the two fields this page has; and the error, which the script
+/// focuses so that it is read out, draws no focus ring, since no key goes
+/// there. The heading is set in Futura, or Jost where there is none (the
+/// console's own two, but its Jost is out of reach here).
 ///
 /// The brand is the logo the README shows, the box and then the word,
-/// centred over the card.
+/// centred over the card. Its stem is the ground showing through the box, so
+/// `.brand` gives it the ground's tone as its `--bg`.
 const SIGN_IN_CSS: &str = "\
-:root{--bg:#0d0c0b;--bg2:#151413;--bg3:#1e1c1a;--line:#2a2725;--line2:#1c1a18;\
---text:#eeebe6;--text2:#b9b3ab;--text3:#908a82;--red:#f0614f;--redbg:rgba(240,97,79,.13);\
---card:#1c1b1a;--ctl:#262422;--r-ctl:4px;--r-card:6px;color-scheme:dark}\
-html.soft{--bg:#202020;--bg2:#2c2c2c;--bg3:#3a3a3a;--line:#3d3d3d;--line2:#2e2e2e;\
---text:#f3f3f3;--text2:#bdbdbd;--text3:#9e9e9e;--red:#f26a59;--redbg:rgba(242,106,89,.16);\
---card:#2b2b2b;--ctl:#363636}\
-html.light{--bg:#f6f5f3;--bg2:#edebe8;--bg3:#e3e1dd;--line:#dad7d2;--line2:#e8e6e2;\
---text:#1b1a18;--text2:#4b4741;--text3:#6b665f;--red:#c03221;--redbg:rgba(192,50,33,.08);\
---card:#ffffff;--ctl:#ecebe8;color-scheme:light}\
-html.tone{--line:transparent;--line2:transparent;--r-ctl:8px;--r-card:14px}\
+:root{--bg:#181818;--side:#1f1f1f;--rule:#363636;--ink:#ebebeb;--ink2:#ababab;--ink3:#919191;\
+--line:rgba(255,255,255,.07);--ctl2:#2a2a2a;--hover:rgba(255,255,255,.05);--red:#ef6553;--inner:8px;\
+--text:'Inter',ui-sans-serif,system-ui,-apple-system,sans-serif;color-scheme:dark}\
+:root[data-theme='soft']{--bg:#202020;--side:#2b2b2b;--rule:#414141;--ink:#f3f3f3;--ink2:#bdbdbd;--ink3:#a1a1a1;\
+--line:rgba(255,255,255,.08);--ctl2:#363636;--hover:rgba(255,255,255,.06);--red:#f26a59;color-scheme:dark}\
+:root[data-theme='light']{--bg:#ffffff;--side:#ececec;--rule:#d4d4d4;--ink:#1c1c1c;--ink2:#555555;--ink3:#646464;\
+--line:rgba(20,20,20,.075);--ctl2:#f1f1f1;--hover:rgba(20,20,20,.045);--red:#c4381f;color-scheme:light}\
 *{box-sizing:border-box}\
-html{background:var(--bg)}\
+html,body{background:var(--side)}\
 body{margin:0;min-height:100vh;min-height:100dvh;display:flex;align-items:center;justify-content:center;\
-padding:24px;font:13px/1.5 'Inter',ui-sans-serif,system-ui,sans-serif;\
-font-feature-settings:'cv11','ss01','ss03','cv02';-webkit-font-smoothing:antialiased;\
-text-rendering:optimizeLegibility;letter-spacing:-.005em;background:var(--bg);color:var(--text)}\
-::selection{background:var(--bg3)}\
-:focus-visible{outline:2px solid var(--text);outline-offset:2px}\
+padding:24px;font:400 13.5px/1.5 var(--text);font-feature-settings:'cv11' 1;-webkit-font-smoothing:antialiased;\
+text-rendering:optimizeLegibility;color:var(--ink)}\
+::selection{background:var(--rule)}\
+:focus-visible{outline:2px solid var(--ink3);outline-offset:2px}\
 .sign{width:100%;max-width:400px}\
-.brand{display:flex;justify-content:center;margin-bottom:28px}\
-.mark svg{display:block;height:44px;max-width:100%;width:auto}\
-.word{font-size:15px;font-weight:600;line-height:1;letter-spacing:-.015em}\
-.card{border:1px solid var(--line);border-radius:var(--r-card);background:var(--card)}\
-.card-header{padding:28px 28px 0;text-align:center}\
-h1{margin:0;font-size:24px;font-weight:600;letter-spacing:-.035em;line-height:1.25}\
-.card-header p{margin:8px 0 0;color:var(--text2);font-size:13px}\
-.card-body{padding:24px 28px 28px}\
-.card-body,form{display:grid;gap:18px}\
-.field{display:grid;gap:6px}\
+.brand{--bg:var(--side);display:flex;justify-content:center;margin-bottom:28px}\
+.mark svg{display:block;height:40px;max-width:100%;width:auto}\
+h1,.word{margin:0;font:500 18px/1.25 Futura,Jost,'Futura PT',ui-sans-serif,system-ui,sans-serif}\
+.card{background:var(--bg);box-shadow:0 0 0 1px var(--rule)}\
+.card-header{padding:26px 28px 0;text-align:center}\
+.card-header p{margin:6px 0 0;color:var(--ink2)}\
+.card-body{padding:22px 28px 28px}\
+.card-body,form{display:grid;gap:16px}\
+.field{display:grid;gap:7px}\
 .providers{display:grid;gap:8px}\
 .field span,.field label{font-weight:500}\
-input{--field:var(--bg2);width:100%;min-height:44px;padding:10px 12px;border:1px solid var(--line);border-radius:var(--r-ctl);\
-font:inherit;font-size:14px;background:var(--field);color:var(--text);transition:border-color .12s cubic-bezier(.2,.7,.2,1)}\
-html.tone input{--field:var(--ctl)}\
-input:focus{outline:none;border-color:var(--text3)}\
-input:-webkit-autofill{-webkit-text-fill-color:var(--text);caret-color:var(--text);\
-box-shadow:0 0 0 100px var(--field) inset}\
+input{width:100%;min-height:44px;padding:10px 14px;border:0;border-radius:var(--inner);appearance:none;\
+font:inherit;font-size:15px;background:var(--ctl2);color:var(--ink)}\
+input:focus{outline:0;box-shadow:inset 0 0 0 2px var(--ink3)}\
+input:-webkit-autofill{-webkit-text-fill-color:var(--ink);caret-color:var(--ink);\
+box-shadow:0 0 0 100px var(--ctl2) inset}\
+input:-webkit-autofill:focus{box-shadow:inset 0 0 0 2px var(--ink3),0 0 0 100px var(--ctl2) inset}\
 input:autofill{filter:none}\
-input::placeholder{color:var(--text3);opacity:1}\
-.submit,.oauth{display:flex;align-items:center;justify-content:center;gap:10px;width:100%;min-height:44px;padding:10px 12px;\
-border:1px solid var(--line);border-radius:var(--r-ctl);font:inherit;font-size:14px;font-weight:500;text-decoration:none;\
-cursor:pointer;color:var(--text);background:transparent;transition:.12s cubic-bezier(.2,.7,.2,1)}\
-html.tone .oauth{background:var(--ctl)}\
-.oauth:hover,html.tone .oauth:hover{background:var(--bg3)}\
-.oauth-google,html.tone .oauth-google{background:#fff;border-color:#747775;color:#1f1f1f;\
-font-family:'Google Sans',ui-sans-serif,system-ui,sans-serif;letter-spacing:.25px}\
+input::placeholder{color:var(--ink3);opacity:1}\
+.submit,.oauth{display:flex;align-items:center;justify-content:center;gap:10px;width:100%;min-height:44px;\
+padding:10px 14px;border:0;border-radius:var(--inner);font:inherit;font-weight:500;text-decoration:none;\
+cursor:pointer;background:var(--ctl2);color:var(--ink)}\
+.submit{margin-top:4px;background:var(--ink);color:var(--bg)}\
+.submit:hover,.oauth:hover{filter:brightness(1.08)}\
+:root[data-theme='light'] .submit:hover,:root[data-theme='light'] .oauth:hover,.oauth-google:hover{filter:brightness(.97)}\
+.oauth-google{background:#fff;color:#1f1f1f;box-shadow:inset 0 0 0 1px #747775;\
+font-family:'Google Sans',var(--text);letter-spacing:.25px}\
 .oauth-google img{object-fit:contain;flex-shrink:0}\
-.oauth-google:hover,html.tone .oauth-google:hover{background:#f2f2f2;border-color:#747775}\
-.submit{margin-top:2px;border-color:var(--text);background:var(--text);color:var(--bg)}\
-.submit:hover{border-color:var(--text2);background:var(--text2)}\
-.submit:disabled,.oauth[aria-disabled=true]{opacity:.65;cursor:wait}\
+.submit:disabled,.oauth[aria-disabled=true]{opacity:.65;cursor:wait;filter:none}\
 .password-field{position:relative;display:flex;align-items:center}\
-.password-field:has(.password-toggle:not([hidden])) input{padding-right:64px}\
-.password-toggle{position:absolute;right:4px;min-height:36px;padding:6px 10px;border:0;border-radius:var(--r-ctl);\
-font:inherit;font-size:12px;font-weight:500;background:transparent;color:var(--text2);cursor:pointer}\
-.password-toggle:hover{color:var(--text);background:var(--bg3)}\
+.password-field:has(.password-toggle:not([hidden])) input{padding-right:68px}\
+.password-toggle{position:absolute;right:4px;min-height:36px;padding:6px 10px;border:0;border-radius:6px;\
+font:inherit;font-size:12px;font-weight:500;background:transparent;color:var(--ink2);cursor:pointer}\
+.password-toggle:hover{color:var(--ink);background:var(--hover)}\
 [hidden]{display:none!important}\
-.sep{display:flex;align-items:center;gap:10px;color:var(--text3);font-size:12px;line-height:1}\
+.sep{display:flex;align-items:center;gap:10px;color:var(--ink3);font-size:12px;line-height:1}\
 .sep:before,.sep:after{content:'';flex:1;height:1px;background:var(--line)}\
-html.tone .sep:before,html.tone .sep:after{background:var(--bg3)}\
-.err{padding:12px 14px;border-radius:var(--r-ctl);background:var(--redbg);\
-color:var(--red);font-size:12.5px;line-height:1.45}\
-.note{margin:0;color:var(--text2)}\
-.help{margin:20px 0 0;text-align:center;color:var(--text3);font-size:12px}\
-.sign-in-status{margin:0;text-align:center;color:var(--text2);font-size:12px}\
-@media(max-width:480px){body{padding:24px 16px}.card-header{padding:24px 20px 0}.card-body{padding:22px 20px 24px}input{font-size:16px}}\
-@media(prefers-reduced-motion:reduce){input,.submit,.oauth{transition:none}}";
+.err{display:flex;gap:9px;padding:11px 14px;border-radius:var(--inner);background:var(--ctl2);line-height:1.45}\
+.err:before{content:'';flex:none;width:11px;height:11px;margin-top:4px;border:2.6px solid var(--red);border-radius:50%}\
+.err:focus{outline:0}\
+.note{margin:0;color:var(--ink2)}\
+.help{margin:20px 0 0;text-align:center;color:var(--ink3);font-size:12px}\
+.sign-in-status{margin:0;text-align:center;color:var(--ink2);font-size:12px}\
+@media(max-width:480px){body{padding:24px 16px}.card-header{padding:24px 20px 0}.card-body{padding:20px 20px 24px}input{font-size:16px}}";
 
 /// The brand: the README's logo, the box and the word "queenmq", as SVG
 /// markup (`app/public/queen-wordmark.svg`, written by
@@ -2135,9 +2135,9 @@ color:var(--red);font-size:12.5px;line-height:1.45}\
 /// deliberately absolute — not one byte without a live session — so a plain
 /// `<img src="/queen-wordmark.svg">` here would 302 back to this very page. And
 /// its box and letters are `currentColor` and the sunflower's stem is filled
-/// with this page's `--bg`: inline, the box is dark with the page showing
-/// through it on a light page and light on a dark one, so one file serves
-/// every look.
+/// with `--bg`, which the page sets to the ground it stands on: inline, the box
+/// is dark with the ground showing through it on a light page and light on a
+/// dark one, so one file serves every theme.
 ///
 /// Empty when the webapp is not built. The page then spells the name in plain
 /// type rather than showing nothing; `the_login_brand_is_embedded` fails the
@@ -3127,7 +3127,12 @@ mod tests {
         );
         assert!(
             wordmark.contains("var(--bg,") && SIGN_IN_CSS.contains(":root{--bg:"),
-            "the stem is filled with the ground this page declares"
+            "the stem is filled with a colour this page declares"
+        );
+        assert!(
+            SIGN_IN_CSS.contains("html,body{background:var(--side)}")
+                && SIGN_IN_CSS.contains(".brand{--bg:var(--side);"),
+            "and where the logo stands, that colour is the ground"
         );
         assert!(
             !wordmark.contains("<script"),
@@ -3193,14 +3198,20 @@ mod tests {
         // stylesheet, and a copy nothing checks goes stale: this page kept the
         // old design's warm greys and yellow button for weeks after the console
         // replaced that design. Every token the page declares must carry the
-        // value app/src/console/console.css gives it, in every theme and in
-        // the tone areas.
-        let console = include_str!("../../app/src/console/console.css");
+        // value app/src/styles/tokens.css gives it, in every theme.
+        let console = include_str!("../../app/src/styles/tokens.css");
         let blocks = [
-            (":root{", ".qn {", 14),
-            ("html.soft{", ".qn.soft {", 12),
-            ("html.light{", ".qn.light {", 12),
-            ("html.tone{", ".qn.tone {", 4),
+            (":root{", ":root {", 12),
+            (
+                ":root[data-theme='soft']{",
+                ":root[data-theme='soft'] {",
+                10,
+            ),
+            (
+                ":root[data-theme='light']{",
+                ":root[data-theme='light'] {",
+                10,
+            ),
         ];
         for (page_block, console_block, at_least) in blocks {
             let (page, console) = (
@@ -3224,23 +3235,32 @@ mod tests {
         let colours = |block| {
             tokens(SIGN_IN_CSS, block)
                 .into_keys()
-                .filter(|name| !name.starts_with("--r-"))
+                .filter(|name| name != "--inner" && name != "--text")
                 .collect::<Vec<_>>()
         };
-        for theme in ["html.soft{", "html.light{"] {
+        for theme in [":root[data-theme='soft']{", ":root[data-theme='light']{"] {
             assert_eq!(
                 colours(theme),
                 colours(":root{"),
                 "`{theme}` sets every colour"
             );
         }
+        // A name nothing declares draws nothing at all, with no error anywhere.
+        let declared = tokens(SIGN_IN_CSS, ":root{");
+        for used in SIGN_IN_CSS.split("var(").skip(1) {
+            let name = &used[..used.find([')', ',']).expect("var() closes")];
+            assert!(
+                declared.contains_key(name),
+                "{name} is used and not declared"
+            );
+        }
     }
 
     #[test]
     fn the_sign_in_page_takes_the_consoles_look() {
-        // Same keys, same themes and the same first-visit look as
-        // app/src/console/useLook.js: a different key here would be a page
-        // that ignores the console's theme chip.
+        // Same keys, same themes, the same first-visit theme and the same
+        // address bars as app/src/console/useLook.js: a different key here
+        // would be a page that ignores the console's theme menu.
         let look = include_str!("../../app/src/console/useLook.js");
         for (console_part, page_part) in [
             (
@@ -3252,17 +3272,25 @@ mod tests {
                 "t!=='dark'&&t!=='soft'&&t!=='light'&&t!=='system'",
             ),
             (
-                "(themePreference.value === 'light' ? 'light' : 'soft')",
+                "(before === 'light' ? 'light' : 'soft')",
                 "t='soft';try{if(localStorage.getItem('queen-theme')==='light')t='light'}",
             ),
             (
-                "(prefers-color-scheme: light)",
-                "(prefers-color-scheme: light)",
+                "pick === 'system' ? (systemLight ? 'light' : 'dark') : pick",
+                "if(t==='system'){t='dark';try{if(window.matchMedia(",
             ),
-            ("saved.areas === 'lines' ? 'lines' : 'tone'", "a='tone'"),
             (
-                "saved.areas === 'lines' ? 'lines' : 'tone'",
-                "if(l.areas==='lines')a='lines'",
+                "(prefers-color-scheme: light)",
+                "(prefers-color-scheme: light)').matches)t='light'",
+            ),
+            ("root.dataset.theme = t", "r.dataset.theme=t"),
+            (
+                "root.style.colorScheme = t === 'light' ? 'light' : 'dark'",
+                "r.style.colorScheme=t==='light'?'light':'dark'",
+            ),
+            (
+                "const BAR = { dark: '#1f1f1f', soft: '#2b2b2b', light: '#ececec' }",
+                "{dark:'#1f1f1f',soft:'#2b2b2b',light:'#ececec'}[t]",
             ),
         ] {
             assert!(
@@ -3274,10 +3302,27 @@ mod tests {
                 "and this page with {page_part}"
             );
         }
+        // The bar is the ground's own tone, in each theme.
+        for (block, bar) in [
+            (":root{", "#1f1f1f"),
+            (":root[data-theme='soft']{", "#2b2b2b"),
+            (":root[data-theme='light']{", "#ececec"),
+        ] {
+            assert_eq!(
+                tokens(SIGN_IN_CSS, block).get("--side").map(String::as_str),
+                Some(bar),
+                "the address bar of `{block}` is its ground"
+            );
+        }
         let html = login_html(SignIn::Here, &[], None, "/", None);
         assert!(
-            html.contains("<html lang=\"en\" class=\"soft tone\">"),
-            "without JavaScript the page has the console's first-visit look"
+            html.contains("<html lang=\"en\" data-theme=\"soft\">")
+                && html.contains("<meta name=\"theme-color\" content=\"#2b2b2b\">"),
+            "without JavaScript the page has the console's first-visit theme"
+        );
+        assert!(
+            html.find("name=\"theme-color\"").unwrap() < html.find("<script>").unwrap(),
+            "the script finds the address bar's colour already on the page"
         );
         assert!(html.contains(SIGN_IN_THEME), "the script is on the page");
         assert!(

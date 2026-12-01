@@ -48,7 +48,7 @@
 // an issue of their own only when no queue's own acks explain them.
 //
 // Pure: no Vue, no '@/' imports, so test/attention.test.js pins it directly.
-import { formatSpan } from './settingsDoc.js'
+import { span } from '../console/words.js'
 import { ackFailureSeverity, consumerGroupSeverity, groupActivity } from './useSeverity.js'
 
 const RANK = { bad: 2, warn: 1 }
@@ -98,7 +98,7 @@ export function groupPresence(g, linesFor) {
   const activity = groupActivity(g, linesOf(linesFor, g?.queueName))
   if (activity === null || activity === 'live') return ''
   const away = num(g.inactiveSeconds)
-  if (away !== null) return `last seen ${formatSpan(away)} ago`
+  if (away !== null) return `last seen ${span(away)} ago`
   // Alive, with members that no longer subscribe to this queue; else a facade
   // that reports no presence at all (an older broker, or presence turned off).
   return g.state === 'Empty' && num(g.liveMembers) === 0 && !g.lastSeenAt
@@ -207,16 +207,4 @@ export function byLagInactiveLast(groups = [], linesFor) {
     }))
     .sort((a, b) => (a.gone - b.gone) || (b.lag - a.lag) || (a.i - b.i))
     .map((x) => x.g)
-}
-
-/** Worst severity and how many: { sev: 'bad'|'warn'|null, count }. */
-export function summarize(sevs = []) {
-  let sev = null
-  let count = 0
-  for (const s of sevs) {
-    if (s !== 'bad' && s !== 'warn') continue
-    count += 1
-    if ((RANK[s] || 0) > (RANK[sev] || 0)) sev = s
-  }
-  return { sev, count }
 }

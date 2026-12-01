@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { STATUS_FORMAT, decodeSupervisorSlot, readSupervisorPage, supervisorObservation, supervisorObservations, supervisorPart, supervisorGroupPrefix, validSupervisorGroup } from '../src/composables/supervisorStatus.js'
-import { supervisorGroups, filterSupervisorGroups } from '../src/composables/supervisorGroups.js'
+import { supervisorGroups } from '../src/composables/supervisorGroups.js'
 
 const NOW = 1_800_000_000
 const ID = 'a'.repeat(32)
@@ -82,20 +82,6 @@ test('partial reads and failed refreshes cannot produce green complete totals', 
   assert.equal(failed.detail, 'Current state unconfirmed')
 })
 
-test('filters retain all replicas and their problems when a healthy host or engine matches', () => {
-  const healthy = replica(observeConsumer(consumer()), 'a')
-  const overdue = replica(observe({ updated_at_epoch: NOW - 31 }), 'b')
-  const groups = supervisorGroups([healthy, overdue, replica(observe(), 'c', 'other-production')])
-  for (const options of [{ search: 'worker-a' }, { filter: 'engine:go' }, { filter: 'attention' }, { filter: 'stale' }]) {
-    const filtered = filterSupervisorGroups(groups, options)
-    assert.equal(filtered.length, 1)
-    assert.equal(filtered[0].count, 2)
-    assert.equal(filtered[0].tone, 'warn')
-  }
-  assert.equal(filterSupervisorGroups(groups, { group: 'other-production' })[0].count, 1)
-  assert.equal(filterSupervisorGroups(groups, { search: 'no-match' }).length, 0)
-})
-
 test('different deployment groups remain separate even with the same host and queues', () => {
   const groups = supervisorGroups([observe(), { ...observe(), group: 'orders-staging' }])
   assert.equal(groups.length, 2)
@@ -131,38 +117,6 @@ test('completed instances stay inspectable without invalidating their replacemen
   assert.equal(mixed.counts.idle, 1)
 })
 
-test('a replaced pod final report stays stopped after its heartbeat and publication expire', () => {
-  const replacement = replica(observe({ engine: 'rust' }), 'new')
-  for (const engine of ['php', 'rust']) for (const expired of [false, true]) {
-    const publication = wire(document({ engine, state: 'stopped', stopping: true, ready: false,
-      updated_at_epoch: NOW - 300, pool_status: [pool({ running: 0, desired: 0, ready: false })] }))
-    publication.forEach(row => { row.expired = expired })
-    const stopped = replica(supervisorObservation(decode(publication), NOW * 1000), 'old')
-    assert.equal(stopped.fresh, false)
-    assert.equal(stopped.terminal, true)
-    assert.equal(stopped.label, 'Stopped')
-    const [group] = supervisorGroups([stopped, replacement])
-    assert.equal(group.tone, 'good')
-    assert.equal(group.count, 2)
-    assert.equal(group.workers, 4)
-    assert.equal(group.desired, 4)
-    assert.equal(group.poolCount, 1)
-    assert.equal(group.affectedPools, 0)
-    assert.equal(group.oldestAge, 5)
-    assert.deepEqual(group.queues, [{ name: 'orders', running: 4, desired: 4, tone: 'good' }])
-    assert.equal(filterSupervisorGroups([group], { filter: 'attention' }).length, 0)
-    assert.equal(filterSupervisorGroups([group], { filter: 'stale' }).length, 0)
-    assert.equal(filterSupervisorGroups([group], { filter: 'stopped' }).length, 1)
-    assert.equal(filterSupervisorGroups([group], { search: 'worker-old' }).length, 1)
-    const [alone] = supervisorGroups([stopped])
-    assert.equal(alone.tone, 'idle')
-    assert.equal(alone.label, 'Stopped')
-    assert.equal(alone.workers, null)
-    assert.equal(alone.reportingCount, 0)
-    assert.equal(alone.queues[0].tone, 'idle')
-  }
-})
-
 test('stopped SDK consumers remain final across heartbeat and KV expiry', () => {
   for (const expired of [false, true]) {
     const publication = wire(consumer({ state: 'stopped', updated_at_epoch: NOW - 300, started_at_epoch: NOW - 600,
@@ -177,31 +131,6 @@ test('stopped SDK consumers remain final across heartbeat and KV expiry', () => 
     assert.equal(group.busy, 1)
     assert.equal(group.handlerFailures, 2)
     assert.equal(group.poolCount, 1)
-  }
-})
-
-test('an overdue or expired running pod remains uncertain while fresh capacity is reported', () => {
-  for (const expired of [false, true]) {
-    const publication = wire(document({ updated_at_epoch: NOW - 300 }))
-    publication.forEach(row => { row.expired = expired })
-    const old = replica(supervisorObservation(decode(publication), NOW * 1000), 'old')
-    const [group] = supervisorGroups([old, replica(observe(), 'new')])
-    assert.equal(old.terminal, false)
-    assert.equal(old.label, expired ? 'Publication expired' : 'Heartbeat overdue')
-    assert.equal(group.tone, 'warn')
-    assert.equal(group.workers, 4)
-    assert.equal(group.desired, 4)
-    assert.equal(group.reportingCount, 1)
-    assert.equal(group.stoppedCount, 0)
-    assert.equal(group.poolCount, 1)
-    assert.deepEqual(group.queues, [{ name: 'orders', running: 4, desired: 4, tone: 'warn' }])
-    assert.equal(filterSupervisorGroups([group], { filter: 'stale' }).length, 1)
-    const [alone] = supervisorGroups([old])
-    assert.equal(alone.tone, 'warn')
-    assert.equal(alone.workers, null)
-    assert.equal(alone.desired, null)
-    assert.equal(alone.poolCount, null)
-    assert.equal(alone.queues[0].running, null)
   }
 })
 

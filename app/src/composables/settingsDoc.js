@@ -85,17 +85,6 @@ export const QUEUE_FLAGS = Object.freeze([
   },
 ])
 
-/** `[{ name, lines }]`: lines under the heading each one names, in the catalogue's order. */
-export function lineGroups(lines) {
-  const out = []
-  for (const meta of lines) {
-    const last = out[out.length - 1]
-    if (last?.name === meta.group) last.lines.push(meta)
-    else out.push({ name: meta.group, lines: [meta] })
-  }
-  return out
-}
-
 const SECONDS_MAX = 31_536_000 // a year
 
 const plain = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {})
@@ -144,91 +133,6 @@ export function readSettings(raw) {
 export function resolveLines(base, settings, queue) {
   const own = queue === undefined || queue === null ? null : settings?.queues?.get(queue)
   return { ...base, ...(settings?.defaults || {}), ...(own || {}) }
-}
-
-/** '90 s' or '5%': a line as a sentence names it. */
-export function formatLine(meta, value) {
-  if (meta.unit === 's') return `${value} s`
-  return `${Number((value * 100).toFixed(4))}%`
-}
-
-/** Seconds as a person says them: '45s', '10m', '1h 30m', '2d'. */
-export function formatSpan(seconds) {
-  const s = Math.round(Number(seconds))
-  if (!Number.isFinite(s) || s < 0) return '—'
-  if (s < 60) return `${s}s`
-  const [big, small, unit, sub] = s < 3600 ? [60, 1, 'm', 's'] : s < 86400 ? [3600, 60, 'h', 'm'] : [86400, 3600, 'd', 'h']
-  const rest = Math.floor((s % big) / small)
-  return rest ? `${Math.floor(s / big)}${unit} ${rest}${sub}` : `${Math.floor(s / big)}${unit}`
-}
-
-/**
- * One queue's own settings as short phrases, for a list:
- * ['Consumer lag 10m / 30m', 'Inactive after 1h', 'Backlog 5m / —', 'no reader expected'].
- * A pair is named by its heading, attention first; '—' is the side left to the
- * tenant. A line that is no one's pair is named by its own label.
- */
-export function summarizeQueue(own) {
-  const set = plain(own)
-  const said = (meta) => (set[meta.key] === undefined ? '—'
-    : meta.unit === 's' ? formatSpan(set[meta.key]) : formatLine(meta, set[meta.key]))
-  const paired = new Set(QUEUE_LINES.flatMap((m) => (m.below ? [m.key, m.below] : [])))
-  const out = []
-  for (const group of lineGroups(QUEUE_LINES)) {
-    const pair = group.lines.filter((m) => paired.has(m.key))
-    if (pair.some((m) => set[m.key] !== undefined)) out.push(`${group.name} ${pair.map(said).join(' / ')}`)
-    for (const meta of group.lines) {
-      if (!paired.has(meta.key) && set[meta.key] !== undefined) out.push(`${meta.label} ${said(meta)}`)
-    }
-  }
-  for (const flag of QUEUE_FLAGS) if (set[flag.key] === true) out.push(flag.said)
-  return out
-}
-
-/** A line as the text of its input: seconds as they are, a share as a percentage. */
-export function toInput(meta, value) {
-  if (value === undefined || value === null) return ''
-  return meta.unit === 's' ? String(value) : String(Number((value * 100).toFixed(4)))
-}
-
-/** The text of an input as a line: null for a blank field, NaN for text that is not a number. */
-export function fromInput(meta, text) {
-  const s = typeof text === 'string' ? text.trim() : text === null || text === undefined ? '' : String(text)
-  if (s === '') return null
-  if (meta.unit === 's') return /^\d+$/.test(s) ? Number(s) : NaN
-  return /^\d+(\.\d+)?$/.test(s) ? Number(s) / 100 : NaN
-}
-
-/**
- * `{key: message}` for `lines` (`{key: number|null}`, null = not set) laid
- * over `base`, the table they will sit on: the built-in one for `defaults`,
- * built-in plus defaults for a queue.
- */
-export function validateLines(base, lines, { perQueue = false } = {}) {
-  const errors = {}
-  const merged = { ...base }
-  const set = plain(lines)
-  for (const meta of perQueue ? QUEUE_LINES : LINES) {
-    const v = set[meta.key]
-    if (v === undefined || v === null) continue
-    if (lineValue(meta, v) === null) {
-      errors[meta.key] = meta.unit === 's'
-        ? 'A whole number of seconds, 1 or more.'
-        : 'A percentage above 0, up to 100.'
-      continue
-    }
-    merged[meta.key] = v
-  }
-  for (const meta of perQueue ? QUEUE_LINES : LINES) {
-    if (!meta.below || errors[meta.key] || errors[meta.below]) continue
-    if (merged[meta.key] < merged[meta.below]) continue
-    const upper = LINE_META[meta.below]
-    // Said on the field that was typed in; on the lower one when both were.
-    const at = set[meta.key] !== undefined && set[meta.key] !== null ? meta.key : meta.below
-    errors[at] = `“${meta.label}” (${formatLine(meta, merged[meta.key])}) has to be lower than ` +
-      `“${upper.label}” (${formatLine(upper, merged[meta.below])}).`
-  }
-  return errors
 }
 
 // Writing. Both take the value AS STORED and give back the value to store, and

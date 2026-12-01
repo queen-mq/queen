@@ -36,7 +36,7 @@
 // for one queue, from the Settings page (composables/settingsDoc.js lists
 // which); the functions below judge by the lines in force, see `current`.
 //
-// Pure functions, no imports: the views consume them and `app/test` exercises
+// Pure functions, no imports: the views consume them and `test/` exercises
 // them without a DOM, exactly as useConflation / useWorkload already do.
 
 /** Tone vocabulary. '' = no verdict, so the value keeps its default ink. */
@@ -135,7 +135,7 @@ export const THRESHOLDS = Object.freeze({
   // storage_full, and service resumes only below MAP_LOW_PCT.
   storeMapWarnPct: 80,          // MAP_LOW_PCT
   storeMapBadPct: 85,           // MAP_HIGH_PCT
-  // --- The machine under a node (the Overview's broker strip) -------------
+  // --- The machine under a node -------------------------------------------
   // Shares, so proportional by construction. CPU is the process's share of
   // the CPUs it may use (its cgroup quota or affinity): at 90% a burst has
   // nowhere to go, which is saturation, not failure, so never red. Memory is
@@ -150,7 +150,7 @@ export const THRESHOLDS = Object.freeze({
 // saved lines over it: stores/settingsStore.js hands in a reader of its own
 // table, and every function below asks it on each call, so a verdict computed
 // inside a Vue computed follows a saved change by itself. Nothing is installed
-// under `app/test`, where the lines are the built-in ones.
+// under `test/`, where the lines are the built-in ones.
 let current = () => THRESHOLDS
 
 /** Install (or, with nothing, remove) the reader of the lines in force. */
@@ -168,13 +168,6 @@ const n = (v) => {
   const x = Number(v)
   return Number.isFinite(x) ? x : null
 }
-
-/**
- * Strip a non-alarming tone. A `.num` class of 'ok' or 'mute' would repaint a
- * healthy figure; on the metric rows and counts strips the healthy state is
- * simply default ink, so those tones collapse to ''.
- */
-export const numTone = (sev) => (sev === SEV_WARN || sev === SEV_BAD ? sev : SEV_NONE)
 
 /**
  * Ack failures as a share of the acks attempted in the same window.
@@ -211,25 +204,6 @@ export function ackFailureSeverity({ failed, succeeded = null, attempts = null }
 }
 
 /**
- * Dead letters ADDED in the window. Never red: a dead letter is a message the
- * system has already given up on and parked somewhere safe, which is a state
- * to work through, not an outage. Depth alone returns ''.
- *
- * @param {object} o
- * @param {number|null} o.added    new dead letters in the window (null = unknown)
- * @param {number|null} [o.attempts] ack attempts in the window, as denominator
- * @returns {''|'warn'}
- */
-export function dlqGrowthSeverity({ added, attempts = null } = {}) {
-  const T = current()
-  const a = n(added)
-  if (a === null || a < T.dlqGrowthFloor) return SEV_NONE
-  const total = n(attempts)
-  if (total === null || total <= 0) return a >= T.dlqGrowthAbs ? SEV_WARN : SEV_NONE
-  return a / total >= T.dlqGrowthRate ? SEV_WARN : SEV_NONE
-}
-
-/**
  * Backlog expressed as seconds of work at the observed drain rate.
  *
  * @param {object} o
@@ -250,89 +224,6 @@ export function backlogSeverity({ pending, drainPerSec } = {}, lines) {
   if (seconds >= T.backlogBadSeconds) return SEV_BAD
   if (seconds >= T.backlogWarnSeconds) return SEV_WARN
   return SEV_NONE
-}
-
-/**
- * Cumulative (pushed − acked) across the window, judged as a share of what was
- * pushed. Negative = the tenant is catching up, which is a positive state and
- * keeps its green.
- *
- * @param {object} o
- * @param {number|null} o.delta   pushed − acked
- * @param {number|null} o.pushed  pushed in the same window (the denominator)
- * @returns {''|'ok'|'warn'|'bad'}
- */
-export function pendingDriftSeverity({ delta, pushed } = {}) {
-  const T = current()
-  const d = n(delta)
-  if (d === null) return SEV_NONE
-  if (Math.abs(d) < T.driftFloor) return SEV_NONE
-  if (d < 0) return SEV_OK
-  const p = n(pushed)
-  if (p === null || p <= 0) return SEV_NONE
-  const share = d / p
-  if (share >= T.driftBadShare) return SEV_BAD
-  if (share >= T.driftWarnShare) return SEV_WARN
-  return SEV_NONE
-}
-
-/**
- * Age of the oldest un-consumed message, in seconds. A duration is already
- * proportional — "five minutes late" means the same thing at 14 msg/s and at
- * 140 000 — so it is judged against two lines and nothing else. `lines` is
- * the table of the queue the age belongs to (a queue may have its own two);
- * without it, the tenant's.
- *
- * @returns {'mute'|'ok'|'warn'|'bad'}
- */
-export function timeLagSeverity(seconds, lines) {
-  const T = linesOr(lines)
-  const s = n(seconds)
-  if (s === null || s <= 0) return SEV_MUTE
-  if (s < T.lagWarnSeconds) return SEV_OK
-  if (s < T.lagBadSeconds) return SEV_WARN
-  return SEV_BAD
-}
-
-/** The same measure in milliseconds, as the queue grids report it. */
-export function lagMsSeverity(ms) {
-  const T = current()
-  const v = n(ms)
-  if (v === null || v <= 0) return SEV_MUTE
-  if (v < T.lagMsFresh) return SEV_OK
-  if (v < T.lagMsWarn) return SEV_MUTE
-  if (v < T.lagMsBad) return SEV_WARN
-  return SEV_BAD
-}
-
-/** Node's event loop lag on a broker worker. Degradation of the host itself. */
-export function eventLoopSeverity(ms) {
-  const T = current()
-  const v = n(ms)
-  if (v === null || v <= 0) return SEV_NONE
-  if (v >= T.eventLoopBadMs) return SEV_BAD
-  if (v >= T.eventLoopWarnMs) return SEV_WARN
-  return SEV_NONE
-}
-
-/**
- * Is the queue keeping up? pop ÷ push, with a floor under the push rate: at
- * 0.2 msgs/s a single bucket boundary swings the ratio from 2.0 to 0.5 and
- * the colour would be reporting arithmetic, not health.
- *
- * @returns {'mute'|'ok'|'warn'|'bad'}
- */
-export function keepUpSeverity({ pop, push } = {}) {
-  const T = current()
-  const o = n(pop) || 0
-  const i = n(push) || 0
-  if (i < T.keepUpMinRate && o < T.keepUpMinRate) return SEV_MUTE
-  if (i <= 0) return o > 0 ? SEV_OK : SEV_MUTE
-  const ratio = o / i
-  if (ratio >= T.keepUpOk) return SEV_OK
-  if (ratio >= T.keepUpFine) return SEV_MUTE
-  if (ratio >= T.keepUpWarn) return SEV_WARN
-  return SEV_BAD
 }
 
 /**
@@ -505,21 +396,4 @@ export function quorumSeverity({ up, voters } = {}) {
   if (u < Math.floor(v / 2) + 1) return SEV_BAD
   if (u < v) return SEV_WARN
   return SEV_NONE
-}
-
-/**
- * Partitions of a group that are behind, as a share of the partitions it holds.
- * A count on its own says nothing: 3 of 512 is noise, 3 of 4 is a stall.
- *
- * @returns {'mute'|'warn'|'bad'}
- */
-export function laggingPartitionsSeverity({ behind, total } = {}) {
-  const b = n(behind)
-  if (b === null || b <= 0) return SEV_MUTE
-  const all = n(total)
-  if (all === null || all <= 0) return SEV_MUTE
-  const share = b / all
-  if (share >= 0.75) return SEV_BAD
-  if (share >= 0.25) return SEV_WARN
-  return SEV_MUTE
 }

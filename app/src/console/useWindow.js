@@ -1,8 +1,8 @@
-// The time window of the new console. Live is the last hour, moving; a
+// The time window of the console. Live is the last hour, moving; a
 // preset (15 min, 6 h, 24 h, 7 days) moves too; a from-to, or a zoom made
 // by dragging across a chart, stays put until "Back to live". The address
-// carries it the way the old pages do (?range=6h, or ?from=ISO&to=ISO), so a
-// link opens the same window on either.
+// carries it (?range=6h, or ?from=ISO&to=ISO), so a link opens the same
+// window, and links to the first console still do.
 import { computed, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
@@ -16,7 +16,7 @@ export const PRESETS = [
 const BY_ID = Object.fromEntries(PRESETS.map((p) => [p.id, p]))
 const MIN = 60_000
 
-// One clock for the band's live time and every "N min ago".
+// One clock for the live time and every "N min ago".
 export const nowMs = ref(Date.now())
 let started = false
 function startClock() {
@@ -27,7 +27,6 @@ function startClock() {
 
 const two = (n) => String(n).padStart(2, '0')
 const DAY = new Intl.DateTimeFormat(undefined, { weekday: 'short', day: 'numeric' })
-const LONG = new Intl.DateTimeFormat(undefined, { weekday: 'long', day: 'numeric', month: 'long' })
 
 export function clock(ms, seconds = false) {
   const d = new Date(ms)
@@ -35,9 +34,6 @@ export function clock(ms, seconds = false) {
 }
 export function stamp(ms, withDay = false) {
   return withDay ? DAY.format(new Date(ms)) + ' ' + clock(ms) : clock(ms)
-}
-export function longDate(ms) {
-  return LONG.format(new Date(ms))
 }
 export function timeZone() {
   try { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'local time' } catch { return 'local time' }

@@ -304,6 +304,11 @@ jobs:
         run: |
           npm ci --no-audit --no-fund
           npm test
+      # The proxy's own console, and the time ranges it takes from shared/.
+      # Plain modules: nothing to install.
+      - name: proxy console tests
+        working-directory: proxy/console
+        run: npm test
       - name: build the console the proxy embeds
         working-directory: app
         run: npm run build

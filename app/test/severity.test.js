@@ -12,28 +12,9 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
 import {
-  THRESHOLDS,
-  ackFailureSeverity,
-  backlogSeverity,
-  consumerGroupSeverity,
-  cpuShareSeverity,
-  diskSeverity,
-  dlqGrowthSeverity,
-  eventLoopSeverity,
-  groupActivity,
-  keepUpSeverity,
-  lagMsSeverity,
-  laggingPartitionsSeverity,
-  lossSeverity,
-  memoryShareSeverity,
-  numTone,
-  pendingDriftSeverity,
-  quorumSeverity,
-  raftHeartbeatSeverity,
-  raftLagSeverity,
-  setLinesReader,
-  storeMapSeverity,
-  timeLagSeverity,
+  THRESHOLDS, ackFailureSeverity, backlogSeverity, consumerGroupSeverity, cpuShareSeverity,
+  diskSeverity, groupActivity, lossSeverity, memoryShareSeverity, quorumSeverity, raftHeartbeatSeverity,
+  raftLagSeverity, setLinesReader, storeMapSeverity,
 } from '../src/composables/useSeverity.js'
 
 // ---------------------------------------------------------------------------
@@ -89,30 +70,6 @@ test('ack severity is total for missing and malformed inputs', () => {
 })
 
 // ---------------------------------------------------------------------------
-// Dead letters
-// ---------------------------------------------------------------------------
-
-test('a dead-letter queue that merely exists is neutral', () => {
-  // Depth is not growth: nobody purges a DLQ, so `> 0` never goes out again.
-  assert.equal(dlqGrowthSeverity({ added: 0, attempts: 50_000 }), '')
-  assert.equal(dlqGrowthSeverity({ added: null, attempts: 50_000 }), '')
-  assert.equal(dlqGrowthSeverity({}), '')
-})
-
-test('a dead-letter queue that grew notably in the window is attention', () => {
-  assert.equal(dlqGrowthSeverity({ added: 900, attempts: 50_000 }), 'warn')
-  assert.equal(dlqGrowthSeverity({ added: 90, attempts: 50_000 }), '')     // 0.18%
-  assert.equal(dlqGrowthSeverity({ added: 5, attempts: 100 }), '')         // under the floor
-  assert.equal(dlqGrowthSeverity({ added: 500 }), 'warn')                  // no denominator
-  assert.equal(dlqGrowthSeverity({ added: 40 }), '')                       // no denominator
-})
-
-test('dead letters never go red', () => {
-  // A dead letter is a message the system has already parked safely.
-  assert.equal(dlqGrowthSeverity({ added: 1e6, attempts: 1e6 }), 'warn')
-})
-
-// ---------------------------------------------------------------------------
 // Backlog and drift — counts turned into verdicts by a rate
 // ---------------------------------------------------------------------------
 
@@ -134,65 +91,9 @@ test('a backlog with no measured drain has no verdict here', () => {
   assert.equal(backlogSeverity(), '')
 })
 
-test('push-vs-ack drift is a share of what arrived', () => {
-  // +1 000 against 500 000 pushed is 0.2%: the window closed mid-flight.
-  assert.equal(pendingDriftSeverity({ delta: 1_000, pushed: 500_000 }), '')
-  assert.equal(pendingDriftSeverity({ delta: 60_000, pushed: 500_000 }), 'warn')  // 12%
-  assert.equal(pendingDriftSeverity({ delta: 300_000, pushed: 500_000 }), 'bad')  // 60%
-  // Catching up is a positive state and keeps its green.
-  assert.equal(pendingDriftSeverity({ delta: -5_000, pushed: 500_000 }), 'ok')
-  // Noise floor, both directions.
-  assert.equal(pendingDriftSeverity({ delta: 40, pushed: 100 }), '')
-  assert.equal(pendingDriftSeverity({ delta: -40, pushed: 100 }), '')
-  assert.equal(pendingDriftSeverity({ delta: null, pushed: 100 }), '')
-})
-
-// ---------------------------------------------------------------------------
-// Measures that are already proportional — kept, because they describe real
-// degradation at any scale
-// ---------------------------------------------------------------------------
-
-test('message age keeps its thresholds: a duration is scale-free', () => {
-  assert.equal(timeLagSeverity(null), 'mute')
-  assert.equal(timeLagSeverity(0), 'mute')
-  assert.equal(timeLagSeverity(5), 'ok')
-  assert.equal(timeLagSeverity(59), 'ok')
-  assert.equal(timeLagSeverity(60), 'warn')
-  assert.equal(timeLagSeverity(299), 'warn')
-  assert.equal(timeLagSeverity(300), 'bad')
-})
-
-test('queue lag in ms ranks fresh / quiet / late / stalled', () => {
-  assert.equal(lagMsSeverity(null), 'mute')
-  assert.equal(lagMsSeverity(400), 'ok')
-  assert.equal(lagMsSeverity(5_000), 'mute')
-  assert.equal(lagMsSeverity(30_000), 'warn')
-  assert.equal(lagMsSeverity(90_000), 'bad')
-})
-
-test('event loop lag is host degradation, and stays', () => {
-  assert.equal(eventLoopSeverity(0), '')
-  assert.equal(eventLoopSeverity(12), '')
-  assert.equal(eventLoopSeverity(50), 'warn')
-  assert.equal(eventLoopSeverity(100), 'bad')
-})
-
 // ---------------------------------------------------------------------------
 // Keeping up, loss, consumer groups
 // ---------------------------------------------------------------------------
-
-test('a queue level to within sampling jitter is not "elevated"', () => {
-  // The old rule called 0.84 elevated. On a level queue that is the bucket
-  // boundary, not the queue.
-  assert.equal(keepUpSeverity({ pop: 84, push: 100 }), 'mute')
-  assert.equal(keepUpSeverity({ pop: 100, push: 100 }), 'ok')
-  assert.equal(keepUpSeverity({ pop: 70, push: 100 }), 'warn')
-  assert.equal(keepUpSeverity({ pop: 20, push: 100 }), 'bad')
-  // Too little traffic to judge at all.
-  assert.equal(keepUpSeverity({ pop: 0.2, push: 0.5 }), 'mute')
-  assert.equal(keepUpSeverity({ pop: 0, push: 0 }), 'mute')
-  assert.equal(keepUpSeverity({ pop: 40, push: 0 }), 'ok')
-})
 
 test('eviction is attention only once it is a real share of what was read', () => {
   assert.equal(lossSeverity({ dropped: 0, delivered: 1_000 }), '')
@@ -216,11 +117,6 @@ test("a group is judged by its queue's lines, not by the broker's fixed 300 s", 
   assert.equal(consumerGroupSeverity({ state: 'Lagging', maxTimeLag: 600 }, slow), 'warn')
   assert.equal(consumerGroupSeverity({ state: 'Lagging', maxTimeLag: 1800 }, slow), 'bad')
   assert.equal(consumerGroupSeverity({ state: 'Dead', maxTimeLag: 9_000 }, slow), 'mute')
-  assert.equal(timeLagSeverity(400, slow), 'ok')
-  assert.equal(timeLagSeverity(600, slow), 'warn')
-  assert.equal(timeLagSeverity(1800, slow), 'bad')
-  // Array.map hands an index where the lines go: it must not be read as lines.
-  assert.deepEqual([30, 90, 400].map(timeLagSeverity), ['ok', 'warn', 'bad'])
 })
 
 test("a queue's own backlog and ack lines are the ones its numbers are judged by", () => {
@@ -238,16 +134,17 @@ test("a queue's own backlog and ack lines are the ones its numbers are judged by
 test('the lines in force are the built-in ones until a reader is installed', () => {
   assert.equal(memoryShareSeverity(0.85), 'warn')
   setLinesReader(() => ({ ...THRESHOLDS, memWarnShare: 0.9, memBadShare: 0.95, lagWarnSeconds: 600 }))
+  const behind = { state: 'Lagging', maxTimeLag: 120 }
   try {
     assert.equal(memoryShareSeverity(0.85), '')
-    assert.equal(timeLagSeverity(120), 'ok')
+    assert.equal(consumerGroupSeverity(behind), 'ok')
     // A queue's own lines still win over the ones in force.
-    assert.equal(timeLagSeverity(120, THRESHOLDS), 'warn')
+    assert.equal(consumerGroupSeverity(behind, THRESHOLDS), 'warn')
   } finally {
     setLinesReader()
   }
   assert.equal(memoryShareSeverity(0.85), 'warn')
-  assert.equal(timeLagSeverity(120), 'warn')
+  assert.equal(consumerGroupSeverity(behind), 'warn')
 })
 
 test('a Kafka group is judged by its presence before its lag, and a native one is not', () => {
@@ -281,14 +178,6 @@ test("a Kafka group's grace is its queue's, then the tenant's", () => {
     setLinesReader()
   }
   assert.equal(groupActivity(k), 'inactive')
-})
-
-test('one partition momentarily behind is what working looks like', () => {
-  assert.equal(laggingPartitionsSeverity({ behind: 1, total: 64 }), 'mute')
-  assert.equal(laggingPartitionsSeverity({ behind: 20, total: 64 }), 'warn')
-  assert.equal(laggingPartitionsSeverity({ behind: 60, total: 64 }), 'bad')
-  assert.equal(laggingPartitionsSeverity({ behind: 3, total: null }), 'mute')
-  assert.equal(laggingPartitionsSeverity({ behind: 0, total: 64 }), 'mute')
 })
 
 // ---------------------------------------------------------------------------
@@ -369,15 +258,6 @@ test('a quorum is broken only below a majority of voters', () => {
 // ---------------------------------------------------------------------------
 // Tone plumbing
 // ---------------------------------------------------------------------------
-
-test('only attention and failure repaint a number', () => {
-  assert.equal(numTone('warn'), 'warn')
-  assert.equal(numTone('bad'), 'bad')
-  assert.equal(numTone('ok'), '')
-  assert.equal(numTone('mute'), '')
-  assert.equal(numTone(''), '')
-  assert.equal(numTone(undefined), '')
-})
 
 test('thresholds are frozen so a call site cannot edit the policy', () => {
   assert.equal(Object.isFrozen(THRESHOLDS), true)

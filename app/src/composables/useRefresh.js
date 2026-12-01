@@ -1,6 +1,6 @@
 import { inject, onMounted, onUnmounted } from 'vue'
 
-// The moment of the last "Refresh now" (the band's button, or R). A read
+// The moment of the last "Refresh now" (the button beside the time, or R). A read
 // made before it is not fresh, whatever its time to live: the stores and the
 // pages' own caches ask `readSinceRefresh(at)` before they skip a read, so
 // the click re-reads everything on screen, not only what is past its TTL.
@@ -10,7 +10,7 @@ export function markRefreshNow(at = Date.now()) { refreshedAt = at }
 export const readSinceRefresh = (at) => Number(at) >= refreshedAt
 
 /**
- * Register a callback with the shell's refresh registry.
+ * Register a callback with the frame's refresh registry.
  *
  * The key is a per-instance Symbol captured at setup: keying by route path
  * unregistered the WRONG entry (vue-router has already moved `route.path` to
@@ -18,7 +18,7 @@ export const readSinceRefresh = (at) => Number(at) >= refreshedAt
  * leaked its callback and kept fetching from off screen.
  *
  * Options:
- *   auto      — also fire on the shell's shared ticker (paused while the tab
+ *   auto      — also fire on the frame's shared ticker (paused while the tab
  *               is hidden). Use this INSTEAD of a private setInterval; seven
  *               independent pollers in a hidden tab are seven metered,
  *               rate-limited requests per tick under the proxy.

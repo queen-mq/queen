@@ -1,6 +1,6 @@
-// The Queues page of the new console, as data: each queue's row, the
-// namespace it sits under, the segment it falls in, the order a header click
-// froze, the one line on top, and the New queue form's draft. The rule of what
+// The Queues list, as data: each queue's row, what a search, a switch or a
+// namespace leaves of them, the order they stay in, what each namespace
+// stores, the queues that keep every message, and the New queue form's draft. The rule of what
 // needs you is the app's one rule (useAttention.queueAttention over the last
 // hour), so this page, the Overview and a queue's own page never disagree.
 //
@@ -117,6 +117,8 @@ export function queueRows({ queues = [], groups = null, ops = null, series = nul
       pending,
       dead: num(q.messages?.deadLetter),
       partitions: num(q.partitions),
+      stored: num(q.retainedBytes),
+      keeps: keepsEverything(q),
       named: all.filter((g) => g.name !== QUEUE_MODE).length,
       groupNames: all.filter((g) => g.name !== QUEUE_MODE).map((g) => g.name),
       queueMode: all.some((g) => g.name === QUEUE_MODE),
@@ -142,50 +144,56 @@ export function queueRows({ queues = [], groups = null, ops = null, series = nul
   return out
 }
 
-// ---- segments ----------------------------------------------------------------
+// ---- what is listed -------------------------------------------------------------
 
-export const SEGMENTS = [
-  { value: 'all', label: 'All' },
-  { value: 'needs', label: 'Needs you' },
-  { value: 'waiting', label: 'Waiting' },
-  { value: 'dead', label: 'Has dead letters' },
-  { value: 'eph', label: 'Ephemeral' },
-]
-export const SEGMENT_VALUES = SEGMENTS.map((s) => s.value)
+export const SHOWS = ['all', 'needs', 'waiting']
 
-export function inSegment(row, seg) {
-  if (seg === 'needs') return !!row.sev
-  if (seg === 'waiting') return (row.pending || 0) > 0
-  if (seg === 'dead') return (row.dead || 0) > 0
+export function inShow(row, show) {
+  if (show === 'needs') return !!row.sev
+  if (show === 'waiting') return (row.pending || 0) > 0
   return true
 }
 
-export function segmentCounts(rows = [], ephemeral = null) {
-  return {
-    all: rows.length,
-    needs: rows.filter((r) => r.sev).length,
-    waiting: rows.filter((r) => (r.pending || 0) > 0).length,
-    dead: rows.filter((r) => (r.dead || 0) > 0).length,
-    eph: ephemeral,
-  }
+/** The rows a search (name, namespace or task), the switch and a namespace leave. `ns` null: every one; '': those with none. */
+export function listed(rows = [], { find = '', show = 'all', ns = null } = {}) {
+  return rows.filter((r) => inShow(r, show) && (ns === null || r.ns === ns)
+    && queueMatches({ name: r.name, namespace: r.ns, task: r.task }, find))
 }
 
 // ---- order -------------------------------------------------------------------
 
-/** The columns a header click sorts by, and how each reads its row. */
+/** What the list can be sorted by, and how each reads its row. */
 export const SORTS = {
   waiting: { label: 'Waiting', get: (r) => r.pending },
   oldest: { label: 'Oldest', get: (r) => r.lag },
   in: { label: 'In a second', get: (r) => r.inHour },
-  acked: { label: 'Acked', get: (r) => r.ackHour },
+  acked: { label: 'Acked a second', get: (r) => r.ackHour },
   dead: { label: 'Dead letters', get: (r) => r.dead },
   partitions: { label: 'Partitions', get: (r) => r.partitions },
+  groups: { label: 'Groups', get: (r) => (r.groupsKnown ? r.named : null) },
+  stored: { label: 'Stored', get: (r) => r.stored },
+  name: { label: 'Name', get: (r) => r.name, text: true },
 }
 
-/** A header click: largest first, then smallest first, then back to names. */
+/**
+ * The usual order: what needs you (the worst first, then the most waiting),
+ * what is catching up on its own, then the busiest in the last hour. As for a
+ * sort, it is taken once, name -> rank, and kept.
+ */
+export function usualOrder(rows = []) {
+  const level = (r) => (r.sev ? 0 : r.state?.kind === 'catching' ? 1 : 2)
+  const list = [...rows].sort((a, b) => level(a) - level(b)
+    || (level(a) === 0 ? (RANK[b.sev] || 0) - (RANK[a.sev] || 0) : 0)
+    || (level(a) < 2 ? (b.pending || 0) - (a.pending || 0) : (b.inHour || 0) - (a.inHour || 0))
+    || a.name.localeCompare(b.name))
+  return new Map(list.map((r, i) => [r.name, i]))
+}
+
+/** A click on a column: largest first (names from A), then the other way, then the usual order. */
 export function nextSort(current, key) {
-  if (!current || current.key !== key) return { key, dir: 'desc' }
-  if (current.dir === 'desc') return { key, dir: 'asc' }
+  const first = SORTS[key]?.text ? 'asc' : 'desc'
+  if (!current || current.key !== key) return { key, dir: first }
+  if (current.dir === first) return { key, dir: first === 'asc' ? 'desc' : 'asc' }
   return null
 }
 
@@ -195,10 +203,11 @@ export function nextSort(current, key) {
  * in place and never moves a row. Unknown values go last either way.
  */
 export function snapshotOrder(rows = [], { key, dir } = {}) {
-  const get = SORTS[key]?.get
+  const { get, text } = SORTS[key] || {}
   if (!get) return null
   const sign = dir === 'asc' ? 1 : -1
   const list = [...rows].sort((a, b) => {
+    if (text) return sign * String(get(a)).localeCompare(String(get(b)))
     const va = num(get(a)); const vb = num(get(b))
     if (va == null && vb == null) return a.name.localeCompare(b.name)
     if (va == null) return 1
@@ -208,53 +217,44 @@ export function snapshotOrder(rows = [], { key, dir } = {}) {
   return new Map(list.map((r, i) => [r.name, i]))
 }
 
-const byRank = (rank) => (a, b) => {
-  if (rank) {
-    const ra = rank.has(a.name) ? rank.get(a.name) : Infinity
-    const rb = rank.has(b.name) ? rank.get(b.name) : Infinity
-    if (ra !== rb) return ra - rb
-  }
-  return a.name.localeCompare(b.name)
+/** The rows in a kept order; one it does not know (a new queue) goes last, by name. */
+export function inOrder(rows = [], rank = null) {
+  const at = (r) => (rank?.has(r.name) ? rank.get(r.name) : Infinity)
+  return [...rows].sort((a, b) => {
+    const x = at(a); const y = at(b)
+    return x === y ? a.name.localeCompare(b.name) : x - y
+  })
 }
 
 /**
- * The rows by namespace: namespaces by name, the default one ('') last; inside
- * each, the frozen order (`rank`) or names. While a filter or a segment
- * narrows them, a namespace with nothing left is not shown.
- *   [{ ns, rows, total, counts: { failing, behind, noReader, feedDown, catching } }]
+ * What each namespace stores, the most first, as [{ ns, queues, bytes }].
+ * '' is the queues with none. `bytes` is null when no queue of it says.
  */
-export function namespaceGroups(rows = [], { find = '', seg = 'all', rank = null } = {}) {
-  const narrowed = !!String(find || '').trim() || (seg && seg !== 'all')
-  const byNs = new Map()
+export function storedBy(rows = []) {
+  const by = new Map()
   for (const r of rows) {
-    if (!byNs.has(r.ns)) byNs.set(r.ns, [])
-    byNs.get(r.ns).push(r)
+    const g = by.get(r.ns) || { ns: r.ns, queues: 0, bytes: null }
+    g.queues += 1
+    if (r.stored != null) g.bytes = (g.bytes ?? 0) + r.stored
+    by.set(r.ns, g)
   }
-  const names = [...byNs.keys()].sort((a, b) => (a === '') - (b === '') || a.localeCompare(b))
-  const out = []
-  for (const ns of names) {
-    const mine = byNs.get(ns)
-    const shown = mine
-      .filter((r) => inSegment(r, seg) && queueMatches({ name: r.name, namespace: r.ns, task: r.task }, find))
-      .sort(byRank(rank))
-    if (narrowed && !shown.length) continue
-    const counts = { failing: 0, behind: 0, noReader: 0, feedDown: 0, catching: 0 }
-    for (const r of shown) {
-      const k = r.state?.kind
-      if (k === 'acks') counts.failing++
-      else if (k === 'lag') counts.behind++
-      else if (k === 'noReader') counts.noReader++
-      else if (k === 'feedDown') counts.feedDown++
-      else if (k === 'catching') counts.catching++
-    }
-    out.push({ ns, rows: shown, total: mine.length, counts, flagged: shown.some((r) => r.sev), totals: namespaceTotals(shown) })
-  }
-  return out
+  return [...by.values()].sort((a, b) => (b.bytes ?? -1) - (a.bytes ?? -1) || (a.ns === '') - (b.ns === '') || a.ns.localeCompare(b.ns))
 }
 
 /**
- * A namespace's row, the sum of the queues it shows (all of them, or the ones
- * a filter left): what waits, arrivals and acks over the hour, dead letters
+ * Whether nothing ever deletes what a queue stores: no retention in force (its
+ * switch off, or on with no time set) and no age eviction, which needs no
+ * switch. A reading queue keeps what its sources keep, so it is never one.
+ */
+export function keepsEverything(q) {
+  const o = q?.options
+  if (!o || routeOf(q)?.reading) return false
+  const on = o.retentionEnabled === true && ((num(o.retentionSeconds) || 0) > 0 || (num(o.completedRetentionSeconds) || 0) > 0)
+  return !on && !((num(o.maxWaitTimeSeconds) || 0) > 0)
+}
+
+/**
+ * The sum of the queues listed: what waits, arrivals and acks over the hour, dead letters
  * and partitions added up; Oldest the oldest of any of them; Groups the
  * consumer groups that read at least one of them, each once; the hour's line
  * the minutes added up, the newest aligned. A sum of nothing known is null.
@@ -295,9 +295,6 @@ export function sumSparks(sparks = []) {
   return out
 }
 
-/** Whether a namespace opens by default: it holds a queue that needs you, or one catching up. */
-export const hasNews = (group) => group.rows.some((r) => r.sev || r.state?.kind === 'catching')
-
 // ---- the line on top -----------------------------------------------------------
 
 /**
@@ -337,7 +334,7 @@ export function queuesVerdict({ rows = [], loaded = false, groupsKnown = false, 
 
 /**
  * The New queue form as the call it makes. `/configure` creates and merges in
- * one route: `mode: 'merge'` (the old QueueConfigModal's create) keeps a race
+ * one route: `mode: 'merge'` keeps a race
  * with someone creating the same name from resetting that queue, and a name
  * the listing already has is refused here rather than turned into an edit.
  * The form's own fields go on the wire explicitly; every other option takes

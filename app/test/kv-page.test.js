@@ -1,17 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
-import {
-  KV_PAGE_BUDGET_BYTES,
-  describeKvState,
-  describePageEnd,
-  formatExpiry,
-  kvListBody,
-  kvRefusalText,
-  namespaceOptions,
-  sweeperUsageIsMeasured,
-  valueBytes,
-} from '../src/composables/useKvView.js'
+import { kvListBody, kvRefusalText, namespaceOptions, sweeperUsageIsMeasured, valueBytes } from '../src/composables/useKvView.js'
 
 // The KV browser's pure half (PLAN_DASHBOARD_ACTIONS.md §2.5). Everything here
 // is a rule about what reaches the wire or what a cell renders — the parts that
@@ -71,10 +61,6 @@ test('a limit is passed through for the broker to clamp', () => {
   assert.equal('limit' in kvListBody({ namespace: 'orders', limit: Number.NaN }), false)
 })
 
-test('the page budget the sentences quote is the broker\'s', () => {
-  assert.equal(KV_PAGE_BUDGET_BYTES, 4 * 1024 * 1024)
-})
-
 // ---------------------------------------------------------------------------
 // Sizes
 // ---------------------------------------------------------------------------
@@ -87,90 +73,6 @@ test('a value is measured in bytes, and a stored null is a value', () => {
   // A keysOnly page carries no `value` field at all, and THAT is the absence.
   assert.equal(valueBytes({ key: 'k', version: 3 }), null)
   assert.equal(valueBytes(null), null)
-})
-
-// ---------------------------------------------------------------------------
-// Expiry
-// ---------------------------------------------------------------------------
-
-test('no expiry is "never", an unreadable one is an em dash', () => {
-  assert.equal(formatExpiry(null), 'never')
-  assert.equal(formatExpiry(undefined), 'never')
-  assert.equal(formatExpiry(''), 'never')
-  assert.equal(formatExpiry('not a date'), '—')
-})
-
-test('expiry reads forwards and backwards from one instant', () => {
-  const now = Date.parse('2026-09-11T10:00:00Z')
-  assert.equal(formatExpiry('2026-09-11T14:00:00Z', now), 'in 4h')
-  assert.equal(formatExpiry('2026-09-11T10:00:30Z', now), 'in 30s')
-  // Past is "ago", never "overdue": an expired key is not late, it is already
-  // gone from every read (the opposite of useTimers.formatDeliverIn).
-  assert.equal(formatExpiry('2026-09-11T09:48:00Z', now), '12m ago')
-  assert.equal(formatExpiry('2026-09-08T10:00:00Z', now), '3d ago')
-  assert.equal(formatExpiry('2026-09-11T10:00:00.500Z', now), 'now')
-})
-
-test('the KV stamp — microseconds, UTC, a literal Z — parses', () => {
-  // `queen.kv_list_v1` renders both stamps with
-  // `to_char(… AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`, the house
-  // convention: six fractional digits and a Z, whatever the broker session's
-  // TimeZone happens to be (pinned in server/tests/kv_console_list.rs).
-  const now = Date.parse('2026-09-11T06:36:21.185Z') + 45_000
-  assert.equal(formatExpiry('2026-09-11T06:36:21.185976Z', now), '45s ago')
-  // The offset forms still parse, and that is deliberate: a cell running an
-  // older broker answers `…+00:00` from the raw timestamptz this render
-  // replaced, and an offset that is not UTC is still an instant, not a wall
-  // clock. Reading them costs nothing; refusing them would blank the column.
-  assert.equal(formatExpiry('2026-09-11T06:36:21.185976+00:00', now), '45s ago')
-  assert.equal(formatExpiry('2026-09-11T08:36:21.185976+02:00', now), '45s ago')
-})
-
-// ---------------------------------------------------------------------------
-// Row state
-// ---------------------------------------------------------------------------
-
-test('state comes off the row, never off the browser clock', () => {
-  const expired = describeKvState({ expired: true, expiresAt: '2099-01-01T00:00:00+00:00' })
-  assert.equal(expired.label, 'expired')
-  assert.equal(expired.note, 'awaiting sweep')
-  assert.equal(expired.tone, 'warn')
-  // The broker said expired even though the stamp is decades away (a clock this
-  // browser cannot see is the authority) — and the page still says expired.
-  assert.match(expired.title, /sweeper/)
-
-  assert.equal(describeKvState({ expired: false }).label, 'live')
-  assert.equal(describeKvState({}).label, 'live')
-  assert.equal(describeKvState(null).label, 'live')
-})
-
-// ---------------------------------------------------------------------------
-// The foot of the page
-// ---------------------------------------------------------------------------
-
-test('a full page that is truncated says nothing — Next says it', () => {
-  assert.equal(describePageEnd({ rowCount: 100, truncated: true, limit: 100 }), '')
-})
-
-test('a short truncated page names the byte budget', () => {
-  // Seven fat rows out of a hundred asked for, and there is still a Next: the
-  // 4 MiB budget stopped the page, and without this sentence the pager looks
-  // broken and the operator lowers a limit that was never binding.
-  assert.equal(
-    describePageEnd({ rowCount: 7, truncated: true, limit: 100 }),
-    'this page stopped on the 4 MiB byte budget, not on the row limit',
-  )
-})
-
-test('the last page names what it is the end of', () => {
-  assert.equal(describePageEnd({ rowCount: 12, truncated: false, limit: 100 }), 'end of the namespace')
-  assert.equal(
-    describePageEnd({ rowCount: 12, truncated: false, limit: 100, prefixed: true }),
-    'end of the prefix',
-  )
-  // An empty page has its own empty state; the pager adds nothing.
-  assert.equal(describePageEnd({ rowCount: 0, truncated: false, limit: 100 }), '')
-  assert.equal(describePageEnd(), '')
 })
 
 // ---------------------------------------------------------------------------

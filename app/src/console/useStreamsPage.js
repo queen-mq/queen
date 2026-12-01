@@ -14,8 +14,8 @@
 // says what it cannot see.
 import { computed, ref, shallowRef } from 'vue'
 import client from '@/api/client'
-import { describeApiError } from '@/api/errors'
-import { useAutoRefresh } from '@/composables/useRefresh'
+import { describeApiError, isFeatureGatedError } from '@/api/errors'
+import { readSinceRefresh, useAutoRefresh } from '@/composables/useRefresh'
 import { groupAttention } from '@/composables/useAttention'
 import { isMissingRoute } from '@/stores/routeSupport'
 import { currentEpoch } from '@/stores/identity'
@@ -25,7 +25,7 @@ import { useSettingsStore } from '@/stores/settingsStore'
 import { useFeedStore } from '@/stores/feedStore'
 import { tone } from './useQueuePage'
 import { perSecond } from './words'
-import { feedNeedsText, matchQueues } from './streams/feedStreams'
+import { matchQueues } from './streams/feedStreams'
 
 const PREFIX = 'streams.'
 
@@ -97,11 +97,14 @@ export function useStreamsPage() {
 
   const data = shallowRef(null)
   const absent = ref(false)
-  const off = ref(false)
+  const off = ref(false)       // not in this cluster's plan
+  const refused = ref(false)   // this role can't list them (a viewer)
   const error = ref(null)
   const loading = ref(true)
   // Feed streams: the shared store, read again at every refresh of this page.
   const fs = useFeedStore()
+  let saidAt = 0       // when the proxy last said either of the two,
+  let saidEpoch = null // and of which cluster
 
   async function refresh() {
     const epoch = currentEpoch()
@@ -110,18 +113,34 @@ export function useStreamsPage() {
     os.fetchOps().catch(() => {})
     ss.fetchSettings?.()?.catch?.(() => {})
     const feedRead = fs.fetchFeed({ force: true }).catch(() => {})
+    // Neither changes by itself: asked again by a click on Refresh, not every 30 s.
+    if ((off.value || refused.value) && saidEpoch === epoch && readSinceRefresh(saidAt)) {
+      await feedRead
+      loading.value = false
+      return
+    }
     try {
       const r = await client.get('/streams/v1/queries', { quiet: true, probe: true })
       if (epoch !== currentEpoch()) return
       data.value = r.data
       absent.value = false
+      off.value = false
+      refused.value = false
       error.value = null
     } catch (e) {
       if (epoch !== currentEpoch()) return
       const status = e?.status ?? e?.response?.status
-      if (isMissingRoute(e) || status === 404 || status === 405) { absent.value = true; data.value = null; error.value = null; off.value = false }
-      // queen-proxy refuses the streams family to a tenant without streams.
-      else if (status === 403) { off.value = true; data.value = null; error.value = null }
+      if (isMissingRoute(e) || status === 404 || status === 405) { absent.value = true; data.value = null; error.value = null; off.value = false; refused.value = false }
+      // queen-proxy refuses the streams family to a tenant without streams
+      // (feature_gated), and to a viewer (forbidden).
+      else if (status === 403) {
+        off.value = isFeatureGatedError(e)
+        refused.value = !off.value
+        saidAt = Date.now()
+        saidEpoch = epoch
+        data.value = null
+        error.value = null
+      }
       else error.value = describeApiError(e)
     } finally {
       await feedRead
@@ -152,30 +171,11 @@ export function useStreamsPage() {
     return list.sort((a, b) => a.name.localeCompare(b.name) || (a.kind < b.kind ? -1 : 1))
   })
 
-  const verdict = computed(() => {
-    const rs = rows.value
-    if (!rs.length) return null
-    const needs = rs.filter((r) => r.needs)
-    if (!needs.length) {
-      // Without the list the windows are not seen, so say only what is.
-      const windows = rs.some((r) => r.kind === 'queue' && r.state) ? ', and every window closes' : ''
-      return { tone: '', text: rs.length === 1 ? `It keeps up${windows}.` : `Every stream keeps up${windows}.` }
-    }
-    const worst = needs.find((r) => r.needs === 'red') || needs[0]
-    const names = needs.slice(0, 2).map((r) => r.name)
-    let one
-    if (worst.kind === 'feed') one = feedNeedsText(worst)
-    else one = worst.overdue ? `has ${worst.overdue} window${worst.overdue === 1 ? '' : 's'} past their end that never closed.` : 'is behind.'
-    return {
-      tone: worst.needs,
-      names,
-      text: needs.length === 1 ? one : `${needs.length > 2 ? `and ${needs.length - 2} more ` : ''}need you.`,
-    }
-  })
-
   return {
-    rows, verdict, absent, off, error, loading, refresh,
+    rows, absent, off, refused, error, loading, refresh,
     feedError: fs.error,
+    feedRead: computed(() => fs.lastFetched.value > 0),
+    listed: computed(() => data.value != null),
     feedExact: computed(() => fs.exact.value !== false),
     overdueAfterMs: computed(() => data.value?.overdue_after_ms ?? 300_000),
   }

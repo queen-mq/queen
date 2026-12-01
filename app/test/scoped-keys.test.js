@@ -11,12 +11,12 @@ const telemetry = { queue: 'telemetry', partition: '{sub}', ops: ['produce'] }
 const settings = { kv: 'devices', key: '{sub}/*', ops: ['read', 'write'] }
 
 test('a grant reads as one line: surface, the fields it names, its ops', () => {
-  assert.equal(grantText(telemetry), 'queue telemetry · partition {sub} · produce')
-  assert.equal(grantText(settings), 'kv devices · key {sub}/* · read, write')
-  assert.equal(grantText({ timers: 'alarms*', ops: [] }), 'timers alarms* · nothing')
+  assert.equal(grantText(telemetry), 'queue telemetry, partition {sub}: produce')
+  assert.equal(grantText(settings), 'kv devices, key {sub}/*: read, write')
+  assert.equal(grantText({ timers: 'alarms*', ops: [] }), 'timers alarms*: nothing')
   assert.equal(grantText({ queue: 'a', kv: 'b', ops: ['read'] }), 'a grant this page cannot read')
   assert.equal(grantsSummary([telemetry]), grantText(telemetry))
-  assert.equal(grantsSummary([telemetry, settings, telemetry]), `${grantText(telemetry)} · +2 more`)
+  assert.equal(grantsSummary([telemetry, settings, telemetry]), `${grantText(telemetry)}, and 2 more`)
   assert.equal(grantsSummary(null), 'nothing')
 })
 

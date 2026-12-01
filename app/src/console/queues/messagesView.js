@@ -1,6 +1,6 @@
 // The Messages view of the Queues section, as data: its filters from the
 // address (?mq= ?mns= ?mtask= ?mpart= ?mstatus=, the pick ?mpid= ?mtx=), the
-// query GET /api/v1/messages gets with the band's window, its rows in the
+// query GET /api/v1/messages gets with the time window, its rows in the
 // console's words, what a refresh may change (the list holds still: a row's
 // status updates in place, newer messages are counted until you ask for
 // them), the picked message's story, and the requests its actions send.
@@ -123,7 +123,9 @@ export function messageRows(messages) {
     const raw = m.busStatus?.consumedBy
     const read = Array.isArray(raw) ? raw.length : num(raw)
     return {
-      key: m.id || `${m.partitionId || ''}\u0000${m.transactionId || ''}\u0000${m.offset ?? i}`,
+      // A queue that reads another holds its message with the same id: the
+      // partition tells the two apart.
+      key: `${m.partitionId || m.queue || ''}\u0000${m.id || `${m.transactionId || ''}\u0000${m.offset ?? i}`}`,
       pid: m.partitionId || '',
       txn: m.transactionId || '',
       queue: m.queue || '',

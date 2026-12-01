@@ -120,11 +120,11 @@ export function accessRows(user, clusters = []) {
     .map((cluster) => ({ cluster, role: roleOn(user, cluster.id) }))
 }
 
-/** "dev admin · stage viewer", by cluster name; '' for no access. */
+/** "dev admin, stage viewer", by cluster name; '' for no access. */
 export const grantsText = (user) => [...list(user?.roles)]
   .sort((a, b) => String(a?.cluster_slug).localeCompare(String(b?.cluster_slug)))
   .map((g) => `${g.cluster_slug} ${g.role}`)
-  .join(' · ')
+  .join(', ')
 
 // ---- requests ------------------------------------------------------------
 
