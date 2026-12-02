@@ -137,6 +137,10 @@ verifiedBy:
 # namespace row say so. verifiedBy names the tests that are there (queues-workers.test.js).
 # sourceOfTruth re-read 2026-12-01 (a quieter console): in WorkersTab.vue only a name with a red ring,
 # or the one you open, is in the brightest ink. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-02 (the Rust consume loop): consumer.rs counts a handler that panics
+# as a failed call and goes on; a dropped consume() future aborts its workers, which still count
+# themselves out, so the instance publishes stopped. supervision_wire.rs tests both. Nothing this
+# page states changes.
 ---
 
 The broker dashboard discovers published supervisor status in the `queen-supervisor` KV namespace.

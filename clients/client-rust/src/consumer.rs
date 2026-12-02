@@ -83,7 +83,9 @@ pub enum StopReason {
     Idle,
     /// A [`Cancel`] was triggered.
     Cancelled,
-    /// Ran until the caller's future was dropped.
+    /// Stopped on an error. `consume` and `consume_batch` return that error,
+    /// not a summary, so no summary carries this reason; it is the `Default`.
+    /// A dropped consume future returns nothing at all.
     #[default]
     Ended,
 }
@@ -110,6 +112,25 @@ impl QueueBuilder {
     /// recorded on the DLQ row if that nack exhausts the retry budget. With
     /// `auto_ack(false)` the loop sends nothing: a failed message comes back
     /// when its lease expires.
+    ///
+    /// # A handler that panics
+    ///
+    /// A panic fails the message like a returned error: it is nacked with
+    /// `handler panicked: <the panic's text>` as the reason, its retry budget
+    /// and the DLQ apply, and the consumer goes on with the next message. So a
+    /// message that always panics ends in the DLQ instead of stopping the
+    /// consumer. The panic hook still prints the panic. A build with
+    /// `panic = "abort"` exits, as on any panic.
+    ///
+    /// # Stopping
+    ///
+    /// A [`Cancel`] stops the consumer gracefully: each worker finishes and
+    /// settles the message in hand, and the call returns its summary. Dropping
+    /// the future (a timeout, the losing branch of a `select!`, an aborted
+    /// parent task) stops it at once: its workers and their lease renewals are
+    /// aborted where they are, and nothing more is sent. A message whose
+    /// handler was running is not settled; it comes back when its lease
+    /// expires, as after a crash.
     ///
     /// # Ordering after a nack
     ///
@@ -142,7 +163,7 @@ impl QueueBuilder {
                         continue;
                     }
                     let observation = ctx.shared.supervision.as_ref().map(|s| s.handler());
-                    let outcome = handler(msg.clone()).await;
+                    let outcome = call_handler(|| handler(msg.clone())).await;
                     if let Some(observation) = observation { observation.finish(outcome.is_ok()); }
                     let ok = ctx.settle(&msg, outcome).await;
                     ctx.bump_processed();
@@ -175,7 +196,9 @@ impl QueueBuilder {
     /// Consume a whole claimed batch per call.
     ///
     /// One ack (or nack) covers the batch, which is a round-trip cheaper than
-    /// per-message settling when the handler is naturally vectorised.
+    /// per-message settling when the handler is naturally vectorised. A panic
+    /// fails the batch like a returned error, and stopping works as for
+    /// [`Self::consume`].
     pub async fn consume_batch<F, Fut, E>(&self, handler: F) -> Result<ConsumeSummary>
     where
         F: Fn(Vec<Message>) -> Fut + Send + Sync + 'static,
@@ -188,7 +211,7 @@ impl QueueBuilder {
             async move {
                 let n = msgs.len() as u64;
                 let observation = ctx.shared.supervision.as_ref().map(|s| s.handler());
-                let outcome = handler(msgs.clone()).await;
+                let outcome = call_handler(|| handler(msgs.clone())).await;
                 if let Some(observation) = observation {
                     observation.finish(outcome.is_ok());
                 }
@@ -224,30 +247,40 @@ impl QueueBuilder {
             reason: std::sync::Mutex::new(StopReason::Ended),
         });
 
-        let mut workers = Vec::with_capacity(self.concurrency);
+        // The workers live in a JoinSet, which aborts them when it is dropped:
+        // dropping this future (a timeout, the losing branch of a `select!`, an
+        // aborted parent task) stops them. A JoinHandle dropped on its own
+        // would detach its task and leave it consuming.
+        let mut workers = tokio::task::JoinSet::new();
         for id in 0..self.concurrency {
             let builder = self.clone();
             let shared = Arc::clone(&shared);
             let process = process.clone();
             let cancel = self.cancel.clone();
-            workers.push(tokio::spawn(async move {
-                let _guard = shared.supervision.as_ref().map(|s| s.worker());
+            // Taken before the task starts, so a worker aborted before its
+            // first poll still counts itself out of the supervision report.
+            let guard = shared.supervision.as_ref().map(|s| s.worker());
+            workers.spawn(async move {
+                let _guard = guard;
                 worker(id, builder, shared, cancel, process).await
-            }));
+            });
         }
 
         let mut first_error = None;
-        for w in workers {
-            match w.await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) if first_error.is_none() => first_error = Some(e),
-                Ok(Err(_)) => {}
+        while let Some(joined) = workers.join_next().await {
+            let failed = match joined {
+                Ok(Ok(())) => continue,
+                Ok(Err(e)) => e,
+                // A handler's panic is caught and settled as a failure, so
+                // this is a panic in the loop itself. Stop the other workers
+                // too, each after the message in hand, and report it now
+                // rather than when they stop on their own.
                 Err(e) => {
-                    if first_error.is_none() {
-                        first_error = Some(Error::Network(format!("consumer task panicked: {e}")));
-                    }
+                    stop_with(&shared, StopReason::Ended);
+                    Error::Network(format!("consumer task panicked: {e}"))
                 }
-            }
+            };
+            first_error.get_or_insert(failed);
         }
 
         if let Some(publisher) = publisher {
@@ -344,26 +377,17 @@ where
 
         last_message = Instant::now();
 
-        // Keep the claim alive for as long as the handler runs.
+        // Keep the claim alive for as long as the handler runs. The guard ends
+        // the renewal however this batch ends: after the handler, or with the
+        // worker when it is aborted mid-handler. A bare JoinHandle would detach
+        // the task, and the lease would be extended for the life of the process.
         let renewal = builder.renew_lease.and_then(|interval| {
             let lease = popped.first()?.lease_id.clone();
             if lease.is_empty() {
                 return None;
             }
             let inner = Arc::clone(&builder.inner);
-            Some(tokio::spawn(async move {
-                loop {
-                    tokio::time::sleep(interval).await;
-                    let path = format!("/api/v1/lease/{}/extend", crate::queue::urlencode(&lease));
-                    let out: Result<Option<serde_json::Value>> = inner
-                        .http
-                        .post_empty(&path, &crate::http::Opts::default())
-                        .await;
-                    if let Err(e) = out {
-                        tracing::error!(error = %e, "lease renewal failed");
-                    }
-                }
-            }))
+            Some(AbortOnDrop(tokio::spawn(renew(inner, lease, interval))))
         });
 
         let ctx = WorkerCtx {
@@ -372,10 +396,7 @@ where
             cancel: cancel.clone(),
         };
         process(popped, ctx).await;
-
-        if let Some(h) = renewal {
-            h.abort();
-        }
+        drop(renewal);
     }
 
     Ok(())
@@ -385,6 +406,94 @@ fn stop_with(shared: &Shared, reason: StopReason) {
     if !shared.stop.swap(true, Ordering::SeqCst) {
         *shared.reason.lock().unwrap() = reason;
     }
+}
+
+/// Aborts its task when dropped, so the task cannot outlive its owner.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Extend `lease` every `interval` until the task is aborted, or until the
+/// broker says the lease is gone: every later extend would fail the same way.
+async fn renew(inner: Arc<crate::inner::Inner>, lease: String, interval: Duration) {
+    let path = format!("/api/v1/lease/{}/extend", crate::queue::urlencode(&lease));
+    loop {
+        tokio::time::sleep(interval).await;
+        let out: Result<Option<serde_json::Value>> = inner
+            .http
+            .post_empty(&path, &crate::http::Opts::default())
+            .await;
+        match out {
+            Ok(Some(answer)) if lease_gone(&answer) => {
+                tracing::warn!(
+                    lease_id = %lease,
+                    "lease renewal refused: the lease is gone (expired, or released by an ack or \
+                     nack), so its messages can be redelivered while the handler still runs"
+                );
+                return;
+            }
+            Ok(_) => {}
+            Err(e) => tracing::error!(error = %e, "lease renewal failed"),
+        }
+    }
+}
+
+/// An extend answer that extended nothing. The broker answers HTTP 200 either
+/// way: `{"success": false}` from a 2.x broker, `[{"success": false}]` from
+/// the C++ one.
+fn lease_gone(answer: &serde_json::Value) -> bool {
+    let item = answer.as_array().and_then(|a| a.first()).unwrap_or(answer);
+    item.get("success") == Some(&serde_json::Value::Bool(false))
+}
+
+/// Run one handler call with its panic caught: a panic comes back as the error
+/// `handler panicked: <text>`, so the message is settled as failed and the
+/// worker goes on. Uncaught, it would end the worker's task with the message
+/// unsettled. Both the call that builds the future and each poll can panic.
+async fn call_handler<Fut, E>(call: impl FnOnce() -> Fut) -> std::result::Result<(), String>
+where
+    Fut: Future<Output = std::result::Result<(), E>>,
+    E: std::fmt::Display,
+{
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::task::Poll;
+
+    // AssertUnwindSafe: after a panic the handler's own state may be broken,
+    // as after any panic. The next messages show it, and a handler that keeps
+    // panicking sends its messages to the DLQ.
+    let fut = match catch_unwind(AssertUnwindSafe(call)) {
+        Ok(fut) => fut,
+        Err(panic) => return Err(panicked(panic)),
+    };
+    let mut fut = std::pin::pin!(fut);
+    let outcome =
+        std::future::poll_fn(
+            |cx| match catch_unwind(AssertUnwindSafe(|| fut.as_mut().poll(cx))) {
+                Ok(Poll::Pending) => Poll::Pending,
+                Ok(Poll::Ready(out)) => Poll::Ready(Ok(out)),
+                Err(panic) => Poll::Ready(Err(panic)),
+            },
+        )
+        .await;
+    match outcome {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(panic) => Err(panicked(panic)),
+    }
+}
+
+/// The nack reason for a caught panic.
+fn panicked(panic: Box<dyn std::any::Any + Send>) -> String {
+    let text = panic
+        .downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "a panic that carried no text".into());
+    format!("handler panicked: {text}")
 }
 
 /// Handed to the per-batch processor so it can settle messages and observe the

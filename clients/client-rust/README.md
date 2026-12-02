@@ -5,10 +5,18 @@ queues per entity, state, timers and locks that commit together, in its own repl
 
 ```toml
 [dependencies]
-queen-mq = "2.9.0"
+queen-mq = "2.12.0"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 serde_json = "1"
 ```
+
+## Upgrading from 2.9
+
+A handler that panics no longer ends `consume()` or `consume_batch()`. In 2.9 the panic ended its
+worker, the call returned `Error::Network("consumer task panicked: …")`, which is retryable, and
+with `concurrency(n)` the other workers ran on. In 2.12 the message fails like one whose handler
+returned `Err`: it is nacked, and the consumer goes on. Dropping the consume future now stops the
+consumer and its lease renewals; in 2.9 its workers kept running.
 
 ## Upgrading from 2.8
 
@@ -62,6 +70,14 @@ logged, not nacked, and the message comes back when its lease expires. The broke
 an expired lease with HTTP 200 and `success: false`; the loop logs that refusal at error level and
 carries on. The `acked` and `nacked` counts in `ConsumeSummary` say what the loop decided, not what
 the broker accepted.
+
+A handler that panics fails its message like one that returns `Err`: the message is nacked with
+`handler panicked: <text>` as the reason and the consumer goes on, so a message that always panics
+ends in the DLQ instead of stopping the consumer. To stop a consumer, give it a `Cancel`
+(`.cancel(token.clone())`) and call `token.cancel()`: each worker finishes the message in hand and
+the call returns its summary. Dropping the `consume()` future instead (a timeout, the losing branch
+of a `select!`) stops it at once: its workers and their lease renewals are aborted, and a message
+whose handler was running comes back when its lease expires.
 
 A single `pop()` hands you leased messages: ack them with `queen.ack(&msg)`, or they come back
 when the lease expires. With `.commit_on_delivery(true)` the broker moves the group's cursor past

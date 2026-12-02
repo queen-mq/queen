@@ -11,9 +11,9 @@ changes on the wire, in the raft log or in the stored state. One answer differs 
 queue's DELETE sent to a 2.11 node while a 2.12 node leads answers 503; send it again, or to a 2.12
 node. A node near its memory limit answers 429 `overloaded` where 2.11 answered 503
 `memory_pressure`, and every SDK waits both out. The Go client moves to 2.12.0 (its streams
-runtime, below). The other clients stay where they are: the JavaScript client at 2.9.2, the PHP
-client at 2.10.0 with supervisor 0.10.0, the Python, Rust and C++ clients at 2.9.0,
-`queen-protocol` at 1.7.0 and queenctl at 2.7.1. On three 24-vCPU nodes, 2.12.0 carried 3 million
+runtime, below), and so does the Rust client (its consume loop, below). The other clients stay
+where they are: the JavaScript client at 2.9.2, the PHP client at 2.10.0 with supervisor 0.10.0,
+the Python and C++ clients at 2.9.0, `queen-protocol` at 1.7.0 and queenctl at 2.7.1. On three 24-vCPU nodes, 2.12.0 carried 3 million
 pushed messages a second, and 1.5 million a second in transactions of 100, with the same median
 latency and CPU as 2.11.0 and a p99 within about 1 ms of it. Jepsen ran the whole suite on 2.12
 (`1b0a7ab1c`), 568 tests on 28 VMs, and all were valid; one of them, the S3 sink under kills, ran a
@@ -182,6 +182,24 @@ is now returned, after the usual retries, with the bytes that did arrive; a 2xx 
 the route's JSON object is an error too, and `GetState` wants the `rows` list the broker always
 sends. A broker of 2.12 closes a connection whose client takes none of an answer for 30 s, so a cut
 answer is no longer only a network accident.
+
+**Rust client 2.12.0: a consumer's tasks end with it, and a handler that panics fails only its
+message.** Two faults in `consume()` and `consume_batch()`, reported with reproductions on 2.9.0.
+With `renew_lease`, a handler that panicked left its lease renewal running for the life of the
+process: the lease was extended every interval, so its messages never came back and the partition
+stayed claimed for the whole consumer group. And dropping the consume future
+(`tokio::time::timeout`, the losing branch of a `select!`, an aborted parent task) did not stop the
+consumer: its workers went on popping, running the handler and acking, even after the client was
+dropped. Both came from tasks held only by `JoinHandle`s, which detach their task when dropped. The
+workers now live in a `JoinSet` and each renewal in a guard that aborts it, so dropping the future
+stops both at once: a message whose handler was running comes back when its lease expires, as
+after a crash, and a `Cancel` stays the graceful stop. A handler that panics now fails its message
+like one that returns `Err`: the message is nacked with `handler panicked: <text>` as the reason,
+so its retry budget and the DLQ apply, and the consumer goes on. In 2.9 the panic ended its
+worker and came back as `Error::Network`, which is retryable; with `concurrency(n)` it stayed
+hidden while the other workers ran on. Code that restarted a consumer on that error now sees the
+message nacked instead. A renewal also stops, with a warning, once the broker answers that the
+lease is gone (`success: false`); it used to ask again every interval without a word.
 
 **Console: the new console replaces the first one.** The image builds the new console, and the
 broker and the proxy embed it at `/`. The sign-in page has its colours, themes and fonts, and shows

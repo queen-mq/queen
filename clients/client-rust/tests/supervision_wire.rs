@@ -102,7 +102,10 @@ async fn failures_and_panics_are_observed_without_changing_error_semantics() {
             Ok::<(), String>(())
         })
         .await;
-    assert!(result.is_err());
+    // A panic fails its message like the returned error above, and the
+    // consumer ends on its limit the same way.
+    let summary = result.expect("a handler panic fails its message, not the consumer");
+    assert_eq!(summary.processed, 1);
     let last = observations(&broker).last().unwrap().clone();
     assert_eq!(last["state"], "stopped");
     assert_eq!(last["pool_status"][0]["failed"], 1);
@@ -151,4 +154,52 @@ async fn invalid_groups_fail_before_any_request() {
             .is_err());
     }
     assert!(broker.hits().is_empty());
+}
+
+/// A consume dropped before its workers ever ran still reports `stopped`. A
+/// worker counts itself out even when it is aborted before its first poll;
+/// otherwise the status task would report `running` every 10 s for the life
+/// of the process.
+#[tokio::test]
+async fn a_consume_dropped_before_its_workers_start_reports_stopped() {
+    let broker = FakeBroker::start_with(|_, h| {
+        if h.route() == "/api/v1/kv" {
+            Reply::ok(r#"{"results":[{"applied":true},{"applied":true}]}"#)
+        } else {
+            message()
+        }
+    })
+    .await;
+    let client = Queen::connect(Config::new(broker.url())).unwrap();
+    let builder = client
+        .queue("orders")
+        .supervision(Some(SupervisionConfig::new("billing")))
+        .wait(false)
+        .concurrency(2);
+    // One poll starts the status task and the workers. Dropped before this
+    // test yields, the future aborts workers that have never run.
+    let mut consuming = Box::pin(builder.consume(|_| async { Ok::<(), String>(()) }));
+    let started = std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(std::future::Future::poll(consuming.as_mut(), cx).is_pending())
+    })
+    .await;
+    assert!(
+        started,
+        "a consumer with work to do does not return at once"
+    );
+    drop(consuming);
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let last = observations(&broker).last().cloned();
+        if let Some(last) = last.as_ref().filter(|l| l["state"] == "stopped") {
+            assert_eq!(last["pool_status"][0]["running"], 0);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the dropped consumer still reports {last:?} after 3 s"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }

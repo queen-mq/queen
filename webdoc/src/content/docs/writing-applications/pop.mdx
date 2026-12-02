@@ -146,6 +146,10 @@ verifiedBy:
 # sourceOfTruth re-read 2026-12-02 (the health score for tenants, ad161b327): config.rs names that
 # mark (TENANT_VIEW_HEADER); handlers/raft.rs hands the health score view=tenant when the proxy
 # marked the caller (health_view_query). Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-02 (the Rust consume loop): consumer.rs nacks a handler that panics
+# as it nacks one that returns Err, a dropped consume() future stops its workers and their lease
+# renewals (a JoinSet, each renewal in an abort-on-drop guard), and a renewal the broker refuses
+# stops. The handler list and "Running a consumer for real" say so for Rust.
 ---
 
 There are two ways to read. `consume()` is a loop: it takes messages, calls your handler, acks them when the handler returns, and goes on. `pop()` is one call: it hands you the messages and leaves the ack to you.
@@ -183,7 +187,7 @@ What the client does with your handler's result (`autoAck`, on by default):
 - **It throws under `.each()`:** the rest of that partition's messages in the same batch are skipped, because they will be delivered again after the failed one, in order. Messages of other partitions in the batch are handled as usual.
 - **With `.autoAck(false)`:** the handler acks itself (in a transaction, for example). A handler that throws is still nacked, so its partition is not stuck until the lease runs out.
 
-**In the other SDKs:** the list above is what JavaScript, Python and Go do. Under `autoAck(false)`, Rust and C++ do not nack a handler that fails (its messages wait for their lease), and PHP stops the loop: catch the error and ack `failed` yourself.
+**In the other SDKs:** the list above is what JavaScript, Python and Go do; in Rust a handler that returns `Err` or panics is one that throws. Under `autoAck(false)`, Rust and C++ do not nack a handler that fails (its messages wait for their lease), and PHP stops the loop: catch the error and ack `failed` yourself.
 
 <Why>a batch is cheaper (one ack for a hundred messages, one database write for a hundred rows), and one at a time is simpler and fails one message instead of a hundred. Pick per worker.</Why>
 
@@ -243,7 +247,7 @@ A pop with `.commitOnDelivery()` moves the group's cursor as the messages are ha
 - A `signal` stops the loop at once. Messages it had taken but not started go back with a `retry` ack, which spends no retry, so a deploy does not leave partitions waiting for their leases to run out.
 - When the broker cannot answer for a while (a 503 during a leader election, another 5xx, a 408 or 429, a timeout, a dropped connection), the loop waits and polls again, for as long as it takes: the broker's `Retry-After` (1 s), or 1 s doubling up to 30 s when there is none. Each failed pop logs a warning. A 4xx still stops the loop, and `consume()` rejects with the error.
 
-**In the other SDKs:** in the 2.7 clients only JavaScript gives the unstarted messages back. Python, Go, Rust, PHP and C++ stop after the message they are handling, and the rest wait for their lease. Python, Rust and C++ also notice the stop only between two long polls, so their code sets a short poll timeout. PHP stops on SIGTERM by itself, and C++ does with `ClientConfig::handle_signals`. Python waits out a broker that cannot answer the same way as JavaScript. Go, Rust, PHP and C++ poll again too, but PHP stops on a 500.
+**In the other SDKs:** in the 2.7 clients only JavaScript gives the unstarted messages back. Python, Go, Rust, PHP and C++ stop after the message they are handling, and the rest wait for their lease. Python, Rust and C++ also notice the stop only between two long polls, so their code sets a short poll timeout. In Rust, dropping the `consume()` future stops the loop at once instead: the message in hand is not settled and comes back when its lease runs out. PHP stops on SIGTERM by itself, and C++ does with `ClientConfig::handle_signals`. Python waits out a broker that cannot answer the same way as JavaScript. Go, Rust, PHP and C++ poll again too, but PHP stops on a 500.
 
 <Why>a worker runs for weeks, through deploys and quiet nights. These options decide how much it does at once, when it stops, and how it gives its work back when it is told to.</Why>
 
