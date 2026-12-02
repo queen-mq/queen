@@ -10,7 +10,7 @@
 //   operators only:
 //   GET /api/v1/raft/members              the nodes
 import { computed, inject, provide, watch } from 'vue'
-import { operator } from '@/api'
+import { operator, system as systemApi } from '@/api'
 import { useApi } from '@/composables/useApi'
 import { useAutoRefresh } from '@/composables/useRefresh'
 import { brokerStatus, cellIssues, workChip } from '@/composables/useBrokerStatus'
@@ -127,6 +127,27 @@ export function provideFrame() {
     return out
   })
 
+  // ---- the health score (trial 12-02): its number in the top bar, its parts and
+  // checks on Cluster. For everyone: a tenant gets its own view, without the
+  // nodes. A large read, so once a minute whatever the page's ticker does. A
+  // broker without the route (older than 2.12) says nothing, and there is no score.
+  const healthRead = useApi(
+    routeSupport.guard('status-health', (config) => systemApi.getHealthScore(undefined, { ...config, quiet: true, probe: true })),
+    { immediate: false },
+  )
+  let healthAt = 0
+  const readHealth = (force = false) => {
+    if (!force && Date.now() - healthAt < 55_000) return undefined
+    healthAt = Date.now()
+    return healthRead.refresh()
+  }
+  readHealth(true)
+  useAutoRefresh(() => readHealth())
+  const health = computed(() => {
+    const h = healthRead.data.value
+    return h && typeof h.score === 'number' ? h : null
+  })
+
   // ---- the shared stores ----
   const qs = useQueuesStore()
   const gs = useGroupsStore()
@@ -196,6 +217,8 @@ export function provideFrame() {
     switchCluster: (c) => id.setActingCluster(c),
     cell,
     system,
+    health,
+    readHealth,
     refreshCell,
     attention,
     canOperate,

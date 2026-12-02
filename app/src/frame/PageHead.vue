@@ -11,7 +11,7 @@ import QIcon from '@/ui/QIcon.vue'
 import QMid from '@/ui/QMid.vue'
 import QRing from '@/ui/QRing.vue'
 import QSkel from '@/ui/QSkel.vue'
-import { isPhone } from './useLayout'
+import { isPhone, oneColumn } from './useLayout'
 import HeadTools from './HeadTools.vue'
 
 const props = defineProps({
@@ -29,6 +29,9 @@ const dropped = ref(0)
 const short = ref(false)
 const tight = ref(false)
 const answerTag = computed(() => (props.answer?.to ? 'RouterLink' : props.answer?.act ? 'button' : 'span'))
+// trial 12-02: the page bar in three zones (title, tabs; then over the right
+// column the verdict and the page's buttons), with the one-column frame
+const split = computed(() => oneColumn && !isPhone.value)
 
 const frame = () => new Promise((done) => requestAnimationFrame(() => done()))
 let running = false
@@ -72,27 +75,42 @@ const shownFacts = computed(() => props.facts.slice(0, props.facts.length - drop
 </script>
 
 <template>
-  <header class="phead">
+  <header class="phead" :class="{ split }">
     <div ref="head" class="card hname" :class="{ short, tight }">
       <QIcon :name="icon" class="hico" />
       <RouterLink v-if="up" class="up" :to="up.to">{{ up.label }} /</RouterLink>
       <h1 :class="name ? 't-page' : 't-head'"><QMid v-if="name && !isPhone" :text="title" :end="12" /><template v-else>{{ title }}</template></h1>
-      <component
-        :is="answerTag" v-if="answer" class="state ans" :class="{ fine: !answer.needs }" :to="answer.to" :type="answer.act ? 'button' : undefined" :title="answer.title || undefined"
-        @click="answer.act?.()"
-      ><QRing :grey="!answer.needs" /><span class="ans-w">{{ answer.text }}</span></component>
-      <span v-else-if="answer === null" class="ans" aria-label="Looking"><QSkel :w="150" :h="12" /></span>
+      <template v-if="!split">
+        <component
+          :is="answerTag" v-if="answer" class="state ans" :class="{ fine: !answer.needs }" :to="answer.to" :type="answer.act ? 'button' : undefined" :title="answer.title || undefined"
+          @click="answer.act?.()"
+        ><QRing :grey="!answer.needs" /><span class="ans-w">{{ answer.text }}</span></component>
+        <span v-else-if="answer === null" class="ans" aria-label="Looking"><QSkel :w="150" :h="12" /></span>
+      </template>
+      <!-- The page's tabs teleport here (QTabs). v-show, not v-if: a Teleport keeps the element it
+           found, so a slot made again after a phone width would leave the tabs in a lost one. -->
+      <div v-show="split" class="htabs" />
       <span class="grow" />
-      <div v-if="facts.length" class="facts">
+      <div v-if="facts.length && !oneColumn" class="facts">
         <template v-for="f in shownFacts" :key="f.label">
           <component :is="f.to ? 'RouterLink' : 'span'" class="fact" :to="f.to">
             <template v-if="f.after">{{ f.label }}&nbsp;</template><b v-if="f.value != null">{{ f.value }}</b><QSkel v-else :w="36" /><template v-if="!f.after">&nbsp;{{ f.label }}</template>
           </component>
         </template>
       </div>
-      <div v-if="$slots.default" class="hacts"><slot :short="short || isPhone" /></div>
+      <div v-if="$slots.default && !split" class="hacts"><slot :short="short || isPhone" /></div>
     </div>
-    <div v-if="!isPhone" class="card tools"><HeadTools /></div>
+    <!-- trial 12-02, the third zone: over the right column, the page's verdict, then its buttons -->
+    <div v-if="split" class="card hright">
+      <component
+        :is="answerTag" v-if="answer" class="state ans" :class="{ fine: !answer.needs }" :to="answer.to" :type="answer.act ? 'button' : undefined" :title="answer.title || undefined"
+        @click="answer.act?.()"
+      ><QRing :grey="!answer.needs" /><span class="ans-w">{{ answer.text }}</span></component>
+      <span v-else-if="answer === null" class="ans" aria-label="Looking"><QSkel :w="150" :h="12" /></span>
+      <span class="grow" />
+      <div v-if="$slots.default" class="hacts"><slot :short="false" /></div>
+    </div>
+    <div v-if="!isPhone && !oneColumn" class="card tools"><HeadTools /></div>
   </header>
 </template>
 
@@ -130,6 +148,33 @@ a.fact:hover, a.fact:hover b { color: var(--ink); }
 .tools { gap: 6px; padding: 0 14px 0 var(--pad); }
 .tools > .tw { margin-right: -6px; }
 .tools .iconbtn { width: 32px; height: 32px; }
+
+/* trial 12-02, A: the page's own bar, under the top bar: 40 px, one line under
+   it and none in it; the name, its state and facts, then the page's buttons,
+   the time window and Refresh at the right end */
+.frame.rail .phead { top: calc(var(--tb, 48px) + 1px); }
+/* trial 12-02, the page bar in three zones: the bar is the first row of the
+   page's grid, so its third zone starts over the right column of cards; one
+   line under the whole bar, none between its zones */
+.frame.rail .phead.split { box-shadow: inset 0 -1px 0 var(--rule); }
+.frame.rail .phead.split > .card { box-shadow: none; }
+.hright { gap: 12px; padding: 0 var(--pad); }
+@media (max-width: 1179.98px) {
+  .frame.rail .phead.split { grid-template-columns: minmax(0, 1fr) auto; }
+}
+/* the page bar, engineered: name and state, then the page's tabs (moved up
+   from their card, so there is no third bar); at the right end the page's
+   buttons, the time and Refresh. Its facts stay in the page. */
+.phead .htabs { flex: 0 1 auto; min-width: 0; align-self: stretch; display: flex; margin-left: 14px; }
+.phead .htabs .tabs { height: 100%; padding: 0 4px; gap: 22px; box-shadow: none; }
+.phead .htabs .tab { padding-top: 0; }
+/* the tab you are on: a white line, as the page you are on in the column */
+.phead .htabs .tab[aria-current]::after { background: var(--ink); }
+/* buttons and the time are quiet: no block of their own until you point at them */
+.frame.rail .hacts .btn { background: none; box-shadow: none; }
+.frame.rail .hacts .btn:hover { background: var(--hover); filter: none; }
+.frame.rail .tools .tw { max-width: none; }
+.frame.rail .tools .live.away { background: none; }
 
 /* the tools take what they need, the name the rest */
 @media (max-width: 1179.98px) {

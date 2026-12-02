@@ -8,11 +8,26 @@ import QSkel from '@/ui/QSkel.vue'
 import { useFrame } from './useFrame'
 
 const frame = useFrame()
-const label = computed(() => `Cluster. ${frame.system.value.map((s) => `${s.label}: ${s.value ?? 'reading'}${s.tone ? ', needs you' : ''}`).join('. ')}`)
+// trial 12-02: the health score leads, for everyone (a tenant's own view)
+const BAND = { fine: 'Fine', watch: 'Watch', act_today: 'Act today', act_now: 'Act now', down: 'Down' }
+const score = computed(() => frame.health?.value || null)
+const act = computed(() => ['act_today', 'act_now', 'down'].includes(score.value?.band))
+const to = computed(() => (frame.canOperate.value ? { path: '/cluster', query: { tab: 'health' } } : '/'))
+const scoreTitle = computed(() => {
+  const h = score.value
+  if (!h) return ''
+  const top = (h.reasons || []).slice(0, 3).map((r) => r.text).filter(Boolean)
+  return [`Health ${h.score} of 100: ${BAND[h.band] || h.band}`, ...(top.length ? top : ['Nothing lowers it'])].join('\n')
+})
+const label = computed(() => `${score.value ? `Health ${score.value.score} of 100, ${BAND[score.value.band] || score.value.band}. ` : ''}Cluster. ${frame.system.value.map((s) => `${s.label}: ${s.value ?? 'reading'}${s.tone ? ', needs you' : ''}`).join('. ')}`)
 </script>
 
 <template>
-  <RouterLink v-if="frame.system.value.length" to="/cluster" class="stats" :aria-label="label" draggable="false">
+  <RouterLink v-if="frame.system.value.length || score" :to="to" class="stats" :aria-label="label" draggable="false">
+    <span v-if="score" class="stat score" :class="{ needs: act, watch: score.band === 'watch' }" :title="scoreTitle">
+      <b><QRing v-if="act" class="mark" />{{ score.score }}</b>
+      <span class="k">{{ act ? BAND[score.band] : 'Health' }}</span>
+    </span>
     <span v-for="s in frame.system.value" :key="s.id" class="stat" :class="{ needs: s.tone }" :title="s.title">
       <b v-if="s.value != null"><QRing v-if="s.tone" class="mark" />{{ s.value }}</b>
       <b v-else><QSkel :w="34" /></b>

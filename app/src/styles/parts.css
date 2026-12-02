@@ -321,3 +321,12 @@ button.line { width: calc(100% - 2 * var(--pad)); }
 @media (pointer: coarse) {
   .field input, .area { font-size: 16px; }
 }
+
+/* ---- the sunflower tile (trial, 12-02) ----------------------------------- */
+/* The tile is dark in every theme: on dark and soft it is the grey of the
+   page you are on in the sidebar (--tile-on), on light the word's own ink.
+   The ring round the heart takes the tile's colour too. */
+.sun { display: block; flex: none; }
+.sun svg { display: block; width: 100%; height: 100%; }
+.sun-tile { fill: var(--tile-on); }
+:root[data-theme='light'] .sun-tile { fill: var(--ink); }

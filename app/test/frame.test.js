@@ -101,3 +101,15 @@ test('what may be an id: digits or a long word, and no spaces', () => {
   for (const id of ['A-1177', 'order-9137', 'x'.repeat(20), ' 123 ']) assert.equal(looksLikeId(id), true, id)
   for (const not of ['', 'orders', '12', 'order 9137', 'a b c 1']) assert.equal(looksLikeId(not), false, not)
 })
+
+// ---- the page bar's tabs (one-column trial) ----
+test("the page bar's tab slot stays in the page, so a page's tabs come back after a phone width", () => {
+  // QTabs teleports into `.phead .htabs`, and a Teleport keeps the element it found. Made again
+  // by a v-if after a phone width, the slot would be a new element and the tabs would stay in
+  // the lost one: on every page, until a reload (seen 12-02 on 600 px and back to 1440).
+  const read = (path) => readFileSync(new URL(`../src/${path}`, import.meta.url), 'utf8')
+  assert.match(read('ui/QTabs.vue'), /<Teleport defer to="\.phead \.htabs"/)
+  const slot = /<div [^>]*class="htabs"[^>]*\/>/.exec(read('frame/PageHead.vue'))
+  assert.ok(slot, 'PageHead has the tab slot')
+  assert.doesNotMatch(slot[0], /v-if/, 'the slot is hidden, never made again')
+})
