@@ -9,7 +9,7 @@ import { computed, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { describeApiError } from '@/api/errors'
 import { formatRate } from '@/composables/useTraffic'
-import { cellAnswer, cellNumbers, chartToDraw, nodeCells, standbyWords, storeCells, versionFact, versionRow } from '@/console/cluster/clusterRows'
+import { cellAnswer, cellNumbers, chartToDraw, nodeCells, standbyWords, storeCells, termNote, versionFact, versionRow } from '@/console/cluster/clusterRows'
 import { issueWhy, ms, segments } from '@/console/cluster/clusterViews'
 import { useClusterPage } from '@/console/useClusterPage'
 import { useWindow } from '@/console/useWindow'
@@ -128,7 +128,7 @@ const numbers = computed(() => {
   const v = (value, text) => (!x ? null : value == null ? '–' : text(value))
   return [
     [
-      { label: 'Leader', value: x ? x.leader || 'none' : null, mono: !!x?.leader, needs: !!x && !x.leader, quiet: false },
+      { label: 'Leader', value: x ? x.leader || 'none' : null, mono: !!x?.leader, needs: !!x && !x.leader, quiet: false, note: x?.leader ? termNote(c.view.value?.term ?? status.value?.raft?.term) : '' },
       { label: 'Followers behind', value: alone ? '–' : v(x?.behind, whole), note: alone ? '' : 'entries', needs: x?.behindNeeds, title: 'The one furthest behind the leader' },
       { label: 'Slowest answer', value: alone ? '–' : v(x?.slowest, ms), needs: x?.slowNeeds, title: 'The follower the leader heard from the longest ago' },
     ],

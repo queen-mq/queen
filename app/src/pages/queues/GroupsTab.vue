@@ -29,7 +29,7 @@ import { useOpen } from '@/ui/useOpen'
 import { midCut } from '@/composables/dlqWhy'
 import { useRouteState } from '@/composables/useRouteState'
 import { clock } from '@/console/useWindow'
-import { span } from '@/console/words'
+import { factsText, span } from '@/console/words'
 import {
   AGE, AGES, LAGGING_LIMIT, SHOWS, SORTS, behindRows, groupsVerdict, inOrder, inShow, keepPlaces, listed, nextSort,
   pickedRow, rowKey, snapshotOrder, stateCell, usualOrder,
@@ -177,7 +177,8 @@ const sortKey = computed({ get: () => sort.value?.key || 'usual', set: (k) => { 
 const said = computed(() => {
   if (narrowed.value) return `${whole(list.value.length)} of ${whole(g.rows.value.length)} groups`
   const s = sort.value
-  if (!s) return 'What needs you, then what waits most. Rows never move while you look.'
+  // How many queues they read: the page header said it until the one-column frame.
+  if (!s) return [factsText(facts.value), 'What needs you, then what waits most. Rows never move while you look.'].filter(Boolean).join('. ')
   return `By ${SORTS[s.key].label.toLowerCase()}, ${SORTS[s.key].text ? (s.dir === 'asc' ? 'A to Z' : 'Z to A') : s.dir === 'desc' ? 'largest first' : 'smallest first'}, as of ${clock(rankAt.value)}.`
 })
 </script>

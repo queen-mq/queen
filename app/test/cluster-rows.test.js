@@ -6,7 +6,7 @@ import assert from 'node:assert/strict'
 import { brokerStatus, cellIssues } from '../src/composables/useBrokerStatus.js'
 import { clusterView } from '../src/composables/useRaftCluster.js'
 import { verdictOf } from '../src/console/cluster/clusterViews.js'
-import { cellAnswer, cellNumbers, chartToDraw, figure, nodeCells, standbyWords, storeCells, versionFact, versionRow } from '../src/console/cluster/clusterRows.js'
+import { cellAnswer, cellNumbers, chartToDraw, figure, nodeCells, standbyWords, storeCells, termNote, versionFact, versionRow } from '../src/console/cluster/clusterRows.js'
 
 const GiB = 1024 ** 3
 const member = (id, over = {}) => ({
@@ -158,3 +158,11 @@ test('"In this cell" says the version: one for every node, or each that runs', (
   assert.deepEqual(versionRow({ list: [], mixed: false }, false), { label: 'Version', value: null, note: '', needs: false })
   assert.deepEqual(versionRow({ list: [], mixed: false }, true), { label: 'Version', value: '–', note: '', needs: false })
 })
+
+test('"In this cell" says the term beside the leader', () => {
+  assert.equal(termNote(77), 'term 77')
+  assert.equal(termNote(1234), 'term 1,234')
+  assert.equal(termNote(null), '')
+  assert.equal(termNote(undefined), '')
+})
+

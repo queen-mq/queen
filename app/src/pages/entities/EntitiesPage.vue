@@ -9,7 +9,7 @@ import PageHead from '@/frame/PageHead.vue'
 import { isPhone } from '@/frame/useLayout'
 import { clock } from '@/console/useWindow'
 import { dayTime, fullTime, isToday } from '@/console/when'
-import { span } from '@/console/words'
+import { factsText, span } from '@/console/words'
 import QApi from '@/ui/QApi.vue'
 import QBoard from '@/ui/QBoard.vue'
 import QIcon from '@/ui/QIcon.vue'
@@ -123,6 +123,7 @@ const doing = (p) => {
     <section class="card b-main et-card" aria-labelledby="et-title">
       <div class="card-h">
         <QIcon name="clock" /><h2 id="et-title" class="t-title">What happened to it</h2><span class="grow" />
+        <span v-if="factsText(facts)" class="meta et-facts">{{ factsText(facts) }}</span>
         <QPick v-if="queues.length > 1 || queue" v-model="queue" class="et-pick" :options="queueOptions" label="Its queues" :width="340" :mono="!!queue" />
       </div>
 
@@ -191,6 +192,7 @@ const doing = (p) => {
 .et-card { container: timeline / inline-size; }
 .et-pick { max-width: 46%; }
 .card-h > .et-pick, .card-h .menu-root > .et-pick { height: 34px; }
+.card-h > .et-facts { margin-right: 14px; }
 /* rings on a pipe, a day at a time, from the newest down */
 .et > .lab { height: 32px; background: none; position: static; }
 .line.et-r { grid-template-columns: 66px 22px minmax(0, 1.15fr) minmax(0, 1fr) 170px; min-height: 40px; border-top: 0; }

@@ -20,12 +20,13 @@ import { resources, system, queues as queuesApi, kv } from '@/api'
 import { describeApiError } from '@/api/errors'
 import { acksFact, cellFact, everyAckFact, failingRun, feedFact, lagFact, readerFact, spreadOver } from './alertFact.js'
 import { trafficCharts } from './trafficCharts.js'
+import { partitionsRow } from './overviewRows.js'
 import { perSecond, rate, span } from './words.js'
 import { useAutoRefresh } from '@/composables/useRefresh'
 import { queueAttention, groupAttention } from '@/composables/useAttention'
 import { ackFailureSeverity, SEV_BAD, SEV_WARN } from '@/composables/useSeverity'
 import { acksText } from '@/composables/queueOps'
-import { bytes, plural, short, wait, whole } from '@/ui/numbers'
+import { bytes, plural, wait, whole } from '@/ui/numbers'
 import { makeSteady } from '@/ui/steady'
 import { currentEpoch, useIdentity } from '@/stores/identity'
 import { useQueuesStore } from '@/stores/queuesStore'
@@ -362,7 +363,7 @@ export function useOverview(win, frame) {
     }
     first.push(
       { label: 'Namespaces', value: got ? whole(spaces) : unread, note: '', to: '/workload' },
-      { label: 'New partitions', value: opsNow ? short(made) : opsError.value ? '–' : null, note: gone ? `${short(gone)} removed` : '', title: `Made and removed, ${win.value.long}`, to: '/queues' },
+      partitionsRow({ total: o?.partitions ?? null, made, gone, settled: over.value, windowLong: win.value.long }),
     )
     return [
       first,

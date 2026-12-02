@@ -8,6 +8,7 @@ import QIcon from '@/ui/QIcon.vue'
 import QNumbers from '@/ui/QNumbers.vue'
 import { bytes, whole } from '@/ui/numbers'
 import { tabTo } from './tabs'
+import { readerRows, taskRow } from '@/console/queues/queueFactsRows'
 
 const props = defineProps({
   q: { type: Object, required: true },      // useQueuePage()
@@ -35,9 +36,11 @@ const rows = computed(() => {
     [
       { label: 'Dead letters', value: r ? num(r.messages?.deadLetter ?? 0) : null, to: to('dead'), chevron: !!r?.messages?.deadLetter },
       ...(['absent', 'gated'].includes(props.q.timersOff.value) ? [] : [{ label: 'Scheduled', value: t ? `${whole(t.rows.length)}${t.more ? '+' : ''}` : props.q.timersError.value ? '–' : null, title: t?.more ? `The first ${whole(t.rows.length)} by key were read` : '', to: to('scheduled') }]),
+      ...readerRows(r),
     ],
     [
       { label: 'Namespace', value: r ? r.namespace || 'none' : null, mono: !!r?.namespace, to: to('settings') },
+      taskRow(r, to('settings')),
       { label: 'Lease time', value: r ? (o.leaseTime == null ? '–' : `${whole(o.leaseTime)} s`) : null, to: to('settings') },
       { label: 'Retry limit', value: r ? (o.retryLimit == null ? '–' : whole(o.retryLimit)) : null, quiet: false, to: to('settings') },
       { label: 'Dedup window', value: r ? time(o.dedupWindowSeconds) : null, to: to('settings') },

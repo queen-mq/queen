@@ -210,7 +210,7 @@ const picked = computed(() => all.value.find((r) => r.key === open.key.value) ||
     </section>
 
     <section class="card chart" aria-labelledby="sr-open">
-      <div class="card-h"><QIcon name="streams" /><h2 id="sr-open" class="t-title">Open in each</h2><span class="grow" /><span class="meta">now</span></div>
+      <div class="card-h"><QIcon name="streams" /><h2 id="sr-open" class="t-title">Open in each</h2><span v-if="ready && !noList" class="count" title="Open in every stream now">{{ whole(openNow) }}{{ all.some((r) => !r.exact) ? '+' : '' }}</span><span class="grow" /><span class="meta">now</span></div>
       <div v-if="!ready" class="list-b" aria-busy="true"><QSkelRows :rows="isStacked ? 4 : 6" line="sr-b" bare :cols="['66%', { w: '100%' }, { r: 30 }]" /></div>
       <p v-else-if="!bars.length" class="none">{{ noList ? 'Nothing says what is open in them.' : 'Nothing is open now.' }}</p>
       <div v-else v-fit class="list-b">

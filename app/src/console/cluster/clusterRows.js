@@ -183,6 +183,12 @@ export const versionFact = (versions) => (!versions.list.length ? null : version
   : { value: versions.list[0], label: 'on every node' })
 
 /**
+ * The note beside "In this cell"'s leader: the term it leads in (a node's
+ * details say it too). The header said it until the one-column frame.
+ */
+export const termNote = (term) => (term == null || !Number.isFinite(Number(term)) ? '' : `term ${count(term)}`)
+
+/**
  * "In this cell"'s row of the versions the nodes run: one for every node, or
  * each while they differ (a rolling upgrade, or a node left behind). The
  * one-column frame shows no header facts, so the version is said here too.

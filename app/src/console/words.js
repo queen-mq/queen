@@ -81,3 +81,17 @@ export function span(seconds) {
   const d = Math.floor(hours / 24); const hh = hours % 24
   return hh ? `${d} d ${hh} h` : `${d} d`
 }
+
+/**
+ * A page's facts as one line for a card's header: "2 sources, 1 sink". Until
+ * the one-column frame the page header said them; that frame shows no header
+ * facts, so the card that lists the things says them instead. A fact still
+ * being read (`value` null) is left out; `after` puts its label first
+ * ("task billing"). Empty when nothing is known.
+ */
+export function factsText(facts) {
+  return (facts || [])
+    .filter((f) => f && f.value != null && f.value !== '')
+    .map((f) => (f.after ? `${f.label} ${f.value}` : `${f.value} ${f.label}`))
+    .join(', ')
+}

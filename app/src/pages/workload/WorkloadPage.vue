@@ -111,7 +111,13 @@ const tabs = computed(() => ALL_TABS.map((t) => ({
   ...(t.id === 'look' && loaded.value && w.known.value ? { n: looks.value ? whole(looks.value) : '', ring: w.found.value.needs.length > 0 } : {}),
 })))
 const put = (next) => router.replace(at(next))
-const bys = computed(() => ['namespace', 'task', 'queue'].map((v) => ({ value: v, label: isPhone.value ? v.charAt(0).toUpperCase() + v.slice(1) : `By ${v}` })))
+// How many namespaces and tasks there are, beside their choice: the page
+// header said it until the one-column frame.
+const bys = computed(() => ['namespace', 'task', 'queue'].map((v) => ({
+  value: v,
+  label: isPhone.value ? v.charAt(0).toUpperCase() + v.slice(1) : `By ${v}`,
+  n: v !== 'queue' && w.listed.value ? whole(w.names.value[v].filter(Boolean).length) : null,
+})))
 const setBy = (v) => put({ wby: v === 'namespace' ? undefined : v, wlist: undefined })
 const places = computed(() => [
   { value: '', label: rootName(scope.value.listBy), words: true },

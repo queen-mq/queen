@@ -89,6 +89,9 @@ const numbers = computed(() => {
     { label: 'Queues', value: v(all.value.length) },
     { label: 'Partitions', value: v(sum((q) => q.partitions)) },
     { label: 'Groups', value: v(sum((q) => q.groupCount)) },
+    // The page header said these two until the one-column frame.
+    { label: 'Waiting', value: ok && t.value ? whole(t.value.depth) : null },
+    { label: 'In memory', value: ok && t.value ? size(t.value.bytes) : null },
   ], [
     { label: 'Dropped: over a limit', value: v(sum((q) => q.drops?.bounds)) },
     { label: 'Dropped: too old', value: v(sum((q) => q.drops?.ttl)) },

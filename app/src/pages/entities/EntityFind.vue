@@ -45,7 +45,7 @@ const ago = (ms) => { const s = (nowMs.value - ms) / 1000; return s < 60 ? 'now'
 
 <template>
   <div class="fbar"><QFind v-model="find" label="Find an entity by its name" placeholder="A name, or paste an id" slash @enter="enter" /></div>
-  <p class="lab en-n"><span>The last traced</span><span class="r">Events</span><span class="r">Last</span></p>
+  <p class="lab en-n"><span>The last traced<template v-if="e.names.value?.total != null">, of {{ whole(e.names.value.total) }}</template></span><span class="r">Events</span><span class="r">Last</span></p>
   <QState v-if="e.namesError.value && !e.names.value" title="They could not be read" failed :retry="e.loadNames">{{ e.namesError.value }}</QState>
   <div v-else-if="!e.names.value" class="list-s" aria-busy="true"><QSkelRows :rows="rows" line="en-n" bare :cols="['72%', { r: 22 }, { r: 30 }]" call="GET /api/v1/traces/names" /></div>
   <div v-else class="list-s scroll" tabindex="-1" v-bind="hold">

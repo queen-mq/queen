@@ -6,6 +6,7 @@
 // what you can do to it. With none yet, the page says which kinds there are;
 // each is set up from here.
 import { computed, ref } from 'vue'
+import { factsText } from '@/console/words'
 import { useConnectorsPage } from '@/console/useConnectorsPage'
 import { KINDS } from '@/console/connectors/connectorDraft'
 import { useQueuesStore } from '@/stores/queuesStore'
@@ -101,7 +102,7 @@ const queues = computed(() => (qs.queues.value || []).map((q) => q?.name).filter
       </template>
 
       <template v-else>
-        <div class="card-h"><QIcon name="connectors" /><h2 id="cx-title" class="t-title">Every connector</h2></div>
+        <div class="card-h"><QIcon name="connectors" /><h2 id="cx-title" class="t-title">Every connector</h2><span class="grow" /><span v-if="factsText(facts)" class="meta">{{ factsText(facts) }}</span></div>
         <QState v-if="c.absent.value" title="This broker has no connectors">It has no <span class="mono">{{ CALL }}</span>. A broker built without the <span class="mono">pg</span> feature has none; the images on ghcr.io have them.</QState>
         <QState v-else-if="c.refused.value" title="The proxy refused the read">Connectors need the admin role on this cluster.</QState>
         <QState v-else-if="failed" title="The connectors could not be read" failed :retry="c.refresh" :busy="c.loading.value">{{ c.error.value }}</QState>
