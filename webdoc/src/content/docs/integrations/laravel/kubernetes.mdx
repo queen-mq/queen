@@ -121,6 +121,11 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-11-26 (partition counts in Prometheus, 3b92550f6): phase2/reads.rs counts each
 # queue's partitions and each group's positions in the group lag walk (group_lags); phase2.rs hands
 # them to the collector with the group lag (group_lags_of). Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-02 (2.12, ca8be1450: a node at its memory or disk limit refuses and
+# waits, it does not die): handlers/kv.rs holds a large KV answer in the answers budget until it is
+# written; facade/real/phase2.rs sends a queue's or a tenant's delete through phase2/delete.rs
+# (pages of 4,096 partitions, the name last; 202 while it runs); phase2/reads.rs caps a fetch at
+# QUEEN_FETCH_CEILING_BYTES and holds reads in the answers budget. Nothing this page states changes.
 ---
 
 This page puts the supervisor features together for the setup most teams end up with: Laravel

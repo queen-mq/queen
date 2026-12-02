@@ -121,6 +121,15 @@ verifiedBy:
 # read, for the console's State page): handlers/raft.rs routes it beside POST on the same path;
 # facade/real.rs serves it as one linearizable walk of the tenant's timers, at most 200,000. Nothing
 # this page states changes.
+# sourceOfTruth re-read 2026-12-02 (2.12, ca8be1450: a node at its memory or disk limit refuses and
+# waits, it does not die): handlers/raft.rs answers the memory guard's refusals 429 overloaded, lets
+# large reads go one at a time, serves a pop at the hard level without its wait, and adds the body
+# and write-stall layers; consume/ack.rs files a dead letter whole, without its body or not at all
+# (dlq_budget.rs); consume/pop.rs builds a cold entry's part when a pop reaches it, and answers 429
+# for a group whose load does not fit; consume/state.rs keeps those cold entries in a group's ready
+# list, in order; facade/real.rs checks the write gate in submit and push_resolve, holds large
+# answers in the answers budget, and deletes a queue in steps. This page: the three cases that file
+# no dead letter.
 ---
 
 Every `failed` ack spends one retry. The message comes back after the queue's `retryDelay`, and its partition waits with it, for that consumer group. After `retryLimit` failures, the message goes to the dead-letter queue and the group moves on. You set both on the queue (see [Create and configure queues](/writing-applications/queues/)).
@@ -137,6 +146,8 @@ A dead letter keeps the payload, the error the worker sent, the number of retrie
 
 All queues together have one more cap, on memory: once the dead letters hold 512 MiB (`QUEEN_DLQ_MAX_BYTES_TOTAL`), a new one is filed without its payload. Everything else stays, the list shows its `data` as `null`, and its error ends with `(body not kept: the dead letters held QUEEN_DLQ_MAX_BYTES_TOTAL)`. Replay or delete the dead letters you have dealt with, and the next ones keep their payload again.
 
+Three cases file no dead letter at all: not even its bare row fits in that cap, its queue already holds 200,000, twice its row cap, while the oldest are still being removed, or the node's memory is past the guard's hard level. The ack still succeeds, and the message stays in its queue's log until its retention, so you can still read it there. `queen_dlq_not_filed_total` counts them by reason.
+
 <Why>a failure you cannot see is a failure you cannot fix. The dead-letter queue is where they wait for a person, or for a fix in the code.</Why>
 
 Some SDKs lose the error text on the way in 2.7.0: a Go transaction ack with `dlq`, and the automatic nack of PHP's consume loop, file the message as "Retries exhausted". Ack with `failed` or `dlq` and an `error` outside a transaction when the reason matters.
@@ -145,7 +156,7 @@ Some SDKs lose the error text on the way in 2.7.0: a Go transaction ack with `dl
 
 <SdkCode id="dlq-read" />
 
-`limit()` and `offset()` page through it, newest first. The JavaScript client also has `from()` and `to()`, but the 2.11.0 broker ignores them.
+`limit()` and `offset()` page through it, newest first. The JavaScript client also has `from()` and `to()`, but the 2.12.0 broker ignores them.
 
 ## Replay it
 

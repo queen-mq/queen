@@ -123,6 +123,14 @@ verifiedBy:
 # read, for the console's State page): handlers/raft.rs routes it beside POST on the same path;
 # facade/real.rs serves it as one linearizable walk of the tenant's timers, at most 200,000. Nothing
 # this page states changes.
+# sourceOfTruth re-read 2026-12-02 (2.12, ca8be1450: a node at its memory or disk limit refuses and
+# waits, it does not die): handlers/raft.rs answers the memory guard's refusals 429 overloaded, lets
+# large reads go one at a time, serves a pop at the hard level without its wait, and adds the body
+# and write-stall layers; consume/ack.rs files a dead letter whole, without its body or not at all
+# (dlq_budget.rs); consume/pop.rs builds a cold entry's part when a pop reaches it, and answers 429
+# for a group whose load does not fit; consume/state.rs keeps those cold entries in a group's ready
+# list, in order; facade/real.rs checks the write gate in submit and push_resolve, holds large
+# answers in the answers budget, and deletes a queue in steps. Nothing this page states changes.
 ---
 
 An ack tells the broker what happened to a message. A `completed` ack moves the consumer group's cursor past it, and that is all: the message stays in its partition until retention removes it.

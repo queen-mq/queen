@@ -155,6 +155,21 @@ sourceOfTruth:
 # its tooltip (useOverview.js). The limits did not change. clusterRows.js, clusterViews.js,
 # useBrokerStatus.js and WorkersTab.vue change only greys, a bolder cell and comments. The dashboard
 # paragraphs say so.
+# sourceOfTruth re-read 2026-12-02 (2.12, ca8be1450: a node at its memory or disk limit refuses and
+# waits, it does not die): handlers/raft.rs answers the memory guard's refusals 429 overloaded, lets
+# large reads go one at a time, serves a pop at the hard level without its wait, and adds the body
+# and write-stall layers; metrics.rs exports the memory plan, the budgets, the write gate, the dedup
+# front and the dead letters not filed; admit.rs caps the admission budget at 12% of the memory;
+# apply.rs ends the process (exit 75) on a write the operating system refused (fatal.rs), and keeps
+# a deterministic refusal stopped as before; facade/groups.rs returns a fetch's records with their
+# room in the answers budget; facade/mod.rs refuses a name too long for the store 413 before the
+# reads a push, a transaction or an ack makes (it answered 500), and adds the held-answer types;
+# facade/real.rs checks the write gate in submit and push_resolve, holds large answers in the
+# answers budget, and deletes a queue in steps; raft/log_store.rs sizes its cache by the memory
+# (QUEEN_RAFT_LOG_CACHE_MB) and exits 75 on a refused write; raft/mod.rs carries each voter's
+# storage health on the raft state call (a field a 2.11 node ignores). This page: 2.12.0 writes
+# version 8; a queue's DELETE through a 2.11 node while a 2.12 node leads answers 503; two log lines
+# (the storage error, the wait at start).
 ---
 
 ## Upgrade one node at a time
@@ -188,13 +203,15 @@ kubectl -n queen patch queencluster queen --type merge \
 
 (The first line is for the manifest, the second for the operator.) A single node has no one to take over: its upgrade is a stop and a start, a few seconds without service. Give the stop 60 seconds, because pops that are waiting for messages may take up to 30 seconds to finish.
 
+While 2.11 and 2.12 nodes run side by side, a queue's DELETE sent to a 2.11 node while a 2.12 node leads answers 503: send it again, or to a 2.12 node. A 2.12 leader removes a queue's partitions before its name, and refuses the delete in one step that a 2.11 node sends while the queue still has partitions.
+
 <Why>two nodes of three must be up for anything to commit. One node at a time, each one healthy before the next, keeps two up at every moment, and the clients see at most a slower answer.</Why>
 
 ## The way back
 
 A release can change how data is written. It does so only when every node runs it: until the last node is upgraded, the cluster keeps writing the old format, and the new feature stays off. The format is the `clusterVersion` in `/health`. While it has not moved, you can go back by starting the old release on the same data. Once it moves, an older release refuses to start on that data.
 
-To keep the way back open while a new release proves itself, set `QUEEN_RAFT_CLUSTER_VERSION_MS=0` on every node: the version then never moves. Remove the setting when you decide to stay, and the version moves within a second. 2.5.0, 2.6.0, 2.7.0, 2.7.1, 2.8.0 and 2.8.1 write the same format (version 7). 2.9.0 writes version 8 once every node runs it: until then, headers and routing are refused with `cluster_version`. 2.10.0 and 2.11.0 write the same version 8.
+To keep the way back open while a new release proves itself, set `QUEEN_RAFT_CLUSTER_VERSION_MS=0` on every node: the version then never moves. Remove the setting when you decide to stay, and the version moves within a second. 2.5.0, 2.6.0, 2.7.0, 2.7.1, 2.8.0 and 2.8.1 write the same format (version 7). 2.9.0 writes version 8 once every node runs it: until then, headers and routing are refused with `cluster_version`. 2.10.0, 2.11.0 and 2.12.0 write the same version 8.
 
 <Why>a rolling upgrade means old and new nodes run side by side for a while. If a new node wrote something an old node cannot read, the old node would stop. Waiting for the last node is what makes the roll safe in both directions, up to the moment you choose.</Why>
 
@@ -228,7 +245,7 @@ The same problems head the Cluster page, over its rows, each with why. The tiles
 
 ```bash
 curl -s http://10.0.0.13:6632/health
-{"status":"healthy","engine":"raft","version":"2.11.0",
+{"status":"healthy","engine":"raft","version":"2.12.0",
  "raft":{"role":"leader","leader":true,"term":1,"applied":5,"commit":5,"lag":0,
   "quorumAckMs":8,"storageReady":true,"clusterVersion":8,"kinds":8,
   "apply":{"failure":null,"skipped":[]}}}
@@ -283,5 +300,7 @@ For memory, compare the process's own memory with its limit (`container_memory_r
 | `raft storage pressure changed full=true` | WARN | The disk gate closed. |
 | `refused this node's QUEEN_RAFT_TOKEN` | WARN | The nodes do not share one token. |
 | `the process exits to load a received snapshot` | ERROR | Exit code 75. Normal once; trouble if it repeats. |
+| `STORAGE ERROR: the operating system refused a write` | ERROR | Exit code 75: the disk is full, the open-file limit is reached, or the disk failed. The line says what to do. |
+| `the data directory's disk is too full to open the node safely` | WARN | The node waits at start for `QUEEN_BOOT_MIN_FREE_MB` (256) free. Grow the disk. |
 
 <Why>a cluster hides a failure well, which is the point of it, and also the danger: two nodes serve while the third is broken, and nobody notices until a second one goes. The probe and these alerts are how you notice while one failure is still free.</Why>

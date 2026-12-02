@@ -32,6 +32,14 @@ sourceOfTruth:
   - proxy/src/cp.rs
   - proxy/src/app.rs
   - proxy/src/harden.rs
+  - server/src/membudget.rs
+  - server/src/rsm/body_edge.rs
+  - server/src/rsm/facade/pop_stream.rs
+  - server/src/stallio.rs
+  - server/src/rsm/facade/heavy_slot.rs
+  - server/src/rsm/facade/gate.rs
+  - server/src/rsm/fatal.rs
+  - server/src/rsm/planner/deleting.rs
 # sourceOfTruth re-read 2026-10-05 (bc1b5bfb6, 2.0.1): QUEEN_CONSUME_IDLE_UNLOAD_S added; batcher.rs, apply.rs and facade/real.rs gained the trace store, no setting this page lists changes.
 # sourceOfTruth re-read 2026-10-06 (commitOnDelivery): handlers/ephemeral.rs reads the pop's commit at delivery from commitOnDelivery or from autoAck, its deprecated alias; no environment variable changes.
 # sourceOfTruth re-read 2026-10-06 (indexed message browsing): the added QLog index read introduces no setting and changes no configuration default.
@@ -149,6 +157,19 @@ sourceOfTruth:
 # read, for the console's State page): handlers/timers.rs adds its handler (perQueue, 100 by
 # default); facade/real.rs serves it as one linearizable walk of the tenant's timers, at most
 # 200,000. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-02 (2.12, ca8be1450: a node at its memory or disk limit refuses and
+# waits, it does not die): admit.rs caps the admission budget at 12% of the memory; apply.rs ends
+# the process (exit 75) on a write the operating system refused (fatal.rs), and keeps a
+# deterministic refusal stopped as before; batcher.rs holds the leader's queue-delete marks
+# (QUEEN_QUEUE_DELETE_HOLD_MS); consume/mod.rs loads a group's partitions with work only, two groups
+# at a time (QUEEN_CONSUME_LOADS_MAX, QUEEN_CONSUME_LOAD_RESERVE_MB), and shortens the idle window
+# when memory is short; dedup.rs sizes the dedup front by the memory (25%, no 4 GiB floor) and
+# forgets partitions quiet for QUEEN_RAFT_DEDUP_FRONT_QUIET_S; facade/real.rs checks the write gate
+# in submit and push_resolve, holds large answers in the answers budget, and deletes a queue in
+# steps; raft/mod.rs carries each voter's storage health on the raft state call (a field a 2.11 node
+# ignores). This page: a Memory, request bodies and answers table with the 24 settings 2.12 adds and
+# the guard's new levels; rows for group loads, the voters' health, the log cache, the dedup front,
+# the queue delete, the storage error and the wait at start; admission's 12% cap.
 ---
 
 A node reads its whole configuration from environment variables when it starts. There is no
@@ -161,7 +182,7 @@ default, with the value the code applies when you don't.
 ```bash
 docker run -p 6632:6632 -v queen-data:/var/lib/queen/raft \
   -e QUEEN_KV_MAX_VALUE_BYTES=262144 -e LOG_LEVEL=info \
-  ghcr.io/queen-mq/queen:2.11.0
+  ghcr.io/queen-mq/queen:2.12.0
 ```
 
 In a cluster, give every node the same values except the per-node ones: `QUEEN_RAFT_NODE_ID`,
@@ -198,6 +219,11 @@ on by default turns off only with `0`, `false`, `off` or `no`.
 | `QUEEN_RAFT_COMMAND_QUEUE_DEPTH` | `16384` | The planner's command channel. |
 | `QUEEN_RAFT_REQUEST_ID_WINDOW_S` | `60` | How long a committed command's outcome answers a retry under the same request id. |
 | `QUEEN_RAFT_REQUEST_EXPIRE_FAST_MS` | `10` | How often the leader looks whether 256 recorded outcomes have left `QUEEN_RAFT_REQUEST_ID_WINDOW_S`, and retires what has in its next cycle. Fewer wait for the 10 s tick. `0` leaves everything to that tick, which retires ten seconds of outcomes at once. |
+| `QUEEN_RAFT_LOG_CACHE_MB` | 512 MiB, at most 10% of the memory and at least 64 MiB | Recent raft log entries kept in memory. |
+| `QUEEN_RAFT_DEDUP_FRONT_MB` | 25% of the memory, at least 32 MiB | The leader's memory of each partition's recent `transactionId`s, which answers most duplicates without reading the store. At its size, quiet partitions go first. |
+| `QUEEN_RAFT_DEDUP_FRONT_QUIET_S` | `60` | A partition that gets no push for this long leaves that memory; its next push reads its window back from the store. |
+| `QUEEN_QUEUE_DELETE_HOLD_MS` | `30000` | How long after the last step of a queue's delete the leader still answers a push into that queue 503 `retry`. |
+| `QUEEN_QUEUE_DELETE_EXTRA_PAGES` | `8` | Pages of 4,096 partitions a queue's delete takes past what it counted at its start before it answers 503 `queue_still_written`. |
 | `QUEEN_RAFT_ANSWER_AT_COMMIT` | on | Answer pushes and acks when their entry commits, without waiting for it to apply on the leader. |
 | `QUEEN_RAFT_DEDUP_INDEX` | `txns` | How each append's `transactionId` hashes are indexed: `txns` (one row per append), `segment` (read back from the queue log) or `rows`. |
 | `QUEEN_RAFT_ROWS_WINDOW` | on | A push's index row leaves memory when it leaves the queue's dedup window (never before 900 s), whether or not the message is still retained; older messages are read through the queue log's own index. Needs cluster version 6. Off: a row stays for as long as its message. |
@@ -208,9 +234,38 @@ on by default turns off only with `0`, `false`, `off` or `no`.
 
 | Variable | Default | Effect |
 |---|---|---|
-| `QUEEN_RAFT_ADMIT_MAX_MB` | the larger of 128 MiB and (`QUEEN_RAFT_PIPELINE` + 2) × `QUEEN_RAFT_BATCH_MAX_BYTES` | The byte budget for writes waiting to be planned. `0` turns admission off. |
+| `QUEEN_RAFT_ADMIT_MAX_MB` | the larger of 128 MiB and (`QUEEN_RAFT_PIPELINE` + 2) × `QUEEN_RAFT_BATCH_MAX_BYTES`, but at most 12% of the node's memory (at least 16 MiB) | The byte budget for writes waiting to be planned. `0` turns admission off. |
 | `QUEEN_RAFT_ADMIT_HOLD_MS` | `15000` | How long a write waits for room before it is refused with 429 `overloaded`. Jittered by 25% either way; the `Retry-After` is 1 to 5 s. |
 | `QUEEN_RAFT_ADMIT_FWD_HOLD_MS` | `2000` | The same wait for a command a follower forwarded, never more than half of what its caller has left. |
+
+### Memory, request bodies and answers
+
+Every budget below is a share of the node's memory limit: the cgroup's `memory.max`, else
+`QUEEN_MEMORY_LIMIT_BYTES`, else the machine's memory. The node logs its `memory plan` at start.
+What each one bounds, and what a client gets when it is full, is on
+[limits](/reference/limits/#memory-and-connections).
+
+| Variable | Default | Effect |
+|---|---|---|
+| `QUEEN_MEMORY_LIMIT_BYTES` | unset | The memory limit when the cgroup sets none. With neither, the memory guard is off. |
+| `QUEEN_MEMGUARD_SOFT_PCT` | `70` | Past this share of the limit, large reads go one at a time. |
+| `QUEEN_MEMGUARD_HARD_PCT` | `80` (never under the soft level) | Past this share, writes that grow the stored state answer 429, a pop does not wait, and no dead letter is filed. |
+| `QUEEN_MEMGUARD_HOLD_MS` | `10000` | How long memory stays under a level before the guard leaves it. `0`: no hold. |
+| `QUEEN_MAX_CONNECTIONS` | 20,000 on a node of 6 GiB or more, fewer below, never under 1,000 | Open connections on the broker port. |
+| `QUEEN_ANSWER_BUDGET_MB` | 12% of the memory, 32 MiB to 4 GiB | Bytes of answers being written at once: pops, fetch, feed, pages, KV lists, Kafka fetches. An answer under 16 KiB takes none. |
+| `QUEEN_ANSWER_BUDGET_FREE_PCT` | `50` | The answers budget never hands out more than this share of the memory free now. `0`: its whole size, whatever the memory. |
+| `QUEEN_POP_PIECE_BYTES` | `4194304` (4 MiB) | A pop answer larger than this goes out in pieces of this size. |
+| `QUEEN_POP_PIECE_STALL_MS` | `30000` | A client that takes none of a pop answer's pieces for this long is disconnected. |
+| `QUEEN_HTTP_WRITE_STALL_MS` | `30000` | A client that takes none of any other answer for this long is disconnected. `0` turns it off. |
+| `QUEEN_HEAVY_READS_MAX` | `32` | Large reads served at once (pages, listings, status). |
+| `QUEEN_DATA_READS_MAX` | `64` | Feeds and fetches reading at once; one holds its slot while it reads, not while it waits for data. |
+| `QUEEN_FETCH_CEILING_BYTES` | `67108864` (64 MiB) | The most one `POST /api/v1/fetch` returns, whatever its `maxBytes`. |
+| `QUEEN_BODY_FREE_KB` | `8` | A request body this size or smaller takes no budget. |
+| `QUEEN_DRAIN_BODY_BUDGET_MB` | 4% of the memory, 16 MiB to 512 MiB | Larger bodies of acks, lease renewals and deletes being read and handled at once. |
+| `QUEEN_ASK_BODY_BUDGET_MB` | 2% of the memory, 8 MiB to 256 MiB | Larger bodies of read asks (fetch, feed, KV list, streams state), held until their answer. |
+| `QUEEN_SMALL_BODY_MAX_KB` | `64` | The body of a route that carries only names and ids. |
+| `QUEEN_CHUNKED_BODY_MAX_KB` | `1024` | A body sent without `Content-Length`; a push or a transaction is cut at 1 MiB whatever this says. |
+| `QUEEN_HTTP_BODY_STALL_MS` | unset (off) | A body that receives no byte for this long ends its request with 408. It costs push and ack latency under load, so it is off unless set; 30,000 is a sensible value. |
 
 ### Consumption engine
 
@@ -223,6 +278,8 @@ on by default turns off only with `0`, `false`, `off` or `no`.
 | `QUEEN_CONSUME_TXN_TTL_MS` | `30000` | The longest a transaction holds the cursors it acks or positions. |
 | `QUEEN_CONSUME_ROWS_PER_COMMAND` | `4096` | Cursor rows one checkpoint command carries. |
 | `QUEEN_CONSUME_IDLE_UNLOAD_S` | `600` | A whole-queue group's partition that holds nothing (no lease, nothing to deliver, every change committed) for this long leaves the leader's memory; the next message on it loads it back from its cursor row. `0` keeps every one. |
+| `QUEEN_CONSUME_LOADS_MAX` | `2` | Consumer groups loading their partitions at once. A group's first pop on a leader loads only the partitions that have work. |
+| `QUEEN_CONSUME_LOAD_RESERVE_MB` | unset: 64 MiB or 5% of the memory, whichever is larger | The memory a group's load leaves free. A load that would leave less stops, and that group's pops answer 429 until memory is back. |
 | `QUEEN_DLQ_MAX_BYTES_TOTAL` | `536870912` (512 MiB) | What the dead letters of every queue together may hold in each node's memory, their bodies included. Past it the leader files a new dead letter without its body: its id, transaction id, partition, offset, retry count and error stay, the error says why, and a replay of it answers 409 `no_body`. `0` turns the budget off. The per-queue caps are in [limits](/reference/limits/#dead-letters). |
 | `QUEEN_RAFT_MAX_CLOCK_SKEW_MS` | `500` | The clock difference between nodes that lease exclusivity allows for. A new leader serves no pops or acks for one checkpoint interval plus this. |
 | `QUEEN_RAFT_POP_REPLY_MARGIN_MS` | `50` | A pop this close to its deadline is answered empty and never claimed for. |
@@ -239,6 +296,8 @@ on by default turns off only with `0`, `false`, `off` or `no`.
 | `QUEEN_EPHEMERAL_MEMBER_TTL_MS` | `4000` (at least 200) | A member the leader has not heard from for this long owns no ephemeral partition. |
 | `QUEEN_RAFT_MEMBER_HOLD_S` | `21600` (6 hours) | How long the leader keeps its log for a member that is away, from the entry the member had, so that it catches up from the log when it comes back. Past it, or past the disk limit below, the leader purges, and the member gets a snapshot of what lies above its own log. |
 | `QUEEN_RAFT_MEMBER_HOLD_DISK_PCT` | `QUEEN_RAFT_DISK_LOW_PCT` (80) | The fullness of the leader's volume past which it stops keeping its log for absent members. |
+| `QUEEN_RAFT_MEMBER_HEALTH_MS` | `1000` | How often the leader asks every voter for its disk and memory state. While fewer than a majority can take new data, it refuses new data at once: 507 for disk, 429 for memory. `0` turns it off. |
+| `QUEEN_RAFT_DISK_CRITICAL_PCT` | `95` | The disk fullness past which a voter counts as unable to take new data. |
 
 ### Standby cluster
 
@@ -269,6 +328,8 @@ what each one does. A cluster with none of them set is neither a standby nor rea
 | `QUEEN_STORE_SCRUB_ROWS_PER_S` | `2000` | The scrub's pace. |
 | `QUEEN_STORE_REPACK_EVERY_S` | `600` | How often each node copies the rows of its in-memory tables into fresh allocations and frees the old ones, so memory that deleted and rewritten rows left in half-used pages goes back to the system, as a restart does; `0` turns the repack off. |
 | `QUEEN_STORE_REPACK_ROWS_PER_S` | `100000` | The repack's pace, at most 1,024 rows under one table lock. |
+| `QUEEN_EXIT_ON_STORAGE_ERROR` | on in the broker, off in the embedded library | When the operating system refuses a write (no space, no file descriptor, an I/O error), the broker logs a `STORAGE ERROR` line and exits 75 to be started again. Off, it stays up and stopped until someone restarts it. |
+| `QUEEN_BOOT_MIN_FREE_MB` | `256` | At start, the node waits for this much free space on its data directory's file system before it opens its store. |
 | `QUEEN_RAFT_RETENTION_SCAN_PER_S` | `50000` | Partitions the leader's retention scanner walks per second. |
 | `PARTITION_CLEANUP_SECONDS` | unset | How long a partition that retention has emptied (no message, no dead letter, no lease) must go unwritten before it is deleted, in seconds, at least 60. Unset, `PARTITION_CLEANUP_DAYS` (30) applies. Never shorter than the queue's dedup window (at least 900 s), so a repeated push still finds the partition's hashes. A workload that opens a partition per entity (a trace, a session) keeps fewer of them with a short age. |
 

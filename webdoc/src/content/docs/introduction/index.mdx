@@ -26,7 +26,7 @@ digest: >-
   one entry with no coordinator. Clients speak HTTP and JSON (SDKs for JavaScript, Python, Go, Rust,
   C++ and PHP), and Kafka clients can connect to a wire-protocol facade built into the broker.
   PostgreSQL tables stream in and out through built-in connectors, and an S3 sink writes queues to a
-  bucket as JSONL or Parquet. Apache 2.0; the image is ghcr.io/queen-mq/queen:2.11.0, built for
+  bucket as JSONL or Parquet. Apache 2.0; the image is ghcr.io/queen-mq/queen:2.12.0, built for
   linux/amd64 and linux/arm64.
 # sourceOfTruth re-read 2026-11-06 (JS push across partitions, buffer per queue): TransactionBuilder.js lets a pushed item name its own partition. Nothing this page states changes.
 # sourceOfTruth re-read 2026-11-07 (the feed through the proxy): routes.rs classifies POST /api/v1/feed as consume,
@@ -40,6 +40,10 @@ digest: >-
 # sourceOfTruth re-read 2026-11-27 (GET /api/v1/timers, every queue's timers of the tenant in one
 # read, for the console's State page): facade/groups.rs hands it to the tenant's group. Nothing this
 # page states changes.
+# sourceOfTruth re-read 2026-12-02 (2.12, ca8be1450: a node at its memory or disk limit refuses and
+# waits, it does not die): facade/groups.rs returns a fetch's records with their room in the answers
+# budget; planner/push.rs answers a push into a queue being deleted 503 retry and creates no
+# partition under a name still being swept. Nothing this page states changes.
 ---
 
 QueenMQ is built in Rust, replicated with Raft, and developed at Smartness. With it you can write applications that decouple producing from consuming, do request and reply, and process streams, using transactional features that let you remove a lot of logic from the application and offload it to QueenMQ.
@@ -68,7 +72,7 @@ These pages follow [the little book of QueenMQ](/book/) (a free PDF), chapter by
 | [Architecture](/architecture/) | How the broker works inside: one leader per tenant, the path of a write from the request to the disk, Raft, the memory state, the consumption engine, LMDB, and the files on disk down to their bytes. |
 | [Reference](/reference/) and [Benchmarks](/benchmarks/) | The HTTP API, every setting, metric, error and limit, and the measurements with their conditions. |
 
-Every piece of code on these pages comes from a program that runs it against QueenMQ 2.11.0 and checks the result. Pick your language in any code block, and every block follows.
+Every piece of code on these pages comes from a program that runs it against QueenMQ 2.12.0 and checks the result. Pick your language in any code block, and every block follows.
 
 ## Try it
 

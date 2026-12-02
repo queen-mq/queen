@@ -59,6 +59,12 @@ sourceOfTruth:
 # the heartbeat client wait at that gate (log_store.rs); only in test builds (#[cfg(test)]),
 # for the raft test that a heartbeat could beat to a member coming back. Nothing this page states
 # changes.
+# sourceOfTruth re-read 2026-12-02 (2.12, ca8be1450: a node at its memory or disk limit refuses and
+# waits, it does not die): queen-kafka config.rs adds QUEEN_KAFKA_WRITE_STALL_MS; queen-kafka
+# conn.rs closes a client that takes none of an answer for 30 s and reads no next Fetch while
+# answers wait to be written; auth.rs boxes the JWKS download, so a waiting pop holds less memory;
+# main.rs sizes QUEEN_MAX_CONNECTIONS by the memory, raises the open-file limit, waits at start for
+# QUEEN_BOOT_MIN_FREE_MB and logs the memory plan. Nothing this page states changes.
 ---
 
 Out of the box a node authenticates nobody: its port is plain HTTP, and every route answers any caller that can reach it. That keeps the first run to one command, and it is the first thing to change. Put one of two front doors on it (the broker's own JWT for services, or the built-in proxy for API keys and people), keep the raft port private, and encrypt the queues whose payloads must not sit on disk in clear.

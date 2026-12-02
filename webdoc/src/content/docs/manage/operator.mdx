@@ -44,6 +44,10 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-11-27 (GET /api/v1/timers, every queue's timers of the tenant in one
 # read, for the console's State page): handlers/raft.rs routes it beside POST on the same path.
 # Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-02 (2.12, ca8be1450: a node at its memory or disk limit refuses and
+# waits, it does not die): handlers/raft.rs answers the memory guard's refusals 429 overloaded, lets
+# large reads go one at a time, serves a pop at the hard level without its wait, and adds the body
+# and write-stall layers. Nothing this page states changes.
 ---
 
 The [manifest](/manage/kubernetes/) installs a cluster, and a rolling update takes a new version
@@ -80,7 +84,7 @@ metadata:
   name: queen
   namespace: queen
 spec:
-  version: "2.11.0"
+  version: "2.12.0"
   replicas: 3
   secretName: queen
   storage:
@@ -93,7 +97,7 @@ kubectl -n queen get queencluster
 
 ```text
 NAME    VERSION   VOTERS    COMMITS   PHASE   AGE
-queen   2.11.0    [1,2,3]   true      Ready   40s
+queen   2.12.0    [1,2,3]   true      Ready   40s
 ```
 
 The pods and the Services have the names of the [manifest](/manage/kubernetes/)

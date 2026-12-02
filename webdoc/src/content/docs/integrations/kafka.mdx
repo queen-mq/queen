@@ -41,6 +41,14 @@ sourceOfTruth:
 # reserved; facade/real.rs gains a test-only accessor; queen-kafka core.rs and txn.rs keep a
 # commit refused `reserved` or `unavailable` open and answer CONCURRENT_TRANSACTIONS.
 # Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-02 (2.12, ca8be1450: a node at its memory or disk limit refuses and
+# waits, it does not die): queen-kafka config.rs adds QUEEN_KAFKA_WRITE_STALL_MS; queen-kafka
+# conn.rs closes a client that takes none of an answer for 30 s and reads no next Fetch while
+# answers wait to be written; queen-kafka fetch.rs holds a Fetch's room in the answers budget, and
+# answers empty with throttle_time_ms when there is none; queen-kafka txn.rs follows the fetch's new
+# return type; kafka_inproc.rs passes the Kafka facade's writes through the write gate and holds its
+# fetches in the answers budget; planner/positions.rs creates no partition under a name still being
+# swept. Nothing this page states changes.
 ---
 
 Kafka producers, consumers and admin tools can use QueenMQ as they are: change `bootstrap.servers`, and nothing else. A topic is a QueenMQ queue and a Kafka consumer group is a QueenMQ consumer group, so Kafka clients and QueenMQ clients read and write the same data.
@@ -54,7 +62,7 @@ docker run -d --name queen -p 6632:6632 -p 127.0.0.1:9092:9092 \
   -v /var/lib/queen:/var/lib/queen/raft \
   -e QUEEN_KAFKA_EMBEDDED=true \
   -e QUEEN_KAFKA_ADVERTISED_ADDR=127.0.0.1:9092 \
-  ghcr.io/queen-mq/queen:2.11.0
+  ghcr.io/queen-mq/queen:2.12.0
 ```
 
 `QUEEN_KAFKA_ADVERTISED_ADDR` is the address Kafka clients come back to after their first request, so they must be able to reach it. It has no default: without it the node refuses to start. Send three keyed records with kcat, and read them back:

@@ -128,6 +128,15 @@ sourceOfTruth:
 # read, for the console's State page): handlers/raft.rs routes it beside POST on the same path;
 # facade/real.rs serves it as one linearizable walk of the tenant's timers, at most 200,000;
 # facade/groups.rs hands it to the tenant's group. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-02 (2.12, ca8be1450: a node at its memory or disk limit refuses and
+# waits, it does not die): handlers/raft.rs answers the memory guard's refusals 429 overloaded, lets
+# large reads go one at a time, serves a pop at the hard level without its wait, and adds the body
+# and write-stall layers; metrics.rs exports the memory plan, the budgets, the write gate, the dedup
+# front and the dead letters not filed; admit.rs caps the admission budget at 12% of the memory;
+# facade/groups.rs returns a fetch's records with their room in the answers budget; facade/real.rs
+# checks the write gate in submit and push_resolve, holds large answers in the answers budget, and
+# deletes a queue in steps. This page: queen_connections_max's default follows the memory; the
+# families 2.12 adds are in the generated table.
 ---
 
 Every node serves Prometheus metrics in the text format on `GET /metrics/prometheus`. Each node
@@ -262,7 +271,7 @@ transactions it answers. The dashboard's Cluster page charts the same three for 
 | Family | Labels | What it says |
 |---|---|---|
 | `queen_connections` | `listener` | The connections open now |
-| `queen_connections_max` | `listener` | How many the listener serves at once: `QUEEN_MAX_CONNECTIONS` (20,000) on `PORT`, the proxy's own cap on its port |
+| `queen_connections_max` | `listener` | How many the listener serves at once: `QUEEN_MAX_CONNECTIONS` on `PORT` (20,000 on a node of 6 GiB or more, fewer on a smaller one), the proxy's own cap on its port |
 | `queen_connections_accepted_total` | `listener` | The connections accepted since the process started |
 | `queen_connections_refused_total` | `listener` | The connections closed as soon as they were accepted, because the listener was at its cap |
 | `queen_raft_committed_entries_total` | | The log entries committed, as this node knows it |

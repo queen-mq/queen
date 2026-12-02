@@ -127,6 +127,10 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-11-26 (partition counts in Prometheus, 3b92550f6): phase2/reads.rs counts each
 # queue's partitions and each group's positions in the group lag walk (group_lags). Nothing this
 # page states changes.
+# sourceOfTruth re-read 2026-12-02 (2.12, ca8be1450: a node at its memory or disk limit refuses and
+# waits, it does not die): consume/pop.rs builds a cold entry's part when a pop reaches it, and
+# answers 429 for a group whose load does not fit; phase2/reads.rs caps a fetch at
+# QUEEN_FETCH_CEILING_BYTES and holds reads in the answers budget. Nothing this page states changes.
 ---
 
 QueenMQ is an alternative to Horizon and its Redis queue. Both run ordinary Laravel jobs and both

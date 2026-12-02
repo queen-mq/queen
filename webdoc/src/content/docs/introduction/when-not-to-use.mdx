@@ -38,6 +38,11 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-11-27 (GET /api/v1/timers, every queue's timers of the tenant in one
 # read, for the console's State page): facade/groups.rs hands it to the tenant's group. Nothing this
 # page states changes.
+# sourceOfTruth re-read 2026-12-02 (2.12, ca8be1450: a node at its memory or disk limit refuses and
+# waits, it does not die): queen-kafka txn.rs follows the fetch's new return type; facade/groups.rs
+# returns a fetch's records with their room in the answers budget; planner/push.rs answers a push
+# into a queue being deleted 503 retry and creates no partition under a name still being swept.
+# Nothing this page states changes.
 ---
 
 For building applications, QueenMQ is the better choice: services that handle events per customer, order or conversation, microservices that hand work to each other, and steps that have to commit whole. The one exception is a firehose of millions of messages a second on up to some thousands of partitions, where Kafka and Pulsar are ahead.

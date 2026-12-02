@@ -28,6 +28,9 @@ sourceOfTruth:
   - clients/client-js/client-v2/http/HttpClient.js
   - clients/client-js/client-v2/builders/TransactionBuilder.js
   - crates/queen-protocol/src/transaction.rs
+  - server/src/rsm/body_edge.rs
+  - server/src/rsm/facade/real/phase2/delete.rs
+  - server/src/rsm/facade/gate.rs
 # sourceOfTruth re-read 2026-10-03 (cb0329f74): the JS transaction builder now puts each acked message's leaseId on its ack as well as in requiredLeases (every SDK does in 2.0.0). Nothing this page states changes.
 # sourceOfTruth re-read 2026-10-05 (bc1b5bfb6, 2.0.1): facade/real.rs reads traces from disk; consume/mod.rs drops idle parts. A trace key over 511 bytes is refused by the trace route with a plain 400 (see limits); no code this page lists changes.
 # sourceOfTruth re-read 2026-10-06 (commitOnDelivery): handlers/data.rs and handlers/ephemeral.rs read the pop's commit at delivery from commitOnDelivery or from autoAck, its deprecated alias; the conflation refusal is still a 400 and now names both. No code or status this page lists changes.
@@ -156,6 +159,22 @@ sourceOfTruth:
 # handlers/timers.rs adds its handler (perQueue, 100 by default); facade/mod.rs adds its trait
 # method and request; facade/real.rs serves it as one linearizable walk of the tenant's timers, at
 # most 200,000. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-02 (2.12, ca8be1450: a node at its memory or disk limit refuses and
+# waits, it does not die): auth.rs boxes the JWKS download, so a waiting pop holds less memory;
+# handlers/kv.rs holds a large KV answer in the answers budget until it is written; handlers/raft.rs
+# answers the memory guard's refusals 429 overloaded, lets large reads go one at a time, serves a
+# pop at the hard level without its wait, and adds the body and write-stall layers; consume/ack.rs
+# files a dead letter whole, without its body or not at all (dlq_budget.rs); consume/mod.rs loads a
+# group's partitions with work only, two groups at a time (QUEEN_CONSUME_LOADS_MAX,
+# QUEEN_CONSUME_LOAD_RESERVE_MB), and shortens the idle window when memory is short; facade/mod.rs
+# refuses a name too long for the store 413 before the reads a push, a transaction or an ack makes
+# (it answered 500), and adds the held-answer types; facade/real.rs checks the write gate in submit
+# and push_resolve, holds large answers in the answers budget, and deletes a queue in steps;
+# facade/real/phase2.rs sends a queue's or a tenant's delete through phase2/delete.rs (pages of
+# 4,096 partitions, the name last; 202 while it runs). This page: overloaded covers the memory
+# refusals and memory_pressure is 2.11's; storage_full adds the voters' quorum; name_too_long on
+# reads; busy names the feed and fetch pool; retry names a push into a queue being deleted;
+# queue_still_written, body_too_large and body_stalled join.
 ---
 
 When QueenMQ refuses a call it answers a status code and a JSON body with a stable code, and the code
@@ -190,13 +209,13 @@ The `code` of the first shape.
 
 | `code` | Status | Meaning | Client |
 |---|---|---|---|
-| `retry` | 503 | This node could not get the call to a leader: a leader change, no quorum lease, or the leader unreachable from the node that forwarded it. Also an ack, or the ack of a transaction, that would dead-letter a message the node that took it has not read yet (a moment after a leader change): nothing moved. | Retry after `Retry-After` (1 s). A write may have reached the leader, so it must be safe to repeat. |
+| `retry` | 503 | This node could not get the call to a leader: a leader change, no quorum lease, or the leader unreachable from the node that forwarded it. Also an ack, or the ack of a transaction, that would dead-letter a message the node that took it has not read yet (a moment after a leader change): nothing moved. Also a push into a queue that is being deleted ([limits](/reference/limits/#queues-leases-and-retries)): nothing was stored. | Retry after `Retry-After` (1 s). A write may have reached the leader, so it must be safe to repeat. |
 | `no_leader` | 503 | No leader is known after the hold: an election is running, or a majority is down. | Retry. |
 | `timeout` | 503 | The request's deadline passed before an answer. A write may have committed. | Retry a write that is safe to repeat; otherwise read to check. |
 | `outcome_unknown` | 503 | The leader changed while an ack, nack or DLQ move was being made durable, or a forwarded one was lost after it went out. It may or may not have applied. | Send the same ack again: a repeat of an ack that applied is answered as the first one was. |
 | `standby` | 503 | The cluster is a [standby](/manage/standby/): it replays another cluster and takes no writes until it is promoted. Every write route answers it, on every node, and nothing was applied. | Retry after `Retry-After` (1 s) if a switch to this cluster is under way: the call is served once the standby is promoted. Otherwise you are pointed at the wrong cluster. |
 | `feed_on_leader` | 421 | `POST /api/v1/feed` reached the node that leads the tenant's raft group of a cluster: the feed is read from followers, so its readers add no load to the leader. The body lists `followers` (`nodeId`, `httpAddr`). | Ask one of the followers; the JavaScript client does. A caller that cannot reach them sends `x-queen-feed-relay: 1` and the leader relays the read to a follower; the proxy always does. On a test cluster, `QUEEN_FEED_ON_LEADER=true` lets the leader serve it. |
-| `overloaded` | 429 | The node's admission budget for writes stayed full for the whole hold. | Retry after `Retry-After` (1 to 5 s). |
+| `overloaded` | 429 | The node is short of memory for the call, and nothing of it ran: a write that grows the stored state past the memory guard's hard level (`QUEEN_MEMGUARD_HARD_PCT`, 80 %), or with fewer than a majority of voters under it; a pop there that finds nothing (it does not wait); a large read past the soft level (`QUEEN_MEMGUARD_SOFT_PCT`, 70 %) whose turn did not come within 2 s; a budget that stayed full (writes' admission, answers being written, request bodies); a consumer group whose first load does not fit in the memory left ([limits](/reference/limits/#memory-and-connections)). | Retry after `Retry-After` (1 to 5 s); the SDKs do. |
 | `cluster_version` | 400 | Headers, a `where`, a reading queue or `link`, on a cluster where some node does not read catalogue version 8 yet. | Upgrade every node; the feature turns on by itself. |
 | `reading_queue` | 400 | A push into a [reading queue](/writing-applications/routing/), a keep setting on one, or a `link` into one. | Push to its source; set retention on the source. |
 | `where_mismatch` | 400 | A filtered group's pop with another `where` than the group's, or a `where` on a group that already reads the queue without one. | Send the group's `where` (the message names it), change it on purpose, or use another group. |
@@ -205,11 +224,14 @@ The `code` of the first shape.
 | `has_readers` | 409 | A delete of a queue that reading queues read (`readers` lists them). | Delete them first, or delete with `force=true`. |
 | `no_body` | 409 | A DLQ replay of a dead letter filed without its body: the dead letters held `QUEEN_DLQ_MAX_BYTES_TOTAL` when it failed ([limits](/reference/limits/#dead-letters)). Nothing moved. | Nothing to replay: push the message again from its source, then delete the dead letter. |
 | `source_gone`, `source_mismatch` | 200, `success: false` | A transaction's `link` to a message its source no longer keeps, or whose transaction id is not the one at that offset. | Nothing to forward; check the message named. |
-| `storage_full` | 507 | A node is above its disk high-water mark (`QUEEN_RAFT_DISK_HIGH_PCT`, 85%). Pushes, KV writes and timer schedules are refused; acks and deletes still work. | Free disk or add space, then retry. |
-| `name_too_long` | 413 | The tenant, queue and partition or group names together exceed the store's key budget, counting every key the command derives from them. | Shorten the name. |
+| `storage_full` | 507 | A node is above its disk high-water mark (`QUEEN_RAFT_DISK_HIGH_PCT`, 85%), or fewer than a majority of voters are under the critical mark (`QUEEN_RAFT_DISK_CRITICAL_PCT`, 95%). Pushes, KV writes and timer schedules are refused, also when a follower forwards them; acks and deletes still work. | Free disk or add space, then retry. |
+| `name_too_long` | 413 | The tenant, queue and partition or group names together exceed the store's key budget, counting every key the command derives from them. A read that names them answers it too, before it reads. | Shorten the name. |
 | `too_many_items` | 400 | A push carries more than `QUEEN_PUSH_MAX_ITEMS` (10,000) messages. | Split the push. |
-| `memory_pressure` | 503 | The node is near its memory limit: past `QUEEN_MEMGUARD_SOFT_PCT` (80 %) it refuses page reads and other large reads, past `QUEEN_MEMGUARD_HARD_PCT` (90 %) also writes that grow the stored state. Pops, acks, renewals and deletes are always served. `Retry-After` is 1 to 5 s. | Retry after `Retry-After`. |
-| `busy` | 503 | Every one of the node's large-read slots (`QUEEN_HEAVY_READS_MAX`, 32) stayed taken for 2 s. `Retry-After` is 1 to 5 s. | Retry after `Retry-After`. |
+| `memory_pressure` | 503 | Answered by a node of 2.11 or older near its memory limit (past 80 % for large reads, past 90 % for writes that grow the stored state). From 2.12 the same refusals answer `overloaded`, 429. `Retry-After` is 1 to 5 s. | Retry after `Retry-After`. |
+| `busy` | 503 | Every one of the node's large-read slots (`QUEEN_HEAVY_READS_MAX`, 32; feed and fetch have their own, `QUEEN_DATA_READS_MAX`, 64) stayed taken for 2 s. `Retry-After` is 1 to 5 s. | Retry after `Retry-After`. |
+| `queue_still_written` | 503 | A queue delete that kept finding new partitions, more than 8 pages past what it counted at its start (`QUEEN_QUEUE_DELETE_EXTRA_PAGES`). The partitions it reached are deleted; `partitionsLeft` says how many are not. | Stop writing to the queue, then delete it again. |
+| `body_too_large` | 413 | A body over its route's bound: 64 KiB on a route that carries only names and ids (`QUEEN_SMALL_BODY_MAX_KB`), 1 MiB for a body sent without `Content-Length` (`QUEEN_CHUNKED_BODY_MAX_KB`). | Send a smaller body, or send its `Content-Length`. |
+| `body_stalled` | 408 | The request's body received no byte for `QUEEN_HTTP_BODY_STALL_MS` (off by default). The connection is closed. | Send the request again. |
 | `bad_body` | 400 | The body is not the route's JSON shape. | Fix the request. |
 | `bad_request` | 400 | A field is missing or invalid. | Fix the request. |
 | any other code | 400 | The engine refused this request for the reason the message gives. | Fix the request; do not retry it unchanged. |

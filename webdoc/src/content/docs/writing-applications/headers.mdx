@@ -34,6 +34,13 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-11-27 (GET /api/v1/timers, every queue's timers of the tenant in one
 # read, for the console's State page): facade/real.rs serves it as one linearizable walk of the
 # tenant's timers, at most 200,000. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-02 (2.12, ca8be1450: a node at its memory or disk limit refuses and
+# waits, it does not die): kafka_inproc.rs passes the Kafka facade's writes through the write gate
+# and holds its fetches in the answers budget; facade/real.rs checks the write gate in submit and
+# push_resolve, holds large answers in the answers budget, and deletes a queue in steps;
+# facade/remote.rs checks the write gate on a command a follower forwards, before the leader's
+# admission, and forwards a pop with wait=false at the hard memory level; planner/timers.rs creates
+# no partition under a name still being swept. Nothing this page states changes.
 ---
 
 A message can carry headers: a map of strings, stored beside its payload.

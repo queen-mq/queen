@@ -25,6 +25,9 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-11-18 (planner store hand-back, e96d73319): batcher_scheduler.rs: a
 # planning thread drops its clones of the store and of the dedup front before it answers, not
 # after. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-02 (2.12, ca8be1450: a node at its memory or disk limit refuses and
+# waits, it does not die): batcher_scheduler.rs keeps a transaction that rolls back after its first
+# push from sending the planning run back to one-by-one planning. Nothing this page states changes.
 ---
 
 A [transaction](/writing-applications/transactions/) is the step QueenMQ is built around: take a message, do the work, then ack it and

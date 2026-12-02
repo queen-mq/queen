@@ -371,6 +371,10 @@ function responses(handler) {
       .map((m) => STATUS[m[1]])
       .filter(Boolean),
   );
+  // `charged_json(text)` (handlers/kv.rs) answers 200 with the JSON text the
+  // facade built, its bytes held in the answers budget until written: the
+  // same 200 a `(StatusCode::OK, text)` tuple gave before 2.12.
+  if (/\bcharged_json\(/.test(handler.body)) codes.add("200");
   // Every handler can fail the same two ways once authentication is on, and the
   // body limit is a layer above every route.
   const out = {};

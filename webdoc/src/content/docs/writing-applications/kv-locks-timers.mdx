@@ -66,6 +66,11 @@ verifiedBy:
 # read, for the console's State page): handlers/timers.rs adds its handler (perQueue, 100 by
 # default); proxy routes.rs classes it as a timers read; PUT and DELETE on the path stay blocked.
 # This page: a Timers line names both reads, one queue's and every queue's.
+# sourceOfTruth re-read 2026-12-02 (2.12, ca8be1450: a node at its memory or disk limit refuses and
+# waits, it does not die): auth.rs boxes the JWKS download, so a waiting pop holds less memory;
+# handlers/kv.rs holds a large KV answer in the answers budget until it is written; batcher.rs holds
+# the leader's queue-delete marks (QUEEN_QUEUE_DELETE_HOLD_MS); planner/timers.rs creates no
+# partition under a name still being swept. Nothing this page states changes.
 ---
 
 The transaction above already used two of the three: `kv.put` stored the order's state, and `timer()` scheduled tomorrow's reminder, which arrives as a message.

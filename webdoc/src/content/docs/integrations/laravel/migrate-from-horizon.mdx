@@ -106,6 +106,9 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-11-27 (GET /api/v1/timers, every queue's timers of the tenant in one
 # read, for the console's State page): proxy routes.rs classes it as a timers read; PUT and DELETE
 # on the path stay blocked. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-02 (2.12, ca8be1450: a node at its memory or disk limit refuses and
+# waits, it does not die): planner/timers.rs creates no partition under a name still being swept.
+# Nothing this page states changes.
 ---
 
 A move from Horizon changes two things at once: Redis gives way to the QueenMQ broker as the place

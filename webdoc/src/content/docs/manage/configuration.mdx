@@ -100,6 +100,17 @@ sourceOfTruth:
 # read, for the console's State page): handlers/timers.rs adds its handler (perQueue, 100 by
 # default); facade/real.rs serves it as one linearizable walk of the tenant's timers, at most
 # 200,000. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-02 (2.12, ca8be1450: a node at its memory or disk limit refuses and
+# waits, it does not die): admit.rs caps the admission budget at 12% of the memory; apply.rs ends
+# the process (exit 75) on a write the operating system refused (fatal.rs), and keeps a
+# deterministic refusal stopped as before; batcher.rs holds the leader's queue-delete marks
+# (QUEEN_QUEUE_DELETE_HOLD_MS); consume/mod.rs loads a group's partitions with work only, two groups
+# at a time (QUEEN_CONSUME_LOADS_MAX, QUEEN_CONSUME_LOAD_RESERVE_MB), and shortens the idle window
+# when memory is short; dedup.rs sizes the dedup front by the memory (25%, no 4 GiB floor) and
+# forgets partitions quiet for QUEEN_RAFT_DEDUP_FRONT_QUIET_S; facade/real.rs checks the write gate
+# in submit and push_resolve, holds large answers in the answers budget, and deletes a queue in
+# steps; raft/mod.rs carries each voter's storage health on the raft state call (a field a 2.11 node
+# ignores). Nothing this page states changes.
 ---
 
 Every setting is an environment variable, and most installations need very few of them. When a node starts, it prints the settings it is really using, in lines that start with `config:`. Read them after every change. A yes/no setting accepts `true` or `false`, `1` or `0`, `yes` or `no`, `on` or `off`; any other value stops the node at boot, so a typo cannot pass unnoticed.
@@ -123,7 +134,7 @@ Every setting is an environment variable, and most installations need very few o
 One command, no settings:
 
 ```bash
-docker run -p 6632:6632 ghcr.io/queen-mq/queen:2.11.0
+docker run -p 6632:6632 ghcr.io/queen-mq/queen:2.12.0
 ```
 
 Without a volume, the data lives inside the container and is gone when the container is removed. That is usually what you want on a laptop.
@@ -135,7 +146,7 @@ One node with its data on a volume:
 ```bash
 docker run -d --name queen --restart unless-stopped --stop-timeout 60 \
   -p 6632:6632 -v /var/lib/queen:/var/lib/queen/raft \
-  ghcr.io/queen-mq/queen:2.11.0
+  ghcr.io/queen-mq/queen:2.12.0
 ```
 
 A single node writes every message to disk (fsync) before it answers. A crash, a kill -9 or a power cut loses nothing it acknowledged: it starts again and reads its log. What it cannot survive is losing its disk, so take backups (see [Recovery](/manage/recovery/)). An upgrade stops it for a few seconds, and its ephemeral queues, which live in memory, are empty after every restart. Port 6632 stays on a private network, as on a cluster (see [To keep strangers out](/manage/configuration/#to-keep-strangers-out)).
@@ -185,7 +196,7 @@ docker run -d --name queen -p 6711:6711 -p 127.0.0.1:6632:6632 \
   -e QUEEN_PROXY_BOOTSTRAP_TENANT=acme \
   -e QUEEN_PROXY_BOOTSTRAP_API_KEY="$QUEEN_KEY" \
   -e QUEEN_PROXY_DEFAULT_CLUSTER=acme \
-  ghcr.io/queen-mq/queen:2.11.0
+  ghcr.io/queen-mq/queen:2.12.0
 ```
 
 The first start creates the tenant `acme` and its key. Clients now use port 6711, with the key (`bearerToken` in the JavaScript client); without it they get `401 unauthorized`. Port 6632 is the broker itself, with no keys: the nodes talk to each other on it, so it stays inside your network.
@@ -241,7 +252,7 @@ docker run -d --name queen -p 6632:6632 -v /var/lib/queen:/var/lib/queen/raft \
   -e PARTITION_CLEANUP_SECONDS=60 \
   -e QUEEN_RAFT_TXN_WINDOW_MIN_S=60 \
   -e QUEEN_RAFT_RETENTION_SCAN_PER_S=40000 \
-  ghcr.io/queen-mq/queen:2.11.0
+  ghcr.io/queen-mq/queen:2.12.0
 ```
 
 and give the queue retention and a short dedup window:
