@@ -2016,6 +2016,24 @@ async fn forward(addr: &str, req: axum::extract::Request) -> Response {
     }
 }
 
+/// The query the health score is asked with: the request's, and `view=tenant`
+/// when the proxy marked the caller as not the cell's operator
+/// ([`crate::config::TENANT_VIEW_HEADER`]), whatever the query says.
+#[cfg(feature = "server")]
+fn health_view_query(
+    path: &str,
+    query: Option<&str>,
+    headers: &axum::http::HeaderMap,
+) -> Option<String> {
+    if path != "/api/v1/status/health" || !headers.contains_key(crate::config::TENANT_VIEW_HEADER) {
+        return query.map(str::to_string);
+    }
+    Some(match query {
+        Some(q) if !q.is_empty() => format!("{q}&view=tenant"),
+        _ => "view=tenant".to_string(),
+    })
+}
+
 /// The fallback for the raft router: `/api/` and `/streams/` are delegated to
 /// the generic Phase-2 facade, which returns the endpoint's normal response or
 /// a JSON 404. Anything else is the dashboard SPA / static assets.
@@ -2026,6 +2044,7 @@ async fn raft_fallback(
     scope: Option<axum::extract::Extension<crate::scope::ClientScope>>,
     method: Method,
     uri: Uri,
+    headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
     // The generic facade checks no grant: a scoped request that got this far
@@ -2035,12 +2054,13 @@ async fn raft_fallback(
     }
     let path = uri.path();
     if path.starts_with("/api/") || path.starts_with("/streams/") {
+        let query = health_view_query(path, uri.query(), &headers);
         return dispatch_api(
             &st,
             tenant.as_str(),
             method.as_str(),
             path,
-            uri.query(),
+            query.as_deref(),
             body,
         )
         .await;
@@ -3081,6 +3101,7 @@ mod tests {
             None,
             axum::http::Method::GET,
             "/api/v1/does-not-exist".parse().unwrap(),
+            axum::http::HeaderMap::new(),
             Bytes::new(),
         )
         .await;
@@ -3088,6 +3109,97 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND, "{text}");
         assert!(text.contains("not found"), "fallback body: {text}");
 
+        drop(st);
+        if let Ok(f) = Arc::try_unwrap(facade) {
+            f.shutdown().await;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The health score through the whole router: a request the proxy marked
+    /// as not the cell's operator's (`TENANT_VIEW_HEADER`) gets the score
+    /// without node details, whatever its query asks; an unmarked one gets
+    /// every node.
+    #[cfg(all(feature = "server", feature = "kafka"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn the_health_score_leaves_the_nodes_out_for_a_caller_the_proxy_marked() {
+        use axum::http::{Method, Request};
+        use serde_json::Value;
+        use tower::ServiceExt;
+
+        use crate::rsm::facade::real::RaftFacade;
+        use crate::rsm::facade::{Rsm, RsmBuildCtx};
+
+        async fn health(router: &axum::Router, path: &str, marked: bool) -> Value {
+            let mut req = Request::builder().method(Method::GET).uri(path);
+            if marked {
+                req = req.header(crate::config::TENANT_VIEW_HEADER, "1");
+            }
+            let req = req.body(axum::body::Body::empty()).expect("request");
+            let (status, text) = body_of(router.clone().oneshot(req).await.expect("answer")).await;
+            assert_eq!(status, StatusCode::OK, "{text}");
+            serde_json::from_str(&text).expect("json")
+        }
+
+        std::env::set_var("QUEEN_RAFT_MAP_BYTES", (256usize << 20).to_string());
+        let dir = std::env::temp_dir().join(format!(
+            "queen-raft-health-view-{}-{}",
+            std::process::id(),
+            crate::util::uuidv7_bytes()[15]
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let facade = Arc::new(
+            RaftFacade::open(&RsmBuildCtx {
+                data_dir: dir.display().to_string(),
+                notifier: crate::notify::Notifier::new(false),
+                disk_high_pct: 85.0,
+                disk_low_pct: 80.0,
+            })
+            .expect("open the facade"),
+        );
+        let rsm: Arc<dyn Rsm> = facade.clone();
+        let st = super::build_raft_state_with(&raft_config(), Some(rsm)).expect("raft state");
+        let auth = crate::auth::Authenticator::new(crate::config::AuthConfig {
+            enabled: false,
+            algorithm: "HS256".into(),
+            secret: String::new(),
+            public_key: String::new(),
+            jwks_url: String::new(),
+            jwks_refresh_interval_seconds: 3600,
+            jwks_request_timeout_ms: 5000,
+            issuer: String::new(),
+            audience: String::new(),
+            clock_skew_seconds: 30,
+            skip_paths: Vec::new(),
+            roles_claim: "role".into(),
+            roles_array_claim: "roles".into(),
+            role_admin: "admin".into(),
+            role_read_write: "read-write".into(),
+            role_read_only: "read-only".into(),
+            role_write_only: "write-only".into(),
+        });
+        let router = super::build_raft_router(st.clone(), auth, false);
+
+        let op = health(&router, "/api/v1/status/health", false).await;
+        assert_eq!(op["view"], "operator", "{op}");
+        assert!(
+            op["nodes"].as_array().is_some_and(|n| !n.is_empty()),
+            "{op}"
+        );
+        assert!(op.get("answeredBy").is_some(), "{op}");
+
+        let t = health(&router, "/api/v1/status/health", true).await;
+        assert_eq!(t["view"], "tenant", "{t}");
+        assert_eq!(t["score"], op["score"], "{t}");
+        for k in ["nodes", "leaderId", "answeredBy", "ackRowsMissing"] {
+            assert!(t.get(k).is_none(), "{k}: {t}");
+        }
+        assert!(!t.to_string().contains("hostname"), "{t}");
+        // The caller's own query cannot ask for the nodes back.
+        let t2 = health(&router, "/api/v1/status/health?view=operator", true).await;
+        assert_eq!(t2["view"], "tenant", "{t2}");
+
+        drop(router);
         drop(st);
         if let Ok(f) = Arc::try_unwrap(facade) {
             f.shutdown().await;

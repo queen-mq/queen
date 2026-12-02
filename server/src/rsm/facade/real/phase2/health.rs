@@ -117,7 +117,19 @@ impl RaftFacade {
 
     /// `GET /api/v1/status/health`: the score of the cluster and of the
     /// asking tenant's queues ([`health_score::report`]).
-    pub(super) async fn api_status_health(&self, ctx: ReqCtx) -> Result<ApiOut, RsmError> {
+    pub(super) async fn api_status_health(
+        &self,
+        ctx: ReqCtx,
+        query: Option<&str>,
+    ) -> Result<ApiOut, RsmError> {
+        // `view=tenant`: the score without node details. The HTTP layer adds
+        // it for a request the proxy marked as not the cell's operator's
+        // (`config.rs` `TENANT_VIEW_HEADER`); anyone may ask for it.
+        let view = if query.unwrap_or("").split('&').any(|kv| kv == "view=tenant") {
+            health_score::View::Tenant
+        } else {
+            health_score::View::Operator
+        };
         let now = super::super::wall_micros();
         let window = health_score::WINDOW;
         let from_us = now - window.as_micros() as i64;
@@ -170,19 +182,24 @@ impl RaftFacade {
             queues_exact: stats.iter().all(|s| s.exact),
         };
         let mut extra = Map::new();
-        extra.insert(
-            "answeredBy".into(),
-            members.get("self").cloned().unwrap_or(Value::Null),
-        );
         extra.insert("tenant".into(), json!(ctx.tenant));
         extra.insert(
             "computedAt".into(),
             json!(crate::rsm::planner::timers::iso_us(now)),
         );
-        extra.insert("ackRowsMissing".into(), json!(ack_rows_missing));
+        // Whether every node's acks are in the window; which nodes are
+        // missing is the operator's to read.
+        extra.insert("acksComplete".into(), json!(ack_rows_missing.is_empty()));
+        if view == health_score::View::Operator {
+            extra.insert(
+                "answeredBy".into(),
+                members.get("self").cloned().unwrap_or(Value::Null),
+            );
+            extra.insert("ackRowsMissing".into(), json!(ack_rows_missing));
+        }
         Ok(ApiOut::json(
             200,
-            health_score::report(&inputs, extra).to_string(),
+            health_score::report(&inputs, view, extra).to_string(),
         ))
     }
 }

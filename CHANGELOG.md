@@ -163,8 +163,10 @@ the asking tenant: the oldest unread message, the backlog in minutes of work, ac
 console's own lines. Data at risk: an unread message past 80% of its queue's retention, which
 deletes messages read or not. Capacity or apps alone take the score to 80 at most, both to 60; a
 cluster problem or data at risk sets it alone. Bands: 90 fine, 70 watch, 40 act today, 10 act
-now, under 10 down. It reads what the console's pages read and changes nothing; through the proxy
-it is an operator route, since it names every node. Each node's block of `GET /api/v1/raft/members`
+now, under 10 down. It reads what the console's pages read and changes nothing. Only the cell's
+operator sees the nodes: through the proxy, every other caller with read access gets the same score
+and its own queues' reasons, with the cluster's reasons about "a node" and no node's name, release
+or figures (`view: "tenant"`). Each node's block of `GET /api/v1/raft/members`
 gains a `health` object (its guard's lines, its CPU over 10 minutes, its connection caps, its
 waiting pops, its refusals), which a 2.11 node does not send: the checks that need it are listed
 under `notMeasured` for that node. The fields are on the HTTP reference.

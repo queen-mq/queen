@@ -299,8 +299,15 @@ does not prove that the cluster commits, which is why
 `GET /api/v1/status/health` answers one number from 0 to 100 that says how the cluster is, and
 every check behind it. It reads what the console's own pages read: every node's block of
 `GET /api/v1/raft/members`, the asking tenant's queues as the overview walks them, and the last
-15 minutes of every node's counters for those queues. It changes nothing. The memory guard counts
-it as a large read, and through the proxy it is an operator route, because it names every node.
+15 minutes of every node's counters for those queues. It changes nothing, and the memory guard
+counts it as a large read.
+
+Only the cell's operator sees the nodes. Through the proxy, every other caller with read access (a
+tenant's users, its API keys) gets the same score, band and parts, and its own queues' reasons in
+full, but the cluster's and the capacity's reasons without a node's name, release or figures: one
+per check, about "a node". `view` says which answer it is, `operator` or `tenant`. The proxy marks
+those requests itself (`x-queen-tenant-view`), and drops a mark a client sends; `?view=tenant` asks
+for the tenant's answer directly.
 
 The score is `min(cluster, dataAtRisk, 0.6 × cluster + 0.2 × capacity + 0.2 × apps)`, where each
 part is the worst of its checks, and 100 when it has none:
@@ -346,15 +353,19 @@ sets the score on its own.
 | `score`, `band` | the number, rounded, and its band |
 | `parts` | `cluster`, `capacity`, `apps` and `dataAtRisk`, each the worst of its checks |
 | `weights`, `formula`, `bands` | how the score is made, as data |
+| `view` | `operator`, or `tenant` for the answer without node details |
 | `reasons` | the checks under 100, the most urgent first: by `impact` |
 | `checks` | every check that was made, the fine ones included |
 | `notMeasured` | checks that could not be made, each with its `subject` and `why`: a node of an older release, or one that has not measured its CPU yet |
-| `nodes` | every member read: `nodeId`, `hostname`, `state`, `voter`, `reachable`, `version`, `uptimeSeconds`, and `cpuPct` (of the CPUs it may use), `memoryPct`, `diskPct`, `storeMapPct` |
-| `voters`, `leaderId` | the membership the answering node knows |
+| `nodes` | every member read: `nodeId`, `hostname`, `state`, `voter`, `reachable`, `version`, `uptimeSeconds`, and `cpuPct` (of the CPUs it may use), `memoryPct`, `diskPct`, `storeMapPct`. Not in the tenant's answer |
+| `voters` | the voters the answering node knows |
+| `leaderId` | the leader; not in the tenant's answer |
 | `windowSeconds` | what the counters cover: 900, or less on a node that started since (60 at least) |
 | `queuesExact` | false when the queue walk stopped at its read budget, so that some figures come from its last full walk |
-| `ackRowsMissing` | the nodes whose acks are missing from the window: they did not answer, or run an older release |
-| `answeredBy`, `tenant`, `computedAt` | who answered, for which tenant, when |
+| `acksComplete` | false when some node's acks are missing from the window: it did not answer, or runs an older release |
+| `ackRowsMissing` | which nodes those are; not in the tenant's answer |
+| `answeredBy` | the node that answered; not in the tenant's answer |
+| `tenant`, `computedAt` | for which tenant, and when |
 
 Each check, in `reasons` and `checks`:
 
@@ -362,11 +373,11 @@ Each check, in `reasons` and `checks`:
 |---|---|
 | `part` | `cluster`, `capacity`, `apps` or `dataAtRisk` |
 | `check` | its id, from the table below |
-| `subject` | what it is about: a node (`nodeId`, `hostname`, and `listener` for connections) or a queue (`queue`); null for the whole cluster |
+| `subject` | what it is about: a node (`nodeId`, `hostname`, and `listener` for connections) or a queue (`queue`); null for the whole cluster, and for every cluster and capacity check in the tenant's answer |
 | `score` | its level within its part, 0 to 100 |
 | `impact` | the score the cluster would have if this were its only problem |
 | `band` | the band of `impact` |
-| `value`, `unit` | what it measured |
+| `value`, `unit` | what it measured; null for the cluster's and the capacity's checks in the tenant's answer |
 | `lines` | the lines it judged by |
 | `text` | one sentence for a person |
 

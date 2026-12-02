@@ -124,7 +124,9 @@ impl RaftFacade {
             ("GET", "/api/v1/raft/members") => self.api_raft_members(ctx).await,
             ("GET", "/api/v1/raft/liveness") => self.api_raft_liveness(ctx).await,
             ("GET", "/api/v1/status/queues") => self.api_status_queues(ctx).await,
-            ("GET", "/api/v1/status/health") => self.api_status_health(ctx).await,
+            ("GET", "/api/v1/status/health") => {
+                self.api_status_health(ctx, req.query.as_deref()).await
+            }
             ("GET", "/api/v1/status/analytics") => self.api_status_analytics(ctx).await,
             ("GET", "/api/v1/analytics/system-metrics") => {
                 self.api_system_metrics(ctx, req.query.as_deref()).await

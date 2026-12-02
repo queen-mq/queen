@@ -1185,16 +1185,146 @@ fn check_json(c: &Check) -> Value {
     })
 }
 
+/// Who reads the answer. The cell's operator sees every node; anyone else (a
+/// tenant behind the proxy, which marks the request, `config.rs`
+/// `TENANT_VIEW_HEADER`) gets the same score and parts and its own queues'
+/// reasons in full, but the cluster's and the capacity's without a node's
+/// name, release or figures: the cell is shared, its nodes are not the
+/// tenant's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum View {
+    Operator,
+    Tenant,
+}
+
+/// A setup reason as a tenant reads it: voter counts stay, a node or its
+/// releases do not.
+fn setup_text_for_tenant(c: &Check) -> String {
+    match &c.value {
+        Value::String(_) => "a node has no memory limit: its memory guard is off".into(),
+        Value::Array(_) => "the nodes run more than one release: an upgrade is under way".into(),
+        _ => c.text.clone(),
+    }
+}
+
+/// A cluster or capacity check as a tenant reads it: no subject, no value, a
+/// sentence that names no node, release or figure of the cell. Its level and
+/// lines stay: they are the cell's health, which the tenant shares.
+fn for_tenant(c: &Check) -> Check {
+    if matches!(c.part, Part::Apps | Part::DataAtRisk) {
+        return c.clone();
+    }
+    let s = c.score;
+    let level = |hard: &str, soft: &str, close: &str, under: &str| -> String {
+        if s <= 35.0 {
+            hard
+        } else if s <= 70.0 {
+            soft
+        } else if s < 100.0 {
+            close
+        } else {
+            under
+        }
+        .to_string()
+    };
+    let text = match c.check {
+        "leader" if s >= 100.0 => "the cluster has a leader".to_string(),
+        "voters" | "majority" | "leader" => c.text.clone(),
+        "heartbeat" if s <= 60.0 => "a node has not answered the leader for 2 s or more".into(),
+        "heartbeat" => "a node answers the leader late".into(),
+        "replication" => "a node is far behind the leader".into(),
+        "memory" => level(
+            "a node's memory is past its hard level: it refuses writes that grow its state (429)",
+            "a node's memory is past its soft level: large reads go one at a time",
+            "a node's memory is close to its soft level",
+            "the nodes' memory is under their lines",
+        ),
+        "disk" => level(
+            "a node's disk is past its high line: its clients' writes answer 507",
+            "a node's disk is past its low line",
+            "a node's disk is close to its low line",
+            "the nodes' disks are under their lines",
+        ),
+        "storeMap" => level(
+            "a node's store map is past its high line: writes answer 507",
+            "a node's store map is past its low line",
+            "a node's store map is close to its low line",
+            "the nodes' store maps are under their lines",
+        ),
+        "refusals" if s <= 35.0 => {
+            "a node refused requests for lack of room in the last 5 minutes".into()
+        }
+        "refusals" => "a node refused requests for lack of room in the last 15 minutes".into(),
+        "restart" => "a node started in the last 10 minutes".into(),
+        "memoryPlan" => "a node's memory plan does not fit its limit".into(),
+        "setup" => setup_text_for_tenant(c),
+        "cpu" if s <= 30.0 => "a node's CPU is past 90% of what it may use".into(),
+        "cpu" if s <= 70.0 => "a node's CPU is past 75% of what it may use".into(),
+        "cpu" if s < 100.0 => "a node's CPU is past 60% of what it may use".into(),
+        "cpu" => "the nodes' CPU is under 60% of what they may use".into(),
+        "connections" if s < 100.0 => "a node is near its connection cap".into(),
+        "connections" => "the nodes' connections are under half their cap".into(),
+        "waitingPops" if s < 100.0 => "a node has many pops waiting".into(),
+        "waitingPops" => "the nodes' waiting pops are under half their cap".into(),
+        _ => "a node needs a look".into(),
+    };
+    Check {
+        subject: Value::Null,
+        value: Value::Null,
+        unit: "",
+        text,
+        ..c.clone()
+    }
+}
+
+/// The checks a tenant reads: its queues' as they are; the cluster's and the
+/// capacity's without node details, one per check (the worst node's).
+fn tenant_checks(all: &[Check]) -> Vec<Check> {
+    let mut out: Vec<Check> = Vec::new();
+    for c in all.iter().map(for_tenant) {
+        let merge = matches!(c.part, Part::Cluster | Part::Capacity)
+            && !matches!(c.check, "setup" | "voters" | "majority" | "leader");
+        match out
+            .iter_mut()
+            .find(|o| merge && o.part == c.part && o.check == c.check)
+        {
+            Some(o) if c.score < o.score => *o = c,
+            Some(_) => {}
+            None => out.push(c),
+        }
+    }
+    out
+}
+
 /// The answer of `GET /api/v1/status/health`: the score, its band and parts,
-/// the reasons (every check under 100, worst first), every check, the nodes
-/// read, and what could not be measured. `extra` is merged in (who answered,
+/// the reasons (every check under 100, the most urgent first), every check,
+/// the nodes read, and what could not be measured; for a [`View::Tenant`],
+/// the same score without node details. `extra` is merged in (who answered,
 /// the tenant, when).
-pub fn report(inp: &Inputs, extra: Map<String, Value>) -> Value {
+pub fn report(inp: &Inputs, view: View, extra: Map<String, Value>) -> Value {
     let (all, not_measured) = checks(inp);
     let (cl, ca, ap, da, score) = parts(&all);
+    let all = match view {
+        View::Operator => all,
+        View::Tenant => tenant_checks(&all),
+    };
     // The most urgent first: by what each alone would do to the score.
     let mut reasons: Vec<&Check> = all.iter().filter(|c| c.score < 100.0).collect();
     reasons.sort_by(|a, b| impact(a).total_cmp(&impact(b)));
+    let not_measured: Vec<Value> = match view {
+        View::Operator => not_measured
+            .iter()
+            .map(|n| json!({"check":n.check,"subject":n.subject,"why":n.why}))
+            .collect(),
+        View::Tenant => {
+            let mut seen = std::collections::BTreeSet::new();
+            not_measured
+                .iter()
+                .filter(|n| seen.insert((n.check, n.why.clone())))
+                .map(|n| json!({"check":n.check,"subject":Value::Null,"why":n.why}))
+                .collect()
+        }
+    };
     let nodes: Vec<Value> = inp
         .nodes
         .iter()
@@ -1225,14 +1355,17 @@ pub fn report(inp: &Inputs, extra: Map<String, Value>) -> Value {
         ],
         "reasons":reasons.iter().map(|c| check_json(c)).collect::<Vec<_>>(),
         "checks":all.iter().map(check_json).collect::<Vec<_>>(),
-        "notMeasured":not_measured.iter().map(|n| json!({"check":n.check,"subject":n.subject,"why":n.why})).collect::<Vec<_>>(),
-        "nodes":nodes,
+        "notMeasured":not_measured,
+        "view":match view { View::Operator => "operator", View::Tenant => "tenant" },
         "voters":inp.voters,
-        "leaderId":inp.leader,
         "windowSeconds":inp.window_s,
         "queuesExact":inp.queues_exact,
     });
     if let Some(o) = v.as_object_mut() {
+        if view == View::Operator {
+            o.insert("nodes".into(), Value::Array(nodes));
+            o.insert("leaderId".into(), json!(inp.leader));
+        }
         o.extend(extra);
     }
     v
@@ -1310,7 +1443,7 @@ mod tests {
 
     #[test]
     fn a_healthy_cluster_scores_100_and_has_no_reason() {
-        let v = report(&healthy(), Map::new());
+        let v = report(&healthy(), View::Operator, Map::new());
         assert_eq!(v["score"], 100);
         assert_eq!(v["band"], "fine");
         assert_eq!(v["reasons"].as_array().unwrap().len(), 0);
@@ -1525,7 +1658,7 @@ mod tests {
         let mut i = healthy();
         i.nodes[0].disk_used_pct = Some(86.0);
         i.nodes[1].refused_15m = Some(1.0);
-        let v = report(&i, Map::new());
+        let v = report(&i, View::Operator, Map::new());
         let r = v["reasons"].as_array().unwrap();
         assert_eq!(r.len(), 2);
         assert_eq!(r[0]["check"], "disk");
@@ -1548,7 +1681,7 @@ mod tests {
             ..Default::default()
         }];
         i.nodes[1].refused_5m = Some(4.0);
-        let v = report(&i, Map::new());
+        let v = report(&i, View::Operator, Map::new());
         let r = v["reasons"].as_array().unwrap();
         // The queue's own level is 0, the refusals' 35; but the queue alone
         // would leave the score at 80, the refusals at 35.
@@ -1558,6 +1691,67 @@ mod tests {
         assert_eq!(r[1]["impact"], 80.0);
         assert_eq!(r[1]["band"], "watch");
         assert_eq!(v["score"], 35);
+    }
+
+    #[test]
+    fn a_tenant_reads_the_same_score_without_a_node_release_or_figure() {
+        let mut i = healthy();
+        i.nodes[1].hostname = Some("cell-7-broker-b".into());
+        i.nodes[1].anon_bytes = Some(0.82 * 6.0e9);
+        i.nodes[2].version = Some("2.11.0".into());
+        i.nodes[0].cpu_pct = Some(8.0 * 80.0);
+        i.queues = vec![QueueFacts {
+            name: "orders".into(),
+            pending: 10.0,
+            lag_age_s: 400.0,
+            ..Default::default()
+        }];
+        let op = report(&i, View::Operator, Map::new());
+        let t = report(&i, View::Tenant, Map::new());
+        // The same number, band and parts.
+        assert_eq!(op["score"], t["score"]);
+        assert_eq!(op["band"], t["band"]);
+        assert_eq!(op["parts"], t["parts"]);
+        assert_eq!(t["view"], "tenant");
+        assert_eq!(op["view"], "operator");
+        // Nothing that names or measures a node of the cell.
+        assert!(t.get("nodes").is_none() && t.get("leaderId").is_none());
+        let text = t.to_string();
+        for leak in [
+            "cell-7-broker-b",
+            "queen-1",
+            "2.11.0",
+            "2.12.0",
+            "nodeId",
+            "hostname",
+            "node 2",
+        ] {
+            assert!(!text.contains(leak), "{leak} in {text}");
+        }
+        // The cluster's reasons say what is wrong, of "a node".
+        let r = t["reasons"].as_array().unwrap();
+        let mem = r
+            .iter()
+            .find(|x| x["check"] == "memory")
+            .expect("memory reason");
+        assert!(mem["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("a node's memory is past its hard level"));
+        assert_eq!(mem["subject"], Value::Null);
+        assert_eq!(mem["value"], Value::Null);
+        // One memory check, not one per node.
+        let checks = t["checks"].as_array().unwrap();
+        assert_eq!(checks.iter().filter(|c| c["check"] == "memory").count(), 1);
+        // Its own queue in full.
+        let q = r
+            .iter()
+            .find(|x| x["check"] == "unreadAge")
+            .expect("queue reason");
+        assert_eq!(q["subject"]["queue"], "orders");
+        assert_eq!(q["value"], 400.0);
+        // The operator sees the node by name.
+        assert!(op.to_string().contains("cell-7-broker-b"));
     }
 
     #[test]
