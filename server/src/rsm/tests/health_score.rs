@@ -138,7 +138,10 @@ async fn the_route_answers_the_score_with_its_checks_and_judges_a_queue() {
     // 150 messages nobody has acked: a backlog with nothing drained. The
     // dashboard rows are one store per process, which the other tests of
     // this binary write too: a name of its own keeps their acks out.
-    let queue = format!("health-score-orders-{}", SEQ.fetch_add(1, Ordering::Relaxed));
+    let queue = format!(
+        "health-score-orders-{}",
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    );
     push(&f, &queue, 150).await;
     let v = health(&f).await;
     let backlog = reason(&v, "backlog").expect("a backlog reason");
