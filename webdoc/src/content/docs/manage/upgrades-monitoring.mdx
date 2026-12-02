@@ -188,6 +188,10 @@ sourceOfTruth:
 # "In this cell" says the term beside the leader (clusterRows.js termNote); useOverview.js's "In this
 # cluster" says Partitions, the total, with what the window made and removed beside it
 # (overviewRows.js). The dashboard paragraph says the leader and its term are in that card.
+# sourceOfTruth re-read 2026-12-02 (440a6029f): useOverview.js gives each entry of what needs you
+# its buttons, 2.11's (the cell's: Open Cluster), and the row itself opens nothing; "In this cluster"
+# opens its blocks with Partitions, Messages stored and KV keys. ClusterPage.vue only draws the line
+# under its issues inside the card's padding. The Overview paragraph says a button opens Cluster.
 ---
 
 ## Upgrade one node at a time
@@ -243,7 +247,7 @@ Every node serves three things on port 6632: the dashboard at `/`, its health at
 
 The Nodes tab also charts each node over the time window, the leader's line bright: its CPU, memory, disk use, network in and out (Linux only), the bytes on its Raft port and its connections. The **Log and store** tab charts its commits, its transactions, its Raft log's size and how full its store's map is. A node's details add its disk reads and writes, and its Raft traffic by channel: `replication` (the leader's appends), `forward` (client commands a follower hands to the leader), `snapshot`, `link` (a standby cluster's reads) and `control` (votes, membership). The figures are averages over the metrics interval (`METRICS_FLUSH_MS`, 60 s), and the Raft traffic counts message bodies, so it reads a little below the network.
 
-For an operator, the Overview also covers the cell, not only the queues. What is wrong in it is in the list of what needs you, as an entry that names the problem and opens the Cluster page. Every entry has a red ring. The list puts the worse ones first, and the cell before the queues when they are equally bad:
+For an operator, the Overview also covers the cell, not only the queues. What is wrong in it is in the list of what needs you, as an entry that names the problem, with a button that opens the Cluster page. Every entry has a red ring. The list puts the worse ones first, and the cell before the queues when they are equally bad:
 
 | Problem | Needs you | Worse |
 | --- | --- | --- |
