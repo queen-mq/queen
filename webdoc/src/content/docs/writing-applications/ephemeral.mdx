@@ -48,6 +48,8 @@ verifiedBy:
 # sourceOfTruth re-read 2026-12-02 (the health score, 4821beb81): main.rs declares the health_score
 # module; metrics.rs gains a reader of the parked pops count (parked_pops). Nothing this page states
 # changes.
+# sourceOfTruth re-read 2026-12-02 (the health score for tenants, ad161b327): config.rs names that
+# mark (TENANT_VIEW_HEADER). Nothing this page states changes.
 ---
 
 Ephemeral queues live in memory, outside the log, for request/reply. The worker answers on whatever inbox a request names; the caller makes a private inbox and waits on it. There is no transaction or replay here, and a crash loses what is in flight.

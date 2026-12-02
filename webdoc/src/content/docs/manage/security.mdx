@@ -67,6 +67,8 @@ sourceOfTruth:
 # QUEEN_BOOT_MIN_FREE_MB and logs the memory plan. Nothing this page states changes.
 # sourceOfTruth re-read 2026-12-02 (the health score, 4821beb81): main.rs declares the health_score
 # module. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-02 (the health score for tenants, ad161b327): config.rs names that
+# mark (TENANT_VIEW_HEADER). Nothing this page states changes.
 ---
 
 Out of the box a node authenticates nobody: its port is plain HTTP, and every route answers any caller that can reach it. That keeps the first run to one command, and it is the first thing to change. Put one of two front doors on it (the broker's own JWT for services, or the built-in proxy for API keys and people), keep the raft port private, and encrypt the queues whose payloads must not sit on disk in clear.

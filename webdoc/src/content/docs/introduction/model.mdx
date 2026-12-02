@@ -104,6 +104,8 @@ digest: >-
 # sourceOfTruth re-read 2026-12-02 (the health score, 4821beb81): facade/real.rs starts the health
 # score's sampler beside the dashboard collector; facade/real/phase2.rs routes GET
 # /api/v1/status/health and answers the peers' queueSums gather. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-02 (the health score for tenants, ad161b327): phase2.rs passes the
+# health score its query. Nothing this page states changes.
 ---
 
 The model of QueenMQ is easy to understand. It rests on four ideas: partitions, leases, transactions and a simple interface.

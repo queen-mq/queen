@@ -102,6 +102,9 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-12-02 (the health score, 4821beb81): admit.rs gains a reader of its
 # refused count (refused_total); consume/mod.rs re-exports max_parked_pops; facade/real.rs starts
 # the health score's sampler beside the dashboard collector. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-02 (the health score for tenants, ad161b327): handlers/raft.rs hands
+# the health score view=tenant when the proxy marked the caller (health_view_query). Nothing this
+# page states changes.
 ---
 
 A write goes through four steps.

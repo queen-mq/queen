@@ -180,6 +180,11 @@ sourceOfTruth:
 # facade/real/phase2.rs routes GET /api/v1/status/health and answers the peers' queueSums gather;
 # phase2/admin.rs gives each node's block of GET /api/v1/raft/members a health object (the answer is
 # otherwise the same). Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-02 (the health score for tenants, ad161b327): proxy/src/gateway.rs
+# marks a health score request for every caller but a live operator, and drops a mark a client sent
+# (stamp_tenant_view); handlers/raft.rs hands the health score view=tenant when the proxy marked the
+# caller (health_view_query); phase2.rs passes the health score its query. Nothing this page states
+# changes.
 ---
 
 When QueenMQ refuses a call it answers a status code and a JSON body with a stable code, and the code

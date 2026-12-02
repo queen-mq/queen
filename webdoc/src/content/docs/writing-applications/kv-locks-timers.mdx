@@ -73,6 +73,9 @@ verifiedBy:
 # partition under a name still being swept. Nothing this page states changes.
 # sourceOfTruth re-read 2026-12-02 (the health score, 4821beb81): proxy/src/routes.rs classes GET
 # /api/v1/status/health as an operator route, like /api/v1/status. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-02 (the health score for tenants, ad161b327): proxy/src/routes.rs
+# takes /api/v1/status/health out of the operator routes: an open read again; config.rs names that
+# mark (TENANT_VIEW_HEADER). Nothing this page states changes.
 ---
 
 The transaction above already used two of the three: `kv.put` stored the order's state, and `timer()` scheduled tomorrow's reminder, which arrives as a message.

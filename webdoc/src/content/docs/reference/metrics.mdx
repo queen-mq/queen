@@ -141,6 +141,9 @@ sourceOfTruth:
 # parked pops count (parked_pops); admit.rs gains a reader of its refused count (refused_total);
 # facade/real.rs starts the health score's sampler beside the dashboard collector. Nothing this page
 # states changes.
+# sourceOfTruth re-read 2026-12-02 (the health score for tenants, ad161b327): handlers/raft.rs hands
+# the health score view=tenant when the proxy marked the caller (health_view_query). Nothing this
+# page states changes.
 ---
 
 Every node serves Prometheus metrics in the text format on `GET /metrics/prometheus`. Each node

@@ -134,6 +134,9 @@ verifiedBy:
 # score's sampler beside the dashboard collector; phase2/admin.rs gives each node's block of GET
 # /api/v1/raft/members a health object (the answer is otherwise the same). Nothing this page states
 # changes.
+# sourceOfTruth re-read 2026-12-02 (the health score for tenants, ad161b327): config.rs names that
+# mark (TENANT_VIEW_HEADER); handlers/raft.rs hands the health score view=tenant when the proxy
+# marked the caller (health_view_query). Nothing this page states changes.
 ---
 
 Every `failed` ack spends one retry. The message comes back after the queue's `retryDelay`, and its partition waits with it, for that consumer group. After `retryLimit` failures, the message goes to the dead-letter queue and the group moves on. You set both on the queue (see [Create and configure queues](/writing-applications/queues/)).

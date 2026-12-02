@@ -134,6 +134,9 @@ sourceOfTruth:
 # This page: a node near its memory limit answers 429 overloaded (2.11: 503 memory_pressure).
 # sourceOfTruth re-read 2026-12-02 (the health score, 4821beb81): facade/real.rs starts the health
 # score's sampler beside the dashboard collector. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-02 (the health score for tenants, ad161b327): handlers/raft.rs hands
+# the health score view=tenant when the proxy marked the caller (health_view_query). Nothing this
+# page states changes.
 ---
 
 `POST /api/v1/transaction` is the call QueenMQ was built around. It writes a worker's whole step

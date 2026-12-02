@@ -210,6 +210,10 @@ sourceOfTruth:
 # /api/v1/status/health and answers the peers' queueSums gather; phase2/admin.rs gives each node's
 # block of GET /api/v1/raft/members a health object (the answer is otherwise the same). Nothing this
 # page states changes.
+# sourceOfTruth re-read 2026-12-02 (the health score for tenants, ad161b327): config.rs names that
+# mark (TENANT_VIEW_HEADER); handlers/raft.rs hands the health score view=tenant when the proxy
+# marked the caller (health_view_query); phase2.rs passes the health score its query. Nothing this
+# page states changes.
 ---
 
 Most of QueenMQ's limits exist to keep one request from costing everyone else: a body cap, a ceiling

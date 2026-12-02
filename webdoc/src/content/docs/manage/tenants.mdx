@@ -60,6 +60,11 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-12-02 (the health score, 4821beb81): proxy/src/routes.rs classes GET
 # /api/v1/status/health as an operator route, like /api/v1/status; main.rs declares the health_score
 # module. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-02 (the health score for tenants, ad161b327): proxy/src/config.rs
+# names the mark (TENANT_VIEW_HEADER); proxy/src/gateway.rs marks a health score request for every
+# caller but a live operator, and drops a mark a client sent (stamp_tenant_view);
+# proxy/src/routes.rs takes /api/v1/status/health out of the operator routes: an open read again.
+# This page: the operators' sentence says a tenant's users see the health score without the nodes.
 ---
 
 The broker on its own has no users: anything that reaches its port can use it. The proxy built into the same binary adds them. With it on, every request presents an API key or a console session, and the proxy maps it to one tenant's cluster, checks it against the plan's limits, meters it, and hands it to the broker inside the same process. The proxy keeps its own state (tenants, users, key hashes, plans, usage) in the broker's replicated KV, so every node runs the same proxy and there is no database beside it.
@@ -152,7 +157,7 @@ Every request is metered per cluster, minute and class (push, delivery, transact
 
 ## The console and sign-in
 
-`/console` on the proxy's port is for people: the plan, limits and usage, the queues, the keys and the members; the dashboard is at `/` behind the same login. Sign-in takes a local password, Google or GitHub. **Operators**, the people who run the deployment (`QUEEN_PROXY_OPERATOR_ENABLED=true`, `QUEEN_PROXY_OPERATORS=ops@example.com`), are admin on every cluster and see the node and raft pages; the list is read at every boot and is the whole truth.
+`/console` on the proxy's port is for people: the plan, limits and usage, the queues, the keys and the members; the dashboard is at `/` behind the same login. Sign-in takes a local password, Google or GitHub. **Operators**, the people who run the deployment (`QUEEN_PROXY_OPERATOR_ENABLED=true`, `QUEEN_PROXY_OPERATORS=ops@example.com`), are admin on every cluster and see the node and raft pages, and the nodes behind the health score (a tenant's users see the same score, its cluster reasons about "a node"); the list is read at every boot and is the whole truth.
 
 ## The control plane
 

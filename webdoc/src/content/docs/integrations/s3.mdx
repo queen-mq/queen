@@ -36,6 +36,8 @@ sourceOfTruth:
 # maintenance.rs bounds a queue's dead-letter byte estimate by what all dead letters hold and
 # deletes the oldest by their own size. The sink copies the log, not the dead letters. Nothing this
 # page states changes.
+# sourceOfTruth re-read 2026-12-02 (the health score for tenants, ad161b327): config.rs names that
+# mark (TENANT_VIEW_HEADER). Nothing this page states changes.
 ---
 
 The broker can copy its queues into an S3 bucket, as JSONL or Parquet files in folders that DuckDB, Spark or ClickHouse read directly. The sink runs inside the broker, on every node of a cluster, and it is exactly once: each record lands in one file, and a crash or a retried upload rewrites the same bytes under the same name instead of adding a copy.

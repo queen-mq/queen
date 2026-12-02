@@ -135,6 +135,9 @@ verifiedBy:
 # score's sampler beside the dashboard collector; phase2/admin.rs gives each node's block of GET
 # /api/v1/raft/members a health object (the answer is otherwise the same). Nothing this page states
 # changes.
+# sourceOfTruth re-read 2026-12-02 (the health score for tenants, ad161b327): config.rs names that
+# mark (TENANT_VIEW_HEADER); handlers/raft.rs hands the health score view=tenant when the proxy
+# marked the caller (health_view_query). Nothing this page states changes.
 ---
 
 An ack tells the broker what happened to a message. A `completed` ack moves the consumer group's cursor past it, and that is all: the message stays in its partition until retention removes it.

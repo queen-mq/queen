@@ -150,6 +150,9 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-12-02 (the health score, 4821beb81): proxy/src/routes.rs classes GET
 # /api/v1/status/health as an operator route, like /api/v1/status; facade/real/phase2.rs routes GET
 # /api/v1/status/health and answers the peers' queueSums gather. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-02 (the health score for tenants, ad161b327): proxy/src/routes.rs
+# takes /api/v1/status/health out of the operator routes: an open read again; phase2.rs passes the
+# health score its query. Nothing this page states changes.
 ---
 
 The [dashboard](/integrations/laravel/dashboard/) shows what the supervisors are doing. This page is about

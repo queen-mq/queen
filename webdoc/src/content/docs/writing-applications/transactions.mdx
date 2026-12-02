@@ -101,6 +101,9 @@ verifiedBy:
 # deletes a queue in steps. Nothing this page states changes.
 # sourceOfTruth re-read 2026-12-02 (the health score, 4821beb81): facade/real.rs starts the health
 # score's sampler beside the dashboard collector. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-02 (the health score for tenants, ad161b327): handlers/raft.rs hands
+# the health score view=tenant when the proxy marked the caller (health_view_query). Nothing this
+# page states changes.
 ---
 
 The ack, the order's new state, the next event and tomorrow's reminder commit as one log entry, or none of them does. That one call replaces the outbox table, the idempotency table and the cron job.

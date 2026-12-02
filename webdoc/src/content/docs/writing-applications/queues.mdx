@@ -106,6 +106,8 @@ verifiedBy:
 # sourceOfTruth re-read 2026-12-02 (the health score, 4821beb81): facade/real.rs starts the health
 # score's sampler beside the dashboard collector; facade/real/phase2.rs routes GET
 # /api/v1/status/health and answers the peers' queueSums gather. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-02 (the health score for tenants, ad161b327): phase2.rs passes the
+# health score its query. Nothing this page states changes.
 ---
 
 A queue is a named set of partitions that share one configuration. You never have to create one: the first push that names a queue creates it, with the defaults. Configure it when you want other settings.

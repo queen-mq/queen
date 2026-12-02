@@ -186,6 +186,9 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-12-02 (the health score, 4821beb81): proxy/src/routes.rs classes GET
 # /api/v1/status/health as an operator route, like /api/v1/status; facade/real.rs starts the health
 # score's sampler beside the dashboard collector. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-02 (the health score for tenants, ad161b327): proxy/src/routes.rs
+# takes /api/v1/status/health out of the operator routes: an open read again. Nothing this page
+# states changes.
 ---
 
 QueenMQ can take over two jobs in a Horizon setup: holding the jobs, which Redis does today, and running the workers, which Horizon's master does. Your job classes stay ordinary Laravel jobs, and `queue:work` stays the worker.

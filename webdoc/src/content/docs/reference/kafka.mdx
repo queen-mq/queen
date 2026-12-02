@@ -60,6 +60,8 @@ sourceOfTruth:
 # return type; kafka_inproc.rs passes the Kafka facade's writes through the write gate and holds its
 # fetches in the answers budget. This page: QUEEN_KAFKA_WRITE_STALL_MS in the settings, and a Fetch
 # without room answers empty with throttle_time_ms.
+# sourceOfTruth re-read 2026-12-02 (the health score for tenants, ad161b327): config.rs names that
+# mark (TENANT_VIEW_HEADER). Nothing this page states changes.
 ---
 
 This is the contract a Kafka client gets from QueenMQ, in the form you check things against: the
