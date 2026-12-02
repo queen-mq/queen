@@ -4427,3 +4427,23 @@ async fn a_name_too_long_for_the_store_answers_413_before_any_read() {
     facade.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A facade's shutdown closes its store at once. 2.12's write gate held the
+/// store and the trace store (its map-use probe), so every shutdown waited out
+/// its 5 s grace before it let go: a test cluster's nodes stopped 5 s apart,
+/// and the server's unit suite ran four times longer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_shutdown_closes_the_store_without_waiting_out_its_grace() {
+    let dir = scratch("shutdown-at-once");
+    let facade = RaftFacade::open(&build_ctx(&dir)).expect("open");
+    let t0 = std::time::Instant::now();
+    facade.shutdown().await;
+    let took = t0.elapsed();
+    assert!(took < Duration::from_secs(2), "the shutdown took {took:?}");
+    // The same directory opens again in this process: the store was closed.
+    RaftFacade::open(&build_ctx(&dir))
+        .expect("reopen")
+        .shutdown()
+        .await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

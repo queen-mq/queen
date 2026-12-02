@@ -194,11 +194,20 @@ impl WriteGate {
         } else {
             f64::INFINITY
         });
+        // Weak: the gate lives as long as the facade (and its member-health
+        // task), and must not keep the store or the trace store open. Holding
+        // them made every facade's shutdown wait out its whole grace for them
+        // (5 s a node) and leave them open.
+        let (store, traces) = (Arc::downgrade(&store), Arc::downgrade(&traces));
         WriteGate::new(
             disk,
             Arc::new(move || filesystem_used_pct(&dir).unwrap_or(0.0)),
             // The trace environment has a map of its own: the worse one gates.
-            Arc::new(move || store.map_usage().pct().max(traces.map_usage().pct())),
+            Arc::new(move || {
+                let store = store.upgrade().map_or(0.0, |s| s.map_usage().pct());
+                let traces = traces.upgrade().map_or(0.0, |t| t.map_usage().pct());
+                store.max(traces)
+            }),
         )
     }
 
