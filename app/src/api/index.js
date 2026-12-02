@@ -332,6 +332,10 @@ export const system = {
   /** Partitions per queue and how many were written to in the last 1h / 24h / 7d. */
   getPartitionLiveness: (params, config) =>
     client.get('/api/v1/analytics/partition-liveness', { params, ...config }),
+  /** The health score: 0 to 100, its band, its four parts, and every check behind it. A large
+   *  read (the memory guard counts it so): read it once a minute. Through the proxy a tenant gets
+   *  its own view, without the nodes. NEW ROUTE (2.12): an older broker answers 404. */
+  getHealthScore: (params, config) => client.get('/api/v1/status/health', { params, ...config }),
 }
 
 // ============================================

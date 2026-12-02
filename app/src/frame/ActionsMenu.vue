@@ -9,6 +9,7 @@ import { ACTIONS } from './sections'
 
 defineProps({
   tile: { type: Boolean, default: false },   // in the rail: a tile, its menu beside it
+  icon: { type: Boolean, default: false },   // trial 12-02: in the top bar, an icon button (a bolt) whose menu opens under it
 })
 const frame = useFrame()
 const open = ref(false)
@@ -16,9 +17,10 @@ const list = computed(() => ACTIONS.filter((a) => a.can.some((c) => frame.can(c)
 </script>
 
 <template>
-  <QMenu v-if="list.length" v-model:open="open" :side="tile ? 'right-end' : 'bottom-start'" :width="268" label="Actions">
+  <QMenu v-if="list.length" v-model:open="open" :side="tile ? 'right-end' : icon ? 'bottom-end' : 'bottom-start'" :width="268" label="Actions">
     <template #trigger="{ toggle, attrs }">
       <button v-if="tile" class="tile" type="button" v-bind="attrs" @click="toggle"><QIcon name="plus" /><span class="nm">Actions</span></button>
+      <button v-else-if="icon" class="iconbtn acts-i" type="button" v-bind="attrs" aria-label="Actions" title="Actions" @click="toggle"><QIcon name="actions" /></button>
       <button v-else class="acts" type="button" v-bind="attrs" @click="toggle">
         <QIcon name="plus" /><span class="nm">Actions</span><QIcon :name="open ? 'up' : 'down'" sm />
       </button>

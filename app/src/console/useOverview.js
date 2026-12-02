@@ -270,6 +270,13 @@ export function useOverview(win, frame) {
     }
   }
   const needs = computed(() => shownIssues.value.map(need))
+  // trial 12-02: each row's explanation shows under it, so what it needs is read
+  // when the row shows, not only when you point at it (still at most once a
+  // minute for each queue)
+  watch(() => needs.value.map((n) => (n.ask ? `${n.ask}:${n.queue}` : '')).join(), () => {
+    if (!ready.value) return
+    for (const n of needs.value) if (n.ask) readExtras(n.ask, [n.queue])
+  })
   const moreNeeds = computed(() => Math.max(0, allIssues.value.length - MAX_NEEDS))
 
   // ---- each queue's hour: what arrives and leaves a second, and the line ----

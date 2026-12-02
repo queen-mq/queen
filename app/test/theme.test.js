@@ -105,7 +105,13 @@ const around = {
   rail: 2 * Number(/\.rail \.side-pages, \.rail \.rail-end \{ padding: (\d+)px;/.exec(side)[1]),
 }
 
-test('the boot frame\'s block of pages is as tall as the sidebar\'s, wide and narrow, so nothing moves', () => {
+// Trial 12-02: with one column (src/frame/useLayout.js) there is no block of
+// pages and no two-width sidebar; the boot frame draws the one-column frame,
+// and the test after these two holds it to that frame instead.
+const oneColumn = /export const oneColumn = true\b/.test(read('src/frame/useLayout.js'))
+const twoWidths = { skip: oneColumn && 'the one-column frame has no block of pages: see the one-column test below' }
+
+test('the boot frame\'s block of pages is as tall as the sidebar\'s, wide and narrow, so nothing moves', twoWidths, () => {
   const heights = (text, of) => [...text.matchAll(of)].map((m) => m[1].replace('var(--side-fixed)', `${fixed}px`))
   const real = heights(side, /--tile-h: (clamp\([^;]+\));/g)
   assert.equal(real.length, 3, 'the wide sidebar, the same in whole pixels, and the narrow one')
@@ -114,7 +120,7 @@ test('the boot frame\'s block of pages is as tall as the sidebar\'s, wide and na
   assert.deepEqual(blocks, [[rows.wide, around.wide], [rows.rail, around.rail]], 'its rows, and the block\'s padding')
 })
 
-test('what is not a row of pages is counted once: everything in the sidebar adds up to it', () => {
+test('what is not a row of pages is counted once: everything in the sidebar adds up to it', twoWidths, () => {
   const numbers = read('src/frame/SystemNumbers.vue')
   const px = (text, of) => Number(of.exec(text)[1])
   const head = px(tokens, /--head: (\d+)px/)
@@ -132,6 +138,38 @@ test('what is not a row of pages is counted once: everything in the sidebar adds
   // Its rows share what is left of the window, up to their full height.
   const rest = px(side, /\.rail \{ --tile-h: clamp\(\d+px, calc\(\(100dvh - (\d+)px\)/)
   assert.equal(rest, head + gap + 2 * around.rail + px(side, /width: 88px; padding: 0 8px (\d+)px/))
+})
+
+test('with one column, the boot frame is the frame: its top bar, word, column and page bar, so nothing moves', { skip: !oneColumn && 'the two-width sidebar: see the two tests above' }, () => {
+  const px = (text, of, what) => {
+    const m = of.exec(text)
+    assert.ok(m, what)
+    return Number(m[1])
+  }
+  const frame = read('src/frame/AppFrame.vue')
+  const top = read('src/frame/TopBar.vue')
+  const column = read('src/frame/FrameSide.vue')
+  const phone = read('src/frame/FramePhone.vue')
+  const tb = px(frame, /--tb: (\d+)px/, 'the top bar\'s height')
+  const line = px(frame, /\.frame\.rail \.page \{ padding-top: calc\(var\(--tb\) \+ (\d+)px\)/, 'the page starts under the top bar and its line')
+  const pad = px(tokens, /--pad: (\d+)px/, 'a card\'s padding')
+  const head = px(tokens, /--head: (\d+)px/, 'the page bar\'s height')
+  const width = px(column, /\.rail \{\s*--tile-h: \d+px;[\s\S]*?width: (\d+)px/, 'the column\'s width')
+  assert.equal(px(column, /\.rail \{[\s\S]*?top: calc\(var\(--tb, \d+px\) \+ (\d+)px\)/, 'the column starts under the top bar'), line)
+  assert.match(top, /\.tb-home \{[^}]*padding: 0 \d+px 0 var\(--pad\)/, 'the word is a card\'s padding from the edge')
+
+  // the boot frame, on a computer
+  assert.equal(px(html, /\.boot-top \{[^}]*height: (\d+)px/, 'the boot top bar'), tb)
+  assert.equal(px(html, /\.boot-top \{[^}]*padding-left: (\d+)px/, 'the boot word\'s place'), pad)
+  assert.equal(px(html, /\.boot-word svg \{ display: block; width: (\d+)px/, 'the boot word'), px(top, /\.tb-word svg \{ display: block; width: (\d+)px/, 'the word'))
+  assert.equal(px(html, /\.boot-side \{[^}]*top: (\d+)px/, 'the boot column\'s top'), tb + line)
+  assert.equal(px(html, /\.boot-side \{[^}]*width: (\d+)px/, 'the boot column\'s width'), width)
+  assert.equal(px(html, /\.boot-page \{[^}]*margin-left: (\d+)px/, 'the boot page\'s left'), width)
+  assert.equal(px(html, /\.boot-page \{[^}]*padding-top: (\d+)px/, 'the boot page\'s top'), tb + line)
+  assert.equal(px(html, /\.boot-page \{[^}]*grid-template: (\d+)px/, 'the boot page bar'), head)
+  // and on a phone: the word as wide as its bar's
+  const phoneWord = [...html.matchAll(/\.boot-word svg \{[^}]*width: (\d+)px/g)].map((m) => Number(m[1]))[1]
+  assert.equal(phoneWord, px(phone, /\.pbar-w :deep\(svg\) \{ display: block; width: (\d+)px/, 'the phone\'s word'))
 })
 
 const stat = Number(/\.stat \{[^}]*height: (\d+)px/.exec(read('src/frame/SystemNumbers.vue'))[1])

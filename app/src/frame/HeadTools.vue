@@ -5,10 +5,10 @@
 import { computed, inject, ref } from 'vue'
 import QIcon from '@/ui/QIcon.vue'
 import { clock } from '@/console/useWindow'
-import { isNarrow } from './useLayout'
+import { isNarrow, oneColumn } from './useLayout'
 import TimeWindow from './TimeWindow.vue'
 
-defineProps({ phone: { type: Boolean, default: false } })
+defineProps({ phone: { type: Boolean, default: false }, noSearch: { type: Boolean, default: false } })
 const openSearch = inject('openSearch', () => {})
 const refreshAll = inject('refreshAll', () => {})
 const refreshing = inject('refreshing', ref(false))
@@ -18,7 +18,8 @@ const mac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator
 </script>
 
 <template>
-  <button v-if="phone || isNarrow" class="iconbtn" type="button" aria-haspopup="dialog" aria-label="Search" title="Search" @click="openSearch()"><QIcon name="search" /></button>
+  <template v-if="noSearch" />
+  <button v-else-if="phone || isNarrow || oneColumn" class="iconbtn" type="button" aria-haspopup="dialog" aria-label="Search" title="Search" @click="openSearch()"><QIcon name="search" /></button>
   <button v-else class="find" type="button" aria-haspopup="dialog" aria-label="Search" @click="openSearch()">
     <QIcon name="search" sm /><span class="find-w">Search</span><span class="kbd">{{ mac ? '⌘K' : 'Ctrl K' }}</span>
   </button>

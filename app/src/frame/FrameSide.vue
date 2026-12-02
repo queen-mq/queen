@@ -10,7 +10,7 @@ import word from '@/assets/queenmq-wordmark.svg?raw'
 import sun from '@/assets/queenmq-sunflower.svg?raw'
 import QIcon from '@/ui/QIcon.vue'
 import QMenu from '@/ui/QMenu.vue'
-import { hasSidebar } from './useLayout'
+import { hasSidebar, oneColumn } from './useLayout'
 import { useFrame } from './useFrame'
 import NavTiles from './NavTiles.vue'
 import SystemNumbers from './SystemNumbers.vue'
@@ -23,7 +23,7 @@ const needs = computed(() => frame.system.value.some((s) => s.tone))
 </script>
 
 <template>
-  <aside v-if="hasSidebar" class="side">
+  <aside v-if="hasSidebar && !oneColumn" class="side">
     <RouterLink to="/" class="side-home" aria-label="QueenMQ: overview" draggable="false"><span class="sun side-sun" v-html="sun" /><span class="side-word" v-html="word" /></RouterLink>
     <nav class="side-pages" aria-label="Pages"><NavTiles /></nav>
     <div class="side-acts"><ActionsMenu /></div>
@@ -31,20 +31,22 @@ const needs = computed(() => frame.system.value.some((s) => s.tone))
     <div class="side-you"><YouMenu /></div>
   </aside>
 
-  <aside v-else class="side rail">
-    <RouterLink to="/" class="side-home" aria-label="QueenMQ: overview" draggable="false"><span class="sun rail-sun" v-html="sun" /></RouterLink>
+  <!-- trial 12-02, one column: the word sits in the header's first cell, over the
+       column; the column starts under the header, on the page's own ground -->
+  <RouterLink v-if="!hasSidebar && !oneColumn" to="/" class="corner" aria-label="QueenMQ: overview" draggable="false"><span class="corner-word" v-html="word" /></RouterLink>
+  <aside v-if="!hasSidebar || oneColumn" class="side rail">
     <nav class="side-pages scroll" aria-label="Pages"><NavTiles /></nav>
-    <div class="rail-sys"><SystemNumbers /></div>
-    <div class="rail-end">
+    <div v-if="!oneColumn" class="rail-sys"><SystemNumbers /></div>
+    <div v-if="!oneColumn" class="rail-end">
       <ActionsMenu tile />
-      <QMenu v-model:open="system" side="right-end" :width="232" label="Menu" role="dialog">
+      <QMenu v-if="!oneColumn" v-model:open="system" side="right-end" :width="232" label="Menu" role="dialog">
         <template #trigger="{ toggle, attrs }">
           <button class="tile" type="button" v-bind="attrs" :title="frame.cluster.value.name" @click="toggle">
             <QIcon name="menu" /><span class="nm">Menu</span><i v-if="needs" class="alarm" aria-hidden="true" />
           </button>
         </template>
         <div class="rail-panel">
-          <template v-if="frame.system.value.length"><SystemNumbers /><span class="sep" aria-hidden="true" /></template>
+          <template v-if="frame.system.value.length && !oneColumn"><SystemNumbers /><span class="sep" aria-hidden="true" /></template>
           <YouMenu inline />
         </div>
       </QMenu>
@@ -74,7 +76,6 @@ const needs = computed(() => frame.system.value.some((s) => s.tone))
 .side-word :deep(svg) { width: 84px; height: auto; }
 /* trial 12-02: the sunflower tile before the word, 2 of the word's x-height (10.2 px), 8 px apart */
 .side-sun { width: 20px; height: 20px; margin-right: 8px; }
-.rail-sun { width: 28px; height: 28px; }
 .side-pages, .rail-end { padding: 4px; border-radius: var(--inner); background: var(--tile); }
 .side-pages { position: relative; flex: 0 1 auto; min-height: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); overflow-y: auto; scrollbar-width: none; }
 .side-pages > :deep(.tile:first-child) { grid-column: 1 / -1; }
@@ -93,9 +94,49 @@ const needs = computed(() => frame.system.value.some((s) => s.tone))
 @media (max-height: 553px) { .side-sys :deep(.stat:nth-child(n + 3)) { display: none; } }
 @media (max-height: 507px) { .side-sys { display: none; } .side-sys + .side-you { margin-top: auto; } }
 
-.rail { --tile-h: clamp(48px, calc((100dvh - 92px) / 11), 58px); width: 88px; padding: 0 8px 8px; }
-.rail .side-word { transform: translateY(1.36px); }
-.rail .side-word :deep(svg) { width: 60px; }
+/* trial 12-02, one column: square tiles (68 px, the column's width); the column
+   starts under the header, on the page's ground, with one line on its right;
+   no block or tile has a ground of its own (the page you are on is its yellow icon) */
+.rail {
+  --tile-h: 68px; --tile: transparent; --tile-on: transparent;
+  top: calc(var(--tb, 48px) + 1px); width: 88px; padding: 12px 8px 8px;
+  background: var(--bg); box-shadow: inset -1px 0 0 var(--rule);
+}
+/* the pages' icons a size up (24 px), so a square tile is held by its icon */
+.rail :deep(.tile .ico) { width: 24px; height: 24px; }
+/* trial 12-02, A: you are here = the icon and name in white, and a 2 px white
+   bar on the column's left edge; no yellow */
+.rail :deep(.tile[aria-current] .ico) { color: var(--ink); }
+.rail :deep(.tile[aria-current]::before) { content: ''; position: absolute; left: -10px; top: 18px; bottom: 18px; width: 2px; border-radius: 0 2px 2px 0; background: var(--ink); }
+/* trial 12-02, B: the pages in groups, apart by space: Overview; what flows
+   (Queues, Streams, Connectors); what is kept (Entities, State); how it runs
+   (Workload, Cluster); Settings at the bottom of the column */
+.side.rail .side-pages { flex: 1 1 auto; display: flex; flex-direction: column; margin-left: -8px; padding-left: 10px; }   /* its box reaches the window's edge, so the bar is not cut */
+.rail .side-pages > :deep(.tile) { flex: none; }
+.rail :deep([data-page='overview']) { order: 1; }
+.rail :deep([data-page='queues']) { order: 2; margin-top: 17px; }
+.rail :deep([data-page='streams']) { order: 3; }
+.rail :deep([data-page='connectors']) { order: 4; }
+.rail :deep([data-page='entities']) { order: 5; margin-top: 17px; }
+.rail :deep([data-page='state']) { order: 6; }
+.rail :deep([data-page='workload']) { order: 7; margin-top: 17px; }
+.rail :deep([data-page='cluster']) { order: 8; }
+.rail :deep([data-page='settings']) { order: 9; margin-top: auto; }
+/* trial 12-02: a short line where each group starts, centred: as wide as an icon, in the
+   column's own line colour, 8 px from the tile above and 8 px from its own (17 px gaps) */
+.rail :deep(:is([data-page='queues'], [data-page='entities'], [data-page='workload'], [data-page='settings'])::after) {
+  content: ''; position: absolute; top: -9px; left: 50%; width: 24px; height: 1px; margin-left: -12px; background: var(--rule); pointer-events: none;
+}
+/* the header's first cell: its lines are the cards' (1 px of --rule), so its
+   right line is the column's and its bottom line the header's */
+.corner {
+  position: fixed; top: 0; left: 0; z-index: 13; width: 88px; height: var(--head);
+  display: flex; align-items: center; justify-content: center;
+  background: var(--bg); box-shadow: 0 1px 0 var(--rule); color: var(--ink);
+}
+.corner:focus-visible { outline: none; box-shadow: 0 1px 0 var(--rule), inset 0 0 0 2px var(--ink3); }
+.corner-word { display: block; }
+.corner-word :deep(svg) { display: block; width: 72px; height: auto; }
 .rail .side-pages { grid-template-columns: minmax(0, 1fr); align-content: start; }
 .rail .side-pages, .rail .rail-end { padding: 2px; }   /* "Connectors" needs 67 px */
 /* At the bottom of what is left, as many as fit whole: 46 px each, and the block's 12. */

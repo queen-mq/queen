@@ -34,6 +34,7 @@ import { useOpen } from '@/ui/useOpen'
 import NodeDetail from './NodeDetail.vue'
 import PromoteCluster from './PromoteCluster.vue'
 import StandbyDetail from './StandbyDetail.vue'
+import HealthPanel from './HealthPanel.vue'
 
 const route = useRoute()
 const { win, range } = useWindow()
@@ -44,12 +45,26 @@ const where = computed(() => frame.cluster.value.name)
 // ---- the tabs; on the way to another page the address is already that page's ----
 const query = ref(route.query)
 watch(() => route.query, (q) => { if (route.path === '/cluster') query.value = q })
-const tab = computed(() => (query.value.tab === 'log' ? 'log' : 'nodes'))
+// trial 12-02: with a health score (2.12), Health is the first tab and the page
+// opens on it; a broker without the score keeps Nodes first, as before.
+const hasHealth = computed(() => !!frame.health.value)
+const shown = computed(() => {
+  const t = query.value.tab
+  if (t === 'log' || t === 'nodes') return t
+  return hasHealth.value ? 'health' : 'nodes'
+})
+// what the rest of the page draws (columns, charts): the nodes' unless the log's
+const tab = computed(() => (shown.value === 'log' ? 'log' : 'nodes'))
 const tabTo = (id) => {
   const { tab: _tab, node: _node, standby: _standby, ...rest } = query.value
-  return { path: '/cluster', query: id === 'log' ? { ...rest, tab: 'log' } : rest }
+  const first = hasHealth.value ? 'health' : 'nodes'
+  return { path: '/cluster', query: id === first ? rest : { ...rest, tab: id } }
 }
-const tabs = computed(() => [{ id: 'nodes', label: 'Nodes', to: tabTo('nodes') }, { id: 'log', label: 'Log and store', to: tabTo('log') }])
+const tabs = computed(() => [
+  ...(hasHealth.value ? [{ id: 'health', label: 'Health', n: frame.health.value.score, ring: ['act_today', 'act_now', 'down'].includes(frame.health.value.band), to: tabTo('health') }] : []),
+  { id: 'nodes', label: 'Nodes', to: tabTo('nodes') },
+  { id: 'log', label: 'Log and store', to: tabTo('log') },
+])
 
 // ---- the rows ----
 const status = computed(() => c.status.value)
@@ -138,7 +153,12 @@ const says = computed(() => {
 })
 // What needs you takes its own lines over the rows.
 const issues = computed(() => c.issues.value.map((i) => ({ ...i, why: issueWhy(i, status.value) })))
-const height = computed(() => (issues.value.length && !isStacked.value ? { '--list': `${276 + 50 * Math.min(3, issues.value.length)}px` } : null))
+const height = computed(() => {
+  if (isStacked.value) return null
+  // trial 12-02: the Health tab is QBoard's list, one window tall
+  if (shown.value === 'health') return null
+  return issues.value.length ? { '--list': `${276 + 50 * Math.min(3, issues.value.length)}px` } : null
+})
 </script>
 
 <template>
@@ -152,10 +172,13 @@ const height = computed(() => (issues.value.length && !isStacked.value ? { '--li
     <section class="card b-main"><QState title="Only an operator can open this page">It covers every tenant on {{ where }}, so it takes an operator who is signed in as one now.</QState></section>
   </QBoard>
 
-  <QBoard v-else shape="cell" :style="height">
-    <section class="card b-main has-cols" aria-label="Nodes">
-      <QTabs :tabs="tabs" :current="tab" label="What to look at" />
-      <QState v-if="c.absent.value" title="This broker does not say what its nodes are">It has no <span class="mono">GET /api/v1/raft/members</span>.</QState>
+  <!-- trial 12-02: the Health tab is one card and "In this cell", one window tall (QBoard's
+       list); the nodes' charts stay on Nodes and Log and store -->
+  <QBoard v-else :shape="shown === 'health' ? 'list' : 'cell'" :style="height">
+    <section class="card b-main has-cols" :aria-label="shown === 'health' ? 'Health' : 'Nodes'">
+      <QTabs :tabs="tabs" :current="shown" label="What to look at" />
+      <HealthPanel v-if="shown === 'health' && frame.health.value" :health="frame.health.value" />
+      <QState v-else-if="c.absent.value" title="This broker does not say what its nodes are">It has no <span class="mono">GET /api/v1/raft/members</span>.</QState>
       <QState v-else-if="failed" title="The nodes could not be read" failed :retry="c.reread">{{ describeApiError(c.membersError.value) }}</QState>
       <template v-else>
         <ul v-if="issues.length" class="cn-needs" aria-label="What needs you">
@@ -192,9 +215,10 @@ const height = computed(() => (issues.value.length && !isStacked.value ? { '--li
     <section class="card b-side under" aria-labelledby="cn-cell">
       <div class="card-h"><QIcon name="entities" /><h2 id="cn-cell" class="t-title">In this cell</h2><span class="grow" /><span class="meta">every tenant</span></div>
       <QState v-if="failed || c.absent.value" title="Nothing says how it is" />
-      <QNumbers v-else :groups="numbers" halves />
+      <QNumbers v-else :groups="numbers" halves :tight="shown === 'health'" />
     </section>
 
+    <template v-if="shown !== 'health'">
     <section
       v-for="(x, i) in charts" :key="i" class="card chart" :class="[tab === 'log' ? `cn-l cn-l${i + 1}` : '', { 'under low': tab === 'log' ? i % 2 === 1 : i % 3 === 2 }]"
       :aria-labelledby="`cn-${i}`"
@@ -216,6 +240,7 @@ const height = computed(() => (issues.value.length && !isStacked.value ? { '--li
         />
       </div>
     </section>
+    </template>
 
     <StandbyDetail v-if="open.key.value === 'standby'" :link="c.linkRow.value" :words="segments(c.linkRow.value.text)" @close="open.close()" @promote="promoting = true" />
     <NodeDetail v-else-if="picked && loaded" :node="detail" :name="picked" :issues="issues" @close="open.close()" />

@@ -9,10 +9,11 @@ import QRing from '@/ui/QRing.vue'
 import QToasts from '@/ui/QToasts.vue'
 import { useUiStore } from '@/stores/ui'
 import { clock, useWindow } from '@/console/useWindow'
-import { hasSidebar, isPhone } from './useLayout'
+import { hasSidebar, isPhone, oneColumn } from './useLayout'
 import { provideFrame } from './useFrame'
 import { SECTIONS } from './sections'
 import FrameSide from './FrameSide.vue'
+import TopBar from './TopBar.vue'
 import FramePhone from './FramePhone.vue'
 import SearchBox from './SearchBox.vue'
 import HelpBox from './HelpBox.vue'
@@ -80,10 +81,11 @@ const notice = computed(() => {
 </script>
 
 <template>
-  <div class="frame" :class="{ phone: isPhone, rail: !hasSidebar && !isPhone }">
+  <div class="frame" :class="{ phone: isPhone, rail: (!hasSidebar || oneColumn) && !isPhone }">
     <a class="skip" href="#page">Skip to the page</a>
     <FramePhone v-if="isPhone" />
     <FrameSide v-else />
+    <TopBar v-if="!isPhone && oneColumn" />
     <main id="page" class="page" tabindex="-1">
       <p v-if="notice" class="card notice" role="alert"><QRing :grey="!notice.needs" /><span><b>{{ notice.title }}</b> {{ notice.text }}</span></p>
       <slot />
@@ -103,6 +105,10 @@ const notice = computed(() => {
 .page { --card: var(--bg); --ctl2: var(--ctl); --ink3: var(--page-ink3); --series2: var(--page-series2); margin-left: 192px; outline: none; }
 .page :is(.btn, .field, .area, .seg, .pick, .code, .diff, .choice, .live.away, .tip, .d-err) { --ink3: var(--label); }
 .frame.rail .page { margin-left: 88px; }
+/* trial 12-02, A: the page starts under the top bar (48 px and its line); its
+   own bar is 40 px, so a board fills what is left of the window */
+.frame.rail { --tb: 56px; --top: calc(var(--tb) + 1px + var(--head) + var(--gap)); }
+.frame.rail .page { padding-top: calc(var(--tb) + 1px); }
 .frame.phone .page { margin: 0; padding-bottom: calc(64px + env(safe-area-inset-bottom)); }
 .notice { flex-direction: row; gap: 10px; padding: 11px var(--pad); margin-bottom: var(--gap); font-size: var(--t-sec); line-height: 1.45; color: var(--ink2); }
 .notice .ring { margin-top: 5px; }

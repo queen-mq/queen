@@ -54,6 +54,9 @@ const head = computed(() => {
 const moreNeeds = computed(() => ov.moreNeeds.value + (out.value.need || 0))
 const moreCatching = computed(() => ov.catching.value.length - catching.value.length + (out.value.catch || 0))
 const perS = (v) => (v == null ? '–' : v > 0 && v < 0.01 ? '<0.01' : rate(v))
+// trial 12-02: what explains a row, under its fact, as before the quieter pass.
+// A queue's failing acks: its first sentence says the fact again, so it is left out.
+const whyOf = (n) => (n.state === 'Failing' && n.queue ? n.more.slice(1) : n.more).filter(Boolean).join(' ')
 </script>
 
 <template>
@@ -88,8 +91,9 @@ const perS = (v) => (v == null ? '–' : v > 0 && v < 0.01 ? '<0.01' : rate(v))
         >
           <QRing />
           <span class="need-w">
-            <span class="need-n" :class="{ words: !n.queue }"><span class="vh">{{ n.state }}: </span><QMid v-if="n.queue" :text="n.name" no-tip /><template v-else>{{ n.name }}</template></span>
+            <span class="need-n" :class="{ words: !n.queue }"><span class="need-s">{{ n.state }}</span><QMid v-if="n.queue" :text="n.name" no-tip /><template v-else>{{ n.name }}</template></span>
             <span class="need-f">{{ n.fact }}</span>
+            <span v-if="whyOf(n)" class="need-y">{{ whyOf(n) }}</span>
           </span>
           <QSpark v-if="n.spark && n.spark.values.length > 1" class="opt" :values="n.spark.values" :height="28" :label="`${n.spark.caption}: now ${whole(n.spark.values[n.spark.values.length - 1])}`" />
           <span v-else-if="n.coming" class="need-wait opt" aria-busy="true"><QSkel w="100%" :h="2" /></span>
@@ -144,6 +148,15 @@ const perS = (v) => (v == null ? '–' : v > 0 && v < 0.01 ? '<0.01' : rate(v))
   display: grid; grid-template-columns: 20px minmax(0, 1fr) 144px; align-items: center; column-gap: 12px;
   font-size: var(--t-sec); line-height: 20px;
 }
+/* trial 12-02: the state's word before the name, and what explains it under the
+   fact, at most two lines; the ring stays level with the first line */
+.need:has(.need-y) { align-items: start; padding-top: 12px; padding-bottom: 12px; }
+.need:has(.need-y) > .ring { transform: translateY(4.5px); }
+.need:has(.need-y) > .opt { align-self: center; }
+.need-w > .need-n { display: flex; align-items: baseline; }
+.need-n > :not(.need-s) { min-width: 0; }
+.need-s { flex: none; margin-right: 10px; font-family: var(--text); font-feature-settings: 'cv11' 1; color: var(--ink); }
+.need-w > .need-y { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; margin-top: 2px; white-space: normal; color: var(--ink3); }
 .need::before { content: ''; position: absolute; inset: 2px 10px; z-index: -1; border-radius: var(--inner); }
 .need:hover::before { background: var(--hover); }
 .need:focus-visible { outline: none; }

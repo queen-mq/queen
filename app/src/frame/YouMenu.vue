@@ -13,7 +13,7 @@ import { isTouch } from './useLayout'
 import { useFrame } from './useFrame'
 import YouMark from './YouMark.vue'
 
-defineProps({ inline: { type: Boolean, default: false } })
+defineProps({ inline: { type: Boolean, default: false }, side: { type: String, default: 'top-start' } })
 const frame = useFrame()
 const openHelp = inject('openHelp', null)
 const open = ref(false)
@@ -46,7 +46,7 @@ watch(list, (el) => {
 </script>
 
 <template>
-  <QMenu v-if="!inline" v-model:open="open" side="top-start" :width="288" label="You" role="dialog" :gap="8">
+  <QMenu v-if="!inline" v-model:open="open" :side="side" :width="288" label="You" role="dialog" :gap="8">
     <template #trigger="{ toggle, attrs }">
       <button class="you" type="button" v-bind="attrs" :title="`${name}${at}, on ${frame.cluster.value.name}`" @click="toggle">
         <YouMark />

@@ -18,5 +18,7 @@ export const isNarrow = match('(max-width: 899.98px)')
 export const isStacked = match('(max-width: 1179.98px)')
 /** 1280 px and up: the whole sidebar. Below it, the rail (or the phone's bars). */
 export const hasSidebar = match('(min-width: 1280px)')
+/** Trial 12-02: the one-column sidebar (the rail) at every width above a phone. */
+export const oneColumn = true
 /** A finger, not a mouse: nothing may need a hover. */
 export const isTouch = match('(hover: none)')

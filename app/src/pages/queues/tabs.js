@@ -42,7 +42,7 @@ export function useQueuesTabs() {
     const known = qs.lastFetched.value > 0
     const dead = known ? qs.queues.value.reduce((s, q) => s + (q.messages?.deadLetter || 0), 0) : null
     const out = [
-      { id: 'queues', label: 'Queues', n: known ? count(qs.queues.value.length) : null },
+      { id: 'queues', label: 'All', n: known ? count(qs.queues.value.length) : null },   // trial 12-02: beside the page's name "Queues", the word was said twice
       { id: 'groups', label: 'Consumer groups', n: count(gs.groups.value?.length) },
       { id: 'workers', label: 'Workers', n: count(seen.workers) },
       { id: 'messages', label: 'Messages' },

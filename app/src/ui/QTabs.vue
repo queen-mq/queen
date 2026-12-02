@@ -4,6 +4,7 @@
 // no room they scroll sideways, and the one you are on is always in view.
 import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import QRing from './QRing.vue'
+import { isPhone, oneColumn } from '@/frame/useLayout'
 
 const props = defineProps({
   tabs: { type: Array, required: true },   // [{ id, label, to, n?, ring?, title? }]
@@ -42,11 +43,14 @@ watch(() => props.tabs.map((t) => t.n).join(), () => { if (inView()) nextTick(re
 </script>
 
 <template>
-  <nav ref="box" class="tabs" :class="{ many: tabs.length > 5 }" :aria-label="label" @focusin="show($event.target.closest('.tab'))">
-    <RouterLink v-for="t in tabs" :key="t.id" class="tab" :to="t.to" :aria-current="t.id === current ? 'page' : undefined" :title="t.title || undefined" draggable="false">
-      <QRing v-if="t.ring" />{{ t.label }}<span v-if="t.n != null && t.n !== ''" class="n">{{ t.n }}</span>
-    </RouterLink>
-  </nav>
+  <!-- trial 12-02: with one column, the tabs go up into the page's own bar -->
+  <Teleport defer to=".phead .htabs" :disabled="!oneColumn || isPhone">
+    <nav ref="box" class="tabs" :class="{ many: tabs.length > 5 }" :aria-label="label" @focusin="show($event.target.closest('.tab'))">
+      <RouterLink v-for="t in tabs" :key="t.id" class="tab" :to="t.to" :aria-current="t.id === current ? 'page' : undefined" :title="t.title || undefined" draggable="false">
+        <QRing v-if="t.ring" />{{ t.label }}<span v-if="t.n != null && t.n !== ''" class="n">{{ t.n }}</span>
+      </RouterLink>
+    </nav>
+  </Teleport>
 </template>
 
 <style scoped>
@@ -54,7 +58,7 @@ watch(() => props.tabs.map((t) => t.n).join(), () => { if (inView()) nextTick(re
 .tabs::-webkit-scrollbar { display: none; }
 .tab { position: relative; flex: none; display: flex; align-items: center; padding: 8px 0 0; font-size: var(--t-sec); font-weight: 500; color: var(--ink3); white-space: nowrap; }
 .tab:hover, .tab[aria-current] { color: var(--ink); }
-.tab[aria-current]::after { content: ''; position: absolute; left: 0; right: 0; bottom: 0; height: 2px; background: var(--yellow); }
+.tab[aria-current]::after { content: ''; position: absolute; left: 0; right: 0; bottom: 0; height: 2px; background: var(--ink); }   /* trial 12-02: white, not yellow */
 .tab:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ink3); border-radius: var(--inner); }
 .tab .n { margin-left: 7px; color: var(--ink3); font-weight: 400; font-variant-numeric: tabular-nums; }
 .tab .ring { margin-right: 7px; }

@@ -33,6 +33,8 @@ export const ICONS = {
   copy: '<path d="M8.4 8.4h11.2v11.2H8.4z" stroke-linejoin="miter"/><path d="M15.6 8V4.4H4.4v11.2H8" stroke-linejoin="miter"/>',
   sort: '<path d="M8 4.5v14.4M4 15l4 4 4-4M16 19.5V5.1M12 9l4-4 4 4" stroke-linejoin="miter"/>',
   more: '<circle cx="5.5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="18.5" cy="12" r="1.7"/>',
+  // trial 12-02: the Actions menu in the top bar, a bolt ("do"): "+" is a page's New, "•••" its own menu
+  actions: '<path d="M12.9 3.2 4.2 13.8H12l-.9 7 8.7-10.6H12z"/>',
   wide: '<path d="M13.8 4.6h5.6v5.6M10.2 19.4H4.6v-5.6" stroke-linejoin="miter"/><path d="m19 5-5.8 5.8M5 19l5.8-5.8"/>',
   narrow: '<path d="M19.4 10.2h-5.6V4.6M4.6 13.8h5.6v5.6" stroke-linejoin="miter"/><path d="m14.2 9.8 5.6-5.6M9.8 14.2l-5.6 5.6"/>',
   push: '<path d="M10.8 18H3.6V5.6h16.8v3.8"/><path d="m4 6.4 8 4.8 8-4.8" stroke-linejoin="miter"/><path d="M17.4 11.8v8M13.4 15.8h8"/>',

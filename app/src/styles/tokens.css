@@ -40,6 +40,8 @@
 :root {
   --bg: #181818;              /* the page, and the cards on it */
   --side: #1f1f1f;            /* the frame: the sidebar, a phone's bars */
+  --bar: var(--side);         /* the top bar on a desktop: a phone's bars' grey */
+  --bar-edge: 0 1px 0 var(--side);  /* under it no line: its grey covers the pixel above the page */
   --card: #1f1f1f;            /* what opens over the page */
   --rule: #363636;            /* the line two cards share */
   --ink: #ebebeb;             /* what needs you, the page you are on, what you open or point at */
@@ -95,6 +97,8 @@
 :root[data-theme='soft'] {
   --bg: #202020;
   --side: #2b2b2b;
+  --bar: var(--side);
+  --bar-edge: 0 1px 0 var(--side);
   --card: #2b2b2b;
   --rule: #414141;
   --ink: #f3f3f3;
@@ -129,6 +133,8 @@
 :root[data-theme='light'] {
   --bg: #ffffff;
   --side: #ececec;
+  --bar: var(--tile);         /* on white a phone's grey is heavy: the lightest grey, */
+  --bar-edge: 0 1px 0 var(--line), 0 1px 0 var(--bg);  /* with a faint line, drawn on white */
   --card: #ffffff;
   --rule: #d4d4d4;
   --ink: #1c1c1c;
