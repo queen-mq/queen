@@ -250,7 +250,7 @@ the command limit are refused, and those items answer `status: "error"` in the 2
 | How long memory stays under a level before the guard leaves it | 10 s | `QUEEN_MEMGUARD_HOLD_MS` | same |
 | Large reads served at once; one that waits 2 s for a slot answers 503 `busy`. Feed and fetch have a pool of their own, and hold a slot only while they read, not while they wait for data | 32, and 64 for feed and fetch | `QUEEN_HEAVY_READS_MAX`, `QUEEN_DATA_READS_MAX` | same, `server/src/rsm/facade/heavy_slot.rs` |
 | Answers being written (pops, fetch, feed, message and trace pages, KV lists, Kafka fetches) hold their bytes in one budget until their last byte is written; one that finds no room within 2 s answers 429 `overloaded`, and a pop's messages go back to the queue. An answer under 16 KiB takes none | 12 % of the limit (32 MiB to 4 GiB), and never more than half of the memory free now | `QUEEN_ANSWER_BUDGET_MB`, `QUEEN_ANSWER_BUDGET_FREE_PCT` | `server/src/membudget.rs` |
-| A pop answer larger than this goes out in pieces of this size, each paid from the answers budget before it is built; a smaller one is sent whole | 4 MiB | `QUEEN_POP_PIECE_BYTES` | `server/src/rsm/facade/pop_stream.rs` |
+| A pop answer larger than this goes out in pieces of this size, each paid from the budget for answers before it is built; a smaller one is sent whole | 4 MiB | `QUEEN_POP_PIECE_BYTES` | `server/src/rsm/facade/pop_stream.rs` |
 | A client that takes none of its answer for this long is disconnected. One that reads slowly is not, and neither is a long poll waiting for data | 30 s | `QUEEN_HTTP_WRITE_STALL_MS`, `QUEEN_POP_PIECE_STALL_MS` | `server/src/stallio.rs`, `server/src/rsm/facade/pop_stream.rs` |
 | Open connections on the broker port; past it a new one is closed as it is accepted. Each costs about 16 kB, about 46 kB while a pop waits on it | 20,000 on a node of 6 GiB or more; below, what a quarter of the memory above the hard level holds, never under 1,000 | `QUEEN_MAX_CONNECTIONS` | `server/src/main.rs`, `server/src/membudget.rs` |
 | Time to send a request's head, and to send a next request on a kept-alive connection | 120 s | `QUEEN_HTTP_HEADER_READ_TIMEOUT_MS` | `server/src/main.rs` |
@@ -539,7 +539,7 @@ The last three are constants in `server/src/handlers/ephemeral.rs`.
 | A connection that sends no request is closed after | 600 s (Kafka's `connections.max.idle.ms`) | `QUEEN_KAFKA_IDLE_TIMEOUT_MS` |
 | Request frames held at once, over every connection; the next one waits in its socket | 256 MiB | `QUEEN_KAFKA_INFLIGHT_BYTES` |
 | One Fetch answer, whatever the request asks | 50 MiB (Kafka's `fetch.max.bytes`) | `QUEEN_KAFKA_FETCH_MAX_BYTES` |
-| A Fetch that finds no room in the answers budget waits its `max_wait_ms`, then answers empty with `throttle_time_ms`; a connection's next request is not read while answers it was given wait to be written | the answers budget (see [Memory and connections](#memory-and-connections)) | |
+| A Fetch that finds no room in the budget for answers waits its `max_wait_ms`, then answers empty with `throttle_time_ms`; a connection's next request is not read while answers it was given wait to be written | `QUEEN_ANSWER_BUDGET_MB` (see [Memory and connections](#memory-and-connections)) | |
 | A client that takes none of an answer's bytes for this long is disconnected | 30 s | `QUEEN_KAFKA_WRITE_STALL_MS` |
 | Partitions one Metadata answer lists; topics past it answer an error | 100,000 | `QUEEN_KAFKA_METADATA_MAX_PARTITIONS` |
 | Topics one request creates by itself | 16 | |

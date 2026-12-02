@@ -253,7 +253,7 @@ What each one bounds, and what a client gets when it is full, is on
 | `QUEEN_MEMGUARD_HOLD_MS` | `10000` | How long memory stays under a level before the guard leaves it. `0`: no hold. |
 | `QUEEN_MAX_CONNECTIONS` | 20,000 on a node of 6 GiB or more, fewer below, never under 1,000 | Open connections on the broker port. |
 | `QUEEN_ANSWER_BUDGET_MB` | 12% of the memory, 32 MiB to 4 GiB | Bytes of answers being written at once: pops, fetch, feed, pages, KV lists, Kafka fetches. An answer under 16 KiB takes none. |
-| `QUEEN_ANSWER_BUDGET_FREE_PCT` | `50` | The answers budget never hands out more than this share of the memory free now. `0`: its whole size, whatever the memory. |
+| `QUEEN_ANSWER_BUDGET_FREE_PCT` | `50` | The budget for answers being written never hands out more than this share of the memory free now. `0`: its whole size, whatever the memory. |
 | `QUEEN_POP_PIECE_BYTES` | `4194304` (4 MiB) | A pop answer larger than this goes out in pieces of this size. |
 | `QUEEN_POP_PIECE_STALL_MS` | `30000` | A client that takes none of a pop answer's pieces for this long is disconnected. |
 | `QUEEN_HTTP_WRITE_STALL_MS` | `30000` | A client that takes none of any other answer for this long is disconnected. `0` turns it off. |

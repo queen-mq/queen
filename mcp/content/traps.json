@@ -856,14 +856,14 @@
   },
   {
     "id": "memory-pressure-503",
-    "title": "503 memory_pressure or busy: the node is near its memory limit, not down",
+    "title": "429 overloaded (503 memory_pressure before 2.12) or 503 busy: the node is near its memory limit, not down",
     "applies": [
       "all"
     ],
     "severity": "surprise",
-    "symptom": "Page reads (messages, dead letters, traces, status) and then pushes answer 503 memory_pressure with Retry-After 1 to 5 s, while pops and acks keep working.",
-    "cause": "From broker 2.7.0 each node compares its anonymous memory with its cgroup memory.max (or QUEEN_MEMORY_LIMIT_BYTES): past 80 % it refuses large reads, past 90 % also writes that grow the stored state. At most 32 large reads run at once; one that waits 2 s answers 503 busy. Pops, acks, renewals, deletes and health are never refused, so consumers can drain the node.",
-    "fix": "Retry after Retry-After (the SDKs do). Find what holds the memory: dedup windows, dead letters, stream states, many partitions. Give the pod more memory or lower the load; QUEEN_MEMGUARD_SOFT_PCT and QUEEN_MEMGUARD_HARD_PCT move the levels.",
+    "symptom": "Page reads (messages, dead letters, traces, status) slow down, then pushes answer 429 overloaded with Retry-After 1 to 5 s, while pops and acks keep working. A broker from 2.7 to 2.11 answers 503 memory_pressure instead.",
+    "cause": "Each node compares its anonymous memory with its cgroup memory.max (or QUEEN_MEMORY_LIMIT_BYTES). From broker 2.12.0, past 70 % large reads go one at a time (one that waits 2 s for its turn answers 429 overloaded), and past 80 % writes that grow the stored state answer 429 overloaded, a pop does not wait (it answers 429 when it finds nothing) and no dead letter is filed. Brokers 2.7 to 2.11 refused large reads past 80 % and writes past 90 %, with 503 memory_pressure. At most 32 large reads run at once, and 64 feeds and fetches; one that waits 2 s for a slot answers 503 busy. Acks, renewals, deletes and health are never refused, so consumers can drain the node.",
+    "fix": "Retry after Retry-After (the SDKs do). Find what holds the memory: dedup windows, dead letters, stream states, many partitions, large answers read slowly. Give the pod more memory or lower the load; QUEEN_MEMGUARD_SOFT_PCT (70) and QUEEN_MEMGUARD_HARD_PCT (80) move the levels.",
     "source": [
       "https://queenmq.com/reference/limits/#memory-and-connections",
       "https://queenmq.com/reference/errors/",

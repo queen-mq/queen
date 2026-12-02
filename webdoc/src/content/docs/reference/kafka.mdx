@@ -128,7 +128,7 @@ speaks only those. This is that answer, with the reason each window stops where 
 
 ## Where it differs from Apache Kafka
 
-- A Fetch on a node that has no room for its answer in the answers budget (`QUEEN_ANSWER_BUDGET_MB`,
+- A Fetch on a node that has no room for its answer in the memory budget for answers being written (`QUEEN_ANSWER_BUDGET_MB`,
   shared with pops and other reads) waits its `max_wait_ms`, then answers empty with
   `throttle_time_ms` set to that wait, and the client fetches again after it. Why: every answer
   being written holds its bytes in that one budget until its last byte leaves, so a node near its

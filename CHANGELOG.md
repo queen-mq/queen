@@ -136,7 +136,7 @@ bytes, and never reached the budget.
 
 **Kafka facade: a Fetch takes memory only as it is written, and a client that stops reading is let
 go.** 500 Kafka consumers on one node filled its memory with Fetch answers waiting to be written.
-Now a Fetch holds its room in the answers budget above until its frame is written, and pays twice
+Now a Fetch holds its room in the budget for answers (`QUEEN_ANSWER_BUDGET_MB`) until its frame is written, and pays twice
 while it encodes. With no room it waits its `max_wait_ms`, then answers empty with
 `throttle_time_ms`, and the client fetches again (`queen_kafka_fetch_no_room_total`). A
 connection's next Fetch is not read while answers it was given wait to be written, and a client
