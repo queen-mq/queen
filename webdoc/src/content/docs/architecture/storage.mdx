@@ -67,6 +67,13 @@ sourceOfTruth:
 # a gate that holds a leader's heartbeats to one member; only in test builds (#[cfg(test)]),
 # for the raft test that a heartbeat could beat to a member coming back. Nothing this page states
 # changes.
+# sourceOfTruth re-read 2026-12-02 (2.12, ca8be1450: a node at its memory or disk limit refuses and
+# waits, it does not die): apply.rs ends the process (exit 75) on a write the operating system
+# refused (fatal.rs), and keeps a deterministic refusal stopped as before; raft/log_store.rs sizes
+# its cache by the memory (QUEEN_RAFT_LOG_CACHE_MB) and exits 75 on a refused write; raft/mod.rs
+# carries each voter's storage health on the raft state call (a field a 2.11 node ignores);
+# store/heed_store.rs counts a RAM keyspace's rows for the dead-letter ceiling. Nothing this page
+# states changes.
 ---
 
 A message is written once, in its queue's log files, and that write is what makes it durable: there is no second copy. We built it this way on purpose. An earlier design wrote every message twice, first in a consensus log and then in a segment file. Now the bytes that make a message durable are the bytes a pop reads back.

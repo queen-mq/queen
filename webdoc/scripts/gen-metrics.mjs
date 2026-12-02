@@ -162,8 +162,11 @@ function collect(text, families) {
 
   // fam("name", "help", "type", &[rows]): the local closure in metrics.rs that
   // writes one family's HELP/TYPE pair and its rows (the memory guard's block).
-  for (const m of text.matchAll(/\bfam\(\s*"(queen_[a-z_]+)"\s*,\s*"([^"]*)"\s*,\s*"(\w+)"\s*,/g)) {
-    put(m[1], m[2], m[3]);
+  // Its help may quote a word with an escaped quote (queen_memory_plan_fits
+  // names the boot log line \"memory plan\"): the help runs to the first quote
+  // that is not escaped, and is published with the escapes read.
+  for (const m of text.matchAll(/\bfam\(\s*"(queen_[a-z_]+)"\s*,\s*"((?:[^"\\]|\\.)*)"\s*,\s*"(\w+)"\s*,/g)) {
+    put(m[1], m[2].replace(/\\(.)/g, "$1"), m[3]);
   }
 
   // "# HELP name help\n# TYPE name type", in one literal.

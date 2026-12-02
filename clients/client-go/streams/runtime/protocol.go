@@ -69,13 +69,18 @@ func GetState(ctx context.Context, c *HTTPClient, queryID, partitionID string, k
 	if err != nil {
 		return nil, err
 	}
+	// The broker always answers {"rows":[...]}, an empty list for an empty
+	// state. Anything else is not the state: read as "no rows", it made a
+	// reducer start from nothing and write that over what was stored.
+	rows, ok := res["rows"].([]interface{})
+	if !ok {
+		return nil, fmt.Errorf("POST /streams/v1/state/get: the answer has no list of rows")
+	}
 	out := map[string]interface{}{}
-	if rows, ok := res["rows"].([]interface{}); ok {
-		for _, r := range rows {
-			if row, ok := r.(map[string]interface{}); ok {
-				if k, ok := row["key"].(string); ok {
-					out[k] = row["value"]
-				}
+	for _, r := range rows {
+		if row, ok := r.(map[string]interface{}); ok {
+			if k, ok := row["key"].(string); ok {
+				out[k] = row["value"]
 			}
 		}
 	}

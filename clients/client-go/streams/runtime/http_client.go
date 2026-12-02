@@ -101,15 +101,40 @@ func (c *HTTPClient) Post(ctx context.Context, path string, body interface{}) (m
 			}
 			return nil, err
 		}
-		bodyB, _ := io.ReadAll(resp.Body)
+		bodyB, readErr := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
+		if readErr != nil {
+			// The answer was cut on its way (the connection dropped, a proxy
+			// gave up, the broker closed a reader that stalled): what arrived
+			// is not the answer. Taken as one, a cut state read was an empty
+			// state, and the next cycle wrote it over the stored one.
+			lastErr = fmt.Errorf("POST %s: the answer was cut after %d bytes: %w", path, len(bodyB), readErr)
+			if attempt < c.RetryAttempts {
+				time.Sleep(bo.Next())
+				continue
+			}
+			return nil, lastErr
+		}
 		var parsed map[string]interface{}
+		var parseErr error
 		if len(bodyB) > 0 {
-			if err := json.Unmarshal(bodyB, &parsed); err != nil {
+			if parseErr = json.Unmarshal(bodyB, &parsed); parseErr != nil {
 				parsed = map[string]interface{}{"raw": string(bodyB)}
 			}
 		}
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			if parseErr != nil {
+				// Every stream route answers a JSON object. A 2xx that is not
+				// one (a body that ends early but cleanly, a page some proxy
+				// put in its place) is not the answer either.
+				lastErr = fmt.Errorf("POST %s: a %d answer that is not the route's JSON (%d bytes): %w",
+					path, resp.StatusCode, len(bodyB), parseErr)
+				if attempt < c.RetryAttempts {
+					time.Sleep(bo.Next())
+					continue
+				}
+				return nil, lastErr
+			}
 			return parsed, nil
 		}
 		errMsg := fmt.Sprintf("HTTP %d", resp.StatusCode)

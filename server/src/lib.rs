@@ -41,14 +41,23 @@ mod kafka_inproc;
 // Locks: a lock and a semaphore as leases stored in KV; `POST /api/v1/locks`
 // is turned into KV calls by the node that received it. Twin of the
 // `mod locks;` in main.rs.
+// The cluster's health score (health_score.rs), GET /api/v1/status/health.
+// Twin of the `mod health_score;` in main.rs.
+mod health_score;
 mod locks;
 // The memory guard (memguard.rs): refuses heavy reads and storage-growing
 // writes near the memory limit. Twin of the `mod memguard;` in main.rs.
 mod memguard;
+// The memory plan and the byte budgets (membudget.rs). Twin of the
+// `mod membudget;` in main.rs.
+mod membudget;
+// A client that does not take its answer is closed (stallio.rs). Twin of
+// the `mod stallio;` in main.rs.
 mod metrics;
 mod notify;
 mod obs;
 mod peerclient;
+mod stallio;
 // Twin of the `mod pg_inproc;` in main.rs: the Postgres connectors run
 // IN-PROCESS (feature `pg`). Compiled, never started here, and its
 // process-global reads `None` for `handlers::status`.

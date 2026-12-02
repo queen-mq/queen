@@ -70,10 +70,11 @@ of encrypted queues get the encrypted envelope as their data, and nothing report
 
 \begin{pairs}[0.56]{What you see}{What to do}
 A node restarted, and is healthy again & Nothing \\
-A node exited once with code 75 & Nothing: it loaded a snapshot \\
+A node exited once with code 75 after \texttt{the process exits to load a received snapshot} & Nothing: it loaded a snapshot \\
+A node exited with code 75 after a \texttt{STORAGE ERROR} line & Do what the line says: grow its disk, or raise its open-file limit \\
 A node will not start: a \texttt{FATAL} line names a damaged file, or it exits with code 139 and no line & Replace the node \\
 A node answers, but its \texttt{applied} stays at 0 or far behind & Replace the node, starting with its removal \\
-Writes to one node answer \texttt{507}, or it is \texttt{stopped} with no space left & Grow its disk \\
+Writes to one node answer \texttt{507}, or it logs \texttt{No space left on device}, or it waits at start because its disk is too full & Grow its disk \\
 A node logs \texttt{refused this node's QUEEN\_RAFT\_TOKEN} & Give it the same token, restart it \\
 A majority of the nodes is down, their disks intact & Bring them back \\
 A majority of the disks is gone for good & Force a recovery on the survivor \\
@@ -130,9 +131,17 @@ committed.
 \subsection{A disk is full}
 
 At 85\% a node refuses its own clients' writes, but entries accepted by the other nodes keep
-arriving. At 100\% it logs \texttt{No space left on device} and stops; the other nodes keep
-serving. Grow its volume and restart it: it catches up on its own. Then grow the other volumes too,
+arriving. At 100\% it logs \texttt{No space left on device} in a \texttt{STORAGE ERROR} line and
+exits with code 75, and the other nodes keep serving. Started again by its supervisor (Docker's
+restart policy, Kubernetes), it waits until its disk has 256 MiB free
+(\texttt{QUEEN\_BOOT\_MIN\_FREE\_MB}) before it opens its store, and says so in its log. Grow its
+volume: the node starts by itself, replays its log and catches up. Then grow the other volumes too,
 because they hold the same data, and turn on retention for the biggest queues.
+
+The leader also asks every voter each second how full its disk is. When fewer than a majority are
+under 95\% (\texttt{QUEEN\_RAFT\_DISK\_CRITICAL\_PCT}), it refuses new data with 507 at once, from
+every node's clients, instead of waiting for a commit that cannot come. Acks and deletes still
+work, and they are what frees the space.
 
 \subsection{A majority of the disks is gone for good}
 

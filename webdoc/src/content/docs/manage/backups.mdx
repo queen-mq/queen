@@ -28,6 +28,10 @@ sourceOfTruth:
 # raft/mod.rs gain leader_lease_holds; facade/mod.rs rewords its doc), so a leader cut off from its
 # quorum stops answering Kafka clients as the leader; reference/kafka.mdx says so. Nothing this page
 # states changes.
+# sourceOfTruth re-read 2026-12-02 (2.12, ca8be1450: a node at its memory or disk limit refuses and
+# waits, it does not die): replicator/local.rs exits 75 on a refused fsync; raft/mod.rs carries each
+# voter's storage health on the raft state call (a field a 2.11 node ignores). Nothing this page
+# states changes.
 ---
 
 Three nodes protect you from losing a machine, not from a mistake: a deleted queue or a retention that was too short reaches every node as faithfully as a good write. A backup is the copy that lives outside the cluster. [Recovery](/manage/recovery/#backups) says it in short; this page has every command.
@@ -69,7 +73,7 @@ kill -CONT "$PID"          # thaw whether or not the copy worked
 # Freeze the container, copy its volume through a helper container, thaw.
 docker pause queen
 docker run --rm --entrypoint tar -v queen-data:/data:ro -v /backup:/backup \
-  ghcr.io/queen-mq/queen:2.11.0 -C /data -cf "/backup/queen-$(date -u +%Y%m%dT%H%MZ).tar" .
+  ghcr.io/queen-mq/queen:2.12.0 -C /data -cf "/backup/queen-$(date -u +%Y%m%dT%H%MZ).tar" .
 docker unpause queen
 ```
 

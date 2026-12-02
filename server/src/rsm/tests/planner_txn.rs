@@ -119,7 +119,7 @@ fn an_engine_row_on_a_partition_being_deleted_refuses_the_whole_bundle() {
     });
     // The delete is planned first in the same cycle: the row names a
     // partition going away.
-    let cy = c.run(&[h::delete_queue(2, "q", &[pid]), Cmd::Txn(t)]);
+    let cy = c.run(&[h::delete_queue_page(2, &[pid]), Cmd::Txn(t)]);
     match cy.plan(1) {
         Err(r) => assert!(r.retryable && r.code == "partition_gone", "{r:?}"),
         other => panic!("a row on a deleted partition was planned: {other:?}"),

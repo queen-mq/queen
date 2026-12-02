@@ -125,7 +125,13 @@ impl Authenticator {
         }
         // Throttle refresh-on-miss to avoid a fetch stampede under load.
         if now_secs() - self.last_refresh.load(Ordering::Relaxed) >= 5 {
-            let _ = self.fetch_jwks().await;
+            // Boxed: the download's state (an HTTP request, about 9.7 KB) is
+            // otherwise part of EVERY request's state for as long as the
+            // request lives, through `validate` and the auth middleware. A
+            // waiting pop carried it for its whole wait: 10 KB of the 42 KB
+            // each one cost (2026-12-01, [`state_sizes`]). The box is paid on
+            // this path only, a few times an hour.
+            let _ = Box::pin(self.fetch_jwks()).await;
         }
         self.lookup(kid).await
     }
@@ -1339,5 +1345,23 @@ mod tests {
                 "{method} {path} in-process as admin"
             );
         }
+    }
+    /// Every request's state holds `validate()`'s, for as long as the request
+    /// lives (a waiting pop: its whole wait). With the JWKS download awaited
+    /// in place it was 10,328 B, of which the download's HTTP request was
+    /// 9.7 KB; boxed in `key_for_kid` it is 720 B. See `state_sizes_tests.rs`
+    /// (facade) for the pop's own share.
+    #[test]
+    fn a_request_does_not_carry_the_key_download() {
+        let auth = Authenticator::new(cfg_with_alg("RS256"));
+        // Created, never polled: only its size is read.
+        let validate = auth.validate("not.a.token");
+        let size = std::mem::size_of_val(&validate);
+        drop(validate);
+        assert!(
+            size <= 2048,
+            "validate() holds {size} B: it was 10,328 B with the key download awaited in \
+             place, and 720 B with it boxed"
+        );
     }
 }

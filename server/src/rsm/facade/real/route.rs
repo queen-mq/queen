@@ -572,13 +572,17 @@ impl RaftFacade {
         }
         let start_all =
             options.subscription_mode == "all" || options.subscription_from_us.is_some();
-        self.filtered_queue(
+        // Boxed: a filtered group's set-up (register, catch up: about 9.6 KB
+        // of state) is otherwise part of every pop's state, and a pop keeps
+        // its state for as long as it waits. Only a pop of a filtered group
+        // gets here.
+        Box::pin(self.filtered_queue(
             ctx,
             &queue,
             group,
             options.where_filter.as_deref(),
             start_all,
-        )
+        ))
         .await
     }
 

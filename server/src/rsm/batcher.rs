@@ -474,6 +474,10 @@ impl BatcherConfig {
                 slow_command_ms: num("QUEEN_RAFT_SLOW_COMMAND_MS", d.plan.slow_command_ms),
                 index_mode,
                 cycle_cluster_version: None,
+                deleting: std::sync::Arc::new(crate::rsm::planner::deleting::Deleting::new(num(
+                    "QUEEN_QUEUE_DELETE_HOLD_MS",
+                    crate::rsm::planner::deleting::HOLD_MS_DEFAULT,
+                ))),
             },
             driver_notify: flag("QUEEN_RAFT_DRIVER_NOTIFY", d.driver_notify),
             push_priority: flag("QUEEN_RAFT_PUSH_PRIORITY", d.push_priority),

@@ -171,6 +171,14 @@ impl Shared {
         if g.is_none() {
             tracing::error!(target: "rsm", why, "local replicator poisoned; node stops");
             *g = Some(why.to_string());
+            drop(g);
+            // A log or queue-log fsync the operating system refused ends the
+            // process to be started again (`rsm/fatal.rs`).
+            crate::rsm::fatal::storage_stopped(
+                "local log",
+                why,
+                crate::rsm::fatal::text_environmental(why),
+            );
         }
     }
 

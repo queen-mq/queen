@@ -134,6 +134,14 @@ const PROXY_ROUTES = "proxy/src/routes.rs";
 // tenant in one read (the console's State page). PUT and DELETE there stay
 // `Blocked`. Re-read in full: nothing else in the function moved, and
 // `is_operator_route` is untouched.
+// 2026-12-02: `is_operator_route` grew `/api/v1/status/health`, the cluster's
+// health score (2.12): it names every node, its CPU, memory and disk, so it is
+// operator-class like `/api/v1/status`, not one of the open `/api/v1/status/*`
+// reads. `classify` is untouched.
+// 2026-12-02, later: `/api/v1/status/health` left `is_operator_route` again: it
+// is an open read under `/api/v1/status`, and the broker leaves the nodes out
+// for every caller the gateway marks as not a live operator
+// (`stamp_tenant_view`, `TENANT_VIEW_HEADER`). `classify` is untouched.
 const CLASSIFY_FINGERPRINT = "3c3fba1fad341b81";
 const OPERATOR_FINGERPRINT = "0eca43d77dc8c6f2";
 

@@ -2114,6 +2114,26 @@ pub fn set_parked_pops(n: u64) {
     PARKED_POPS.store(n, Ordering::Relaxed);
 }
 
+/// The parked long-poll count last published (the health score's waiting
+/// pops, `health_score.rs`).
+pub fn parked_pops() -> u64 {
+    PARKED_POPS.load(Ordering::Relaxed)
+}
+
+/// Pops that asked to wait and were served without waiting, the node that
+/// received them at the memory guard's hard level (`handlers/raft.rs`).
+static POPS_NOT_PARKED_MEMORY: AtomicU64 = AtomicU64::new(0);
+
+/// Count one pop served without its wait (`queen_pops_not_parked_total`).
+pub fn note_pop_not_parked_memory() {
+    POPS_NOT_PARKED_MEMORY.fetch_add(1, Ordering::Relaxed);
+}
+
+/// What [`note_pop_not_parked_memory`] counted (tests read it).
+pub fn pops_not_parked_memory() -> u64 {
+    POPS_NOT_PARKED_MEMORY.load(Ordering::Relaxed)
+}
+
 /// The memory guard's and the long polls' families (`memguard.rs`,
 /// `rsm/consume/wait.rs`): process-wide values, rendered at the end of the
 /// exposition.
@@ -2164,11 +2184,242 @@ fn render_guard_families(s: &mut String) {
             ("{reason=\"busy\"}", busy),
         ],
     );
+    // The memory plan and its budgets (membudget.rs).
+    fam(
+        "queen_memory_plan_bytes",
+        "The memory plan: the limit it divides (cgroup limit, QUEEN_MEMORY_LIMIT_BYTES or the machine's RAM)",
+        "gauge",
+        &[("", crate::membudget::plan_limit_bytes())],
+    );
+    fam(
+        "queen_memory_plan_fits",
+        "1 when what this node still accepts at the memory guard's hard level (answers being sent, connections, Kafka request frames) fits in the memory above that level, 0 when it does not: accepted work can then take the node past its limit (the boot log line \"memory plan\" has the sizes)",
+        "gauge",
+        &[("", u64::from(crate::membudget::plan_fits()))],
+    );
+    let budgets: Vec<(String, crate::membudget::BudgetStats)> = crate::membudget::all()
+        .iter()
+        .map(|b| (b.name().to_string(), b.stats()))
+        .collect();
+    let labelled =
+        |kind: &str, of: &dyn Fn(&crate::membudget::BudgetStats) -> u64| -> Vec<(String, u64)> {
+            budgets
+                .iter()
+                .map(|(name, st)| {
+                    let l = if kind.is_empty() {
+                        format!("{{budget=\"{name}\"}}")
+                    } else {
+                        format!("{{budget=\"{name}\",kind=\"{kind}\"}}")
+                    };
+                    (l, of(st))
+                })
+                .collect()
+        };
+    let mut rows = labelled("cap", &|s| s.cap_bytes);
+    rows.extend(labelled("room", &|s| s.room_bytes));
+    rows.extend(labelled("held", &|s| s.held_bytes));
+    let borrowed: Vec<(&str, u64)> = rows.iter().map(|(l, v)| (l.as_str(), *v)).collect();
+    fam(
+        "queen_memory_budget_bytes",
+        "A byte budget shared by everything that holds memory of one kind: its size (cap), what it may hand out now (room: the size, or less while free memory is short, QUEEN_ANSWER_BUDGET_FREE_PCT) and what is held now (answers: pops, fetch, feed, pages being built or sent)",
+        "gauge",
+        &borrowed,
+    );
+    let rows = labelled("", &|s| s.waiting);
+    let borrowed: Vec<(&str, u64)> = rows.iter().map(|(l, v)| (l.as_str(), *v)).collect();
+    fam(
+        "queen_memory_budget_waiting",
+        "Holders waiting for room in a byte budget",
+        "gauge",
+        &borrowed,
+    );
+    let mut rows = labelled("waited", &|s| s.waited_total);
+    rows.extend(labelled("refused", &|s| s.refused_total));
+    let borrowed: Vec<(&str, u64)> = rows.iter().map(|(l, v)| (l.as_str(), *v)).collect();
+    fam(
+        "queen_memory_budget_total",
+        "Holders that got room in a byte budget after waiting, and holders refused because it stayed full",
+        "counter",
+        &borrowed,
+    );
+    // ---- 2.12, leader memory: its families go between this line and the next marker ----
+    // The consume engine's light loads (only a leader holds any).
+    let es = crate::rsm::consume::engines_stats();
+    fam(
+        "queen_consume_cold_entries",
+        "Partitions with work the consume engine queued by id only, their part not built until a pop reaches them",
+        "gauge",
+        &[("", es.cold as u64)],
+    );
+    fam(
+        "queen_consume_loads",
+        "Consumer group loads (a group's first wildcard pop on a leader) running, and waiting their turn (QUEEN_CONSUME_LOADS_MAX)",
+        "gauge",
+        &[
+            ("{state=\"running\"}", es.loads_running as u64),
+            ("{state=\"waiting\"}", es.loads_waiting as u64),
+        ],
+    );
+    fam(
+        "queen_consume_loads_refused_total",
+        "Group loads stopped short of memory (kind=loads) and the pops they held, refused 429 overloaded (kind=pops)",
+        "counter",
+        &[
+            ("{kind=\"loads\"}", es.loads_refused_total),
+            ("{kind=\"pops\"}", es.load_refusals_total),
+        ],
+    );
+    // The leader's dedup front (summed over this process's raft groups).
+    if let Some(f) = crate::rsm::dedup::front_stats_all() {
+        fam(
+            "queen_dedup_front_bytes",
+            "Bytes the leader's dedup front holds (kind=used), and its cap QUEEN_RAFT_DEDUP_FRONT_MB (kind=cap)",
+            "gauge",
+            &[("{kind=\"used\"}", f.bytes), ("{kind=\"cap\"}", f.cap_bytes)],
+        );
+        fam(
+            "queen_dedup_front_partitions",
+            "Partitions the dedup front tracks (state=tracked), and of those the ones scanning their whole dedup window for every message (state=fallback)",
+            "gauge",
+            &[
+                ("{state=\"tracked\"}", f.partitions),
+                ("{state=\"fallback\"}", f.fallback_partitions),
+            ],
+        );
+        fam(
+            "queen_dedup_front_partitions_total",
+            "Partitions the dedup front forgot while quiet (kind=forgotten), evicted at its cap (kind=evicted), or sent to whole-window scans by its cap (kind=fallback)",
+            "counter",
+            &[
+                ("{kind=\"forgotten\"}", f.forgotten_quiet),
+                ("{kind=\"evicted\"}", f.evicted),
+                ("{kind=\"fallback\"}", f.fallback_cap),
+            ],
+        );
+    }
+
+    // ---- 2.12, writes and failures: its families go between this line and the next marker ----
+    // The write gate (rsm/facade/gate.rs): new data refused by the node that
+    // would store it, by cause and by where the command came from.
+    let g = crate::rsm::facade::gate::stats();
+    fam(
+        "queen_write_gate_refused_total",
+        "Commands that add data refused by the write gate before anything of them ran: cause memory (the hard level, 429), disk (the disk gate, 507) or quorum (fewer than a quorum of voters can take new data, 507 or 429); origin local (this node's clients and in-process callers) or forwarded (a follower's command, on the leader)",
+        "counter",
+        &[
+            ("{cause=\"memory\",origin=\"local\"}", g.refused[0][0]),
+            ("{cause=\"disk\",origin=\"local\"}", g.refused[0][1]),
+            ("{cause=\"quorum\",origin=\"local\"}", g.refused[0][2]),
+            ("{cause=\"memory\",origin=\"forwarded\"}", g.refused[1][0]),
+            ("{cause=\"disk\",origin=\"forwarded\"}", g.refused[1][1]),
+            ("{cause=\"quorum\",origin=\"forwarded\"}", g.refused[1][2]),
+        ],
+    );
+    fam(
+        "queen_write_gate_quorum",
+        "The leader's view of its voters' storage health (QUEEN_RAFT_MEMBER_HEALTH_MS): voters, healthy (able to take new data: disk under QUEEN_RAFT_DISK_CRITICAL_PCT, memory under the hard level; a silent voter counts as able) and verdict (0 ok, 1 refused for disk, 2 refused for memory); all 0 off a leader",
+        "gauge",
+        &[
+            ("{kind=\"voters\"}", g.quorum_voters),
+            ("{kind=\"healthy\"}", g.quorum_healthy),
+            ("{kind=\"verdict\"}", u64::from(g.quorum_verdict)),
+        ],
+    );
+    fam(
+        "queen_write_gate_disk",
+        "The disk gate's last measurement: full (1 while new data is refused), used_permille of the data directory's file system, map_permille of the fullest LMDB map",
+        "gauge",
+        &[
+            ("{kind=\"full\"}", u64::from(g.disk_full)),
+            ("{kind=\"used_permille\"}", g.disk_permille),
+            ("{kind=\"map_permille\"}", g.map_permille),
+        ],
+    );
+    // Room for request bodies other than pushes' (rsm/body_edge.rs).
+    let d = crate::rsm::body_edge::drain_budget().stats();
+    fam(
+        "queen_drain_body_budget",
+        "Bodies of acks, renewals, deletes and read asks over QUEEN_BODY_FREE_KB being read and handled at once (QUEEN_DRAIN_BODY_BUDGET_MB): cap_bytes, held_bytes, waiting, refused_total (429 after the 5 s hold)",
+        "gauge",
+        &[
+            ("{kind=\"cap_bytes\"}", d.cap_bytes),
+            ("{kind=\"held_bytes\"}", d.held_bytes),
+            ("{kind=\"waiting\"}", d.waiting),
+            ("{kind=\"refused_total\"}", d.refused_total),
+        ],
+    );
+    fam(
+        "queen_http_body_stall_cuts_total",
+        "Requests ended 408 and their connection closed because their body received no byte for QUEEN_HTTP_BODY_STALL_MS (off unless that is set)",
+        "counter",
+        &[("", crate::rsm::body_edge::body_stall_cuts())],
+    );
+    fam(
+        "queen_write_gate_disk_checks_total",
+        "Times the disk gate measured the disk (at most every QUEEN_RAFT_DISK_CHECK_MS)",
+        "counter",
+        &[("", g.disk_checks)],
+    );
+
+    // ---- 2.12, reads: its families go between this line and the next marker ----
+    {
+        use std::sync::atomic::Ordering::Relaxed;
+        let c = crate::rsm::facade::pop_stream::counters();
+        fam(
+            "queen_pop_answers_total",
+            "Pop answers by how they went out: one buffer (one_piece), in pieces (streamed), refused 429 for the answers budget with their claims handed back (refused), cut after their head with their claims handed back (cut), autoAck sent without room in the budget (auto_ack_over_budget)",
+            "counter",
+            &[
+                ("{how=\"one_piece\"}", c.one_piece.load(Relaxed)),
+                ("{how=\"streamed\"}", c.streamed.load(Relaxed)),
+                ("{how=\"refused\"}", c.refused.load(Relaxed)),
+                ("{how=\"cut\"}", c.cut.load(Relaxed)),
+                ("{how=\"auto_ack_over_budget\"}", c.auto_ack_over.load(Relaxed)),
+            ],
+        );
+        fam(
+            "queen_pop_pieces_total",
+            "Pieces of streamed pop answers sent (QUEEN_POP_PIECE_BYTES each at most)",
+            "counter",
+            &[("", c.pieces.load(Relaxed))],
+        );
+        fam(
+            "queen_http_write_stall_cuts_total",
+            "Client connections closed because they took none of their answer for QUEEN_HTTP_WRITE_STALL_MS",
+            "counter",
+            &[("", c.write_stall_cuts.load(Relaxed))],
+        );
+    }
+    // The Kafka facade's fetches and the answers budget (kafka_inproc.rs).
+    #[cfg(feature = "kafka")]
+    {
+        let (waited, empty) = crate::kafka_inproc::fetch_room_counts();
+        fam(
+            "queen_kafka_fetch_no_room_total",
+            "Kafka fetches that waited for room in the answers budget (kind=waited), and those that found none within their own max_wait_ms (100 ms to 30 s) and were answered empty with throttle_time_ms set to that wait (kind=answered_empty)",
+            "counter",
+            &[
+                ("{kind=\"waited\"}", waited),
+                ("{kind=\"answered_empty\"}", empty),
+            ],
+        );
+    }
+
+    // ---- end of the 2.12 families ----
     fam(
         "queen_parked_pops",
         "Long-poll pops parked on this node's consumption engine (capped by QUEEN_MAX_PARKED_POPS)",
         "gauge",
         &[("", PARKED_POPS.load(Ordering::Relaxed))],
+    );
+    fam(
+        "queen_pops_not_parked_total",
+        "Pops that asked to wait and were served without waiting: memory = the node that received them was at the memory guard's hard level (found nothing: 429 with Retry-After)",
+        "counter",
+        &[(
+            "{reason=\"memory\"}",
+            POPS_NOT_PARKED_MEMORY.load(Ordering::Relaxed),
+        )],
     );
     // Routing (PLAN_ROUTING.md §11).
     fam(
@@ -2678,5 +2929,77 @@ mod per_queue_tests {
         // An empty fetch is no key: a queue a consumer only polls stays out of
         // the collector's rows.
         assert!(!snap.contains_key(&crate::handlers::tenant_queue_key("t", "idle")));
+    }
+}
+
+/// 2.12, writes and failures: the write gate's families render, each with its
+/// HELP and TYPE once and every labelled row (`rsm/facade/gate.rs`).
+#[cfg(test)]
+mod write_gate_families {
+    #[test]
+    fn the_write_gate_families_render() {
+        crate::rsm::facade::gate::note_refused(
+            crate::rsm::facade::gate::Origin::Forwarded,
+            crate::rsm::facade::gate::Cause::Quorum,
+        );
+        let mut s = String::new();
+        super::render_guard_families(&mut s);
+        for (name, typ) in [
+            ("queen_write_gate_refused_total", "counter"),
+            ("queen_write_gate_disk", "gauge"),
+            ("queen_write_gate_disk_checks_total", "counter"),
+            ("queen_write_gate_quorum", "gauge"),
+        ] {
+            assert_eq!(
+                s.matches(&format!("# TYPE {name} {typ}\n")).count(),
+                1,
+                "{name}"
+            );
+            assert_eq!(s.matches(&format!("# HELP {name} ")).count(), 1, "{name}");
+        }
+        for cause in ["memory", "disk", "quorum"] {
+            for origin in ["local", "forwarded"] {
+                assert!(
+                    s.contains(&format!(
+                        "queen_write_gate_refused_total{{cause=\"{cause}\",origin=\"{origin}\"}} "
+                    )),
+                    "{cause}/{origin}"
+                );
+            }
+        }
+        let quorum_forwarded = s
+            .lines()
+            .find(|l| {
+                l.starts_with(
+                    "queen_write_gate_refused_total{cause=\"quorum\",origin=\"forwarded\"} ",
+                )
+            })
+            .and_then(|l| l.rsplit(' ').next())
+            .and_then(|v| v.parse::<u64>().ok())
+            .expect("a number");
+        assert!(quorum_forwarded >= 1);
+        for kind in ["full", "used_permille", "map_permille"] {
+            assert!(
+                s.contains(&format!("queen_write_gate_disk{{kind=\"{kind}\"}} ")),
+                "{kind}"
+            );
+        }
+        for kind in ["voters", "healthy", "verdict"] {
+            assert!(
+                s.contains(&format!("queen_write_gate_quorum{{kind=\"{kind}\"}} ")),
+                "{kind}"
+            );
+        }
+        assert!(s.contains("\nqueen_write_gate_disk_checks_total "));
+        assert_eq!(
+            s.matches("# TYPE queen_drain_body_budget gauge\n").count(),
+            1
+        );
+        for kind in ["cap_bytes", "held_bytes", "waiting", "refused_total"] {
+            assert!(
+                s.contains(&format!("queen_drain_body_budget{{kind=\"{kind}\"}} ")),
+                "{kind}"
+            );
+        }
     }
 }

@@ -806,7 +806,7 @@ mod tests {
     use super::*;
     use crate::core::{
         BoxFuture, Broker, ClusterView, FetchEntry, LocalAnswer, LocalRequest, LocalResponse,
-        OrderedLocal, Permit, RawFetched,
+        OrderedLocal, Permit,
     };
 
     /// What the broker answers a transaction.
@@ -954,7 +954,7 @@ mod tests {
             _: i64,
             _: i64,
             _: Option<i64>,
-        ) -> BoxFuture<'static, Result<LocalAnswer<Vec<RawFetched>>, String>> {
+        ) -> BoxFuture<'static, Result<LocalAnswer<crate::core::FetchRead>, String>> {
             unreachable!("the coordinator does not fetch")
         }
 

@@ -169,6 +169,11 @@ impl StateAnswer {
         }
     }
 
+    /// The buffer's capacity: what the answer holds in memory so far.
+    pub(super) fn held(&self) -> usize {
+        self.out.capacity()
+    }
+
     /// One stored row, `{"key":…,"updated_at":…,"value":…}` (the tree's
     /// objects were sorted maps). With `ripe_at_or_before`, only a value whose
     /// top-level `windowEnd` is at or before it. A value that is not a

@@ -91,6 +91,25 @@ sourceOfTruth:
 # read, for the console's State page): facade/real.rs serves it as one linearizable walk of the
 # tenant's timers, at most 200,000; facade/groups.rs hands it to the tenant's group. Nothing this
 # page states changes.
+# sourceOfTruth re-read 2026-12-02 (2.12, ca8be1450: a node at its memory or disk limit refuses and
+# waits, it does not die): main.rs sizes QUEEN_MAX_CONNECTIONS by the memory, raises the open-file
+# limit, waits at start for QUEEN_BOOT_MIN_FREE_MB and logs the memory plan; consume/mod.rs loads a
+# group's partitions with work only, two groups at a time (QUEEN_CONSUME_LOADS_MAX,
+# QUEEN_CONSUME_LOAD_RESERVE_MB), and shortens the idle window when memory is short;
+# facade/groups.rs returns a fetch's records with their room in the answers budget; facade/real.rs
+# checks the write gate in submit and push_resolve, holds large answers in the answers budget, and
+# deletes a queue in steps; facade/real/phase2.rs sends a queue's or a tenant's delete through
+# phase2/delete.rs (pages of 4,096 partitions, the name last; 202 while it runs); raft/mod.rs
+# carries each voter's storage health on the raft state call (a field a 2.11 node ignores). Nothing
+# this page states changes.
+# sourceOfTruth re-read 2026-12-02 (2.12.0 in the examples, bb20f4214): deploy/compose/three-node/compose.yaml
+# defaults QUEEN_VERSION to 2.12.0, the release this page's docker run names. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-02 (the health score, 4821beb81): main.rs declares the health_score
+# module; consume/mod.rs re-exports max_parked_pops; facade/real.rs starts the health score's
+# sampler beside the dashboard collector; facade/real/phase2.rs routes GET /api/v1/status/health and
+# answers the peers' queueSums gather. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-02 (the health score for tenants, ad161b327): phase2.rs passes the
+# health score its query. Nothing this page states changes.
 ---
 
 A cluster is three copies of the same broker, each on its own machine, each told where the other two are. Together they keep one log. The leader puts every write in that log and sends it to the others, and a write is answered only when a majority of the nodes (two of three) has it on disk. Any node serves any client: it prepares the work of its own clients and sends the leader only the prepared command.
@@ -187,7 +206,7 @@ docker run -d --name queen --hostname queen-1 \
   -e QUEEN_RAFT_NODE_ID=1 \
   -e QUEEN_RAFT_PEERS="$PEERS" \
   -e QUEEN_RAFT_TOKEN="$TOKEN" \
-  ghcr.io/queen-mq/queen:2.11.0
+  ghcr.io/queen-mq/queen:2.12.0
 ```
 
 | Setting | Default | What it does |

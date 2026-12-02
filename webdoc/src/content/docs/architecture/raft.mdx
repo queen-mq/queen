@@ -76,6 +76,21 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-11-27 (GET /api/v1/timers, every queue's timers of the tenant in one
 # read, for the console's State page): facade/groups.rs hands it to the tenant's group. Nothing this
 # page states changes.
+# sourceOfTruth re-read 2026-12-02 (2.12, ca8be1450: a node at its memory or disk limit refuses and
+# waits, it does not die): apply.rs ends the process (exit 75) on a write the operating system
+# refused (fatal.rs), and keeps a deterministic refusal stopped as before; batcher.rs holds the
+# leader's queue-delete marks (QUEEN_QUEUE_DELETE_HOLD_MS); batcher_scheduler.rs keeps a transaction
+# that rolls back after its first push from sending the planning run back to one-by-one planning;
+# consume/hooks.rs queues a partition with work and no part as a cold entry (its id) instead of the
+# late list every append scanned; consume/mod.rs loads a group's partitions with work only, two
+# groups at a time (QUEEN_CONSUME_LOADS_MAX, QUEEN_CONSUME_LOAD_RESERVE_MB), and shortens the idle
+# window when memory is short; facade/groups.rs returns a fetch's records with their room in the
+# answers budget; facade/remote.rs checks the write gate on a command a follower forwards, before
+# the leader's admission, and forwards a pop with wait=false at the hard memory level; rsm/mod.rs
+# adds the body_edge and fatal modules; raft/mod.rs carries each voter's storage health on the raft
+# state call (a field a 2.11 node ignores). Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-02 (the health score, 4821beb81): consume/mod.rs re-exports
+# max_parked_pops. Nothing this page states changes.
 ---
 
 The nodes agree on the log with Raft, through the openraft library. Raft decides who leads and when an entry is committed. An entry is committed when a majority of the nodes has written it and synced it to disk (fsync).

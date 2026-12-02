@@ -723,6 +723,15 @@ impl RaftFacade {
     /// follower's replication (`matchIndex`, `lagEntries`, `heartbeatAgeMs`)
     /// is folded in from whichever block is the leader's.
     pub(super) async fn api_raft_members(&self, _ctx: ReqCtx) -> Result<ApiOut, RsmError> {
+        Ok(ApiOut::json(
+            200,
+            self.raft_members_json().await.to_string(),
+        ))
+    }
+
+    /// The answer of `GET /api/v1/raft/members` (the health score reads it
+    /// too, `phase2/health.rs`).
+    pub(super) async fn raft_members_json(&self) -> Value {
         let local = local_node_json(&self.repl, &self.store);
         let view = self.repl.cluster_view();
         let (cluster, voters) = cluster_identity(view.as_ref(), &local);
@@ -816,19 +825,15 @@ impl RaftFacade {
                 .filter(|s| *s == "leader")
                 .and(local.get("nodeId").and_then(Value::as_u64))
         });
-        Ok(ApiOut::json(
-            200,
-            json!({
-                "engine":"raft",
-                "clusterId":cluster,
-                "leaderId":leader,
-                "term":local.get("term").cloned().unwrap_or(Value::Null),
-                "self":local.get("nodeId").cloned().unwrap_or(Value::Null),
-                "voters":voters,
-                "members":members
-            })
-            .to_string(),
-        ))
+        json!({
+            "engine":"raft",
+            "clusterId":cluster,
+            "leaderId":leader,
+            "term":local.get("term").cloned().unwrap_or(Value::Null),
+            "self":local.get("nodeId").cloned().unwrap_or(Value::Null),
+            "voters":voters,
+            "members":members
+        })
     }
 
     /// `GET /api/v1/raft/liveness`: the raft cluster's members and how long ago
@@ -1272,6 +1277,11 @@ pub(crate) fn local_node_json(
         "version":crate::VERSION,
         "uptimeSeconds":crate::rsm::dashboard::started().elapsed().as_secs(),
         "host":host_json(),
+        // What the health score reads beyond host, store and replication
+        // (health_score.rs): the guard's lines, the 10-minute CPU, the
+        // connection caps, the waiting pops and the refusals of the last
+        // 5 and 15 minutes.
+        "health":crate::health_score::local_facts_json(),
         // Bytes per second over the metrics collector's last interval: the
         // Raft RPC port by channel, the network, the disk. Null until the
         // first interval closes.

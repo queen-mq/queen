@@ -150,6 +150,16 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-11-26 (partition counts in Prometheus, 3b92550f6): phase2/reads.rs counts each
 # queue's partitions and each group's positions in the group lag walk (group_lags); phase2.rs hands
 # them to the collector with the group lag (group_lags_of). Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-02 (2.12, ca8be1450: a node at its memory or disk limit refuses and
+# waits, it does not die): auth.rs boxes the JWKS download, so a waiting pop holds less memory;
+# handlers/kv.rs holds a large KV answer in the answers budget until it is written;
+# facade/real/phase2.rs sends a queue's or a tenant's delete through phase2/delete.rs (pages of
+# 4,096 partitions, the name last; 202 while it runs); phase2/reads.rs caps a fetch at
+# QUEEN_FETCH_CEILING_BYTES and holds reads in the answers budget. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-02 (the health score, 4821beb81): facade/real/phase2.rs routes GET
+# /api/v1/status/health and answers the peers' queueSums gather. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-02 (the health score for tenants, ad161b327): phase2.rs passes the
+# health score its query. Nothing this page states changes.
 ---
 
 The supervisor is the part of Horizon that starts `queue:work` processes, keeps the right number

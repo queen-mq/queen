@@ -187,6 +187,16 @@ sourceOfTruth:
 # read, for the console's State page): handlers/timers.rs adds its handler (perQueue, 100 by
 # default); facade/real.rs serves it as one linearizable walk of the tenant's timers, at most
 # 200,000. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-02 (2.12, ca8be1450: a node at its memory or disk limit refuses and
+# waits, it does not die): consume/ack.rs files a dead letter whole, without its body or not at all
+# (dlq_budget.rs); consume/pop.rs builds a cold entry's part when a pop reaches it, and answers 429
+# for a group whose load does not fit; facade/real.rs checks the write gate in submit and
+# push_resolve, holds large answers in the answers budget, and deletes a queue in steps;
+# planner/push.rs answers a push into a queue being deleted 503 retry and creates no partition under
+# a name still being swept; planner/timers.rs creates no partition under a name still being swept.
+# Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-02 (the health score, 4821beb81): facade/real.rs starts the health
+# score's sampler beside the dashboard collector. Nothing this page states changes.
 ---
 
 Your job classes do not change: they implement `ShouldQueue`, keep their middleware, `tries`, `backoff` and failure events, and `queue:work` still runs them. What changes is where a job waits and what holds it while it runs. This page follows one job through QueenMQ, one idea at a time, with what Horizon does at the same point. The settings of each idea close its section ([configuration reference](/integrations/laravel/configuration/)).

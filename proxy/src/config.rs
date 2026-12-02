@@ -471,6 +471,14 @@ pub const RAFT_FORWARDED_HEADER: &str = "x-queen-forwarded";
 /// relays, so a read that lands on the leader is served by a follower through
 /// it. A client may send it too: it asks for that relay and nothing else.
 pub const FEED_RELAY_HEADER: &str = "x-queen-feed-relay";
+/// "This caller is not the cell's operator" (server/src/config.rs
+/// `TENANT_VIEW_HEADER`): the broker then answers the health score,
+/// `GET /api/v1/status/health`, without any node's name, release or figures.
+/// The gateway removes whatever a client sent under this name from every
+/// request, and sets it on that route for every principal that is not a live
+/// operator: a tenant can neither send it to a neighbour's broker nor take it
+/// off its own request.
+pub const TENANT_VIEW_HEADER: &str = "x-queen-tenant-view";
 /// What brokers say to EACH OTHER, which a client must never be able to say.
 /// `gateway::handle` removes every one of these from the client's request
 /// before relaying it, to the HTTP upstream and to the in-process router alike.

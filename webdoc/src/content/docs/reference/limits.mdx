@@ -36,6 +36,15 @@ sourceOfTruth:
   - protocols/queen-kafka/src/txn.rs
   - server/src/rsm/facade/real/phase2/feed.rs
   - server/src/rsm/consume/dlq_budget.rs
+  - server/src/membudget.rs
+  - server/src/rsm/body_edge.rs
+  - server/src/rsm/facade/pop_stream.rs
+  - server/src/stallio.rs
+  - server/src/rsm/facade/heavy_slot.rs
+  - server/src/rsm/planner/deleting.rs
+  - server/src/rsm/facade/real/phase2/delete.rs
+  - server/src/rsm/facade/gate.rs
+  - server/src/rsm/fatal.rs
 # sourceOfTruth re-read 2026-10-05 (bc1b5bfb6, 2.0.1): defaults checked against 2.0.1; traces are on disk and expire in bounded steps; a trace key over 511 bytes is answered 400.
 # sourceOfTruth re-read 2026-10-06 (commitOnDelivery): handlers/data.rs and handlers/ephemeral.rs read the pop's commit at delivery from commitOnDelivery or from autoAck, its deprecated alias. No limit or default changes.
 # sourceOfTruth re-read 2026-10-06 (indexed message browsing): message browsing keeps its existing limit and offset handling; the listed request limits are unchanged.
@@ -171,6 +180,40 @@ sourceOfTruth:
 # method and request; facade/real.rs serves it as one linearizable walk of the tenant's timers, at
 # most 200,000; memguard.rs counts it as a large read. This page: the memory guard's large reads
 # name every queue's timers, and Timers gives both lists' sizes and the walk's 200,000.
+# sourceOfTruth re-read 2026-12-02 (2.12, ca8be1450: a node at its memory or disk limit refuses and
+# waits, it does not die): queen-kafka config.rs adds QUEEN_KAFKA_WRITE_STALL_MS; queen-kafka txn.rs
+# follows the fetch's new return type; handlers/kv.rs holds a large KV answer in the answers budget
+# until it is written; handlers/raft.rs answers the memory guard's refusals 429 overloaded, lets
+# large reads go one at a time, serves a pop at the hard level without its wait, and adds the body
+# and write-stall layers; memguard.rs moves the levels to 70/80 with a 10 s hold
+# (QUEEN_MEMGUARD_HOLD_MS); batcher.rs holds the leader's queue-delete marks
+# (QUEEN_QUEUE_DELETE_HOLD_MS); consume/dlq_budget.rs files no dead letter when its bare row does
+# not fit, past twice its queue's row cap, or at the guard's hard level; consume/wait.rs looks at
+# the idle windows sooner under memory pressure; facade/mod.rs refuses a name too long for the store
+# 413 before the reads a push, a transaction or an ack makes (it answered 500), and adds the held-
+# answer types; facade/real.rs checks the write gate in submit and push_resolve, holds large answers
+# in the answers budget, and deletes a queue in steps; facade/real/phase2.rs sends a queue's or a
+# tenant's delete through phase2/delete.rs (pages of 4,096 partitions, the name last; 202 while it
+# runs); phase2/feed.rs holds a data-read slot only while it reads and its answer in the answers
+# budget; phase2/reads.rs caps a fetch at QUEEN_FETCH_CEILING_BYTES and holds reads in the answers
+# budget; planner/positions.rs creates no partition under a name still being swept; planner/push.rs
+# answers a push into a queue being deleted 503 retry and creates no partition under a name still
+# being swept; planner/timers.rs creates no partition under a name still being swept. This page:
+# Requests gains the body budgets, the caps of small routes and chunked bodies, and the body stall;
+# Memory and connections is rewritten for 2.12 (levels 70/80 and their hold, 429 overloaded, the
+# answers budget, pop pieces, write stalls, connections by memory, group loads, the log cache);
+# queue deletes in steps; dead letters not filed; the dedup front; pops at the hard level; the fetch
+# ceiling; Kafka's fetch without room and write stall; the voters' disk quorum and the storage
+# error. Values are 2.12.0's.
+# sourceOfTruth re-read 2026-12-02 (the health score, 4821beb81): facade/real.rs starts the health
+# score's sampler beside the dashboard collector; facade/real/phase2.rs routes GET
+# /api/v1/status/health and answers the peers' queueSums gather; phase2/admin.rs gives each node's
+# block of GET /api/v1/raft/members a health object (the answer is otherwise the same). Nothing this
+# page states changes.
+# sourceOfTruth re-read 2026-12-02 (the health score for tenants, ad161b327): config.rs names that
+# mark (TENANT_VIEW_HEADER); handlers/raft.rs hands the health score view=tenant when the proxy
+# marked the caller (health_view_query); phase2.rs passes the health score its query. Nothing this
+# page states changes.
 ---
 
 Most of QueenMQ's limits exist to keep one request from costing everyone else: a body cap, a ceiling
@@ -180,7 +223,7 @@ partition's history may grow: your disk and your memory bound those, and a proxy
 per tenant (see [tenants](/manage/tenants/)).
 
 Each limit below comes with the setting that moves it, when there is one, and the file that
-applies it. The values are the defaults of server 2.11.0; the full list of settings is on
+applies it. The values are the defaults of server 2.12.0; the full list of settings is on
 [configuration](/reference/configuration/).
 
 ## Requests
@@ -188,6 +231,10 @@ applies it. The values are the defaults of server 2.11.0; the full list of setti
 | Limit | Default | Setting | Applied in |
 |---|---|---|---|
 | Request body | 64 MiB | `QUEEN_MAX_BODY_BYTES` | `server/src/handlers/raft.rs` |
+| Room a request body takes before it is read. A larger body waits for room in a budget: a push, a transaction or another write in the push admission budget, an ack, a lease renewal or a delete in a budget of their own, a read ask (fetch, feed, KV list, streams state) in another. An ack or a read ask that waits 5 s answers 429 `overloaded` | a body of at most 8 KiB takes none; acks and deletes 4 % of the memory plan (16 MiB to 512 MiB), read asks 2 % (8 MiB to 256 MiB) | `QUEEN_BODY_FREE_KB`, `QUEEN_DRAIN_BODY_BUDGET_MB`, `QUEEN_ASK_BODY_BUDGET_MB` | `server/src/rsm/body_edge.rs` |
+| Body of a route that carries only names and ids (membership, auth, seeks, a group's subscription, a message retry, a dead-letter replay); more answers 413 `body_too_large` | 64 KiB | `QUEEN_SMALL_BODY_MAX_KB` | same |
+| Body sent without `Content-Length` (chunked); past it the request is cut with 413 `body_too_large` | 1 MiB | `QUEEN_CHUNKED_BODY_MAX_KB` (a push or a transaction: always 1 MiB) | same |
+| A body that receives no byte for this long ends its request with 408 `body_stalled`, and the connection is closed | off; 30,000 ms is a sensible value | `QUEEN_HTTP_BODY_STALL_MS` | same |
 | One planned command (a push to one partition, a KV call, a timers call, a positions list) | 96 MiB | `QUEEN_RAFT_ENTRY_MAX_BYTES` | `server/src/rsm/planner/push.rs` |
 | Message `payload` | any JSON value, inside the two limits above | | `server/src/rsm/facade/real.rs` |
 | Items per push | 10,000; more is refused 400 `too_many_items` | `QUEEN_PUSH_MAX_ITEMS` | `server/src/rsm/facade/real.rs` |
@@ -206,18 +253,27 @@ the command limit are refused, and those items answer `status: "error"` in the 2
 
 | Limit | Default | Setting | Applied in |
 |---|---|---|---|
-| The node's memory limit, which the guard below compares the process's anonymous memory with | the cgroup's `memory.max`; with neither, the guard is off | `QUEEN_MEMORY_LIMIT_BYTES` | `server/src/memguard.rs` |
-| Large reads (message, dead-letter and trace pages, analytics, status, resources and KV listings, every queue's timers, consumer groups, stream states, fetch) answer 503 `memory_pressure` | past 80 % of the limit | `QUEEN_MEMGUARD_SOFT_PCT` | same |
-| Writes that grow the stored state (push, transaction, stream cycle, KV, timer and trace writes) answer 503 `memory_pressure` too | past 90 % | `QUEEN_MEMGUARD_HARD_PCT` | same |
-| Large reads served at once; one that waits 2 s for a slot answers 503 `busy` | 32 | `QUEEN_HEAVY_READS_MAX` | same |
-| Open connections on the broker port; past it a new one is closed as it is accepted | 20,000 | `QUEEN_MAX_CONNECTIONS` | `server/src/main.rs` |
-| Time to send a request's head, and to send a next request on a kept-alive connection | 120 s | `QUEEN_HTTP_HEADER_READ_TIMEOUT_MS` | same |
+| The node's memory limit, which the guard below compares the process's anonymous memory with, and which the budgets below are shares of | the cgroup's `memory.max`; with neither, the guard is off and the budgets are shares of the machine's memory | `QUEEN_MEMORY_LIMIT_BYTES` | `server/src/memguard.rs`, `server/src/membudget.rs` |
+| Large reads (message, dead-letter and trace pages, analytics, status, resources and KV listings, every queue's timers, consumer groups, stream states, fetch, feed) go one at a time; one that waits 2 s for its turn answers 429 `overloaded` | past 70 % of the limit | `QUEEN_MEMGUARD_SOFT_PCT` | `server/src/memguard.rs` |
+| Writes that grow the stored state (push, transaction, stream cycle, KV, timer and trace writes) answer 429 `overloaded`; a pop that asks to wait is served without waiting, and answers 429 when it finds nothing; no dead letter is filed | past 80 % | `QUEEN_MEMGUARD_HARD_PCT` | same |
+| How long memory stays under a level before the guard leaves it | 10 s | `QUEEN_MEMGUARD_HOLD_MS` | same |
+| Large reads served at once; one that waits 2 s for a slot answers 503 `busy`. Feed and fetch have a pool of their own, and hold a slot only while they read, not while they wait for data | 32, and 64 for feed and fetch | `QUEEN_HEAVY_READS_MAX`, `QUEEN_DATA_READS_MAX` | same, `server/src/rsm/facade/heavy_slot.rs` |
+| Answers being written (pops, fetch, feed, message and trace pages, KV lists, Kafka fetches) hold their bytes in one budget until their last byte is written; one that finds no room within 2 s answers 429 `overloaded`, and a pop's messages go back to the queue. An answer under 16 KiB takes none | 12 % of the limit (32 MiB to 4 GiB), and never more than half of the memory free now | `QUEEN_ANSWER_BUDGET_MB`, `QUEEN_ANSWER_BUDGET_FREE_PCT` | `server/src/membudget.rs` |
+| A pop answer larger than this goes out in pieces of this size, each paid from the budget for answers before it is built; a smaller one is sent whole | 4 MiB | `QUEEN_POP_PIECE_BYTES` | `server/src/rsm/facade/pop_stream.rs` |
+| A client that takes none of its answer for this long is disconnected. One that reads slowly is not, and neither is a long poll waiting for data | 30 s | `QUEEN_HTTP_WRITE_STALL_MS`, `QUEEN_POP_PIECE_STALL_MS` | `server/src/stallio.rs`, `server/src/rsm/facade/pop_stream.rs` |
+| Open connections on the broker port; past it a new one is closed as it is accepted. Each costs about 16 kB, about 46 kB while a pop waits on it | 20,000 on a node of 6 GiB or more; below, what a quarter of the memory above the hard level holds, never under 1,000 | `QUEEN_MAX_CONNECTIONS` | `server/src/main.rs`, `server/src/membudget.rs` |
+| Time to send a request's head, and to send a next request on a kept-alive connection | 120 s | `QUEEN_HTTP_HEADER_READ_TIMEOUT_MS` | `server/src/main.rs` |
 | Long polls waiting at once on a node; past it a pop answers empty at once, and the client polls again | 50,000 | `QUEEN_MAX_PARKED_POPS` | `server/src/rsm/consume/wait.rs` |
+| Consumer groups loading their partitions at once (a group's first pop on a leader loads only the partitions that have work). A load that would leave less memory free than its reserve stops, and that group's pops answer 429 `overloaded` | 2; reserve 64 MiB or 5 % of the limit, whichever is larger | `QUEEN_CONSUME_LOADS_MAX`, `QUEEN_CONSUME_LOAD_RESERVE_MB` | `server/src/rsm/consume/mod.rs` |
+| The raft log's entries kept in memory | 512 MiB, at most 10 % of the memory plan and at least 64 MiB | `QUEEN_RAFT_LOG_CACHE_MB` | `server/src/rsm/replicator/raft/log_store.rs` |
 | Pops and acks a follower has in flight to the leader | 64 MiB | `QUEEN_RAFT_FWD_DRAIN_INFLIGHT_MB` | `server/src/rsm/replicator/raft/forward.rs` |
 
-Pops, acks, renewals, deletes, `/health`, metrics and Raft are never refused by the memory guard,
-so a node near its limit can still be drained. The refusals carry `Retry-After`, 1 to 5 s, which
-every SDK waits out.
+Acks, lease renewals, deletes, `/health`, metrics and Raft are never refused by the memory guard,
+so a node near its limit can still be drained, and pops are always served. The refusals carry
+`Retry-After`, 1 to 5 s, which every SDK waits out. At start the node logs its `memory plan`: the
+limit, each budget, and whether what it may still take on past the hard level (answers being
+written, connections and their waiting pops, Kafka requests) fits in the memory above that level
+(`queen_memory_plan_fits`).
 
 <Why>a broker that runs out of memory loses every client at once, and its data is reloaded into
 memory at start. Refusing the requests that would grow it first keeps the node up while the cause
@@ -261,6 +317,16 @@ A pop's `leaseSeconds` overrides `leaseTime` for that pop, and
 default: an option you leave out keeps its value, and `null` restores its default. With
 `"mode": "replace"`, every option you leave out goes back to its default.
 
+Deleting a queue takes its partitions first, 4,096 at a time, and its name last, each step a log
+entry of its own. While it runs, a push into the queue answers 503 `retry`, which the SDKs send
+again, until 30 s after its last step (`QUEEN_QUEUE_DELETE_HOLD_MS`), and no partition is created
+under a name still being swept. A delete that outlasts its request goes on, and the request answers
+202 with `"deleting": true` and `partitionsLeft`; a second DELETE of the queue joins the first. A
+queue that keeps getting new partitions, more than 8 pages past what the delete counted at its
+start (`QUEEN_QUEUE_DELETE_EXTRA_PAGES`), answers 503 `queue_still_written`: stop writing to it and
+delete it again. Applied in `server/src/rsm/planner/deleting.rs` and
+`server/src/rsm/facade/real/phase2/delete.rs`.
+
 ## Dead letters
 
 | Limit | Default | Setting |
@@ -272,15 +338,20 @@ default: an option you leave out keeps its value, and `null` restores its defaul
 
 Past any of the three per-queue caps the oldest dead letters go first, at most 1,024 per
 maintenance pass, past the byte cap each by its own size until the rest fits. `0` turns a cap off.
-Applied in `server/src/rsm/maintenance.rs`.
+Applied in `server/src/rsm/maintenance.rs`. Those passes run after the fact, so the leader also
+decides as it plans the ack: a queue that already holds twice `QUEEN_DLQ_MAX_ROWS_PER_QUEUE` dead
+letters files no more until maintenance has trimmed it.
 
 The fourth bounds all the queues at once, as dead letters are filed: once they hold it, a new
 dead letter is filed without its body. Its id, transaction id, partition, offset, retry count and
 error stay, and the error ends with `(body not kept: the dead letters held
 QUEEN_DLQ_MAX_BYTES_TOTAL)`. The list shows its `data` as `null`, and a replay of it answers 409
-with `result: "no_body"`. `queen_dlq_bytes` shows what the dead letters hold, and
-`queen_dlq_bodies_not_kept_total` how many were filed without a body. `0` turns the budget off.
-Applied in `server/src/rsm/consume/dlq_budget.rs`.
+with `result: "no_body"`. A dead letter whose bare row does not fit either is not filed, and
+neither is one while the node's memory is past the guard's hard level. A dead letter that is not
+filed changes nothing for the ack: it succeeds, and the message stays in its queue's log until its
+retention. `queen_dlq_bytes` shows what the dead letters hold, `queen_dlq_bodies_not_kept_total`
+how many were filed without a body, and `queen_dlq_not_filed_total` how many were not filed, by
+reason. `0` turns the budget off. Applied in `server/src/rsm/consume/dlq_budget.rs`.
 
 <Why>a dead letter is a full copy of its message, in memory on every node and reloaded at start.
 Before 2.7.0 only a delete removed one, so a consumer that failed every message filled the nodes'
@@ -296,6 +367,7 @@ loaded the same dead letters again. The budget keeps the bodies out as they are 
 | How long the hashes behind it are kept | the window, and never less than 900 s | `QUEEN_RAFT_TXN_WINDOW_MIN_S` | `server/src/rsm/maintenance.rs` |
 | How long a push keeps its index row in memory | the same time, then the row goes even if the message stays (cluster version 6) | `QUEEN_RAFT_ROWS_WINDOW` | `server/src/rsm/maintenance.rs` |
 | A committed command answers a retry of its request id | 60 s | `QUEEN_RAFT_REQUEST_ID_WINDOW_S` | `server/src/rsm/batcher.rs` |
+| The leader's memory of each partition's recent `transactionId`s, which answers most duplicates without reading the store: its size, and how long a partition that gets no push stays in it. At the size, quiet partitions go first | 25 % of the memory plan, at least 32 MiB; 60 s | `QUEEN_RAFT_DEDUP_FRONT_MB`, `QUEEN_RAFT_DEDUP_FRONT_QUIET_S` | `server/src/rsm/dedup.rs` |
 
 Two items with the same `(queue, partition, transactionId)` in one request store one message,
 whatever the window.
@@ -308,7 +380,9 @@ whatever the window.
 | `partitions` (wildcard pop) | 1 | 1 to 64 | `server/src/handlers/data.rs` |
 | `timeout` with `wait=true` | 30,000 ms (`POP_DEFAULT_TIMEOUT_MS`) | 60 s | `server/src/handlers/raft.rs` |
 
-A pop that finds nothing before its timeout answers `204`.
+A pop that finds nothing before its timeout answers `204`. While the node's memory is past the
+guard's hard level, a pop does not wait: it is served at once, and answers 429 `overloaded` when it
+finds nothing; a follower forwards it to the leader with `wait=false`.
 
 Through the proxy built into the binary, three timers in one process bound a pop with `wait=true`.
 The broker waits at most 60 s (300 s for an ephemeral pop) and answers `204`. The proxy waits
@@ -326,7 +400,7 @@ default, then answers 504 `upstream_timeout`. The edge waits `timeout` plus
 | Bytes per entry | `maxBytes`, 1 MiB by default, 1 byte to 8 MiB | | |
 | Long-poll | `maxWaitMs`, at most 30,000 | none | none |
 | Partitions per entry | | | `limit`, 1000 by default and at most |
-| Bytes per call | the call's `maxBytes`, or 50 MiB (`QUEEN_FETCH_MAX_BYTES`) | | 100,000 partitions over all entries |
+| Bytes per call | the call's `maxBytes`, or 50 MiB (`QUEEN_FETCH_MAX_BYTES`), and never more than 64 MiB (`QUEEN_FETCH_CEILING_BYTES`) | | 100,000 partitions over all entries |
 
 Applied in `server/src/rsm/facade/real/phase2/reads.rs` and `offsets.rs`.
 
@@ -474,6 +548,8 @@ The last three are constants in `server/src/handlers/ephemeral.rs`.
 | A connection that sends no request is closed after | 600 s (Kafka's `connections.max.idle.ms`) | `QUEEN_KAFKA_IDLE_TIMEOUT_MS` |
 | Request frames held at once, over every connection; the next one waits in its socket | 256 MiB | `QUEEN_KAFKA_INFLIGHT_BYTES` |
 | One Fetch answer, whatever the request asks | 50 MiB (Kafka's `fetch.max.bytes`) | `QUEEN_KAFKA_FETCH_MAX_BYTES` |
+| A Fetch that finds no room in the budget for answers waits its `max_wait_ms`, then answers empty with `throttle_time_ms`; a connection's next request is not read while answers it was given wait to be written | `QUEEN_ANSWER_BUDGET_MB` (see [Memory and connections](#memory-and-connections)) | |
+| A client that takes none of an answer's bytes for this long is disconnected | 30 s | `QUEEN_KAFKA_WRITE_STALL_MS` |
 | Partitions one Metadata answer lists; topics past it answer an error | 100,000 | `QUEEN_KAFKA_METADATA_MAX_PARTITIONS` |
 | Topics one request creates by itself | 16 | |
 | Members of one consumer group | 1,000 (Kafka's `group.max.size`) | `QUEEN_KAFKA_GROUP_MAX_MEMBERS` |
@@ -504,5 +580,7 @@ Applied in `protocols/queen-kafka/src/config.rs`, `conn.rs` and `txn.rs`.
 | Message traces (on disk, expired at most 512 per step) | 7 days | `QUEEN_RAFT_TRACE_RETENTION_S` |
 | A trace whose `transactionId` or one of its names makes a store key over 511 bytes is answered `400` | 511 bytes | none |
 | Disk high-water mark: writes that grow storage answer 507 | 85% | `QUEEN_RAFT_DISK_HIGH_PCT` (released at `QUEEN_RAFT_DISK_LOW_PCT`, 80%) |
+| The leader asks each voter for its disk and memory state this often, and refuses new data while fewer than a majority can take it (disk under the critical mark, memory under the guard's hard level): 507 `storage_full`, or 429 `overloaded` for memory | every 1000 ms; critical mark 95% | `QUEEN_RAFT_MEMBER_HEALTH_MS` (`0` turns it off), `QUEEN_RAFT_DISK_CRITICAL_PCT` |
+| A write the operating system refuses (no space, no file descriptor, an I/O error): the broker logs what to do and exits 75 to be started again, and at start waits for this much free space on the data directory's file system before it opens the store | 256 MiB | `QUEEN_EXIT_ON_STORAGE_ERROR` (on in the broker, off in the embedded library), `QUEEN_BOOT_MIN_FREE_MB` |
 | Sealed log files whose index is memory-mapped (one that fits a page, about 80 records, is read into memory and takes no map; so is one the kernel refuses to map) | 65,530 maps a process, about 4 TB of log at 64 MiB a file | the kernel's `vm.max_map_count`; `QUEEN_RAFT_SEGMENT_BYTES` |
 | A node stops keeping its log for a [standby cluster](/manage/standby/) that is behind | when its disk is 80% full, or the standby was silent for 3600 s | `QUEEN_LINK_HOLD_DISK_PCT`, `QUEEN_LINK_HOLD_S` |

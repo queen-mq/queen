@@ -77,6 +77,22 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-11-27 (GET /api/v1/timers, every queue's timers of the tenant in one
 # read, for the console's State page): facade/groups.rs hands it to the tenant's group. Nothing this
 # page states changes.
+# sourceOfTruth re-read 2026-12-02 (2.12, ca8be1450: a node at its memory or disk limit refuses and
+# waits, it does not die): apply.rs ends the process (exit 75) on a write the operating system
+# refused (fatal.rs), and keeps a deterministic refusal stopped as before; batcher.rs holds the
+# leader's queue-delete marks (QUEEN_QUEUE_DELETE_HOLD_MS); batcher_scheduler.rs keeps a transaction
+# that rolls back after its first push from sending the planning run back to one-by-one planning;
+# consume/hooks.rs queues a partition with work and no part as a cold entry (its id) instead of the
+# late list every append scanned; consume/mod.rs loads a group's partitions with work only, two
+# groups at a time (QUEEN_CONSUME_LOADS_MAX, QUEEN_CONSUME_LOAD_RESERVE_MB), and shortens the idle
+# window when memory is short; facade/groups.rs returns a fetch's records with their room in the
+# answers budget; facade/remote.rs checks the write gate on a command a follower forwards, before
+# the leader's admission, and forwards a pop with wait=false at the hard memory level; rsm/mod.rs
+# adds the body_edge and fatal modules; raft/mod.rs carries each voter's storage health on the raft
+# state call (a field a 2.11 node ignores). This page: idle partitions leave sooner when memory is
+# short; a group's first pop loads only the partitions with work, two groups at a time.
+# sourceOfTruth re-read 2026-12-02 (the health score, 4821beb81): consume/mod.rs re-exports
+# max_parked_pops. Nothing this page states changes.
 ---
 
 Pops, acks and leases do not go through the planner. The leader keeps each consumer group's positions and leases in memory, and gives out the oldest ready partition first.
@@ -87,4 +103,6 @@ The positions that changed go into the log as one small checkpoint, at once when
 
 We moved consumption out of the planner because acks were waiting behind pushes: at 300,000 messages a second, an ack took more than 500 ms. Now many acks travel in one checkpoint.
 
-A partition idle for 10 minutes leaves memory, and is loaded again with its next message. A new leader waits about half a second before it serves pops, so the same messages are never given out twice.
+A partition idle for 10 minutes leaves memory, and is loaded again with its next message; when memory is short it leaves sooner, after 30 seconds past the memory guard's soft level and at once past its hard level. A new leader waits about half a second before it serves pops, so the same messages are never given out twice.
+
+A consumer group's first pop on a leader loads the group's positions, but only for the partitions that have work: an idle partition is not loaded, and one with work is only its id until a pop reaches it. Two groups load at a time, and a load stops before it would leave the node short of memory; that group's pops answer 429 until there is room. Since 2.12: before, the first pop loaded every partition at once, and a leader with millions of partitions ran out of memory doing it, again at every restart.

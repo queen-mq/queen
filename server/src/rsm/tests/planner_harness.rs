@@ -231,16 +231,13 @@ pub fn txn(id: u64) -> TxnCommand {
     }
 }
 
-/// A queue delete as the receiver writes it: the queue row, and every one of
-/// its partitions (`pids`) to garbage with a first chunk.
-pub fn delete_queue(id: u64, queue: &str, pids: &[Pid]) -> Cmd {
+/// A page of a queue delete as a 2.12 leader plans it
+/// (`planner/deleting.rs`): its partitions (`pids`) to garbage with a first
+/// chunk, the queue row left until the queue has no partition.
+pub fn delete_queue_page(id: u64, pids: &[Pid]) -> Cmd {
     effects(
         id,
         vec![
-            Effect::QueueDelete {
-                tenant: TENANT.to_string(),
-                queue: queue.to_string(),
-            },
             Effect::GarbageAdd {
                 pids: pids.to_vec(),
                 scope: GarbageScope::Queue,

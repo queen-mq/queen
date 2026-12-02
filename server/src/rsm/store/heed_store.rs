@@ -792,6 +792,13 @@ impl HeedStore {
         self.ram(ks).map_or(0, RamTable::value_bytes)
     }
 
+    /// The live rows of a RAM keyspace (0 for an LMDB-direct one): O(1) for a
+    /// tree keyspace (the dead letters among them), a walk of the stripes for
+    /// a dense or prefixed one. The dead-letter budget's row count.
+    pub fn ram_rows(&self, ks: Keyspace) -> u64 {
+        self.ram(ks).map_or(0, |t| t.len() as u64)
+    }
+
     // -----------------------------------------------------------------------
     // Value integrity (format 1, see `integrity`)
     // -----------------------------------------------------------------------

@@ -906,8 +906,9 @@ impl Engine {
                     continue;
                 }
                 // Past the dead-letter budget, a dead letter is filed without
-                // its body (`dlq_budget`).
-                self.budget_dlq(&mut acked.dlq);
+                // its body, or not at all; past its queue's ceiling, not at
+                // all (`dlq_budget`). The ack goes on either way.
+                self.budget_dlq(r, &mut acked.dlq);
                 if acked.changed || !acked.dlq.is_empty() {
                     if let Some(v) = self.commit_cur(sh, g.id, t.pid, cur, acked.dlq, now) {
                         deps.rows.push((t.pid, g.id, v));
@@ -1216,7 +1217,7 @@ impl Engine {
             }
             let dlq_id = crate::util::uuidv7_bytes();
             let mut cur = p.cur.clone();
-            let mut effect = Effect::DlqInsert {
+            let effect = Effect::DlqInsert {
                 dlq_id,
                 tenant: c.tenant.clone(),
                 queue: c.queue.clone(),
@@ -1231,8 +1232,10 @@ impl Engine {
                 failed_at_us: now,
                 headers: c.snapshot.headers.clone(),
             };
-            // Past the dead-letter budget, without its body (`dlq_budget`).
-            self.budget_dlq(std::slice::from_mut(&mut effect));
+            // Past the dead-letter budget, without its body or not filed
+            // (`dlq_budget`); the head is passed over either way.
+            let mut filed = vec![effect];
+            self.budget_dlq(r, &mut filed);
             // GREATEST guards a stale caller from moving the cursor backward.
             cur.committed = cur.committed.max(c.offset as i64);
             let released = cur.lease.is_some();
@@ -1246,7 +1249,7 @@ impl Engine {
                 exact: true,
                 ..Deps::default()
             };
-            if let Some(v) = self.commit_cur(sh, g.id, c.pid, cur, vec![effect], now) {
+            if let Some(v) = self.commit_cur(sh, g.id, c.pid, cur, filed, now) {
                 deps.rows.push((c.pid, g.id, v));
             }
             if super::pop::arm(sh, g.id, c.pid, now, self.grace()) {

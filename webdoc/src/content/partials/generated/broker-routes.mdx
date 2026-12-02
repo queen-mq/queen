@@ -13,7 +13,7 @@ description: "Every HTTP route the broker registers, with its access level and w
       - server/src/handlers/*.rs (Tenant extension)
 */}
 
-QueenMQ's broker serves **117 method + path pairs**. Every row below is read out of the router, the generic adapter behind it and the authorization table at build time.
+QueenMQ's broker serves **118 method + path pairs**. Every row below is read out of the router, the generic adapter behind it and the authorization table at build time.
 
 ### Message plane
 
@@ -91,6 +91,7 @@ QueenMQ's broker serves **117 method + path pairs**. Every row below is read out
 | `POST` | `/api/v1/stats/refresh` | admin | no |
 | `GET` | `/api/v1/status` | read-only | yes |
 | `GET` | `/api/v1/status/analytics` | read-only | yes |
+| `GET` | `/api/v1/status/health` | read-only | yes |
 | `GET` | `/api/v1/status/queues` | read-only | yes |
 | `GET` | `/api/v1/status/queues/:queue` | read-only | yes |
 | `GET` | `/health` | public | no |
@@ -202,4 +203,4 @@ QueenMQ's broker serves **117 method + path pairs**. Every row below is read out
 | `POST` | `/auth/logout` | public | no |
 | `GET` | `/auth/me` | public | no |
 
-88 of these handlers resolve a tenant from the request; 22 `/api/v1/*` routes do not and are therefore cell-wide reads or operator surfaces.
+89 of these handlers resolve a tenant from the request; 22 `/api/v1/*` routes do not and are therefore cell-wide reads or operator surfaces.

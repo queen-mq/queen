@@ -174,27 +174,100 @@ fn pop_answer(
             );
         }
     }
+    if let Some(stream) = out.stream {
+        // 2.12: larger than one piece, streamed (chunked, no
+        // `Content-Length`): each piece holds its permit until hyper wrote it.
+        return (
+            StatusCode::OK,
+            [(axum::http::header::CONTENT_TYPE, "application/json")],
+            axum::body::Body::from_stream(stream),
+        )
+            .into_response();
+    }
+    // An empty answer says so in a header too: with something to say about
+    // conflation or a filter it is a `200` with a body, and a follower that
+    // forwarded the pop without its wait ([`pop_skips_wait`]) cannot tell
+    // that from messages without reading the body.
+    let empty = out.empty;
+    let mut resp = pop_answer_body(out);
+    if empty {
+        resp.headers_mut()
+            .insert(POP_EMPTY_HEADER, axum::http::HeaderValue::from_static("1"));
+    }
+    resp
+}
+
+/// On every empty pop answer (`204`, or `200` with a body about conflation
+/// or a filter).
+const POP_EMPTY_HEADER: &str = "x-queen-pop-empty";
+
+fn pop_answer_body(out: crate::rsm::facade::PopOut) -> Response {
     if out.empty && !out.conflation && !out.conflation_conflict && !out.filtered {
         StatusCode::NO_CONTENT.into_response()
     } else if let Some(frames) = out.frames {
-        // The stored records as they are (`frames=true`): not JSON. In front
-        // of them, the answer's own keys (the conflation echo, the autopilot's
-        // choice) as the JSON object the facade built.
-        let mut b = Vec::with_capacity(9 + out.body.len() + frames.len());
-        b.extend_from_slice(b"QPF1");
-        b.push(1);
-        b.extend_from_slice(&(out.body.len() as u32).to_le_bytes());
-        b.extend_from_slice(out.body.as_bytes());
-        b.extend_from_slice(&frames);
+        // The stored records as they are (`frames=true`): not JSON. The facade
+        // wrote the whole answer, its first line (the answer's own keys)
+        // included, so it goes out without a copy.
+        let body = match out.permit {
+            Some(p) => crate::membudget::charged(frames, p),
+            None => axum::body::Bytes::from(frames),
+        };
         (
             StatusCode::OK,
             [(axum::http::header::CONTENT_TYPE, "application/x-queen-pop")],
-            b,
+            body,
+        )
+            .into_response()
+    } else if let Some(p) = out.permit {
+        // One buffer with `Content-Length`, as 2.11 sends it; the bytes keep
+        // their permit until hyper wrote them.
+        (
+            StatusCode::OK,
+            [(axum::http::header::CONTENT_TYPE, "application/json")],
+            crate::membudget::charged(out.body, p),
         )
             .into_response()
     } else {
         json(StatusCode::OK, out.body)
     }
+}
+
+/// Whether a pop that asked to wait (`wait`) is served WITHOUT waiting, on a
+/// node whose memory guard is at `level`: yes at the hard level. A waiting
+/// pop holds its connection and its state on the node that received it
+/// (about 57 KB each, 2026-12-01: 19,500 of them a node, on a cluster near
+/// its hard level, killed two brokers of three). Served at once instead: what
+/// it finds is answered as always, and nothing is answered 429 with
+/// `Retry-After` ([`pop_found_nothing`]): every SDK backs off on a 429, where
+/// an empty answer would bring it straight back. A pop that did not ask to
+/// wait is unchanged, and pops already waiting end at their own time. A
+/// discovery pop never long-polls (`pop_run`), but one that asked to is
+/// answered the same way, so every pop shape tells its client the same thing.
+pub(crate) fn pop_skips_wait(level: u8, wait: bool) -> bool {
+    wait && level >= crate::memguard::LEVEL_HARD
+}
+
+/// A pop served without its wait ([`pop_skips_wait`]) that found nothing:
+/// answered `429 overloaded` with `Retry-After`, not empty.
+fn pop_found_nothing(skipped_wait: bool, out: &crate::rsm::facade::PopOut) -> bool {
+    skipped_wait && out.empty && out.stream.is_none()
+}
+
+/// The answer of a pop that skipped its wait and found nothing.
+fn pop_overloaded() -> Response {
+    err_response(RsmError::Overloaded {
+        retry_after_s: crate::memguard::retry_after_s(),
+    })
+}
+
+/// `wait` as this node serves it: `false` when the memory guard says not to
+/// wait ([`pop_skips_wait`]), counted.
+fn pop_wait_here(st: &AppState, wait: bool) -> (bool, bool) {
+    let skip = pop_skips_wait(st.rsm.memory_level(), wait);
+    if skip {
+        crate::metrics::note_pop_not_parked_memory();
+    }
+    (wait && !skip, skip)
 }
 
 /// `GET /api/v1/pop/queue/:queue` (wildcard). Fields are extracted by the guard
@@ -217,10 +290,12 @@ pub(crate) async fn dispatch_pop(
     }
     let mut ctx = ReqCtx::new(tenant, deadline_for(timeout_ms));
     ctx.pop_frames = frames;
+    ctx.pop_pieces = true;
     // A conflict needs the names for its log line; only a request that named a
     // policy can conflict, so nothing is copied otherwise.
     let requested = options.conflate_requested;
     let scope = requested.map(|_| (queue.clone(), group.clone().unwrap_or_default()));
+    let (wait, skipped_wait) = pop_wait_here(st, wait);
     let req = PopReq {
         queue,
         group,
@@ -237,6 +312,7 @@ pub(crate) async fn dispatch_pop(
     // are cheap and dominate the mixed `arrival_to_proposed` p50.
     let _t_total = crate::rsm::timing::stamp();
     let resp = match st.rsm.pop_wildcard(ctx, req).await {
+        Ok(out) if pop_found_nothing(skipped_wait, &out) => pop_overloaded(),
         Ok(out) => pop_answer(
             st,
             tenant,
@@ -277,8 +353,10 @@ pub(crate) async fn dispatch_pop_partition(
     }
     let mut ctx = ReqCtx::new(tenant, deadline_for(timeout_ms));
     ctx.pop_frames = frames;
+    ctx.pop_pieces = true;
     let requested = options.conflate_requested;
     let scope = requested.map(|_| (queue.clone(), group.clone().unwrap_or_default()));
+    let (wait, skipped_wait) = pop_wait_here(st, wait);
     let req = PopPinnedReq {
         queue,
         partition,
@@ -290,6 +368,7 @@ pub(crate) async fn dispatch_pop_partition(
         options,
     };
     match st.rsm.pop_pinned(ctx, req).await {
+        Ok(out) if pop_found_nothing(skipped_wait, &out) => pop_overloaded(),
         Ok(out) => pop_answer(
             st,
             tenant,
@@ -324,6 +403,7 @@ pub(crate) async fn dispatch_pop_discover(
     }
     let mut ctx = ReqCtx::new(tenant, deadline_for(timeout_ms));
     ctx.pop_frames = frames;
+    ctx.pop_pieces = true;
     // Discovery spans queues: the conflict is attributed to the namespace/task
     // pair, with no per-queue counter.
     let requested = options.conflate_requested;
@@ -340,6 +420,7 @@ pub(crate) async fn dispatch_pop_discover(
             group.clone().unwrap_or_default(),
         )
     });
+    let (wait, skipped_wait) = pop_wait_here(st, wait);
     let req = PopDiscoverReq {
         namespace,
         task,
@@ -351,6 +432,7 @@ pub(crate) async fn dispatch_pop_discover(
         options,
     };
     match st.rsm.pop_discover(ctx, req).await {
+        Ok(out) if pop_found_nothing(skipped_wait, &out) => pop_overloaded(),
         Ok(out) => pop_answer(
             st,
             tenant,
@@ -867,7 +949,21 @@ fn membership_operator_only(tenant: &crate::tenant::Tenant) -> Option<Response> 
 #[cfg(feature = "server")]
 fn api_out(out: crate::rsm::facade::ApiOut) -> Response {
     let status = StatusCode::from_u16(out.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    (status, [(header::CONTENT_TYPE, out.content_type)], out.body).into_response()
+    api_body(status, out)
+}
+
+/// An `ApiOut` as the HTTP answer: a large body keeps its permit in the
+/// answers budget until hyper wrote it (2.12).
+fn api_body(status: StatusCode, out: crate::rsm::facade::ApiOut) -> Response {
+    match out.permit {
+        None => (status, [(header::CONTENT_TYPE, out.content_type)], out.body).into_response(),
+        Some(p) => (
+            status,
+            [(header::CONTENT_TYPE, out.content_type)],
+            crate::rsm::facade::answer_permit::body_bytes(out.body, Some(p)),
+        )
+            .into_response(),
+    }
 }
 
 #[cfg(feature = "server")]
@@ -1314,6 +1410,10 @@ pub(crate) fn build_raft_router(
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(64 * 1024 * 1024),
         ))
+        // Room for every body but a push's or a transaction's (those take
+        // it in `admit_edge`), taken before the body is read
+        // (`rsm/body_edge.rs`, 2.12).
+        .layer(axum::middleware::from_fn(crate::rsm::body_edge::body_edge))
         // Inside auth and tenancy (an unauthenticated request never takes a
         // heavy-read slot), around every handler and the fallback: the
         // memory guard and the heavy-read slots (`memguard.rs`).
@@ -1382,14 +1482,22 @@ async fn admit_edge(req: axum::extract::Request, next: axum::middleware::Next) -
     }
 }
 
-/// The memory guard at the HTTP edge ([`crate::memguard`]). Over the soft
-/// level a heavy read (message pages, DLQ, traces, analytics, status,
-/// resource lists, consumer groups, `state/get`, `fetch`) answers `503
-/// memory_pressure`; over the hard level a write that grows the stored state
-/// (push, transaction, cycle, KV write, timer schedule, traces) does too, with
-/// a `Retry-After` of 1 to 5 s. Pops, acks, renewals, deletes, health,
-/// metrics, raft and auth routes are never refused: they are how memory
-/// drains.
+/// The memory guard at the HTTP edge ([`crate::memguard`]). Over the hard
+/// level a write that grows the stored state (push, transaction, cycle, KV
+/// write, timer schedule, traces) answers `429 overloaded` with a
+/// `Retry-After` of 1 to 5 s: the answer the leader's write gate gives the
+/// same write through a follower (it was `503 memory_pressure` here until
+/// 2.12, one status for one cause now). Pops, acks, renewals, deletes,
+/// health, metrics, raft and auth routes are never refused: they are how
+/// memory drains.
+///
+/// Over the soft level the heavy reads (message pages, DLQ, traces,
+/// analytics, status, resource lists, consumer groups, `state/get`, `fetch`)
+/// go ONE AT A TIME on this node ([`crate::memguard::pressure_reads`]); one
+/// that waits [`crate::memguard::HEAVY_READ_WAIT`] for its turn answers `429
+/// overloaded`. Until 2.12 they were all refused there, which left an
+/// operator of a full cluster unable to list its queues to decide what to
+/// delete. What one of them holds is bounded by the answers budget.
 ///
 /// Heavy reads also take one of [`crate::memguard::heavy_reads_max`] slots for
 /// as long as their handler runs, and answer `503 busy` when none frees up
@@ -1397,36 +1505,65 @@ async fn admit_edge(req: axum::extract::Request, next: axum::middleware::Next) -
 /// hold more answers in memory at once than that.
 #[cfg(feature = "server")]
 async fn memory_guard(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    memory_guard_at(crate::memguard::level(), req, next).await
+}
+
+/// [`memory_guard`] at a given level of the guard (the guard's own, or a
+/// test's).
+#[cfg(feature = "server")]
+async fn memory_guard_at(
+    level: u8,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
     use crate::memguard::{self, RouteClass};
     let class = memguard::classify(req.method(), req.uri().path());
     if class == RouteClass::Free {
         return next.run(req).await;
     }
-    let level = memguard::level();
-    let refused = match class {
-        RouteClass::Grows => level >= memguard::LEVEL_HARD,
-        RouteClass::HeavyRead => level >= memguard::LEVEL_SOFT,
-        RouteClass::Free => false,
-    };
-    if refused {
+    let overloaded = || {
         memguard::note_refused_pressure();
-        return guard_refusal(
-            "memory_pressure",
-            "the broker is near its memory limit; retry after the Retry-After delay",
-        );
-    }
+        err_response(RsmError::Overloaded {
+            retry_after_s: memguard::retry_after_s(),
+        })
+    };
     if class != RouteClass::HeavyRead {
+        if level >= memguard::LEVEL_HARD {
+            return overloaded();
+        }
         return next.run(req).await;
     }
-    let slot = tokio::time::timeout(
-        memguard::HEAVY_READ_WAIT,
-        memguard::heavy_reads().clone().acquire_owned(),
-    )
-    .await;
+    // Under pressure: one heavy read at a time, for as long as it holds its
+    // slot below.
+    let turn = if level >= memguard::LEVEL_SOFT {
+        let one = memguard::pressure_reads().clone().acquire_owned();
+        match tokio::time::timeout(memguard::HEAVY_READ_WAIT, one).await {
+            Ok(Ok(turn)) => Some(turn),
+            _ => return overloaded(),
+        }
+    } else {
+        None
+    };
+    // 2.12: feed and fetch take their slot from the data-read pool, which
+    // the console's pages do not share (`heavy_slot::data_reads`).
+    let waits_for_data = matches!(req.uri().path(), "/api/v1/feed" | "/api/v1/fetch");
+    let pool = if waits_for_data {
+        crate::rsm::facade::heavy_slot::data_reads()
+    } else {
+        memguard::heavy_reads()
+    };
+    let slot = tokio::time::timeout(memguard::HEAVY_READ_WAIT, pool.clone().acquire_owned()).await;
     match slot {
+        // 2.12: a feed or a fetch holds its slot for its first read only
+        // (`heavy_slot`), not while it waits for data.
+        Ok(Ok(permit)) if waits_for_data => {
+            // Its turn ends with its first read too, not with its wait for
+            // data: both ride the slot.
+            crate::rsm::facade::heavy_slot::scoped(permit, turn, next.run(req)).await
+        }
         Ok(Ok(permit)) => {
             let resp = next.run(req).await;
-            drop(permit);
+            drop((permit, turn));
             resp
         }
         _ => {
@@ -1534,7 +1671,93 @@ async fn forward_to_leader(
     match route {
         facade::Route::Local => next.run(req).await,
         facade::Route::NoLeader => err_response(RsmError::NoLeader),
-        facade::Route::Leader(addr) => forward(&addr, req).await,
+        facade::Route::Leader(addr) => {
+            // A pop that asks to wait would park on the leader while THIS node
+            // holds its connection: at this node's hard level it goes on
+            // without its wait (`wait=false`, the leader's ordinary answer),
+            // and nothing found is a 429 here, as a pop served here answers
+            // ([`pop_skips_wait`]).
+            let mut req = req;
+            if !pop_skips_wait(st.rsm.memory_level(), true) {
+                return forward(&addr, req).await;
+            }
+            match pop_without_wait(req.method(), req.uri()) {
+                PopWait::NotAsked => forward(&addr, req).await,
+                // It asks to wait in a spelling this node does not rewrite
+                // (`wait=%74rue`): not forwarded as it is, or it would park.
+                PopWait::Unrewritable => {
+                    crate::metrics::note_pop_not_parked_memory();
+                    pop_overloaded()
+                }
+                PopWait::Without(uri) => {
+                    crate::metrics::note_pop_not_parked_memory();
+                    *req.uri_mut() = uri;
+                    let resp = forward(&addr, req).await;
+                    // A 2.12 leader marks every empty answer; a 2.11 one
+                    // answers the plain empty pop `204`.
+                    if resp.status() == StatusCode::NO_CONTENT
+                        || resp.headers().contains_key(POP_EMPTY_HEADER)
+                    {
+                        return pop_overloaded();
+                    }
+                    resp
+                }
+            }
+        }
+    }
+}
+
+/// What [`pop_without_wait`] makes of a request.
+#[cfg(feature = "server")]
+#[derive(Debug, PartialEq, Eq)]
+enum PopWait {
+    /// Not a pop, or a pop that does not ask to wait (as its handler will
+    /// read it), or one whose query its handler will refuse.
+    NotAsked,
+    /// The same pop with `wait=false`.
+    Without(Uri),
+    /// A pop that asks to wait, written so that replacing `wait=true` does
+    /// not change it (percent-encoded).
+    Unrewritable,
+}
+
+/// `wait` as the pop handlers read it (`handlers/data.rs`).
+#[cfg(feature = "server")]
+#[derive(serde::Deserialize)]
+struct PopWaitProbe {
+    wait: Option<bool>,
+}
+
+/// Whether the pop handlers would read `uri`'s `wait` as true. `None`: they
+/// would refuse the query.
+#[cfg(feature = "server")]
+fn pop_asks_to_wait(uri: &Uri) -> Option<bool> {
+    axum::extract::Query::<PopWaitProbe>::try_from_uri(uri)
+        .ok()
+        .map(|q| q.0.wait == Some(true))
+}
+
+/// A pop that asks to wait (`GET` on a pop route whose `wait` reads as
+/// true), as the same pop that does not (`wait=false`). The decision is the
+/// handlers' own reading of the query, not a match on its text: a spelling
+/// the rewrite does not catch is [`PopWait::Unrewritable`], never forwarded
+/// with its wait.
+#[cfg(feature = "server")]
+fn pop_without_wait(method: &Method, uri: &Uri) -> PopWait {
+    let path = uri.path();
+    let pop = path == "/api/v1/pop" || path.starts_with("/api/v1/pop/queue/");
+    if method != Method::GET || !pop || pop_asks_to_wait(uri) != Some(true) {
+        return PopWait::NotAsked;
+    }
+    let pairs: Vec<&str> = uri
+        .query()
+        .unwrap_or("")
+        .split('&')
+        .map(|kv| if kv == "wait=true" { "wait=false" } else { kv })
+        .collect();
+    match format!("{path}?{}", pairs.join("&")).parse::<Uri>() {
+        Ok(rewritten) if pop_asks_to_wait(&rewritten) == Some(false) => PopWait::Without(rewritten),
+        _ => PopWait::Unrewritable,
     }
 }
 
@@ -1793,6 +2016,24 @@ async fn forward(addr: &str, req: axum::extract::Request) -> Response {
     }
 }
 
+/// The query the health score is asked with: the request's, and `view=tenant`
+/// when the proxy marked the caller as not the cell's operator
+/// ([`crate::config::TENANT_VIEW_HEADER`]), whatever the query says.
+#[cfg(feature = "server")]
+fn health_view_query(
+    path: &str,
+    query: Option<&str>,
+    headers: &axum::http::HeaderMap,
+) -> Option<String> {
+    if path != "/api/v1/status/health" || !headers.contains_key(crate::config::TENANT_VIEW_HEADER) {
+        return query.map(str::to_string);
+    }
+    Some(match query {
+        Some(q) if !q.is_empty() => format!("{q}&view=tenant"),
+        _ => "view=tenant".to_string(),
+    })
+}
+
 /// The fallback for the raft router: `/api/` and `/streams/` are delegated to
 /// the generic Phase-2 facade, which returns the endpoint's normal response or
 /// a JSON 404. Anything else is the dashboard SPA / static assets.
@@ -1803,6 +2044,7 @@ async fn raft_fallback(
     scope: Option<axum::extract::Extension<crate::scope::ClientScope>>,
     method: Method,
     uri: Uri,
+    headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
     // The generic facade checks no grant: a scoped request that got this far
@@ -1812,12 +2054,13 @@ async fn raft_fallback(
     }
     let path = uri.path();
     if path.starts_with("/api/") || path.starts_with("/streams/") {
+        let query = health_view_query(path, uri.query(), &headers);
         return dispatch_api(
             &st,
             tenant.as_str(),
             method.as_str(),
             path,
-            uri.query(),
+            query.as_deref(),
             body,
         )
         .await;
@@ -1850,7 +2093,7 @@ pub(crate) async fn dispatch_api(
                 #[cfg(feature = "server")]
                 apply_local_control(st, method, path, tenant, &body, &out.body);
             }
-            (status, [(header::CONTENT_TYPE, out.content_type)], out.body).into_response()
+            api_body(status, out)
         }
         Err(e) => err_response(e),
     }
@@ -2858,6 +3101,7 @@ mod tests {
             None,
             axum::http::Method::GET,
             "/api/v1/does-not-exist".parse().unwrap(),
+            axum::http::HeaderMap::new(),
             Bytes::new(),
         )
         .await;
@@ -2865,6 +3109,97 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND, "{text}");
         assert!(text.contains("not found"), "fallback body: {text}");
 
+        drop(st);
+        if let Ok(f) = Arc::try_unwrap(facade) {
+            f.shutdown().await;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The health score through the whole router: a request the proxy marked
+    /// as not the cell's operator's (`TENANT_VIEW_HEADER`) gets the score
+    /// without node details, whatever its query asks; an unmarked one gets
+    /// every node.
+    #[cfg(all(feature = "server", feature = "kafka"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn the_health_score_leaves_the_nodes_out_for_a_caller_the_proxy_marked() {
+        use axum::http::{Method, Request};
+        use serde_json::Value;
+        use tower::ServiceExt;
+
+        use crate::rsm::facade::real::RaftFacade;
+        use crate::rsm::facade::{Rsm, RsmBuildCtx};
+
+        async fn health(router: &axum::Router, path: &str, marked: bool) -> Value {
+            let mut req = Request::builder().method(Method::GET).uri(path);
+            if marked {
+                req = req.header(crate::config::TENANT_VIEW_HEADER, "1");
+            }
+            let req = req.body(axum::body::Body::empty()).expect("request");
+            let (status, text) = body_of(router.clone().oneshot(req).await.expect("answer")).await;
+            assert_eq!(status, StatusCode::OK, "{text}");
+            serde_json::from_str(&text).expect("json")
+        }
+
+        std::env::set_var("QUEEN_RAFT_MAP_BYTES", (256usize << 20).to_string());
+        let dir = std::env::temp_dir().join(format!(
+            "queen-raft-health-view-{}-{}",
+            std::process::id(),
+            crate::util::uuidv7_bytes()[15]
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let facade = Arc::new(
+            RaftFacade::open(&RsmBuildCtx {
+                data_dir: dir.display().to_string(),
+                notifier: crate::notify::Notifier::new(false),
+                disk_high_pct: 85.0,
+                disk_low_pct: 80.0,
+            })
+            .expect("open the facade"),
+        );
+        let rsm: Arc<dyn Rsm> = facade.clone();
+        let st = super::build_raft_state_with(&raft_config(), Some(rsm)).expect("raft state");
+        let auth = crate::auth::Authenticator::new(crate::config::AuthConfig {
+            enabled: false,
+            algorithm: "HS256".into(),
+            secret: String::new(),
+            public_key: String::new(),
+            jwks_url: String::new(),
+            jwks_refresh_interval_seconds: 3600,
+            jwks_request_timeout_ms: 5000,
+            issuer: String::new(),
+            audience: String::new(),
+            clock_skew_seconds: 30,
+            skip_paths: Vec::new(),
+            roles_claim: "role".into(),
+            roles_array_claim: "roles".into(),
+            role_admin: "admin".into(),
+            role_read_write: "read-write".into(),
+            role_read_only: "read-only".into(),
+            role_write_only: "write-only".into(),
+        });
+        let router = super::build_raft_router(st.clone(), auth, false);
+
+        let op = health(&router, "/api/v1/status/health", false).await;
+        assert_eq!(op["view"], "operator", "{op}");
+        assert!(
+            op["nodes"].as_array().is_some_and(|n| !n.is_empty()),
+            "{op}"
+        );
+        assert!(op.get("answeredBy").is_some(), "{op}");
+
+        let t = health(&router, "/api/v1/status/health", true).await;
+        assert_eq!(t["view"], "tenant", "{t}");
+        assert_eq!(t["score"], op["score"], "{t}");
+        for k in ["nodes", "leaderId", "answeredBy", "ackRowsMissing"] {
+            assert!(t.get(k).is_none(), "{k}: {t}");
+        }
+        assert!(!t.to_string().contains("hostname"), "{t}");
+        // The caller's own query cannot ask for the nodes back.
+        let t2 = health(&router, "/api/v1/status/health?view=operator", true).await;
+        assert_eq!(t2["view"], "tenant", "{t2}");
+
+        drop(router);
         drop(st);
         if let Ok(f) = Arc::try_unwrap(facade) {
             f.shutdown().await;
@@ -3218,5 +3553,456 @@ mod tests {
             f.shutdown().await;
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The decision of a pop's wait under the memory guard: only a pop that
+    /// asked to wait, only at the hard level.
+    #[test]
+    fn a_pop_skips_its_wait_only_at_the_hard_level() {
+        use crate::memguard::{LEVEL_HARD, LEVEL_OK, LEVEL_SOFT};
+        assert!(super::pop_skips_wait(LEVEL_HARD, true));
+        assert!(!super::pop_skips_wait(LEVEL_HARD, false));
+        assert!(!super::pop_skips_wait(LEVEL_SOFT, true));
+        assert!(!super::pop_skips_wait(LEVEL_OK, true));
+        assert!(!super::pop_skips_wait(LEVEL_OK, false));
+    }
+
+    /// A follower forwards a waiting pop as the same pop without its wait;
+    /// anything that does not ask to wait is not rewritten; and a pop that
+    /// asks to wait in a spelling the rewrite does not catch is told apart,
+    /// so it is never forwarded with its wait.
+    #[cfg(feature = "server")]
+    #[test]
+    fn a_follower_forwards_a_waiting_pop_without_its_wait() {
+        use super::PopWait;
+        use axum::http::{Method, Uri};
+        let rw = |m: Method, u: &str| super::pop_without_wait(&m, &u.parse::<Uri>().unwrap());
+        let without = |u: &str| PopWait::Without(u.parse::<Uri>().unwrap());
+        assert_eq!(
+            rw(Method::GET, "/api/v1/pop/queue/q?wait=true&timeout=30000"),
+            without("/api/v1/pop/queue/q?wait=false&timeout=30000")
+        );
+        assert_eq!(
+            rw(
+                Method::GET,
+                "/api/v1/pop/queue/q/partition/p?consumerGroup=g&wait=true"
+            ),
+            without("/api/v1/pop/queue/q/partition/p?consumerGroup=g&wait=false")
+        );
+        assert_eq!(
+            rw(Method::GET, "/api/v1/pop?namespace=n&wait=true"),
+            without("/api/v1/pop?namespace=n&wait=false")
+        );
+        for (m, u) in [
+            (Method::GET, "/api/v1/pop/queue/q?wait=false"),
+            (Method::GET, "/api/v1/pop/queue/q"),
+            (Method::GET, "/api/v1/pop/queue/q?await=true"),
+            (Method::POST, "/api/v1/pop/queue/q?wait=true"),
+            (Method::GET, "/api/v1/popular?wait=true"),
+            (Method::GET, "/api/v1/messages?wait=true"),
+            // The handlers refuse these queries: nothing parks.
+            (Method::GET, "/api/v1/pop/queue/q?wait=yes"),
+            (Method::GET, "/api/v1/pop/queue/q?wait=true&wait=true"),
+        ] {
+            assert_eq!(rw(m.clone(), u), PopWait::NotAsked, "{m} {u}");
+        }
+        // The handlers read these as `wait=true`; the text does not say so.
+        for u in [
+            "/api/v1/pop/queue/q?wait=%74rue",
+            "/api/v1/pop/queue/q?w%61it=true&timeout=30000",
+            "/api/v1/pop?namespace=n&wait=tru%65",
+        ] {
+            assert_eq!(rw(Method::GET, u), PopWait::Unrewritable, "{u}");
+        }
+    }
+
+    /// The memory guard at the HTTP edge, at each level. A write that grows
+    /// the stored state is refused at the hard level only, with `429
+    /// overloaded` and `Retry-After` (it was `503 memory_pressure`). A heavy
+    /// read is served at every level: from the soft level one at a time, and
+    /// one that waits too long for its turn answers 429 (they were all
+    /// refused from the soft level). What drains memory is never touched.
+    #[cfg(feature = "server")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn the_memory_guard_refuses_growth_with_429_and_serves_heavy_reads_one_at_a_time() {
+        use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        use axum::body::Body;
+        use axum::http::Request;
+        use axum::routing::{get, post};
+        use tower::ServiceExt;
+
+        use crate::memguard::{LEVEL_HARD, LEVEL_OK, LEVEL_SOFT};
+
+        let level = Arc::new(AtomicU8::new(LEVEL_OK));
+        // A heavy read that takes 150 ms, counting how many run at once.
+        let running = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        let (r, m) = (running.clone(), most.clone());
+        let page = move || {
+            let (r, m) = (r.clone(), m.clone());
+            async move {
+                let now = r.fetch_add(1, Ordering::SeqCst) + 1;
+                m.fetch_max(now, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                r.fetch_sub(1, Ordering::SeqCst);
+                "page"
+            }
+        };
+        let l = level.clone();
+        let app = axum::Router::new()
+            .route("/api/v1/messages", get(page))
+            .route("/api/v1/push", post(|| async { "queued" }))
+            .route("/api/v1/ack", post(|| async { "acked" }))
+            .layer(axum::middleware::from_fn(move |req, next| {
+                super::memory_guard_at(l.load(Ordering::SeqCst), req, next)
+            }));
+        let call = |method: &str, path: &str| {
+            let app = app.clone();
+            let req = Request::builder()
+                .method(method)
+                .uri(path)
+                .body(Body::empty())
+                .unwrap();
+            async move { app.oneshot(req).await.unwrap() }
+        };
+
+        // No pressure: everything is served, heavy reads side by side.
+        assert_eq!(call("POST", "/api/v1/push").await.status(), StatusCode::OK);
+        let (a, b) = tokio::join!(
+            call("GET", "/api/v1/messages"),
+            call("GET", "/api/v1/messages")
+        );
+        assert_eq!((a.status(), b.status()), (StatusCode::OK, StatusCode::OK));
+        assert_eq!(
+            most.swap(0, Ordering::SeqCst),
+            2,
+            "side by side below the soft level"
+        );
+
+        // The soft level: writes go on; heavy reads are SERVED, one at a time.
+        level.store(LEVEL_SOFT, Ordering::SeqCst);
+        assert_eq!(call("POST", "/api/v1/push").await.status(), StatusCode::OK);
+        let (a, b, c) = tokio::join!(
+            call("GET", "/api/v1/messages"),
+            call("GET", "/api/v1/messages"),
+            call("GET", "/api/v1/messages")
+        );
+        for resp in [&a, &b, &c] {
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "a heavy read at the soft level is served"
+            );
+        }
+        assert_eq!(
+            most.swap(0, Ordering::SeqCst),
+            1,
+            "one at a time from the soft level"
+        );
+
+        // The hard level: a write that grows the state is 429 with Retry-After;
+        // an ack is served; a heavy read still gets its turn.
+        level.store(LEVEL_HARD, Ordering::SeqCst);
+        let refused = call("POST", "/api/v1/push").await;
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        let after = refused
+            .headers()
+            .get(axum::http::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok())
+            .expect("Retry-After");
+        assert!((1..=5).contains(&after), "{after}");
+        let body = axum::body::to_bytes(refused.into_body(), 4096)
+            .await
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&body).contains("\"code\":\"overloaded\""),
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(call("POST", "/api/v1/ack").await.status(), StatusCode::OK);
+        assert_eq!(
+            call("GET", "/api/v1/messages").await.status(),
+            StatusCode::OK
+        );
+
+        // A heavy read that cannot get its turn within the wait is 429, not
+        // held: the turn is taken for longer than HEAVY_READ_WAIT here.
+        let turn = crate::memguard::pressure_reads()
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
+        let t = std::time::Instant::now();
+        let late = call("GET", "/api/v1/messages").await;
+        assert_eq!(late.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(t.elapsed() >= crate::memguard::HEAVY_READ_WAIT);
+        drop(turn);
+        assert_eq!(
+            call("GET", "/api/v1/messages").await.status(),
+            StatusCode::OK
+        );
+    }
+
+    /// Every HTTP pop shape (queue, pinned partition, namespace discovery;
+    /// with and without a consumer group), through the real handlers over a
+    /// real `RaftFacade` whose memory level is the test's (the write gate's
+    /// probe, as the write-gate tests set it). At the hard level a pop that
+    /// asks to wait does not: nothing found is a 429 with `Retry-After`, at
+    /// once; messages are answered as always. A pop that did not ask to wait,
+    /// and every pop below the hard level, is served as before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn at_the_hard_level_a_waiting_pop_answers_at_once() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        use std::time::{Duration, Instant};
+
+        use crate::memguard::{LEVEL_HARD, LEVEL_SOFT};
+        use crate::rsm::facade::{ApiReq, Deadline, PushReq, ReqCtx};
+
+        let cfg = raft_config();
+        let dir = std::env::temp_dir().join(format!(
+            "queen-raft-pop-hard-{}-{}",
+            std::process::id(),
+            crate::util::uuidv7_bytes()[15]
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::env::set_var("QUEEN_RAFT_MAP_BYTES", (256usize << 20).to_string());
+        let facade = crate::rsm::facade::real::RaftFacade::open_with(
+            &crate::rsm::facade::RsmBuildCtx {
+                data_dir: dir.display().to_string(),
+                notifier: crate::notify::Notifier::new(false),
+                disk_high_pct: 100.0,
+                disk_low_pct: 100.0,
+            },
+            crate::rsm::batcher::BatcherConfig::from_env(),
+        )
+        .expect("open facade");
+        let level = Arc::new(AtomicU8::new(LEVEL_HARD));
+        let l = level.clone();
+        facade
+            .write_gate_for_test()
+            .set_memory_probe(Arc::new(move || l.load(Ordering::SeqCst)));
+        let rsm: Arc<dyn crate::rsm::facade::Rsm> = Arc::new(facade);
+        let st = super::build_raft_state_with(&cfg, Some(rsm.clone())).expect("raft state");
+        let ctx = || {
+            ReqCtx::new(
+                crate::config::DEFAULT_TENANT,
+                Deadline::after(Duration::from_secs(20)),
+            )
+        };
+
+        // Two queues: "full" (one message, namespace "fullns") and "empty"
+        // (none, namespace "emptyns"), each with its partition "p1". Written
+        // at the OK level: the hard level refuses new data.
+        level.store(crate::memguard::LEVEL_OK, Ordering::SeqCst);
+        for (q, ns) in [("full", "fullns"), ("empty", "emptyns")] {
+            let body = format!(r#"{{"queue":"{q}","namespace":"{ns}"}}"#).into_bytes();
+            let out = rsm
+                .api(
+                    ctx(),
+                    ApiReq {
+                        method: "POST".into(),
+                        path: "/api/v1/configure".into(),
+                        query: None,
+                        body,
+                    },
+                )
+                .await
+                .expect("configure");
+            assert_eq!(out.status, 200, "{}", out.body);
+        }
+        let push = |q: &str, txn: &str| {
+            PushReq {
+            raw: format!(
+                r#"{{"items":[{{"queue":"{q}","partition":"p1","payload":{{"n":1}},"transactionId":"{txn}"}}]}}"#
+            )
+            .into_bytes(),
+        }
+        };
+        for (q, txn) in [("full", "m1"), ("empty", "e1")] {
+            let out = rsm.push(ctx(), push(q, txn)).await.expect("push");
+            assert!(out.body.contains("queued"), "push {q}: {}", out.body);
+        }
+        // "empty" is drained in queue mode and for group "g" (from the
+        // start), so every later pop of it finds nothing. A new leader serves
+        // pops after its first pause: until then they answer empty.
+        for group in [None, Some("g")] {
+            let end = Instant::now() + Duration::from_secs(10);
+            loop {
+                let (s, _, text) = pop_queue(&st, "empty", params(group, false, 2_000)).await;
+                if s == StatusCode::OK {
+                    assert!(text.contains("\"e1\""), "{text}");
+                    break;
+                }
+                assert!(
+                    Instant::now() < end,
+                    "draining empty ({group:?}): {s} {text}"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+
+        // ---- the hard level -------------------------------------------------
+        level.store(LEVEL_HARD, Ordering::SeqCst);
+        let counted = crate::metrics::pops_not_parked_memory();
+        let shapes: [(&str, Option<&str>); 2] = [("queue mode", None), ("group", Some("g"))];
+        for (what, group) in shapes {
+            let t = Instant::now();
+            let (s, head, text) = pop_queue(&st, "empty", params(group, true, 10_000)).await;
+            assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "queue, {what}: {text}");
+            assert!(text.contains("\"overloaded\""), "{text}");
+            assert!(head.is_some(), "queue, {what}: a 429 carries Retry-After");
+            assert!(
+                t.elapsed() < Duration::from_secs(3),
+                "queue, {what}: waited"
+            );
+
+            let t = Instant::now();
+            let (s, head, text) =
+                pop_partition(&st, "empty", "p1", params(group, true, 10_000)).await;
+            assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "pinned, {what}: {text}");
+            assert!(head.is_some(), "pinned, {what}: Retry-After");
+            assert!(
+                t.elapsed() < Duration::from_secs(3),
+                "pinned, {what}: waited"
+            );
+
+            let t = Instant::now();
+            let (s, head, text) = pop_discover(&st, "emptyns", group, true, 10_000).await;
+            assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "discover, {what}: {text}");
+            assert!(head.is_some(), "discover, {what}: Retry-After");
+            assert!(
+                t.elapsed() < Duration::from_secs(3),
+                "discover, {what}: waited"
+            );
+        }
+        assert!(
+            crate::metrics::pops_not_parked_memory() >= counted + 6,
+            "every pop that skipped its wait is counted"
+        );
+        // A pop that did not ask to wait: as before, an empty answer.
+        let (s, _, text) = pop_queue(&st, "empty", params(Some("g"), false, 2_000)).await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "no wait asked: {text}");
+        // Messages found: answered as always, every shape (a group of its own
+        // each, from the start).
+        let (s, _, text) = pop_queue(&st, "full", params(Some("h1"), true, 10_000)).await;
+        assert_eq!(s, StatusCode::OK, "queue: {text}");
+        assert!(text.contains("\"m1\""), "{text}");
+        let (s, _, text) = pop_partition(&st, "full", "p1", params(Some("h2"), true, 10_000)).await;
+        assert_eq!(s, StatusCode::OK, "pinned: {text}");
+        assert!(text.contains("\"m1\""), "{text}");
+        let (s, _, text) = pop_discover(&st, "fullns", Some("h3"), true, 10_000).await;
+        assert_eq!(s, StatusCode::OK, "discover: {text}");
+        assert!(text.contains("\"m1\""), "{text}");
+        let (s, _, text) = pop_queue(&st, "full", params(None, true, 10_000)).await;
+        assert_eq!(s, StatusCode::OK, "queue mode: {text}");
+        assert!(text.contains("\"m1\""), "{text}");
+
+        // ---- the soft level: a waiting pop waits, then answers empty --------
+        level.store(LEVEL_SOFT, Ordering::SeqCst);
+        let t = Instant::now();
+        let (s, _, text) = pop_queue(&st, "empty", params(Some("g"), true, 600)).await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "soft level: {text}");
+        assert!(
+            t.elapsed() >= Duration::from_millis(400),
+            "soft level: the pop waits ({:?})",
+            t.elapsed()
+        );
+        let t = Instant::now();
+        let (s, _, text) = pop_partition(&st, "empty", "p1", params(None, true, 600)).await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "soft level, pinned: {text}");
+        assert!(t.elapsed() >= Duration::from_millis(400), "soft, pinned");
+        // A discovery pop never long-polls (`pop_run`): empty at once, as
+        // before.
+        let (s, _, text) = pop_discover(&st, "emptyns", Some("g"), true, 600).await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "soft level, discover: {text}");
+
+        drop((st, rsm));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `PopParams` of a pop: its group (from the start), whether it waits,
+    /// and for how long.
+    fn params(group: Option<&str>, wait: bool, timeout_ms: u64) -> serde_json::Value {
+        let mut p = serde_json::json!({"wait": wait, "timeout": timeout_ms, "batch": 10});
+        if let Some(g) = group {
+            p["consumerGroup"] = g.into();
+            p["subscriptionMode"] = "all".into();
+        }
+        p
+    }
+
+    /// (status, Retry-After, body) of a response.
+    async fn answer(resp: axum::response::Response) -> (StatusCode, Option<String>, String) {
+        let retry = resp
+            .headers()
+            .get(axum::http::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let (s, text) = body_of(resp).await;
+        (s, retry, text)
+    }
+
+    async fn pop_queue(
+        st: &Arc<AppState>,
+        queue: &str,
+        p: serde_json::Value,
+    ) -> (StatusCode, Option<String>, String) {
+        let p: super::super::PopParams = serde_json::from_value(p).expect("PopParams");
+        answer(
+            super::super::handle_pop(
+                State(st.clone()),
+                Extension(Tenant::default_tenant()),
+                None,
+                Path(queue.to_string()),
+                Query(p),
+            )
+            .await,
+        )
+        .await
+    }
+
+    async fn pop_partition(
+        st: &Arc<AppState>,
+        queue: &str,
+        partition: &str,
+        p: serde_json::Value,
+    ) -> (StatusCode, Option<String>, String) {
+        let p: super::super::PopParams = serde_json::from_value(p).expect("PopParams");
+        answer(
+            super::super::handle_pop_partition(
+                State(st.clone()),
+                Extension(Tenant::default_tenant()),
+                None,
+                Path((queue.to_string(), partition.to_string())),
+                Query(p),
+            )
+            .await,
+        )
+        .await
+    }
+
+    async fn pop_discover(
+        st: &Arc<AppState>,
+        namespace: &str,
+        group: Option<&str>,
+        wait: bool,
+        timeout_ms: u64,
+    ) -> (StatusCode, Option<String>, String) {
+        let mut p = params(group, wait, timeout_ms);
+        p["namespace"] = namespace.into();
+        let p: super::super::PopDiscoverParams = serde_json::from_value(p).expect("params");
+        answer(
+            super::super::handle_pop_discover(
+                State(st.clone()),
+                Extension(Tenant::default_tenant()),
+                None,
+                Query(p),
+            )
+            .await,
+        )
+        .await
     }
 }

@@ -15,7 +15,7 @@ description: "Every Prometheus metric family the broker exposes, with its type a
       - server/src/rsm/facade/real/phase2/link.rs
 */}
 
-`GET /metrics/prometheus` exposes **156 families**. Every one describes the node that answered: `queen_process_*` counts what this node did since it started, and the `queen_raft_*` families describe its replicated log, its store and its pipeline. Scrape every node. The pipeline timing, admission and forwarding families are skipped when `QUEEN_RAFT_METRICS` is `0`, `false`, `off` or `no`; it is on by default. The per-queue families are written only for queues that have something to report. 27 families are declared but not written by this release; their Help says so.
+`GET /metrics/prometheus` exposes **179 families**. Every one describes the node that answered: `queen_process_*` counts what this node did since it started, and the `queen_raft_*` families describe its replicated log, its store and its pipeline. Scrape every node. The pipeline timing, admission and forwarding families are skipped when `QUEEN_RAFT_METRICS` is `0`, `false`, `off` or `no`; it is on by default. The per-queue families are written only for queues that have something to report. 27 families are declared but not written by this release; their Help says so.
 
 ### Process (this broker instance)
 
@@ -147,6 +147,7 @@ description: "Every Prometheus metric family the broker exposes, with its type a
 | `queen_dlq_bodies_not_kept_total` | counter | Dead letters this node filed without their body, the dead letters holding QUEEN_DLQ_MAX_BYTES_TOTAL (only a leader files any) |
 | `queen_dlq_bytes` | gauge | Bytes the dead letters hold in this node's memory (every node holds them all) |
 | `queen_dlq_depth_by_queue` | gauge | Dead letters per queue (exported by the raft leader only) |
+| `queen_dlq_not_filed_total` | counter | Dead letters this node did NOT file (the ack succeeded, the message stays in its queue until retention): total = not even the bare row fitted QUEEN_DLQ_MAX_BYTES_TOTAL, queue = the queue held twice QUEEN_DLQ_MAX_ROWS_PER_QUEUE, memory = the node was at the memory guard's hard level, where nothing new is kept (only a leader files any) |
 | `queen_queue_conflated_per_minute` | gauge | Messages conflated away per queue in the last metrics bucket (METRICS_FLUSH_MS) |
 | `queen_queue_partitions` | gauge | Partitions of a queue, as the queue list counts them, at the last metrics bucket (exported by the raft leader only) |
 | `queen_queue_pop_lag_milliseconds` | gauge | Per-queue pop lag (delivery time minus creation time) over the last metrics bucket (METRICS_FLUSH_MS), on this process |
@@ -159,8 +160,10 @@ description: "Every Prometheus metric family the broker exposes, with its type a
 | `queen_batch_rtt_milliseconds` | gauge | Fusion batch round-trip latency. Nothing in this release writes it, so it reads 0. |
 | `queen_batches_fired_total` | counter | Fusion batches flushed. Nothing in this release writes it, so it reads 0. |
 | `queen_fusion_items_per_batch` | gauge | Mean items per fusion batch. Nothing in this release writes it, so it reads 0. |
+| `queen_pop_answers_total` | counter | Pop answers by how they went out: one buffer (one_piece), in pieces (streamed), refused 429 for the answers budget with their claims handed back (refused), cut after their head with their claims handed back (cut), autoAck sent without room in the budget (auto_ack_over_budget) |
 | `queen_pop_fill_wait_microseconds_total` | counter | Total time pops spent fattening an under-full batch. Nothing in this release writes it, so it reads 0. |
 | `queen_pop_fill_wait_total` | counter | Pops that held an under-full batch back (minPopWaitTime). Nothing in this release writes it, so it reads 0. |
+| `queen_pop_pieces_total` | counter | Pieces of streamed pop answers sent (QUEEN_POP_PIECE_BYTES each at most) |
 | `queen_pop_targeted_total` | counter | Hinted targeted single-partition pops issued. Nothing in this release writes it, so it reads 0. |
 | `queen_pop_wildcard_total` | counter | Wildcard candidate-scan pops issued. Nothing in this release writes it, so it reads 0. |
 
@@ -213,7 +216,10 @@ description: "Every Prometheus metric family the broker exposes, with its type a
 | `queen_connections_max` | gauge | Connections the listener serves at once (QUEEN_MAX_CONNECTIONS on PORT, the proxy's cap on its port) |
 | `queen_connections_refused_total` | counter | Connections closed at accept because the listener's cap was reached |
 | `queen_consume_cold_claims_total` | counter | Claims of messages whose index row had left the store: their frames were read from the queue log, with no consume lock held |
+| `queen_consume_cold_entries` | gauge | Partitions with work the consume engine queued by id only, their part not built until a pop reaches them |
 | `queen_consume_engine` | gauge | What the consumption engine holds in memory (only the leader holds any): groups, (group, partition) parts, partitions |
+| `queen_consume_loads` | gauge | Consumer group loads (a group's first wildcard pop on a leader) running, and waiting their turn (QUEEN_CONSUME_LOADS_MAX) |
+| `queen_consume_loads_refused_total` | counter | Group loads stopped short of memory (kind=loads) and the pops they held, refused 429 overloaded (kind=pops) |
 | `queen_consume_parts_total` | counter | Parts the engine loaded (first contacts and loads back) and unloaded (idle) |
 | `queen_consumer_group_lag_complete` | gauge | 1 when the last metrics bucket (METRICS_FLUSH_MS) read every consumer group's cursors; 0 when QUEEN_METRICS_GROUP_LAG_MAX_CURSORS stopped the read and the per-queue and per-group families are left out (exported by the raft leader only) |
 | `queen_consumer_group_lag_cursors` | gauge | Cursors (one per consumer group and partition) read for the per-group families at the last metrics bucket (exported by the raft leader only) |
@@ -221,9 +227,26 @@ description: "Every Prometheus metric family the broker exposes, with its type a
 | `queen_consumer_group_lag_seconds` | gauge | Age of the oldest message a consumer group has not consumed on a queue, 0 when it is caught up, at the last metrics bucket (exported by the raft leader only) |
 | `queen_consumer_group_partitions` | gauge | Partitions of a queue where a consumer group has a cursor (its members in GET /api/v1/consumer-groups), at the last metrics bucket (exported by the raft leader only) |
 | `queen_consumer_group_partitions_behind` | gauge | Partitions of a queue where a consumer group has messages left to consume, at the last metrics bucket (exported by the raft leader only) |
+| `queen_dedup_front_bytes` | gauge | Bytes the leader's dedup front holds (kind=used), and its cap QUEEN_RAFT_DEDUP_FRONT_MB (kind=cap) |
+| `queen_dedup_front_partitions` | gauge | Partitions the dedup front tracks (state=tracked), and of those the ones scanning their whole dedup window for every message (state=fallback) |
+| `queen_dedup_front_partitions_total` | counter | Partitions the dedup front forgot while quiet (kind=forgotten), evicted at its cap (kind=evicted), or sent to whole-window scans by its cap (kind=fallback) |
+| `queen_drain_body_budget` | gauge | Bodies of acks, renewals, deletes and read asks over QUEEN_BODY_FREE_KB being read and handled at once (QUEEN_DRAIN_BODY_BUDGET_MB): cap_bytes, held_bytes, waiting, refused_total (429 after the 5 s hold) |
 | `queen_holder_floor_age_seconds` | gauge | Per source queue, how old the oldest message its reading queues, filtered groups and link targets keep unconsumed is: how far back they hold its completed retention |
+| `queen_http_body_stall_cuts_total` | counter | Requests ended 408 and their connection closed because their body received no byte for QUEEN_HTTP_BODY_STALL_MS (off unless that is set) |
+| `queen_http_write_stall_cuts_total` | counter | Client connections closed because they took none of their answer for QUEEN_HTTP_WRITE_STALL_MS |
+| `queen_kafka_fetch_no_room_total` | counter | Kafka fetches that waited for room in the answers budget (kind=waited), and those that found none within their own max_wait_ms (100 ms to 30 s) and were answered empty with throttle_time_ms set to that wait (kind=answered_empty) |
 | `queen_locks_op_duration_milliseconds` | gauge | Lock operation latency |
 | `queen_locks_ops_total` | counter | Lock operations by kind and outcome (rejected = held by another, or a token that is no longer the row's) |
+| `queen_memory_budget_bytes` | gauge | A byte budget shared by everything that holds memory of one kind: its size (cap), what it may hand out now (room: the size, or less while free memory is short, QUEEN_ANSWER_BUDGET_FREE_PCT) and what is held now (answers: pops, fetch, feed, pages being built or sent) |
+| `queen_memory_budget_total` | counter | Holders that got room in a byte budget after waiting, and holders refused because it stayed full |
+| `queen_memory_budget_waiting` | gauge | Holders waiting for room in a byte budget |
+| `queen_memory_plan_bytes` | gauge | The memory plan: the limit it divides (cgroup limit, QUEEN_MEMORY_LIMIT_BYTES or the machine's RAM) |
+| `queen_memory_plan_fits` | gauge | 1 when what this node still accepts at the memory guard's hard level (answers being sent, connections, Kafka request frames) fits in the memory above that level, 0 when it does not: accepted work can then take the node past its limit (the boot log line "memory plan" has the sizes) |
 | `queen_network_bytes_total` | counter | Bytes received and sent on this node's network interfaces since they came up (in a container its own; loopback, bridges, veth pairs and tunnels left out) |
+| `queen_pops_not_parked_total` | counter | Pops that asked to wait and were served without waiting: memory = the node that received them was at the memory guard's hard level (found nothing: 429 with Retry-After) |
 | `queen_route_links_total` | counter | Links this node's planner appended to reading queues and filtered groups |
 | `queen_route_unrouted_total` | counter | Messages a reader's where took but whose partitionBy field was missing, so not routed |
+| `queen_write_gate_disk` | gauge | The disk gate's last measurement: full (1 while new data is refused), used_permille of the data directory's file system, map_permille of the fullest LMDB map |
+| `queen_write_gate_disk_checks_total` | counter | Times the disk gate measured the disk (at most every QUEEN_RAFT_DISK_CHECK_MS) |
+| `queen_write_gate_quorum` | gauge | The leader's view of its voters' storage health (QUEEN_RAFT_MEMBER_HEALTH_MS): voters, healthy (able to take new data: disk under QUEEN_RAFT_DISK_CRITICAL_PCT, memory under the hard level; a silent voter counts as able) and verdict (0 ok, 1 refused for disk, 2 refused for memory); all 0 off a leader |
+| `queen_write_gate_refused_total` | counter | Commands that add data refused by the write gate before anything of them ran: cause memory (the hard level, 429), disk (the disk gate, 507) or quorum (fewer than a quorum of voters can take new data, 507 or 429); origin local (this node's clients and in-process callers) or forwarded (a follower's command, on the leader) |

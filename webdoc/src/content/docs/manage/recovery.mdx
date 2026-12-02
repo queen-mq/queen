@@ -27,6 +27,8 @@ sourceOfTruth:
   - server/src/main.rs
   - test/recovery/README.md
   - test/recovery/FINDINGS.md
+  - server/src/rsm/fatal.rs
+  - server/src/rsm/facade/gate.rs
 digest: >-
   Queen recovery: `/health` answering 200 does not prove a cluster can commit,
   because it says that the leader heard from a majority in the last five seconds and writes nothing;
@@ -112,6 +114,26 @@ digest: >-
 # read, for the console's State page): handlers/raft.rs routes it beside POST on the same path;
 # facade/mod.rs adds its trait method and request; facade/real.rs serves it as one linearizable walk
 # of the tenant's timers, at most 200,000. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-02 (2.12, ca8be1450: a node at its memory or disk limit refuses and
+# waits, it does not die): handlers/raft.rs answers the memory guard's refusals 429 overloaded, lets
+# large reads go one at a time, serves a pop at the hard level without its wait, and adds the body
+# and write-stall layers; main.rs sizes QUEEN_MAX_CONNECTIONS by the memory, raises the open-file
+# limit, waits at start for QUEEN_BOOT_MIN_FREE_MB and logs the memory plan; apply.rs ends the
+# process (exit 75) on a write the operating system refused (fatal.rs), and keeps a deterministic
+# refusal stopped as before; facade/mod.rs refuses a name too long for the store 413 before the
+# reads a push, a transaction or an ack makes (it answered 500), and adds the held-answer types;
+# facade/real.rs checks the write gate in submit and push_resolve, holds large answers in the
+# answers budget, and deletes a queue in steps; replicator/local.rs exits 75 on a refused fsync;
+# raft/log_store.rs sizes its cache by the memory (QUEEN_RAFT_LOG_CACHE_MB) and exits 75 on a
+# refused write; raft/mod.rs carries each voter's storage health on the raft state call (a field a
+# 2.11 node ignores). This page: exit 75 after a STORAGE ERROR line, the wait at start for free
+# space, and the leader's 507 when fewer than a majority can take new data.
+# sourceOfTruth re-read 2026-12-02 (the health score, 4821beb81): main.rs declares the health_score
+# module; facade/real.rs starts the health score's sampler beside the dashboard collector. Nothing
+# this page states changes.
+# sourceOfTruth re-read 2026-12-02 (the health score for tenants, ad161b327): handlers/raft.rs hands
+# the health score view=tenant when the proxy marked the caller (health_view_query). Nothing this
+# page states changes.
 ---
 
 Most failures need nothing from you. A node that crashes catches up from the leader when it starts again. A leader that gets SIGTERM hands its job to a peer before it stops. A node that was away too long gets a snapshot from the leader, exits with code 75, and loads it when it starts again. This section is for the rest: a lost disk, a lost majority, a full disk, a bad day.
@@ -159,10 +181,11 @@ Each of these comes from a test where breaking it made things worse.
 | What you see | What to do |
 | --- | --- |
 | A node restarted, and is healthy again | Nothing |
-| A node exited once with code 75 | Nothing: it loaded a snapshot |
+| A node exited once with code 75 after `the process exits to load a received snapshot` | Nothing: it loaded a snapshot |
+| A node exited with code 75 after a `STORAGE ERROR` line | Do what the line says: grow its disk, or raise its open-file limit |
 | A node will not start: a `FATAL` line names a damaged file, or it exits with code 139 and no line | Replace the node |
 | A node answers, but its `applied` stays at 0 or far behind | Replace the node, starting with its removal |
-| Writes to one node answer `507`, or it is `stopped` with no space left | Grow its disk |
+| Writes to one node answer `507`, or it logs `No space left on device`, or it waits at start because its disk is too full | Grow its disk |
 | A node logs `refused this node's QUEEN_RAFT_TOKEN` | Give it the same token, restart it |
 | A majority of the nodes is down, their disks intact | Bring them back |
 | A majority of the disks is gone for good | Force a recovery on the survivor |
@@ -202,7 +225,9 @@ Two nodes of three are gone for a while: a lost machine, a zone outage, an image
 
 ## A disk is full
 
-At 85% a node refuses its own clients' writes, but entries accepted by the other nodes keep arriving. At 100% it logs `No space left on device` and stops; the other nodes keep serving. Grow its volume and restart it: it catches up on its own. Then grow the other volumes too, because they hold the same data, and turn on retention for the biggest queues.
+At 85% a node refuses its own clients' writes, but entries accepted by the other nodes keep arriving. At 100% it logs `No space left on device` in a `STORAGE ERROR` line and exits with code 75, and the other nodes keep serving. Started again by its supervisor (Docker's restart policy, Kubernetes), it waits until its disk has 256 MiB free (`QUEEN_BOOT_MIN_FREE_MB`) before it opens its store, and says so in its log. Grow its volume: the node starts by itself, replays its log and catches up. Then grow the other volumes too, because they hold the same data, and turn on retention for the biggest queues.
+
+The leader also asks every voter each second how full its disk is. When fewer than a majority are under 95% (`QUEEN_RAFT_DISK_CRITICAL_PCT`), it refuses new data with 507 at once, from every node's clients, instead of waiting for a commit that cannot come. Acks and deletes still work, and they are what frees the space.
 
 ## A majority of the disks is gone for good
 

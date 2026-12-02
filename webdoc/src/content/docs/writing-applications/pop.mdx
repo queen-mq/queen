@@ -130,6 +130,22 @@ verifiedBy:
 # read, for the console's State page): handlers/raft.rs routes it beside POST on the same path;
 # facade/real.rs serves it as one linearizable walk of the tenant's timers, at most 200,000. Nothing
 # this page states changes.
+# sourceOfTruth re-read 2026-12-02 (2.12, ca8be1450: a node at its memory or disk limit refuses and
+# waits, it does not die): handlers/raft.rs answers the memory guard's refusals 429 overloaded, lets
+# large reads go one at a time, serves a pop at the hard level without its wait, and adds the body
+# and write-stall layers; consume/ack.rs files a dead letter whole, without its body or not at all
+# (dlq_budget.rs); consume/pop.rs builds a cold entry's part when a pop reaches it, and answers 429
+# for a group whose load does not fit; consume/state.rs keeps those cold entries in a group's ready
+# list, in order; facade/real.rs checks the write gate in submit and push_resolve, holds large
+# answers in the answers budget, and deletes a queue in steps. This page: a pop at the hard memory
+# level does not wait.
+# sourceOfTruth re-read 2026-12-02 (the health score, 4821beb81): facade/real.rs starts the health
+# score's sampler beside the dashboard collector; phase2/admin.rs gives each node's block of GET
+# /api/v1/raft/members a health object (the answer is otherwise the same). Nothing this page states
+# changes.
+# sourceOfTruth re-read 2026-12-02 (the health score for tenants, ad161b327): config.rs names that
+# mark (TENANT_VIEW_HEADER); handlers/raft.rs hands the health score view=tenant when the proxy
+# marked the caller (health_view_query). Nothing this page states changes.
 ---
 
 There are two ways to read. `consume()` is a loop: it takes messages, calls your handler, acks them when the handler returns, and goes on. `pop()` is one call: it hands you the messages and leaves the ack to you.
@@ -223,7 +239,7 @@ A pop with `.commitOnDelivery()` moves the group's cursor as the messages are ha
 
 - `concurrency(n)` runs `n` handlers at once, each on its own partitions.
 - `limit(n)` stops after `n` messages, and `idleMillis(ms)` stops after that long with nothing to do.
-- `wait(true)` (the default) waits for messages instead of returning empty, up to `timeoutMillis(ms)` (30 seconds by default, at most 60).
+- `wait(true)` (the default) waits for messages instead of returning empty, up to `timeoutMillis(ms)` (30 seconds by default, at most 60). A node past its memory guard's hard level does not keep pops waiting: one that finds nothing answers 429, and the loop polls again after `Retry-After`.
 - A `signal` stops the loop at once. Messages it had taken but not started go back with a `retry` ack, which spends no retry, so a deploy does not leave partitions waiting for their leases to run out.
 - When the broker cannot answer for a while (a 503 during a leader election, another 5xx, a 408 or 429, a timeout, a dropped connection), the loop waits and polls again, for as long as it takes: the broker's `Retry-After` (1 s), or 1 s doubling up to 30 s when there is none. Each failed pop logs a warning. A 4xx still stops the loop, and `consume()` rejects with the error.
 

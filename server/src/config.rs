@@ -19,6 +19,12 @@ pub const SYSTEM_TENANT: &str = "00000000-0000-0000-0000-00000000fffd";
 /// The trusted header the proxy injects. The broker never validates the tenant
 /// against anything (it is opaque; the trust is network — the cell boundary).
 pub const TENANT_HEADER: &str = "x-queen-tenant";
+/// Set by the proxy on a request whose caller is not the cell's operator: the
+/// health score (`GET /api/v1/status/health`) then leaves out every node's
+/// name, release and figures (`health_score.rs`, `View::Tenant`). Like the
+/// tenant header it is the proxy's word, unauthenticated by design, so the
+/// broker must not be reachable directly by tenants.
+pub const TENANT_VIEW_HEADER: &str = "x-queen-tenant-view";
 
 /// The embedded proxy's own tenant (`queen_proxy::store::schema::PROXY_TENANT`):
 /// its tenants, users, API keys, plans and usage live in this broker's KV under

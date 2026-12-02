@@ -93,7 +93,11 @@ use super::{
 /// facade's private plumbing (`submit`, the store handle).
 mod kv;
 mod phase2;
+#[cfg(test)]
+mod pop_pieces_tests;
 mod route;
+#[cfg(test)]
+mod state_sizes_tests;
 
 /// The single-node node id of raft1 / embedded (D2). Membership and identity
 /// are WP-4.3's; phase 1 is one voter.
@@ -369,12 +373,9 @@ pub struct RaftFacade {
     /// ([`RaftFacade::pop_gate_open`]).
     pop_floor: std::sync::atomic::AtomicU64,
     data_dir: PathBuf,
-    storage_full: std::sync::atomic::AtomicBool,
-    storage_pressure_enabled: bool,
-    storage_checked_at_us: std::sync::atomic::AtomicI64,
-    storage_check_interval_us: i64,
-    disk_high_pct: f64,
-    disk_low_pct: f64,
+    /// The disk gate and the memory check of new data ([`super::gate`]),
+    /// shared with the leader's handler of forwarded commands.
+    gate: Arc<super::gate::WriteGate>,
     /// What this node last heard of the leader's commit index (a follower:
     /// `/health`'s catch-up lag, [`RaftFacade::catch_up_lag_ms`]).
     leader_commit: Arc<LeaderCommit>,
@@ -383,6 +384,8 @@ pub struct RaftFacade {
     /// standby), and where that source is.
     link_follower: Option<Arc<crate::rsm::link::driver::Follower>>,
     link_source: Option<crate::rsm::link::driver::LinkConfig>,
+    /// The queue deletes running on this node (`phase2/delete.rs`).
+    deletes: Arc<phase2::delete::DeleteJobs>,
 }
 
 /// How many source entries a standby's follower may have handed to the
@@ -641,11 +644,6 @@ fn env_flag(name: &str, default_on: bool) -> bool {
         .unwrap_or(default_on)
 }
 
-fn filesystem_used_pct(path: &std::path::Path) -> Option<f64> {
-    let (total, available) = crate::syscollect::filesystem_usage(path)?;
-    (total > 0).then(|| total.saturating_sub(available) as f64 * 100.0 / total as f64)
-}
-
 impl RaftFacade {
     /// The committed cluster version on this node (§12.8, D20): the highest
     /// effect catalogue version the leader writes, a node sends in a forwarded
@@ -747,44 +745,10 @@ impl RaftFacade {
         self.encryption = encryption;
     }
 
-    fn storage_pressure(&self) -> bool {
-        use std::sync::atomic::Ordering;
-        if !self.storage_pressure_enabled {
-            return false;
-        }
-        let now = wall_micros();
-        let checked = self.storage_checked_at_us.load(Ordering::Acquire);
-        if now.saturating_sub(checked) < self.storage_check_interval_us {
-            return self.storage_full.load(Ordering::Relaxed);
-        }
-        // One caller refreshes the cached probe; concurrent submissions use
-        // the previous safe result instead of issuing a statvfs storm.
-        if self
-            .storage_checked_at_us
-            .compare_exchange(checked, now, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return self.storage_full.load(Ordering::Relaxed);
-        }
-        // The trace environment has a map of its own: the worse one gates.
-        let map_pct = self
-            .store
-            .map_usage()
-            .pct()
-            .max(self.traces.map_usage().pct());
-        let disk_pct = filesystem_used_pct(&self.data_dir).unwrap_or(0.0);
-        let was_full = self.storage_full.load(Ordering::Relaxed);
-        let full = if was_full {
-            map_pct >= crate::rsm::store::MAP_LOW_PCT || disk_pct >= self.disk_low_pct
-        } else {
-            map_pct >= crate::rsm::store::MAP_HIGH_PCT || disk_pct >= self.disk_high_pct
-        };
-        if full != was_full {
-            self.storage_full.store(full, Ordering::Relaxed);
-            tracing::warn!(target:"rsm", full, map_pct, disk_pct, "raft storage pressure changed");
-        }
-        crate::rsm::dashboard::set_storage_full(full);
-        full
+    /// This node's write gate, for a test that sets its probes.
+    #[cfg(test)]
+    pub(crate) fn write_gate_for_test(&self) -> &super::gate::WriteGate {
+        &self.gate
     }
 
     /// Open the whole RSM at `ctx.data_dir` (§11.1). Blocking boot I/O; called
@@ -1088,6 +1052,9 @@ impl RaftFacade {
             crate::rsm::traces::open(&traces_dir, crate::rsm::traces::TraceOpts::from_env())
                 .map_err(|e| format!("open the trace store at {}: {e}", traces_dir.display()))?;
         batcher_cfg.maintenance.traces_dir = Some(traces_dir);
+        // The health score's sampler (health_score.rs): this process's CPU
+        // and refusals over the last 15 minutes, one per process.
+        crate::health_score::spawn_sampler_once();
         // The node's dashboard rows (D17): one store and one collector per
         // process, whichever group opens first. Weak: the facade's shutdown
         // takes the replicator back by value.
@@ -1231,6 +1198,22 @@ impl RaftFacade {
             r.set_quiesce_hook(crate::rsm::batcher::quiesce_hook(quiesce_tx));
         }
         let admit = crate::rsm::admit::global();
+        let gate = Arc::new(super::gate::WriteGate::for_node(
+            super::gate::DiskCfg {
+                enabled: storage_pressure_enabled,
+                interval_us: std::env::var("QUEEN_RAFT_DISK_CHECK_MS")
+                    .ok()
+                    .and_then(|v| v.parse::<i64>().ok())
+                    .unwrap_or(100)
+                    .clamp(10, 60_000)
+                    .saturating_mul(1_000),
+                high_pct: ctx.disk_high_pct,
+                low_pct: ctx.disk_low_pct,
+            },
+            dir.clone(),
+            store.clone(),
+            traces.clone(),
+        ));
         // Clients served from every node: whichever node leads plans the
         // prepared commands its followers send it (every cluster node installs
         // the handler; a follower's batcher answers `Retry`).
@@ -1245,6 +1228,7 @@ impl RaftFacade {
                 engine.clone(),
                 &cmd_tx,
                 admit,
+                Some(gate.clone()),
                 applied,
             ));
         }
@@ -1278,6 +1262,9 @@ impl RaftFacade {
 
         let leader_commit = Arc::new(LeaderCommit::default());
         spawn_leader_commit_probe(&repl, leader_commit.clone());
+        // While this node leads: its voters' storage health, for the write
+        // gate's quorum verdict (2.12, `rsm/replicator/raft/health.rs`).
+        super::gate::spawn_member_health(&repl, gate.clone());
 
         tracing::info!(
             target: "rsm",
@@ -1313,20 +1300,11 @@ impl RaftFacade {
             offload,
             pop_floor: std::sync::atomic::AtomicU64::new(0),
             data_dir: dir,
-            storage_full: std::sync::atomic::AtomicBool::new(false),
-            storage_pressure_enabled,
-            storage_checked_at_us: std::sync::atomic::AtomicI64::new(0),
-            storage_check_interval_us: std::env::var("QUEEN_RAFT_DISK_CHECK_MS")
-                .ok()
-                .and_then(|v| v.parse::<i64>().ok())
-                .unwrap_or(100)
-                .clamp(10, 60_000)
-                .saturating_mul(1_000),
-            disk_high_pct: ctx.disk_high_pct,
-            disk_low_pct: ctx.disk_low_pct,
+            gate,
             leader_commit,
             link_follower,
             link_source: link.source,
+            deletes: Default::default(),
         })
     }
 
@@ -1353,22 +1331,20 @@ impl RaftFacade {
             engine,
             admit: _,
             data_dir: _,
-            storage_full: _,
-            storage_pressure_enabled: _,
-            storage_checked_at_us: _,
-            storage_check_interval_us: _,
-            disk_high_pct: _,
-            disk_low_pct: _,
+            gate: _,
             offload: _,
             pop_floor: _,
             leader_commit: _,
             link_follower,
             link_source: _,
+            deletes,
         } = self;
         // The source's follower first: it feeds the batcher's link channel.
         if let Some(f) = link_follower {
             f.stop();
         }
+        // The background deletes hold the batcher's channel and the store.
+        deletes.stop_all().await;
         drop(cmd_tx); // the batcher sees a closed channel, drains, and exits
         let _ = batcher_join.await; // its Arc<repl>/Arc<store> drop here
         drop(engine); // it holds the store too (its ticker's and the replicator's go with them)
@@ -1436,9 +1412,11 @@ impl RaftFacade {
     /// Submit one command and await its [`Reply`] under the context deadline
     /// (I15). A closed channel or an elapsed deadline is a retryable failure.
     async fn submit(&self, ctx: &ReqCtx, command: Command) -> Result<Reply, RsmError> {
-        if command.grows_storage() && self.storage_pressure() {
-            return Err(RsmError::StorageFull);
-        }
+        // The disk gate, and the memory guard's hard level for what did not
+        // come through the HTTP edge (Kafka, the connectors, the embedded
+        // API): the same check the leader makes of a forwarded command.
+        self.gate
+            .check(&self.engine, &command, super::gate::Origin::Local)?;
         // Held until the reply arrives (or the deadline passes): the command's
         // bytes count against the admission budget while it is in the pipeline.
         // A request the HTTP edge admitted already holds its permits.
@@ -1492,9 +1470,20 @@ impl RaftFacade {
         // One command of an ordered push ([`super::OrderedPush`]): planned
         // here or not at all, and never retried once proposed.
         let ordered = ctx.ordered_group.as_ref();
+        // A forward of this command was sent and its answer lost: the leader
+        // may have run it. A later refusal for lack of room (the leader's
+        // memory, disk or admission budget, refused BEFORE its request-id
+        // lookup could answer from the record) does not mean "not stored":
+        // kept trying until the deadline, then answered `outcome_unknown`.
+        let mut lost = false;
+        let mut refused_after_lost = false;
         loop {
             if ctx.deadline.expired() {
-                return Err(RsmError::Timeout);
+                return Err(if refused_after_lost {
+                    RsmError::InDoubt
+                } else {
+                    RsmError::Timeout
+                });
             }
             if matches!(self.repl.role(), Role::Leader { .. }) {
                 match self.submit_here(ctx, command.clone()).await? {
@@ -1548,7 +1537,12 @@ impl RaftFacade {
                         .forward_command(b, ctx.deadline.remaining(), drain)
                         .await
                 };
+                #[cfg(test)]
+                let forwarded = super::remote::fwd_faults::apply(&command.request_id(), forwarded);
+                let refused_now = lost && Self::refused_for_room(&forwarded);
+                refused_after_lost |= refused_now;
                 match forwarded {
+                    _ if refused_now => {}
                     Ok(answer) => match super::remote::decode_reply(&answer)? {
                         (Reply::Retry { .. }, _) => {}
                         (Reply::Refused(r), _) if Self::retries_refusal(&r) => {}
@@ -1610,6 +1604,7 @@ impl RaftFacade {
                         return Err(RsmError::InDoubt);
                     }
                     Err(RemoteError::Lost(_)) => {
+                        lost = true;
                         crate::rsm::dbgctr::inc(&crate::rsm::dbgctr::C.fwd_transport_retry, 1);
                     }
                 }
@@ -1629,6 +1624,21 @@ impl RaftFacade {
     /// that was a failed request the retry here absorbs.
     pub(crate) fn retries_refusal(r: &crate::rsm::planner::Refusal) -> bool {
         r.retryable && r.code == "unavailable"
+    }
+
+    /// Whether a forward's answer is the leader's refusal for lack of room
+    /// (memory, disk, its admission budget): after a lost answer for the same
+    /// command, not a definite "not stored" ([`RaftFacade::submit_offloaded`]).
+    pub(crate) fn refused_for_room(
+        forwarded: &Result<bytes::Bytes, crate::rsm::replicator::raft::RemoteError>,
+    ) -> bool {
+        matches!(
+            forwarded,
+            Ok(answer) if matches!(
+                super::remote::decode_reply(answer),
+                Err(RsmError::Overloaded { .. } | RsmError::StorageFull)
+            )
+        )
     }
 
     /// Whether a follower may answer `reply` to `command` as soon as it knows
@@ -1777,6 +1787,9 @@ impl RaftFacade {
         group: &str,
         flats: Vec<AckFlat>,
     ) -> Result<AckResolution, RsmError> {
+        // The group's cursor rows are read by name (`ack` with a route's or a
+        // body's group, a transaction's acks).
+        super::check_read_names(&ctx.tenant, "", Some(group))?;
         let (first, flats) = self.resolve_acks_once(ctx, group, flats).await?;
         let missed = matches!(&first, Ok((_, _, bad))
             if bad.iter().any(|(_, why)| why.starts_with(NO_PARTITION)));
@@ -1917,54 +1930,57 @@ impl RaftFacade {
 /// pop's deadline on its engine's clock anyway.
 use super::intake::POP_ANSWER_MARGIN;
 
+/// What a pop's answer echoes after `partitionsClaimed`.
+///
 /// PLAN_CONFLATION §3.1/§3.3, the answer half: `"conflation":true` on every
 /// answer whose EFFECTIVE policy is conflating, empty ones included, and
 /// `"conflationConflict":true` when the request named another value and the
 /// stored one won. Both keys go after `partitionsClaimed` and only when true, so
 /// every other answer keeps its bytes. The SDKs read a missing key on a pop that
 /// asked for conflation as a broker that cannot conflate, and stop the consumer.
-fn conflation_echo(out: &mut PopOut, on: bool, conflict: bool) {
-    out.conflation = on;
-    out.conflation_conflict = conflict;
-    if !(on || conflict) || !out.body.ends_with('}') {
-        return;
-    }
-    out.body.pop();
-    if on {
-        out.body.push_str(",\"conflation\":true");
-    }
-    if conflict {
-        out.body.push_str(",\"conflationConflict\":true");
-    }
-    out.body.push('}');
-}
-
-/// `"filtered":true` on every answer of a filtered group's pop, empty ones
-/// included ([`PopOut::filtered`]), after the other keys.
-fn filtered_echo(mut out: PopOut, filtered: bool) -> PopOut {
-    if !filtered || !out.body.ends_with('}') {
-        return out;
-    }
-    out.filtered = true;
-    out.body.pop();
-    if !out.body.ends_with('{') {
-        out.body.push(',');
-    }
-    out.body.push_str("\"filtered\":true}");
-    out
-}
-
-/// A pop's rendered answer, with the autopilot's choice echoed when it made
-/// one (`"autopilot":{"partitions":W,"batch":B}`).
-fn autopilot_echo(
-    out: Result<PopOut, RsmError>,
+/// Then the autopilot's choice (`"autopilot":{"partitions":W,"batch":B}`),
+/// then `"filtered":true` on every answer of a filtered group's pop
+/// ([`PopOut::filtered`]).
+///
+/// 2.12: all of it is known before the render, so the render writes it at
+/// the end of its last buffer: the last piece of a streamed answer carries
+/// it, in the same order and bytes as the 2.11 answer.
+#[derive(Clone, Copy, Debug, Default)]
+struct PopEcho {
+    conflation: bool,
+    conflict: bool,
     plan: Option<super::autopilot::Plan>,
-) -> Result<PopOut, RsmError> {
-    let mut out = out?;
-    if let Some(p) = plan {
-        super::autopilot::echo(&mut out.body, p);
+    filtered: bool,
+}
+
+impl PopEcho {
+    fn apply(&self, body: &mut String) {
+        if (self.conflation || self.conflict) && body.ends_with('}') {
+            body.pop();
+            if self.conflation {
+                body.push_str(",\"conflation\":true");
+            }
+            if self.conflict {
+                body.push_str(",\"conflationConflict\":true");
+            }
+            body.push('}');
+        }
+        if let Some(p) = self.plan {
+            super::autopilot::echo(body, p);
+        }
+        if self.filtered && body.ends_with('}') {
+            body.pop();
+            if !body.ends_with('{') {
+                body.push(',');
+            }
+            body.push_str("\"filtered\":true}");
+        }
     }
-    Ok(out)
+
+    /// `PopOut`'s (conflation, conflation_conflict, filtered).
+    fn flags(&self) -> (bool, bool, bool) {
+        (self.conflation, self.conflict, self.filtered)
+    }
 }
 
 /// Map a non-`Done` [`Reply`] to the typed facade error.
@@ -1975,7 +1991,7 @@ fn autopilot_echo(
 fn release_claims(repl: &Arc<NodeReplicator<HeedStore>>, command: &Command, reply: &Reply) {
     let (tenant, queue, group) = match command {
         Command::PopWildcard(c) | Command::PopPinned(c) | Command::PopDiscover(c) => {
-            (c.tenant.clone(), c.queue.clone(), c.group.clone())
+            (&c.tenant, &c.queue, &c.group)
         }
         _ => return,
     };
@@ -1986,19 +2002,40 @@ fn release_claims(repl: &Arc<NodeReplicator<HeedStore>>, command: &Command, repl
     else {
         return;
     };
-    let nacks: Vec<Command> = pop
-        .claims
+    release_claim_list(repl, None, tenant, queue, group, &pop.claims);
+}
+
+/// What a node that leads needs to hand claims back to its own engine
+/// ([`release_claim_list`]): a follower forwards the nacks to the leader.
+#[derive(Clone)]
+struct LocalRelease {
+    engine: Arc<crate::rsm::consume::Engine>,
+    cmd_tx: CommandTx,
+}
+
+/// [`release_claims`] for claims this node holds itself: a pop whose answer
+/// it rendered but could not deliver (2.12: no room in the answers budget,
+/// a client that stopped reading or went away mid-answer).
+fn release_claim_list(
+    repl: &Arc<NodeReplicator<HeedStore>>,
+    local: Option<LocalRelease>,
+    tenant: &str,
+    queue: &str,
+    group: &str,
+    claims: &[PopClaim],
+) {
+    let nacks: Vec<Command> = claims
         .iter()
         .filter(|c| c.lease_expires_at_us.is_some())
         .map(|c| {
             Command::Nack(crate::rsm::planner::NackCommand {
                 request_id: uuidv7_bytes(),
                 pid: c.pid,
-                tenant: tenant.clone(),
+                tenant: tenant.to_string(),
                 // A discovery pop spans queues: the pid names the partition
                 // either way.
-                queue: queue.clone(),
-                group: group.clone(),
+                queue: queue.to_string(),
+                group: group.to_string(),
                 worker: c.worker.clone(),
             })
         })
@@ -2015,6 +2052,21 @@ fn release_claims(repl: &Arc<NodeReplicator<HeedStore>>, command: &Command, repl
     tokio::spawn(async move {
         let budget = Duration::from_secs(5);
         for cmd in nacks {
+            // This node leads (a single node always): its own engine.
+            if let Some(l) = local.as_ref().filter(|_| {
+                matches!(repl.role(), crate::rsm::replicator::Role::Leader { .. })
+                    || matches!(&*repl, NodeReplicator::Local(_))
+            }) {
+                let _ = super::intake::submit_here(
+                    &l.engine,
+                    || Some(l.cmd_tx.clone()),
+                    cmd,
+                    std::time::Instant::now() + budget,
+                    None,
+                )
+                .await;
+                continue;
+            }
             if let Ok(b) = super::remote::encode_request(&cmd, budget, &[]) {
                 let _ = repl
                     .forward_command(bytes::Bytes::from(b), budget, true)
@@ -2041,6 +2093,11 @@ fn reply_error(reply: Reply) -> RsmError {
         // A standby's answer to every client write: named, so the client
         // reads why it is told to retry.
         Reply::Refused(r) if r.code == crate::rsm::link::STANDBY_CODE => RsmError::Standby,
+        // Short of memory for it (`Refusal::overloaded`): `429` and when to
+        // come back, not the `503 retry` of a leader change.
+        Reply::Refused(r) if r.is_overloaded() => RsmError::Overloaded {
+            retry_after_s: crate::memguard::retry_after_s(),
+        },
         Reply::Refused(r) => {
             if r.retryable {
                 RsmError::Retry { leader_hint: None }
@@ -3749,6 +3806,7 @@ impl RaftFacade {
         tenant: &str,
         queue: &str,
     ) -> Result<Option<crate::rsm::effect::QueueConfig>, RsmError> {
+        super::check_read_names(tenant, queue, None)?;
         let store = self.store.clone();
         let (tenant, queue) = (tenant.to_string(), queue.to_string());
         tokio::task::spawn_blocking(move || store.read(|r| r.queue(&tenant, &queue)))
@@ -3768,6 +3826,11 @@ impl RaftFacade {
         tenant: &str,
         queues: std::collections::BTreeSet<String>,
     ) -> Result<std::collections::BTreeSet<String>, RsmError> {
+        // Every push and transaction names its queues here first, whether or
+        // not this node encrypts: one answer for a name too long either way.
+        for queue in &queues {
+            super::check_read_names(tenant, queue, None)?;
+        }
         if queues.is_empty() || !self.encryption.is_enabled() {
             return Ok(std::collections::BTreeSet::new());
         }
@@ -4327,9 +4390,9 @@ impl RaftFacade {
                 ),
             });
         }
-        if self.storage_pressure() {
-            return Err(RsmError::StorageFull);
-        }
+        // Every push ends here, the Kafka produce included (it never reaches
+        // `submit`): the disk gate and the memory guard's hard level.
+        self.gate.check_push()?;
         let encrypted_queues = match known_encrypted {
             Some(known) => known,
             None => {
@@ -5060,6 +5123,7 @@ impl RaftFacade {
         wait: bool,
         wildcard_create: bool,
         options: PopOptions,
+        filtered: bool,
     ) -> Result<PopOut, RsmError> {
         let group = group_opt.unwrap_or_else(|| QUEUE_MODE_GROUP.to_string());
         // Queue mode always seeds `all`. Named groups carry the receiver's
@@ -5122,6 +5186,7 @@ impl RaftFacade {
                         Vec::new(),
                         options.conflate_requested,
                         last_plan,
+                        filtered,
                     )
                     .await;
             }
@@ -5247,6 +5312,7 @@ impl RaftFacade {
                         claims,
                         options.conflate_requested,
                         last_plan,
+                        filtered,
                     )
                     .await;
                 crate::rsm::dbgctr::inc(
@@ -5269,6 +5335,7 @@ impl RaftFacade {
                         Vec::new(),
                         options.conflate_requested,
                         last_plan,
+                        filtered,
                     )
                     .await;
             }
@@ -5290,6 +5357,7 @@ impl RaftFacade {
                         Vec::new(),
                         options.conflate_requested,
                         last_plan,
+                        filtered,
                     )
                     .await;
             }
@@ -5320,6 +5388,7 @@ impl RaftFacade {
                         Vec::new(),
                         options.conflate_requested,
                         last_plan,
+                        filtered,
                     )
                     .await;
             }
@@ -5327,8 +5396,8 @@ impl RaftFacade {
         }
     }
 
-    /// A pop's answer: the claims rendered (`render_claims`), then the
-    /// conflation echo and the autopilot's.
+    /// A pop's answer: the claims rendered (`render_claims`), with the
+    /// conflation echo, the autopilot's and the filtered one ([`PopEcho`]).
     #[allow(clippy::too_many_arguments)]
     async fn answer_pop(
         &self,
@@ -5340,16 +5409,20 @@ impl RaftFacade {
         claims: Vec<PopClaim>,
         requested: Option<bool>,
         plan: Option<super::autopilot::Plan>,
+        filtered: bool,
     ) -> Result<PopOut, RsmError> {
         let on = self
             .effective_conflation(ctx, queue, group, &claims, requested)
             .await;
         let conflict = group != QUEUE_MODE_GROUP && matches!(requested, Some(r) if r != on);
-        let mut out = self
-            .render_claims(ctx, queue, group, worker, auto_ack, claims)
-            .await?;
-        conflation_echo(&mut out, on, conflict);
-        autopilot_echo(Ok(out), plan)
+        let echo = PopEcho {
+            conflation: on,
+            conflict,
+            plan,
+            filtered,
+        };
+        self.render_claims(ctx, queue, group, worker, auto_ack, claims, echo)
+            .await
     }
 
     /// The group's EFFECTIVE conflation policy for this answer (§3.3). With claims
@@ -5390,6 +5463,14 @@ impl RaftFacade {
 
     /// Read every claim's payload off this node's files (§7.5) and render the
     /// pop wire body. The reads run on the blocking pool (I15).
+    ///
+    /// 2.12: the answer is paid from the answers budget as it grows
+    /// ([`super::pop_stream`]). For the HTTP route ([`ReqCtx::pop_pieces`]) an
+    /// answer larger than one piece comes back as soon as its first piece is
+    /// rendered, the rest streamed; the render goes on behind it. A pop that
+    /// finds no room for its first piece answers `429` and hands its claims
+    /// back, as does one whose requester is gone or whose stream is cut.
+    #[allow(clippy::too_many_arguments)]
     async fn render_claims(
         &self,
         ctx: &ReqCtx,
@@ -5398,11 +5479,13 @@ impl RaftFacade {
         worker: &str,
         auto_ack: bool,
         claims: Vec<PopClaim>,
+        echo: PopEcho,
     ) -> Result<PopOut, RsmError> {
         let store = self.store.clone();
         let reader = self.reader.clone();
         let qlog_reader = self.qlog_reader.clone();
         let encryption = self.encryption.clone();
+        let repl = self.repl.clone();
         let tenant = ctx.tenant.clone();
         let queue = queue.to_string();
         let group = group.to_string();
@@ -5412,8 +5495,42 @@ impl RaftFacade {
         // From catalogue version 8 a stored frame may be a link or carry
         // headers, which the stored-records answer does not hand out.
         let route_frames = self.cluster_allows(crate::rsm::effect::VERSION_8);
+        let budget = match &ctx.answers {
+            Some(b) => b.0.clone(),
+            None => crate::membudget::answers().clone(),
+        };
+        let (head_tx, head_rx) = if ctx.pop_pieces && !claims.is_empty() {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        let piece = match ctx.pop_piece_bytes {
+            0 => super::pop_stream::piece_bytes(),
+            n => n,
+        };
+        // A streamed answer may be cut after this call returned: the render
+        // thread hands the claims back itself then.
+        let local = LocalRelease {
+            engine: self.engine.clone(),
+            cmd_tx: self.cmd_tx.clone(),
+        };
 
-        let rendered = tokio::task::spawn_blocking(move || {
+        let job = tokio::task::spawn_blocking(move || {
+            let mut sink = match head_tx {
+                Some(tx) => super::pop_stream::Sink::pieces(
+                    budget,
+                    piece,
+                    auto_ack,
+                    deadline,
+                    POP_ANSWER_MARGIN,
+                    tx,
+                ),
+                None => {
+                    super::pop_stream::Sink::whole(budget, auto_ack, deadline, POP_ANSWER_MARGIN)
+                }
+            };
+            sink.flags = echo.flags();
             // PERF-1: pop payload read latency — the blocking segment render.
             // The clock read is gated on the knob (`stamp` is `None` when
             // metrics are off) so the ablation prices it, not just the record.
@@ -5432,18 +5549,30 @@ impl RaftFacade {
                 deadline,
                 frames,
                 route_frames,
+                &echo,
+                &mut sink,
             );
             if let Some(r0) = r0 {
                 crate::rsm::timing::metrics()
                     .pop_read
                     .record_dur(r0.elapsed());
             }
-            out
-        })
-        .await
-        .map_err(|e| RsmError::Internal(format!("pop render task: {e}")))?;
-
-        rendered.map_err(RsmError::Internal)
+            let (answer, hand_back) = sink.finish(out);
+            if hand_back {
+                release_claim_list(&repl, Some(local), &tenant, &queue, &group, &claims);
+            }
+            answer
+        });
+        match head_rx {
+            // The head comes on its own channel: the render may go on after it.
+            Some(rx) => rx
+                .await
+                .map_err(|_| RsmError::Internal("pop render task ended".into()))?,
+            None => job
+                .await
+                .map_err(|e| RsmError::Internal(format!("pop render task: {e}")))?
+                .unwrap_or_else(|| Err(RsmError::Internal("pop render: no answer".into()))),
+        }
     }
 }
 
@@ -5475,6 +5604,8 @@ fn render_pop_blocking(
     deadline: super::Deadline,
     frames: bool,
     route_frames: bool,
+    echo: &PopEcho,
+    sink: &mut super::pop_stream::Sink,
 ) -> Result<PopOut, String> {
     // Resolve every claimed pid's partition row + sealed files in one read txn.
     //
@@ -5521,6 +5652,8 @@ fn render_pop_blocking(
                 auto_ack,
                 claims,
                 &infos,
+                echo,
+                sink,
             )? {
                 return Ok(out);
             }
@@ -5539,6 +5672,8 @@ fn render_pop_blocking(
         claims,
         deadline,
         &infos,
+        echo,
+        sink,
     )
 }
 
@@ -5581,6 +5716,20 @@ fn render_part_infos(
         .map_err(|e| format!("pop render read: {e}"))
 }
 
+/// The bytes of one message's JSON besides its payload, ids and names (the
+/// keys, two uuids, the date, the numbers): what `Sink::reserve` adds to a
+/// message's own lengths.
+const MSG_JSON_OVERHEAD: usize = 320;
+
+/// Tests: the render of `(queue, offset)` and past it fails as a read error.
+#[cfg(test)]
+static FAIL_READ_AT: std::sync::Mutex<Option<(String, u64)>> = std::sync::Mutex::new(None);
+
+/// How much of a record of links the render rebuilds at once (2.12): about
+/// the bytes of a small piece, so the linked messages of one record are in
+/// memory a window at a time.
+const LINK_WINDOW_BYTES: usize = 1 << 20;
+
 /// Render the pop wire body from the resolved partition infos.
 #[allow(clippy::too_many_arguments)]
 fn render_pop_body(
@@ -5596,7 +5745,10 @@ fn render_pop_body(
     claims: &[PopClaim],
     deadline: super::Deadline,
     infos: &std::collections::HashMap<Pid, PartInfo>,
+    echo: &PopEcho,
+    sink: &mut super::pop_stream::Sink,
 ) -> Result<PopOut, String> {
+    use super::pop_stream::STOPPED;
     let lease_id = if auto_ack || claims.is_empty() {
         ""
     } else {
@@ -5667,6 +5819,13 @@ fn render_pop_body(
             // A2), else the segment files. Both return the same `(base_offset,
             // created_at, count, blob)` for a committed offset, so the rendered
             // wire body is byte-identical.
+            // Tests: a read that fails on a chosen record (a later piece's).
+            #[cfg(test)]
+            if let Some((q, at)) = FAIL_READ_AT.lock().unwrap().as_ref() {
+                if *q == info.queue && off >= *at {
+                    return Err(format!("injected read error at {off}"));
+                }
+            }
             let popped: Option<(u64, i64, u32, Vec<u8>)> = match (qlog_reader, qlog_qid) {
                 (Some(ql), Some(qid)) => {
                     match ql.read_owned_hinted(qid, claim.pid, off, &mut file_hint) {
@@ -5764,89 +5923,128 @@ fn render_pop_body(
                 }
             };
             let seg_created = iso_from_us(created_at_us);
-            // A reading queue's links, read through to their messages.
-            let blob = match qlog_reader {
-                Some(ql) => crate::rsm::route::link::resolve(ql, blob, &mut retained),
-                None => blob,
-            };
-            let frames = unpack_frames_ref(&blob);
-            if let Some(frames) = frames {
-                for (i, fr) in frames.iter().enumerate() {
-                    let msg_off = base + i as u64;
-                    if msg_off < off || msg_off < claim.start_offset || msg_off > claim.end_offset {
-                        continue;
+            // A reading queue's links, read through to their messages. 2.12:
+            // a window of about one piece at a time (`resolve_window`), so a
+            // record of many links to large messages is never rebuilt whole.
+            let links = qlog_reader.filter(|_| crate::frames::any_link(&blob));
+            let mut window_from = 0usize;
+            let mut blob = Some(blob);
+            loop {
+                let (window, first, last) = match links {
+                    Some(ql) => {
+                        let (w, next, last) = crate::rsm::route::link::resolve_window(
+                            ql,
+                            blob.as_deref().unwrap_or_default(),
+                            &mut retained,
+                            window_from,
+                            LINK_WINDOW_BYTES,
+                        );
+                        let first = window_from;
+                        window_from = next;
+                        (w, first, last)
                     }
-                    // A link whose message its source no longer keeps: gone,
-                    // as a message past its TTL. The next ack (or the
-                    // reader's own retention) moves the cursor past it.
-                    if fr.is_link() {
-                        continue;
-                    }
-                    if count > 0 && !auto_ack && out.len() >= backstop {
-                        crate::rsm::dbgctr::inc(&crate::rsm::dbgctr::C.render_gap_truncated, 1);
-                        break 'claims;
-                    }
-                    if count > 0 {
-                        out.push(',');
-                    }
-                    out.push_str("{\"id\":\"");
-                    crate::frames::uuid_hex_into(&mut out, &fr.message_id);
-                    out.push_str("\",\"transactionId\":\"");
-                    crate::util::json_escape_into(&mut out, fr.txn);
-                    out.push_str("\",\"traceId\":");
-                    match &fr.trace_id {
-                        Some(t) => {
-                            out.push('"');
-                            crate::frames::uuid_hex_into(&mut out, t);
-                            out.push('"');
+                    None => (blob.take().unwrap_or_default(), 0, true),
+                };
+                let frames = unpack_frames_ref(&window);
+                if let Some(frames) = frames {
+                    for (k, fr) in frames.iter().enumerate() {
+                        let i = first + k;
+                        let msg_off = base + i as u64;
+                        if msg_off < off
+                            || msg_off < claim.start_offset
+                            || msg_off > claim.end_offset
+                        {
+                            continue;
                         }
-                        None => out.push_str("null"),
-                    }
-                    out.push_str(",\"data\":");
-                    let decrypted = fr
-                        .encrypted
-                        .then(|| encryption.decrypt_payload_bytes(fr.payload))
-                        .flatten();
-                    let payload = decrypted.as_deref().unwrap_or(fr.payload);
-                    if payload.is_empty() {
-                        out.push_str("null");
-                    } else {
-                        push_utf8(&mut out, payload);
-                    }
-                    out.push_str(",\"producerSub\":");
-                    match &fr.producer_sub {
-                        Some(ps) => {
-                            out.push('"');
-                            crate::util::json_escape_into(&mut out, ps);
-                            out.push('"');
+                        // A link whose message its source no longer keeps: gone,
+                        // as a message past its TTL. The next ack (or the
+                        // reader's own retention) moves the cursor past it.
+                        if fr.is_link() {
+                            continue;
                         }
-                        None => out.push_str("null"),
+                        if count > 0 && !auto_ack && sink.total(&out) >= backstop {
+                            crate::rsm::dbgctr::inc(&crate::rsm::dbgctr::C.render_gap_truncated, 1);
+                            break 'claims;
+                        }
+                        // 2.12: room for this message, paid, before it is
+                        // written (a new piece when it does not fit). The
+                        // estimate is the bytes as they are; escapes that make
+                        // it longer are paid after (`settle`).
+                        let est = MSG_JSON_OVERHEAD
+                            + fr.payload.len()
+                            + fr.txn.len()
+                            + fr.producer_sub.map_or(0, |p| p.len())
+                            + fr.headers.map_or(0, |h| 2 * h.len())
+                            + info.name.len()
+                            + 2 * (partition_id.len() + lease_id.len() + group.len());
+                        sink.reserve(&mut out, est)
+                            .map_err(|_| STOPPED.to_string())?;
+                        if count > 0 {
+                            out.push(',');
+                        }
+                        out.push_str("{\"id\":\"");
+                        crate::frames::uuid_hex_into(&mut out, &fr.message_id);
+                        out.push_str("\",\"transactionId\":\"");
+                        crate::util::json_escape_into(&mut out, fr.txn);
+                        out.push_str("\",\"traceId\":");
+                        match &fr.trace_id {
+                            Some(t) => {
+                                out.push('"');
+                                crate::frames::uuid_hex_into(&mut out, t);
+                                out.push('"');
+                            }
+                            None => out.push_str("null"),
+                        }
+                        out.push_str(",\"data\":");
+                        let decrypted = fr
+                            .encrypted
+                            .then(|| encryption.decrypt_payload_bytes(fr.payload))
+                            .flatten();
+                        let payload = decrypted.as_deref().unwrap_or(fr.payload);
+                        if payload.is_empty() {
+                            out.push_str("null");
+                        } else {
+                            push_utf8(&mut out, payload);
+                        }
+                        out.push_str(",\"producerSub\":");
+                        match &fr.producer_sub {
+                            Some(ps) => {
+                                out.push('"');
+                                crate::util::json_escape_into(&mut out, ps);
+                                out.push('"');
+                            }
+                            None => out.push_str("null"),
+                        }
+                        if let Some(h) = fr.headers {
+                            out.push_str(",\"headers\":");
+                            crate::frames::headers_json_into(&mut out, h);
+                        }
+                        out.push_str(",\"createdAt\":\"");
+                        out.push_str(&seg_created);
+                        out.push_str("\",\"partitionId\":\"");
+                        crate::util::json_escape_into(&mut out, &partition_id);
+                        out.push_str("\",\"partition\":\"");
+                        crate::util::json_escape_into(&mut out, &info.name);
+                        out.push_str("\",\"leaseId\":\"");
+                        crate::util::json_escape_into(&mut out, lease_id);
+                        out.push_str("\",\"consumerGroup\":\"");
+                        crate::util::json_escape_into(&mut out, group);
+                        out.push_str("\",\"deliveryAttempt\":");
+                        out.push_str(&attempt.to_string());
+                        out.push_str(",\"offset\":");
+                        out.push_str(&msg_off.to_string());
+                        out.push('}');
+                        sink.settle(&out).map_err(|_| STOPPED.to_string())?;
+                        count += 1;
+                        let lag_ms = (now_ms - created_at_us / 1000).max(0) as u64;
+                        let e = per_q.entry(info.queue.as_str()).or_insert((0, 0, 0));
+                        e.0 += 1;
+                        e.1 += lag_ms;
+                        e.2 = e.2.max(lag_ms);
                     }
-                    if let Some(h) = fr.headers {
-                        out.push_str(",\"headers\":");
-                        crate::frames::headers_json_into(&mut out, h);
-                    }
-                    out.push_str(",\"createdAt\":\"");
-                    out.push_str(&seg_created);
-                    out.push_str("\",\"partitionId\":\"");
-                    crate::util::json_escape_into(&mut out, &partition_id);
-                    out.push_str("\",\"partition\":\"");
-                    crate::util::json_escape_into(&mut out, &info.name);
-                    out.push_str("\",\"leaseId\":\"");
-                    crate::util::json_escape_into(&mut out, lease_id);
-                    out.push_str("\",\"consumerGroup\":\"");
-                    crate::util::json_escape_into(&mut out, group);
-                    out.push_str("\",\"deliveryAttempt\":");
-                    out.push_str(&attempt.to_string());
-                    out.push_str(",\"offset\":");
-                    out.push_str(&msg_off.to_string());
-                    out.push('}');
-                    count += 1;
-                    let lag_ms = (now_ms - created_at_us / 1000).max(0) as u64;
-                    let e = per_q.entry(info.queue.as_str()).or_insert((0, 0, 0));
-                    e.0 += 1;
-                    e.1 += lag_ms;
-                    e.2 = e.2.max(lag_ms);
+                }
+                if last {
+                    break;
                 }
             }
             // Advance past this whole segment; a claim range is a run of segments.
@@ -5857,9 +6055,12 @@ fn render_pop_body(
         let _ = &info.queue;
     }
 
+    sink.reserve(&mut out, 256)
+        .map_err(|_| STOPPED.to_string())?;
     out.push_str("],\"partitionsClaimed\":");
     out.push_str(&claims.len().to_string());
     out.push('}');
+    echo.apply(&mut out);
     // Dashboard counters (data.rs ≈1247): the pop request and its messages;
     // per queue its messages and lag, or an empty pop; autoAck is an ack.
     if let Some(m) = crate::metrics::global() {
@@ -5880,13 +6081,16 @@ fn render_pop_body(
                 .fetch_add(count as u64, std::sync::atomic::Ordering::Relaxed);
         }
     }
+    let (conflation, conflation_conflict, filtered) = echo.flags();
     Ok(PopOut {
         body: out,
         empty: count == 0,
-        conflation: false,
-        conflation_conflict: false,
-        filtered: false,
+        conflation,
+        conflation_conflict,
+        filtered,
         frames: None,
+        permit: None,
+        stream: None,
     })
 }
 
@@ -5905,9 +6109,10 @@ fn render_pop_body(
 /// A record's bytes are `count` frames (`crate::frames`); message `i` of it
 /// has offset `base_offset + i` and belongs to the delivery when that lies in
 /// the claim's `start..=end`. The JSON object is [`PopOut::body`]
-/// (`{"frames":true}` plus the conflation echo and the autopilot's choice);
-/// the first line is written by the route (`handlers::raft::pop_answer`), the
-/// rest here. `None` when a claimed record is not readable, or, with
+/// (`{"frames":true}` plus the conflation echo and the autopilot's choice).
+/// 2.12: [`PopOut::frames`] is the WHOLE answer, its first line included, so
+/// the route sends it without a second copy; its buffer is paid from the
+/// answers budget as it grows (`Sink::reserve_vec`). `None` when a claimed record is not readable, or, with
 /// `check_encrypted` (the broker has a key), when one holds an encrypted
 /// message: the queue's policy may have changed since, the message's own flag
 /// has not, and only the JSON render decrypts.
@@ -5923,6 +6128,8 @@ fn render_pop_frames(
     auto_ack: bool,
     claims: &[PopClaim],
     infos: &std::collections::HashMap<Pid, PartInfo>,
+    echo: &PopEcho,
+    sink: &mut super::pop_stream::Sink,
 ) -> Result<Option<PopOut>, String> {
     fn text(out: &mut Vec<u8>, s: &str) {
         let n = s.len().min(u16::MAX as usize);
@@ -5934,7 +6141,14 @@ fn render_pop_frames(
     } else {
         worker
     };
-    let mut out: Vec<u8> = Vec::with_capacity(64 * 1024);
+    // The answer's own keys, with the echoes, as the JSON answer has them.
+    let mut keys = "{\"frames\":true}".to_string();
+    echo.apply(&mut keys);
+    let mut out: Vec<u8> = Vec::with_capacity(4 * 1024);
+    out.extend_from_slice(b"QPF1");
+    out.push(1);
+    out.extend_from_slice(&(keys.len() as u32).to_le_bytes());
+    out.extend_from_slice(keys.as_bytes());
     text(&mut out, top_queue);
     text(&mut out, lease_id);
     text(&mut out, group);
@@ -5950,6 +6164,8 @@ fn render_pop_frames(
             continue;
         };
         let qid = QLogReader::queue_id_of(tenant, &info.queue);
+        sink.reserve_vec(&mut out, 64 + info.name.len())
+            .map_err(|_| super::pop_stream::STOPPED.to_string())?;
         out.extend_from_slice(&claim.pid.to_le_bytes());
         text(&mut out, &info.name);
         out.extend_from_slice(&claim.start_offset.to_le_bytes());
@@ -5982,6 +6198,8 @@ fn render_pop_frames(
             if mask != 0 && stored_holds(&rec, mask) {
                 return Ok(None);
             }
+            sink.reserve_vec(&mut out, 32 + rec.payload.len())
+                .map_err(|_| super::pop_stream::STOPPED.to_string())?;
             out.extend_from_slice(&rec.base_offset.to_le_bytes());
             out.extend_from_slice(&rec.created_at_us.to_le_bytes());
             out.extend_from_slice(&rec.count.to_le_bytes());
@@ -6025,16 +6243,19 @@ fn render_pop_frames(
                 .fetch_add(count as u64, std::sync::atomic::Ordering::Relaxed);
         }
     }
+    let (conflation, conflation_conflict, filtered) = echo.flags();
     Ok(Some(PopOut {
         // The answer's own keys: the conflation echo and the autopilot's
         // choice are added to this object as they are to the JSON answer, and
         // it travels in front of the records.
-        body: "{\"frames\":true}".to_string(),
+        body: keys,
         empty: count == 0,
-        conflation: false,
-        conflation_conflict: false,
-        filtered: false,
+        conflation,
+        conflation_conflict,
+        filtered,
         frames: Some(out),
+        permit: None,
+        stream: None,
     }))
 }
 
@@ -7565,7 +7786,7 @@ impl Rsm for RaftFacade {
         out.push_str("# HELP queen_raft_storage_full Disk/map admission gate\n# TYPE queen_raft_storage_full gauge\n");
         out.push_str(&format!(
             "queen_raft_storage_full {}\n",
-            u8::from(self.storage_full.load(std::sync::atomic::Ordering::Relaxed))
+            u8::from(self.gate.last_full())
         ));
         let es = self.engine.engine_stats();
         out.push_str("# HELP queen_consume_engine What the consumption engine holds in memory (only the leader holds any): groups, (group, partition) parts, partitions\n# TYPE queen_consume_engine gauge\n");
@@ -7589,6 +7810,22 @@ impl Rsm for RaftFacade {
             self.engine
                 .dlq_budget
                 .not_kept
+                .load(std::sync::atomic::Ordering::Relaxed)
+        ));
+        out.push_str("# HELP queen_dlq_not_filed_total Dead letters this node did NOT file (the ack succeeded, the message stays in its queue until retention): total = not even the bare row fitted QUEEN_DLQ_MAX_BYTES_TOTAL, queue = the queue held twice QUEEN_DLQ_MAX_ROWS_PER_QUEUE, memory = the node was at the memory guard's hard level, where nothing new is kept (only a leader files any)\n# TYPE queen_dlq_not_filed_total counter\n");
+        out.push_str(&format!(
+            "queen_dlq_not_filed_total{{reason=\"total\"}} {}\nqueen_dlq_not_filed_total{{reason=\"queue\"}} {}\nqueen_dlq_not_filed_total{{reason=\"memory\"}} {}\n",
+            self.engine
+                .dlq_budget
+                .not_filed_total
+                .load(std::sync::atomic::Ordering::Relaxed),
+            self.engine
+                .dlq_budget
+                .not_filed_queue
+                .load(std::sync::atomic::Ordering::Relaxed),
+            self.engine
+                .dlq_budget
+                .not_filed_memory
                 .load(std::sync::atomic::Ordering::Relaxed)
         ));
         out.push_str("# HELP queen_dlq_bytes Bytes the dead letters hold in this node's memory (every node holds them all)\n# TYPE queen_dlq_bytes gauge\n");
@@ -7632,7 +7869,7 @@ impl Rsm for RaftFacade {
         entries: Vec<super::RecordFetch>,
         max_wait_ms: u64,
         min_bytes: usize,
-    ) -> Result<Vec<super::RecordsFetched>, RsmError> {
+    ) -> Result<super::RecordsHeld, RsmError> {
         self.fetch_records_impl(ctx, entries, max_wait_ms, min_bytes)
             .await
     }
@@ -7674,9 +7911,10 @@ impl Rsm for RaftFacade {
                 req.wait,
                 true,
                 req.options,
+                filtered,
             )
             .await;
-        out.map(|o| filtered_echo(o, filtered))
+        out
     }
 
     async fn pop_pinned(&self, ctx: ReqCtx, req: PopPinnedReq) -> Result<PopOut, RsmError> {
@@ -7697,9 +7935,10 @@ impl Rsm for RaftFacade {
                 req.wait,
                 false,
                 req.options,
+                filtered,
             )
             .await;
-        out.map(|o| filtered_echo(o, filtered))
+        out
     }
 
     async fn pop_discover(&self, ctx: ReqCtx, req: PopDiscoverReq) -> Result<PopOut, RsmError> {
@@ -7715,6 +7954,7 @@ impl Rsm for RaftFacade {
             req.wait,
             false,
             req.options,
+            false,
         )
         .await
     }
@@ -7822,6 +8062,10 @@ impl Rsm for RaftFacade {
 
     async fn api(&self, ctx: ReqCtx, req: ApiReq) -> Result<ApiOut, RsmError> {
         self.api_impl(ctx, req).await
+    }
+
+    fn memory_level(&self) -> u8 {
+        self.gate.memory_level()
     }
 
     fn leader_route(&self) -> crate::rsm::facade::Route {

@@ -36,6 +36,8 @@ sourceOfTruth:
 # maintenance.rs bounds a queue's dead-letter byte estimate by what all dead letters hold and
 # deletes the oldest by their own size. The sink copies the log, not the dead letters. Nothing this
 # page states changes.
+# sourceOfTruth re-read 2026-12-02 (the health score for tenants, ad161b327): config.rs names that
+# mark (TENANT_VIEW_HEADER). Nothing this page states changes.
 ---
 
 The broker can copy its queues into an S3 bucket, as JSONL or Parquet files in folders that DuckDB, Spark or ClickHouse read directly. The sink runs inside the broker, on every node of a cluster, and it is exactly once: each record lands in one file, and a crash or a retried upload rewrites the same bytes under the same name instead of adding a copy.
@@ -59,7 +61,7 @@ docker run -d --name queen --network lake -p 6632:6632 \
   -e QUEEN_S3_SECRET_KEY=queen-secret-key \
   -e QUEEN_S3_START=earliest \
   -e QUEEN_S3_MAX_WINDOW_MS=10000 \
-  ghcr.io/queen-mq/queen:2.11.0
+  ghcr.io/queen-mq/queen:2.12.0
 ```
 
 The last two lines are for the demo: `earliest` copies the queue from its first record, and a file closes after ten seconds instead of five minutes. Push three messages:

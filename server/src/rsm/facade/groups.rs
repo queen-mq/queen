@@ -282,7 +282,7 @@ impl Rsm for GroupRouter {
         entries: Vec<RecordFetch>,
         max_wait_ms: u64,
         min_bytes: usize,
-    ) -> Result<Vec<RecordsFetched>, RsmError> {
+    ) -> Result<super::RecordsHeld, RsmError> {
         self.pick(&ctx.tenant)
             .fetch_records(ctx, entries, max_wait_ms, min_bytes)
             .await

@@ -55,45 +55,94 @@ pub fn resolve(
     let mut by_offset: HashMap<(u64, u64), usize> = HashMap::new();
     let mut out = Vec::with_capacity(blob.len() * 4);
     for f in &frames {
-        let Some(link) = f.link else {
-            crate::frames::repack_into(&mut out, f);
-            continue;
-        };
-        match source_message(ql, link, retained, &mut records, &mut by_offset) {
-            Some((rec_idx, frame_idx)) => {
-                let rec = &records[rec_idx];
-                // The record was unpacked when it was found; it unpacks again
-                // here so its frames borrow from `records`, which outlives them.
-                let src =
-                    unpack_frames_ref(&rec.payload).and_then(|v| v.into_iter().nth(frame_idx));
-                match src {
-                    Some(src) if !src.is_link() => {
-                        let headers = crate::frames::overlay_headers(src.headers, f.headers);
-                        out.extend_from_slice(&pack_frames(&[FrameIn {
-                            message_id: f.message_id,
-                            txn: f.txn,
-                            trace_id: src.trace_id,
-                            producer_sub: src.producer_sub,
-                            payload: src.payload,
-                            encrypted: src.encrypted,
-                            headers: headers.as_deref(),
-                            link: None,
-                        }]));
-                        LINK_READS.fetch_add(1, Ordering::Relaxed);
-                    }
-                    _ => {
-                        LINK_EXPIRED.fetch_add(1, Ordering::Relaxed);
-                        crate::frames::repack_into(&mut out, f);
-                    }
-                }
-            }
-            None => {
-                LINK_EXPIRED.fetch_add(1, Ordering::Relaxed);
-                crate::frames::repack_into(&mut out, f);
-            }
-        }
+        resolve_frame(ql, f, retained, &mut records, &mut by_offset, &mut out);
     }
     out
+}
+
+/// [`resolve`] for the frames `from..` of `blob` only, until the rebuilt
+/// frames weigh `max_bytes` (at least one frame), with the index of the
+/// first frame left out and whether it was the last window (2.12). A record
+/// of a thousand links to large messages is rebuilt a window at a time, and
+/// the source records a window read are dropped with it: never every linked
+/// message of the record in memory at once.
+pub fn resolve_window(
+    ql: &QLogReader,
+    blob: &[u8],
+    retained: &mut dyn FnMut(u64) -> Option<u64>,
+    from: usize,
+    max_bytes: usize,
+) -> (Vec<u8>, usize, bool) {
+    let Some(frames) = unpack_frames_ref(blob) else {
+        return (Vec::new(), from, true);
+    };
+    let mut records: Vec<Source> = Vec::new();
+    let mut by_offset: HashMap<(u64, u64), usize> = HashMap::new();
+    let mut out = Vec::new();
+    let mut i = from;
+    while i < frames.len() {
+        if i > from && out.len() >= max_bytes {
+            return (out, i, false);
+        }
+        resolve_frame(
+            ql,
+            &frames[i],
+            retained,
+            &mut records,
+            &mut by_offset,
+            &mut out,
+        );
+        i += 1;
+    }
+    (out, i, true)
+}
+
+/// One frame of a blob into `out`: as it is, or a link replaced by the
+/// message it points at.
+fn resolve_frame(
+    ql: &QLogReader,
+    f: &crate::frames::FrameRef<'_>,
+    retained: &mut dyn FnMut(u64) -> Option<u64>,
+    records: &mut Vec<Source>,
+    by_offset: &mut HashMap<(u64, u64), usize>,
+    out: &mut Vec<u8>,
+) {
+    let Some(link) = f.link else {
+        crate::frames::repack_into(out, f);
+        return;
+    };
+    match source_message(ql, link, retained, records, by_offset) {
+        Some((rec_idx, frame_idx)) => {
+            let rec = &records[rec_idx];
+            // The record was unpacked when it was found; it unpacks again
+            // here so its frames borrow from `records`, which outlives them.
+            let src = unpack_frames_ref(&rec.payload).and_then(|v| v.into_iter().nth(frame_idx));
+            match src {
+                Some(src) if !src.is_link() => {
+                    let headers = crate::frames::overlay_headers(src.headers, f.headers);
+                    out.extend_from_slice(&pack_frames(&[FrameIn {
+                        message_id: f.message_id,
+                        txn: f.txn,
+                        trace_id: src.trace_id,
+                        producer_sub: src.producer_sub,
+                        payload: src.payload,
+                        encrypted: src.encrypted,
+                        headers: headers.as_deref(),
+                        link: None,
+                    }]));
+                    LINK_READS.fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {
+                    LINK_EXPIRED.fetch_add(1, Ordering::Relaxed);
+                    crate::frames::repack_into(out, f);
+                }
+            }
+        }
+        None => {
+            LINK_EXPIRED.fetch_add(1, Ordering::Relaxed);
+            crate::frames::repack_into(out, f);
+        }
+    }
 }
 
 /// Where the message a link points at is: (index into `records`, frame index

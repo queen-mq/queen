@@ -71,7 +71,7 @@ pub(crate) struct Waking {
 }
 
 impl Waking {
-    fn parked_sub(&self, n: usize) {
+    pub(crate) fn parked_sub(&self, n: usize) {
         if n == 0 {
             return;
         }
@@ -318,6 +318,8 @@ impl Engine {
         let mut woken: Vec<Gid> = Vec::new();
         let mut dropped = 0u64;
         let mut due_idle: Vec<(i64, Gid, Pid)> = Vec::new();
+        let full = self.k.idle_unload_us.max(0);
+        let win = self.idle_window_now();
         for si in 0..SHARDS {
             let mut sh = lock(&self.shards[si]);
             let sh = &mut *sh;
@@ -357,10 +359,16 @@ impl Engine {
                 continue;
             }
             due_idle.clear();
-            sh.idle.take_due(now, IDLE_PER_TICK, &mut due_idle);
+            // Under memory pressure the windows are shorter: the entries due
+            // within the difference are looked at now.
+            sh.idle.take_due(
+                now.saturating_add(full.saturating_sub(win)),
+                IDLE_PER_TICK,
+                &mut due_idle,
+            );
             let mut lost: Vec<Gid> = Vec::new();
             for &(due, gid, pid) in &due_idle {
-                if super::unload::idle_due(sh, due, gid, pid, now) {
+                if super::unload::idle_due_within(sh, due, gid, pid, now, win) {
                     dropped += 1;
                     if !lost.contains(&gid) {
                         lost.push(gid);

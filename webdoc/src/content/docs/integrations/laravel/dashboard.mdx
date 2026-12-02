@@ -180,6 +180,15 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-12-01 (the new console replaces the first): app/src/router/index.js keeps
 # /queues/{queue} and sends /messages?queue=…&status=… to the messages of Queues, so the links this
 # page names still work. Dead letters are a tab of Queues: "Retry" says so.
+# sourceOfTruth re-read 2026-12-02 (2.12, ca8be1450: a node at its memory or disk limit refuses and
+# waits, it does not die): facade/real/phase2.rs sends a queue's or a tenant's delete through
+# phase2/delete.rs (pages of 4,096 partitions, the name last; 202 while it runs); phase2/reads.rs
+# caps a fetch at QUEEN_FETCH_CEILING_BYTES and holds reads in the answers budget. Nothing this page
+# states changes.
+# sourceOfTruth re-read 2026-12-02 (the health score, 4821beb81): facade/real/phase2.rs routes GET
+# /api/v1/status/health and answers the peers' queueSums gather. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-02 (the health score for tenants, ad161b327): phase2.rs passes the
+# health score its query. Nothing this page states changes.
 ---
 
 The Laravel panel shows what this application's QueenMQ supervisors are doing. It reads the state the

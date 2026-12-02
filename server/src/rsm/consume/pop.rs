@@ -89,6 +89,21 @@ pub(crate) fn arm(sh: &mut Shard, gid: Gid, pid: Pid, now_us: i64, grace_us: i64
     part.queued = true;
     gs.ready.push_back(pid);
     gs.g.ready_n.fetch_add(1, Ordering::AcqRel);
+    // L5: its look at the end of the idle window: still waiting there,
+    // unclaimed and unchanged, it becomes a cold entry in its slot
+    // ([`super::unload::idle_due_within`]). A part keeps ONE wheel entry
+    // (2026-11-25: two per part cost the clock work 2.5 times its share), so
+    // one already filed is its look: it files the part again if it is due
+    // too early.
+    if *idle_us > 0 && gs.g.whole.load(Ordering::Acquire) {
+        part.idle_ver = part.ver;
+        part.idle_since_us = now_us;
+        if part.idle_at == 0 {
+            let due = now_us.saturating_add(*idle_us);
+            part.idle_at = due;
+            idle.push(due, gid, pid);
+        }
+    }
     gs.g.bump();
     true
 }
@@ -721,18 +736,32 @@ impl Engine {
         kind: Kind,
         now: i64,
     ) -> Result<bool> {
-        let start = {
+        // L5: a long-poll wildcard pop is not held through the load: it
+        // claims from what the load queued so far, and parks when that is
+        // nothing; the load wakes the group as it queues more (a load of
+        // millions of partitions took 6-9 s, every pop of the group held for
+        // all of it, 2026-11-30). A `wait=false` pop stays held: answered
+        // empty mid-load it would read as "nothing to do". The registrar's
+        // bulk seed needs the whole queue: held too.
+        let (start, serve) = {
             let mut st = lock(&g.st);
+            let serve = kind == Kind::Wildcard && c.wait && !st.bulk_pending;
             match st.load {
                 Load::Full => return Ok(true),
-                Load::Loading => false,
+                Load::Loading => (false, serve),
                 Load::Partial => {
                     st.load = Load::Loading;
                     g.sync_whole(&st);
-                    true
+                    (true, serve)
                 }
             }
         };
+        if serve {
+            if start {
+                self.spawn_load(g.clone());
+            }
+            return Ok(true);
+        }
         let Some(tx) = sink.take() else {
             return Ok(true);
         };
@@ -800,26 +829,66 @@ impl Engine {
                     break;
                 }
                 let si = (start + i) % SHARDS;
-                let mut sh = lock(&self.shards[si]);
-                let sh = &mut *sh;
-                let Some(gs) = sh.groups.get_mut(&g.id) else {
+                let mut guard = lock(&self.shards[si]);
+                let Some(gs) = guard.groups.get_mut(&g.id) else {
                     continue;
                 };
-                let n = gs.ready.len();
-                for _ in 0..n {
+                let mut n = gs.ready.len();
+                while n > 0 {
                     if budget <= 0 || claimed + walk.cold.len() >= max_parts {
                         break;
                     }
-                    let gs = sh.groups.get_mut(&g.id).expect("present");
-                    let Some(pid) = gs.ready.pop_front() else {
+                    let sh = &mut *guard;
+                    let Some(gs) = sh.groups.get_mut(&g.id) else {
                         break;
                     };
-                    g.unready();
-                    if let Some(p) = gs.parts.get_mut(&pid) {
-                        p.queued = false;
-                        p.ready_stale = false;
-                    } else {
+                    let Some(&pid) = gs.ready.front() else {
+                        break;
+                    };
+                    // (`is_empty` first: no hashing on the path of a group
+                    // with no cold entry, the steady state.)
+                    if !gs.cold.is_empty() && gs.cold.contains(&pid) {
+                        // A cold entry: its part is built where it sits, with
+                        // the lock released ([`Engine::ensure_part`] reads the
+                        // store), then the walk looks at the same place again
+                        // and claims it as any part. One that turns out to
+                        // have nothing to claim (a lease, its row moved)
+                        // leaves the list and is armed as usual.
+                        drop(guard);
+                        let ok = self.ensure_part(fr.r, fr, g, pid, Seed::Policy, now)?;
+                        guard = lock(&self.shards[si]);
+                        // One visit of a slot always makes progress: a pid
+                        // still cold here (gone: deleted, or the group was
+                        // dropped; or, a bug, a part inserted somewhere that
+                        // forgot the cold entry) leaves the cold set and its
+                        // slot, else the walk would spin on the front.
+                        if let Some(gs) = guard.groups.get_mut(&g.id) {
+                            if gs.forget_cold(pid) {
+                                debug_assert!(
+                                    !(ok && gs.parts.contains_key(&pid)),
+                                    "pid {pid} both a part and a cold entry"
+                                );
+                                if gs.ready.front() == Some(&pid) {
+                                    gs.ready.pop_front();
+                                    g.unready();
+                                }
+                                n -= 1;
+                            }
+                        }
                         continue;
+                    }
+                    n -= 1;
+                    gs.ready.pop_front();
+                    g.unready();
+                    match gs.parts.get_mut(&pid) {
+                        // A ghost slot ([`super::state::GroupShard::forget_cold`]),
+                        // or a second slot of a part queued elsewhere.
+                        None => continue,
+                        Some(p) if !p.queued => continue,
+                        Some(p) => {
+                            p.queued = false;
+                            p.ready_stale = false;
+                        }
                     }
                     self.claim_into(fr, sh, g.id, pid, &cfg, &req, &mut budget, now, grace, walk)?;
                     if walk.claims.last().is_some_and(|cl| cl.pid == pid) {
@@ -933,6 +1002,21 @@ impl Engine {
                     if Some(p.ver) != ver_before {
                         walk.deps.rows.push((pid, gid, p.ver));
                     }
+                }
+                // Taken out of the ready list with nothing to claim (a slot a
+                // claim by name or a build from a cold entry left stale): the
+                // idle look it could not get while it was listed, or it would
+                // stay in memory until its next change.
+                // Not only the idle look: arm it again (2.12, found by the
+                // concurrency stress). A pop reads the store through the
+                // snapshot it began with; an append committed after that
+                // snapshot armed the part (its hook ran), so the claim here
+                // found none of the new frames and took nothing: left out of
+                // the list with nothing to wake it, its messages waited for
+                // the partition's next append. Armed, it goes back to the
+                // list (or gets its timer, or its idle look).
+                if !was_queued {
+                    arm(sh, gid, pid, now, grace);
                 }
             }
             Claimed::Cold(need) => {
@@ -1256,8 +1340,15 @@ impl Engine {
             let mut walk = Walk::default();
             if let Some(pid) = w.pinned {
                 // Its partition may be one the unloader dropped and an append
-                // just queued back ([`super::unload`]).
+                // just queued back ([`super::unload`]): a cold entry since
+                // 2.12, its part built here as the pinned pop itself does.
                 self.attach_late(r, &fr, g, now)?;
+                let seed = if g.cfg().meta.is_some() {
+                    Seed::Policy
+                } else {
+                    Seed::Intent(&w.cmd.sub)
+                };
+                self.ensure_part(r, &fr, g, pid, seed, now)?;
                 let cfg = g.cfg();
                 let worker: Arc<str> = Arc::from(w.cmd.worker.as_str());
                 let req = ClaimReq {

@@ -30,6 +30,18 @@ sourceOfTruth:
 # queue's partitions and each group's positions in the group lag walk, a hidden queue's for its
 # group and never as a queue's; phase2.rs hands them to the collector. The Lag, backlog and unread
 # table gains a filtered group's partitions.
+# sourceOfTruth re-read 2026-12-02 (2.12, ca8be1450: a node at its memory or disk limit refuses and
+# waits, it does not die): facade/real/phase2.rs sends a queue's or a tenant's delete through
+# phase2/delete.rs (pages of 4,096 partitions, the name last; 202 while it runs); phase2/feed.rs
+# holds a data-read slot only while it reads and its answer in the answers budget; phase2/reads.rs
+# caps a fetch at QUEEN_FETCH_CEILING_BYTES and holds reads in the answers budget;
+# facade/real/route.rs boxes a filtered group's set-up, so a waiting pop holds less memory;
+# route/link.rs rebuilds a reading queue's linked messages a window of bytes at a time. Nothing this
+# page states changes.
+# sourceOfTruth re-read 2026-12-02 (the health score, 4821beb81): facade/real/phase2.rs routes GET
+# /api/v1/status/health and answers the peers' queueSums gather. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-02 (the health score for tenants, ad161b327): phase2.rs passes the
+# health score its query. Nothing this page states changes.
 ---
 
 A queue can read other queues. A consumer group can read only some of a queue. A transaction can forward the message it holds into another queue. In each case the message is written once, at its source; the queue that reads it holds a **link**, about 20 bytes, written in the same commit as the message itself.

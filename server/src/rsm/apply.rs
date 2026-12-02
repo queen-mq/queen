@@ -269,6 +269,24 @@ impl ApplyError {
     ///
     /// The operator's skip (`QUEEN_RAFT_APPLY_SKIP`) is for the first kind
     /// only: skipping an entry that other nodes applied diverges them.
+    /// The operating system refused a write of this node (no space, no file
+    /// descriptor, an I/O error, a failed commit or fsync): a restart, once
+    /// the cause is gone, replays from the durable point and recovers
+    /// (`rsm/fatal.rs`). Never true of a [`ApplyError::deterministic`] one.
+    pub fn environmental(&self) -> bool {
+        use crate::rsm::fatal::{io_environmental, text_environmental};
+        if self.deterministic() {
+            return false;
+        }
+        match self {
+            ApplyError::Store(StoreError::CommitFailed { .. }) => true,
+            ApplyError::Store(StoreError::Io(s) | StoreError::Mdb(s)) => text_environmental(s),
+            ApplyError::Qlog(e) | ApplyError::LocalMetrics(e) => io_environmental(e),
+            ApplyError::Segments(e) => text_environmental(&e.to_string()),
+            _ => false,
+        }
+    }
+
     pub fn deterministic(&self) -> bool {
         match self {
             ApplyError::Entry(_)
@@ -1955,6 +1973,10 @@ impl<'s, S: Store> Applier<'s, S> {
                 "apply refused: this node stops here (§12.1 Fatal)",
             );
             self.poisoned = Some(e.to_string());
+            // An environmental failure (a write or a commit the operating
+            // system refused) ends the process to be started again; a
+            // deterministic refusal keeps the node stopped (`rsm/fatal.rs`).
+            crate::rsm::fatal::storage_stopped("apply", &e.to_string(), e.environmental());
         }
         e
     }
@@ -2875,11 +2897,15 @@ impl<'s, S: Store> Applier<'s, S> {
                         // here — while the answer is still knowable — and
                         // never again by the queue's NAME, which §5.2 makes
                         // reusable the instant this entry lands. A queue or
-                        // tenant delete removed the `queues` row earlier in
-                        // this same entry, so this reads `None` and the chunks
-                        // that follow leave every queue and tenant gauge
-                        // alone; a group delete leaves the row in place and
-                        // records its id.
+                        // tenant delete of 2.11 and before removed the
+                        // `queues` row earlier in this same entry, so this
+                        // reads `None` and the chunks that follow leave every
+                        // queue and tenant gauge alone. From 2.12 a queue
+                        // delete takes the partitions first and the queue row
+                        // last (`planner/deleting.rs`): the row is still
+                        // there, its id is recorded, and each partition's
+                        // share leaves the queue's gauges as it goes, as for
+                        // a group delete or retention's partition cleanup.
                         queue_id: self.queue_id_of(*pid)?,
                         resume: Vec::new(),
                     };

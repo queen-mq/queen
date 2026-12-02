@@ -1522,7 +1522,9 @@ async fn a_dead_letter_keeps_its_headers_and_its_replay_too() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn past_the_dead_letter_budget_a_dead_letter_is_kept_without_its_body() {
     let (facade, _dir) = open("dlqbudget").await;
-    facade.engine_for_test().dlq_budget.set_max_for_test(1_000);
+    // Each dead letter counts its row overhead too (about 600 B for `small`,
+    // 660 for `big` without its body, 4,600 with it).
+    facade.engine_for_test().dlq_budget.set_max_for_test(2_000);
     configure(
         &facade,
         json!({"queue":"jobs","options":{"deadLetterQueue":true,"retryLimit":0}}),
@@ -2340,4 +2342,34 @@ async fn a_filtered_groups_delete_takes_its_hidden_queue() {
             .is_none(),
         "{hidden} stayed: {body}"
     );
+}
+
+/// 2.12 READS R4: a reader's record of many links to large messages is
+/// rebuilt a window at a time (`link::resolve_window`), and the pop answers
+/// every message, in order, the same as a whole rebuild did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_record_of_many_links_to_large_messages_pops_whole() {
+    let (facade, _dir) = open("link-window").await;
+    let (s, _) = configure(
+        &facade,
+        json!({"queue":"big","options":{"retentionEnabled":false}}),
+    )
+    .await;
+    assert_eq!(s, 200);
+    let (s, cfg) = configure(&facade, json!({"queue":"big-r","options":{"from":"big"}})).await;
+    assert_eq!(s, 200, "{cfg}");
+    let pad = "y".repeat(200 * 1024);
+    let items: Vec<Value> = (0..20)
+        .map(|n| json!({"queue":"big","partition":"p","transactionId":format!("t{n}"),"payload":{"n":n,"pad":pad}}))
+        .collect();
+    push(&facade, Value::Array(items)).await;
+    let got = drain(&facade, "big-r").await;
+    let ns: Vec<Value> = (0..20).map(|n| json!(n)).collect();
+    assert_eq!(data_of(&got, "n"), ns, "every linked message, in order");
+    assert!(got
+        .iter()
+        .all(|m| m["data"]["pad"].as_str() == Some(pad.as_str())));
+    // Each at its own offset (the windows' frames keep their place).
+    let offsets: Vec<u64> = got.iter().map(|m| m["offset"].as_u64().unwrap()).collect();
+    assert_eq!(offsets, (0..20).collect::<Vec<u64>>(), "{offsets:?}");
 }

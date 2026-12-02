@@ -7,9 +7,7 @@ use serde_json::{json, Map, Value};
 use super::RaftFacade;
 use crate::frames::{uuid_bytes_to_string, uuid_string_to_bytes};
 use crate::rsm::batcher::{Command, Reply};
-use crate::rsm::effect::{
-    Effect, GarbageScope, QueueConfig, QuotaGrant, QuotaKind, StreamsQueryRow,
-};
+use crate::rsm::effect::{Effect, QueueConfig, QuotaGrant, QuotaKind, StreamsQueryRow};
 use crate::rsm::facade::{ApiOut, ApiReq, ReqCtx, RsmError};
 use crate::rsm::planner::EffectsCommand;
 use crate::rsm::replicator::{ProposeError, Replicator};
@@ -19,7 +17,9 @@ use crate::rsm::store::{Keyspace, Reads, Store, StoreError, TypedReads};
 
 mod admin;
 mod dash;
+pub(super) mod delete;
 mod feed;
+mod health;
 mod json_out;
 mod link;
 mod offsets;
@@ -52,6 +52,13 @@ pub(super) fn local_gather(
                 .map(bytes::Bytes::from)
                 .map_err(|e| format!("rows answer: {e}"))
         }
+        Some("queueSums") => {
+            let tenant = req.get("tenant").and_then(Value::as_str).unwrap_or("");
+            let from = req.get("fromUs").and_then(Value::as_i64).unwrap_or(0);
+            serde_json::to_vec(&health::local_queue_sums(tenant, from))
+                .map(bytes::Bytes::from)
+                .map_err(|e| format!("queue sums answer: {e}"))
+        }
         other => Err(format!("unknown gather kind {other:?}")),
     }
 }
@@ -59,7 +66,7 @@ pub(super) fn local_gather(
 /// `ctx` under a fresh request id, for one more command of the same request.
 /// A request id names ONE command: the batcher answers a command whose id it
 /// has seen as a replay of that command, without running it
-/// (`finish_delete_chunks`). Until 2026-11-16 a queue's delete
+/// (a queue delete's chunks, `planner/deleting.rs`). Until 2026-11-16 a queue's delete
 /// sent its filtered groups' hidden queues and then the queue itself under the
 /// caller's one id, and a group's delete sent its hidden queue under the id
 /// of its own first command: only the first delete ran, every other one was
@@ -117,6 +124,9 @@ impl RaftFacade {
             ("GET", "/api/v1/raft/members") => self.api_raft_members(ctx).await,
             ("GET", "/api/v1/raft/liveness") => self.api_raft_liveness(ctx).await,
             ("GET", "/api/v1/status/queues") => self.api_status_queues(ctx).await,
+            ("GET", "/api/v1/status/health") => {
+                self.api_status_health(ctx, req.query.as_deref()).await
+            }
             ("GET", "/api/v1/status/analytics") => self.api_status_analytics(ctx).await,
             ("GET", "/api/v1/analytics/system-metrics") => {
                 self.api_system_metrics(ctx, req.query.as_deref()).await
@@ -430,139 +440,18 @@ impl RaftFacade {
                     ));
                 }
                 for hidden in r.readers.iter().filter(|q| crate::rsm::route::is_hidden(q)) {
-                    self.api_delete_queue(next_command(&ctx), hidden).await?;
+                    // A hidden queue still being deleted (202) or still
+                    // written (503) answers for the whole: the queue itself
+                    // goes once its hidden ones are gone, and a `DELETE`
+                    // again carries on from there.
+                    let out = self.api_delete_queue(next_command(&ctx), hidden).await?;
+                    if out.status != 200 {
+                        return Ok(out);
+                    }
                 }
             }
         }
         self.api_delete_queue(ctx, queue).await
-    }
-
-    async fn api_delete_queue(&self, ctx: ReqCtx, queue: &str) -> Result<ApiOut, RsmError> {
-        let store = self.store.clone();
-        let tenant = ctx.tenant.clone();
-        let q = queue.to_string();
-        let (exists, pids) = tokio::task::spawn_blocking(move || {
-            store.read(|r| {
-                let exists = r.queue(&tenant, &q)?.is_some();
-                let mut pids = Vec::new();
-                r.scan_queue_partitions(&tenant, &q, None, usize::MAX, &mut |pid| {
-                    pids.push(pid);
-                    true
-                })?;
-                Ok((exists, pids))
-            })
-        })
-        .await
-        .map_err(|e| RsmError::Internal(format!("delete queue read: {e}")))?
-        .map_err(read_error)?;
-        if !exists {
-            return Ok(ApiOut::json(
-                200,
-                json!({"deleted":false,"existed":false,"queue":queue,"message":"Queue not found, nothing was deleted"}).to_string(),
-            ));
-        }
-        let mut effects = vec![Effect::QueueDelete {
-            tenant: ctx.tenant.clone(),
-            queue: queue.to_string(),
-        }];
-        if !pids.is_empty() {
-            effects.push(Effect::GarbageAdd {
-                pids: pids.clone(),
-                scope: GarbageScope::Queue,
-                deleted_at_us: super::wall_micros(),
-            });
-            // The first chunk of rows goes with the delete; the rest follow in
-            // bounded chunks (finish_delete_chunks).
-            effects.push(Effect::DeleteChunk {
-                pids: pids.iter().copied().take(4096).collect(),
-                scope: GarbageScope::Queue,
-                resume: Vec::new(),
-                limit: 1_000,
-            });
-        }
-        self.submit_effects(&ctx, effects).await?;
-        self.finish_delete_chunks(&ctx, &pids, GarbageScope::Queue)
-            .await?;
-        Ok(ApiOut::json(
-            200,
-            json!({"deleted":true,"existed":true,"queue":queue}).to_string(),
-        ))
-    }
-
-    /// Finish a pid delete in bounded committed entries. The resume point is
-    /// authoritative in each garbage row, so sending an empty resume is safe
-    /// after a retry or leader restart. A fresh request id is required for
-    /// every chunk: request-id replay intentionally suppresses a duplicate
-    /// command.
-    async fn finish_delete_chunks(
-        &self,
-        ctx: &ReqCtx,
-        pids: &[u64],
-        scope: GarbageScope,
-    ) -> Result<(), RsmError> {
-        if pids.is_empty() {
-            return Ok(());
-        }
-        // Each chunk names only pids that still have garbage, at most
-        // CHUNK_PIDS of them, and the scan resumes where the last one stopped
-        // (a finished pid never has garbage again). Sending every pid in every
-        // chunk made each entry 8 bytes per partition and each round a read of
-        // every partition: quadratic for a queue with a million of them.
-        const CHUNK_PIDS: usize = 4096;
-        let all: std::sync::Arc<Vec<u64>> = std::sync::Arc::new(pids.to_vec());
-        let mut start = 0usize;
-        loop {
-            let store = self.store.clone();
-            let check = all.clone();
-            let from = start;
-            let (next_start, pending) = tokio::task::spawn_blocking(move || {
-                store.read(|r| {
-                    let mut pending = Vec::new();
-                    let mut first_live = check.len();
-                    for (i, pid) in check.iter().enumerate().skip(from) {
-                        if r.garbage(*pid)?.is_some() {
-                            if first_live == check.len() {
-                                first_live = i;
-                            }
-                            pending.push(*pid);
-                            if pending.len() >= CHUNK_PIDS {
-                                break;
-                            }
-                        }
-                    }
-                    Ok((first_live, pending))
-                })
-            })
-            .await
-            .map_err(|e| RsmError::Internal(format!("delete progress read: {e}")))?
-            .map_err(read_error)?;
-            if pending.is_empty() {
-                return Ok(());
-            }
-            start = next_start;
-            let chunk_ctx = ReqCtx {
-                tenant: ctx.tenant.clone(),
-                request_id: crate::util::uuidv7_bytes(),
-                deadline: ctx.deadline,
-                producer_sub: ctx.producer_sub.clone(),
-                stored_forms: None,
-                pop_frames: false,
-                fetch_max_bytes: None,
-                ordered: None,
-                ordered_group: None,
-                scope: None,
-            };
-            self.submit_effects(
-                &chunk_ctx,
-                vec![Effect::DeleteChunk {
-                    pids: pending,
-                    scope: scope.clone(),
-                    resume: Vec::new(),
-                    limit: 1_000,
-                }],
-            )
-            .await?;
-        }
     }
 
     async fn api_delete_tenant(
@@ -592,52 +481,40 @@ impl RaftFacade {
         if crate::config::is_reserved_tenant(&tenant) {
             return Ok(reserved_tenant(&tenant));
         }
-        let store = self.store.clone();
-        let tenant_read = tenant.clone();
-        let pids = tokio::task::spawn_blocking(move || {
-            store.read(|r| {
-                let mut pids = Vec::new();
-                let mut queues = Vec::new();
-                r.scan_queues(&tenant_read, usize::MAX, &mut |queue, _| {
-                    queues.push(queue.to_string());
-                    true
-                })?;
-                for queue in queues {
-                    r.scan_queue_partitions(&tenant_read, &queue, None, usize::MAX, &mut |pid| {
-                        pids.push(pid);
-                        true
-                    })?;
-                }
-                Ok(pids)
-            })
-        })
-        .await
-        .map_err(|e| RsmError::Internal(format!("tenant purge read: {e}")))?
-        .map_err(read_error)?;
-        let mut effects = vec![Effect::TenantPurge {
-            tenant: tenant.clone(),
-        }];
-        if !pids.is_empty() {
-            effects.push(Effect::GarbageAdd {
-                pids: pids.clone(),
-                scope: GarbageScope::Tenant,
-                deleted_at_us: super::wall_micros(),
-            });
-            effects.push(Effect::DeleteChunk {
-                pids: pids.iter().copied().take(4096).collect(),
-                scope: GarbageScope::Tenant,
-                resume: Vec::new(),
-                limit: 1_000,
-            });
-        }
-        self.submit_effects(&ctx, effects).await?;
-        self.finish_delete_chunks(&ctx, &pids, GarbageScope::Tenant)
-            .await?;
-        Ok(ApiOut::json(
-            200,
-            json!({"success":true,"tenant":tenant,"partitionsDeleted":pids.len(),"done":true})
+        // D6: its queues through the queue delete (no entry names more than
+        // a page of partitions), then `TenantPurge` on what holds none.
+        let steps = delete::RequestSteps {
+            facade: self,
+            ctx: ReqCtx {
+                tenant: tenant.clone(),
+                ..ctx.clone()
+            },
+        };
+        match crate::rsm::planner::deleting::run_tenant_purge(
+            &steps,
+            &tenant,
+            delete::extra_pages(),
+        )
+        .await?
+        {
+            Some(deleted) => Ok(ApiOut::json(
+                200,
+                json!({"success":true,"tenant":tenant,"partitionsDeleted":deleted,"done":true})
+                    .to_string(),
+            )),
+            None => Ok(ApiOut::json(
+                503,
+                json!({
+                    "success": false,
+                    "code": "tenant_still_written",
+                    "error": format!(
+                        "tenant {tenant} kept getting new partitions while it was being purged: stop writing to it and purge it again"
+                    ),
+                    "tenant": tenant,
+                })
                 .to_string(),
-        ))
+            )),
+        }
     }
 
     async fn api_quota_set(&self, ctx: ReqCtx, body: &[u8]) -> Result<ApiOut, RsmError> {
@@ -1358,61 +1235,106 @@ impl RaftFacade {
         let ripe_at_or_before = root.get("ripe_at_or_before").and_then(Value::as_i64);
         let store = self.store.clone();
         let tenant = ctx.tenant.clone();
+        // 2.12: a state has no total, and a part of it would be taken for the
+        // whole: it is never cut. Its answer is paid from the answers budget
+        // as it grows, and refused `429` when it cannot be held.
+        let budget = crate::rsm::facade::answer_permit::budget_of(&ctx);
+        let wait = crate::rsm::facade::answer_permit::RESERVE_WAIT.min(ctx.deadline.remaining());
         let rows = tokio::task::spawn_blocking(move || {
-            store.read(|r| {
-                if r.streams_query(&tenant, &qid)?.is_none() {
-                    return Ok(None);
-                }
-                let mut pid = match partition_id.parse::<u64>() {
-                    Ok(pid) => r
-                        .partition(pid)?
-                        .filter(|part| part.tenant == tenant)
-                        .map(|_| pid),
-                    Err(_) => None,
-                };
-                if pid.is_none() {
-                    let Some(puid) = uuid_string_to_bytes(&partition_id) else {
+            let mut permit: Option<crate::membudget::Permit> = None;
+            let mut short = false;
+            store
+                .read(|r| {
+                    if r.streams_query(&tenant, &qid)?.is_none() {
+                        return Ok(None);
+                    }
+                    let mut pid = match partition_id.parse::<u64>() {
+                        Ok(pid) => r
+                            .partition(pid)?
+                            .filter(|part| part.tenant == tenant)
+                            .map(|_| pid),
+                        Err(_) => None,
+                    };
+                    if pid.is_none() {
+                        let Some(puid) = uuid_string_to_bytes(&partition_id) else {
+                            return Ok(None);
+                        };
+                        r.scan_raw(Keyspace::Partitions, &[], &[], usize::MAX, &mut |k, v| {
+                            if let Ok(p) = crate::rsm::store::rows::partition_decode(v) {
+                                if p.tenant == tenant && p.uuid == puid {
+                                    pid = keys::pid_of(k);
+                                    return false;
+                                }
+                            }
+                            true
+                        })?;
+                    }
+                    let Some(pid) = pid else {
                         return Ok(None);
                     };
-                    r.scan_raw(Keyspace::Partitions, &[], &[], usize::MAX, &mut |k, v| {
-                        if let Ok(p) = crate::rsm::store::rows::partition_decode(v) {
-                            if p.tenant == tenant && p.uuid == puid {
-                                pid = keys::pid_of(k);
-                                return false;
+                    let sp = keys::streams_state_prefix(&qid, pid);
+                    // Each value written into the answer as it is stored
+                    // (json_out): a tree of a large window took 25 times its size.
+                    let mut answer = json_out::StateAnswer::new();
+                    r.scan_raw(Keyspace::StreamsState, &sp, &sp, usize::MAX, &mut |k, v| {
+                        if let (Some(key), Ok((value, updated_at_us))) = (
+                            keys::streams_state_key_of(k),
+                            crate::rsm::store::rows::streams_state_view(v),
+                        ) {
+                            if (keys_wanted.is_empty() || keys_wanted.contains(&key))
+                                && key.starts_with(&prefix)
+                            {
+                                answer.row(&key, value, updated_at_us, ripe_at_or_before);
+                                let held = answer.held();
+                                let paid = permit.as_ref().map_or(0, |p| p.bytes() as usize);
+                                if held >= crate::rsm::facade::pop_stream::FREE_BYTES && held > paid
+                                {
+                                    // Paid in steps of doubling, as the buffer grows.
+                                    let want = held.max(2 * paid);
+                                    let more = want - paid;
+                                    let grown = permit.as_mut().is_some_and(|p| p.try_grow(more));
+                                    let got = match grown {
+                                        true => true,
+                                        false => match budget.acquire_blocking(more, wait) {
+                                            Ok(p) => {
+                                                match permit.as_mut() {
+                                                    Some(mine) => mine.absorb(p),
+                                                    None => permit = Some(p),
+                                                }
+                                                true
+                                            }
+                                            Err(_) => false,
+                                        },
+                                    };
+                                    if !got {
+                                        short = true;
+                                        return false;
+                                    }
+                                }
                             }
                         }
                         true
                     })?;
-                }
-                let Some(pid) = pid else {
-                    return Ok(None);
-                };
-                let sp = keys::streams_state_prefix(&qid, pid);
-                // Each value written into the answer as it is stored
-                // (json_out): a tree of a large window took 25 times its size.
-                let mut answer = json_out::StateAnswer::new();
-                r.scan_raw(Keyspace::StreamsState, &sp, &sp, usize::MAX, &mut |k, v| {
-                    if let (Some(key), Ok((value, updated_at_us))) = (
-                        keys::streams_state_key_of(k),
-                        crate::rsm::store::rows::streams_state_view(v),
-                    ) {
-                        if (keys_wanted.is_empty() || keys_wanted.contains(&key))
-                            && key.starts_with(&prefix)
-                        {
-                            answer.row(&key, value, updated_at_us, ripe_at_or_before);
-                        }
+                    if short {
+                        return Ok(Some(None));
                     }
-                    true
-                })?;
-                Ok(Some(answer.finish()))
-            })
+                    Ok(Some(Some(answer.finish())))
+                })
+                .map(|rows| (rows, permit))
         })
         .await
         .map_err(|e| RsmError::Internal(format!("streams state read: {e}")))?
         .map_err(read_error)?;
         match rows {
-            Some(body) => Ok(ApiOut::json(200, body)),
-            None => Ok(ApiOut::json(404, json!({"error":"not found"}).to_string())),
+            (Some(Some(body)), permit) => {
+                let mut out = ApiOut::json(200, body);
+                crate::rsm::facade::answer_permit::attach(&mut out, permit);
+                Ok(out)
+            }
+            (Some(None), _) => Err(RsmError::Overloaded {
+                retry_after_s: crate::memguard::retry_after_s(),
+            }),
+            (None, _) => Ok(ApiOut::json(404, json!({"error":"not found"}).to_string())),
         }
     }
 

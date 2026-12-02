@@ -452,15 +452,26 @@ impl Purger {
 /// the state machine waits for this before it applies ([`LogStore::wait_written`]).
 type Written = Arc<tokio::sync::watch::Sender<u64>>;
 
-/// `QUEEN_RAFT_LOG_CACHE_MB` (default 512): see [`Inner::cache_cap`].
+/// `QUEEN_RAFT_LOG_CACHE_MB` (default: 512 MiB, but at most 10% of the
+/// node's memory and at least 64 MiB, [`default_cache_cap`]): see
+/// [`Inner::cache_cap`].
 pub(crate) fn cache_cap_from_env() -> usize {
-    std::env::var("QUEEN_RAFT_LOG_CACHE_MB")
+    match std::env::var("QUEEN_RAFT_LOG_CACHE_MB")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(512)
-        .max(1)
-        * 1024
-        * 1024
+    {
+        Some(mb) => mb.max(1) * 1024 * 1024,
+        None => default_cache_cap(crate::membudget::plan_limit_bytes()) as usize,
+    }
+}
+
+/// The log cache's default on a node with `limit` bytes of memory: 512 MiB,
+/// within 10% of the memory and never under 64 MiB. A fixed 512 MiB was a
+/// quarter of a 2 GiB node and all of a 512 MiB one, while a follower
+/// lagged (2.12, the memory plan in `membudget.rs`). Smaller costs a lagging
+/// follower's entries read back from the queue logs instead of memory.
+pub(crate) fn default_cache_cap(limit: u64) -> u64 {
+    crate::membudget::share_of(limit, 10, 64 << 20, 512 << 20)
 }
 
 /// openraft's [`RaftLogStorage`] and [`RaftLogReader`] over the queue logs.
@@ -1636,7 +1647,16 @@ fn set_poison(poison: &Poison, why: String) {
     let mut g = poison.lock().expect("poison");
     if g.is_none() {
         tracing::error!(target: "rsm", why = %why, "raft log writer poisoned; node stops");
-        *g = Some(why);
+        *g = Some(why.clone());
+        drop(g);
+        // Every poison here is a write, an fsync, a truncation or a state
+        // file the operating system refused: an environmental one ends the
+        // process to be started again (`rsm/fatal.rs`).
+        crate::rsm::fatal::storage_stopped(
+            "raft log",
+            &why,
+            crate::rsm::fatal::text_environmental(&why),
+        );
     }
 }
 
@@ -2008,6 +2028,43 @@ fn scopeguard_max(t: std::time::Instant) -> PersistTimer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_log_cache_default_fits_the_node() {
+        let mib = 1u64 << 20;
+        assert_eq!(default_cache_cap(6 << 30), 512 * mib, "prod: as before");
+        assert_eq!(default_cache_cap(2 << 30), 2048 * mib / 100 * 10);
+        assert_eq!(default_cache_cap(512 * mib), 64 * mib);
+    }
+
+    /// 2.12 W2: a log writer the operating system refused a write
+    /// (`Too many open files`, a full disk) ends the process with 75 to be
+    /// started again, instead of staying up stuck (2026-11-30: three brokers
+    /// stuck until a manual restart). A poison for another cause does not.
+    #[test]
+    fn a_log_writer_refused_by_the_os_exits_to_be_restarted() {
+        crate::rsm::fatal::act_as_binary_for_test(true);
+        let _ = crate::rsm::fatal::take_exit_for_test();
+        let poison: Poison = Default::default();
+        set_poison(
+            &poison,
+            format!(
+                "raft log write failed: {}",
+                std::io::Error::from_raw_os_error(libc::EMFILE)
+            ),
+        );
+        assert_eq!(crate::rsm::fatal::take_exit_for_test(), Some(75));
+        assert!(poison.lock().unwrap().is_some(), "still poisoned");
+        // Once: a second failure of a poisoned writer changes nothing.
+        set_poison(
+            &poison,
+            "raft log fsync failed: No space left on device".into(),
+        );
+        assert_eq!(crate::rsm::fatal::take_exit_for_test(), None);
+        let other: Poison = Default::default();
+        set_poison(&other, "raft log writer: the syncer is gone".into());
+        assert_eq!(crate::rsm::fatal::take_exit_for_test(), None);
+    }
 
     fn scratch(tag: &str) -> PathBuf {
         use std::sync::atomic::AtomicU64;

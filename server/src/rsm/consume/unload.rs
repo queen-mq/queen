@@ -69,7 +69,7 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 use crate::rsm::effect::Pid;
 
-use super::state::{lock, Gid, Group, GroupShard, Load, Part, PidInfo, Shard};
+use super::state::{lock, Gid, Group, GroupShard, Part, PidInfo, Shard};
 use super::{Engine, SEC_US};
 
 /// At most one log line about it this often.
@@ -176,6 +176,16 @@ pub struct EngineStats {
     pub unloaded_total: u64,
     pub loaded_total: u64,
     pub cold_claims_total: u64,
+    /// Cold entries: partitions with work queued by id, their part not built
+    /// yet ([`super::state::GroupShard::cold`]).
+    pub cold: usize,
+    /// Group loads running, and waiting their turn (`QUEEN_CONSUME_LOADS_MAX`).
+    pub loads_running: usize,
+    pub loads_waiting: usize,
+    /// Loads stopped short of memory, and the pops they held that were
+    /// refused `overloaded` (429), since this engine was built.
+    pub loads_refused_total: u64,
+    pub load_refusals_total: u64,
 }
 
 /// Whether nothing of the part lives only in memory or is due to happen in it,
@@ -302,6 +312,46 @@ pub(crate) fn drop_if_idle(sh: &mut Shard, gid: Gid, pid: Pid, now: i64) -> bool
 /// again, or its partition got an append) is filed for the new end. `true`
 /// when it went.
 pub(crate) fn idle_due(sh: &mut Shard, due: i64, gid: Gid, pid: Pid, now: i64) -> bool {
+    let win = sh.idle_us;
+    idle_due_within(sh, due, gid, pid, now, win)
+}
+
+/// Whether a part waiting in a ready list may become a cold entry in its
+/// slot (L5): nothing of it lives only in memory or is due to happen in it but
+/// its place in the list (the transformation the differential tests run
+/// before every command, [`Engine::coldify_now`]).
+fn coldable(p: &Part) -> bool {
+    p.queued
+        && !p.ready_stale
+        && !p.dirty
+        && !p.delete_row
+        && p.cur.lease.is_none()
+        && p.reserved.is_none()
+        && p.ready_at == 0
+        && p.retry_at == 0
+        && p.seed_ts.is_none()
+        && p.waiters.is_empty()
+        && p.dlq.is_empty()
+        && p.dlq_sent.is_empty()
+        && p.durable_ver == p.ver
+        && p.sent_ver <= p.durable_ver
+        && p.doubt_ver <= p.durable_ver
+}
+
+/// [`idle_due`] with the window `win` (shorter than the shard's under memory
+/// pressure, [`Engine::idle_window_now`]). 2.12 (L5): a part that has waited
+/// in its group's ready list unclaimed, unchanged, for the window becomes a
+/// cold entry in its slot ([`super::state::GroupShard::cold`]): a slow group
+/// does not grow to one part per partition with work. `true` when the part
+/// went (dropped or turned cold).
+pub(crate) fn idle_due_within(
+    sh: &mut Shard,
+    due: i64,
+    gid: Gid,
+    pid: Pid,
+    now: i64,
+    win: i64,
+) -> bool {
     let Shard {
         pids,
         groups,
@@ -312,28 +362,47 @@ pub(crate) fn idle_due(sh: &mut Shard, due: i64, gid: Gid, pid: Pid, now: i64) -
     let Some(gs) = groups.get_mut(&gid) else {
         return false;
     };
-    let GroupShard { g, parts, .. } = gs;
-    let Some(p) = parts.get_mut(&pid) else {
+    let Some(p) = gs.parts.get_mut(&pid) else {
         return false;
     };
     if p.idle_at != due {
         return false;
     }
     p.idle_at = 0;
+    let g = gs.g.clone();
+    let p = gs.parts.get_mut(&pid).expect("present");
     let Some(pi) = pids.get(&pid) else {
         return false;
     };
-    if *idle_us > 0
+    let live = *idle_us > 0
         && g.whole.load(Ordering::Acquire)
         && !g.dead.load(Ordering::Acquire)
-        && p.idle_ver == p.ver
+        && p.idle_ver == p.ver;
+    if live
         && unloadable(p, pi)
-        && now.saturating_sub(p.idle_since_us.max(pi.last_append_us)) >= *idle_us
+        && now.saturating_sub(p.idle_since_us.max(pi.last_append_us)) >= win
     {
-        parts.remove(&pid);
+        gs.parts.remove(&pid);
         return true;
     }
-    arm_idle(idle, p, Some(pi), g, *idle_us, now, gid, pid);
+    if live && coldable(p) && now.saturating_sub(p.idle_since_us) >= win {
+        gs.parts.remove(&pid);
+        gs.cold.insert(pid);
+        return true;
+    }
+    if p.queued {
+        // Still waiting in the list, not long enough: looked at again a window
+        // after it was queued. (Changed while in the list: a claim by name
+        // left it stale, and the walk takes it out; it is filed again when it
+        // is queued again.)
+        if live {
+            let at = p.idle_since_us.saturating_add(*idle_us);
+            p.idle_at = at;
+            idle.push(at, gid, pid);
+        }
+        return false;
+    }
+    arm_idle(idle, p, Some(pi), &g, *idle_us, now, gid, pid);
     false
 }
 
@@ -395,11 +464,12 @@ impl Engine {
     /// What the leader holds for consumption now (the gauges).
     pub fn engine_stats(&self) -> EngineStats {
         let groups = super::state::read(&self.reg).by_id.len();
-        let (mut parts, mut partitions) = (0, 0);
+        let (mut parts, mut partitions, mut cold) = (0, 0, 0);
         for s in self.shards.iter() {
             let sh = lock(s);
             partitions += sh.pids.len();
             parts += sh.groups.values().map(|gs| gs.parts.len()).sum::<usize>();
+            cold += sh.groups.values().map(|gs| gs.cold.len()).sum::<usize>();
         }
         EngineStats {
             groups,
@@ -408,32 +478,11 @@ impl Engine {
             unloaded_total: self.unload.unloaded.load(Ordering::Acquire),
             loaded_total: self.unload.loaded.load(Ordering::Acquire),
             cold_claims_total: self.unload.cold_claims.load(Ordering::Acquire),
-        }
-    }
-
-    /// Appends found watchers without a part (dropped while idle): each
-    /// partition goes on its group's `late` list and the group is woken, so
-    /// its next pop — a parked one first — loads the part back. Called with
-    /// no shard held.
-    pub(crate) fn reload_parts(&self, reload: Vec<(std::sync::Arc<Group>, Pid)>) {
-        let mut woken: Vec<Gid> = Vec::with_capacity(reload.len());
-        for (g, pid) in reload {
-            {
-                let mut st = lock(&g.st);
-                if st.dropped || st.load == Load::Partial {
-                    continue;
-                }
-                if !st.late.contains(&pid) {
-                    st.late.push(pid);
-                }
-            }
-            g.bump();
-            woken.push(g.id);
-        }
-        woken.sort_unstable();
-        woken.dedup();
-        for gid in woken {
-            self.wake_group(gid);
+            cold,
+            loads_running: self.loading.load(Ordering::Acquire),
+            loads_waiting: lock(&self.load_wait).len(),
+            loads_refused_total: self.loads_refused.load(Ordering::Acquire),
+            load_refusals_total: self.load_refusals.load(Ordering::Acquire),
         }
     }
 
@@ -464,7 +513,43 @@ impl Engine {
             .collect();
         for g in groups {
             let st = lock(&g.st);
-            let want = st.load == Load::Full && !st.dropped && !st.bulk_pending;
+            let want = st.load == super::state::Load::Full && !st.dropped && !st.bulk_pending;
+            // `ready_n` counts every slot of the ready lists once (2.12).
+            // Read with EVERY shard held (in order; the engine holds one at a
+            // time, so this cannot deadlock): `ready_n` only moves under a
+            // shard's lock, and a timer or a parked pop on another thread
+            // would otherwise move it between the read and the count.
+            {
+                let guards: Vec<_> = self.shards.iter().map(|s| lock(s)).collect();
+                let slots: usize = guards
+                    .iter()
+                    .map(|sh| sh.groups.get(&g.id).map_or(0, |gs| gs.ready.len()))
+                    .sum();
+                assert_eq!(
+                    g.ready_n.load(Ordering::Acquire),
+                    slots,
+                    "group {}/{}/{}: ready_n vs the slots of its ready lists",
+                    g.tenant,
+                    g.queue,
+                    g.name
+                );
+            }
+            // Never both a part and a cold entry.
+            for s in self.shards.iter() {
+                let sh = lock(s);
+                // (Bounded: a test with hundreds of thousands of entries
+                // would spend its time here.)
+                if let Some(gs) = sh.groups.get(&g.id).filter(|gs| gs.cold.len() <= 4096) {
+                    let slots: std::collections::HashSet<&Pid> = gs.ready.iter().collect();
+                    for pid in &gs.cold {
+                        assert!(
+                            !gs.parts.contains_key(pid),
+                            "pid {pid}: part and cold entry"
+                        );
+                        assert!(slots.contains(pid), "cold pid {pid} without a slot");
+                    }
+                }
+            }
             assert_eq!(
                 g.whole.load(Ordering::Acquire),
                 want,
@@ -477,6 +562,56 @@ impl Engine {
                 st.bulk_pending
             );
         }
+    }
+
+    /// Every part of a whole-queue group that sits in a ready list and holds
+    /// nothing else (no lease, hold, reservation, owed change or dead letter,
+    /// everything durable) becomes a cold entry in its slot, as a light load
+    /// or an append would have queued it (tests: the differential runs with
+    /// this before every command, which must change no answer). How many.
+    #[cfg(test)]
+    pub(crate) fn coldify_now(&self) -> u64 {
+        let _serving = super::state::read(&self.serving);
+        if !self.leader.load(Ordering::Acquire) {
+            return 0;
+        }
+        let mut n = 0u64;
+        for s in self.shards.iter() {
+            let mut sh = lock(s);
+            for gs in sh.groups.values_mut() {
+                if !gs.g.whole.load(Ordering::Acquire) || gs.g.dead.load(Ordering::Acquire) {
+                    continue;
+                }
+                let pids: Vec<Pid> = gs
+                    .parts
+                    .iter()
+                    .filter(|(_, p)| {
+                        p.queued
+                            && !p.ready_stale
+                            && !p.dirty
+                            && !p.delete_row
+                            && p.cur.lease.is_none()
+                            && p.reserved.is_none()
+                            && p.ready_at == 0
+                            && p.retry_at == 0
+                            && p.seed_ts.is_none()
+                            && p.waiters.is_empty()
+                            && p.dlq.is_empty()
+                            && p.dlq_sent.is_empty()
+                            && p.durable_ver == p.ver
+                            && p.sent_ver <= p.durable_ver
+                            && p.doubt_ver <= p.durable_ver
+                    })
+                    .map(|(pid, _)| *pid)
+                    .collect();
+                for pid in pids {
+                    gs.parts.remove(&pid);
+                    gs.cold.insert(pid);
+                    n += 1;
+                }
+            }
+        }
+        n
     }
 
     #[cfg(test)]

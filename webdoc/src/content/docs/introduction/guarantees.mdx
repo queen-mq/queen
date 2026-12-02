@@ -102,6 +102,20 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-11-27 (GET /api/v1/timers, every queue's timers of the tenant in one
 # read, for the console's State page): facade/real.rs serves it as one linearizable walk of the
 # tenant's timers, at most 200,000. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-02 (2.12, ca8be1450: a node at its memory or disk limit refuses and
+# waits, it does not die): queen-kafka config.rs adds QUEEN_KAFKA_WRITE_STALL_MS; consume/ack.rs
+# files a dead letter whole, without its body or not at all (dlq_budget.rs); consume/mod.rs loads a
+# group's partitions with work only, two groups at a time (QUEEN_CONSUME_LOADS_MAX,
+# QUEEN_CONSUME_LOAD_RESERVE_MB), and shortens the idle window when memory is short; dedup.rs sizes
+# the dedup front by the memory (25%, no 4 GiB floor) and forgets partitions quiet for
+# QUEEN_RAFT_DEDUP_FRONT_QUIET_S; facade/real.rs checks the write gate in submit and push_resolve,
+# holds large answers in the answers budget, and deletes a queue in steps; planner/push.rs answers a
+# push into a queue being deleted 503 retry and creates no partition under a name still being swept;
+# replicator/local.rs exits 75 on a refused fsync; raft/log_store.rs sizes its cache by the memory
+# (QUEEN_RAFT_LOG_CACHE_MB) and exits 75 on a refused write. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-02 (the health score, 4821beb81): consume/mod.rs re-exports
+# max_parked_pops; facade/real.rs starts the health score's sampler beside the dashboard collector.
+# Nothing this page states changes.
 ---
 
 A broker that promises "all or nothing" has to keep the promise exactly when something breaks. We test QueenMQ with Jepsen on five nodes, under kill -9, network partitions, paused processes, clock jumps, power loss and corrupted files. This page says what each API guarantees, what an answered write means, and where the guarantees stop.

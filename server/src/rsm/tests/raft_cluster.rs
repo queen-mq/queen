@@ -3419,3 +3419,89 @@ async fn every_member_says_what_it_reads_and_one_that_reads_less_is_refused() {
         let _ = std::fs::remove_dir_all(d);
     }
 }
+
+/// 2.12: the leader asks every other voter its storage health over
+/// `/raft/v1/state` (`raft/health.rs`), and each answers its own report.
+/// Here every node shares one process, so each reports the same state;
+/// what is pinned is the route and the shape the write gate's quorum
+/// verdict counts on. A follower asked does not answer for the cluster.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn the_leader_hears_every_voters_storage_health() {
+    let _one = serial().await;
+    log_init();
+    let dirs: Vec<PathBuf> = (0..3).map(|_| scratch("health")).collect();
+    let ports = free_ports(3);
+    let opts = vec![test_opts(); 3];
+    let nodes = open_facades(&dirs, &opts, |id| cluster_config(&ports, id)).await;
+    let leader = facade_leader(&nodes).await;
+    let ask = |i: usize| {
+        let repl = nodes[i].as_ref().unwrap().repl_for_test();
+        async move {
+            let crate::rsm::replicator::node::NodeReplicator::Raft(r) = &*repl else {
+                panic!("a raft node");
+            };
+            r.member_storage(Duration::from_secs(2)).await
+        }
+    };
+    let (voters, reports) = ask(leader).await.expect("the leader asks");
+    assert_eq!(voters, 3);
+    assert_eq!(reports.len(), 2, "every other voter");
+    // One process: every node measures the same disk and memory.
+    let own = crate::rsm::facade::gate::local_report();
+    for r in &reports {
+        assert_eq!(*r, Some(own), "{reports:?}");
+    }
+    let follower = (leader + 1) % 3;
+    assert!(ask(follower).await.is_none(), "a follower asks nobody");
+    for n in nodes.into_iter().flatten() {
+        close_facade(n).await;
+    }
+    for d in dirs {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// 2.12 W1: a follower's forward whose answer was lost after the leader ran
+/// it, then refused for lack of room on every retry (the leader's admission
+/// refuses before its request-id lookup), is answered `outcome_unknown`
+/// (`InDoubt`) at the deadline, never "not stored" (`429`); and the command
+/// is stored exactly once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_lost_then_refused_forward_is_in_doubt_and_stored_once() {
+    use crate::rsm::facade::{Deadline, KvFailure, KvReq, ReqCtx, RsmError};
+    let _one = serial().await;
+    log_init();
+    let dirs: Vec<PathBuf> = (0..3).map(|_| scratch("lost-refused")).collect();
+    let ports = free_ports(3);
+    let opts = vec![test_opts(); 3];
+    let nodes = open_facades(&dirs, &opts, |id| cluster_config(&ports, id)).await;
+    let leader = facade_leader(&nodes).await;
+    let follower = nodes[(leader + 1) % 3].as_ref().unwrap().clone();
+    let incr = || KvReq {
+        ops: vec![serde_json::json!({"op":"incr","ns":"s","key":"n","delta":1,"forever":true})],
+    };
+    let ctx = ReqCtx::new("default", Deadline::after(Duration::from_secs(3)));
+    let id = ctx.request_id;
+    crate::rsm::facade::fwd_faults::lose_then_refuse(id);
+    let got = follower.kv(ctx, incr()).await;
+    assert!(
+        matches!(got, Err(KvFailure::Rsm(RsmError::InDoubt))),
+        "expected outcome_unknown, got {:?}",
+        got.as_ref().map(|o| o.results.clone())
+    );
+    assert!(
+        crate::rsm::facade::fwd_faults::seen(&id) >= 2,
+        "lost once, then refused"
+    );
+    // Stored once: the next increment reads 2.
+    let ctx = ReqCtx::new("default", Deadline::after(Duration::from_secs(10)));
+    let next = follower.kv(ctx, incr()).await.expect("the next increment");
+    assert_eq!(next.results[0]["value"], 2, "{:?}", next.results);
+    drop(follower);
+    for n in nodes.into_iter().flatten() {
+        close_facade(n).await;
+    }
+    for d in dirs {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}

@@ -1044,7 +1044,8 @@ async fn fetch_log_carries_the_routes_transaction_ids() {
     let plain = f
         .fetch_records(ctx(), from_zero("log", &["0", "1"]), 0, 1)
         .await
-        .expect("fetch_records");
+        .expect("fetch_records")
+        .entries;
     assert!(plain
         .iter()
         .flat_map(|e| &e.records)
@@ -1109,7 +1110,8 @@ async fn no_read_of_the_broker_counts_kafka_fetches() {
     let read = f
         .fetch_records(ctx(), from_zero("fetched-count", &["0", "1"]), 0, 1)
         .await
-        .expect("fetch_records");
+        .expect("fetch_records")
+        .entries;
     assert_eq!(read.iter().map(|e| e.records.len()).sum::<usize>(), 7);
     assert_eq!(
         fetched("fetched-count"),
@@ -1158,7 +1160,8 @@ async fn a_parked_fetch_answers_empty_when_another_partition_of_its_queue_is_wri
         let out = g
             .fetch_records(ctx(), from_zero("log", &["b"]), 5_000, 1)
             .await
-            .expect("fetch");
+            .expect("fetch")
+            .entries;
         (t.elapsed(), out)
     });
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1199,7 +1202,8 @@ async fn a_fetch_holding_fewer_than_min_bytes_keeps_waiting_when_its_queue_is_wr
         let out = g
             .fetch_records(ctx(), from_zero("log", &["b"]), 600, 1 << 20)
             .await
-            .expect("fetch");
+            .expect("fetch")
+            .entries;
         (t.elapsed(), out)
     });
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1276,7 +1280,8 @@ async fn ordered_pushes_sent_on_the_in_the_log_signal_keep_their_order() {
     let got = f
         .fetch_records(ctx(), from_zero("ord", &["p"]), 0, 1)
         .await
-        .expect("fetch");
+        .expect("fetch")
+        .entries;
     let seen: Vec<i64> = got[0]
         .records
         .iter()

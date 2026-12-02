@@ -1,7 +1,5 @@
 //! Historical message pages: seek and rank index metadata before reading payloads.
 
-use std::collections::BTreeMap;
-
 use super::{message_status, newest_stamp, MsgPart, Picked, QLogReader, Record, RsmError};
 use crate::frames::unpack_frames_ref;
 
@@ -12,6 +10,15 @@ pub(super) struct Window<'a> {
     pub status: Option<&'a str>,
     pub offset: usize,
     pub limit: usize,
+    /// 2.12: stop reading payloads once the page's rows weigh this much
+    /// (`QUEEN_READ_PAGE_MAX_BYTES`); the row that crosses it is the last.
+    pub max_bytes: usize,
+}
+
+/// What one row adds to the page's answer, about: its payload is written
+/// twice (`data` and `payload`), with its keys around it.
+pub(super) fn row_weight(payload: usize) -> usize {
+    payload.saturating_mul(2).saturating_add(512)
 }
 
 pub(super) fn indexed_page(
@@ -19,7 +26,8 @@ pub(super) fn indexed_page(
     tenant: &str,
     cands: &[MsgPart],
     window: &Window<'_>,
-) -> Result<Vec<Picked>, RsmError> {
+    room: &mut dyn FnMut(usize) -> bool,
+) -> Result<(Vec<Picked>, bool), RsmError> {
     let need = window.offset.saturating_add(window.limit);
     // `record` is the append's base offset until the final page is selected.
     let mut best: Vec<Picked<u64>> = Vec::new();
@@ -76,80 +84,96 @@ pub(super) fn indexed_page(
         }
     }
 
-    // Group by append: a page containing 100 frames from one compressed batch
-    // must read/decompress that batch once. Skipped pages and losing candidates
-    // never reach the payload reader. Preserve the rank when groups interleave.
-    let mut batches: BTreeMap<(usize, u64), Vec<(usize, Picked<u64>)>> = BTreeMap::new();
-    for (rank, pick) in best
+    // 2.12: the rows are read in their page order, a payload when its row
+    // is reached, and the reading stops once the page weighs
+    // `window.max_bytes`: never the whole page's payloads at once (up to
+    // 1,000 rows, cut at 16 MiB only after all of them were in memory).
+    // Consecutive rows of one append (a page of 100 frames of one compressed
+    // batch) read and decompress it once. Skipped pages and losing
+    // candidates never reach the payload reader.
+    let picks: Vec<Picked<u64>> = best
         .into_iter()
         .skip(window.offset)
         .take(window.limit)
-        .enumerate()
-    {
-        batches
-            .entry((pick.cand, pick.record))
-            .or_default()
-            .push((rank, pick));
-    }
+        .collect();
     let mut page = Vec::new();
-    for ((ci, _), picks) in batches {
-        let part = &cands[ci].part;
+    let mut weight = 0usize;
+    let mut i = 0usize;
+    while i < picks.len() {
+        if weight >= window.max_bytes {
+            return Ok((page, true));
+        }
+        let key = (picks[i].cand, picks[i].record);
+        let run_end = picks[i..]
+            .iter()
+            .position(|p| (p.cand, p.record) != key)
+            .map_or(picks.len(), |n| i + n);
+        let part = &cands[key.0].part;
         let qid = QLogReader::queue_id_of(tenant, &part.row.queue);
         let Some(rec) = qlog
-            .read_owned(qid, part.pid, picks[0].1.offset)
+            .read_owned(qid, part.pid, picks[i].offset)
             .map_err(|e| RsmError::Internal(format!("qlog read: {e}")))?
         else {
-            continue; // retention removed the append after the index read
+            i = run_end; // retention removed the append after the index read
+            continue;
         };
         // A reading queue's links, read through (the browser shows the
         // message; a link whose message is gone shows nothing).
         let payload = crate::rsm::route::link::resolve(qlog, rec.payload, &mut |_| Some(0));
         let Some(frames) = unpack_frames_ref(&payload) else {
+            i = run_end;
             continue;
         };
-        for (rank, pick) in picks {
-            let Some(i) = pick
+        while i < run_end {
+            if weight >= window.max_bytes {
+                return Ok((page, true));
+            }
+            let pick = &picks[i];
+            i += 1;
+            let Some(fi) = pick
                 .offset
                 .checked_sub(rec.base_offset)
-                .and_then(|i| usize::try_from(i).ok())
+                .and_then(|n| usize::try_from(n).ok())
             else {
                 continue;
             };
-            let Some(f) = frames.get(i) else { continue };
+            let Some(f) = frames.get(fi) else { continue };
             if f.is_link() {
                 continue;
             }
-            page.push((
-                rank,
-                Picked {
-                    created_at_us: pick.created_at_us,
+            // Paid before it is kept (the answers budget, 2.12): no room
+            // ends the page here, as its weight limit does.
+            if !room(weight.saturating_add(row_weight(f.payload.len()))) {
+                return Ok((page, true));
+            }
+            weight = weight.saturating_add(row_weight(f.payload.len()));
+            page.push(Picked {
+                created_at_us: pick.created_at_us,
+                offset: pick.offset,
+                cand: pick.cand,
+                status: pick.status,
+                consumed_by: pick.consumed_by,
+                total_groups: pick.total_groups,
+                record: Record {
+                    queue: part.row.queue.clone(),
+                    partition: part.row.partition.clone(),
+                    partition_id: part.row.uuid,
                     offset: pick.offset,
-                    cand: pick.cand,
-                    status: pick.status,
-                    consumed_by: pick.consumed_by,
-                    total_groups: pick.total_groups,
-                    record: Record {
-                        queue: part.row.queue.clone(),
-                        partition: part.row.partition.clone(),
-                        partition_id: part.row.uuid,
-                        offset: pick.offset,
-                        segment_base: rec.base_offset,
-                        frame_idx: i,
-                        created_at_us: rec.created_at_us,
-                        id: f.message_id,
-                        txn: f.txn.to_string(),
-                        trace_id: f.trace_id,
-                        producer_sub: f.producer_sub.map(str::to_string),
-                        payload: f.payload.to_vec(),
-                        encrypted: f.encrypted,
-                        headers: f.headers.map(<[u8]>::to_vec),
-                    },
+                    segment_base: rec.base_offset,
+                    frame_idx: fi,
+                    created_at_us: rec.created_at_us,
+                    id: f.message_id,
+                    txn: f.txn.to_string(),
+                    trace_id: f.trace_id,
+                    producer_sub: f.producer_sub.map(str::to_string),
+                    payload: f.payload.to_vec(),
+                    encrypted: f.encrypted,
+                    headers: f.headers.map(<[u8]>::to_vec),
                 },
-            ));
+            });
         }
     }
-    page.sort_by_key(|(rank, _)| *rank);
-    Ok(page.into_iter().map(|(_, pick)| pick).collect())
+    Ok((page, false))
 }
 
 #[cfg(test)]
@@ -264,9 +288,12 @@ mod tests {
                     offset,
                     limit,
                     status,
+                    max_bytes: usize::MAX,
                 },
+                &mut |_| true,
             )
             .unwrap()
+            .0
         }
 
         fn damage_payload(&self, pid: u64, offset: u64) {
@@ -303,6 +330,57 @@ mod tests {
         page.iter()
             .map(|p| (p.created_at_us, p.offset, p.record.partition.clone()))
             .collect()
+    }
+
+    /// 2.12: a page stops reading payloads at its weight, the crossing row
+    /// last, and says it stopped; the rows it read are the first of the
+    /// whole page, in order.
+    #[test]
+    fn indexed_page_stops_reading_at_its_weight() {
+        let mut f = Fixture::new();
+        f.append(1, 100, 12);
+        f.append(2, 150, 8);
+        let whole = f.page(0, i64::MAX, 0, 100, None);
+        assert_eq!(whole.len(), 20);
+        let row = row_weight(b"{\"value\":42}".len());
+        let (cut, more) = indexed_page(
+            &f.logs.reader(),
+            "tenant",
+            &f.parts,
+            &Window {
+                from_us: 0,
+                to_us: i64::MAX,
+                now: 1000,
+                offset: 0,
+                limit: 100,
+                status: None,
+                max_bytes: row * 4 + 1,
+            },
+            &mut |_| true,
+        )
+        .unwrap();
+        assert!(more, "it says the page stopped early");
+        assert_eq!(cut.len(), 5, "four rows fill it, the fifth crosses it");
+        assert_eq!(positions(&cut), positions(&whole[..5]));
+        // At the limit exactly: no row past it.
+        let (exact, more) = indexed_page(
+            &f.logs.reader(),
+            "tenant",
+            &f.parts,
+            &Window {
+                from_us: 0,
+                to_us: i64::MAX,
+                now: 1000,
+                offset: 0,
+                limit: 100,
+                status: None,
+                max_bytes: row * 4,
+            },
+            &mut |_| true,
+        )
+        .unwrap();
+        assert!(more);
+        assert_eq!(exact.len(), 4);
     }
 
     #[test]

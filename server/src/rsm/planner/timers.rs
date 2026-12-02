@@ -1190,7 +1190,9 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
     ) -> Result<Vec<Effect>, Refusal> {
         let now = self.now_us;
         let mut effs: Vec<Effect> = Vec::with_capacity(4);
-        let pid = match self.pid_of(ov, tenant, queue, &row.partition)? {
+        // D2: the partition is created only under a name no delete is still
+        // sweeping (`deleting.rs`).
+        let pid = match self.pid_or_free_name(ov, tenant, queue, &row.partition)? {
             Some(pid) => pid,
             None => {
                 if self.queue_cfg(ov, tenant, queue)?.is_none() {

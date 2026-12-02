@@ -380,8 +380,20 @@ pub(crate) struct GroupShard {
     /// seconds, 2026-10-12), and one that lost its parts gave nothing back
     /// until it was rebuilt.
     pub parts: HashMap<Pid, Box<Part>>,
-    /// Claimable parts, oldest ready first.
+    /// Claimable parts, oldest ready first. An entry may have no part yet: a
+    /// "cold" entry ([`GroupShard::cold`]).
     pub ready: VecDeque<Pid>,
+    /// The entries of `ready` that have no part: partitions with work that a
+    /// load or an append queued by id only (2.12). A pop that reaches one
+    /// builds its part where it sits ([`super::Engine::ensure_part`]), so the
+    /// order stays the one a full load gave. Why: a group far behind on
+    /// millions of partitions held a ~550 B part for each of them from its
+    /// first pop on (2.3 M partitions: +1.67 GB in one pop, 2026-11-30); an id
+    /// here costs a few tens of bytes. A pid is in `ready` at most once,
+    /// cold or not, and `ready_n` counts both (a part built from a cold entry
+    /// away from the front stays in its slot as a stale entry, and a dropped
+    /// one can leave a ghost slot: see [`GroupShard::forget_cold`]).
+    pub cold: HashSet<Pid>,
 }
 
 impl GroupShard {
@@ -390,7 +402,31 @@ impl GroupShard {
             g,
             parts: HashMap::new(),
             ready: VecDeque::new(),
+            cold: HashSet::new(),
         }
+    }
+
+    /// Queue `pid` as a cold entry at the back of the ready list, unless it is
+    /// queued already (cold, or a part of its own). `true` when it was added:
+    /// the caller wakes the group.
+    pub fn push_cold(&mut self, pid: Pid) -> bool {
+        if self.parts.contains_key(&pid) || !self.cold.insert(pid) {
+            return false;
+        }
+        self.ready.push_back(pid);
+        self.g.ready_n.fetch_add(1, Ordering::AcqRel);
+        self.g.bump();
+        true
+    }
+
+    /// Forget that `pid` is a cold entry (`true` when it was one). Its slot
+    /// in `ready` is the caller's: taken out (`pop_front` at the front, or a
+    /// bulk filter once per call, with [`Group::unready`]), or left as a
+    /// ghost that the walk drops when it reaches it (it finds no part there,
+    /// and counts it out of `ready_n` then). Never a search of the list: a
+    /// group far behind holds millions of entries.
+    pub fn forget_cold(&mut self, pid: Pid) -> bool {
+        self.cold.remove(&pid)
     }
 }
 

@@ -22,7 +22,7 @@ fn unloading() -> Knobs {
 
 /// `n` partitions of `q` holding one message each, consumed and acked by `g`
 /// (a wildcard group: it holds the whole queue), every change durable.
-fn drained(h: &mut H, q: &str, g: &str, n: usize) {
+pub(super) fn drained(h: &mut H, q: &str, g: &str, n: usize) {
     h.queue(q, qcfg());
     for i in 0..n {
         h.push(q, &format!("p{i}"), &[&format!("m{i}")]);
@@ -539,12 +539,14 @@ fn a_part_that_got_work_waits_a_whole_window_from_its_last_change() {
     assert_eq!((c[0].pid, c[0].start_offset), (again, 2), "{c:?}");
 }
 
-/// A new leader's first wildcard pop loads every partition of the queue. With
-/// nothing to deliver in any, each part goes one window later, with no other
-/// look: the load leaves them armed although the group became whole-queue
-/// only once the load ended.
+/// A new leader's first wildcard pop looks at every partition of the queue,
+/// and with nothing to deliver in any (2.12, the light load) builds no part:
+/// each partition is a watch only, the state the unloader leaves. Until 2.12
+/// it built all 30 parts and dropped them one window later
+/// (`a_new_leader_drops_what_its_load_brought_in`); `tests_light` has the
+/// rest of what a light load must keep.
 #[test]
-fn a_new_leader_drops_what_its_load_brought_in() {
+fn a_new_leader_builds_no_part_for_an_idle_partition() {
     if aggressive_unload() {
         return;
     }
@@ -555,17 +557,14 @@ fn a_new_leader_drops_what_its_load_brought_in() {
     assert!(claims.is_empty(), "nothing left to deliver: {claims:?}");
     let loaded = h.e.engine_stats();
     assert_eq!(
-        loaded.parts, 30,
-        "the load brought every partition in: {loaded:?}"
+        (loaded.parts, loaded.partitions),
+        (0, 30),
+        "the load built no part, and watches every partition: {loaded:?}"
     );
-    let t = h.now;
-    h.now = t + IDLE - 1_000_000;
-    h.e.tick(h.now);
-    assert_eq!(h.e.engine_stats().parts, 30);
-    h.now = t + IDLE + 5_000_000;
-    h.e.tick(h.now);
-    let s = h.e.engine_stats();
-    assert_eq!((s.parts, s.unloaded_total), (0, 30), "{s:?}");
+    // An append to any of them is still delivered.
+    let pid = h.push("q", "p7", &["again"]);
+    let c = super::tests::only(h.wildcard("q", "g", "w2"));
+    assert_eq!((c.pid, c.start_offset, c.end_offset), (pid, 1, 1));
 }
 
 /// What the shards' idle wheels hold: entries, and the slots they are in.
@@ -800,7 +799,36 @@ fn unloading_changes_no_answer() {
         0xD1B5_4A32_D192_ED03,
         0xC2B2_AE3D_27D4_EB4F,
     ] {
-        differential(seed, 1500, false);
+        differential(seed, 1500, false, false);
+    }
+}
+
+/// The same with every part that waits in a ready list, holding nothing
+/// else, turned into a cold entry (an id, its part built when a pop reaches
+/// it: the 2.12 light load) before every command, and idle parts dropped at
+/// random moments: no answer may differ.
+#[test]
+fn cold_entries_change_no_answer() {
+    for seed in [
+        0x9E37_79B9_7F4A_7C15u64,
+        0xD1B5_4A32_D192_ED03,
+        0x2545_F491_4F6C_DD1D,
+        0x6A09_E667_F3BC_C908,
+    ] {
+        differential(seed, 1500, false, true);
+    }
+}
+
+/// [`cold_entries_change_no_answer`] over more seeds and longer histories
+/// (run by hand: `cargo test --lib consume::tests_unload::cold_entries_long -- --ignored`).
+#[test]
+#[ignore]
+fn cold_entries_long() {
+    let mut seed = 0x1234_5678_9ABC_DEF1u64;
+    for _ in 0..20 {
+        seed = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
+        differential(seed | 1, 4000, false, true);
+        differential(seed.rotate_left(17) | 1, 4000, true, false);
     }
 }
 
@@ -814,13 +842,15 @@ fn idle_timers_change_no_answer() {
         0x9E37_79B9_7F4A_7C15,
         0x6A09_E667_F3BC_C908,
     ] {
-        differential(seed, 1500, true);
+        differential(seed, 1500, true, false);
     }
 }
 
 /// `timers`: the dropping engine loses parts only to their idle timers (a 2 s
 /// window); otherwise every part that could go is dropped at random moments.
-fn differential(seed: u64, steps: usize, timers: bool) {
+/// `cold`: before every step, the dropping engine turns every eligible part
+/// into a cold entry ([`super::Engine::coldify_now`]).
+fn differential(seed: u64, steps: usize, timers: bool, cold: bool) {
     let dropping = || {
         if timers {
             Knobs {
@@ -856,8 +886,12 @@ fn differential(seed: u64, steps: usize, timers: bool) {
     let mut worker = 0u64;
     // Parts the dropping engine let go, and loaded, over every incarnation.
     let (mut unloaded, mut loaded) = (0u64, 0u64);
+    let mut coldified = 0u64;
     for step in 0..steps {
         let ctx = format!("seed {seed:#x} step {step}");
+        if cold {
+            coldified += drop.e.coldify_now();
+        }
         match rng.below(100) {
             // Push 1-3 messages to one of 12 partitions.
             0..=24 => {
@@ -977,6 +1011,13 @@ fn differential(seed: u64, steps: usize, timers: bool) {
         "differential {seed:#x} (timers {timers}): {steps} steps, {unloaded} parts unloaded, {loaded} loaded"
     );
     assert!(unloaded > 50, "{seed:#x}: only {unloaded} parts unloaded");
+    if cold {
+        eprintln!("differential {seed:#x}: {coldified} parts turned cold");
+        assert!(
+            coldified > 50,
+            "{seed:#x}: only {coldified} parts turned cold"
+        );
+    }
 }
 
 /// What the clock work costs while it holds a shard when a whole shard's idle

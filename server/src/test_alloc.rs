@@ -81,3 +81,17 @@ pub(crate) fn peak_during<R>(f: impl FnOnce() -> R) -> (R, Option<usize>) {
     let peak = PEAK.with(Cell::get).max(0) as usize;
     (r, INSTALLED.load(Ordering::Relaxed).then_some(peak))
 }
+
+/// What `f` returns, and the heap this thread still holds when it returns,
+/// in bytes above what it held when it began (allocations on this thread less
+/// what this thread freed); `None` when [`Counting`] is not the process
+/// allocator. For a retained size: the state `f` built and kept.
+pub(crate) fn held_during<R>(f: impl FnOnce() -> R) -> (R, Option<isize>) {
+    NOW.with(|n| n.set(0));
+    PEAK.with(|p| p.set(0));
+    ON.with(|o| o.set(true));
+    let r = f();
+    ON.with(|o| o.set(false));
+    let now = NOW.with(Cell::get);
+    (r, INSTALLED.load(Ordering::Relaxed).then_some(now))
+}

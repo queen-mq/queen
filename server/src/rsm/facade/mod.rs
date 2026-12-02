@@ -30,15 +30,21 @@ use async_trait::async_trait;
 use crate::notify::Notifier;
 use crate::util::uuidv7_bytes;
 
+pub mod answer_permit;
 /// The real state machine (WP-1.7c): store + `LocalReplicator` + apply thread +
 /// batcher + segments, behind the [`Rsm`] trait. Registered through the builder
 /// hook ([`set_builder`]) by the boot paths; the [`NotReady`] stub is what a
 /// build with no builder installed (the WP-1.7a seam tests) still gets.
 mod autopilot;
+pub(crate) mod gate;
 pub mod groups;
+pub mod heavy_slot;
 mod intake;
+pub mod pop_stream;
 pub mod real;
 mod remote;
+#[cfg(test)]
+pub(crate) use remote::fwd_faults;
 
 // ---------------------------------------------------------------------------
 // Store key bound (WP-1.2 finding R-108).
@@ -101,6 +107,19 @@ pub fn check_message_key_names(
         len,
         limit: NAME_BUDGET_BYTES,
     })
+}
+
+/// [`check_message_key_names`] for the reads a command makes BEFORE it is
+/// planned (2.12): a queue's encryption policy or configuration, the cursor
+/// rows an ack resolves against. Those reads build store keys of the names
+/// as the client sent them, and the store refuses a key past its 511-byte
+/// limit: a push or a transaction with a 70 KB queue name, or an ack of a
+/// 70 KB group, answered `500 internal`. Refused here instead, before the
+/// read, with the answer a pop of such a name always had: `413
+/// name_too_long` ([`RsmError::NameTooLong`]), naming the field and the room
+/// names have. One answer on every route: the SDKs already know it.
+pub fn check_read_names(tenant: &str, queue: &str, group: Option<&str>) -> Result<(), RsmError> {
+    check_message_key_names(tenant, queue, group, None)
 }
 
 /// [`streams_max_state_bytes`]'s default: 16 MiB.
@@ -222,6 +241,16 @@ pub struct ReqCtx {
     /// The client asked for a pop's messages as the stored records
     /// (`frames=true`), not rendered as JSON.
     pub pop_frames: bool,
+    /// 2.12: the caller can send a pop's answer in pieces
+    /// ([`PopOut::stream`]): the HTTP route. Every other caller gets the whole
+    /// answer in one buffer, paid from the answers budget.
+    pub pop_pieces: bool,
+    /// The budget a pop's answer is paid from; `None` = the node's
+    /// ([`crate::membudget::answers`]). Tests set their own.
+    pub answers: Option<pop_stream::Budget>,
+    /// The largest piece of a streamed pop; 0 = `QUEEN_POP_PIECE_BYTES`. Tests
+    /// set their own.
+    pub pop_piece_bytes: usize,
     /// A fetch's ceiling on the payload bytes of the whole call (`maxBytes`
     /// beside `entries`), whatever each entry may read by itself. `None`: the
     /// entries' own budgets are the only ones.
@@ -378,6 +407,9 @@ impl ReqCtx {
             producer_sub: None,
             stored_forms: None,
             pop_frames: false,
+            pop_pieces: false,
+            answers: None,
+            pop_piece_bytes: 0,
             fetch_max_bytes: None,
             ordered: None,
             ordered_group: None,
@@ -425,8 +457,10 @@ pub enum RsmError {
     },
     /// The cell is above the disk high-water mark (§11.8) → `507 storage_full`.
     StorageFull,
-    /// The push admission budget stayed full for the whole hold
-    /// ([`crate::rsm::admit`]) → `429 overloaded` + `Retry-After`.
+    /// No memory for this request now → `429 overloaded` + `Retry-After`:
+    /// a budget stayed full for the whole wait (push admission,
+    /// [`crate::rsm::admit`]; answers, [`crate::membudget`]), or the memory
+    /// guard is at a level that refuses it ([`crate::memguard`]).
     Overloaded { retry_after_s: u64 },
     /// The command's deadline elapsed before it could be answered (I15).
     Timeout,
@@ -495,7 +529,8 @@ impl std::fmt::Display for RsmError {
             RsmError::StorageFull => write!(f, "storage is full on at least one node"),
             RsmError::Overloaded { retry_after_s } => write!(
                 f,
-                "the broker is over its push admission budget; retry after {retry_after_s} s"
+                "the broker is short of memory for this request now (a budget is full, or the \
+                 node is near its memory limit); retry after {retry_after_s} s"
             ),
             RsmError::Timeout => write!(f, "the request deadline elapsed"),
             RsmError::InDoubt => write!(
@@ -716,6 +751,33 @@ pub struct RecordsFetched {
     pub error: Option<&'static str>,
 }
 
+/// A [`Rsm::fetch_records`] answer: the entries, and what they hold of the
+/// answers budget (2.12).
+///
+/// The Kafka facade's fetch is paid until its answer has been WRITTEN to the
+/// client's socket, not until the read returns: the records, the record
+/// batches encoded from them and the frame waiting in the socket are the
+/// memory 500 consumers of 1 MB records took a 6 GiB node down with
+/// (2026-12-01). The read reserves twice its payload bytes (the records and
+/// their encoded copy exist together while the answer is encoded); the
+/// caller fits [`RecordsHeld::held`] to its frame once the frame is built,
+/// and drops it once the frame is written or the connection is gone.
+#[derive(Debug, Default)]
+pub struct RecordsHeld {
+    pub entries: Vec<RecordsFetched>,
+    /// The bytes of the answers budget this answer holds; `None` for an
+    /// answer under the free size.
+    pub held: Option<crate::membudget::Permit>,
+    /// The read had to wait for room in the answers budget.
+    pub waited: bool,
+    /// The budget had no room for a single record within the read's wait
+    /// (the client's own `max_wait_ms`, 100 ms to 30 s): the entries carry
+    /// their bounds and no records, and this is how long the read waited.
+    /// Not an error for a Kafka client: it is answered empty with
+    /// `throttle_time_ms` set to the wait.
+    pub no_room: Option<Duration>,
+}
+
 /// One queue to ask [`Rsm::partitions_changed`] about: the typed twin of one
 /// `POST /api/v1/partitions/changed` entry, its `since` already parsed.
 #[derive(Clone, Debug)]
@@ -772,7 +834,7 @@ pub struct PartitionsChanged {
 
 /// A pop outcome: the rendered response body, and whether the claim came back
 /// empty (so the long-poll path knows to park, §9.5).
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct PopOut {
     pub body: String,
     pub empty: bool,
@@ -788,9 +850,18 @@ pub struct PopOut {
     /// bodiless 204. An SDK that sent a `where` reads a missing key as a
     /// broker that does not filter, which would deliver everything.
     pub filtered: bool,
-    /// The answer as stored records ([`ReqCtx::pop_frames`]): `body` is empty
-    /// then. See `RaftFacade`'s `render_pop_frames` for the layout.
+    /// The answer as stored records ([`ReqCtx::pop_frames`]): the whole HTTP
+    /// body, its `QPF1` line included (2.12; `body` holds that line's JSON
+    /// keys). See `RaftFacade`'s `render_pop_frames` for the layout.
     pub frames: Option<Vec<u8>>,
+    /// 2.12: pays for the answer's bytes (`body` or `frames`) in the answers
+    /// budget, when they are 16 KiB or more. The route hands it to hyper with
+    /// the body ([`crate::membudget::charged`]), so it is released once the
+    /// bytes are written.
+    pub permit: Option<crate::membudget::Permit>,
+    /// 2.12: an answer larger than one piece, streamed ([`ReqCtx::pop_pieces`]):
+    /// `body` is empty and the answer is these pieces, in order.
+    pub stream: Option<pop_stream::PopStream>,
 }
 
 /// An ack outcome: the rendered response body.
@@ -923,6 +994,9 @@ pub struct ApiOut {
     pub status: u16,
     pub body: String,
     pub content_type: &'static str,
+    /// 2.12: pays for a large body in the answers budget until hyper wrote it
+    /// ([`answer_permit`]).
+    pub permit: Option<std::sync::Arc<crate::membudget::Permit>>,
 }
 
 /// Replicated control-plane values needed before the raft router starts
@@ -966,6 +1040,7 @@ impl ApiOut {
             status,
             body: body.into(),
             content_type: "application/json",
+            permit: None,
         }
     }
 }
@@ -1157,6 +1232,13 @@ pub trait Rsm: Send + Sync {
         self.route()
     }
 
+    /// The memory guard's level on this node ([`crate::memguard::level`]; a
+    /// facade test's probe where one is set): a pop that asks to wait does
+    /// not wait at the hard level (`handlers::raft::pop_skips_wait`).
+    fn memory_level(&self) -> u8 {
+        crate::memguard::level()
+    }
+
     /// Where a feed read of `tenant` that reached this node goes when its
     /// caller cannot follow a 421 to the followers (it asked to be relayed,
     /// `x-queen-feed-relay`: the proxy does): the HTTP addresses of the
@@ -1181,16 +1263,20 @@ pub trait Rsm: Send + Sync {
         Err(RsmError::Unsupported)
     }
 
-    /// `POST /api/v1/fetch` for an in-process caller: the same read and the same
+    /// `POST /api/v1/fetch` for the Kafka facade: the same read and the same
     /// long poll (`max_wait_ms`, `min_bytes`), answered as records rather than
-    /// rendered JSON. `Unsupported` where it is not served.
+    /// rendered JSON, holding its share of the answers budget until the
+    /// caller drops it ([`RecordsHeld`]). No room in the budget is not an
+    /// error here: the read waits up to `max_wait_ms` (100 ms to 30 s) and
+    /// answers what fitted, possibly nothing ([`RecordsHeld::no_room`]).
+    /// `Unsupported` where it is not served.
     async fn fetch_records(
         &self,
         _ctx: ReqCtx,
         _entries: Vec<RecordFetch>,
         _max_wait_ms: u64,
         _min_bytes: usize,
-    ) -> Result<Vec<RecordsFetched>, RsmError> {
+    ) -> Result<RecordsHeld, RsmError> {
         Err(RsmError::Unsupported)
     }
 

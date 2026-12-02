@@ -177,6 +177,27 @@ fn plan_gates(
     None
 }
 
+/// Mark a request to the health score whose caller is not a live operator
+/// (config.rs `TENANT_VIEW_HEADER`), and take the mark off every other
+/// request: whatever a client sent under that name never reaches the broker.
+fn stamp_tenant_view(
+    headers: &mut axum::http::HeaderMap,
+    path: &str,
+    principal: &crate::state::Principal,
+) {
+    headers.remove(crate::config::TENANT_VIEW_HEADER);
+    let operator = matches!(
+        principal,
+        crate::state::Principal::User { operator: true, .. }
+    );
+    if path == "/api/v1/status/health" && !operator {
+        headers.insert(
+            crate::config::TENANT_VIEW_HEADER,
+            HeaderValue::from_static("1"),
+        );
+    }
+}
+
 pub async fn handle(State(st): State<St>, req: Request) -> Response {
     // ----- 1. resolve the cluster this request acts on -----
     // Host by default; `x-queen-act-cluster` when a human session names one;
@@ -763,6 +784,9 @@ pub async fn handle(State(st): State<St>, req: Request) -> Response {
     for h in crate::config::BROKER_INTERNAL_HEADERS {
         parts.headers.remove(*h);
     }
+    // The health score's view is this proxy's word too (config.rs
+    // `TENANT_VIEW_HEADER`): only a live operator sees the cell's nodes.
+    stamp_tenant_view(&mut parts.headers, &path_only, &principal);
     // The scope is this proxy's word, never the client's: whatever the caller
     // sent under its name goes, and a scoped client's own takes its place,
     // with the same scope typed for the broker in this process (a relay to
@@ -4499,6 +4523,84 @@ mod tests {
         assert!(st.upstream.in_process());
 
         assert_internal_headers_never_reach(&st, &heads).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Only a live operator reaches the health score without the mark; every
+    /// other principal is marked, and a client's own mark never gets through,
+    /// on this route or any other.
+    #[test]
+    fn only_a_live_operator_sees_the_health_score_with_its_nodes() {
+        use crate::state::Principal;
+        let marked = |path: &str, p: &Principal, sent: bool| {
+            let mut h = HeaderMap::new();
+            if sent {
+                h.insert(
+                    crate::config::TENANT_VIEW_HEADER,
+                    HeaderValue::from_static("0"),
+                );
+            }
+            stamp_tenant_view(&mut h, path, p);
+            h.get(crate::config::TENANT_VIEW_HEADER)
+                .map(|v| v.to_str().unwrap_or("").to_string())
+        };
+        let health = "/api/v1/status/health";
+        let user = |operator| Principal::User {
+            user_id: uuid::Uuid::nil(),
+            role: crate::state::Role::Admin,
+            operator,
+        };
+        let key = Principal::ApiKey {
+            key_id: uuid::Uuid::nil(),
+            scopes: crate::state::Scopes::all(),
+        };
+        // An operator: no mark, even one the client sent.
+        assert_eq!(marked(health, &user(true), false), None);
+        assert_eq!(marked(health, &user(true), true), None);
+        // A tenant's user, even an admin, and an API key: marked.
+        assert_eq!(marked(health, &user(false), false).as_deref(), Some("1"));
+        assert_eq!(marked(health, &key, true).as_deref(), Some("1"));
+        // Any other route: the client's mark is gone, none is added.
+        assert_eq!(marked("/api/v1/status/queues", &key, true), None);
+        assert_eq!(marked("/api/v1/resources/queues", &user(false), true), None);
+    }
+
+    /// Through the in-process router: the dev principal (an API key) asking
+    /// for the health score reaches the broker marked, and a mark the client
+    /// put on another request does not reach it.
+    #[tokio::test]
+    async fn the_broker_is_handed_the_proxys_mark_and_never_the_clients() {
+        let dir =
+            std::env::temp_dir().join(format!("queen-proxy-tenant-view-{}", uuid::Uuid::new_v4()));
+        let dir = dir.to_str().expect("temp path").to_string();
+        let heads = Heads::default();
+        let upstream = crate::upstream::Upstream::InProcess(recording_broker(heads.clone()));
+        let st = relay_st("inprocess://self", &dir, upstream).await;
+        for path in ["/api/v1/status/health", "/api/v1/resources/queues"] {
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri(path)
+                .header(header::HOST, "cell.test")
+                .header("X-Queen-Tenant-View", "0")
+                .body(Body::empty())
+                .expect("request");
+            let resp = handle(State(st.clone()), req).await;
+            assert_eq!(resp.status(), StatusCode::OK, "{path}");
+        }
+        let seen = heads.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2);
+        let view = |i: usize| {
+            seen[i]
+                .1
+                .get_all(crate::config::TENANT_VIEW_HEADER)
+                .iter()
+                .map(|v| v.to_str().unwrap_or("").to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(seen[0].0, "/api/v1/status/health");
+        assert_eq!(view(0), vec!["1".to_string()]);
+        assert_eq!(seen[1].0, "/api/v1/resources/queues");
+        assert!(view(1).is_empty(), "{:?}", view(1));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

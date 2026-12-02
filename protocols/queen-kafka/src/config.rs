@@ -152,6 +152,26 @@ pub fn frame_read_timeout() -> Duration {
     ) as u64)
 }
 
+/// `QUEEN_KAFKA_WRITE_STALL_MS`, default 30000 (0 = off): a connection whose
+/// client takes none of an answer's bytes for this long is closed (2.12). It
+/// protects the broker's memory from clients that stop reading; a slow client
+/// that keeps reading keeps resetting it.
+pub fn write_stall() -> Option<Duration> {
+    static V: OnceLock<Option<Duration>> = OnceLock::new();
+    *V.get_or_init(|| {
+        let ms = std::env::var("QUEEN_KAFKA_WRITE_STALL_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(30_000);
+        (ms > 0).then(|| Duration::from_millis(ms))
+    })
+}
+
+/// Fetch answers one connection may have built and not yet written (2.12):
+/// the next Fetch is not read until one of them is written. Until 2.12 a
+/// connection queued up to 16 answers of up to 50 MiB. Produce is not held.
+pub const FETCH_ANSWERS_PER_CONN: usize = 2;
+
 /// `QUEEN_KAFKA_IDLE_TIMEOUT_MS`, default 600000: a connection that sends no
 /// request for this long is closed (Kafka's `connections.max.idle.ms`).
 pub fn idle_timeout() -> Duration {
@@ -165,7 +185,41 @@ pub fn idle_timeout() -> Duration {
     ) as u64)
 }
 
-/// `QUEEN_KAFKA_INFLIGHT_BYTES`, default 256 MiB: the request frames every
+/// The default of [`inflight_bytes`] the embedding broker sized for its
+/// memory ([`set_default_inflight_bytes`]); 0: none given.
+static DEFAULT_INFLIGHT_BYTES: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// The most the in-flight default is when the embedding broker gives none.
+const INFLIGHT_DEFAULT_BYTES: i64 = 256 << 20;
+
+/// Set the default of [`inflight_bytes`] for an unset
+/// `QUEEN_KAFKA_INFLIGHT_BYTES`: the broker that embeds the facade passes its
+/// memory plan's share (a fixed 256 MiB was half of a 512 MiB node). Called
+/// before the facade starts; a value outside the variable's range is ignored.
+pub fn set_default_inflight_bytes(n: u64) {
+    DEFAULT_INFLIGHT_BYTES.store(
+        i64::try_from(n).unwrap_or(i64::MAX),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// The default [`inflight_bytes`] takes: the embedder's, else 256 MiB.
+fn inflight_default() -> i64 {
+    inflight_default_of(DEFAULT_INFLIGHT_BYTES.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// [`inflight_default`] of what the embedder gave (0: nothing; out of the
+/// variable's range: ignored).
+fn inflight_default_of(given: i64) -> i64 {
+    if (1 << 20..=64 << 30).contains(&given) {
+        given
+    } else {
+        INFLIGHT_DEFAULT_BYTES
+    }
+}
+
+/// `QUEEN_KAFKA_INFLIGHT_BYTES`, default 256 MiB (in the broker: its memory
+/// plan's share, [`set_default_inflight_bytes`]): the request frames every
 /// connection together may hold at once. A frame waits for room before its
 /// buffer is allocated; its bytes stay in the socket meanwhile.
 pub fn inflight_bytes() -> usize {
@@ -173,7 +227,7 @@ pub fn inflight_bytes() -> usize {
     limit(
         &V,
         "QUEEN_KAFKA_INFLIGHT_BYTES",
-        256 << 20,
+        inflight_default(),
         1 << 20,
         64 << 30,
     ) as usize
@@ -227,6 +281,13 @@ pub fn split_host_port(s: &str) -> Option<(String, i32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_embedder_sizes_the_inflight_default() {
+        assert_eq!(inflight_default_of(0), 256 << 20, "none given");
+        assert_eq!(inflight_default_of(1), 256 << 20, "out of range: ignored");
+        assert_eq!(inflight_default_of(61 << 20), 61 << 20);
+    }
 
     fn cfg(pairs: &[(&str, &str)]) -> Result<Config, String> {
         let pairs: Vec<(String, String)> = pairs

@@ -23,16 +23,27 @@ mod kafka_inproc;
 // Locks: `POST /api/v1/locks`, turned into KV calls by the node that received
 // it. Twin of the `mod locks;` in lib.rs (the twin-list rule of its header).
 #[allow(dead_code)]
+// The cluster's health score (health_score.rs), GET /api/v1/status/health.
+// Twin of the `mod health_score;` in lib.rs.
+#[allow(dead_code)]
+mod health_score;
 mod locks;
 // The memory guard: refuses heavy reads and storage-growing writes near the
 // memory limit. Twin of the `mod memguard;` in lib.rs.
 #[allow(dead_code)]
 mod memguard;
+// The memory plan and the byte budgets (membudget.rs). Twin of the
+// `mod membudget;` in lib.rs.
+#[allow(dead_code)]
+mod membudget;
+// A client that does not take its answer is closed (stallio.rs). Twin of
+// the `mod stallio;` in lib.rs.
 #[allow(dead_code)]
 mod metrics;
 #[allow(dead_code)]
 mod notify;
 mod obs;
+mod stallio;
 // The broker→broker forwarding client. Twin of the `mod peerclient;` in lib.rs
 // (the twin-list rule of lib.rs's header).
 mod peerclient;
@@ -165,6 +176,13 @@ async fn run_raft(cfg: config::Config) {
     // Crash points (§13.5), off unless QUEEN_TEST_FAULTS is set. Read once here,
     // before any command can reach a fault point (test/raft/crash arms them).
     rsm::faults::init_from_env();
+    // This process is the broker: a storage error the operating system
+    // caused ends it with 75 to be restarted (rsm/fatal.rs; the embedded
+    // library keeps the node stopped instead).
+    rsm::fatal::mark_broker_binary();
+    // Enough file descriptors for the connection cap and the node's own
+    // files, before anything opens (2.12, rsm/fatal.rs).
+    rsm::fatal::raise_nofile_limit(port_max_connections() as u64);
 
     // Auth (fail fast on bad key material).
     if let Err(e) = cfg.auth.validate() {
@@ -208,6 +226,10 @@ async fn run_raft(cfg: config::Config) {
             "could not create the raft data directory"
         );
     }
+
+    // A disk too full to open on: wait for room instead of failing the first
+    // write and being restarted into the same wall (2.12, rsm/fatal.rs).
+    rsm::fatal::wait_for_room(std::path::Path::new(&cfg.raft_dir)).await;
 
     // Install the state-machine builder before `build_raft_state` builds the
     // facade. First-write-wins.
@@ -285,6 +307,15 @@ async fn run_raft(cfg: config::Config) {
     // memory every 250 ms; the router refuses heavy reads and
     // storage-growing writes near the limit (memguard.rs).
     memguard::spawn();
+    // The memory plan every budget is sized from (membudget.rs), and whether
+    // what the node still accepts at the guard's hard level fits above it.
+    #[cfg(feature = "kafka")]
+    let kafka_frames = kafka_cfg
+        .as_ref()
+        .map_or(0, |_| queen_kafka::config::inflight_bytes() as u64);
+    #[cfg(not(feature = "kafka"))]
+    let kafka_frames = 0u64;
+    membudget::log_plan(port_max_connections(), kafka_frames);
     // The ephemeral (RAM) queues' lease/ttl/idle backstop.
     ephemeral::spawn_backstop(state.ephemeral.clone());
     // Ephemeral partitions across the raft nodes: placement over the members'
@@ -540,14 +571,18 @@ async fn run_raft(cfg: config::Config) {
     tracing::info!(target: "shutdown", "shutdown complete");
 }
 
-/// `QUEEN_MAX_CONNECTIONS` (default 20,000): open connections PORT serves at
-/// once; past it a new connection is closed as soon as it is accepted.
+/// `QUEEN_MAX_CONNECTIONS`: open connections PORT serves at once; past it a
+/// new connection is closed as soon as it is accepted. Default: 20,000 on a
+/// node of 6 GiB or more, fewer on a smaller one
+/// ([`membudget::default_max_connections`]: what a quarter of the memory
+/// above the guard's hard level holds). Each open connection costs about
+/// 16 kB, about 46 kB while a pop waits on it.
 fn port_max_connections() -> usize {
     std::env::var("QUEEN_MAX_CONNECTIONS")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|n| *n > 0)
-        .unwrap_or(20_000)
+        .unwrap_or_else(membudget::default_max_connections)
         .min(u32::MAX as usize)
 }
 
@@ -638,6 +673,9 @@ async fn serve_port(
                 .http1()
                 .timer(TokioTimer::new())
                 .header_read_timeout(header_timeout);
+            // 2.12: a client that takes none of its answer for
+            // `QUEEN_HTTP_WRITE_STALL_MS` is disconnected (stallio.rs).
+            let stream = stallio::StallIo::new(stream, stallio::write_stall());
             let conn = builder.serve_connection_with_upgrades(TokioIo::new(stream), svc);
             tokio::pin!(conn);
             let mut asked = false;

@@ -92,7 +92,10 @@ pub enum RouteClass {
 /// the rest of `/api/v1/system/*` and the rest of `/api/v1/raft/*` (the
 /// liveness probe) are not dashboard data. The two raft routes are the System
 /// page's replicated log and members: GET-only at the broker, cell-wide by
-/// nature (every node, its log, its disk).
+/// nature (every node, its log, its disk). The health score
+/// (`/api/v1/status/health`) is NOT here: it is an open read whose broker
+/// leaves the nodes out for every caller but a live operator, on the mark
+/// `gateway::stamp_tenant_view` sets.
 fn is_operator_route(p: &str) -> bool {
     matches!(
         p,
@@ -718,6 +721,12 @@ mod tests {
         assert_eq!(
             classify(&Method::GET, "/api/v1/status"),
             RouteClass::Operator
+        );
+        // the health score is an open read: its broker leaves the nodes out
+        // for anyone but an operator (gateway.rs `stamp_tenant_view`)
+        assert_eq!(
+            classify(&Method::GET, "/api/v1/status/health"),
+            RouteClass::Read
         );
         assert_eq!(
             classify(&Method::GET, "/api/v1/analytics/system-metrics"),

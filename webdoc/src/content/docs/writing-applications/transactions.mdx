@@ -91,6 +91,19 @@ verifiedBy:
 # read, for the console's State page): handlers/raft.rs routes it beside POST on the same path;
 # facade/real.rs serves it as one linearizable walk of the tenant's timers, at most 200,000;
 # facade/groups.rs hands it to the tenant's group. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-02 (2.12, ca8be1450: a node at its memory or disk limit refuses and
+# waits, it does not die): handlers/raft.rs answers the memory guard's refusals 429 overloaded, lets
+# large reads go one at a time, serves a pop at the hard level without its wait, and adds the body
+# and write-stall layers; consume/ack.rs files a dead letter whole, without its body or not at all
+# (dlq_budget.rs); consume/txn.rs applies the same dead-letter decision to a transaction's acks;
+# facade/groups.rs returns a fetch's records with their room in the answers budget; facade/real.rs
+# checks the write gate in submit and push_resolve, holds large answers in the answers budget, and
+# deletes a queue in steps. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-02 (the health score, 4821beb81): facade/real.rs starts the health
+# score's sampler beside the dashboard collector. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-02 (the health score for tenants, ad161b327): handlers/raft.rs hands
+# the health score view=tenant when the proxy marked the caller (health_view_query). Nothing this
+# page states changes.
 ---
 
 The ack, the order's new state, the next event and tomorrow's reminder commit as one log entry, or none of them does. That one call replaces the outbox table, the idempotency table and the cron job.

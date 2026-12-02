@@ -1060,6 +1060,20 @@ fn front_gen_blocks(cap: usize) -> usize {
     };
     (cap * bits / 512).max(1)
 }
+
+/// [`front_gen_blocks`], but a first generation ([`FRONT_GEN_CAP_FIRST`]) gets
+/// twice the bits (32 a hash): a partition that outgrows it keeps it in its
+/// window beside its bigger ones, and at 16 bits a hash its false positives
+/// added to theirs (a 20,000-hash partition: 0.23% instead of 0.15%,
+/// measured 2026-12-01); at 32 they add ~0.001%.
+fn gen_blocks(cap: usize) -> usize {
+    if cap <= FRONT_GEN_CAP_FIRST {
+        front_gen_blocks(cap) * 2
+    } else {
+        front_gen_blocks(cap)
+    }
+}
+
 /// A generation's fixed overhead (boxed words + counters + deque slot).
 const FRONT_BYTES_PER_GEN: usize = 64;
 /// Smallest generation capacity, in hashes (a 512 B filter). Powers of two are
@@ -1071,6 +1085,14 @@ const FRONT_BYTES_PER_GEN: usize = 64;
 /// 60% of the lanes' time); a busy partition still tiers up by
 /// [`FRONT_GEN_TIER`] per full generation.
 const FRONT_GEN_CAP_MIN: usize = 256;
+/// The capacity of a partition's FIRST generation (2.12): 32 hashes, a 128 B
+/// filter (two 512-bit blocks, 32 bits a hash: [`gen_blocks`]). Most
+/// partitions of a wide queue hold one or a few messages in their window:
+/// their first generation was a 512 B filter, and with the deque's 4 slots and
+/// the map entry a partition with one message held 907 B (measured with the
+/// counting allocator, 2026-12-01; ~1.25 KB a partition on the 11-30 leader).
+/// One that fills it tiers up as before (×8: 256, the old first size).
+const FRONT_GEN_CAP_FIRST: usize = 32;
 /// Largest generation capacity (a 4 MiB filter), tiering ×8 from the minimum so
 /// an idle partition pays one tiny filter and a hot one settles at a few big
 /// generations.
@@ -1100,19 +1122,10 @@ const FRONT_SHARDS: usize = 1024;
 const FRONT_SWEEP_TICK: std::time::Duration = std::time::Duration::from_millis(10);
 const FRONT_SWEEP_SHARDS_PER_TICK: usize = FRONT_SHARDS / 100;
 
-/// The floor of the default global cap in MiB (`QUEEN_RAFT_DEDUP_FRONT_MB`,
-/// [`default_cap_mb`]). 4 GiB fronts ~1 G in-window hashes of hot partitions
-/// at 4 B each ([`FRONT_BITS_PER_HASH_HOT`]), or a million quiet partitions
-/// with a few minimum generations each, before any partition falls back. It
-/// was 2 GiB while every generation was sized at 2 B per hash: the cap went up
-/// with the hot generations' bits so that it is met at the same number of
-/// hashes.
-pub const FRONT_DEFAULT_CAP_MB: usize = 4096;
-
 /// The default global cap in MiB when `QUEEN_RAFT_DEDUP_FRONT_MB` is not set:
-/// a quarter of the memory this process may use (`mem_limit_bytes`: its
-/// cgroup's limit, else the machine's RAM), and never under
-/// [`FRONT_DEFAULT_CAP_MB`].
+/// a quarter of the memory this process may use (`mem_limit_bytes`: the
+/// memory plan's limit, [`crate::membudget::plan_limit_bytes`]; 4 GiB when
+/// unknown), never under 32 MiB ([`crate::membudget::dedup_front_cap_bytes`]).
 ///
 /// Why a quarter: every in-window message costs 16 B of txns rows on every
 /// node, and at most 8 B of front on its leader (4 B a hash in a hot
@@ -1126,11 +1139,69 @@ pub const FRONT_DEFAULT_CAP_MB: usize = 4096;
 /// (about 0.5 s a push), and the cluster went from 4M msg/s to none, for good,
 /// since a fallback partition recovers only after a whole window with no
 /// message.
+///
+/// 2.12: no 4 GiB floor any more. The floor was the whole memory of a 4 GiB
+/// node and more than that of a 2 GiB one, and the front of 1.2 M partitions
+/// with a message each in the window took 1.4 GB of a 6 GiB leader
+/// (2026-11-30). A small node now forgets quiet partitions and evicts them at
+/// the cap ([`DedupFront::set_quiet_us`]) instead of growing into its limit.
 pub(crate) fn default_cap_mb(mem_limit_bytes: Option<u64>) -> usize {
-    let quarter_mb = mem_limit_bytes.map_or(0, |b| (b / 4) >> 20);
-    usize::try_from(quarter_mb)
-        .unwrap_or(usize::MAX)
-        .max(FRONT_DEFAULT_CAP_MB)
+    let limit = mem_limit_bytes.filter(|b| *b > 0).unwrap_or(4 << 30);
+    let bytes = crate::membudget::share_of(limit, 25, 32 << 20, u64::MAX);
+    usize::try_from(bytes >> 20).unwrap_or(usize::MAX)
+}
+
+/// `QUEEN_RAFT_DEDUP_FRONT_QUIET_S` default: a partition with a small front
+/// that got no push for this long is forgotten ([`DedupFront::set_quiet_us`]).
+pub const FRONT_QUIET_DEFAULT_S: u64 = 60;
+
+/// The most hashes a partition's front may hold and still be forgotten when
+/// quiet: its re-seed at its next push reads at most this many from its
+/// committed rows (a few ms), the cost of forgetting it. A busier partition
+/// keeps its front until its window ages it out.
+const FRONT_FORGET_MAX_HASHES: usize = 4096;
+
+/// Under memory pressure a partition counts as quiet after this long without
+/// a push, whatever `QUEEN_RAFT_DEDUP_FRONT_QUIET_S` says.
+const FRONT_QUIET_PRESSURE_US: i64 = 1_000_000;
+
+/// At the cap, at most this many other shards are looked at (each with a
+/// `try_lock`: never a wait) for quiet partitions to evict before a partition
+/// falls back.
+const FRONT_EVICT_SHARDS_MAX: usize = 128;
+
+/// The fronts of this process (one per raft group's batcher), for the
+/// Prometheus families ([`front_stats_all`]).
+static FRONTS: Mutex<Vec<std::sync::Weak<DedupFront>>> = Mutex::new(Vec::new());
+
+/// The summed stats of every live front of this process (`None`: none).
+pub fn front_stats_all() -> Option<FrontStats> {
+    let fronts: Vec<Arc<DedupFront>> = {
+        let mut v = FRONTS.lock().unwrap_or_else(|p| p.into_inner());
+        v.retain(|w| w.strong_count() > 0);
+        v.iter().filter_map(|w| w.upgrade()).collect()
+    };
+    if fronts.is_empty() {
+        return None;
+    }
+    let mut all = FrontStats::default();
+    for f in fronts {
+        let s = f.stats();
+        all.messages += s.messages;
+        all.probes_issued += s.probes_issued;
+        all.probes_skipped += s.probes_skipped;
+        all.probes_whole += s.probes_whole;
+        all.inserts += s.inserts;
+        all.partitions += s.partitions;
+        all.fallback_partitions += s.fallback_partitions;
+        all.fallback_recovered += s.fallback_recovered;
+        all.bytes += s.bytes;
+        all.cap_bytes += s.cap_bytes;
+        all.forgotten_quiet += s.forgotten_quiet;
+        all.evicted += s.evicted;
+        all.fallback_cap += s.fallback_cap;
+    }
+    Some(all)
 }
 
 /// The shortest time between two warnings of the front falling back for its
@@ -1168,7 +1239,7 @@ struct FrontGen {
 impl FrontGen {
     fn new(cap: usize) -> FrontGen {
         let cap = cap.max(32); // at least one 512-bit block
-        let nblocks = front_gen_blocks(cap);
+        let nblocks = gen_blocks(cap);
         FrontGen {
             words: vec![0u64; nblocks * 8].into_boxed_slice(),
             nblocks: nblocks as u64,
@@ -1251,6 +1322,14 @@ struct PartFront {
     /// sweeper ages the partition at `now - window_us`. Never under the window,
     /// so it never ages too early.
     window_us: i64,
+    /// The highest window floor this front dropped hashes at (a generation
+    /// aged out, a seed that skipped the hashes under its floor, a fallback
+    /// that recovered empty): below it the front no longer holds what it held.
+    /// A probe at a LOWER floor (the queue's `dedupWindowSeconds` was raised:
+    /// messages that had left the window are in it again) is answered "scan
+    /// the whole window" instead of "absent" (2.12; before, such a push was
+    /// stored twice, in 2.11 too).
+    aged_floor: i64,
 }
 
 impl PartFront {
@@ -1262,7 +1341,13 @@ impl PartFront {
             bytes: 0,
             last_created_us: i64::MIN,
             window_us: i64::MAX,
+            aged_floor: i64::MIN,
         }
+    }
+
+    /// The front cannot answer for a probe at `floor_us` (see `aged_floor`).
+    fn below_aged(&self, floor_us: i64) -> bool {
+        floor_us < self.aged_floor
     }
 
     /// A FALLBACK partition becomes an empty seeded front again once nothing it
@@ -1272,6 +1357,7 @@ impl PartFront {
         if self.fallback && self.last_created_us < floor_us {
             self.fallback = false;
             self.gen_next_cap = 0;
+            self.aged_floor = self.aged_floor.max(floor_us);
             true
         } else {
             false
@@ -1299,12 +1385,33 @@ impl PartFront {
             if g.max_created_us < floor_us {
                 freed += g.bytes();
                 self.gens.pop_front();
+                self.aged_floor = self.aged_floor.max(floor_us);
             } else {
                 break;
             }
         }
         self.bytes -= freed;
         freed
+    }
+
+    /// The hashes its generations hold.
+    fn hashes(&self) -> usize {
+        self.gens.iter().map(|g| g.len).sum()
+    }
+
+    /// 2.12: a partition the front may forget though its window still holds
+    /// hashes: a small front (at most [`FRONT_FORGET_MAX_HASHES`]), nothing
+    /// planned for `quiet_us`, and what it holds known (not a fallback: a cap
+    /// fallback recovers on its own, an overflowed seed never does). Sound for
+    /// the reason a leadership change is: an absent partition is seeded at
+    /// its next push from its committed `txns` rows UNION the appends in
+    /// flight ([`Planner::front_prepare`]), and until then every probe of it
+    /// reads ([`DedupFront::should_probe`] answers "probe" for it).
+    fn forgettable(&self, now_us: i64, quiet_us: i64) -> bool {
+        !self.fallback
+            && self.last_created_us != i64::MAX
+            && now_us.saturating_sub(self.last_created_us) >= quiet_us
+            && self.hashes() <= FRONT_FORGET_MAX_HASHES
     }
 
     fn maybe(&self, h: u128) -> bool {
@@ -1346,7 +1453,7 @@ impl PartFront {
             Some(g) => (g.len + g.len / 4)
                 .next_power_of_two()
                 .clamp(FRONT_GEN_CAP_MIN, FRONT_GEN_CAP_MAX),
-            None if self.gen_next_cap == 0 => FRONT_GEN_CAP_MIN,
+            None if self.gen_next_cap == 0 => FRONT_GEN_CAP_FIRST,
             None => self.gen_next_cap,
         }
     }
@@ -1354,7 +1461,7 @@ impl PartFront {
     fn next_gen_bytes(&self) -> usize {
         let cap = self.next_gen_cap();
         // Its bits, rounded to whole 512-bit blocks, plus the header.
-        front_gen_blocks(cap.max(32)) * 8 * 8 + FRONT_BYTES_PER_GEN
+        gen_blocks(cap.max(32)) * 8 * 8 + FRONT_BYTES_PER_GEN
     }
 
     /// Insert `h` (from append `base_off`, at message offset `msg_off`), opening
@@ -1374,6 +1481,12 @@ impl PartFront {
             let g = FrontGen::new(cap);
             // Remembered for a roll that finds no generation (all aged out).
             self.gen_next_cap = cap;
+            // One slot for a partition's first generation: a deque allocates
+            // four on its first push (~300 B), and most partitions never
+            // hold a second one (2.12).
+            if self.gens.capacity() == 0 {
+                self.gens.reserve_exact(1);
+            }
             added = g.bytes();
             self.bytes += added;
             self.gens.push_back(g);
@@ -1421,6 +1534,17 @@ pub struct FrontStats {
     pub fallback_recovered: u64,
     /// Resident filter bytes.
     pub bytes: u64,
+    /// The cap (`QUEEN_RAFT_DEDUP_FRONT_MB`), bytes.
+    pub cap_bytes: u64,
+    /// Partitions forgotten while their window still held hashes: quiet for
+    /// `QUEEN_RAFT_DEDUP_FRONT_QUIET_S` (or under memory pressure) with a small
+    /// front, by the sweeper (2.12).
+    pub forgotten_quiet: u64,
+    /// Quiet partitions forgotten to make room at the cap (2.12).
+    pub evicted: u64,
+    /// Partitions sent to fallback (whole-window scans) by the cap, with
+    /// nothing quiet left to evict.
+    pub fallback_cap: u64,
 }
 
 impl FrontStats {
@@ -1474,6 +1598,17 @@ pub struct DedupFront {
     /// The planning stamp of the last warning that the cap sent a partition to
     /// fallback (`i64::MIN`: none yet).
     cap_warned_us: AtomicI64,
+    /// 2.12: forget a quiet partition after this long (µs; `0`: never, the
+    /// behaviour before 2.12 and of a front built by [`DedupFront::new`]).
+    quiet_us: AtomicI64,
+    /// Whether the node is short of memory (quiet partitions then go after
+    /// [`FRONT_QUIET_PRESSURE_US`]); the memory guard's unless a test sets one.
+    pressure: std::sync::RwLock<Option<Arc<dyn Fn() -> bool + Send + Sync>>>,
+    forgotten_quiet: AtomicU64,
+    evicted: AtomicU64,
+    fallback_cap: AtomicU64,
+    /// Where the next eviction starts looking (rotates over the shards).
+    evict_from: std::sync::atomic::AtomicUsize,
 }
 
 /// One shard of the front: its partitions and the per-message counters of the
@@ -1549,7 +1684,93 @@ impl DedupFront {
             n_parts: AtomicU64::new(0),
             n_fallback: AtomicU64::new(0),
             cap_warned_us: AtomicI64::new(i64::MIN),
+            quiet_us: AtomicI64::new(0),
+            pressure: std::sync::RwLock::new(None),
+            forgotten_quiet: AtomicU64::new(0),
+            evicted: AtomicU64::new(0),
+            fallback_cap: AtomicU64::new(0),
+            evict_from: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    /// Forget a partition whose front holds few hashes once it got no push
+    /// for `us` (`QUEEN_RAFT_DEDUP_FRONT_QUIET_S`, default 60 s; `0` = never),
+    /// and evict such partitions, oldest look first, before the cap sends one
+    /// to fallback. Its next push seeds it again from its committed rows (at
+    /// most [`FRONT_FORGET_MAX_HASHES`] of them), the path every partition
+    /// takes after a leadership change: that read is the cost. Why: the front
+    /// kept ~1.25 KB for every partition with one message in its window (1 h
+    /// by default): 1.4 GB of a 6 GiB leader for 1.2 M partitions written
+    /// once (2026-11-30); and a front at its cap made each new busy partition
+    /// scan its whole window for every message (the 2026-11-15 stall).
+    pub fn set_quiet_us(&self, us: i64) {
+        self.quiet_us.store(us.max(0), Ordering::Relaxed);
+    }
+
+    /// Replace the memory-pressure probe (tests: the guard's level is the
+    /// whole process's).
+    #[cfg(test)]
+    pub(crate) fn set_pressure(&self, f: Arc<dyn Fn() -> bool + Send + Sync>) {
+        *self.pressure.write().unwrap() = Some(f);
+    }
+
+    fn under_pressure(&self) -> bool {
+        let f = self.pressure.read().unwrap().clone();
+        match f {
+            Some(f) => f(),
+            None => crate::memguard::under_pressure(),
+        }
+    }
+
+    /// The quiet time that applies now (`0`: forgetting is off).
+    fn quiet_now_us(&self) -> i64 {
+        let q = self.quiet_us.load(Ordering::Relaxed);
+        if q > 0 && self.under_pressure() {
+            q.min(FRONT_QUIET_PRESSURE_US)
+        } else {
+            q
+        }
+    }
+
+    /// At the cap: forget quiet partitions of OTHER shards than `own` (the
+    /// caller holds that one; the others are only `try_lock`ed, so two lanes
+    /// evicting at once never wait on each other) until `need` more bytes fit
+    /// or [`FRONT_EVICT_SHARDS_MAX`] shards were looked at. Whether it fits.
+    fn evict_for(&self, need: u64, own: usize, now_us: i64) -> bool {
+        let cap = self.byte_cap as u64;
+        let fits = |f: &DedupFront| f.total_bytes.load(Ordering::Relaxed) + need <= cap;
+        let quiet = self.quiet_now_us();
+        if quiet <= 0 {
+            return false;
+        }
+        let start = self.evict_from.fetch_add(1, Ordering::Relaxed);
+        for i in 0..FRONT_EVICT_SHARDS_MAX.min(FRONT_SHARDS) {
+            if fits(self) {
+                return true;
+            }
+            let s = (start + i) % FRONT_SHARDS;
+            if s == own {
+                continue;
+            }
+            let Ok(mut parts) = self.parts[s].try_lock() else {
+                continue;
+            };
+            let mut gone = 0u64;
+            parts.map.retain(|_, pf| {
+                if fits(self) || !pf.forgettable(now_us, quiet) {
+                    return true;
+                }
+                gone += 1;
+                self.total_bytes
+                    .fetch_sub(pf.bytes as u64, Ordering::Relaxed);
+                false
+            });
+            if gone > 0 {
+                self.n_parts.fetch_sub(gone, Ordering::Relaxed);
+                self.evicted.fetch_add(gone, Ordering::Relaxed);
+            }
+        }
+        fits(self)
     }
 
     /// Publish the clock of the cycle about to plan. The planner's own clock is
@@ -1569,6 +1790,10 @@ impl DedupFront {
         if !front.enabled {
             return;
         }
+        FRONTS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(Arc::downgrade(front));
         let weak = Arc::downgrade(front);
         let spawned = std::thread::Builder::new()
             .name("queen-rsm-dedupsweep".into())
@@ -1604,6 +1829,8 @@ impl DedupFront {
     /// the walk, follow the partitions with an in-window hash.
     fn sweep_shard(&self, s: usize, now_us: i64) {
         let (mut freed, mut recovered, mut forgotten) = (0usize, 0u64, 0u64);
+        let quiet = self.quiet_now_us();
+        let mut quiet_gone = 0u64;
         let mut parts = self.parts[s].lock().unwrap();
         parts.map.retain(|_, pf| {
             let floor_us = now_us.saturating_sub(pf.window_us);
@@ -1623,8 +1850,20 @@ impl DedupFront {
                 forgotten += 1;
                 return false;
             }
+            // 2.12: quiet for `QUEEN_RAFT_DEDUP_FRONT_QUIET_S` with a small
+            // front, though its window still holds hashes.
+            if quiet > 0 && pf.forgettable(now_us, quiet) {
+                freed += pf.bytes;
+                forgotten += 1;
+                quiet_gone += 1;
+                return false;
+            }
             true
         });
+        if quiet_gone > 0 {
+            self.forgotten_quiet
+                .fetch_add(quiet_gone, Ordering::Relaxed);
+        }
         // Still under the shard lock, like every other adjustment: a reset
         // clears this shard either before the walk above or after these.
         if freed > 0 {
@@ -1675,7 +1914,7 @@ impl DedupFront {
 
     /// Sweep every shard once (tests).
     #[cfg(test)]
-    fn sweep_all(&self, now_us: i64) {
+    pub(crate) fn sweep_all(&self, now_us: i64) {
         for s in 0..FRONT_SHARDS {
             self.sweep_shard(s, now_us);
         }
@@ -1689,8 +1928,9 @@ impl DedupFront {
 
     /// Resolve from the environment (WP-1.7 style). `QUEEN_RAFT_DEDUP_FRONT`
     /// (default 1) is the kill switch; `QUEEN_RAFT_DEDUP_FRONT_MB` (default
-    /// [`default_cap_mb`]: a quarter of the memory, at least
-    /// [`FRONT_DEFAULT_CAP_MB`]) is the global cap.
+    /// [`default_cap_mb`]: a quarter of the memory plan, at least 32 MiB) is
+    /// the global cap; `QUEEN_RAFT_DEDUP_FRONT_QUIET_S` (default 60, `0` =
+    /// never) forgets quiet partitions ([`DedupFront::set_quiet_us`]).
     pub fn from_env() -> DedupFront {
         let enabled = match std::env::var("QUEEN_RAFT_DEDUP_FRONT") {
             Ok(v) => {
@@ -1703,8 +1943,14 @@ impl DedupFront {
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .filter(|v| *v > 0)
-            .unwrap_or_else(|| default_cap_mb(crate::syscollect::memory_limit_bytes()));
-        DedupFront::new(enabled, mb << 20)
+            .unwrap_or_else(|| default_cap_mb(Some(crate::membudget::plan_limit_bytes())));
+        let f = DedupFront::new(enabled, mb << 20);
+        let quiet_s = std::env::var("QUEEN_RAFT_DEDUP_FRONT_QUIET_S")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(FRONT_QUIET_DEFAULT_S);
+        f.set_quiet_us(quiet_s.saturating_mul(1_000_000).min(i64::MAX as u64) as i64);
+        f
     }
 
     #[inline]
@@ -1762,6 +2008,7 @@ impl DedupFront {
             return;
         }
         let mut parts = self.shard(pid);
+        let own = (pid % FRONT_SHARDS as u64) as usize;
         // A concurrent path never runs (single planning thread), but a second
         // seed of the same pid this cycle is a no-op.
         if parts.map.contains_key(&pid) {
@@ -1779,6 +2026,8 @@ impl DedupFront {
             }
             Seed::Complete(hashes) => {
                 let mut pf = PartFront::seeded();
+                // The seed skips the hashes under its floor.
+                pf.aged_floor = floor_us;
                 let newest = hashes
                     .iter()
                     .map(|sh| sh.created_us)
@@ -1795,7 +2044,9 @@ impl DedupFront {
                     if pf.needs_new_gen(sh.created_us, slice_us)
                         && self.total_bytes.load(Ordering::Relaxed) + pf.next_gen_bytes() as u64
                             > cap
+                        && !self.evict_for(pf.next_gen_bytes() as u64, own, sh.created_us)
                     {
+                        self.fallback_cap.fetch_add(1, Ordering::Relaxed);
                         // Cap pressure mid-seed: give up on this partition.
                         let freed = pf.mark_fallback();
                         self.total_bytes.fetch_sub(freed as u64, Ordering::Relaxed);
@@ -1835,7 +2086,7 @@ impl DedupFront {
         let issue = match parts.map.get_mut(&pid) {
             None => true, // not seeded: probe (planner seeds first)
             Some(pf) => {
-                if pf.fallback && !self.recover(pf, floor_us) {
+                if (pf.fallback && !self.recover(pf, floor_us)) || pf.below_aged(floor_us) {
                     true
                 } else {
                     let freed = pf.age(floor_us);
@@ -1879,7 +2130,7 @@ impl DedupFront {
         let verdict = match parts.map.get_mut(&pid) {
             None => ProbeVerdict::Whole, // not seeded: the planner seeds first
             Some(pf) => {
-                if pf.fallback && !self.recover(pf, floor_us) {
+                if (pf.fallback && !self.recover(pf, floor_us)) || pf.below_aged(floor_us) {
                     ProbeVerdict::Whole
                 } else {
                     let freed = pf.age(floor_us);
@@ -1947,7 +2198,7 @@ impl DedupFront {
         // forgets the partition by it (a push that finds only duplicates
         // inserts nothing, and would leave it unknown).
         pf.window_us = window_us.max(0);
-        let fallback = pf.fallback && !self.recover(pf, floor_us);
+        let fallback = (pf.fallback && !self.recover(pf, floor_us)) || pf.below_aged(floor_us);
         if !fallback {
             let freed = pf.age(floor_us);
             if freed > 0 {
@@ -2021,7 +2272,11 @@ impl DedupFront {
             let slice_us = gen_slice_us(created_us, floor_us);
             if pf.needs_new_gen(created_us, slice_us) {
                 let cap = self.byte_cap as u64;
-                if self.total_bytes.load(Ordering::Relaxed) + pf.next_gen_bytes() as u64 > cap {
+                let need = pf.next_gen_bytes() as u64;
+                if self.total_bytes.load(Ordering::Relaxed) + need > cap
+                    && !self.evict_for(need, (pid % FRONT_SHARDS as u64) as usize, created_us)
+                {
+                    self.fallback_cap.fetch_add(1, Ordering::Relaxed);
                     let freed = pf.mark_fallback();
                     self.total_bytes.fetch_sub(freed as u64, Ordering::Relaxed);
                     let n = self.n_fallback.fetch_add(1, Ordering::Relaxed) + 1;
@@ -2081,7 +2336,11 @@ impl DedupFront {
         let slice_us = gen_slice_us(created_us, floor_us);
         if pf.needs_new_gen(created_us, slice_us) {
             let cap = self.byte_cap as u64;
-            if self.total_bytes.load(Ordering::Relaxed) + pf.next_gen_bytes() as u64 > cap {
+            let need = pf.next_gen_bytes() as u64;
+            if self.total_bytes.load(Ordering::Relaxed) + need > cap
+                && !self.evict_for(need, (pid % FRONT_SHARDS as u64) as usize, created_us)
+            {
+                self.fallback_cap.fetch_add(1, Ordering::Relaxed);
                 let freed = pf.mark_fallback();
                 self.total_bytes.fetch_sub(freed as u64, Ordering::Relaxed);
                 let n = self.n_fallback.fetch_add(1, Ordering::Relaxed) + 1;
@@ -2134,6 +2393,10 @@ impl DedupFront {
             fallback_partitions: self.n_fallback.load(Ordering::Relaxed),
             fallback_recovered: self.recovered.load(Ordering::Relaxed),
             bytes: self.total_bytes.load(Ordering::Relaxed),
+            cap_bytes: self.byte_cap as u64,
+            forgotten_quiet: self.forgotten_quiet.load(Ordering::Relaxed),
+            evicted: self.evicted.load(Ordering::Relaxed),
+            fallback_cap: self.fallback_cap.load(Ordering::Relaxed),
         };
         for shard in &self.parts {
             let sh = shard.lock().unwrap();
@@ -2353,9 +2616,9 @@ mod tests {
     fn front_ages_out_whole_stale_generations() {
         let f = DedupFront::new(true, 64 << 20);
         f.note_created(3);
-        // Fill exactly one generation (the min cap) with old hashes, then one
-        // new hash opens a second generation.
-        for i in 0..FRONT_GEN_CAP_MIN as u64 {
+        // Fill exactly one generation (the first one's cap) with old hashes,
+        // then one new hash opens a second generation.
+        for i in 0..FRONT_GEN_CAP_FIRST as u64 {
             f.insert(3, &fh(i), i, i, 1_000, i64::MIN);
         }
         assert!(f.stats().bytes > 0);
@@ -2371,13 +2634,13 @@ mod tests {
         );
         // The old hashes now fall outside every surviving generation → skipped.
         let mut skipped = 0;
-        for i in 0..FRONT_GEN_CAP_MIN as u64 {
+        for i in 0..FRONT_GEN_CAP_FIRST as u64 {
             if !f.should_probe(3, &fh(i), 5_000) {
                 skipped += 1;
             }
         }
         assert!(
-            skipped > FRONT_GEN_CAP_MIN * 9 / 10,
+            skipped > FRONT_GEN_CAP_FIRST * 9 / 10,
             "stale hashes not aged out"
         );
     }
@@ -2386,7 +2649,7 @@ mod tests {
     fn front_falls_back_under_the_byte_cap() {
         // A cap below one minimum generation forces the partition to always-probe
         // instead of exceeding it — always sound, never a wrong verdict.
-        let f = DedupFront::new(true, 128); // bytes, < one 8 KiB filter
+        let f = DedupFront::new(true, 100); // bytes, < one first generation (192 B)
         f.note_created(5);
         f.insert(5, &fh(1), 1, 1, 1_000, i64::MIN);
         let s = f.stats();
@@ -2442,7 +2705,7 @@ mod tests {
 
     #[test]
     fn a_fallback_partition_recovers_once_its_window_is_quiet() {
-        let f = DedupFront::new(true, 128); // below one generation: every roll falls back
+        let f = DedupFront::new(true, 100); // below one generation: every roll falls back
         let w = 60_000_000i64;
         let mut out = Vec::new();
         f.note_created(5);
@@ -2552,30 +2815,208 @@ mod tests {
     /// at 4M msg/s with a 900 s window and stopped the cluster; a quarter is
     /// 22,624 MiB there.
     #[test]
-    fn default_cap_is_a_quarter_of_memory_never_under_the_floor() {
-        assert_eq!(
-            default_cap_mb(None),
-            FRONT_DEFAULT_CAP_MB,
-            "no memory known"
-        );
-        assert_eq!(
-            default_cap_mb(Some(8 << 30)),
-            FRONT_DEFAULT_CAP_MB,
-            "a quarter of 8 GiB is under the floor"
-        );
-        assert_eq!(
-            default_cap_mb(Some(16 << 30)),
-            4096,
-            "16 GiB: the floor exactly"
-        );
+    fn default_cap_is_a_quarter_of_memory_with_a_small_floor() {
+        // 2.12: no 4 GiB floor (it was the whole memory of a small node).
+        assert_eq!(default_cap_mb(None), 1023, "no memory known: 4 GiB planned");
+        assert_eq!(default_cap_mb(Some(2 << 30)), 511, "a 2 GiB node");
+        assert_eq!(default_cap_mb(Some(6 << 30)), 1535, "a 6 GiB node");
+        assert_eq!(default_cap_mb(Some(64 << 20)), 32, "never under 32 MiB");
         assert_eq!(
             default_cap_mb(Some(94_893_740_032)),
             22_624,
             "the 11-15 broker"
         );
+    }
+
+    /// A quiet partition with a small front is forgotten by the sweeper after
+    /// `QUEEN_RAFT_DEDUP_FRONT_QUIET_S` though its window still holds its
+    /// hashes, gives its bytes back, and is probed (never skipped) until its
+    /// re-seed, which finds the hashes again. A partition pushed within the
+    /// quiet time stays.
+    #[test]
+    fn a_quiet_partition_is_forgotten_and_its_hashes_found_again() {
+        let f = DedupFront::new(true, 64 << 20);
+        f.set_quiet_us(60_000_000);
+        let w = 3_600_000_000i64;
+        let t = 10_000_000_000i64;
+        f.note_created(7);
+        f.note_created(8);
+        for i in 0..3u64 {
+            f.insert(7, &fh(i), i, i, t, t - w);
+        }
+        f.insert(8, &fh(100), 0, 0, t + 50_000_000, t + 50_000_000 - w);
+        let full = f.stats().bytes;
+        assert!(full > 0);
+        f.sweep_all(t + 30_000_000);
+        assert_eq!(f.stats().partitions, 2, "not quiet yet");
+        f.sweep_all(t + 61_000_000);
+        let s = f.stats();
+        assert_eq!((s.partitions, s.forgotten_quiet), (1, 1), "{s:?}");
+        assert!(s.bytes < full, "its bytes came back: {s:?}");
+        assert!(f.needs_seed(7) && !f.needs_seed(8), "the hot one stays");
+        // Absent: every hash is probed, never skipped.
+        for i in 0..3u64 {
+            assert!(f.should_probe(7, &fh(i), t + 61_000_000 - w));
+        }
+        // Its next push seeds it from the committed rows: the hashes are back.
+        let seed: Vec<SeedHash> = (0..3u64)
+            .map(|i| SeedHash {
+                hash: fh(i),
+                created_us: t,
+                base_off: i,
+                msg_off: i,
+            })
+            .collect();
+        f.install_seed(7, Seed::Complete(seed), t + 62_000_000 - w);
+        let mut out = Vec::new();
+        for i in 0..3u64 {
+            assert_ne!(
+                f.probe_plan(7, &fh(i), t + 62_000_000 - w, &mut out),
+                ProbeVerdict::Skip,
+                "hash {i} lost"
+            );
+        }
+        // Off (`QUEEN_RAFT_DEDUP_FRONT_QUIET_S=0`, and `DedupFront::new`): kept.
+        let g = DedupFront::new(true, 64 << 20);
+        g.note_created(7);
+        g.insert(7, &fh(1), 1, 1, t, t - w);
+        g.sweep_all(t + 3_000_000_000);
+        assert_eq!(g.stats().partitions, 1);
+    }
+
+    /// The sweeper forgets a partition between the planner's probe ("absent"
+    /// for h) and its insert of h: the insert finds no front and adds none, so
+    /// the partition stays unseeded (never a near-empty front that would call
+    /// an older in-window hash absent): every probe of it reads until the
+    /// planner seeds it again from the committed rows and the appends in
+    /// flight. The same for a probe that found a duplicate (no insert).
+    #[test]
+    fn a_forget_between_probe_and_insert_leaves_the_partition_unseeded() {
+        let f = DedupFront::new(true, 64 << 20);
+        f.set_quiet_us(60_000_000);
+        let w = 3_600_000_000i64;
+        let t = 10_000_000_000i64;
+        let mut out = Vec::new();
+        f.note_created(7);
+        f.insert(7, &fh(1), 0, 0, t, t - w);
+        let t2 = t + 61_000_000;
         assert_eq!(
-            default_cap_mb(Some(u64::MAX)),
-            (u64::MAX / 4 >> 20) as usize
+            f.probe_plan(7, &fh(2), t2 - w, &mut out),
+            ProbeVerdict::Skip
+        );
+        // The sweeper, on its own thread, between the probe and the insert.
+        f.sweep_all(t2);
+        assert!(f.needs_seed(7));
+        f.insert(7, &fh(2), 1, 1, t2, t2 - w);
+        f.insert_many(7, [(&fh(3), 2u64)].into_iter(), 2, t2, t2 - w);
+        assert!(f.needs_seed(7), "an insert never seeds a partition");
+        assert_eq!(f.stats().partitions, 0);
+        for h in [1u64, 2, 3] {
+            assert!(f.should_probe(7, &fh(h), t2 - w), "hash {h} must be read");
+            assert_eq!(
+                f.probe_plan(7, &fh(h), t2 - w, &mut out),
+                ProbeVerdict::Whole
+            );
+        }
+    }
+
+    /// What a quiet partition (one message in its window) costs the front,
+    /// measured with the counting allocator over 100,000 partitions, and the
+    /// false-positive rate of a large partition (20,000 hashes) over 200,000
+    /// absent hashes. Printed; loose bounds asserted.
+    #[test]
+    fn a_quiet_partition_costs_little_and_large_ones_keep_their_false_positive_rate() {
+        const N: u64 = 100_000;
+        let w = 3_600_000_000i64;
+        let t = 10_000_000_000i64;
+        let f = DedupFront::new(true, 1 << 40);
+        let ((), held) = crate::test_alloc::held_during(|| {
+            for pid in 1..=N {
+                f.note_created(pid);
+                f.insert(pid, &fh(pid), 0, 0, t, t - w);
+            }
+        });
+        let filter = f.stats().bytes / N;
+        if let Some(held) = held {
+            let per = held as f64 / N as f64;
+            eprintln!(
+                "dedup front, quiet partition: {per:.0} B held each (filter + header {filter} B)"
+            );
+            assert!(per < 450.0, "{per} B a quiet partition");
+        }
+        let g = DedupFront::new(true, 1 << 40);
+        g.note_created(1);
+        for i in 0..20_000u64 {
+            g.insert(1, &fh(i), i, i, t, t - w);
+        }
+        let mut out = Vec::new();
+        let mut fp = 0u64;
+        for i in 1_000_000..1_200_000u64 {
+            if g.probe_plan(1, &fh(i), t - w, &mut out) != ProbeVerdict::Skip {
+                fp += 1;
+            }
+        }
+        let rate = fp as f64 / 200_000.0;
+        eprintln!("dedup front, 20,000-hash partition: false-positive rate {rate:.5}");
+        assert!(rate < 0.01, "{rate}");
+    }
+
+    /// Under memory pressure a quiet partition goes after a second.
+    #[test]
+    fn under_pressure_quiet_partitions_go_at_once() {
+        let f = DedupFront::new(true, 64 << 20);
+        f.set_quiet_us(60_000_000);
+        f.set_pressure(Arc::new(|| true));
+        let w = 3_600_000_000i64;
+        let t = 10_000_000_000i64;
+        f.note_created(7);
+        f.insert(7, &fh(1), 1, 1, t, t - w);
+        f.sweep_all(t + 500_000);
+        assert_eq!(f.stats().partitions, 1);
+        f.sweep_all(t + 1_000_000);
+        assert_eq!(f.stats().partitions, 0);
+    }
+
+    /// At the cap, a new generation first evicts quiet partitions; only with
+    /// nothing quiet left does a partition fall back to whole-window scans.
+    #[test]
+    fn at_the_cap_quiet_partitions_are_evicted_before_a_fallback() {
+        let w = 3_600_000_000i64;
+        let t = 10_000_000_000i64;
+        // Room for about 4 minimum generations.
+        let one = {
+            let f = DedupFront::new(true, 64 << 20);
+            f.note_created(1);
+            f.insert(1, &fh(1), 1, 1, t, t - w);
+            f.stats().bytes
+        };
+        let f = DedupFront::new(true, (one * 4) as usize);
+        f.set_quiet_us(60_000_000);
+        for pid in 1..=4u64 {
+            f.note_created(pid);
+            f.insert(pid, &fh(pid), 1, 1, t, t - w);
+        }
+        assert_eq!(f.stats().fallback_partitions, 0);
+        // A fifth, 2 minutes later: the four are quiet, one goes.
+        let t2 = t + 120_000_000;
+        f.note_created(5);
+        f.insert(5, &fh(5), 1, 1, t2, t2 - w);
+        let s = f.stats();
+        assert_eq!((s.fallback_partitions, s.fallback_cap), (0, 0), "{s:?}");
+        assert!(s.evicted >= 1, "{s:?}");
+        assert!(!f.needs_seed(5));
+        // Everything hot now (pushed within the quiet time): the next one falls back.
+        let g = DedupFront::new(true, (one * 4) as usize);
+        g.set_quiet_us(60_000_000);
+        for pid in 1..=5u64 {
+            g.note_created(pid);
+            g.insert(pid, &fh(pid), 1, 1, t, t - w);
+        }
+        let s = g.stats();
+        assert_eq!(
+            (s.fallback_partitions, s.fallback_cap, s.evicted),
+            (1, 1, 0),
+            "{s:?}"
         );
     }
 

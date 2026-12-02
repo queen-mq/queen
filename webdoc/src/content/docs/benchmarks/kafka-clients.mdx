@@ -32,6 +32,11 @@ sourceOfTruth:
 # changes.
 # sourceOfTruth re-read 2026-10-30 (rustfmt, 645be744e): the queen-kafka files this page names were
 # reformatted, line wrapping only. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-02 (2.12, ca8be1450: a node at its memory or disk limit refuses and
+# waits, it does not die): queen-kafka conn.rs closes a client that takes none of an answer for 30 s
+# and reads no next Fetch while answers wait to be written; queen-kafka fetch.rs holds a Fetch's
+# room in the answers budget, and answers empty with throttle_time_ms when there is none. Nothing
+# this page states changes.
 ---
 
 QueenMQ speaks the Kafka wire protocol from inside the broker process (`QUEEN_KAFKA_EMBEDDED=true`),

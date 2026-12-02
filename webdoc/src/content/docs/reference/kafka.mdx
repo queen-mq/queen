@@ -52,6 +52,16 @@ sourceOfTruth:
 # reserved; facade/real.rs gains a test-only accessor; queen-kafka core.rs and txn.rs keep a
 # commit refused `reserved` or `unavailable` open and answer CONCURRENT_TRANSACTIONS.
 # A bullet under "Where it differs" says so.
+# sourceOfTruth re-read 2026-12-02 (2.12, ca8be1450: a node at its memory or disk limit refuses and
+# waits, it does not die): queen-kafka config.rs adds QUEEN_KAFKA_WRITE_STALL_MS; queen-kafka
+# conn.rs closes a client that takes none of an answer for 30 s and reads no next Fetch while
+# answers wait to be written; queen-kafka fetch.rs holds a Fetch's room in the answers budget, and
+# answers empty with throttle_time_ms when there is none; queen-kafka txn.rs follows the fetch's new
+# return type; kafka_inproc.rs passes the Kafka facade's writes through the write gate and holds its
+# fetches in the answers budget. This page: QUEEN_KAFKA_WRITE_STALL_MS in the settings, and a Fetch
+# without room answers empty with throttle_time_ms.
+# sourceOfTruth re-read 2026-12-02 (the health score for tenants, ad161b327): config.rs names that
+# mark (TENANT_VIEW_HEADER). Nothing this page states changes.
 ---
 
 This is the contract a Kafka client gets from QueenMQ, in the form you check things against: the
@@ -88,6 +98,7 @@ is out of range stops the node with the variable's name, except for `QUEEN_KAFKA
 | `QUEEN_KAFKA_IDLE_TIMEOUT_MS` | `600000` | A connection that sends no request for this long is closed (Kafka's `connections.max.idle.ms`), 1,000 to 86,400,000. |
 | `QUEEN_KAFKA_INFLIGHT_BYTES` | `268435456` (256 MiB) | The request frames every connection together may hold at once, 1 MiB to 64 GiB. A frame waits in its socket until there is room. |
 | `QUEEN_KAFKA_FETCH_MAX_BYTES` | `52428800` (50 MiB) | The most one Fetch answer carries, whatever the request asks (Kafka's `fetch.max.bytes`), 1 KiB to 1 GiB. |
+| `QUEEN_KAFKA_WRITE_STALL_MS` | `30000` | A client that takes none of an answer's bytes for this long is disconnected; one that reads slowly is not. `0` turns it off. |
 | `QUEEN_KAFKA_METADATA_MAX_PARTITIONS` | `100000` | The partitions one Metadata answer lists, 1 to 10,000,000; the topics past it are answered with an error. One request creates at most 16 topics by itself. |
 | `QUEEN_KAFKA_GROUP_MAX_MEMBERS` | `1000` | The members one consumer group may have (Kafka's `group.max.size`), 1 to 1,000,000. |
 | `QUEEN_FETCH_TOPIC_WAKE_MS` | `5` | How long a parked fetch that has read nothing waits at least before it answers, empty, because another partition of its topic was written on the node, 0 to 30,000. `0` parks it on its own partitions only. Read by the broker, so `POST /api/v1/fetch` behaves the same. |
@@ -119,6 +130,11 @@ speaks only those. This is that answer, with the reason each window stops where 
 
 ## Where it differs from Apache Kafka
 
+- A Fetch on a node that has no room for its answer in the memory budget for answers being written (`QUEEN_ANSWER_BUDGET_MB`,
+  shared with pops and other reads) waits its `max_wait_ms`, then answers empty with
+  `throttle_time_ms` set to that wait, and the client fetches again after it. Why: every answer
+  being written holds its bytes in that one budget until its last byte leaves, so a node near its
+  memory limit serves large answers a few at a time instead of all at once.
 - The cluster a client sees is the raft cluster: every voter is a broker and an in-sync replica of
   every partition, and the raft leader leads every partition and coordinates every group and every
   transactional id. Produce, Fetch, ListOffsets and the group and transaction APIs reach the leader;

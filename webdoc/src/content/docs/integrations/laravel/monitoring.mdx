@@ -141,6 +141,18 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-11-27 (GET /api/v1/timers, every queue's timers of the tenant in one
 # read, for the console's State page): proxy routes.rs classes it as a timers read; PUT and DELETE
 # on the path stay blocked. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-02 (2.12, ca8be1450: a node at its memory or disk limit refuses and
+# waits, it does not die): auth.rs boxes the JWKS download, so a waiting pop holds less memory;
+# handlers/kv.rs holds a large KV answer in the answers budget until it is written;
+# facade/real/phase2.rs sends a queue's or a tenant's delete through phase2/delete.rs (pages of
+# 4,096 partitions, the name last; 202 while it runs); phase2/reads.rs caps a fetch at
+# QUEEN_FETCH_CEILING_BYTES and holds reads in the answers budget. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-02 (the health score, 4821beb81): proxy/src/routes.rs classes GET
+# /api/v1/status/health as an operator route, like /api/v1/status; facade/real/phase2.rs routes GET
+# /api/v1/status/health and answers the peers' queueSums gather. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-02 (the health score for tenants, ad161b327): proxy/src/routes.rs
+# takes /api/v1/status/health out of the operator routes: an open read again; phase2.rs passes the
+# health score its query. Nothing this page states changes.
 ---
 
 The [dashboard](/integrations/laravel/dashboard/) shows what the supervisors are doing. This page is about

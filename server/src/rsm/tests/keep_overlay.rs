@@ -650,68 +650,92 @@ impl Workload {
         }))
     }
 
-    /// A queue delete as the facade builds it (`api_delete_queue`): the pids
-    /// read from committed state, their `GarbageAdd` and a first chunk in the
-    /// same entry. The chunk is small, so a partition often outlives it and a
-    /// resume finishes it. One in four is a purge of the whole tenant
-    /// (`api_delete_tenant`).
+    /// A step of a queue delete as a 2.12 leader plans it
+    /// (`planner/deleting.rs`): while the queue has partitions, a page of
+    /// them — `GarbageAdd` for the live ones and a first chunk, the queue row
+    /// left — and the `QueueDelete` alone once it has none (refused while one
+    /// is created in flight). The chunk is small, so a partition often
+    /// outlives it and a resume finishes it. One in four drops a queue that
+    /// never had a partition, one in four purges a tenant that has none
+    /// (`api_delete_tenant` ends with that).
     fn queue_delete(&mut self, store: &crate::rsm::store::HeedStore) -> Command {
-        let purge = self.rng.chance(25);
+        const EMPTY_TENANT: &str = "t-empty";
+        let roll = self.rng.below(4);
         let queue = self.rng.pick(&QUEUES).to_string();
-        let pids = store
-            .read(|r| {
-                let mut queues = Vec::new();
-                if purge {
-                    r.scan_queues(TENANT, usize::MAX, &mut |q, _| {
-                        queues.push(q.to_string());
-                        true
-                    })?;
-                } else {
-                    queues.push(queue.clone());
-                }
-                let mut pids = Vec::new();
-                for q in &queues {
-                    r.scan_queue_partitions(TENANT, q, None, usize::MAX, &mut |pid| {
-                        pids.push(pid);
-                        true
-                    })?;
-                }
-                Ok(pids)
-            })
-            .expect("read the partitions to delete");
-        let (head, scope) = if purge {
-            (
-                Effect::TenantPurge {
-                    tenant: TENANT.to_string(),
-                },
-                GarbageScope::Tenant,
-            )
-        } else {
-            (
-                Effect::QueueDelete {
-                    tenant: TENANT.to_string(),
-                    queue,
-                },
-                GarbageScope::Queue,
-            )
+        let (tenant, effects) = match roll {
+            0 => (
+                EMPTY_TENANT,
+                vec![
+                    Effect::QueueUpsert {
+                        tenant: EMPTY_TENANT.to_string(),
+                        queue: "e".to_string(),
+                        cfg: qcfg(),
+                    },
+                    Effect::TenantPurge {
+                        tenant: EMPTY_TENANT.to_string(),
+                    },
+                ],
+            ),
+            1 => (
+                TENANT,
+                vec![
+                    Effect::QueueUpsert {
+                        tenant: TENANT.to_string(),
+                        queue: "empty".to_string(),
+                        cfg: qcfg(),
+                    },
+                    Effect::QueueDelete {
+                        tenant: TENANT.to_string(),
+                        queue: "empty".to_string(),
+                    },
+                ],
+            ),
+            _ => {
+                let page = store
+                    .read(|r| {
+                        let mut page = Vec::new();
+                        r.scan_queue_partitions(TENANT, &queue, None, usize::MAX, &mut |pid| {
+                            page.push(pid);
+                            true
+                        })?;
+                        let mut live = Vec::new();
+                        for pid in &page {
+                            if !r.is_garbage(*pid)? {
+                                live.push(*pid);
+                            }
+                        }
+                        Ok((page, live))
+                    })
+                    .expect("read the partitions to delete");
+                let effects = match page {
+                    (all, _) if all.is_empty() => vec![Effect::QueueDelete {
+                        tenant: TENANT.to_string(),
+                        queue,
+                    }],
+                    (all, live) => {
+                        let mut effects = Vec::new();
+                        if !live.is_empty() {
+                            effects.push(Effect::GarbageAdd {
+                                pids: live,
+                                scope: GarbageScope::Queue,
+                                deleted_at_us: BASE_US,
+                            });
+                        }
+                        effects.push(Effect::DeleteChunk {
+                            pids: all,
+                            scope: GarbageScope::Queue,
+                            resume: Vec::new(),
+                            limit: 1 + self.rng.below(24) as u32,
+                        });
+                        effects
+                    }
+                };
+                (TENANT, effects)
+            }
         };
-        let mut effects = vec![head];
-        if !pids.is_empty() {
-            effects.push(Effect::GarbageAdd {
-                pids: pids.clone(),
-                scope: scope.clone(),
-                deleted_at_us: BASE_US,
-            });
-            effects.push(Effect::DeleteChunk {
-                pids,
-                scope,
-                resume: Vec::new(),
-                limit: 1 + self.rng.below(24) as u32,
-            });
-        }
         Command::Effects(EffectsCommand {
             request_id: self.id(),
-            tenant: TENANT.to_string(),
+            tenant: tenant.to_string(),
             effects,
         })
     }
@@ -1931,6 +1955,71 @@ fn reseeded_with_a_message_in_flight(index: &str) {
     }
 }
 
+/// 2.12: the front FORGETS a quiet partition on the sweeper's own thread
+/// (here under memory pressure, where the quiet time is 1 s, shorter than a
+/// commit under overload) while one of its messages is still in flight, and
+/// while it only receives duplicates (nothing inserted). Its next push seeds it
+/// from the committed rows AND the appends in flight: the committed message,
+/// the message in flight and a repeated duplicate are all still duplicates.
+#[test]
+fn a_partition_forgotten_while_a_message_is_in_flight_still_dedups() {
+    forgotten_with_a_message_in_flight("rows");
+    let _txns = TxnsIndex::on();
+    forgotten_with_a_message_in_flight("txns");
+}
+
+fn forgotten_with_a_message_in_flight(index: &str) {
+    for threads in [1, 4] {
+        let front = DedupFront::new(true, 64 << 20);
+        front.set_quiet_us(60_000_000);
+        front.set_pressure(std::sync::Arc::new(|| true));
+        let mut rig = Rig::new(
+            &format!("forget-inflight-{index}-{threads}"),
+            keep_verified(),
+            front,
+            5,
+            threads,
+        );
+        let s = no_steps();
+        rig.cycle(vec![push_cmd(1, "qd", "p0", &["a"])], &s);
+        rig.apply(1);
+        // Only duplicates for a while: nothing inserted, so the partition
+        // looks quiet to the sweeper.
+        rig.cycle(vec![push_cmd(2, "qd", "p0", &["a"])], &s);
+        rig.apply(1);
+        let e3 = rig
+            .cycle(vec![push_cmd(3, "qd", "p0", &["b"])], &s)
+            .entry
+            .expect("b is logged");
+        let b_at = pushed_at(&e3, 3);
+        // `b` in flight; the sweeper looks 2 s later (the quiet time under
+        // pressure is 1 s; the dedup window is far longer) and forgets it.
+        let before = rig.front.stats().forgotten_quiet;
+        rig.front.sweep_all(rig.wall + 2_000_000);
+        assert_eq!(rig.front.stats().forgotten_quiet, before + 1, "forgotten");
+        let e4 = rig
+            .cycle(vec![push_cmd(4, "qd", "p0", &["a", "b", "c"])], &s)
+            .entry
+            .expect("c is logged");
+        let v = verdicts_of(&e4, 4);
+        assert!(
+            matches!(v[0], crate::rsm::entry::PushVerdict::Duplicate { .. }),
+            "the committed message is a duplicate: {:?}",
+            v[0]
+        );
+        assert!(
+            matches!(v[1], crate::rsm::entry::PushVerdict::Duplicate { offset, .. } if offset == b_at),
+            "the message in flight is a duplicate at {b_at}: {:?}",
+            v[1]
+        );
+        assert!(
+            matches!(v[2], crate::rsm::entry::PushVerdict::Created { .. }),
+            "the new message is appended: {:?}",
+            v[2]
+        );
+    }
+}
+
 /// A partition a home creates is not in the front while its id is a
 /// placeholder, and is seeded at its next push. That push comes while the
 /// creating entry is still in flight: the seed reads its appends, and a retry
@@ -2151,6 +2240,106 @@ fn a_replay_whose_second_push_is_a_duplicate_folds_nothing() {
             .any(|x| matches!(x, Effect::PartitionCreate { partition, .. } if partition == "p1")),
         "the partition is created by the entry that is proposed"
     );
+}
+
+/// The same replay under the homes. Its first push would create a partition,
+/// so its answer names one by a placeholder that no entry ever numbers (the
+/// transaction logs nothing). The run stands all the same: it used to be
+/// planned again on one thread, for an answer that creates nothing.
+#[test]
+fn a_rolled_back_replay_that_would_create_a_partition_does_not_send_its_run_back() {
+    let mut rig = Rig::new(
+        "homes-replay-create",
+        keep_verified(),
+        DedupFront::disabled(),
+        5,
+        4,
+    );
+    let s = no_steps();
+    // `qd/p1` holds the message the replay repeats, and the queue `q0`
+    // exists: the replay's first push creates a partition in it, not the
+    // queue (a queue's creation is planned on one thread).
+    rig.cycle(
+        vec![
+            push_cmd(1, "qd", "p1", &["dup"]),
+            push_cmd(6, "q0", "seed", &["s"]),
+        ],
+        &s,
+    );
+    rig.apply(1);
+    let home = |name: &str| {
+        crate::rsm::planner::homes::home_of_shard(
+            crate::rsm::planner::homes::Homes::shard_of_name(TENANT, name),
+            4,
+        )
+    };
+    // Two more names, each in a home of its own: with the replay's, three
+    // homes have work, so the cycle is planned in parallel.
+    let mut others = (0..)
+        .map(|i| format!("o{i}"))
+        .filter(|n| home(n) != home("p1"));
+    let other = others.next().expect("a name in another home");
+    let third = others
+        .find(|n| home(n) != home(&other))
+        .expect("a name in a third home");
+    // Both pushes are in one home (the partition name is `p1` in both): that
+    // home plans the whole transaction. A new partition `q0/p1`, then a
+    // message `qd/p1` already holds: the bundle rolls back.
+    let replay = Command::Transaction(TxnCommand {
+        request_id: rid_of(3),
+        tenant: TENANT.to_string(),
+        pushes: vec![
+            match push_cmd(30, "q0", "p1", &["fresh"]) {
+                Command::Push(p) => p,
+                _ => unreachable!(),
+            },
+            match push_cmd(31, "qd", "p1", &["dup"]) {
+                Command::Push(p) => p,
+                _ => unreachable!(),
+            },
+        ],
+        acks: Vec::new(),
+        positional_acks: Vec::new(),
+        kv: Vec::new(),
+        timers: Vec::new(),
+        extra_effects: Vec::new(),
+        allow_duplicate: true,
+        positions: Vec::new(),
+        engine_acks: AckOutcome::default(),
+    });
+    let (parallel0, fallback0) = (rig.state.planned.parallel, rig.state.planned.fallback);
+    let e = rig
+        .cycle(
+            vec![
+                push_cmd(2, "qd", &other, &["x"]),
+                replay,
+                push_cmd(4, "qd", &third, &["y"]),
+                push_cmd(5, "qd", &other, &["z"]),
+            ],
+            &s,
+        )
+        .entry
+        .expect("the push is logged");
+    assert!(
+        rig.state.planned.parallel > parallel0,
+        "two homes planned: {:?}",
+        rig.state.planned
+    );
+    assert_eq!(
+        rig.state.planned.fallback, fallback0,
+        "the run was planned again on one thread for a transaction that logs nothing"
+    );
+    assert!(
+        e.commands.iter().all(|c| c.request_id != rid_of(3)),
+        "the replay logged nothing"
+    );
+    assert!(
+        !e.effects
+            .iter()
+            .any(|x| matches!(x, Effect::PartitionCreate { queue, .. } if queue == "q0")),
+        "and created nothing"
+    );
+    assert_eq!(rig.state.stats.poisoned, 0);
 }
 
 #[test]

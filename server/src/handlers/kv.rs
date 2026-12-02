@@ -609,10 +609,48 @@ pub fn facade_kv(
     async move {
         let ctx = ReqCtx::new(tenant, Deadline::after(budget));
         match rsm.kv_raw(ctx, KvReq { ops }).await {
-            Ok(out) => batch_response(out.results),
+            Ok(out) => batch_response_charged(out.results).await,
             Err(f) => raft_failure(f),
         }
     }
+}
+
+/// 2.12: a large KV answer (a list page, a batch of gets) paid from the
+/// answers budget until hyper wrote it. The rows are in memory already: the
+/// budget bounds how many such answers wait for their clients at once
+/// (waits up to 2 s, then `429`). Under 16 KiB nothing is charged.
+async fn charged_json(body: String) -> Response {
+    if body.len() < crate::rsm::facade::pop_stream::FREE_BYTES {
+        return json(StatusCode::OK, body);
+    }
+    match crate::membudget::answers()
+        .acquire(
+            body.capacity(),
+            crate::rsm::facade::answer_permit::RESERVE_WAIT,
+        )
+        .await
+    {
+        Ok(p) => (
+            StatusCode::OK,
+            [(axum::http::header::CONTENT_TYPE, "application/json")],
+            crate::membudget::charged(body, p),
+        )
+            .into_response(),
+        Err(_) => {
+            drop(body);
+            crate::handlers::raft::err_response(crate::rsm::facade::RsmError::Overloaded {
+                retry_after_s: crate::memguard::retry_after_s(),
+            })
+        }
+    }
+}
+
+/// [`batch_response`], charged ([`charged_json`]).
+async fn batch_response_charged(results: Vec<Value>) -> Response {
+    charged_json(crate::rsm::planner::kv::to_json_spliced(&Value::Object(
+        Map::from_iter([("results".to_string(), Value::Array(results))]),
+    )))
+    .await
 }
 
 pub(super) fn batch_response(results: Vec<Value>) -> Response {
@@ -694,7 +732,7 @@ pub async fn handle_kv_batch(
     )
     .await
     {
-        Ok(results) => batch_response(results),
+        Ok(results) => batch_response_charged(results).await,
         Err(resp) => resp,
     }
 }
@@ -1115,7 +1153,7 @@ pub async fn handle_kv_list(
         include_expired: req.include_expired(),
     };
     match st.rsm.kv_list(ctx, list).await {
-        Ok(txt) => json(StatusCode::OK, txt),
+        Ok(txt) => charged_json(txt).await,
         Err(f) => raft_failure(f),
     }
 }
@@ -1123,6 +1161,27 @@ pub async fn handle_kv_list(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 2.12: a large KV answer holds its bytes in the answers budget until
+    /// it is written (dropped here), byte for byte the same body.
+    #[tokio::test]
+    async fn a_large_kv_answer_is_charged_until_written() {
+        let body = format!("{{\"rows\":\"{}\"}}", "k".repeat(40 * 1024));
+        let before = crate::membudget::answers().stats().held_bytes;
+        let resp = charged_json(body.clone()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            crate::membudget::answers().stats().held_bytes >= before + 40 * 1024,
+            "charged while the answer lives"
+        );
+        let got = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&got[..], body.as_bytes());
+        // A small one is not charged and is the plain answer.
+        let small = charged_json("{}".to_string()).await;
+        assert_eq!(small.status(), StatusCode::OK);
+    }
 
     // The two rules of this file that are cheap to break and silent when broken.
 

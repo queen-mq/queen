@@ -943,6 +943,9 @@ async fn pop_response(resp: Response, queue: &str) -> Result<qp::PopResponse, Er
     Ok(parsed)
 }
 
+#[cfg(all(test, feature = "server"))]
+mod route_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
