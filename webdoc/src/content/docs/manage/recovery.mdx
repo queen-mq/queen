@@ -134,6 +134,9 @@ digest: >-
 # sourceOfTruth re-read 2026-12-02 (the health score for tenants, ad161b327): handlers/raft.rs hands
 # the health score view=tenant when the proxy marked the caller (health_view_query). Nothing this
 # page states changes.
+# sourceOfTruth re-read 2026-12-02 (9e4ee2d2a): main.rs only moves `mod health_score;` after
+# `mod handlers;`, so `mod locks;` keeps its `#[allow(dead_code)]` in the binary. Nothing this page
+# states changes.
 ---
 
 Most failures need nothing from you. A node that crashes catches up from the leader when it starts again. A leader that gets SIGTERM hands its job to a peer before it stops. A node that was away too long gets a snapshot from the leader, exits with code 75, and loads it when it starts again. This section is for the rest: a lost disk, a lost majority, a full disk, a bad day.

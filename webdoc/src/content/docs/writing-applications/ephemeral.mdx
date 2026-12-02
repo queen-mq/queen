@@ -50,6 +50,9 @@ verifiedBy:
 # changes.
 # sourceOfTruth re-read 2026-12-02 (the health score for tenants, ad161b327): config.rs names that
 # mark (TENANT_VIEW_HEADER). Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-02 (9e4ee2d2a): main.rs only moves `mod health_score;` after
+# `mod handlers;`, so `mod locks;` keeps its `#[allow(dead_code)]` in the binary. Nothing this page
+# states changes.
 ---
 
 Ephemeral queues live in memory, outside the log, for request/reply. The worker answers on whatever inbox a request names; the caller makes a private inbox and waits on it. There is no transaction or replay here, and a crash loses what is in flight.

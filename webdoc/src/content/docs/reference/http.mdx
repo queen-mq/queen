@@ -157,6 +157,9 @@ sourceOfTruth:
 # forwards, before the leader's admission, and forwards a pop with wait=false at the hard memory
 # level. This page: 429 overloaded covers memory; a queue's DELETE may answer 202; 507 adds the
 # voters' quorum.
+# sourceOfTruth re-read 2026-12-02 (9e4ee2d2a): main.rs only moves `mod health_score;` after
+# `mod handlers;`, so `mod locks;` keeps its `#[allow(dead_code)]` in the binary. Nothing this page
+# states changes.
 ---
 
 Every QueenMQ node serves the whole API over plain HTTP with JSON bodies, on port 6632. There is no

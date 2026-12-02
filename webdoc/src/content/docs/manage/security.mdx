@@ -69,6 +69,9 @@ sourceOfTruth:
 # module. Nothing this page states changes.
 # sourceOfTruth re-read 2026-12-02 (the health score for tenants, ad161b327): config.rs names that
 # mark (TENANT_VIEW_HEADER). Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-02 (9e4ee2d2a): main.rs only moves `mod health_score;` after
+# `mod handlers;`, so `mod locks;` keeps its `#[allow(dead_code)]` in the binary. Nothing this page
+# states changes.
 ---
 
 Out of the box a node authenticates nobody: its port is plain HTTP, and every route answers any caller that can reach it. That keeps the first run to one command, and it is the first thing to change. Put one of two front doors on it (the broker's own JWT for services, or the built-in proxy for API keys and people), keep the raft port private, and encrypt the queues whose payloads must not sit on disk in clear.
