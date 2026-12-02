@@ -6,6 +6,7 @@
 import { computed, nextTick, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import word from '@/assets/queenmq-wordmark.svg?raw'
+import sun from '@/assets/queenmq-sunflower.svg?raw'
 import QIcon from '@/ui/QIcon.vue'
 import { focusables, useEscape, useScrollLock } from '@/ui/overlay'
 import { useFrame } from './useFrame'
@@ -44,7 +45,7 @@ function keys(e) {
 
 <template>
   <header class="pbar">
-    <RouterLink to="/" class="pbar-word" aria-label="QueenMQ: overview" draggable="false"><span v-html="word" /></RouterLink>
+    <RouterLink to="/" class="pbar-word" aria-label="QueenMQ: overview" draggable="false"><span class="sun pbar-sun" v-html="sun" /><span class="pbar-w" v-html="word" /></RouterLink>
     <span class="grow" />
     <HeadTools phone />
   </header>
@@ -62,7 +63,7 @@ function keys(e) {
         <div class="pmenu-scrim" @click="close()" />
         <section ref="panel" class="pmenu-in" role="dialog" aria-modal="true" aria-label="Menu" tabindex="-1" @keydown="keys">
           <header class="pmenu-h">
-            <span class="pmenu-word" aria-hidden="true" v-html="word" />
+            <span class="pmenu-word" aria-hidden="true"><span class="sun pmenu-sun" v-html="sun" /><span class="pmenu-w" v-html="word" /></span>
             <button class="iconbtn" type="button" aria-label="Close" @click="close()"><QIcon name="close" /></button>
           </header>
           <nav class="pmenu-pages" aria-label="Pages"><NavTiles /></nav>
@@ -81,9 +82,11 @@ function keys(e) {
 
 <style scoped>
 .pbar { position: sticky; top: 0; z-index: 20; display: flex; align-items: center; gap: 4px; height: calc(52px + env(safe-area-inset-top)); padding: env(safe-area-inset-top) 6px 0 16px; background: var(--side); }
-.pbar-word { flex: none; display: block; padding: 10px 6px 10px 0; color: var(--ink); transform: translateY(2.4px); border-radius: var(--inner); }
+.pbar-word { flex: none; display: flex; align-items: center; padding: 10px 6px 10px 0; color: var(--ink); transform: translateY(2.4px); border-radius: var(--inner); }
 .pbar-word:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ink3); }
-.pbar-word :deep(svg) { width: 100px; height: auto; }
+.pbar-w :deep(svg) { display: block; width: 100px; height: auto; }
+/* trial 12-02: the sunflower tile, 1.7 of the word's x-height (12.1 px), about half of it apart */
+.pbar-sun { width: 21px; height: 21px; margin-right: 10px; }
 .ptabs {
   --tile-h: 64px;
   position: fixed; inset: auto 0 0; z-index: 30; display: grid; grid-template-columns: repeat(5, minmax(0, 1fr));
@@ -100,8 +103,9 @@ function keys(e) {
   display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; overflow: hidden auto; overscroll-behavior: contain; border-radius: 16px 16px 0 0; background: var(--side); outline: none;
 }
 .pmenu-h { display: flex; align-items: center; justify-content: space-between; height: 48px; margin-right: -10px; }
-.pmenu-word { color: var(--ink); transform: translateY(2.4px); }
-.pmenu-word :deep(svg) { width: 108px; height: auto; }
+.pmenu-word { display: flex; align-items: center; color: var(--ink); transform: translateY(2.4px); }
+.pmenu-w :deep(svg) { display: block; width: 108px; height: auto; }
+.pmenu-sun { width: 22px; height: 22px; margin-right: 10px; }
 .pmenu-pages { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); margin-top: -6px; padding: 4px; border-radius: var(--inner); background: var(--tile); }
 /* eight pages, with no Cluster: the last one fills its row */
 .pmenu-pages > :deep(.tile:last-child:nth-child(3n + 2)) { grid-column: span 2; }

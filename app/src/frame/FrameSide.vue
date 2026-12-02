@@ -7,6 +7,7 @@
 //   numbers, then you and the cluster.
 import { computed, ref } from 'vue'
 import word from '@/assets/queenmq-wordmark.svg?raw'
+import sun from '@/assets/queenmq-sunflower.svg?raw'
 import QIcon from '@/ui/QIcon.vue'
 import QMenu from '@/ui/QMenu.vue'
 import { hasSidebar } from './useLayout'
@@ -23,7 +24,7 @@ const needs = computed(() => frame.system.value.some((s) => s.tone))
 
 <template>
   <aside v-if="hasSidebar" class="side">
-    <RouterLink to="/" class="side-home" aria-label="QueenMQ: overview" draggable="false"><span class="side-word" v-html="word" /></RouterLink>
+    <RouterLink to="/" class="side-home" aria-label="QueenMQ: overview" draggable="false"><span class="sun side-sun" v-html="sun" /><span class="side-word" v-html="word" /></RouterLink>
     <nav class="side-pages" aria-label="Pages"><NavTiles /></nav>
     <div class="side-acts"><ActionsMenu /></div>
     <div v-if="frame.system.value.length" class="side-sys"><SystemNumbers /></div>
@@ -31,7 +32,7 @@ const needs = computed(() => frame.system.value.some((s) => s.tone))
   </aside>
 
   <aside v-else class="side rail">
-    <RouterLink to="/" class="side-home" aria-label="QueenMQ: overview" draggable="false"><span class="side-word" v-html="word" /></RouterLink>
+    <RouterLink to="/" class="side-home" aria-label="QueenMQ: overview" draggable="false"><span class="sun rail-sun" v-html="sun" /></RouterLink>
     <nav class="side-pages scroll" aria-label="Pages"><NavTiles /></nav>
     <div class="rail-sys"><SystemNumbers /></div>
     <div class="rail-end">
@@ -71,6 +72,9 @@ const needs = computed(() => frame.system.value.some((s) => s.tone))
    and its letters stand on the baseline of the page's name: 29 px down. */
 .side-word { display: block; }
 .side-word :deep(svg) { width: 84px; height: auto; }
+/* trial 12-02: the sunflower tile before the word, 2 of the word's x-height (10.2 px), 8 px apart */
+.side-sun { width: 20px; height: 20px; margin-right: 8px; }
+.rail-sun { width: 28px; height: 28px; }
 .side-pages, .rail-end { padding: 4px; border-radius: var(--inner); background: var(--tile); }
 .side-pages { position: relative; flex: 0 1 auto; min-height: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); overflow-y: auto; scrollbar-width: none; }
 .side-pages > :deep(.tile:first-child) { grid-column: 1 / -1; }
