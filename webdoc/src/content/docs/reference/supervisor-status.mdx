@@ -141,6 +141,10 @@ verifiedBy:
 # as a failed call and goes on; a dropped consume() future aborts its workers, which still count
 # themselves out, so the instance publishes stopped. supervision_wire.rs tests both. Nothing this
 # page states changes.
+# sourceOfTruth re-read 2026-12-02 (410b617be): workersView.js's poolRows/appRows/segmentCounts take
+# `keep(queueName, pool)` for the console's namespace (a pool's queue, or the namespace a consumer
+# reads whole), and WorkersTab.vue has its picker; "N of M pools" counts every pool. The Workers
+# view paragraph says so.
 ---
 
 The broker dashboard discovers published supervisor status in the `queen-supervisor` KV namespace.
@@ -166,7 +170,9 @@ heard. Picking an instance or a pool opens its own: an instance's heartbeat, upt
 readiness and process budget, or its handler's figures for an SDK consumer; a pool's settings, its
 instances, its queue's last hour and its failed restarts. The filter matches a group, host,
 instance id, engine, pool, queue or consumer group. The switch above the list shows what needs
-you, and, when there is any, what drains, stopped or no longer reports.
+you, and, when there is any, what drains, stopped or no longer reports. The queues' namespace
+picker keeps the pools whose queue is in one namespace, and the consumers that read it whole; it
+is the console's, so it holds on Queues' other tabs, Streams, Connectors and Workload.
 
 A red ring marks what needs you and a grey one what does not, each with its word. The KV read is
 bounded: when more reports are stored than were read, **Read more reports** reads the next page. A

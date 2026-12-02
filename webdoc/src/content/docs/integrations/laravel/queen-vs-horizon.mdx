@@ -131,6 +131,9 @@ sourceOfTruth:
 # waits, it does not die): consume/pop.rs builds a cold entry's part when a pop reaches it, and
 # answers 429 for a group whose load does not fit; phase2/reads.rs caps a fetch at
 # QUEEN_FETCH_CEILING_BYTES and holds reads in the answers budget. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-02 (e90e03aa3): reads.rs's GET /api/v1/dlq takes namespace= now (the
+# dead letters of one namespace's queues, as its signatures route did); nothing this page states
+# changes.
 ---
 
 QueenMQ is an alternative to Horizon and its Redis queue. Both run ordinary Laravel jobs and both

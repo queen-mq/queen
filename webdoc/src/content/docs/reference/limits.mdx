@@ -217,6 +217,9 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-12-02 (71a879a7e): gate.rs's map-use probe holds the store and the
 # trace store weakly, so a facade's shutdown closes them at once; the gate's lines, checks and answers
 # did not change. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-02 (e90e03aa3): reads.rs's GET /api/v1/dlq takes namespace= now (the
+# dead letters of one namespace's queues, as its signatures route did); nothing this page states
+# changes.
 ---
 
 Most of QueenMQ's limits exist to keep one request from costing everyone else: a body cap, a ceiling
