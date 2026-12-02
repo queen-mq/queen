@@ -18,6 +18,7 @@ import { dlqRowKey } from '@/composables/useDlqReplay'
 import { readSinceRefresh, useAutoRefresh } from '@/composables/useRefresh'
 import { currentEpoch, onClusterChange } from '@/stores/identity'
 import { useQueuesStore } from '@/stores/queuesStore'
+import { inNs } from './namespaces'
 import { buildCauses, mergeSeen, rankNew, rowsOf, SAMPLE } from './deadletters/dlCauses'
 import { groupCauses, lastHour } from './deadletters/dlGroups'
 import { mergeRefresh } from './queues/messagesView'
@@ -40,7 +41,9 @@ async function each(items, fn, n = 4) {
  * @param focus  a ref: the queue it is about, '' for every queue
  * @param opened a ref: the key of the open cause (dlGroups groupKey), or null
  */
-export function useDeadLetters(focus, opened) {
+// `ns` (optional, a ref): the namespace the page is narrowed to (null every
+// one, '' the queues with none, a name), when no queue is in focus.
+export function useDeadLetters(focus, opened, ns = null) {
   const qs = useQueuesStore()
 
   const sigs = shallowRef(new Map())   // queue → { data, error, at }
@@ -66,18 +69,22 @@ export function useDeadLetters(focus, opened) {
   // ---- which queues ----
   const listing = computed(() => (qs.queues.value || []).map((q) => ({
     name: q.name,
+    ns: typeof q.namespace === 'string' ? q.namespace : '',
     dead: Number(q.messages?.deadLetter) || 0,
     pending: Number(q.messages?.pending) || 0,
   })))
   const deadQueues = computed(() => listing.value.filter((q) => q.dead > 0).sort((a, b) => a.name.localeCompare(b.name)))
-  const shownQueues = computed(() => (focus.value ? deadQueues.value.filter((q) => q.name === focus.value) : deadQueues.value))
+  const scoped = () => (ns ? ns.value ?? null : null)
+  const nsOfQueue = computed(() => new Map(listing.value.map((q) => [q.name, q.ns])))
+  const inScope = (name) => focus.value || inNs(nsOfQueue.value.get(name), scoped())
+  const shownQueues = computed(() => (focus.value ? deadQueues.value.filter((q) => q.name === focus.value) : deadQueues.value.filter((q) => inScope(q.name))))
   const queueRow = (name) => listing.value.find((q) => q.name === name) || null
   const total = computed(() => shownQueues.value.reduce((a, q) => a + q.dead, 0))
 
   // ---- the causes: every one seen, in the place it was first given ----
   const causes = computed(() => {
     const r = ranks.value
-    return groupCauses([...seen.value.values()].filter((c) => !focus.value || c.queue === focus.value))
+    return groupCauses([...seen.value.values()].filter((c) => (!focus.value || c.queue === focus.value) && inScope(c.queue)))
       .sort((a, b) => (r.get(a.key) ?? 1e9) - (r.get(b.key) ?? 1e9))
   })
   const picked = computed(() => causes.value.find((c) => c.key === opened.value) || null)
@@ -195,7 +202,8 @@ export function useDeadLetters(focus, opened) {
   const loadingMore = ref(false)
   let newestSeq = 0
   const asRow = (m) => ({ key: dlqRowKey(m), at: Date.parse(m.failedAt) || null, raw: m })
-  const params = (offset = 0) => ({ ...(focus.value ? { queue: focus.value } : {}), limit: NEWEST, ...(offset ? { offset } : {}) })
+  // a namespace without a queue in focus: the broker keeps that namespace's letters (2.12)
+  const params = (offset = 0) => ({ ...(focus.value ? { queue: focus.value } : scoped() !== null ? { namespace: scoped() } : {}), limit: NEWEST, ...(offset ? { offset } : {}) })
   async function readNewest(epoch = currentEpoch(), hold = true) {
     const my = ++newestSeq
     try {
@@ -235,7 +243,7 @@ export function useDeadLetters(focus, opened) {
 
   // Another queue, or all of them: ranked afresh, with no blank when its
   // causes were read already.
-  watch(focus, () => {
+  watch([focus, () => scoped()], () => {
     ranks.value = new Map()
     newest.value = []
     newer.value = 0

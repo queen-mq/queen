@@ -10,6 +10,9 @@ import { factsText } from '@/console/words'
 import { useConnectorsPage } from '@/console/useConnectorsPage'
 import { KINDS } from '@/console/connectors/connectorDraft'
 import { useQueuesStore } from '@/stores/queuesStore'
+import { useNamespaceScope } from '@/composables/useNamespaceScope'
+import { nsByQueue, touchesNs } from '@/console/namespaces'
+import QNsPick from '@/ui/QNsPick.vue'
 import PageHead from '@/frame/PageHead.vue'
 import { useFrame } from '@/frame/useFrame'
 import { isPhone, isStacked } from '@/frame/useLayout'
@@ -35,7 +38,13 @@ const c = useConnectorsPage({ allowed: admin })
 
 // What needs you first, then by name; taken once.
 const steady = makeSteady()
-const rows = computed(() => steady([...c.rows.value].sort((a, b) => !!b.tone - !!a.tone || a.name.localeCompare(b.name)), (r) => r.name))
+// The namespace: the console's (useNamespaceScope). A connector is in it when
+// its queue is (a sink's queue, a source's queues).
+const scope = useNamespaceScope()
+const byQueue = computed(() => nsByQueue(qs.queues.value))
+const queuesOf = (r) => (r.flows || []).map((f) => (r.kind === 'Sink' ? f.from : f.to)).filter((q) => q && q !== '?')
+const rows = computed(() => steady([...c.rows.value].filter((r) => touchesNs(queuesOf(r), byQueue.value, scope.ns.value))
+  .sort((a, b) => !!b.tone - !!a.tone || a.name.localeCompare(b.name)), (r) => r.name))
 const read = computed(() => c.readAt.value > 0)
 const off = computed(() => c.absent.value || c.refused.value)
 const failed = computed(() => !read.value && !off.value && !!c.error.value)
@@ -102,7 +111,7 @@ const queues = computed(() => (qs.queues.value || []).map((q) => q?.name).filter
       </template>
 
       <template v-else>
-        <div class="card-h"><QIcon name="connectors" /><h2 id="cx-title" class="t-title">Every connector</h2><span class="grow" /><span v-if="factsText(facts)" class="meta">{{ factsText(facts) }}</span></div>
+        <div class="card-h"><QIcon name="connectors" /><h2 id="cx-title" class="t-title">Every connector</h2><span class="grow" /><QNsPick :scope="scope" /><span v-if="factsText(facts)" class="meta">{{ factsText(facts) }}</span></div>
         <QState v-if="c.absent.value" title="This broker has no connectors">It has no <span class="mono">{{ CALL }}</span>. A broker built without the <span class="mono">pg</span> feature has none; the images on ghcr.io have them.</QState>
         <QState v-else-if="c.refused.value" title="The proxy refused the read">Connectors need the admin role on this cluster.</QState>
         <QState v-else-if="failed" title="The connectors could not be read" failed :retry="c.refresh" :busy="c.loading.value">{{ c.error.value }}</QState>

@@ -39,6 +39,9 @@ import {
 } from '@/console/queues/workersView'
 import WorkerDetail from './WorkerDetail.vue'
 import { seen, useQueuesTabs } from './tabs'
+import QNsPick from '@/ui/QNsPick.vue'
+import { useNamespaceScope } from '@/composables/useNamespaceScope'
+import { inNs, nsByQueue } from '@/console/namespaces'
 
 const tabs = useQueuesTabs()
 const w = useWorkers()
@@ -53,8 +56,16 @@ watch(seg, (v) => { if (!SEGMENT_VALUES.includes(v)) seg.value = 'all' }, { imme
 
 // ---- the list ----
 const expanded = reactive(new Set())
-const apps = computed(() => appRows(w.groups.value, { queue: queue.value, find: find.value, seg: seg.value, expanded }))
-const counts = computed(() => segmentCounts(w.groups.value, { queue: queue.value }))
+// The namespace: the console's (useNamespaceScope). A pool is in it when its
+// queue is, or when it is a consumer that reads that namespace whole.
+const scope = useNamespaceScope()
+const byQueue = computed(() => nsByQueue(qs.queues.value))
+const keep = computed(() => (scope.ns.value === null ? null
+  : (queueName, pool) => (queueName ? inNs(byQueue.value.get(queueName), scope.ns.value) : (pool?.namespace || '') === scope.ns.value)))
+const apps = computed(() => appRows(w.groups.value, { queue: queue.value, find: find.value, seg: seg.value, expanded, keep: keep.value }))
+const counts = computed(() => segmentCounts(w.groups.value, { queue: queue.value, keep: keep.value }))
+// every pool, whatever the namespace: what "N of M pools" counts the shown ones against
+const every = computed(() => segmentCounts(w.groups.value, { queue: queue.value }))
 watch(() => (w.loaded.value && !queue.value ? counts.value.all : null), (n) => { if (n != null) seen.workers = n }, { immediate: true })
 // All and Needs you are always there; the others when there is one to show.
 const shows = computed(() => SEGMENTS
@@ -75,8 +86,8 @@ const table = computed(() => apps.value.map((a) => ({
     line: lineOf(p.queueName),
   })),
 })))
-const narrowed = computed(() => !!find.value.trim() || seg.value !== 'all')
-function showAll() { find.value = ''; seg.value = 'all'; queue.value = '' }
+const narrowed = computed(() => !!find.value.trim() || seg.value !== 'all' || scope.ns.value !== null)
+function showAll() { find.value = ''; seg.value = 'all'; queue.value = ''; scope.pick('') }
 
 // ---- the header ----
 const verdict = computed(() => workersVerdict({
@@ -209,6 +220,7 @@ function readPlace(ns, group) {
       <template v-else>
         <div class="fbar">
           <QFind v-model="find" label="Find an application, a pool, a queue or a host" :placeholder="isPhone ? 'Find a pool' : 'Find an application, a pool, a queue, a host'" slash />
+          <QNsPick :scope="scope" />
           <QSeg v-model="seg" :options="shows" label="Show" />
         </div>
         <div v-if="!w.loaded.value" class="list-s" aria-busy="true">
@@ -260,7 +272,7 @@ function readPlace(ns, group) {
         <div v-if="w.loaded.value" class="card-f">
           <template v-if="w.error.value"><QRing /><span class="ink2">The last read failed. This is what they reported at {{ hms(w.readAt.value) }}.</span></template>
           <template v-else-if="queue"><span>Only the pools that read <RouterLink class="in mono" :to="`/queues/${encodeURIComponent(queue)}`">{{ queue }}</RouterLink></span><button class="link" type="button" @click="showAll">Show every pool</button></template>
-          <template v-else-if="narrowed"><span>{{ whole(table.reduce((n, a) => n + a.rows.length, 0)) }} of {{ plural(counts.all, 'pool') }}</span><button class="link" type="button" @click="showAll">Show every pool</button></template>
+          <template v-else-if="narrowed"><span>{{ whole(table.reduce((n, a) => n + a.rows.length, 0)) }} of {{ plural(every.all, 'pool') }}</span><button class="link" type="button" @click="showAll">Show every pool</button></template>
           <span v-else>By name. Rows never move.</span>
           <span class="grow" />
           <button v-if="w.partial.value" class="link" type="button" :disabled="w.loading.value" @click="w.readMore()">Read more reports</button>

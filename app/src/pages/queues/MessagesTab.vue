@@ -20,6 +20,7 @@ import { useAutoRefresh } from '@/composables/useRefresh'
 import { rate } from '@/console/words'
 import MessageDetail from '@/pages/messages/MessageDetail.vue'
 import MessageList from '@/pages/messages/MessageList.vue'
+import { useNamespaceScope } from '@/composables/useNamespaceScope'
 import PushMessage from '@/pages/messages/PushMessage.vue'
 import { useMessages } from '@/pages/messages/useMessages'
 import { useQueueOpsStore } from '@/stores/queueOpsStore'
@@ -31,6 +32,24 @@ const router = useRouter()
 const frame = useFrame()
 const tabs = useQueuesTabs()
 const m = useMessages()
+// One namespace for the console and this list (useNamespaceScope): a list
+// opened without a place of its own takes the console's, and a namespace
+// picked here holds on the other pages. The broker filters messages by a
+// named namespace only, so "the queues with none" leaves this list whole.
+const scope = useNamespaceScope()
+{
+  const f = m.filters.value
+  if (scope.ns.value && !f.queue && !f.namespace && !f.task) m.setFilters({ namespace: scope.ns.value })
+}
+watch(() => scope.ns.value, (n) => {
+  const f = m.filters.value
+  if (n && f.namespace !== n) m.setFilters({ namespace: n, queue: '', task: '' })
+  else if (n === null && f.namespace) m.setFilters({ namespace: '' })
+})
+watch(() => m.filters.value.namespace, (n) => {
+  if (n && n !== scope.ns.value) scope.pick(n)
+  else if (!n && scope.ns.value) scope.pick('')
+})
 const qs = useQueuesStore()
 const os = useQueueOpsStore()
 const where = computed(() => frame.cluster.value.name)

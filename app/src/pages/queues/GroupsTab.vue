@@ -13,6 +13,7 @@ import { isPhone, isStacked } from '@/frame/useLayout'
 import QBoard from '@/ui/QBoard.vue'
 import QChoose from '@/ui/QChoose.vue'
 import QFind from '@/ui/QFind.vue'
+import QNsPick from '@/ui/QNsPick.vue'
 import QIcon from '@/ui/QIcon.vue'
 import QMid from '@/ui/QMid.vue'
 import QMore from '@/ui/QMore.vue'
@@ -28,6 +29,9 @@ import { useMore } from '@/ui/rows'
 import { useOpen } from '@/ui/useOpen'
 import { midCut } from '@/composables/dlqWhy'
 import { useRouteState } from '@/composables/useRouteState'
+import { useNamespaceScope } from '@/composables/useNamespaceScope'
+import { inNs, nsByQueue } from '@/console/namespaces'
+import { useQueuesStore } from '@/stores/queuesStore'
 import { clock } from '@/console/useWindow'
 import { factsText, span } from '@/console/words'
 import {
@@ -65,15 +69,21 @@ function takeOrder() {
 }
 watch([g.judged, g.rows], () => { if (g.judged.value && !rank.value) takeOrder() }, { immediate: true })
 function sortBy(key) { sort.value = nextSort(sort.value, key); takeOrder() }
+// The namespace: the console's (useNamespaceScope); a group is in it when its queue is.
+const scope = useNamespaceScope()
+const qs = useQueuesStore()
+qs.fetchQueues({ ttlMs: 60_000 }).catch(() => {})
+const byQueue = computed(() => nsByQueue(qs.queues.value))
+const inScope = (r) => inNs(byQueue.value.get(r.queue), scope.ns.value)
 const ordered = computed(() => inOrder(g.rows.value, rank.value))
-const list = computed(() => listed(ordered.value, { find: find.value, show: show.value }))
-const more = useMore(list, () => `${find.value}|${show.value}`)
-const narrowed = computed(() => !!find.value.trim() || show.value !== 'all')
-function showAll() { find.value = ''; show.value = 'all' }
+const list = computed(() => listed(ordered.value, { find: find.value, show: show.value }).filter(inScope))
+const more = useMore(list, () => `${find.value}|${show.value}|${scope.space.value}`)
+const narrowed = computed(() => !!find.value.trim() || show.value !== 'all' || scope.ns.value !== null)
+function showAll() { find.value = ''; show.value = 'all'; scope.pick('') }
 const box = ref(null)
-watch([find, show], () => { if (box.value) box.value.scrollTop = 0 })
+watch([find, show, scope.space], () => { if (box.value) box.value.scrollTop = 0 })
 
-const count = (what) => g.rows.value.filter((r) => inShow(r, what)).length
+const count = (what) => g.rows.value.filter((r) => inScope(r) && inShow(r, what)).length
 const shows = computed(() => [
   { value: 'all', label: 'All' },
   { value: 'needs', label: 'Needs you', n: g.judged.value ? whole(count('needs')) : null },
@@ -97,7 +107,7 @@ const answer = computed(() => {
 })
 const facts = computed(() => {
   if (g.error.value) return []
-  const rows = g.loaded.value ? g.rows.value : null
+  const rows = g.loaded.value ? g.rows.value.filter(inScope) : null
   const queues = rows && new Set(rows.map((r) => r.queue)).size
   return [
     { value: queues == null ? null : whole(queues), label: queues === 1 ? 'queue read' : 'queues read' },
@@ -191,6 +201,7 @@ const said = computed(() => {
       <QTabs :tabs="tabs" current="groups" label="Lists of this page" />
       <div class="fbar">
         <QFind v-model="find" label="Find a group, or a queue" placeholder="Find a group, or a queue" slash />
+        <QNsPick :scope="scope" />
         <QPick v-if="isStacked" v-model="sortKey" :options="sortOptions" label="Order" icon="sort" />
         <QSeg v-model="show" :options="shows" label="Show" />
       </div>

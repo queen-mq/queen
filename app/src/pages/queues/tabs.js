@@ -32,10 +32,10 @@ export function useQueuesTabs() {
   useAutoRefresh(read)
   const count = (v) => (v == null ? null : whole(v))
 
-  // A tab starts afresh, in the same time window.
+  // A tab starts afresh, in the same time window and the same namespace.
   const to = (view) => {
     const query = view === 'queues' ? {} : { view }
-    for (const k of ['range', 'from', 'to']) if (typeof route.query[k] === 'string') query[k] = route.query[k]
+    for (const k of ['range', 'from', 'to', 'ns']) if (typeof route.query[k] === 'string') query[k] = route.query[k]
     return { path: '/queues', query }
   }
   return computed(() => {

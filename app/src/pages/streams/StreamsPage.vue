@@ -6,6 +6,11 @@
 // stream opens beside the list (?name=, its key).
 import { computed, ref, watch } from 'vue'
 import { useRouteState } from '@/composables/useRouteState'
+import { useNamespaceScope } from '@/composables/useNamespaceScope'
+import { nsByQueue, touchesNs } from '@/console/namespaces'
+import { readsQueue } from '@/console/streams/feedStreams'
+import { useQueuesStore } from '@/stores/queuesStore'
+import QNsPick from '@/ui/QNsPick.vue'
 import { useStreamsPage } from '@/console/useStreamsPage'
 import { nowMs } from '@/console/useWindow'
 import { ago } from '@/console/when'
@@ -41,8 +46,26 @@ const ready = ref(false)
 const { settled } = useJudged()
 watch([s.loading, settled], ([loading, known]) => { if (!loading && known) ready.value = true }, { immediate: true })
 const steady = makeSteady()
+// The namespace: the console's (useNamespaceScope). A stream is in it when a
+// queue it reads or writes is; one that reads every queue (or does not say
+// which) is in every namespace.
+const scope = useNamespaceScope()
+const nsQs = useQueuesStore()
+nsQs.fetchQueues({ ttlMs: 60_000 }).catch(() => {})
+const byQueue = computed(() => nsByQueue(nsQs.queues.value))
+const nsNames = computed(() => (scope.ns.value === null ? [] : [...byQueue.value].filter(([, n]) => n === scope.ns.value).map(([q]) => q)))
+function inScope(r) {
+  const ns = scope.ns.value
+  if (ns === null) return true
+  if (r.kind === 'feed') {
+    if (!r.reads || !Array.isArray(r.reads.queues) || !r.reads.queues.length) return true
+    const sinks = r.sink?.kind === 'queues' ? r.sink.queues || [] : []
+    return nsNames.value.some((q) => readsQueue(r.reads, q)) || touchesNs(sinks, byQueue.value, ns)
+  }
+  return touchesNs([r.source, r.sink].filter(Boolean), byQueue.value, ns)
+}
 const all = computed(() => {
-  const list = [...s.rows.value].sort((a, b) => !!b.needs - !!a.needs || (b.inS || 0) - (a.inS || 0) || (a.name < b.name ? -1 : 1))
+  const list = [...s.rows.value].filter(inScope).sort((a, b) => !!b.needs - !!a.needs || (b.inS || 0) - (a.inS || 0) || (a.name < b.name ? -1 : 1))
   return ready.value ? steady(list, (r) => r.key) : list
 })
 const show = ref('all')
@@ -74,7 +97,9 @@ const cells = computed(() => list.value.map((r) => {
 }))
 
 // With no stream there is one card, which says why.
-const bare = computed(() => ready.value && !all.value.length)
+// no stream at all, whatever the namespace; `hidden`: some, none of them in it
+const bare = computed(() => ready.value && !s.rows.value.length)
+const hidden = computed(() => ready.value && s.rows.value.length > 0 && !all.value.length)
 
 // ---- the header ----
 const failed = computed(() => s.error.value && !all.value.length)
@@ -140,6 +165,7 @@ const picked = computed(() => all.value.find((r) => r.key === open.key.value) ||
     <section class="card b-main sr-card" aria-labelledby="sr-title">
       <div class="card-h sr-h">
         <QIcon name="streams" /><h2 id="sr-title" class="t-title">Every stream</h2><span class="grow" />
+        <QNsPick :scope="scope" />
         <QSeg v-if="!s.off.value && (!ready || all.length)" v-model="show" :options="shows" label="Show" />
       </div>
       <QState v-if="failed" title="The streams could not be read" failed :retry="s.refresh" :busy="s.loading.value">{{ s.error.value }}</QState>
@@ -151,6 +177,10 @@ const picked = computed(() => all.value.find((r) => r.key === open.key.value) ||
       </div>
       <QState v-else-if="bare && s.refused.value" title="No stream was found">Your role can’t list the streams of a queue: that takes producer, consumer or admin. No consumer group here belongs to one, and nothing here reads the feed.</QState>
       <QState v-else-if="bare" title="There are no streams yet">A stream is a query that a runner keeps going over a queue, or over the feed of every queue: windows, sums, patterns and joins, written to other queues. It shows here once its runner registers it or first commits.</QState>
+      <QState v-else-if="hidden" title="No stream in this namespace">
+        None of the {{ whole(s.rows.value.length) }} streams reads or writes a queue of <span v-if="scope.ns.value" class="mono">{{ scope.ns.value }}</span><template v-else>the queues with no namespace</template>.
+        <template #act><button class="btn second" type="button" @click="scope.pick('')">Show every namespace</button></template>
+      </QState>
       <div v-else class="list-s scroll" :role="isPhone ? undefined : 'table'" aria-label="Streams" tabindex="-1">
         <template v-if="isPhone">
           <button v-for="c in cells" :key="c.key" class="line small-row" type="button" :data-key="c.key" :aria-current="open.is(c.key)" aria-haspopup="dialog" @click="open.toggle(c.key)">

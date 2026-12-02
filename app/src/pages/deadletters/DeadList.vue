@@ -22,6 +22,7 @@ import { plural, short, whole } from '@/ui/numbers'
 import { makeSteady } from '@/ui/steady'
 import { shortTime } from '@/console/when'
 import { causeFlow, causeState, causeText, live, reach, told } from './useDead'
+import QNsPick from '@/ui/QNsPick.vue'
 
 const props = defineProps({ x: { type: Object, required: true } })   // useDead()
 const x = props.x
@@ -55,6 +56,7 @@ const sampled = computed(() => d.causes.value.some((c) => !c.exact && !c.gone &&
     <button v-if="x.focus.value && !x.here" class="pick within" type="button" title="Show every queue" :aria-label="`Only ${x.focus.value}. Show every queue`" @click="x.narrow('')">
       <QMid class="mono" :text="x.focus.value" /><QIcon name="close" sm />
     </button>
+    <QNsPick v-else-if="x.scope" :scope="x.scope" />
     <QSeg v-model="x.show.value" :options="x.shows.value" label="Show" />
   </div>
 

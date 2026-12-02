@@ -14,6 +14,7 @@ import { ago, atTime, dayTime } from '@/console/when'
 import { groupWord } from '@/console/queues/messagesView'
 import { plural, whole } from '@/ui/numbers'
 import { useOpen } from '@/ui/useOpen'
+import { useNamespaceScope } from '@/composables/useNamespaceScope'
 
 const text = (v) => (typeof v === 'string' ? v : '')
 const sameDay = (a, b) => new Date(a).toDateString() === new Date(b).toDateString()
@@ -94,7 +95,9 @@ export function useDead(queue = '') {
   const openCause = computed(() => (open.key.value?.[0] === 'c' ? open.key.value.slice(1) : null))
   const openLetter = computed(() => (open.key.value?.[0] === 'd' ? open.key.value.slice(1) : null))
 
-  const d = useDeadLetters(focus, openCause)
+  // The Queues tab (no queue of its own) follows the console's namespace.
+  const scope = queue ? null : useNamespaceScope()
+  const d = useDeadLetters(focus, openCause, scope ? scope.ns : null)
   const shown = computed(() => listedCauses(d.causes.value, { find: find.value, show: show.value, now: nowMs.value }))
   const still = computed(() => d.causes.value.filter(live).length)
   const stopped = computed(() => d.causes.value.filter((c) => !live(c) && !c.unknown && !c.gone).length)
@@ -138,6 +141,7 @@ export function useDead(queue = '') {
   }
 
   return {
+    scope,
     here: !!queue, focus, narrow, find, show, shows, showAll, narrowed, d, shown, still, stopped,
     open, openCause, openLetter, letter, answer, facts, acting, acted,
   }

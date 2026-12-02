@@ -205,9 +205,12 @@ lease is gone (`success: false`); it used to ask again every interval without a 
 broker and the proxy embed it at `/`. The sign-in page has its colours, themes and fonts, and shows
 the QueenMQ word alone, as the console does; a failed sign-in has a red ring. One tile at the end of the sidebar holds
 you and your cluster, and its menu lists your other clusters. Pages are quieter: words have three
-inks, the brightest for what needs you; an alert on the Overview is a name, one fact and its last
-hour, up to five of them; cards and long lists have lines between them; a chart has three value
-lines. The console reads less: only Cluster reads the nodes' history, and an alert's causes are
+inks, the brightest for what needs you; an alert on the Overview is a name, one fact, why, its last
+hour and its buttons (2.11's), up to five of them; cards and long lists have lines between them; a
+chart has three value lines and an area under its first line. One namespace holds across the pages
+whose rows belong to queues (Queues' tabs, Streams, Connectors and Workload): picked on one, it is
+the others' too, and the address keeps it (`ns`). For it `GET /api/v1/dlq` takes `namespace=` (empty:
+the queues with none), as `GET /api/v1/dlq/signatures` did. The console reads less: only Cluster reads the nodes' history, and an alert's causes are
 read when you point at it, at most once a minute for each queue. Two numbers were wrong: an alert
 counted the failed acks of the whole hour but dated them from the latest run of failures, and
 "spread over N partitions" counted empty partitions too.

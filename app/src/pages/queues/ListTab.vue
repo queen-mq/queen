@@ -12,6 +12,7 @@ import { useFrame } from '@/frame/useFrame'
 import { isPhone, isStacked } from '@/frame/useLayout'
 import QBoard from '@/ui/QBoard.vue'
 import QFind from '@/ui/QFind.vue'
+import QNsPick from '@/ui/QNsPick.vue'
 import QIcon from '@/ui/QIcon.vue'
 import QMid from '@/ui/QMid.vue'
 import QMore from '@/ui/QMore.vue'
@@ -168,6 +169,7 @@ const keptBytes = computed(() => q.keepers.value.reduce((s, r) => s + (r.stored 
       <QTabs :tabs="tabs" current="queues" label="Lists of this page" />
       <div class="fbar ql-bar">
         <QFind v-model="q.find.value" label="Find a queue" placeholder="Find a queue" slash />
+        <QNsPick :scope="q.scope" />
         <QPick v-if="isStacked" v-model="sortKey" :options="sortOptions" label="Order" icon="sort" />
         <QSeg v-model="q.show.value" :options="shows" label="Show" />
       </div>

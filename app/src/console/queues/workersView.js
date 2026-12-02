@@ -138,13 +138,15 @@ export const instanceId = (slot) => `host:${slot}`
  * `running` / `desired` add up the instances that report now (null when none
  * does, or one left a number out). `lead` is the slot to open for it.
  */
-export function poolRows(group, { queue = '' } = {}) {
+export function poolRows(group, { queue = '', keep = null } = {}) {
   const app = group?.name ?? ''
   const byId = new Map()
   for (const row of [...(group?.rows || [])].sort(hostOrder)) {
     for (const pool of row.pools || []) {
       const queueName = queueNameOf(row, pool)
       if (queue && queueName !== queue) continue
+      // the page's namespace (12-02): `keep(queueName, pool)` says whether the pool is in it
+      if (keep && !keep(queueName, pool)) continue
       const cg = groupOf(row, pool)
       const id = poolId(app, pool, cg)
       if (!byId.has(id)) {
@@ -265,15 +267,15 @@ const orphanIn = (o, seg) => (seg === 'needs' ? o.issue || !!o.tone : seg === 's
  * a queue or a consumer group; a match on the application keeps all of it.
  * `expanded` names the applications showing all their pools.
  */
-export function appRows(groups = [], { queue = '', find = '', seg = 'all', expanded = null } = {}) {
+export function appRows(groups = [], { queue = '', find = '', seg = 'all', expanded = null, keep = null } = {}) {
   const term = String(find || '').trim().toLocaleLowerCase()
   const narrowed = !!term || (seg && seg !== 'all')
   const out = []
   for (const g of [...groups].sort((a, b) => byText(a.name, b.name))) {
     const app = appSummary(g)
-    const all = poolRows(g, { queue })
-    const orphansAll = queue ? [] : orphanRows(g)
-    if (queue && !all.length) continue
+    const all = poolRows(g, { queue, keep })
+    const orphansAll = queue || keep ? [] : orphanRows(g)
+    if ((queue || keep) && !all.length) continue
     const whole = !term || has([g.name], term)
     const pools = all.filter((p) => inSegment(p, seg, app) && (whole || has([p.name, p.rawName, p.queue, p.group, ...p.holders.flatMap((h) => instHay(h.row))], term)))
     const orphans = orphansAll.filter((o) => orphanIn(o, seg) && (whole || has(instHay((g.rows || []).find((r) => r.slot === o.slot) || {}), term)))
@@ -285,12 +287,12 @@ export function appRows(groups = [], { queue = '', find = '', seg = 'all', expan
 }
 
 /** How many rows each segment holds, before the filter (the Queues tab's rule). */
-export function segmentCounts(groups = [], { queue = '' } = {}) {
+export function segmentCounts(groups = [], { queue = '', keep = null } = {}) {
   const counts = Object.fromEntries(SEGMENT_VALUES.map((v) => [v, 0]))
   for (const g of groups) {
     const app = appSummary(g)
-    const pools = poolRows(g, { queue })
-    const orphans = queue ? [] : orphanRows(g)
+    const pools = poolRows(g, { queue, keep })
+    const orphans = queue || keep ? [] : orphanRows(g)
     for (const v of SEGMENT_VALUES) {
       counts[v] += pools.filter((p) => inSegment(p, v, app)).length + orphans.filter((o) => orphanIn(o, v)).length
     }

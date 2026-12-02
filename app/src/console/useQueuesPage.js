@@ -11,6 +11,7 @@ import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { describeApiError } from '@/api/errors'
 import { useAutoRefresh } from '@/composables/useRefresh'
 import { useRouteState } from '@/composables/useRouteState'
+import { useNamespaceScope } from '@/composables/useNamespaceScope'
 import { onClusterChange } from '@/stores/identity'
 import { useQueuesStore } from '@/stores/queuesStore'
 import { useGroupsStore } from '@/stores/groupsStore'
@@ -43,15 +44,15 @@ export function useQueuesPage() {
 
   const find = ref('')
   const show = ref('all')
-  // null: every namespace. The address cannot hold "no namespace" as an
-  // empty value, so that one is "-".
-  const space = ref('')
-  useRouteState({ find, show, ns: space })
+  useRouteState({ find, show })
   watch(show, (v) => { if (!SHOWS.includes(v)) show.value = 'all' }, { immediate: true })
-  const ns = computed(() => (space.value === '' ? null : space.value === '-' ? '' : space.value))
-  function pickNs(v) { space.value = ns.value === v ? '' : v === '' ? '-' : v }
+  // The namespace: the console's, shared with the other tabs and pages
+  // (useNamespaceScope); null every one, '' the queues with none.
+  const scope = useNamespaceScope()
+  const ns = scope.ns
+  const pickNs = scope.toggle
   const narrowed = computed(() => !!find.value.trim() || show.value !== 'all' || ns.value !== null)
-  function showAll() { find.value = ''; show.value = 'all'; space.value = '' }
+  function showAll() { find.value = ''; show.value = 'all'; scope.pick('') }
 
   function refresh() {
     return Promise.allSettled([
@@ -129,7 +130,7 @@ export function useQueuesPage() {
   }
 
   return {
-    find, show, ns, pickNs, narrowed, showAll,
+    find, show, ns, pickNs, scope, narrowed, showAll,
     rows, list, totals, spaces, keepers, counts, verdict, judged, loaded,
     sort, sortBy, sortTo, takeOrder, rankAt, aged, visited, reveal,
     listError, stale, groupsError, noTraffic,

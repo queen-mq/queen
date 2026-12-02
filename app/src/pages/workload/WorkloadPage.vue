@@ -43,6 +43,8 @@ import LookList from './LookList.vue'
 import WorkDetail from './WorkDetail.vue'
 import WorkTable from './WorkTable.vue'
 import { useWorkSort } from './useWorkSort'
+import { useNamespaceScope } from '@/composables/useNamespaceScope'
+import { spellNs } from '@/console/namespaces'
 
 const route = useRoute()
 const router = useRouter()
@@ -111,6 +113,25 @@ const tabs = computed(() => ALL_TABS.map((t) => ({
   ...(t.id === 'look' && loaded.value && w.known.value ? { n: looks.value ? whole(looks.value) : '', ring: w.found.value.needs.length > 0 } : {}),
 })))
 const put = (next) => router.replace(at(next))
+
+// The console's namespace (useNamespaceScope) and this page's, while it lists
+// by namespace: one choice. A namespace picked on another page opens it here;
+// opening one here, or going back to all of them, holds on the other pages.
+// An address that names one wins when the page opens.
+const nsScope = useNamespaceScope({ address: false })   // `wkey` says it here
+function fromConsole() {
+  const sc = scope.value
+  if (sc.by !== 'namespace') return
+  const n = nsScope.ns.value
+  if (n === null && sc.key !== null) put({ wkey: undefined })
+  else if (n !== null && sc.key !== n) put({ wkey: n })
+}
+if (scope.value.by === 'namespace' && scope.value.key !== null) nsScope.pick(spellNs(scope.value.key))
+else fromConsole()
+watch(() => nsScope.ns.value, fromConsole)
+watch(() => [scope.value.by, scope.value.key], ([by, key]) => {
+  if (by === 'namespace' && key !== nsScope.ns.value) nsScope.pick(spellNs(key))
+})
 // How many namespaces and tasks there are, beside their choice: the page
 // header said it until the one-column frame.
 const bys = computed(() => ['namespace', 'task', 'queue'].map((v) => ({
