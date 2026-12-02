@@ -15,7 +15,10 @@ runtime, below). The other clients stay where they are: the JavaScript client at
 client at 2.10.0 with supervisor 0.10.0, the Python, Rust and C++ clients at 2.9.0,
 `queen-protocol` at 1.7.0 and queenctl at 2.7.1. On three 24-vCPU nodes, 2.12.0 carried 3 million
 pushed messages a second, and 1.5 million a second in transactions of 100, with the same median
-latency and CPU as 2.11.0 and a p99 within about 1 ms of it.
+latency and CPU as 2.11.0 and a p99 within about 1 ms of it. Jepsen ran the whole suite on 2.12
+(`1b0a7ab1c`), 568 tests on 28 VMs, and all were valid; one of them, the S3 sink under kills, ran a
+second time, because its rig had no bucket the first time. What came after that commit, the health
+score and the console, adds no command to the log.
 
 **Server: a node at its memory limit refuses new work and keeps serving; it no longer dies.** Break
 tests of 2.11.0 on six VMs killed nodes with work a queue is there to absorb: eight pops of 60 MB
