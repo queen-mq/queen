@@ -100,8 +100,7 @@ button.in { display: inline; }
   flex: none; display: flex; align-items: center; gap: 14px; min-height: 42px; margin-top: auto; padding: 10px var(--pad) 11px;
   border-top: 1px solid transparent; font-size: var(--t-sec); color: var(--ink3);
 }
-/* under what scrolls, or under what you would press it for */
-:is(.list-s, .scroll, .d-scroll, .d-cols, .detail-in) ~ .card-f { border-top-color: var(--line); }
+/* under what scrolls, or under what you would press it for: the line above (drawn with .lab.apart's) */
 .card-f:has(.btn) { padding-top: 8px; padding-bottom: 8px; }
 .card-f > span { min-width: 0; }
 /* a title that opens a page: a chevron after it */
@@ -120,7 +119,13 @@ button.in { display: inline; }
 .lab > * { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .lab .n { margin-left: 6px; font-variant-numeric: tabular-nums; }
 .lab.top { height: 36px; }
-.lab.apart { height: 38px; border-top: 1px solid var(--line); }
+.lab.apart { height: 38px; border-top: 1px solid transparent; }
+/* A line inside a card stops short of the card's edges, at its padding (12-02,
+   her ask): only the cards' own edges run edge to edge. It is drawn over a
+   transparent 1 px border, so nothing moves. Before .list-s > .lab, whose
+   sticky wins where both apply (a sticky box holds the line too). */
+.lab.apart, :is(.list-s, .scroll, .d-scroll, .d-cols, .detail-in) ~ .card-f { position: relative; }
+.lab.apart::after, :is(.list-s, .scroll, .d-scroll, .d-cols, .detail-in) ~ .card-f::after { content: ''; position: absolute; left: var(--pad); right: var(--pad); height: 1px; background: var(--line); pointer-events: none; top: -1px; }
 /* A row: its fill is 12 px wider than its words, so the words keep the card's
    edge. Rows are apart by space; those of a list that scrolls are a table to
    read across, so they have lines. */
@@ -237,9 +242,11 @@ button.line { width: calc(100% - 2 * var(--pad)); }
 .kv .grp { padding: 6px 0; }
 .kv .tr { position: relative; isolation: isolate; display: grid; grid-template-columns: minmax(0, 1fr) auto 120px; column-gap: 14px; align-items: baseline; padding: 5px 0; font-size: var(--t-sec); white-space: nowrap; }
 .kv .l { color: var(--ink3); overflow: hidden; text-overflow: ellipsis; }
-.kv .v { color: var(--ink2); font-weight: 500; text-align: right; font-variant-numeric: tabular-nums; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.kv .v { color: var(--ink); font-weight: 500; text-align: right; font-variant-numeric: tabular-nums; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .kv .n { color: var(--ink3); text-align: right; font-variant-numeric: tabular-nums; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.kv .tr.zero .l, .kv .tr.zero .v { color: var(--ink3); font-weight: 400; }
+/* every number is white (12-02, her ask); a zero keeps the regular weight that says it is quiet */
+.kv .tr.zero .l { color: var(--ink3); }
+.kv .tr.zero .v { font-weight: 400; }
 .kv .tr:has(.ring:not(.grey)) :is(.v, .n) { color: var(--ink); }
 /* a number that opens its page: the chevron sits in the card's margin, so the notes keep their edge */
 .kv a.tr::before, .kv button.tr::before { content: ''; position: absolute; inset: 1px -10px; z-index: -1; border-radius: var(--inner); }
@@ -282,10 +289,10 @@ button.line { width: calc(100% - 2 * var(--pad)); }
 /* ---- charts -------------------------------------------------------------- */
 .figs { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 18px; font-size: var(--t-sec); color: var(--ink3); min-height: 20px; }
 .fig { display: inline-flex; align-items: baseline; gap: 7px; white-space: nowrap; }
-.fig > i { display: inline-block; width: 12px; height: 2px; background: var(--ink3); transform: translateY(-4px); }
+.fig > i { display: inline-block; width: 12px; height: 2px; background: var(--ink); transform: translateY(-4px); }   /* the main line's mark: white, as the line */
 .fig.s2 > i { background: var(--series2); }
 .fig.dashed > i { height: 0; background: none; border-top: 2px dashed var(--series2); }
-.fig b { font-weight: 500; color: var(--ink2); font-variant-numeric: tabular-nums; }
+.fig b { font-weight: 500; color: var(--ink); font-variant-numeric: tabular-nums; }   /* numbers are white (12-02) */
 .plot { display: block; width: 100%; overflow: visible; }
 .plot path { fill: none; stroke: var(--ink3); stroke-width: 1.5px; stroke-linecap: butt; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
 /* in a row it stands back, until the row is open */
@@ -305,6 +312,7 @@ button.line { width: calc(100% - 2 * var(--pad)); }
   .list-b, .list-s { flex: none; overflow: visible; }
   .list-b > .line { flex: none; min-height: 44px; max-height: none; }
   .list-s > .lab { position: static; }
+  .list-s > .lab.apart { position: relative; }   /* holds its line */
   .card-f { min-height: 48px; }
 }
 @media (max-width: 719.98px) {

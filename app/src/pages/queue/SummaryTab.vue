@@ -245,7 +245,8 @@ const call = computed(() => {
 .qm-acts { flex: none; display: flex; flex-wrap: wrap; gap: 8px; max-width: 100%; }
 .qm-acts .btn { min-width: 0; max-width: 220px; }
 .qm-route { flex: none; padding: 10px var(--pad) 12px; line-height: 1.5; }
-.qm-why + .qm-route { border-top: 1px solid var(--line); }
+.qm-why + .qm-route { position: relative; border-top: 1px solid transparent; }
+.qm-why + .qm-route::after { content: ''; position: absolute; left: var(--pad); right: var(--pad); height: 1px; background: var(--line); pointer-events: none; top: -1px; }   /* stops at the card's padding (12-02) */
 .qm-route .t-sec { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .qm-hold { display: flex; gap: 8px; color: var(--ink); }
 .qm-hold .ring { margin-top: 5px; }

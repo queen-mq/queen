@@ -11,12 +11,15 @@ import { short, whole } from '../ui/numbers.js'
  * `settled`. `made` / `gone` null or 0: nothing to say beside it.
  */
 export function partitionsRow({ total = null, made = null, gone = null, settled = false, windowLong = '' } = {}) {
-  const churn = [made ? `${short(made)} new` : '', gone ? `${short(gone)} removed` : ''].filter(Boolean).join(', ')
+  // The note column holds one short fact: the new ones, else the removed ones;
+  // both are in the tooltip ("343 new, 481 removed" did not fit, 12-02).
+  const note = made ? `${short(made)} new` : gone ? `${short(gone)} removed` : ''
+  const churn = made || gone ? ` ${whole(made || 0)} new and ${whole(gone || 0)} removed, ${windowLong}.` : ''
   return {
     label: 'Partitions',
     value: total != null ? whole(total) : settled ? '–' : null,
-    note: churn,
-    title: `Now, in every queue. Beside it: made and removed, ${windowLong}`,
+    note,
+    title: `Now, in every queue.${churn}`,
     to: '/queues',
   }
 }

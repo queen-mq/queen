@@ -149,7 +149,8 @@ const across = computed(() => wide.value && !isStacked.value)
 /* it scrolls when it is longer than its place */
 .d-scroll { position: relative; flex: 1 1 0; min-height: 0; overflow: hidden auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--track) transparent; }
 /* a block under the facts: a small table, or a chart */
-.d-blk { flex: none; border-top: 1px solid var(--line); padding-bottom: 6px; }
+.d-blk { position: relative; flex: none; border-top: 1px solid transparent; padding-bottom: 6px; }
+.d-blk::after, .d-pay::after { content: ''; position: absolute; left: var(--pad); right: var(--pad); height: 1px; background: var(--line); pointer-events: none; top: -1px; }   /* stops at the panel's padding (12-02) */
 .d-blk > .lab { height: 38px; }
 .d-blk > .line { min-height: 34px; }
 .d-blk.chart-in { display: flex; flex-direction: column; height: 252px; padding: 0 var(--pad) 12px; }
@@ -158,7 +159,7 @@ const across = computed(() => wide.value && !isStacked.value)
 /* a value: its facts keep their height, the value takes the rest and scrolls */
 .d-cols { position: relative; flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--track) transparent; }
 .d-l { flex: none; min-width: 0; }
-.d-pay { flex: 1 1 0; min-height: 200px; min-width: 0; display: flex; flex-direction: column; border-top: 1px solid var(--line); }
+.d-pay { flex: 1 1 0; min-height: 200px; min-width: 0; display: flex; flex-direction: column; position: relative; border-top: 1px solid transparent; }
 .d-pay-h { flex: none; display: flex; align-items: center; gap: 12px; min-height: 40px; padding: 4px var(--pad); font-size: var(--t-label); color: var(--ink3); }
 .d-pay-h .n { margin-left: 6px; }
 .d-pay > .code { flex: 0 1 auto; min-height: 0; margin: 0 12px 12px; }

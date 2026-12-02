@@ -85,19 +85,23 @@ const whyOf = (n) => (n.state === 'Failing' && n.queue ? n.more.slice(1) : n.mor
       </QState>
 
       <div v-else v-fit="(o) => { out = o }" class="list-b ov-list">
-        <RouterLink
-          v-for="n in ov.needs.value" :key="n.key" class="need" data-kind="need" :to="n.to" :title="[n.state, ...n.more].filter(Boolean).join('\n')"
-          @pointerenter="ov.explain(n)" @focus="ov.explain(n)"
+        <div
+          v-for="n in ov.needs.value" :key="n.key" class="need" data-kind="need" :title="[n.state, ...n.more].filter(Boolean).join('\n')"
+          @pointerenter="ov.explain(n)" @focusin="ov.explain(n)"
         >
           <QRing />
           <span class="need-w">
             <span class="need-n" :class="{ words: !n.queue }"><span class="need-s">{{ n.state }}</span><QMid v-if="n.queue" :text="n.name" no-tip /><template v-else>{{ n.name }}</template></span>
             <span class="need-f">{{ n.fact }}</span>
             <span v-if="whyOf(n)" class="need-y">{{ whyOf(n) }}</span>
+            <!-- 12-02, her ask: the buttons of 2.11's alerts, the first the main one -->
+            <span v-if="n.actions?.length" class="need-a">
+              <RouterLink v-for="(a, k) in n.actions" :key="k" class="btn" :class="k === 0 ? 'primary' : 'second'" :to="a.to">{{ a.label }}</RouterLink>
+            </span>
           </span>
           <QSpark v-if="n.spark && n.spark.values.length > 1" class="opt" :values="n.spark.values" :height="28" :label="`${n.spark.caption}: now ${whole(n.spark.values[n.spark.values.length - 1])}`" />
           <span v-else-if="n.coming" class="need-wait opt" aria-busy="true"><QSkel w="100%" :h="2" /></span>
-        </RouterLink>
+        </div>
 
         <p v-if="catching.length && ov.needs.value.length" class="lab apart"><span>Catching up on their own</span></p>
         <RouterLink v-for="c in catching" :key="c.key" class="line ov-catch" data-kind="catch" :to="c.to">
@@ -150,23 +154,23 @@ const whyOf = (n) => (n.state === 'Failing' && n.queue ? n.more.slice(1) : n.mor
 }
 /* trial 12-02: the state's word before the name, and what explains it under the
    fact, at most two lines; the ring stays level with the first line */
-.need:has(.need-y) { align-items: start; padding-top: 12px; padding-bottom: 12px; }
-.need:has(.need-y) > .ring { transform: translateY(4.5px); }
-.need:has(.need-y) > .opt { align-self: center; }
+.need:has(.need-y, .need-a) { align-items: start; padding-top: 12px; padding-bottom: 14px; }
+.need:has(.need-y, .need-a) > .ring { transform: translateY(4.5px); }
+.need:has(.need-y, .need-a) > .opt { align-self: center; }
 .need-w > .need-n { display: flex; align-items: baseline; }
 .need-n > :not(.need-s) { min-width: 0; }
 .need-s { flex: none; margin-right: 10px; font-family: var(--text); font-feature-settings: 'cv11' 1; color: var(--ink); }
-.need-w > .need-y { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; margin-top: 2px; white-space: normal; color: var(--ink3); }
+.need-w > .need-y { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; margin-top: 2px; white-space: normal; color: var(--ink2); }
+/* the alert's buttons (12-02): compact, under its words */
+.need-w > .need-a { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; overflow: visible; white-space: normal; }
+.need-a .btn { height: 28px; padding: 0 11px; }
 .need::before { content: ''; position: absolute; inset: 2px 10px; z-index: -1; border-radius: var(--inner); }
-.need:hover::before { background: var(--hover); }
-.need:focus-visible { outline: none; }
-.need:focus-visible::before { box-shadow: inset 0 0 0 2px var(--ink3); }
 .need > .ring { justify-self: center; transform: translateY(-11px); }   /* level with the name */
 .need-w { min-width: 0; }
 .need-w > * { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .need-n { margin-bottom: 2px; font: 500 var(--t-sec)/20px var(--mono); font-feature-settings: var(--code); color: var(--ink); }
 .need-n.words { font-family: var(--text); font-feature-settings: 'cv11' 1; }
-.need-f { color: var(--ink2); }
+.need-f { color: var(--ink); }
 .need :deep(.plot path) { stroke: var(--ink2); }
 .need-wait { display: flex; align-items: flex-end; height: 28px; }
 /* with no room for a row below them, they take the rest */

@@ -61,6 +61,7 @@
   --track: rgba(255, 255, 255, .1);    /* a level's empty part */
   --grid: rgba(255, 255, 255, .06);    /* a chart's three value lines */
   --brush: rgba(255, 255, 255, .07);   /* the span you drag across a chart */
+  --area: rgba(255, 255, 255, .05);    /* under a chart's first line, flat (12-02, as 2.11's) */
   --tip: #2a2a2a;             /* what floats: menus, readouts, dialogs */
   --sel: #3a3a3a;             /* the picked choice of a switch */
   --sel-shadow: none;
@@ -117,6 +118,7 @@
   --track: rgba(255, 255, 255, .12);
   --grid: rgba(255, 255, 255, .07);
   --brush: rgba(255, 255, 255, .08);
+  --area: rgba(255, 255, 255, .06);
   --tip: #363636;
   --sel: #474747;
   --sel-shadow: none;
@@ -153,6 +155,7 @@
   --track: rgba(20, 20, 20, .1);
   --grid: rgba(20, 20, 20, .07);
   --brush: rgba(20, 20, 20, .06);
+  --area: rgba(20, 20, 20, .05);
   --tip: #ffffff;
   --sel: #ffffff;
   --sel-shadow: 0 1px 3px rgba(20, 20, 20, .14);

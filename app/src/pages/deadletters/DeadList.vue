@@ -121,7 +121,8 @@ const sampled = computed(() => d.causes.value.some((c) => !c.exact && !c.gone &&
 .dl-card { container: dead / inline-size; }
 
 /* a cause: its state and where, its error, how many; then its hour or Replay */
-.dl-c { position: relative; isolation: isolate; flex: none; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0 24px; align-items: center; padding: 13px var(--pad) 14px; border-top: 1px solid var(--line); cursor: pointer; scroll-margin: 4px 0; }
+.dl-c { position: relative; isolation: isolate; flex: none; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0 24px; align-items: center; padding: 13px var(--pad) 14px; border-top: 1px solid transparent; cursor: pointer; scroll-margin: 4px 0; }
+.dl-c::after { content: ''; position: absolute; left: var(--pad); right: var(--pad); height: 1px; background: var(--line); pointer-events: none; top: -1px; }   /* stops at the card's padding (12-02) */
 .dl-c.first { border-top-color: transparent; }
 .dl-c::before { content: ''; position: absolute; inset: 4px 10px; z-index: -1; border-radius: var(--inner); }
 .dl-c:hover::before { background: var(--hover); }

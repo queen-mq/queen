@@ -1,6 +1,6 @@
 <script setup>
 // A time chart: lines from 0, on three value lines (0, the middle and the
-// top, all round numbers), round times under them, and a grey dot at now. It
+// top, all round numbers), round times under them, and a white dot at now. It
 // fills the height its card has left (or `height`), and is drawn at its own
 // pixel size, so nothing is stretched.
 //
@@ -92,6 +92,10 @@ const drawn = computed(() => props.series.map((s, i) => ({
   dashed: !!s.dashed,
   d: runs(s.points, props.from, props.to).filter((run) => run.length > 1)
     .map((run) => `M${run.map(([t, v]) => `${X(t).toFixed(1)},${Y(v).toFixed(1)}`).join('L')}`)
+    .join(''),
+  // under the first line only, down to the zero line, flat (12-02, as 2.11's charts)
+  area: (s.second ?? i > 0) || s.dashed ? '' : runs(s.points, props.from, props.to).filter((run) => run.length > 1)
+    .map((run) => `M${X(run[0][0]).toFixed(1)},${geo.value.y1}L${run.map(([t, v]) => `${X(t).toFixed(1)},${Y(v).toFixed(1)}`).join('L')}L${X(run[run.length - 1][0]).toFixed(1)},${geo.value.y1}Z`)
     .join(''),
   // a point with no other beside it
   alone: runs(s.points, props.from, props.to).filter((run) => run.length === 1)
@@ -239,6 +243,7 @@ const descId = useId('chart')
       </template>
       <template v-else>
         <rect v-if="brush" class="span" :x="brush.x" :y="geo.y0" :width="brush.w" :height="geo.y1 - geo.y0" />
+        <template v-for="s in drawn" :key="'a' + s.id"><path v-if="s.area" class="area" :d="s.area" /></template>
         <template v-for="s in drawn" :key="s.id">
           <path :class="[s.second ? 's2' : 's1', { dashed: s.dashed }]" :d="s.d" />
           <path v-if="s.alone" class="alone" :class="s.second ? 's2' : 's1'" :d="s.alone" />
@@ -275,12 +280,13 @@ svg { position: absolute; inset: 0; overflow: visible; }
 .gh { stroke: var(--grid); }
 text { fill: var(--ink3); font: 400 var(--t-label) var(--text); font-variant-numeric: tabular-nums; }
 .s1, .s2 { fill: none; stroke-width: 1.5px; stroke-linecap: butt; stroke-linejoin: round; }
+.area { fill: var(--area); stroke: none; }
 .alone { stroke-width: 4px; stroke-linecap: round; }
-.s1 { stroke: var(--ink3); }
+.s1 { stroke: var(--ink); }   /* the main line is white (12-02, her ask) */
 .s2 { stroke: var(--series2); }
 .dashed { stroke-dasharray: 4 4; }
 .halo { fill: var(--card); }
-.d1 { fill: var(--ink3); }
+.d1 { fill: var(--ink); }
 .d2 { fill: var(--series2); }
 .xh { stroke: var(--ink3); }
 .span { fill: var(--brush); }
@@ -289,7 +295,7 @@ text { fill: var(--ink3); font: 400 var(--t-label) var(--text); font-variant-num
 .tip { position: absolute; z-index: 2; padding: 8px 12px 9px; border-radius: var(--radius); background: var(--tip); box-shadow: var(--float); pointer-events: none; font-size: var(--t-sec); }
 .tip .t { margin-bottom: 3px; font-size: var(--t-label); color: var(--ink3); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .tip .r { display: flex; align-items: baseline; gap: 7px; white-space: nowrap; color: var(--ink2); line-height: 1.6; }
-.tip .r i { display: inline-block; width: 12px; height: 2px; background: var(--ink2); transform: translateY(-4px); }
+.tip .r i { display: inline-block; width: 12px; height: 2px; background: var(--ink); transform: translateY(-4px); }
 .tip .r i.s2 { background: var(--ink3); }
 .tip .r i.dashed { height: 0; background: none; border-top: 2px dashed var(--ink3); }
 .tip .r b { font-weight: 500; color: var(--ink); font-variant-numeric: tabular-nums; }

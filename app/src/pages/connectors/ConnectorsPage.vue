@@ -204,7 +204,8 @@ const queues = computed(() => (qs.queues.value || []).map((q) => q?.name).filter
 /* the kinds, when there are none: they share the height there is */
 .cx-intro { flex: none; max-width: 640px; padding: 2px var(--pad) 20px; color: var(--ink2); }
 .cx-kinds { position: relative; flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; overflow: hidden auto; }
-.cx-kind { flex: 1 0 auto; display: flex; align-items: center; justify-content: space-between; gap: 24px; padding: 16px var(--pad); border-top: 1px solid var(--line); }
+.cx-kind { position: relative; flex: 1 0 auto; display: flex; align-items: center; justify-content: space-between; gap: 24px; padding: 16px var(--pad); border-top: 1px solid transparent; }
+.cx-kind::after { content: ''; position: absolute; left: var(--pad); right: var(--pad); height: 1px; background: var(--line); pointer-events: none; top: -1px; }   /* stops at the card's padding (12-02) */
 .cx-kind > div { min-width: 0; max-width: 540px; }
 .cx-kind h3 { margin-top: 12px; }
 .cx-kind .t-sec { margin-top: 4px; }

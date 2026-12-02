@@ -259,7 +259,8 @@ const height = computed(() => {
 .cn-extra::before { content: none; }
 .cn-by { margin: 0 -3px; }
 /* what needs you, over the rows */
-.cn-needs { position: relative; flex: none; max-height: 162px; margin: 0; padding: 6px var(--pad) 4px; overflow: hidden auto; list-style: none; border-bottom: 1px solid var(--line); }
+.cn-needs { position: relative; flex: none; max-height: 162px; margin: 0; padding: 6px var(--pad) 4px; overflow: hidden auto; list-style: none; border-bottom: 1px solid transparent; }
+.cn-needs::after { content: ''; position: absolute; left: var(--pad); right: var(--pad); height: 1px; background: var(--line); pointer-events: none; bottom: -1px; }   /* stops at the card's padding (12-02) */
 .cn-needs li { display: flex; gap: 10px; min-height: 48px; padding: 4px 0; font-size: var(--t-sec); line-height: 20px; }
 .cn-needs .ring { margin-top: 4px; }
 .cn-needs p { min-width: 0; display: grid; }

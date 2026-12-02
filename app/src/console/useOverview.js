@@ -205,11 +205,12 @@ export function useOverview(win, frame) {
   // One row: its name, one fact, its last hour, and where it opens. `state` is
   // its word in the Queues list; `more` is the rest of what is known, for the
   // tooltip, and `ask` what is read for it when you point at the row.
+  // `actions`: its buttons, the first the main one (as in 2.11's console).
   function need(entry) {
     const { key, issue: a } = entry
-    if (entry.kind === 'cell') return { key, state: 'Cluster', name: a.words, fact: cellFact(a), more: ['It is under every queue.'], to: '/cluster' }
+    if (entry.kind === 'cell') return { key, state: 'Cluster', name: a.words, fact: cellFact(a), more: ['It is under every queue.'], to: '/cluster', actions: [{ label: 'Open Cluster', to: '/cluster' }] }
     if (entry.kind === 'tenant') {
-      return { key, state: 'Failing', name: 'Acks across your queues', fact: everyAckFact(a), more: ['No single queue explains it: it opens the dead letters, by cause.'], to: deadPage() }
+      return { key, state: 'Failing', name: 'Acks across your queues', fact: everyAckFact(a), more: ['No single queue explains it: it opens the dead letters, by cause.'], to: deadPage(), actions: [{ label: 'Open dead letters', to: deadPage() }] }
     }
     const name = a.name
     const q = queueByName.value.get(name) || {}
@@ -232,6 +233,7 @@ export function useOverview(win, frame) {
           newest && nowMs.value - newest < 600_000 ? 'A replay now would fail the same way.' : '',
         ],
         spark: minutes ? { values: sparkValues(minutes.ackFailed), caption: 'failed acks, last hour' } : null,
+        actions: [{ label: 'Open its dead letters', to: deadPage(name) }, { label: 'Open the queue', to: queuePage(name) }],
       }
     }
     if (a.reason === 'lag') {
@@ -260,14 +262,20 @@ export function useOverview(win, frame) {
         ],
         coming: !extras.value.has(`wait:${name}`),
         spark: values.length > 1 ? { values: [...values.slice(0, -1), pending], caption: 'waiting, last hour' } : null,
+        actions: [{ label: 'Open the queue', to: queuePage(name) }, { label: 'Its partitions', to: queuePage(name, { tab: 'partitions' }) }],
       }
     }
     if (a.reason === 'feedDown') {
-      return { ...base, state: 'Feed down', fact: feedFact(a.pending, (a.readers || []).length), more: ['It is read without a consumer group. Its page says why its feed stream stopped.'], spark: arriving }
+      const feeds = (a.readers || []).map((r) => r?.name).filter(Boolean)
+      return {
+        ...base, state: 'Feed down', fact: feedFact(a.pending, (a.readers || []).length), more: ['It is read without a consumer group. Its page says why its feed stream stopped.'], spark: arriving,
+        actions: [{ label: 'Open Streams', to: feeds.length === 1 ? { path: '/streams', query: { name: `feed:${feeds[0]}` } } : '/streams' }, { label: 'Open the queue', to: queuePage(name) }],
+      }
     }
     return {
       ...base, state: 'No reader', fact: readerFact(a), spark: arriving,
       more: [a.deadOnly ? 'It has been read without a group before, but nothing was ever consumed.' : 'Start its workers, or say in its alert lines that nobody reads it.'],
+      actions: [{ label: 'Open the queue', to: queuePage(name) }, { label: 'Alert lines', to: { path: '/settings', query: { queue: name } } }],
     }
   }
   const needs = computed(() => shownIssues.value.map(need))
@@ -353,7 +361,9 @@ export function useOverview(win, frame) {
     const viaProxy = work?.byListener?.proxy
     const unread = over.value ? '–' : null
     const num = (v, f = whole) => (v == null ? unread : f(v))
-    const first = []
+    // Each block opens with the number a reader looks for first: the partitions,
+    // the messages stored, the KV keys.
+    const first = [partitionsRow({ total: o?.partitions ?? null, made, gone, settled: over.value, windowLong: win.value.long })]
     if (frame.canOperate.value && (!st || work?.connections != null)) {
       first.push({
         label: 'Connections', value: work ? whole(work.connections) : frame.cell.value.error ? '–' : null,
@@ -361,24 +371,21 @@ export function useOverview(win, frame) {
         title: 'Open now, on every node: the apps’, the other nodes’, and the proxy’s',
       })
     }
-    first.push(
-      { label: 'Namespaces', value: got ? whole(spaces) : unread, note: '', to: '/workload' },
-      partitionsRow({ total: o?.partitions ?? null, made, gone, settled: over.value, windowLong: win.value.long }),
-    )
+    first.push({ label: 'Namespaces', value: got ? whole(spaces) : unread, note: '', to: '/workload' })
     return [
       first,
       [
-        { label: 'Consumer groups', value: num(groups?.length), note: groups ? `${whole(behind)} behind` : '', to: { path: '/queues', query: { view: 'groups' } } },
         { label: 'Messages stored', value: num(o?.messages?.total), note: stored ? bytes(stored) : '', to: { path: '/queues', query: { view: 'messages' } } },
+        { label: 'Consumer groups', value: num(groups?.length), note: groups ? `${whole(behind)} behind` : '', to: { path: '/queues', query: { view: 'groups' } } },
         { label: 'Dead letters', value: num(dead), note: deadIn ? `in ${plural(deadIn, 'queue')}` : '', to: deadPage(), chevron: !!dead, title: 'Their causes, in Queues' },
       ],
       [
+        { label: 'KV keys', value: got ? whole(qs.kvRows.value) : unread, note: qs.kvBytes.value != null ? bytes(qs.kvBytes.value) : '', title: kvNamespaces.value ? `In ${plural(kvNamespaces.value, 'KV namespace')}` : '', to: '/state' },
         ...(['absent', 'gated'].includes(es.support.value) ? [] : [{
           label: 'Ephemeral queues', value: es.available.value ? whole(es.count.value) : es.error.value ? '–' : null,
           note: es.available.value && es.totals.value.depth != null ? `${whole(es.totals.value.depth)} waiting` : '',
           to: { path: '/queues', query: { view: 'ephemeral' } },
         }]),
-        { label: 'KV keys', value: got ? whole(qs.kvRows.value) : unread, note: qs.kvBytes.value != null ? bytes(qs.kvBytes.value) : '', title: kvNamespaces.value ? `In ${plural(kvNamespaces.value, 'KV namespace')}` : '', to: '/state' },
       ],
     ]
   })
