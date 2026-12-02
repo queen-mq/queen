@@ -98,20 +98,23 @@ const needs = computed(() => frame.system.value.some((s) => s.tone))
    starts under the header, on the page's ground, with one line on its right;
    no block or tile has a ground of its own (the page you are on is its yellow icon) */
 .rail {
-  --tile-h: 68px; --tile: transparent; --tile-on: transparent;
+  --tile-h: 68px; --tile: transparent;
+  /* the page you are on: the open row's tone, which shows on every theme (the
+     light theme's --tile-on is white, as the column) */
+  --tile-on: var(--row-on);
   top: calc(var(--tb, 48px) + 1px); width: 88px; padding: 12px 8px 8px;
   background: var(--bg); box-shadow: inset -1px 0 0 var(--rule);
 }
 /* the pages' icons a size up (24 px), so a square tile is held by its icon */
 .rail :deep(.tile .ico) { width: 24px; height: 24px; }
-/* trial 12-02, A: you are here = the icon and name in white, and a 2 px white
-   bar on the column's left edge; no yellow */
+/* you are here (12-02, her ask): the tile's box, a tone above the pointer's
+   (--row-on, see .rail), with the icon and name in the brightest ink; no
+   yellow, and no bar on the column's edge */
 .rail :deep(.tile[aria-current] .ico) { color: var(--ink); }
-.rail :deep(.tile[aria-current]::before) { content: ''; position: absolute; left: -10px; top: 18px; bottom: 18px; width: 2px; border-radius: 0 2px 2px 0; background: var(--ink); }
 /* trial 12-02, B: the pages in groups, apart by space: Overview; what flows
    (Queues, Streams, Connectors); what is kept (Entities, State); how it runs
    (Workload, Cluster); Settings at the bottom of the column */
-.side.rail .side-pages { flex: 1 1 auto; display: flex; flex-direction: column; margin-left: -8px; padding-left: 10px; }   /* its box reaches the window's edge, so the bar is not cut */
+.side.rail .side-pages { flex: 1 1 auto; display: flex; flex-direction: column; margin-left: -8px; padding-left: 10px; }   /* its box reaches the window's edge; the tiles stay centred in the column */
 .rail .side-pages > :deep(.tile) { flex: none; }
 .rail :deep([data-page='overview']) { order: 1; }
 .rail :deep([data-page='queues']) { order: 2; margin-top: 17px; }
