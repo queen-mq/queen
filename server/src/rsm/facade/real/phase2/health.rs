@@ -1,0 +1,174 @@
+//! `GET /api/v1/status/health`: the cluster's health score
+//! (`crate::health_score`) for a fast eye, with every check behind it.
+//!
+//! What it reads, all of it already read by the console's own pages:
+//! - every member's block of `GET /api/v1/raft/members` (this node's, and
+//!   each peer's over `/raft/v1/local`), now carrying a `health` object;
+//! - the asking tenant's queues, as the overview walks them (pending, the
+//!   oldest unread message, dead letters, retention);
+//! - the last 15 minutes of every node's dashboard rows for those queues,
+//!   summed per queue on each node (`{"kind":"queueSums"}`), for the acks.
+//!
+//! It changes nothing and refuses nothing. A peer that does not answer is a
+//! voter down for the score; one of an older release answers without the
+//! `health` object or the queue sums, and the checks that need them are
+//! listed under `notMeasured` and `ackRowsMissing`.
+
+use std::collections::BTreeMap;
+
+use serde_json::{json, Map, Value};
+
+use super::RaftFacade;
+use crate::health_score::{self, Inputs, NodeFacts, QueueFacts};
+use crate::rsm::facade::{ApiOut, ReqCtx, RsmError};
+
+/// One queue's counters over a window on one node (its dashboard rows).
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct QueueSum {
+    pub queue: String,
+    pub pushed: i64,
+    pub popped: i64,
+    pub ack_ok: i64,
+    pub ack_failed: i64,
+}
+
+/// This node's dashboard rows of `tenant`'s queues stamped from `from_us`,
+/// summed per queue.
+pub(super) fn local_queue_sums(tenant: &str, from_us: i64) -> Vec<QueueSum> {
+    let Some(store) = crate::rsm::dashboard::store::global() else {
+        return Vec::new();
+    };
+    let mut by: BTreeMap<String, QueueSum> = BTreeMap::new();
+    for r in store
+        .range(from_us, i64::MAX)
+        .queue
+        .into_iter()
+        .filter(|r| r.tenant == tenant)
+    {
+        let s = by.entry(r.queue.clone()).or_insert_with(|| QueueSum {
+            queue: r.queue.clone(),
+            ..Default::default()
+        });
+        s.pushed += r.push_messages;
+        s.popped += r.pop_messages;
+        s.ack_ok += r.ack_success;
+        s.ack_failed += r.ack_failed;
+    }
+    by.into_values().collect()
+}
+
+fn add(total: &mut BTreeMap<String, QueueSum>, sums: Vec<QueueSum>) {
+    for s in sums {
+        let t = total.entry(s.queue.clone()).or_insert_with(|| QueueSum {
+            queue: s.queue.clone(),
+            ..Default::default()
+        });
+        t.pushed += s.pushed;
+        t.popped += s.popped;
+        t.ack_ok += s.ack_ok;
+        t.ack_failed += s.ack_failed;
+    }
+}
+
+impl RaftFacade {
+    /// Every node's queue sums for `tenant` from `from_us`, and the peers
+    /// that did not answer.
+    async fn gather_queue_sums(
+        &self,
+        tenant: &str,
+        from_us: i64,
+    ) -> (BTreeMap<String, QueueSum>, Vec<u64>) {
+        let mut total = BTreeMap::new();
+        add(&mut total, local_queue_sums(tenant, from_us));
+        let mut missing = Vec::new();
+        if let Some(view) = self.repl.cluster_view() {
+            let body = bytes::Bytes::from(
+                json!({"kind":"queueSums","tenant":tenant,"fromUs":from_us}).to_string(),
+            );
+            let calls = view
+                .members
+                .iter()
+                .filter(|m| m.node_id != view.node_id)
+                .map(|m| {
+                    let repl = self.repl.clone();
+                    let body = body.clone();
+                    let (id, addr) = (m.node_id, m.raft_addr.clone());
+                    async move {
+                        let got = repl
+                            .call_peer(&addr, "/raft/v1/local", body, super::admin::PEER_GATHER_TTL)
+                            .await
+                            .and_then(|b| {
+                                serde_json::from_slice::<Vec<QueueSum>>(&b)
+                                    .map_err(|e| e.to_string())
+                            });
+                        (id, got)
+                    }
+                });
+            for (id, got) in futures_util::future::join_all(calls).await {
+                match got {
+                    Ok(sums) => add(&mut total, sums),
+                    Err(_) => missing.push(id),
+                }
+            }
+        }
+        (total, missing)
+    }
+
+    /// `GET /api/v1/status/health`: the score of the cluster and of the
+    /// asking tenant's queues ([`health_score::report`]).
+    pub(super) async fn api_status_health(&self, ctx: ReqCtx) -> Result<ApiOut, RsmError> {
+        let now = super::super::wall_micros();
+        let window = health_score::WINDOW;
+        let from_us = now - window.as_micros() as i64;
+        let members = self.raft_members_json().await;
+        let stats = self.queue_stats(&ctx.tenant, true).await?;
+        let (sums, ack_rows_missing) = self.gather_queue_sums(&ctx.tenant, from_us).await;
+
+        let nodes: Vec<NodeFacts> = members
+            .get("members")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().map(NodeFacts::from_member).collect())
+            .unwrap_or_default();
+        let queues: Vec<QueueFacts> = stats
+            .iter()
+            .map(|s| {
+                let sum = sums.get(&s.name);
+                QueueFacts {
+                    name: s.name.clone(),
+                    pending: s.fig.pending as f64,
+                    lag_age_s: s.fig.lag_age_s as f64,
+                    dead_letters: s.dead_letter as f64,
+                    retention_s: (s.cfg.retention_enabled && s.cfg.retention_seconds > 0)
+                        .then_some(f64::from(s.cfg.retention_seconds)),
+                    ack_ok: sum.map_or(0.0, |x| x.ack_ok as f64),
+                    ack_failed: sum.map_or(0.0, |x| x.ack_failed as f64),
+                    pushed: sum.map_or(0.0, |x| x.pushed as f64),
+                }
+            })
+            .collect();
+        let inputs = Inputs {
+            voters: members.get("voters").and_then(Value::as_u64).unwrap_or(0) as usize,
+            leader: members.get("leaderId").and_then(Value::as_u64),
+            nodes,
+            queues,
+            window_s: window.as_secs_f64(),
+            queues_exact: stats.iter().all(|s| s.exact),
+        };
+        let mut extra = Map::new();
+        extra.insert(
+            "answeredBy".into(),
+            members.get("self").cloned().unwrap_or(Value::Null),
+        );
+        extra.insert("tenant".into(), json!(ctx.tenant));
+        extra.insert(
+            "computedAt".into(),
+            json!(crate::rsm::planner::timers::iso_us(now)),
+        );
+        extra.insert("ackRowsMissing".into(), json!(ack_rows_missing));
+        Ok(ApiOut::json(
+            200,
+            health_score::report(&inputs, extra).to_string(),
+        ))
+    }
+}

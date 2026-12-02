@@ -85,6 +85,12 @@ static CAP_BYTES: AtomicU64 = AtomicU64::new(0);
 static HELD_BYTES: AtomicU64 = AtomicU64::new(0);
 static WAITING: AtomicU64 = AtomicU64::new(0);
 
+/// Commands refused with 429 after the hold, since the process started (the
+/// health score's refusals, `health_score.rs`).
+pub fn refused_total() -> u64 {
+    REFUSED.load(Ordering::Relaxed)
+}
+
 /// The budget was spent for the whole hold: refuse, retry after this long.
 #[derive(Debug, Clone, Copy)]
 pub struct Overloaded {

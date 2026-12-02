@@ -92,11 +92,14 @@ pub enum RouteClass {
 /// the rest of `/api/v1/system/*` and the rest of `/api/v1/raft/*` (the
 /// liveness probe) are not dashboard data. The two raft routes are the System
 /// page's replicated log and members: GET-only at the broker, cell-wide by
-/// nature (every node, its log, its disk).
+/// nature (every node, its log, its disk). `/api/v1/status/health` (2.12) is
+/// the cluster's health score: it names every node, its CPU, memory and disk,
+/// so it is cell-wide too, although it also scores the asking tenant's queues.
 fn is_operator_route(p: &str) -> bool {
     matches!(
         p,
         "/api/v1/status"
+            | "/api/v1/status/health"
             | "/api/v1/analytics/system-metrics"
             | "/api/v1/analytics/worker-metrics"
             | "/api/v1/raft/status"
@@ -717,6 +720,12 @@ mod tests {
         // credential, openable only by a live operator principal
         assert_eq!(
             classify(&Method::GET, "/api/v1/status"),
+            RouteClass::Operator
+        );
+        // the health score names every node: operator-class, not the open
+        // `/api/v1/status/*` reads below
+        assert_eq!(
+            classify(&Method::GET, "/api/v1/status/health"),
             RouteClass::Operator
         );
         assert_eq!(

@@ -1052,6 +1052,9 @@ impl RaftFacade {
             crate::rsm::traces::open(&traces_dir, crate::rsm::traces::TraceOpts::from_env())
                 .map_err(|e| format!("open the trace store at {}: {e}", traces_dir.display()))?;
         batcher_cfg.maintenance.traces_dir = Some(traces_dir);
+        // The health score's sampler (health_score.rs): this process's CPU
+        // and refusals over the last 15 minutes, one per process.
+        crate::health_score::spawn_sampler_once();
         // The node's dashboard rows (D17): one store and one collector per
         // process, whichever group opens first. Weak: the facade's shutdown
         // takes the replicator back by value.

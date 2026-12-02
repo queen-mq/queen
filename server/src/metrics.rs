@@ -2114,6 +2114,12 @@ pub fn set_parked_pops(n: u64) {
     PARKED_POPS.store(n, Ordering::Relaxed);
 }
 
+/// The parked long-poll count last published (the health score's waiting
+/// pops, `health_score.rs`).
+pub fn parked_pops() -> u64 {
+    PARKED_POPS.load(Ordering::Relaxed)
+}
+
 /// Pops that asked to wait and were served without waiting, the node that
 /// received them at the memory guard's hard level (`handlers/raft.rs`).
 static POPS_NOT_PARKED_MEMORY: AtomicU64 = AtomicU64::new(0);

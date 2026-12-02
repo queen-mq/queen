@@ -23,6 +23,10 @@ mod kafka_inproc;
 // Locks: `POST /api/v1/locks`, turned into KV calls by the node that received
 // it. Twin of the `mod locks;` in lib.rs (the twin-list rule of its header).
 #[allow(dead_code)]
+// The cluster's health score (health_score.rs), GET /api/v1/status/health.
+// Twin of the `mod health_score;` in lib.rs.
+#[allow(dead_code)]
+mod health_score;
 mod locks;
 // The memory guard: refuses heavy reads and storage-growing writes near the
 // memory limit. Twin of the `mod memguard;` in lib.rs.

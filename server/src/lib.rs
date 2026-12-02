@@ -41,6 +41,9 @@ mod kafka_inproc;
 // Locks: a lock and a semaphore as leases stored in KV; `POST /api/v1/locks`
 // is turned into KV calls by the node that received it. Twin of the
 // `mod locks;` in main.rs.
+// The cluster's health score (health_score.rs), GET /api/v1/status/health.
+// Twin of the `mod health_score;` in main.rs.
+mod health_score;
 mod locks;
 // The memory guard (memguard.rs): refuses heavy reads and storage-growing
 // writes near the memory limit. Twin of the `mod memguard;` in main.rs.

@@ -152,6 +152,23 @@ it.
 rolls back after its first push made a partition no longer sends its whole planning run back to
 one-by-one planning.
 
+**Server: a health score, one number for a fast eye.** `GET /api/v1/status/health` answers a
+score from 0 to 100 and every check behind it, each with what it measured, the line it judged by
+and one sentence for a person. The score is `min(cluster, dataAtRisk, 0.6 × cluster + 0.2 ×
+capacity + 0.2 × apps)`, each part the worst of its checks. The cluster: leader, voters
+answering, replication, each node's memory, disk and store map against its own lines, requests
+refused in the last 5 and 15 minutes, restarts, the setup. Capacity: CPU over the last 10 minutes
+as a share of the CPUs a node may use, connections and waiting pops against their caps. Apps, for
+the asking tenant: the oldest unread message, the backlog in minutes of work, ack failures, by the
+console's own lines. Data at risk: an unread message past 80% of its queue's retention, which
+deletes messages read or not. Capacity or apps alone take the score to 80 at most, both to 60; a
+cluster problem or data at risk sets it alone. Bands: 90 fine, 70 watch, 40 act today, 10 act
+now, under 10 down. It reads what the console's pages read and changes nothing; through the proxy
+it is an operator route, since it names every node. Each node's block of `GET /api/v1/raft/members`
+gains a `health` object (its guard's lines, its CPU over 10 minutes, its connection caps, its
+waiting pops, its refusals), which a 2.11 node does not send: the checks that need it are listed
+under `notMeasured` for that node. The fields are on the HTTP reference.
+
 **Go client 2.12.0: a streams answer cut on its way is an error, not an empty state.** The streams
 runtime ignored the error of reading an answer's body. When a connection dropped in the middle of a
 `state/get` answer, what had arrived was read as the answer: a cut state read came back as no rows,

@@ -75,6 +75,7 @@ mod fetch_offsets;
 mod fuzz;
 mod gates;
 mod golden;
+mod health_score;
 mod kafka_groups;
 mod keep_overlay;
 mod kv;

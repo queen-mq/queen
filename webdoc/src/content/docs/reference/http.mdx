@@ -7,6 +7,8 @@ sidebar:
   label: "HTTP API"
   order: 2
 sourceOfTruth:
+  - server/src/health_score.rs
+  - server/src/rsm/facade/real/phase2/health.rs
   - server/src/handlers/raft.rs
   - server/src/handlers/data.rs
   - server/src/auth.rs
@@ -291,6 +293,106 @@ whole check. The node contacts nobody to answer: it reads what replication alrea
 probe sees what this node knows, and a node that lost its majority says so five seconds later. It
 does not prove that the cluster commits, which is why
 [monitoring](/manage/upgrades-monitoring/) pairs it with a write.
+
+## Health score
+
+`GET /api/v1/status/health` answers one number from 0 to 100 that says how the cluster is, and
+every check behind it. It reads what the console's own pages read: every node's block of
+`GET /api/v1/raft/members`, the asking tenant's queues as the overview walks them, and the last
+15 minutes of every node's counters for those queues. It changes nothing. The memory guard counts
+it as a large read, and through the proxy it is an operator route, because it names every node.
+
+The score is `min(cluster, dataAtRisk, 0.6 × cluster + 0.2 × capacity + 0.2 × apps)`, where each
+part is the worst of its checks, and 100 when it has none:
+
+| Part | What lowers it |
+|---|---|
+| `cluster` | no leader; voters that do not answer; a follower that answers late or is far behind; a node's memory, disk or store map against its own lines; requests refused for lack of room in the last 5 or 15 minutes; a restart in the last 10 minutes; the setup (one voter, an even number of them, the memory guard off, mixed releases); a majority past the line where they refuse new data |
+| `capacity` | CPU over the last 10 minutes, as a share of the CPUs a node may use; connections and waiting pops against their caps |
+| `apps` | the asking tenant's queues: the oldest unread message, the backlog in minutes of work at the last 15 minutes' ack rate, ack failures as a share of the acks attempted |
+| `dataAtRisk` | an unread message past 80% of its queue's `retentionSeconds`: retention deletes messages whether they were read or not |
+
+Capacity or apps alone can take the score down to 80 at most, and the two together to 60: a
+reason to scale, or to look at an application, not an outage. A cluster problem or data at risk
+sets the score on its own.
+
+| `band` | Score | It means |
+|---|---|---|
+| `fine` | 90 to 100 | nothing to do |
+| `watch` | 70 to 89 | a line will be crossed if this goes on, or a reason to scale |
+| `act_today` | 40 to 69 | no margin left: one more failure, or a few hours of growth, and clients are refused |
+| `act_now` | 10 to 39 | some clients are refused, or unread messages are about to be deleted |
+| `down` | 0 to 9 | nothing new commits |
+
+```json
+{
+  "score": 88, "band": "watch",
+  "parts": {"cluster": 100, "capacity": 100, "apps": 40, "dataAtRisk": 100},
+  "reasons": [
+    {"part": "apps", "check": "unreadAge", "subject": {"queue": "channel.opsync_out"},
+     "score": 40, "impact": 88, "band": "watch", "value": 420, "unit": "s",
+     "lines": {"watch": 60, "actToday": 300},
+     "text": "channel.opsync_out: oldest unread message is 7 min old (10 waiting)"}
+  ],
+  "checks": ["… every check, the fine ones too …"],
+  "notMeasured": [], "nodes": ["…"], "voters": 3, "leaderId": 3,
+  "windowSeconds": 900, "queuesExact": true, "ackRowsMissing": [],
+  "answeredBy": 1, "tenant": "…", "computedAt": "2026-12-02T11:00:00.000Z"
+}
+```
+
+| Field | What it is |
+|---|---|
+| `score`, `band` | the number, rounded, and its band |
+| `parts` | `cluster`, `capacity`, `apps` and `dataAtRisk`, each the worst of its checks |
+| `weights`, `formula`, `bands` | how the score is made, as data |
+| `reasons` | the checks under 100, the most urgent first: by `impact` |
+| `checks` | every check that was made, the fine ones included |
+| `notMeasured` | checks that could not be made, each with its `subject` and `why`: a node of an older release, or one that has not measured its CPU yet |
+| `nodes` | every member read: `nodeId`, `hostname`, `state`, `voter`, `reachable`, `version`, `uptimeSeconds`, and `cpuPct` (of the CPUs it may use), `memoryPct`, `diskPct`, `storeMapPct` |
+| `voters`, `leaderId` | the membership the answering node knows |
+| `windowSeconds` | what the counters cover: 900 |
+| `queuesExact` | false when the queue walk stopped at its read budget, so that some figures come from its last full walk |
+| `ackRowsMissing` | the nodes whose acks are missing from the window: they did not answer, or run an older release |
+| `answeredBy`, `tenant`, `computedAt` | who answered, for which tenant, when |
+
+Each check, in `reasons` and `checks`:
+
+| Field | What it is |
+|---|---|
+| `part` | `cluster`, `capacity`, `apps` or `dataAtRisk` |
+| `check` | its id, from the table below |
+| `subject` | what it is about: a node (`nodeId`, `hostname`, and `listener` for connections) or a queue (`queue`); null for the whole cluster |
+| `score` | its level within its part, 0 to 100 |
+| `impact` | the score the cluster would have if this were its only problem |
+| `band` | the band of `impact` |
+| `value`, `unit` | what it measured |
+| `lines` | the lines it judged by |
+| `text` | one sentence for a person |
+
+| `check` | Part | Lines |
+|---|---|---|
+| `leader` | cluster | no leader known: 0 |
+| `voters` | cluster | one voter down with no more to spare: 55; with some to spare: 80; fewer than a majority: 0 |
+| `heartbeat`, `replication` | cluster | a follower silent past 500 ms: 80, 2 s: 60; more than 5,000 entries behind: 80 |
+| `memory` | cluster | the node's memory guard: 100 up to 10 points under its soft level, 70 at its soft level (70%), 35 at its hard level (80%) |
+| `disk` | cluster | the disk gate: 100 up to 10 points under its low line, 70 at 80%, 35 at 85%, 15 at 95% |
+| `storeMap` | cluster | the store's map gate: at 80% 70, at 85% 35 |
+| `refusals` | cluster | any refused in the last 5 minutes: 35; only in the last 15: 75 |
+| `restart`, `memoryPlan` | cluster | started less than 10 minutes ago, or a memory plan that does not fit: 80 |
+| `majority` | cluster | a majority of voters past their memory hard level or a critically full disk: 5 |
+| `setup` | cluster | one voter or the memory guard off: 80; an even number of voters or mixed releases: 85 |
+| `cpu` | capacity | 60% of the CPUs it may use: 100, 75%: 70, 90%: 30, 95%: 0 |
+| `connections`, `waitingPops` | capacity | 50% of the cap: 100, 80%: 50, the cap: 0 |
+| `unreadAge` | apps | a minute: 70, 5 minutes: 40, an hour: 20, a day: 0 |
+| `backlog` | apps | at least 100 waiting: 5 minutes of work 70, 30 minutes 40, 2 hours (or nothing acked) 20 |
+| `ackFailures` | apps | at least 10 failed: 1% of the acks 70; 5% and at least 500 failed: 40 |
+| `retention` | dataAtRisk | the oldest unread message past 80% of `retentionSeconds`: 35; past it: 10 |
+
+The queue lines are the console's own (`app/src/composables/useSeverity.js`). A node of an
+older release answers without the facts the refusals, the guard's lines and the 10-minute CPU
+need: those checks are under `notMeasured` for it, and its memory is judged against its host's
+limit.
 
 ## Routes
 

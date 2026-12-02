@@ -53,6 +53,8 @@ mod state;
 mod txn;
 mod unload;
 mod wait;
+/// `QUEEN_MAX_PARKED_POPS`, for the health score's waiting pops.
+pub(crate) use wait::max_parked_pops;
 
 #[cfg(test)]
 mod tests;

@@ -168,6 +168,7 @@ The proxy classifies every broker-bound request into exactly one class, and anyt
 | `GET` | `/api/v1/raft/members` |
 | `GET` | `/api/v1/raft/status` |
 | `GET` | `/api/v1/status` |
+| `GET` | `/api/v1/status/health` |
 | `GET` | `/metrics/prometheus` |
 
 ### blocked
@@ -199,4 +200,4 @@ The proxy classifies every broker-bound request into exactly one class, and anyt
 | `GET` | `/metrics` |
 | `GET` | `/status` |
 
-87 of the broker's 117 method + path pairs are reachable with a tenant credential; the rest are operator or blocked surfaces.
+87 of the broker's 118 method + path pairs are reachable with a tenant credential; the rest are operator or blocked surfaces.
