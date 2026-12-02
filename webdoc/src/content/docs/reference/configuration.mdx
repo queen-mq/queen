@@ -176,6 +176,9 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-12-02 (the health score for tenants, ad161b327): proxy/src/config.rs
 # names the mark (TENANT_VIEW_HEADER); config.rs names that mark (TENANT_VIEW_HEADER). Nothing this
 # page states changes.
+# sourceOfTruth re-read 2026-12-02 (71a879a7e): gate.rs's map-use probe holds the store and the
+# trace store weakly, so a facade's shutdown closes them at once; the gate's lines, checks and answers
+# did not change. Nothing this page states changes.
 ---
 
 A node reads its whole configuration from environment variables when it starts. There is no

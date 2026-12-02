@@ -214,6 +214,9 @@ sourceOfTruth:
 # mark (TENANT_VIEW_HEADER); handlers/raft.rs hands the health score view=tenant when the proxy
 # marked the caller (health_view_query); phase2.rs passes the health score its query. Nothing this
 # page states changes.
+# sourceOfTruth re-read 2026-12-02 (71a879a7e): gate.rs's map-use probe holds the store and the
+# trace store weakly, so a facade's shutdown closes them at once; the gate's lines, checks and answers
+# did not change. Nothing this page states changes.
 ---
 
 Most of QueenMQ's limits exist to keep one request from costing everyone else: a body cap, a ceiling
