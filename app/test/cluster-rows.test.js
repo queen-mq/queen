@@ -6,7 +6,7 @@ import assert from 'node:assert/strict'
 import { brokerStatus, cellIssues } from '../src/composables/useBrokerStatus.js'
 import { clusterView } from '../src/composables/useRaftCluster.js'
 import { verdictOf } from '../src/console/cluster/clusterViews.js'
-import { cellAnswer, cellNumbers, chartToDraw, figure, nodeCells, standbyWords, storeCells, versionFact } from '../src/console/cluster/clusterRows.js'
+import { cellAnswer, cellNumbers, chartToDraw, figure, nodeCells, standbyWords, storeCells, versionFact, versionRow } from '../src/console/cluster/clusterRows.js'
 
 const GiB = 1024 ** 3
 const member = (id, over = {}) => ({
@@ -146,4 +146,15 @@ test('the version: one for every node, or each that runs', () => {
   assert.deepEqual(versionFact({ list: ['2.11.0'], mixed: false }), { value: '2.11.0', label: 'on every node' })
   assert.deepEqual(versionFact({ list: ['2.10.0', '2.11.0'], mixed: true }), { value: '2.10.0, 2.11.0', label: 'in use' })
   assert.equal(versionFact({ list: [], mixed: false }), null)
+})
+
+test('"In this cell" says the version: one for every node, or each that runs', () => {
+  assert.deepEqual(versionRow({ list: ['2.12.0'], mixed: false }, true), { label: 'Version', value: '2.12.0', note: 'every node', needs: false })
+  assert.deepEqual(versionRow({ list: ['2.11.0', '2.12.0'], mixed: true }, true), {
+    label: 'Version', value: '2.11.0, 2.12.0', note: 'mixed', needs: true,
+    title: 'The nodes run different versions: a rolling upgrade, or a node left behind',
+  })
+  // Before the nodes are read the row waits; read, with no version said, a dash.
+  assert.deepEqual(versionRow({ list: [], mixed: false }, false), { label: 'Version', value: null, note: '', needs: false })
+  assert.deepEqual(versionRow({ list: [], mixed: false }, true), { label: 'Version', value: '–', note: '', needs: false })
 })

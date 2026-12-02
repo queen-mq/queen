@@ -181,3 +181,20 @@ export function chartToDraw(c, leader, live = true) {
 export const versionFact = (versions) => (!versions.list.length ? null : versions.mixed
   ? { value: versions.list.join(', '), label: 'in use' }
   : { value: versions.list[0], label: 'on every node' })
+
+/**
+ * "In this cell"'s row of the versions the nodes run: one for every node, or
+ * each while they differ (a rolling upgrade, or a node left behind). The
+ * one-column frame shows no header facts, so the version is said here too.
+ * `loaded`: the nodes were read; until then the row waits.
+ */
+export function versionRow(versions, loaded) {
+  const fact = loaded ? versionFact(versions) : null
+  return {
+    label: 'Version',
+    value: !loaded ? null : fact ? fact.value : '–',
+    note: !fact ? '' : versions.mixed ? 'mixed' : 'every node',
+    needs: !!fact && versions.mixed,
+    ...(fact && versions.mixed ? { title: 'The nodes run different versions: a rolling upgrade, or a node left behind' } : {}),
+  }
+}
