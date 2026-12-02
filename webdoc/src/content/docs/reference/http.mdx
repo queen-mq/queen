@@ -351,7 +351,7 @@ sets the score on its own.
 | `notMeasured` | checks that could not be made, each with its `subject` and `why`: a node of an older release, or one that has not measured its CPU yet |
 | `nodes` | every member read: `nodeId`, `hostname`, `state`, `voter`, `reachable`, `version`, `uptimeSeconds`, and `cpuPct` (of the CPUs it may use), `memoryPct`, `diskPct`, `storeMapPct` |
 | `voters`, `leaderId` | the membership the answering node knows |
-| `windowSeconds` | what the counters cover: 900 |
+| `windowSeconds` | what the counters cover: 900, or less on a node that started since (60 at least) |
 | `queuesExact` | false when the queue walk stopped at its read budget, so that some figures come from its last full walk |
 | `ackRowsMissing` | the nodes whose acks are missing from the window: they did not answer, or run an older release |
 | `answeredBy`, `tenant`, `computedAt` | who answered, for which tenant, when |

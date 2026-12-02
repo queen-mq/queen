@@ -663,6 +663,8 @@ fn cluster_checks(inp: &Inputs, out: &mut Vec<Check>, nm: &mut Vec<NotMeasured>)
                     "it refuses writes that grow its state (429)"
                 } else if pct >= soft {
                     "large reads go one at a time"
+                } else if pct >= soft - 10.0 {
+                    "close to the guard's soft level"
                 } else {
                     "under the guard's lines"
                 };
@@ -706,6 +708,8 @@ fn cluster_checks(inp: &Inputs, out: &mut Vec<Check>, nm: &mut Vec<NotMeasured>)
                     "its clients' writes answer 507"
                 } else if pct >= low {
                     "past the gate's low line"
+                } else if pct >= low - 10.0 {
+                    "close to the gate's low line"
                 } else {
                     "under the disk gate's lines"
                 };
@@ -995,7 +999,7 @@ fn age_text(s: f64) -> String {
         format!("{:.1} d", s / 86_400.0)
     } else if s >= 3600.0 {
         format!("{:.1} h", s / 3600.0)
-    } else if s >= 60.0 {
+    } else if s >= 300.0 {
         format!("{:.0} min", s / 60.0)
     } else {
         format!("{s:.0} s")
@@ -1554,6 +1558,15 @@ mod tests {
         assert_eq!(r[1]["impact"], 80.0);
         assert_eq!(r[1]["band"], "watch");
         assert_eq!(v["score"], 35);
+    }
+
+    #[test]
+    fn times_read_as_a_person_would_say_them() {
+        assert_eq!(age_text(94.0), "94 s");
+        assert_eq!(age_text(299.0), "299 s");
+        assert_eq!(age_text(420.0), "7 min");
+        assert_eq!(age_text(5400.0), "1.5 h");
+        assert_eq!(age_text(419_664.0), "4.9 d");
     }
 
     #[test]

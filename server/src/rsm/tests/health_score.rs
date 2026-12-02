@@ -113,7 +113,9 @@ async fn the_route_answers_the_score_with_its_checks_and_judges_a_queue() {
         assert!(v.get(k).is_some(), "{k}: {v}");
     }
     assert_eq!(v["tenant"], crate::config::DEFAULT_TENANT);
-    assert_eq!(v["windowSeconds"], 900.0);
+    // 15 minutes, or what this process has run (60 s at least).
+    let w = v["windowSeconds"].as_f64().expect("windowSeconds");
+    assert!((60.0..=900.0).contains(&w), "{w}");
     // This node is read, with its own health facts: nothing says otherwise.
     let nodes = v["nodes"].as_array().expect("nodes");
     assert!(nodes.iter().any(|n| n["reachable"] == true), "{v}");

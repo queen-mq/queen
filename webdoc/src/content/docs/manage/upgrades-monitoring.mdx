@@ -171,6 +171,9 @@ sourceOfTruth:
 # storage health on the raft state call (a field a 2.11 node ignores). This page: 2.12.0 writes
 # version 8; a queue's DELETE through a 2.11 node while a 2.12 node leads answers 503; two log lines
 # (the storage error, the wait at start).
+# sourceOfTruth re-read 2026-12-02 (health score wording): health_score.rs says seconds under five
+# minutes, "close to" a line it lowers within 10 points of, and phase2/health.rs judges the acks
+# over what the answering node has run when that is under 15 minutes. Nothing this page states changes.
 ---
 
 ## Upgrade one node at a time

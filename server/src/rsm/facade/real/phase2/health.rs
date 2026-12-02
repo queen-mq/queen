@@ -147,12 +147,26 @@ impl RaftFacade {
                 }
             })
             .collect();
+        // The acks cover the window, or less on a node that started since:
+        // a backlog judged at a 15-minute pace on 2 minutes of acks would
+        // read 7 times worse than it is.
+        let uptime_s = members
+            .get("members")
+            .and_then(Value::as_array)
+            .and_then(|a| {
+                a.iter()
+                    .find(|m| m.get("local").and_then(Value::as_bool) == Some(true))
+            })
+            .and_then(|m| m.get("uptimeSeconds"))
+            .and_then(Value::as_f64)
+            .unwrap_or(window.as_secs_f64());
+        let window_s = window.as_secs_f64().min(uptime_s.max(60.0));
         let inputs = Inputs {
             voters: members.get("voters").and_then(Value::as_u64).unwrap_or(0) as usize,
             leader: members.get("leaderId").and_then(Value::as_u64),
             nodes,
             queues,
-            window_s: window.as_secs_f64(),
+            window_s,
             queues_exact: stats.iter().all(|s| s.exact),
         };
         let mut extra = Map::new();
