@@ -2133,7 +2133,7 @@ dependencies = [
 
 [[package]]
 name = "queen-engine"
-version = "2.11.1-rc.2"
+version = "2.12.0"
 dependencies = [
  "aes-gcm",
  "async-trait",
