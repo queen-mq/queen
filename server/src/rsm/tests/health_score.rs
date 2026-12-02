@@ -135,11 +135,14 @@ async fn the_route_answers_the_score_with_its_checks_and_judges_a_queue() {
     assert_eq!(setup["impact"], 80.0, "{setup}");
     assert!(reason(&v, "backlog").is_none(), "{v}");
 
-    // 150 messages nobody has acked: a backlog with nothing drained.
-    push(&f, "orders", 150).await;
+    // 150 messages nobody has acked: a backlog with nothing drained. The
+    // dashboard rows are one store per process, which the other tests of
+    // this binary write too: a name of its own keeps their acks out.
+    let queue = format!("health-score-orders-{}", SEQ.fetch_add(1, Ordering::Relaxed));
+    push(&f, &queue, 150).await;
     let v = health(&f).await;
     let backlog = reason(&v, "backlog").expect("a backlog reason");
-    assert_eq!(backlog["subject"]["queue"], "orders", "{backlog}");
+    assert_eq!(backlog["subject"]["queue"], queue.as_str(), "{backlog}");
     assert_eq!(backlog["part"], "apps", "{backlog}");
     assert_eq!(backlog["score"], 20.0, "{backlog}");
     // Apps cost at most their weight: 20 of 100 at 0, 16 at 20.
