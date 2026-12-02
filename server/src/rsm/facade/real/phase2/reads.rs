@@ -1438,6 +1438,11 @@ impl RaftFacade {
         let q = query_map(query);
         let queue = q.get("queue").cloned();
         let group = q.get("consumerGroup").cloned();
+        // 2.12: `namespace=` keeps the dead letters of that namespace's
+        // queues ("" those of the queues with none), as the causes
+        // (`/api/v1/dlq/signatures`) do; `total` and the pages count only
+        // them, so a page of one namespace is a full page.
+        let namespace = q.get("namespace").cloned();
         let limit = q
             .get("limit")
             .and_then(|v| v.parse().ok())
@@ -1471,6 +1476,20 @@ impl RaftFacade {
                     std::cmp::Reverse<(i64, std::cmp::Reverse<usize>, DlqSlot)>,
                 > = std::collections::BinaryHeap::new();
                 let mut total = 0usize;
+                // The namespace's queues, from the catalogue this read sees.
+                let in_ns = match namespace.as_deref() {
+                    None => None,
+                    Some(ns) => {
+                        let mut names = std::collections::HashSet::new();
+                        crate::rsm::route::scan_visible(r, &tenant, &mut |name, cfg| {
+                            if cfg.namespace.as_deref().unwrap_or_default() == ns {
+                                names.insert(name.to_string());
+                            }
+                            true
+                        })?;
+                        Some(names)
+                    }
+                };
                 each_dlq_head(
                     r,
                     &tenant,
@@ -1478,6 +1497,9 @@ impl RaftFacade {
                     group.as_deref(),
                     usize::MAX,
                     &mut |e| {
+                        if in_ns.as_ref().is_some_and(|names| !names.contains(&e.1)) {
+                            return;
+                        }
                         let key = (e.3.failed_at_us, std::cmp::Reverse(total), DlqSlot(e));
                         total += 1;
                         if heap.len() < need {

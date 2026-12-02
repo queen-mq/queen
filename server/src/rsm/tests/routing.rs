@@ -2373,3 +2373,106 @@ async fn a_record_of_many_links_to_large_messages_pops_whole() {
     let offsets: Vec<u64> = got.iter().map(|m| m["offset"].as_u64().unwrap()).collect();
     assert_eq!(offsets, (0..20).collect::<Vec<u64>>(), "{offsets:?}");
 }
+
+/// `GET /api/v1/dlq?namespace=` keeps the dead letters of that namespace's
+/// queues, and `namespace=` (empty) those of the queues with none, as the
+/// causes (`/api/v1/dlq/signatures`) do. `total` counts only them, so a page
+/// of one namespace is a full page (2.12: the console's namespace filter).
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn the_dead_letters_list_keeps_one_namespace() {
+    let (facade, _dir) = open("dlqns").await;
+    for (queue, ns) in [
+        ("dlqns-shop", Some("shop")),
+        ("dlqns-ops", Some("ops")),
+        ("dlqns-none", None),
+    ] {
+        let mut cfg = json!({"queue":queue,"options":{"deadLetterQueue":true,"retryLimit":0}});
+        if let Some(ns) = ns {
+            cfg["namespace"] = json!(ns);
+        }
+        configure(&facade, cfg).await;
+        let txn = format!("{queue}-1");
+        push(
+            &facade,
+            json!([{"queue":queue,"partition":"p","transactionId":txn,"payload":{"n":1}}]),
+        )
+        .await;
+        let p = pop(
+            &facade,
+            queue,
+            None,
+            PopOptions {
+                max_parts: 8,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let m = messages(&p);
+        assert_eq!(m.len(), 1, "{p}");
+        facade
+            .ack(
+                ctx(),
+                AckReq {
+                    queue: None,
+                    group: "__QUEUE_MODE__".into(),
+                    raw: json!({"acknowledgments":[{"transactionId":txn,"partitionId":m[0]["partitionId"],
+                        "leaseId":m[0]["leaseId"],"status":"dlq","error":"poison"}],
+                        "consumerGroup":"__QUEUE_MODE__"})
+                    .to_string()
+                    .into_bytes(),
+                },
+            )
+            .await
+            .expect("ack");
+    }
+    let mut all = Value::Null;
+    for _ in 0..50 {
+        let (_, d) = api(&facade, "GET", "/api/v1/dlq", None, Value::Null).await;
+        if d["messages"].as_array().is_some_and(|a| a.len() == 3) {
+            all = d;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(all["total"], 3, "{all}");
+    let queues = |d: &Value| -> Vec<String> {
+        d["messages"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|r| r["queue"].as_str().unwrap_or("").to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let (_, shop) = api(
+        &facade,
+        "GET",
+        "/api/v1/dlq",
+        Some("namespace=shop"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(queues(&shop), vec!["dlqns-shop"], "{shop}");
+    assert_eq!(shop["total"], 1, "{shop}");
+    let (_, none) = api(
+        &facade,
+        "GET",
+        "/api/v1/dlq",
+        Some("namespace="),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(queues(&none), vec!["dlqns-none"], "{none}");
+    let (_, nobody) = api(
+        &facade,
+        "GET",
+        "/api/v1/dlq",
+        Some("namespace=nobody"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(queues(&nobody), Vec::<String>::new(), "{nobody}");
+    assert_eq!(nobody["total"], 0, "{nobody}");
+}
