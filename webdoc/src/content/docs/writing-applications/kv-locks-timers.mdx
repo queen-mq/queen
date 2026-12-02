@@ -71,6 +71,8 @@ verifiedBy:
 # handlers/kv.rs holds a large KV answer in the answers budget until it is written; batcher.rs holds
 # the leader's queue-delete marks (QUEEN_QUEUE_DELETE_HOLD_MS); planner/timers.rs creates no
 # partition under a name still being swept. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-02 (the health score, 4821beb81): proxy/src/routes.rs classes GET
+# /api/v1/status/health as an operator route, like /api/v1/status. Nothing this page states changes.
 ---
 
 The transaction above already used two of the three: `kv.put` stored the order's state, and `timer()` scheduled tomorrow's reminder, which arrives as a message.

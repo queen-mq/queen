@@ -45,6 +45,9 @@ verifiedBy:
 # limit, waits at start for QUEEN_BOOT_MIN_FREE_MB and logs the memory plan; metrics.rs exports the
 # memory plan, the budgets, the write gate, the dedup front and the dead letters not filed. Nothing
 # this page states changes.
+# sourceOfTruth re-read 2026-12-02 (the health score, 4821beb81): main.rs declares the health_score
+# module; metrics.rs gains a reader of the parked pops count (parked_pops). Nothing this page states
+# changes.
 ---
 
 Ephemeral queues live in memory, outside the log, for request/reply. The worker answers on whatever inbox a request names; the caller makes a private inbox and waits on it. There is no transaction or replay here, and a crash loses what is in flight.

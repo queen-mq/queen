@@ -137,6 +137,10 @@ sourceOfTruth:
 # checks the write gate in submit and push_resolve, holds large answers in the answers budget, and
 # deletes a queue in steps. This page: queen_connections_max's default follows the memory; the
 # families 2.12 adds are in the generated table.
+# sourceOfTruth re-read 2026-12-02 (the health score, 4821beb81): metrics.rs gains a reader of the
+# parked pops count (parked_pops); admit.rs gains a reader of its refused count (refused_total);
+# facade/real.rs starts the health score's sampler beside the dashboard collector. Nothing this page
+# states changes.
 ---
 
 Every node serves Prometheus metrics in the text format on `GET /metrics/prometheus`. Each node

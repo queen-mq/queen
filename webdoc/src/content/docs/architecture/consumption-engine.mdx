@@ -91,6 +91,8 @@ sourceOfTruth:
 # adds the body_edge and fatal modules; raft/mod.rs carries each voter's storage health on the raft
 # state call (a field a 2.11 node ignores). This page: idle partitions leave sooner when memory is
 # short; a group's first pop loads only the partitions with work, two groups at a time.
+# sourceOfTruth re-read 2026-12-02 (the health score, 4821beb81): consume/mod.rs re-exports
+# max_parked_pops. Nothing this page states changes.
 ---
 
 Pops, acks and leases do not go through the planner. The leader keeps each consumer group's positions and leases in memory, and gives out the oldest ready partition first.

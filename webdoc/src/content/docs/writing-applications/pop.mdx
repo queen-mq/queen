@@ -139,6 +139,10 @@ verifiedBy:
 # list, in order; facade/real.rs checks the write gate in submit and push_resolve, holds large
 # answers in the answers budget, and deletes a queue in steps. This page: a pop at the hard memory
 # level does not wait.
+# sourceOfTruth re-read 2026-12-02 (the health score, 4821beb81): facade/real.rs starts the health
+# score's sampler beside the dashboard collector; phase2/admin.rs gives each node's block of GET
+# /api/v1/raft/members a health object (the answer is otherwise the same). Nothing this page states
+# changes.
 ---
 
 There are two ways to read. `consume()` is a loop: it takes messages, calls your handler, acks them when the handler returns, and goes on. `pop()` is one call: it hands you the messages and leaves the ack to you.

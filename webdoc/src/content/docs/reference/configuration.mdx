@@ -170,6 +170,9 @@ sourceOfTruth:
 # ignores). This page: a Memory, request bodies and answers table with the 24 settings 2.12 adds and
 # the guard's new levels; rows for group loads, the voters' health, the log cache, the dedup front,
 # the queue delete, the storage error and the wait at start; admission's 12% cap.
+# sourceOfTruth re-read 2026-12-02 (the health score, 4821beb81): admit.rs gains a reader of its
+# refused count (refused_total); consume/mod.rs re-exports max_parked_pops; facade/real.rs starts
+# the health score's sampler beside the dashboard collector. Nothing this page states changes.
 ---
 
 A node reads its whole configuration from environment variables when it starts. There is no

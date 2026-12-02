@@ -41,6 +41,8 @@ sourceOfTruth:
 # facade/remote.rs checks the write gate on a command a follower forwards, before the leader's
 # admission, and forwards a pop with wait=false at the hard memory level; planner/timers.rs creates
 # no partition under a name still being swept. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-02 (the health score, 4821beb81): facade/real.rs starts the health
+# score's sampler beside the dashboard collector. Nothing this page states changes.
 ---
 
 A message can carry headers: a map of strings, stored beside its payload.

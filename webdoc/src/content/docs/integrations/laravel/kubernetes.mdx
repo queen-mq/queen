@@ -126,6 +126,8 @@ sourceOfTruth:
 # written; facade/real/phase2.rs sends a queue's or a tenant's delete through phase2/delete.rs
 # (pages of 4,096 partitions, the name last; 202 while it runs); phase2/reads.rs caps a fetch at
 # QUEEN_FETCH_CEILING_BYTES and holds reads in the answers budget. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-02 (the health score, 4821beb81): facade/real/phase2.rs routes GET
+# /api/v1/status/health and answers the peers' queueSums gather. Nothing this page states changes.
 ---
 
 This page puts the supervisor features together for the setup most teams end up with: Laravel

@@ -92,6 +92,8 @@ sourceOfTruth:
 # adds the body_edge and fatal modules; raft/mod.rs carries each voter's storage health on the raft
 # state call (a field a 2.11 node ignores). This page: a paragraph on the budgets and the guard's
 # 70/80 levels.
+# sourceOfTruth re-read 2026-12-02 (the health score, 4821beb81): consume/mod.rs re-exports
+# max_parked_pops. Nothing this page states changes.
 ---
 
 Each node keeps its whole state in memory: queues, partitions, consumer positions, KV, timers, request ids, and the dedup records of recent pushes. It is loaded once, at boot.

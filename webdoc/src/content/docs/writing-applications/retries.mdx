@@ -130,6 +130,10 @@ verifiedBy:
 # list, in order; facade/real.rs checks the write gate in submit and push_resolve, holds large
 # answers in the answers budget, and deletes a queue in steps. This page: the three cases that file
 # no dead letter.
+# sourceOfTruth re-read 2026-12-02 (the health score, 4821beb81): facade/real.rs starts the health
+# score's sampler beside the dashboard collector; phase2/admin.rs gives each node's block of GET
+# /api/v1/raft/members a health object (the answer is otherwise the same). Nothing this page states
+# changes.
 ---
 
 Every `failed` ack spends one retry. The message comes back after the queue's `retryDelay`, and its partition waits with it, for that consumer group. After `retryLimit` failures, the message goes to the dead-letter queue and the group moves on. You set both on the queue (see [Create and configure queues](/writing-applications/queues/)).

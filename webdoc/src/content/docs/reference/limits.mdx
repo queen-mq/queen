@@ -205,6 +205,11 @@ sourceOfTruth:
 # queue deletes in steps; dead letters not filed; the dedup front; pops at the hard level; the fetch
 # ceiling; Kafka's fetch without room and write stall; the voters' disk quorum and the storage
 # error. Values are 2.12.0's.
+# sourceOfTruth re-read 2026-12-02 (the health score, 4821beb81): facade/real.rs starts the health
+# score's sampler beside the dashboard collector; facade/real/phase2.rs routes GET
+# /api/v1/status/health and answers the peers' queueSums gather; phase2/admin.rs gives each node's
+# block of GET /api/v1/raft/members a health object (the answer is otherwise the same). Nothing this
+# page states changes.
 ---
 
 Most of QueenMQ's limits exist to keep one request from costing everyone else: a body cap, a ceiling

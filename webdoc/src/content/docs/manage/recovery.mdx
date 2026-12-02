@@ -128,6 +128,9 @@ digest: >-
 # refused write; raft/mod.rs carries each voter's storage health on the raft state call (a field a
 # 2.11 node ignores). This page: exit 75 after a STORAGE ERROR line, the wait at start for free
 # space, and the leader's 507 when fewer than a majority can take new data.
+# sourceOfTruth re-read 2026-12-02 (the health score, 4821beb81): main.rs declares the health_score
+# module; facade/real.rs starts the health score's sampler beside the dashboard collector. Nothing
+# this page states changes.
 ---
 
 Most failures need nothing from you. A node that crashes catches up from the leader when it starts again. A leader that gets SIGTERM hands its job to a peer before it stops. A node that was away too long gets a snapshot from the leader, exits with code 75, and loads it when it starts again. This section is for the rest: a lost disk, a lost majority, a full disk, a bad day.

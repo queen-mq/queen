@@ -132,6 +132,8 @@ sourceOfTruth:
 # answers budget, and deletes a queue in steps; planner/positions.rs creates no partition under a
 # name still being swept; planner/timers.rs creates no partition under a name still being swept.
 # This page: a node near its memory limit answers 429 overloaded (2.11: 503 memory_pressure).
+# sourceOfTruth re-read 2026-12-02 (the health score, 4821beb81): facade/real.rs starts the health
+# score's sampler beside the dashboard collector. Nothing this page states changes.
 ---
 
 `POST /api/v1/transaction` is the call QueenMQ was built around. It writes a worker's whole step

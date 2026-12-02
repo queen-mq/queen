@@ -111,6 +111,9 @@ sourceOfTruth:
 # in submit and push_resolve, holds large answers in the answers budget, and deletes a queue in
 # steps; raft/mod.rs carries each voter's storage health on the raft state call (a field a 2.11 node
 # ignores). Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-02 (the health score, 4821beb81): admit.rs gains a reader of its
+# refused count (refused_total); consume/mod.rs re-exports max_parked_pops; facade/real.rs starts
+# the health score's sampler beside the dashboard collector. Nothing this page states changes.
 ---
 
 Every setting is an environment variable, and most installations need very few of them. When a node starts, it prints the settings it is really using, in lines that start with `config:`. Read them after every change. A yes/no setting accepts `true` or `false`, `1` or `0`, `yes` or `no`, `on` or `off`; any other value stops the node at boot, so a typo cannot pass unnoticed.

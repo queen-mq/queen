@@ -89,6 +89,8 @@ sourceOfTruth:
 # the leader's admission, and forwards a pop with wait=false at the hard memory level; rsm/mod.rs
 # adds the body_edge and fatal modules; raft/mod.rs carries each voter's storage health on the raft
 # state call (a field a 2.11 node ignores). Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-02 (the health score, 4821beb81): consume/mod.rs re-exports
+# max_parked_pops. Nothing this page states changes.
 ---
 
 The nodes agree on the log with Raft, through the openraft library. Raft decides who leads and when an entry is committed. An entry is committed when a majority of the nodes has written it and synced it to disk (fsync).

@@ -131,6 +131,10 @@ verifiedBy:
 # for a group whose load does not fit; consume/state.rs keeps those cold entries in a group's ready
 # list, in order; facade/real.rs checks the write gate in submit and push_resolve, holds large
 # answers in the answers budget, and deletes a queue in steps. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-02 (the health score, 4821beb81): facade/real.rs starts the health
+# score's sampler beside the dashboard collector; phase2/admin.rs gives each node's block of GET
+# /api/v1/raft/members a health object (the answer is otherwise the same). Nothing this page states
+# changes.
 ---
 
 An ack tells the broker what happened to a message. A `completed` ack moves the consumer group's cursor past it, and that is all: the message stays in its partition until retention removes it.
