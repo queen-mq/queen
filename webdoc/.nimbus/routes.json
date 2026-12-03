@@ -557,6 +557,93 @@
     "/talks/coming-from-another-broker/fonts/inter-latin-wght-normal.woff2",
     "/talks/coming-from-another-broker/fonts/jetbrains-mono-latin-wght-normal.woff2",
     "/talks/coming-from-another-broker/theme.js",
+    "/tour/cluster/numbers",
+    "/tour/cluster/proven",
+    "/tour/cluster/raft",
+    "/tour/commit/conditions",
+    "/tour/commit/link",
+    "/tour/commit/once",
+    "/tour/commit/rollback",
+    "/tour/commit/transaction",
+    "/tour/connectors/connectors",
+    "/tour/connectors/kafka",
+    "/tour/connectors/mysql-source",
+    "/tour/connectors/postgres-sink",
+    "/tour/connectors/postgres-source",
+    "/tour/connectors/s3-sink",
+    "/tour/consume/batch",
+    "/tour/consume/conflation",
+    "/tour/consume/consumer-groups",
+    "/tour/consume/dead-letters",
+    "/tour/consume/fetch",
+    "/tour/consume/filtered-group",
+    "/tour/consume/four-answers",
+    "/tour/consume/group-start",
+    "/tour/consume/no-ack",
+    "/tour/consume/one-or-batch",
+    "/tour/consume/pop",
+    "/tour/consume/worker",
+    "/tour/patterns/burst",
+    "/tour/patterns/cdc",
+    "/tour/patterns/kafka",
+    "/tour/patterns/later",
+    "/tour/patterns/latest",
+    "/tour/patterns/once",
+    "/tour/patterns/pubsub",
+    "/tour/patterns/rate",
+    "/tour/patterns/reply",
+    "/tour/patterns/retry",
+    "/tour/patterns/route",
+    "/tour/patterns/window",
+    "/tour/patterns/work",
+    "/tour/patterns/workflow",
+    "/tour/queues/answers",
+    "/tour/queues/binary-push",
+    "/tour/queues/buffered-push",
+    "/tour/queues/burst-window",
+    "/tour/queues/dedup-id",
+    "/tour/queues/dedup-window",
+    "/tour/queues/delay",
+    "/tour/queues/dlq",
+    "/tour/queues/encryption",
+    "/tour/queues/ephemeral",
+    "/tour/queues/ephemeral-worker",
+    "/tour/queues/headers",
+    "/tour/queues/in-memory",
+    "/tour/queues/labels",
+    "/tour/queues/lease",
+    "/tour/queues/partition",
+    "/tour/queues/push",
+    "/tour/queues/queue",
+    "/tour/queues/reading-queue",
+    "/tour/queues/reply-inbox",
+    "/tour/queues/retention",
+    "/tour/queues/retries",
+    "/tour/start/mcp",
+    "/tour/start/next",
+    "/tour/start/run",
+    "/tour/state/cancel",
+    "/tour/state/counters",
+    "/tour/state/get-put",
+    "/tour/state/guard",
+    "/tour/state/kv",
+    "/tour/state/lock",
+    "/tour/state/prefix",
+    "/tour/state/put-if-absent",
+    "/tour/state/schedule",
+    "/tour/state/semaphore",
+    "/tour/state/timer-partition",
+    "/tour/state/timers",
+    "/tour/state/versions",
+    "/tour/streams/event-time",
+    "/tour/streams/feed",
+    "/tour/streams/gate",
+    "/tour/streams/outputs",
+    "/tour/streams/patterns-joins",
+    "/tour/streams/run-stream",
+    "/tour/streams/shape",
+    "/tour/streams/stream",
+    "/tour/streams/windows",
     "/writing-applications",
     "/writing-applications/ack",
     "/writing-applications/ack/index.md",
@@ -3861,6 +3948,106 @@
       "from": "/start/when-not-to-use/index.md",
       "to": "/introduction/when-not-to-use/index.md",
       "status": 301
+    },
+    {
+      "from": "/tour",
+      "to": "/",
+      "status": 302
+    },
+    {
+      "from": "/tour/",
+      "to": "/",
+      "status": 302
+    },
+    {
+      "from": "/tour/queues",
+      "to": "/tour/queues/push/",
+      "status": 302
+    },
+    {
+      "from": "/tour/queues/",
+      "to": "/tour/queues/push/",
+      "status": 302
+    },
+    {
+      "from": "/tour/consume",
+      "to": "/tour/consume/pop/",
+      "status": 302
+    },
+    {
+      "from": "/tour/consume/",
+      "to": "/tour/consume/pop/",
+      "status": 302
+    },
+    {
+      "from": "/tour/streams",
+      "to": "/tour/streams/stream/",
+      "status": 302
+    },
+    {
+      "from": "/tour/streams/",
+      "to": "/tour/streams/stream/",
+      "status": 302
+    },
+    {
+      "from": "/tour/state",
+      "to": "/tour/state/kv/",
+      "status": 302
+    },
+    {
+      "from": "/tour/state/",
+      "to": "/tour/state/kv/",
+      "status": 302
+    },
+    {
+      "from": "/tour/commit",
+      "to": "/tour/commit/transaction/",
+      "status": 302
+    },
+    {
+      "from": "/tour/commit/",
+      "to": "/tour/commit/transaction/",
+      "status": 302
+    },
+    {
+      "from": "/tour/patterns",
+      "to": "/tour/patterns/work/",
+      "status": 302
+    },
+    {
+      "from": "/tour/patterns/",
+      "to": "/tour/patterns/work/",
+      "status": 302
+    },
+    {
+      "from": "/tour/connectors",
+      "to": "/tour/connectors/connectors/",
+      "status": 302
+    },
+    {
+      "from": "/tour/connectors/",
+      "to": "/tour/connectors/connectors/",
+      "status": 302
+    },
+    {
+      "from": "/tour/cluster",
+      "to": "/tour/cluster/raft/",
+      "status": 302
+    },
+    {
+      "from": "/tour/cluster/",
+      "to": "/tour/cluster/raft/",
+      "status": 302
+    },
+    {
+      "from": "/tour/start",
+      "to": "/tour/start/run/",
+      "status": 302
+    },
+    {
+      "from": "/tour/start/",
+      "to": "/tour/start/run/",
+      "status": 302
     }
   ],
   "redirectPages": [],
@@ -3869,5 +4056,5 @@
     "docs": ""
   },
   "opaqueNamespaces": [],
-  "builtAt": "2026-11-25T20:44:37.185Z"
+  "builtAt": "2026-12-03T15:43:36.409Z"
 }

@@ -1,0 +1,19 @@
+---
+/**
+ * An icon of the console's set (app/src/ui/icons.js): rings and pipes on a 24 grid,
+ * stroked in the text colour. The tour reads the console's own file, so the two
+ * cannot drift apart.
+ */
+import { ICONS } from "../../../../app/src/ui/icons.js";
+
+interface Props {
+  name: string;
+  class?: string;
+}
+
+const { name, class: extra } = Astro.props;
+const body = (ICONS as Record<string, string>)[name];
+if (body === undefined) throw new Error(`<Ico name="${name}">: no such icon in app/src/ui/icons.js`);
+---
+
+<svg class:list={["ico", extra]} viewBox="0 0 24 24" aria-hidden="true" set:html={body} />

@@ -1,0 +1,86 @@
+---
+/**
+ * One stop of the tour: /tour/<part>/<topic>/, in the console's frame, with the
+ * part's list on the left. Every word comes from src/lib/tour.ts, which reads the
+ * map, the homepage's copy and the programs that run.
+ *
+ * What a search engine reads: the topic, its part and "the tour" in the title, the
+ * topic's first line as the description, and a TechArticle with a breadcrumb
+ * (scripts/check-seo.mjs wants both on every page but the homepage). The date is
+ * the newest of the tour's sources, as in the sitemap.
+ */
+import BaseLayout from "@/layouts/BaseLayout.astro";
+import TourFrame from "@/components/tour/TourFrame.astro";
+import TourList from "@/components/tour/TourList.astro";
+import TourTopic from "@/components/tour/TourTopic.astro";
+import { neighbours, topicHeadline, topicTitle, tourPart, tourTopics, type TourTopic as Topic } from "@/lib/tour";
+import { lastModified } from "@/lib/sitemap-lastmod";
+import { config } from "virtual:nimbus/config";
+
+export function getStaticPaths() {
+  return tourTopics().map((topic) => ({ params: { part: topic.part, topic: topic.id }, props: { topic } }));
+}
+
+interface Props {
+  topic: Topic;
+}
+
+const { topic } = Astro.props;
+const part = tourPart(topic.part);
+const { prev, next } = neighbours(topic);
+const title = topicTitle(topic);
+const description = topic.description;
+// process.cwd() is the project root under both `astro dev` and `astro build` (see Fig.astro).
+const dateModified = lastModified(process.cwd(), topic.href);
+
+const siteUrl = Astro.site ? new URL("/", Astro.site).href : null;
+const pageUrl = Astro.site ? new URL(topic.href, Astro.site).href : null;
+const graph =
+  siteUrl && pageUrl
+    ? [
+        {
+          "@type": "TechArticle",
+          "@id": `${pageUrl}#article`,
+          headline: topicHeadline(topic),
+          description,
+          url: pageUrl,
+          mainEntityOfPage: pageUrl,
+          inLanguage: config.locale ?? "en",
+          ...(dateModified ? { dateModified: new Date(dateModified).toISOString() } : {}),
+          author: { "@id": `${siteUrl}#org` },
+          publisher: { "@id": `${siteUrl}#org` },
+          about: { "@id": `${siteUrl}#software` },
+          isPartOf: { "@id": `${siteUrl}#website` },
+        },
+        {
+          "@type": "BreadcrumbList",
+          itemListElement: [
+            { "@type": "ListItem", position: 1, name: config.title, item: siteUrl },
+            { "@type": "ListItem", position: 2, name: part.title, item: new URL(part.href, siteUrl).href },
+            { "@type": "ListItem", position: 3, name: topic.title },
+          ],
+        },
+      ]
+    : [];
+const head = graph.length
+  ? [
+      {
+        tag: "script" as const,
+        attrs: { type: "application/ld+json" },
+        // Injected with set:html: close off the one sequence that could end the script early.
+        content: JSON.stringify({ "@context": "https://schema.org", "@graph": graph }).replace(/</g, "\\u003c"),
+      },
+    ]
+  : [];
+---
+
+<BaseLayout title={title} description={description} lastUpdated={dateModified ? new Date(dateModified) : undefined} head={head}>
+  <TourFrame part={topic.part} topic={topic} prev={prev} next={next}>
+    <div class="split">
+      <TourList part={part} current={topic} />
+      <div class="detail">
+        <TourTopic topic={topic} partTitle={part.title} prev={prev} next={next} />
+      </div>
+    </div>
+  </TourFrame>
+</BaseLayout>

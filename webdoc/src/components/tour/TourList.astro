@@ -1,0 +1,70 @@
+---
+/**
+ * A part's topics: a fixed list on the left, as in the console's pages. The core of
+ * each group is bold and first; a space starts the next group. A list of more than
+ * ten has a filter on top that matches the names, other brokers' names and the
+ * settings (`/` focuses it).
+ *
+ * Every topic is its own page, so the list is drawn again on each. The script under
+ * it puts the list back where it was scrolled on the last page of this part before
+ * the first paint (src/scripts/tour.client.ts saves it): the list does not jump
+ * while you walk it. It is inline for that reason, allowed by its hash in
+ * public/_headers.
+ */
+import type { TourPart, TourTopic } from "@/lib/tour";
+import Ico from "./Ico.astro";
+
+interface Props {
+  part: TourPart;
+  current: TourTopic;
+}
+
+const { part, current } = Astro.props;
+const count = part.topics.length;
+---
+
+<aside class="topics" aria-label={`The topics of ${part.title}`}>
+  <div class="topics-in">
+    {
+      count > 10 && (
+        <div class="tfind">
+          <Ico name="search" />
+          <input
+            type="text"
+            placeholder={`Filter ${count} topics`}
+            aria-label={`Filter the topics of ${part.title}`}
+            autocomplete="off"
+            spellcheck="false"
+          />
+        </div>
+      )
+    }
+    <nav class="tlist" aria-label={part.title}>
+      {
+        part.topics.map((t) => (
+          <>
+            {t.gapBefore && <div class="tgap" />}
+            <a
+              href={t.href}
+              class:list={{ core: t.core }}
+              data-k={t.keywords}
+              aria-current={t.href === current.href ? "page" : undefined}
+            >
+              <b>{t.title}</b>
+            </a>
+          </>
+        ))
+      }
+    </nav>
+    {part.docs && <a class="docs" href={part.docs.href}>{part.docs.label} ›</a>}
+  </div>
+  <script is:inline>
+    (function () {
+      try {
+        var list = document.currentScript.previousElementSibling;
+        var saved = JSON.parse(sessionStorage.getItem("qt-list") || "null");
+        if (saved && saved.part === location.pathname.split("/")[2]) list.scrollTop = saved.top;
+      } catch (e) {}
+    })();
+  </script>
+</aside>
