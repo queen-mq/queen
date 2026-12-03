@@ -1,0 +1,237 @@
+---
+/**
+ * The console's frame, for the homepage and the tour: a top bar (the word, the proof
+ * in one capsule, the code language, the site's pages, search, theme), a rail of
+ * parts, the page, and what floats over it (the language menu, the keys, the
+ * phone's sheets, a picture at full size). On a phone the rail becomes a bar of the
+ * main parts at the bottom, and a part's list a sheet.
+ *
+ * The code language is the site's one setting (`ui-synced-tabs__queen-sdk`, the
+ * docs' SDK tabs keep it too). The script at the top of the frame reads it before
+ * the first paint, so the page never shows one language and then another; it is
+ * inline for that reason, allowed by its hash in public/_headers. Search is the
+ * site's own (SearchDialog in BaseLayout), the theme the site's light, dark or
+ * system.
+ */
+import "@fontsource-variable/jost";
+import "../../styles/tour.css";
+import wordmark from "../../assets/queenmq-wordmark.svg?raw";
+import { SITE_NAV } from "@/lib/site-nav";
+import { SDK_LANGS } from "@/lib/book-code";
+import { capsule } from "@/lib/home";
+import { PHONE_PARTS, PROGRAMS, RAIL_BREAK_AFTER, tourParts, type PartId, type Stop, type TourTopic } from "@/lib/tour";
+import Ico from "./Ico.astro";
+import LangChip from "./LangChip.astro";
+
+interface Props {
+  part: PartId;
+  /** The topic on this page; none on the Overview. */
+  topic?: TourTopic;
+  prev?: Stop;
+  next?: Stop;
+}
+
+const { part, topic, prev, next } = Astro.props;
+const parts = tourParts();
+const here = parts.find((p) => p.id === part)!;
+const numbers = parts.find((p) => p.id === "cluster")!.topics.find((t) => t.id === "numbers")!.href;
+/** The site's pages a narrower bar drops first. */
+const OPTIONAL = new Set(["Patterns", "Compare", "Benchmarks"]);
+const tileTitle = (p: (typeof parts)[number]) =>
+  `${p.title}${p.blurb ? `: ${p.blurb}` : ""} (G, then ${p.key.toUpperCase()})`;
+const at = topic ? here.topics.findIndex((t) => t.href === topic.href) : -1;
+---
+
+<div class="qt" data-prev={prev?.href} data-next={next?.href}>
+  <script is:inline>
+    (function () {
+      var names = { JavaScript: "js", Python: "py", Go: "go", Rust: "rust", PHP: "php", "C++": "cpp" };
+      var picked = null;
+      try {
+        picked = localStorage.getItem("ui-synced-tabs__queen-sdk");
+      } catch (e) {}
+      document.documentElement.setAttribute("data-lang", names[picked] || "js");
+    })();
+  </script>
+
+  <header class="tb">
+    <a class="tb-home" href="/" aria-label="QueenMQ: overview" set:html={wordmark} />
+    <a class="stats" href={numbers} title="Every number, with its conditions">
+      {
+        capsule.map((c, i) => (
+          <span class:list={["stat", { first: i === 0, w1460: c.hideBelow === 1460, w900: c.hideBelow === 900 }]}>
+            <span class="k">{c.key}</span>
+            <b>{c.value}</b>
+          </span>
+        ))
+      }
+    </a>
+    <nav class="tb-r" aria-label="Site">
+      <LangChip />
+      <span class="sep"></span>
+      {SITE_NAV.map((l) => <a class:list={["w", { opt: OPTIONAL.has(l.label) }]} href={l.href}>{l.label}</a>)}
+      <span class="sep"></span>
+      <button class="iconbtn" type="button" data-search-trigger aria-label="Search (⌘K)" title="Search (⌘K)">
+        <Ico name="search" />
+      </button>
+      <button
+        class="iconbtn"
+        type="button"
+        data-nb-theme-toggle
+        data-nb-pref="dark"
+        data-nb-state="dark"
+        aria-label="Theme: dark"
+        title="Theme: dark"
+      >
+        <Ico name="sun" class="t t-light" /><Ico name="moon" class="t t-dark" /><Ico name="system" class="t t-system" />
+      </button>
+    </nav>
+  </header>
+
+  <nav class="rail" aria-label="Parts">
+    {
+      parts.map((p) => (
+        <>
+          <a
+            class:list={["tile", { last: p.id === "start" }]}
+            href={p.href}
+            data-key={p.key}
+            aria-current={p.id === part ? "true" : undefined}
+            title={tileTitle(p)}
+          >
+            <Ico name={p.icon} />
+            <span class="nm">{p.title}</span>
+          </a>
+          {RAIL_BREAK_AFTER.has(p.id) && <hr />}
+        </>
+      ))
+    }
+  </nav>
+
+  <main class="page" id="main-content">
+    {
+      topic && (
+        <button class="tbar" type="button" data-topics aria-haspopup="dialog">
+          <span class="tname">
+            <span>{here.title} · </span>
+            {topic.title}
+          </span>
+          <Ico name="down" />
+          <span class="of">
+            {at + 1} of {here.topics.length}
+          </span>
+        </button>
+      )
+    }
+    <slot />
+  </main>
+
+  <nav class="pb" aria-label="Parts">
+    {
+      PHONE_PARTS.map((id) => {
+        const p = parts.find((x) => x.id === id)!;
+        return (
+          <a class="tile" href={p.href} aria-current={p.id === part ? "true" : undefined}>
+            <Ico name={p.icon} />
+            <span class="nm">{p.title}</span>
+          </a>
+        );
+      })
+    }
+    <button
+      class="tile"
+      type="button"
+      data-sheet
+      aria-haspopup="dialog"
+      aria-current={PHONE_PARTS.includes(part) ? undefined : "true"}
+    >
+      <Ico name="menu" />
+      <span class="nm">More</span>
+    </button>
+  </nav>
+
+  <div class="scrim" id="scrim" hidden></div>
+
+  <div class="menu" id="langmenu" role="menu" aria-label="The language of the snippets" hidden>
+    <div class="mh">Every snippet on the site, in</div>
+    {
+      SDK_LANGS.map((l) => (
+        <button class="mi" type="button" role="menuitemradio" aria-checked="false" data-lang={l.id}>
+          <span>{l.label}</span>
+          <Ico name="check" />
+        </button>
+      ))
+    }
+    <div class="mf">
+      Each language has one program that runs every step against a real node and checks it.
+      {
+        PROGRAMS.map((p) => (
+          <a data-l={p.lang} href={p.href} target="_blank" rel="noopener">
+            See this one ›
+          </a>
+        ))
+      }
+    </div>
+  </div>
+
+  <div class="dialog help" id="help" role="dialog" aria-modal="true" aria-label="Keys" hidden>
+    <div class="dh">
+      Keys<button class="iconbtn" type="button" data-close aria-label="Close"><Ico name="close" /></button>
+    </div>
+    <dl>
+      <dt><kbd>J</kbd> or <kbd>→</kbd></dt><dd>The next topic, and on into the next part</dd>
+      <dt><kbd>K</kbd> or <kbd>←</kbd></dt><dd>The previous topic</dd>
+      <dt><kbd>G</kbd> then <kbd>O</kbd></dt><dd>Overview</dd>
+      <dt><kbd>G</kbd> then <kbd>Q</kbd> <kbd>C</kbd> <kbd>S</kbd></dt><dd>Queues, Consume, Streams</dd>
+      <dt><kbd>G</kbd> then <kbd>K</kbd> <kbd>T</kbd> <kbd>P</kbd></dt><dd>State, Commit, Patterns</dd>
+      <dt><kbd>G</kbd> then <kbd>N</kbd> <kbd>L</kbd> <kbd>R</kbd></dt><dd>Connectors, Cluster, Start</dd>
+      <dt><kbd>/</kbd> in a list</dt><dd>Filter its topics</dd>
+      <dt><kbd>⌘</kbd><kbd>K</kbd> or <kbd>/</kbd></dt><dd>Search</dd>
+      <dt><kbd>L</kbd></dt><dd>The next code language</dd>
+      <dt><kbd>?</kbd></dt><dd>These keys</dd>
+      <dt><kbd>Esc</kbd></dt><dd>Close</dd>
+    </dl>
+  </div>
+
+  <div class="sheet" id="sheet" role="dialog" aria-modal="true" aria-label="Every part" hidden>
+    <div class="grab"></div>
+    {
+      parts.map((p) => (
+        <a href={p.href} aria-current={p.id === part ? "true" : undefined}>
+          <Ico name={p.icon} />
+          {p.title}
+        </a>
+      ))
+    }
+  </div>
+
+  {
+    topic && (
+      <div class="sheet" id="tsheet" role="dialog" aria-modal="true" aria-label={`The topics of ${here.title}`} hidden>
+        <div class="grab" />
+        <div class="sh">{here.title}</div>
+        {here.topics.map((t) => (
+          <>
+            {t.gapBefore && <div class="tgap" />}
+            <a class:list={["sub", { core: t.core }]} href={t.href} aria-current={t.href === topic.href ? "page" : undefined}>
+              {t.title}
+            </a>
+          </>
+        ))}
+      </div>
+    )
+  }
+
+  <div class="dialog figdlg" id="figdlg" role="dialog" aria-modal="true" aria-label="The picture" hidden>
+    <div class="dh">
+      <span id="figtitle"></span><button class="iconbtn" type="button" data-close aria-label="Close"><Ico name="close" /></button>
+    </div>
+    <div id="figbody"></div>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+</div>
+
+<script>
+  import "../../scripts/tour.client";
+</script>

@@ -41,6 +41,13 @@ const FILES = [
   join(WEBDOC, "src", "lib", "map.ts"),
   join(WEBDOC, "src", "lib", "figure-markdown.ts"),
   join(WEBDOC, "src", "lib", "home.ts"),
+  // The tour (the homepage's frame and /tour/): its own lines and its components' words.
+  join(WEBDOC, "src", "lib", "tour.ts"),
+  join(WEBDOC, "src", "components", "tour", "TourFrame.astro"),
+  join(WEBDOC, "src", "components", "tour", "TourTopic.astro"),
+  join(WEBDOC, "src", "components", "tour", "TourList.astro"),
+  join(WEBDOC, "src", "components", "tour", "TourCode.astro"),
+  join(WEBDOC, "src", "components", "tour", "LangChip.astro"),
 ];
 
 const BANNED = [

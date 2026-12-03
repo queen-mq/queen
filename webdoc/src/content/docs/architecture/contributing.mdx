@@ -76,6 +76,10 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-12-02 (2.12.0): server/Cargo.toml's version moves to 2.12.0,
 # server/server.json with it. The page names server.json as the version's source and 1.88 as the
 # minimum Rust version: neither changes.
+# sourceOfTruth re-read 2026-12-03 (c4a978f66, the homepage as the tour's Overview):
+# webdoc/package.json adds the Jost font for the tour's titles, and webdoc/scripts/check-prose.mjs
+# also reads src/lib/tour.ts and the tour's components, which this page does not list. The verify
+# script and the checks the gate sentence names are unchanged. Nothing this page states changes.
 ---
 
 QueenMQ is one repository with one Rust binary at its center: the broker, which links the proxy and

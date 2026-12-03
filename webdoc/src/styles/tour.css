@@ -1,0 +1,1585 @@
+/*
+ * The tour's frame: the homepage and /tour/<part>/<topic>/, built like the console
+ * (app/src/styles/tokens.css, TopBar.vue, NavTiles.vue, AppFrame.vue): a top bar,
+ * a rail of parts, a part's fixed list of topics on the left, the topic on the right.
+ * One part per screen.
+ *
+ * Colours: the site's Night and paper (globals.css), with the console's frame
+ * zone. Code: the homepage hero's five runs (keywords, strings, calls,
+ * punctuation, the rest), comments a step quieter. Light is the base; dark
+ * follows the site's `data-mode="dark"` on <html>.
+ *
+ * Everything is under `.qt`, the frame's root, so nothing here reaches the docs.
+ */
+
+.qt {
+  --frame: #ecebe8;
+  --bg: #f6f5f3;
+  --rule: #dcd9d4;
+  --ink: #1b1a18;
+  --ink2: #45423d;
+  --ink3: #6b665f;
+  --tile-hover: #f3f2ef;
+  --tile-on: #ffffff;
+  --well: #ffffff;
+  --hover: rgba(20, 20, 20, 0.035);
+  --tip: #ffffff;
+  --tip-hover: #f1f0ed;
+  --edge: rgba(20, 20, 20, 0.09);
+  --scrim: rgba(20, 20, 20, 0.28);
+  --float: 0 0 0 1px var(--edge), 0 14px 36px -12px rgba(20, 20, 20, 0.25);
+  --yellow: #fcc620;
+  --hero-ink: #1b1a18;
+  /* code on paper: deep enough to read (4.5:1 or more on white, but punctuation) */
+  --c-kw: #9a6c00;
+  --c-str: #7a6440;
+  --c-fn: #1b1a18;
+  --c-punct: #8a847c;
+  --c-text: #45423d;
+  --c-cm: #6b665f;
+  --display: "Jost Variable", "Futura", ui-sans-serif, system-ui, sans-serif;
+  --text: var(--nb-font-sans);
+  --mono: var(--nb-font-mono);
+  --tb: 56px;
+  --rail: 88px;
+  --pad: 22px;
+  --list: 340px;
+  color: var(--ink2);
+  font: 15px/1.5 var(--text);
+  -webkit-font-smoothing: antialiased;
+}
+
+[data-mode="dark"] .qt {
+  --frame: #1b1917;
+  --bg: #151311;
+  --rule: #2f2d2b;
+  --ink: #f4f2ee;
+  --ink2: #c4c0ba;
+  --ink3: #a19d97;
+  --tile-hover: #24221f;
+  --tile-on: #2f2d2b;
+  --well: #1b1917;
+  --hover: rgba(255, 255, 255, 0.04);
+  --tip: #24221f;
+  --tip-hover: #2f2d2b;
+  --edge: rgba(255, 255, 255, 0.08);
+  --scrim: rgba(0, 0, 0, 0.55);
+  --float: 0 0 0 1px var(--edge), 0 14px 36px -12px rgba(0, 0, 0, 0.6);
+  --c-kw: #fcc620;
+  --c-str: #c9b98f;
+  --c-fn: #f4f2ee;
+  --c-punct: #8f8981;
+  --c-text: #d8d2c9;
+  --c-cm: #a19d97;
+}
+
+.qt a {
+  color: inherit;
+  text-decoration: none;
+}
+.qt button {
+  font: inherit;
+  color: inherit;
+}
+.qt :focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 2px var(--ink3);
+  border-radius: 6px;
+}
+.qt svg.ico {
+  width: 22px;
+  height: 22px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2.2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  flex: none;
+}
+.qt kbd {
+  display: inline-grid;
+  place-items: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--hover);
+  box-shadow: inset 0 0 0 1px var(--edge);
+  font: 500 11.5px/1 var(--text);
+  color: var(--ink3);
+}
+.qt code {
+  font: 13px var(--mono);
+  font-feature-settings: "calt" 0, "liga" 0;
+  color: var(--ink);
+}
+
+/* ---- the page's language: every snippet, chip and link in the language you picked ---- */
+.qt [data-l] {
+  display: none;
+}
+:root:not([data-lang]) .qt [data-l="js"],
+:root[data-lang="js"] .qt [data-l="js"],
+:root[data-lang="py"] .qt [data-l="py"],
+:root[data-lang="go"] .qt [data-l="go"],
+:root[data-lang="rust"] .qt [data-l="rust"],
+:root[data-lang="php"] .qt [data-l="php"],
+:root[data-lang="cpp"] .qt [data-l="cpp"] {
+  display: revert;
+}
+:root[data-lang="php"] .qt .codebox[data-missing~="php"] .copy,
+:root[data-lang="cpp"] .qt .codebox[data-missing~="cpp"] .copy {
+  visibility: hidden;
+}
+
+/* ---- the top bar: the word, the proof in one capsule, the code language, the site's pages ---- */
+.qt .tb {
+  position: fixed;
+  z-index: 20;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: var(--tb);
+  background: var(--frame);
+  display: grid;
+  grid-template-columns: minmax(max-content, 1fr) auto minmax(max-content, 1fr);
+  column-gap: 20px;
+  align-items: center;
+}
+.qt .tb-home {
+  display: flex;
+  align-items: center;
+  align-self: stretch;
+  padding: 0 6px 0 var(--pad);
+  color: var(--ink);
+}
+.qt .tb-home svg {
+  width: 120px;
+  height: auto;
+  display: block;
+}
+.qt .stats {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  height: 36px;
+  padding: 0 14px;
+  border-radius: 8px;
+  box-shadow: inset 0 0 0 1px var(--rule);
+  white-space: nowrap;
+}
+.qt .stats:hover {
+  background: var(--hover);
+}
+.qt .stat {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+.qt .stat .k {
+  font-size: 13.5px;
+  color: var(--ink3);
+}
+.qt .stat b {
+  font-weight: 500;
+  color: var(--ink2);
+}
+.qt .stats:hover .stat b {
+  color: var(--ink);
+}
+.qt .stat.first {
+  padding-right: 16px;
+  border-right: 1px solid var(--rule);
+}
+.qt .tb-r {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 2px;
+  padding-right: 10px;
+  white-space: nowrap;
+}
+.qt .tb-r .w {
+  padding: 6px 9px;
+  border-radius: 6px;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--ink2);
+}
+.qt .tb-r .w:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+.qt .tb-r .sep {
+  width: 1px;
+  height: 20px;
+  background: var(--rule);
+  margin: 0 8px;
+}
+.qt .iconbtn {
+  width: 34px;
+  height: 34px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--ink2);
+  cursor: pointer;
+  padding: 0;
+}
+.qt .iconbtn:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+.qt .iconbtn svg.ico {
+  width: 20px;
+  height: 20px;
+}
+/* the theme: light, dark or the system's, as everywhere on the site (BaseLayout sets data-nb-pref) */
+.qt [data-nb-theme-toggle] .t {
+  display: none;
+}
+.qt [data-nb-theme-toggle][data-nb-pref="light"] .t-light,
+.qt [data-nb-theme-toggle][data-nb-pref="dark"] .t-dark,
+.qt [data-nb-theme-toggle][data-nb-pref="system"] .t-system {
+  display: block;
+}
+/* the code language: like the console's time window, a page-wide setting at the start of the right part */
+.qt .chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 8px 0 10px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  cursor: pointer;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--ink2);
+}
+.qt .chip:hover,
+.qt .chip[aria-expanded="true"] {
+  background: var(--hover);
+  color: var(--ink);
+}
+.qt .chip .k {
+  color: var(--ink3);
+  font-weight: 400;
+}
+.qt .chip svg.ico {
+  width: 16px;
+  height: 16px;
+  color: var(--ink3);
+}
+
+/* ---- the rail: the parts ---- */
+.qt .rail {
+  position: fixed;
+  z-index: 19;
+  top: var(--tb);
+  left: 0;
+  bottom: 0;
+  width: var(--rail);
+  background: var(--frame);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 8px 12px;
+}
+.qt .tile {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 58px;
+  border-radius: 6px;
+  color: var(--ink2);
+  flex: none;
+}
+.qt .tile .nm {
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 15px;
+  white-space: nowrap;
+}
+.qt .tile:hover {
+  background: var(--tile-hover);
+  color: var(--ink);
+}
+.qt .tile[aria-current] {
+  background: var(--tile-on);
+  color: var(--ink);
+}
+/* where you are: the docs' rule, a 3 px yellow bar at the left of the row */
+.qt .tile[aria-current]::before {
+  content: "";
+  position: absolute;
+  left: -8px;
+  top: 14px;
+  bottom: 14px;
+  width: 3px;
+  border-radius: 0 2px 2px 0;
+  background: var(--yellow);
+}
+.qt .rail hr {
+  border: 0;
+  height: 1px;
+  width: 36px;
+  margin: 6px auto;
+  background: var(--rule);
+  flex: none;
+}
+.qt .rail .last {
+  margin-top: auto;
+}
+
+/* ---- a part: one screen, the console's page without its page bar: the rail and the list say where you are ---- */
+.qt .page {
+  margin-left: var(--rail);
+  padding-top: var(--tb);
+}
+
+/* the fixed list of a part's topics, and the topic you picked */
+.qt .split {
+  display: grid;
+  grid-template-columns: var(--list) 1fr;
+  min-height: calc(100vh - var(--tb));
+}
+.qt .topics {
+  border-right: 1px solid var(--rule);
+}
+.qt .topics-in {
+  position: sticky;
+  top: var(--tb);
+  max-height: calc(100vh - var(--tb));
+  overflow-y: auto;
+  padding: 18px var(--pad) 24px;
+}
+.qt .tlist {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.qt .tlist a {
+  display: block;
+  margin: 0 -12px;
+  padding: 6px 12px;
+  border-radius: 8px;
+}
+.qt .tlist a b {
+  display: block;
+  font-weight: 400;
+  color: var(--ink2);
+}
+.qt .tlist a.core b {
+  font-weight: 600;
+}
+.qt .tlist .tgap {
+  height: 12px;
+  flex: none;
+}
+.qt .tfind {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  margin: 0 -4px 12px;
+  padding: 0 10px;
+  border-radius: 8px;
+  box-shadow: inset 0 0 0 1px var(--rule);
+  color: var(--ink3);
+}
+.qt .tfind:focus-within {
+  box-shadow: inset 0 0 0 1px var(--ink3);
+}
+.qt .tfind svg.ico {
+  width: 16px;
+  height: 16px;
+}
+.qt .tfind input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  border: 0;
+  outline: none;
+  background: none;
+  font: 14px var(--text);
+  color: var(--ink);
+}
+.qt .tfind input:focus-visible {
+  box-shadow: none;
+}
+.qt .tfind input::placeholder {
+  color: var(--ink3);
+}
+.qt .tlist .none {
+  padding: 6px 0;
+  font-size: 14px;
+  color: var(--ink3);
+}
+.qt .tlist a:hover {
+  background: var(--hover);
+}
+.qt .tlist a:hover b {
+  color: var(--ink);
+}
+/* the picked row: one shade lighter, as in the console's lists; yellow stays on the rail */
+.qt .tlist a[aria-current] {
+  background: var(--tile-on);
+}
+.qt .tlist a[aria-current] b {
+  color: var(--ink);
+}
+.qt .docs {
+  display: inline-block;
+  margin-top: 18px;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--ink2);
+}
+.qt .docs:hover {
+  color: var(--ink);
+}
+
+.qt .detail {
+  min-width: 0;
+  padding: 20px 28px 22px;
+}
+.qt .topic {
+  max-width: 920px;
+}
+.qt .topic > h1 {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 14px;
+  font: 500 21px/1.25 var(--display);
+  letter-spacing: normal;
+  color: var(--ink);
+}
+.qt .topic > h1 .ico {
+  width: 22px;
+  height: 22px;
+  color: var(--ink2);
+}
+.qt .topic > h1 .since {
+  margin-left: 4px;
+  padding: 2px 7px;
+  border-radius: 10px;
+  box-shadow: inset 0 0 0 1px var(--rule);
+  font: 500 12px var(--text);
+  color: var(--ink3);
+}
+.qt .topic p {
+  margin: 0 0 10px;
+  max-width: 70ch;
+  color: var(--ink2);
+}
+.qt .topic p.dim {
+  color: var(--ink3);
+}
+.qt .topic p.closing {
+  margin-top: 26px;
+}
+.qt .topic p code {
+  font-size: 13.5px;
+}
+.qt .topic p a {
+  color: var(--ink2);
+  font-weight: 500;
+}
+.qt .topic p a:hover {
+  color: var(--ink);
+}
+.qt .aka {
+  font-size: 13.5px;
+  font-weight: 400;
+  color: var(--ink3);
+}
+.qt .aka b {
+  font-weight: 500;
+  color: var(--ink2);
+}
+.qt .steps {
+  margin: 4px 0 0;
+  padding: 0;
+  list-style: none;
+  counter-reset: s;
+}
+.qt .steps li {
+  display: grid;
+  grid-template-columns: 22px 1fr auto;
+  gap: 10px;
+  align-items: baseline;
+  padding: 6px 0;
+  counter-increment: s;
+}
+.qt .steps li::before {
+  content: counter(s);
+  font-size: 13px;
+  color: var(--ink3);
+  font-variant-numeric: tabular-nums;
+}
+.qt .steps li span {
+  color: var(--ink2);
+}
+.qt .steps li a {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--ink3);
+  white-space: nowrap;
+}
+.qt .steps li a:hover {
+  color: var(--ink);
+}
+.qt .figbtn {
+  display: none;
+  align-items: center;
+  gap: 8px;
+  height: 34px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  box-shadow: inset 0 0 0 1px var(--rule);
+  color: var(--ink2);
+  font-size: 14px;
+  cursor: pointer;
+}
+.qt .figbtn:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+.qt .figbtn svg.ico {
+  width: 16px;
+  height: 16px;
+  color: var(--ink3);
+}
+/* a picture that does not fit under its code on this screen: a button, and the picture in a dialog */
+.qt .topic.tight .fig img,
+.qt .topic.tight .fig figcaption {
+  display: none !important;
+}
+.qt .topic.tight .figbtn {
+  display: inline-flex;
+}
+.qt .topic > * + .codebox,
+.qt .topic > * + .fig,
+.qt .topic > * + .sets,
+.qt .topic > * + .nums {
+  margin-top: 18px;
+}
+.qt .links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 18px;
+  margin-top: 16px;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--ink2);
+}
+.qt .links a:hover {
+  color: var(--ink);
+}
+/* the way on: 43 px, less than the part bar it replaced */
+.qt .next {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--rule);
+  font-size: 14px;
+}
+.qt .next a {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  margin: -6px -10px;
+  border-radius: 6px;
+  color: var(--ink3);
+  font-weight: 500;
+}
+.qt .next a:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+.qt .next a.fwd {
+  margin-left: auto;
+  color: var(--ink2);
+}
+.qt .next a.fwd b {
+  color: var(--ink);
+  font-weight: 500;
+}
+.qt .next .ico {
+  width: 16px;
+  height: 16px;
+}
+
+/* settings and limits: a name and its value */
+.qt .sets {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 8px 24px;
+  margin: 0;
+  padding: 14px 16px;
+  border-radius: 8px;
+  box-shadow: inset 0 0 0 1px var(--rule);
+  font-size: 14px;
+}
+.qt .sets dt {
+  font: 13px var(--mono);
+  font-feature-settings: "calt" 0, "liga" 0;
+  color: var(--ink);
+}
+.qt .sets dd {
+  margin: 0;
+  color: var(--ink3);
+}
+.qt .sets .h {
+  font: 400 12.5px var(--text);
+  color: var(--ink3);
+}
+
+/* numbers and facts */
+.qt .nums a {
+  display: grid;
+  grid-template-columns: 112px 200px 1fr 14px;
+  gap: 16px;
+  align-items: baseline;
+  padding: 9px 10px;
+  margin: 0 -10px;
+  border-radius: 6px;
+}
+.qt .nums a:hover {
+  background: var(--hover);
+}
+.qt .nums b {
+  font-weight: 500;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.qt .nums .u {
+  color: var(--ink2);
+}
+.qt .nums .d {
+  color: var(--ink3);
+  font-size: 14px;
+}
+.qt .nums .ico {
+  width: 14px;
+  height: 14px;
+  color: var(--ink3);
+  align-self: center;
+}
+.qt .facts a {
+  display: block;
+  padding: 9px 10px;
+  margin: 0 -10px;
+  border-radius: 6px;
+}
+.qt .facts a:hover {
+  background: var(--hover);
+}
+.qt .facts a b {
+  display: block;
+  font-weight: 500;
+  color: var(--ink);
+}
+.qt .facts a span {
+  color: var(--ink3);
+  font-size: 14px;
+}
+
+.qt .grid2 {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 1px;
+  margin-top: 16px;
+  background: var(--rule);
+  box-shadow: 0 0 0 1px var(--rule);
+  border-radius: 8px;
+  overflow: hidden;
+}
+.qt .grid2 a {
+  background: var(--bg);
+  padding: 14px 16px;
+}
+.qt .grid2 a:hover {
+  background: var(--hover);
+}
+.qt .grid2 b {
+  display: block;
+  margin-bottom: 2px;
+  font-weight: 500;
+  color: var(--ink);
+}
+.qt .grid2 span {
+  font-size: 14px;
+  color: var(--ink3);
+}
+.qt .book {
+  display: block;
+  padding: 16px 18px;
+  border-radius: 8px;
+  box-shadow: inset 0 0 0 1px var(--rule);
+}
+.qt .book:hover {
+  background: var(--hover);
+}
+.qt .book b {
+  display: block;
+  font: 500 17px var(--display);
+  color: var(--ink);
+  margin-bottom: 4px;
+}
+.qt .book span {
+  color: var(--ink3);
+  font-size: 14px;
+}
+
+/* ---- the Overview: the hero and two cards, one screen ---- */
+/* the yellow breathes with the window's height: as much room as the Overview's one screen leaves (6% a side, 32 to 64 px) */
+.qt .hero {
+  position: relative;
+  overflow: hidden;
+  background: var(--yellow);
+  color: var(--hero-ink);
+  text-align: center;
+  padding: clamp(32px, 6vh, 64px) 40px;
+  background-image: radial-gradient(rgba(27, 26, 24, 0.11) 1px, transparent 1.2px);
+  background-size: 22px 22px;
+  background-position: 11px 11px;
+}
+.qt .eyebrow {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  color: rgba(27, 26, 24, 0.72);
+}
+.qt .hero h1 {
+  margin: 12px auto 0;
+  font: 700 64px/1.02 var(--text);
+  letter-spacing: -0.04em;
+  text-wrap: balance;
+  color: var(--hero-ink);
+}
+.qt .lead {
+  margin: 18px auto 0;
+  font-size: 19px;
+  line-height: 1.45;
+  color: rgba(27, 26, 24, 0.76);
+  text-wrap: balance;
+}
+.qt .lead b {
+  display: block;
+  margin-top: 6px;
+  font-weight: 600;
+  color: var(--hero-ink);
+}
+.qt .btns {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 14px;
+  margin-top: 22px;
+}
+.qt .btn {
+  height: 46px;
+  padding: 0 24px;
+  display: inline-flex;
+  align-items: center;
+  border-radius: 8px;
+  font-size: 16px;
+  font-weight: 500;
+}
+.qt .btn.one {
+  background: var(--hero-ink);
+  color: var(--yellow);
+}
+.qt .btn.one:hover {
+  background: #34312c;
+}
+.qt .btn.two {
+  background: rgba(27, 26, 24, 0.09);
+}
+.qt .btn.two:hover {
+  background: rgba(27, 26, 24, 0.15);
+}
+.qt .btn.three {
+  padding: 0 8px;
+  color: rgba(27, 26, 24, 0.72);
+}
+.qt .btn.three:hover {
+  color: var(--hero-ink);
+}
+.qt .hero :focus-visible {
+  box-shadow: inset 0 0 0 2px var(--hero-ink);
+}
+.qt .hero-more {
+  margin: 16px 0 0;
+  font-size: 14px;
+  color: rgba(27, 26, 24, 0.66);
+}
+.qt .hero-more a {
+  color: var(--hero-ink);
+  font-weight: 500;
+}
+.qt .hero-more a:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+/* the promise in code (HeroCode.astro): a dark window on the yellow in both themes, from 1400 px up */
+.qt .hero-code {
+  display: none;
+  --c-kw: #fcc620;
+  --c-str: #c9b98f;
+  --c-fn: #f4f2ee;
+  --c-punct: #8f8981;
+  --c-text: #d8d2c9;
+  --c-cm: #a19d97;
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid #151311;
+  border-radius: 10px;
+  background: #151311;
+  text-align: left;
+}
+.qt .hero-code .bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  padding: 0 14px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+  font-size: 12.5px;
+  color: #a19d97;
+  white-space: nowrap;
+}
+.qt .hero-code .dots {
+  display: flex;
+  gap: 8px;
+  margin-right: 6px;
+}
+.qt .hero-code .dots i {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #3a3632;
+}
+.qt .hero-code .bar b {
+  font-weight: 500;
+  color: #fcc620;
+}
+.qt .hero-code .bar .t {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.qt .hero-code .bar a {
+  margin-left: auto;
+  border-radius: 4px;
+  color: #d8d2c9;
+}
+.qt .hero-code .bar a:hover {
+  color: #fcc620;
+}
+.qt .hero-code .bar a:focus-visible {
+  box-shadow: 0 0 0 2px #fcc620;
+}
+/* a long line fades at the window's edge rather than wrapping */
+.qt .hero-code .code {
+  padding: 14px 18px 16px;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  font: 12px/1.45 var(--mono);
+  white-space: pre;
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 40px), transparent);
+  mask-image: linear-gradient(to right, #000 calc(100% - 40px), transparent);
+}
+.qt .hero-code .code-note {
+  margin: 0;
+  padding: 14px 18px;
+  font-size: 13px;
+  color: #a19d97;
+}
+/* wide enough for the window beside the words: the hero in two columns, the words to the left */
+@media (min-width: 1400px) {
+  .qt .hero {
+    display: grid;
+    grid-template-columns: minmax(0, 560px) minmax(0, 1fr);
+    column-gap: 48px;
+    align-items: center;
+    text-align: left;
+    padding-left: 48px;
+    padding-right: 48px;
+  }
+  .qt .hero-text {
+    min-width: 0;
+  }
+  .qt .hero h1 {
+    margin: 12px 0 0;
+    font-size: 56px;
+  }
+  .qt .hero .lead {
+    margin: 18px 0 0;
+    max-width: 520px;
+    text-wrap: pretty;
+  }
+  .qt .hero .btns {
+    justify-content: flex-start;
+  }
+  .qt .hero-code {
+    display: block;
+  }
+}
+.qt .row {
+  display: grid;
+  gap: 1px;
+  background: var(--rule);
+  border-bottom: 1px solid var(--rule);
+}
+.qt .row > * {
+  background: var(--bg);
+  padding: var(--pad);
+  min-width: 0;
+}
+.qt .row.two-one {
+  grid-template-columns: 2fr 1fr;
+}
+/* the Overview fills the screen under the top bar, as a part's list and topic do: the cards reach the bottom */
+.qt .ov {
+  display: flex;
+  flex-direction: column;
+  min-height: calc(100vh - var(--tb));
+}
+.qt .ov > .row {
+  flex: 1;
+}
+.qt .ctitle {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 12px;
+  font: 500 17px/1.2 var(--display);
+  letter-spacing: normal;
+  color: var(--ink);
+}
+.qt .ctitle .ico {
+  width: 20px;
+  height: 20px;
+  color: var(--ink2);
+}
+/* the left card: the five lines, one idea to a line, then what it replaces and what you keep */
+.qt .why .lines {
+  padding-left: 14px;
+  border-left: 2px solid var(--rule);
+}
+.qt .why .lines p {
+  margin: 0;
+  font-size: 16px;
+  line-height: 1.65;
+  color: var(--ink);
+}
+.qt .why .trade {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--rule);
+}
+.qt .why .trade p {
+  margin: 0 0 8px;
+  max-width: 76ch;
+  font-size: 15px;
+  line-height: 1.55;
+  color: var(--ink2);
+}
+.qt .why .trade p:last-child {
+  margin-bottom: 0;
+}
+.qt .why .trade b {
+  font-weight: 500;
+  color: var(--ink);
+}
+/* the right card: what backs each claim, a link to its details, and the limit */
+.qt .trust a {
+  display: grid;
+  grid-template-columns: 1fr 14px;
+  column-gap: 12px;
+  padding: 7px 10px;
+  margin: 0 -10px;
+  border-radius: 6px;
+}
+.qt .trust a:hover {
+  background: var(--hover);
+}
+.qt .trust b {
+  font-weight: 500;
+  color: var(--ink);
+}
+.qt .trust .d {
+  grid-column: 1;
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--ink3);
+}
+.qt .trust .ico {
+  grid-column: 2;
+  grid-row: 1 / span 2;
+  align-self: center;
+  width: 14px;
+  height: 14px;
+  color: var(--ink3);
+}
+
+/* code: one box per snippet, in the language the page is set to */
+.qt .codebox + .codebox {
+  margin-top: 12px;
+}
+.qt .cap {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 28px;
+  margin-bottom: 4px;
+  font-size: 13.5px;
+  color: var(--ink3);
+}
+.qt .cap .tools {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.qt .cap .chip {
+  height: 28px;
+  font-size: 13.5px;
+  color: var(--ink3);
+}
+.qt .cap .kind {
+  padding: 0 8px;
+}
+.qt .cap .iconbtn {
+  width: 28px;
+  height: 28px;
+  color: var(--ink3);
+}
+.qt .cap .iconbtn svg.ico {
+  width: 16px;
+  height: 16px;
+}
+.qt .code {
+  margin: 0;
+  padding: 12px 16px;
+  border-radius: 8px;
+  background: var(--well);
+  box-shadow: inset 0 0 0 1px var(--rule);
+  font: 12.5px/1.5 var(--mono);
+  font-feature-settings: "calt" 0, "liga" 0;
+  color: var(--c-text);
+  overflow-x: auto;
+  tab-size: 4;
+  -moz-tab-size: 4;
+}
+.qt .code .k {
+  color: var(--c-kw);
+}
+.qt .code .s {
+  color: var(--c-str);
+}
+.qt .code .f {
+  color: var(--c-fn);
+}
+.qt .code .p {
+  color: var(--c-punct);
+}
+.qt .code .ln {
+  display: block;
+  white-space: pre;
+  min-height: 1.5em;
+}
+.qt .code .cm {
+  color: var(--c-cm);
+}
+.qt .code.hl .ln {
+  opacity: 0.42;
+}
+/* a lit line keeps its colours; the others fade */
+.qt .code.hl .ln.on {
+  opacity: 1;
+}
+.qt .code-note {
+  margin: 0;
+  padding: 12px 16px;
+  border-radius: 8px;
+  background: var(--well);
+  box-shadow: inset 0 0 0 1px var(--rule);
+  color: var(--ink3);
+  font-size: 14px;
+}
+
+/* figures: the book's own, in the theme you read */
+.qt .fig {
+  margin: 0;
+}
+.qt .fig img {
+  display: block;
+  width: 100%;
+  max-width: 860px;
+  height: auto;
+}
+.qt .fig figcaption {
+  max-width: 860px;
+  margin: 8px 0 0;
+  font-size: 13.5px;
+  color: var(--ink3);
+}
+.qt .f-d,
+[data-mode="dark"] .qt .f-l {
+  display: none !important;
+}
+[data-mode="dark"] .qt .f-d {
+  display: block !important;
+}
+
+/* ---- what floats: the language menu, keys, the phone's sheets, the picture, the answer after a copy ---- */
+.qt .scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  background: var(--scrim);
+}
+.qt .menu {
+  position: fixed;
+  z-index: 50;
+  width: 268px;
+  padding: 6px;
+  border-radius: 12px;
+  background: var(--tip);
+  box-shadow: var(--float);
+}
+.qt .menu .mh {
+  padding: 8px 10px 6px;
+  font-size: 12px;
+  color: var(--ink3);
+}
+.qt .menu .mi {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  height: 34px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  cursor: pointer;
+  text-align: left;
+  font-size: 14px;
+  color: var(--ink2);
+}
+.qt .menu .mi:hover,
+.qt .menu .mi:focus-visible {
+  background: var(--tip-hover);
+  color: var(--ink);
+  box-shadow: none;
+}
+.qt .menu .mi svg.ico {
+  width: 16px;
+  height: 16px;
+  visibility: hidden;
+}
+.qt .menu .mi[aria-checked="true"] {
+  color: var(--ink);
+}
+.qt .menu .mi[aria-checked="true"] svg.ico {
+  visibility: visible;
+}
+.qt .menu .mf {
+  margin: 6px 4px 2px;
+  padding: 10px 6px 4px;
+  border-top: 1px solid var(--edge);
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--ink3);
+}
+.qt .menu .mf a {
+  color: var(--ink2);
+  font-weight: 500;
+}
+.qt .menu .mf a:hover {
+  color: var(--ink);
+}
+
+.qt .dialog {
+  position: fixed;
+  z-index: 50;
+  left: 50%;
+  top: 12vh;
+  transform: translateX(-50%);
+  width: min(640px, calc(100vw - 32px));
+  border-radius: 12px;
+  background: var(--tip);
+  box-shadow: var(--float);
+  overflow: hidden;
+}
+.qt .help {
+  width: min(460px, calc(100vw - 32px));
+}
+.qt .help .dh,
+.qt .figdlg .dh {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font: 500 16px var(--display);
+  color: var(--ink);
+}
+.qt .help .dh {
+  padding: 10px 10px 10px 18px;
+  border-bottom: 1px solid var(--edge);
+}
+.qt .help dl {
+  margin: 0;
+  padding: 10px 18px 16px;
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 10px 18px;
+  align-items: center;
+  font-size: 14px;
+}
+.qt .help dt {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+  color: var(--ink3);
+  white-space: nowrap;
+}
+.qt .help dd {
+  margin: 0;
+  color: var(--ink2);
+}
+.qt .figdlg {
+  width: min(1080px, calc(100vw - 48px));
+  top: 8vh;
+  max-height: 84vh;
+  overflow-y: auto;
+  padding: 18px 22px 22px;
+}
+.qt .figdlg .dh {
+  margin-bottom: 12px;
+}
+.qt .figdlg img {
+  display: block;
+  width: 100%;
+  max-width: 1000px;
+  height: auto;
+  margin: 0 auto;
+}
+.qt .figdlg p {
+  margin: 12px 0 0;
+  font-size: 13.5px;
+  color: var(--ink3);
+}
+
+.qt .toast {
+  position: fixed;
+  z-index: 60;
+  left: 50%;
+  bottom: 24px;
+  transform: translate(-50%, 12px);
+  padding: 10px 16px;
+  border-radius: 8px;
+  background: var(--tip);
+  box-shadow: var(--float);
+  color: var(--ink);
+  font-size: 14px;
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    opacity 0.18s,
+    transform 0.18s;
+}
+.qt .toast.on {
+  opacity: 1;
+  transform: translate(-50%, 0);
+}
+
+.qt .sheet {
+  position: fixed;
+  z-index: 50;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  max-height: 80vh;
+  overflow-y: auto;
+  padding: 8px 8px calc(12px + env(safe-area-inset-bottom));
+  border-radius: 14px 14px 0 0;
+  background: var(--tip);
+  box-shadow: var(--float);
+}
+.qt .sheet .grab {
+  width: 36px;
+  height: 4px;
+  margin: 4px auto 10px;
+  border-radius: 2px;
+  background: var(--edge);
+}
+.qt .sheet .sh {
+  padding: 2px 14px 8px;
+  font-size: 12.5px;
+  color: var(--ink3);
+}
+.qt .sheet a {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-height: 48px;
+  padding: 6px 14px;
+  border-radius: 8px;
+  color: var(--ink2);
+  font-weight: 500;
+}
+.qt .sheet a.sub {
+  font-weight: 400;
+}
+.qt .sheet a.sub.core {
+  font-weight: 600;
+}
+.qt .sheet .tgap {
+  height: 8px;
+}
+.qt .sheet a[aria-current] {
+  background: var(--tip-hover);
+  color: var(--ink);
+}
+.qt .sheet a .ico {
+  color: var(--ink3);
+}
+/* a phone's bar: the topic you are on; it opens the list as a sheet */
+.qt .tbar {
+  display: none;
+}
+
+/* ---- narrower windows: the console's widths ---- */
+/* the top bar holds what fits: measured, it needs 1,458 px with everything in it */
+@media (max-width: 1519.98px) {
+  .qt .chip .k {
+    display: none;
+  }
+}
+@media (max-width: 1459.98px) {
+  .qt .stat.w1460 {
+    display: none;
+  }
+}
+@media (max-width: 1279.98px) {
+  .qt .tb-r .w.opt {
+    display: none;
+  }
+  .qt {
+    --list: 300px;
+  }
+  .qt .nums a {
+    grid-template-columns: 100px 1fr 14px;
+  }
+  .qt .nums .d {
+    grid-column: 2;
+  }
+  .qt .nums .ico {
+    grid-row: 1;
+    grid-column: 3;
+  }
+}
+@media (max-width: 1099.98px) {
+  .qt .row.two-one {
+    grid-template-columns: 1fr;
+  }
+  .qt .hero h1 {
+    font-size: 54px;
+  }
+  .qt .grid2 {
+    grid-template-columns: 1fr;
+  }
+}
+@media (max-width: 959.98px) {
+  .qt {
+    --list: 260px;
+  }
+}
+@media (max-width: 899.98px) {
+  .qt .stat.w900 {
+    display: none;
+  }
+}
+@media (max-width: 799.98px) {
+  .qt .stats {
+    display: none;
+  }
+  .qt .tb {
+    grid-template-columns: 1fr auto;
+  }
+}
+
+/* ---- a phone: a bar on top, the main parts at the bottom; a part's list opens as a sheet ---- */
+.qt .pb {
+  display: none;
+}
+@media (max-width: 719.98px) {
+  .qt {
+    --tb: 52px;
+    --pad: 16px;
+  }
+  .qt .tb-home svg {
+    width: 104px;
+  }
+  .qt .tb-r .w,
+  .qt .tb-r .sep,
+  .qt .tb-r .chip,
+  .qt .rail {
+    display: none;
+  }
+  .qt .page {
+    margin: 0;
+    padding-bottom: calc(64px + env(safe-area-inset-bottom));
+  }
+  .qt .split {
+    display: block;
+    min-height: 0;
+  }
+  .qt .topics {
+    display: none;
+  }
+  .qt .detail {
+    padding: 18px var(--pad) 24px;
+  }
+  .qt .tbar {
+    display: flex;
+    position: sticky;
+    top: var(--tb);
+    z-index: 4;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    height: 44px;
+    padding: 0 var(--pad);
+    border: 0;
+    background: var(--frame);
+    color: var(--ink);
+    font-weight: 500;
+    cursor: pointer;
+    text-align: left;
+  }
+  .qt .tbar .of {
+    margin-left: auto;
+    font-size: 13px;
+    font-weight: 400;
+    color: var(--ink3);
+  }
+  .qt .tbar svg.ico {
+    width: 16px;
+    height: 16px;
+    color: var(--ink3);
+  }
+  .qt .tbar .tname {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .qt .tbar .tname span {
+    color: var(--ink3);
+    font-weight: 400;
+  }
+  .qt .hero {
+    padding: 30px 20px;
+  }
+  .qt .hero h1 {
+    font-size: 42px;
+    letter-spacing: -0.035em;
+  }
+  .qt .lead {
+    font-size: 17px;
+  }
+  .qt .btns {
+    flex-direction: column;
+    gap: 10px;
+  }
+  .qt .next {
+    align-items: center;
+  }
+  .qt .next a.back {
+    flex: none;
+    padding: 8px;
+  }
+  .qt .next a.back .lbl {
+    display: none;
+  }
+  .qt .next a.fwd {
+    flex: 1;
+    justify-content: flex-end;
+    text-align: right;
+  }
+  .qt .nums a {
+    grid-template-columns: 92px 1fr 14px;
+    gap: 12px;
+  }
+  .qt .sets {
+    grid-template-columns: 1fr;
+    gap: 2px 0;
+  }
+  .qt .sets dd {
+    margin-bottom: 8px;
+  }
+  .qt .topic > h1 {
+    font-size: 19px;
+  }
+  .qt .steps li {
+    grid-template-columns: 22px 1fr;
+  }
+  .qt .steps li a {
+    grid-column: 2;
+  }
+  .qt .pb {
+    display: grid;
+    grid-template-columns: repeat(5, 1fr);
+    position: fixed;
+    z-index: 20;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: calc(64px + env(safe-area-inset-bottom));
+    padding-bottom: env(safe-area-inset-bottom);
+    background: var(--frame);
+  }
+  .qt .pb .tile {
+    height: 64px;
+    border-radius: 0;
+    background: none;
+    border: 0;
+    cursor: pointer;
+  }
+  .qt .pb .tile[aria-current]::before {
+    left: 30%;
+    right: 30%;
+    top: 0;
+    bottom: auto;
+    width: auto;
+    height: 2px;
+    border-radius: 0 0 2px 2px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .qt .toast {
+    transition: none;
+  }
+}

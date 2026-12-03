@@ -675,3 +675,27 @@
 /start/when-not-to-use                         /introduction/when-not-to-use/               301
 /start/when-not-to-use/                        /introduction/when-not-to-use/               301
 /start/when-not-to-use/index.md                /introduction/when-not-to-use/index.md       301
+
+# The tour (2026-12): the homepage is its Overview, and every topic is a page,
+# /tour/<part>/<topic>/. A part's own address opens its first topic. 302, not
+# 301: a part's first topic follows the map (src/lib/tour.ts) and may change.
+/tour                                          /                                            302
+/tour/                                         /                                            302
+/tour/queues                                   /tour/queues/push/                           302
+/tour/queues/                                  /tour/queues/push/                           302
+/tour/consume                                  /tour/consume/pop/                           302
+/tour/consume/                                 /tour/consume/pop/                           302
+/tour/streams                                  /tour/streams/stream/                        302
+/tour/streams/                                 /tour/streams/stream/                        302
+/tour/state                                    /tour/state/kv/                              302
+/tour/state/                                   /tour/state/kv/                              302
+/tour/commit                                   /tour/commit/transaction/                    302
+/tour/commit/                                  /tour/commit/transaction/                    302
+/tour/patterns                                 /tour/patterns/work/                         302
+/tour/patterns/                                /tour/patterns/work/                         302
+/tour/connectors                               /tour/connectors/connectors/                 302
+/tour/connectors/                              /tour/connectors/connectors/                 302
+/tour/cluster                                  /tour/cluster/raft/                          302
+/tour/cluster/                                 /tour/cluster/raft/                          302
+/tour/start                                    /tour/start/run/                             302
+/tour/start/                                   /tour/start/run/                             302

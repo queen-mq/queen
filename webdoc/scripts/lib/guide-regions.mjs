@@ -10,8 +10,8 @@
  * Rust put their imports at the top and the rest in `main`) is its regions
  * joined by a blank line.
  *
- * The homepage (`src/lib/home-guide.ts`) and the README check
- * (`scripts/check-readme.mjs`) both read the programs through this module, so
+ * The docs pages and the tour (`src/lib/book-code.ts`) and the README check
+ * (`scripts/check-readme.mjs`) all read the programs through this module, so
  * they cannot disagree about what a step's code is.
  */
 
