@@ -6,29 +6,42 @@
 // what the cluster holds; under them, its traffic, what waits and how long a
 // message waits to be read.
 import { computed, ref } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import PageHead from '@/frame/PageHead.vue'
 import { useFrame } from '@/frame/useFrame'
 import { isStacked } from '@/frame/useLayout'
 import QBoard from '@/ui/QBoard.vue'
+import QChartsPanel from '@/ui/QChartsPanel.vue'
 import QIcon from '@/ui/QIcon.vue'
 import QMid from '@/ui/QMid.vue'
 import QNumbers from '@/ui/QNumbers.vue'
 import QRing from '@/ui/QRing.vue'
+import QSeg from '@/ui/QSeg.vue'
 import QSkel from '@/ui/QSkel.vue'
 import QSkelRows from '@/ui/QSkelRows.vue'
 import QSpark from '@/ui/QSpark.vue'
 import QState from '@/ui/QState.vue'
 import TrafficCharts from '@/pages/TrafficCharts.vue'
 import { vFit } from '@/ui/fit'
-import { whole } from '@/ui/numbers'
+import { plural, wait, whole } from '@/ui/numbers'
+import { plainValue } from '@/ui/chartMath'
+import { closeField, useOpen } from '@/ui/useOpen'
 import { rate } from '@/console/words'
+import { WHOLE_CHARTS } from '@/console/overviewSections'
 import { useWindow } from '@/console/useWindow'
 import { useOverview } from '@/console/useOverview'
 import { useInside } from '@/console/useInside'
 
 const { win, range } = useWindow()
 const frame = useFrame()
-const ov = useOverview(win, frame)
+// Traffic or Delay on the whole screen (?charts=traffic|delay): opening it is
+// a step Back undoes; closing it keeps what was picked inside (useOpen).
+const route = useRoute()
+const router = useRouter()
+const fullOpen = useOpen('charts', () => [])
+const fullChart = computed(() => (WHOLE_CHARTS.includes(fullOpen.key.value) ? fullOpen.key.value : null))
+const closeFull = () => closeField(route, router, 'charts')
+const ov = useOverview(win, frame, { full: fullChart })
 const inside = useInside()
 
 const holds = computed(() => {
@@ -41,6 +54,45 @@ const out = ref({})          // rows that did not fit, by kind (ui/fit.js)
 const MANY = 6               // rows of each kind when the page scrolls
 const catching = computed(() => (isStacked.value ? ov.catching.value.slice(0, MANY) : ov.catching.value.slice(0, 20)))
 const busy = computed(() => (isStacked.value ? ov.busy.value.slice(0, MANY) : ov.busy.value.slice(0, 20)))
+// ---- Traffic or Delay, on the whole screen: a section for each namespace ----
+const FULL_CHOICES = [{ value: 'traffic', label: 'Traffic' }, { value: 'delay', label: 'Delay' }]
+const full = computed(() => {
+  const chart = fullChart.value
+  const e = ov.fullCharts.value
+  if (!chart || !e) return { sections: null }
+  if (e.error) return { sections: [], error: e.error }
+  const traffic = chart === 'traffic'
+  const nsName = (k) => (k ? { text: k, mono: true } : { text: 'No namespace', mono: false })
+  const during = win.value.custom ? 'in that time' : `in the ${win.value.long.replace(', live', '')}`
+  const none = traffic ? 'Nothing came in or was acked' : 'Nothing was read'
+  const nothingIn = (names, one, many) => (names.length <= 4 ? `${none} in ${names.join(', ')}.` : `${none} in ${whole(names.length)} more ${names.length === 1 ? one : many}.`)
+  const what = traffic ? 'messages in and acked a second' : 'average time from push to read'
+  return {
+    sections: e.sections.map((s) => {
+      const n = nsName(s.key)
+      return {
+        key: s.key, name: n.text, mono: n.mono, to: { path: '/workload', query: { wkey: s.key } }, note: plural(s.queues, 'queue'),
+        figures: traffic
+          ? [{ value: rate(s.in), words: 'a second in, on average' }, { value: rate(s.acked), words: 'acked', s2: true }]
+          : [{ value: wait(s.delay), words: 'from push to read, on average' }],
+        series: s.series, label: `${n.text}: ${what}, ${win.value.long}`,
+        charts: s.charts.map((c) => ({
+          key: c.key, name: c.key, mono: true, to: `/queues/${encodeURIComponent(c.key)}`, series: c.series, label: `${c.key}: ${what}, ${win.value.long}`,
+          // the number alone: its section says what it counts
+          figure: traffic
+            ? { value: rate(c.in), title: `${rate(c.in)} a second in, ${rate(c.acked)} acked, on average` }
+            : { value: wait(c.delay), title: `${wait(c.delay)} from push to read, on average` },
+        })),
+        after: s.quiet.length ? nothingIn(s.quiet, 'queue', 'queues') : '',
+      }
+    }),
+    after: e.idle.length && e.sections.length ? nothingIn(e.idle.map((k) => nsName(k).text), 'namespace', 'namespaces') : '',
+    none: `${none} ${during}.`,
+    format: traffic ? rate : wait,
+    axis: traffic ? plainValue : (v) => (v ? wait(v) : '0'),
+  }
+})
+
 const facts = computed(() => [
   { value: ov.ready.value ? whole(ov.total.value) : null, label: ov.total.value === 1 ? 'queue' : 'queues', to: '/queues' },
   { value: ov.partitions.value != null ? whole(ov.partitions.value) : null, label: ov.partitions.value === 1 ? 'partition' : 'partitions', to: '/queues' },
@@ -139,9 +191,18 @@ const whyOf = (n) => (n.state === 'Failing' && n.queue ? n.more.slice(1) : n.mor
 
     <TrafficCharts
       :charts="ov.charts.value" :win="win" :loading="ov.chartsLoading.value" :error="ov.chartsError.value"
-      :waiting="ov.pendingNow.value" :queues="ov.waitingQueues.value" traffic-to="/workload" @zoom="range" @retry="ov.refresh"
+      :waiting="ov.pendingNow.value" :queues="ov.waitingQueues.value" traffic-to="/workload" full @zoom="range" @retry="ov.refresh"
+      @full="(c) => fullOpen.show(c)"
     />
   </QBoard>
+
+  <QChartsPanel
+    :open="!!fullChart" title="Every namespace, and its queues" :sub="win.long" :sections="full.sections" :after="full.after" :none="full.none"
+    :error="full.error || ''" :retry="ov.refresh" :from="win.from" :to="win.to" :live="win.live" :format="full.format || rate" :axis="full.axis || plainValue"
+    @close="closeFull"
+  >
+    <template #head><QSeg :model-value="fullChart" :options="FULL_CHOICES" label="Which chart" @update:model-value="(c) => fullOpen.show(c)" /></template>
+  </QChartsPanel>
 </template>
 
 <style scoped>

@@ -47,6 +47,15 @@ provide('board', board)
   .board.cell { --list: 284px; grid-template-rows: var(--list) repeat(2, minmax(0, 1fr)); }
   .board.charts > .card, .board.cell > .card { min-height: 0; }
   .board.charts > :is(.b-main, .b-side), .board.cell > :is(.b-main, .b-side) { overflow: hidden; }
+  /* The numbers beside the main card are as tall as it: in a short window
+     their rows give up some of their room (30 px, down to 24) before the last
+     one is cut; room left over goes between the groups, as before. The groups
+     give their padding to the card and to the gaps, so no row ever stands on
+     another (12-03: with Queues, 12 rows asked 467 px of a 440 px card). */
+  .board.charts > .b-side .kv { min-height: 0; justify-content: flex-start; padding-top: 10px; padding-bottom: 20px; }
+  .board.charts > .b-side .kv .grp { display: contents; }
+  .board.charts > .b-side .kv .grp + .grp::before { content: ''; flex: 1 0 12px; }
+  .board.charts > .b-side .kv .tr { flex: 0 1 calc(1lh + 10px); min-height: calc(1lh + 4px); padding-block: 0; align-content: center; }
 
   .board.list { height: calc(100dvh - var(--top)); min-height: 560px; grid-template-rows: minmax(0, 1fr); }
   .board.list > .card { min-height: 0; overflow: hidden; }

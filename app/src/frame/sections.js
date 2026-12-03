@@ -1,14 +1,15 @@
-// The console's pages, as the sidebar, the phone's bar and the keys list them.
+// The console's pages, as the sidebar, the phone's menu and the keys list them,
+// in her order (12-03). The phone's bar has its own four (FramePhone.vue).
 import { PATHS } from './useFrame'
 
 export const SECTIONS = [
   { id: 'overview', label: 'Overview', key: 'O', to: PATHS.overview },
   { id: 'queues', label: 'Queues', key: 'Q', to: PATHS.queues },
   { id: 'streams', label: 'Streams', key: 'S', to: PATHS.streams },
+  { id: 'state', label: 'State', key: 'K', to: PATHS.state },
+  { id: 'entities', label: 'Entities', key: 'E', to: PATHS.entities },
   { id: 'connectors', label: 'Connectors', key: 'N', to: PATHS.connectors },
   { id: 'workload', label: 'Workload', key: 'W', to: PATHS.workload },
-  { id: 'entities', label: 'Entities', key: 'E', to: PATHS.entities },
-  { id: 'state', label: 'State', key: 'K', to: PATHS.state },
   // The nodes serve every tenant: only an operator may open them.
   { id: 'cluster', label: 'Cluster', key: 'C', to: PATHS.cluster, operator: true },
   { id: 'settings', label: 'Settings', key: null, to: PATHS.settings },

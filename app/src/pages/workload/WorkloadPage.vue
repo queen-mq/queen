@@ -11,13 +11,15 @@
 // task, queue) ?wkey= (the namespace or task the page is narrowed to) ?wq=
 // (the queue that is open) ?wm= (the measure) ?wt= (the tab) ?wvs= (what it is
 // compared with) ?wdeep=1 (in depth). New: ?wrow= (the namespace or task that
-// is open), ?wview= (what is open in depth).
+// is open), ?wview= (what is open in depth), ?wcharts=1 (every chart, on the
+// whole screen: a section for each namespace or task, with its queues).
 import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { partialText } from '@/composables/usePartial'
 import { clock, stamp, useWindow } from '@/console/useWindow'
 import { FALLBACK_TITLE, useWorkloadPage } from '@/console/useWorkloadPage'
-import { COMPARE, MEASURES, TABS, emptyName, measureOf, parts, readCall, rootName, scopeOf } from '@/console/workload/workloadViews'
+import { COMPARE, MEASURES, TABS, emptyName, measureOf, parts, readCall, rootName, rowName, scopeOf } from '@/console/workload/workloadViews'
+import { describeApiError } from '@/api/errors'
 import { MEASURE_WORDS, change, comparedWords } from '@/console/workload/workloadTrend'
 import { rate, span as spanOf } from '@/console/words'
 import PageHead from '@/frame/PageHead.vue'
@@ -25,6 +27,7 @@ import { isPhone, isStacked } from '@/frame/useLayout'
 import QApi from '@/ui/QApi.vue'
 import QBoard from '@/ui/QBoard.vue'
 import QChart from '@/ui/QChart.vue'
+import QChartsPanel from '@/ui/QChartsPanel.vue'
 import QIcon from '@/ui/QIcon.vue'
 import QMid from '@/ui/QMid.vue'
 import QNumbers from '@/ui/QNumbers.vue'
@@ -36,7 +39,7 @@ import QState from '@/ui/QState.vue'
 import QTabs from '@/ui/QTabs.vue'
 import { plainValue } from '@/ui/chartMath'
 import { bytes, plural, whole } from '@/ui/numbers'
-import { useOpen } from '@/ui/useOpen'
+import { closeField, useOpen } from '@/ui/useOpen'
 import ActivityMap from './ActivityMap.vue'
 import DeepTab from './DeepTab.vue'
 import LookList from './LookList.vue'
@@ -71,8 +74,14 @@ const byOf = (listBy) => (listBy === 'task' ? 'task' : undefined)
 const narrow = (key) => at({ wby: byOf(scope.value.listBy), wlist: undefined, wkey: key, wt: isTable.value ? arg('wt') ?? undefined : undefined, wdeep: undefined, wview: undefined })
 const whole_ = computed(() => at({ wkey: undefined }))
 
+// Every chart on the whole screen: opening it is a step Back undoes (useOpen).
+// Closing it goes back only to this very page: a measure picked inside stays.
+const everyOpen = useOpen('wcharts', () => [])
+const showEvery = computed(() => everyOpen.key.value !== null)
+const closeEvery = () => closeField(route, router, 'wcharts')
+
 const w = useWorkloadPage({
-  win, scope, measure, compare,
+  win, scope, measure, compare, every: showEvery,
   deep: computed(() => tab.value === 'deep'),
   picked: computed(() => (opened.value?.startsWith('q:') ? opened.value.slice(2) : '')),
   group: computed(() => (opened.value?.startsWith('g:') ? opened.value.slice(2) : null)),
@@ -229,6 +238,42 @@ const charts = computed(() => {
 })
 const rootOr = computed(() => (here.value === null ? rootName(scope.value.by) : title.value))
 const during = computed(() => w.words.value.inThe)
+
+// ---- every chart, on the whole screen ----
+const everyTitle = computed(() => (here.value === null ? `Every ${scope.value.listBy}, and its queues` : `Every queue in ${title.value}`))
+// A name in it opens its place on this page, and leaves the charts.
+const leave = (r) => { const q = { ...r.query }; delete q.wcharts; return { ...r, query: q } }
+const queueAt = (key, q) => { const r = leave(narrow(key)); return { ...r, query: { ...r.query, wq: q } } }
+const every = computed(() => {
+  const e = w.everyCharts.value
+  if (!e) return { sections: null }
+  if (e.error) return { sections: [], error: describeApiError(e.error) }
+  const m = w.measureNow.value
+  const said = MEASURE_WORDS[m]
+  const listBy = scope.value.listBy
+  const label = measureOf(m).rate ? 'a second' : 'parked'
+  const figure = (now) => ({ value: rate(now), words: said.after })
+  const line = (points) => [{ id: 'now', label, points }]
+  const named = (key) => rowName({ level: listBy, key }, listBy)
+  const nothingIn = (names, one, many) => (names.length <= 4 ? `${said.none} in ${names.join(', ')}.` : `${said.none} in ${whole(names.length)} more ${names.length === 1 ? one : many}.`)
+  return {
+    sections: e.sections.map((s) => {
+      const n = named(s.key)
+      return {
+        key: s.key, name: n.text, mono: n.mono, to: here.value === null ? leave(narrow(s.key)) : null,
+        note: plural(s.queues, 'queue'), figures: [figure(s.now)], series: line(s.points), label: `${n.text}: ${said.after}, ${win.value.long}`,
+        charts: s.charts.map((c) => ({
+          key: c.key, name: c.key, mono: true, to: queueAt(s.key, c.key),
+          // the number alone: its section says what it counts
+          figure: { value: rate(c.now), title: `${rate(c.now)} ${said.after}` }, series: line(c.points), label: `${c.key}: ${said.after}, ${win.value.long}`,
+        })),
+        after: s.quiet.length ? nothingIn(s.quiet, 'queue', 'queues') : '',
+      }
+    }),
+    after: e.idle.length && e.sections.length ? nothingIn(e.idle.map((k) => named(k).text), listBy, `${listBy}s`) : '',
+    none: `${said.none} ${during.value}.`,
+  }
+})
 </script>
 
 <template>
@@ -292,6 +337,10 @@ const during = computed(() => w.words.value.inThe)
           <span v-else-if="c.words">{{ c.title }}</span><QMid v-else class="mono wo-cm" :text="c.title" />
         </h2>
         <span v-if="c.change" class="count">{{ c.change.text === '–' ? '' : c.change.text }}</span>
+        <template v-if="i === 0 && !failed">
+          <span class="grow" />
+          <button class="iconbtn wo-every" type="button" :title="`${everyTitle}, on the whole screen`" :aria-label="`${everyTitle}, on the whole screen`" @click="everyOpen.show('1')"><QIcon name="wide" /></button>
+        </template>
       </div>
       <QState v-if="failed" title="The history could not be read" failed />
       <div v-else class="card-b" :class="{ dim: w.stale.value }">
@@ -311,12 +360,23 @@ const during = computed(() => w.words.value.inThe)
 
     <WorkDetail v-if="row" :w="w" :row="row" :win="win" :narrow="narrow" @close="open.close()" @zoom="range" />
   </QBoard>
+
+  <QChartsPanel
+    :open="showEvery" :title="everyTitle" :sub="win.long" :sections="every.sections" :after="every.after" :none="every.none"
+    :error="every.error || ''" :retry="w.refresh" :from="win.from" :to="win.to" :live="win.live" :format="rate" :axis="plainValue"
+    @close="closeEvery"
+  >
+    <template #head>
+      <QPick :model-value="w.measureNow.value" :options="measures" prefix="Measure" label="What the charts draw" @update:model-value="(m) => put({ wm: m === 'push' ? undefined : m })" />
+    </template>
+  </QChartsPanel>
 </template>
 
 <style>
 .wo-ct { display: flex; }
 .wo-ct .tlink { max-width: calc(100% + 16px); min-width: 0; }
 .wo-cm { font-size: var(--t-body); }
+.wo-every { margin: -6px -6px -6px 0; }
 @container cols (max-width: 800px) {
   /* the choices without the words before them */
   .wo-bar .pick .k { display: none; }

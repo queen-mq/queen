@@ -2,7 +2,8 @@
 // header said until the one-column frame (which shows no header facts).
 // Pure: test/overview-rows.test.js.
 
-import { short, whole } from '../ui/numbers.js'
+import { whole } from '../ui/numbers.js'
+import { compact } from './workload/workloadViews.js'
 
 /**
  * The partitions: how many the queues have now (GET /api/v1/resources/overview,
@@ -11,9 +12,9 @@ import { short, whole } from '../ui/numbers.js'
  * `settled`. `made` / `gone` null or 0: nothing to say beside it.
  */
 export function partitionsRow({ total = null, made = null, gone = null, settled = false, windowLong = '' } = {}) {
-  // The note column holds one short fact: the new ones, else the removed ones;
-  // both are in the tooltip ("343 new, 481 removed" did not fit, 12-02).
-  const note = made ? `${short(made)} new` : gone ? `${short(gone)} removed` : ''
+  // The note column holds both, short: "+343/−481", "+1.2k/−12k" ("343 new,
+  // 481 removed" did not fit, 12-02); the tooltip says them in words.
+  const note = made || gone ? `+${compact(made || 0)}/−${compact(gone || 0)}` : ''
   const churn = made || gone ? ` ${whole(made || 0)} new and ${whole(gone || 0)} removed, ${windowLong}.` : ''
   return {
     label: 'Partitions',

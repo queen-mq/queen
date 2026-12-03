@@ -24,8 +24,9 @@ const props = defineProps({
   queues: { type: Number, default: null },      // in how many queues; null on a queue's own page
   trafficTo: { type: [String, Object], default: null },
   fails: { type: Boolean, default: false },     // also the acks that failed, when some did
+  full: { type: Boolean, default: false },      // Traffic and Delay open on the whole screen: emits `full`
 })
-const emit = defineEmits(['zoom', 'retry'])
+const emit = defineEmits(['zoom', 'retry', 'full'])
 
 const during = computed(() => (props.win.custom ? 'in that time' : `in the ${props.win.long.replace(', live', '')}`))
 const failing = computed(() => props.fails && !!props.charts.failed)
@@ -52,7 +53,9 @@ const zoom = (a, b) => emit('zoom', a, b)
         <RouterLink v-if="trafficTo" class="tlink" :to="trafficTo" title="Traffic by namespace, in Workload">Traffic<QIcon name="right" sm /></RouterLink>
         <template v-else>Traffic</template>
       </h2>
-      <template v-if="charts.missing.length"><span class="grow" /><span class="meta ell" :title="partialText(charts.missing)"><QRing class="mark" />{{ withoutText(charts.missing) }}</span></template>
+      <span v-if="charts.missing.length || full" class="grow" />
+      <span v-if="charts.missing.length" class="meta ell" :title="partialText(charts.missing)"><QRing class="mark" />{{ withoutText(charts.missing) }}</span>
+      <button v-if="full" class="iconbtn tc-whole" type="button" title="Every namespace’s traffic, and every queue’s, on the whole screen" aria-label="Every namespace’s traffic, and every queue’s, on the whole screen" @click="emit('full', 'traffic')"><QIcon name="wide" /></button>
     </div>
     <QState v-if="error" title="The history could not be read" failed :retry="() => emit('retry')">{{ error }}</QState>
     <div v-else class="card-b">
@@ -91,6 +94,10 @@ const zoom = (a, b) => emit('zoom', a, b)
     <div class="card-h">
       <QIcon name="clock" /><h2 id="c-delay" class="t-title">Delay</h2>
       <span v-if="!loading && charts.delay.length" class="meta">{{ unit.long }}</span>
+      <template v-if="full">
+        <span class="grow" />
+        <button class="iconbtn tc-whole" type="button" title="Every namespace’s delay, and every queue’s, on the whole screen" aria-label="Every namespace’s delay, and every queue’s, on the whole screen" @click="emit('full', 'delay')"><QIcon name="wide" /></button>
+      </template>
     </div>
     <QState v-if="error" title="The history could not be read" failed />
     <div v-else class="card-b">
@@ -106,3 +113,7 @@ const zoom = (a, b) => emit('zoom', a, b)
     </div>
   </section>
 </template>
+
+<style>
+.tc-whole { margin: -6px -6px -6px 0; }
+</style>

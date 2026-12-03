@@ -20,6 +20,7 @@ import { resources, system, queues as queuesApi, kv } from '@/api'
 import { describeApiError } from '@/api/errors'
 import { acksFact, cellFact, everyAckFact, failingRun, feedFact, lagFact, readerFact, spreadOver } from './alertFact.js'
 import { trafficCharts } from './trafficCharts.js'
+import { overviewSections } from './overviewSections.js'
 import { partitionsRow } from './overviewRows.js'
 import { perSecond, rate, span } from './words.js'
 import { useAutoRefresh } from '@/composables/useRefresh'
@@ -50,7 +51,13 @@ const capital = (s) => (s ? s[0].toUpperCase() + s.slice(1) : s)
 const queuePage = (name, query) => (query ? { path: `/queues/${enc(name)}`, query } : `/queues/${enc(name)}`)
 const deadPage = (name) => ({ path: '/queues', query: { view: 'dlq', ...(name ? { queue: name } : {}) } })
 
-export function useOverview(win, frame) {
+/**
+ * @param {import('vue').ComputedRef} win  useWindow().win
+ * @param {object} frame                   useFrame()
+ * @param {object} [o]
+ * @param {import('vue').ComputedRef<string|null>} [o.full]  the chart open on the whole screen: traffic | delay
+ */
+export function useOverview(win, frame, { full = null } = {}) {
   const qs = useQueuesStore()
   const gs = useGroupsStore()
   const os = useQueueOpsStore()
@@ -339,6 +346,21 @@ export function useOverview(win, frame) {
   const charts = computed(() => trafficCharts(opsKey.value === winKey() ? ops.value : null, win.value, { pendingNow: pendingNow.value }))
   const chartsLoading = computed(() => opsKey.value !== winKey() && !opsError.value)
   const chartsError = computed(() => (opsKey.value !== winKey() && opsError.value ? describeApiError(opsError.value) : ''))
+  // Traffic or Delay on the whole screen: a section for each namespace, with
+  // its queues, from the same read; the order is kept while the window and
+  // the chart stay.
+  let fullOrder = null
+  const fullCharts = computed(() => {
+    const chart = full?.value
+    if (!chart) return null
+    if (opsKey.value !== winKey()) return chartsError.value ? { error: chartsError.value } : null
+    const ns = new Map(queueRows.value.map((q) => [q.name, q.namespace || '']))
+    const out = overviewSections(ops.value, win.value, {
+      queues: [...ns.keys()], groupOf: (q) => ns.get(q) ?? '', chart, kept: fullOrder, sig: `${opsKey.value}|${chart}`,
+    })
+    if (out) fullOrder = out.order
+    return out
+  })
 
   // ---- what the cluster holds: a label, a value, a note ----
   // A value that is null is still being read. A row that is not for this
@@ -363,7 +385,10 @@ export function useOverview(win, frame) {
     const num = (v, f = whole) => (v == null ? unread : f(v))
     // Each block opens with the number a reader looks for first: the partitions,
     // the messages stored, the KV keys.
-    const first = [partitionsRow({ total: o?.partitions ?? null, made, gone, settled: over.value, windowLong: win.value.long })]
+    const first = [
+      partitionsRow({ total: o?.partitions ?? null, made, gone, settled: over.value, windowLong: win.value.long }),
+      { label: 'Queues', value: got ? whole(qrows.length) : unread, note: '', to: '/queues' },
+    ]
     if (frame.canOperate.value && (!st || work?.connections != null)) {
       first.push({
         label: 'Connections', value: work ? whole(work.connections) : frame.cell.value.error ? '–' : null,
@@ -412,7 +437,7 @@ export function useOverview(win, frame) {
     needs, moreNeeds, explain, catching, busy,
     total: computed(() => queueRows.value.length),
     partitions: computed(() => overview.value?.partitions ?? null),
-    charts, chartsLoading, chartsError, pendingNow, waitingQueues,
+    charts, chartsLoading, chartsError, pendingNow, waitingQueues, fullCharts,
     holds,
     wait,
   }

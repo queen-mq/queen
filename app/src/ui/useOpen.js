@@ -57,6 +57,20 @@ function inHistory(name, route, router) {
   }
 }
 
+/**
+ * Leave `field` out of the address, for a view that opened as a step (useOpen
+ * `show`): back, when the step before is this very page without it, so Back
+ * does not open it again; else in place, so what was picked while it was open
+ * (a measure, say) stays.
+ */
+export function closeField(route, router, field) {
+  const query = { ...route.query }
+  delete query[field]
+  const to = { path: route.path, query }
+  if (window.history.state?.back === router.resolve(to).fullPath) router.back()
+  else router.replace(to)
+}
+
 export function useOpen(spec, keys) {
   const route = useRoute()
   const router = useRouter()

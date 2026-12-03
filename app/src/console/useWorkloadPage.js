@@ -5,7 +5,9 @@
 //   GET /api/v1/analytics/workload   the window at the scope's level (a pick is
 //                                    groupBy=queue with it as a filter), and the
 //                                    window compared with, at most every 5 min;
-//                                    with a group's detail open, its queues
+//                                    with a group's detail open, its queues;
+//                                    with the charts on the whole screen open,
+//                                    every queue (groupBy=queue)
 //   stores: resources/queues, consumer-groups and the alert lines
 // When someone asks (the deeper layer), never on the ticker:
 //   the same read over 7 days by namespace (or task) and 24 hours by queue,
@@ -33,6 +35,7 @@ import { change, chartsOf, comparable, comparedWords, countGroups, linePoints, m
 import {
   baselineModel, bytesModel, costModel, deadModel, deeperNotes, livenessModel, livenessSum, retentionModel, weekModel,
 } from './workload/workloadDeeper'
+import { chartSections } from './workload/chartSections'
 
 // The first call is also the probe: nothing negotiates a version, and a
 // missing route is a fact about the broker, remembered per cluster.
@@ -56,8 +59,9 @@ export const FALLBACK_TITLE = 'This broker has no /api/v1/analytics/workload: th
  * @param {import('vue').ComputedRef} o.deep     the deeper layer was asked for
  * @param {import('vue').ComputedRef} o.picked   the queue whose consumer groups are open ('': none)
  * @param {import('vue').ComputedRef} o.group    the namespace (or task) whose queues are open (null: none)
+ * @param {import('vue').ComputedRef} [o.every] the charts on the whole screen are open
  */
-export function useWorkloadPage({ win, scope, measure, compare, deep, picked, group }) {
+export function useWorkloadPage({ win, scope, measure, compare, deep, picked, group, every = null }) {
   const qs = useQueuesStore()
   const gs = useGroupsStore()
   const ss = useSettingsStore()
@@ -185,6 +189,26 @@ export function useWorkloadPage({ win, scope, measure, compare, deep, picked, gr
     }
   }
 
+  // ---- every queue's minutes, for the charts on the whole screen ------------------------
+  // At a namespace or a task the page's own read has only their sums, so this
+  // one is by queue; narrowed to one, or by queue, the page's read is already it.
+  const everyRead = shallowRef(null) // { sig, data, from, to } | { sig, error }
+  let everySeq = 0
+  const everySig = () => `${scope.value.sig}|${winKey()}`
+  async function readEvery() {
+    if (!every?.value || scope.value.level === 'queue') return
+    const sig = everySig()
+    const w = win.value
+    const my = ++everySeq
+    const epoch = currentEpoch()
+    try {
+      const data = await read({ ...readParams(scope.value, w.iso), groupBy: 'queue' })
+      if (my === everySeq && epoch === currentEpoch()) everyRead.value = { sig, data, from: w.from, to: w.to }
+    } catch (e) {
+      if (my === everySeq && epoch === currentEpoch() && everyRead.value?.sig !== sig) everyRead.value = { sig, error: e }
+    }
+  }
+
   function refreshStores() {
     qs.fetchQueues({ ttlMs: 25_000 }).catch(() => {})
     gs.fetchGroups().catch(() => {})
@@ -195,6 +219,7 @@ export function useWorkloadPage({ win, scope, measure, compare, deep, picked, gr
     readNow()
     readPrev()
     if (group.value !== null) readInside()
+    readEvery()
   }
   useAutoRefresh(refresh)
   refresh()
@@ -202,6 +227,7 @@ export function useWorkloadPage({ win, scope, measure, compare, deep, picked, gr
   watch(winKey, () => { readNow(); readPrev(true); if (deep.value) readRetention() })
   watch(compare, () => readPrev(true))
   watch(insideSig, (sig, old) => { if (sig !== old) readInside() })
+  watch(() => (every?.value ? everySig() : ''), (sig) => { if (sig) readEvery() })
 
   // ---- what the rows are -----------------------------------------------------------------
   const hasGroups = computed(() => Array.isArray(gs.groups.value) && !gs.error.value)
@@ -268,6 +294,41 @@ export function useWorkloadPage({ win, scope, measure, compare, deep, picked, gr
   const against = computed(() => comparedWords(compare.value, win.value))
   const fetchSeen = computed(() => fetchedOf(tenant.value?.window) > 0 || fetchedOf(prevTenant.value?.window) > 0)
   const measureNow = computed(() => (measure.value === 'fetch' && !fetchSeen.value ? 'pop' : measure.value))
+
+  // ---- the charts on the whole screen ----------------------------------------------------
+  // A section for each namespace (or task), from the read by queue; the order
+  // is kept while the scope, the window and the measure stay.
+  let everyOrder = null
+  const everyCharts = computed(() => {
+    if (!every?.value) return null
+    let d
+    if (scope.value.level === 'queue') {
+      if (!payload.value || stale.value) return error.value ? { error: error.value } : null
+      d = { payload: shown.value, recorded: recorded.value, sig: `${shownAt.value.sig}|${shownAt.value.win}` }
+    } else {
+      const r = everyRead.value
+      if (!r || r.sig !== everySig()) return null
+      if (r.error) return { error: r.error }
+      d = { payload: trimHeadBucket(trimOpenBucket(r.data)), recorded: recordedSpan(r.data, r), sig: r.sig }
+    }
+    const m = measureNow.value
+    const by = scope.value.listBy
+    const one = scope.value.key
+    const meta = queueMeta.value
+    const out = chartSections(d.payload?.rows || [], {
+      // Narrowed to one, every queue is in it; else the queue list says where each is.
+      groupOf: one !== null ? () => one : (q) => (by === 'task' ? meta.get(q)?.task : meta.get(q)?.namespace) || '',
+      measure: m,
+      buckets: d.payload?.buckets || [],
+      bucketMinutes: d.payload?.bucketMinutes || 1,
+      from: d.recorded?.whole ?? -Infinity,
+      seconds: d.recorded?.seconds || 60,
+      kept: everyOrder,
+      sig: `${d.sig}|${m}`,
+    })
+    everyOrder = out.order
+    return out
+  })
 
   // ---- what needs you -----------------------------------------------------------------------
   const { settled: known } = useJudged()
@@ -549,6 +610,8 @@ export function useWorkloadPage({ win, scope, measure, compare, deep, picked, gr
     recorded, seconds, settled, against, prevDrawn: computed(() => !!prevShown.value), prevKnown: computed(() => !!prevAll.value),
     // the parts
     rows, order, found, known, sum, prevSum, counts, charts, table, map, fetchSeen, measureNow, answer, trendOf, linesOf,
+    // the charts on the whole screen
+    everyCharts, readEvery,
     words, compareLabel, listed, listFailed, names, queuesWith, insideQueues, groups, pickedRow, bucketMinutes,
     // the deeper layer
     deeper, readDeeper,

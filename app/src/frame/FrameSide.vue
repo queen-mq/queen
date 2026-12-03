@@ -111,23 +111,16 @@ const needs = computed(() => frame.system.value.some((s) => s.tone))
    (--row-on, see .rail), with the icon and name in the brightest ink; no
    yellow, and no bar on the column's edge */
 .rail :deep(.tile[aria-current] .ico) { color: var(--ink); }
-/* trial 12-02, B: the pages in groups, apart by space: Overview; what flows
-   (Queues, Streams, Connectors); what is kept (Entities, State); how it runs
-   (Workload, Cluster); Settings at the bottom of the column */
+/* trial 12-02, B: the pages in groups, apart by space, in the order
+   sections.js lists them (hers, 12-03): Overview; Queues, Streams; State,
+   Entities; Connectors, Workload, Cluster; Settings at the bottom of the column */
 .side.rail .side-pages { flex: 1 1 auto; display: flex; flex-direction: column; margin-left: -8px; padding-left: 10px; }   /* its box reaches the window's edge; the tiles stay centred in the column */
 .rail .side-pages > :deep(.tile) { flex: none; }
-.rail :deep([data-page='overview']) { order: 1; }
-.rail :deep([data-page='queues']) { order: 2; margin-top: 17px; }
-.rail :deep([data-page='streams']) { order: 3; }
-.rail :deep([data-page='connectors']) { order: 4; }
-.rail :deep([data-page='entities']) { order: 5; margin-top: 17px; }
-.rail :deep([data-page='state']) { order: 6; }
-.rail :deep([data-page='workload']) { order: 7; margin-top: 17px; }
-.rail :deep([data-page='cluster']) { order: 8; }
-.rail :deep([data-page='settings']) { order: 9; margin-top: auto; }
+.rail :deep(:is([data-page='queues'], [data-page='state'], [data-page='connectors'])) { margin-top: 17px; }
+.rail :deep([data-page='settings']) { margin-top: auto; }
 /* trial 12-02: a short line where each group starts, centred: as wide as an icon, in the
    column's own line colour, 8 px from the tile above and 8 px from its own (17 px gaps) */
-.rail :deep(:is([data-page='queues'], [data-page='entities'], [data-page='workload'], [data-page='settings'])::after) {
+.rail :deep(:is([data-page='queues'], [data-page='state'], [data-page='connectors'], [data-page='settings'])::after) {
   content: ''; position: absolute; top: -9px; left: 50%; width: 24px; height: 1px; margin-left: -12px; background: var(--rule); pointer-events: none;
 }
 /* the header's first cell: its lines are the cards' (1 px of --rule), so its
