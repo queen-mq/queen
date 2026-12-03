@@ -3,7 +3,7 @@
 Release history for the Queen MQ server and client SDKs. Full release notes live on
 [GitHub Releases](https://github.com/queen-mq/queen/releases).
 
-## Unreleased
+## 2.12.0 - 2026-12-03
 
 **Upgrading from 2.11.x: a rolling restart.** 2.12.0 keeps the data format of 2.11.0 (cluster
 version 8), and nodes of the two releases replicate to each other while the roll runs: nothing
