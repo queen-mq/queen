@@ -2038,7 +2038,7 @@ var error=document.querySelector('[role=alert]');if(error)error.focus();
 /// exists BEFORE the SPA (and, under mandatory auth, before any of its assets
 /// are reachable), so it cannot import the console's stylesheet. It restates
 /// it instead: the console's tokens in its three themes, and its parts (a
-/// field, the primary button, the second button, a failure's red ring), with
+/// field, the primary button, the second button, a failure's yellow ring), with
 /// more room for the standalone sign-in card.
 ///
 /// THE TOKENS ARE A COPY BY NECESSITY, NOT BY CHOICE. The three blocks here
@@ -2064,12 +2064,12 @@ var error=document.querySelector('[role=alert]');if(error)error.focus();
 /// The brand is the word alone, as the console shows it, centred over the card.
 const SIGN_IN_CSS: &str = "\
 :root{--bg:#181818;--side:#1f1f1f;--rule:#363636;--ink:#ebebeb;--ink2:#ababab;--ink3:#919191;\
---line:rgba(255,255,255,.07);--ctl2:#2a2a2a;--hover:rgba(255,255,255,.05);--red:#ef6553;--inner:8px;\
+--line:rgba(255,255,255,.07);--ctl2:#2a2a2a;--hover:rgba(255,255,255,.05);--yellow:#fcc620;--inner:8px;\
 --text:'Inter',ui-sans-serif,system-ui,-apple-system,sans-serif;color-scheme:dark}\
 :root[data-theme='soft']{--bg:#202020;--side:#2b2b2b;--rule:#414141;--ink:#f3f3f3;--ink2:#bdbdbd;--ink3:#a1a1a1;\
---line:rgba(255,255,255,.08);--ctl2:#363636;--hover:rgba(255,255,255,.06);--red:#f26a59;color-scheme:dark}\
+--line:rgba(255,255,255,.08);--ctl2:#363636;--hover:rgba(255,255,255,.06);--yellow:#fcc620;color-scheme:dark}\
 :root[data-theme='light']{--bg:#ffffff;--side:#ececec;--rule:#d4d4d4;--ink:#1c1c1c;--ink2:#4a4a4a;--ink3:#646464;\
---line:rgba(20,20,20,.075);--ctl2:#f1f1f1;--hover:rgba(20,20,20,.045);--red:#c4381f;color-scheme:light}\
+--line:rgba(20,20,20,.075);--ctl2:#f1f1f1;--hover:rgba(20,20,20,.045);--yellow:#b07c00;color-scheme:light}\
 *{box-sizing:border-box}\
 html,body{background:var(--side)}\
 body{margin:0;min-height:100vh;min-height:100dvh;display:flex;align-items:center;justify-content:center;\
@@ -2116,7 +2116,7 @@ font:inherit;font-size:12px;font-weight:500;background:transparent;color:var(--i
 .sep{display:flex;align-items:center;gap:10px;color:var(--ink3);font-size:12px;line-height:1}\
 .sep:before,.sep:after{content:'';flex:1;height:1px;background:var(--line)}\
 .err{display:flex;gap:9px;padding:11px 14px;border-radius:var(--inner);background:var(--ctl2);line-height:1.45}\
-.err:before{content:'';flex:none;width:11px;height:11px;margin-top:4px;border:2.6px solid var(--red);border-radius:50%}\
+.err:before{content:'';flex:none;width:11px;height:11px;margin-top:4px;border:2.6px solid var(--yellow);border-radius:50%}\
 .err:focus{outline:0}\
 .note{margin:0;color:var(--ink2)}\
 .help{margin:20px 0 0;text-align:center;color:var(--ink3);font-size:12px}\
