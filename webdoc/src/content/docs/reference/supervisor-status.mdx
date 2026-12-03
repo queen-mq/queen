@@ -145,6 +145,8 @@ verifiedBy:
 # `keep(queueName, pool)` for the console's namespace (a pool's queue, or the namespace a consumer
 # reads whole), and WorkersTab.vue has its picker; "N of M pools" counts every pool. The Workers
 # view paragraph says so.
+# sourceOfTruth re-read 2026-12-03 (a7384f6a1): the console's one colour is yellow, so what needs
+# you has a yellow ring (styles/base.css .ring). The Workers view paragraph says so.
 ---
 
 The broker dashboard discovers published supervisor status in the `queen-supervisor` KV namespace.
@@ -174,7 +176,7 @@ you, and, when there is any, what drains, stopped or no longer reports. The queu
 picker keeps the pools whose queue is in one namespace, and the consumers that read it whole; it
 is the console's, so it holds on Queues' other tabs, Streams, Connectors and Workload.
 
-A red ring marks what needs you and a grey one what does not, each with its word. The KV read is
+A yellow ring marks what needs you and a grey one what does not, each with its word. The KV read is
 bounded: when more reports are stored than were read, **Read more reports** reads the next page. A
 group's details then say so, and the counts cover the instances read so far. The dashboard cannot
 infer missing replicas after their publications have expired and disappeared.

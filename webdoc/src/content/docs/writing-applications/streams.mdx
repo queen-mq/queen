@@ -120,6 +120,8 @@ verifiedBy:
 # state with a word and a ring (pages/streams/streamWords.js), red when it needs you; the rules
 # (feedStreams.js) also say Part stopped, Starting and, for a queue, Feed stopped. This page: In the
 # console.
+# sourceOfTruth re-read 2026-12-03 (a7384f6a1): the console's one colour is yellow, so a state that
+# needs you has a yellow ring (styles/base.css .ring). The table and the line under it say so.
 ---
 
 A stream reads a queue and writes its results to another. The partition is the key, so each customer gets its own windows. Streams are in the JavaScript, Python, Go and Rust clients; PHP and C++ have none, and a stream reads any queue, whoever pushes to it. Like a new group it starts at the tail: push a few more orders and a result arrives a minute later.
@@ -561,14 +563,14 @@ in KV, in the namespace `queen-feed`, and its lock. It never asks the running pr
 | The State column says | When |
 |---|---|
 | nothing, with the time behind beside it | A runner holds the lock and writes. The time behind is from its last commit, and "–" when it has caught up. |
-| No writes, with a red ring | A runner holds the lock and has written nothing for a minute at least: its reads fail, or a function does not return. A runner that reads writes its position every `positionCommitMillis` (5 s). |
-| Stopped, with a red ring | It stopped on a message that kept failing. Its details name the message, the error and the tries. |
+| No writes, with a yellow ring | A runner holds the lock and has written nothing for a minute at least: its reads fail, or a function does not return. A runner that reads writes its position every `positionCommitMillis` (5 s). |
+| Stopped, with a yellow ring | It stopped on a message that kept failing. Its details name the message, the error and the tries. |
 | Stopped, with a grey ring | Its process stopped it: `stop()` or the abort signal. |
 | Part stopped | Some of its shards were stopped by their process. The others run, or are starting. |
 | Starting | A runner holds the lock and has not written a position yet. After a minute at least, that is No writes. |
-| No runner, with a red ring | Its lock is free and its record does not say it stopped: a crash or a kill. |
+| No runner, with a yellow ring | Its lock is free and its record does not say it stopped: a crash or a kill. |
 
-A red ring means it needs you. A runner of an older client writes no description: the page shows
+A yellow ring means it needs you. A runner of an older client writes no description: the page shows
 its position and its lock only. On the Queues page, a queue a feed stream reads says so instead of
 No reader: Feed stream; Feed stopped when its process stopped it; or Feed down when nothing runs
 it, which needs you while the queue holds messages. The stream reads without a consumer group, so

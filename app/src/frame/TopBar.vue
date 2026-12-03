@@ -59,7 +59,7 @@ const openSearch = inject('openSearch', () => {})
 /* quiet while all is well: a number turns white only when it needs you */
 .tb .stat.needs b, .tb .stats:hover .stat b { color: var(--ink); }
 /* the health score leads, set apart by a short line: grey while fine, white
-   from watch, the red ring and its band's word from act today */
+   from watch, the yellow ring and its band's word from act today */
 .tb .stat.score { padding-right: 16px; border-right: 1px solid var(--rule); }
 .tb .stat.score.watch b { color: var(--ink); }
 .tb .stat .k { font-size: var(--t-sec); line-height: 20px; }
