@@ -207,7 +207,11 @@ the QueenMQ word alone, as the console does; a failed sign-in has a red ring. On
 you and your cluster, and its menu lists your other clusters. Pages are quieter: words have three
 inks, the brightest for what needs you; an alert on the Overview is a name, one fact, why, its last
 hour and its buttons (2.11's), up to five of them; cards and long lists have lines between them; a
-chart has three value lines and an area under its first line. One namespace holds across the pages
+chart has three value lines and an area under its first line. A button on Workload's first chart,
+and on the Overview's Traffic and Delay, opens every chart on the whole screen: each namespace (or
+task) with its total, then each of its queues, each on its own scale (`?wcharts=1`, `?charts=`). The
+Overview's Waiting has none: the history of what waits is kept for the whole tenant, and a queue's
+own takes a read of its own. One namespace holds across the pages
 whose rows belong to queues (Queues' tabs, Streams, Connectors and Workload): picked on one, it is
 the others' too, and the address keeps it (`ns`). For it `GET /api/v1/dlq` takes `namespace=` (empty:
 the queues with none), as `GET /api/v1/dlq/signatures` did. The console reads less: only Cluster reads the nodes' history, and an alert's causes are

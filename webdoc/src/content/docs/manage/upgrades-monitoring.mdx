@@ -195,6 +195,14 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-12-02 (410b617be): workersView.js and WorkersTab.vue narrow the
 # Workers list by the console's namespace (useNamespaceScope), as Queues' other tabs, Streams,
 # Connectors and Workload do. The dashboard paragraph says the namespace is shared.
+# sourceOfTruth re-read 2026-12-03 (the Queues row, the pages' order): useOverview.js's "In this
+# cluster" says Queues under Partitions, and Partitions' note says what the window made and removed
+# as "+40/−39", in k past a thousand (overviewRows.js); useFrame.js lists the pages for the search in
+# the sidebar's order (sections.js: Overview, Queues, Streams, State, Entities, Connectors, Workload,
+# Cluster). No paragraph names those rows or that order. The Overview's Traffic and Delay open on the
+# whole screen (useOverview.js fullCharts, overviewSections.js): a section for each namespace with its
+# queues, from the same queue-ops read; Waiting has none, that read counts what waits for the whole
+# tenant only. No paragraph names the Overview's charts.
 ---
 
 ## Upgrade one node at a time
