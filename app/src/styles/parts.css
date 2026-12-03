@@ -55,13 +55,13 @@ button.in { display: inline; }
 .field input::-webkit-search-cancel-button { display: none; }
 .field input:placeholder-shown { text-overflow: ellipsis; }
 .field:focus-within { box-shadow: inset 0 0 0 2px var(--ink3); }
-.field.bad { box-shadow: inset 0 0 0 1.5px var(--red); }
+.field.bad { box-shadow: inset 0 0 0 1.5px var(--yellow); }
 .area {
   display: block; width: 100%; min-height: 150px; padding: 11px 14px; border: 0; border-radius: var(--inner); outline: 0;
   background: var(--ctl2); color: var(--ink); font: 400 var(--t-sec)/1.6 var(--mono); font-feature-settings: var(--code); resize: vertical;
 }
 .area:focus { box-shadow: inset 0 0 0 2px var(--ink3); }
-.area.bad { box-shadow: inset 0 0 0 1.5px var(--red); }
+.area.bad { box-shadow: inset 0 0 0 1.5px var(--yellow); }
 
 /* a switch between a few choices */
 .seg { display: inline-flex; align-items: center; gap: 2px; height: 34px; padding: 3px; border-radius: var(--inner); background: var(--ctl2); flex: none; max-width: 100%; }
@@ -89,12 +89,13 @@ button.in { display: inline; }
    is too: one line, never two. */
 .card { position: relative; min-width: 0; background: var(--card); box-shadow: 0 0 0 1px var(--rule); display: flex; flex-direction: column; }
 .card-h { flex: none; display: flex; align-items: center; gap: 12px; min-height: 58px; padding: 16px var(--pad) 8px; }
-.card-h > .ico { color: var(--ink3); }
+.card-h > .ico { color: var(--ink2); }
 .card-h .count, .card-h .meta { font-size: var(--t-sec); color: var(--ink3); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .card-h .count { margin-left: -2px; }
 .card-h h2 { min-width: 0; }
-/* a card's title says what it holds; a detail's, what you opened */
-.card-h:not(.detail-h) .t-title { color: var(--ink2); }
+/* a card's title in the first ink, its icon a step quieter: the site's cards
+   (12-03, her ask; a detail's title, what you opened, is the same) */
+.card-h .t-title { color: var(--ink); }
 .card-b { padding: 4px var(--pad) 20px; }
 .card-f {
   flex: none; display: flex; align-items: center; gap: 14px; min-height: 42px; margin-top: auto; padding: 10px var(--pad) 11px;

@@ -187,7 +187,11 @@ export function useOverview(win, frame, { full = null } = {}) {
       if (at === currentEpoch()) extras.value = new Map(extras.value).set(k, { at: Date.now(), data })
     }))
   }
-  const shownIssues = computed(() => allIssues.value.slice(0, MAX_NEEDS))
+  // 12-03, her design: the nodes are the top of the Overview's card (overviewRows.js
+  // overviewTop, from the health score), so its rows are what the queues need.
+  // The answer and the dot still count the nodes.
+  const listIssues = computed(() => allIssues.value.filter((i) => i.kind !== 'cell'))
+  const shownIssues = computed(() => listIssues.value.slice(0, MAX_NEEDS))
   const readLines = (at) => readExtras('wait', shownIssues.value.filter((i) => i.kind === 'queue' && i.issue.reason === 'lag').map((i) => i.issue.name), at)
   // The first rows are known before the page's own reads are back.
   watch(() => shownIssues.value.map((i) => i.key).join(), () => { if (ready.value) readLines(currentEpoch()) })
@@ -293,7 +297,7 @@ export function useOverview(win, frame, { full = null } = {}) {
     if (!ready.value) return
     for (const n of needs.value) if (n.ask) readExtras(n.ask, [n.queue])
   })
-  const moreNeeds = computed(() => Math.max(0, allIssues.value.length - MAX_NEEDS))
+  const moreNeeds = computed(() => Math.max(0, listIssues.value.length - MAX_NEEDS))
 
   // ---- each queue's hour: what arrives and leaves a second, and the line ----
   const flow = computed(() => {
@@ -434,7 +438,7 @@ export function useOverview(win, frame, { full = null } = {}) {
 
   return {
     loading, settled: over, ready, error, answer, refresh,
-    needs, moreNeeds, explain, catching, busy,
+    needs, moreNeeds, needTotal: computed(() => listIssues.value.length), explain, catching, busy,
     total: computed(() => queueRows.value.length),
     partitions: computed(() => overview.value?.partitions ?? null),
     charts, chartsLoading, chartsError, pendingNow, waitingQueues, fullCharts,

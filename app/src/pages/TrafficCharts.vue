@@ -36,7 +36,12 @@ const traffic = computed(() => [
   ...(failing.value ? [{ id: 'failed', label: 'acks failed', points: props.charts.failed, second: true, dashed: true }] : []),
 ])
 const waits = computed(() => [{ id: 'waiting', label: 'waiting', points: props.charts.waiting }])
-const delay = computed(() => [{ id: 'delay', label: 'from push to read', points: props.charts.delay }])
+// 12-03, her pick: the slowest read of each minute, the average under it as
+// the second line (console/trafficCharts.js); with no slowest read, the average alone
+const slow = computed(() => !!props.charts.slowest?.length)
+const delay = computed(() => (slow.value
+  ? [{ id: 'slowest', label: 'the slowest read', points: props.charts.slowest }, { id: 'delay', label: 'on average', points: props.charts.delay, second: true }]
+  : [{ id: 'delay', label: 'from push to read', points: props.charts.delay }]))
 const unit = computed(() => props.charts.delayUnit)
 const inUnit = (v) => wait(v * unit.value.ms)
 // The least its scale reaches: a few messages on their way through are no
@@ -103,11 +108,15 @@ const zoom = (a, b) => emit('zoom', a, b)
     <div v-else class="card-b">
       <div class="figs">
         <template v-if="loading"><QSkel :w="170" /></template>
+        <template v-else-if="charts.delayNow != null && slow && charts.slowestNow != null">
+          <span class="fig" title="How long the oldest message read had waited since its push; a message read again counts from its first push"><i /><b>{{ wait(charts.slowestNow) }}</b> the slowest read</span>
+          <span class="fig s2"><i /><b>{{ wait(charts.delayNow) }}</b> on average</span>
+        </template>
         <span v-else-if="charts.delayNow != null" class="fig"><i /><b>{{ wait(charts.delayNow) }}</b> from push to read, on average</span>
         <span v-else>from push to read</span>
       </div>
       <QChart
-        :series="delay" :from="win.from" :to="win.to" :live="win.live" :loading="loading" :format="inUnit" :axis="plainValue" :label="`Average time from push to read, ${win.long}`"
+        :series="delay" :from="win.from" :to="win.to" :live="win.live" :loading="loading" :format="inUnit" :axis="plainValue" :label="`${slow ? 'The slowest read, and the average' : 'Average'} time from push to read, ${win.long}`"
         :empty="`Nothing was read ${during}`" @zoom="zoom"
       />
     </div>

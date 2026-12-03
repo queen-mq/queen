@@ -7,11 +7,13 @@
 // then the buttons' words (their icons stay), then the way back, which the
 // pages' list has too. After that the name is cut before its end.
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import QIcon from '@/ui/QIcon.vue'
 import QMid from '@/ui/QMid.vue'
 import QRing from '@/ui/QRing.vue'
 import QSkel from '@/ui/QSkel.vue'
 import { isPhone, oneColumn } from './useLayout'
+import { SECTIONS } from './sections'
 import HeadTools from './HeadTools.vue'
 
 const props = defineProps({
@@ -19,19 +21,28 @@ const props = defineProps({
   title: { type: String, required: true },
   name: { type: Boolean, default: false },      // the title is a thing's name
   up: { type: Object, default: null },          // { label, to }: the page it is in
-  // { text, needs, to?, act?, title? }: what the page says first. `needs` is a
-  // red ring. null: not known yet. false: the page has none.
+  // { text, needs, to?, act?, title?, keep? }: what the page says first. `needs`
+  // is a yellow ring. null: not known yet. false: the page has none. On a
+  // computer the bar shows it only with `keep`: what no card on the page says
+  // (12-03, her ask: no words to fill the bar)
   answer: { type: [Object, Boolean], default: false },
   facts: { type: Array, default: () => [] },    // [{ value, label, to?, after? }]; null values are still being read
+  // its tabs change every card of the page, and with its name need the page's
+  // width (a queue's seven, 12-03): the bar is not only over the main card
+  wide: { type: Boolean, default: false },
 })
+const route = useRoute()
 const head = ref(null)
 const dropped = ref(0)
 const short = ref(false)
 const tight = ref(false)
 const answerTag = computed(() => (props.answer?.to ? 'RouterLink' : props.answer?.act ? 'button' : 'span'))
-// trial 12-02: the page bar in three zones (title, tabs; then over the right
-// column the verdict and the page's buttons), with the one-column frame
+// trial 12-02: the page bar of the one-column frame, on a computer
 const split = computed(() => oneColumn && !isPhone.value)
+// 12-03, her ask: there a page has the bar only for its tabs and buttons
+// (sections.js `bar`), or for the name of the thing it is about; the others
+// start their cards under the top bar. A phone keeps it on every page.
+const shown = computed(() => !split.value || props.name || !!SECTIONS.find((s) => s.id === route.meta?.section)?.bar)
 
 const frame = () => new Promise((done) => requestAnimationFrame(() => done()))
 let running = false
@@ -53,7 +64,10 @@ async function fit() {
       const last = el.lastElementChild
       const inset = parseFloat(getComputedStyle(el).paddingRight) + (last.classList.contains('hacts') ? parseFloat(getComputedStyle(last).marginRight) : 0)
       const words = h1.querySelector('.mid-a') || h1
-      return words.scrollWidth > words.clientWidth + 1 || last.getBoundingClientRect().right > el.getBoundingClientRect().right - inset + 1
+      // 12-03: the tabs shrink and scroll in a bar as wide as its card; a tab
+      // out of view counts as cut, so the buttons' words and the name go first
+      const tabs = el.querySelector('.htabs .tabs')
+      return words.scrollWidth > words.clientWidth + 1 || last.getBoundingClientRect().right > el.getBoundingClientRect().right - inset + 1 || (tabs && tabs.scrollWidth > tabs.clientWidth + 1)
     }
     while (cut() && dropped.value < props.facts.length) { dropped.value++; await nextTick() }
     if (cut()) { short.value = true; await nextTick() }
@@ -66,8 +80,14 @@ let watcher = null
 let width = 0
 onMounted(() => {
   watcher = new ResizeObserver(() => { const w = head.value?.clientWidth || 0; if (Math.abs(w - width) > 1) { width = w; fit() } })
-  watcher.observe(head.value)
+  if (head.value) watcher.observe(head.value)
   document.fonts?.ready?.then(fit)
+})
+// the bar comes and goes with the width (a phone has it on every page)
+watch(head, (el, was) => {
+  if (!watcher) return
+  if (was) watcher.unobserve(was)
+  if (el) { watcher.observe(el); fit() }
 })
 onBeforeUnmount(() => watcher?.disconnect())
 watch(() => [props.title, props.answer?.text, props.facts.map((f) => `${f.value}${f.label}${f.after || ''}`).join()], fit)
@@ -75,7 +95,7 @@ const shownFacts = computed(() => props.facts.slice(0, props.facts.length - drop
 </script>
 
 <template>
-  <header class="phead" :class="{ split }">
+  <header v-if="shown" class="phead" :class="{ split, wide }">
     <div ref="head" class="card hname" :class="{ short, tight }">
       <QIcon :name="icon" class="hico" />
       <RouterLink v-if="up" class="up" :to="up.to">{{ up.label }} /</RouterLink>
@@ -91,6 +111,13 @@ const shownFacts = computed(() => props.facts.slice(0, props.facts.length - drop
            found, so a slot made again after a phone width would leave the tabs in a lost one. -->
       <div v-show="split" class="htabs" />
       <span class="grow" />
+      <!-- 12-03: on a computer the answer only where no card says it (its `keep`), before the buttons -->
+      <template v-if="split && answer?.keep">
+        <component
+          :is="answerTag" class="state ans" :class="{ fine: !answer.needs }" :to="answer.to" :type="answer.act ? 'button' : undefined" :title="answer.title || undefined"
+          @click="answer.act?.()"
+        ><QRing :grey="!answer.needs" /><span class="ans-w">{{ answer.text }}</span></component>
+      </template>
       <div v-if="facts.length && !oneColumn" class="facts">
         <template v-for="f in shownFacts" :key="f.label">
           <component :is="f.to ? 'RouterLink' : 'span'" class="fact" :to="f.to">
@@ -98,17 +125,7 @@ const shownFacts = computed(() => props.facts.slice(0, props.facts.length - drop
           </component>
         </template>
       </div>
-      <div v-if="$slots.default && !split" class="hacts"><slot :short="short || isPhone" /></div>
-    </div>
-    <!-- trial 12-02, the third zone: over the right column, the page's verdict, then its buttons -->
-    <div v-if="split" class="card hright">
-      <component
-        :is="answerTag" v-if="answer" class="state ans" :class="{ fine: !answer.needs }" :to="answer.to" :type="answer.act ? 'button' : undefined" :title="answer.title || undefined"
-        @click="answer.act?.()"
-      ><QRing :grey="!answer.needs" /><span class="ans-w">{{ answer.text }}</span></component>
-      <span v-else-if="answer === null" class="ans" aria-label="Looking"><QSkel :w="150" :h="12" /></span>
-      <span class="grow" />
-      <div v-if="$slots.default" class="hacts"><slot :short="false" /></div>
+      <div v-if="$slots.default" class="hacts"><slot :short="short || isPhone" /></div>
     </div>
     <div v-if="!isPhone && !oneColumn" class="card tools"><HeadTools /></div>
   </header>
@@ -149,24 +166,23 @@ a.fact:hover, a.fact:hover b { color: var(--ink); }
 .tools > .tw { margin-right: -6px; }
 .tools .iconbtn { width: 32px; height: 32px; }
 
-/* trial 12-02, A: the page's own bar, under the top bar: 40 px, one line under
-   it and none in it; the name, its state and facts, then the page's buttons,
-   the time window and Refresh at the right end */
+/* trial 12-02, A: the page's own bar, under the top bar, one line under it */
 .frame.rail .phead { top: calc(var(--tb, 48px) + 1px); }
-/* trial 12-02, the page bar in three zones: the bar is the first row of the
-   page's grid, so its third zone starts over the right column of cards; one
-   line under the whole bar, none between its zones */
-.frame.rail .phead.split { box-shadow: inset 0 -1px 0 var(--rule); }
-.frame.rail .phead.split > .card { box-shadow: none; }
-.hright { gap: 12px; padding: 0 var(--pad); }
-@media (max-width: 1179.98px) {
-  .frame.rail .phead.split { grid-template-columns: minmax(0, 1fr) auto; }
+/* 12-03, her ask: one zone, as wide as the card it drives: the main card, when
+   a column of cards stands beside it, which then starts under the top bar
+   (QBoard.vue's .b-side, and a detail over it); the page's name, its tabs, the
+   answer where it is kept, then its buttons */
+.frame.rail .phead.split { grid-template-columns: minmax(0, 1fr); box-shadow: inset 0 -1px 0 var(--rule); }
+.frame.rail .phead.split > .card { grid-column: 1 / -1; box-shadow: none; }
+@media (min-width: 1180px) {
+  .frame.rail .phead.split:not(.wide):has(+ .board > .b-side) { width: calc((100% - 2 * var(--gap)) / 3 * 2 + var(--gap)); }
+  .frame.rail .phead.split:not(.wide) + .board:has(> .b-side) > :is(.b-side, .detail-slot:not(.wide)) { margin-top: calc(-1 * (var(--head) + var(--gap))); }
 }
 /* the page bar, engineered: name and state, then the page's tabs (moved up
    from their card, so there is no third bar); at the right end the page's
    buttons, the time and Refresh. Its facts stay in the page. */
 .phead .htabs { flex: 0 1 auto; min-width: 0; align-self: stretch; display: flex; margin-left: 14px; }
-.phead .htabs .tabs { height: 100%; padding: 0 4px; gap: 22px; box-shadow: none; }
+.phead .htabs .tabs { flex: 0 1 auto; min-width: 0; height: 100%; padding: 0 4px; gap: 22px; box-shadow: none; }
 .phead .htabs .tab { padding-top: 0; }
 /* the tab you are on: a white line, as the page you are on in the column */
 .phead .htabs .tab[aria-current]::after { background: var(--ink); }

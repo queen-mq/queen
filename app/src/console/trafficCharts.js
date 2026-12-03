@@ -52,15 +52,27 @@ export function trafficCharts(data, win, { pendingNow = null } = {}) {
   const reads = rows.filter((r) => r.avgLagMs != null)
   const recent = win.live ? reads.filter((r) => mid(r) >= win.to - Math.max(300_000, 2 * bucketMs) - bucketMs) : reads
   const pops = recent.reduce((s, r) => s + r.lagPops, 0)
-  const unit = waitUnit(Math.max(0, ...reads.map((r) => r.avgLagMs)))
+  // The slowest read of each minute (12-03, her pick): how long the oldest
+  // message read in it had waited, over every queue (`maxLagMs`, what the
+  // broker exports as `queen_queue_pop_lag_milliseconds` max), drawn over the
+  // average. A message read again counts from its first push. One unit for both.
+  const unit = waitUnit(Math.max(0, ...reads.map((r) => Math.max(r.avgLagMs, r.maxLagMs ?? 0))))
   // With nothing read there is no delay to draw: after more than five such
-  // buckets the line ends, and starts again at the next read.
-  const delay = []
-  for (const r of reads) {
-    const last = delay[delay.length - 1]
-    if (last && mid(r) - last[0] > 6 * bucketMs) delay.push([last[0] + bucketMs, null])
-    delay.push([mid(r), r.avgLagMs / unit.ms])
+  // buckets a line ends, and starts again at the next read.
+  const line = (pick) => {
+    const out = []
+    for (const r of reads) {
+      const v = pick(r)
+      if (v == null) continue
+      const last = out[out.length - 1]
+      if (last && mid(r) - last[0] > 6 * bucketMs) out.push([last[0] + bucketMs, null])
+      out.push([mid(r), v / unit.ms])
+    }
+    return out
   }
+  const delay = line((r) => r.avgLagMs)
+  const slowest = line((r) => r.maxLagMs)
+  const slowestRecent = recent.filter((r) => r.maxLagMs != null).map((r) => r.maxLagMs)
   return {
     rows,
     // The nodes that did not answer: what they counted is in none of these.
@@ -77,6 +89,9 @@ export function trafficCharts(data, win, { pendingNow = null } = {}) {
     delay,
     delayUnit: unit,
     delayNow: pops > 0 ? recent.reduce((s, r) => s + r.lagWeighted, 0) / pops : null,
+    // The slowest read: empty, and null, where no read said how long it waited
+    slowest,
+    slowestNow: slowestRecent.length ? Math.max(...slowestRecent) : null,
     quiet: !!data && !rows.some((r) => r.pushMessages > 0 || r.ackSuccess > 0),
   }
 }

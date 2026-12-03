@@ -1,12 +1,14 @@
 <script setup>
-// The Overview: does anything need you? One screen that never moves. Its list
-// is always full: what needs you, a name and one fact each, then what is
-// behind and catching up on its own, then the busiest queues, as many rows as
-// fit. The first of the three that has something names the card. Beside it,
+// The Overview: does anything need you? One screen that never moves. Its first
+// card opens with the nodes (12-03, her design): "Everything is OK" while the
+// health score's cluster, capacity and data at risk are, with three checks;
+// then its list, always full: the queues that need you, a name and one fact
+// each; then what is behind and catching up on its own, then the busiest
+// queues, as many rows as fit. Beside it,
 // what the cluster holds; under them, its traffic, what waits and how long a
 // message waits to be read.
 import { computed, ref } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { RouterLink, useRoute, useRouter } from 'vue-router'
 import PageHead from '@/frame/PageHead.vue'
 import { useFrame } from '@/frame/useFrame'
 import { isStacked } from '@/frame/useLayout'
@@ -27,6 +29,7 @@ import { plural, wait, whole } from '@/ui/numbers'
 import { plainValue } from '@/ui/chartMath'
 import { closeField, useOpen } from '@/ui/useOpen'
 import { rate } from '@/console/words'
+import { overviewTop } from '@/console/overviewRows'
 import { WHOLE_CHARTS } from '@/console/overviewSections'
 import { useWindow } from '@/console/useWindow'
 import { useOverview } from '@/console/useOverview'
@@ -97,11 +100,27 @@ const facts = computed(() => [
   { value: ov.ready.value ? whole(ov.total.value) : null, label: ov.total.value === 1 ? 'queue' : 'queues', to: '/queues' },
   { value: ov.partitions.value != null ? whole(ov.partitions.value) : null, label: ov.partitions.value === 1 ? 'partition' : 'partitions', to: '/queues' },
 ].filter((f) => f.value !== null || !ov.settled.value))
-const head = computed(() => {
-  if (!ov.ready.value) return ov.error.value ? { title: 'What needs you', icon: 'needs' } : null
-  if (ov.needs.value.length) return { title: 'What needs you', icon: 'needs' }
-  if (catching.value.length) return { title: 'Catching up on their own', icon: 'clock' }
-  return { title: ov.total.value ? 'Busiest queues' : 'Queues', icon: 'queues' }
+// The nodes, at the top (12-03, her design; console/overviewRows.js overviewTop):
+// from the health score; without one, once the first reads are over, from the
+// console's own reading of the nodes. With neither, the card's plain title.
+const top = computed(() => {
+  if (!ov.ready.value || ov.error.value) return null
+  const health = frame.health?.value || null
+  const cell = frame.cell.value
+  return overviewTop(health, { system: frame.system.value, cell: !health && ov.settled.value && cell.status ? cell.issues : null, canOperate: frame.canOperate.value })
+})
+const plain = computed(() => !!ov.error.value || (ov.ready.value && ov.settled.value && !top.value))
+// 12-03, her pick A: each check is a cell that opens where it is explained, an
+// operator's: its own place when it needs you, else Cluster's health
+const checks = computed(() => (top.value?.checks || []).map((c) => ({
+  ...c,
+  go: c.to || (frame.canOperate.value ? (frame.health?.value ? { path: '/cluster', query: { tab: 'health' } } : '/cluster') : null),
+})))
+// The queues that need you have their own label under the nodes: "2 queues need you"
+const needsLabel = computed(() => {
+  const n = ov.needTotal.value
+  if (!ov.needs.value.every((x) => x.queue)) return 'What needs you'
+  return n === 1 ? 'A queue needs you' : `${whole(n)} queues need you`
 })
 const moreNeeds = computed(() => ov.moreNeeds.value + (out.value.need || 0))
 const moreCatching = computed(() => ov.catching.value.length - catching.value.length + (out.value.catch || 0))
@@ -116,9 +135,24 @@ const whyOf = (n) => (n.state === 'Failing' && n.queue ? n.more.slice(1) : n.mor
 
   <QBoard shape="charts">
     <section class="card b-main" aria-labelledby="ov-list">
-      <div class="card-h">
-        <QIcon :name="head?.icon || 'queues'" />
-        <h2 id="ov-list" class="t-title"><template v-if="head">{{ head.title }}</template><QSkel v-else :w="132" :h="12" /></h2>
+      <div class="card-h" :class="{ big: !plain }">
+        <QIcon v-if="plain" name="needs" />
+        <h2 id="ov-list" class="t-title"><template v-if="plain">What needs you</template><template v-else-if="top">{{ top.title }}</template><QSkel v-else :w="220" :h="18" /></h2>
+      </div>
+      <div v-if="!plain" class="ok-checks" :aria-busy="top ? null : 'true'">
+        <template v-if="top">
+          <component :is="c.go ? RouterLink : 'div'" v-for="c in checks" :key="c.id" class="ok-check" :class="c.tone" :to="c.go || undefined" :draggable="c.go ? 'false' : undefined">
+            <QRing :grey="c.tone !== 'needs'" />
+            <span class="ok-w">
+              <b>{{ c.name }}</b>
+              <i v-if="c.fact">{{ c.fact }}</i>
+              <span v-if="c.act" class="ok-a"><span class="btn primary">{{ c.act }}</span></span>
+            </span>
+          </component>
+        </template>
+        <template v-else>
+          <div v-for="k in 3" :key="k" class="ok-check"><QSkel class="ok-sk" :w="11" :h="11" /><span class="ok-w"><b><QSkel :w="130" :h="9" /></b><i><QSkel :w="180" :h="9" /></i></span></div>
+        </template>
       </div>
 
       <QState v-if="ov.error.value" :title="ov.error.value.title" failed :retry="ov.refresh" :busy="ov.loading.value">{{ ov.error.value.text }}</QState>
@@ -137,6 +171,7 @@ const whyOf = (n) => (n.state === 'Failing' && n.queue ? n.more.slice(1) : n.mor
       </QState>
 
       <div v-else v-fit="(o) => { out = o }" class="list-b ov-list">
+        <p v-if="ov.needs.value.length" class="lab"><span>{{ needsLabel }}</span></p>
         <div
           v-for="n in ov.needs.value" :key="n.key" class="need" data-kind="need" :title="[n.state, ...n.more].filter(Boolean).join('\n')"
           @pointerenter="ov.explain(n)" @focusin="ov.explain(n)"
@@ -155,7 +190,7 @@ const whyOf = (n) => (n.state === 'Failing' && n.queue ? n.more.slice(1) : n.mor
           <span v-else-if="n.coming" class="need-wait opt" aria-busy="true"><QSkel w="100%" :h="2" /></span>
         </div>
 
-        <p v-if="catching.length && ov.needs.value.length" class="lab apart"><span>Catching up on their own</span></p>
+        <p v-if="catching.length" class="lab apart"><span>Catching up on their own</span></p>
         <RouterLink v-for="c in catching" :key="c.key" class="line ov-catch" data-kind="catch" :to="c.to">
           <QMid class="name" :text="c.queue" />
           <span class="r ink2">{{ c.waiting }}</span>
@@ -163,8 +198,8 @@ const whyOf = (n) => (n.state === 'Failing' && n.queue ? n.more.slice(1) : n.mor
         </RouterLink>
 
         <template v-if="busy.length">
-          <p class="lab ov-busy" :class="{ apart: ov.needs.value.length || catching.length }">
-            <span>{{ ov.needs.value.length || catching.length ? 'Busiest queues' : 'Queue' }}</span><span class="r">In /s</span><span class="r opt">Out /s</span><span class="r">Waiting</span><span class="opt">In, last hour</span>
+          <p class="lab ov-busy apart">
+            <span>Busiest queues</span><span class="r">In /s</span><span class="r opt">Out /s</span><span class="r">Waiting</span><span class="opt">In, last hour</span>
           </p>
           <RouterLink v-for="b in busy" :key="b.key" class="line ov-busy" data-kind="busy" :to="b.to">
             <QMid class="name" :text="b.queue" />
@@ -206,6 +241,35 @@ const whyOf = (n) => (n.state === 'Failing' && n.queue ? n.more.slice(1) : n.mor
 </template>
 
 <style scoped>
+/* The nodes (12-03, her design): the card's title says them, in the page's
+   largest type, then three checks, each a ring, its name in ink and its fact in
+   the second ink; one that needs you says where it is mended. Her pick A: one
+   strip drawn by a line, a cell each, as the top bar's numbers; a cell lights
+   under the pointer and opens where it is explained. */
+.card-h.big { min-height: 0; padding-top: 24px; padding-bottom: 0; }
+.card-h.big > .t-title { font-size: 30px; line-height: 36px; }
+.ok-checks {
+  flex: none; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); margin: 14px var(--pad) 18px; padding: 1px;
+  border-radius: var(--inner); box-shadow: inset 0 0 0 1px var(--rule);
+}
+.ok-check { display: grid; grid-template-columns: 20px minmax(0, 1fr); column-gap: 10px; min-width: 0; padding: 11px 15px 12px; font-size: var(--t-sec); line-height: 20px; color: inherit; }
+.ok-check + .ok-check { box-shadow: -1px 0 0 var(--rule); }
+.ok-check:first-child { border-radius: calc(var(--inner) - 1px) 0 0 calc(var(--inner) - 1px); }
+.ok-check:last-child { border-radius: 0 calc(var(--inner) - 1px) calc(var(--inner) - 1px) 0; }
+a.ok-check:hover { background: var(--hover); }
+a.ok-check:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ink3); }
+.ok-check > :is(.ring, .ok-sk) { justify-self: center; margin-top: 4.5px; }
+.ok-w { min-width: 0; }
+.ok-w > b { display: block; font-weight: 400; color: var(--ink); overflow-wrap: anywhere; }
+.ok-w > i { display: block; font-style: normal; color: var(--ink2); overflow-wrap: anywhere; }
+.ok-a { display: flex; margin-top: 8px; }
+.ok-a .btn { height: 28px; padding: 0 11px; }
+@media (max-width: 899.98px) {
+  .ok-checks { grid-template-columns: minmax(0, 1fr); }
+  .ok-check + .ok-check { box-shadow: 0 -1px 0 var(--rule); }
+  .ok-check:first-child { border-radius: calc(var(--inner) - 1px) calc(var(--inner) - 1px) 0 0; }
+  .ok-check:last-child { border-radius: 0 0 calc(var(--inner) - 1px) calc(var(--inner) - 1px); }
+}
 /* What needs you: its ring under the title's icon, its name and one fact under
    the title, its last hour in the list's last column. The whole row opens it. */
 .need {
@@ -241,7 +305,29 @@ const whyOf = (n) => (n.state === 'Failing' && n.queue ? n.more.slice(1) : n.mor
 @media (min-width: 1180px) and (max-width: 1319px) {
   .need { grid-template-columns: 20px minmax(0, 1fr) 116px; }
 }
+/* 12-03, her ask: two alerts fit under the nodes on one screen. What explains
+   one is a line (the row's tooltip has it whole), with less room round it. */
+@media (min-width: 1180px) {
+  .need:has(.need-y, .need-a) { padding-top: 10px; padding-bottom: 12px; }
+  .need-w > .need-y { -webkit-line-clamp: 1; }
+  .need-w > .need-a { margin-top: 8px; }
+}
+/* 1180 to 1319 px: the strip's cells are narrow, so their words take two even
+   lines, and what explains an alert goes to its tooltip: two alerts still fit */
+@media (min-width: 1180px) and (max-width: 1319px) {
+  .ok-w > :is(b, i) { text-wrap: balance; }
+  .need-w > .need-y { display: none; }
+}
+/* and wherever the list is too short for two alerts with that line (2 x 122 px
+   and the label: 272), as at 1470 x 836: their lines go to their tooltips */
+@media (min-width: 1180px) {
+  .ov-list { container: ov-list / size; }
+}
+@container ov-list (max-height: 271.98px) {
+  .ov-list:has(> .need ~ .need) .need-w > .need-y { display: none; }
+}
 @media (max-width: 719.98px) {
+  .card-h.big > .t-title { font-size: 26px; line-height: 32px; }
   /* a phone has no room for the line, and the fact takes a second line when it must */
   .need { grid-template-columns: 20px minmax(0, 1fr); align-items: start; padding-top: 12px; padding-bottom: 12px; }
   .need > .opt { display: none; }

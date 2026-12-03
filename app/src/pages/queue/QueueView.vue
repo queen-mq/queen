@@ -39,7 +39,8 @@ const tabs = computed(() => TABS.map((t) => ({ ...t, to: tabTo(props.name, t.id,
 const answer = computed(() => {
   if (q.missing.value || q.error.value || q.groupsError.value) return false
   const v = q.verdict.value
-  return v ? { text: v.word, needs: v.needs, title: v.text } : null
+  // on a computer the bar keeps it while it needs you, but on the summary, whose card says it (12-03)
+  return v ? { text: v.word, needs: v.needs, title: v.text, keep: !!v.needs && tab.value !== 'summary' } : null
 })
 const facts = computed(() => {
   const r = q.row.value
@@ -67,7 +68,7 @@ const deleting = ref(false)
 </script>
 
 <template>
-  <PageHead icon="queues" :title="name" name :up="{ label: 'Queues', to: '/queues' }" :answer="answer" :facts="facts">
+  <PageHead icon="queues" :title="name" name wide :up="{ label: 'Queues', to: '/queues' }" :answer="answer" :facts="facts">
     <button v-if="canPush" class="btn second" type="button" aria-haspopup="dialog" aria-label="Push a message" :disabled="!q.row.value" @click="push()"><span class="bi"><QIcon name="plus" sm /></span><span class="bt">Push a message</span></button>
     <QMenu v-if="!q.missing.value" v-model:open="menu" side="bottom-end" :width="232" label="More for this queue">
       <template #trigger="{ toggle, attrs }"><button class="iconbtn" type="button" v-bind="attrs" aria-label="More for this queue" title="More" @click="toggle"><QIcon name="more" /></button></template>

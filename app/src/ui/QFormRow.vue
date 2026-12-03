@@ -1,6 +1,6 @@
 <script setup>
 // A field of a form: what it is, the control, and a note under it. An error
-// takes the note's place, with a red ring, and the control says so too.
+// takes the note's place, with a yellow ring, and the control says so too.
 import { computed, provide } from 'vue'
 import QRing from './QRing.vue'
 import { useId } from './overlay'

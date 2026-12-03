@@ -105,9 +105,12 @@ const notice = computed(() => {
 .page { --card: var(--bg); --ctl2: var(--ctl); --ink3: var(--page-ink3); --series2: var(--page-series2); margin-left: 192px; outline: none; }
 .page :is(.btn, .field, .area, .seg, .pick, .code, .diff, .choice, .live.away, .tip, .d-err) { --ink3: var(--label); }
 .frame.rail .page { margin-left: 88px; }
-/* trial 12-02, A: the page starts under the top bar (48 px and its line); its
-   own bar is 40 px, so a board fills what is left of the window */
+/* trial 12-02, A: the page starts under the top bar (56 px and its line), then
+   its own bar (--head and its line), so a board fills what is left of the
+   window; a page without that bar (12-03: only tabs and buttons have one,
+   PageHead.vue) starts its board under the top bar */
 .frame.rail { --tb: 56px; --top: calc(var(--tb) + 1px + var(--head) + var(--gap)); }
+.frame.rail .page:not(:has(> .phead)) { --top: calc(var(--tb) + 1px); }
 .frame.rail .page { padding-top: calc(var(--tb) + 1px); }
 .frame.phone .page { margin: 0; padding-bottom: calc(64px + env(safe-area-inset-bottom)); }
 .notice { flex-direction: row; gap: 10px; padding: 11px var(--pad); margin-bottom: var(--gap); font-size: var(--t-sec); line-height: 1.45; color: var(--ink2); }

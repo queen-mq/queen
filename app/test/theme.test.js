@@ -18,7 +18,7 @@ const tokens = read('src/styles/tokens.css')
 // ---- the script before the first paint ----
 const script = /<script>([\s\S]*?)<\/script>/.exec(html)[1]
 /** What index.html's script leaves on the page. */
-function boot({ look = null, before = null, light = false, path = '/', blocked = false } = {}) {
+function boot({ look = null, before = null, light = false, path = '/', search = '', blocked = false } = {}) {
   const bar = {}
   const el = { dataset: {}, style: {} }
   vm.runInNewContext(script, {
@@ -28,10 +28,10 @@ function boot({ look = null, before = null, light = false, path = '/', blocked =
         return key === 'queen-console-look' ? look : key === 'queen-theme' ? before : null
       },
     },
-    window: { location: { pathname: path }, matchMedia: () => ({ matches: light }) },
+    window: { location: { pathname: path, search }, matchMedia: () => ({ matches: light }) },
     document: { documentElement: el, querySelector: () => ({ setAttribute: (k, v) => { bar[k] = v } }) },
   })
-  return { theme: el.dataset.theme, scheme: el.style.colorScheme, bar: bar.content, boot: el.dataset.boot }
+  return { theme: el.dataset.theme, scheme: el.style.colorScheme, bar: bar.content, boot: el.dataset.boot, head: el.dataset.bar }
 }
 
 test('index.html picks the theme useLook.js picks, whatever is saved', () => {
@@ -65,6 +65,20 @@ test('the boot frame has the shape of the page that is coming, under a prefix to
   for (const path of ['/', '/queues/orders', '/streams', '/workload', '/console/workload', '/workload/']) assert.equal(boot({ path }).boot, 'board', path)
   for (const path of ['/cluster', '/console/cluster']) assert.equal(boot({ path }).boot, 'cell', path)
   for (const path of ['/queues', '/state', '/settings', '/connectors', '/entities']) assert.equal(boot({ path }).boot, 'list', path)
+})
+
+test('the boot frame has the page\'s own bar where the page has one (sections.js `bar`), so the cards do not move', () => {
+  const sections = /export const SECTIONS = \[([\s\S]*?)\n\]/.exec(read('src/frame/sections.js'))[1]
+  const ids = [...sections.matchAll(/\{ id: '(\w+)'([^}]*)\}/g)].map((m) => [m[1], /\bbar: true\b/.test(m[2])])
+  assert.ok(ids.some(([, bar]) => bar) && ids.some(([, bar]) => !bar), 'some pages have one, some not')
+  for (const [id, bar] of ids) {
+    const path = id === 'overview' ? '/' : `/${id}`
+    for (const at of [path, `/console${path}`.replace(/\/$/, '')]) assert.equal(boot({ path: at }).head, bar ? 'card' : undefined, at)
+  }
+  // a thing's own page: an entity's over its card, a queue's over the whole page (its tabs change every card)
+  assert.equal(boot({ path: '/entities', search: '?name=order-9' }).head, 'card')
+  assert.equal(boot({ path: '/queues/orders' }).head, 'wide')
+  assert.equal(boot({ path: '/console/queues/orders' }).head, 'wide')
 })
 
 /** Every rule that sets --list, in order: the page's shape, the window it is for, its value. */
@@ -166,7 +180,9 @@ test('with one column, the boot frame is the frame: its top bar, word, column an
   assert.equal(px(html, /\.boot-side \{[^}]*width: (\d+)px/, 'the boot column\'s width'), width)
   assert.equal(px(html, /\.boot-page \{[^}]*margin-left: (\d+)px/, 'the boot page\'s left'), width)
   assert.equal(px(html, /\.boot-page \{[^}]*padding-top: (\d+)px/, 'the boot page\'s top'), tb + line)
-  assert.equal(px(html, /\.boot-page \{[^}]*grid-template: (\d+)px/, 'the boot page bar'), head)
+  // a page's own bar only where it has one (12-03): none over the cards of the others
+  assert.match(html, /\.boot-page \{[^}]*grid-template: minmax\(0, 1fr\) \//, 'no bar row on a page without one')
+  assert.equal(px(html, /html\[data-bar\] \.boot-page \{[^}]*grid-template-rows: (\d+)px/, 'the boot page bar'), head)
   // and on a phone: the word as wide as its bar's
   const phoneWord = [...html.matchAll(/\.boot-word svg \{[^}]*width: (\d+)px/g)].map((m) => Number(m[1]))[1]
   assert.equal(phoneWord, px(phone, /\.pbar-w :deep\(svg\) \{ display: block; width: (\d+)px/, 'the phone\'s word'))
@@ -207,8 +223,8 @@ test('every theme has every colour', () => {
   for (const k of Object.keys(themes.soft)) assert.ok(k in themes.dark, `dark has no ${k}`)
 })
 
-test('every grey is R = G = B: only red and yellow are colours', () => {
-  const coloured = new Set(['--red', '--yellow'])
+test('every grey is R = G = B: only yellow is a colour', () => {
+  const coloured = new Set(['--yellow'])
   const grey = (text, where) => {
     for (const [c] of text.matchAll(/#[0-9a-f]{6}\b/gi)) assert.ok(c.slice(1, 3) === c.slice(3, 5) && c.slice(3, 5) === c.slice(5, 7), `${where}: ${c}`)
     for (const [c, r, g, b] of text.matchAll(/rgba?\(\s*(\d+)[\s,]+(\d+)[\s,]+(\d+)/g)) assert.ok(r === g && g === b, `${where}: ${c})`)
@@ -249,6 +265,10 @@ test('words can be read on everything they stand on (4.5:1), and marks can be se
   for (const [theme, t] of Object.entries(themes)) {
     const reads = (ink, on) => assert.ok(contrast(t[ink], t[on]) >= 4.5, `${theme}: ${ink} on ${on} is ${contrast(t[ink], t[on]).toFixed(2)}:1`)
     for (const ink of ['--ink', '--ink2', '--ink3']) for (const on of ['--bg', '--side', '--card', '--tile', '--tile-hover', '--ctl', '--ctl2', '--tip']) reads(ink, on)
+    // The frame's words (the top bar, the column, a phone's bars) on its greys and on a
+    // tile the pointer is on, and never fainter than the page's: the site's inks (12-03)
+    for (const ink of ['--bar-ink2', '--bar-ink3']) for (const on of ['--side', '--tile', '--tile-hover']) reads(ink, on)
+    for (const [bar, page] of [['--bar-ink2', '--ink2'], ['--bar-ink3', '--ink3']]) assert.ok(contrast(t[bar], t['--side']) >= contrast(t[page], t['--side']), `${theme}: ${bar} is fainter than ${page}`)
     // On what is picked, labels take the second ink (parts.css).
     for (const ink of ['--ink', '--ink2']) for (const on of ['--tile-on', '--row-on', '--sel']) reads(ink, on)
     // A row the pointer is on, wherever it is.
@@ -259,7 +279,8 @@ test('words can be read on everything they stand on (4.5:1), and marks can be se
     // The page's own labels and second line stand on it alone, and on a row the pointer is on.
     for (const on_ of [t['--bg'], on(t['--hover'], t['--bg'])]) assert.ok(contrast(t['--page-ink3'], on_) >= 4.5, `${theme}: --page-ink3 on ${on_} is ${contrast(t['--page-ink3'], on_).toFixed(2)}:1`)
     assert.ok(contrast(t['--page-series2'], t['--bg']) >= 3, `${theme}: --page-series2 is ${contrast(t['--page-series2'], t['--bg']).toFixed(2)}:1`)
-    for (const mark of ['--red', '--series2']) for (const on of ['--bg', '--side', '--card']) assert.ok(contrast(t[mark], t[on]) >= 3, `${theme}: ${mark} on ${on} is ${contrast(t[mark], t[on]).toFixed(2)}:1`)
+    // yellow is a mark too (a ring, a dot, the bar of the page you are on)
+    for (const mark of ['--yellow', '--series2']) for (const on of ['--bg', '--side', '--card']) assert.ok(contrast(t[mark], t[on]) >= 3, `${theme}: ${mark} on ${on} is ${contrast(t[mark], t[on]).toFixed(2)}:1`)
   }
 })
 

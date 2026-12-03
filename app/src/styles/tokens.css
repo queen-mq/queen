@@ -7,25 +7,30 @@
    colour. test/theme.test.js pins both rules, and the boot frame's copy of
    the colours in index.html.
 
-   The frame has a tone and the page has lines. The sidebar and a phone's bars
-   stand on --side, and what opens over the page (a dialog, a sheet, search)
-   on --card. In dark and soft those are one tone, lighter than the page. In
-   light the frame is the grey one, beside a white page.
+   The frame has a tone and the page has lines. The top bar and the column
+   under it stand on --bar, a phone's bars on --side, and what opens over the
+   page (a dialog, a sheet, search) on --card. In dark and soft those are one
+   tone, lighter than the page. In light the frame is a grey beside a white
+   page, the top bar and the column its lightest, each with a faint line on
+   the page's side (--bar-edge, --rail-edge).
    The page is --bg, and so are its cards (AppFrame.vue): they have no gap
    and no corners, and two of them share one line, --rule.
 
-   Colour says one thing each:
-     red     something needs you. A mark only (a ring, a dot), never words.
-     yellow  the page you are on. Its icon, and the line under its tab.
+   One colour, yellow (12-03, her ask: "use the yellow instead of the red"):
+     the page you are on, a bar on the column's edge (FrameSide.vue), and
+     something needs you, a mark only (a ring, a dot), never words.
    A grey ring says "fine". Everything else is ink and greys.
 
    Words are in three inks, so what needs you is seen first:
-     ink     what needs you, the page you are on, and what you open, pick,
-             type or point at
-     ink2    names, numbers and titles
+     ink     what needs you, the page you are on, a card's title (12-03, as
+             the site's), and what you open, pick, type or point at
+     ink2    names, numbers, and a card's icon
      ink3    what they are: labels, notes, a chart's line. On the page itself
              it is a step fainter (--page-ink3). What stands on the page with
              a tone of its own, or opens over it, is not (AppFrame.vue).
+   On the frame, the top bar and the column, ink2 and ink3 are the site's
+   (12-03, her ask): --bar-ink2 and --bar-ink3, a step brighter in dark,
+   where the console's were fainter; soft and light already had them.
 
    Lines part the cards, and the rows of a list that scrolls. A few rows, and
    groups of numbers, are apart by space.
@@ -42,6 +47,7 @@
   --side: #1f1f1f;            /* the frame: the sidebar, a phone's bars */
   --bar: var(--side);         /* the top bar on a desktop: a phone's bars' grey */
   --bar-edge: 0 1px 0 var(--side);  /* under it no line: its grey covers the pixel above the page */
+  --rail-edge: none;          /* the column's side by the page: no line, its grey is the edge */
   --card: #1f1f1f;            /* what opens over the page */
   --rule: #363636;            /* the line two cards share */
   --ink: #ebebeb;             /* what needs you, the page you are on, what you open or point at */
@@ -49,12 +55,13 @@
   --ink3: #919191;            /* labels: 4.5:1 or more on all of these but --tile-on, --row-on and --sel */
   --label: var(--ink3);       /* the same, where the page has made --ink3 fainter */
   --page-ink3: #8b8b8b;       /* labels on the page itself: 4.5:1 there, and on a row the pointer is on */
+  --bar-ink2: #c0c0c0;        /* names and numbers on the frame: the site's #c4c0ba, in grey */
+  --bar-ink3: #9d9d9d;        /* labels on the frame: the site's #a19d97, in grey */
   --line: rgba(255, 255, 255, .07);    /* a divider inside a card */
   --edge: rgba(255, 255, 255, .07);    /* the edge of what floats */
   --ctl: #2a2a2a;             /* a control on the page, which takes it as its --ctl2 */
   --ctl2: #2a2a2a;            /* a control on what opens over the page */
   --hover: rgba(255, 255, 255, .05);
-  --red: #ef6553;
   --yellow: #fcc620;
   --series2: #6b6b6b;         /* a chart's second line: 3:1 or more; its first is --ink3 */
   --page-series2: #646464;    /* the same, on the page itself */
@@ -100,18 +107,20 @@
   --side: #2b2b2b;
   --bar: var(--side);
   --bar-edge: 0 1px 0 var(--side);
+  --rail-edge: none;
   --card: #2b2b2b;
   --rule: #414141;
   --ink: #f3f3f3;
   --ink2: #bdbdbd;
   --ink3: #a1a1a1;
   --page-ink3: #949494;
+  --bar-ink2: #bdbdbd;
+  --bar-ink3: #a1a1a1;
   --line: rgba(255, 255, 255, .08);
   --edge: rgba(255, 255, 255, .08);
   --ctl: #363636;
   --ctl2: #363636;
   --hover: rgba(255, 255, 255, .06);
-  --red: #f26a59;
   --yellow: #fcc620;
   --series2: #7c7c7c;
   --page-series2: #6a6a6a;
@@ -137,19 +146,21 @@
   --side: #ececec;
   --bar: var(--tile);         /* on white a phone's grey is heavy: the lightest grey, */
   --bar-edge: 0 1px 0 var(--line), 0 1px 0 var(--bg);  /* with a faint line, drawn on white */
+  --rail-edge: inset -1px 0 0 var(--line);              /* and the column the same */
   --card: #ffffff;
   --rule: #d4d4d4;
   --ink: #1c1c1c;
   --ink2: #4a4a4a;
   --ink3: #646464;
   --page-ink3: #707070;
+  --bar-ink2: #4a4a4a;
+  --bar-ink3: #646464;
   --line: rgba(20, 20, 20, .075);
   --edge: rgba(20, 20, 20, .075);
   --ctl: #f1f1f1;
   --ctl2: #f1f1f1;
   --hover: rgba(20, 20, 20, .045);
-  --red: #c4381f;
-  --yellow: #e9a80b;          /* gold on paper: #fcc620 fades there */
+  --yellow: #b07c00;          /* gold on paper: #fcc620 fades there, and a mark needs 3:1 on --side */
   --series2: #858585;
   --page-series2: #949494;
   --track: rgba(20, 20, 20, .1);

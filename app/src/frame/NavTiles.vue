@@ -1,7 +1,8 @@
 <script setup>
 // The pages, each an icon over its name, on the block they stand on. The one
-// you are on is filled, with a yellow icon. The Overview has a red dot while
-// something needs you, on every page.
+// you are on is filled, with a yellow bar on the column's edge (FrameSide.vue)
+// or the phone's bar. The Overview has a yellow dot while something needs you,
+// on every page.
 import { computed } from 'vue'
 import { useRoute } from 'vue-router'
 import QIcon from '@/ui/QIcon.vue'
@@ -46,10 +47,10 @@ const letGo = (e) => { if (e.detail > 0) e.currentTarget.blur() }
 .tile:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ink3); }
 .tile .nm { max-width: 100%; font-size: var(--t-label); font-weight: 500; line-height: 15px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tile[aria-current] { background: var(--tile-on); color: var(--ink); }
-.tile[aria-current] .ico { color: var(--ink); }   /* trial 12-02: no yellow for "you are here" */
-/* on a phone's bar: a 2 px white line on the bar's top edge, over the page you are on */
-.tile.bar[aria-current]::before { content: ''; position: absolute; top: 0; left: 28%; right: 28%; height: 2px; border-radius: 0 0 2px 2px; background: var(--ink); }
-.tile .alarm { position: absolute; top: 8px; right: 8px; width: 8px; height: 8px; border-radius: 50%; background: var(--red); }
+.tile[aria-current] .ico { color: var(--ink); }   /* the icon in ink: the yellow is its bar */
+/* on a phone's bar: a 2 px yellow line on the bar's top edge, over the page you are on */
+.tile.bar[aria-current]::before { content: ''; position: absolute; top: 0; left: 28%; right: 28%; height: 2px; border-radius: 0 0 2px 2px; background: var(--yellow); }
+.tile .alarm { position: absolute; top: 8px; right: 8px; width: 8px; height: 8px; border-radius: 50%; background: var(--yellow); }
 .tile.bar, .tile.bar:hover, .tile.bar[aria-current] { background: none; }
 .tile.bar .alarm { top: 7px; right: calc(50% - 18px); }
 </style>

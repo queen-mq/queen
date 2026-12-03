@@ -50,13 +50,13 @@ const tabs = computed(() => {
 // where it is; the header only says that there is one.
 const answer = computed(() => {
   if (view.value === 'timers') {
-    if (s.timersOff.value === 'paused') return { text: 'Timers are paused' }
+    if (s.timersOff.value === 'paused') return { text: 'Timers are paused', keep: true }
     const rows = s.timerList.value?.rows
     if (!rows) return s.timersOff.value || s.sweepError.value ? false : null
     const bad = rows.filter((t) => t.lastError).length
-    return bad ? { text: bad === 1 ? 'One timer fails to fire' : `${whole(bad)} timers fail to fire`, needs: true } : { text: rows.length ? 'They fire on time' : 'None waiting' }
+    return bad ? { text: bad === 1 ? 'One timer fails to fire' : `${whole(bad)} timers fail to fire`, needs: true, keep: true } : { text: rows.length ? 'They fire on time' : 'None waiting' }
   }
-  if (s.kvOff.value) return s.kvOff.value === 'paused' ? { text: 'KV is paused' } : false
+  if (s.kvOff.value) return s.kvOff.value === 'paused' ? { text: 'KV is paused', keep: true } : false
   if (view.value === 'locks') {
     const l = s.lockSum.value
     if (!l) return s.locksError.value ? false : null

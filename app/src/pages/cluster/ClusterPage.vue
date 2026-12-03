@@ -110,7 +110,11 @@ const detail = computed(() => (picked.value ? c.detail(picked.value) : null))
 const promoting = ref(false)
 
 // ---- the header ----
-const answer = computed(() => cellAnswer(c.verdict.value, { issues: c.issues.value, status: status.value, view: c.view.value, link: c.linkRow.value }))
+// on a computer the bar keeps it only when it needs you (12-03): the cards say the rest
+const answer = computed(() => {
+  const a = cellAnswer(c.verdict.value, { issues: c.issues.value, status: status.value, view: c.view.value, link: c.linkRow.value })
+  return a?.needs ? { ...a, keep: true } : a
+})
 const facts = computed(() => {
   const v = versionFact(c.versions.value)
   return [

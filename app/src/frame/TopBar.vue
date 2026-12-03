@@ -28,9 +28,10 @@ const openSearch = inject('openSearch', () => {})
 </template>
 
 <style>
-/* one line under it, none in it; no part has a ground of its own */
+/* one line under it, none in it; no part has a ground of its own. Its words
+   in the frame's inks (tokens.css --bar-ink2, --bar-ink3), as the column's */
 .tb {
-  --tile: transparent; --tile-on: transparent;
+  --tile: transparent; --tile-on: transparent; --ink2: var(--bar-ink2); --ink3: var(--bar-ink3);
   position: fixed; top: 0; left: 0; right: 0; z-index: 13; height: var(--tb, 56px);
   /* three parts: the word at the left, the system numbers in the middle of the
      window, search and you at the right */

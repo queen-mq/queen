@@ -94,34 +94,37 @@ const needs = computed(() => frame.system.value.some((s) => s.tone))
 @media (max-height: 553px) { .side-sys :deep(.stat:nth-child(n + 3)) { display: none; } }
 @media (max-height: 507px) { .side-sys { display: none; } .side-sys + .side-you { margin-top: auto; } }
 
-/* trial 12-02, one column: square tiles (68 px, the column's width); the column
-   starts under the header, on the page's ground, with one line on its right;
-   no block or tile has a ground of its own (the page you are on is its yellow icon) */
+/* trial 12-02, one column, drawn since 12-03 as the site's rail (her ask: "the
+   sidebar as in the new documentation", assets/redesign/homepage): the column
+   starts under the top bar and stands on its grey (--bar), so the bar and the
+   column are one frame round the page. No line between it and the page but
+   light's faint one (--rail-edge, as the bar's --bar-edge). Tiles 58 px high,
+   with no ground of their own until the pointer is on one; their names in the
+   frame's inks (--bar-ink2, --bar-ink3), as the top bar's */
 .rail {
-  --tile-h: 68px; --tile: transparent;
-  /* the page you are on: the open row's tone, which shows on every theme (the
-     light theme's --tile-on is white, as the column) */
-  --tile-on: var(--row-on);
-  top: calc(var(--tb, 48px) + 1px); width: 88px; padding: 12px 8px 8px;
-  background: var(--bg); box-shadow: inset -1px 0 0 var(--rule);
+  --tile-h: 58px; --tile: transparent; --ink2: var(--bar-ink2); --ink3: var(--bar-ink3);
+  top: calc(var(--tb, 48px) + 1px); width: 88px; padding: 8px 8px 12px;
+  background: var(--bar); box-shadow: var(--rail-edge);
 }
-/* the pages' icons a size up (24 px), so a square tile is held by its icon */
-.rail :deep(.tile .ico) { width: 24px; height: 24px; }
-/* you are here (12-02, her ask): the tile's box, a tone above the pointer's
-   (--row-on, see .rail), with the icon and name in the brightest ink; no
-   yellow, and no bar on the column's edge */
-.rail :deep(.tile[aria-current] .ico) { color: var(--ink); }
-/* trial 12-02, B: the pages in groups, apart by space, in the order
-   sections.js lists them (hers, 12-03): Overview; Queues, Streams; State,
-   Entities; Connectors, Workload, Cluster; Settings at the bottom of the column */
-.side.rail .side-pages { flex: 1 1 auto; display: flex; flex-direction: column; margin-left: -8px; padding-left: 10px; }   /* its box reaches the window's edge; the tiles stay centred in the column */
+.rail :deep(.tile .ico) { width: 22px; height: 22px; }
+/* you are here: the docs' rule, a 3 px yellow bar on the column's edge, by a
+   tile a tone above the column (--tile-on) with its icon and name in ink */
+.rail :deep(.tile[aria-current]::before) {
+  content: ''; position: absolute; left: -8px; top: 14px; bottom: 14px; width: 3px; border-radius: 0 2px 2px 0; background: var(--yellow); pointer-events: none;
+}
+/* the dot that says something needs you (NavTiles.vue), at the icon's corner */
+.rail :deep(.tile .alarm) { top: 6px; right: calc(50% - 19px); }
+/* the pages in groups, in the order sections.js lists them (hers, 12-03):
+   Overview; Queues, Streams; State, Entities; Connectors, Workload, Cluster;
+   Settings at the bottom of the column. 2 px between two tiles, 17 between two groups */
+.side.rail .side-pages { flex: 1 1 auto; display: flex; flex-direction: column; gap: 2px; margin-left: -8px; padding: 0 0 0 8px; }   /* its box reaches the window's edge, where the yellow bar is */
 .rail .side-pages > :deep(.tile) { flex: none; }
-.rail :deep(:is([data-page='queues'], [data-page='state'], [data-page='connectors'])) { margin-top: 17px; }
+.rail :deep(:is([data-page='queues'], [data-page='state'], [data-page='connectors'])) { margin-top: 15px; }
 .rail :deep([data-page='settings']) { margin-top: auto; }
-/* trial 12-02: a short line where each group starts, centred: as wide as an icon, in the
-   column's own line colour, 8 px from the tile above and 8 px from its own (17 px gaps) */
-.rail :deep(:is([data-page='queues'], [data-page='state'], [data-page='connectors'], [data-page='settings'])::after) {
-  content: ''; position: absolute; top: -9px; left: 50%; width: 24px; height: 1px; margin-left: -12px; background: var(--rule); pointer-events: none;
+/* a line where each group starts, centred, 36 px wide, in the column's own
+   line colour: 8 px from the tile above and 8 px from its own */
+.rail :deep(:is([data-page='queues'], [data-page='state'], [data-page='connectors'])::after) {
+  content: ''; position: absolute; top: -9px; left: 50%; width: 36px; height: 1px; margin-left: -18px; background: var(--rule); pointer-events: none;
 }
 /* the header's first cell: its lines are the cards' (1 px of --rule), so its
    right line is the column's and its bottom line the header's */

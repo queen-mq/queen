@@ -24,8 +24,8 @@ const dirty = computed(() => props.a.count > 0 || props.a.bad > 0)
 const says = computed(() => {
   const { count, bad } = props.a
   if (!dirty.value) return props.answer
-  if (bad) return { text: bad === 1 ? 'One line can’t be saved as it is' : `${bad} lines can’t be saved as they are`, needs: true }
-  return { text: `${plural(count, 'change')} not saved`, title: 'In the alert lines' }
+  if (bad) return { text: bad === 1 ? 'One line can’t be saved as it is' : `${bad} lines can’t be saved as they are`, needs: true, keep: true }
+  return { text: `${plural(count, 'change')} not saved`, title: 'In the alert lines', keep: true }
 })
 const save = computed(() => (props.a.count ? `Save ${plural(props.a.count, 'change')}` : 'Save'))
 </script>

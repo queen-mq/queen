@@ -137,3 +137,31 @@ test('a bucket is complete when its time is over, whatever its size', () => {
   assert.deepEqual(trimIncompleteBuckets(null), [])
   assert.equal(trimIncompleteBuckets([{ timestamp: minute(0) }], { bucketKey: 'timestamp' }).length, 0)
 })
+
+// 12-03, her pick: the slowest read of each minute, over the average
+test('the slowest read: the oldest message read in each minute, over every queue, in the unit it reads best in', () => {
+  const c = trafficCharts({
+    bucketMinutes: 1,
+    series: [
+      row(3, { popMessages: 30, avgLagMs: 1000, maxLagMs: 4000 }),
+      { ...row(3, { popMessages: 10, avgLagMs: 5000, maxLagMs: 180_000 }), queueName: 'payments' },
+      row(2, { popMessages: 5, avgLagMs: 800, maxLagMs: 2000 }),
+      row(30, { popMessages: 1, avgLagMs: 90_000, maxLagMs: 600_000 }),
+    ],
+    backlog: [],
+  }, live)
+  // one unit for both lines: the slowest read's, minutes here
+  assert.equal(c.delayUnit.ms, 60_000)
+  // the worst queue of each minute; the line ends where nothing was read for long
+  assert.deepEqual(c.slowest.map((p) => p[1]), [10, null, 3, 2000 / 60_000])
+  assert.deepEqual(c.delay.filter((p) => p[1] !== null).map((p) => p[1]), [1.5, 2000 / 60_000, 800 / 60_000])
+  // the figure is the slowest of the last minutes, live; of the whole window, past
+  assert.equal(c.slowestNow, 180_000)
+  assert.equal(trafficCharts({ bucketMinutes: 1, series: [row(30, { popMessages: 1, avgLagMs: 1, maxLagMs: 600_000 }), row(3, { popMessages: 1, avgLagMs: 1, maxLagMs: 9 })], backlog: [] }, { ...live, live: false }).slowestNow, 600_000)
+})
+
+test('a read that did not say how long the oldest waited: no slowest line, no figure', () => {
+  const c = trafficCharts({ bucketMinutes: 1, series: [row(3, { popMessages: 4, avgLagMs: 1500 })], backlog: [] }, live)
+  assert.deepEqual([c.slowest, c.slowestNow], [[], null])
+  assert.equal(c.delayUnit.name, 's')
+})

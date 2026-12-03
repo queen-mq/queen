@@ -33,6 +33,11 @@
         if (bar) bar.setAttribute('content', { dark: '#1f1f1f', soft: '#2b2b2b', light: '#ececec' }[t]);
         var path = window.location.pathname.replace(/\/+$/, '');
         root.dataset.boot = path === '' || /\/(queues\/[^/]+|streams|workload)$/.test(path) ? 'board' : /\/cluster$/.test(path) ? 'cell' : 'list';
+        // its own bar on a computer (12-03, PageHead.vue): over the main card on a page with
+        // tabs or buttons (sections.js `bar`) or an entity's own; over the whole page on a queue's
+        var thing = /\/entities$/.test(path) && /[?&]name=[^&]/.test(window.location.search || '');
+        if (/\/queues\/[^/]+$/.test(path)) root.dataset.bar = 'wide';
+        else if (/\/(queues|state|workload|cluster|settings)$/.test(path) || thing) root.dataset.bar = 'card';
       })();
     </script>
 
@@ -43,21 +48,28 @@
     <style>
       html { background: #202020; --b-bg: #202020; --b-side: #2b2b2b; --b-rule: #414141; --b-tile: #313131; --b-ink: #f3f3f3; --b-bar: var(--b-side); --b-bar-edge: 0 1px 0 var(--b-side); }
       html[data-theme='dark'] { background: #181818; --b-bg: #181818; --b-side: #1f1f1f; --b-rule: #363636; --b-tile: #252525; --b-ink: #ebebeb; }
-      html[data-theme='light'] { background: #ffffff; --b-bg: #ffffff; --b-side: #ececec; --b-rule: #d4d4d4; --b-tile: #f5f5f5; --b-ink: #1c1c1c; --b-bar: var(--b-tile); --b-bar-edge: 0 1px 0 rgba(20, 20, 20, .075), 0 1px 0 var(--b-bg); }
+      html[data-theme='light'] { background: #ffffff; --b-bg: #ffffff; --b-side: #ececec; --b-rule: #d4d4d4; --b-tile: #f5f5f5; --b-ink: #1c1c1c; --b-bar: var(--b-tile); --b-bar-edge: 0 1px 0 rgba(20, 20, 20, .075), 0 1px 0 var(--b-bg); --b-rail-edge: inset -1px 0 0 rgba(20, 20, 20, .075); }
       body { margin: 0; }
       .boot i { display: block; box-shadow: 0 0 0 1px var(--b-rule); }
       /* trial 12-02, the one-column frame. The bar across the top: 56 px in tokens.css
          --bar with its --bar-edge, the word 120 px wide, 22 px from the edge (TopBar.vue, AppFrame.vue) */
       .boot-top { position: fixed; inset: 0 0 auto; z-index: 2; box-sizing: border-box; height: 56px; display: flex; align-items: center; padding-left: 22px; background: var(--b-bar); box-shadow: var(--b-bar-edge); color: var(--b-ink); }
       .boot-word svg { display: block; width: 120px; height: auto; }
-      /* the column under it: 88 px on the page's ground, one line on its right, no block (FrameSide.vue, .rail) */
-      .boot-side { position: fixed; top: 57px; bottom: 0; left: 0; z-index: 1; width: 88px; background: var(--b-bg); box-shadow: inset -1px 0 0 var(--b-rule); }
-      .boot-page { box-sizing: border-box; min-height: 100dvh; margin-left: 88px; padding-top: 57px; display: grid; grid-template: 48px minmax(0, 1fr) / repeat(3, minmax(0, 1fr)); gap: 1px; }
-      /* the page's own bar is one piece, with one line under it (PageHead.vue) */
-      .boot-page > :nth-child(1) { grid-column: 1 / -1; box-shadow: 0 1px 0 var(--b-rule); }
-      .boot-page > :nth-child(2) { display: none; }
+      /* the column under it: 88 px on the bar's grey, one frame with it, a faint line on its right in light only (FrameSide.vue, .rail) */
+      .boot-side { position: fixed; top: 57px; bottom: 0; left: 0; z-index: 1; width: 88px; background: var(--b-bar); box-shadow: var(--b-rail-edge, none); }
+      /* the cards start under the top bar; a page with its own bar (data-bar) has it over the
+         main card, whose column at the right then starts beside it, or over the whole page */
+      .boot-page { box-sizing: border-box; min-height: 100dvh; margin-left: 88px; padding-top: 57px; display: grid; grid-template: minmax(0, 1fr) / repeat(3, minmax(0, 1fr)); gap: 1px; }
+      .boot-page > :nth-child(-n + 2) { display: none; }
       .boot-page > :nth-child(3) { grid-column: span 2; }
       .boot-page > :nth-child(n + 5) { display: none; }
+      html[data-bar] .boot-page { grid-template-rows: 48px minmax(0, 1fr); }
+      /* the page's own bar is one piece, with one line under it (PageHead.vue) */
+      html[data-bar] .boot-page > :nth-child(1) { display: block; grid-area: 1 / 1 / 2 / 3; box-shadow: 0 1px 0 var(--b-rule); }
+      html[data-bar='wide'] .boot-page > :nth-child(1) { grid-column: 1 / -1; }
+      html[data-bar] .boot-page > :nth-child(3) { grid-area: 2 / 1 / 3 / 3; }
+      html[data-bar='card'] .boot-page > :nth-child(4) { grid-area: 1 / 3 / 3 / 4; }
+      html[data-bar='wide'] .boot-page > :nth-child(4) { grid-area: 2 / 3 / 3 / 4; }
       /* the first row of cards: QBoard.vue's heights (test/theme.test.js) */
       html[data-boot='board'] { --list: 480px; }
       html[data-boot='cell'] { --list: 284px; }
@@ -67,18 +79,21 @@
       @media (max-height: 863px) and (max-width: 1435px) { html[data-boot='board'] { --list: 460px; } }
       @media (max-height: 863px) and (max-width: 1375px) { html[data-boot='board'] { --list: 480px; } }
       @media (max-height: 767px) { html[data-boot='board'] { --list: clamp(360px, calc(100dvh - 252px), 480px); } }
-      html:is([data-boot='board'], [data-boot='cell']) .boot-page { grid-template-rows: 48px var(--list) minmax(0, 1fr); }
+      html:is([data-boot='board'], [data-boot='cell']) .boot-page { grid-template-rows: var(--list) minmax(0, 1fr); }
+      html:is([data-boot='board'], [data-boot='cell'])[data-bar] .boot-page { grid-template-rows: 48px var(--list) minmax(0, 1fr); }
       html:is([data-boot='board'], [data-boot='cell']) .boot-page > :nth-child(n + 5):nth-child(-n + 7) { display: block; }
-      html[data-boot='cell'] .boot-page { grid-template-rows: 48px var(--list) repeat(2, minmax(0, 1fr)); }
+      html[data-boot='cell'] .boot-page { grid-template-rows: var(--list) repeat(2, minmax(0, 1fr)); }
+      html[data-boot='cell'][data-bar] .boot-page { grid-template-rows: 48px var(--list) repeat(2, minmax(0, 1fr)); }
       html[data-boot='cell'] .boot-page > :nth-child(n + 8) { display: block; }
       .boot-bar { display: none; }
       @media (max-width: 1179.98px) {
-        /* where the first card ends depends on what is in it */
-        .boot-page, html[data-boot] .boot-page { grid-template: 48px minmax(0, 1fr) / minmax(0, 1fr) clamp(236px, 32%, 320px); }
-        .boot-page > :nth-child(3) { grid-column: 1 / -1; }
+        /* stacked: the bar, where there is one, over the page, then the main card; where that card ends depends on what is in it */
+        .boot-page, html[data-boot] .boot-page { grid-template: minmax(0, 1fr) / minmax(0, 1fr); }
+        html[data-bar] .boot-page, html[data-boot][data-bar] .boot-page { grid-template-rows: 48px minmax(0, 1fr); }
+        html[data-bar] .boot-page > :nth-child(1) { grid-area: 1 / 1 / 2 / -1; }
+        .boot-page > :nth-child(3), html[data-bar] .boot-page > :nth-child(3) { grid-area: auto / 1 / auto / -1; }
         .boot-page > :nth-child(n + 4) { display: none !important; }
       }
-      @media (max-width: 899.98px) { .boot-page, html[data-boot] .boot-page { grid-template-columns: minmax(0, 1fr) 150px; } }
       @media (max-width: 719.98px) {
         /* a phone: its bar at the top with the word alone (FramePhone.vue), no column */
         .boot-top { height: calc(52px + env(safe-area-inset-top)); padding: env(safe-area-inset-top) 16px 0; background: var(--b-side); box-shadow: none; }
