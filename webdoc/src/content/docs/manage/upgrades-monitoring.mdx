@@ -215,6 +215,11 @@ sourceOfTruth:
 # QUEEN_EPHEMERAL_IMPLICIT_IDLE_S, and a moving partition carries each kept place marked, with when
 # its group was last seen, so its new owner keeps it only for a group seen within that window.
 # Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-07 (4ad0e534b, the Overview's filled card, Delay and waiting, a network in bits):
+# OverviewPage.vue, overviewRows.js, TrafficCharts.vue, ClusterPage.vue and clusterViews.js. The
+# Overview paragraph now says "Cluster is up", the checks one a line with the traffic beside them,
+# the Delay chart with the messages waiting as bars, and a network's rates in bits a second; the
+# Nodes tab's charts, the check limits and the health score below are unchanged.
 ---
 
 ## Upgrade one node at a time
@@ -270,7 +275,7 @@ Every node serves three things on port 6632: the dashboard at `/`, its health at
 
 The Nodes tab also charts each node over the time window, the leader's line bright: its CPU, memory, disk use, network in and out (Linux only), the bytes on its Raft port and its connections. The **Log and store** tab charts its commits, its transactions, its Raft log's size and how full its store's map is. A node's details add its disk reads and writes, and its Raft traffic by channel: `replication` (the leader's appends), `forward` (client commands a follower hands to the leader), `snapshot`, `link` (a standby cluster's reads) and `control` (votes, membership). The figures are averages over the metrics interval (`METRICS_FLUSH_MS`, 60 s), and the Raft traffic counts message bodies, so it reads a little below the network.
 
-The Overview opens with the cell, before the queues. Its first card says **Everything is OK** while the health score's cluster, capacity and data-at-risk parts (below) are fine, whatever the queues do, and shows three checks in one strip: the voters, with the log's commits a second; each node's limits, with the fullest disk, the most memory and the busiest CPU; and the messages at risk. A check that the score lowers names its problem: with a grey ring when it is only to watch, with a yellow ring and a button that opens where it is mended when it needs you, and then the title says so: *A node needs you*, *The cluster needs you* or *Messages are at risk*. Under the checks are the queues that need you, the worse first, and with none the busiest queues. When the broker gives no score, the console reads the nodes itself, with these limits:
+The Overview opens with the cell, before the queues. Its first card says **Cluster is up** while the health score's cluster, capacity and data-at-risk parts (below) are fine, whatever the queues do, and shows three checks, one a line: the voters, with the log's commits a second; each node's limits, with the fullest disk, the most memory and the busiest CPU; and the messages at risk. Beside them, in the same card, the cluster's traffic: what comes in and is acked a second. A check that the score lowers names its problem: with a grey ring when it is only to watch, with a yellow ring and a button that opens where it is mended when it needs you, and then the title says so: *A node needs you*, *The cluster needs you* or *Messages are at risk*. Under the card are the queues that need you, the worse first, and with none the busiest queues. Beside them, what the cluster holds, and under that how long a message waits to be read, with the messages waiting as bars along the chart's bottom, on a scale of their own. A network's rates are in bits a second (Mb/s, Gb/s); a disk's in bytes. When the broker gives no score, the console reads the nodes itself, with these limits:
 
 | Problem | Needs you | Worse |
 | --- | --- | --- |
@@ -292,7 +297,7 @@ The same problems head the Nodes tab, over its rows, each with why. The six numb
 
 ```bash
 curl -s http://10.0.0.13:6632/health
-{"status":"healthy","engine":"raft","version":"2.12.0",
+{"status":"healthy","engine":"raft","version":"2.12.1",
  "raft":{"role":"leader","leader":true,"term":1,"applied":5,"commit":5,"lag":0,
   "quorumAckMs":8,"storageReady":true,"clusterVersion":8,"kinds":8,
   "apply":{"failure":null,"skipped":[]}}}
