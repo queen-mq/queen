@@ -32,7 +32,7 @@ const openSearch = inject('openSearch', () => {})
    in the frame's inks (tokens.css --bar-ink2, --bar-ink3), as the column's */
 .tb {
   --tile: transparent; --tile-on: transparent; --ink2: var(--bar-ink2); --ink3: var(--bar-ink3);
-  position: fixed; top: 0; left: 0; right: 0; z-index: 13; height: var(--tb, 56px);
+  position: fixed; top: 0; left: 0; right: 0; z-index: 13; height: var(--tb, 48px);
   /* three parts: the word at the left, the system numbers in the middle of the
      window, search and you at the right */
   /* the sides never shrink under what they hold, and keep 20 px from the
@@ -44,15 +44,16 @@ const openSearch = inject('openSearch', () => {})
 }
 .tb-l { display: flex; align-self: stretch; min-width: 0; }
 .tb-r { display: flex; align-items: center; justify-content: flex-end; gap: 4px; min-width: 0; padding-right: 10px; }
-/* the word at 120 px (its letters 14.5 px tall), as far from the window's edge
-   as a card's words are from the card's (--pad, 22 px) */
+/* the word at 96 px (its letters 11.6 px tall: 64% of the Overview title's
+   capitals, as before the 12-04 text size; 120 px until 12-07), as far from
+   the window's edge as a card's words are from the card's (--pad, 22 px) */
 .tb-home { flex: none; align-self: stretch; display: flex; align-items: center; padding: 0 6px 0 var(--pad); color: var(--ink); }
 .tb-home:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ink3); }
-.tb-word svg { display: block; width: 120px; height: auto; }
+.tb-word svg { display: block; width: 96px; height: auto; }
 .tb .iconbtn { width: 32px; height: 32px; }
 /* the six numbers: one capsule drawn by a line, in the middle of the window;
    each is its name, then its number; the whole capsule opens Cluster */
-.tb .stats { display: flex; align-items: center; gap: 16px; height: 36px; padding: 0 14px; background: none; border-radius: var(--inner); box-shadow: inset 0 0 0 1px var(--rule); }
+.tb .stats { display: flex; align-items: center; gap: 16px; height: 32px; padding: 0 14px; background: none; border-radius: var(--inner); box-shadow: inset 0 0 0 1px var(--rule); }
 .tb .stats:hover { background: var(--hover); }
 .tb .stat { flex-direction: row-reverse; align-items: baseline; gap: 8px; height: auto; padding: 0; }
 .tb .stat b { height: auto; line-height: 20px; color: var(--ink2); }
@@ -72,5 +73,5 @@ const openSearch = inject('openSearch', () => {})
 /* Actions: an icon button like search and refresh, held down while its menu is open */
 .tb .acts-i[aria-expanded='true'] { background: var(--hover); color: var(--ink); }
 /* you, at the right end: the name and the cluster, no block round them */
-.tb .you { width: auto; height: 40px; gap: 8px; padding: 0 6px 0 8px; }
+.tb .you { width: auto; height: 36px; gap: 8px; padding: 0 6px 0 8px; }   /* its two lines are 35 px */
 </style>

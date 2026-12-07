@@ -82,8 +82,9 @@ test('a row per node in node-id order, the leader said in words, every reading f
   assert.equal(f.disk.gate, 85)
   assert.equal(f.behind, '0')
   assert.equal(f.heard, '56 ms ago')
-  assert.equal(f.network, '254 / 273 KB/s')
-  assert.equal(f.raft, '219 / 232 KB/s')
+  // the network and the Raft port in bits a second since 12-07 (254 / 273 KB/s before)
+  assert.equal(f.network, '2.08 / 2.23 Mb/s')
+  assert.equal(f.raft, '1.8 / 1.9 Mb/s')
   const l = rows[2]
   assert.equal(l.behind, '–')
   assert.equal(l.heard, '–')
@@ -229,7 +230,7 @@ test('the charts: a line per node, styled by node order, CPU as a share of its c
   assert.equal(series.dashed, true)
   assert.equal(m.charts[1].topText, '0 to 1 GB')
   assert.equal(m.charts[2].topText, '0 to 10%')
-  assert.equal(m.charts[3].topText, '0 to 500 KB/s')
+  assert.equal(m.charts[3].topText, '0 to 4 Mb/s')   // the network's scale, in bits a second (12-07)
   const chart = (id) => m.charts.find((c) => c.id === id)
   assert.equal(chart('log').topText, '0 to 250 MB')   // the log on its disk
   assert.equal(chart('store').topText, '0 to 10%')    // the store's map, a percentage already

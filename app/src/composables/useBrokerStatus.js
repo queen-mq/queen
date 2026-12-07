@@ -29,7 +29,7 @@ import {
   SEV_BAD, SEV_NONE, SEV_WARN,
   cpuShareSeverity, diskSeverity, memoryShareSeverity,
 } from './useSeverity.js'
-import { formatRate, memberTraffic } from './useTraffic.js'
+import { formatBits, memberTraffic } from './useTraffic.js'
 
 const num = (v) => {
   if (v === null || v === undefined || v === '') return null
@@ -250,12 +250,12 @@ export function cellIssues(status) {
   const receiving = live.filter((n) => (n.traffic.snapshot?.received || 0) > 0)
   for (const n of receiving) {
     add(`${n.name}:snapshot`, SEV_WARN, n.name, `${n.name} is being sent a snapshot`,
-      `Receiving the whole store, ${formatRate(n.traffic.snapshot.received)} over the ${window(n)}`)
+      `Receiving the whole store, ${formatBits(n.traffic.snapshot.received)} over the ${window(n)}`)
   }
   if (!receiving.length) {
     for (const n of live.filter((x) => (x.traffic.snapshot?.sent || 0) > 0)) {
       add(`${n.name}:snapshot`, SEV_WARN, n.name, `${n.name} is sending a snapshot`,
-        `Sending the whole store to a member, ${formatRate(n.traffic.snapshot.sent)} over the ${window(n)}`)
+        `Sending the whole store to a member, ${formatBits(n.traffic.snapshot.sent)} over the ${window(n)}`)
     }
   }
 

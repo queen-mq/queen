@@ -102,7 +102,7 @@ export function overviewTop(health, { system = [], cell = null, canOperate = fal
   })
 
   const tone = checks.reduce((t, c) => (RANK[c.tone] > RANK[t] ? c.tone : t), 'ok')
-  let title = 'Everything is OK'
+  let title = 'Cluster is up'   // her words, 12-07 (until then 'Everything is OK': it judged only the cluster, above the queues that need you)
   if (tone === 'watch') {
     const n = ids.reduce((s, id) => s + low[id].length, 0)
     title = n === 1 ? 'One thing to watch' : `${whole(n)} things to watch`

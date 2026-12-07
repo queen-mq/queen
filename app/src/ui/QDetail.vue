@@ -111,7 +111,7 @@ const across = computed(() => wide.value && !isStacked.value)
 </template>
 
 <style>
-.detail-slot { z-index: 2; display: flex; min-width: 0; min-height: 0; grid-column: 3; grid-row: 1 / -1; }
+.detail-slot { z-index: 3; display: flex; min-width: 0; min-height: 0; grid-column: 3; grid-row: 1 / -1; }
 .detail-slot.short { grid-row: 1; }
 .detail-slot.wide { grid-column: 1 / -1; grid-row: 1 / -1; }
 .detail { flex: 1 1 0; min-width: 0; min-height: 0; overflow: hidden; }

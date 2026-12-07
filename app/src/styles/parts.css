@@ -85,10 +85,24 @@ button.in { display: inline; }
 .pick.within .mono { font-size: var(--t-sec); }
 
 /* ---- a card: one thing --------------------------------------------------- */
-/* Its edge is a ring just outside it, in the 1 px gap, where its neighbour's
-   is too: one line, never two. */
-.card { position: relative; min-width: 0; background: var(--card); box-shadow: 0 0 0 1px var(--rule); display: flex; flex-direction: column; }
-.card-h { flex: none; display: flex; align-items: center; gap: 12px; min-height: 58px; padding: 16px var(--pad) 8px; }
+/* Its lines (12-07, her ask: no line touches the screen, the top bar or the
+   column): it draws its right one and its bottom one, inside it, so two cards
+   share one line and the 1 px gap between them is the page. On a side that
+   lies on the frame (data-frame, frame/frameEdges.js) its line is not drawn,
+   and the line that runs into that side stops a card's padding (--pad) short of it; where two
+   lines meet they still meet. Until 12-07: a ring just outside it, in the gap. */
+.card { position: relative; min-width: 0; background: var(--card); display: flex; flex-direction: column; }
+/* z 2: over a list's names row, which stays at the top of its list as it scrolls (.list-s > .lab, z 1): at a tie it came later and hid the line there (12-07, her catch) */
+.card::before, .card::after { content: ''; position: absolute; z-index: 2; background: var(--rule); pointer-events: none; }
+.card::before { top: 0; bottom: 0; right: 0; width: 1px; }
+.card::after { left: 0; right: 0; bottom: 0; height: 1px; }
+.card[data-frame~='top']::before { top: var(--pad); }
+.card[data-frame~='bottom']::before { bottom: var(--pad); }
+.card[data-frame~='left']::after { left: var(--pad); }
+.card[data-frame~='right']::after { right: var(--pad); }
+.card[data-frame~='right']::before, .card[data-frame~='bottom']::after { content: none; }
+/* its words a card's padding from its top, as from its sides (12-07, her ask: the top padding is respected) */
+.card-h { flex: none; display: flex; align-items: center; gap: 12px; padding: var(--pad) var(--pad) 8px; }
 .card-h > .ico { color: var(--ink2); }
 .card-h .count, .card-h .meta { font-size: var(--t-sec); color: var(--ink3); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .card-h .count { margin-left: -2px; }
@@ -96,13 +110,14 @@ button.in { display: inline; }
 /* a card's title in the first ink, its icon a step quieter: the site's cards
    (12-03, her ask; a detail's title, what you opened, is the same) */
 .card-h .t-title { color: var(--ink); }
-.card-b { padding: 4px var(--pad) 20px; }
+/* the bottom a card's padding too, as its top and sides (12-07, her ask) */
+.card-b { padding: 4px var(--pad) var(--pad); }
 .card-f {
-  flex: none; display: flex; align-items: center; gap: 14px; min-height: 42px; margin-top: auto; padding: 10px var(--pad) 11px;
+  flex: none; display: flex; align-items: center; gap: 14px; min-height: 42px; margin-top: auto; padding: 10px var(--pad) var(--pad);
   border-top: 1px solid transparent; font-size: var(--t-sec); color: var(--ink3);
 }
 /* under what scrolls, or under what you would press it for: the line above (drawn with .lab.apart's) */
-.card-f:has(.btn) { padding-top: 8px; padding-bottom: 8px; }
+.card-f:has(.btn) { padding-top: 8px; }
 .card-f > span { min-width: 0; }
 /* a title that opens a page: a chevron after it */
 .tlink { display: inline-flex; align-items: center; gap: 5px; margin: -6px -8px; padding: 6px 8px; border-radius: var(--inner); }
@@ -110,9 +125,6 @@ button.in { display: inline; }
 .tlink:hover { background: var(--hover); }
 .tlink:hover .ico { color: var(--ink); }
 .tlink:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ink3); }
-@media (max-height: 863px) and (min-width: 1180px) {
-  .card-h { min-height: 50px; padding-top: 12px; }
-}
 
 /* ---- rows ---------------------------------------------------------------- */
 /* the names of a list's columns */
@@ -211,13 +223,15 @@ button.line { width: calc(100% - 2 * var(--pad)); }
    that scrolls has a position, so a hidden label in it is cut with it */
 .scroll { scrollbar-width: thin; scrollbar-color: var(--track) transparent; overscroll-behavior: contain; }
 .list-s { position: relative; flex: 1 1 0; min-height: 0; overflow: hidden auto; outline: none; padding-bottom: 6px; }
+/* a list that ends its card stops a card's padding above the card's edge: its rows never scroll into that room (12-07) */
+.list-s:last-child { margin-bottom: var(--pad); }
 .list-s > .lab { position: sticky; top: 0; z-index: 1; background: var(--card); }
 .list-s .line { scroll-margin: 32px 0 4px; }
 /* right under the tabs, the first row needs no line of its own */
 .tabs + .list-s > .line:first-child { border-top-color: transparent; }
 /* a list that shows the rows that fit whole (ui/fit.js); rows share what is left */
 .list-b { flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
-.list-b:last-child { padding-bottom: 8px; }
+.list-b:last-child { padding-bottom: var(--pad); }
 .list-b > .line { flex: 10000 0 36px; min-height: 36px; max-height: 48px; }
 .list-b > .line.two-rows { flex-basis: 48px; max-height: 60px; }
 .list-b > .line:first-child { border-top-color: transparent; }
@@ -229,6 +243,7 @@ button.line { width: calc(100% - 2 * var(--pad)); }
 /* words where rows would be */
 .none { padding: 14px var(--pad) 18px; color: var(--ink2); font-size: var(--t-sec); line-height: 1.45; }
 .note { padding: 2px var(--pad) 10px; font-size: var(--t-sec); line-height: 1.45; color: var(--ink2); }
+.card > .note:last-child { padding-bottom: var(--pad); }   /* the card's bottom padding (12-07) */
 
 /* what is so, one sentence a line */
 .rules { position: relative; flex: 1 1 auto; min-height: 0; overflow: hidden auto; margin: 0; padding: 2px var(--pad) 16px; list-style: none; font-size: var(--t-sec); line-height: 1.5; color: var(--ink2); }
@@ -238,7 +253,7 @@ button.line { width: calc(100% - 2 * var(--pad)); }
 .fbar { flex: none; display: flex; align-items: center; gap: 10px; padding: 12px var(--pad) 10px; min-width: 0; }
 
 /* ---- numbers: a label, a value, a note ------------------------------------ */
-.kv { flex: 1 1 auto; display: flex; flex-direction: column; justify-content: space-between; padding: 4px var(--pad) 14px; }
+.kv { flex: 1 1 auto; display: flex; flex-direction: column; justify-content: space-between; padding: 4px var(--pad) var(--pad); }
 .kv.tight { justify-content: flex-start; }
 .kv .grp { padding: 6px 0; }
 .kv .tr { position: relative; isolation: isolate; display: grid; grid-template-columns: minmax(0, 1fr) auto 120px; column-gap: 14px; align-items: baseline; padding: 5px 0; font-size: var(--t-sec); white-space: nowrap; }
@@ -293,6 +308,7 @@ button.line { width: calc(100% - 2 * var(--pad)); }
 .fig > i { display: inline-block; width: 12px; height: 2px; background: var(--ink); transform: translateY(-4px); }   /* the main line's mark: white, as the line */
 .fig.s2 > i { background: var(--series2); }
 .fig.dashed > i { height: 0; background: none; border-top: 2px dashed var(--series2); }
+.fig.bar > i { width: 8px; height: 10px; background: var(--ink3); opacity: .5; transform: translateY(1px); }   /* a band's bars (QChart `band`, 12-07) */
 .fig b { font-weight: 500; color: var(--ink); font-variant-numeric: tabular-nums; }   /* numbers are white (12-02) */
 .plot { display: block; width: 100%; overflow: visible; }
 .plot path { fill: none; stroke: var(--ink3); stroke-width: 1.5px; stroke-linecap: butt; stroke-linejoin: round; vector-effect: non-scaling-stroke; }

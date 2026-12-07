@@ -9,6 +9,7 @@ import { ICONS } from '../src/ui/icons.js'
 import { windowFor } from '../src/router/keepWindow.js'
 import { findItems, looksLikeId } from '../src/frame/searchItems.js'
 import { inkMiddle, letterOf } from '../src/frame/you.js'
+import { frameEdges } from '../src/frame/frameEdges.js'
 
 // ---- the Actions menu ----
 test('every action has an icon, someone who may do it, and a page that opens it', () => {
@@ -113,3 +114,26 @@ test("the page bar's tab slot stays in the page, so a page's tabs come back afte
   assert.ok(slot, 'PageHead has the tab slot')
   assert.doesNotMatch(slot[0], /v-if/, 'the slot is hidden, never made again')
 })
+
+// ---- the lines that do not touch the frame (12-07) ----
+test('a card says which of its sides lie on the frame: the top bar, the column, the window\'s edge, the page\'s end', () => {
+  // 1470 x 836: the top bar ends at 48 (its line at 48), the column at 88
+  const frame = { top: 48, left: 88, right: 1470, bottom: 836 }
+  // the Overview: the main card over both rows, "In this cluster" beside it, Delay under that
+  assert.equal(frameEdges({ top: 49, left: 88, right: 1009, bottom: 836 }, frame), 'top left bottom')
+  assert.equal(frameEdges({ top: 49, left: 1010, right: 1470, bottom: 489 }, frame), 'top right')
+  assert.equal(frameEdges({ top: 490, left: 1010, right: 1470, bottom: 836 }, frame), 'right bottom')
+  // under a page's own bar: not on the top bar
+  assert.equal(frameEdges({ top: 98, left: 88, right: 1009, bottom: 538 }, frame), 'left')
+  // in the middle: none
+  assert.equal(frameEdges({ top: 539, left: 549, right: 1009, bottom: 700 }, frame), '')
+  // a page that scrolls: its end is the page's, not the window's
+  assert.equal(frameEdges({ top: 1200, left: 88, right: 1470, bottom: 1610 }, { ...frame, bottom: 1610 }), 'left right bottom')
+  assert.equal(frameEdges({ top: 1200, left: 88, right: 1470, bottom: 1610 }, { ...frame, bottom: 2400 }), 'left right')
+  // a phone: no column, the screen's edge on both sides
+  assert.equal(frameEdges({ top: 140, left: 0, right: 390, bottom: 600 }, { top: 52, left: 0, right: 390, bottom: 2000 }), 'left right')
+  // a pixel off is still on it; three are not
+  assert.equal(frameEdges({ top: 50, left: 90, right: 1468, bottom: 834 }, frame), 'top left right bottom')
+  assert.equal(frameEdges({ top: 51, left: 91, right: 1467, bottom: 833 }, frame), '')
+})
+

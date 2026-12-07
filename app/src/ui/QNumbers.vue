@@ -46,7 +46,7 @@ button.tr { width: 100%; text-align: left; }
 .kv.solo .tr { grid-template-columns: minmax(0, 1fr) auto; }
 .kv.solo .n { display: none; }
 @media (min-width: 720px) and (max-width: 1179.98px) {
-  .halves { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-content: start; gap: 0 48px; padding-bottom: 16px; }
+  .halves { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-content: start; gap: 0 48px; padding-bottom: var(--pad); }
   .halves > .grp:nth-child(3) { grid-column: 2; grid-row: 1 / span 2; border-top: 0; }
   .halves > .grp:nth-child(2):last-child { border-top: 0; }
   .halves .tr { grid-template-columns: minmax(0, 1fr) auto 108px; padding: 6px 0; }

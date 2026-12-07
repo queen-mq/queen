@@ -18,8 +18,12 @@ import FramePhone from './FramePhone.vue'
 import SearchBox from './SearchBox.vue'
 import HelpBox from './HelpBox.vue'
 import LeaveBox from './LeaveBox.vue'
+import { useFrameEdges } from './useFrameEdges'
 
 const frame = provideFrame()
+// the sides of each card on the frame, which its lines stop short of (12-07)
+const pageEl = ref(null)
+useFrameEdges(pageEl)
 const router = useRouter()
 const { live } = useWindow()
 
@@ -86,7 +90,7 @@ const notice = computed(() => {
     <FramePhone v-if="isPhone" />
     <FrameSide v-else />
     <TopBar v-if="!isPhone && oneColumn" />
-    <main id="page" class="page" tabindex="-1">
+    <main id="page" ref="pageEl" class="page" tabindex="-1">
       <p v-if="notice" class="card notice" role="alert"><QRing :grey="!notice.needs" /><span><b>{{ notice.title }}</b> {{ notice.text }}</span></p>
       <slot />
     </main>
@@ -105,11 +109,12 @@ const notice = computed(() => {
 .page { --card: var(--bg); --ctl2: var(--ctl); --ink3: var(--page-ink3); --series2: var(--page-series2); margin-left: 192px; outline: none; }
 .page :is(.btn, .field, .area, .seg, .pick, .code, .diff, .choice, .live.away, .tip, .d-err) { --ink3: var(--label); }
 .frame.rail .page { margin-left: 88px; }
-/* trial 12-02, A: the page starts under the top bar (56 px and its line), then
+/* trial 12-02, A: the page starts under the top bar (48 px and its line; 56
+   until 12-07, her pick with the smaller text and word), then
    its own bar (--head and its line), so a board fills what is left of the
    window; a page without that bar (12-03: only tabs and buttons have one,
    PageHead.vue) starts its board under the top bar */
-.frame.rail { --tb: 56px; --top: calc(var(--tb) + 1px + var(--head) + var(--gap)); }
+.frame.rail { --tb: 48px; --top: calc(var(--tb) + 1px + var(--head-top) + var(--head) + var(--gap)); }
 .frame.rail .page:not(:has(> .phead)) { --top: calc(var(--tb) + 1px); }
 .frame.rail .page { padding-top: calc(var(--tb) + 1px); }
 .frame.phone .page { margin: 0; padding-bottom: calc(64px + env(safe-area-inset-bottom)); }

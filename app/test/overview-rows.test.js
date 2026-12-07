@@ -33,10 +33,10 @@ const reason = (part, check, score, text, subject = null) => ({ part, check, sco
 // a cluster whose score is 84, all of it from one queue's old unread messages
 const stage = { score: 84, band: 'watch', reasons: [reason('apps', 'unreadAge', 19.5, 'orders.out: oldest unread message is 1.6 h old (10 waiting)', { queue: 'orders.out' })] }
 
-test('the nodes on top: "Everything is OK" while the cluster, capacity and data at risk are, whatever the queues do', () => {
+test('the nodes on top: "Cluster is up" while the cluster, capacity and data at risk are, whatever the queues do', () => {
   assert.deepEqual(overviewTop(stage, { system, canOperate: true }), {
     tone: 'ok',
-    title: 'Everything is OK',
+    title: 'Cluster is up',
     checks: [
       { id: 'voters', tone: 'ok', name: '3 of 3 nodes voting', fact: '13 commits a second, none behind' },
       { id: 'limits', tone: 'ok', name: 'Every node under its limits', fact: 'Disk 3%, memory 17%, CPU 3%' },
@@ -44,7 +44,7 @@ test('the nodes on top: "Everything is OK" while the cluster, capacity and data 
     ],
   })
   // a check still in the fine band (90 and up) lowers nothing here
-  assert.equal(overviewTop({ reasons: [reason('capacity', 'cpu', 92, 'node 1 (queen-0) CPU at 76% of the 8 CPUs it may use', { nodeId: 1 })] }, { system }).title, 'Everything is OK')
+  assert.equal(overviewTop({ reasons: [reason('capacity', 'cpu', 92, 'node 1 (queen-0) CPU at 76% of the 8 CPUs it may use', { nodeId: 1 })] }, { system }).title, 'Cluster is up')
   // no numbers (not an operator): nothing made up
   const tenant = overviewTop(stage, { system: [] })
   assert.deepEqual(tenant.checks.slice(0, 2).map((c) => [c.name, c.fact]), [['Every voter answers', 'None behind'], ['Every node under its limits', '']])
@@ -99,7 +99,7 @@ test('the nodes on top: what needs you has the yellow ring, its words and where 
 test('the nodes on top: with no score, the console\'s own reading of the nodes; with neither, nothing', () => {
   assert.equal(overviewTop(null, { system, cell: null }), null)
   const calm = overviewTop(null, { system, cell: [] })
-  assert.equal(calm.title, 'Everything is OK')
+  assert.equal(calm.title, 'Cluster is up')
   assert.deepEqual(calm.checks.map((c) => c.id), ['voters', 'limits'])
   const short = overviewTop(null, { system, canOperate: true, cell: [{ key: 'cell:queen-1:memory', words: 'queen-1 is short of memory', why: 'Memory 86% of its limit' }] })
   assert.equal(short.title, 'A node needs you')

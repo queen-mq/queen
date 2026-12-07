@@ -9,7 +9,7 @@
 
 import { describeApiError, CODE_ROUTE_BLOCKED } from '../../api/errors.js'
 import { describeRaftFailure, formatIndex, formatMapPct } from '../../composables/useRaftCluster.js'
-import { RAFT_CHANNELS, formatRate, rateUnit } from '../../composables/useTraffic.js'
+import { BIT_UNITS, RAFT_CHANNELS, bitUnit, formatBits, formatRate, rateUnit } from '../../composables/useTraffic.js'
 import { rate } from '../words.js'
 
 const num = (v) => {
@@ -72,11 +72,11 @@ function inUnitText(v, unit) {
   return String(parseFloat(x.toFixed(digits)))
 }
 
-/** Two rates in the unit of the larger: "254 / 273 KB/s"; '–' when neither is known. */
-export function ratePair(a, b) {
+/** Two rates in the unit of the larger: "254 / 273 KB/s", or with bitUnit "2.1 / 2.2 Mb/s" (the network's, 12-07); '–' when neither is known. */
+export function ratePair(a, b, pick = rateUnit) {
   const x = num(a); const y = num(b)
   if (x === null && y === null) return '–'
-  const unit = rateUnit(Math.max(x ?? 0, y ?? 0))
+  const unit = pick(Math.max(x ?? 0, y ?? 0))
   return `${x === null ? '–' : inUnitText(x, unit)} / ${y === null ? '–' : inUnitText(y, unit)} ${unit.label}`
 }
 
@@ -162,8 +162,8 @@ export function nodeRows(status, view) {
       behindTone: n.isLeader ? '' : toneOf(n.lagSeverity),
       heard: n.isLeader || n.heartbeatMs == null ? '–' : `${ms(n.heartbeatMs)} ago`,
       heardTone: n.isLeader ? '' : toneOf(n.heartbeatSeverity),
-      network: t?.network ? ratePair(t.network.received, t.network.sent) : null,
-      raft: t && (t.received != null || t.sent != null) ? ratePair(t.received, t.sent) : null,
+      network: t?.network ? ratePair(t.network.received, t.network.sent, bitUnit) : null,
+      raft: t && (t.received != null || t.sent != null) ? ratePair(t.received, t.sent, bitUnit) : null,
     }
   })
 }
@@ -347,7 +347,7 @@ export function nodeDetail(status, view, name, { now = Date.now(), when = defaul
     out.window = t.windowSeconds ? `last ${t.windowSeconds} s` : 'last interval'
     out.channels = t.channels.map((c) => {
       const meta = RAFT_CHANNELS.find((x) => x.key === c.key)
-      return { key: c.key, label: c.label, note: meta?.note || '', in: formatRate(c.received), out: formatRate(c.sent), idle: !(c.received || c.sent) }
+      return { key: c.key, label: c.label, note: meta?.note || '', in: formatBits(c.received), out: formatBits(c.sent), idle: !(c.received || c.sent) }
     })
   }
   return out
@@ -479,12 +479,12 @@ export function chartsOf(metrics, status, { from, to, view = null } = {}) {
       none: 'Not recorded by this broker: a node records its disk use from 2.7.0-beta.2.',
     },
     {
-      id: 'network', title: 'Network', sub: 'in and out', unit: 'rate',
+      id: 'network', title: 'Network', sub: 'in and out', unit: 'bits',
       value: (m) => sumOf(leafOf(m, ['network', 'received_bytes_per_sec']), leafOf(m, ['network', 'sent_bytes_per_sec'])),
       none: 'Not reported: a broker records the network on Linux only.',
     },
     {
-      id: 'raft', title: 'Raft port', sub: 'in and out', unit: 'rate',
+      id: 'raft', title: 'Raft port', sub: 'in and out', unit: 'bits',
       value: (m) => sumOf(leafOf(m, ['raft_traffic', 'received_bytes_per_sec']), leafOf(m, ['raft_traffic', 'sent_bytes_per_sec'])),
       none: status?.raft?.single ? 'One node: nothing crosses the Raft port.' : 'Not recorded by this broker.',
     },
@@ -545,6 +545,9 @@ export function chartsOf(metrics, status, { from, to, view = null } = {}) {
       top = niceTop(max, 1)
       topText = `0 to ${roundish(top)} a second`
       format = perSecond
+    } else if (meas.unit === 'bits') {
+      ({ top, text: topText } = scaleIn(BIT_UNITS, max, 1))
+      format = formatBits
     } else {
       ({ top, text: topText } = scaleIn(RATE_UNITS, max, 1))
       format = formatRate

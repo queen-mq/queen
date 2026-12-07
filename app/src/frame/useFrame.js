@@ -14,7 +14,7 @@ import { operator, system as systemApi } from '@/api'
 import { useApi } from '@/composables/useApi'
 import { useAutoRefresh } from '@/composables/useRefresh'
 import { brokerStatus, cellIssues, workChip } from '@/composables/useBrokerStatus'
-import { formatRate } from '@/composables/useTraffic'
+import { formatBits } from '@/composables/useTraffic'
 import { SEV_BAD, SEV_WARN } from '@/composables/useSeverity'
 import { queueAttention } from '@/composables/useAttention'
 import { useIdentity } from '@/stores/identity'
@@ -117,8 +117,8 @@ export function provideFrame() {
     if (m) share('mem', 'Mem', m.share, `${m.name} holds the most memory: ${size(m.held)} of ${size(m.limit)}`, st.mem.sev)
     if (d && d.usedPct != null) share('disk', 'Disk', d.usedPct / 100, `${d.name} has the fullest disk: ${Math.round(d.usedPct)}% used${d.gate && d.highPct != null ? `. Writes stop at ${d.highPct}%` : ''}`, st.disk.sev)
     const net = netOf(st)
-    if (net != null) out.push({ id: 'net', label: 'Net', value: formatRate(net), title: 'Every node’s network, in and out' })
-    else if (st.raft.wire != null) out.push({ id: 'net', label: 'Raft', value: formatRate(st.raft.wire), title: 'The Raft port of every node. This broker does not measure its network' })
+    if (net != null) out.push({ id: 'net', label: 'Net', value: formatBits(net), title: 'Every node’s network, in and out, in bits a second' })
+    else if (st.raft.wire != null) out.push({ id: 'net', label: 'Raft', value: formatBits(st.raft.wire), title: 'The Raft port of every node. This broker does not measure its network' })
     const commits = workChip(st.work)
     if (commits) out.push({ id: 'commits', label: 'Commits', value: commits.value, title: commits.title.replace('Commits: e', 'E') })
     const voters = st.raft.voters || st.nodes.length

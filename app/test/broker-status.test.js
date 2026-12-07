@@ -160,7 +160,8 @@ test('a snapshot names the node it goes to, or the sender when that node says no
   assert.equal(to3[0].sev, 'warn')
   assert.equal(to3[0].name, 'node-3')
   assert.equal(to3[0].title, 'node-3 is being sent a snapshot')
-  assert.match(to3[0].why, /85 MB\/s over the last 60 s/)
+  // a network rate, in bits a second since 12-07 (85 MB/s before)
+  assert.match(to3[0].why, /713 Mb\/s over the last 60 s/)
   assert.equal(to3[0].to, '/system')
   const fromLeader = issuesOf(three({
     1: { traffic: traffic({ snapshot: { sentBytesPerSec: 40 * MB, receivedBytesPerSec: 0 } }) },

@@ -8,7 +8,7 @@
 import { computed, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { describeApiError } from '@/api/errors'
-import { formatRate } from '@/composables/useTraffic'
+import { formatBits } from '@/composables/useTraffic'
 import { cellAnswer, cellNumbers, chartToDraw, nodeCells, standbyWords, storeCells, termNote, versionFact, versionRow } from '@/console/cluster/clusterRows'
 import { issueWhy, ms, segments } from '@/console/cluster/clusterViews'
 import { useClusterPage } from '@/console/useClusterPage'
@@ -137,7 +137,7 @@ const numbers = computed(() => {
       { label: 'Slowest answer', value: alone ? '–' : v(x?.slowest, ms), needs: x?.slowNeeds, title: 'The follower the leader heard from the longest ago' },
     ],
     [
-      { label: 'Network', value: v(x?.network, formatRate), note: 'all nodes', title: 'In and out, all nodes together' },
+      { label: 'Network', value: v(x?.network, formatBits), note: 'all nodes', title: 'In and out, all nodes together' },
       { label: 'Connections', value: v(x?.connections, whole), note: 'all nodes' },
       { label: 'Standby', value: standby.value ? standby.value.value : null, title: standby.value?.title, needs: !!c.linkRow.value.tone, act: () => open.toggle('standby') },
       versionRow(c.versions.value, loaded.value),

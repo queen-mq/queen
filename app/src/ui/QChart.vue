@@ -13,7 +13,7 @@
 // first answer is on the way (`loading`) it is only the grid.
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { clock, stamp } from '@/console/useWindow'
-import { nearest, niceScale, plainValue, runs, stops, timeTicks, valueLines } from './chartMath'
+import { barRects, nearest, niceScale, plainValue, runs, stops, timeTicks, valueLines } from './chartMath'
 import { useId } from './overlay'
 
 const props = defineProps({
@@ -30,6 +30,9 @@ const props = defineProps({
   empty: { type: String, default: '' },
   loading: { type: Boolean, default: false },
   zoom: { type: Boolean, default: true },
+  // { points, label, format, axis, min }: bars along the bottom quarter, on a scale of
+  // their own, under the lines (12-07, her pick: what waits, in the Overview's Delay card)
+  band: { type: Object, default: null },
 })
 const emit = defineEmits(['zoom'])
 
@@ -72,11 +75,24 @@ const scale = computed(() => {
   return niceScale(m, STEPS)
 })
 const onAxis = (v) => (props.axis || props.format)(v)
+// the top of the band's own scale: its highest bar in the window, at least its `min`
+function bandTopOf(band) {
+  let m = band.min || 0
+  for (const [t, v] of band.points || []) if (t >= props.from && t <= props.to && v > m) m = v
+  return niceScale(m || 1, STEPS).top
+}
 const values = computed(() => valueLines(scale.value))
-const gutter = computed(() => (nothing.value ? 20 : Math.ceil(Math.max(...values.value.map((v) => textWidth(onAxis(v))))) + 12))
+const gutter = computed(() => (nothing.value ? 20 : Math.ceil(Math.max(...values.value.map((v) => textWidth(onAxis(v))), props.band ? textWidth((props.band.axis || plainValue)(bandTopOf(props.band))) + 16 : 0)) + 12))
 const geo = computed(() => ({ x0: gutter.value, x1: Math.max(gutter.value + 1, W.value - 6), y0: 8, y1: Math.max(9, H.value - 28) }))
+// the band: the bottom 26% of the plot, 22 px under the lines, so its scale's
+// top and the lines' 0 are each read on their own
+const bandH = computed(() => (props.band ? Math.round((geo.value.y1 - geo.value.y0) * 0.26) : 0))
+const yb = computed(() => (props.band ? geo.value.y1 - bandH.value - 22 : geo.value.y1))
 const X = (t) => geo.value.x0 + ((t - props.from) / Math.max(1, props.to - props.from)) * (geo.value.x1 - geo.value.x0)
-const Y = (v) => geo.value.y1 - (Math.max(0, Math.min(v, scale.value.top)) / scale.value.top) * (geo.value.y1 - geo.value.y0)
+const Y = (v) => yb.value - (Math.max(0, Math.min(v, scale.value.top)) / scale.value.top) * (yb.value - geo.value.y0)
+const bandTop = computed(() => (props.band ? bandTopOf(props.band) : 1))
+const bandLabel = computed(() => (props.band ? (props.band.axis || plainValue)(bandTop.value) : ''))
+const bars = computed(() => (props.band ? barRects(props.band.points, props.from, props.to, { x0: geo.value.x0, x1: geo.value.x1, base: geo.value.y1, height: bandH.value, top: bandTop.value }) : []))
 const long = computed(() => props.to - props.from >= 86_400_000)
 const ticks = computed(() => timeTicks(props.from, props.to, geo.value.x1 - geo.value.x0, long.value ? 64 : 70))
 const endLabel = computed(() => (props.live ? 'now' : ''))
@@ -95,7 +111,7 @@ const drawn = computed(() => props.series.map((s, i) => ({
     .join(''),
   // under the first line only, down to the zero line, flat (12-02, as 2.11's charts)
   area: (s.second ?? i > 0) || s.dashed ? '' : runs(s.points, props.from, props.to).filter((run) => run.length > 1)
-    .map((run) => `M${X(run[0][0]).toFixed(1)},${geo.value.y1}L${run.map(([t, v]) => `${X(t).toFixed(1)},${Y(v).toFixed(1)}`).join('L')}L${X(run[run.length - 1][0]).toFixed(1)},${geo.value.y1}Z`)
+    .map((run) => `M${X(run[0][0]).toFixed(1)},${yb.value}L${run.map(([t, v]) => `${X(t).toFixed(1)},${Y(v).toFixed(1)}`).join('L')}L${X(run[run.length - 1][0]).toFixed(1)},${yb.value}Z`)
     .join(''),
   // a point with no other beside it
   alone: runs(s.points, props.from, props.to).filter((run) => run.length === 1)
@@ -136,6 +152,10 @@ const read = computed(() => {
     const p = nearest(s.points, t, near.value)
     return { id: s.id ?? i, label: s.label, second: s.second ?? i > 0, dashed: !!s.dashed, value: p ? props.format(p[1]) : '–', y: p ? Y(p[1]) : null }
   })
+  if (props.band) {
+    const p = nearest(props.band.points, t, near.value)
+    rows.push({ id: 'band', label: props.band.label || '', bar: true, value: p ? (props.band.format || plainValue)(p[1]) : '–', y: null })
+  }
   const x = X(t)
   const last = moments.value[moments.value.length - 1]
   const time = props.live && t === last ? `now, ${clock(t)}` : stamp(t, long.value)
@@ -243,6 +263,13 @@ const descId = useId('chart')
       </template>
       <template v-else>
         <rect v-if="brush" class="span" :x="brush.x" :y="geo.y0" :width="brush.w" :height="geo.y1 - geo.y0" />
+        <template v-if="band">
+          <line class="gh" :x1="geo.x0" :x2="W" :y1="Math.round(geo.y1) + .5" :y2="Math.round(geo.y1) + .5" />
+          <!-- the bars' own scale, with the legend's bar mark: not the lines' axis going on -->
+          <rect class="bar" :x="geo.x0 - 10 - textWidth(bandLabel) - 14" :y="Math.round(geo.y1 - bandH) - 4.5" width="8" height="10" />
+          <text :x="geo.x0 - 10" :y="Math.round(geo.y1 - bandH) + 4.5" text-anchor="end">{{ bandLabel }}</text>
+          <rect v-for="b in bars" :key="'b' + b.t" class="bar" :x="b.x" :y="b.y" :width="b.w" :height="b.h" />
+        </template>
         <template v-for="s in drawn" :key="'a' + s.id"><path v-if="s.area" class="area" :d="s.area" /></template>
         <template v-for="s in drawn" :key="s.id">
           <path :class="[s.second ? 's2' : 's1', { dashed: s.dashed }]" :d="s.d" />
@@ -265,7 +292,7 @@ const descId = useId('chart')
     </svg>
     <div v-if="read" ref="tip" class="tip" :style="tipStyle">
       <p class="t">{{ read.time }}</p>
-      <p v-for="r in read.rows" :key="r.id" class="r"><i :class="{ s2: r.second, dashed: r.dashed }" /><b>{{ r.value }}</b> {{ r.label }}</p>
+      <p v-for="r in read.rows" :key="r.id" class="r"><i :class="{ s2: r.second, dashed: r.dashed, bar: r.bar }" /><b>{{ r.value }}</b> {{ r.label }}</p>
     </div>
     <span :id="descId" class="vh">Arrow keys read the values.{{ zoom ? ' Shift and the arrows pick a time, Enter zooms to it.' : '' }}</span>
     <span class="vh" aria-live="polite">{{ spoken }}</span>
@@ -290,6 +317,7 @@ text { fill: var(--ink3); font: 400 var(--t-label) var(--text); font-variant-num
 .d2 { fill: var(--series2); }
 .xh { stroke: var(--ink3); }
 .span { fill: var(--brush); }
+.bar { fill: var(--ink3); opacity: .5; }
 .mask { fill: var(--card); }
 .nodata { fill: var(--ink2); font-size: var(--t-sec); }
 .tip { position: absolute; z-index: 2; padding: 8px 12px 9px; border-radius: var(--radius); background: var(--tip); box-shadow: var(--float); pointer-events: none; font-size: var(--t-sec); }
@@ -298,5 +326,6 @@ text { fill: var(--ink3); font: 400 var(--t-label) var(--text); font-variant-num
 .tip .r i { display: inline-block; width: 12px; height: 2px; background: var(--ink); transform: translateY(-4px); }
 .tip .r i.s2 { background: var(--ink3); }
 .tip .r i.dashed { height: 0; background: none; border-top: 2px dashed var(--ink3); }
+.tip .r i.bar { width: 8px; height: 10px; background: var(--ink3); opacity: .5; transform: translateY(1px); }
 .tip .r b { font-weight: 500; color: var(--ink); font-variant-numeric: tabular-nums; }
 </style>

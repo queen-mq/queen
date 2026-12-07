@@ -3,7 +3,7 @@
 import { trimIncompleteBuckets } from '../composables/buckets.js'
 import { rollupQueueOps } from '../composables/overviewViews.js'
 import { missingNodes } from '../composables/usePartial.js'
-import { waitUnit } from '../ui/numbers.js'
+import { plural, waitUnit, whole } from '../ui/numbers.js'
 import { liveMean, windowMean } from './words.js'
 
 /**
@@ -94,4 +94,17 @@ export function trafficCharts(data, win, { pendingNow = null } = {}) {
     slowestNow: slowestRecent.length ? Math.max(...slowestRecent) : null,
     quiet: !!data && !rows.some((r) => r.pushMessages > 0 || r.ackSuccess > 0),
   }
+}
+
+/**
+ * What waits, as one figure of Delay's legend, on a page that has no Waiting
+ * chart (the Overview, 12-07: her sketch took Waiting off and put it in
+ * Delay). Live: how many wait now, and in how many queues; over a window of
+ * the past: the most that waited. A figure, not a line: messages and seconds
+ * on one chart would need two axes.
+ */
+export function waitingFigure({ live, waiting = null, queues = null, most = null }) {
+  if (!live) return most == null ? null : { value: whole(most), words: 'waiting at most' }
+  if (waiting == null) return null
+  return { value: whole(waiting), words: waiting && queues ? `waiting in ${plural(queues, 'queue')}` : 'waiting' }
 }

@@ -75,6 +75,7 @@
   --tile: #252525;            /* a block in the sidebar: the pages, the numbers */
   --tile-hover: #2a2a2a;
   --tile-on: #313131;         /* the page you are on */
+  --square: #1e1e1e;          /* the square under each page's icon in the column, one step above the page (FrameSide.vue, trial 12-07) */
   --row-on: #313131;          /* the row whose detail is open */
   --skel: rgba(255, 255, 255, .05);    /* what is coming, while it comes */
   --scrim: rgba(0, 0, 0, .6);
@@ -87,16 +88,17 @@
   --code: 'calt' 0, 'liga' 0;   /* code as it is: its font joins "://" and "-<" into one sign */
   --t-label: 12px;
   --t-sec: 13.5px;
-  --t-body: 15px;
-  --t-title: 16px;
-  --t-page: 16px;
+  --t-body: 14px;     /* TRIAL 12-04, her ask: the page one step smaller, as the compact top bar (was 15px); in next-release 12-07 */
+  --t-title: 15px;    /* TRIAL 12-04 (was 16px) */
+  --t-page: 15px;     /* TRIAL 12-04 (was 16px) */
 
   /* space */
   --gap: 1px;                 /* between two cards: the line they share */
-  --pad: 22px;                /* inside a card */
+  --pad: 32px;                /* inside a card (22 until 12-07, her pick: less dense) */
   --radius: 12px;             /* what floats over the page: menus, dialogs */
   --inner: 8px;               /* what is on a card or in the sidebar: rows, fields, blocks */
   --head: 48px;               /* the header */
+  --head-top: 18px;           /* above a page's own bar's row (12-07): its words, 14 px into the row, start a card's padding (--pad 32) under the top bar */
   --top: calc(var(--head) + var(--gap));
   --rise: cubic-bezier(.2, .8, .2, 1);
   color-scheme: dark;
@@ -134,6 +136,7 @@
   --tile: #313131;
   --tile-hover: #363636;
   --tile-on: #3f3f3f;
+  --square: #262626;
   --row-on: #3f3f3f;
   --skel: rgba(255, 255, 255, .052);
   --scrim: rgba(0, 0, 0, .5);
@@ -173,6 +176,7 @@
   --tile: #f5f5f5;
   --tile-hover: #fafafa;
   --tile-on: #ffffff;         /* white, as the page it opens */
+  --square: #f5f5f5;
   --row-on: #e9e9e9;
   --skel: rgba(20, 20, 20, .08);
   --scrim: rgba(20, 20, 20, .38);

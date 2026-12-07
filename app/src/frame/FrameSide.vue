@@ -101,30 +101,52 @@ const needs = computed(() => frame.system.value.some((s) => s.tone))
    light's faint one (--rail-edge, as the bar's --bar-edge). Tiles 58 px high,
    with no ground of their own until the pointer is on one; their names in the
    frame's inks (--bar-ink2, --bar-ink3), as the top bar's */
+/* trial 12-07 (her image 6, "border + 22 px"): the column on the page's own
+   grey (--bg), closed by the cards' line (--rule) on its right, so only the
+   top bar is a frame; its first page level with the page's content: since the
+   Overview's verdict has a filled card of its own (12-07), its square's top on
+   that card's top, a card's padding (--pad) under the top bar, where the
+   column's own line starts too (until then the square's middle was on the
+   title's). Each page is an icon in a 40 px square one step above the
+   page (--square: her pick of 12-07, "faint fills" without lines: outlines
+   made the column heavy), its name 5 px under it; the pointer tints the
+   square (--hover over it), the page you are on fills it with the open row's
+   grey (--row-on: in light, --tile-on is white, as the column now is).
+   Tiles 60 px high: 40 + 5 + the name's 15 */
 .rail {
-  --tile-h: 58px; --tile: transparent; --ink2: var(--bar-ink2); --ink3: var(--bar-ink3);
-  top: calc(var(--tb, 48px) + 1px); width: 88px; padding: 8px 8px 12px;
-  background: var(--bar); box-shadow: var(--rail-edge);
+  --tile-h: 60px; --tile: transparent; --ink2: var(--bar-ink2); --ink3: var(--bar-ink3);
+  top: calc(var(--tb, 48px) + 1px); width: 88px; padding: var(--pad) 8px var(--pad);
+  background: var(--bg);
 }
-.rail :deep(.tile .ico) { width: 22px; height: 22px; }
-/* you are here: the docs' rule, a 3 px yellow bar on the column's edge, by a
-   tile a tone above the column (--tile-on) with its icon and name in ink */
+/* its line on the right, a card's padding (--pad, 22 px) short of the top
+   bar and of the window's bottom (her ask 12-07: room at both ends), as every
+   line on the page, so it starts level with the Overview's first card */
+.rail::after { content: ''; position: absolute; top: var(--pad); bottom: var(--pad); right: 0; width: 1px; background: var(--rule); pointer-events: none; }
+.rail :deep(.tile) { gap: 5px; }
+.rail :deep(:is(.tile, .tile:hover, .tile[aria-current])) { background: none; }
+.rail :deep(.tile .ico) { box-sizing: border-box; width: 40px; height: 40px; padding: 9px; border-radius: 8px; background: var(--square); }
+.rail :deep(.tile:hover .ico) { box-shadow: inset 0 0 0 20px var(--hover); }
+.rail :deep(.tile[aria-current] .ico) { background: var(--row-on); box-shadow: none; }
+/* you are here: the docs' rule, a 3 px yellow bar on the column's edge, 30 px
+   tall on the middle of the filled square */
 .rail :deep(.tile[aria-current]::before) {
-  content: ''; position: absolute; left: -8px; top: 14px; bottom: 14px; width: 3px; border-radius: 0 2px 2px 0; background: var(--yellow); pointer-events: none;
+  content: ''; position: absolute; left: -8px; top: 5px; height: 30px; width: 3px; border-radius: 0 2px 2px 0; background: var(--yellow); pointer-events: none;
 }
-/* the dot that says something needs you (NavTiles.vue), at the icon's corner */
-.rail :deep(.tile .alarm) { top: 6px; right: calc(50% - 19px); }
+/* the dot that says something needs you (NavTiles.vue), inside the square's top right corner */
+.rail :deep(.tile .alarm) { top: 3px; right: calc(50% - 17px); }
 /* the pages in groups, in the order sections.js lists them (hers, 12-03):
    Overview; Queues, Streams; State, Entities; Connectors, Workload, Cluster;
-   Settings at the bottom of the column. 2 px between two tiles, 17 between two groups */
-.side.rail .side-pages { flex: 1 1 auto; display: flex; flex-direction: column; gap: 2px; margin-left: -8px; padding: 0 0 0 8px; }   /* its box reaches the window's edge, where the yellow bar is */
+   Settings at the bottom of the column. 8 px from a name to the next square,
+   21 between two groups (12-07: tried with the space alone, 28 px; her
+   "put the separator back") */
+.side.rail .side-pages { flex: 1 1 auto; display: flex; flex-direction: column; gap: 8px; margin-left: -8px; padding: 0 0 0 8px; }   /* its box reaches the window's edge, where the yellow bar is */
 .rail .side-pages > :deep(.tile) { flex: none; }
-.rail :deep(:is([data-page='queues'], [data-page='state'], [data-page='connectors'])) { margin-top: 15px; }
+.rail :deep(:is([data-page='queues'], [data-page='state'], [data-page='connectors'])) { margin-top: 13px; }
 .rail :deep([data-page='settings']) { margin-top: auto; }
 /* a line where each group starts, centred, 36 px wide, in the column's own
-   line colour: 8 px from the tile above and 8 px from its own */
+   line colour: 10 px from the name above and 10 px from its own square */
 .rail :deep(:is([data-page='queues'], [data-page='state'], [data-page='connectors'])::after) {
-  content: ''; position: absolute; top: -9px; left: 50%; width: 36px; height: 1px; margin-left: -18px; background: var(--rule); pointer-events: none;
+  content: ''; position: absolute; top: -11px; left: 50%; width: 36px; height: 1px; margin-left: -18px; background: var(--rule); pointer-events: none;
 }
 /* the header's first cell: its lines are the cards' (1 px of --rule), so its
    right line is the column's and its bottom line the header's */

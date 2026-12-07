@@ -4,7 +4,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
-import { trafficCharts } from '../src/console/trafficCharts.js'
+import { trafficCharts, waitingFigure } from '../src/console/trafficCharts.js'
 import { trimIncompleteBuckets } from '../src/composables/buckets.js'
 
 const MIN = 60_000
@@ -164,4 +164,18 @@ test('a read that did not say how long the oldest waited: no slowest line, no fi
   const c = trafficCharts({ bucketMinutes: 1, series: [row(3, { popMessages: 4, avgLagMs: 1500 })], backlog: [] }, live)
   assert.deepEqual([c.slowest, c.slowestNow], [[], null])
   assert.equal(c.delayUnit.name, 's')
+})
+
+// 12-07, her sketch: the Overview has no Waiting chart; what waits is a figure in Delay's legend
+test('what waits, in Delay\'s legend: how many, and in how many queues; over a past window, the most', () => {
+  assert.deepEqual(waitingFigure({ live: true, waiting: 4, queues: 2 }), { value: '4', words: 'waiting in 2 queues' })
+  assert.deepEqual(waitingFigure({ live: true, waiting: 1, queues: 1 }), { value: '1', words: 'waiting in 1 queue' })
+  assert.deepEqual(waitingFigure({ live: true, waiting: 14200, queues: 51 }), { value: '14,200', words: 'waiting in 51 queues' })
+  // nothing waits: no queue to name
+  assert.deepEqual(waitingFigure({ live: true, waiting: 0, queues: 0 }), { value: '0', words: 'waiting' })
+  // not read yet: nothing is said
+  assert.equal(waitingFigure({ live: true }), null)
+  // a window of the past: the most there was, never the count of now
+  assert.deepEqual(waitingFigure({ live: false, waiting: 3, queues: 1, most: 950 }), { value: '950', words: 'waiting at most' })
+  assert.equal(waitingFigure({ live: false, waiting: 3, queues: 1 }), null)
 })

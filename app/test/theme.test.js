@@ -182,7 +182,8 @@ test('with one column, the boot frame is the frame: its top bar, word, column an
   assert.equal(px(html, /\.boot-page \{[^}]*padding-top: (\d+)px/, 'the boot page\'s top'), tb + line)
   // a page's own bar only where it has one (12-03): none over the cards of the others
   assert.match(html, /\.boot-page \{[^}]*grid-template: minmax\(0, 1fr\) \//, 'no bar row on a page without one')
-  assert.equal(px(html, /html\[data-bar\] \.boot-page \{[^}]*grid-template-rows: (\d+)px/, 'the boot page bar'), head)
+  // its row and the room above it (12-07, --head-top: its words a card's padding under the top bar)
+  assert.equal(px(html, /html\[data-bar\] \.boot-page \{[^}]*grid-template-rows: (\d+)px/, 'the boot page bar'), head + px(tokens, /--head-top: (\d+)px/, 'the room above a page\'s own bar'))
   // and on a phone: the word as wide as its bar's
   const phoneWord = [...html.matchAll(/\.boot-word svg \{[^}]*width: (\d+)px/g)].map((m) => Number(m[1]))[1]
   assert.equal(phoneWord, px(phone, /\.pbar-w :deep\(svg\) \{ display: block; width: (\d+)px/, 'the phone\'s word'))
@@ -267,7 +268,8 @@ test('words can be read on everything they stand on (4.5:1), and marks can be se
     for (const ink of ['--ink', '--ink2', '--ink3']) for (const on of ['--bg', '--side', '--card', '--tile', '--tile-hover', '--ctl', '--ctl2', '--tip']) reads(ink, on)
     // The frame's words (the top bar, the column, a phone's bars) on its greys and on a
     // tile the pointer is on, and never fainter than the page's: the site's inks (12-03)
-    for (const ink of ['--bar-ink2', '--bar-ink3']) for (const on of ['--side', '--tile', '--tile-hover']) reads(ink, on)
+    // ... and on the square under each page's icon in the column (trial 12-07)
+    for (const ink of ['--bar-ink2', '--bar-ink3']) for (const on of ['--side', '--tile', '--tile-hover', '--square']) reads(ink, on)
     for (const [bar, page] of [['--bar-ink2', '--ink2'], ['--bar-ink3', '--ink3']]) assert.ok(contrast(t[bar], t['--side']) >= contrast(t[page], t['--side']), `${theme}: ${bar} is fainter than ${page}`)
     // On what is picked, labels take the second ink (parts.css).
     for (const ink of ['--ink', '--ink2']) for (const on of ['--tile-on', '--row-on', '--sel']) reads(ink, on)

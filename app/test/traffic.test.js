@@ -4,7 +4,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
-import { RAFT_CHANNELS, formatRate, memberTraffic, rateUnit } from '../src/composables/useTraffic.js'
+import { RAFT_CHANNELS, formatBits, formatRate, memberTraffic, rateUnit } from '../src/composables/useTraffic.js'
 
 const MB = 1024 * 1024
 
@@ -65,3 +65,15 @@ test('a member that says nothing has no cell, never zeros', () => {
   assert.equal(partial.received, null)
   assert.equal(partial.channels[0].sent, null)
 })
+
+// 12-07, her ask: a network in bits a second, 1000-based ("Mb/Gb per second, not MB/GB"); the values are bytes
+test('a network\'s rate is said in bits a second', () => {
+  assert.equal(formatBits(0), '0 b/s')
+  assert.equal(formatBits(100), '800 b/s')
+  assert.equal(formatBits(812.5), '6.5 kb/s')
+  assert.equal(formatBits(2.15 * 1e6), '17.2 Mb/s')     // the top bar's "2.15 MB/s" (1000-based bytes)
+  assert.equal(formatBits(1.9 * 1e9 / 8), '1.9 Gb/s')
+  assert.equal(formatBits(250e6 / 8), '250 Mb/s')
+  assert.equal(formatBits(null), '–')
+})
+

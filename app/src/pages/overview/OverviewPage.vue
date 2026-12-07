@@ -1,12 +1,13 @@
 <script setup>
 // The Overview: does anything need you? One screen that never moves. Its first
-// card opens with the nodes (12-03, her design): "Everything is OK" while the
-// health score's cluster, capacity and data at risk are, with three checks;
-// then its list, always full: the queues that need you, a name and one fact
-// each; then what is behind and catching up on its own, then the busiest
-// queues, as many rows as fit. Beside it,
-// what the cluster holds; under them, its traffic, what waits and how long a
-// message waits to be read.
+// card opens with the nodes (12-03, her design): "Cluster is up" while the
+// health score's cluster, capacity and data at risk are, with three checks,
+// and since 12-07 (her sketch) the cluster's traffic beside them, all in one
+// filled card; then its list, always full, down to the window's bottom: the
+// queues that need you, a name and one fact each; then what is behind and
+// catching up on its own, then the busiest queues, as many rows as fit.
+// Beside it, what the cluster holds, and under that how long a message waits
+// to be read, whose legend also says what waits.
 import { computed, ref } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 import PageHead from '@/frame/PageHead.vue'
@@ -133,26 +134,34 @@ const whyOf = (n) => (n.state === 'Failing' && n.queue ? n.more.slice(1) : n.mor
 <template>
   <PageHead icon="overview" title="Overview" :answer="ov.answer.value" :facts="facts" />
 
-  <QBoard shape="charts">
+  <QBoard shape="charts" class="one-chart">
     <section class="card b-main" aria-labelledby="ov-list">
-      <div class="card-h" :class="{ big: !plain }">
-        <QIcon v-if="plain" name="needs" />
-        <h2 id="ov-list" class="t-title"><template v-if="plain">What needs you</template><template v-else-if="top">{{ top.title }}</template><QSkel v-else :w="220" :h="18" /></h2>
-      </div>
-      <div v-if="!plain" class="ok-checks" :aria-busy="top ? null : 'true'">
-        <template v-if="top">
-          <component :is="c.go ? RouterLink : 'div'" v-for="c in checks" :key="c.id" class="ok-check" :class="c.tone" :to="c.go || undefined" :draggable="c.go ? 'false' : undefined">
-            <QRing :grey="c.tone !== 'needs'" />
-            <span class="ok-w">
-              <b>{{ c.name }}</b>
-              <i v-if="c.fact">{{ c.fact }}</i>
-              <span v-if="c.act" class="ok-a"><span class="btn primary">{{ c.act }}</span></span>
-            </span>
-          </component>
-        </template>
-        <template v-else>
-          <div v-for="k in 3" :key="k" class="ok-check"><QSkel class="ok-sk" :w="11" :h="11" /><span class="ok-w"><b><QSkel :w="130" :h="9" /></b><i><QSkel :w="180" :h="9" /></i></span></div>
-        </template>
+      <!-- 12-07, her sketch: the verdict, its checks and the traffic in one filled card -->
+      <div class="ov-hero">
+        <div class="ov-hero-l">
+          <div class="card-h" :class="{ big: !plain }">
+            <QIcon v-if="plain" name="needs" />
+            <h2 id="ov-list" class="t-title"><template v-if="plain">What needs you</template><template v-else-if="top">{{ top.title }}</template><QSkel v-else :w="220" :h="18" /></h2>
+          </div>
+          <div v-if="!plain" class="ok-checks" :aria-busy="top ? null : 'true'">
+            <template v-if="top">
+              <component :is="c.go ? RouterLink : 'div'" v-for="c in checks" :key="c.id" class="ok-check" :class="c.tone" :to="c.go || undefined" :draggable="c.go ? 'false' : undefined">
+                <QRing :grey="c.tone !== 'needs'" />
+                <span class="ok-w">
+                  <b>{{ c.name }}</b>
+                  <i v-if="c.fact">{{ c.fact }}</i>
+                  <span v-if="c.act" class="ok-a"><span class="btn primary">{{ c.act }}</span></span>
+                </span>
+              </component>
+            </template>
+            <template v-else>
+              <div v-for="k in 3" :key="k" class="ok-check"><QSkel class="ok-sk" :w="11" :h="11" /><span class="ok-w"><b><QSkel :w="130" :h="9" /></b><i><QSkel :w="180" :h="9" /></i></span></div>
+            </template>
+          </div>
+        </div>
+        <div class="ov-hero-r">
+          <TrafficCharts bare :charts="ov.charts.value" :win="win" :loading="ov.chartsLoading.value" :error="ov.chartsError.value" @zoom="range" @retry="ov.refresh" />
+        </div>
       </div>
 
       <QState v-if="ov.error.value" :title="ov.error.value.title" failed :retry="ov.refresh" :busy="ov.loading.value">{{ ov.error.value.text }}</QState>
@@ -225,8 +234,8 @@ const whyOf = (n) => (n.state === 'Failing' && n.queue ? n.more.slice(1) : n.mor
     </section>
 
     <TrafficCharts
-      :charts="ov.charts.value" :win="win" :loading="ov.chartsLoading.value" :error="ov.chartsError.value"
-      :waiting="ov.pendingNow.value" :queues="ov.waitingQueues.value" traffic-to="/workload" full @zoom="range" @retry="ov.refresh"
+      :charts="ov.charts.value" :win="win" :loading="ov.chartsLoading.value" :error="ov.chartsError.value" :show="['delay']"
+      :waiting="ov.pendingNow.value" :queues="ov.waitingQueues.value" full @zoom="range" @retry="ov.refresh"
       @full="(c) => fullOpen.show(c)"
     />
   </QBoard>
@@ -241,34 +250,35 @@ const whyOf = (n) => (n.state === 'Failing' && n.queue ? n.more.slice(1) : n.mor
 </template>
 
 <style scoped>
-/* The nodes (12-03, her design): the card's title says them, in the page's
-   largest type, then three checks, each a ring, its name in ink and its fact in
-   the second ink; one that needs you says where it is mended. Her pick A: one
-   strip drawn by a line, a cell each, as the top bar's numbers; a cell lights
-   under the pointer and opens where it is explained. */
-.card-h.big { min-height: 0; padding-top: 24px; padding-bottom: 0; }
-.card-h.big > .t-title { font-size: 30px; line-height: 36px; }
-.ok-checks {
-  flex: none; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); margin: 14px var(--pad) 18px; padding: 1px;
-  border-radius: var(--inner); box-shadow: inset 0 0 0 1px var(--rule);
+/* The nodes (12-03, her design): the card's title says them, then three
+   checks, each a ring, its name in ink and its fact in the second ink; one
+   that needs you says where it is mended; a check lights under the pointer and
+   opens where it is explained. 12-07, her sketch and her pick ("Rows"): the
+   title, the checks and the cluster's traffic in one card filled a step above
+   the page (--square, as the column's squares), with no line in it; each check
+   one row, its fact beside its name (under it where the row is too short). */
+.ov-hero {
+  flex: none; display: grid; grid-template-columns: minmax(0, 1fr) 236px; column-gap: 28px;
+  margin: var(--pad) var(--pad) 10px; padding: 0 22px 18px; border-radius: var(--radius); background: var(--square);
 }
-.ok-check { display: grid; grid-template-columns: 20px minmax(0, 1fr); column-gap: 10px; min-width: 0; padding: 11px 15px 12px; font-size: var(--t-sec); line-height: 20px; color: inherit; }
-.ok-check + .ok-check { box-shadow: -1px 0 0 var(--rule); }
-.ok-check:first-child { border-radius: calc(var(--inner) - 1px) 0 0 calc(var(--inner) - 1px); }
-.ok-check:last-child { border-radius: 0 calc(var(--inner) - 1px) calc(var(--inner) - 1px) 0; }
+.ov-hero-l, .ov-hero-r { min-width: 0; }
+.ov-hero-r { align-self: end; padding-top: 20px; }
+.ov-hero .card-h { min-height: 0; padding: 20px 0 0; }
+.card-h.big > .t-title { font-size: 24px; line-height: 30px; }   /* TRIAL 12-04, her ask: one step smaller (was 30px / 36px); in next-release 12-07 */
+.ok-checks { display: grid; grid-template-columns: minmax(0, 1fr); margin: 10px 0 0 -15px; }
+.ok-check { display: grid; grid-template-columns: 20px minmax(0, 1fr); column-gap: 10px; min-width: 0; padding: 4px 15px; border-radius: var(--inner); font-size: var(--t-sec); line-height: 20px; color: inherit; }
 a.ok-check:hover { background: var(--hover); }
 a.ok-check:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ink3); }
 .ok-check > :is(.ring, .ok-sk) { justify-self: center; margin-top: 4.5px; }
-.ok-w { min-width: 0; }
-.ok-w > b { display: block; font-weight: 400; color: var(--ink); overflow-wrap: anywhere; }
-.ok-w > i { display: block; font-style: normal; color: var(--ink2); overflow-wrap: anywhere; }
-.ok-a { display: flex; margin-top: 8px; }
+.ok-w { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 12px; min-width: 0; }
+.ok-w > b { font-weight: 400; color: var(--ink); overflow-wrap: anywhere; }
+.ok-w > i { min-width: 0; font-style: normal; color: var(--ink2); overflow-wrap: anywhere; }
+.ok-a { display: flex; margin-left: auto; }
 .ok-a .btn { height: 28px; padding: 0 11px; }
+/* narrow: the traffic under the checks */
 @media (max-width: 899.98px) {
-  .ok-checks { grid-template-columns: minmax(0, 1fr); }
-  .ok-check + .ok-check { box-shadow: 0 -1px 0 var(--rule); }
-  .ok-check:first-child { border-radius: calc(var(--inner) - 1px) calc(var(--inner) - 1px) 0 0; }
-  .ok-check:last-child { border-radius: 0 0 calc(var(--inner) - 1px) calc(var(--inner) - 1px); }
+  .ov-hero { grid-template-columns: minmax(0, 1fr); }
+  .ov-hero-r { padding-top: 14px; }
 }
 /* What needs you: its ring under the title's icon, its name and one fact under
    the title, its last hour in the list's last column. The whole row opens it. */
@@ -312,10 +322,8 @@ a.ok-check:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ink3
   .need-w > .need-y { -webkit-line-clamp: 1; }
   .need-w > .need-a { margin-top: 8px; }
 }
-/* 1180 to 1319 px: the strip's cells are narrow, so their words take two even
-   lines, and what explains an alert goes to its tooltip: two alerts still fit */
+/* 1180 to 1319 px: what explains an alert goes to its tooltip: two alerts still fit */
 @media (min-width: 1180px) and (max-width: 1319px) {
-  .ok-w > :is(b, i) { text-wrap: balance; }
   .need-w > .need-y { display: none; }
 }
 /* and wherever the list is too short for two alerts with that line (2 x 122 px

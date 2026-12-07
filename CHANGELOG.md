@@ -27,6 +27,15 @@ back with it, while a subscriber that waited before the partition existed keeps 
 partition still keeps at most 256 groups, and past 256 groups that read it a new one still gets
 nothing there until a place is freed.
 
+**Console: a calmer Overview and frame.** The Overview's first card is filled and says **Cluster is up**
+when the nodes are well, with its three checks one a line and the cluster's traffic beside them; the
+Traffic and Waiting charts below it gave way to one, Delay and waiting, where the messages waiting are
+bars along the bottom on their own scale. The column of pages sits on the page's own grey, each page
+an icon on a faint square; the top bar is lower (48 px) and the name smaller. Every line between cards
+stops a card's padding short of the top bar, the column and the window's edge, and cards keep 32 px
+of padding on every side. Text is a step smaller. A network's rates read in bits a second (Mb/s,
+Gb/s), not bytes.
+
 ## 2.12.0 - 2026-12-03
 
 **Upgrading from 2.11.x: a rolling restart.** 2.12.0 keeps the data format of 2.11.0 (cluster

@@ -168,15 +168,25 @@ a.fact:hover, a.fact:hover b { color: var(--ink); }
 
 /* trial 12-02, A: the page's own bar, under the top bar, one line under it */
 .frame.rail .phead { top: calc(var(--tb, 48px) + 1px); }
+/* room above its row (12-07, --head-top): its words start a card's padding under the top bar, level with the column's first words */
+.frame.rail .phead.split { padding-top: var(--head-top); }
 /* 12-03, her ask: one zone, as wide as the card it drives: the main card, when
    a column of cards stands beside it, which then starts under the top bar
    (QBoard.vue's .b-side, and a detail over it); the page's name, its tabs, the
    answer where it is kept, then its buttons */
-.frame.rail .phead.split { grid-template-columns: minmax(0, 1fr); box-shadow: inset 0 -1px 0 var(--rule); }
-.frame.rail .phead.split > .card { grid-column: 1 / -1; box-shadow: none; }
+.frame.rail .phead.split { grid-template-columns: minmax(0, 1fr); }
+/* its line (12-07, as every card's, parts.css): --pad short of the column and
+   of the window's edge; a bar over the main card only, beside a column of
+   cards (wide windows, below), meets the line beside that card */
+.frame.rail .phead.split::after { content: ''; position: absolute; left: var(--pad); right: var(--pad); bottom: 0; height: 1px; background: var(--rule); pointer-events: none; }
+@media (min-width: 1180px) {
+  .frame.rail .phead.split:not(.wide):has(+ .board > .b-side)::after { right: 0; }
+}
+.frame.rail .phead.split > .card { grid-column: 1 / -1; }
+.frame.rail .phead.split > .card::before, .frame.rail .phead.split > .card::after { content: none; }
 @media (min-width: 1180px) {
   .frame.rail .phead.split:not(.wide):has(+ .board > .b-side) { width: calc((100% - 2 * var(--gap)) / 3 * 2 + var(--gap)); }
-  .frame.rail .phead.split:not(.wide) + .board:has(> .b-side) > :is(.b-side, .detail-slot:not(.wide)) { margin-top: calc(-1 * (var(--head) + var(--gap))); }
+  .frame.rail .phead.split:not(.wide) + .board:has(> .b-side) > :is(.b-side, .detail-slot:not(.wide)) { margin-top: calc(-1 * (var(--head-top) + var(--head) + var(--gap))); }
 }
 /* the page bar, engineered: name and state, then the page's tabs (moved up
    from their card, so there is no third bar); at the right end the page's

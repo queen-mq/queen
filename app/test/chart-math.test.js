@@ -4,7 +4,7 @@ process.env.TZ = 'Europe/Rome'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
-const { nearest, niceScale, niceUnit, plainValue, runs, sparkPath, stops, timeTicks, valueLines } = await import('../src/ui/chartMath.js')
+const { barRects, nearest, niceScale, niceUnit, plainValue, runs, sparkPath, stops, timeTicks, valueLines } = await import('../src/ui/chartMath.js')
 
 test('a chart has three value lines, whatever its highest value: 0, the middle and the top, and the line reaches at least half way', () => {
   for (let e = -3; e < 9; e++) {
@@ -141,3 +141,25 @@ test('a small line: gaps stay gaps, and a value alone can still be seen', () => 
   assert.equal(sparkPath([5, 50], 100, 20, { top: 10 }), 'M0.0,10.0L100.0,0.0')
   assert.equal(sparkPath([0, 0], 100, 20), 'M0.0,20.0L100.0,20.0')
 })
+
+// 12-07, her pick: what waits as bars along the bottom of the Overview's Delay chart
+test('a band of bars: one a point in the window, centred on its time, cut at the edges, as tall as its share of the top', () => {
+  const M = 60_000
+  const box = { x0: 40, x1: 440, base: 200, height: 50, top: 100 }
+  const pts = [[-M, 7], [0, 0], [M, 25], [2 * M, 100], [3 * M, 400], [4 * M, null], [5 * M, 1e-6], [6 * M, 9]]
+  const bars = barRects(pts, 0, 5 * M, box)
+  // outside the window, and a point with no value, draw nothing
+  assert.deepEqual(bars.map((b) => b.t), [0, M, 2 * M, 3 * M, 5 * M])
+  // 62% of a slot: 400 px over 5 bars
+  const w = (400 / 5) * 0.62
+  assert.ok(Math.abs(bars[1].w - w) < 1e-9 && Math.abs(bars[1].x - (40 + 80 - w / 2)) < 1e-9, 'centred on its time')
+  // the first and the last are cut where the plot ends
+  assert.equal(bars[0].x, 40)
+  assert.ok(Math.abs(bars[0].w - w / 2) < 1e-9)
+  assert.ok(Math.abs(bars[4].x + bars[4].w - 440) < 1e-9)
+  // heights: 0 is no bar, a quarter of the top a quarter of the band, past the top the whole band, a crumb one pixel
+  assert.deepEqual(bars.map((b) => b.h), [0, 12.5, 50, 50, 1])
+  for (const b of bars) assert.equal(b.y + b.h, 200, 'every bar stands on the base')
+  assert.deepEqual(barRects([], 0, M, box), [])
+})
+

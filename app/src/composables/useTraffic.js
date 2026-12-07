@@ -49,6 +49,35 @@ export function rateUnit(max) {
   return unit
 }
 
+// A network's rates in bits a second, 1000-based, as a link's speed is said
+// (12-07, her ask: "Mb/Gb per second, not MB/GB"). The values stay bytes a
+// second, as the broker gives them: each unit's `div` is in bytes.
+export const BIT_UNITS = [
+  { label: 'b/s', div: 1 / 8 },
+  { label: 'kb/s', div: 1e3 / 8 },
+  { label: 'Mb/s', div: 1e6 / 8 },
+  { label: 'Gb/s', div: 1e9 / 8 },
+  { label: 'Tb/s', div: 1e12 / 8 },
+]
+
+/** The bits unit a value of `max` bytes a second reads best in. */
+export function bitUnit(max) {
+  const v = num(max) ?? 0
+  let unit = BIT_UNITS[0]
+  for (const u of BIT_UNITS) if (v >= u.div) unit = u
+  return unit
+}
+
+/** Bytes a second, said in bits a second: "0 b/s", "6.5 kb/s", "17.2 Mb/s", "1.9 Gb/s"; "–" when not known. */
+export function formatBits(v) {
+  const n = num(v)
+  if (n === null) return '–'
+  const unit = bitUnit(n)
+  const x = n / unit.div
+  const digits = unit.div < 1 || x >= 100 ? 0 : x >= 10 ? 1 : 2
+  return `${parseFloat(x.toFixed(digits))} ${unit.label}`
+}
+
 /** "0 B/s", "812 B/s", "12.4 KB/s", "3.21 MB/s"; "–" when not known. */
 export function formatRate(v) {
   const n = num(v)

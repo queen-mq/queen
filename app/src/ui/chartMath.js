@@ -129,3 +129,23 @@ export function sparkPath(values, w, h, { top = 0, room = 1.08 } = {}) {
   })
   return d
 }
+
+/**
+ * A band of bars under a chart's lines (QChart.vue `band`; the Overview's
+ * Delay card draws what waits this way, 12-07): one bar a point inside the
+ * window, centred on its time, 62% of a slot wide and cut at the plot's
+ * edges; as tall as its share of `top`, at most the band's height, standing
+ * on `base`. A value above 0 is at least a pixel tall; 0 draws nothing.
+ */
+export function barRects(points, from, to, { x0, x1, base, height, top }) {
+  const pts = (points || []).filter(([t, v]) => t >= from && t <= to && v != null && Number.isFinite(v))
+  const X = (t) => x0 + ((t - from) / Math.max(1, to - from)) * (x1 - x0)
+  const w = Math.max(1, ((x1 - x0) / Math.max(1, pts.length)) * 0.62)
+  return pts.map(([t, v]) => {
+    const left = Math.max(x0, X(t) - w / 2)
+    const right = Math.min(x1, X(t) + w / 2)
+    const h = v > 0 ? Math.max(1, (Math.min(v, top) / Math.max(1e-9, top)) * height) : 0
+    return { t, x: left, w: right - left, y: base - h, h }
+  })
+}
+
