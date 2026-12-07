@@ -30,6 +30,12 @@ docker run -p 6632:6632 ghcr.io/queen-mq/queen:2.12.1
 
 </div>
 
+<div align="center">
+
+<img src="assets/console-overview.png" alt="The QueenMQ console's Overview: a three-node cluster with 10.4 million partitions and 4.26 billion messages stored, taking about 1.15 million messages a second" width="820">
+
+</div>
+
 ---
 
 ## Why a kernel
