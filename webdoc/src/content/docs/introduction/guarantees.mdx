@@ -116,6 +116,12 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-12-02 (the health score, 4821beb81): consume/mod.rs re-exports
 # max_parked_pops; facade/real.rs starts the health score's sampler beside the dashboard collector.
 # Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-07 (a group that pops a new partition gets its place): ephemeral.rs
+# gives a group that pops a full partition the place of one the broker only kept for a group that
+# never read it, keeps a group's name for new partitions only while it pops within
+# QUEEN_EPHEMERAL_IMPLICIT_IDLE_S, and a moving partition carries each kept place marked, with when
+# its group was last seen, so its new owner keeps it only for a group seen within that window.
+# Nothing this page states changes.
 ---
 
 A broker that promises "all or nothing" has to keep the promise exactly when something breaks. We test QueenMQ with Jepsen on five nodes, under kill -9, network partitions, paused processes, clock jumps, power loss and corrupted files. This page says what each API guarantees, what an answered write means, and where the guarantees stop.

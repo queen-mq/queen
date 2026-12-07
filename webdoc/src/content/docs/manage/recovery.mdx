@@ -140,6 +140,13 @@ digest: >-
 # sourceOfTruth re-read 2026-12-02 (71a879a7e): gate.rs's map-use probe holds the store and the
 # trace store weakly, so a facade's shutdown closes them at once; the gate's lines, checks and answers
 # did not change. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-07 (a group that pops a new partition gets its place): ephemeral.rs
+# gives a group that pops a full partition the place of one the broker only kept for a group that
+# never read it, keeps a group's name for new partitions only while it pops within
+# QUEEN_EPHEMERAL_IMPLICIT_IDLE_S, and a moving partition carries each kept place marked, with when
+# its group was last seen, so its new owner keeps it only for a group seen within that window.
+# handlers/ephemeral.rs writes and reads two more fields per group in the broker-to-broker
+# hand-over (`prefilled`, `seen`), which older brokers ignore. Nothing this page states changes.
 ---
 
 Most failures need nothing from you. A node that crashes catches up from the leader when it starts again. A leader that gets SIGTERM hands its job to a peer before it stops. A node that was away too long gets a snapshot from the leader, exits with code 75, and loads it when it starts again. This section is for the rest: a lost disk, a lost majority, a full disk, a bad day.

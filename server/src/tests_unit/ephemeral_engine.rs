@@ -1422,6 +1422,227 @@ fn groups_are_capped_per_ring_and_idle_ones_expire() {
     );
 }
 
+/// Prod 2026-12-04, `gate.reply.channel-go`: every pod pops its own partition
+/// with its own group name, so the queue's name list filled with pods long
+/// gone. A new pod's first pop created its ring with a cursor for each of
+/// them, at the cap, and the pod's own group was served nothing from its own
+/// partition until those cursors expired as idle (300 s in prod). A group that
+/// pops takes the place of a cursor its group never used.
+#[test]
+fn a_new_partition_serves_its_own_group_after_the_queue_saw_256_others() {
+    let e = engine(small());
+    for i in 0..KNOWN_GROUPS_CAP {
+        let pod = format!("pod{i}");
+        e.pop(T, "inbox", Some(&pod), Some(&pod), 1, true, 0);
+    }
+    assert!(e
+        .pop(T, "inbox", Some("new"), Some("new"), 64, true, 10)
+        .is_empty());
+    e.push(T, "inbox", "new", vec![body("\"reply\"")], 20)
+        .unwrap();
+    assert_eq!(
+        e.pop(T, "inbox", Some("new"), Some("new"), 64, true, 30)
+            .len(),
+        1,
+        "the reply reaches its pod on the next look, not after the idle window"
+    );
+}
+
+/// The same prod case, second half: a cursor pre-filled for a group that left
+/// long ago holds every message behind it until it expires. A name unseen for
+/// `QUEEN_EPHEMERAL_IMPLICIT_IDLE_S` is not pre-filled, so the read of the one
+/// live group frees the message at once.
+#[test]
+fn a_group_unseen_for_the_idle_window_is_not_pre_filled() {
+    let e = engine(small()); // implicit_idle_ms = 1000
+    assert!(e
+        .pop(T, "inbox", Some("old"), Some("gone"), 1, true, 0)
+        .is_empty());
+    assert!(e
+        .pop(T, "inbox", Some("new"), Some("pod"), 1, true, 5_000)
+        .is_empty());
+    e.push(T, "inbox", "new", vec![body("\"reply\"")], 5_001)
+        .unwrap();
+    assert_eq!(
+        e.pop(T, "inbox", Some("new"), Some("pod"), 1, true, 5_002)
+            .len(),
+        1
+    );
+    assert_eq!(
+        e.depth(T, "inbox"),
+        Some((0, 0)),
+        "read by the only live group: freed at once"
+    );
+}
+
+/// The parking race on a queue whose name list is full of groups that left:
+/// both subscribers' names must still be remembered, or the ring the push
+/// creates has no cursor for the slower one and it misses the message. A full
+/// list makes room by forgetting the names unseen for the idle window.
+#[test]
+fn a_list_full_of_departed_names_still_remembers_new_subscribers() {
+    let e = engine(small()); // implicit_idle_ms = 1000
+    for i in 0..KNOWN_GROUPS_CAP {
+        e.pop(T, "q", Some("old"), Some(&format!("g{i}")), 1, true, 0);
+    }
+    // 5 s later none of them has popped again. Two subscribers park before
+    // the partition they wait on exists.
+    for g in ["fast", "slow"] {
+        assert!(e.pop(T, "q", None, Some(g), 10, true, 5_000).is_empty());
+    }
+    e.push(T, "q", "Default", bodies(1), 5_001).unwrap();
+    assert_eq!(e.pop(T, "q", None, Some("fast"), 10, true, 5_002).len(), 1);
+    assert_eq!(
+        e.pop(T, "q", None, Some("slow"), 10, true, 5_002).len(),
+        1,
+        "the slower subscriber must still get it"
+    );
+}
+
+/// A ring that moves carries every cursor, each marked with whether its group
+/// read the ring and when the group last popped the queue on the old owner.
+/// Until 2026-12-07 every cursor travelled as a reader and every name landed
+/// as just seen (prod 2026-12-03: seven minutes after a broker restart a node
+/// again pre-filled 256 names of pods long gone).
+#[test]
+fn a_moving_ring_marks_each_cursor_with_whether_its_group_read_it() {
+    let a = engine(small());
+    // "gone" read another partition: its name is known, so the ring the push
+    // below creates is born with a cursor for it.
+    assert!(a
+        .pop(T, "q", Some("other"), Some("gone"), 1, true, 0)
+        .is_empty());
+    a.push(T, "q", "Default", bodies(2), 0).unwrap();
+    assert_eq!(
+        a.pop(T, "q", Some("Default"), Some("pod"), 1, true, 300)
+            .len(),
+        1
+    );
+    a.set_placement(Some(placement("A", &["A", "B"])));
+    a.set_leaving();
+    a.reap_foreign();
+    let out = a.take_outbox();
+    let moved = out
+        .iter()
+        .find(|h| h.ring.partition == "Default")
+        .expect("the ring with messages is handed over");
+    let marks: Vec<(&str, bool, Option<i64>)> = moved
+        .ring
+        .groups
+        .iter()
+        .map(|g| (g.name.as_str(), g.pre_filled, g.seen_ms))
+        .collect();
+    assert_eq!(marks, [("gone", true, Some(0)), ("pod", false, Some(300))]);
+}
+
+/// The parking race across a move: two subscribers wait on the queue before
+/// the partition exists, the push creates it with a pre-filled place for each,
+/// and the partition moves to another node before either looked. The slower
+/// one must still get the message there.
+#[test]
+fn a_parked_subscribers_place_moves_with_a_partition_it_has_not_read() {
+    let a = engine(small());
+    let b = engine(small());
+    for g in ["fast", "slow"] {
+        assert!(a.pop(T, "q", None, Some(g), 10, true, 0).is_empty());
+    }
+    a.push(T, "q", "Default", bodies(1), 0).unwrap();
+    a.set_placement(Some(placement("A", &["A", "B"])));
+    a.set_leaving();
+    a.reap_foreign();
+    let ring = a.take_outbox().into_iter().next().unwrap().ring;
+    b.adopt(ring, 1).unwrap();
+    assert_eq!(
+        b.pop(T, "q", Some("Default"), Some("fast"), 10, true, 2)
+            .len(),
+        1
+    );
+    assert_eq!(
+        b.pop(T, "q", Some("Default"), Some("slow"), 10, true, 2)
+            .len(),
+        1,
+        "the slower subscriber must still get it"
+    );
+}
+
+/// A partition that moves while full of pre-filled places keeps them as
+/// pre-filled on its new owner: a group that pops it there still takes the
+/// place of one, instead of being served nothing until they expire.
+#[test]
+fn a_moved_ring_full_of_pre_filled_places_still_serves_a_new_group() {
+    let a = engine(small());
+    let b = engine(small());
+    for i in 0..KNOWN_GROUPS_CAP {
+        let pod = format!("pod{i}");
+        a.pop(T, "inbox", Some(&pod), Some(&pod), 1, true, 0);
+    }
+    a.push(T, "inbox", "new", vec![body("\"reply\"")], 10)
+        .unwrap();
+    a.set_placement(Some(placement("A", &["A", "B"])));
+    a.set_leaving();
+    a.reap_foreign();
+    let ring = a
+        .take_outbox()
+        .into_iter()
+        .find(|h| h.ring.partition == "new")
+        .expect("the ring with the reply moves")
+        .ring;
+    b.adopt(ring, 20).unwrap();
+    assert_eq!(
+        b.pop(T, "inbox", Some("new"), Some("new-pod"), 64, true, 30)
+            .len(),
+        1,
+        "the reply reaches the group that pops, not after the idle window"
+    );
+}
+
+/// A group gone for the idle window does not come back to life because a
+/// partition holding a pre-filled place for it moves: the new owner keeps
+/// neither the place nor the name, so the one live group's read frees the
+/// message at once there.
+#[test]
+fn a_group_gone_for_the_idle_window_does_not_come_back_with_a_moving_partition() {
+    let a = engine(small()); // implicit_idle_ms = 1000
+    let b = engine(small());
+    assert!(a
+        .pop(T, "q", Some("other"), Some("gone"), 1, true, 0)
+        .is_empty());
+    a.push(T, "q", "Default", bodies(2), 0).unwrap();
+    assert_eq!(
+        a.pop(T, "q", Some("Default"), Some("pod"), 1, true, 4_500)
+            .len(),
+        1
+    );
+    a.set_placement(Some(placement("A", &["A", "B"])));
+    a.set_leaving();
+    a.reap_foreign();
+    let ring = a
+        .take_outbox()
+        .into_iter()
+        .find(|h| h.ring.partition == "Default")
+        .expect("the ring with messages moves")
+        .ring;
+    b.adopt(ring, 5_000).unwrap();
+    assert_eq!(
+        b.pop(T, "q", Some("Default"), Some("pod"), 10, true, 5_000)
+            .len(),
+        1,
+        "pod resumes where it was"
+    );
+    assert_eq!(
+        b.depth(T, "q"),
+        Some((0, 0)),
+        "nothing holds what the one live group read"
+    );
+    let q = b.lookup(T, "q", false).expect("the queue exists on B");
+    let known = q.known_groups.lock().unwrap();
+    assert!(known.contains_key("pod"));
+    assert!(
+        !known.contains_key("gone"),
+        "a name gone for the idle window stays gone"
+    );
+}
+
 /// Empty idle rings inside a queue that stays busy are collected: a queue
 /// that rotates partition names must not keep one ring per name.
 #[test]

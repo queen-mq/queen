@@ -3,6 +3,30 @@
 Release history for the Queen MQ server and client SDKs. Full release notes live on
 [GitHub Releases](https://github.com/queen-mq/queen/releases).
 
+## Unreleased
+
+**Upgrading from 2.12.0: a rolling restart.** Nothing changes in the raft log or in the stored
+state. When an ephemeral partition moves between nodes, its hand-over carries two more fields per
+consumer group, which a 2.12.0 node ignores. While both releases run, a partition a 2.12.0 node
+hands over can still bring places kept for consumer groups that never read it; they are freed
+within `QUEEN_EPHEMERAL_IMPLICIT_IDLE_S` (5 minutes), as before.
+
+**Server: a new consumer of an ephemeral queue gets its messages from its first pop.** On each node
+an ephemeral queue remembers the names of up to 256 consumer groups that popped it, and gives every
+partition created later a place for each of them, so a subscriber that waits before its partition
+exists misses nothing. The names were never forgotten. A queue whose consumers each pop with a name
+of their own, one per process, filled the list with processes long gone; from then on every new
+partition was born with its 256 places taken, and the group that actually popped it got nothing
+until the backstop freed the unused places, 5 minutes later (`QUEEN_EPHEMERAL_IMPLICIT_IDLE_S`). A
+service that waited for replies on such a queue saw every new process wait those 5 minutes for the
+answers to its own calls. Now a group that pops a full partition takes a place kept for a group that
+never read it; only names seen popping within `QUEEN_EPHEMERAL_IMPLICIT_IDLE_S` get a place in new
+partitions, and a full list makes room by forgetting the others; and a partition that moves to
+another node takes along when each group was last seen, so a group gone for 5 minutes does not come
+back with it, while a subscriber that waited before the partition existed keeps its place. A
+partition still keeps at most 256 groups, and past 256 groups that read it a new one still gets
+nothing there until a place is freed.
+
 ## 2.12.0 - 2026-12-03
 
 **Upgrading from 2.11.x: a rolling restart.** 2.12.0 keeps the data format of 2.11.0 (cluster

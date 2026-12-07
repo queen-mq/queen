@@ -113,6 +113,13 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-12-02 (9e4ee2d2a): main.rs only moves `mod health_score;` after
 # `mod handlers;`, so `mod locks;` keeps its `#[allow(dead_code)]` in the binary. Nothing this page
 # states changes.
+# sourceOfTruth re-read 2026-12-07 (a group that pops a new partition gets its place): ephemeral.rs
+# gives a group that pops a full partition the place of one the broker only kept for a group that
+# never read it, keeps a group's name for new partitions only while it pops within
+# QUEEN_EPHEMERAL_IMPLICIT_IDLE_S, and a moving partition carries each kept place marked, with when
+# its group was last seen, so its new owner keeps it only for a group seen within that window.
+# handlers/ephemeral.rs writes and reads two more fields per group in the broker-to-broker
+# hand-over (`prefilled`, `seen`), which older brokers ignore. Nothing this page states changes.
 ---
 
 A cluster is three copies of the same broker, each on its own machine, each told where the other two are. Together they keep one log. The leader puts every write in that log and sends it to the others, and a write is answered only when a majority of the nodes (two of three) has it on disk. Any node serves any client: it prepares the work of its own clients and sends the leader only the prepared command.

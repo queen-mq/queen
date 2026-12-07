@@ -178,7 +178,9 @@ pub(crate) const QUEUE_OVERHEAD: i64 = 2048;
 
 /// Consumer groups one ring keeps a cursor for. The names come from clients,
 /// so without a cap every pop with a fresh group name pins a cursor forever.
-/// Idle groups are expired by the backstop, which frees room under the cap.
+/// Idle groups are expired by the backstop, which frees room under the cap,
+/// and a group that pops a full ring takes the place of a cursor the ring was
+/// only pre-filled with ([`Ring::group`]).
 const RING_GROUPS_CAP: usize = 256;
 
 /// Queues one backstop tick visits. The map can hold `max_queues` entries, and
@@ -614,6 +616,18 @@ pub struct GroupExport {
     /// owner (a ring that moved again before the group caught up): the next
     /// owner must not hand them to it once more.
     pub skip: Vec<(u64, u64)>,
+    /// The cursor was only pre-filled: its group never read this ring
+    /// ([`GroupState::used`]). The new owner keeps it as pre-filled, a place a
+    /// group that pops may take, and only while the group is recent
+    /// (`seen_ms`). A body from a broker before 2.12.1 has no such flag: every
+    /// cursor in it counts as a reader, as before.
+    pub pre_filled: bool,
+    /// When the group last popped this queue on the old owner (its known-name
+    /// list, or the cursor's last pop), epoch ms. The new owner remembers the
+    /// name with this time and not its own clock, so a move does not make a
+    /// group gone for the idle window recent again. `None` from an older
+    /// broker.
+    pub seen_ms: Option<i64>,
 }
 
 /// How long a ring created while partitions may still be moving keeps the
@@ -750,10 +764,16 @@ struct GroupState {
     /// took on the node that owned the ring before ([`Ring::adopt`]): the
     /// cursor jumps over them instead of handing them out a second time.
     skip: Vec<(u64, u64)>,
+    /// The group popped this ring, or its cursor came with a moved ring.
+    /// False for a cursor the ring was only pre-filled with when it was
+    /// created ([`Ring::pre_fill`]): a guess that the group will come. At the
+    /// cap a group that pops takes the place of such a cursor, and a ring
+    /// that moves does not carry them.
+    used: bool,
 }
 
 impl GroupState {
-    fn new(next: u64, now_ms: i64) -> GroupState {
+    fn new(next: u64, now_ms: i64, used: bool) -> GroupState {
         GroupState {
             next,
             redeliver: VecDeque::new(),
@@ -761,6 +781,7 @@ impl GroupState {
             skipped: 0,
             last_ms: now_ms,
             skip: Vec::new(),
+            used,
         }
     }
 
@@ -894,27 +915,80 @@ impl Ring {
         }
     }
 
-    /// The group's index, created on first sight. `None` when the ring
-    /// already holds `RING_GROUPS_CAP` groups: the caller serves nothing from
-    /// this ring to that group until the backstop expires an idle one.
+    /// The cursor of `name`, a group that pops this ring (or whose cursor a
+    /// moved ring brings), created on first sight and marked used. At
+    /// `RING_GROUPS_CAP` it takes the place of a pre-filled cursor its group
+    /// never used. `None` only when every cursor here belongs to a group that
+    /// read this ring: the caller serves nothing from it to that group until
+    /// the backstop expires an idle one.
+    ///
+    /// Before 2026-12-07 pre-filled cursors counted like any other, so a
+    /// ring born with 256 of them, for groups long gone, served nothing to
+    /// the group that actually popped it for `implicit_idle_ms` (prod
+    /// 2026-12-04, `gate.reply.channel-go`: every new pod waited 300 s for
+    /// the replies to its own calls).
     fn group(&mut self, name: &str, now_ms: i64) -> Option<u32> {
         if let Some(&i) = self.gix.get(name) {
             let g = &mut self.groups[i as usize];
             g.last_ms = g.last_ms.max(now_ms);
+            g.used = true;
             return Some(i);
         }
-        if self.groups.len() >= RING_GROUPS_CAP {
+        if self.groups.len() >= RING_GROUPS_CAP && !self.drop_an_unused_cursor() {
             return None;
         }
+        Some(self.new_cursor(name, now_ms, true))
+    }
+
+    /// Pre-fill a cursor for `name`, a group this queue saw pop lately, in a
+    /// ring being created ([`EqQueue::known_groups`] says why). Never past the
+    /// cap, never in place of another cursor.
+    fn pre_fill(&mut self, name: &str, now_ms: i64) {
+        if self.gix.contains_key(name) || self.groups.len() >= RING_GROUPS_CAP {
+            return;
+        }
+        self.new_cursor(name, now_ms, false);
+    }
+
+    fn new_cursor(&mut self, name: &str, now_ms: i64, used: bool) -> u32 {
         // A brand-new group starts at the ring's HEAD, not at its tail: the
         // messages still in RAM are the only history that exists, and there is
         // no `subscriptionMode` here to choose otherwise (§1.2 — no replay, no
         // history, so the concept has no referent). Starting at the tail would
         // make a fan-out subscriber miss everything already buffered for it.
         let i = self.groups.len() as u32;
-        self.groups.push(GroupState::new(self.head_seq, now_ms));
+        self.groups
+            .push(GroupState::new(self.head_seq, now_ms, used));
         self.gix.insert(name.to_string(), i);
-        Some(i)
+        i
+    }
+
+    /// Drop the pre-filled cursor, never used by its group, that has waited
+    /// longest. `false` when there is none. A cursor nobody used owes no
+    /// redelivery: dropping it loses nothing a client saw, and if its group
+    /// does pop later it starts at the head like any new group. It cannot hold
+    /// a lease either (only a pop leases, and a pop marks the cursor used);
+    /// the check below keeps it so whatever changes, as `keep_groups` needs.
+    fn drop_an_unused_cursor(&mut self) -> bool {
+        let mut leased = vec![false; self.groups.len()];
+        for (gi, _) in self.lease_at.keys() {
+            if let Some(b) = leased.get_mut(*gi as usize) {
+                *b = true;
+            }
+        }
+        let Some(victim) = self
+            .groups
+            .iter()
+            .enumerate()
+            .filter(|(i, g)| !g.used && !leased[*i])
+            .min_by_key(|(i, g)| (g.last_ms, *i))
+            .map(|(i, _)| i)
+        else {
+            return false;
+        };
+        let keep: Vec<bool> = (0..self.groups.len()).map(|i| i != victim).collect();
+        self.keep_groups(&keep);
+        true
     }
 
     /// Drop every group idle for `idle_ms` that holds no lease. Indices are
@@ -941,6 +1015,13 @@ impl Ring {
         if dropped == 0 {
             return 0;
         }
+        self.keep_groups(&keep);
+        dropped
+    }
+
+    /// Keep the groups whose `keep` entry is true, compacting the indices and
+    /// remapping the lease maps. No group dropped here may hold a lease.
+    fn keep_groups(&mut self, keep: &[bool]) {
         let mut remap = vec![u32::MAX; self.groups.len()];
         let old = std::mem::take(&mut self.groups);
         for (i, g) in old.into_iter().enumerate() {
@@ -964,7 +1045,6 @@ impl Ring {
             .into_iter()
             .map(|((gi, s), k)| ((remap[gi as usize], s), k))
             .collect();
-        dropped
     }
 
     /// Nothing held, nothing leased, and every group caught up: dropping the
@@ -1229,6 +1309,16 @@ impl Ring {
     /// Empty the ring INTO a hand-over: the messages, and every group's position
     /// as offsets from the first one. A leased message travels as a redelivery,
     /// and what a group already took on an earlier owner travels as `skip`.
+    ///
+    /// A pre-filled cursor travels too, marked as such: a subscriber parked on
+    /// the queue before the partition existed owns nothing else here, and
+    /// without it the partition would land on its new owner with no place for
+    /// that subscriber. Whether it is still kept there depends on when its
+    /// group was last seen ([`GroupExport::seen_ms`], filled in by the caller,
+    /// which has the queue's name list): until 2026-12-07 every cursor
+    /// travelled as a reader and every name came back as just seen, and a
+    /// broker restart brought 256 departed names back within minutes (prod
+    /// 2026-12-03).
     fn export(&mut self) -> (Vec<(i64, Box<[u8]>)>, Vec<GroupExport>, Freed) {
         let base = self.head_seq;
         let mut names = vec![String::new(); self.groups.len()];
@@ -1268,6 +1358,10 @@ impl Ring {
                     .filter(|&&(_, to)| to > base)
                     .map(|&(from, to)| (from.max(base) - base, to - base))
                     .collect(),
+                pre_filled: !g.used,
+                // A reader's own last pop here; a pre-filled cursor's group is
+                // only known from the queue's name list.
+                seen_ms: g.used.then_some(g.last_ms),
             });
         }
         let freed = Freed {
@@ -1308,7 +1402,18 @@ impl Ring {
     ///
     /// The old ring brings the cursors of the groups that read the partition
     /// there, so the hand-over hold ends here ([`HANDOVER_HOLD_MS`]).
-    fn adopt(&mut self, msgs: Vec<(i64, Box<[u8]>)>, groups: &[GroupExport], now_ms: i64) {
+    ///
+    /// A cursor the old ring was only pre-filled with lands pre-filled again,
+    /// and only for a group seen popping at or after `seen_since_ms`: never in
+    /// the place of another cursor, and never as a reader, so a group that
+    /// pops here can still take it.
+    fn adopt(
+        &mut self,
+        msgs: Vec<(i64, Box<[u8]>)>,
+        groups: &[GroupExport],
+        now_ms: i64,
+        seen_since_ms: i64,
+    ) {
         let fresh = self.deque.is_empty() && self.leases.is_empty();
         let base = self.next_seq;
         self.last_ms = now_ms;
@@ -1328,10 +1433,25 @@ impl Ring {
         let end = self.next_seq;
         let at = |offset: u64| base.saturating_add(offset).min(end);
         for g in groups {
-            // A group past the cap travels without its cursor: it rejoins at
-            // the head when it pops, like any new group.
-            let Some(gi) = self.group(&g.name, now_ms) else {
-                continue;
+            let gi = if g.pre_filled {
+                // A place kept for a group that never read the partition, so
+                // nothing to resume: the cursor this ring already has for the
+                // name (pre-filled or a reader here) stays as it is.
+                let recent = g.seen_ms.is_some_and(|s| s >= seen_since_ms);
+                if !recent || self.gix.contains_key(&g.name) || self.groups.len() >= RING_GROUPS_CAP
+                {
+                    continue;
+                }
+                self.new_cursor(&g.name, now_ms, false)
+            } else {
+                // A group that read the partition takes the place of one this
+                // ring was only pre-filled with. Past a cap of such groups it
+                // travels without its cursor: it rejoins at the head when it
+                // pops, like any new group.
+                let Some(gi) = self.group(&g.name, now_ms) else {
+                    continue;
+                };
+                gi
             };
             let st = &mut self.groups[gi as usize];
             let redeliver = g
@@ -1390,17 +1510,25 @@ struct EqQueue {
     /// Per-QUEUE occupancy (§1.6 rung 1), summed across partitions.
     bytes: Budget,
     length: Budget,
-    /// Every group name this queue has ever been popped with, so a ring created
-    /// LATER is born with all of their cursors at its head.
+    /// The group names this queue has been popped with, each with the epoch ms
+    /// it last popped, so a ring created LATER is born with a cursor at its
+    /// head for every group that popped within `implicit_idle_ms`.
     ///
     /// This is what makes fan-out survive the parking race, and it is the whole
-    /// reason the set exists. Without it: two subscribers park on an empty
+    /// reason the list exists. Without it: two subscribers park on an empty
     /// inbox, a push creates the ring and wakes both, the faster one takes the
     /// message and the reclaim frees it before the slower one has registered a
     /// cursor — so a fan-out consumer misses a message for being 50 µs late.
     /// A group's cursor cannot be created before the ring is, but its NAME can,
-    /// and the name is all the seeding needs.
-    known_groups: Mutex<std::collections::HashSet<String>>,
+    /// and the name is all the pre-filling needs.
+    ///
+    /// Only names seen within the idle window are pre-filled, the window after
+    /// which the backstop also expires an idle cursor: a group that has not
+    /// popped for that long is not parked, and a cursor for it would only hold
+    /// every message behind it. Until 2026-12-07 every name ever seen was kept
+    /// and pre-filled, and a queue whose consumers each used their own name
+    /// (one per pod) filled every new ring with groups long gone.
+    known_groups: Mutex<HashMap<String, i64>>,
     /// False = implicit (§1.1 tier 1), and therefore garbage-collectable.
     declared: AtomicBool,
     last_touch_ms: AtomicI64,
@@ -1418,9 +1546,9 @@ struct EqQueue {
 
 /// Bound on `known_groups`. Fan-out cardinality is small by nature (one group
 /// per subscriber ROLE, not per subscriber), and the name comes from the client,
-/// so an unbounded set is a per-queue memory pin anyone can grow. Past the cap
-/// new names simply are not remembered: they still get a cursor the moment they
-/// pop a live ring, which is the pre-seeding behaviour.
+/// so an unbounded list is a per-queue memory pin anyone can grow. A full list
+/// first forgets the names unseen for the idle window; past that a new name is
+/// not remembered: it still gets a cursor the moment it pops a live ring.
 const KNOWN_GROUPS_CAP: usize = 256;
 
 impl EqQueue {
@@ -1432,12 +1560,15 @@ impl EqQueue {
         self.partitions.lock().unwrap().get(partition).cloned()
     }
 
-    /// Get-or-create. `base` is called ONLY on the create path.
+    /// Get-or-create. `base` is called ONLY on the create path. A new ring is
+    /// pre-filled with a cursor for every group that popped this queue at or
+    /// after `seen_since_ms` ([`Ephemeral::names_seen_since`]).
     fn ring_or_create(
         &self,
         partition: &str,
         now_ms: i64,
         hold_until_ms: i64,
+        seen_since_ms: i64,
         base: impl FnOnce() -> u64,
     ) -> Arc<Mutex<Ring>> {
         if let Some(r) = self.ring(partition) {
@@ -1447,7 +1578,17 @@ impl EqQueue {
         // taken by pop on a path that already holds nothing, and taking the two
         // in a fixed order here (known_groups, then partitions) keeps the pair
         // acyclic without anyone having to remember which.
-        let seed: Vec<String> = self.known_groups.lock().unwrap().iter().cloned().collect();
+        let mut seed: Vec<String> = self
+            .known_groups
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, seen)| **seen >= seen_since_ms)
+            .map(|(name, _)| name.clone())
+            .collect();
+        // Sorted, so a ring's cursors come in an order that does not depend on
+        // hash iteration.
+        seed.sort_unstable();
         let start = base();
         let mut p = self.partitions.lock().unwrap();
         p.entry(partition.to_string())
@@ -1455,24 +1596,33 @@ impl EqQueue {
                 let mut r = Ring::new(start, now_ms);
                 r.hold_until_ms = hold_until_ms;
                 // `known_groups` is capped at the ring's own group cap, so
-                // every seeded name fits.
+                // every pre-filled name fits.
                 for g in &seed {
-                    let _ = r.group(g, now_ms);
+                    r.pre_fill(g, now_ms);
                 }
                 Arc::new(Mutex::new(r))
             })
             .clone()
     }
 
-    /// Remember a group name for the rings this queue does not have yet.
-    /// Returns nothing: a name past the cap is dropped silently, because the
-    /// only visible consequence is the pre-seeding behaviour it used to have.
-    fn remember_group(&self, group: &str) {
+    /// Remember that `group` popped this queue at `seen_ms` (a pop here: now;
+    /// a moved ring: when the old owner last saw it), for the rings this queue
+    /// does not have yet. A full list first forgets the names last seen
+    /// before `seen_since_ms`; past that a new name is dropped silently, the
+    /// only visible consequence being the pre-filling it would have had.
+    fn remember_group(&self, group: &str, seen_ms: i64, seen_since_ms: i64) {
         let mut g = self.known_groups.lock().unwrap();
-        if g.contains(group) || g.len() >= KNOWN_GROUPS_CAP {
+        if let Some(seen) = g.get_mut(group) {
+            *seen = (*seen).max(seen_ms);
             return;
         }
-        g.insert(group.to_string());
+        if g.len() >= KNOWN_GROUPS_CAP {
+            g.retain(|_, seen| *seen >= seen_since_ms);
+            if g.len() >= KNOWN_GROUPS_CAP {
+                return;
+            }
+        }
+        g.insert(group.to_string(), seen_ms);
     }
 
     fn partition_names(&self) -> Vec<String> {
@@ -1490,10 +1640,11 @@ impl EqQueue {
         self.last_touch_ms.store(now_ms, Ordering::Relaxed);
     }
 
-    /// Distinct consumer groups this queue has been popped with. Read from
-    /// `known_groups` and not from a ring's `gix`, because the set is the union
-    /// over partitions and survives a ring that has been collected — which is
-    /// what a fan-out operator wants to count.
+    /// Distinct consumer groups this queue has been popped with (a full list
+    /// forgets the ones unseen for the idle window). Read from `known_groups`
+    /// and not from a ring's `gix`, because the list is the union over
+    /// partitions and survives a ring that has been collected — which is what
+    /// a fan-out operator wants to count.
     fn group_count(&self) -> usize {
         self.known_groups.lock().unwrap().len()
     }
@@ -1960,7 +2111,7 @@ impl Ephemeral {
             partitions: Mutex::new(HashMap::new()),
             bytes: Budget::new(self.knobs.queue_max_bytes),
             length: Budget::new(self.knobs.queue_max_length),
-            known_groups: Mutex::new(std::collections::HashSet::new()),
+            known_groups: Mutex::new(HashMap::new()),
             declared: AtomicBool::new(false),
             last_touch_ms: AtomicI64::new(crate::util::now_epoch_ms()),
             dropped_bounds: AtomicU64::new(0),
@@ -2175,6 +2326,18 @@ impl Ephemeral {
             now_ms.saturating_add(HANDOVER_HOLD_MS)
         } else {
             0
+        }
+    }
+
+    /// Group names last seen popping before this are neither pre-filled into
+    /// a new ring nor kept in a full name list: the same window
+    /// (`QUEEN_EPHEMERAL_IMPLICIT_IDLE_S`) after which the backstop expires an
+    /// idle cursor. With the window off (0) every name counts as seen.
+    fn names_seen_since(&self, now_ms: i64) -> i64 {
+        if self.knobs.implicit_idle_ms > 0 {
+            now_ms.saturating_sub(self.knobs.implicit_idle_ms)
+        } else {
+            i64::MIN
         }
     }
 
@@ -2398,10 +2561,21 @@ impl Ephemeral {
         let Some(ring) = q.partitions.lock().unwrap().remove(partition) else {
             return false;
         };
-        let (msgs, groups, freed) = ring.lock().unwrap().export();
+        let (msgs, mut groups, freed) = ring.lock().unwrap().export();
         self.release(tenant, &q, &freed);
         if msgs.is_empty() {
             return false;
+        }
+        // When each group last popped this queue here: the name list knows it
+        // for any group it holds, a cursor only for its own ring, and a cursor
+        // adopted from an earlier owner only since its adoption.
+        {
+            let known = q.known_groups.lock().unwrap();
+            for g in &mut groups {
+                if let Some(&seen) = known.get(&g.name) {
+                    g.seen_ms = Some(seen);
+                }
+            }
         }
         self.outbox.lock().unwrap().push(Handover {
             owner: owner.to_string(),
@@ -2594,10 +2768,20 @@ impl Ephemeral {
         }
         let q = self.get_or_create(&tenant, &queue)?;
         let cfg = *q.config.lock().unwrap();
+        let since = self.names_seen_since(now_ms);
+        // Each name with the time its group was last seen on the old owner,
+        // not this node's clock: a move must not make a group gone for the
+        // idle window recent again. A body from a broker before 2.12.1 has no
+        // time, and every cursor in it reads as a reader, seen now, as before.
         for g in &groups {
-            q.remember_group(&g.name);
+            match g.seen_ms {
+                Some(seen) if seen >= since => q.remember_group(&g.name, seen, since),
+                Some(_) => {}
+                None if !g.pre_filled => q.remember_group(&g.name, now_ms, since),
+                None => {}
+            }
         }
-        let ring = q.ring_or_create(&partition, now_ms, 0, || self.next_ring_base());
+        let ring = q.ring_or_create(&partition, now_ms, 0, since, || self.next_ring_base());
         q.touch(now_ms);
         let total: i64 = msgs.iter().map(|(_, p)| p.len() as i64).sum();
         let count = msgs.len() as i64;
@@ -2620,7 +2804,7 @@ impl Ephemeral {
             let _ = self.with_tenant(&tenant, |t| t.bytes.refund(cell));
             return Err(Refusal::NoRoom);
         }
-        ring.lock().unwrap().adopt(msgs, &groups, now_ms);
+        ring.lock().unwrap().adopt(msgs, &groups, now_ms, since);
         self.metrics
             .eph_bytes
             .store(self.global.used(), Ordering::Relaxed);
@@ -2680,7 +2864,13 @@ impl Ephemeral {
         let q = self.get_or_create(tenant, name)?;
         let cfg = *q.config.lock().unwrap();
         let hold = self.hold_for_new_ring(now_ms);
-        let ring = q.ring_or_create(partition, now_ms, hold, || self.next_ring_base());
+        let ring = q.ring_or_create(
+            partition,
+            now_ms,
+            hold,
+            self.names_seen_since(now_ms),
+            || self.next_ring_base(),
+        );
         q.touch(now_ms);
 
         let total: i64 = payloads.iter().map(|p| p.len() as i64).sum();
@@ -2910,7 +3100,7 @@ impl Ephemeral {
         // subscriber parking on an inbox that has no partition yet must still
         // leave its name behind, or the push that creates the partition creates
         // it without a cursor for that subscriber (see `known_groups`).
-        q.remember_group(group);
+        q.remember_group(group, now_ms, self.names_seen_since(now_ms));
 
         let parts: Vec<String> = match partition {
             Some(p) => vec![p.to_string()],
@@ -2925,9 +3115,13 @@ impl Ephemeral {
             // be the first thing that touches an inbox); a partition-less pop
             // only visits the rings that already exist.
             let ring = match partition {
-                Some(_) => q.ring_or_create(&p, now_ms, self.hold_for_new_ring(now_ms), || {
-                    self.next_ring_base()
-                }),
+                Some(_) => q.ring_or_create(
+                    &p,
+                    now_ms,
+                    self.hold_for_new_ring(now_ms),
+                    self.names_seen_since(now_ms),
+                    || self.next_ring_base(),
+                ),
                 None => match q.ring(&p) {
                     Some(r) => r,
                     None => continue,

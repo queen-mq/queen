@@ -220,6 +220,14 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-12-02 (e90e03aa3): reads.rs's GET /api/v1/dlq takes namespace= now (the
 # dead letters of one namespace's queues, as its signatures route did); nothing this page states
 # changes.
+# sourceOfTruth re-read 2026-12-07 (a group that pops a new partition gets its place): ephemeral.rs
+# gives a group that pops a full partition the place of one the broker only kept for a group that
+# never read it, keeps a group's name for new partitions only while it pops within
+# QUEEN_EPHEMERAL_IMPLICIT_IDLE_S, and a moving partition carries each kept place marked, with when
+# its group was last seen, so its new owner keeps it only for a group seen within that window. The
+# ephemeral table now names the 256 group places per partition, and the idle time's other job.
+# handlers/ephemeral.rs writes and reads two more fields per group in the broker-to-broker
+# hand-over (`prefilled`, `seen`), which older brokers ignore.
 ---
 
 Most of QueenMQ's limits exist to keep one request from costing everyone else: a body cap, a ceiling
@@ -534,16 +542,17 @@ Ephemeral queues live in memory, so their limits are memory budgets. Each is a c
 | Messages per queue | 10,000 | `QUEEN_EPHEMERAL_QUEUE_MAX_LENGTH` |
 | Lease | 30 s (at most a day) | `QUEEN_EPHEMERAL_LEASE_S` |
 | Attempts before a message is dropped (there is no DLQ) | 5 | `QUEEN_EPHEMERAL_RETRY_LIMIT` |
-| Idle time before an empty implicit queue is collected | 300 s; `0` never | `QUEEN_EPHEMERAL_IMPLICIT_IDLE_S` |
+| Idle time before an empty implicit queue is collected, and before a consumer group that stopped popping loses its place in a partition and is no longer given one in new partitions. Keep it above the longest pop `timeout` your consumers wait with | 300 s; `0` never | `QUEEN_EPHEMERAL_IMPLICIT_IDLE_S` |
 | Time before an implicit queue nobody pushed to, popped or acked is collected, even with messages in it | 600 s; `0` never | `QUEEN_EPHEMERAL_IMPLICIT_TTL_S` |
 | Ephemeral queues per node, declared and implicit | 100,000; past it, creating one answers 503 | `QUEEN_EPHEMERAL_MAX_QUEUES` |
 | Bytes one pop answers | 16 MiB, and always at least one message | `QUEEN_EPHEMERAL_POP_MAX_BYTES` |
 | Pushed messages per tenant | 5,000/s, burst 10,000 | `QUEEN_EPHEMERAL_RATE`, `QUEEN_EPHEMERAL_BURST` |
+| Consumer groups with a place in one partition | 256. A group that pops a full partition takes a place kept for a group that never read it; past 256 groups that read it, a new one gets nothing there until a place is freed | |
 | Items per push or ack call, and pop `batch` | 10,000 | |
 | Pop `timeout` | 300,000 ms | |
 | Queue, partition and group names | 512 bytes | |
 
-The last three are constants in `server/src/handlers/ephemeral.rs`.
+The last four are constants: the group places in `server/src/ephemeral.rs`, the other three in `server/src/handlers/ephemeral.rs`.
 
 ## Kafka port
 

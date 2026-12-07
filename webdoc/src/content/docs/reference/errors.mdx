@@ -188,6 +188,9 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-12-02 (71a879a7e): gate.rs's map-use probe holds the store and the
 # trace store weakly, so a facade's shutdown closes them at once; the gate's lines, checks and answers
 # did not change. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-07 (a group that pops a new partition gets its place): the ephemeral
+# hand-over between brokers carries two more fields per group (`prefilled`, `seen`), which older
+# brokers ignore. Nothing this page states changes.
 ---
 
 When QueenMQ refuses a call it answers a status code and a JSON body with a stable code, and the code

@@ -1560,6 +1560,16 @@ fn ring_json(out: &mut String, r: &ephemeral::RingExport) {
             }
             out.push(']');
         }
+        // 2.12.1: a place kept for a group that never read the ring, and when
+        // each group was last seen. Unknown fields are ignored by older
+        // brokers, which take every cursor as a reader, as before.
+        if g.pre_filled {
+            out.push_str(",\"prefilled\":true");
+        }
+        if let Some(seen) = g.seen_ms {
+            out.push_str(",\"seen\":");
+            out.push_str(&seen.to_string());
+        }
         out.push('}');
     }
     out.push_str("]}");
@@ -1897,6 +1907,26 @@ struct AdoptGroup {
     skipped: u64,
     #[serde(default)]
     skip: Vec<(u64, u64)>,
+    /// Absent from a body of a broker before 2.12.1: a reader, as before.
+    #[serde(default)]
+    prefilled: bool,
+    #[serde(default)]
+    seen: Option<i64>,
+}
+
+impl From<AdoptGroup> for ephemeral::GroupExport {
+    fn from(g: AdoptGroup) -> Self {
+        ephemeral::GroupExport {
+            name: g.g,
+            next: g.next,
+            redeliver: g.redeliver,
+            attempts: g.attempts,
+            skipped: g.skipped,
+            skip: g.skip,
+            pre_filled: g.prefilled,
+            seen_ms: g.seen,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -1973,18 +2003,7 @@ pub async fn handle_ephemeral_adopt(
                 .iter()
                 .map(|m| (m.t, m.p.get().as_bytes().to_vec().into_boxed_slice()))
                 .collect(),
-            groups: r
-                .groups
-                .into_iter()
-                .map(|g| ephemeral::GroupExport {
-                    name: g.g,
-                    next: g.next,
-                    redeliver: g.redeliver,
-                    attempts: g.attempts,
-                    skipped: g.skipped,
-                    skip: g.skip,
-                })
-                .collect(),
+            groups: r.groups.into_iter().map(Into::into).collect(),
         };
         match st.ephemeral.adopt(ring, now) {
             Ok(n) => {

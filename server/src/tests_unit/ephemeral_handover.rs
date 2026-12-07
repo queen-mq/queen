@@ -499,6 +499,8 @@ fn a_hand_over_body_carries_what_a_group_already_took() {
             attempts: Vec::new(),
             skipped: 0,
             skip: vec![(1, 3)],
+            pre_filled: false,
+            seen_ms: None,
         }],
     };
     let mut body = String::from("{\"rings\":[");
@@ -511,4 +513,70 @@ fn a_hand_over_body_carries_what_a_group_already_took() {
     )
     .expect("an older broker's body");
     assert!(older.rings[0].groups[0].skip.is_empty());
+}
+
+/// 2.12.1: a hand-over says which cursors were only pre-filled and when each
+/// group was last seen, and the new owner reads back exactly what was sent. A
+/// body from an older broker has neither: every cursor reads as a reader with
+/// no time, which is how the new owner treats it as before. A reader's body
+/// carries no flag at all, so an older broker reads what it always read.
+#[test]
+fn a_hand_over_body_carries_pre_filled_places_and_when_groups_were_seen() {
+    let group =
+        |name: &str, pre_filled: bool, seen_ms: Option<i64>| crate::ephemeral::GroupExport {
+            name: name.to_string(),
+            next: 0,
+            redeliver: Vec::new(),
+            attempts: Vec::new(),
+            skipped: 0,
+            skip: Vec::new(),
+            pre_filled,
+            seen_ms,
+        };
+    let sent = vec![
+        group("reader", false, Some(1_700_000_000_123)),
+        group("parked", true, Some(1_700_000_000_456)),
+        group("unknown", true, None),
+    ];
+    let ring = crate::ephemeral::RingExport {
+        tenant: DEFAULT_TENANT.to_string(),
+        queue: "q".to_string(),
+        partition: "p".to_string(),
+        msgs: vec![(1, b"{\"n\":1}".to_vec().into_boxed_slice())],
+        groups: sent.clone(),
+    };
+    let mut body = String::from("{\"rings\":[");
+    ring_json(&mut body, &ring);
+    body.push_str("]}");
+    assert!(
+        !body.contains("\"g\":\"reader\",\"next\":0,\"redeliver\":[],\"attempts\":[],\"skipped\":0,\"prefilled\""),
+        "a reader carries no flag: {body}"
+    );
+    let parsed: AdoptBody = serde_json::from_str(&body).expect("parses");
+    let got: Vec<crate::ephemeral::GroupExport> = parsed
+        .rings
+        .into_iter()
+        .next()
+        .unwrap()
+        .groups
+        .into_iter()
+        .map(Into::into)
+        .collect();
+    assert_eq!(got, sent);
+    let older: AdoptBody = serde_json::from_str(
+        "{\"rings\":[{\"queue\":\"q\",\"partition\":\"p\",\"messages\":[],\"groups\":[{\"g\":\"gc\",\"next\":0}]}]}",
+    )
+    .expect("an older broker's body");
+    let old: crate::ephemeral::GroupExport = older
+        .rings
+        .into_iter()
+        .next()
+        .unwrap()
+        .groups
+        .into_iter()
+        .next()
+        .unwrap()
+        .into();
+    assert!(!old.pre_filled);
+    assert_eq!(old.seen_ms, None);
 }

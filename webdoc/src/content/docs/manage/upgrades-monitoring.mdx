@@ -209,6 +209,12 @@ sourceOfTruth:
 # in three checks (overviewRows.js overviewTop), the console's own reading of the nodes when there
 # is no score. ClusterPage.vue keeps its problem in the page's own bar only (answer.keep); the
 # console's one colour is yellow. The Overview paragraph says so; the table's limits did not change.
+# sourceOfTruth re-read 2026-12-07 (a group that pops a new partition gets its place): ephemeral.rs
+# gives a group that pops a full partition the place of one the broker only kept for a group that
+# never read it, keeps a group's name for new partitions only while it pops within
+# QUEEN_EPHEMERAL_IMPLICIT_IDLE_S, and a moving partition carries each kept place marked, with when
+# its group was last seen, so its new owner keeps it only for a group seen within that window.
+# Nothing this page states changes.
 ---
 
 ## Upgrade one node at a time

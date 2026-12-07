@@ -2539,6 +2539,13 @@
                                 "items": {
                                   "description": "Rust type `(u64, u64)`."
                                 }
+                              },
+                              "prefilled": {
+                                "type": "boolean"
+                              },
+                              "seen": {
+                                "type": "integer",
+                                "format": "int64"
                               }
                             },
                             "required": [
