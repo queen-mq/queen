@@ -21,7 +21,7 @@ One Rust binary, replicated with Raft, Apache-2.0. Nothing else to run.
 </div>
 
 ```bash
-docker run -p 6632:6632 ghcr.io/queen-mq/queen:2.12.0
+docker run -p 6632:6632 ghcr.io/queen-mq/queen:2.12.1
 ```
 
 <div align="center">
@@ -66,7 +66,7 @@ every step, and more, in the language you pick. Every snippet, here and on the s
 ### 1. Run a node
 
 ```bash
-docker run -p 6632:6632 ghcr.io/queen-mq/queen:2.12.0
+docker run -p 6632:6632 ghcr.io/queen-mq/queen:2.12.1
 npm install queen-mq
 ```
 

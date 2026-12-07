@@ -50,7 +50,7 @@ sourceOfTruth:
 # fetches in the answers budget; planner/positions.rs creates no partition under a name still being
 # swept. Nothing this page states changes.
 # sourceOfTruth re-read 2026-12-02 (2.12.0 in the examples, bb20f4214): examples/cross-protocol/bridge.mjs
-# names queen:2.12.0 in its docker run comment, as this page does. Nothing this page states changes.
+# names queen:2.12.1 in its docker run comment, as this page does. Nothing this page states changes.
 # sourceOfTruth re-read 2026-12-02 (the health score for tenants, ad161b327): config.rs names that
 # mark (TENANT_VIEW_HEADER). Nothing this page states changes.
 ---
@@ -66,7 +66,7 @@ docker run -d --name queen -p 6632:6632 -p 127.0.0.1:9092:9092 \
   -v /var/lib/queen:/var/lib/queen/raft \
   -e QUEEN_KAFKA_EMBEDDED=true \
   -e QUEEN_KAFKA_ADVERTISED_ADDR=127.0.0.1:9092 \
-  ghcr.io/queen-mq/queen:2.12.0
+  ghcr.io/queen-mq/queen:2.12.1
 ```
 
 `QUEEN_KAFKA_ADVERTISED_ADDR` is the address Kafka clients come back to after their first request, so they must be able to reach it. It has no default: without it the node refuses to start. Send three keyed records with kcat, and read them back:

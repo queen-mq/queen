@@ -14,7 +14,7 @@
  */
 
 /** The image every copy-paste command on the site runs. One place to bump it. */
-export const IMAGE = "ghcr.io/queen-mq/queen:2.12.0";
+export const IMAGE = "ghcr.io/queen-mq/queen:2.12.1";
 
 /**
  * The `<title>`. NimbusHead appends " | QueenMQ" because this differs from
