@@ -3,7 +3,7 @@
 Release history for the Queen MQ server and client SDKs. Full release notes live on
 [GitHub Releases](https://github.com/queen-mq/queen/releases).
 
-## Unreleased
+## 2.12.1 - 2026-12-07
 
 **Upgrading from 2.12.0: a rolling restart.** Nothing changes in the raft log or in the stored
 state. When an ephemeral partition moves between nodes, its hand-over carries two more fields per
