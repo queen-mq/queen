@@ -40,7 +40,13 @@
                     <tbody>
                     @foreach ($tagMonitor['jobs'] as $job)
                         <tr>
-                            <td><code>{{ $job['class'] }}</code></td>
+                            <td>
+                                @if (($job['tracked'] ?? false) && \Illuminate\Support\Str::isUuid($job['job_id']))
+                                    <a href="{{ route('queen.dashboard.jobs', ['uuid' => $job['job_id']], false) }}">{{ $job['class'] }}</a>
+                                @else
+                                    <code>{{ $job['class'] }}</code>
+                                @endif
+                            </td>
                             <td>{{ $job['queue'] ?? '—' }}</td>
                             <td><span class="badge {{ $job['status'] === 'completed' ? 'success' : 'danger' }}">{{ ucfirst($job['status']) }}</span></td>
                             <td class="number">{{ $job['attempts'] ?? '—' }}</td>

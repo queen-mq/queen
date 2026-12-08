@@ -14,6 +14,8 @@ use Illuminate\Queue\TimeoutExceededException;
 use JsonException;
 use Queen\Builders\QueueBuilder;
 use Queen\Exceptions\HttpException;
+use Queen\Laravel\Concerns\TracksJobProgress;
+use Queen\Laravel\Monitoring\JobProgress;
 use Queen\Laravel\Contracts\QueenHeaders;
 use Queen\Laravel\Contracts\QueenPartitionable;
 use Queen\Laravel\Supervisor\WorkerPopGuard;
@@ -406,6 +408,9 @@ class QueenQueue extends BaseQueue implements QueueContract
             // A fresh Queen transaction ID bypasses the original dispatch's
             // dedup record, while attempts must restart from one.
             $decoded['_queen']['attempts'] = 0;
+            if (is_int($decoded['_queen']['progress_generation'] ?? null)) {
+                ++$decoded['_queen']['progress_generation'];
+            }
             unset(
                 $decoded['_queen']['manual_retry'],
                 $decoded['_queen']['failed_source'],
@@ -469,6 +474,8 @@ class QueenQueue extends BaseQueue implements QueueContract
             $publish();
             $cleanupFailedSource();
         }
+
+        $this->recordQueuedProgress($decoded, $queue);
 
         return $jobId;
     }
@@ -541,6 +548,7 @@ class QueenQueue extends BaseQueue implements QueueContract
             $this->assertBulkPushAccepted($result, count($chunk));
 
             foreach ($chunk as $entry) {
+                $this->recordQueuedProgress($entry['item']['data'], $queue);
                 $this->raiseJobQueuedEvent(
                     $queue,
                     $entry['job_id'],
@@ -1557,6 +1565,10 @@ class QueenQueue extends BaseQueue implements QueueContract
             }
             $payload['_queen'] = ['partition' => $partition, 'attempts' => 0];
         }
+        if (is_object($job) && method_exists($job, 'reportProgress')
+            && in_array(TracksJobProgress::class, class_uses_recursive($job), true)) {
+            $payload['_queen']['progress_generation'] = 0;
+        }
         // Horizon's payload key: workers read monitored tags without
         // unserializing the command.
         $container = \Illuminate\Container\Container::getInstance();
@@ -1593,7 +1605,16 @@ class QueenQueue extends BaseQueue implements QueueContract
             throw new RuntimeException('Unable to schedule Laravel job: ' . ($result['status'] ?? $result['error'] ?? 'unknown timer error'));
         }
 
+        $this->recordQueuedProgress($decoded, $queue);
+
         return $jobId;
+    }
+
+    private function recordQueuedProgress(array $payload, string $queue): void
+    {
+        if (isset($payload['_queen']['progress_generation']) && $this->container->bound(JobProgress::class)) {
+            $this->container->make(JobProgress::class)->queued($payload, $queue);
+        }
     }
 
     private function getQueue(?string $queue): string

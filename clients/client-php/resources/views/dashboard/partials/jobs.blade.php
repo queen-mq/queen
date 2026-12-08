@@ -15,6 +15,11 @@
             @endforeach
         </nav>
     </div>
+    <form class="tag-form" method="get" action="{{ $sectionUrls['jobs'] }}">
+        <label for="job-uuid">Job UUID</label>
+        <input id="job-uuid" name="uuid" type="text" maxlength="36" required>
+        <button class="button" type="submit">View progress</button>
+    </form>
     @if (!$metrics['available'])
         <div class="empty"><span class="badge warning">Unavailable</span> The job metrics could not be read from the broker.</div>
     @elseif ($metrics['classes'] === [])

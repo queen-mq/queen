@@ -4,6 +4,8 @@ namespace Queen\Laravel\Http\Controllers;
 
 use Illuminate\Contracts\View\View;
 use Illuminate\Http\Request;
+use Illuminate\Support\Str;
+use Queen\Laravel\Monitoring\JobProgress;
 use Queen\Laravel\Dashboard\ApplicationSettings;
 use Queen\Laravel\Dashboard\ConsoleLinks;
 use Queen\Laravel\Dashboard\DashboardPage;
@@ -54,6 +56,24 @@ final class DashboardController
             $several = count(array_unique(array_column($data['queueContents']['queues'], 'connection'))) > 1;
             $data['consoleLinks'] = $several ? null : $console;
             $data['consoleLinksLeftOut'] = $several && $console !== null;
+        }
+
+        if ($section === 'jobs' && $request->query->has('uuid')) {
+            $uuid = $request->query('uuid');
+            abort_unless(is_string($uuid) && Str::isUuid($uuid), 404);
+            try {
+                $progress = app(JobProgress::class)->find($uuid);
+            } catch (\Throwable) {
+                abort(503, 'Job progress is unavailable.');
+            }
+
+            return view('queen::dashboard', array_replace($data, [
+                'contentView' => 'queen::dashboard.partials.job-progress',
+                'pageTitle' => 'Job progress',
+                'pageDescription' => $uuid,
+                'progress' => $progress,
+                'refreshUrl' => $data['refreshUrl'] . '?uuid=' . $uuid,
+            ]));
         }
 
         if ($section === 'jobs') {
