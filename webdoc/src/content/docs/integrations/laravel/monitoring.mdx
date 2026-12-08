@@ -380,6 +380,7 @@ final class ImportContacts implements ShouldQueue
 ```
 
 For an immediate dispatch, `Queue::connection('queen')->push($job)` returns the Laravel job UUID.
+A separate backend can [read the same UUID with any Queen SDK](/writing-applications/clients/#report-and-read-job-progress).
 Enter that UUID in **Jobs**. You can also open a tracked job from **Tags**.
 The detail refreshes with the dashboard and shows the last observation. A crash can leave it
 showing **Running** until the next delivery. Automatic retries and manual `queue:retry` keep

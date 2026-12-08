@@ -4,15 +4,12 @@ namespace Queen\Laravel\Monitoring;
 
 use Closure;
 use Illuminate\Support\Str;
-use Queen\Exceptions\HttpException;
+use Queen\JobProgress as SharedProgress;
 use Queen\Laravel\Queue\QueenJob;
 use WeakMap;
 
 final class JobProgress
 {
-    private const PREFIX = 'progress/v1/';
-    private const TTL_SECONDS = 86400;
-
     /** Latest absolute checkpoint and last publication time, scoped to the delivery. */
     private WeakMap $checkpoints;
 
@@ -23,29 +20,10 @@ final class JobProgress
 
     public function find(string $uuid): ?array
     {
-        $queen = ($this->reader)();
-        $key = self::PREFIX . $uuid;
-        try {
-            $page = $queen->admin()->listKv($this->namespace, ['prefix' => $key, 'limit' => 1]);
-            $rows = $page['rows'] ?? null;
-            if (!is_array($rows)) {
-                throw new \UnexpectedValueException('Invalid Queen KV list response.');
-            }
-            if (($rows[0]['key'] ?? null) !== $key) {
-                return null;
-            }
-            $value = $rows[0]['value'] ?? null;
-        } catch (HttpException $exception) {
-            if (!in_array($exception->statusCode, [403, 404], true)) {
-                throw $exception;
-            }
-            $row = $queen->kv()->get($this->namespace, $key);
-            if (($row['found'] ?? null) === false) {
-                return null;
-            }
-            $value = $row['value'] ?? null;
+        $value = ($this->reader)()->getProgress($uuid, $this->namespace);
+        if ($value === null) {
+            return null;
         }
-
         if (!is_array($value) || !is_string($value['class'] ?? null)
             || !is_string($value['queue'] ?? null) || !is_int($value['attempt'] ?? null)
             || !is_string($value['updated_at'] ?? null)
@@ -99,34 +77,10 @@ final class JobProgress
         }
 
         try {
-            $kv = ($this->writer)();
-            $key = self::PREFIX . $uuid;
-            $snapshot = $checkpoint + [
+            SharedProgress::report(($this->writer)(), $uuid, $checkpoint + [
                 'generation' => $generation, 'attempt' => $attempt, 'status' => $status,
                 'class' => $payload['displayName'] ?? 'Unknown', 'queue' => $queue,
-                'updated_at' => gmdate('Y-m-d\TH:i:s\Z'),
-            ];
-            $expect = 0;
-            for ($tries = 0; $tries < 4; ++$tries) {
-                $row = $kv->put($this->namespace, $key, $snapshot, ['expect' => $expect, 'ttlSeconds' => self::TTL_SECONDS]);
-                if (($row['applied'] ?? false) === true) {
-                    return;
-                }
-                // A competing write returns the current snapshot and version. A delayed
-                // worker or dispatcher must never roll back a newer attempt or its outcome.
-                $current = $row['value'] ?? null;
-                if (!is_array($current) || !is_int($row['version'] ?? null)) {
-                    return;
-                }
-                if (!is_int($current['generation'] ?? null) || !is_int($current['attempt'] ?? null)) {
-                    return;
-                }
-                $order = [$generation, $attempt] <=> [$current['generation'], $current['attempt']];
-                if ($order < 0 || ($order === 0 && $current['status'] !== 'running')) {
-                    return;
-                }
-                $expect = $row['version'];
-            }
+            ], $this->namespace);
         } catch (\Throwable) {
             // Progress is best effort, including when the broker is unavailable.
         }

@@ -9,6 +9,7 @@ import sys
 from typing import Any, Dict, List, Optional, Union
 from urllib.parse import quote
 
+from . import job_progress
 from .admin.admin import Admin
 from .buffer.buffer_manager import BufferManager
 from .builders.queue_builder import QueueBuilder
@@ -408,6 +409,14 @@ class Queen:
     # ===========================
     # KV and Timer API Entry Points
     # ===========================
+
+    async def get_progress(self, job_id: str, namespace: str = "queen-metrics") -> Optional[Dict[str, Any]]:
+        """Fetch the latest snapshot, or None when absent or expired."""
+        return await job_progress.get_progress(self._http_client, job_id, namespace)
+
+    async def report_progress(self, job_id: str, update: Dict[str, Any], namespace: str = "queen-metrics") -> bool:
+        """Publish an absolute snapshot. False means a newer attempt or outcome won."""
+        return await job_progress.report_progress(self.kv, job_id, update, namespace)
 
     @property
     def kv(self) -> KV:

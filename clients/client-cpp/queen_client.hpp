@@ -8315,6 +8315,69 @@ public:
         return KvBuilder(http_client_, ns);
     }
 
+    /** Fetch an exact job progress record with a read-only token. A miss returns JSON null. */
+    json get_progress(const std::string& id, const std::string& ns = "queen-metrics") {
+        if (!util::is_valid_uuid(id)) throw std::invalid_argument("job progress requires a UUID");
+        const auto key = "progress/v1/" + id;
+        const auto page = http_client_->post("/api/v1/resources/kv/list",
+                                              {{"namespace", ns}, {"prefix", key}, {"limit", 1}});
+        const auto& rows = page.at("rows");
+        if (rows.empty() || rows.at(0).at("key") != key) return nullptr;
+        return rows.at(0).at("value");
+    }
+
+    /** Publish an absolute snapshot. False means a newer delivery or an outcome won. */
+    bool report_progress(const std::string& id, const json& update, const std::string& ns = "queen-metrics") {
+        if (!util::is_valid_uuid(id)) throw std::invalid_argument("job progress requires a UUID");
+        auto count = [](const json& n) {
+            return n.is_number_integer() && n >= 0 && n <= 9007199254740991LL;
+        };
+        const auto& status = update.at("status");
+        const auto& attempt = update.at("attempt");
+        const json generation = update.value("generation", json(0));
+        const auto& queue = update.at("queue");
+        const auto name = update.value("class", queue);
+        const auto processed = update.value("processed", json(nullptr));
+        const auto total = update.value("total", json(nullptr));
+        const auto phase = update.value("phase", json(nullptr));
+        if (!queue.is_string() || queue == "" || !name.is_string() || !count(generation) || !count(attempt) ||
+            (status != "queued" && status != "running" && status != "retrying" && status != "completed" && status != "failed") ||
+            ((status == "queued") != (attempt == 0)) || (!processed.is_null() && !count(processed)) ||
+            (!total.is_null() && (!count(total) || (!processed.is_null() && total < processed))) ||
+            (!phase.is_null() && !phase.is_string())) {
+            throw std::invalid_argument("invalid job progress");
+        }
+        const auto now = std::chrono::system_clock::now().time_since_epoch();
+        json snapshot = {{"class", name}, {"queue", queue}, {"status", status}, {"attempt", attempt},
+                               {"generation", generation}, {"phase", phase}, {"processed", processed}, {"total", total},
+                               {"updated_at", wire::iso_from_micros(std::chrono::duration_cast<std::chrono::microseconds>(now).count())}};
+        const auto key = "progress/v1/" + id;
+        long long expect = 0;
+        for (int tries = 0; tries < 4; ++tries) {
+            const auto row = kv(ns).put(key, snapshot, KvTtl::seconds(86400), KvWriteOptions{expect});
+            if (row.at("applied") == true) return true;
+            const auto& old = row.at("value");
+            if (!count(old.at("generation")) || !count(old.at("attempt"))) throw Error("invalid KV progress conflict");
+            if (generation < old.at("generation") || (generation == old.at("generation") &&
+                (attempt < old.at("attempt") || (attempt == old.at("attempt") && old.at("status") != "running")))) {
+                return false;
+            }
+            if (generation == old.at("generation") && attempt == old.at("attempt")) {
+                const auto previous = old.value("processed", json(nullptr));
+                if (!processed.is_null() && !previous.is_null() && processed < previous) return false;
+                if (processed.is_null() && total.is_null() && phase.is_null()) {
+                    for (const auto* field : {"processed", "total", "phase"}) {
+                        snapshot[field] = old.value(field, json(nullptr));
+                    }
+                }
+            }
+            expect = row.at("version").get<long long>();
+            if (expect <= 0) throw Error("missing progress version");
+        }
+        throw Error("concurrent job progress updates");
+    }
+
+
     /**
      * A lock: one holder at a time, held as a lease of `ttl_seconds`, with a
      * fencing token. Creating the handle sends nothing; acquire() takes it and

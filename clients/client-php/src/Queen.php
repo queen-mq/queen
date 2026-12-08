@@ -96,6 +96,37 @@ class Queen
     // Key/Value API
     // ===========================
 
+    /** Publish an absolute snapshot. False means the delivery or its attempt was superseded. */
+    public function reportProgress(string $id, array $update, string $namespace = 'queen-metrics'): bool
+    {
+        return JobProgress::report($this->kv(), $id, $update, $namespace);
+    }
+
+    /** Return null for an absent or expired UUID. A read-only credential suffices. */
+    public function getProgress(string $id, string $namespace = 'queen-metrics'): ?array
+    {
+        $key = JobProgress::key($id);
+        try {
+            $page = $this->admin()->listKv($namespace, ['prefix' => $key, 'limit' => 1]);
+            if (!is_array($page['rows'] ?? null)) {
+                throw new \UnexpectedValueException('Invalid Queen KV list response.');
+            }
+            $row = $page['rows'][0] ?? null;
+            if (($row['key'] ?? null) !== $key) {
+                return null;
+            }
+        } catch (Exceptions\HttpException $exception) {
+            if (!in_array($exception->statusCode, [403, 404], true)) {
+                throw $exception;
+            }
+            $row = $this->kv()->get($namespace, $key);
+            if (($row['found'] ?? null) === false) {
+                return null;
+            }
+        }
+        return $row['value'] ?? throw new \UnexpectedValueException('Missing job progress value.');
+    }
+
     /**
      * Transactional key/value state. Present on every broker, like push and
      * pop: there is nothing to switch on first and nothing to probe for. The

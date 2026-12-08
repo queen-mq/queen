@@ -259,3 +259,18 @@ async def test_a_malformed_namespace_is_a_named_400(client):
         await client.kv.put("NOT A NAMESPACE", "k", 1, ttl_seconds=60)
     assert ei.value.status == 400
     assert ei.value.code == "kv_bad_request"
+
+
+@pytest.mark.asyncio
+async def test_job_progress_survives_redelivery(client):
+    from uuid import uuid4
+
+    job_id = str(uuid4())
+    first = {"queue": "imports", "attempt": 1, "status": "running", "processed": 3}
+    assert await client.get_progress(job_id) is None
+    assert await client.report_progress(job_id, first)
+    assert await client.report_progress(job_id, {**first, "attempt": 2, "processed": 1})
+    assert not await client.report_progress(job_id, {**first, "status": "failed"})
+    assert await client.report_progress(job_id, {"queue": "imports", "attempt": 2, "status": "completed"})
+    row = await client.get_progress(job_id)
+    assert (row["processed"], row["status"], row["attempt"]) == (1, "completed", 2)

@@ -455,3 +455,26 @@ func TestKVTransactionGate(t *testing.T) {
 // more, so there is nothing to skip for and nothing for the escape hatch to
 // catch. A kv or timer route that refuses now is a failure, and this file says
 // so by simply calling it.
+
+func TestJobProgressAcrossAttempts(t *testing.T) {
+	q := requireClient(t)
+	id := queen.GenerateUUID()
+	ctx := context.Background()
+	write := func(update queen.JobProgress, want bool) {
+		t.Helper()
+		if ok, err := q.ReportProgress(ctx, id, update); err != nil || ok != want {
+			t.Fatalf("update %+v: applied=%v err=%v", update, ok, err)
+		}
+	}
+	if row, err := q.GetProgress(ctx, id); err != nil || row != nil {
+		t.Fatalf("fresh job: %+v, %v", row, err)
+	}
+	n := int64(3)
+	write(queen.JobProgress{Queue: "imports", Status: "running", Attempt: 2, Processed: &n}, true)
+	write(queen.JobProgress{Queue: "imports", Status: "failed", Attempt: 1}, false)
+	write(queen.JobProgress{Queue: "imports", Status: "completed", Attempt: 2}, true)
+	row, err := q.GetProgress(ctx, id)
+	if err != nil || row == nil || row.Processed == nil || *row.Processed != 3 || row.Status != "completed" {
+		t.Fatalf("completed job: %+v, %v", row, err)
+	}
+}

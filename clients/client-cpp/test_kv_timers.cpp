@@ -1045,6 +1045,16 @@ int main() {
     run_test("until -> ttlSeconds rounds UP", test_ttl_seconds_rounds_up);
     run_test("kv_int64 refuses what it cannot represent", test_kv_int64_refuses_what_it_cannot_represent);
 
+    run_test("job progress refuses a stale attempt", [] {
+        CaptureServer server([](const httplib::Request&, httplib::Response& res) {
+            res.set_content(R"({"results":[{"applied":false,"version":9,"value":{"generation":0,"attempt":2,"status":"running"}}]})",
+                            "application/json");
+        });
+        QueenClient client({server.url()}, fast_config());
+        const bool applied = client.report_progress("019ce0fd-1fe2-72b5-a622-dcc94628e0d2",
+            {{"queue", "imports"}, {"status", "failed"}, {"attempt", 1}});
+        check(!applied, "the old worker must not replace attempt 2");
+    });
     run_test("kv get body", test_kv_get_body);
     run_test("kv put carries exactly one expiry", test_kv_put_carries_exactly_one_expiry);
     run_test("kv put with expect and required", test_kv_put_with_expect_and_required);

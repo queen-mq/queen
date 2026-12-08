@@ -212,3 +212,5 @@ export type {
   WhereInput,
   WhereOp
 } from './types.js'
+
+export type { ProgressUpdate, ProgressSnapshot } from './Queen.js'

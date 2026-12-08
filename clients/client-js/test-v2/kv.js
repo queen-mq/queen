@@ -272,3 +272,20 @@ export async function kvTransactionGateBlocksTheSecondDelivery(client) {
       : `queue received attempts ${JSON.stringify(attempts)} (expected exactly [1])`
   }
 }
+
+export async function jobProgressAcrossAttempts(client) {
+  const id = crypto.randomUUID()
+  const first = { queue: 'imports', status: 'running', attempt: 1, processed: 3 }
+  const missing = await client.getProgress(id)
+  const started = await client.reportProgress(id, first)
+  const retried = await client.reportProgress(id, { ...first, attempt: 2, processed: 1 })
+  const late = await client.reportProgress(id, { ...first, status: 'failed' })
+  const backwards = await client.reportProgress(id, { ...first, attempt: 2, processed: 0 })
+  const ended = await client.reportProgress(id, { queue: 'imports', status: 'completed', attempt: 2 })
+  const row = await client.getProgress(id)
+  return {
+    success: missing === null && started && retried && !late && !backwards && ended &&
+      row.status === 'completed' && row.attempt === 2 && row.processed === 1,
+    message: 'A second delivery keeps its own checkpoint through completion'
+  }
+}
