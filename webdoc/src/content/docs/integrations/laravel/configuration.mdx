@@ -437,7 +437,7 @@ fragment, does not: it is reported to the log at boot and the Workload page show
 | `notifications.mail` | unset | Comma-separated addresses that `queen:check-waits` mails a long wait to. Variable: `QUEEN_NOTIFY_MAIL`. |
 | `notifications.throttle_minutes` | `5` | Least time between two notifications for one queue and group, in minutes; 0 turns the limit off. |
 | `job_metrics.enabled` | `true` | Count jobs, failures and runtime per job class in every worker, for the Jobs page. |
-| `job_metrics.connection` | `queen` | The queue connection whose broker stores the counts. |
+| `job_metrics.connection` | `queen` | The queue connection whose broker stores the counts and per-job progress snapshots. |
 | `job_metrics.namespace` | `queen-metrics` | The key/value namespace. |
 | `tags.enabled` | `true` | Tag jobs when they are pushed, and record the jobs that carry a monitored tag. |
 | `tags.connection` | `queen` | The queue connection whose broker stores the recorded jobs. |

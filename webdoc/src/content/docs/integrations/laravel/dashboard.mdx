@@ -218,7 +218,7 @@ link lands on the same view:
 | Overview | `/queen` | processes, sampled depth, failed jobs, engine, heartbeat |
 | Workload | `/queen/workload` | [what each queue holds now](#in-the-queue-now) and [jobs processed](#jobs-processed) |
 | Supervisors | `/queen/supervisors` | one card per supervisor instance, with its pools |
-| Jobs | `/queen/jobs` | [throughput and runtime per job class](/integrations/laravel/monitoring/#jobs-per-class) |
+| Jobs | `/queen/jobs` | [throughput and runtime per job class](/integrations/laravel/monitoring/#jobs-per-class), or [one tracked job by UUID](/integrations/laravel/monitoring/#track-one-job) with `?uuid=…` |
 | Tags | `/queen/tags` | [monitored tags](/integrations/laravel/monitoring/#monitored-tags) and their recent jobs |
 | Failed jobs | `/queen/failed-jobs` | Laravel's failed jobs, [why each failed](#why-a-job-failed), and a retry |
 | Configuration | `/queen/configuration` | [tuning advice](#tuning-advice-and-settings) and every QueenMQ setting |
