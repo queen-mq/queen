@@ -1,9 +1,11 @@
 // The console's rules, imported and never copied, so this server and the
-// console cannot disagree about the same queue or node.
+// console cannot disagree about the same queue or node. One exception: the
+// queue triage table, which the console dropped in 2.12.0, lives in
+// queueTriage.mjs, and judges each queue with the console's rules.
 
 export { brokerStatus, cellIssues, hostReading } from '../../../app/src/composables/useBrokerStatus.js'
-export { observePending, buildQueueTriage } from '../../../app/src/composables/queueTriage.js'
-export { byLagInactiveLast, groupAttention, groupPresence, groupState, summarize } from '../../../app/src/composables/useAttention.js'
+export { observePending, buildQueueTriage } from './queueTriage.mjs'
+export { byLagInactiveLast, groupAttention, groupPresence, groupState } from '../../../app/src/composables/useAttention.js'
 export { THRESHOLDS, ackFailureSeverity, groupActivity, setLinesReader } from '../../../app/src/composables/useSeverity.js'
 export { SETTINGS_KEY, SETTINGS_NS, readSettings, resolveLines } from '../../../app/src/composables/settingsDoc.js'
 export { LOCKS_NAMESPACE, locksListBody, permitsOf } from '../../../app/src/composables/useLocks.js'
