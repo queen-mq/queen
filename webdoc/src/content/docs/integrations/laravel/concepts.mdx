@@ -197,6 +197,7 @@ sourceOfTruth:
 # Nothing this page states changes.
 # sourceOfTruth re-read 2026-12-02 (the health score, 4821beb81): facade/real.rs starts the health
 # score's sampler beside the dashboard collector. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-09: Progress follows the Laravel attempt and observes job release and failure.
 ---
 
 Your job classes do not change: they implement `ShouldQueue`, keep their middleware, `tries`, `backoff` and failure events, and `queue:work` still runs them. What changes is where a job waits and what holds it while it runs. This page follows one job through QueenMQ, one idea at a time, with what Horizon does at the same point. The settings of each idea close its section ([configuration reference](/integrations/laravel/configuration/)).

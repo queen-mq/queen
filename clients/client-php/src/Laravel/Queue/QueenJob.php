@@ -5,6 +5,7 @@ namespace Queen\Laravel\Queue;
 use Illuminate\Container\Container;
 use Illuminate\Contracts\Queue\Job as JobContract;
 use Illuminate\Queue\Jobs\Job;
+use Queen\Laravel\Monitoring\JobProgress;
 use Queen\Support\Uuid;
 
 class QueenJob extends Job implements JobContract
@@ -41,6 +42,9 @@ class QueenJob extends Job implements JobContract
             $delaySeconds,
             $this->attempts(),
         );
+        if (isset($this->payload()['_queen']['progress_generation']) && $this->container->bound(JobProgress::class)) {
+            $this->container->make(JobProgress::class)->record($this, 'retrying');
+        }
     }
 
     public function delete(): void

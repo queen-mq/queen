@@ -9,6 +9,7 @@ import { BufferManager } from './buffer/BufferManager.js'
 import { QueueBuilder } from './builders/QueueBuilder.js'
 import { TransactionBuilder } from './builders/TransactionBuilder.js'
 import { TimerBuilder } from './builders/TimerBuilder.js'
+import { getProgress, reportProgress } from './jobProgress.js'
 import { Kv } from './kv/Kv.js'
 import { Locks, Lock } from './locks/Locks.js'
 import { Ephemeral } from './ephemeral/Ephemeral.js'
@@ -343,6 +344,14 @@ export class Queen {
   // ===========================
   // Locks API Entry Point
   // ===========================
+
+  getProgress(id, namespace = 'queen-metrics') {
+    return getProgress(this.#httpClient, id, namespace)
+  }
+
+  reportProgress(id, update, namespace = 'queen-metrics') {
+    return reportProgress(this.kv, id, update, namespace)
+  }
 
   /**
    * A lock: one holder at a time, held as a lease, with a fencing token.

@@ -1266,17 +1266,41 @@ final class LaravelDashboardTest extends TestCase
         $this->tagMonitor([
             ['status' => 200, 'json' => ['results' => [['found' => true, 'value' => ['App\Models\User:42', 'vip'], 'version' => 2]]]],
             ['status' => 200, 'json' => ['results' => [['rows' => [
-                ['key' => 'k', 'value' => ['tag' => 'vip', 'class' => 'App\Jobs\Charge', 'queue' => 'high', 'status' => 'failed', 'attempts' => 3, 'runtime_ms' => 812, 'at' => '2026-09-30T10:00:00Z']],
+                ['key' => 'k', 'value' => ['tag' => 'vip', 'tracked' => true, 'job_id' => '7d11bdcb-7cdf-4819-a16b-1b534e1f2dce', 'class' => 'App\Jobs\Charge', 'queue' => 'high', 'status' => 'failed', 'attempts' => 3, 'runtime_ms' => 812, 'at' => '2026-09-30T10:00:00Z']],
             ], 'truncated' => false]]]],
         ]);
 
         $response = $this->get('/queen/tags?tag=vip')->assertOk()
             ->assertSee('App\Models\User:42')
             ->assertSee('Recent jobs tagged')
+            ->assertSee('/queen/jobs?uuid=7d11bdcb-7cdf-4819-a16b-1b534e1f2dce')
             ->assertSeeInOrder(['App\Jobs\Charge', 'high', 'Failed', '3', '812 ms']);
         $xpath = $this->dashboardXPath($response->getContent());
         $this->assertSame(1, $xpath->query('//form[contains(@action, "/queen/tags/stop")]/input[@name="tag" and @value="vip"]')->length);
         $this->assertSame(1, $xpath->query('//form[@action="/queen/tags"]//input[@name="tag"]')->length);
+    }
+
+    public function testJobProgressLookupUsesAnExactUuidAndEscapesItsPhase(): void
+    {
+        $uuid = '7d11bdcb-7cdf-4819-a16b-1b534e1f2dce';
+        $key = 'progress/v1/' . $uuid;
+        $record = ['key' => $key, 'value' => [
+            'class' => 'ImportContacts', 'status' => 'running', 'attempt' => 2, 'queue' => 'imports',
+            'updated_at' => '2026-12-01T00:00:00Z', 'phase' => '<b>Import</b>', 'processed' => 3200, 'total' => 8000,
+        ]];
+        $handler = new PlanHandler([
+            ['status' => 200, 'json' => ['rows' => [$record]]],
+            ['status' => 200, 'json' => ['rows' => [['key' => $key . '/other']]]],
+        ]);
+        $queen = new Queen(['url' => 'http://queen.test:6632', 'handler' => HandlerStack::create($handler)]);
+        $this->app->instance(\Queen\Laravel\Monitoring\JobProgress::class, new \Queen\Laravel\Monitoring\JobProgress(
+            fn () => $queen->kv(), fn () => $queen, 'queen-metrics',
+        ));
+        $this->get('/queen/jobs?uuid=wrong')->assertNotFound();
+        $this->get('/queen/jobs?uuid=' . $uuid)->assertOk()->assertSee('Running')->assertSee('40%')
+            ->assertSee('<b>Import</b>')->assertDontSee('<b>Import</b>', false);
+        $this->assertSame('/api/v1/resources/kv/list', $handler->requests[0]->getUri()->getPath());
+        $this->get('/queen/jobs?uuid=' . $uuid)->assertOk()->assertSee('No progress record');
     }
 
     public function testMonitoringATagFromTheDashboardRedirectsToIt(): void

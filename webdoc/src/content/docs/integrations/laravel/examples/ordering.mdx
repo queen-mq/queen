@@ -27,6 +27,7 @@ verifiedBy:
 # back. One partition's order, as this page runs it, is unchanged; the harness's partition-order
 # scenario holds it across a kill.
 # sourceOfTruth re-read 2026-11-16 (routing, e0654033f): QueenQueue carries message headers on push, later and release. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-09: Tracking uses the job UUID independently of the partition key used in the ordering example.
 ---
 
 A job that implements `QueenPartitionable` waits until the job before it of the same customer has

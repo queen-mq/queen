@@ -140,6 +140,7 @@ verifiedBy:
 # sourceOfTruth re-read 2026-12-02 (the Rust consume loop): consumer.rs nacks a handler that panics
 # as it nacks one that returns Err, so a panic spends a retry like any failure, and a dropped
 # consume() future stops its workers and their lease renewals. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-09: A progress snapshot follows the delivery attempt; broker retry and dead-letter policy still govern delivery.
 ---
 
 Every `failed` ack spends one retry. The message comes back after the queue's `retryDelay`, and its partition waits with it, for that consumer group. After `retryLimit` failures, the message goes to the dead-letter queue and the group moves on. You set both on the queue (see [Create and configure queues](/writing-applications/queues/)).

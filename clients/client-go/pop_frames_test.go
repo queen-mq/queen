@@ -167,7 +167,7 @@ func TestFramedPopGivesTheMessagesOfTheJSONAnswer(t *testing.T) {
 		for i := range want {
 			w, g := *want[i], *got[i]
 			w.trace, g.trace = nil, nil
-			if !reflect.DeepEqual(w, g) {
+			if w.DeliveryAttempt != 3 || !reflect.DeepEqual(w, g) {
 				t.Fatalf("compress=%v, message %d:\n framed %+v\n JSON   %+v", compress, i, g, w)
 			}
 		}

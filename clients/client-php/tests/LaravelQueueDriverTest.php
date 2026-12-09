@@ -20,6 +20,8 @@ use Queen\Exceptions\ConflationPolicyMismatchException;
 use Queen\Exceptions\HttpException;
 use Queen\Laravel\Contracts\QueenHeaders;
 use Queen\Laravel\Contracts\QueenPartitionable;
+use Queen\Laravel\Concerns\TracksJobProgress;
+use Queen\Laravel\Monitoring\JobProgress;
 use Queen\Laravel\Queue\HandBackJournal;
 use Queen\Laravel\Queue\LeaseRenewer;
 use Queen\Laravel\Queue\NotALaravelJobException;
@@ -261,6 +263,30 @@ class LaravelQueueDriverTest extends TestCase
         $this->assertSame(['customer-1', 'customer-2', 'customer-3'], array_column($body['items'], 'partition'));
         $this->assertSame(['orders', 'orders', 'orders'], array_column($body['items'], 'queue'));
         $this->assertCount(3, array_unique(array_column($body['items'], 'transactionId')));
+    }
+
+    public function testBulkQueuesTrackedJobsWithOneBestEffortBatch(): void
+    {
+        $handler = new PlanHandler([
+            ['status' => 201, 'json' => array_fill(0, 3, ['status' => 'queued'])],
+            ['status' => 403, 'json' => ['error' => 'unavailable']],
+            ['status' => 201, 'json' => [['status' => 'queued']]],
+        ]);
+        [$queue] = $this->queueFor($handler, ['bulk_batch' => 3]);
+        $queue->getContainer()->instance(JobProgress::class, new JobProgress(
+            fn () => $queue->getBestEffortQueen()->kv(), fn () => $queue->getQueen(), 'test-progress',
+        ));
+        $queue->bulk([
+            new TrackedTestJob('one'), new PartitionedTestJob('two'),
+            new TrackedTestJob('three'), new TrackedTestJob('four'),
+        ], queue: 'orders');
+
+        $this->assertCount(3, $handler->requests);
+        $ops = json_decode((string) $handler->requests[1]->getBody(), true)['operations'];
+        $this->assertSame(['putIfAbsent', 'putIfAbsent'], array_column($ops, 'op'));
+        $items = json_decode((string) $handler->requests[0]->getBody(), true)['items'];
+        $this->assertSame(['progress/v1/' . $items[0]['transactionId'], 'progress/v1/' . $items[2]['transactionId']], array_column($ops, 'key'));
+        $this->assertSame('/api/v1/push', $handler->requests[2]->getUri()->getPath());
     }
 
     public function testBulkPushUsesBoundedChunks(): void
@@ -2570,4 +2596,9 @@ final class QueenTaggedTestJob implements \Illuminate\Contracts\Queue\ShouldQueu
     {
         return ['billing', 'customer:7'];
     }
+}
+
+final class TrackedTestJob extends PartitionedTestJob
+{
+    use TracksJobProgress;
 }

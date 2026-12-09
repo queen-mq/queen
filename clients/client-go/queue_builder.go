@@ -748,6 +748,9 @@ func parseMessages(result map[string]interface{}) []*Message {
 		if v, ok := msgMap["errorMessage"].(string); ok {
 			msg.ErrorMessage = v
 		}
+		if v, ok := msgMap["deliveryAttempt"].(float64); ok {
+			msg.DeliveryAttempt = uint32(v)
+		}
 		if v, ok := msgMap["retryCount"].(float64); ok {
 			msg.RetryCount = int(v)
 		}

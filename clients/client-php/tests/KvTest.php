@@ -32,6 +32,53 @@ class KvTest extends TestCase
     // Operation shapes (pure)
     // ===========================
 
+    public function testTerminalProgressUsesLatestCheckpointAfterFourConflicts(): void
+    {
+        $id = '019CE0FD-1FE2-72B5-A622-DCC94628E0D2';
+        $kv = $this->createMock(Kv::class);
+        $version = 0;
+        $kv->expects($this->exactly(6))->method('put')->willReturnCallback(function ($ns, $key, $snapshot, $opts) use (&$version, $id) {
+            $this->assertSame('progress/v1/' . strtolower($id), $key);
+            $this->assertSame($version, $opts['expect']);
+            if (++$version <= 5) {
+                return ['applied' => false, 'version' => $version, 'value' => [
+                    'generation' => 0, 'attempt' => 2, 'status' => 'running',
+                    'processed' => 80 + $version, 'total' => 100, 'phase' => 'saving',
+                ]];
+            }
+            $this->assertSame(['completed', 85, 100, 'saving'], [
+                $snapshot['status'], $snapshot['processed'], $snapshot['total'], $snapshot['phase'],
+            ]);
+            return ['applied' => true];
+        });
+        $this->assertTrue(\Queen\JobProgress::report($kv, $id, [
+            'queue' => 'imports', 'attempt' => 2, 'status' => 'completed', 'processed' => 12,
+        ], 'test-progress'));
+    }
+
+    public function testTerminalReplayAfterLostResponseLeavesTheCommittedOutcome(): void
+    {
+        $id = '019ce0fd-1fe2-72b5-a622-dcc94628e0d2';
+        $kv = $this->createMock(Kv::class);
+        $stored = null;
+        $kv->expects($this->exactly(2))->method('put')->willReturnCallback(function ($ns, $key, $snapshot) use (&$stored) {
+            if ($stored === null) {
+                $stored = $snapshot;
+                throw new \RuntimeException('response lost after commit');
+            }
+            return ['applied' => false, 'version' => 1, 'value' => $stored];
+        });
+        $update = ['queue' => 'imports', 'attempt' => 1, 'status' => 'completed', 'processed' => 80];
+        try {
+            \Queen\JobProgress::report($kv, $id, $update, 'test-progress');
+            $this->fail('The lost response must reach the caller.');
+        } catch (\RuntimeException $error) {
+            $this->assertSame('response lost after commit', $error->getMessage());
+        }
+        $this->assertFalse(\Queen\JobProgress::report($kv, $id, $update, 'test-progress'));
+        $this->assertSame('completed', $stored['status']);
+    }
+
     public function testGetShape(): void
     {
         $this->assertSame(

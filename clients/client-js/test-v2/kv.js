@@ -272,3 +272,26 @@ export async function kvTransactionGateBlocksTheSecondDelivery(client) {
       : `queue received attempts ${JSON.stringify(attempts)} (expected exactly [1])`
   }
 }
+
+export async function jobProgressAcrossAttempts(client) {
+  const id = crypto.randomUUID()
+  const first = { queue: 'imports', status: 'running', attempt: 1, processed: 3 }
+  const missing = await client.getProgress(id)
+  const started = await client.reportProgress(id, first)
+  const retried = await client.reportProgress(id, { ...first, attempt: 2, processed: 1 })
+  const late = await client.reportProgress(id, { ...first, status: 'failed' })
+  const backwards = await client.reportProgress(id, { ...first, attempt: 2, processed: 0 })
+  const run = { queue: 'imports', status: 'running', attempt: 2 }
+  const counted = await client.reportProgress(id, { ...run, processed: 80, total: 100 })
+  const phase = await client.reportProgress(id, { ...run, phase: 'saving' })
+  const stale = await client.reportProgress(id, { ...run, processed: 12 })
+  const badTotal = await client.reportProgress(id, { ...run, total: 12 })
+  const ended = await client.reportProgress(id, { ...run, status: 'completed', processed: 12 })
+  const row = await client.getProgress(id.toUpperCase())
+  return {
+    success: missing === null && started && retried && !late && !backwards && ended &&
+      counted && phase && !stale && !badTotal && row.status === 'completed' && row.attempt === 2 &&
+      row.processed === 80 && row.total === 100 && row.phase === 'saving',
+    message: 'A second delivery keeps its own checkpoint through completion'
+  }
+}

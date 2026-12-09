@@ -180,6 +180,76 @@ These pages name options and methods as the JavaScript client spells them. The o
 | `ttl: '30d'` | `ttl=timedelta(days=30)` | a `time.Duration` | a `Duration` | `ttlSeconds` | `KvTtl` |
 | `await` on every call | `await` (asyncio) | `ctx` on every call | `.await` (tokio) | blocking | blocking |
 
+## Report and read job progress
+
+A worker can publish a checkpoint and a separate application server can read it by UUID.
+UUID lookup is case-insensitive. Use the same broker, tenant and KV namespace in both processes. The SDKs default to
+`queen-metrics` and share the [Laravel job tracking format](/integrations/laravel/monitoring/#track-one-job).
+
+For example, put an application-generated UUID in the message as `job_id` and return it to the caller.
+After the broker accepts the push, the producer can report `queued` with attempt `0`.
+In a Python consumer handling one message, publish after each committed chunk:
+
+```python
+async def handle(message):
+    job_id = message["data"]["job_id"]
+    attempt = message["deliveryAttempt"]
+    update = {"queue": "imports", "class": "ImportContacts", "attempt": attempt}
+    await worker.report_progress(job_id, {**update, "status": "running"})
+    async for chunk in importer.chunks(job_id):
+        committed = await importer.commit_chunk(job_id, chunk)
+        await worker.report_progress(job_id, {
+            **update, "status": "running", "processed": committed,
+            "total": message["data"]["rows"], "phase": "Importing contacts",
+        })
+    await worker.report_progress(job_id, {**update, "status": "completed"})
+```
+
+`processed` is the absolute count. Omit `total` when it is unknown. Each update preserves the checkpoint fields it omits within the same attempt. An empty phase keeps the previous label.
+In Go, pass the popped message’s `DeliveryAttempt` as the attempt number.
+A phase-only update therefore keeps both counters. On redelivery, the new attempt starts
+with its own count. A late worker gets `false` if it tries to overwrite the newer attempt,
+a closed attempt, or a larger reported count with another running checkpoint. A closing
+update preserves the latest valid checkpoint if its supplied count has fallen behind.
+Replaying an already committed close returns `false`; read the snapshot if its reply was lost.
+
+A Node server can read that Python job with a read-only broker credential and return the
+snapshot as JSON to its own UI:
+
+```js
+app.get('/imports/:id/progress', async (req, res) => {
+  const jobId = await imports.authorizedJobId(req.user, req.params.id)
+  if (!jobId) return res.sendStatus(404)
+  const progress = await reader.getProgress(jobId)
+  if (!progress) return res.sendStatus(404)
+  return res.json(progress)
+})
+```
+
+| SDK | Publish a checkpoint | Read the snapshot |
+| --- | --- | --- |
+| JavaScript / TypeScript | `await q.reportProgress(id, update)` | `await q.getProgress(id)` |
+| Python | `await q.report_progress(id, update)` | `await q.get_progress(id)` |
+| Go | `q.ReportProgress(ctx, id, queen.JobProgress{…})` | `q.GetProgress(ctx, id)` |
+| Rust | `q.report_progress(id, update, None).await` | `q.get_progress(id, None).await` |
+| PHP | `$q->reportProgress($id, $update)` | `$q->getProgress($id)` |
+| C++ | `q.report_progress(id, update)` | `q.get_progress(id)` |
+
+Pass the namespace as the final argument to either method. In Rust, pass `Some("my-app")`.
+Every update names the queue, status and attempt. The optional `class` label defaults to the
+queue in JavaScript, Python, Go, PHP and C++. Rust provides `JobProgress::new(queue, status, attempt)`.
+Use `running`, `retrying`, `completed` or `failed` with a positive attempt number.
+If a manual restart resets the attempt counter, increment `generation` from its initial `0`.
+Keep one UUID per logical job; independent consumer groups tracking different work need separate IDs.
+
+Outside Laravel the application publishes these transitions explicitly. Mark `retrying` when
+scheduling another attempt and `failed` on terminal failure. Each report is a KV write separate
+from the work and its acknowledgement. Report at chunk boundaries. SDK errors reach the
+caller, so the worker can decide whether to continue if telemetry is unavailable.
+Readers get the latest snapshot with a UTC `updated_at`, or an empty result after 24 hours
+without a write. A worker that exits abruptly can leave its last observed state visible until
+the next delivery or expiry.
+
 ## Where the SDKs differ
 
 The core is the same everywhere: push, pop, consume, ack, transactions, KV, timers and locks. These are the differences the programs behind these pages ran into, on 2.7.1:

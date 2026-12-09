@@ -14,6 +14,8 @@ use Queen\Laravel\Dashboard\QueueContentsReader;
 use Queen\Laravel\Dashboard\RemoteStatusReader;
 use Queen\Laravel\Dashboard\JobMetricsReader;
 use Queen\Laravel\Monitoring\JobMetricsRecorder;
+use Queen\Laravel\Monitoring\JobProgress;
+use Queen\Laravel\Queue\QueenJob;
 use Queen\Laravel\Monitoring\QueueWaits;
 use Queen\Laravel\Monitoring\TagMonitor;
 use Illuminate\Queue\Events\JobFailed;
@@ -282,6 +284,16 @@ class QueenServiceProvider extends ServiceProvider
 
                     return $queue instanceof QueenQueue ? $queue->getBestEffortQueen() : null;
                 },
+                (string) $app['config']->get('queen.job_metrics.namespace', 'queen-metrics'),
+            );
+        });
+
+        $this->app->singleton(JobProgress::class, function ($app): JobProgress {
+            $connection = (string) $app['config']->get('queen.job_metrics.connection', 'queen');
+
+            return new JobProgress(
+                fn () => $app['queue']->connection($connection)->getBestEffortQueen()->kv(),
+                fn () => ($this->dashboardReadClient($app, $this->dashboardReadTimeout($app)))($connection),
                 (string) $app['config']->get('queen.job_metrics.namespace', 'queen-metrics'),
             );
         });
@@ -604,6 +616,29 @@ class QueenServiceProvider extends ServiceProvider
         // Under a supervisor: a worker that cannot consume leaves, or says so.
         WorkerPopGuard::listenFromEnvironment($this->app);
         $this->registerJobMetrics();
+        $this->registerJobProgress();
+    }
+
+    private function registerJobProgress(): void
+    {
+        $this->app['events']->listen([
+            JobProcessing::class, JobProcessed::class, JobFailed::class, JobTimedOut::class,
+        ], function ($event): void {
+            $job = $event->job;
+            if (!$job instanceof QueenJob || !isset($job->payload()['_queen']['progress_generation'])) {
+                return;
+            }
+            if (($event instanceof JobProcessed || $event instanceof JobTimedOut) && ($job->hasFailed() || $job->isReleased())) {
+                return;
+            }
+            $status = match (true) {
+                $event instanceof JobFailed => 'failed',
+                $event instanceof JobTimedOut => 'retrying',
+                $event instanceof JobProcessed => 'completed',
+                default => 'running',
+            };
+            $this->app->make(JobProgress::class)->record($job, $status);
+        });
     }
 
     /**

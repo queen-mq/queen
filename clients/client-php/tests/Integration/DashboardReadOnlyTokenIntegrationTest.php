@@ -3,6 +3,11 @@
 namespace Queen\Tests\Integration;
 
 use Illuminate\Contracts\Queue\Job;
+use Illuminate\Contracts\Queue\ShouldQueue;
+use Illuminate\Foundation\Queue\Queueable;
+use Illuminate\Queue\WorkerOptions;
+use Queen\Laravel\Concerns\TracksJobProgress;
+use Queen\Laravel\Monitoring\JobProgress;
 use Orchestra\Testbench\TestCase;
 use Queen\Exceptions\HttpException;
 use Queen\Laravel\Monitoring\JobMetricsRecorder;
@@ -106,6 +111,64 @@ final class DashboardReadOnlyTokenIntegrationTest extends TestCase
             ->assertDontSee('could not be read from the broker');
     }
 
+    public function testProgressFollowsTheJobAcrossDeliveriesAndRejectsALateWorker(): void
+    {
+        $queueName = 'php-progress-test';
+        $driver = $this->app['queue']->connection('queen');
+        $queen = $driver->getQueen();
+        $progress = $this->app->make(JobProgress::class);
+        $queen->queue($queueName)->create()->execute();
+        $uuid = null;
+        try {
+            $uuid = $driver->push(new ProgressProbe(), queue: $queueName);
+            $url = '/queen/jobs?uuid=' . $uuid;
+            $this->get($url)->assertOk()->assertSee('Queued');
+            $first = $driver->pop($queueName);
+            $options = new WorkerOptions(maxTries: 2);
+            $this->app['queue.worker']->process('queen', $first, $options);
+            $this->assertSame('retrying', $progress->find($uuid)['status']);
+            $this->get($url)->assertOk()->assertSee('3,200 processed')->assertDontSee('<progress ', false);
+
+            $this->app->forgetInstance(JobProgress::class);
+            $second = $driver->pop($queueName);
+            $this->assertSame($uuid, $second->getJobId());
+            $this->assertSame(2, $second->attempts());
+            $this->app['queue.worker']->process('queen', $second, $options);
+            // A worker still holding its old delivery reports after the newer one finished.
+            $progress->record($first, 'failed');
+            $this->assertSame('completed', $progress->find($uuid)['status']);
+            $this->get($url)->assertOk()->assertSee('Completed')->assertSee('8,000 processed')->assertSee('100%');
+        } finally {
+            if ($uuid !== null) {
+                $queen->kv()->delete(self::NS, 'progress/v1/' . $uuid);
+            }
+            $this->client('admin')->queue($queueName)->delete(true)->execute();
+        }
+    }
+
+    public function testManualRetryReopensTheSameUuidAfterTerminalFailure(): void
+    {
+        $name = 'php-progress-retry';
+        $driver = $this->app['queue']->connection('queen');
+        $queen = $driver->getQueen();
+        $progress = $this->app->make(JobProgress::class);
+        $uuid = $driver->push(new ProgressProbe(), queue: $name);
+        try {
+            $arguments = ['connection' => 'queen', '--queue' => $name, '--once' => true, '--tries' => 1, '--sleep' => 0];
+            $this->artisan('queue:work', $arguments)->assertSuccessful();
+            $this->artisan('queue:work', $arguments)->assertSuccessful();
+            $this->assertSame('failed', $progress->find($uuid)['status']);
+            $this->artisan('queue:retry', ['id' => [$uuid]])->assertSuccessful();
+            $this->assertSame('queued', $progress->find($uuid)['status']);
+            $this->artisan('queue:work', $arguments)->assertSuccessful();
+            $record = $progress->find($uuid);
+            $this->assertSame([1, 'retrying', 3200], [$record['attempt'], $record['status'], $record['processed']]);
+        } finally {
+            $queen->kv()->delete(self::NS, 'progress/v1/' . $uuid);
+            $this->client('admin')->queue($name)->delete(true)->execute();
+        }
+    }
+
     private function client(string $role): Queen
     {
         return new Queen([
@@ -136,5 +199,23 @@ final class DashboardReadOnlyTokenIntegrationTest extends TestCase
                 $queen->kv()->delete(self::NS, $row['key']);
             }
         } while (($page['truncated'] ?? false) === true && ($page['rows'] ?? []) !== []);
+    }
+}
+
+final class ProgressProbe implements ShouldQueue
+{
+    use Queueable, TracksJobProgress;
+
+    public function handle(): void
+    {
+        if ($this->attempts() === 1) {
+            $this->reportProgress(1, phase: 'Importing');
+            $this->reportProgress(3200, phase: 'Importing');
+            $this->release();
+            return;
+        }
+
+        $this->reportProgress(8000, 8000, 'Finishing');
+        $this->reportProgress(12, 8000, 'Late checkpoint');
     }
 }

@@ -354,6 +354,46 @@ again at the next run. Listen to the event to send the alert anywhere else, such
 | `notifications.mail` (`QUEEN_NOTIFY_MAIL`) | none | the addresses to mail an alert to |
 | `notifications.throttle_minutes` | `5` | the throttle window of one queue and group, in minutes |
 
+## Track one job
+
+Add the `TracksJobProgress` trait to a queued job that uses Laravel's `Queueable` trait.
+Queen records its status and attempt automatically. Call `reportProgress` after each committed
+chunk to show a phase and an absolute count. Omit `total` when the size is unknown.
+
+```php
+use Illuminate\Contracts\Queue\ShouldQueue;
+use Illuminate\Foundation\Queue\Queueable;
+use Queen\Laravel\Concerns\TracksJobProgress;
+
+final class ImportContacts implements ShouldQueue
+{
+    use Queueable, TracksJobProgress;
+
+    public function handle(ContactImporter $importer): void
+    {
+        foreach ($importer->chunks() as $chunk) {
+            $importer->import($chunk);
+            $this->reportProgress($importer->committedRows(), phase: 'Importing contacts');
+        }
+    }
+}
+```
+
+For an immediate dispatch, `Queue::connection('queen')->push($job)` returns the Laravel job UUID.
+A separate backend can [read the same UUID with any Queen SDK](/writing-applications/clients/#report-and-read-job-progress).
+Enter that UUID in **Jobs**. You can also open a tracked job from **Tags**.
+The detail refreshes with the dashboard and shows the last observation. A crash can leave it
+showing **Running** until the next delivery. Automatic retries and manual `queue:retry` keep
+the UUID. Each new attempt starts with an empty count until the job reports its own checkpoint.
+Resuming work from that checkpoint is the application's responsibility.
+
+Tracking uses one expiring KV key per tracked job in `queen.job_metrics.namespace` on
+`queen.job_metrics.connection`. A record expires 24 hours after its last write. Worker
+checkpoints are published at most once a second and the latest count is included in the
+attempt's final update. A late, smaller count keeps the last committed checkpoint.
+Bulk dispatch groups its initial progress writes and skips further tracking writes for that bulk call after a KV error. A broker outage can leave gaps. Use the application's own storage
+for a permanent history.
+
 ## Queue sizes
 
 On a QueenMQ connection, Laravel's size methods read the consumer group's depth from the broker

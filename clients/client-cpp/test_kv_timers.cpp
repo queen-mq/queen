@@ -1045,6 +1045,46 @@ int main() {
     run_test("until -> ttlSeconds rounds UP", test_ttl_seconds_rounds_up);
     run_test("kv_int64 refuses what it cannot represent", test_kv_int64_refuses_what_it_cannot_represent);
 
+    run_test("job progress refuses a stale attempt", [] {
+        CaptureServer server([](const httplib::Request&, httplib::Response& res) {
+            res.set_content(R"({"results":[{"applied":false,"version":9,"value":{"generation":0,"attempt":2,"status":"running"}}]})",
+                            "application/json");
+        });
+        QueenClient client({server.url()}, fast_config());
+        const bool applied = client.report_progress("019ce0fd-1fe2-72b5-a622-dcc94628e0d2",
+            {{"queue", "imports"}, {"status", "failed"}, {"attempt", 1}});
+        check(!applied, "the old worker must not replace attempt 2");
+    });
+    run_test("phase-only and stale terminal updates preserve committed counts", [] {
+        json stored;
+        int version = 0;
+        CaptureServer server([&](const httplib::Request& req, httplib::Response& res) {
+            const auto body = json::parse(req.body);
+            const auto& op = body.at("operations").at(0);
+            const bool applied = op.at("expect") == version;
+            if (applied) {
+                stored = op.at("value");
+                ++version;
+            }
+            res.set_content(json{{"results", json::array({{{"applied", applied}, {"version", version}, {"value", stored}}})}}.dump(), "application/json");
+        });
+        QueenClient client({server.url()}, fast_config());
+        const std::string id = "019CE0FD-1FE2-72B5-A622-DCC94628E0D2";
+        json run = {{"queue","imports"},{"attempt",1},{"status","running"}};
+        auto write = [&](json fields) {
+            auto update = run;
+            update.update(fields);
+            return client.report_progress(id, update);
+        };
+        check(write({{"processed",80},{"total",100}}), "initial checkpoint");
+        check(write({{"phase","saving"}}), "phase");
+        check(!write({{"processed",12}}), "reject backwards");
+        check(write({{"status","completed"},{"processed",12}}), "terminal");
+        const auto op = json::parse(server.last().body).at("operations").at(0);
+        const auto value = op.at("value");
+        check(op.at("key") == "progress/v1/019ce0fd-1fe2-72b5-a622-dcc94628e0d2", "canonical key");
+        check(value.at("processed") == 80 && value.at("total") == 100 && value.at("phase") == "saving", "last committed checkpoint");
+    });
     run_test("kv get body", test_kv_get_body);
     run_test("kv put carries exactly one expiry", test_kv_put_carries_exactly_one_expiry);
     run_test("kv put with expect and required", test_kv_put_with_expect_and_required);

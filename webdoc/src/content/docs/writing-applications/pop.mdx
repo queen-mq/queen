@@ -205,6 +205,8 @@ By default the broker decides how many messages each pop gets (`batch`, from 100
 
 ## Leases and long work
 
+In Go, the popped message exposes the broker’s one-based delivery number as `DeliveryAttempt`. Pass it to [job progress reporting](/writing-applications/clients/#report-and-read-job-progress) so that an earlier delivery cannot overwrite a later one.
+
 A pop leases its messages to the worker for the queue's `leaseTime`. Work that can take longer renews the lease while it runs: `.renewLease(true, 10000)` renews every 10 seconds, and `queen.renew(message)` renews once. In PHP, the renewal happens between messages, so a single long handler calls the renew callback it is given. A lease that has already expired cannot be renewed: its messages go to the next worker, marked as one delivery attempt more.
 
 <Why>the lease is what protects order and stops two workers from doing the same work. A short lease gets a crashed worker's messages moving again quickly; renewing lets a slow but healthy worker keep them.</Why>

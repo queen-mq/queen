@@ -71,6 +71,7 @@ final class TagMonitor
             $now = $this->now();
             $entry = [
                 'job_id' => (string) $job->getJobId(),
+                'tracked' => isset($job->payload()['_queen']['progress_generation']),
                 'class' => substr((string) $job->resolveName(), 0, 255),
                 'queue' => (string) $job->getQueue(),
                 'status' => $status,
@@ -136,6 +137,7 @@ final class TagMonitor
             $value = is_array($row) ? ($row['value'] ?? null) : null;
             if (is_array($value) && ($value['tag'] ?? null) === $tag) {
                 $jobs[] = [
+                    'tracked' => ($value['tracked'] ?? false) === true,
                     'job_id' => is_string($value['job_id'] ?? null) ? substr($value['job_id'], 0, 128) : null,
                     'class' => is_string($value['class'] ?? null) ? substr($value['class'], 0, 255) : 'Unknown',
                     'queue' => is_string($value['queue'] ?? null) ? substr($value['queue'], 0, 255) : null,

@@ -9,15 +9,16 @@ import (
 
 // Message represents a message from Queen MQ.
 type Message struct {
-	TransactionID string                 `json:"transactionId"`
-	PartitionID   string                 `json:"partitionId"`
-	LeaseID       string                 `json:"leaseId,omitempty"`
-	Queue         string                 `json:"queue"`
-	Partition     string                 `json:"partition"`
-	Data          map[string]interface{} `json:"data"`
-	CreatedAt     string                 `json:"createdAt"`
-	ErrorMessage  string                 `json:"errorMessage,omitempty"`
-	RetryCount    int                    `json:"retryCount"`
+	TransactionID   string                 `json:"transactionId"`
+	PartitionID     string                 `json:"partitionId"`
+	LeaseID         string                 `json:"leaseId,omitempty"`
+	Queue           string                 `json:"queue"`
+	Partition       string                 `json:"partition"`
+	Data            map[string]interface{} `json:"data"`
+	CreatedAt       string                 `json:"createdAt"`
+	ErrorMessage    string                 `json:"errorMessage,omitempty"`
+	DeliveryAttempt uint32                 `json:"deliveryAttempt,omitempty"` // One-based on a broker delivery.
+	RetryCount      int                    `json:"retryCount"`
 
 	// ProducerSub is the authenticated producer identity stamped by the server
 	// from the JWT "sub" claim at push time. It is present only when JWT

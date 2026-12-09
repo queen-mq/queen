@@ -25,6 +25,23 @@ import type {
   RenewResult
 } from './types.js'
 
+export interface ProgressUpdate {
+  queue: string
+  class?: string
+  status: 'queued' | 'running' | 'retrying' | 'completed' | 'failed'
+  attempt: number
+  generation?: number
+  processed?: number | null
+  total?: number | null
+  phase?: string | null
+}
+
+export interface ProgressSnapshot extends ProgressUpdate {
+  class: string
+  generation: number
+  updated_at: string
+}
+
 export declare class Queen {
   /**
    * @param config - one broker URL, a list of URLs (load balanced), or the
@@ -58,6 +75,8 @@ export declare class Queen {
    * `.applied`. An expiry is MANDATORY on every write.
    */
   get kv(): Kv
+  getProgress(id: string, namespace?: string): Promise<ProgressSnapshot | null>
+  reportProgress(id: string, update: ProgressUpdate, namespace?: string): Promise<boolean>
 
   /**
    * A lock: one holder at a time, held as a lease, with a fencing token.

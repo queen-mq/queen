@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -455,3 +456,64 @@ func TestKVTransactionGate(t *testing.T) {
 // more, so there is nothing to skip for and nothing for the escape hatch to
 // catch. A kv or timer route that refuses now is a failure, and this file says
 // so by simply calling it.
+
+func TestJobProgressAcrossAttempts(t *testing.T) {
+	q := requireClient(t)
+	id := queen.GenerateUUID()
+	ctx := context.Background()
+	write := func(update queen.JobProgress, want bool) {
+		t.Helper()
+		if ok, err := q.ReportProgress(ctx, id, update); err != nil || ok != want {
+			t.Fatalf("update %+v: applied=%v err=%v", update, ok, err)
+		}
+	}
+	if row, err := q.GetProgress(ctx, id); err != nil || row != nil {
+		t.Fatalf("fresh job: %+v, %v", row, err)
+	}
+	n, total, stale := int64(80), int64(100), int64(12)
+	write(queen.JobProgress{Queue: "imports", Status: "running", Attempt: 2, Processed: &n, Total: &total}, true)
+	write(queen.JobProgress{Queue: "imports", Status: "running", Attempt: 2, Phase: "saving"}, true)
+	write(queen.JobProgress{Queue: "imports", Status: "running", Attempt: 2, Processed: &stale}, false)
+	write(queen.JobProgress{Queue: "imports", Status: "running", Attempt: 2, Total: &stale}, false)
+	write(queen.JobProgress{Queue: "imports", Status: "failed", Attempt: 1}, false)
+	write(queen.JobProgress{Queue: "imports", Status: "completed", Attempt: 2, Processed: &stale}, true)
+	row, err := q.GetProgress(ctx, strings.ToUpper(id))
+	if err != nil || row == nil || row.Processed == nil || *row.Processed != n || row.Total == nil || *row.Total != total || row.Phase != "saving" || row.Status != "completed" {
+		t.Fatalf("completed job: %+v, %v", row, err)
+	}
+}
+
+func TestJobProgressUsesRealRedeliveryAttempt(t *testing.T) {
+	q := requireClient(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	name := generateQueueName("progress-redelivery")
+	if _, err := q.Queue(name).Config(queen.QueueConfig{LeaseTime: 1, RetryLimit: 5}).Create().Execute(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer q.Queue(name).Delete().Execute(context.Background())
+	id := queen.GenerateUUID()
+	if _, err := q.Queue(name).Push(map[string]any{"job": id}).Execute(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for attempt, status := range []string{"retrying", "completed"} {
+		var msgs []*queen.Message
+		for len(msgs) == 0 {
+			var err error
+			msgs, err = q.Queue(name).Wait(false).Pop(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(msgs) == 0 {
+				time.Sleep(50 * time.Millisecond)
+			}
+		}
+		m := msgs[0]
+		if m.DeliveryAttempt != uint32(attempt+1) || m.Data["job"] != id {
+			t.Fatalf("unexpected delivery: %+v", m)
+		}
+		if applied, err := q.ReportProgress(ctx, id, queen.JobProgress{Queue: name, Attempt: int64(m.DeliveryAttempt), Status: status}); err != nil || !applied {
+			t.Fatalf("progress on delivery %d: %v, %v", m.DeliveryAttempt, applied, err)
+		}
+	}
+}
