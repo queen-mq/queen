@@ -512,8 +512,10 @@ class QueenQueue extends BaseQueue implements QueueContract
         }
 
         $queue = $this->getQueue($queue);
+        $trackQueued = $this->container?->bound(JobProgress::class) ?? false;
         foreach (array_chunk($jobs, $this->bulkBatch) as $jobChunk) {
             $chunk = [];
+            $trackedPayloads = [];
             foreach ($jobChunk as $job) {
                 $payload = $this->createPayload($job, $queue, $data);
                 $decoded = $this->decodePayload($payload);
@@ -525,6 +527,9 @@ class QueenQueue extends BaseQueue implements QueueContract
                 );
                 $jobId = (string) ($decoded['uuid'] ?? Uuid::v7());
 
+                if ($trackQueued && isset($decoded['_queen']['progress_generation'])) {
+                    $trackedPayloads[] = $decoded;
+                }
                 $chunk[] = [
                     'job' => $job,
                     'payload' => $payload,
@@ -547,8 +552,10 @@ class QueenQueue extends BaseQueue implements QueueContract
 
             $this->assertBulkPushAccepted($result, count($chunk));
 
+            if ($trackedPayloads !== []) {
+                $trackQueued = $this->container->make(JobProgress::class)->queuedBatch($trackedPayloads, $queue);
+            }
             foreach ($chunk as $entry) {
-                $this->recordQueuedProgress($entry['item']['data'], $queue);
                 $this->raiseJobQueuedEvent(
                     $queue,
                     $entry['job_id'],
@@ -1612,7 +1619,7 @@ class QueenQueue extends BaseQueue implements QueueContract
 
     private function recordQueuedProgress(array $payload, string $queue): void
     {
-        if (isset($payload['_queen']['progress_generation']) && $this->container->bound(JobProgress::class)) {
+        if (isset($payload['_queen']['progress_generation']) && $this->container?->bound(JobProgress::class)) {
             $this->container->make(JobProgress::class)->queued($payload, $queue);
         }
     }

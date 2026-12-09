@@ -6,7 +6,7 @@ from uuid import UUID
 def key(job_id):
     if not isinstance(job_id, str) or str(UUID(job_id)) != job_id.lower():
         raise ValueError("Job progress requires a UUID")
-    return "progress/v1/" + job_id
+    return "progress/v1/" + job_id.lower()
 
 
 def count(n):
@@ -39,7 +39,8 @@ async def report_progress(kv, job_id, update, namespace):
                 "class": name, "processed": processed, "total": total, "phase": phase,
                 "updated_at": datetime.now(timezone.utc).isoformat()}
     expect = 0
-    for _ in range(4):
+    closing = status not in ("queued", "running")
+    for _ in range(16 if closing else 4):
         row = await kv.put(namespace, job_key, snapshot, ttl_seconds=86400, expect=expect)
         if row["applied"]:
             return True
@@ -50,9 +51,13 @@ async def report_progress(kv, job_id, update, namespace):
         if (generation, attempt) < previous or ((generation, attempt) == previous and old["status"] != "running"):
             return False
         if (generation, attempt) == previous:
-            if processed is not None and old.get("processed") is not None and processed < old["processed"]:
-                return False
-            if processed is None and total is None and phase is None:
+            snapshot["processed"] = processed if processed is not None else old.get("processed")
+            snapshot["total"] = total if total is not None else old.get("total")
+            snapshot["phase"] = phase or old.get("phase")
+            if ((processed is not None and old.get("processed") is not None and processed < old["processed"])
+                    or (snapshot["total"] is not None and (snapshot["processed"] or 0) > snapshot["total"])):
+                if not closing:
+                    return False
                 snapshot.update({field: old.get(field) for field in ("processed", "total", "phase")})
         expect = row["version"]
     raise RuntimeError("Concurrent job progress updates")

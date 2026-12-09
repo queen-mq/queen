@@ -390,7 +390,8 @@ Resuming work from that checkpoint is the application's responsibility.
 Tracking uses one expiring KV key per tracked job in `queen.job_metrics.namespace` on
 `queen.job_metrics.connection`. A record expires 24 hours after its last write. Worker
 checkpoints are published at most once a second and the latest count is included in the
-attempt's final update. A broker outage can leave gaps. Use the application's own storage
+attempt's final update. A late, smaller count keeps the last committed checkpoint.
+Bulk dispatch groups its initial progress writes and skips further tracking writes for that bulk call after a KV error. A broker outage can leave gaps. Use the application's own storage
 for a permanent history.
 
 ## Queue sizes

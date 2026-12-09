@@ -828,16 +828,29 @@ async fn job_progress_rejects_the_old_attempt_and_keeps_the_checkpoint() {
     let id = "019ce0fd-1fe2-72b5-a622-dcc94628e0d2";
     assert!(q.get_progress(id, Some(&ns)).await.unwrap().is_none());
     let mut update = JobProgress::new("imports", Running, 2);
-    update.processed = Some(3);
+    update.processed = Some(80);
+    update.total = Some(100);
     assert!(q.report_progress(id, update, Some(&ns)).await.unwrap());
+    let mut phase = JobProgress::new("imports", Running, 2);
+    phase.phase = Some("saving".into());
+    assert!(q.report_progress(id, phase, Some(&ns)).await.unwrap());
+    let mut late = JobProgress::new("imports", Running, 2);
+    late.processed = Some(12);
+    assert!(!q.report_progress(id, late, Some(&ns)).await.unwrap());
     assert!(!q
         .report_progress(id, JobProgress::new("imports", Failed, 1), Some(&ns))
         .await
         .unwrap());
-    assert!(q
-        .report_progress(id, JobProgress::new("imports", Completed, 2), Some(&ns))
+    let mut terminal = JobProgress::new("imports", Completed, 2);
+    terminal.processed = Some(12);
+    assert!(q.report_progress(id, terminal, Some(&ns)).await.unwrap());
+    let row = q
+        .get_progress(&id.to_uppercase(), Some(&ns))
         .await
-        .unwrap());
-    let row = q.get_progress(id, Some(&ns)).await.unwrap().unwrap();
-    assert_eq!((row.status, row.processed), (Completed, Some(3)));
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (row.status, row.processed, row.total, row.phase.as_deref()),
+        (Completed, Some(80), Some(100), Some("saving"))
+    );
 }

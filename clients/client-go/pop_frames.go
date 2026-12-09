@@ -238,15 +238,16 @@ func messagesOfFrames(f *PopFrames) []*Message {
 			pid, pidText = m.PartitionID, strconv.FormatUint(m.PartitionID, 10)
 		}
 		msg := &Message{
-			TransactionID: m.TransactionID,
-			PartitionID:   pidText,
-			LeaseID:       f.LeaseID,
-			Partition:     m.Partition,
-			CreatedAt:     time.UnixMicro(m.CreatedAtMicros).UTC().Format("2006-01-02T15:04:05.000Z"),
-			ProducerSub:   m.ProducerSub,
-			Headers:       m.Headers,
-			Offset:        int64(m.Offset),
-			ConsumerGroup: f.ConsumerGroup,
+			DeliveryAttempt: m.DeliveryAttempt,
+			TransactionID:   m.TransactionID,
+			PartitionID:     pidText,
+			LeaseID:         f.LeaseID,
+			Partition:       m.Partition,
+			CreatedAt:       time.UnixMicro(m.CreatedAtMicros).UTC().Format("2006-01-02T15:04:05.000Z"),
+			ProducerSub:     m.ProducerSub,
+			Headers:         m.Headers,
+			Offset:          int64(m.Offset),
+			ConsumerGroup:   f.ConsumerGroup,
 		}
 		// As the JSON answer: a payload that is not an object leaves Data nil.
 		var data map[string]interface{}

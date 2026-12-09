@@ -6,6 +6,7 @@ use Closure;
 use Illuminate\Support\Str;
 use Queen\JobProgress as SharedProgress;
 use Queen\Laravel\Queue\QueenJob;
+use Queen\Support\KvOp;
 use WeakMap;
 
 final class JobProgress
@@ -47,15 +48,44 @@ final class JobProgress
         $this->write($payload, $queue, 0, 'queued', []);
     }
 
+    /** New dispatches start at generation zero. A worker may already have claimed the job. */
+    public function queuedBatch(array $payloads, string $queue): bool
+    {
+        $at = gmdate('Y-m-d\TH:i:s\Z');
+        try {
+            $kv = ($this->writer)();
+            // The broker accepts at most 256 operations in one HTTP batch.
+            foreach (array_chunk($payloads, 256) as $chunk) {
+                $ops = [];
+                foreach ($chunk as $payload) {
+                    $ops[] = KvOp::putIfAbsent($this->namespace, SharedProgress::key($payload['uuid']), [
+                        'generation' => 0, 'attempt' => 0, 'status' => 'queued',
+                        'queue' => $queue, 'class' => $payload['displayName'] ?? 'Unknown', 'updated_at' => $at,
+                    ], ['ttlSeconds' => 86400]);
+                }
+                $kv->batch($ops);
+            }
+            return true;
+        } catch (\Throwable) {
+            return false;
+        }
+    }
+
     public function report(QueenJob $job, int $processed, ?int $total, ?string $phase): void
     {
         if ($processed < 0 || ($total !== null && $total < $processed)) {
             throw new \InvalidArgumentException('Processed must be nonnegative and within the supplied total.');
         }
 
+        $previous = $this->checkpoints[$job]['value'] ?? [];
+        $total ??= $previous['total'] ?? null;
+        if ($processed < ($previous['processed'] ?? 0) || ($total !== null && $processed > $total)) {
+            return;
+        }
         $now = hrtime(true);
         $last = $this->checkpoints[$job]['published'] ?? null;
-        $checkpoint = ['processed' => $processed, 'total' => $total, 'phase' => mb_strcut($phase ?? '', 0, 255)];
+        $phase = ($phase === null || $phase === '') ? ($previous['phase'] ?? null) : mb_strcut($phase, 0, 255, 'UTF-8');
+        $checkpoint = compact('processed', 'total', 'phase');
         $publish = $last === null || $now - $last >= 1_000_000_000;
         $this->checkpoints[$job] = ['published' => $publish ? $now : $last, 'value' => $checkpoint];
         if ($publish) {

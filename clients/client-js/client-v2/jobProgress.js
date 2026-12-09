@@ -5,7 +5,7 @@ function key(id) {
   if (typeof id !== 'string' || id.length !== 36 || !/^[\da-f]{8}(-[\da-f]{4}){3}-[\da-f]{12}$/i.test(id)) {
     throw new TypeError('Job progress requires a UUID')
   }
-  return 'progress/v1/' + id
+  return 'progress/v1/' + id.toLowerCase()
 }
 
 export async function getProgress(http, id, namespace) {
@@ -27,7 +27,8 @@ export async function reportProgress(kv, id, update, namespace) {
   }
   const snapshot = { generation, attempt, status, queue, class: name, processed, total, phase, updated_at: new Date().toISOString() }
   let expect = 0
-  for (let i = 0; i < 4; i++) {
+  const closing = status !== 'running' && status !== 'queued'
+  for (let i = 0; i < (closing ? 16 : 4); i++) {
     const row = await kv.put(namespace, k, snapshot, { expect, ttlSeconds: 86400 })
     if (row.applied === true) return true
     const old = row.value
@@ -37,8 +38,12 @@ export async function reportProgress(kv, id, update, namespace) {
     if (generation < old.generation || (generation === old.generation && attempt < old.attempt)) return false
     if (generation === old.generation && attempt === old.attempt) {
       if (old.status !== 'running') return false
-      if (processed != null && old.processed != null && processed < old.processed) return false
-      if (processed == null && total == null && phase == null) {
+      snapshot.processed = processed ?? old.processed
+      snapshot.total = total ?? old.total
+      snapshot.phase = phase || old.phase
+      if ((processed != null && old.processed != null && processed < old.processed) ||
+          (snapshot.processed != null && snapshot.total != null && snapshot.processed > snapshot.total)) {
+        if (!closing) return false
         Object.assign(snapshot, { processed: old.processed, total: old.total, phase: old.phase })
       }
     }

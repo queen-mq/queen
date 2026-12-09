@@ -47,7 +47,7 @@ fn key(id: &str) -> Result<String> {
     if !crate::uuid::is_valid_uuid(id) {
         return Err(Error::Invalid("job progress requires a UUID".into()));
     }
-    Ok(format!("progress/v1/{id}"))
+    Ok(format!("progress/v1/{}", id.to_ascii_lowercase()))
 }
 
 impl Queen {
@@ -92,7 +92,12 @@ impl Queen {
         let mut snapshot =
             serde_json::to_value(&update).map_err(|e| Error::Invalid(e.to_string()))?;
         let mut expect = 0;
-        for _ in 0..4 {
+        let closing = !matches!(
+            update.status,
+            ProgressStatus::Running | ProgressStatus::Queued
+        );
+        let tries = if closing { 16 } else { 4 };
+        for _ in 0..tries {
             let row = self
                 .kv()
                 .put(ns, &key, snapshot.clone(), Expiry::seconds(86400))
@@ -110,13 +115,27 @@ impl Queen {
                 return Ok(false);
             }
             if next == current {
-                if matches!((update.processed, old.processed), (Some(n), Some(p)) if n < p) {
-                    return Ok(false);
-                }
-                if update.processed.is_none() && update.total.is_none() && update.phase.is_none() {
+                let processed = update.processed.or(old.processed);
+                let total = update.total.or(old.total);
+                let backwards =
+                    matches!((update.processed, old.processed), (Some(n), Some(p)) if n < p);
+                if backwards || matches!((processed, total), (Some(n), Some(t)) if n > t) {
+                    if !closing {
+                        return Ok(false);
+                    }
                     snapshot["processed"] = old.processed.into();
                     snapshot["total"] = old.total.into();
                     snapshot["phase"] = old.phase.into();
+                } else {
+                    snapshot["processed"] = processed.into();
+                    snapshot["total"] = total.into();
+                    snapshot["phase"] = update
+                        .phase
+                        .as_ref()
+                        .filter(|label| !label.is_empty())
+                        .or(old.phase.as_ref())
+                        .cloned()
+                        .into();
                 }
             }
             expect = row

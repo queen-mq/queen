@@ -216,5 +216,6 @@ final class ProgressProbe implements ShouldQueue
         }
 
         $this->reportProgress(8000, 8000, 'Finishing');
+        $this->reportProgress(12, 8000, 'Late checkpoint');
     }
 }

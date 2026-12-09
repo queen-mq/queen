@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 )
 
@@ -31,7 +32,7 @@ func progressKey(id string, namespace []string) (string, string, error) {
 	if len(namespace) == 1 {
 		ns = namespace[0]
 	}
-	return ns, "progress/v1/" + id, nil
+	return ns, "progress/v1/" + strings.ToLower(id), nil
 }
 
 // GetProgress returns nil for an absent or expired UUID. A read-only credential suffices.
@@ -71,10 +72,15 @@ func (q *Queen) ReportProgress(ctx context.Context, id string, update JobProgres
 		update.Class = update.Queue
 	}
 	update.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
-	statusOnly := update.Processed == nil && update.Total == nil && update.Phase == ""
+	snapshot := update
+	closing := update.Status != "running" && update.Status != "queued"
+	tries := 4
+	if closing {
+		tries = 16
+	}
 	var expect int64
-	for i := 0; i < 4; i++ {
-		row, err := q.KV().Put(ctx, ns, key, update, TTLSeconds(86400), KVWriteOptions{Expect: &expect})
+	for i := 0; i < tries; i++ {
+		row, err := q.KV().Put(ctx, ns, key, snapshot, TTLSeconds(86400), KVWriteOptions{Expect: &expect})
 		if err != nil || row.Applied {
 			return row.Applied, err
 		}
@@ -86,11 +92,22 @@ func (q *Queen) ReportProgress(ctx context.Context, id string, update JobProgres
 			return false, nil
 		}
 		if update.Generation == old.Generation && update.Attempt == old.Attempt {
-			if !statusOnly && update.Processed != nil && old.Processed != nil && *update.Processed < *old.Processed {
-				return false, nil
+			snapshot = update
+			if snapshot.Processed == nil {
+				snapshot.Processed = old.Processed
 			}
-			if statusOnly {
-				update.Processed, update.Total, update.Phase = old.Processed, old.Total, old.Phase
+			if snapshot.Total == nil {
+				snapshot.Total = old.Total
+			}
+			if snapshot.Phase == "" {
+				snapshot.Phase = old.Phase
+			}
+			backwards := update.Processed != nil && old.Processed != nil && *update.Processed < *old.Processed
+			if backwards || (snapshot.Total != nil && snapshot.Processed != nil && *snapshot.Processed > *snapshot.Total) {
+				if !closing {
+					return false, nil
+				}
+				snapshot.Processed, snapshot.Total, snapshot.Phase = old.Processed, old.Total, old.Phase
 			}
 		}
 		expect = row.Version

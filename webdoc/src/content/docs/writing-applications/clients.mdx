@@ -183,7 +183,7 @@ These pages name options and methods as the JavaScript client spells them. The o
 ## Report and read job progress
 
 A worker can publish a checkpoint and a separate application server can read it by UUID.
-Use the same broker, tenant and KV namespace in both processes. The SDKs default to
+UUID lookup is case-insensitive. Use the same broker, tenant and KV namespace in both processes. The SDKs default to
 `queen-metrics` and share the [Laravel job tracking format](/integrations/laravel/monitoring/#track-one-job).
 
 For example, put an application-generated UUID in the message as `job_id` and return it to the caller.
@@ -205,10 +205,13 @@ async def handle(message):
     await worker.report_progress(job_id, {**update, "status": "completed"})
 ```
 
-`processed` is the absolute count. Omit `total` when it is unknown. A status-only update
-preserves the last checkpoint of the same attempt. On redelivery, the new attempt starts
+`processed` is the absolute count. Omit `total` when it is unknown. Each update preserves the checkpoint fields it omits within the same attempt. An empty phase keeps the previous label.
+In Go, pass the popped message’s `DeliveryAttempt` as the attempt number.
+A phase-only update therefore keeps both counters. On redelivery, the new attempt starts
 with its own count. A late worker gets `false` if it tries to overwrite the newer attempt,
-a closed attempt, or a larger reported count within the same attempt.
+a closed attempt, or a larger reported count with another running checkpoint. A closing
+update preserves the latest valid checkpoint if its supplied count has fallen behind.
+Replaying an already committed close returns `false`; read the snapshot if its reply was lost.
 
 A Node server can read that Python job with a read-only broker credential and return the
 snapshot as JSON to its own UI:

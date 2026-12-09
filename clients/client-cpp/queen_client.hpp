@@ -8315,10 +8315,17 @@ public:
         return KvBuilder(http_client_, ns);
     }
 
+    private:
+    static std::string progress_key(std::string id) {
+        if (!util::is_valid_uuid(id)) throw std::invalid_argument("job progress requires a UUID");
+        for (char& ch : id) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        return "progress/v1/" + id;
+    }
+
+public:
     /** Fetch an exact job progress record with a read-only token. A miss returns JSON null. */
     json get_progress(const std::string& id, const std::string& ns = "queen-metrics") {
-        if (!util::is_valid_uuid(id)) throw std::invalid_argument("job progress requires a UUID");
-        const auto key = "progress/v1/" + id;
+        const auto key = progress_key(id);
         const auto page = http_client_->post("/api/v1/resources/kv/list",
                                               {{"namespace", ns}, {"prefix", key}, {"limit", 1}});
         const auto& rows = page.at("rows");
@@ -8328,7 +8335,7 @@ public:
 
     /** Publish an absolute snapshot. False means a newer delivery or an outcome won. */
     bool report_progress(const std::string& id, const json& update, const std::string& ns = "queen-metrics") {
-        if (!util::is_valid_uuid(id)) throw std::invalid_argument("job progress requires a UUID");
+        const auto key = progress_key(id);
         auto count = [](const json& n) {
             return n.is_number_integer() && n >= 0 && n <= 9007199254740991LL;
         };
@@ -8351,9 +8358,9 @@ public:
         json snapshot = {{"class", name}, {"queue", queue}, {"status", status}, {"attempt", attempt},
                                {"generation", generation}, {"phase", phase}, {"processed", processed}, {"total", total},
                                {"updated_at", wire::iso_from_micros(std::chrono::duration_cast<std::chrono::microseconds>(now).count())}};
-        const auto key = "progress/v1/" + id;
+        const bool closing = status != "running" && status != "queued";
         long long expect = 0;
-        for (int tries = 0; tries < 4; ++tries) {
+        for (int tries = 0; tries < (closing ? 16 : 4); ++tries) {
             const auto row = kv(ns).put(key, snapshot, KvTtl::seconds(86400), KvWriteOptions{expect});
             if (row.at("applied") == true) return true;
             const auto& old = row.at("value");
@@ -8364,8 +8371,12 @@ public:
             }
             if (generation == old.at("generation") && attempt == old.at("attempt")) {
                 const auto previous = old.value("processed", json(nullptr));
-                if (!processed.is_null() && !previous.is_null() && processed < previous) return false;
-                if (processed.is_null() && total.is_null() && phase.is_null()) {
+                snapshot["processed"] = processed.is_null() ? previous : processed;
+                snapshot["total"] = total.is_null() ? old.value("total", json(nullptr)) : total;
+                snapshot["phase"] = (phase.is_null() || phase == "") ? old.value("phase", json(nullptr)) : phase;
+                if ((!processed.is_null() && !previous.is_null() && processed < previous) ||
+                    (!snapshot["total"].is_null() && !snapshot["processed"].is_null() && snapshot["processed"] > snapshot["total"])) {
+                    if (!closing) return false;
                     for (const auto* field : {"processed", "total", "phase"}) {
                         snapshot[field] = old.value(field, json(nullptr));
                     }

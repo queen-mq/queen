@@ -281,11 +281,17 @@ export async function jobProgressAcrossAttempts(client) {
   const retried = await client.reportProgress(id, { ...first, attempt: 2, processed: 1 })
   const late = await client.reportProgress(id, { ...first, status: 'failed' })
   const backwards = await client.reportProgress(id, { ...first, attempt: 2, processed: 0 })
-  const ended = await client.reportProgress(id, { queue: 'imports', status: 'completed', attempt: 2 })
-  const row = await client.getProgress(id)
+  const run = { queue: 'imports', status: 'running', attempt: 2 }
+  const counted = await client.reportProgress(id, { ...run, processed: 80, total: 100 })
+  const phase = await client.reportProgress(id, { ...run, phase: 'saving' })
+  const stale = await client.reportProgress(id, { ...run, processed: 12 })
+  const badTotal = await client.reportProgress(id, { ...run, total: 12 })
+  const ended = await client.reportProgress(id, { ...run, status: 'completed', processed: 12 })
+  const row = await client.getProgress(id.toUpperCase())
   return {
     success: missing === null && started && retried && !late && !backwards && ended &&
-      row.status === 'completed' && row.attempt === 2 && row.processed === 1,
+      counted && phase && !stale && !badTotal && row.status === 'completed' && row.attempt === 2 &&
+      row.processed === 80 && row.total === 100 && row.phase === 'saving',
     message: 'A second delivery keeps its own checkpoint through completion'
   }
 }

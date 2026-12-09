@@ -10,7 +10,7 @@ final class JobProgress
         if (!preg_match('/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/iD', $id)) {
             throw new \InvalidArgumentException('Job progress requires a UUID.');
         }
-        return 'progress/v1/' . $id;
+        return 'progress/v1/' . strtolower($id);
     }
 
     public static function report(Kv $kv, string $id, array $update, string $namespace): bool
@@ -36,7 +36,8 @@ final class JobProgress
         $snapshot = compact('generation', 'attempt', 'status', 'queue', 'class', 'processed', 'total', 'phase');
         $snapshot['updated_at'] = gmdate('Y-m-d\TH:i:s\Z');
         $expect = 0;
-        for ($tries = 0; $tries < 4; ++$tries) {
+        $closing = !in_array($status, ['queued', 'running'], true);
+        for ($tries = 0; $tries < ($closing ? 16 : 4); ++$tries) {
             $row = $kv->put($namespace, $key, $snapshot, ['expect' => $expect, 'ttlSeconds' => 86400]);
             if (($row['applied'] ?? false) === true) {
                 return true;
@@ -50,10 +51,14 @@ final class JobProgress
                 return false;
             }
             if ($order === 0) {
-                if ($processed !== null && isset($old['processed']) && $processed < $old['processed']) {
-                    return false;
-                }
-                if ($processed === null && $total === null && $phase === null) {
+                $snapshot['processed'] = $processed ?? $old['processed'] ?? null;
+                $snapshot['total'] = $total ?? $old['total'] ?? null;
+                $snapshot['phase'] = ($phase === null || $phase === '') ? ($old['phase'] ?? null) : $phase;
+                $backwards = $processed !== null && isset($old['processed']) && $processed < $old['processed'];
+                if ($backwards || ($snapshot['total'] !== null && ($snapshot['processed'] ?? 0) > $snapshot['total'])) {
+                    if (!$closing) {
+                        return false;
+                    }
                     foreach (['processed', 'total', 'phase'] as $field) {
                         $snapshot[$field] = $old[$field] ?? null;
                     }
