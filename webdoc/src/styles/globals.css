@@ -31,49 +31,50 @@
  * picked item is one step lighter (dark) or darker (light).
  * ============================================================ */
 
-/* ---- Light: the console's Light + Tone (.qn.light, .qn.tone) ---- */
+/* ---- Light: neutral, as the console's (2026-12-10): the site's light steps, every
+ * grey R = G = B, the inks the console's light ones (#1c1c1c, #4a4a4a, #646464) ---- */
 :root {
 	color-scheme: light;
 
 	/* Surfaces (paired with foregrounds for contrast) */
-	--nb-background: #f6f5f3; /* the page */
-	--nb-foreground: #1b1a18;
+	--nb-background: #f5f5f5; /* the page */
+	--nb-foreground: #1c1c1c;
 
 	--nb-card: #ffffff; /* a filled area: code, tables, notes, figures */
 	--nb-card-foreground: var(--nb-foreground);
 
-	--nb-zone: #ecebe8; /* the sidebar */
+	--nb-zone: #ebebeb; /* the sidebar */
 	--nb-field: #ffffff; /* an input on the sidebar */
 
-	--nb-muted: #ecebe8; /* a control or a chip: inline code, keys, badges */
-	--nb-muted-foreground: #6b665f;
+	--nb-muted: #ebebeb; /* a control or a chip: inline code, keys, badges */
+	--nb-muted-foreground: #646464;
 
-	--nb-accent: #edebe8; /* hover */
+	--nb-accent: #ececec; /* hover */
 	--nb-accent-foreground: var(--nb-foreground);
-	--nb-selected: #e3e1dd; /* picked */
+	--nb-selected: #e1e1e1; /* picked */
 
 	/* Actions: ink on the page, the console's one primary button */
 	--nb-brand: #fcc620; /* the logo's yellow: the logo, the homepage hero, and "you are here" in the docs */
-	--nb-primary: #1b1a18;
-	--nb-primary-foreground: #f6f5f3;
-	--nb-primary-hover: #4b4741;
-	--nb-primary-text: #1b1a18;
+	--nb-primary: #1c1c1c;
+	--nb-primary-foreground: #f5f5f5;
+	--nb-primary-hover: #4a4a4a;
+	--nb-primary-text: #1c1c1c;
 
 	/* Lines */
 	--nb-border: transparent;
-	--nb-border-strong: #cfcac3; /* link underlines, figure outlines */
-	--nb-line: #e3e1dd;
-	--nb-ring: #1b1a18;
+	--nb-border-strong: #cbcbcb; /* link underlines, figure outlines */
+	--nb-line: #e1e1e1;
+	--nb-ring: #1c1c1c;
 
 	/* Status colors — paired (saturated for text/border + muted for bg).
 	   Info and success are greys: healthy is never a colour. */
-	--nb-info: #4b4741;
-	--nb-info-foreground: #4b4741;
-	--nb-info-muted: #ecebe8;
+	--nb-info: #4a4a4a;
+	--nb-info-foreground: #4a4a4a;
+	--nb-info-muted: #ebebeb;
 
-	--nb-success: #6b665f;
-	--nb-success-foreground: #6b665f;
-	--nb-success-muted: #ecebe8;
+	--nb-success: #646464;
+	--nb-success-foreground: #646464;
+	--nb-success-muted: #ebebeb;
 	/* The one green on the site: a passed check in a results table (Result). */
 	--nb-pass: #2f7d4e;
 

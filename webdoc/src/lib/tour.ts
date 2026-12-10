@@ -79,6 +79,8 @@ export interface PartPage {
   /** Beside the lines: what other brokers call these, or the part's numbers. */
   side?: { label: string; rows: { name: string; value: string }[]; numbers?: boolean };
   cards: PartCard[];
+  /** The one step that commits together, in code, under the rows (Commit's page). */
+  step?: boolean;
   /** The page's description, plain text. */
   description: string;
 }
@@ -323,6 +325,7 @@ function buildPage(part: TourPart): Omit<PartPage, "part" | "description"> {
         lines: [text(core("transaction").line), text(core("transaction").use), text(limit.body)],
         side: { label: "Called elsewhere", rows: elsewhere(["transaction"], ["Kafka", "Also called"]) },
         cards: coreCards("commit", ["transaction"], ["check"]),
+        step: true,
       };
     }
     case "patterns":

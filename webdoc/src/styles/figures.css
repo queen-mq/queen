@@ -7,11 +7,11 @@
  * chart about Queen draws Queen in the ink and everything else in grey. */
 
 :root {
-	--qf-s1: #1f1d1a;
-	--qf-s2: #8f8a83;
-	--qf-s3: #b0aaa2;
-	--qf-s4: #4f4b45;
-	--qf-s5: #cdc7bf;
+	--qf-s1: #1d1d1d;
+	--qf-s2: #8b8b8b;
+	--qf-s3: #ababab;
+	--qf-s4: #4b4b4b;
+	--qf-s5: #c8c8c8;
 	--qf-c1: #44689e;
 	--qf-c2: #2c7a6a;
 	--qf-c3: #6f4fa0;
@@ -21,11 +21,11 @@
 	--qf-danger: var(--nb-danger);
 }
 :root[data-mode="dark"] {
-	--qf-s1: #eeebe6;
-	--qf-s2: #8f8a83;
-	--qf-s3: #66625c;
-	--qf-s4: #bdb7af;
-	--qf-s5: #4a4743;
+	--qf-s1: #ebebeb;
+	--qf-s2: #8b8b8b;
+	--qf-s3: #626262;
+	--qf-s4: #b8b8b8;
+	--qf-s5: #474747;
 	--qf-c1: #7f9fd0;
 	--qf-c2: #6fb3a3;
 	--qf-c3: #b092d0;

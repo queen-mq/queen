@@ -10,6 +10,8 @@
 // the book and the site's light theme, and with the dark one for the site's
 // dark theme.
 //
+// Every grey is R = G = B, as in the console (warm until 2026-12-10).
+//
 // The dark palette sits on the site's dark page, the console's Soft (#202020,
 // every grey R = G = B; Night from 2026-11-26 to 2026-12-10): `paper` is that
 // page (labels mask the lines behind them with it), and boxes are one step
@@ -19,8 +21,8 @@ export const W = 1000;
 
 export const PALETTES = {
   light: {
-    ink: "#1b1916", muted: "#6e6862", faint: "#a39c94", line: "#c9c2b8", grid: "#e7e2db",
-    fill: "#f6f4f0", paper: "#ffffff",
+    ink: "#191919", muted: "#696969", faint: "#9d9d9d", line: "#c3c3c3", grid: "#e3e3e3",
+    fill: "#f4f4f4", paper: "#ffffff",
     accent: "#fcc620", accentInk: "#8a5f00", accentFill: "#fef4cf",
     ok: "#2f7d4e", okFill: "#e2f1e6", danger: "#b8431a", dangerFill: "#fbe6dc",
     info: "#2c5f8a", infoFill: "#e3eef7",
@@ -60,7 +62,7 @@ function toneOf(p, tone) {
   switch (tone) {
     case "strong": return { stroke: p.ink, fill: p.paper, text: p.ink, width: 2.2 };
     case "accent": return { stroke: p.accent, fill: p.accentFill, text: p.ink, width: 2 };
-    case "solid": return { stroke: p.accent, fill: p.accent, text: "#1b1916", width: 2 };
+    case "solid": return { stroke: p.accent, fill: p.accent, text: "#191919", width: 2 };
     case "ok": return { stroke: p.ok, fill: p.okFill, text: p.ink, width: 1.8 };
     case "danger": return { stroke: p.danger, fill: p.dangerFill, text: p.ink, width: 1.8 };
     case "info": return { stroke: p.info, fill: p.infoFill, text: p.ink, width: 1.8 };
@@ -244,7 +246,7 @@ export class Canvas {
   /** A numbered step marker (a small filled circle with a digit). */
   step(cx, cy, n, o = {}) {
     this.circle(cx, cy, o.r ?? 13, { fill: this.p.accent, stroke: "none" });
-    this.text(cx, cy + 0.5, String(n), { size: 14, anchor: "middle", weight: 700, color: "#1b1916" });
+    this.text(cx, cy + 0.5, String(n), { size: 14, anchor: "middle", weight: 700, color: "#191919" });
     return this;
   }
 
@@ -305,7 +307,7 @@ export class Canvas {
         const w = Math.max(xb - xa + 150, textWidth(s.note, 15, { mono: s.mono }) + 26);
         const nx = Math.min(Math.max((xa + xb) / 2 - w / 2, 8), W - 8 - w);
         this.rect(nx, y - 15, w, 30, { tone: s.tone ?? "muted", r: 6 });
-        this.text(nx + w / 2, y, s.note, { size: 15, anchor: "middle", color: s.tone === "solid" ? "#1b1916" : this.p.ink, weight: 500, mono: s.mono });
+        this.text(nx + w / 2, y, s.note, { size: 15, anchor: "middle", color: s.tone === "solid" ? "#191919" : this.p.ink, weight: 500, mono: s.mono });
         return;
       }
       const a = pos[s.from];

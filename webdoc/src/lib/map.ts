@@ -168,7 +168,7 @@ export const cores: MapCore[] = [
       {
         id: "dedup-id",
         label: "Dedup id",
-        brief: "A repeated id within the window writes nothing",
+        brief: "Retry a push safely: the same id is stored once",
         aka: { "Amazon SQS": ["message deduplication ID"], Kafka: ["idempotent producer"], "NATS JetStream": ["Nats-Msg-Id"], "Azure Service Bus": ["duplicate detection"] },
         line:
           "A message's `transactionId`. The same id in the same partition within the dedup window is not " +
@@ -236,7 +236,7 @@ export const cores: MapCore[] = [
       {
         id: "headers",
         label: "Headers",
-        brief: "Strings beside the payload; a `where` reads them",
+        brief: "Labels beside the message, readable without the payload",
         aka: { Kafka: ["record headers"], RabbitMQ: ["message properties"], "Amazon SQS": ["message attributes"], "Google Pub/Sub": ["attributes"], "Azure Service Bus": ["application properties"] },
         line:
           "A small map of strings stored in clear beside the payload: the message's type, its trace context, " +
@@ -397,7 +397,7 @@ export const cores: MapCore[] = [
       {
         id: "reading-queue",
         label: "Reading queue",
-        brief: "Fed by other queues through a `where`, as links",
+        brief: "Gathers matching messages from other queues, no copies",
         aka: { RabbitMQ: ["exchange", "binding", "topic exchange"], "Amazon SNS": ["filter policy"], "Azure Service Bus": ["auto-forwarding", "subscription filter"], "Also called": ["router", "content-based router"] },
         line:
           "A queue whose messages come from other queues, with a `where` and partitions of its own. It holds " +
@@ -540,7 +540,7 @@ export const cores: MapCore[] = [
       {
         id: "group-start",
         label: "Where a group starts",
-        brief: "Fixed at the first pop: `new`, `all`, or from a time",
+        brief: "A new group reads from now, from the start, or from a time",
         aka: { Kafka: ["auto.offset.reset", "earliest", "latest"], "NATS JetStream": ["DeliverPolicy"], "Google Pub/Sub": ["seek"] },
         line:
           "Fixed at the group's first pop: `new` reads what comes after it, `all` everything still kept, " +
@@ -626,7 +626,7 @@ export const cores: MapCore[] = [
       {
         id: "no-ack",
         label: "No ack",
-        brief: "The cursor moves on delivery: at most once",
+        brief: "No ack: faster, and a crash can lose a message",
         aka: { RabbitMQ: ["autoAck", "auto-ack"], Kafka: ["enable.auto.commit"], "Also called": ["at most once"] },
         line:
           "With `.commitOnDelivery()` the cursor moves as the messages are handed out: no lease, nothing to " +
@@ -639,7 +639,7 @@ export const cores: MapCore[] = [
       {
         id: "filtered-group",
         label: "Filtered group",
-        brief: "A group gets only the messages its `where` matches",
+        brief: "A group that reads only the messages it asks for",
         aka: { RabbitMQ: ["exchange", "routing key", "binding", "topic exchange", "headers exchange"], "Amazon SNS": ["filter policy"], "Azure Service Bus": ["subscription filter", "SQL filter"], "Google Pub/Sub": ["subscription filter"], "NATS JetStream": ["filter subject"], "Also called": ["router", "content-based router", "message filter"] },
         line:
           "A group with a `where` gets only the messages it matches, and its lag counts only those. The " +
@@ -653,7 +653,7 @@ export const cores: MapCore[] = [
       {
         id: "fetch",
         label: "Read by offset",
-        brief: "Read a partition by offset: no group, no lease",
+        brief: "Read messages again by position, without taking them",
         aka: { Kafka: ["offset", "seek", "assign"], RabbitMQ: ["stream offset"], Redis: ["XRANGE"], "Also called": ["replay"] },
         line: "`fetch` reads a partition by offset: no group, no lease, no ack.",
         use: "An audit, rebuilding one entity, or a sink that keeps its own position.",
@@ -663,7 +663,7 @@ export const cores: MapCore[] = [
       {
         id: "four-answers",
         label: "Ack: four answers",
-        brief: "`completed` moves the cursor, `failed` spends a retry",
+        brief: "Done, failed, try again, or straight to the dead letters",
         aka: { RabbitMQ: ["basic.ack", "basic.nack", "basic.reject", "requeue"], "Amazon SQS": ["DeleteMessage", "ChangeMessageVisibility"], "Azure Service Bus": ["complete", "abandon", "dead-letter"], "NATS JetStream": ["Ack", "Nak", "Term"], Kafka: ["commitSync"] },
         line:
           "`completed` moves the cursor. `failed` spends a retry. `retry` gives the message back at once, " +
@@ -753,7 +753,7 @@ export const cores: MapCore[] = [
       {
         id: "shape",
         label: "Shape the data",
-        brief: "`map`, `filter`, `aggregate`, `reduce`, `keyBy`",
+        brief: "Change, drop, split, group and total the messages",
         aka: { Kafka: ["KStream", "mapValues", "aggregate"] },
         line:
           "`map`, `filter` and `flatMap` change, drop or split messages; `aggregate` folds a window into named " +
@@ -816,7 +816,7 @@ export const cores: MapCore[] = [
       {
         id: "patterns-joins",
         label: "Patterns and joins",
-        brief: "One after another, joins, `gather`, `joinTable`",
+        brief: "Wait for events in order, or for several to arrive",
         aka: { Kafka: ["KStream join"], "Also called": ["CEP", "complex event processing"] },
         line:
           "Wait for one message after another (`pattern`), for several kinds (`join`), for n parts " +
@@ -830,7 +830,7 @@ export const cores: MapCore[] = [
       {
         id: "run-stream",
         label: "Run a stream",
-        brief: "A named position, shards, a view of its state",
+        brief: "Name it, spread it over processes, watch its state",
         aka: { Kafka: ["application.id", "state store"] },
         line:
           "`run({ queryId })` names the stream: its position, snapshots and lock. One process runs it at a time; " +
@@ -870,7 +870,7 @@ export const cores: MapCore[] = [
       {
         id: "conditions",
         label: "Conditions",
-        brief: "`expect` a version; `required` rolls it all back",
+        brief: "If what you read has changed, the whole step is undone",
         aka: { "Also called": ["compare-and-set", "CAS", "optimistic locking"] },
         line:
           "A transaction cannot read and then decide. Put a condition on a write instead: `expect` names the " +
@@ -886,7 +886,7 @@ export const cores: MapCore[] = [
       {
         id: "once",
         label: "once()",
-        brief: "A second delivery of the same fact rolls back whole",
+        brief: "The same job delivered twice takes effect once",
         aka: { "Also called": ["idempotency key", "idempotent consumer", "inbox"] },
         line:
           "A marker written with `putIfAbsent` and `required: true`, keyed on the business fact. A second " +
@@ -914,7 +914,7 @@ export const cores: MapCore[] = [
       {
         id: "rollback",
         label: "Rollback answers",
-        brief: "200 with `success: false` and a reason, no throw",
+        brief: "A step that fails says why, and changes nothing",
         aka: { Kafka: ["abortTransaction"], "Also called": ["abort"] },
         line:
           "A rolled-back call answers HTTP 200 with `success: false` and a reason: `rejected_ack`, " +
@@ -986,7 +986,7 @@ export const cores: MapCore[] = [
       {
         id: "counters",
         label: "Counters",
-        brief: "`incr` with no read first, with a `max` or a `min`",
+        brief: "Add to a number in one call, with a limit if you want",
         aka: { Redis: ["INCR", "INCRBY"] },
         line: "`incr` adds to a counter with no read first. With `max` or `min`, an increment past the bound does not apply.",
         settings: [{ name: "incr(ns, key, by, { max, min, ttl })", value: "no bound" }],
@@ -1006,7 +1006,7 @@ export const cores: MapCore[] = [
       {
         id: "lock",
         label: "Lock",
-        brief: "One holder; `acquire` answers false while it is taken",
+        brief: "One holder at a time; the others are told it is taken",
         aka: { Redis: ["Redlock"], "Also called": ["distributed lock", "leader election", "mutex"] },
         line:
           "`queen.lock(name, { ttl })`: `acquire()` answers false while someone else holds it. The " +
@@ -1071,7 +1071,7 @@ export const cores: MapCore[] = [
       {
         id: "cancel",
         label: "Cancel",
-        brief: "Answers `absent` when there is no timer, or it fired",
+        brief: "Remove a timer before it fires",
         aka: { "Azure Service Bus": ["CancelScheduledMessage"] },
         line: "A cancel answers `absent` when there is no timer, which may mean it already fired.",
         use: "The guest already wrote a review: no reminder. A handler that compensates checks the entity's state first.",

@@ -11,29 +11,30 @@
  * call it or its numbers), then a card per group, one row per feature, each a
  * link into the docs.
  *
- * Colours: light is the site's paper (globals.css); dark is the console's Soft,
- * every grey R = G = B. The hero's code window is dark in both. Light is the base;
+ * Colours: every grey R = G = B, as the console's: light is the site's light steps
+ * with the console's inks (globals.css), dark the console's Soft. The hero's code
+ * window is dark in both. Light is the base;
  * dark follows the site's `data-mode="dark"` on <html>.
  *
  * Everything is under `.qt`, the frame's root, so nothing here reaches the docs.
  */
 
 .qt {
-  --frame: #ecebe8;
-  --bg: #f6f5f3;
-  --rule: #dcd9d4;
-  --ink: #1b1a18;
-  --ink2: #45423d;
-  --ink3: #6b665f;
-  --hover: rgba(20, 20, 20, 0.035);
+  --frame: #ebebeb;
+  --bg: #f5f5f5;
+  --rule: #d4d4d4;
+  --ink: #1c1c1c;
+  --ink2: #4a4a4a;
+  --ink3: #646464;
+  --hover: rgba(20, 20, 20, 0.045);
   --tip: #ffffff;
-  --tip-hover: #f1f0ed;
-  --edge: rgba(20, 20, 20, 0.09);
-  --scrim: rgba(20, 20, 20, 0.28);
-  --float: 0 0 0 1px var(--edge), 0 14px 36px -12px rgba(20, 20, 20, 0.25);
+  --tip-hover: #f1f1f1;
+  --edge: rgba(20, 20, 20, 0.075);
+  --scrim: rgba(20, 20, 20, 0.38);
+  --float: 0 0 0 1px var(--edge), 0 10px 28px -10px rgba(20, 20, 20, 0.28);
   /* a filled card and the column's squares: one step from the page; the square of the part you are on, one more */
-  --square: #ecebe8;
-  --square-on: #e1dfdb;
+  --square: #ebebeb;
+  --square-on: #dfdfdf;
   /* a control on a filled card: the hero's second button */
   --ctl: rgba(20, 20, 20, 0.06);
   --ctl-hover: rgba(20, 20, 20, 0.1);
@@ -460,9 +461,11 @@
   text-decoration: underline;
   text-underline-offset: 3px;
 }
-/* the promise in code (HeroCode.astro): a dark window in both themes, a step under the soft page, from 1400 px up */
+/* the promise in code (HeroCode.astro): a dark window in both themes, a step under the soft page; in the hero from 1400 px up, under Commit's rows at every width */
 .qt .hero-code {
   display: none;
+}
+.qt :is(.hero-code, .step-code) {
   --c-kw: #fcc620;
   --c-str: #c9b98f;
   --c-fn: #f3f3f3;
@@ -476,7 +479,7 @@
   background: #191919;
   text-align: left;
 }
-.qt .hero-code .bar {
+.qt :is(.hero-code, .step-code) .bar {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -487,38 +490,38 @@
   color: #a1a1a1;
   white-space: nowrap;
 }
-.qt .hero-code .dots {
+.qt :is(.hero-code, .step-code) .dots {
   display: flex;
   gap: 8px;
   margin-right: 6px;
 }
-.qt .hero-code .dots i {
+.qt :is(.hero-code, .step-code) .dots i {
   width: 9px;
   height: 9px;
   border-radius: 50%;
   background: #3a3a3a;
 }
-.qt .hero-code .bar b {
+.qt :is(.hero-code, .step-code) .bar b {
   font-weight: 500;
   color: #fcc620;
 }
-.qt .hero-code .bar .t {
+.qt :is(.hero-code, .step-code) .bar .t {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.qt .hero-code .bar a {
+.qt :is(.hero-code, .step-code) .bar a {
   margin-left: auto;
   border-radius: 4px;
   color: #d6d6d6;
 }
-.qt .hero-code .bar a:hover {
+.qt :is(.hero-code, .step-code) .bar a:hover {
   color: #fcc620;
 }
-.qt .hero-code .bar a:focus-visible {
+.qt :is(.hero-code, .step-code) .bar a:focus-visible {
   box-shadow: 0 0 0 2px #fcc620;
 }
 /* a long line fades at the window's edge rather than wrapping */
-.qt .hero-code .code {
+.qt :is(.hero-code, .step-code) .code {
   margin: 0;
   padding: 14px 18px 16px;
   font: 12px/1.45 var(--mono);
@@ -529,27 +532,27 @@
   -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 40px), transparent);
   mask-image: linear-gradient(to right, #000 calc(100% - 40px), transparent);
 }
-.qt .hero-code .code .k {
+.qt :is(.hero-code, .step-code) .code .k {
   color: var(--c-kw);
 }
-.qt .hero-code .code .s {
+.qt :is(.hero-code, .step-code) .code .s {
   color: var(--c-str);
 }
-.qt .hero-code .code .f {
+.qt :is(.hero-code, .step-code) .code .f {
   color: var(--c-fn);
 }
-.qt .hero-code .code .p {
+.qt :is(.hero-code, .step-code) .code .p {
   color: var(--c-punct);
 }
-.qt .hero-code .code .cm {
+.qt :is(.hero-code, .step-code) .code .cm {
   color: var(--c-cm);
 }
-.qt .hero-code .code .ln {
+.qt :is(.hero-code, .step-code) .code .ln {
   display: block;
   white-space: pre;
   min-height: 1.45em;
 }
-.qt .hero-code .code-note {
+.qt :is(.hero-code, .step-code) .code-note {
   margin: 0;
   padding: 14px 18px;
   font-size: 13px;
@@ -908,6 +911,14 @@
   pointer-events: none;
 }
 
+/* Commit's page: the step that commits together, under its rows */
+.qt .step-code {
+  margin-top: 24px;
+}
+.qt .qb .bcard.wide.with-step .rows {
+  flex: none;
+}
+
 /* ---- what floats: the language menu, the keys, the phone's parts, the answer after an action ---- */
 .qt .scrim {
   position: fixed;
@@ -1140,6 +1151,11 @@
   }
   .qt .qb .bcard.wide .rows::before {
     content: none;
+  }
+  .qt .step-code .code {
+    overflow-x: auto;
+    -webkit-mask-image: none;
+    mask-image: none;
   }
 }
 @media (max-width: 899.98px) {

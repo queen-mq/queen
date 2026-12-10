@@ -349,12 +349,12 @@ const data = {
   .qm {
     /* The site's yellow. On the light page, thin yellow lines fade into the paper:
        there the map's yellow is the same hue, a step deeper. */
-    --qm-yellow: color-mix(in srgb, var(--nb-brand) 74%, #1b1a18);
-    --qm-ink: #1b1a18;
-    /* An option at rest: a small warm grey dot, its words a step under a part's
+    --qm-yellow: color-mix(in srgb, var(--nb-brand) 74%, #1c1c1c);
+    --qm-ink: #1c1c1c;
+    /* An option at rest: a small grey dot, its words a step under a part's
        name. Yellow is for the nine parts and for what you point at. */
-    --qm-dot: #b3ada5;
-    --qm-soft: #5f5a54;
+    --qm-dot: #aeaeae;
+    --qm-soft: #5b5b5b;
     --qm-fg: var(--nb-foreground);
     --qm-muted: var(--nb-muted-foreground);
     --qm-w: calc(100vw - 3rem);
@@ -365,8 +365,8 @@ const data = {
 
   [data-mode="dark"] .qm {
     --qm-yellow: var(--nb-brand);
-    --qm-dot: #6f6a63;
-    --qm-soft: #aaa49c;
+    --qm-dot: #6b6b6b;
+    --qm-soft: #a5a5a5;
   }
   .qm-goals {
     display: flex;
