@@ -7,34 +7,107 @@
 
 # A kernel for distributed systems.
 
-What a kernel gives a program (queues, memory, timers, locks),<br>
-QueenMQ gives a distributed system. And they commit together.
+[Website](https://queenmq.com) | [The tour](https://queenmq.com/tour/queues/) | [Documentation](https://queenmq.com/introduction/) | [The little book (PDF)](https://queenmq.com/book/) | [Benchmarks](https://queenmq.com/benchmarks/) | [Changelog](https://queenmq.com/reference/changelog/) | [MCP for agents](https://queenmq.com/writing-applications/ai-agents/)
 
-Every queue splits into FIFO subqueues, one per entity, each with its own state.<br>
-Take a message, update the state, send the next ones: one transaction.<br>
-All in one log.<br>
-So it's also the broker: any number of readers, replay from any point.<br>
-One Rust binary, replicated with Raft, Apache-2.0. Nothing else to run.
+</div>
+<p align="center">
+  <a title="Releases" target="_blank" href="https://github.com/queen-mq/queen/releases"><img alt="Latest Release" src="https://img.shields.io/github/v/release/queen-mq/queen?style=flat-square&color=9CF"></a>
+  <a title="JavaScript" target="_blank" href="https://www.npmjs.com/package/queen-mq"><img alt="npm" src="https://img.shields.io/npm/v/queen-mq?label=npm&logo=npm&style=flat-square"></a>
+  <a title="Python" target="_blank" href="https://pypi.org/project/queen-mq/"><img alt="PyPI" src="https://img.shields.io/pypi/v/queen-mq?label=pypi&logo=pypi&style=flat-square"></a>
+  <a title="Go" target="_blank" href="https://pkg.go.dev/github.com/smartpricing/queen/clients/client-go/v2"><img alt="Go Reference" src="https://img.shields.io/badge/go-reference-007D9C?logo=go&style=flat-square"></a>
+  <a title="Rust" target="_blank" href="https://crates.io/crates/queen-mq"><img alt="Crate" src="https://img.shields.io/crates/v/queen-mq?label=rust&logo=rust&style=flat-square"></a>
+  <a title="PHP" target="_blank" href="https://packagist.org/packages/queen-mq/php-client"><img alt="Packagist" src="https://img.shields.io/packagist/v/queen-mq/php-client?label=packagist&logo=packagist&style=flat-square"></a>
+  <a title="Apache 2.0" target="_blank" href="https://github.com/queen-mq/queen/blob/master/LICENSE.md"><img alt="License: Apache 2.0" src="https://img.shields.io/badge/license-Apache%202.0-blue.svg?style=flat-square"></a>
+  <br>
+  <a title="Container image" target="_blank" href="https://github.com/queen-mq/queen/pkgs/container/queen"><img alt="Container image" src="https://img.shields.io/badge/ghcr.io-queen--mq%2Fqueen-2496ED?logo=docker&style=flat-square"></a>
+  <a title="Jepsen" target="_blank" href="https://queenmq.com/benchmarks/jepsen/"><img alt="568 Jepsen tests passed" src="https://img.shields.io/badge/jepsen-568%20passed-brightgreen?style=flat-square"></a>
+  <a title="GitHub Pull Requests" target="_blank" href="https://github.com/queen-mq/queen/pulls"><img alt="Closed Pull Requests" src="https://img.shields.io/github/issues-pr-closed/queen-mq/queen.svg?style=flat-square&color=FF9966"></a>
+  <a title="GitHub Commits" target="_blank" href="https://github.com/queen-mq/queen/commits/master"><img alt="Monthly Commit Activity" src="https://img.shields.io/github/commit-activity/m/queen-mq/queen.svg?style=flat-square"></a>
+  <a title="Last Commit" target="_blank" href="https://github.com/queen-mq/queen/commits/master"><img alt="Last Commit" src="https://img.shields.io/github/last-commit/queen-mq/queen.svg?style=flat-square&color=FF9900"></a>
+</p>
+
+**Contents:** [What is QueenMQ?](#what-is-queenmq) ·
+[Features](#features) ·
+[Why a kernel](#why-a-kernel) ·
+[Architecture](#architecture) ·
+[Clustering](#clustering) ·
+[Version](#version) ·
+[Supported languages SDK](#supported-languages-sdk) ·
+[Console](#console) ·
+[CLI](#cli) ·
+[Connectors](#connectors) ·
+[Kafka clients](#kafka-clients) ·
+[Laravel](#laravel) ·
+[Model Context Protocol](#model-context-protocol) ·
+[Docker](#docker) ·
+[Kubernetes](#kubernetes) ·
+[Terraform](#terraform) ·
+[Configuration](#configuration) ·
+[QueenMQ in five minutes](#queenmq-in-five-minutes) ·
+[Examples](#examples) ·
+[Benchmarks](#benchmarks) ·
+[Proven](#proven) ·
+[Documentation](#documentation) ·
+[Contributing](#contributing)
+
+---
+
+## What is QueenMQ?
+
+**QueenMQ** is a kernel for distributed systems. What a kernel gives a program (queues, memory,
+timers, locks), QueenMQ gives a distributed system. **And they commit together.**
+
+Every queue splits into **FIFO subqueues, one per entity**, each with its own state.
+
+Take a message, update the state, send the next ones: **one transaction**.
+
+All in **one log**. So it's also **the broker**: any number of readers, replay from any point.
+
+**One Rust binary, replicated with Raft**, Apache-2.0. Nothing else to run.
 
 **Proof:** [568 Jepsen tests passed](https://queenmq.com/benchmarks/jepsen/) · [3M msg/s](https://queenmq.com/benchmarks/queen-vs-kafka/#3000000-msgs-of-256-byte-messages) on three nodes and ten million queues, with every write synced to disk on two. In production at [Smartness](https://www.smartness.com/en).
 
-</div>
-
-```bash
-docker run -p 6632:6632 ghcr.io/queen-mq/queen:2.12.1
-```
-
-<div align="center">
-
-[Documentation](https://queenmq.com) · [The tour](https://queenmq.com/tour/queues/) · [The little book (PDF)](https://queenmq.com/book/) · [Benchmarks](https://queenmq.com/benchmarks/) · [MCP for agents](https://queenmq.com/writing-applications/ai-agents/) · Apache-2.0 · v2.12
-
-</div>
+Why it exists: head-of-line blocking in Kafka led to a Postgres poller, then a broker in C++, then
+this Rust broker, which writes its own log on disk. [The story](https://queenmq.com/introduction/why/).
 
 <div align="center">
 
 <img src="assets/console-overview.png" alt="The QueenMQ console's Overview: a three-node cluster with 10.4 million partitions and 4.26 billion messages stored, taking about 1.15 million messages a second" width="820">
 
 </div>
+
+---
+
+## Features
+
+- **A FIFO queue per entity**: a customer, an order, a conversation. The push that names a partition creates it, order holds inside it, and one queue has held **ten million partitions**
+- **One transaction per step**: the ack, the new state, the next messages and a timer commit as **one log entry**, or none of them does
+- **Consumer groups** for fan-out, each with its own cursor, or **queue mode** without a group: each message goes to one worker
+- **Leases** instead of static assignment: a worker holds a partition's batch for `leaseTime`, renews it for long work, and a message whose lease runs out comes back (**at-least-once**)
+- **Replay from any point**: consuming does not delete. A new group starts from a point in time, a seek moves a group, and `fetch` reads a partition by offset with no group at all
+- **Deduplication** by `transactionId`: a repeat inside the window (an hour by default) writes nothing and answers `duplicate`
+- **Retries and dead letters**: a failed message comes back after a delay, a few times, then goes to the dead-letter queue, and its partition moves on
+- **State per entity** in a key-value store, with TTLs and conditional writes, inside your transactions
+- **Timers** that fire as real messages, keyed, and replaced by scheduling again
+- **Locks and semaphores**, with a guard on the transaction that only the holder can commit
+- **Streams with windows**: tumbling, sliding and session windows over any queue, in JavaScript, Python, Go and Rust
+- **Conflation**: a conflating group gets only the newest message of each partition
+- **Ephemeral queues** in memory, outside the log, for request/reply
+- **A Kafka port**: unchanged Kafka producers and consumers work against QueenMQ
+- **Connectors run by the broker**: PostgreSQL in and out, MySQL in, S3 out, with no other process
+- **Tenants, API keys and quotas** behind the built-in proxy, and **client tokens** scoped to the names they may touch
+- **Encryption** of payloads on disk, with `QUEEN_ENCRYPTION_KEY`
+- **Replicated with Raft**: a write is answered when a majority of the nodes (two of three) has it on disk
+- **A standby cluster** in another site, which takes over with one call
+- **A plain HTTP and JSON interface** on port 6632, and SDKs for JavaScript, Python, Go, Rust, PHP and C++
+- **The console** in the same process, **Prometheus metrics** at `/metrics/prometheus` and a **health score** from 0 to 100
+- **Backups** of a running node's data directory
+- **One binary, no external database**: one image for linux/amd64 and linux/arm64
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/readme/kafka-vs-queen.dark.svg">
+  <img src="assets/readme/kafka-vs-queen.svg" alt="Left, a Kafka topic with three partitions: a slow message of customer B holds up customers D and E behind it. Right, a QueenMQ queue with one partition per customer: customer B's slow message delays only customer B." width="820">
+</picture>
 
 ---
 
@@ -56,12 +129,243 @@ They all live in one replicated log, so a step that touches all of them is one e
 applies, or none of it does. A worker that dies halfway leaves nothing half-done, and its message
 comes back.
 
-## What it replaces, what you keep
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/readme/one-step-one-commit.dark.svg">
+  <img src="assets/readme/one-step-one-commit.svg" alt="Left, without transactions: a worker's step talks to four systems, each with its own commit, and a crash between two commits leaves the step half done. Right, with QueenMQ: one transaction, one log entry, holding the ack, the state, the next messages and the timer." width="820">
+</picture>
 
 - **It replaces** the broker (Kafka, RabbitMQ, SQS) and the glue around it: the Redis lock, the
   cron job, the retry table, the idempotency table. With the PostgreSQL connector, Debezium too.
 - **You keep** your database. QueenMQ's state has no queries, so the records you search stay in
   PostgreSQL, or wherever they live today.
+
+---
+
+## Architecture
+
+A QueenMQ node is one process. On port 6632 it serves the HTTP API, the console, `/health` and the
+Prometheus metrics, and it keeps its data in one directory. The clients are thin: the SDKs and curl
+speak JSON over HTTP, Kafka clients the Kafka protocol, and the broker holds all the logic: the
+order of each partition, leases, retries and the dead-letter queue, deduplication, timers, state
+and the transactions that tie them together.
+
+Every write is decided once, on the leader of its tenant's raft group, then applied on every node.
+A transaction is one log entry. The [architecture docs](https://queenmq.com/architecture/) go from
+the write path and Raft down to the bytes on disk.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/readme/thin-clients.dark.svg">
+  <img src="assets/readme/thin-clients.svg" alt="Clients on the left: the JavaScript, Python, Go, Rust, PHP and C++ SDKs, curl, and Kafka clients. The SDKs and curl speak JSON over HTTP on port 6632, Kafka clients the Kafka protocol on port 9092. On the right, the broker holds all the logic." width="820">
+</picture>
+
+---
+
+## Clustering
+
+A cluster is three copies of the same binary, each on its own machine. Together they keep one log:
+the leader puts every write in it and sends it to the others, and a write is answered only when a
+majority of the nodes (two of three) has it on disk. Any node serves any client. Losing one node
+costs nothing, and five nodes survive two.
+
+Many tenants share a cluster through [raft groups](https://queenmq.com/manage/tenants/), each with
+its own log and its own leader. A [standby cluster](https://queenmq.com/manage/standby/) in another
+site takes over with one call.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/readme/cluster-write.dark.svg">
+  <img src="assets/readme/cluster-write.svg" alt="A client pushes to the leader of a three-node cluster. As soon as one follower has written and fsynced the entry, two of three nodes hold it on disk: it is committed and the client gets its answer." width="820">
+</picture>
+
+---
+
+## Version
+
+Each release is on [GitHub Releases](https://github.com/queen-mq/queen/releases) and in the
+[changelog](https://queenmq.com/reference/changelog/). The broker ships as one image,
+`ghcr.io/queen-mq/queen`, for linux/amd64 and linux/arm64, and `latest` is the current release.
+The clients are versioned on their own, on the registry of their language.
+
+Version 2.0.0 (2026-10-03) replaced the PostgreSQL storage of 1.x with QueenMQ's own log. Security
+fixes go to 2.x only. A rolling upgrade goes one node at a time, and the way back stays open until
+every node runs the new release: see [upgrades](https://queenmq.com/manage/upgrades-monitoring/).
+
+---
+
+## Supported languages SDK
+
+- [JavaScript and TypeScript](https://www.npmjs.com/package/queen-mq): `npm install queen-mq`
+- [Python](https://pypi.org/project/queen-mq/): `pip install queen-mq`
+- [Go](https://pkg.go.dev/github.com/smartpricing/queen/clients/client-go/v2): `go get github.com/smartpricing/queen/clients/client-go/v2`
+- [Rust](https://crates.io/crates/queen-mq): `cargo add queen-mq`
+- [PHP and Laravel](https://packagist.org/packages/queen-mq/php-client): `composer require queen-mq/php-client`
+- [C++](clients/client-cpp/README.md): one header, `queen_client.hpp`
+
+Any other language speaks JSON over HTTP: every call is in the
+[HTTP reference](https://queenmq.com/reference/http/). The SDKs side by side:
+[Client SDKs](https://queenmq.com/writing-applications/clients/).
+
+---
+
+## Console
+
+The console is served by the broker itself, at http://localhost:6632: the cluster and its health
+score, every queue and partition, messages, dead letters, state, timers, streams and connectors.
+Behind the built-in proxy, people sign in to it, and each tenant sees its own queues. Its Overview
+is the picture [above](#what-is-queenmq).
+
+---
+
+## CLI
+
+`queenctl` is the command line for operators: tail a queue, push NDJSON, replay a group to a point
+in time, read the cluster's status and the lag. One static binary, built on the Go client.
+
+```text
+queenctl tail orders --cg debug --follow | jq '.data'
+queenctl push events --batch 500 --partition-key user_id < events.ndjson
+queenctl replay orders --cg analyzer --to '15m ago'
+queenctl status                # cluster overview
+queenctl lag --min-seconds 30  # alert-friendly view
+```
+
+Binaries for Linux, macOS and Windows are on [GitHub Releases](https://github.com/queen-mq/queen/releases),
+or `go install github.com/smartpricing/queen/clients/client-cli/v2/cmd/queenctl@latest`. See
+[its README](clients/client-cli/README.md).
+
+---
+
+## Connectors
+
+The broker runs the connectors itself, with no other process to deploy:
+
+- **PostgreSQL** 17+: a table into a queue through logical replication, and a queue into a table, with exactly-once effects
+- **MySQL**: a table into a queue from the binlog, with exactly-once effects
+- **S3**: the messages of chosen queues into a bucket, as JSONL or Parquet, once each
+
+Each one is set up with one HTTP call to the broker (`PUT /api/v1/connectors/:name`), not in your
+code. See [Integrations](https://queenmq.com/integrations/).
+
+---
+
+## Kafka clients
+
+Turn on the Kafka port (`QUEEN_KAFKA_EMBEDDED`) and point unchanged Kafka producers and consumers at
+QueenMQ: a topic is a queue, a key is a partition, and consumer groups are QueenMQ's groups. Kafka
+Streams, Kafka Connect, Flink, Spring Kafka and more run against it. See
+[Kafka](https://queenmq.com/integrations/kafka/) and [Kafka frameworks](https://queenmq.com/integrations/kafka-frameworks/).
+
+---
+
+## Laravel
+
+Run your Laravel jobs on QueenMQ: keep your job classes and workers, order jobs per entity, and let
+worker pools follow the backlog, with the PHP engine or the low-memory Rust
+[supervisor](supervisor/README.md). A panel at `/queen` shows every host, queue and job class, and
+a guide moves you from Horizon step by step. See [Laravel](https://queenmq.com/integrations/laravel/)
+and the [Laravel Rust queue driver](clients/client-rust/laravel/README.md).
+
+---
+
+## Model Context Protocol
+
+The [Model Context Protocol](https://modelcontextprotocol.io) (MCP) lets an AI agent call tools.
+QueenMQ has two MCP servers:
+
+- **For coding agents**, `https://queenmq.com/mcp`: it teaches the agent the model, the traps and
+  tested code for the SDK you use, and checks the agent's code against them. It holds no state and
+  needs no sign-in.
+
+  ```bash
+  claude mcp add --transport http queen https://queenmq.com/mcp
+  ```
+
+- **For a running cluster**, [queen-debug](deploy/queen-debug/README.md): which node is sick, why a
+  queue stopped, where a message went, and what to do about it. It reads and never repairs: a
+  person runs the fix.
+
+---
+
+## Docker
+
+The image is `ghcr.io/queen-mq/queen`, for linux/amd64 and linux/arm64. To try QueenMQ, with no
+settings:
+
+```bash
+docker run -p 6632:6632 ghcr.io/queen-mq/queen:2.12.1
+```
+
+Without a volume, the data lives inside the container and is gone when the container is removed.
+For a small production, one node with its data on a volume:
+
+```bash
+docker run -d --name queen --restart unless-stopped --stop-timeout 60 \
+  -p 6632:6632 -v /var/lib/queen:/var/lib/queen/raft \
+  ghcr.io/queen-mq/queen:2.12.1
+```
+
+Out of the box a node checks nobody: keep port 6632 on a private network, or turn on the
+[built-in proxy](https://queenmq.com/manage/security/). Three nodes on one machine, with Docker
+Compose: [deploy/compose/three-node](deploy/compose/three-node).
+
+---
+
+## Kubernetes
+
+On Kubernetes a cluster is a StatefulSet of three pods. The repository ships no Helm chart: use
+[the manifest](https://queenmq.com/manage/kubernetes/), or the operator, which runs the same cluster
+from one object, rolls upgrades one node at a time and replaces a node that lost its disk:
+
+```bash
+kubectl apply -f \
+  https://raw.githubusercontent.com/queen-mq/queen/master/deploy/operator/install.yaml
+```
+
+```yaml
+apiVersion: queenmq.com/v1alpha1
+kind: QueenCluster
+metadata:
+  name: queen
+  namespace: queen
+spec:
+  version: "2.12.1"
+  replicas: 3
+  secretName: queen
+  storage:
+    size: 50Gi
+```
+
+---
+
+## Terraform
+
+Declare queues, their options and the proxy's tenants and keys as
+[Terraform or OpenTofu resources](https://queenmq.com/manage/terraform/). The provider is in
+[deploy/terraform-provider-queen](deploy/terraform-provider-queen).
+
+---
+
+## Configuration
+
+Every setting is an environment variable, and most installations need very few of them. A node
+prints the settings it is really using when it starts, in lines that begin with `config:`.
+
+| You need | What to set |
+| --- | --- |
+| To try QueenMQ, or to develop | Nothing |
+| A small production | One node with a volume, and backups |
+| To survive the loss of a machine | Three nodes; five to survive two |
+| To keep strangers out | Broker JWT, or the built-in proxy |
+| Many teams or customers on one cluster | The proxy, and raft groups |
+| Payloads that must not sit on disk in clear | `QUEEN_ENCRYPTION_KEY` |
+| Disk that does not fill up | Retention on the queues |
+| Many short-lived partitions | `PARTITION_CLEANUP_SECONDS` and two more |
+| Kafka clients | `QUEEN_KAFKA_EMBEDDED` |
+| Thousands of queues | `QUEEN_QLOG_SHARDS`, before the first start |
+| To survive the loss of a whole site | A standby cluster |
+
+Each need, with its settings: [Configuration](https://queenmq.com/manage/configuration/).
+
+---
 
 ## QueenMQ in five minutes
 
@@ -187,18 +491,19 @@ for (const record of read.get('customer-42').records) {
 The [docs](https://queenmq.com/writing-applications/) go on with locks, stream windows and request/reply
 over in-memory queues, in every language.
 
-## What else it does
+---
 
-- **Streams with windows.** Tumbling, sliding and session windows over any queue, in JavaScript, Python, Go and Rust. The ack, the state and the output commit together. [Streams](https://queenmq.com/writing-applications/streams/)
-- **Conflation.** A conflating consumer group gets only the newest message of each partition, for values where only the latest matters. [Last value](https://queenmq.com/patterns/last-value/)
-- **Ephemeral queues.** In memory, outside the log, for request/reply: fast, and lost on a crash by design. [Ephemeral queues](https://queenmq.com/writing-applications/ephemeral/)
-- **KV, locks and timers.** State per entity, one worker at a time, and messages scheduled for later, all inside your transactions. [KV, locks and timers](https://queenmq.com/writing-applications/kv-locks-timers/)
-- **Retries and dead letters.** A failed message comes back after a delay, a few times, then goes to the dead-letter queue and its partition moves on. Replay it once fixed. [Retries](https://queenmq.com/writing-applications/retries/)
-- **Kafka clients.** Unchanged Kafka producers and consumers work against QueenMQ's Kafka port. [Kafka](https://queenmq.com/integrations/kafka/)
-- **PostgreSQL and S3, run by the broker.** A table into a queue, a queue into a table, and queues into an S3 bucket as JSONL or Parquet, with no other process to run. [PostgreSQL](https://queenmq.com/integrations/postgres/) · [S3](https://queenmq.com/integrations/s3/)
-- **Tenants and standby.** Many tenants on one cluster behind the built-in proxy, and a standby cluster that takes over with one call. [Tenants](https://queenmq.com/manage/tenants/) · [Standby](https://queenmq.com/manage/standby/)
+## Examples
 
-## Numbers
+Whole programs, in every language, are under [examples/tutorials](examples/tutorials):
+[JavaScript](examples/tutorials/js), [Python](examples/tutorials/py), [Go](examples/tutorials/go),
+[Rust](examples/tutorials/rust), [PHP](examples/tutorials/php), [C++](examples/tutorials/cpp) and
+[plain HTTP](examples/tutorials/http). The snippets in this README and in the docs are cut from
+them, and the tests run them.
+
+---
+
+## Benchmarks
 
 Three GCP nodes, 24 vCPU each, local NVMe. A write is confirmed only after two nodes have written
 it to disk (fsync). Kafka, Pulsar and Redpanda ran on the same machines.
@@ -221,11 +526,15 @@ it to disk (fsync). Kafka, Pulsar and Redpanda ran on the same machines.
 
 Full details: [queenmq.com/benchmarks](https://queenmq.com/benchmarks/)
 
+---
+
 ## Proven
 
 - In production at [Smartness](https://www.smartness.com/en).
 - [568 Jepsen tests](https://queenmq.com/benchmarks/jepsen/) on 2.9, all passed. No acknowledged message lost, no lease held twice.
 - Written in Rust. Apache-2.0.
+
+---
 
 ## Documentation
 
@@ -238,13 +547,19 @@ Full details: [queenmq.com/benchmarks](https://queenmq.com/benchmarks/)
 - [Architecture](https://queenmq.com/architecture/): one leader per tenant, the write path, Raft, storage down to the bytes.
 - [Compared to Kafka, SQS and Temporal](https://queenmq.com/introduction/compare/).
 
-Using a coding agent? Add the MCP server:
+---
 
-```bash
-claude mcp add --transport http queen https://queenmq.com/mcp
-```
+## Contributing
 
-## License
+Read [CONTRIBUTING.md](CONTRIBUTING.md): how to build the broker and the clients, run the tests and
+the tutorial programs, and the rules a change follows. For a bug, a question or a feature, open an
+issue with one of the [issue templates](https://github.com/queen-mq/queen/issues/new/choose); for a
+code change, open an issue first. Report a vulnerability privately, as [SECURITY.md](SECURITY.md)
+says.
+
+The maintainers are in [MAINTAINERS.md](MAINTAINERS.md), and [GOVERNANCE.md](GOVERNANCE.md) says how
+decisions are made. Everyone who takes part follows the [Code of Conduct](CODE_OF_CONDUCT.md).
+Running QueenMQ in production? Add your organization to [ADOPTERS.md](ADOPTERS.md).
 
 Apache-2.0, see [LICENSE.md](LICENSE.md).
 
