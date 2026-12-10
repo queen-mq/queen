@@ -71,6 +71,9 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-12-03 (the sign-in page's ring): oauth.rs's sign-in page takes the
 # console's one colour for a failure's ring, --yellow as tokens.css gives it in each theme, in
 # place of the red the console no longer has. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-10 (9f6eaa367, the duck): proxy/src/oauth.rs changes only the doc
+# comment of the sign-in page's tab icon, now the duck on the yellow tile; the page, sign-in, sessions
+# and tokens are as before. Nothing this page states changes.
 ---
 
 The broker on its own has no users: anything that reaches its port can use it. The proxy built into the same binary adds them. With it on, every request presents an API key or a console session, and the proxy maps it to one tenant's cluster, checks it against the plan's limits, meters it, and hands it to the broker inside the same process. The proxy keeps its own state (tenants, users, key hashes, plans, usage) in the broker's replicated KV, so every node runs the same proxy and there is no database beside it.
