@@ -565,6 +565,14 @@ Apache-2.0, see [LICENSE.md](LICENSE.md).
 
 ---
 
+<div align="center">
+
 **Nothing happens halfway.**
 
-QueenMQ is built at [Smartness](https://www.smartness.com/en).
+QueenMQ is built at<br><br>
+<a href="https://www.smartness.com/en"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/readme/smartness-on-dark.svg">
+  <img src="assets/readme/smartness.svg" alt="Smartness" height="28">
+</picture></a>
+
+</div>
