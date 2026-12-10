@@ -412,6 +412,18 @@ spec:
                 type: string
               storage:
                 properties:
+                  dataSubdir:
+                    description: |-
+                      A directory inside the volume that holds the node's data, for a cluster
+                      that already keeps it there (a chart's raftDataSubdir). Empty: the
+                      volume itself. Fixed once the cluster exists: set on a running cluster,
+                      it would start every node on an empty directory.
+                    maxLength: 63
+                    pattern: ^[A-Za-z0-9][A-Za-z0-9._-]*$
+                    type: string
+                    x-kubernetes-validations:
+                    - message: proxy-spool is the proxy's own directory on the volume
+                      rule: self != 'proxy-spool'
                   size:
                     anyOf:
                     - type: integer
@@ -485,6 +497,12 @@ spec:
             - secretName
             - version
             type: object
+            x-kubernetes-validations:
+            - message: 'storage.dataSubdir is where every node keeps its data: it
+                cannot change once the cluster exists'
+              rule: '(has(self.storage) && has(self.storage.dataSubdir) ? self.storage.dataSubdir
+                : '''') == (has(oldSelf.storage) && has(oldSelf.storage.dataSubdir)
+                ? oldSelf.storage.dataSubdir : '''')'
           status:
             description: QueenClusterStatus is what the operator last saw, and what
               it is doing.

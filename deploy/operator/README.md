@@ -45,19 +45,29 @@ It also notices a voter that is behind the leader and does not move, which is wh
 or restored under a node's id looks like, and restarts nothing while there is one. Replacing that
 pod is your decision: set the annotation.
 
-## Not for a cluster applied by hand
+## Taking over a running cluster
 
-The operator names its objects as the manifest in the docs does (`queen`, `queen-headless`) and
-labels them differently (`app.kubernetes.io/name` and `app.kubernetes.io/instance`). A StatefulSet
-keeps the selector it was created with, so a `QueenCluster` cannot take over a cluster applied from
-that manifest, and one created under the same name in the same namespace would point that
-cluster's Services at pods that do not exist. Give it a namespace or a name of its own.
+A cluster made by the manifest in the docs or by a Helm chart can be handed to the operator in
+place: create a `QueenCluster` with the StatefulSet's name, in its namespace, with the labels it
+selects its pods by in `podLabels`, the directory of the volume that holds the data in
+`storage.dataSubdir` (a chart's `raftDataSubdir`), the pods' other settings in `env`, and a Secret
+with the operator's key names and the values the pods use now.
+
+The operator compares that with the running pods before it touches anything: the data directory,
+the node ids, the peers and ports, the engine, the raft groups and the shared queue logs. While one
+differs, or while a pod lacks the operator's labels (its Services select by them), the object is
+`Blocked`, controls nothing, and `status.message` says what to change, down to the `kubectl label`
+command. Then it takes the StatefulSet over and restarts the pods into its template one at a time,
+the leader last. `storage.dataSubdir` cannot change on an existing object: a takeover that asks for
+another one is fixed by deleting the blocked object and creating it again. The details are on the
+[docs page](https://queenmq.com/manage/operator/#take-over-a-running-cluster).
 
 ## How it reaches the brokers
 
 By default the operator calls each pod at its own DNS name, on the broker port, so it needs a
 network path to the pods: with a NetworkPolicy on the cluster, let the `queen-system` namespace
-in. `--broker-access=apiserver` goes through the API server's pod
+in, or run the operator in the cluster's own namespace with `--namespace=<it>` (it then watches
+only that namespace). `--broker-access=apiserver` goes through the API server's pod
 proxy instead, which needs the `pods/proxy` permission (not in `install.yaml`) and no network path;
 it is also how the operator runs outside a cluster, in development.
 

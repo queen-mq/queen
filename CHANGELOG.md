@@ -34,6 +34,18 @@ or the `Timestamp` it is given. `queenctl partition seek` calls it: the `queenct
 broker image has the fix, the standalone release once it moves to this client (it pins client-go
 2.6.1).
 
+**Kubernetes: the operator takes over a running cluster.** A cluster made by the manifest or by a
+Helm chart can be handed to the operator in place: a `QueenCluster` with the StatefulSet's name
+takes its StatefulSet over and restarts the pods into its own template one at a time, the leader
+last. It first compares its template with the running pods (data directory, node ids, peers and
+ports, engine, raft groups, shared queue logs) and checks that every pod carries its labels; until
+then it is `Blocked`, touches nothing, and says what to change. Before, an object created over such
+a cluster switched its Services to labels no pod carried, the headless one included, and never
+recognised the pods, whose container has another name. `storage.dataSubdir` names the directory of
+the volume that holds a node's data (a chart's `raftDataSubdir`); it cannot change on an existing
+object. An image built by hand from a branch other than `release` is tagged `sha-<commit>` only, so
+it no longer replaces `:latest` or the release's tag.
+
 ## 2.12.1 - 2026-12-07
 
 **Upgrading from 2.12.0: a rolling restart.** Nothing changes in the raft log or in the stored

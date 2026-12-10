@@ -192,12 +192,17 @@ func (r *QueenClusterReconciler) observe(ctx context.Context, qc *queenv1.QueenC
 	return obs, nil
 }
 
+// podRunning says whether the broker container of a pod has started. The
+// container is the pod's first one, by its own name: a pod made before the
+// operator took its StatefulSet over (a chart's) names it otherwise, and
+// would never count as running.
 func podRunning(pod *corev1.Pod) bool {
-	if pod.Status.Phase != corev1.PodRunning {
+	if pod.Status.Phase != corev1.PodRunning || len(pod.Spec.Containers) == 0 {
 		return false
 	}
+	name := pod.Spec.Containers[0].Name
 	for _, c := range pod.Status.ContainerStatuses {
-		if c.Name == containerName {
+		if c.Name == name {
 			return c.State.Running != nil
 		}
 	}

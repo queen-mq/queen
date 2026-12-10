@@ -89,7 +89,7 @@ NAME    VERSION   VOTERS    COMMITS   PHASE   AGE
 queen   2.12.1    [1,2,3]   true      Ready   40s
 ```
 
-`COMMITS` is a write the operator makes once a minute: `true` while the cluster can commit. The pods and Services have the same names as in the manifest.
+`COMMITS` is a write the operator makes once a minute: `true` while the cluster can commit. The pods and Services have the same names as in the manifest. A cluster you already run from the manifest or a chart can be [handed to the operator](/manage/operator/#take-over-a-running-cluster) in place, without moving its data.
 
 <Why>the steps that keep a cluster whole (remove a node before you wipe it, add it back as a learner, restart the leader last) are easy to get wrong by hand on a bad day. The operator does them in the right order, and stops and says why when only a person can decide. It is young: its API is `v1alpha1`, and a field may still change.</Why>
 

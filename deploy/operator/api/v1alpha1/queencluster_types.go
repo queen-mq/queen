@@ -6,6 +6,10 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
+// storage.dataSubdir is held here rather than on its field: a rule on a field
+// does not run when the old object did not have it.
+// +kubebuilder:validation:XValidation:rule="(has(self.storage) && has(self.storage.dataSubdir) ? self.storage.dataSubdir : '') == (has(oldSelf.storage) && has(oldSelf.storage.dataSubdir) ? oldSelf.storage.dataSubdir : '')",message="storage.dataSubdir is where every node keeps its data: it cannot change once the cluster exists"
+
 // QueenClusterSpec is the cluster an operator wants: the release it runs, how
 // many voters it has and what each pod gets.
 type QueenClusterSpec struct {
@@ -92,6 +96,15 @@ type StorageSpec struct {
 	// Empty: the cluster's default StorageClass. Fixed once the cluster exists.
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="storageClassName cannot change"
 	StorageClassName *string `json:"storageClassName,omitempty"`
+
+	// A directory inside the volume that holds the node's data, for a cluster
+	// that already keeps it there (a chart's raftDataSubdir). Empty: the
+	// volume itself. Fixed once the cluster exists: set on a running cluster,
+	// it would start every node on an empty directory.
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9][A-Za-z0-9._-]*$`
+	// +kubebuilder:validation:XValidation:rule="self != 'proxy-spool'",message="proxy-spool is the proxy's own directory on the volume"
+	DataSubdir string `json:"dataSubdir,omitempty"`
 }
 
 // ProxySpec turns on the proxy: tenants, API keys and the console, on a port

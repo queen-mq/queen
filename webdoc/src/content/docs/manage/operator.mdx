@@ -12,6 +12,7 @@ sourceOfTruth:
   - deploy/operator/internal/controller/resources.go
   - deploy/operator/internal/controller/observe.go
   - deploy/operator/internal/controller/queencluster_controller.go
+  - deploy/operator/internal/controller/takeover.go
   - deploy/operator/internal/broker/client.go
   - deploy/operator/config/manager/manager.yaml
   - deploy/operator/examples/queencluster.yaml
@@ -109,6 +110,9 @@ The pods and the Services have the names of the [manifest](/manage/kubernetes/)
 (`queen`, `queen-headless`), and the spec takes the settings you would edit there: `resources`,
 `podAntiAffinity`, `zoneSpread`, `proxy`, `kafka`, `env`. `COMMITS` is a write the operator sends
 once a minute: it is `true` while the cluster commits, which `/health` cannot tell you.
+
+A cluster you already run can be handed to the operator without moving its data: see
+[take over a running cluster](#take-over-a-running-cluster).
 
 ## Upgrade
 
@@ -224,6 +228,74 @@ Blocked   the volume of pod 0 cannot grow: persistentvolumeclaims "data-queen-0"
 
 Volumes never shrink.
 
+## Take over a running cluster
+
+A cluster you already run, from the [manifest](/manage/kubernetes/) or a Helm chart, can be handed
+to the operator as it is: the same pods, the same volumes, the same data. The operator writes its
+own pod template into the StatefulSet and restarts the pods into it one at a time, the leader last,
+as in an upgrade. Nothing is copied and no cluster is formed again.
+
+It does so only when its template finds the same data and the same node in every pod, and it
+checks that before it touches anything. Give the `QueenCluster` the StatefulSet's name and
+namespace, and what the pods have:
+
+- `podLabels`: the labels the StatefulSet selects its pods by, such as `app: queen` for the
+  manifest. A StatefulSet keeps its selector for good, so the operator's pods must carry them.
+- `storage.dataSubdir`: the directory of the volume that holds the data, when it is not the volume
+  itself (a chart's `raftDataSubdir`).
+- `env`: every setting of the pods that the operator does not write itself, such as
+  `QUEEN_QLOG_SHARDS` and the proxy's.
+- `secretName`: one Secret with the operator's key names (`QUEEN_RAFT_TOKEN`,
+  `QUEEN_ENCRYPTION_KEY`, and the proxy's and the Kafka facade's when they are on) holding the
+  values the pods use now. The operator cannot read a Secret to compare it: a node restarted with
+  another raft token cannot talk to the others.
+
+Before you apply it, stop whatever made the cluster from changing it again. With Helm, mark the
+StatefulSet, the Services and the disruption budget `helm.sh/resource-policy: keep` in one upgrade,
+then drop them from the chart in the next: neither upgrade restarts a pod.
+
+Until the pods and the object agree, the object is `Blocked`, controls nothing, and says what
+differs:
+
+```text
+Blocked   StatefulSet queen-mq-v2 cannot be taken over as the QueenCluster is: QUEEN_RAFT_DIR is
+          "/var/lib/queen/raft/gen2" in its pods and would be "/var/lib/queen/raft": delete the
+          QueenCluster and create it again with spec.storage.dataSubdir "gen2": it cannot change
+          on a QueenCluster, and this one controls nothing yet
+```
+
+The ports, the cluster domain, the node ids, the engine, the raft groups and the shared queue logs
+are compared the same way. Then it asks for its own labels on the pods, because its Services select by them, the
+headless one included, through which the nodes find each other:
+
+```text
+Blocked   the pods of StatefulSet queen-mq-v2 do not carry the operator's labels, and its Services
+          would select no pod: kubectl -n queen label pod queen-mq-v2-0 queen-mq-v2-1 queen-mq-v2-2
+          app.kubernetes.io/name=queen app.kubernetes.io/instance=queen-mq-v2 --overwrite
+```
+
+Labelling the pods changes nothing for the running cluster: its StatefulSet and Services still find
+them by their old labels. Once every pod carries them, the takeover starts:
+
+```text
+TakeOver     took over StatefulSet queen-mq-v2: its pods restart into the QueenCluster's template
+             one at a time, the leader last
+RestartPod   restarting pod 1
+RestartPod   restarting pod 0
+RestartPod   restarting pod 2
+```
+
+The proxy's Service is `<name>-proxy`: point your routes at it. The StatefulSet keeps its old
+selector until a volume resize creates it again.
+
+In our test (k3s 1.36, three nodes, a chart's cluster on 2.12.1 with its data in `gen2` and four
+shared queue logs, the proxy and the Kafka facade on, a client writing a key through the Service
+every 50 ms), the takeover took 1 minute 41 seconds. 3,524 writes were acknowledged during it, none
+was refused, and every one was there afterwards. Replacing a node of the same cluster afterwards
+took 30 seconds, and the 991 writes acknowledged meanwhile were all on the new node.
+
+<Why>a cluster that holds data should not have to be built again to get the operator. Taking it over in place is safe only if every restarted node finds its own data under its own id, so the operator compares before it acts, and leaves the Services alone until the pods carry its labels.</Why>
+
 ## What it leaves to you
 
 Everything that can lose data: a [forced recovery](/manage/recovery/),
@@ -235,15 +307,11 @@ object created again under the same name picks them up.
 ## Limits
 
 - The operator reaches each pod at its own DNS name on port 6632. With a NetworkPolicy on the
-  cluster, let the `queen-system` namespace in. It does not support a broker port that asks for
-  authentication.
-- The object's name, the namespace, the ports and the cluster domain are fixed at the first boot,
-  as with the [manifest](/manage/kubernetes/): the definition refuses a
+  cluster, let the operator's namespace in, or run the operator in the cluster's own namespace
+  with `--namespace=<it>`. It does not support a broker port that asks for authentication.
+- The object's name, the namespace, the ports, the cluster domain and `storage.dataSubdir` are
+  fixed at the first boot, as with the [manifest](/manage/kubernetes/): the definition refuses a
   change to them.
-- It does not take over a cluster applied from the manifest. It gives its objects the same names
-  and other labels, and a StatefulSet keeps the selector it was created with. A `QueenCluster`
-  created under that cluster's name, in its namespace, would point its Services at pods that do
-  not exist: give the object a namespace or a name of its own.
 - A cluster of one voter restarts with its only pod, so an upgrade stops it for a moment.
 - Growing volumes was tested on k3s with the storage driver's part played by hand, because its
   volumes cannot grow. The restart of a pod whose file system waits for one is covered by unit

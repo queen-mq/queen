@@ -63,6 +63,16 @@ func HeadlessDomain(qc *queenv1.QueenCluster) string { return headlessDomain(qc)
 
 func resourceMustParse(s string) resource.Quantity { return resource.MustParse(s) }
 
+// raftDir is where the node keeps its data: the volume, or the directory in
+// it that spec.storage.dataSubdir names. The proxy's spool stays at the
+// volume's top either way, as the chart puts it.
+func raftDir(qc *queenv1.QueenCluster) string {
+	if sub := qc.Spec.Storage.DataSubdir; sub != "" {
+		return dataDir + "/" + sub
+	}
+	return dataDir
+}
+
 func podName(qc *queenv1.QueenCluster, ordinal int) string {
 	return fmt.Sprintf("%s-%d", qc.Name, ordinal)
 }
@@ -198,7 +208,7 @@ func podTemplate(qc *queenv1.QueenCluster, pods int) corev1.PodTemplateSpec {
 	env := []corev1.EnvVar{
 		{Name: "PORT", Value: strconv.Itoa(int(spec.Port))},
 		{Name: "QUEEN_RAFT_REPLICATOR", Value: "openraft"},
-		{Name: "QUEEN_RAFT_DIR", Value: dataDir},
+		{Name: "QUEEN_RAFT_DIR", Value: raftDir(qc)},
 		{Name: "QUEEN_RAFT_NODE_ID", Value: "ordinal"},
 		{Name: "QUEEN_RAFT_PEERS", Value: peers(qc, pods)},
 		secretEnv(qc, "QUEEN_RAFT_TOKEN", false),

@@ -94,13 +94,30 @@ func (r *QueenClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 	setDefaults(&qc)
 
+	// The StatefulSet first: one the QueenCluster does not control yet is
+	// taken over only when that changes nothing but who runs it, and until
+	// then nothing is touched, the Services included.
+	var sts appsv1.StatefulSet
+	err := r.Get(ctx, req.NamespacedName, &sts)
+	if err != nil && !apierrors.IsNotFound(err) {
+		return ctrl.Result{}, err
+	}
+	exists := err == nil
+	if exists {
+		why, err := r.statefulSetBlocked(ctx, &qc, &sts)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if why != "" {
+			return r.finish(ctx, &qc, nil, wait(PhaseBlocked, "%s", why))
+		}
+	}
+
 	if err := r.syncServices(ctx, &qc); err != nil {
 		return ctrl.Result{}, err
 	}
 
-	var sts appsv1.StatefulSet
-	err := r.Get(ctx, req.NamespacedName, &sts)
-	if apierrors.IsNotFound(err) {
+	if !exists {
 		// A new cluster, or a StatefulSet being created again around its
 		// pods after its volume template changed.
 		fresh := statefulSet(&qc, r.podsWanted(ctx, &qc))
@@ -112,9 +129,6 @@ func (r *QueenClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		}
 		r.event(&qc, "Created", "created StatefulSet %s with %d pods", fresh.Name, *fresh.Spec.Replicas)
 		return r.finish(ctx, &qc, nil, Action{Kind: Wait, Phase: phaseWhileForming(&qc), Message: "the StatefulSet was created"})
-	}
-	if err != nil {
-		return ctrl.Result{}, err
 	}
 	if err := r.syncStatefulSet(ctx, &qc, &sts); err != nil {
 		return ctrl.Result{}, err
@@ -250,11 +264,29 @@ func mergeLabels(have, want map[string]string) map[string]string {
 	return have
 }
 
+// statefulSetBlocked says why the StatefulSet cannot take the operator's pod
+// template, or, for one the QueenCluster does not control yet, why it cannot
+// be taken over now; "" when nothing stands in the way.
+func (r *QueenClusterReconciler) statefulSetBlocked(ctx context.Context, qc *queenv1.QueenCluster, sts *appsv1.StatefulSet) (string, error) {
+	if metav1.IsControlledBy(sts, qc) {
+		return selectorBlocked(qc, sts, podTemplate(qc, int(*sts.Spec.Replicas)).Labels), nil
+	}
+	var pods corev1.PodList
+	if sel := sts.Spec.Selector; sel != nil && len(sel.MatchLabels) > 0 && len(sel.MatchExpressions) == 0 {
+		if err := r.List(ctx, &pods, client.InNamespace(qc.Namespace), client.MatchingLabels(sel.MatchLabels)); err != nil {
+			return "", err
+		}
+	}
+	return takeoverBlocked(qc, sts, pods.Items), nil
+}
+
 // syncStatefulSet brings the parts of the StatefulSet that may change to
 // what the spec asks, for the pods it has now. Nothing here restarts a pod:
-// the strategy is OnDelete.
+// the strategy is OnDelete. A StatefulSet taken over gets the same: its pods
+// keep running, and restart into the new template one at a time.
 func (r *QueenClusterReconciler) syncStatefulSet(ctx context.Context, qc *queenv1.QueenCluster, sts *appsv1.StatefulSet) error {
 	want := statefulSet(qc, int(*sts.Spec.Replicas))
+	takeover := !metav1.IsControlledBy(sts, qc)
 	before := sts.DeepCopy()
 	sts.Labels = mergeLabels(sts.Labels, want.Labels)
 	sts.Spec.Template = want.Spec.Template
@@ -264,7 +296,13 @@ func (r *QueenClusterReconciler) syncStatefulSet(ctx context.Context, qc *queenv
 	if err := controllerutil.SetControllerReference(qc, sts, r.Scheme); err != nil {
 		return err
 	}
-	return r.Patch(ctx, sts, client.MergeFrom(before))
+	if err := r.Patch(ctx, sts, client.MergeFrom(before)); err != nil {
+		return err
+	}
+	if takeover {
+		r.event(qc, "TakeOver", "took over StatefulSet %s: its pods restart into the QueenCluster's template one at a time, the leader last", sts.Name)
+	}
+	return nil
 }
 
 // act carries out the step the plan decided, and returns the action as it
