@@ -2,9 +2,11 @@ package cmd
 
 import (
 	"bytes"
+	"reflect"
 	"strings"
 	"testing"
 
+	queen "github.com/smartpricing/queen/clients/client-go/v2"
 	"gopkg.in/yaml.v3"
 )
 
@@ -75,7 +77,9 @@ func assertOptions(t *testing.T, got map[string]interface{}, want map[string]int
 			t.Errorf("%s did not bind, so `replace` puts it back to the default: %+v", k, got)
 			continue
 		}
-		if g != w {
+		// DeepEqual, not !=: a reading queue's `from` binds as queen.ReadSources,
+		// a slice, and != on two interfaces holding slices panics.
+		if !reflect.DeepEqual(g, w) {
 			t.Errorf("%s bound to %v (%T), want %v (%T)", k, g, g, w, w)
 		}
 	}
@@ -135,6 +139,10 @@ config:
   deadLetterQueue: true
   dlqAfterMaxRetries: true
   encryptionEnabled: true
+  from: orders-raw
+  where: "data.kind = 'paid'"
+  partitionBy: data.customerId
+  start: all
 `)
 	assertOptions(t, got, map[string]interface{}{
 		"leaseTime": 60, "retryLimit": 5, "retryDelay": 2500, "priority": 7,
@@ -142,6 +150,8 @@ config:
 		"retentionSeconds": 86400, "completedRetentionSeconds": 3600,
 		"maxWaitTimeSeconds": 604800, "dedupWindowSeconds": 600, "retentionEnabled": true,
 		"deadLetterQueue": true, "dlqAfterMaxRetries": true, "encryptionEnabled": true,
+		"from": queen.ReadFrom("orders-raw"), "where": "data.kind = 'paid'",
+		"partitionBy": "data.customerId", "start": "all",
 	})
 	if n := len(queueConfigKeys()); n != len(got) {
 		t.Fatalf("QueueConfig exposes %d manifest keys, this document writes %d; extend it", n, len(got))
