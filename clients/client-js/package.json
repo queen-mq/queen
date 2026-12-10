@@ -1,6 +1,6 @@
 {
   "name": "queen-mq",
-  "version": "2.9.2",
+  "version": "2.12.2",
   "type": "module",
   "description": "Client for QueenMQ, a kernel for distributed systems: queues per entity, state, timers and locks that commit together. Plus a fluent streaming SDK (windows, joins, gates).",
   "main": "client-v2/index.js",

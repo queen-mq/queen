@@ -41,10 +41,10 @@
 
 #pragma once
 
-#define QUEEN_CLIENT_VERSION "2.9.0"
+#define QUEEN_CLIENT_VERSION "2.12.2"
 #define QUEEN_CLIENT_VERSION_MAJOR 2
-#define QUEEN_CLIENT_VERSION_MINOR 8
-#define QUEEN_CLIENT_VERSION_PATCH 0
+#define QUEEN_CLIENT_VERSION_MINOR 12
+#define QUEEN_CLIENT_VERSION_PATCH 2
 
 #include <string>
 #include <vector>
@@ -109,7 +109,7 @@ namespace queen {
 
 using json = nlohmann::json;
 
-/** This client's version: 2.9.0. */
+/** This client's version: 2.12.2. */
 inline const char* version() { return QUEEN_CLIENT_VERSION; }
 
 // ============================================================================

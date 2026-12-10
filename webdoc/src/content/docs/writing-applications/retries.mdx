@@ -146,6 +146,8 @@ verifiedBy:
 # at or past it) and deletes the cursor a seek of 2.9.0 to 2.12.1 left for the group on the source;
 # facade/real.rs gives a linked message in a pop's answer the time it was pushed as its createdAt
 # (and its pop lag), not the time its link was written. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-10 (C++ client 2.12.2): queen_client.hpp moved only its version
+# macros (2.12.2: minor 12, patch 2); nothing on this page changes
 ---
 
 Every `failed` ack spends one retry. The message comes back after the queue's `retryDelay`, and its partition waits with it, for that consumer group. After `retryLimit` failures, the message goes to the dead-letter queue and the group moves on. You set both on the queue (see [Create and configure queues](/writing-applications/queues/)).

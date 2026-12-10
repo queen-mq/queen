@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "queen-mq"
-version = "2.9.0"
+version = "2.12.2"
 description = "Python client for QueenMQ, a kernel for distributed systems: queues per entity, state, timers and locks that commit together. Plus a fluent streaming SDK."
 readme = "README.md"
 authors = [

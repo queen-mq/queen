@@ -147,6 +147,8 @@ verifiedBy:
 # at or past it) and deletes the cursor a seek of 2.9.0 to 2.12.1 left for the group on the source;
 # facade/real.rs gives a linked message in a pop's answer the time it was pushed as its createdAt
 # (and its pop lag), not the time its link was written. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-10 (C++ client 2.12.2): queen_client.hpp moved only its version
+# macros (2.12.2: minor 12, patch 2); nothing on this page changes
 ---
 
 An ack tells the broker what happened to a message. A `completed` ack moves the consumer group's cursor past it, and that is all: the message stays in its partition until retention removes it.

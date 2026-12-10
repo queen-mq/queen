@@ -50,7 +50,7 @@ from .utils.defaults import (
     BUFFER_DEFAULTS,
 )
 
-__version__ = "2.9.0"
+__version__ = "2.12.2"
 
 __all__ = [
     "Queen",

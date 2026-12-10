@@ -5,7 +5,10 @@ Release history for the Queen MQ server and client SDKs. Full release notes live
 
 ## 2.12.2 - 2026-12-10
 
-**Upgrading: a rolling restart.** Nothing changes in the raft log or in the stored state.
+**Upgrading: a rolling restart.** Nothing changes in the raft log or in the stored state. The
+JavaScript, Python, Go, PHP and C++ clients move to 2.12.2 and the Rust client to 2.13.0, for job
+progress (below); `queen-laravel-rust` is new, at 0.1.0. The supervisor stays at 0.10.0,
+`queen-protocol` at 1.7.0 and queenctl at 2.7.1.
 
 **Server: a filtered consumer group seeks.** Since filtered groups came in 2.9.0, a seek of a group
 that pops with a `where` moved nothing: it wrote a cursor for the group on the queue, where the
