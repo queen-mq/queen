@@ -233,7 +233,7 @@ Full details: [queenmq.com/benchmarks](https://queenmq.com/benchmarks/)
 - [The model](https://queenmq.com/introduction/model/): partitions, leases, transactions and a plain HTTP interface; [guarantees](https://queenmq.com/introduction/guarantees/).
 - [Writing applications](https://queenmq.com/writing-applications/): queues, push, pop, acks, retries, transactions, KV, locks, timers, ephemeral queues and streams, every example in six languages.
 - [Patterns](https://queenmq.com/patterns/): work queue, pub/sub, request/reply, workflows, windowed aggregation, rate limiting, delayed messages and more.
-- [Integrations](https://queenmq.com/integrations/): Kafka clients, S3, PostgreSQL, Laravel.
+- [Integrations](https://queenmq.com/integrations/): Kafka clients, S3, PostgreSQL, Laravel PHP and the [Laravel Rust queue driver](clients/client-rust/laravel/README.md).
 - [Manage clusters](https://queenmq.com/manage/): [Docker](https://queenmq.com/manage/docker/), [Kubernetes](https://queenmq.com/manage/kubernetes/), [upgrades and monitoring](https://queenmq.com/manage/upgrades-monitoring/), [recovery](https://queenmq.com/manage/recovery/), [tenants](https://queenmq.com/manage/tenants/).
 - [Architecture](https://queenmq.com/architecture/): one leader per tenant, the write path, Raft, storage down to the bytes.
 - [Compared to Kafka, SQS and Temporal](https://queenmq.com/introduction/compare/).

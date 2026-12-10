@@ -527,16 +527,21 @@ impl TransactionBuilder {
     /// So `commit().await?` alone is no longer proof that the bundle landed.
     /// `resp.success` is.
     pub async fn commit(self) -> Result<TransactionResponse> {
+        let resp = self.commit_response().await?;
+        if !resp.success && resp.lost_precondition().is_none() {
+            return Err(Error::Invalid(format!(
+                "transaction rolled back: {}",
+                resp.error.as_deref().unwrap_or("no reason given")
+            )));
+        }
+        Ok(resp)
+    }
+
+    /// Commit and return the broker's verdict, including its machine-readable rollback reason.
+    /// Callers must check `success` before treating the operation as complete.
+    pub async fn commit_response(self) -> Result<TransactionResponse> {
         match self.commit_outcome().await? {
-            TxOutcome::Answered(resp) => {
-                if !resp.success && resp.lost_precondition().is_none() {
-                    return Err(Error::Invalid(format!(
-                        "transaction rolled back: {}",
-                        resp.error.as_deref().unwrap_or("no reason given")
-                    )));
-                }
-                Ok(resp)
-            }
+            TxOutcome::Answered(resp) => Ok(resp),
             TxOutcome::LockNotHeld(name) => Err(Error::Invalid(format!(
                 "lock '{name}' is not held; there is nothing to guard with"
             ))),

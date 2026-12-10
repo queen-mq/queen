@@ -21,7 +21,9 @@ WORKDIR /suite/clients/client-rust
 
 # Compile the test binaries at build time so a slow first cargo build does not
 # eat into the suite's wall clock (and cannot be mistaken for a hung broker).
+ENV CARGO_TARGET_DIR=/suite/target
 RUN cargo test --locked --no-run
+RUN cargo test --manifest-path laravel/Cargo.toml --locked --no-run
 
 # The feed stream tests (tests/feed_support) start the conformance kit's fake
 # broker with node. The script uses only node's standard library. Both come

@@ -726,6 +726,49 @@ impl QueueBuilder {
     /// One pop round trip. `commit_on_delivery` is passed in rather than read
     /// from the builder so the consume loop can always ask for a leased pop.
     pub(crate) async fn pop_once(&self, commit_on_delivery: bool) -> Result<PopOutcome> {
+        let (url, opts) = self.pop_request(commit_on_delivery)?;
+        let resp = self.inner.http.pop(&url, &opts).await?;
+        self.check_pop(resp.as_ref())?;
+        let Some(resp) = resp else {
+            return Ok(PopOutcome::empty());
+        };
+        Ok(PopOutcome {
+            messages: resp.messages,
+            autopilot: resp.autopilot,
+        })
+    }
+
+    /// Reserve at most one leased message and return its one-based delivery attempt.
+    /// Uses the JSON response so older SDK message literals stay source-compatible.
+    pub async fn pop_one_with_attempt(self) -> Result<Option<(Message, u32)>> {
+        #[derive(serde::Deserialize)]
+        struct Delivery {
+            #[serde(rename = "deliveryAttempt")]
+            attempt: std::num::NonZeroU32,
+            #[serde(flatten)]
+            message: Message,
+        }
+        #[derive(serde::Deserialize)]
+        struct Answer {
+            #[serde(default)]
+            messages: Vec<Delivery>,
+            #[serde(flatten)]
+            metadata: PopResponse,
+        }
+
+        let builder = self.batch(1).partitions(1);
+        let (url, opts) = builder.pop_request(false)?;
+        let answer: Option<Answer> = builder.inner.http.get_json(&url, &opts).await?;
+        builder.check_pop(answer.as_ref().map(|a| &a.metadata))?;
+        let mut deliveries = answer.into_iter().flat_map(|a| a.messages);
+        match (deliveries.next(), deliveries.next()) {
+            (None, _) => Ok(None),
+            (Some(d), None) if d.message.is_leased() => Ok(Some((d.message, d.attempt.get()))),
+            _ => Err(Error::Decode("expected a single leased delivery".into())),
+        }
+    }
+
+    fn pop_request(&self, commit_on_delivery: bool) -> Result<(String, Opts)> {
         let path = self.pop_path()?;
         let url = format!(
             "{path}?{}",
@@ -743,8 +786,10 @@ impl QueueBuilder {
         } else {
             opts = opts.timeout(self.poll_timeout);
         }
+        Ok((url, opts))
+    }
 
-        let resp: Option<PopResponse> = self.inner.http.pop(&url, &opts).await?;
+    fn check_pop(&self, resp: Option<&PopResponse>) -> Result<()> {
         let Some(resp) = resp else {
             // A bodiless 204 — the shape a pre-1.1.0 broker gives an empty pop.
             // A conflating broker never sends it, so for a consumer that asked
@@ -753,13 +798,14 @@ impl QueueBuilder {
             // a filtered group's pop.
             self.check_conflation(None)?;
             self.check_filtered(None)?;
-            return Ok(PopOutcome::empty());
+            return Ok(());
         };
         if !resp.success {
             return Err(Error::Http {
                 status: 200,
                 message: resp
                     .error
+                    .clone()
                     .unwrap_or_else(|| "pop failed without a reason".into()),
                 code: None,
                 retry_after_seconds: None,
@@ -769,12 +815,9 @@ impl QueueBuilder {
         // Before the messages are handed over, never after: the whole point is
         // that no message from a backlog the caller asked to skip is ever
         // processed. §4.
-        self.check_conflation(Some(&resp))?;
-        self.check_filtered(Some(&resp))?;
-        Ok(PopOutcome {
-            messages: resp.messages,
-            autopilot: resp.autopilot,
-        })
+        self.check_conflation(Some(resp))?;
+        self.check_filtered(Some(resp))?;
+        Ok(())
     }
 
     // ------------------------------------------------------------- lifecycle

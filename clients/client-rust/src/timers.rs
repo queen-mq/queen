@@ -171,6 +171,23 @@ impl Timers {
         }
     }
 
+    /// Count pending timers whose keys start with `prefix` in this queue.
+    pub async fn count(&self, queue: &str, prefix: &str) -> Result<u64> {
+        #[derive(serde::Deserialize)]
+        struct Count {
+            count: u64,
+        }
+        let path = format!(
+            "/api/v1/timers/{}?mode=count&prefix={}",
+            urlencode(queue),
+            urlencode(prefix),
+        );
+        let answer: Option<Count> = self.inner.http.get_json(&path, &Opts::default()).await?;
+        answer
+            .map(|r| r.count)
+            .ok_or_else(|| Error::Decode("timer count returned an empty body".into()))
+    }
+
     /// Send operations built by hand, in one round trip.
     ///
     /// Note the asymmetry this route has and [`Timers::cancel`] does not: on a

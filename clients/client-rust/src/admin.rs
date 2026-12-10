@@ -302,6 +302,25 @@ impl Admin {
         queue: &str,
         seek: &SeekRequest,
     ) -> Result<serde_json::Value> {
+        self.seek(group, queue, seek).await
+    }
+
+    /// Advance just this group's cursor past the existing backlog and revoke its leases.
+    pub async fn seek_consumer_group_to_end(
+        &self,
+        group: &str,
+        queue: &str,
+    ) -> Result<serde_json::Value> {
+        self.seek(group, queue, &serde_json::json!({"toEnd": true}))
+            .await
+    }
+
+    async fn seek<B: serde::Serialize>(
+        &self,
+        group: &str,
+        queue: &str,
+        seek: &B,
+    ) -> Result<serde_json::Value> {
         self.post(
             &format!(
                 "/api/v1/consumer-groups/{}/queues/{}/seek",
