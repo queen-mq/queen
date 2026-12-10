@@ -40,7 +40,8 @@
   --display: "Jost Variable", "Futura", ui-sans-serif, system-ui, sans-serif;
   --text: var(--nb-font-sans);
   --mono: var(--nb-font-mono);
-  --tb: 48px;
+  /* the bar as tall as the docs' header (Header.astro, h-14), so the word does not move between them */
+  --tb: 56px;
   --pad: 32px;
   color: var(--ink2);
   font: 14px/1.5 var(--text);
@@ -135,18 +136,23 @@
   column-gap: 20px;
   align-items: center;
 }
-/* the word as far from the window's edge as a card's words are from the card's */
+/* the word where the docs' header has it (Header.astro): 28.5 px tall, 16 px from the window's edge, 24 px from 1024 px up */
 .qt .tb-home {
   display: flex;
   align-items: center;
   align-self: stretch;
-  padding: 0 6px 0 var(--pad);
+  padding: 0 6px 0 16px;
   color: var(--ink);
 }
 .qt .tb-home svg {
-  width: 96px;
-  height: auto;
+  width: auto;
+  height: 28.5px;
   display: block;
+}
+@media (min-width: 1024px) {
+  .qt .tb-home {
+    padding-left: 24px;
+  }
 }
 .qt .stats {
   display: flex;
@@ -962,7 +968,6 @@
 /* ---- a phone: the bar keeps the word, Docs, search and the theme ---- */
 @media (max-width: 719.98px) {
   .qt {
-    --tb: 52px;
     --pad: 16px;
   }
   .qt .tb-r .w:not(.ph),
