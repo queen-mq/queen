@@ -118,6 +118,18 @@ test('a chart is in one unit, the leader’s line first', () => {
   assert.equal(c.format(2.5), '2.5 GB')
 })
 
+test('the network and the Raft port are in bits a second: their values are bytes, their unit Mb/s or Gb/s', () => {
+  // 12-07 the two charts moved to 'bits' (Mb/Gb a second, as a link's speed is said): bytes a second in, 1000-based bits out
+  const net = chartToDraw({ id: 'network', title: 'Network', unit: 'bits', sub: 'in and out', has: true, series: [line('node-2', 247134, 597878), line('node-1', 583228, 1500000)] }, 'node-1')
+  assert.equal(net.what, 'in and out, Mb/s')
+  assert.deepEqual(net.series[0].points.map((p) => p[1]), [583228 * 8 / 1e6, 12])
+  assert.deepEqual([net.lead, net.rest], ['12', ['4.78']])
+  assert.equal(net.format(4.67), '4.67 Mb/s')
+  const raft = chartToDraw({ id: 'raft', title: 'Raft port', unit: 'bits', sub: 'in and out', has: true, series: [line('node-1', 2e8, 3e8)] }, 'node-1')
+  assert.equal(raft.what, 'in and out, Gb/s')
+  assert.equal(raft.lead, '2.4')
+})
+
 test('live, it says the last value there is; on a past window, the mean', () => {
   const chart = { id: 'cpu', title: 'CPU', unit: 'pct', sub: '', has: true, series: [line('node-1', 10, 20, null), line('node-2', 0.4, 0.2, null)] }
   const now = chartToDraw(chart, 'node-1', true)

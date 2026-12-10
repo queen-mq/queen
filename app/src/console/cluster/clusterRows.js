@@ -2,6 +2,7 @@
 // clusterViews.js. Pure: test/cluster-rows.test.js.
 import { formatMapPct } from '../../composables/useRaftCluster.js'
 import { niceUnit, plainValue } from '../../ui/chartMath.js'
+import { BIT_UNITS } from '../../composables/useTraffic.js'
 import { count, ms, nameOf, nodeRows, pct, size, storeRows, toneOf } from './clusterViews.js'
 
 const num = (v) => (v === null || v === undefined || v === '' || !Number.isFinite(Number(v)) ? null : Number(v))
@@ -115,6 +116,9 @@ export function standbyWords(link) {
 const UNITS = {
   bytes: [['B', 1], ['KB', 1024], ['MB', 1024 ** 2], ['GB', 1024 ** 3], ['TB', 1024 ** 4]],
   rate: [['B/s', 1], ['KB/s', 1024], ['MB/s', 1024 ** 2], ['GB/s', 1024 ** 3]],
+  // the network and the Raft port (12-07): bits a second, 1000-based, from the bytes the broker gives
+  // (useTraffic.js BIT_UNITS, whose `div` is in bytes); without it they drew bare bytes a second
+  bits: BIT_UNITS.map((u) => [u.label, u.div]),
 }
 // What each is, in the words beside its title.
 const WHAT = {
