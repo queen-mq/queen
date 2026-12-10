@@ -3,7 +3,7 @@
 Release history for the Queen MQ server and client SDKs. Full release notes live on
 [GitHub Releases](https://github.com/queen-mq/queen/releases).
 
-## Unreleased
+## 2.12.2 - 2026-12-10
 
 **Upgrading: a rolling restart.** Nothing changes in the raft log or in the stored state.
 
