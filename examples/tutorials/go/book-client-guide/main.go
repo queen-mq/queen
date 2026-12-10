@@ -8,7 +8,7 @@
 //
 // Run it against the node that the book's first section starts:
 //
-//	docker run -p 6632:6632 ghcr.io/queen-mq/queen:2.12.1
+//	docker run -p 6632:6632 ghcr.io/queen-mq/queen:2.12.2
 //	GOWORK=off go run ./book-client-guide
 //
 // run.sh runs a copy with localhost:6632 replaced by $QUEEN_URL.

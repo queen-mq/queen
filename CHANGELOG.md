@@ -46,6 +46,39 @@ the volume that holds a node's data (a chart's `raftDataSubdir`); it cannot chan
 object. An image built by hand from a branch other than `release` is tagged `sha-<commit>` only, so
 it no longer replaces `:latest` or the release's tag.
 
+**SDKs: job progress, in all six.** A worker reports how far a job has got, and any other process
+reads it by the job's id: `reportProgress(id, update)` and `getProgress(id)` in JavaScript and PHP,
+`report_progress` and `get_progress` in Python, Rust and C++, `ReportProgress` and `GetProgress` in
+Go. A snapshot holds the status, the attempt, `processed`, `total` and a phase. It lives in KV, in
+the namespace `queen-metrics` unless you name another, in the format the Laravel dashboard's job
+tracking already reads. Within one attempt an update keeps the fields it leaves out; a new attempt
+starts its own count, and a late worker of an older or a closed attempt gets `false` instead of
+overwriting the newer one. The Go client's `Message` gains `DeliveryAttempt` (one-based), so a Go
+handler can report the attempt it runs. See
+[Report and read job progress](https://queenmq.com/writing-applications/clients/#report-and-read-job-progress).
+
+**Laravel Rust: a queue driver.** Laravel Rust 0.3 jobs run on QueenMQ with the standard
+`laravel queue:work` worker: the crate `queen-laravel-rust` registers a `queen` connection. It needs
+Rust 1.99 or later. See its
+[README](https://github.com/queen-mq/queen/blob/master/clients/client-rust/laravel/README.md). The
+Rust client moves to 2.13.0.
+
+**queen-debug: an MCP server to debug a running cluster.** It gives an AI agent 23 tools: what is
+wrong with the cluster, why a queue is not moving, what happened to one message, plus the nodes,
+logs, queues, groups, dead letters, traces, KV, timers, locks, streams and connectors. It reads and
+never repairs: it names the step and the recovery guide, and a person runs it; its one write, a KV
+probe, is off by default. It runs as its own Deployment in its own namespace, reached by
+`kubectl port-forward`, and asks every pod directly, so it still answers when a lost quorum empties
+the broker's Services. Its queue, group and node verdicts are the console's own rules. Nothing in
+the broker changes. See
+[deploy/queen-debug](https://github.com/queen-mq/queen/blob/master/deploy/queen-debug/README.md).
+
+**Site: the homepage follows the README.** Under its first screen, in the README's words and order:
+the console, every feature with a link to its docs page, why partitions are for ordering, one step
+and one commit, the benchmarks and how to run a node, read from README.md when the site is built.
+The dark theme is the console's Soft and the light theme neutral greys. The tour's pages are gone:
+each of their addresses leads to the docs page of its topic.
+
 ## 2.12.1 - 2026-12-07
 
 **Upgrading from 2.12.0: a rolling restart.** Nothing changes in the raft log or in the stored
