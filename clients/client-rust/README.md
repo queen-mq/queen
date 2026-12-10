@@ -5,10 +5,12 @@ queues per entity, state, timers and locks that commit together, in its own repl
 
 ```toml
 [dependencies]
-queen-mq = "2.12.0"
+queen-mq = "2.13.0"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 serde_json = "1"
 ```
+
+For Laravel Rust applications, see the [Queen queue driver](laravel/README.md).
 
 ## Upgrading from 2.9
 
