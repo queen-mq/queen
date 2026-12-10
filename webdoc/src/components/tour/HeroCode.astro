@@ -1,27 +1,20 @@
 ---
 /**
- * The Overview's hero window: the promise in code, one step that acks the
- * message, writes the order's state, pushes the next event and sets tomorrow's
- * timer in one commit. The code is the tested region of the five-minute
- * programs, in all six languages, and the page's language shows one (CSS on
- * `data-lang`, set before the first paint). Its link goes to the docs page that
- * explains the step. In the hero it shows from 1400 px up, where its lines fit
- * beside the words (src/styles/tour.css); below that the hero is the words alone.
- * Commit's page shows it under its rows at every width (`under`).
+ * The hero's window: the promise in code, one step that acks the message,
+ * writes the order's state, pushes the next event and sets tomorrow's timer in
+ * one commit. The code is the tested region of the five-minute programs, in all
+ * six languages, and the page's language shows one (CSS on `data-lang`, set
+ * before the first paint). Its link goes to the docs page that explains the
+ * step. It shows from 1400 px up, where its lines fit beside the words
+ * (src/styles/tour.css); below that the hero is the words alone.
  */
 import { hero } from "@/lib/home";
 import { heroStep } from "@/lib/tour";
 
-interface Props {
-  /** Under Commit's rows instead of beside the hero's words. */
-  under?: boolean;
-}
-
-const { under = false } = Astro.props;
 const { variants, href } = heroStep();
 ---
 
-<div class={under ? "step-code" : "hero-code"} data-pagefind-ignore>
+<div class="hero-code" data-pagefind-ignore>
   <div class="bar">
     <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
     <b>{hero.code.label}</b>

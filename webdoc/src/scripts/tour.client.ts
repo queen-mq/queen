@@ -1,8 +1,6 @@
 /**
- * The tour's frame in the browser (src/components/tour/TourFrame.astro): the code
- * language and its menu, the keys, and the phone's sheet of parts. Every part is
- * its own page, so the way on is a link: J and K follow the page's previous and
- * next part, G and a letter open a part.
+ * The homepage's frame in the browser (src/components/tour/TourFrame.astro): the
+ * code language and its menu, and the keys.
  *
  * The theme toggle is the site's (theme-toggle.client.ts); search is the site's
  * dialog (BaseLayout), which takes ⌘K itself.
@@ -113,15 +111,10 @@ function init(frame: HTMLElement) {
     toastTimer = window.setTimeout(() => t.classList.remove("on"), 1800);
   }
 
-  // ---- the phone's sheet: every part ----
-  $("[data-sheet]")?.addEventListener("click", (e) => show($("#sheet")!, e.currentTarget as HTMLElement));
-
   // ---- the keys, as in the console ----
   const help = $("#help")!;
-  const keys = new Map($$<HTMLAnchorElement>(".rail .tile").map((t) => [t.dataset.key!, t.href]));
   const typing = (t: EventTarget | null) =>
     t instanceof HTMLElement && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName));
-  let gAt = 0;
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
       if (open) {
@@ -133,33 +126,6 @@ function init(frame: HTMLElement) {
     // ⌘K is the site's search; a dialog of the site's own (search) takes the keys while open
     if (e.metaKey || e.ctrlKey || e.altKey || typing(e.target) || open || document.querySelector("dialog[open]")) return;
     const k = e.key.toLowerCase();
-    if (gAt && Date.now() - gAt < 1200) {
-      gAt = 0;
-      const to = keys.get(k);
-      if (to) {
-        e.preventDefault();
-        location.href = to;
-      }
-      return;
-    }
-    if (k === "g") {
-      gAt = Date.now();
-      return;
-    }
-    if (k === "j" || e.key === "ArrowRight") {
-      if (frame.dataset.next) {
-        e.preventDefault();
-        location.href = frame.dataset.next;
-      }
-      return;
-    }
-    if (k === "k" || e.key === "ArrowLeft") {
-      if (frame.dataset.prev) {
-        e.preventDefault();
-        location.href = frame.dataset.prev;
-      }
-      return;
-    }
     if (e.key === "/" && !e.shiftKey) {
       e.preventDefault();
       $("[data-search-trigger]")?.click();

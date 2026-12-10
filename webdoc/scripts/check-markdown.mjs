@@ -398,7 +398,8 @@ for (const source of pages) {
 // 5. The landing page, which no content entry covers.
 //
 // `src/pages/index.astro` and `src/pages/index.md.ts` both render the copy in
-// `src/lib/home.ts`, so they cannot drift in what they say. What can still go
+// `src/lib/home.ts` and the README's words of `src/lib/readme.ts`, so they
+// cannot drift in what they say. What can still go
 // wrong is a block the page shows and the twin forgets. The page marks every
 // element whose text must reach the markdown with `data-md`; this reads the
 // built page and looks for each one in `dist/index.md` and the corpus. Links
@@ -415,8 +416,10 @@ function flatten(text) {
     .replace(/&gt;/g, ">")
     .replace(/&amp;/g, "&")
     .replace(/\*\*/g, "")
+    .replace(/`/g, "") // inline code: <code> on the page, backticks in the markdown
     .replace(/\s+/g, " ")
     .replace(/\s+([,.;:!?)\]])/g, "$1")
+    .replace(/([(\[])\s+/g, "$1") // "(<b>at-least-once</b>)" left a space after the bracket
     .trim();
 }
 

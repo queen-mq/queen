@@ -12,27 +12,29 @@ import { join } from "node:path";
  * teaches a crawler to ignore the field; one that moves only when a page does
  * tells it which pages to fetch again.
  *
- * The homepage is the tour's Overview: `src/pages/index.astro` with its copy
- * in `src/lib/home.ts`, drawn in the tour's frame. A part of the tour
- * (/tour/<part>/) is built from the map, the homepage's copy, the tour's
- * model and its frame. Each takes the newest of its sources; the
- * tour's pages also give that date to their TechArticle (`lastModified`). A
- * file git does not know yet (a page written but not committed) takes its
- * modification time. A shallow clone has no history to read, so it gets no
+ * The homepage is `src/pages/index.astro`, its first screen's copy in
+ * `src/lib/home.ts` and the rest read from the repository's README.md
+ * (`src/lib/readme.ts`), drawn in the console's frame. It takes the newest of
+ * its sources. A file git does not know yet (a page written but not committed)
+ * takes its modification time. A shallow clone has no history to read, so it gets no
  * dates at all rather than wrong ones; CI checks out with `fetch-depth: 0`
  * for the same reason.
  */
 
-/** The frame the homepage and the tour share. Directories hold every file under them. */
-const FRAME_SOURCES = [
+/** The repository's README, outside webdoc/: the homepage under its first screen. */
+const README = "../README.md";
+/** The homepage and its frame. Directories hold every file under them. */
+const HOME_SOURCES = [
+  "src/pages/index.astro",
+  "src/lib/home.ts",
+  "src/lib/readme.ts",
+  README,
   "src/lib/tour.ts",
   "src/lib/tour-paint.ts",
   "src/components/tour",
   "src/styles/tour.css",
   "src/scripts/tour.client.ts",
 ];
-const HOME_SOURCES = ["src/pages/index.astro", "src/lib/home.ts", ...FRAME_SOURCES];
-const TOUR_SOURCES = ["src/pages/tour", "src/lib/map.ts", "src/lib/home.ts", "src/lib/book-code.ts", ...FRAME_SOURCES];
 const DOCS_DIR = "src/content/docs";
 
 type Dates = Map<string, string>;
@@ -50,7 +52,7 @@ function git(webdoc: string, args: string[]): string {
 function readGitDates(webdoc: string): Dates | null {
   try {
     if (git(webdoc, ["rev-parse", "--is-shallow-repository"]).trim() === "true") return null;
-    const paths = [...new Set([DOCS_DIR, ...HOME_SOURCES, ...TOUR_SOURCES])];
+    const paths = [DOCS_DIR, ...HOME_SOURCES.filter((p) => p !== README)];
     const log = git(webdoc, ["log", "--format=t:%aI", "--name-only", "--relative", "--", ...paths]);
     const dates: Dates = new Map();
     let current: string | undefined;
@@ -58,6 +60,9 @@ function readGitDates(webdoc: string): Dates | null {
       if (line.startsWith("t:")) current = line.slice(2);
       else if (line && current && !dates.has(line)) dates.set(line, current);
     }
+    // `--relative` names only files under webdoc/: the README's date is read on its own
+    const readme = git(webdoc, ["log", "-1", "--format=%aI", "--", README]).trim();
+    if (readme) dates.set(README, readme);
     return dates;
   } catch {
     return null;
@@ -102,12 +107,11 @@ function files(webdoc: string, sources: string[]): string[] {
 function sourcesOf(webdoc: string, pathname: string): string[] {
   const slug = pathname.replace(/^\/+|\/+$/g, "");
   if (!slug) return files(webdoc, HOME_SOURCES);
-  if (slug.startsWith("tour/")) return files(webdoc, TOUR_SOURCES);
   const candidates = [".mdx", ".md", "/index.mdx", "/index.md"].map((ext) => `${DOCS_DIR}/${slug}${ext}`);
   return candidates.filter((file) => existsSync(join(webdoc, file))).slice(0, 1);
 }
 
-/** Git's dates, read once per build: the sitemap and the tour's pages share them. */
+/** Git's dates, read once per build. */
 const datesByRoot = new Map<string, Dates | null>();
 function datesOf(webdoc: string): Dates | null {
   if (!datesByRoot.has(webdoc)) datesByRoot.set(webdoc, readGitDates(webdoc));

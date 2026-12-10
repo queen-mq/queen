@@ -1,11 +1,13 @@
 /**
- * The landing page's words, in one place.
+ * The landing page's own words, in one place.
  *
- * The landing page is the tour's Overview (src/pages/index.astro, in the
- * console's frame: src/components/tour/). Its numbers, proof and next steps
- * are the tour's Cluster and Start parts (src/lib/tour.ts). The markdown twin
- * (src/pages/index.md.ts) writes the same words for agents and
- * `llms-full.txt`, so the page and its twin cannot say different things.
+ * The landing page (src/pages/index.astro, in the console's frame:
+ * src/components/tour/) is a first screen, the hero and two cards, whose words
+ * are these, and under it the README's body: the console, every feature, two
+ * figures, the benchmarks and how to run a node, read from README.md by
+ * src/lib/readme.ts. The markdown twin (src/pages/index.md.ts) writes the same
+ * words for agents and `llms-full.txt`, so the page and its twin cannot say
+ * different things.
  * `scripts/check-markdown.mjs` still reads the built page and checks that
  * every element marked `data-md` reached `dist/index.md`.
  *
@@ -31,19 +33,19 @@ export const HOME_SUMMARY =
   "transaction per step, all in one log, and so also the broker), that step in code (JavaScript), " +
   "why a kernel in five lines, what " +
   "it replaces and what you keep, why trust it (568 tests of our own written with the Jepsen " +
-  "library, 3M msg/s on three nodes, in production, and the limit), the parts of the tour (queues, " +
-  "consume, streams, state, commit, patterns, connectors, cluster), the measured numbers with their " +
-  "conditions, how to run a node and add a client in JavaScript, Python, Go, Rust, PHP or C++, and " +
-  "where to go next.";
+  "library, 3M msg/s on three nodes, in production, and the limit), the console on a cluster of " +
+  "ten million partitions, every feature with its docs page, why partitions are for ordering and " +
+  "one step is one commit, the measured numbers with their conditions, how to run a node and add " +
+  "a client in JavaScript, Python, Go, Rust, PHP or C++, and where to go next.";
 
 /** The release line, "2.12" from the image's tag, so the two move together. */
 export const LINE = IMAGE.slice(IMAGE.lastIndexOf(":") + 1).split(".").slice(0, 2).join(".");
 
 /**
- * The first screen, on the logo's yellow: the line, the promise under it, the
- * way in, and beside them (from 1400 px up) the promise in code: one step that
- * acks, writes the state, pushes the next message and sets a timer in one
- * commit. The README's first screen says the same words.
+ * The first screen, a filled card: the line, the promise under it, the way in,
+ * and beside them (from 1400 px up) the promise in code: one step that acks,
+ * writes the state, pushes the next message and sets a timer in one commit.
+ * The README's first screen says the same words.
  */
 export const hero = {
   eyebrow: `QueenMQ ${LINE}`,
@@ -53,9 +55,9 @@ export const hero = {
     text: ["What a kernel gives a program (queues, memory, timers, locks),", "QueenMQ gives a distributed system."],
     close: "And they commit together.",
   },
-  /** The buttons: the first goes to Start, the second to the tour's first part (src/lib/tour.ts). */
-  primary: "Run it in five minutes",
-  secondary: "Take the tour",
+  /** The buttons: a local broker and the client (the docs' first page of Write applications), then the docs. */
+  primary: { label: "Run it in five minutes", href: "/writing-applications/" },
+  secondary: { label: "Read the docs", href: "/introduction/" },
   /** The talk, for a reader who knows another broker: built by webdoc/talks/, served from public/. */
   talk: {
     label: "Coming from another broker?",
@@ -63,9 +65,9 @@ export const hero = {
     href: "/talks/coming-from-another-broker/",
   },
   /**
-   * The window's bar: the part, the worker that runs the step (its consumer
-   * group in the code is "fulfillment"), and the way to the step in the tour.
-   * Its code is the tour's (heroStep() in src/lib/tour.ts).
+   * The window's bar: what the step does, the worker that runs it (its
+   * consumer group in the code is "fulfillment"), and the way to the step in
+   * the docs. Its code is heroStep()'s (src/lib/tour.ts).
    */
   code: {
     label: "commit",
@@ -131,63 +133,13 @@ export const trust: { title: string; rows: { title: string; body: string; href: 
   ],
 };
 
-/** The tour's Numbers: the conditions, then each figure. */
-export const proofSection = {
-  lead:
-    "Three GCP nodes, 24 vCPU each, local NVMe. A write is confirmed only after two nodes have " +
-    "written it to disk (fsync). Kafka, Pulsar and Redpanda ran on the same machines.",
-  link: { label: "Full details", href: "/benchmarks/" },
-};
-
-/** Each figure, unit and body reaches dist/index.md (checked). */
-export const proof: { figure: string; unit: string; body: string; href?: string }[] = [
-  {
-    figure: "3M msg/s",
-    unit: "in and out of one queue",
-    body: "From 10 to 10M partitions, p99 15-25 ms. Kafka and Redpanda could not keep up at 50,000 partitions, Pulsar at 100,000.",
-    href: "/benchmarks/queen-vs-kafka/",
-  },
-  {
-    figure: "1M msg/s",
-    unit: "of 1 KB messages",
-    body: "About 1 GB/s, p99 16-22 ms.",
-    href: "/benchmarks/queen-vs-kafka/",
-  },
-  {
-    figure: "5M msg/s",
-    unit: "on one queue at most",
-    body: "One queue of 1,000 partitions.",
-    href: "/benchmarks/queen-vs-kafka/",
-  },
-  {
-    figure: "100 GB",
-    unit: "of lag drained in 32 s",
-    body: "3.4 GB/s, 104.7M messages of 1 KB.",
-  },
-  {
-    figure: "4 ms",
-    unit: "p99 per transaction",
-    body: "10 messages each, at 6,000 transactions per second.",
-    href: "/benchmarks/transactions/",
-  },
-];
-
-/** The tour's Proven. The Jepsen line follows CHANGELOG.md: the whole suite on 2.12, 568 tests, all valid. */
-export const proven: { title: string; body: string; href: string }[] = [
-  {
-    title: "568 Jepsen tests",
-    body: "On 2.12, all valid. No acknowledged message lost, no lease held twice.",
-    href: "/benchmarks/jepsen/",
-  },
-  { title: "In production", body: "At Smartness, where QueenMQ is built.", href: "/introduction/about/" },
-  { title: "Rust, Apache-2.0", body: "Written in Rust. Open source under Apache-2.0.", href: "https://github.com/queen-mq/queen" },
-];
-
 /**
  * The top bar's capsule: the release and the proof in four words, a link to
- * Numbers. A narrower window drops the last ones (`hideBelow`, in px: what the
- * bar holds, measured).
+ * the benchmarks (`capsuleHref`). A narrower window drops the last ones
+ * (`hideBelow`, in px: what the bar holds, measured).
  */
+export const capsuleHref = "/benchmarks/";
+
 export const capsule: { key: string; value: string; hideBelow?: 1460 | 900 }[] = [
   { key: "Version", value: LINE },
   { key: "Jepsen", value: "568 passed" },
@@ -200,7 +152,7 @@ export const nextSection = {
   mcp: "claude mcp add --transport http queen https://queenmq.com/mcp",
 };
 
-/** The book, above the cards of Start (public/book/, book/build.sh --publish). */
+/** The book, first of where to go next in the markdown twin (public/book/, book/build.sh --publish). */
 export const book = {
   title: "The little book of QueenMQ",
   body:
@@ -218,5 +170,5 @@ export const start: { title: string; body: string; href: string }[] = [
   { title: "Compare", body: "Against Kafka, RabbitMQ, SQS and Temporal, and when to pick them.", href: "/introduction/compare/" },
 ];
 
-/** The last line of the tour. */
+/** The last line of the markdown twin, as of the README. */
 export const closing = "Nothing happens halfway.";

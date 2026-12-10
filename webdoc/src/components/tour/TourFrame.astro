@@ -1,10 +1,10 @@
 ---
 /**
- * The console's frame, for the homepage and the tour's parts: a top bar (the word,
- * the proof in one capsule, the code language, the site's pages, search, theme), a
- * column of parts, the page, and what floats over it (the language menu, the keys,
- * the phone's sheet of parts). On a phone the column becomes a bar of the main
- * parts at the bottom.
+ * The console's frame, for the homepage: a top bar (the word, the proof in one
+ * capsule, the code language, the site's pages, search, theme), the page, and
+ * what floats over it (the language menu, the keys). Until 2026-12-10 it also
+ * had a column of parts, a bar of them at a phone's bottom and a sheet of them;
+ * the homepage's list of features took their place.
  *
  * The code language is the site's one setting (`ui-synced-tabs__queen-sdk`, the
  * docs' SDK tabs keep it too). The script at the top of the frame reads it before
@@ -18,28 +18,16 @@ import "../../styles/tour.css";
 import wordmark from "../../assets/queenmq-wordmark.svg?raw";
 import { SITE_NAV } from "@/lib/site-nav";
 import { SDK_LANGS } from "@/lib/book-code";
-import { capsule } from "@/lib/home";
-import { PHONE_PARTS, PROGRAMS, RAIL_BREAK_AFTER, tourParts, type PartId } from "@/lib/tour";
+import { capsule, capsuleHref } from "@/lib/home";
+import { PROGRAMS } from "@/lib/tour";
 import Ico from "./Ico.astro";
 import LangChip from "./LangChip.astro";
 
-interface Props {
-  part: PartId;
-  /** The parts before and after this one: J and K. */
-  prev?: string;
-  next?: string;
-}
-
-const { part, prev, next } = Astro.props;
-const parts = tourParts();
-const numbers = parts.find((p) => p.id === "cluster")!.href;
-/** The site's pages a narrower bar drops first. */
+/** The site's pages a narrower bar drops first; a phone keeps Docs alone. */
 const OPTIONAL = new Set(["Patterns", "Compare", "Benchmarks"]);
-const tileTitle = (p: (typeof parts)[number]) =>
-  `${p.title}${p.blurb ? `: ${p.blurb}` : ""} (G, then ${p.key.toUpperCase()})`;
 ---
 
-<div class="qt" data-prev={prev} data-next={next}>
+<div class="qt">
   <script is:inline>
     (function () {
       var names = { JavaScript: "js", Python: "py", Go: "go", Rust: "rust", PHP: "php", "C++": "cpp" };
@@ -53,7 +41,7 @@ const tileTitle = (p: (typeof parts)[number]) =>
 
   <header class="tb">
     <a class="tb-home" href="/" aria-label="QueenMQ: overview" set:html={wordmark} />
-    <a class="stats" href={numbers} title="Every number, with its conditions">
+    <a class="stats" href={capsuleHref} title="Every number, with its conditions">
       {
         capsule.map((c, i) => (
           <span class:list={["stat", { first: i === 0, w1460: c.hideBelow === 1460, w900: c.hideBelow === 900 }]}>
@@ -66,7 +54,13 @@ const tileTitle = (p: (typeof parts)[number]) =>
     <nav class="tb-r" aria-label="Site">
       <LangChip />
       <span class="sep"></span>
-      {SITE_NAV.map((l) => <a class:list={["w", { opt: OPTIONAL.has(l.label) }]} href={l.href}>{l.label}</a>)}
+      {
+        SITE_NAV.map((l) => (
+          <a class:list={["w", { opt: OPTIONAL.has(l.label), ph: l.label === "Docs" }]} href={l.href}>
+            {l.label}
+          </a>
+        ))
+      }
       <span class="sep"></span>
       <button class="iconbtn" type="button" data-search-trigger aria-label="Search (⌘K)" title="Search (⌘K)">
         <Ico name="search" />
@@ -85,53 +79,9 @@ const tileTitle = (p: (typeof parts)[number]) =>
     </nav>
   </header>
 
-  <nav class="rail" aria-label="Parts">
-    {
-      parts.map((p) => (
-        <>
-          <a
-            class:list={["tile", { last: p.id === "start" }]}
-            href={p.href}
-            data-key={p.key}
-            aria-current={p.id === part ? "true" : undefined}
-            title={tileTitle(p)}
-          >
-            <Ico name={p.icon} />
-            <span class="nm">{p.title}</span>
-          </a>
-          {RAIL_BREAK_AFTER.has(p.id) && <hr />}
-        </>
-      ))
-    }
-  </nav>
-
   <main class="page" id="main-content">
     <slot />
   </main>
-
-  <nav class="pb" aria-label="Parts">
-    {
-      PHONE_PARTS.map((id) => {
-        const p = parts.find((x) => x.id === id)!;
-        return (
-          <a class="tile" href={p.href} aria-current={p.id === part ? "true" : undefined}>
-            <Ico name={p.icon} />
-            <span class="nm">{p.title}</span>
-          </a>
-        );
-      })
-    }
-    <button
-      class="tile"
-      type="button"
-      data-sheet
-      aria-haspopup="dialog"
-      aria-current={PHONE_PARTS.includes(part) ? undefined : "true"}
-    >
-      <Ico name="menu" />
-      <span class="nm">More</span>
-    </button>
-  </nav>
 
   <div class="scrim" id="scrim" hidden></div>
 
@@ -162,29 +112,11 @@ const tileTitle = (p: (typeof parts)[number]) =>
       Keys<button class="iconbtn" type="button" data-close aria-label="Close"><Ico name="close" /></button>
     </div>
     <dl>
-      <dt><kbd>J</kbd> or <kbd>→</kbd></dt><dd>The next part</dd>
-      <dt><kbd>K</kbd> or <kbd>←</kbd></dt><dd>The previous part</dd>
-      <dt><kbd>G</kbd> then <kbd>O</kbd></dt><dd>Overview</dd>
-      <dt><kbd>G</kbd> then <kbd>Q</kbd> <kbd>C</kbd> <kbd>S</kbd></dt><dd>Queues, Consume, Streams</dd>
-      <dt><kbd>G</kbd> then <kbd>K</kbd> <kbd>T</kbd> <kbd>P</kbd></dt><dd>State, Commit, Patterns</dd>
-      <dt><kbd>G</kbd> then <kbd>N</kbd> <kbd>L</kbd> <kbd>R</kbd></dt><dd>Connectors, Cluster, Start</dd>
       <dt><kbd>⌘</kbd><kbd>K</kbd> or <kbd>/</kbd></dt><dd>Search</dd>
       <dt><kbd>L</kbd></dt><dd>The next code language</dd>
       <dt><kbd>?</kbd></dt><dd>These keys</dd>
       <dt><kbd>Esc</kbd></dt><dd>Close</dd>
     </dl>
-  </div>
-
-  <div class="sheet" id="sheet" role="dialog" aria-modal="true" aria-label="Every part" hidden>
-    <div class="grab"></div>
-    {
-      parts.map((p) => (
-        <a href={p.href} aria-current={p.id === part ? "true" : undefined}>
-          <Ico name={p.icon} />
-          {p.title}
-        </a>
-      ))
-    }
   </div>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>

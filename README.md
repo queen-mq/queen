@@ -7,7 +7,7 @@
 
 # A kernel for distributed systems.
 
-[Website](https://queenmq.com) | [The tour](https://queenmq.com/tour/queues/) | [Documentation](https://queenmq.com/introduction/) | [The little book (PDF)](https://queenmq.com/book/) | [Benchmarks](https://queenmq.com/benchmarks/) | [Changelog](https://queenmq.com/reference/changelog/) | [MCP for agents](https://queenmq.com/writing-applications/ai-agents/)
+[Website](https://queenmq.com) | [Documentation](https://queenmq.com/introduction/) | [The little book (PDF)](https://queenmq.com/book/) | [Benchmarks](https://queenmq.com/benchmarks/) | [Changelog](https://queenmq.com/reference/changelog/) | [MCP for agents](https://queenmq.com/writing-applications/ai-agents/)
 
 </div>
 <p align="center">
@@ -423,7 +423,7 @@ await queen.queue('orders')
 ### 4. Consume
 
 Without a consumer group, each message goes to one worker. Consumer groups, leases and every pop
-option are in the tour's [Consume part](https://queenmq.com/tour/consume/).
+option are in the docs: [Pop and consume](https://queenmq.com/writing-applications/pop/).
 
 <!-- guide: consume -->
 ```js

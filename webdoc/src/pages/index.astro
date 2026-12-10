@@ -1,28 +1,39 @@
 ---
 /**
- * The landing page: the tour's Overview, in the console's frame. The hero on the
- * logo's yellow (the line, the promise, the way in, and from 1400 px up the
- * promise in code beside them: HeroCode.astro), then two cards on one screen:
- * why a kernel (the README's five lines, what it replaces and what you keep) and
- * why trust it (what backs the claims, with the conditions, and the limit).
+ * The landing page, in the console's frame. Its first screen: the hero (the
+ * line, the promise, the way in, and from 1400 px up the promise in code:
+ * HeroCode.astro), then two cards: why a kernel (the README's five lines, what
+ * it replaces and what you keep) and why trust it (what backs the claims, with
+ * the conditions, and the limit).
  *
- * Every word comes from src/lib/home.ts, which the markdown twin (index.md.ts)
- * reads too. Elements marked `data-md` are the ones scripts/check-markdown.mjs
- * looks for in dist/index.md.
+ * Under the first screen, the README's body in the README's order: the console,
+ * every feature with its docs page, why partitions are for ordering, one step
+ * and one commit, the benchmarks, and how to run a node. Those words are read
+ * from README.md (src/lib/readme.ts); the first screen's are src/lib/home.ts.
+ * The markdown twin (index.md.ts) reads both. Elements marked `data-md` are the
+ * ones scripts/check-markdown.mjs looks for in dist/index.md.
  */
 import BaseLayout from "../layouts/BaseLayout.astro";
 import TourFrame from "../components/tour/TourFrame.astro";
 import Ico from "../components/tour/Ico.astro";
 import HeroCode from "../components/tour/HeroCode.astro";
+import Screenshot from "../components/Screenshot.astro";
+import Fig from "../components/Fig.astro";
+import Figure from "../components/Figure.astro";
 import { config } from "virtual:nimbus/config";
 import { HOME_TITLE, hero, trust, why } from "../lib/home";
-import { neighbours, tourPart } from "../lib/tour";
+import { CONSOLE_NUMBERS, benchmarks, consoleWords, features, oneStep, ordering, runNode } from "../lib/readme";
 
-const { next } = neighbours("overview");
+const consoleSays = consoleWords();
+const featureList = features();
+const order = ordering();
+const step = oneStep();
+const bench = benchmarks();
+const run = runNode();
 ---
 
 <BaseLayout title={HOME_TITLE} description={config.description}>
-  <TourFrame part="overview" next={next?.href}>
+  <TourFrame>
     <div class="ov">
       <div class="hero">
         <div class="hero-text">
@@ -30,8 +41,8 @@ const { next } = neighbours("overview");
           <h1 data-md>{hero.headline}</h1>
           <p class="lead" data-md>{hero.lead.text.join(" ")}<b>{hero.lead.close}</b></p>
           <div class="btns">
-            <a class="btn one" href={tourPart("start").href}>{hero.primary}</a>
-            <a class="btn two" href={tourPart("queues").href}>{hero.secondary}</a>
+            <a class="btn one" href={hero.primary.href}>{hero.primary.label}</a>
+            <a class="btn two" href={hero.secondary.href}>{hero.secondary.label}</a>
             <a class="btn three" href={config.github} target="_blank" rel="noopener">GitHub →</a>
           </div>
           <p class="hero-more" data-md>{hero.talk.label} <a href={hero.talk.href}>{hero.talk.more} ›</a></p>
@@ -63,5 +74,105 @@ const { next } = neighbours("overview");
         </section>
       </div>
     </div>
+
+    <section class="sec" aria-labelledby="console">
+      <div class="split">
+        <div class="say">
+          <h2 id="console" data-md>The console</h2>
+          <p data-md set:html={consoleSays.html} />
+          <dl class="facts">
+            {
+              CONSOLE_NUMBERS.map((n) => (
+                <>
+                  <dt>{n.name}</dt>
+                  <dd>{n.value}</dd>
+                </>
+              ))
+            }
+          </dl>
+        </div>
+        <Screenshot
+          src="console-overview"
+          alt="The QueenMQ console's Overview: a three-node cluster with 10.4 million partitions and 4.26 billion messages stored, taking about 1.15 million messages a second"
+        />
+      </div>
+    </section>
+
+    <section class="sec" aria-labelledby="features">
+      <h2 id="features" data-md>Features</h2>
+      <div class="feats">
+        {
+          featureList.map((f) => (
+            <a class="feat" href={f.href}>
+              <div data-md set:html={f.html} />
+              <Ico name="right" />
+            </a>
+          ))
+        }
+      </div>
+    </section>
+
+    <section class="sec" aria-labelledby="ordering">
+      <div class="split">
+        <div class="say">
+          <h2 id="ordering" data-md>{order.title}</h2>
+          <p data-md set:html={order.html} />
+          <a class="more" href="/introduction/model/">The model <Ico name="right" /></a>
+        </div>
+        <Fig id="kafka-vs-queen" />
+      </div>
+    </section>
+
+    <section class="sec" aria-labelledby="step">
+      <div class="split">
+        <div class="say">
+          <h2 id="step" data-md>{step.title}</h2>
+          <p data-md set:html={step.html} />
+          <a class="more" href="/writing-applications/transactions/">Transactions <Ico name="right" /></a>
+        </div>
+        <Fig id="one-step-one-commit" />
+      </div>
+    </section>
+
+    <section class="sec" aria-labelledby="benchmarks">
+      <div class="split">
+        <div class="say">
+          <h2 id="benchmarks" data-md>Benchmarks</h2>
+          <p data-md set:html={bench.lead.html} />
+          <a class="more" href="/benchmarks/">Full details <Ico name="right" /></a>
+        </div>
+        <div class="chart">
+          <Figure id="benchmarks/readme-queen-e2e" />
+        </div>
+      </div>
+      <div class="nums">
+        {
+          bench.figures.map((b) =>
+            b.href ? (
+              <a class="num" href={b.href}>
+                <span class="fig">{b.figure}</span>
+                <div class="t" data-md set:html={b.html} />
+              </a>
+            ) : (
+              <div class="num">
+                <span class="fig">{b.figure}</span>
+                <div class="t" data-md set:html={b.html} />
+              </div>
+            ),
+          )
+        }
+      </div>
+    </section>
+
+    <section class="run" aria-labelledby="run">
+      <h2 id="run" data-md>{run.title}</h2>
+      <pre><code>{run.commands.join("\n")}</code></pre>
+      <p data-md set:html={run.after.html} />
+      <div class="btns">
+        <a class="btn one" href={hero.primary.href}>{hero.primary.label}</a>
+        <a class="btn two" href={hero.secondary.href}>{hero.secondary.label}</a>
+        <a class="btn three" href={config.github} target="_blank" rel="noopener">GitHub →</a>
+      </div>
+    </section>
   </TourFrame>
 </BaseLayout>

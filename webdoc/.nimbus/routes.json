@@ -539,6 +539,7 @@
     "/reference/transaction/index.md",
     "/reference/transaction/index.mdx",
     "/robots.txt",
+    "/screenshots/console-overview.png",
     "/screenshots/dashboard-overview.png",
     "/screenshots/dashboard-queue-dark.webp",
     "/screenshots/dashboard-queue-light.webp",
@@ -557,15 +558,6 @@
     "/talks/coming-from-another-broker/fonts/inter-latin-wght-normal.woff2",
     "/talks/coming-from-another-broker/fonts/jetbrains-mono-latin-wght-normal.woff2",
     "/talks/coming-from-another-broker/theme.js",
-    "/tour/cluster",
-    "/tour/commit",
-    "/tour/connectors",
-    "/tour/consume",
-    "/tour/patterns",
-    "/tour/queues",
-    "/tour/start",
-    "/tour/state",
-    "/tour/streams",
     "/writing-applications",
     "/writing-applications/ack",
     "/writing-applications/ack/index.md",
@@ -3882,873 +3874,963 @@
       "status": 302
     },
     {
+      "from": "/tour/queues",
+      "to": "/writing-applications/queues/",
+      "status": 301
+    },
+    {
+      "from": "/tour/queues/",
+      "to": "/writing-applications/queues/",
+      "status": 301
+    },
+    {
+      "from": "/tour/consume",
+      "to": "/writing-applications/pop/",
+      "status": 301
+    },
+    {
+      "from": "/tour/consume/",
+      "to": "/writing-applications/pop/",
+      "status": 301
+    },
+    {
+      "from": "/tour/streams",
+      "to": "/writing-applications/streams/",
+      "status": 301
+    },
+    {
+      "from": "/tour/streams/",
+      "to": "/writing-applications/streams/",
+      "status": 301
+    },
+    {
+      "from": "/tour/state",
+      "to": "/writing-applications/kv-locks-timers/",
+      "status": 301
+    },
+    {
+      "from": "/tour/state/",
+      "to": "/writing-applications/kv-locks-timers/",
+      "status": 301
+    },
+    {
+      "from": "/tour/commit",
+      "to": "/writing-applications/transactions/",
+      "status": 301
+    },
+    {
+      "from": "/tour/commit/",
+      "to": "/writing-applications/transactions/",
+      "status": 301
+    },
+    {
+      "from": "/tour/patterns",
+      "to": "/patterns/",
+      "status": 301
+    },
+    {
+      "from": "/tour/patterns/",
+      "to": "/patterns/",
+      "status": 301
+    },
+    {
+      "from": "/tour/connectors",
+      "to": "/integrations/",
+      "status": 301
+    },
+    {
+      "from": "/tour/connectors/",
+      "to": "/integrations/",
+      "status": 301
+    },
+    {
+      "from": "/tour/cluster",
+      "to": "/benchmarks/",
+      "status": 301
+    },
+    {
+      "from": "/tour/cluster/",
+      "to": "/benchmarks/",
+      "status": 301
+    },
+    {
+      "from": "/tour/start",
+      "to": "/writing-applications/",
+      "status": 301
+    },
+    {
+      "from": "/tour/start/",
+      "to": "/writing-applications/",
+      "status": 301
+    },
+    {
       "from": "/tour/cluster/numbers",
-      "to": "/tour/cluster/",
+      "to": "/benchmarks/",
       "status": 301
     },
     {
       "from": "/tour/cluster/numbers/",
-      "to": "/tour/cluster/",
+      "to": "/benchmarks/",
       "status": 301
     },
     {
       "from": "/tour/cluster/proven",
-      "to": "/tour/cluster/",
+      "to": "/benchmarks/jepsen/",
       "status": 301
     },
     {
       "from": "/tour/cluster/proven/",
-      "to": "/tour/cluster/",
+      "to": "/benchmarks/jepsen/",
       "status": 301
     },
     {
       "from": "/tour/cluster/raft",
-      "to": "/tour/cluster/",
+      "to": "/architecture/raft/",
       "status": 301
     },
     {
       "from": "/tour/cluster/raft/",
-      "to": "/tour/cluster/",
+      "to": "/architecture/raft/",
       "status": 301
     },
     {
       "from": "/tour/commit/conditions",
-      "to": "/tour/commit/",
+      "to": "/writing-applications/transactions/",
       "status": 301
     },
     {
       "from": "/tour/commit/conditions/",
-      "to": "/tour/commit/",
+      "to": "/writing-applications/transactions/",
       "status": 301
     },
     {
       "from": "/tour/commit/link",
-      "to": "/tour/commit/",
+      "to": "/writing-applications/routing/",
       "status": 301
     },
     {
       "from": "/tour/commit/link/",
-      "to": "/tour/commit/",
+      "to": "/writing-applications/routing/",
       "status": 301
     },
     {
       "from": "/tour/commit/once",
-      "to": "/tour/commit/",
+      "to": "/writing-applications/transactions/",
       "status": 301
     },
     {
       "from": "/tour/commit/once/",
-      "to": "/tour/commit/",
+      "to": "/writing-applications/transactions/",
       "status": 301
     },
     {
       "from": "/tour/commit/rollback",
-      "to": "/tour/commit/",
+      "to": "/writing-applications/transactions/",
       "status": 301
     },
     {
       "from": "/tour/commit/rollback/",
-      "to": "/tour/commit/",
+      "to": "/writing-applications/transactions/",
       "status": 301
     },
     {
       "from": "/tour/commit/transaction",
-      "to": "/tour/commit/",
+      "to": "/writing-applications/transactions/",
       "status": 301
     },
     {
       "from": "/tour/commit/transaction/",
-      "to": "/tour/commit/",
+      "to": "/writing-applications/transactions/",
       "status": 301
     },
     {
       "from": "/tour/connectors/connectors",
-      "to": "/tour/connectors/",
+      "to": "/integrations/",
       "status": 301
     },
     {
       "from": "/tour/connectors/connectors/",
-      "to": "/tour/connectors/",
+      "to": "/integrations/",
       "status": 301
     },
     {
       "from": "/tour/connectors/kafka",
-      "to": "/tour/connectors/",
+      "to": "/integrations/kafka/",
       "status": 301
     },
     {
       "from": "/tour/connectors/kafka/",
-      "to": "/tour/connectors/",
+      "to": "/integrations/kafka/",
       "status": 301
     },
     {
       "from": "/tour/connectors/mysql-source",
-      "to": "/tour/connectors/",
+      "to": "/integrations/mysql/",
       "status": 301
     },
     {
       "from": "/tour/connectors/mysql-source/",
-      "to": "/tour/connectors/",
+      "to": "/integrations/mysql/",
       "status": 301
     },
     {
       "from": "/tour/connectors/postgres-sink",
-      "to": "/tour/connectors/",
+      "to": "/integrations/postgres/",
       "status": 301
     },
     {
       "from": "/tour/connectors/postgres-sink/",
-      "to": "/tour/connectors/",
+      "to": "/integrations/postgres/",
       "status": 301
     },
     {
       "from": "/tour/connectors/postgres-source",
-      "to": "/tour/connectors/",
+      "to": "/integrations/postgres/",
       "status": 301
     },
     {
       "from": "/tour/connectors/postgres-source/",
-      "to": "/tour/connectors/",
+      "to": "/integrations/postgres/",
       "status": 301
     },
     {
       "from": "/tour/connectors/s3-sink",
-      "to": "/tour/connectors/",
+      "to": "/integrations/s3/",
       "status": 301
     },
     {
       "from": "/tour/connectors/s3-sink/",
-      "to": "/tour/connectors/",
+      "to": "/integrations/s3/",
       "status": 301
     },
     {
       "from": "/tour/consume/batch",
-      "to": "/tour/consume/",
+      "to": "/writing-applications/pop/",
       "status": 301
     },
     {
       "from": "/tour/consume/batch/",
-      "to": "/tour/consume/",
+      "to": "/writing-applications/pop/",
       "status": 301
     },
     {
       "from": "/tour/consume/conflation",
-      "to": "/tour/consume/",
+      "to": "/writing-applications/pop/",
       "status": 301
     },
     {
       "from": "/tour/consume/conflation/",
-      "to": "/tour/consume/",
+      "to": "/writing-applications/pop/",
       "status": 301
     },
     {
       "from": "/tour/consume/consumer-groups",
-      "to": "/tour/consume/",
+      "to": "/writing-applications/pop/",
       "status": 301
     },
     {
       "from": "/tour/consume/consumer-groups/",
-      "to": "/tour/consume/",
+      "to": "/writing-applications/pop/",
       "status": 301
     },
     {
       "from": "/tour/consume/dead-letters",
-      "to": "/tour/consume/",
+      "to": "/writing-applications/retries/",
       "status": 301
     },
     {
       "from": "/tour/consume/dead-letters/",
-      "to": "/tour/consume/",
+      "to": "/writing-applications/retries/",
       "status": 301
     },
     {
       "from": "/tour/consume/fetch",
-      "to": "/tour/consume/",
+      "to": "/writing-applications/pop/",
       "status": 301
     },
     {
       "from": "/tour/consume/fetch/",
-      "to": "/tour/consume/",
+      "to": "/writing-applications/pop/",
       "status": 301
     },
     {
       "from": "/tour/consume/filtered-group",
-      "to": "/tour/consume/",
+      "to": "/writing-applications/routing/",
       "status": 301
     },
     {
       "from": "/tour/consume/filtered-group/",
-      "to": "/tour/consume/",
+      "to": "/writing-applications/routing/",
       "status": 301
     },
     {
       "from": "/tour/consume/four-answers",
-      "to": "/tour/consume/",
+      "to": "/writing-applications/ack/",
       "status": 301
     },
     {
       "from": "/tour/consume/four-answers/",
-      "to": "/tour/consume/",
+      "to": "/writing-applications/ack/",
       "status": 301
     },
     {
       "from": "/tour/consume/group-start",
-      "to": "/tour/consume/",
+      "to": "/writing-applications/pop/",
       "status": 301
     },
     {
       "from": "/tour/consume/group-start/",
-      "to": "/tour/consume/",
+      "to": "/writing-applications/pop/",
       "status": 301
     },
     {
       "from": "/tour/consume/no-ack",
-      "to": "/tour/consume/",
+      "to": "/writing-applications/pop/",
       "status": 301
     },
     {
       "from": "/tour/consume/no-ack/",
-      "to": "/tour/consume/",
+      "to": "/writing-applications/pop/",
       "status": 301
     },
     {
       "from": "/tour/consume/one-or-batch",
-      "to": "/tour/consume/",
+      "to": "/writing-applications/pop/",
       "status": 301
     },
     {
       "from": "/tour/consume/one-or-batch/",
-      "to": "/tour/consume/",
+      "to": "/writing-applications/pop/",
       "status": 301
     },
     {
       "from": "/tour/consume/pop",
-      "to": "/tour/consume/",
+      "to": "/writing-applications/pop/",
       "status": 301
     },
     {
       "from": "/tour/consume/pop/",
-      "to": "/tour/consume/",
+      "to": "/writing-applications/pop/",
       "status": 301
     },
     {
       "from": "/tour/consume/worker",
-      "to": "/tour/consume/",
+      "to": "/writing-applications/pop/",
       "status": 301
     },
     {
       "from": "/tour/consume/worker/",
-      "to": "/tour/consume/",
+      "to": "/writing-applications/pop/",
       "status": 301
     },
     {
       "from": "/tour/patterns/burst",
-      "to": "/tour/patterns/",
+      "to": "/patterns/ordering-batching/",
       "status": 301
     },
     {
       "from": "/tour/patterns/burst/",
-      "to": "/tour/patterns/",
+      "to": "/patterns/ordering-batching/",
       "status": 301
     },
     {
       "from": "/tour/patterns/cdc",
-      "to": "/tour/patterns/",
+      "to": "/integrations/",
       "status": 301
     },
     {
       "from": "/tour/patterns/cdc/",
-      "to": "/tour/patterns/",
+      "to": "/integrations/",
       "status": 301
     },
     {
       "from": "/tour/patterns/kafka",
-      "to": "/tour/patterns/",
+      "to": "/integrations/kafka/",
       "status": 301
     },
     {
       "from": "/tour/patterns/kafka/",
-      "to": "/tour/patterns/",
+      "to": "/integrations/kafka/",
       "status": 301
     },
     {
       "from": "/tour/patterns/later",
-      "to": "/tour/patterns/",
+      "to": "/patterns/delayed-messages/",
       "status": 301
     },
     {
       "from": "/tour/patterns/later/",
-      "to": "/tour/patterns/",
+      "to": "/patterns/delayed-messages/",
       "status": 301
     },
     {
       "from": "/tour/patterns/latest",
-      "to": "/tour/patterns/",
+      "to": "/patterns/last-value/",
       "status": 301
     },
     {
       "from": "/tour/patterns/latest/",
-      "to": "/tour/patterns/",
+      "to": "/patterns/last-value/",
       "status": 301
     },
     {
       "from": "/tour/patterns/once",
-      "to": "/tour/patterns/",
+      "to": "/patterns/one-worker/",
       "status": 301
     },
     {
       "from": "/tour/patterns/once/",
-      "to": "/tour/patterns/",
+      "to": "/patterns/one-worker/",
       "status": 301
     },
     {
       "from": "/tour/patterns/pubsub",
-      "to": "/tour/patterns/",
+      "to": "/patterns/publish-subscribe/",
       "status": 301
     },
     {
       "from": "/tour/patterns/pubsub/",
-      "to": "/tour/patterns/",
+      "to": "/patterns/publish-subscribe/",
       "status": 301
     },
     {
       "from": "/tour/patterns/rate",
-      "to": "/tour/patterns/",
+      "to": "/patterns/rate-limiting/",
       "status": 301
     },
     {
       "from": "/tour/patterns/rate/",
-      "to": "/tour/patterns/",
+      "to": "/patterns/rate-limiting/",
       "status": 301
     },
     {
       "from": "/tour/patterns/reply",
-      "to": "/tour/patterns/",
+      "to": "/patterns/request-reply/",
       "status": 301
     },
     {
       "from": "/tour/patterns/reply/",
-      "to": "/tour/patterns/",
+      "to": "/patterns/request-reply/",
       "status": 301
     },
     {
       "from": "/tour/patterns/retry",
-      "to": "/tour/patterns/",
+      "to": "/patterns/retries-dead-letters/",
       "status": 301
     },
     {
       "from": "/tour/patterns/retry/",
-      "to": "/tour/patterns/",
+      "to": "/patterns/retries-dead-letters/",
       "status": 301
     },
     {
       "from": "/tour/patterns/route",
-      "to": "/tour/patterns/",
+      "to": "/writing-applications/routing/",
       "status": 301
     },
     {
       "from": "/tour/patterns/route/",
-      "to": "/tour/patterns/",
+      "to": "/writing-applications/routing/",
       "status": 301
     },
     {
       "from": "/tour/patterns/window",
-      "to": "/tour/patterns/",
+      "to": "/patterns/windowed-aggregation/",
       "status": 301
     },
     {
       "from": "/tour/patterns/window/",
-      "to": "/tour/patterns/",
+      "to": "/patterns/windowed-aggregation/",
       "status": 301
     },
     {
       "from": "/tour/patterns/work",
-      "to": "/tour/patterns/",
+      "to": "/patterns/work-queue/",
       "status": 301
     },
     {
       "from": "/tour/patterns/work/",
-      "to": "/tour/patterns/",
+      "to": "/patterns/work-queue/",
       "status": 301
     },
     {
       "from": "/tour/patterns/workflow",
-      "to": "/tour/patterns/",
+      "to": "/patterns/workflows/",
       "status": 301
     },
     {
       "from": "/tour/patterns/workflow/",
-      "to": "/tour/patterns/",
+      "to": "/patterns/workflows/",
       "status": 301
     },
     {
       "from": "/tour/queues/answers",
-      "to": "/tour/queues/",
+      "to": "/writing-applications/push/",
       "status": 301
     },
     {
       "from": "/tour/queues/answers/",
-      "to": "/tour/queues/",
+      "to": "/writing-applications/push/",
       "status": 301
     },
     {
       "from": "/tour/queues/binary-push",
-      "to": "/tour/queues/",
+      "to": "/writing-applications/push/",
       "status": 301
     },
     {
       "from": "/tour/queues/binary-push/",
-      "to": "/tour/queues/",
+      "to": "/writing-applications/push/",
       "status": 301
     },
     {
       "from": "/tour/queues/buffered-push",
-      "to": "/tour/queues/",
+      "to": "/writing-applications/push/",
       "status": 301
     },
     {
       "from": "/tour/queues/buffered-push/",
-      "to": "/tour/queues/",
+      "to": "/writing-applications/push/",
       "status": 301
     },
     {
       "from": "/tour/queues/burst-window",
-      "to": "/tour/queues/",
+      "to": "/patterns/ordering-batching/",
       "status": 301
     },
     {
       "from": "/tour/queues/burst-window/",
-      "to": "/tour/queues/",
+      "to": "/patterns/ordering-batching/",
       "status": 301
     },
     {
       "from": "/tour/queues/dedup-id",
-      "to": "/tour/queues/",
+      "to": "/writing-applications/push/",
       "status": 301
     },
     {
       "from": "/tour/queues/dedup-id/",
-      "to": "/tour/queues/",
+      "to": "/writing-applications/push/",
       "status": 301
     },
     {
       "from": "/tour/queues/dedup-window",
-      "to": "/tour/queues/",
+      "to": "/writing-applications/queues/",
       "status": 301
     },
     {
       "from": "/tour/queues/dedup-window/",
-      "to": "/tour/queues/",
+      "to": "/writing-applications/queues/",
       "status": 301
     },
     {
       "from": "/tour/queues/delay",
-      "to": "/tour/queues/",
+      "to": "/writing-applications/queues/",
       "status": 301
     },
     {
       "from": "/tour/queues/delay/",
-      "to": "/tour/queues/",
+      "to": "/writing-applications/queues/",
       "status": 301
     },
     {
       "from": "/tour/queues/dlq",
-      "to": "/tour/queues/",
+      "to": "/writing-applications/retries/",
       "status": 301
     },
     {
       "from": "/tour/queues/dlq/",
-      "to": "/tour/queues/",
+      "to": "/writing-applications/retries/",
       "status": 301
     },
     {
       "from": "/tour/queues/encryption",
-      "to": "/tour/queues/",
+      "to": "/writing-applications/queues/",
       "status": 301
     },
     {
       "from": "/tour/queues/encryption/",
-      "to": "/tour/queues/",
+      "to": "/writing-applications/queues/",
       "status": 301
     },
     {
       "from": "/tour/queues/ephemeral-worker",
-      "to": "/tour/queues/",
+      "to": "/writing-applications/ephemeral/",
       "status": 301
     },
     {
       "from": "/tour/queues/ephemeral-worker/",
-      "to": "/tour/queues/",
+      "to": "/writing-applications/ephemeral/",
       "status": 301
     },
     {
       "from": "/tour/queues/ephemeral",
-      "to": "/tour/queues/",
+      "to": "/writing-applications/ephemeral/",
       "status": 301
     },
     {
       "from": "/tour/queues/ephemeral/",
-      "to": "/tour/queues/",
+      "to": "/writing-applications/ephemeral/",
       "status": 301
     },
     {
       "from": "/tour/queues/headers",
-      "to": "/tour/queues/",
+      "to": "/writing-applications/headers/",
       "status": 301
     },
     {
       "from": "/tour/queues/headers/",
-      "to": "/tour/queues/",
+      "to": "/writing-applications/headers/",
       "status": 301
     },
     {
       "from": "/tour/queues/in-memory",
-      "to": "/tour/queues/",
+      "to": "/writing-applications/ephemeral/",
       "status": 301
     },
     {
       "from": "/tour/queues/in-memory/",
-      "to": "/tour/queues/",
+      "to": "/writing-applications/ephemeral/",
       "status": 301
     },
     {
       "from": "/tour/queues/labels",
-      "to": "/tour/queues/",
+      "to": "/writing-applications/queues/",
       "status": 301
     },
     {
       "from": "/tour/queues/labels/",
-      "to": "/tour/queues/",
+      "to": "/writing-applications/queues/",
       "status": 301
     },
     {
       "from": "/tour/queues/lease",
-      "to": "/tour/queues/",
+      "to": "/writing-applications/pop/",
       "status": 301
     },
     {
       "from": "/tour/queues/lease/",
-      "to": "/tour/queues/",
+      "to": "/writing-applications/pop/",
       "status": 301
     },
     {
       "from": "/tour/queues/partition",
-      "to": "/tour/queues/",
+      "to": "/writing-applications/push/",
       "status": 301
     },
     {
       "from": "/tour/queues/partition/",
-      "to": "/tour/queues/",
+      "to": "/writing-applications/push/",
       "status": 301
     },
     {
       "from": "/tour/queues/push",
-      "to": "/tour/queues/",
+      "to": "/writing-applications/push/",
       "status": 301
     },
     {
       "from": "/tour/queues/push/",
-      "to": "/tour/queues/",
+      "to": "/writing-applications/push/",
       "status": 301
     },
     {
       "from": "/tour/queues/queue",
-      "to": "/tour/queues/",
+      "to": "/writing-applications/queues/",
       "status": 301
     },
     {
       "from": "/tour/queues/queue/",
-      "to": "/tour/queues/",
+      "to": "/writing-applications/queues/",
       "status": 301
     },
     {
       "from": "/tour/queues/reading-queue",
-      "to": "/tour/queues/",
+      "to": "/writing-applications/routing/",
       "status": 301
     },
     {
       "from": "/tour/queues/reading-queue/",
-      "to": "/tour/queues/",
+      "to": "/writing-applications/routing/",
       "status": 301
     },
     {
       "from": "/tour/queues/reply-inbox",
-      "to": "/tour/queues/",
+      "to": "/patterns/request-reply/",
       "status": 301
     },
     {
       "from": "/tour/queues/reply-inbox/",
-      "to": "/tour/queues/",
+      "to": "/patterns/request-reply/",
       "status": 301
     },
     {
       "from": "/tour/queues/retention",
-      "to": "/tour/queues/",
+      "to": "/writing-applications/queues/",
       "status": 301
     },
     {
       "from": "/tour/queues/retention/",
-      "to": "/tour/queues/",
+      "to": "/writing-applications/queues/",
       "status": 301
     },
     {
       "from": "/tour/queues/retries",
-      "to": "/tour/queues/",
+      "to": "/writing-applications/retries/",
       "status": 301
     },
     {
       "from": "/tour/queues/retries/",
-      "to": "/tour/queues/",
+      "to": "/writing-applications/retries/",
       "status": 301
     },
     {
       "from": "/tour/start/mcp",
-      "to": "/tour/start/",
+      "to": "/writing-applications/ai-agents/",
       "status": 301
     },
     {
       "from": "/tour/start/mcp/",
-      "to": "/tour/start/",
+      "to": "/writing-applications/ai-agents/",
       "status": 301
     },
     {
       "from": "/tour/start/next",
-      "to": "/tour/start/",
+      "to": "/writing-applications/",
       "status": 301
     },
     {
       "from": "/tour/start/next/",
-      "to": "/tour/start/",
+      "to": "/writing-applications/",
       "status": 301
     },
     {
       "from": "/tour/start/run",
-      "to": "/tour/start/",
+      "to": "/writing-applications/",
       "status": 301
     },
     {
       "from": "/tour/start/run/",
-      "to": "/tour/start/",
+      "to": "/writing-applications/",
       "status": 301
     },
     {
       "from": "/tour/state/cancel",
-      "to": "/tour/state/",
+      "to": "/writing-applications/kv-locks-timers/",
       "status": 301
     },
     {
       "from": "/tour/state/cancel/",
-      "to": "/tour/state/",
+      "to": "/writing-applications/kv-locks-timers/",
       "status": 301
     },
     {
       "from": "/tour/state/counters",
-      "to": "/tour/state/",
+      "to": "/writing-applications/kv-locks-timers/",
       "status": 301
     },
     {
       "from": "/tour/state/counters/",
-      "to": "/tour/state/",
+      "to": "/writing-applications/kv-locks-timers/",
       "status": 301
     },
     {
       "from": "/tour/state/get-put",
-      "to": "/tour/state/",
+      "to": "/writing-applications/kv-locks-timers/",
       "status": 301
     },
     {
       "from": "/tour/state/get-put/",
-      "to": "/tour/state/",
+      "to": "/writing-applications/kv-locks-timers/",
       "status": 301
     },
     {
       "from": "/tour/state/guard",
-      "to": "/tour/state/",
+      "to": "/writing-applications/kv-locks-timers/",
       "status": 301
     },
     {
       "from": "/tour/state/guard/",
-      "to": "/tour/state/",
+      "to": "/writing-applications/kv-locks-timers/",
       "status": 301
     },
     {
       "from": "/tour/state/kv",
-      "to": "/tour/state/",
+      "to": "/writing-applications/kv-locks-timers/",
       "status": 301
     },
     {
       "from": "/tour/state/kv/",
-      "to": "/tour/state/",
+      "to": "/writing-applications/kv-locks-timers/",
       "status": 301
     },
     {
       "from": "/tour/state/lock",
-      "to": "/tour/state/",
+      "to": "/patterns/one-worker/",
       "status": 301
     },
     {
       "from": "/tour/state/lock/",
-      "to": "/tour/state/",
+      "to": "/patterns/one-worker/",
       "status": 301
     },
     {
       "from": "/tour/state/prefix",
-      "to": "/tour/state/",
+      "to": "/writing-applications/kv-locks-timers/",
       "status": 301
     },
     {
       "from": "/tour/state/prefix/",
-      "to": "/tour/state/",
+      "to": "/writing-applications/kv-locks-timers/",
       "status": 301
     },
     {
       "from": "/tour/state/put-if-absent",
-      "to": "/tour/state/",
+      "to": "/writing-applications/kv-locks-timers/",
       "status": 301
     },
     {
       "from": "/tour/state/put-if-absent/",
-      "to": "/tour/state/",
+      "to": "/writing-applications/kv-locks-timers/",
       "status": 301
     },
     {
       "from": "/tour/state/schedule",
-      "to": "/tour/state/",
+      "to": "/patterns/delayed-messages/",
       "status": 301
     },
     {
       "from": "/tour/state/schedule/",
-      "to": "/tour/state/",
+      "to": "/patterns/delayed-messages/",
       "status": 301
     },
     {
       "from": "/tour/state/semaphore",
-      "to": "/tour/state/",
+      "to": "/writing-applications/kv-locks-timers/",
       "status": 301
     },
     {
       "from": "/tour/state/semaphore/",
-      "to": "/tour/state/",
+      "to": "/writing-applications/kv-locks-timers/",
       "status": 301
     },
     {
       "from": "/tour/state/timer-partition",
-      "to": "/tour/state/",
+      "to": "/writing-applications/kv-locks-timers/",
       "status": 301
     },
     {
       "from": "/tour/state/timer-partition/",
-      "to": "/tour/state/",
+      "to": "/writing-applications/kv-locks-timers/",
       "status": 301
     },
     {
       "from": "/tour/state/timers",
-      "to": "/tour/state/",
+      "to": "/writing-applications/kv-locks-timers/",
       "status": 301
     },
     {
       "from": "/tour/state/timers/",
-      "to": "/tour/state/",
+      "to": "/writing-applications/kv-locks-timers/",
       "status": 301
     },
     {
       "from": "/tour/state/versions",
-      "to": "/tour/state/",
+      "to": "/writing-applications/kv-locks-timers/",
       "status": 301
     },
     {
       "from": "/tour/state/versions/",
-      "to": "/tour/state/",
+      "to": "/writing-applications/kv-locks-timers/",
       "status": 301
     },
     {
       "from": "/tour/streams/event-time",
-      "to": "/tour/streams/",
+      "to": "/writing-applications/streams/",
       "status": 301
     },
     {
       "from": "/tour/streams/event-time/",
-      "to": "/tour/streams/",
+      "to": "/writing-applications/streams/",
       "status": 301
     },
     {
       "from": "/tour/streams/feed",
-      "to": "/tour/streams/",
+      "to": "/writing-applications/streams/",
       "status": 301
     },
     {
       "from": "/tour/streams/feed/",
-      "to": "/tour/streams/",
+      "to": "/writing-applications/streams/",
       "status": 301
     },
     {
       "from": "/tour/streams/gate",
-      "to": "/tour/streams/",
+      "to": "/writing-applications/streams/",
       "status": 301
     },
     {
       "from": "/tour/streams/gate/",
-      "to": "/tour/streams/",
+      "to": "/writing-applications/streams/",
       "status": 301
     },
     {
       "from": "/tour/streams/outputs",
-      "to": "/tour/streams/",
+      "to": "/writing-applications/streams/",
       "status": 301
     },
     {
       "from": "/tour/streams/outputs/",
-      "to": "/tour/streams/",
+      "to": "/writing-applications/streams/",
       "status": 301
     },
     {
       "from": "/tour/streams/patterns-joins",
-      "to": "/tour/streams/",
+      "to": "/writing-applications/streams/",
       "status": 301
     },
     {
       "from": "/tour/streams/patterns-joins/",
-      "to": "/tour/streams/",
+      "to": "/writing-applications/streams/",
       "status": 301
     },
     {
       "from": "/tour/streams/run-stream",
-      "to": "/tour/streams/",
+      "to": "/writing-applications/streams/",
       "status": 301
     },
     {
       "from": "/tour/streams/run-stream/",
-      "to": "/tour/streams/",
+      "to": "/writing-applications/streams/",
       "status": 301
     },
     {
       "from": "/tour/streams/shape",
-      "to": "/tour/streams/",
+      "to": "/writing-applications/streams/",
       "status": 301
     },
     {
       "from": "/tour/streams/shape/",
-      "to": "/tour/streams/",
+      "to": "/writing-applications/streams/",
       "status": 301
     },
     {
       "from": "/tour/streams/stream",
-      "to": "/tour/streams/",
+      "to": "/writing-applications/streams/",
       "status": 301
     },
     {
       "from": "/tour/streams/stream/",
-      "to": "/tour/streams/",
+      "to": "/writing-applications/streams/",
       "status": 301
     },
     {
       "from": "/tour/streams/windows",
-      "to": "/tour/streams/",
+      "to": "/writing-applications/streams/",
       "status": 301
     },
     {
       "from": "/tour/streams/windows/",
-      "to": "/tour/streams/",
+      "to": "/writing-applications/streams/",
       "status": 301
     }
   ],
@@ -4758,5 +4840,5 @@
     "docs": ""
   },
   "opaqueNamespaces": [],
-  "builtAt": "2026-12-10T08:37:04.662Z"
+  "builtAt": "2026-12-10T11:15:01.560Z"
 }

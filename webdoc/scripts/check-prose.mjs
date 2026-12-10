@@ -41,11 +41,10 @@ const FILES = [
   join(WEBDOC, "src", "lib", "map.ts"),
   join(WEBDOC, "src", "lib", "figure-markdown.ts"),
   join(WEBDOC, "src", "lib", "home.ts"),
-  // The tour (the homepage's frame and /tour/): its own lines and its components' words.
+  // The homepage's frame and the README's words it adds (the docs page of each feature).
   join(WEBDOC, "src", "lib", "tour.ts"),
+  join(WEBDOC, "src", "lib", "readme.ts"),
   join(WEBDOC, "src", "components", "tour", "TourFrame.astro"),
-  join(WEBDOC, "src", "components", "tour", "PartPage.astro"),
-  join(WEBDOC, "src", "components", "tour", "PartCard.astro"),
   join(WEBDOC, "src", "components", "tour", "LangChip.astro"),
 ];
 
