@@ -7,8 +7,9 @@ Release history for the Queen MQ server and client SDKs. Full release notes live
 
 **Upgrading: a rolling restart.** Nothing changes in the raft log or in the stored state. The
 JavaScript, Python, Go, PHP and C++ clients move to 2.12.2 and the Rust client to 2.13.0, for job
-progress (below); `queen-laravel-rust` is new, at 0.1.0. The supervisor stays at 0.10.0,
-`queen-protocol` at 1.7.0 and queenctl at 2.7.1.
+progress (below); `queen-laravel-rust` is new, at 0.1.0. queenctl moves to 2.12.2 for the Go
+client's seek (queenctl 2.12.2, below); the supervisor stays at 0.10.0 and `queen-protocol` at
+1.7.0.
 
 **Server: a filtered consumer group seeks.** Since filtered groups came in 2.9.0, a seek of a group
 that pops with a `where` moved nothing: it wrote a cursor for the group on the queue, where the
@@ -34,8 +35,7 @@ a group that started with a week of history showed minutes.
 **Go client: a one-partition seek.** `SeekConsumerGroupPartition` sent an empty body, which the
 broker refuses (400, "Must specify toEnd=true or a timestamp"), for every group. It sends `toEnd`,
 or the `Timestamp` it is given. `queenctl partition seek` calls it: the `queenctl` built into the
-broker image has the fix, the standalone release once it moves to this client (it pins client-go
-2.6.1).
+broker image has the fix, and so does the standalone queenctl 2.12.2.
 
 **Kubernetes: the operator takes over a running cluster.** A cluster made by the manifest or by a
 Helm chart can be handed to the operator in place: a `QueenCluster` with the StatefulSet's name
@@ -81,6 +81,16 @@ the console, every feature with a link to its docs page, why partitions are for 
 and one commit, the benchmarks and how to run a node, read from README.md when the site is built.
 The dark theme is the console's Soft and the light theme neutral greys. The tour's pages are gone:
 each of their addresses leads to the docs page of its topic.
+
+## queenctl 2.12.2 - 2026-12-10
+
+**queenctl: a one-partition seek.** `queenctl partition seek` answered 400 ("Must specify
+toEnd=true or a timestamp") for every group, because the Go client under it sent the seek with an
+empty body. queenctl 2.12.2 is built against Go client 2.12.2 (2.7.1 was built against 2.6.1),
+which sends `toEnd`; its commands and flags are those of 2.7.1. Its archives for Linux and macOS
+(x86_64 and arm64) and Windows (x86_64) are on the GitHub release
+[queenctl 2.12.2](https://github.com/queen-mq/queen/releases/tag/clients/client-cli/v2.12.2). Why:
+the standalone queenctl should do what the one in the broker image does.
 
 ## 2.12.1 - 2026-12-07
 
