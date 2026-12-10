@@ -191,6 +191,13 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-12-07 (a group that pops a new partition gets its place): the ephemeral
 # hand-over between brokers carries two more fields per group (`prefilled`, `seen`), which older
 # brokers ignore. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-09 (a filtered group's seek and subscriptionFrom): Phase2/admin.rs
+# seeks a filtered group on its hidden queue (the time is found in the source, then the first link
+# at or past it) and deletes the cursor a seek of 2.9.0 to 2.12.1 left for the group on the source;
+# facade/real.rs gives a linked message in a pop's answer the time it was pushed as its createdAt
+# (and its pop lag), not the time its link was written; facade/real/phase2.rs starts a reading
+# queue's catch-up with no instant, and gains a test hook that submits effects. Nothing this page
+# states changes.
 ---
 
 When QueenMQ refuses a call it answers a status code and a JSON body with a stable code, and the code

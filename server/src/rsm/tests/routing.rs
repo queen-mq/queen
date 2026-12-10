@@ -2476,3 +2476,367 @@ async fn the_dead_letters_list_keeps_one_namespace() {
     assert_eq!(queues(&nobody), Vec::<String>::new(), "{nobody}");
     assert_eq!(nobody["total"], 0, "{nobody}");
 }
+
+// ------------------------------------- seek and subscriptionFrom of a filtered group
+
+fn now_us() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_micros() as i64
+}
+
+/// An instant, to the millisecond a seek or a `subscriptionFrom` keeps,
+/// after every message pushed before the call and before every one pushed
+/// after it.
+async fn instant_between() -> i64 {
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    let t = now_us() / 1000 * 1000;
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    t
+}
+
+/// What `group` reads of `queue` now, each pop acked: pops until `want`
+/// messages came (3 s at most), then a few more times, so a message that
+/// should not be there shows in the assertion that follows.
+async fn read_n(
+    facade: &RaftFacade,
+    queue: &str,
+    group: &str,
+    options: impl Fn() -> PopOptions,
+    want: usize,
+) -> Vec<Value> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let mut out = Vec::new();
+    let mut extra = 0;
+    while extra < 3 {
+        if out.len() >= want || std::time::Instant::now() >= deadline {
+            extra += 1;
+        }
+        let p = pop(facade, queue, Some(group), options())
+            .await
+            .expect("pop");
+        let m = messages(&p);
+        if m.is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            continue;
+        }
+        ack_all(facade, Some(group), &m).await;
+        out.extend(m);
+    }
+    out
+}
+
+/// The `n` of each message, in the order read.
+fn ns(msgs: &[Value]) -> Vec<i64> {
+    msgs.iter()
+        .filter_map(|m| m["data"]["n"].as_i64())
+        .collect()
+}
+
+fn paid() -> PopOptions {
+    group_options(Some("data.kind = 'paid'"), "all")
+}
+
+async fn seek(
+    facade: &RaftFacade,
+    group: &str,
+    queue: &str,
+    partition: Option<&str>,
+    body: Value,
+) -> Value {
+    let path = match partition {
+        Some(p) => format!("/api/v1/consumer-groups/{group}/queues/{queue}/partitions/{p}/seek"),
+        None => format!("/api/v1/consumer-groups/{group}/queues/{queue}/seek"),
+    };
+    let (status, out) = api(facade, "POST", &path, None, body).await;
+    assert_eq!(status, 200, "{path}: {out}");
+    out
+}
+
+/// The rows the consumer groups list shows for `group`.
+async fn group_rows(facade: &RaftFacade, group: &str) -> Vec<Value> {
+    let (_, list) = api(facade, "GET", "/api/v1/consumer-groups", None, Value::Null).await;
+    list.as_array()
+        .map(|a| a.iter().filter(|r| r["name"] == group).cloned().collect())
+        .unwrap_or_default()
+}
+
+fn at(us: i64) -> Value {
+    json!({ "timestamp": crate::rsm::planner::timers::iso_us(us) })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_filtered_group_seeks_to_a_time_and_to_the_end() {
+    let (facade, _dir) = open("seek-filtered").await;
+    configure(&facade, json!({"queue":"events","options":{}})).await;
+    let before = instant_between().await;
+    push(&facade, json!([
+        {"queue":"events","partition":"o-1","transactionId":"1","payload":{"kind":"paid","n":1}},
+        {"queue":"events","partition":"o-1","transactionId":"2","payload":{"kind":"created","n":2}}
+    ])).await;
+    assert_eq!(
+        ns(&read_n(&facade, "events", "audit", paid, 1).await),
+        vec![1]
+    );
+    let between = instant_between().await;
+    push(&facade, json!([
+        {"queue":"events","partition":"o-1","transactionId":"3","payload":{"kind":"paid","n":3}},
+        {"queue":"events","partition":"o-1","transactionId":"4","payload":{"kind":"created","n":4}},
+        {"queue":"events","partition":"o-1","transactionId":"5","payload":{"kind":"paid","n":5}}
+    ])).await;
+    assert_eq!(
+        ns(&read_n(&facade, "events", "audit", paid, 2).await),
+        vec![3, 5]
+    );
+
+    // Back to a time: what its where took from then on comes again.
+    let out = seek(&facade, "audit", "events", None, at(between)).await;
+    assert_eq!(out["partitionsUpdated"], 1, "{out}");
+    assert_eq!(
+        ns(&read_n(&facade, "events", "audit", paid, 2).await),
+        vec![3, 5]
+    );
+    // Back before everything: all it took.
+    seek(&facade, "audit", "events", None, at(before)).await;
+    assert_eq!(
+        ns(&read_n(&facade, "events", "audit", paid, 3).await),
+        vec![1, 3, 5]
+    );
+
+    // To the end: what waits is skipped, what comes after is read.
+    push(&facade, json!([
+        {"queue":"events","partition":"o-1","transactionId":"6","payload":{"kind":"paid","n":6}},
+        {"queue":"events","partition":"o-1","transactionId":"7","payload":{"kind":"paid","n":7}}
+    ])).await;
+    seek(&facade, "audit", "events", None, json!({"toEnd": true})).await;
+    push(
+        &facade,
+        json!([
+            {"queue":"events","partition":"o-1","transactionId":"8","payload":{"kind":"paid","n":8}}
+        ]),
+    )
+    .await;
+    assert_eq!(
+        ns(&read_n(&facade, "events", "audit", paid, 1).await),
+        vec![8]
+    );
+
+    // The seeks moved the group, and left nothing of it on the source.
+    let rows = group_rows(&facade, "audit").await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["where"], "data.kind = 'paid'", "{rows:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_filtered_group_seeks_one_partition() {
+    let (facade, _dir) = open("seek-filtered-part").await;
+    configure(&facade, json!({"queue":"events","options":{}})).await;
+    let before = instant_between().await;
+    push(&facade, json!([
+        {"queue":"events","partition":"o-1","transactionId":"1","payload":{"kind":"paid","n":1}},
+        {"queue":"events","partition":"o-1","transactionId":"2","payload":{"kind":"created","n":2}},
+        {"queue":"events","partition":"o-2","transactionId":"3","payload":{"kind":"paid","n":3}},
+        {"queue":"events","partition":"o-2","transactionId":"4","payload":{"kind":"created","n":4}}
+    ])).await;
+    let mut first = ns(&read_n(&facade, "events", "audit", paid, 2).await);
+    first.sort_unstable();
+    assert_eq!(first, vec![1, 3]);
+
+    // o-1 back to the start: its message again, not o-2's.
+    let out = seek(&facade, "audit", "events", Some("o-1"), at(before)).await;
+    assert_eq!(out["partitionsUpdated"], 1, "{out}");
+    assert_eq!(
+        ns(&read_n(&facade, "events", "audit", paid, 1).await),
+        vec![1]
+    );
+
+    // o-2 to its end: what waits there is skipped, o-1 keeps its own.
+    push(&facade, json!([
+        {"queue":"events","partition":"o-2","transactionId":"5","payload":{"kind":"paid","n":5}},
+        {"queue":"events","partition":"o-1","transactionId":"6","payload":{"kind":"paid","n":6}}
+    ])).await;
+    seek(
+        &facade,
+        "audit",
+        "events",
+        Some("o-2"),
+        json!({"toEnd": true}),
+    )
+    .await;
+    assert_eq!(
+        ns(&read_n(&facade, "events", "audit", paid, 1).await),
+        vec![6]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_filtered_group_keeps_each_messages_time_through_a_catch_up() {
+    let (facade, _dir) = open("seek-filtered-catchup").await;
+    configure(&facade, json!({"queue":"events","options":{}})).await;
+    push(&facade, json!([
+        {"queue":"events","partition":"o-1","transactionId":"1","payload":{"kind":"paid","n":1}},
+        {"queue":"events","partition":"o-1","transactionId":"2","payload":{"kind":"created","n":2}}
+    ])).await;
+    let between = instant_between().await;
+    push(&facade, json!([
+        {"queue":"events","partition":"o-1","transactionId":"3","payload":{"kind":"paid","n":3}},
+        {"queue":"events","partition":"o-1","transactionId":"4","payload":{"kind":"created","n":4}}
+    ])).await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    // Each message's time, as an unfiltered group reads it from the source.
+    let plain = read_n(&facade, "events", "plain", || group_options(None, "all"), 4).await;
+    let time_of = |txn: &str| {
+        plain
+            .iter()
+            .find(|m| m["transactionId"] == txn)
+            .map(|m| m["createdAt"].clone())
+            .unwrap_or_else(|| panic!("{txn} in {plain:?}"))
+    };
+
+    // The group starts now, with history: the catch-up writes its links
+    // later than every message they stand for.
+    let got = read_n(&facade, "events", "audit", paid, 2).await;
+    assert_eq!(ns(&got), vec![1, 3]);
+    for m in &got {
+        let txn = m["transactionId"].as_str().unwrap_or_default();
+        assert_eq!(m["createdAt"], time_of(txn), "{m}");
+    }
+
+    // A seek finds its time in the messages, not in the links.
+    seek(&facade, "audit", "events", None, at(between)).await;
+    assert_eq!(
+        ns(&read_n(&facade, "events", "audit", paid, 1).await),
+        vec![3]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn subscription_from_starts_a_filtered_group_at_that_time() {
+    let (facade, _dir) = open("from-filtered").await;
+    configure(&facade, json!({"queue":"events","options":{}})).await;
+    push(&facade, json!([
+        {"queue":"events","partition":"o-1","transactionId":"1","payload":{"kind":"paid","n":1}},
+        {"queue":"events","partition":"o-1","transactionId":"2","payload":{"kind":"created","n":2}}
+    ])).await;
+    let from = instant_between().await;
+    push(&facade, json!([
+        {"queue":"events","partition":"o-1","transactionId":"3","payload":{"kind":"paid","n":3}},
+        {"queue":"events","partition":"o-1","transactionId":"4","payload":{"kind":"created","n":4}}
+    ])).await;
+    let since = |where_filter: Option<&str>| PopOptions {
+        max_parts: 64,
+        subscription_mode: "new".into(),
+        subscription_from_us: Some(from),
+        where_filter: where_filter.map(str::to_string),
+        ..Default::default()
+    };
+    // An unfiltered group from that instant reads 3 and 4; the filtered one
+    // what its where takes of them.
+    let plain = read_n(&facade, "events", "plain", || since(None), 2).await;
+    assert_eq!(ns(&plain), vec![3, 4]);
+    let got = read_n(
+        &facade,
+        "events",
+        "audit",
+        || since(Some("data.kind = 'paid'")),
+        1,
+    )
+    .await;
+    assert_eq!(ns(&got), vec![3]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_filtered_groups_seek_clears_the_cursor_an_older_seek_left_on_the_source() {
+    use crate::rsm::store::{Store, TypedReads};
+    let (facade, _dir) = open("seek-filtered-stray").await;
+    configure(&facade, json!({"queue":"events","options":{}})).await;
+    push(&facade, json!([
+        {"queue":"events","partition":"o-1","transactionId":"1","payload":{"kind":"paid","n":1}},
+        {"queue":"events","partition":"o-1","transactionId":"2","payload":{"kind":"created","n":2}}
+    ])).await;
+    assert_eq!(
+        ns(&read_n(&facade, "events", "audit", paid, 1).await),
+        vec![1]
+    );
+
+    // What a seek of 2.9.0 to 2.12.1 wrote: a cursor of the group on the
+    // source, which nothing reads or moves.
+    let store = facade.store_for_test();
+    let pid = store
+        .read(|r| {
+            let mut pids = Vec::new();
+            r.scan_queue_partitions(crate::config::DEFAULT_TENANT, "events", None, 8, &mut |p| {
+                pids.push(p);
+                true
+            })?;
+            Ok(pids)
+        })
+        .expect("source partitions")[0];
+    facade
+        .submit_effects_for_test(
+            &ctx(),
+            vec![crate::rsm::effect::Effect::CursorSet {
+                pid,
+                group: "audit".into(),
+                row: crate::rsm::store::rows::cursor_fresh(-1, now_us()),
+            }],
+        )
+        .await
+        .expect("stray cursor");
+    assert_eq!(
+        group_rows(&facade, "audit").await.len(),
+        2,
+        "the stray cursor shows"
+    );
+
+    seek(&facade, "audit", "events", None, json!({"toEnd": true})).await;
+    let rows = group_rows(&facade, "audit").await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["where"], "data.kind = 'paid'", "{rows:?}");
+    let (read, _) = facade.group_lags_for_test(usize::MAX);
+    let lag = read
+        .expect("within the budget")
+        .groups
+        .into_iter()
+        .find(|l| l.queue == "events" && l.group == "audit")
+        .expect("audit's lag row");
+    assert_eq!((lag.pending, lag.partitions), (0, 1));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_filtered_groups_lag_ages_from_its_messages_not_its_catch_up() {
+    let (facade, _dir) = open("lag-age-catchup").await;
+    configure(&facade, json!({"queue":"events","options":{}})).await;
+    push(
+        &facade,
+        json!([
+            {"queue":"events","partition":"o-1","transactionId":"1","payload":{"kind":"paid","n":1}}
+        ]),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    // The group starts now, with history: its catch-up links the message
+    // 2.5 s after it was pushed. The pop leases it, unacked: still waiting.
+    let p = pop(&facade, "events", Some("audit"), paid())
+        .await
+        .expect("pop");
+    assert_eq!(ns(&messages(&p)), vec![1], "{p}");
+
+    let (read, _) = facade.group_lags_for_test(usize::MAX);
+    let lag = read
+        .expect("within the budget")
+        .groups
+        .into_iter()
+        .find(|l| l.queue == "events" && l.group == "audit")
+        .expect("audit's lag row");
+    assert_eq!(lag.pending, 1);
+    assert!(
+        lag.lag_seconds >= 2,
+        "lag_seconds {}: the link's age, not the message's",
+        lag.lag_seconds
+    );
+    let rows = group_rows(&facade, "audit").await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0]["maxTimeLag"].as_i64().unwrap_or(0) >= 2, "{rows:?}");
+}

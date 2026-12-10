@@ -190,6 +190,9 @@ sourceOfTruth:
 # takes /api/v1/status/health out of the operator routes: an open read again. Nothing this page
 # states changes.
 # sourceOfTruth re-read 2026-12-09: The progress listener is registered by the existing queue service provider.
+# sourceOfTruth re-read 2026-12-09 (a filtered group's seek and subscriptionFrom): Facade/real.rs
+# gives a linked message in a pop's answer the time it was pushed as its createdAt (and its pop
+# lag), not the time its link was written. Nothing this page states changes.
 ---
 
 QueenMQ can take over two jobs in a Horizon setup: holding the jobs, which Redis does today, and running the workers, which Horizon's master does. Your job classes stay ordinary Laravel jobs, and `queue:work` stays the worker.

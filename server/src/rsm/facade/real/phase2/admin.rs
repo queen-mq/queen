@@ -201,7 +201,20 @@ impl RaftFacade {
             ));
         }
         let parts = self.parts(&ctx.tenant, Some(queue), partition).await?;
-        if parts.is_empty() {
+        // A filtered group reads its hidden queue (`pop_target`), not the
+        // queue it names: its cursors are there, and so is what a seek moves.
+        let hidden = crate::rsm::route::hidden_queue(queue, group);
+        let filtered = !crate::rsm::route::is_hidden(queue)
+            && self
+                .queue_config_of(&ctx.tenant, &hidden)
+                .await?
+                .is_some_and(|c| c.route().is_some_and(|r| r.hidden_group == group));
+        let hidden_parts = if filtered {
+            self.parts(&ctx.tenant, Some(&hidden), partition).await?
+        } else {
+            Vec::new()
+        };
+        if parts.is_empty() && hidden_parts.is_empty() {
             return Ok(ApiOut::json(
                 404,
                 json!({
@@ -220,53 +233,82 @@ impl RaftFacade {
         let group_s = group.to_string();
         let store = self.store.clone();
         let now = super::super::wall_micros();
-        let effects = tokio::task::spawn_blocking(move || {
+        let (effects, count) = tokio::task::spawn_blocking(move || {
             let mut effects = Vec::new();
-            for part in parts {
-                let committed = if to_end {
-                    part.row.last_offset
-                } else {
-                    let mut first = None;
-                    walk_records(
-                        &reader,
-                        qlog.as_ref(),
-                        None,
-                        &tenant,
-                        &part,
-                        part.row.log_start,
-                        (part.row.last_offset + 1).max(0) as u64,
-                        usize::MAX,
-                        |r| {
-                            if r.created_at_us >= ts.unwrap() {
-                                first = Some(r.offset);
-                                false
-                            } else {
-                                true
-                            }
-                        },
-                    )?;
-                    first.map(|o| o as i64 - 1).unwrap_or(part.row.last_offset)
-                };
+            let cursor_at = |part: &super::reads::Part, committed: i64| {
                 let mut row = store
                     .read(|r| r.cursor(part.pid, &group_s))
                     .map_err(read_error)?
                     .unwrap_or_else(|| cursor_fresh(-1, now));
                 clear_cursor_lease(&mut row);
                 row.committed = committed.max(part.row.floor());
-                effects.push(Effect::CursorSet {
+                Ok::<_, RsmError>(Effect::CursorSet {
                     pid: part.pid,
                     group: group_s.clone(),
                     row,
-                });
+                })
+            };
+            if !filtered {
+                for part in &parts {
+                    let committed = match ts.filter(|_| !to_end) {
+                        Some(ts) => first_at(&reader, qlog.as_ref(), &tenant, part, ts)? as i64 - 1,
+                        None => part.row.last_offset,
+                    };
+                    effects.push(cursor_at(part, committed)?);
+                }
+                let count = effects.len();
+                return Ok::<_, RsmError>((effects, count));
             }
-            Ok::<_, RsmError>(effects)
+            // Each hidden partition is its source partition's, by name. Its
+            // links carry the time they were written, a catch-up's long after
+            // their messages: the time is found in the source, then the first
+            // link at or past the message found there.
+            for hp in &hidden_parts {
+                let committed = match ts.filter(|_| !to_end) {
+                    Some(ts) => {
+                        let from = match parts.iter().find(|p| p.row.partition == hp.row.partition)
+                        {
+                            Some(sp) => {
+                                Some((sp.pid, first_at(&reader, qlog.as_ref(), &tenant, sp, ts)?))
+                            }
+                            None => None,
+                        };
+                        first_link_at(&reader, qlog.as_ref(), &tenant, hp, from)? as i64 - 1
+                    }
+                    None => hp.row.last_offset,
+                };
+                effects.push(cursor_at(hp, committed)?);
+            }
+            let count = effects.len();
+            // The cursor a seek of 2.9.0 to 2.12.1 wrote for the group on the
+            // source, where nothing reads or moves it: it showed as a second,
+            // unfiltered group, added its backlog to the group's lag, and held
+            // the source's completed retention.
+            for sp in &parts {
+                if store
+                    .read(|r| r.cursor(sp.pid, &group_s))
+                    .map_err(read_error)?
+                    .is_some()
+                {
+                    effects.push(Effect::CursorDelete {
+                        pid: sp.pid,
+                        group: group_s.clone(),
+                    });
+                }
+            }
+            Ok((effects, count))
         })
         .await
         .map_err(|e| RsmError::Internal(format!("seek task: {e}")))??;
-        let count = effects.len();
         // One cursor per partition: chunked, each chunk a valid seek of its own.
-        self.submit_effects_chunked(&ctx, effects).await?;
-        Ok(ApiOut::json(200,json!({"success":true,"consumerGroup":group,"queueName":queue,"partitionName":partition,"seekToEnd":to_end,"targetTimestamp":ts.map(crate::rsm::planner::timers::iso_us),"partitionsUpdated":count,"updated":true}).to_string()))
+        if !effects.is_empty() {
+            self.submit_effects_chunked(&ctx, effects).await?;
+        }
+        let mut out = json!({"success":true,"consumerGroup":group,"queueName":queue,"partitionName":partition,"seekToEnd":to_end,"targetTimestamp":ts.map(crate::rsm::planner::timers::iso_us),"partitionsUpdated":count,"updated":true});
+        if filtered {
+            out["filtered"] = Value::Bool(true);
+        }
+        Ok(ApiOut::json(200, out.to_string()))
     }
 
     pub(super) async fn api_dlq_purge(
@@ -1201,6 +1243,77 @@ fn replace_dates(s: &str) -> String {
         }
     }
     out
+}
+
+/// The first offset of `part` stamped at or after `ts` (µs), or its head when
+/// nothing is: where a seek to `ts` reads on from.
+fn first_at(
+    reader: &crate::rsm::segments::Reader,
+    qlog: Option<&crate::rsm::qlog::set::QLogReader>,
+    tenant: &str,
+    part: &super::reads::Part,
+    ts: i64,
+) -> Result<u64, RsmError> {
+    let head = (part.row.last_offset + 1).max(0) as u64;
+    let mut first = None;
+    walk_records(
+        reader,
+        qlog,
+        None,
+        tenant,
+        part,
+        part.row.log_start,
+        head,
+        usize::MAX,
+        |r| {
+            if r.created_at_us >= ts {
+                first = Some(r.offset);
+                false
+            } else {
+                true
+            }
+        },
+    )?;
+    Ok(first.unwrap_or(head))
+}
+
+/// The first offset of hidden partition `part` whose link points at source
+/// partition `from.0` at or past offset `from.1`, or its head when none does
+/// (or `from` is `None`: the source partition is gone). A hidden partition's
+/// links follow their source partition's order (no live link while a
+/// catch-up runs, `facade::real::route`); one to another partition id, a
+/// source partition deleted and made again, is older than any to this one.
+fn first_link_at(
+    reader: &crate::rsm::segments::Reader,
+    qlog: Option<&crate::rsm::qlog::set::QLogReader>,
+    tenant: &str,
+    part: &super::reads::Part,
+    from: Option<(u64, u64)>,
+) -> Result<u64, RsmError> {
+    let head = (part.row.last_offset + 1).max(0) as u64;
+    let Some((pid, offset)) = from else {
+        return Ok(head);
+    };
+    let mut first = None;
+    walk_records(
+        reader,
+        qlog,
+        None,
+        tenant,
+        part,
+        part.row.log_start,
+        head,
+        usize::MAX,
+        |r| {
+            if r.link.is_some_and(|l| l.pid == pid && l.offset >= offset) {
+                first = Some(r.offset);
+                false
+            } else {
+                true
+            }
+        },
+    )?;
+    Ok(first.unwrap_or(head))
 }
 
 fn clear_cursor_lease(c: &mut CursorRow) {

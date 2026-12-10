@@ -31,7 +31,22 @@ pub static LINK_EXPIRED: AtomicU64 = AtomicU64::new(0);
 /// A record of the source, read once per [`resolve`] call.
 struct Source {
     base: u64,
+    /// The record's stamp: when its messages were pushed.
+    created_at_us: i64,
     payload: Vec<u8>,
+}
+
+/// What [`resolve_window`] rebuilt: the frames, where the next window
+/// starts, whether this was the last, and each frame's own stamp.
+pub struct Window {
+    pub blob: Vec<u8>,
+    pub next: usize,
+    pub last: bool,
+    /// Per frame of `blob`: the stamp of the source record a link was read
+    /// through to, when its message was pushed (the link's record is stamped
+    /// when it was written, a catch-up's long after); `None` for a frame that
+    /// is no link, or a link left as it is.
+    pub stamps: Vec<Option<i64>>,
 }
 
 /// `blob` with every link that still resolves replaced by its message.
@@ -72,33 +87,49 @@ pub fn resolve_window(
     retained: &mut dyn FnMut(u64) -> Option<u64>,
     from: usize,
     max_bytes: usize,
-) -> (Vec<u8>, usize, bool) {
+) -> Window {
     let Some(frames) = unpack_frames_ref(blob) else {
-        return (Vec::new(), from, true);
+        return Window {
+            blob: Vec::new(),
+            next: from,
+            last: true,
+            stamps: Vec::new(),
+        };
     };
     let mut records: Vec<Source> = Vec::new();
     let mut by_offset: HashMap<(u64, u64), usize> = HashMap::new();
     let mut out = Vec::new();
+    let mut stamps = Vec::new();
     let mut i = from;
     while i < frames.len() {
         if i > from && out.len() >= max_bytes {
-            return (out, i, false);
+            return Window {
+                blob: out,
+                next: i,
+                last: false,
+                stamps,
+            };
         }
-        resolve_frame(
+        stamps.push(resolve_frame(
             ql,
             &frames[i],
             retained,
             &mut records,
             &mut by_offset,
             &mut out,
-        );
+        ));
         i += 1;
     }
-    (out, i, true)
+    Window {
+        blob: out,
+        next: i,
+        last: true,
+        stamps,
+    }
 }
 
 /// One frame of a blob into `out`: as it is, or a link replaced by the
-/// message it points at.
+/// message it points at, and then the stamp of that message's record.
 fn resolve_frame(
     ql: &QLogReader,
     f: &crate::frames::FrameRef<'_>,
@@ -106,10 +137,10 @@ fn resolve_frame(
     records: &mut Vec<Source>,
     by_offset: &mut HashMap<(u64, u64), usize>,
     out: &mut Vec<u8>,
-) {
+) -> Option<i64> {
     let Some(link) = f.link else {
         crate::frames::repack_into(out, f);
-        return;
+        return None;
     };
     match source_message(ql, link, retained, records, by_offset) {
         Some((rec_idx, frame_idx)) => {
@@ -131,16 +162,19 @@ fn resolve_frame(
                         link: None,
                     }]));
                     LINK_READS.fetch_add(1, Ordering::Relaxed);
+                    Some(rec.created_at_us)
                 }
                 _ => {
                     LINK_EXPIRED.fetch_add(1, Ordering::Relaxed);
                     crate::frames::repack_into(out, f);
+                    None
                 }
             }
         }
         None => {
             LINK_EXPIRED.fetch_add(1, Ordering::Relaxed);
             crate::frames::repack_into(out, f);
+            None
         }
     }
 }
@@ -175,6 +209,7 @@ fn source_message(
     let frame_idx = (link.offset - rec.base_offset) as usize;
     records.push(Source {
         base: rec.base_offset,
+        created_at_us: rec.created_at_us,
         payload: rec.payload,
     });
     Some((idx, frame_idx))

@@ -5930,9 +5930,11 @@ fn render_pop_body(
             let mut window_from = 0usize;
             let mut blob = Some(blob);
             loop {
-                let (window, first, last) = match links {
+                // `stamps`: a link's message keeps the time it was pushed, not
+                // the time its link was written (a catch-up's, long after).
+                let (window, first, last, stamps) = match links {
                     Some(ql) => {
-                        let (w, next, last) = crate::rsm::route::link::resolve_window(
+                        let w = crate::rsm::route::link::resolve_window(
                             ql,
                             blob.as_deref().unwrap_or_default(),
                             &mut retained,
@@ -5940,10 +5942,10 @@ fn render_pop_body(
                             LINK_WINDOW_BYTES,
                         );
                         let first = window_from;
-                        window_from = next;
-                        (w, first, last)
+                        window_from = w.next;
+                        (w.blob, first, w.last, w.stamps)
                     }
-                    None => (blob.take().unwrap_or_default(), 0, true),
+                    None => (blob.take().unwrap_or_default(), 0, true, Vec::new()),
                 };
                 let frames = unpack_frames_ref(&window);
                 if let Some(frames) = frames {
@@ -6019,8 +6021,12 @@ fn render_pop_body(
                             out.push_str(",\"headers\":");
                             crate::frames::headers_json_into(&mut out, h);
                         }
+                        let own_stamp = stamps.get(k).copied().flatten();
                         out.push_str(",\"createdAt\":\"");
-                        out.push_str(&seg_created);
+                        match own_stamp {
+                            Some(us) => out.push_str(&iso_from_us(us)),
+                            None => out.push_str(&seg_created),
+                        }
                         out.push_str("\",\"partitionId\":\"");
                         crate::util::json_escape_into(&mut out, &partition_id);
                         out.push_str("\",\"partition\":\"");
@@ -6036,7 +6042,8 @@ fn render_pop_body(
                         out.push('}');
                         sink.settle(&out).map_err(|_| STOPPED.to_string())?;
                         count += 1;
-                        let lag_ms = (now_ms - created_at_us / 1000).max(0) as u64;
+                        let lag_ms =
+                            (now_ms - own_stamp.unwrap_or(created_at_us) / 1000).max(0) as u64;
                         let e = per_q.entry(info.queue.as_str()).or_insert((0, 0, 0));
                         e.0 += 1;
                         e.1 += lag_ms;

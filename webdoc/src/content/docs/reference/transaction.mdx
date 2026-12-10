@@ -137,6 +137,9 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-12-02 (the health score for tenants, ad161b327): handlers/raft.rs hands
 # the health score view=tenant when the proxy marked the caller (health_view_query). Nothing this
 # page states changes.
+# sourceOfTruth re-read 2026-12-09 (a filtered group's seek and subscriptionFrom): Facade/real.rs
+# gives a linked message in a pop's answer the time it was pushed as its createdAt (and its pop
+# lag), not the time its link was written. Nothing this page states changes.
 ---
 
 `POST /api/v1/transaction` is the call QueenMQ was built around. It writes a worker's whole step

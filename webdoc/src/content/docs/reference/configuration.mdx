@@ -182,6 +182,9 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-12-07 (a group that pops a new partition gets its place): the ephemeral
 # hand-over between brokers carries two more fields per group (`prefilled`, `seen`), which older
 # brokers ignore. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-09 (a filtered group's seek and subscriptionFrom): Facade/real.rs
+# gives a linked message in a pop's answer the time it was pushed as its createdAt (and its pop
+# lag), not the time its link was written. Nothing this page states changes.
 ---
 
 A node reads its whole configuration from environment variables when it starts. There is no

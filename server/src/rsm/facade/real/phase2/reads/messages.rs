@@ -169,6 +169,7 @@ pub(super) fn indexed_page(
                     payload: f.payload.to_vec(),
                     encrypted: f.encrypted,
                     headers: f.headers.map(<[u8]>::to_vec),
+                    link: f.link,
                 },
             });
         }

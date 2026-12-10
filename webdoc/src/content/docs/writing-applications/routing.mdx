@@ -45,6 +45,14 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-12-02 (e90e03aa3): reads.rs's GET /api/v1/dlq takes namespace= now (the
 # dead letters of one namespace's queues, as its signatures route did); nothing this page states
 # changes.
+# sourceOfTruth re-read 2026-12-09 (a filtered group's seek and subscriptionFrom):
+# Facade/real/phase2.rs starts a reading queue's catch-up with no instant, and gains a test hook
+# that submits effects; phase2/reads.rs keeps a link's address on the records a walk reads, and ages
+# a filtered group's backlog from its oldest message, not from the link a catch-up wrote;
+# facade/real/route.rs starts a filtered group's catch-up at its subscriptionFrom instant;
+# route/link.rs answers each frame's source stamp from resolve_window. The filtered groups table now
+# says that subscriptionFrom starts a group at that instant, that a seek moves it, and what a
+# message's createdAt is.
 ---
 
 A queue can read other queues. A consumer group can read only some of a queue. A transaction can forward the message it holds into another queue. In each case the message is written once, at its source; the queue that reads it holds a **link**, about 20 bytes, written in the same commit as the message itself.
@@ -91,9 +99,12 @@ A group's `where` is set on its first pop, like its start (`subscriptionMode`), 
 | Another worker of the group sends a different `where` | refused, `where_mismatch`, with the group's current `where` |
 | A `where` with no group | refused: name a group |
 | A `where` on a group that already reads the queue without one | refused, `where_mismatch`: a filter starts as a new group |
-| `subscriptionMode('all')` or `subscriptionFrom` | the group starts with every match the queue still keeps |
+| `subscriptionMode('all')` | the group starts with every match the queue still keeps |
+| `subscriptionFrom` | the group starts with the matches pushed from that instant on |
 | Change the `where` | `POST /api/v1/consumer-groups/:group/subscription` with `{"queue":"order-events","where":"..."}`; it applies from the next push |
 | Delete the group | as any group: `DELETE /api/v1/consumer-groups/:group/queues/:queue` |
+| Seek | as any group: `POST /api/v1/consumer-groups/:group/queues/:queue/seek`, or `.../partitions/:partition/seek` for one partition; the console's Seek and `queenctl replay` use it. To the end, or to the first match pushed at or after a time, back as far as the group's first match: a group that started `new` has nothing from before its first pop |
+| A message's `createdAt` | when it was pushed to the queue, a message the group caught up on too |
 | Every pop's answer | carries `"filtered": true`, an empty one too (a 200 with that body, not a 204). An older broker ignores `where` and would hand the group the whole queue, so the SDKs stop a consumer whose answer lacks it. |
 | The group listings | `GET /api/v1/consumer-groups` and the lag listings show the group under its queue, with `"filtered": true` and its `where` |
 | A pop by namespace or task | reads each queue once: a filtered group's messages are not handed out a second time |

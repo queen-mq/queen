@@ -3,6 +3,37 @@
 Release history for the Queen MQ server and client SDKs. Full release notes live on
 [GitHub Releases](https://github.com/queen-mq/queen/releases).
 
+## Unreleased
+
+**Upgrading: a rolling restart.** Nothing changes in the raft log or in the stored state.
+
+**Server: a filtered consumer group seeks.** Since filtered groups came in 2.9.0, a seek of a group
+that pops with a `where` moved nothing: it wrote a cursor for the group on the queue, where the
+group does not read, and answered `partitionsUpdated: 1`. The console's Skip and Seek, `queenctl
+replay`, `queenctl cg seek` and every SDK's seek all use this route. Now a seek moves the group's
+own cursors: to the end, or to the first message its `where` took that was pushed at or after the
+time, on every partition or on one. A group goes back as far as the first message it was handed:
+one that started `new` has nothing from before its first pop. The cursor an older seek left on the
+queue showed as a second, unfiltered group, added the whole queue's backlog to the group's lag
+(`queen_consumer_group_lag_messages`) and counted as a consumer for the queue's completed retention;
+the group's next seek deletes it, and `DELETE
+/api/v1/consumer-groups/:group/queues/:queue?deleteMetadata=false` deletes only it.
+
+**Server: a filtered group's `subscriptionFrom` starts it at that instant.** A filtered group whose
+first pop named `subscriptionFrom` got every message its `where` took that the queue still kept,
+however old, and each message it caught up on came with the time it was caught up as its
+`createdAt`. Now it gets the messages pushed from that instant on, and every message a pop of a
+filtered group or a reading queue hands out keeps the time it was pushed as its `createdAt`. A
+filtered group's lag in seconds (`queen_consumer_group_lag_seconds`, `maxTimeLag`, the console's
+Oldest) is the age of its oldest waiting message, no longer that of the link a catch-up wrote for it:
+a group that started with a week of history showed minutes.
+
+**Go client: a one-partition seek.** `SeekConsumerGroupPartition` sent an empty body, which the
+broker refuses (400, "Must specify toEnd=true or a timestamp"), for every group. It sends `toEnd`,
+or the `Timestamp` it is given. `queenctl partition seek` calls it: the `queenctl` built into the
+broker image has the fix, the standalone release once it moves to this client (it pins client-go
+2.6.1).
+
 ## 2.12.1 - 2026-12-07
 
 **Upgrading from 2.12.0: a rolling restart.** Nothing changes in the raft log or in the stored

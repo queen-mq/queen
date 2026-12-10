@@ -104,6 +104,9 @@ verifiedBy:
 # sourceOfTruth re-read 2026-12-02 (the health score for tenants, ad161b327): handlers/raft.rs hands
 # the health score view=tenant when the proxy marked the caller (health_view_query). Nothing this
 # page states changes.
+# sourceOfTruth re-read 2026-12-09 (a filtered group's seek and subscriptionFrom): Facade/real.rs
+# gives a linked message in a pop's answer the time it was pushed as its createdAt (and its pop
+# lag), not the time its link was written. Nothing this page states changes.
 ---
 
 The ack, the order's new state, the next event and tomorrow's reminder commit as one log entry, or none of them does. That one call replaces the outbox table, the idempotency table and the cron job.

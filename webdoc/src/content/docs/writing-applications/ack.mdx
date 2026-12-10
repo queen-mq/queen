@@ -142,6 +142,11 @@ verifiedBy:
 # as it nacks one that returns Err, and a dropped consume() future stops its workers and their
 # lease renewals. Nothing this page states changes.
 # sourceOfTruth re-read 2026-12-09: The C++ progress API writes KV records independently of the acknowledgment API.
+# sourceOfTruth re-read 2026-12-09 (a filtered group's seek and subscriptionFrom): Phase2/admin.rs
+# seeks a filtered group on its hidden queue (the time is found in the source, then the first link
+# at or past it) and deletes the cursor a seek of 2.9.0 to 2.12.1 left for the group on the source;
+# facade/real.rs gives a linked message in a pop's answer the time it was pushed as its createdAt
+# (and its pop lag), not the time its link was written. Nothing this page states changes.
 ---
 
 An ack tells the broker what happened to a message. A `completed` ack moves the consumer group's cursor past it, and that is all: the message stays in its partition until retention removes it.

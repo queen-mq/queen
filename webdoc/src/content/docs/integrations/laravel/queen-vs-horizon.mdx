@@ -135,6 +135,9 @@ sourceOfTruth:
 # dead letters of one namespace's queues, as its signatures route did); nothing this page states
 # changes.
 # sourceOfTruth re-read 2026-12-09: Tag monitoring can use the tracked job UUID; class metrics and tag retention still follow the documented settings.
+# sourceOfTruth re-read 2026-12-09 (a filtered group's seek and subscriptionFrom): Phase2/reads.rs
+# keeps a link's address on the records a walk reads, and ages a filtered group's backlog from its
+# oldest message, not from the link a catch-up wrote. Nothing this page states changes.
 ---
 
 QueenMQ is an alternative to Horizon and its Redis queue. Both run ordinary Laravel jobs and both

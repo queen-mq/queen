@@ -518,17 +518,26 @@ func (a *Admin) GetWorkerMetrics(ctx context.Context, from, to string) (map[stri
 	return a.httpClient.Get(ctx, path, 0, "")
 }
 
-// SeekConsumerGroupPartition seeks a single partition of a consumer group
-// to its end. The server route is
+// SeekConsumerGroupPartition seeks a single partition of a consumer group:
+// to a time when opts names one (Timestamp), else to its end. The server
+// route is
 // POST /api/v1/consumer-groups/:group/queues/:queue/partitions/:partition/seek.
 //
-// The opts argument is accepted for API symmetry with SeekConsumerGroup
-// but is not sent.
+// Wire shape, as SeekConsumerGroup's:
+//
+//	{ "toEnd": true }            // jump past the latest message
+//	{ "timestamp": "2026-…" }    // jump to a specific time
+//
+// Up to 2.12.1 it sent an empty object, which the broker refuses (400, "Must
+// specify toEnd=true or a timestamp").
 func (a *Admin) SeekConsumerGroupPartition(ctx context.Context, consumerGroup, queueName, partition string, opts SeekConsumerGroupOptions) (map[string]interface{}, error) {
-	_ = opts
 	path := fmt.Sprintf("/api/v1/consumer-groups/%s/queues/%s/partitions/%s/seek",
 		url.PathEscape(consumerGroup), url.PathEscape(queueName), url.PathEscape(partition))
-	return a.httpClient.Post(ctx, path, map[string]interface{}{})
+	body := map[string]interface{}{"toEnd": true}
+	if !opts.ToEnd && opts.Timestamp != "" {
+		body = map[string]interface{}{"timestamp": opts.Timestamp}
+	}
+	return a.httpClient.Post(ctx, path, body)
 }
 
 // PrometheusMetrics returns the raw text/plain Prometheus exposition served

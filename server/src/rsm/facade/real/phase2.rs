@@ -189,6 +189,18 @@ impl RaftFacade {
         }
     }
 
+    /// [`Self::submit_effects`] for a test that writes state no route writes
+    /// any more (the cursor a seek of 2.9.0 to 2.12.1 left on a filtered
+    /// group's source).
+    #[cfg(test)]
+    pub(crate) async fn submit_effects_for_test(
+        &self,
+        ctx: &ReqCtx,
+        effects: Vec<Effect>,
+    ) -> Result<(), RsmError> {
+        self.submit_effects(ctx, effects).await
+    }
+
     async fn submit_effects(&self, ctx: &ReqCtx, effects: Vec<Effect>) -> Result<(), RsmError> {
         let cmd = Command::Effects(EffectsCommand {
             request_id: ctx.request_id,
@@ -387,7 +399,7 @@ impl RaftFacade {
         // goes on within this request's budget.
         let catching = cfg.route().is_some_and(|r| r.catching_up);
         let caught_up = if start_all || catching {
-            self.catch_up(&ctx, queue, super::route::CATCH_UP_BUDGET)
+            self.catch_up(&ctx, queue, super::route::CATCH_UP_BUDGET, None)
                 .await?
         } else {
             true

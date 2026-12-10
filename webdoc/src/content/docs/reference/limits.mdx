@@ -228,6 +228,14 @@ sourceOfTruth:
 # ephemeral table now names the 256 group places per partition, and the idle time's other job.
 # handlers/ephemeral.rs writes and reads two more fields per group in the broker-to-broker
 # hand-over (`prefilled`, `seen`), which older brokers ignore.
+# sourceOfTruth re-read 2026-12-09 (a filtered group's seek and subscriptionFrom): Phase2/admin.rs
+# seeks a filtered group on its hidden queue (the time is found in the source, then the first link
+# at or past it) and deletes the cursor a seek of 2.9.0 to 2.12.1 left for the group on the source;
+# facade/real.rs gives a linked message in a pop's answer the time it was pushed as its createdAt
+# (and its pop lag), not the time its link was written; facade/real/phase2.rs starts a reading
+# queue's catch-up with no instant, and gains a test hook that submits effects; phase2/reads.rs
+# keeps a link's address on the records a walk reads, and ages a filtered group's backlog from its
+# oldest message, not from the link a catch-up wrote. Nothing this page states changes.
 ---
 
 Most of QueenMQ's limits exist to keep one request from costing everyone else: a body cap, a ceiling

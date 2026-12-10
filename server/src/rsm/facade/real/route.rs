@@ -55,12 +55,15 @@ struct Pending {
 impl RaftFacade {
     /// Catch reader `queue` up within `budget`. `Ok(true)`: it takes live
     /// links now (or never was catching up); `Ok(false)`: the budget ran out,
-    /// its marks are recorded, and a later call goes on.
+    /// its marks are recorded, and a later call goes on. `from_us`: a filtered
+    /// group that starts at an instant (`subscriptionFrom`) is linked nothing
+    /// pushed before it.
     pub(super) async fn catch_up(
         &self,
         ctx: &ReqCtx,
         queue: &str,
         budget: Duration,
+        from_us: Option<i64>,
     ) -> Result<bool, RsmError> {
         let started = Instant::now();
         let Some(ql) = self.qlog_reader.clone() else {
@@ -82,7 +85,7 @@ impl RaftFacade {
             }
             let mut marks: HashMap<u64, u64> = r.marks.iter().copied().collect();
             let finished = self
-                .catch_up_pass(ctx, queue, &cfg, &ql, &mut marks, started, budget)
+                .catch_up_pass(ctx, queue, &cfg, &ql, &mut marks, started, budget, from_us)
                 .await?;
             let mut next = cfg.clone();
             let nr = next.route_mut();
@@ -152,6 +155,7 @@ impl RaftFacade {
         marks: &mut HashMap<u64, u64>,
         started: Instant,
         budget: Duration,
+        from_us: Option<i64>,
     ) -> Result<bool, RsmError> {
         let Some(r) = cfg.route() else {
             return Ok(true);
@@ -201,6 +205,13 @@ impl RaftFacade {
                         off += 1;
                         continue;
                     };
+                    // Pushed before the instant the group starts at: a
+                    // record's messages share its stamp, and the stamps of a
+                    // partition only grow.
+                    if from_us.is_some_and(|t| rec.created_at_us < t) {
+                        off = (rec.base_offset + u64::from(rec.count)).max(off + 1);
+                        continue;
+                    }
                     let Some(frames) = unpack_frames_ref(&rec.payload) else {
                         off = rec.base_offset + u64::from(rec.count.max(1));
                         continue;
@@ -364,6 +375,8 @@ impl RaftFacade {
     /// when it filters (`where` given, or registered with one before), else
     /// `queue` itself. The first pop with a `where` creates the hidden queue;
     /// a later one with another `where` is refused (`where_mismatch`).
+    /// `start_all`: the group starts with history, from `from_us` when the pop
+    /// names an instant (`subscriptionFrom`), else from what the queue keeps.
     pub(crate) async fn filtered_queue(
         &self,
         ctx: &ReqCtx,
@@ -371,6 +384,7 @@ impl RaftFacade {
         group: &str,
         where_raw: Option<&str>,
         start_all: bool,
+        from_us: Option<i64>,
     ) -> Result<String, RsmError> {
         let hidden = route::hidden_queue(queue, group);
         let existing = self.queue_config_of(&ctx.tenant, &hidden).await?;
@@ -379,7 +393,8 @@ impl RaftFacade {
             return Ok(match existing {
                 Some(c) if c.is_reader() => {
                     if c.route().is_some_and(|r| r.catching_up) {
-                        self.catch_up(ctx, &hidden, CATCH_UP_BUDGET).await?;
+                        let from = self.catch_up_from(ctx, &hidden, group, from_us).await?;
+                        self.catch_up(ctx, &hidden, CATCH_UP_BUDGET, from).await?;
                     }
                     hidden
                 }
@@ -425,7 +440,8 @@ impl RaftFacade {
                 });
             }
             if c.route().is_some_and(|r| r.catching_up) {
-                self.catch_up(ctx, &hidden, CATCH_UP_BUDGET).await?;
+                let from = self.catch_up_from(ctx, &hidden, group, from_us).await?;
+                self.catch_up(ctx, &hidden, CATCH_UP_BUDGET, from).await?;
             }
             return Ok(hidden);
         }
@@ -480,9 +496,35 @@ impl RaftFacade {
         )
         .await?;
         if start_all {
-            self.catch_up(ctx, &hidden, CATCH_UP_BUDGET).await?;
+            self.catch_up(ctx, &hidden, CATCH_UP_BUDGET, from_us)
+                .await?;
         }
         Ok(hidden)
+    }
+
+    /// The instant a filtered group's catch-up goes on from: the one stored
+    /// for the group on its hidden queue (its first pop's `subscriptionFrom`,
+    /// or one the subscription route set since), else the one this pop names.
+    async fn catch_up_from(
+        &self,
+        ctx: &ReqCtx,
+        hidden: &str,
+        group: &str,
+        asked: Option<i64>,
+    ) -> Result<Option<i64>, RsmError> {
+        let store = self.store.clone();
+        let (t, h, g) = (ctx.tenant.clone(), hidden.to_string(), group.to_string());
+        let row = tokio::task::spawn_blocking(move || store.read(|r| r.group(&t, &h, &g)))
+            .await
+            .map_err(|e| RsmError::Internal(format!("group read task: {e}")))?
+            .map_err(|e| RsmError::Internal(format!("group read: {e}")))?;
+        Ok(match row {
+            Some(row) if row.meta.mode == crate::rsm::effect::SubscriptionMode::Timestamp => {
+                Some(row.meta.subscription_timestamp_us)
+            }
+            Some(_) => None,
+            None => asked,
+        })
     }
 
     /// Change a filtered group's `where` (`POST /consumer-groups/:g/subscription`
@@ -582,6 +624,7 @@ impl RaftFacade {
             group,
             options.where_filter.as_deref(),
             start_all,
+            options.subscription_from_us,
         ))
         .await
     }

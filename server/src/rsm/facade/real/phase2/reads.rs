@@ -47,6 +47,9 @@ pub(super) struct Record {
     pub(super) encrypted: bool,
     /// The message's headers block, when it carries one.
     pub(super) headers: Option<Vec<u8>>,
+    /// A reading queue's link left as it is (a walk with no `retained`):
+    /// where its message is.
+    pub(super) link: Option<crate::frames::LinkRef>,
 }
 
 /// The newest message stamp a partition can hold: no message in it is newer.
@@ -2271,6 +2274,7 @@ pub(super) fn walk_records(
                     payload: f.payload.to_vec(),
                     encrypted: f.encrypted,
                     headers: f.headers.map(<[u8]>::to_vec),
+                    link: f.link,
                 };
                 n += 1;
                 if !cb(rec) {
@@ -2804,7 +2808,9 @@ impl CursorLag {
 /// The stamp of the oldest message a cursor at `committed` has not consumed:
 /// the record covering `committed + 1`, or the first one after it once
 /// retention has deleted past the cursor. The queue log answers this from
-/// its in-memory index, without reading a payload.
+/// its in-memory index, without reading a payload; on a filtered group's
+/// hidden queue it then reads the link there and its message's record
+/// ([`linked_stamp`]).
 pub(super) fn oldest_unconsumed_us(
     qlog: Option<&QLogReader>,
     reader: &crate::rsm::segments::Reader,
@@ -2821,19 +2827,29 @@ pub(super) fn oldest_unconsumed_us(
     }
     match qlog {
         Some(q) => {
+            let qid = QLogReader::queue_id_of(tenant, &p.queue);
             let mut found = None;
             let _ = q.claim_frames(
-                QLogReader::queue_id_of(tenant, &p.queue),
+                qid,
                 pid,
                 from,
                 high,
                 false,
-                &mut |_, _, created_at_us, _| {
-                    found = Some(created_at_us);
+                &mut |base, _, created_at_us, _| {
+                    found = Some((base, created_at_us));
                     false
                 },
             );
-            found
+            let (base, stamp) = found?;
+            // A filtered group's links are stamped when they were written,
+            // a catch-up's long after their messages: its backlog is as old
+            // as its first message. A reading queue keeps its links' stamps.
+            if crate::rsm::route::is_hidden(&p.queue) {
+                if let Some(t) = linked_stamp(q, qid, pid, from.max(base)) {
+                    return Some(t);
+                }
+            }
+            Some(stamp)
         }
         None => {
             let files = sealed();
@@ -2855,6 +2871,21 @@ pub(super) fn oldest_unconsumed_us(
             None
         }
     }
+}
+
+/// The stamp of the message the link at `offset` of partition `pid` stands
+/// for: `None` when the frame there is no link, or its message's record
+/// cannot be read.
+fn linked_stamp(q: &QLogReader, qid: u64, pid: u64, offset: u64) -> Option<i64> {
+    let holds = |base: u64, count: u32, o: u64| o >= base && o < base + u64::from(count);
+    let rec = q.read_owned(qid, pid, offset).ok()??;
+    if !holds(rec.base_offset, rec.count, offset) {
+        return None;
+    }
+    let frames = unpack_frames_ref(&rec.payload)?;
+    let link = frames.get((offset - rec.base_offset) as usize)?.link?;
+    let src = q.read_owned(link.qid, link.pid, link.offset).ok()??;
+    holds(src.base_offset, src.count, link.offset).then_some(src.created_at_us)
 }
 
 /// Every cursor of the tenant (of one group when `only` is set), with its lag
