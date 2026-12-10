@@ -13,9 +13,9 @@ import { join } from "node:path";
  * tells it which pages to fetch again.
  *
  * The homepage is the tour's Overview: `src/pages/index.astro` with its copy
- * in `src/lib/home.ts`, drawn in the tour's frame. A tour page
- * (/tour/<part>/<topic>/) is built from the map, the homepage's copy, the
- * tour's model and its frame. Each takes the newest of its sources; the
+ * in `src/lib/home.ts`, drawn in the tour's frame. A part of the tour
+ * (/tour/<part>/) is built from the map, the homepage's copy, the tour's
+ * model and its frame. Each takes the newest of its sources; the
  * tour's pages also give that date to their TechArticle (`lastModified`). A
  * file git does not know yet (a page written but not committed) takes its
  * modification time. A shallow clone has no history to read, so it gets no

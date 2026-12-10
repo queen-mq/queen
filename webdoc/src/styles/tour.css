@@ -1,13 +1,19 @@
 /*
- * The tour's frame: the homepage and /tour/<part>/<topic>/, built like the console
- * (app/src/styles/tokens.css, TopBar.vue, NavTiles.vue, AppFrame.vue): a top bar,
- * a rail of parts, a part's fixed list of topics on the left, the topic on the right.
- * One part per screen.
+ * The tour's frame: the homepage and the parts (/tour/<part>/), built like the
+ * console of 2.12.1 (app/src/styles/tokens.css, frame/TopBar.vue,
+ * frame/FrameSide.vue, styles/parts.css, pages/overview/OverviewPage.vue): a top
+ * bar, a column of parts on the page's own ground, and on the page cards that
+ * share lines, every line 32 px short of the frame (the top bar, the column's
+ * line, the window's edge).
  *
- * Colours: the site's Night and paper (globals.css), with the console's frame
- * zone. Code: the homepage hero's five runs (keywords, strings, calls,
- * punctuation, the rest), comments a step quieter. Light is the base; dark
- * follows the site's `data-mode="dark"` on <html>.
+ * The homepage: the hero, a filled card like the console's first card, then two
+ * cards. A part: a filled card (what it is, and beside it what other brokers
+ * call it or its numbers), then a card per group, one row per feature, each a
+ * link into the docs.
+ *
+ * Colours: light is the site's paper (globals.css); dark is the console's Soft,
+ * every grey R = G = B. The hero's code window is dark in both. Light is the base;
+ * dark follows the site's `data-mode="dark"` on <html>.
  *
  * Everything is under `.qt`, the frame's root, so nothing here reaches the docs.
  */
@@ -19,58 +25,48 @@
   --ink: #1b1a18;
   --ink2: #45423d;
   --ink3: #6b665f;
-  --tile-hover: #f3f2ef;
-  --tile-on: #ffffff;
-  --well: #ffffff;
   --hover: rgba(20, 20, 20, 0.035);
   --tip: #ffffff;
   --tip-hover: #f1f0ed;
   --edge: rgba(20, 20, 20, 0.09);
   --scrim: rgba(20, 20, 20, 0.28);
   --float: 0 0 0 1px var(--edge), 0 14px 36px -12px rgba(20, 20, 20, 0.25);
+  /* a filled card and the column's squares: one step from the page; the square of the part you are on, one more */
+  --square: #ecebe8;
+  --square-on: #e1dfdb;
+  /* a control on a filled card: the hero's second button */
+  --ctl: rgba(20, 20, 20, 0.06);
+  --ctl-hover: rgba(20, 20, 20, 0.1);
   --yellow: #fcc620;
-  --hero-ink: #1b1a18;
-  /* code on paper: deep enough to read (4.5:1 or more on white, but punctuation) */
-  --c-kw: #9a6c00;
-  --c-str: #7a6440;
-  --c-fn: #1b1a18;
-  --c-punct: #8a847c;
-  --c-text: #45423d;
-  --c-cm: #6b665f;
   --display: "Jost Variable", "Futura", ui-sans-serif, system-ui, sans-serif;
   --text: var(--nb-font-sans);
   --mono: var(--nb-font-mono);
-  --tb: 56px;
+  --tb: 48px;
   --rail: 88px;
-  --pad: 22px;
-  --list: 340px;
+  --pad: 32px;
   color: var(--ink2);
-  font: 15px/1.5 var(--text);
+  font: 14px/1.5 var(--text);
   -webkit-font-smoothing: antialiased;
 }
 
+/* the console's Soft (tokens.css, :root[data-theme='soft']) */
 [data-mode="dark"] .qt {
-  --frame: #1b1917;
-  --bg: #151311;
-  --rule: #2f2d2b;
-  --ink: #f4f2ee;
-  --ink2: #c4c0ba;
-  --ink3: #a19d97;
-  --tile-hover: #24221f;
-  --tile-on: #2f2d2b;
-  --well: #1b1917;
-  --hover: rgba(255, 255, 255, 0.04);
-  --tip: #24221f;
-  --tip-hover: #2f2d2b;
+  --frame: #2b2b2b;
+  --bg: #202020;
+  --rule: #414141;
+  --ink: #f3f3f3;
+  --ink2: #bdbdbd;
+  --ink3: #a1a1a1;
+  --hover: rgba(255, 255, 255, 0.06);
+  --tip: #363636;
+  --tip-hover: #414141;
   --edge: rgba(255, 255, 255, 0.08);
-  --scrim: rgba(0, 0, 0, 0.55);
-  --float: 0 0 0 1px var(--edge), 0 14px 36px -12px rgba(0, 0, 0, 0.6);
-  --c-kw: #fcc620;
-  --c-str: #c9b98f;
-  --c-fn: #f4f2ee;
-  --c-punct: #8f8981;
-  --c-text: #d8d2c9;
-  --c-cm: #a19d97;
+  --scrim: rgba(0, 0, 0, 0.5);
+  --float: 0 0 0 1px var(--edge), 0 10px 28px -10px rgba(0, 0, 0, 0.45);
+  --square: #262626;
+  --square-on: #3f3f3f;
+  --ctl: #363636;
+  --ctl-hover: #414141;
 }
 
 .qt a {
@@ -127,10 +123,6 @@
 :root[data-lang="cpp"] .qt [data-l="cpp"] {
   display: revert;
 }
-:root[data-lang="php"] .qt .codebox[data-missing~="php"] .copy,
-:root[data-lang="cpp"] .qt .codebox[data-missing~="cpp"] .copy {
-  visibility: hidden;
-}
 
 /* ---- the top bar: the word, the proof in one capsule, the code language, the site's pages ---- */
 .qt .tb {
@@ -146,6 +138,7 @@
   column-gap: 20px;
   align-items: center;
 }
+/* the word as far from the window's edge as a card's words are from the card's */
 .qt .tb-home {
   display: flex;
   align-items: center;
@@ -154,7 +147,7 @@
   color: var(--ink);
 }
 .qt .tb-home svg {
-  width: 120px;
+  width: 96px;
   height: auto;
   display: block;
 }
@@ -162,7 +155,7 @@
   display: flex;
   align-items: center;
   gap: 16px;
-  height: 36px;
+  height: 32px;
   padding: 0 14px;
   border-radius: 8px;
   box-shadow: inset 0 0 0 1px var(--rule);
@@ -217,8 +210,8 @@
   margin: 0 8px;
 }
 .qt .iconbtn {
-  width: 34px;
-  height: 34px;
+  width: 32px;
+  height: 32px;
   display: grid;
   place-items: center;
   border: 0;
@@ -275,7 +268,7 @@
   color: var(--ink3);
 }
 
-/* ---- the rail: the parts ---- */
+/* ---- the column: the parts, on the page's own ground, its line 32 px short of the bar and the bottom ---- */
 .qt .rail {
   position: fixed;
   z-index: 19;
@@ -283,11 +276,22 @@
   left: 0;
   bottom: 0;
   width: var(--rail);
-  background: var(--frame);
+  background: var(--bg);
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  padding: 8px 8px 12px;
+  /* 8 px between parts; less on a short window, so Start still fits at the bottom */
+  gap: clamp(4px, calc((100vh - 752px) / 13), 8px);
+  padding: var(--pad) 8px;
+}
+.qt .rail::after {
+  content: "";
+  position: absolute;
+  top: var(--pad);
+  bottom: var(--pad);
+  right: 0;
+  width: 1px;
+  background: var(--rule);
+  pointer-events: none;
 }
 .qt .tile {
   position: relative;
@@ -307,457 +311,75 @@
   line-height: 15px;
   white-space: nowrap;
 }
-.qt .tile:hover {
-  background: var(--tile-hover);
+/* each part an icon in a 40 px square one step above the page, its name under it */
+.qt .rail .tile {
+  height: 60px;
+  justify-content: flex-start;
+  gap: 5px;
+}
+.qt .rail .tile:hover,
+.qt .rail .tile[aria-current] {
   color: var(--ink);
 }
-.qt .tile[aria-current] {
-  background: var(--tile-on);
-  color: var(--ink);
+.qt .rail .tile svg.ico {
+  box-sizing: border-box;
+  width: 40px;
+  height: 40px;
+  padding: 9px;
+  border-radius: 8px;
+  background: var(--square);
 }
-/* where you are: the docs' rule, a 3 px yellow bar at the left of the row */
-.qt .tile[aria-current]::before {
+.qt .rail .tile:hover svg.ico {
+  box-shadow: inset 0 0 0 20px var(--hover);
+}
+.qt .rail .tile[aria-current] svg.ico {
+  background: var(--square-on);
+  box-shadow: none;
+}
+/* where you are: the docs' rule, a 3 px yellow bar on the column's edge, on the square */
+.qt .rail .tile[aria-current]::before {
   content: "";
   position: absolute;
   left: -8px;
-  top: 14px;
-  bottom: 14px;
+  top: 5px;
+  height: 30px;
   width: 3px;
   border-radius: 0 2px 2px 0;
   background: var(--yellow);
 }
+/* a group's line: 10 px from the name above and from the square under it */
 .qt .rail hr {
-  border: 0;
-  height: 1px;
-  width: 36px;
-  margin: 6px auto;
-  background: var(--rule);
   flex: none;
+  width: 36px;
+  height: 1px;
+  margin: 2px auto;
+  border: 0;
+  background: var(--rule);
 }
 .qt .rail .last {
   margin-top: auto;
 }
 
-/* ---- a part: one screen, the console's page without its page bar: the rail and the list say where you are ---- */
 .qt .page {
   margin-left: var(--rail);
   padding-top: var(--tb);
 }
 
-/* the fixed list of a part's topics, and the topic you picked */
-.qt .split {
-  display: grid;
-  grid-template-columns: var(--list) 1fr;
-  min-height: calc(100vh - var(--tb));
-}
-.qt .topics {
-  border-right: 1px solid var(--rule);
-}
-.qt .topics-in {
-  position: sticky;
-  top: var(--tb);
-  max-height: calc(100vh - var(--tb));
-  overflow-y: auto;
-  padding: 18px var(--pad) 24px;
-}
-.qt .tlist {
+/* ---- the Overview: the hero, a filled card, then two cards; one screen ---- */
+.qt .ov {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  min-height: calc(100vh - var(--tb));
 }
-.qt .tlist a {
-  display: block;
-  margin: 0 -12px;
-  padding: 6px 12px;
-  border-radius: 8px;
-}
-.qt .tlist a b {
-  display: block;
-  font-weight: 400;
-  color: var(--ink2);
-}
-.qt .tlist a.core b {
-  font-weight: 600;
-}
-.qt .tlist .tgap {
-  height: 12px;
-  flex: none;
-}
-.qt .tfind {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  height: 36px;
-  margin: 0 -4px 12px;
-  padding: 0 10px;
-  border-radius: 8px;
-  box-shadow: inset 0 0 0 1px var(--rule);
-  color: var(--ink3);
-}
-.qt .tfind:focus-within {
-  box-shadow: inset 0 0 0 1px var(--ink3);
-}
-.qt .tfind svg.ico {
-  width: 16px;
-  height: 16px;
-}
-.qt .tfind input {
-  flex: 1;
-  min-width: 0;
-  height: 100%;
-  border: 0;
-  outline: none;
-  background: none;
-  font: 14px var(--text);
-  color: var(--ink);
-}
-.qt .tfind input:focus-visible {
-  box-shadow: none;
-}
-.qt .tfind input::placeholder {
-  color: var(--ink3);
-}
-.qt .tlist .none {
-  padding: 6px 0;
-  font-size: 14px;
-  color: var(--ink3);
-}
-.qt .tlist a:hover {
-  background: var(--hover);
-}
-.qt .tlist a:hover b {
-  color: var(--ink);
-}
-/* the picked row: one shade lighter, as in the console's lists; yellow stays on the rail */
-.qt .tlist a[aria-current] {
-  background: var(--tile-on);
-}
-.qt .tlist a[aria-current] b {
-  color: var(--ink);
-}
-.qt .docs {
-  display: inline-block;
-  margin-top: 18px;
-  font-size: 14px;
-  font-weight: 500;
-  color: var(--ink2);
-}
-.qt .docs:hover {
-  color: var(--ink);
-}
-
-.qt .detail {
-  min-width: 0;
-  padding: 20px 28px 22px;
-}
-.qt .topic {
-  max-width: 920px;
-}
-.qt .topic > h1 {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin: 0 0 14px;
-  font: 500 21px/1.25 var(--display);
-  letter-spacing: normal;
-  color: var(--ink);
-}
-.qt .topic > h1 .ico {
-  width: 22px;
-  height: 22px;
-  color: var(--ink2);
-}
-.qt .topic > h1 .since {
-  margin-left: 4px;
-  padding: 2px 7px;
-  border-radius: 10px;
-  box-shadow: inset 0 0 0 1px var(--rule);
-  font: 500 12px var(--text);
-  color: var(--ink3);
-}
-.qt .topic p {
-  margin: 0 0 10px;
-  max-width: 70ch;
-  color: var(--ink2);
-}
-.qt .topic p.dim {
-  color: var(--ink3);
-}
-.qt .topic p.closing {
-  margin-top: 26px;
-}
-.qt .topic p code {
-  font-size: 13.5px;
-}
-.qt .topic p a {
-  color: var(--ink2);
-  font-weight: 500;
-}
-.qt .topic p a:hover {
-  color: var(--ink);
-}
-.qt .aka {
-  font-size: 13.5px;
-  font-weight: 400;
-  color: var(--ink3);
-}
-.qt .aka b {
-  font-weight: 500;
-  color: var(--ink2);
-}
-.qt .steps {
-  margin: 4px 0 0;
-  padding: 0;
-  list-style: none;
-  counter-reset: s;
-}
-.qt .steps li {
-  display: grid;
-  grid-template-columns: 22px 1fr auto;
-  gap: 10px;
-  align-items: baseline;
-  padding: 6px 0;
-  counter-increment: s;
-}
-.qt .steps li::before {
-  content: counter(s);
-  font-size: 13px;
-  color: var(--ink3);
-  font-variant-numeric: tabular-nums;
-}
-.qt .steps li span {
-  color: var(--ink2);
-}
-.qt .steps li a {
-  font-size: 13.5px;
-  font-weight: 500;
-  color: var(--ink3);
-  white-space: nowrap;
-}
-.qt .steps li a:hover {
-  color: var(--ink);
-}
-.qt .figbtn {
-  display: none;
-  align-items: center;
-  gap: 8px;
-  height: 34px;
-  padding: 0 12px;
-  border: 0;
-  border-radius: 8px;
-  background: none;
-  box-shadow: inset 0 0 0 1px var(--rule);
-  color: var(--ink2);
-  font-size: 14px;
-  cursor: pointer;
-}
-.qt .figbtn:hover {
-  background: var(--hover);
-  color: var(--ink);
-}
-.qt .figbtn svg.ico {
-  width: 16px;
-  height: 16px;
-  color: var(--ink3);
-}
-/* a picture that does not fit under its code on this screen: a button, and the picture in a dialog */
-.qt .topic.tight .fig img,
-.qt .topic.tight .fig figcaption {
-  display: none !important;
-}
-.qt .topic.tight .figbtn {
-  display: inline-flex;
-}
-.qt .topic > * + .codebox,
-.qt .topic > * + .fig,
-.qt .topic > * + .sets,
-.qt .topic > * + .nums {
-  margin-top: 18px;
-}
-.qt .links {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px 18px;
-  margin-top: 16px;
-  font-size: 14px;
-  font-weight: 500;
-  color: var(--ink2);
-}
-.qt .links a:hover {
-  color: var(--ink);
-}
-/* the way on: 43 px, less than the part bar it replaced */
-.qt .next {
-  display: flex;
-  justify-content: space-between;
-  gap: 16px;
-  margin-top: 12px;
-  padding-top: 10px;
-  border-top: 1px solid var(--rule);
-  font-size: 14px;
-}
-.qt .next a {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 6px 10px;
-  margin: -6px -10px;
-  border-radius: 6px;
-  color: var(--ink3);
-  font-weight: 500;
-}
-.qt .next a:hover {
-  background: var(--hover);
-  color: var(--ink);
-}
-.qt .next a.fwd {
-  margin-left: auto;
-  color: var(--ink2);
-}
-.qt .next a.fwd b {
-  color: var(--ink);
-  font-weight: 500;
-}
-.qt .next .ico {
-  width: 16px;
-  height: 16px;
-}
-
-/* settings and limits: a name and its value */
-.qt .sets {
-  display: grid;
-  grid-template-columns: max-content 1fr;
-  gap: 8px 24px;
-  margin: 0;
-  padding: 14px 16px;
-  border-radius: 8px;
-  box-shadow: inset 0 0 0 1px var(--rule);
-  font-size: 14px;
-}
-.qt .sets dt {
-  font: 13px var(--mono);
-  font-feature-settings: "calt" 0, "liga" 0;
-  color: var(--ink);
-}
-.qt .sets dd {
-  margin: 0;
-  color: var(--ink3);
-}
-.qt .sets .h {
-  font: 400 12.5px var(--text);
-  color: var(--ink3);
-}
-
-/* numbers and facts */
-.qt .nums a {
-  display: grid;
-  grid-template-columns: 112px 200px 1fr 14px;
-  gap: 16px;
-  align-items: baseline;
-  padding: 9px 10px;
-  margin: 0 -10px;
-  border-radius: 6px;
-}
-.qt .nums a:hover {
-  background: var(--hover);
-}
-.qt .nums b {
-  font-weight: 500;
-  color: var(--ink);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-.qt .nums .u {
-  color: var(--ink2);
-}
-.qt .nums .d {
-  color: var(--ink3);
-  font-size: 14px;
-}
-.qt .nums .ico {
-  width: 14px;
-  height: 14px;
-  color: var(--ink3);
-  align-self: center;
-}
-.qt .facts a {
-  display: block;
-  padding: 9px 10px;
-  margin: 0 -10px;
-  border-radius: 6px;
-}
-.qt .facts a:hover {
-  background: var(--hover);
-}
-.qt .facts a b {
-  display: block;
-  font-weight: 500;
-  color: var(--ink);
-}
-.qt .facts a span {
-  color: var(--ink3);
-  font-size: 14px;
-}
-
-.qt .grid2 {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 1px;
-  margin-top: 16px;
-  background: var(--rule);
-  box-shadow: 0 0 0 1px var(--rule);
-  border-radius: 8px;
-  overflow: hidden;
-}
-.qt .grid2 a {
-  background: var(--bg);
-  padding: 14px 16px;
-}
-.qt .grid2 a:hover {
-  background: var(--hover);
-}
-.qt .grid2 b {
-  display: block;
-  margin-bottom: 2px;
-  font-weight: 500;
-  color: var(--ink);
-}
-.qt .grid2 span {
-  font-size: 14px;
-  color: var(--ink3);
-}
-.qt .book {
-  display: block;
-  padding: 16px 18px;
-  border-radius: 8px;
-  box-shadow: inset 0 0 0 1px var(--rule);
-}
-.qt .book:hover {
-  background: var(--hover);
-}
-.qt .book b {
-  display: block;
-  font: 500 17px var(--display);
-  color: var(--ink);
-  margin-bottom: 4px;
-}
-.qt .book span {
-  color: var(--ink3);
-  font-size: 14px;
-}
-
-/* ---- the Overview: the hero and two cards, one screen ---- */
-/* the yellow breathes with the window's height: as much room as the Overview's one screen leaves (6% a side, 32 to 64 px) */
+/* the hero: the console's first card, filled a step above the page, 32 px from the frame */
 .qt .hero {
   position: relative;
-  overflow: hidden;
-  background: var(--yellow);
-  color: var(--hero-ink);
+  margin: var(--pad) var(--pad) 0;
+  padding: clamp(28px, 4.5vh, 48px) 40px;
+  border-radius: 12px;
+  background: var(--square);
+  color: var(--ink);
   text-align: center;
-  padding: clamp(32px, 6vh, 64px) 40px;
-  background-image: radial-gradient(rgba(27, 26, 24, 0.11) 1px, transparent 1.2px);
-  background-size: 22px 22px;
-  background-position: 11px 11px;
 }
 .qt .eyebrow {
   margin: 0;
@@ -765,34 +387,34 @@
   font-weight: 600;
   letter-spacing: 0.18em;
   text-transform: uppercase;
-  color: rgba(27, 26, 24, 0.72);
+  color: var(--ink3);
 }
 .qt .hero h1 {
   margin: 12px auto 0;
   font: 700 64px/1.02 var(--text);
   letter-spacing: -0.04em;
   text-wrap: balance;
-  color: var(--hero-ink);
+  color: var(--ink);
 }
-.qt .lead {
+.qt .hero .lead {
   margin: 18px auto 0;
   font-size: 19px;
   line-height: 1.45;
-  color: rgba(27, 26, 24, 0.76);
+  color: var(--ink2);
   text-wrap: balance;
 }
-.qt .lead b {
+.qt .hero .lead b {
   display: block;
   margin-top: 6px;
   font-weight: 600;
-  color: var(--hero-ink);
+  color: var(--ink);
 }
 .qt .btns {
   display: flex;
   justify-content: center;
   align-items: center;
   gap: 14px;
-  margin-top: 22px;
+  margin-top: 18px;
 }
 .qt .btn {
   height: 46px;
@@ -803,56 +425,55 @@
   font-size: 16px;
   font-weight: 500;
 }
+/* the console's buttons: the primary in the first ink, the second on a control's grey, the third quiet */
 .qt .btn.one {
-  background: var(--hero-ink);
-  color: var(--yellow);
+  background: var(--ink);
+  color: var(--bg);
 }
 .qt .btn.one:hover {
-  background: #34312c;
+  background: var(--ink2);
 }
 .qt .btn.two {
-  background: rgba(27, 26, 24, 0.09);
+  background: var(--ctl);
+  color: var(--ink);
 }
 .qt .btn.two:hover {
-  background: rgba(27, 26, 24, 0.15);
+  background: var(--ctl-hover);
 }
 .qt .btn.three {
   padding: 0 8px;
-  color: rgba(27, 26, 24, 0.72);
+  color: var(--ink2);
 }
 .qt .btn.three:hover {
-  color: var(--hero-ink);
-}
-.qt .hero :focus-visible {
-  box-shadow: inset 0 0 0 2px var(--hero-ink);
+  color: var(--ink);
 }
 .qt .hero-more {
-  margin: 16px 0 0;
+  margin: 12px 0 0;
   font-size: 14px;
-  color: rgba(27, 26, 24, 0.66);
+  color: var(--ink3);
 }
 .qt .hero-more a {
-  color: var(--hero-ink);
+  color: var(--ink);
   font-weight: 500;
 }
 .qt .hero-more a:hover {
   text-decoration: underline;
   text-underline-offset: 3px;
 }
-/* the promise in code (HeroCode.astro): a dark window on the yellow in both themes, from 1400 px up */
+/* the promise in code (HeroCode.astro): a dark window in both themes, a step under the soft page, from 1400 px up */
 .qt .hero-code {
   display: none;
   --c-kw: #fcc620;
   --c-str: #c9b98f;
-  --c-fn: #f4f2ee;
-  --c-punct: #8f8981;
-  --c-text: #d8d2c9;
-  --c-cm: #a19d97;
+  --c-fn: #f3f3f3;
+  --c-punct: #8f8f8f;
+  --c-text: #d6d6d6;
+  --c-cm: #a1a1a1;
   min-width: 0;
   overflow: hidden;
-  border: 1px solid #151311;
-  border-radius: 10px;
-  background: #151311;
+  border: 1px solid #191919;
+  border-radius: 8px;
+  background: #191919;
   text-align: left;
 }
 .qt .hero-code .bar {
@@ -863,7 +484,7 @@
   padding: 0 14px;
   border-bottom: 1px solid rgba(255, 255, 255, 0.07);
   font-size: 12.5px;
-  color: #a19d97;
+  color: #a1a1a1;
   white-space: nowrap;
 }
 .qt .hero-code .dots {
@@ -875,7 +496,7 @@
   width: 9px;
   height: 9px;
   border-radius: 50%;
-  background: #3a3632;
+  background: #3a3a3a;
 }
 .qt .hero-code .bar b {
   font-weight: 500;
@@ -888,7 +509,7 @@
 .qt .hero-code .bar a {
   margin-left: auto;
   border-radius: 4px;
-  color: #d8d2c9;
+  color: #d6d6d6;
 }
 .qt .hero-code .bar a:hover {
   color: #fcc620;
@@ -898,32 +519,50 @@
 }
 /* a long line fades at the window's edge rather than wrapping */
 .qt .hero-code .code {
+  margin: 0;
   padding: 14px 18px 16px;
-  border-radius: 0;
-  background: transparent;
-  box-shadow: none;
   font: 12px/1.45 var(--mono);
+  font-feature-settings: "calt" 0, "liga" 0;
+  color: var(--c-text);
   white-space: pre;
   overflow: hidden;
   -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 40px), transparent);
   mask-image: linear-gradient(to right, #000 calc(100% - 40px), transparent);
 }
+.qt .hero-code .code .k {
+  color: var(--c-kw);
+}
+.qt .hero-code .code .s {
+  color: var(--c-str);
+}
+.qt .hero-code .code .f {
+  color: var(--c-fn);
+}
+.qt .hero-code .code .p {
+  color: var(--c-punct);
+}
+.qt .hero-code .code .cm {
+  color: var(--c-cm);
+}
+.qt .hero-code .code .ln {
+  display: block;
+  white-space: pre;
+  min-height: 1.45em;
+}
 .qt .hero-code .code-note {
   margin: 0;
   padding: 14px 18px;
   font-size: 13px;
-  color: #a19d97;
+  color: #a1a1a1;
 }
 /* wide enough for the window beside the words: the hero in two columns, the words to the left */
 @media (min-width: 1400px) {
   .qt .hero {
     display: grid;
     grid-template-columns: minmax(0, 560px) minmax(0, 1fr);
-    column-gap: 48px;
+    column-gap: 40px;
     align-items: center;
     text-align: left;
-    padding-left: 48px;
-    padding-right: 48px;
   }
   .qt .hero-text {
     min-width: 0;
@@ -944,35 +583,35 @@
     display: block;
   }
 }
+/* the two cards: no ground of their own, one line between them, 32 px short at both ends */
 .qt .row {
+  flex: 1;
   display: grid;
-  gap: 1px;
-  background: var(--rule);
-  border-bottom: 1px solid var(--rule);
-}
-.qt .row > * {
-  background: var(--bg);
-  padding: var(--pad);
-  min-width: 0;
 }
 .qt .row.two-one {
   grid-template-columns: 2fr 1fr;
 }
-/* the Overview fills the screen under the top bar, as a part's list and topic do: the cards reach the bottom */
-.qt .ov {
-  display: flex;
-  flex-direction: column;
-  min-height: calc(100vh - var(--tb));
+.qt .row > * {
+  position: relative;
+  min-width: 0;
+  padding: var(--pad);
 }
-.qt .ov > .row {
-  flex: 1;
+.qt .row > :first-child::after {
+  content: "";
+  position: absolute;
+  top: var(--pad);
+  bottom: var(--pad);
+  right: 0;
+  width: 1px;
+  background: var(--rule);
+  pointer-events: none;
 }
 .qt .ctitle {
   display: flex;
   align-items: center;
-  gap: 10px;
-  margin: 0 0 12px;
-  font: 500 17px/1.2 var(--display);
+  gap: 12px;
+  margin: 0 0 10px;
+  font: 500 15px/1.25 var(--display);
   letter-spacing: normal;
   color: var(--ink);
 }
@@ -988,8 +627,8 @@
 }
 .qt .why .lines p {
   margin: 0;
-  font-size: 16px;
-  line-height: 1.65;
+  font-size: 15px;
+  line-height: 1.6;
   color: var(--ink);
 }
 .qt .why .trade {
@@ -1000,7 +639,7 @@
 .qt .why .trade p {
   margin: 0 0 8px;
   max-width: 76ch;
-  font-size: 15px;
+  font-size: 14px;
   line-height: 1.55;
   color: var(--ink2);
 }
@@ -1016,7 +655,7 @@
   display: grid;
   grid-template-columns: 1fr 14px;
   column-gap: 12px;
-  padding: 7px 10px;
+  padding: 6px 10px;
   margin: 0 -10px;
   border-radius: 6px;
 }
@@ -1029,7 +668,7 @@
 }
 .qt .trust .d {
   grid-column: 1;
-  font-size: 14px;
+  font-size: 13.5px;
   line-height: 1.5;
   color: var(--ink3);
 }
@@ -1042,117 +681,234 @@
   color: var(--ink3);
 }
 
-/* code: one box per snippet, in the language the page is set to */
-.qt .codebox + .codebox {
-  margin-top: 12px;
+/* ---- a part: what it is in a filled card, then its groups, every row a link into the docs ---- */
+.qt .qb {
+  display: flex;
+  flex-direction: column;
+  min-height: calc(100vh - var(--tb));
 }
-.qt .cap {
+.qt .qb .intro {
+  flex: none;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 340px;
+  column-gap: 48px;
+  align-items: start;
+  margin: var(--pad) var(--pad) 0;
+  padding: 22px 32px 24px;
+  border-radius: 12px;
+  background: var(--square);
+}
+.qt .qb .intro.solo {
+  grid-template-columns: minmax(0, 1fr);
+}
+/* the part's name: the console's first card's title */
+.qt .qb .intro h1 {
+  margin: 0 0 12px;
+  font: 500 24px/30px var(--display);
+  letter-spacing: normal;
+  color: var(--ink);
+}
+.qt .qb .say p {
+  margin: 0 0 6px;
+  max-width: 76ch;
+  line-height: 1.55;
+  color: var(--ink2);
+}
+.qt .qb .say p:last-child {
+  margin-bottom: 0;
+}
+.qt .qb .say p code {
+  font-size: 13px;
+}
+.qt .qb .say .cmd {
+  margin: 8px 0 10px;
+}
+.qt .qb .say .cmd code {
+  display: inline-block;
+  padding: 5px 10px;
+  border-radius: 6px;
+  background: var(--bg);
+  line-height: 20px;
+}
+/* beside it: what other brokers call it, or its numbers, as the console's numbers */
+.qt .qb .side .h {
+  margin: 5px 0 8px;
+  font-size: 12px;
+  color: var(--ink3);
+}
+.qt .qb .side dl {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 4px 16px;
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 20px;
+}
+.qt .qb .side dt {
+  color: var(--ink3);
+}
+.qt .qb .side dd {
+  margin: 0;
+  color: var(--ink2);
+}
+.qt .qb .side.numbers dd {
+  text-align: right;
+  font-weight: 500;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+/* the groups: two columns, one line between them, 32 px short at both ends */
+.qt .qb .cols {
+  flex: 1;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+}
+.qt .qb .cols.one {
+  display: flex;
+  flex-direction: column;
+}
+.qt .qb .col {
+  position: relative;
+  min-width: 0;
+}
+.qt .qb .col + .col::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: var(--pad);
+  bottom: var(--pad);
+  width: 1px;
+  background: var(--rule);
+  pointer-events: none;
+}
+.qt .qb .bcard {
+  position: relative;
+  padding: var(--pad) var(--pad) 12px;
+}
+.qt .qb .bcard:last-child {
+  padding-bottom: var(--pad);
+}
+/* between two cards of a column: 32 px short of the column's line, meeting the middle one */
+.qt .qb .bcard + .bcard::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: var(--pad);
+  right: 0;
+  height: 1px;
+  background: var(--rule);
+  pointer-events: none;
+}
+.qt .qb .ch {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: 12px;
-  min-height: 28px;
-  margin-bottom: 4px;
-  font-size: 13.5px;
-  color: var(--ink3);
 }
-.qt .cap .tools {
-  display: flex;
+.qt .qb .ch .ico {
+  width: 20px;
+  height: 20px;
+  color: var(--ink2);
+}
+.qt .qb .ch h2 {
+  margin: 0;
+  font: 500 15px/1.25 var(--display);
+  letter-spacing: normal;
+  color: var(--ink);
+}
+.qt .qb .ch .docs {
+  display: inline-flex;
   align-items: center;
-  gap: 2px;
-}
-.qt .cap .chip {
-  height: 28px;
+  gap: 4px;
+  margin: -4px -8px -4px auto;
+  padding: 4px 8px;
+  border-radius: 6px;
   font-size: 13.5px;
   color: var(--ink3);
 }
-.qt .cap .kind {
-  padding: 0 8px;
+.qt .qb .ch .docs:hover {
+  background: var(--hover);
+  color: var(--ink);
 }
-.qt .cap .iconbtn {
-  width: 28px;
-  height: 28px;
-  color: var(--ink3);
+.qt .qb .ch .docs .chev {
+  width: 14px;
+  height: 14px;
+  color: inherit;
 }
-.qt .cap .iconbtn svg.ico {
-  width: 16px;
-  height: 16px;
+.qt .qb .clead {
+  margin: 10px 0 8px;
+  line-height: 1.5;
+  color: var(--ink2);
 }
-.qt .code {
-  margin: 0;
-  padding: 12px 16px;
+/* a feature: its name, its few words, a link into the docs */
+.qt .qb .rows {
+  display: flex;
+  flex-direction: column;
+  margin: 8px -12px 0;
+}
+.qt .qb .clead + .rows {
+  margin-top: 0;
+}
+.qt .qb .rows a {
+  display: grid;
+  grid-template-columns: var(--names, 160px) minmax(0, 1fr) 14px;
+  column-gap: 16px;
+  align-items: baseline;
+  padding: 8px 12px;
   border-radius: 8px;
-  background: var(--well);
-  box-shadow: inset 0 0 0 1px var(--rule);
-  font: 12.5px/1.5 var(--mono);
-  font-feature-settings: "calt" 0, "liga" 0;
-  color: var(--c-text);
-  overflow-x: auto;
-  tab-size: 4;
-  -moz-tab-size: 4;
 }
-.qt .code .k {
-  color: var(--c-kw);
+.qt .qb .rows a:hover {
+  background: var(--hover);
 }
-.qt .code .s {
-  color: var(--c-str);
+.qt .qb .rows b {
+  font-weight: 500;
+  color: var(--ink);
 }
-.qt .code .f {
-  color: var(--c-fn);
-}
-.qt .code .p {
-  color: var(--c-punct);
-}
-.qt .code .ln {
-  display: block;
-  white-space: pre;
-  min-height: 1.5em;
-}
-.qt .code .cm {
-  color: var(--c-cm);
-}
-.qt .code.hl .ln {
-  opacity: 0.42;
-}
-/* a lit line keeps its colours; the others fade */
-.qt .code.hl .ln.on {
-  opacity: 1;
-}
-.qt .code-note {
-  margin: 0;
-  padding: 12px 16px;
-  border-radius: 8px;
-  background: var(--well);
-  box-shadow: inset 0 0 0 1px var(--rule);
-  color: var(--ink3);
-  font-size: 14px;
-}
-
-/* figures: the book's own, in the theme you read */
-.qt .fig {
-  margin: 0;
-}
-.qt .fig img {
-  display: block;
-  width: 100%;
-  max-width: 860px;
-  height: auto;
-}
-.qt .fig figcaption {
-  max-width: 860px;
-  margin: 8px 0 0;
+.qt .qb .rows span {
+  min-width: 0;
   font-size: 13.5px;
   color: var(--ink3);
 }
-.qt .f-d,
-[data-mode="dark"] .qt .f-l {
-  display: none !important;
+.qt .qb .rows span code {
+  font-size: 12.5px;
+  color: var(--ink2);
 }
-[data-mode="dark"] .qt .f-d {
-  display: block !important;
+.qt .qb .rows .ico {
+  width: 14px;
+  height: 14px;
+  align-self: center;
+  color: var(--ink3);
+}
+.qt .qb .rows a:hover .ico {
+  color: var(--ink2);
+}
+/* a part of one group: its card fills the page, its rows in two columns with a line between them */
+.qt .qb .bcard.wide {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+}
+.qt .qb .bcard.wide .rows {
+  position: relative;
+  flex: 1;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  grid-template-rows: repeat(var(--half), auto);
+  grid-auto-flow: column;
+  align-content: start;
+  column-gap: 64px;
+}
+.qt .qb .bcard.wide .rows::before {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: var(--rule);
+  pointer-events: none;
 }
 
-/* ---- what floats: the language menu, keys, the phone's sheets, the picture, the answer after a copy ---- */
+/* ---- what floats: the language menu, the keys, the phone's parts, the answer after an action ---- */
 .qt .scrim {
   position: fixed;
   inset: 0;
@@ -1220,33 +976,26 @@
 .qt .menu .mf a:hover {
   color: var(--ink);
 }
-
 .qt .dialog {
   position: fixed;
   z-index: 50;
   left: 50%;
   top: 12vh;
   transform: translateX(-50%);
-  width: min(640px, calc(100vw - 32px));
+  width: min(460px, calc(100vw - 32px));
   border-radius: 12px;
   background: var(--tip);
   box-shadow: var(--float);
   overflow: hidden;
 }
-.qt .help {
-  width: min(460px, calc(100vw - 32px));
-}
-.qt .help .dh,
-.qt .figdlg .dh {
+.qt .help .dh {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  font: 500 16px var(--display);
-  color: var(--ink);
-}
-.qt .help .dh {
   padding: 10px 10px 10px 18px;
   border-bottom: 1px solid var(--edge);
+  font: 500 16px var(--display);
+  color: var(--ink);
 }
 .qt .help dl {
   margin: 0;
@@ -1268,29 +1017,6 @@
   margin: 0;
   color: var(--ink2);
 }
-.qt .figdlg {
-  width: min(1080px, calc(100vw - 48px));
-  top: 8vh;
-  max-height: 84vh;
-  overflow-y: auto;
-  padding: 18px 22px 22px;
-}
-.qt .figdlg .dh {
-  margin-bottom: 12px;
-}
-.qt .figdlg img {
-  display: block;
-  width: 100%;
-  max-width: 1000px;
-  height: auto;
-  margin: 0 auto;
-}
-.qt .figdlg p {
-  margin: 12px 0 0;
-  font-size: 13.5px;
-  color: var(--ink3);
-}
-
 .qt .toast {
   position: fixed;
   z-index: 60;
@@ -1313,7 +1039,6 @@
   opacity: 1;
   transform: translate(-50%, 0);
 }
-
 .qt .sheet {
   position: fixed;
   z-index: 50;
@@ -1334,11 +1059,6 @@
   border-radius: 2px;
   background: var(--edge);
 }
-.qt .sheet .sh {
-  padding: 2px 14px 8px;
-  font-size: 12.5px;
-  color: var(--ink3);
-}
 .qt .sheet a {
   display: flex;
   align-items: center;
@@ -1349,15 +1069,6 @@
   color: var(--ink2);
   font-weight: 500;
 }
-.qt .sheet a.sub {
-  font-weight: 400;
-}
-.qt .sheet a.sub.core {
-  font-weight: 600;
-}
-.qt .sheet .tgap {
-  height: 8px;
-}
 .qt .sheet a[aria-current] {
   background: var(--tip-hover);
   color: var(--ink);
@@ -1365,13 +1076,8 @@
 .qt .sheet a .ico {
   color: var(--ink3);
 }
-/* a phone's bar: the topic you are on; it opens the list as a sheet */
-.qt .tbar {
-  display: none;
-}
 
 /* ---- narrower windows: the console's widths ---- */
-/* the top bar holds what fits: measured, it needs 1,458 px with everything in it */
 @media (max-width: 1519.98px) {
   .qt .chip .k {
     display: none;
@@ -1386,39 +1092,63 @@
   .qt .tb-r .w.opt {
     display: none;
   }
-  .qt {
-    --list: 300px;
-  }
-  .qt .nums a {
-    grid-template-columns: 100px 1fr 14px;
-  }
-  .qt .nums .d {
-    grid-column: 2;
-  }
-  .qt .nums .ico {
-    grid-row: 1;
-    grid-column: 3;
-  }
 }
+/* one column: the cards stack, a part's groups in the map's order; lines across, 32 px short of both sides */
 @media (max-width: 1099.98px) {
   .qt .row.two-one {
     grid-template-columns: 1fr;
   }
+  .qt .row > :first-child::after {
+    top: auto;
+    bottom: 0;
+    left: var(--pad);
+    right: var(--pad);
+    width: auto;
+    height: 1px;
+  }
   .qt .hero h1 {
     font-size: 54px;
   }
-  .qt .grid2 {
-    grid-template-columns: 1fr;
+  .qt .qb .cols {
+    display: flex;
+    flex-direction: column;
   }
-}
-@media (max-width: 959.98px) {
-  .qt {
-    --list: 260px;
+  .qt .qb .col {
+    display: contents;
+  }
+  .qt .qb .col + .col::before,
+  .qt .qb .bcard + .bcard::before {
+    content: none;
+  }
+  .qt .qb .bcard {
+    order: var(--o);
+    padding-bottom: 12px;
+  }
+  .qt .qb .bcard:not(.first)::after {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: var(--pad);
+    right: var(--pad);
+    height: 1px;
+    background: var(--rule);
+    pointer-events: none;
+  }
+  .qt .qb .bcard.wide .rows {
+    display: flex;
+    flex-direction: column;
+  }
+  .qt .qb .bcard.wide .rows::before {
+    content: none;
   }
 }
 @media (max-width: 899.98px) {
   .qt .stat.w900 {
     display: none;
+  }
+  .qt .qb .intro {
+    grid-template-columns: minmax(0, 1fr);
+    row-gap: 16px;
   }
 }
 @media (max-width: 799.98px) {
@@ -1430,7 +1160,7 @@
   }
 }
 
-/* ---- a phone: a bar on top, the main parts at the bottom; a part's list opens as a sheet ---- */
+/* ---- a phone: a bar on top, the main parts at the bottom ---- */
 .qt .pb {
   display: none;
 }
@@ -1438,9 +1168,6 @@
   .qt {
     --tb: 52px;
     --pad: 16px;
-  }
-  .qt .tb-home svg {
-    width: 104px;
   }
   .qt .tb-r .w,
   .qt .tb-r .sep,
@@ -1452,102 +1179,34 @@
     margin: 0;
     padding-bottom: calc(64px + env(safe-area-inset-bottom));
   }
-  .qt .split {
-    display: block;
-    min-height: 0;
-  }
-  .qt .topics {
-    display: none;
-  }
-  .qt .detail {
-    padding: 18px var(--pad) 24px;
-  }
-  .qt .tbar {
-    display: flex;
-    position: sticky;
-    top: var(--tb);
-    z-index: 4;
-    align-items: center;
-    gap: 8px;
-    width: 100%;
-    height: 44px;
-    padding: 0 var(--pad);
-    border: 0;
-    background: var(--frame);
-    color: var(--ink);
-    font-weight: 500;
-    cursor: pointer;
-    text-align: left;
-  }
-  .qt .tbar .of {
-    margin-left: auto;
-    font-size: 13px;
-    font-weight: 400;
-    color: var(--ink3);
-  }
-  .qt .tbar svg.ico {
-    width: 16px;
-    height: 16px;
-    color: var(--ink3);
-  }
-  .qt .tbar .tname {
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .qt .tbar .tname span {
-    color: var(--ink3);
-    font-weight: 400;
-  }
   .qt .hero {
-    padding: 30px 20px;
+    padding: 28px 20px;
   }
   .qt .hero h1 {
     font-size: 42px;
     letter-spacing: -0.035em;
   }
-  .qt .lead {
+  .qt .hero .lead {
     font-size: 17px;
   }
   .qt .btns {
     flex-direction: column;
     gap: 10px;
   }
-  .qt .next {
-    align-items: center;
+  .qt .qb .intro {
+    padding: 20px;
   }
-  .qt .next a.back {
-    flex: none;
-    padding: 8px;
+  .qt .qb .rows a {
+    grid-template-columns: minmax(0, 1fr) 14px;
+    row-gap: 2px;
   }
-  .qt .next a.back .lbl {
-    display: none;
+  .qt .qb .rows b,
+  .qt .qb .rows span {
+    grid-column: 1;
   }
-  .qt .next a.fwd {
-    flex: 1;
-    justify-content: flex-end;
-    text-align: right;
-  }
-  .qt .nums a {
-    grid-template-columns: 92px 1fr 14px;
-    gap: 12px;
-  }
-  .qt .sets {
-    grid-template-columns: 1fr;
-    gap: 2px 0;
-  }
-  .qt .sets dd {
-    margin-bottom: 8px;
-  }
-  .qt .topic > h1 {
-    font-size: 19px;
-  }
-  .qt .steps li {
-    grid-template-columns: 22px 1fr;
-  }
-  .qt .steps li a {
+  .qt .qb .rows .ico {
     grid-column: 2;
+    grid-row: 1 / span 2;
   }
   .qt .pb {
     display: grid;
@@ -1568,14 +1227,18 @@
     border: 0;
     cursor: pointer;
   }
+  .qt .pb .tile[aria-current] {
+    color: var(--ink);
+  }
   .qt .pb .tile[aria-current]::before {
+    content: "";
+    position: absolute;
     left: 30%;
     right: 30%;
     top: 0;
-    bottom: auto;
-    width: auto;
     height: 2px;
     border-radius: 0 0 2px 2px;
+    background: var(--yellow);
   }
 }
 @media (prefers-reduced-motion: reduce) {

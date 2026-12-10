@@ -1,18 +1,12 @@
 ---
 /**
- * The page's code language, as a chip that opens the language menu: in the top bar
- * ("Code in Go") and on every snippet. All six names are in the page and CSS shows
- * the one picked, so the chip is right from the first paint.
+ * The site's code language, as a chip in the top bar that opens the language
+ * menu ("Code in Go"): the homepage's window shows its code in it, and the docs'
+ * SDK tabs share it. All six names are in the page and CSS shows the one picked,
+ * so the chip is right from the first paint.
  */
 import { SDK_LANGS } from "@/lib/book-code";
 import Ico from "./Ico.astro";
-
-interface Props {
-  /** On a snippet: no "Code in". */
-  small?: boolean;
-}
-
-const { small = false } = Astro.props;
 ---
 
 <button
@@ -23,7 +17,7 @@ const { small = false } = Astro.props;
   aria-expanded="false"
   title="The language of every snippet"
 >
-  {!small && <span class="k">Code in</span>}
+  <span class="k">Code in</span>
   <span class="lang-name">{SDK_LANGS.map((l) => <span data-l={l.id}>{l.label}</span>)}</span>
   <Ico name="down" />
 </button>

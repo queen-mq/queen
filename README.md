@@ -26,7 +26,7 @@ docker run -p 6632:6632 ghcr.io/queen-mq/queen:2.12.1
 
 <div align="center">
 
-[Documentation](https://queenmq.com) · [The tour](https://queenmq.com/tour/queues/push/) · [The little book (PDF)](https://queenmq.com/book/) · [Benchmarks](https://queenmq.com/benchmarks/) · [MCP for agents](https://queenmq.com/writing-applications/ai-agents/) · Apache-2.0 · v2.12
+[Documentation](https://queenmq.com) · [The tour](https://queenmq.com/tour/queues/) · [The little book (PDF)](https://queenmq.com/book/) · [Benchmarks](https://queenmq.com/benchmarks/) · [MCP for agents](https://queenmq.com/writing-applications/ai-agents/) · Apache-2.0 · v2.12
 
 </div>
 
@@ -65,7 +65,7 @@ comes back.
 
 ## QueenMQ in five minutes
 
-The short version, in JavaScript. The [tour](https://queenmq.com/tour/queues/push/) on the site has
+The short version, in JavaScript. The [docs](https://queenmq.com/writing-applications/) have
 every step, and more, in the language you pick. Every snippet, here and on the site, is cut from
 [a program that runs them all](examples/tutorials/js/00-five-minutes.mjs) and checks each one.
 
@@ -119,7 +119,7 @@ await queen.queue('orders')
 ### 4. Consume
 
 Without a consumer group, each message goes to one worker. Consumer groups, leases and every pop
-option are in the tour's [Consume part](https://queenmq.com/tour/consume/pop/).
+option are in the tour's [Consume part](https://queenmq.com/tour/consume/).
 
 <!-- guide: consume -->
 ```js
@@ -184,7 +184,7 @@ for (const record of read.get('customer-42').records) {
 }
 ```
 
-The [tour](https://queenmq.com/tour/queues/push/) goes on with locks, stream windows and request/reply
+The [docs](https://queenmq.com/writing-applications/) go on with locks, stream windows and request/reply
 over in-memory queues, in every language.
 
 ## What else it does

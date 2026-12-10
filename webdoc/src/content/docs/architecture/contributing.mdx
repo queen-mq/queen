@@ -83,6 +83,9 @@ sourceOfTruth:
 # webdoc/package.json adds the Jost font for the tour's titles, and webdoc/scripts/check-prose.mjs
 # also reads src/lib/tour.ts and the tour's components, which this page does not list. The verify
 # script and the checks the gate sentence names are unchanged. Nothing this page states changes.
+# sourceOfTruth re-read 2026-12-10 (the tour's parts, one page each): webdoc/scripts/check-prose.mjs
+# reads the tour's part components (PartPage.astro, PartCard.astro) instead of its topic ones, which
+# this page does not list. The checks the gate sentence names are unchanged. Nothing this page states changes.
 ---
 
 QueenMQ is one repository with one Rust binary at its center: the broker, which links the proxy and

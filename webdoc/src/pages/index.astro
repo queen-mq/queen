@@ -18,11 +18,11 @@ import { config } from "virtual:nimbus/config";
 import { HOME_TITLE, hero, trust, why } from "../lib/home";
 import { neighbours, tourPart } from "../lib/tour";
 
-const { next } = neighbours(null);
+const { next } = neighbours("overview");
 ---
 
 <BaseLayout title={HOME_TITLE} description={config.description}>
-  <TourFrame part="overview" next={next}>
+  <TourFrame part="overview" next={next?.href}>
     <div class="ov">
       <div class="hero">
         <div class="hero-text">

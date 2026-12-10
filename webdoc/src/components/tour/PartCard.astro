@@ -1,0 +1,42 @@
+---
+/**
+ * One group of a part (PartPage.astro): its icon, its name and its docs link,
+ * the line under them when the part has more than one group, and one row per
+ * feature: the name, its few words, and a link to the docs section that says it
+ * in full. `wide`: the part's only group, its rows in two columns.
+ */
+import type { PartCard } from "@/lib/tour";
+import Ico from "./Ico.astro";
+
+interface Props {
+  card: PartCard;
+  /** Its place in the map's order: where it goes when the cards stack. */
+  order: number;
+  wide?: boolean;
+}
+
+const { card, order, wide = false } = Astro.props;
+const style = [`--o:${order}`, card.names ? `--names:${card.names}px` : "", wide ? `--half:${Math.ceil(card.rows.length / 2)}` : ""]
+  .filter(Boolean)
+  .join(";");
+---
+
+<section class:list={["bcard", { wide, first: order === 1 }]} data-core={card.id} style={style} aria-labelledby={`g-${card.id}`}>
+  <div class="ch">
+    <Ico name={card.icon} />
+    <h2 id={`g-${card.id}`}>{card.title}</h2>
+    <a class="docs" href={card.docs}>Docs<Ico name="right" class="chev" /></a>
+  </div>
+  {card.lead && <p class="clead" set:html={card.lead} />}
+  <div class="rows">
+    {
+      card.rows.map((r) => (
+        <a href={r.href}>
+          <b>{r.label}</b>
+          <span set:html={r.html} />
+          <Ico name="right" />
+        </a>
+      ))
+    }
+  </div>
+</section>

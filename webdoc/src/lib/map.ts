@@ -41,6 +41,12 @@ export interface MapEntry {
   settingsHead?: string;
   /** When to use it. */
   use: string;
+  /**
+   * What it does, in a few words: its row on the tour's part page, beside the
+   * label (src/lib/tour.ts), cut from `line`. A core's is the line under its
+   * card's title, when its part holds more than one core.
+   */
+  brief?: string;
   /** A step of the programs under examples/tutorials/ (see src/lib/book-code.ts). */
   code?: string;
   /** The docs page's own example, when no program step covers the feature yet. */
@@ -78,6 +84,8 @@ export interface MapGoal {
   label: string;
   /** One line above the steps. */
   intro: string;
+  /** What it is, in a few words: its row on the tour's Patterns page. */
+  brief?: string;
   /** The pieces in the order you use them. */
   steps: MapStep[];
   /** The pattern or integration page. */
@@ -135,6 +143,7 @@ export const cores: MapCore[] = [
   {
     id: "push",
     label: "Push",
+    brief: "Write messages. The first push creates the queue and the partition.",
     aka: { Kafka: ["produce", "producer"], RabbitMQ: ["publish"], "Amazon SQS": ["SendMessage"], Redis: ["XADD"] },
     line:
       "Write messages. The first push that names a queue and a partition creates them: there is no partition " +
@@ -146,6 +155,7 @@ export const cores: MapCore[] = [
       {
         id: "partition",
         label: "Partition",
+        brief: "One per entity whose events stay in order",
         aka: { Kafka: ["message key", "partition key"], "Amazon SQS": ["FIFO queue", "message group ID"], "Azure Service Bus": ["session"], "Google Pub/Sub": ["ordering key"] },
         line:
           "A partition is one entity: a customer, an order, a conversation. Order holds inside it, and a slow " +
@@ -158,6 +168,7 @@ export const cores: MapCore[] = [
       {
         id: "dedup-id",
         label: "Dedup id",
+        brief: "A repeated id within the window writes nothing",
         aka: { "Amazon SQS": ["message deduplication ID"], Kafka: ["idempotent producer"], "NATS JetStream": ["Nats-Msg-Id"], "Azure Service Bus": ["duplicate detection"] },
         line:
           "A message's `transactionId`. The same id in the same partition within the dedup window is not " +
@@ -172,6 +183,7 @@ export const cores: MapCore[] = [
       {
         id: "answers",
         label: "Per-message answer",
+        brief: "Up to 10,000 messages a push, each one answered",
         aka: { RabbitMQ: ["publisher confirms"], Kafka: ["delivery report"] },
         line:
           "One push carries up to 10,000 messages, and the broker answers each one: `queued`, `duplicate` or " +
@@ -187,6 +199,7 @@ export const cores: MapCore[] = [
       {
         id: "buffered-push",
         label: "Buffered push",
+        brief: "The client sends small messages in batches",
         aka: { Kafka: ["linger.ms", "batch.size"] },
         line:
           "The client collects messages and sends them in batches: when a buffer holds `messageCount` " +
@@ -204,6 +217,7 @@ export const cores: MapCore[] = [
       {
         id: "binary-push",
         label: "Binary push",
+        brief: "One binary body instead of JSON, zstd optional",
         aka: { Kafka: ["compression.type"] },
         line:
           "A push travels as one binary body instead of JSON; with compression the client packs and " +
@@ -222,6 +236,7 @@ export const cores: MapCore[] = [
       {
         id: "headers",
         label: "Headers",
+        brief: "Strings beside the payload; a `where` reads them",
         aka: { Kafka: ["record headers"], RabbitMQ: ["message properties"], "Amazon SQS": ["message attributes"], "Google Pub/Sub": ["attributes"], "Azure Service Bus": ["application properties"] },
         line:
           "A small map of strings stored in clear beside the payload: the message's type, its trace context, " +
@@ -241,6 +256,7 @@ export const cores: MapCore[] = [
   {
     id: "queue",
     label: "Queue",
+    brief: "Configure it before its first push: the defaults surprise.",
     aka: { Kafka: ["topic"], "Google Pub/Sub": ["topic"], "NATS JetStream": ["stream"], Redis: ["stream"] },
     line:
       "A named set of partitions that share one configuration. A push creates it with the defaults; " +
@@ -254,6 +270,7 @@ export const cores: MapCore[] = [
       {
         id: "lease",
         label: "Lease",
+        brief: "How long a worker holds what it took",
         aka: { "Amazon SQS": ["visibility timeout"], "Azure Service Bus": ["lock duration", "peek-lock"], "Google Pub/Sub": ["ack deadline"], "NATS JetStream": ["AckWait"], RabbitMQ: ["consumer timeout"] },
         line:
           "How long a worker holds the messages it took before they go to another worker. Long work renews " +
@@ -269,6 +286,7 @@ export const cores: MapCore[] = [
       {
         id: "delay",
         label: "Delay",
+        brief: "New messages wait before anyone can take them",
         aka: { "Amazon SQS": ["delay queue", "DelaySeconds"] },
         line: "Every new message waits this long after its push before anyone can take it.",
         settings: [{ name: "delayedProcessing", value: "0 s" }],
@@ -279,6 +297,7 @@ export const cores: MapCore[] = [
       {
         id: "burst-window",
         label: "Burst window",
+        brief: "A burst is handed over as one batch",
         aka: { "Also called": ["debounce"] },
         line: "New messages wait in their partition this long, so a burst is handed over as one batch.",
         settings: [{ name: "windowBuffer", value: "0 s" }],
@@ -289,6 +308,7 @@ export const cores: MapCore[] = [
       {
         id: "retries",
         label: "Retries",
+        brief: "How many attempts, and the wait between them",
         aka: { "Amazon SQS": ["maxReceiveCount", "redrive policy"], RabbitMQ: ["x-delivery-limit"], "Azure Service Bus": ["MaxDeliveryCount"], "Google Pub/Sub": ["max delivery attempts"], "NATS JetStream": ["MaxDeliver"] },
         line:
           "How many failed attempts a message gets, and how long it waits before each new one. Its partition " +
@@ -304,6 +324,7 @@ export const cores: MapCore[] = [
       {
         id: "dlq",
         label: "Dead-letter queue",
+        brief: "After the last retry, parked with its error",
         aka: { RabbitMQ: ["dead letter exchange", "DLX"], "Amazon SQS": ["dead-letter queue"], "Google Pub/Sub": ["dead-letter topic"], Kafka: ["dead letter topic"], "Also called": ["dead letter channel"] },
         line:
           "Where a message goes after its last retry, with its error, so its group moves on. With both settings " +
@@ -318,6 +339,7 @@ export const cores: MapCore[] = [
       {
         id: "dedup-window",
         label: "Dedup window",
+        brief: "How long a partition remembers its ids",
         aka: { "Amazon SQS": ["deduplication interval"], "Azure Service Bus": ["duplicate detection window"], "NATS JetStream": ["duplicate window"] },
         line:
           "How long a partition remembers `transactionId`s: a second push with the same id in that time writes " +
@@ -330,6 +352,7 @@ export const cores: MapCore[] = [
       {
         id: "retention",
         label: "Retention",
+        brief: "How long messages are kept, read or not",
         aka: { Kafka: ["retention.ms"], "Amazon SQS": ["MessageRetentionPeriod"], "Google Pub/Sub": ["message retention duration"], "NATS JetStream": ["MaxAge"], RabbitMQ: ["max-age"] },
         line:
           "How long messages are kept. Consuming does not delete: a queue is a log, kept for its retention.",
@@ -346,6 +369,7 @@ export const cores: MapCore[] = [
       {
         id: "encryption",
         label: "Encryption",
+        brief: "Payloads encrypted on disk, headers in clear",
         aka: { "Amazon SQS": ["server-side encryption", "SSE"], "Also called": ["encryption at rest"] },
         line: "Payloads are encrypted on disk. Headers stay in clear, so routing still reads them.",
         settings: [
@@ -358,6 +382,7 @@ export const cores: MapCore[] = [
       {
         id: "labels",
         label: "Labels",
+        brief: "Group queues; one pop reads a whole namespace",
         line:
           "`namespace` and `task` group queues in the dashboard and in a discovery pop, one pop over every queue " +
           "of a namespace or a task.",
@@ -372,6 +397,7 @@ export const cores: MapCore[] = [
       {
         id: "reading-queue",
         label: "Reading queue",
+        brief: "Fed by other queues through a `where`, as links",
         aka: { RabbitMQ: ["exchange", "binding", "topic exchange"], "Amazon SNS": ["filter policy"], "Azure Service Bus": ["auto-forwarding", "subscription filter"], "Also called": ["router", "content-based router"] },
         line:
           "A queue whose messages come from other queues, with a `where` and partitions of its own. It holds " +
@@ -410,6 +436,7 @@ export const cores: MapCore[] = [
       {
         id: "postgres-source",
         label: "PostgreSQL source",
+        brief: "Committed changes, through logical replication",
         aka: { Kafka: ["Debezium", "source connector"], "Also called": ["CDC", "change data capture"] },
         line:
           "Reads committed changes through logical replication: every insert, update and delete becomes a " +
@@ -426,6 +453,7 @@ export const cores: MapCore[] = [
       {
         id: "mysql-source",
         label: "MySQL source",
+        brief: "The binlog, read the way a replica does",
         aka: { Kafka: ["Debezium", "source connector"], "Also called": ["CDC", "change data capture"] },
         line:
           "Reads the binlog the way a replica does: every committed row change becomes a message, with " +
@@ -443,6 +471,7 @@ export const cores: MapCore[] = [
       {
         id: "postgres-sink",
         label: "PostgreSQL sink",
+        brief: "A group the broker runs, writing into a table",
         aka: { Kafka: ["JDBC sink connector", "sink connector"] },
         line: "A consumer group the broker runs for you, writing every message into a table.",
         settings: [{ name: "PUT /api/v1/connectors/:name", value: "one call per sink" }],
@@ -454,6 +483,7 @@ export const cores: MapCore[] = [
       {
         id: "s3-sink",
         label: "S3 sink",
+        brief: "Queues into a bucket, as JSONL or Parquet",
         aka: { Kafka: ["S3 sink connector"], AWS: ["Firehose"] },
         line:
           "Copies chosen queues into a bucket as JSONL or Parquet files that DuckDB, Spark or ClickHouse read. " +
@@ -469,6 +499,7 @@ export const cores: MapCore[] = [
       {
         id: "kafka",
         label: "Kafka port",
+        brief: "Kafka clients talk to QueenMQ unchanged",
         aka: { "Also called": ["Kafka protocol", "Kafka API", "Kafka-compatible"] },
         line:
           "Kafka producers, consumers and admin tools talk to QueenMQ through the Kafka port: a topic is a " +
@@ -496,6 +527,7 @@ export const cores: MapCore[] = [
       {
         id: "consumer-groups",
         label: "Consumer groups",
+        brief: "Each group reads the whole queue at its own pace",
         aka: { Kafka: ["consumer group"], RabbitMQ: ["fanout exchange"], "Amazon SNS": ["subscription"], "Google Pub/Sub": ["subscription"], "Azure Service Bus": ["topic subscription"], "NATS JetStream": ["durable consumer"], Redis: ["XGROUP"] },
         line:
           "Each group reads the whole queue at its own pace, and the workers of one group share it. A group " +
@@ -508,6 +540,7 @@ export const cores: MapCore[] = [
       {
         id: "group-start",
         label: "Where a group starts",
+        brief: "Fixed at the first pop: `new`, `all`, or from a time",
         aka: { Kafka: ["auto.offset.reset", "earliest", "latest"], "NATS JetStream": ["DeliverPolicy"], "Google Pub/Sub": ["seek"] },
         line:
           "Fixed at the group's first pop: `new` reads what comes after it, `all` everything still kept, " +
@@ -525,6 +558,7 @@ export const cores: MapCore[] = [
       {
         id: "batch",
         label: "Pop parameters",
+        brief: "The broker sizes each pop, 100 to 1,000 messages",
         aka: { Kafka: ["max.poll.records"], "Amazon SQS": ["MaxNumberOfMessages", "WaitTimeSeconds", "long polling"], RabbitMQ: ["prefetch", "basic.qos"] },
         line:
           "By default the broker sizes every pop: 100 to 1,000 messages, from the partitions that have work. " +
@@ -543,6 +577,7 @@ export const cores: MapCore[] = [
       {
         id: "one-or-batch",
         label: "One or a batch",
+        brief: "One message at a time, or the whole batch",
         aka: { "Spring Kafka": ["batch listener"] },
         line:
           "With `.each()` the handler gets one message at a time; without it, the whole batch. When it returns the " +
@@ -558,6 +593,7 @@ export const cores: MapCore[] = [
       {
         id: "worker",
         label: "Running a worker",
+        brief: "Concurrency, lease renewal and a clean stop",
         aka: { "Also called": ["consumer threads", "graceful shutdown"] },
         line:
           "`concurrency(n)` runs n handlers, each on its own partitions; `renewLease` keeps long work leased; " +
@@ -575,6 +611,7 @@ export const cores: MapCore[] = [
       {
         id: "conflation",
         label: "Conflation",
+        brief: "Only the newest message of each partition",
         aka: { Kafka: ["log compaction", "compacted topic"], RabbitMQ: ["last value queue"], "Also called": ["LVQ"] },
         line:
           "A group with `.conflation()` gets only the newest message of each partition, and its cursor moves " +
@@ -589,6 +626,7 @@ export const cores: MapCore[] = [
       {
         id: "no-ack",
         label: "No ack",
+        brief: "The cursor moves on delivery: at most once",
         aka: { RabbitMQ: ["autoAck", "auto-ack"], Kafka: ["enable.auto.commit"], "Also called": ["at most once"] },
         line:
           "With `.commitOnDelivery()` the cursor moves as the messages are handed out: no lease, nothing to " +
@@ -601,6 +639,7 @@ export const cores: MapCore[] = [
       {
         id: "filtered-group",
         label: "Filtered group",
+        brief: "A group gets only the messages its `where` matches",
         aka: { RabbitMQ: ["exchange", "routing key", "binding", "topic exchange", "headers exchange"], "Amazon SNS": ["filter policy"], "Azure Service Bus": ["subscription filter", "SQL filter"], "Google Pub/Sub": ["subscription filter"], "NATS JetStream": ["filter subject"], "Also called": ["router", "content-based router", "message filter"] },
         line:
           "A group with a `where` gets only the messages it matches, and its lag counts only those. The " +
@@ -614,6 +653,7 @@ export const cores: MapCore[] = [
       {
         id: "fetch",
         label: "Read by offset",
+        brief: "Read a partition by offset: no group, no lease",
         aka: { Kafka: ["offset", "seek", "assign"], RabbitMQ: ["stream offset"], Redis: ["XRANGE"], "Also called": ["replay"] },
         line: "`fetch` reads a partition by offset: no group, no lease, no ack.",
         use: "An audit, rebuilding one entity, or a sink that keeps its own position.",
@@ -623,6 +663,7 @@ export const cores: MapCore[] = [
       {
         id: "four-answers",
         label: "Ack: four answers",
+        brief: "`completed` moves the cursor, `failed` spends a retry",
         aka: { RabbitMQ: ["basic.ack", "basic.nack", "basic.reject", "requeue"], "Amazon SQS": ["DeleteMessage", "ChangeMessageVisibility"], "Azure Service Bus": ["complete", "abandon", "dead-letter"], "NATS JetStream": ["Ack", "Nak", "Term"], Kafka: ["commitSync"] },
         line:
           "`completed` moves the cursor. `failed` spends a retry. `retry` gives the message back at once, " +
@@ -644,6 +685,7 @@ export const cores: MapCore[] = [
       {
         id: "dead-letters",
         label: "Replay dead letters",
+        brief: "Read them with their error, put them back once",
         aka: { "Amazon SQS": ["DLQ redrive"], RabbitMQ: ["shovel"] },
         line:
           "Read the dead-letter queue, newest first, with each letter's error. A replay puts a letter back at the " +
@@ -675,6 +717,7 @@ export const cores: MapCore[] = [
       {
         id: "windows",
         label: "Windows",
+        brief: "Tumbling, sliding, session and cron",
         aka: { Kafka: ["tumbling window", "hopping window", "session window"], "Also called": ["windowed aggregation"] },
         line:
           "Four kinds: tumbling (fixed, one after the other), sliding (overlapping), session (closed after a " +
@@ -693,6 +736,7 @@ export const cores: MapCore[] = [
       {
         id: "event-time",
         label: "Event time",
+        brief: "Windows by when it happened, with lateness",
         aka: { Kafka: ["TimestampExtractor"], "Also called": ["watermark", "late events"] },
         line:
           "With `eventTime`, a window holds the events that happened during it, not the ones that arrived; " +
@@ -709,6 +753,7 @@ export const cores: MapCore[] = [
       {
         id: "shape",
         label: "Shape the data",
+        brief: "`map`, `filter`, `aggregate`, `reduce`, `keyBy`",
         aka: { Kafka: ["KStream", "mapValues", "aggregate"] },
         line:
           "`map`, `filter` and `flatMap` change, drop or split messages; `aggregate` folds a window into named " +
@@ -721,6 +766,7 @@ export const cores: MapCore[] = [
       {
         id: "gate",
         label: "Gate",
+        brief: "Decide per message whether it goes on now",
         aka: { "Also called": ["rate limit", "token bucket", "throttle"] },
         line:
           "`gate(fn)` decides, message by message, whether a message goes on now, with state kept per " +
@@ -737,6 +783,7 @@ export const cores: MapCore[] = [
       {
         id: "outputs",
         label: "Outputs",
+        brief: "To a queue in the same commit, or your own code",
         aka: { Kafka: ["to()", "exactly-once", "EOS"] },
         line:
           "`.to(queue)` pushes each result in the same commit as the state and the acks. `.foreach(fn)` calls your " +
@@ -754,6 +801,7 @@ export const cores: MapCore[] = [
       {
         id: "feed",
         label: "Tenant feed",
+        brief: "Every push to the queues you name, in commit order",
         line:
           "`Stream.fromFeed` reads every push to the queues you name, in commit order, from the followers. Its " +
           "`where` runs in the broker, so a message that fails it never crosses the network.",
@@ -768,6 +816,7 @@ export const cores: MapCore[] = [
       {
         id: "patterns-joins",
         label: "Patterns and joins",
+        brief: "One after another, joins, `gather`, `joinTable`",
         aka: { Kafka: ["KStream join"], "Also called": ["CEP", "complex event processing"] },
         line:
           "Wait for one message after another (`pattern`), for several kinds (`join`), for n parts " +
@@ -781,6 +830,7 @@ export const cores: MapCore[] = [
       {
         id: "run-stream",
         label: "Run a stream",
+        brief: "A named position, shards, a view of its state",
         aka: { Kafka: ["application.id", "state store"] },
         line:
           "`run({ queryId })` names the stream: its position, snapshots and lock. One process runs it at a time; " +
@@ -820,6 +870,7 @@ export const cores: MapCore[] = [
       {
         id: "conditions",
         label: "Conditions",
+        brief: "`expect` a version; `required` rolls it all back",
         aka: { "Also called": ["compare-and-set", "CAS", "optimistic locking"] },
         line:
           "A transaction cannot read and then decide. Put a condition on a write instead: `expect` names the " +
@@ -835,6 +886,7 @@ export const cores: MapCore[] = [
       {
         id: "once",
         label: "once()",
+        brief: "A second delivery of the same fact rolls back whole",
         aka: { "Also called": ["idempotency key", "idempotent consumer", "inbox"] },
         line:
           "A marker written with `putIfAbsent` and `required: true`, keyed on the business fact. A second " +
@@ -847,6 +899,7 @@ export const cores: MapCore[] = [
       {
         id: "link",
         label: "Link",
+        brief: "Forward a message without its payload",
         aka: { "Azure Service Bus": ["auto-forwarding"], "Also called": ["forward"] },
         line:
           "Forward the message you hold into another queue without its payload: about 20 bytes, written in " +
@@ -861,6 +914,7 @@ export const cores: MapCore[] = [
       {
         id: "rollback",
         label: "Rollback answers",
+        brief: "200 with `success: false` and a reason, no throw",
         aka: { Kafka: ["abortTransaction"], "Also called": ["abort"] },
         line:
           "A rolled-back call answers HTTP 200 with `success: false` and a reason: `rejected_ack`, " +
@@ -878,6 +932,7 @@ export const cores: MapCore[] = [
   {
     id: "kv",
     label: "KV / Locks",
+    brief: "Every write names its lifetime and gives the key a new version.",
     aka: { Redis: ["GET", "SET"], "NATS JetStream": ["KV bucket"], "Also called": ["key-value store"] },
     line:
       "Keys and values in the same log as the messages, and the locks built on them. Every write names its " +
@@ -892,6 +947,7 @@ export const cores: MapCore[] = [
       {
         id: "get-put",
         label: "Get and put",
+        brief: "Every write names a TTL or forever",
         aka: { Redis: ["GET", "SET", "EXPIRE"], "NATS JetStream": ["KV get", "KV put"] },
         line:
           "`get`, `getMany`, `put` and `delete`. A write names a TTL or `forever`; a read returns the value, " +
@@ -905,6 +961,7 @@ export const cores: MapCore[] = [
       {
         id: "put-if-absent",
         label: "Put if absent",
+        brief: "Writes only when the key is new: one caller wins",
         aka: { Redis: ["SETNX", "SET NX"], "NATS JetStream": ["KV create"] },
         line: "`putIfAbsent` writes only when the key does not exist: of several callers, one wins.",
         use: "A claim: the first worker to arrive does the work, the others see who has it.",
@@ -913,6 +970,7 @@ export const cores: MapCore[] = [
       {
         id: "versions",
         label: "Versions",
+        brief: "A write that depends on the version you read",
         aka: { "NATS JetStream": ["revision"], "Also called": ["ETag", "compare-and-set"] },
         line:
           "`expect` makes a write depend on the version you read; `check` asserts a version and writes " +
@@ -928,6 +986,7 @@ export const cores: MapCore[] = [
       {
         id: "counters",
         label: "Counters",
+        brief: "`incr` with no read first, with a `max` or a `min`",
         aka: { Redis: ["INCR", "INCRBY"] },
         line: "`incr` adds to a counter with no read first. With `max` or `min`, an increment past the bound does not apply.",
         settings: [{ name: "incr(ns, key, by, { max, min, ttl })", value: "no bound" }],
@@ -938,6 +997,7 @@ export const cores: MapCore[] = [
       {
         id: "prefix",
         label: "Prefix pages",
+        brief: "One page of keys under a prefix, with a cursor",
         aka: { Redis: ["SCAN MATCH"], "Also called": ["list keys"] },
         line: "`getPrefix` reads one page of keys under a prefix, with a cursor for the next. Not inside a transaction.",
         use: "List the keys of one customer, or of one job.",
@@ -946,6 +1006,7 @@ export const cores: MapCore[] = [
       {
         id: "lock",
         label: "Lock",
+        brief: "One holder; `acquire` answers false while it is taken",
         aka: { Redis: ["Redlock"], "Also called": ["distributed lock", "leader election", "mutex"] },
         line:
           "`queen.lock(name, { ttl })`: `acquire()` answers false while someone else holds it. The " +
@@ -958,6 +1019,7 @@ export const cores: MapCore[] = [
       {
         id: "semaphore",
         label: "Semaphore",
+        brief: "At most n holders at once",
         aka: { "Also called": ["distributed semaphore", "concurrency limit"] },
         line: "`queen.semaphore(name, n)`: at most n holders at once. One handle is one permit.",
         use: "At most four jobs at a time on a shared resource, across every worker.",
@@ -966,6 +1028,7 @@ export const cores: MapCore[] = [
       {
         id: "guard",
         label: "Guard",
+        brief: "A transaction commits only while you hold the lock",
         aka: { "Also called": ["fencing token"] },
         line:
           "`.guard(lock)` on a transaction: it commits only while the lock is still yours. A lock expires " +
@@ -979,6 +1042,7 @@ export const cores: MapCore[] = [
   {
     id: "timers",
     label: "Timers",
+    brief: "Reminders, timeouts and follow-ups, with no cron job and no table to scan.",
     aka: { "Azure Service Bus": ["scheduled messages"], "Also called": ["cron", "scheduler", "reminder"] },
     line:
       "A message scheduled for later, named by its queue and its key. When it fires, the broker pushes it " +
@@ -990,6 +1054,7 @@ export const cores: MapCore[] = [
       {
         id: "schedule",
         label: "Schedule and move",
+        brief: "Scheduling the same key again moves the timer",
         aka: { "Azure Service Bus": ["ScheduledEnqueueTime"], RabbitMQ: ["delayed message exchange", "x-delay"], "Amazon SQS": ["message timer"], Pulsar: ["deliverAt"] },
         line:
           "Scheduling the same key again replaces the timer, so moving a reminder is the same call. A fire is " +
@@ -1006,6 +1071,7 @@ export const cores: MapCore[] = [
       {
         id: "cancel",
         label: "Cancel",
+        brief: "Answers `absent` when there is no timer, or it fired",
         aka: { "Azure Service Bus": ["CancelScheduledMessage"] },
         line: "A cancel answers `absent` when there is no timer, which may mean it already fired.",
         use: "The guest already wrote a review: no reminder. A handler that compensates checks the entity's state first.",
@@ -1015,6 +1081,7 @@ export const cores: MapCore[] = [
       {
         id: "timer-partition",
         label: "Entity's partition",
+        brief: "It arrives in order with the entity's events",
         line: "Give a timer the entity's partition, and it arrives in order with the entity's other events.",
         settings: [{ name: ".partition(name)", value: "the entity's partition" }],
         settingsHead: "How",
@@ -1026,6 +1093,7 @@ export const cores: MapCore[] = [
   {
     id: "ephemeral",
     label: "Ephemeral queues",
+    brief: "In memory, outside the log, for request and reply.",
     aka: { RabbitMQ: ["Direct reply-to", "transient queue"], NATS: ["request-reply"], "Also called": ["RPC"] },
     line:
       "Queues in memory, outside the log, for request and reply. Every node serves every queue. No " +
@@ -1037,6 +1105,7 @@ export const cores: MapCore[] = [
       {
         id: "reply-inbox",
         label: "Reply inbox",
+        brief: "Wait on your own inbox, with a timeout",
         aka: { RabbitMQ: ["Direct reply-to", "reply_to"], NATS: ["inbox"], "Also called": ["return address", "correlation ID"] },
         line: "The caller makes a private inbox, sends its name as `replyTo`, and waits on it with a timeout.",
         settings: [
@@ -1051,6 +1120,7 @@ export const cores: MapCore[] = [
       {
         id: "ephemeral-worker",
         label: "Worker",
+        brief: "Answers on whatever inbox each request names",
         aka: { "Also called": ["RPC server", "responder"] },
         line:
           "A worker pops requests and answers on whatever inbox each one names. Groups, leases and acks work " +
@@ -1062,6 +1132,7 @@ export const cores: MapCore[] = [
       {
         id: "in-memory",
         label: "In memory",
+        brief: "No replay; a crash loses what is in flight",
         aka: { RabbitMQ: ["transient", "non-durable"], NATS: ["Core NATS"] },
         line:
           "A partition keeps its order while one node owns it. When that node restarts, the partition moves, " +
@@ -1077,6 +1148,7 @@ export const goals: MapGoal[] = [
   {
     id: "goal-work",
     label: "Spread jobs over workers",
+    brief: "Each job done by one of many workers",
     intro: "Many workers share one stream of jobs, and each job is done by one of them.",
     steps: [
       { id: "partition", text: "Push each job into its user's partition: a partition is worked by one worker at a time." },
@@ -1090,6 +1162,7 @@ export const goals: MapGoal[] = [
   {
     id: "goal-pubsub",
     label: "Send one event to many services",
+    brief: "Every service reads it at its own pace",
     intro: "One event, read by every service at its own pace.",
     steps: [
       { id: "push", text: "Push the event once." },
@@ -1101,6 +1174,7 @@ export const goals: MapGoal[] = [
   {
     id: "goal-workflow",
     label: "Run a workflow step by step",
+    brief: "Each step is one transaction",
     intro: "Each step of the workflow is one transaction.",
     steps: [
       { id: "versions", text: "Read the order's state and its version." },
@@ -1115,6 +1189,7 @@ export const goals: MapGoal[] = [
   {
     id: "goal-reply",
     label: "Ask and wait for an answer",
+    brief: "A deadline, and a private inbox in memory",
     intro: "A request with a deadline, answered through a private inbox in memory.",
     steps: [
       { id: "reply-inbox", text: "Make a private inbox, send it as `replyTo`, and wait on it with a timeout." },
@@ -1126,6 +1201,7 @@ export const goals: MapGoal[] = [
   {
     id: "goal-later",
     label: "Do something later",
+    brief: "A timer: a message that waits",
     intro: "A timer is a message that waits, named by its queue and a key.",
     steps: [
       { id: "schedule", text: "Schedule a timer under a key; scheduling the key again moves it." },
@@ -1138,6 +1214,7 @@ export const goals: MapGoal[] = [
   {
     id: "goal-once",
     label: "Run a job on one worker",
+    brief: "Every replica schedules it; one does it",
     intro: "Every replica runs the same scheduler; one of them does the job.",
     steps: [
       { id: "lock", text: "Take the lock: the worker that gets it does the job, the others skip." },
@@ -1149,6 +1226,7 @@ export const goals: MapGoal[] = [
   {
     id: "goal-retry",
     label: "Retry, then park what fails",
+    brief: "Tried again, then kept aside for a person",
     intro: "A call that can fail is tried again, then kept aside for a person.",
     steps: [
       { id: "retries", text: "Give the queue a `retryLimit` and a `retryDelay`." },
@@ -1161,6 +1239,7 @@ export const goals: MapGoal[] = [
   {
     id: "goal-latest",
     label: "Keep only the newest update",
+    brief: "For a value that changes, only the last counts",
     intro: "For a value that changes, only the last one matters.",
     steps: [
       { id: "partition", text: "Push each thing's updates into its own partition: a hotel, a sensor." },
@@ -1171,6 +1250,7 @@ export const goals: MapGoal[] = [
   {
     id: "goal-burst",
     label: "Answer a burst at once",
+    brief: "Three messages in a row, one answer",
     intro: "A guest sends three messages in a row; the assistant answers once.",
     steps: [
       { id: "partition", text: "Every conversation is a partition, so its messages stay in order." },
@@ -1182,6 +1262,7 @@ export const goals: MapGoal[] = [
   {
     id: "goal-rate",
     label: "Rate-limit each customer",
+    brief: "So many a second per customer, in order",
     intro: "Each customer gets so many messages a second, all of them in order.",
     steps: [
       { id: "partition", text: "Push each customer's messages into the customer's partition." },
@@ -1193,6 +1274,7 @@ export const goals: MapGoal[] = [
   {
     id: "goal-window",
     label: "Count and sum over time",
+    brief: "One record per window: a trace, a minute",
     intro: "Events add up to one record per window: a trace, a session, a minute.",
     steps: [
       { id: "partition", text: "One partition per trace, session or visitor." },
@@ -1206,6 +1288,7 @@ export const goals: MapGoal[] = [
   {
     id: "goal-route",
     label: "Route by type",
+    brief: "Each reader gets only what it wants",
     intro: "Each reader gets only the messages it wants, and each message is written once.",
     steps: [
       { id: "headers", text: "Push with headers, such as a `type`." },
@@ -1218,6 +1301,7 @@ export const goals: MapGoal[] = [
   {
     id: "goal-cdc",
     label: "Stream a table into a queue",
+    brief: "A table's changes as messages, in the broker",
     intro: "A table's changes arrive as messages, from inside the broker.",
     steps: [
       { id: "postgres-source", text: "Stream a PostgreSQL table into a queue through logical replication." },
@@ -1228,6 +1312,7 @@ export const goals: MapGoal[] = [
   {
     id: "goal-kafka",
     label: "Keep my Kafka clients",
+    brief: "Kafka clients unchanged, one service at a time",
     intro: "Kafka clients use QueenMQ unchanged; move one service at a time.",
     steps: [
       { id: "kafka", text: "Turn on the Kafka port and point `bootstrap.servers` at it." },

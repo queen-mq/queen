@@ -1,10 +1,10 @@
 ---
 /**
- * The console's frame, for the homepage and the tour: a top bar (the word, the proof
- * in one capsule, the code language, the site's pages, search, theme), a rail of
- * parts, the page, and what floats over it (the language menu, the keys, the
- * phone's sheets, a picture at full size). On a phone the rail becomes a bar of the
- * main parts at the bottom, and a part's list a sheet.
+ * The console's frame, for the homepage and the tour's parts: a top bar (the word,
+ * the proof in one capsule, the code language, the site's pages, search, theme), a
+ * column of parts, the page, and what floats over it (the language menu, the keys,
+ * the phone's sheet of parts). On a phone the column becomes a bar of the main
+ * parts at the bottom.
  *
  * The code language is the site's one setting (`ui-synced-tabs__queen-sdk`, the
  * docs' SDK tabs keep it too). The script at the top of the frame reads it before
@@ -19,30 +19,27 @@ import wordmark from "../../assets/queenmq-wordmark.svg?raw";
 import { SITE_NAV } from "@/lib/site-nav";
 import { SDK_LANGS } from "@/lib/book-code";
 import { capsule } from "@/lib/home";
-import { PHONE_PARTS, PROGRAMS, RAIL_BREAK_AFTER, tourParts, type PartId, type Stop, type TourTopic } from "@/lib/tour";
+import { PHONE_PARTS, PROGRAMS, RAIL_BREAK_AFTER, tourParts, type PartId } from "@/lib/tour";
 import Ico from "./Ico.astro";
 import LangChip from "./LangChip.astro";
 
 interface Props {
   part: PartId;
-  /** The topic on this page; none on the Overview. */
-  topic?: TourTopic;
-  prev?: Stop;
-  next?: Stop;
+  /** The parts before and after this one: J and K. */
+  prev?: string;
+  next?: string;
 }
 
-const { part, topic, prev, next } = Astro.props;
+const { part, prev, next } = Astro.props;
 const parts = tourParts();
-const here = parts.find((p) => p.id === part)!;
-const numbers = parts.find((p) => p.id === "cluster")!.topics.find((t) => t.id === "numbers")!.href;
+const numbers = parts.find((p) => p.id === "cluster")!.href;
 /** The site's pages a narrower bar drops first. */
 const OPTIONAL = new Set(["Patterns", "Compare", "Benchmarks"]);
 const tileTitle = (p: (typeof parts)[number]) =>
   `${p.title}${p.blurb ? `: ${p.blurb}` : ""} (G, then ${p.key.toUpperCase()})`;
-const at = topic ? here.topics.findIndex((t) => t.href === topic.href) : -1;
 ---
 
-<div class="qt" data-prev={prev?.href} data-next={next?.href}>
+<div class="qt" data-prev={prev} data-next={next}>
   <script is:inline>
     (function () {
       var names = { JavaScript: "js", Python: "py", Go: "go", Rust: "rust", PHP: "php", "C++": "cpp" };
@@ -109,20 +106,6 @@ const at = topic ? here.topics.findIndex((t) => t.href === topic.href) : -1;
   </nav>
 
   <main class="page" id="main-content">
-    {
-      topic && (
-        <button class="tbar" type="button" data-topics aria-haspopup="dialog">
-          <span class="tname">
-            <span>{here.title} · </span>
-            {topic.title}
-          </span>
-          <Ico name="down" />
-          <span class="of">
-            {at + 1} of {here.topics.length}
-          </span>
-        </button>
-      )
-    }
     <slot />
   </main>
 
@@ -179,13 +162,12 @@ const at = topic ? here.topics.findIndex((t) => t.href === topic.href) : -1;
       Keys<button class="iconbtn" type="button" data-close aria-label="Close"><Ico name="close" /></button>
     </div>
     <dl>
-      <dt><kbd>J</kbd> or <kbd>→</kbd></dt><dd>The next topic, and on into the next part</dd>
-      <dt><kbd>K</kbd> or <kbd>←</kbd></dt><dd>The previous topic</dd>
+      <dt><kbd>J</kbd> or <kbd>→</kbd></dt><dd>The next part</dd>
+      <dt><kbd>K</kbd> or <kbd>←</kbd></dt><dd>The previous part</dd>
       <dt><kbd>G</kbd> then <kbd>O</kbd></dt><dd>Overview</dd>
       <dt><kbd>G</kbd> then <kbd>Q</kbd> <kbd>C</kbd> <kbd>S</kbd></dt><dd>Queues, Consume, Streams</dd>
       <dt><kbd>G</kbd> then <kbd>K</kbd> <kbd>T</kbd> <kbd>P</kbd></dt><dd>State, Commit, Patterns</dd>
       <dt><kbd>G</kbd> then <kbd>N</kbd> <kbd>L</kbd> <kbd>R</kbd></dt><dd>Connectors, Cluster, Start</dd>
-      <dt><kbd>/</kbd> in a list</dt><dd>Filter its topics</dd>
       <dt><kbd>⌘</kbd><kbd>K</kbd> or <kbd>/</kbd></dt><dd>Search</dd>
       <dt><kbd>L</kbd></dt><dd>The next code language</dd>
       <dt><kbd>?</kbd></dt><dd>These keys</dd>
@@ -203,30 +185,6 @@ const at = topic ? here.topics.findIndex((t) => t.href === topic.href) : -1;
         </a>
       ))
     }
-  </div>
-
-  {
-    topic && (
-      <div class="sheet" id="tsheet" role="dialog" aria-modal="true" aria-label={`The topics of ${here.title}`} hidden>
-        <div class="grab" />
-        <div class="sh">{here.title}</div>
-        {here.topics.map((t) => (
-          <>
-            {t.gapBefore && <div class="tgap" />}
-            <a class:list={["sub", { core: t.core }]} href={t.href} aria-current={t.href === topic.href ? "page" : undefined}>
-              {t.title}
-            </a>
-          </>
-        ))}
-      </div>
-    )
-  }
-
-  <div class="dialog figdlg" id="figdlg" role="dialog" aria-modal="true" aria-label="The picture" hidden>
-    <div class="dh">
-      <span id="figtitle"></span><button class="iconbtn" type="button" data-close aria-label="Close"><Ico name="close" /></button>
-    </div>
-    <div id="figbody"></div>
   </div>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>

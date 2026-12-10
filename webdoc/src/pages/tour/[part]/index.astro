@@ -1,48 +1,47 @@
 ---
 /**
- * One stop of the tour: /tour/<part>/<topic>/, in the console's frame, with the
- * part's list on the left. Every word comes from src/lib/tour.ts, which reads the
- * map, the homepage's copy and the programs that run.
+ * A part of the tour, /tour/<part>/, in the console's frame: what the part can
+ * do, one row per feature, each a link into the docs (src/components/tour/
+ * PartPage.astro). Every word comes from src/lib/tour.ts, which reads the map
+ * and the homepage's copy.
  *
- * What a search engine reads: the topic, its part and "the tour" in the title, the
- * topic's first line as the description, and a TechArticle with a breadcrumb
+ * What a search engine reads: the part and what it holds in the title, the
+ * page's opening lines as the description, and a TechArticle with a breadcrumb
  * (scripts/check-seo.mjs wants both on every page but the homepage). The date is
  * the newest of the tour's sources, as in the sitemap.
  */
 import BaseLayout from "@/layouts/BaseLayout.astro";
 import TourFrame from "@/components/tour/TourFrame.astro";
-import TourList from "@/components/tour/TourList.astro";
-import TourTopic from "@/components/tour/TourTopic.astro";
-import { neighbours, topicHeadline, topicTitle, tourPart, tourTopics, type TourTopic as Topic } from "@/lib/tour";
+import PartPage from "@/components/tour/PartPage.astro";
+import { neighbours, partIds, partPage, partTitle, type PartId } from "@/lib/tour";
 import { lastModified } from "@/lib/sitemap-lastmod";
 import { config } from "virtual:nimbus/config";
 
 export function getStaticPaths() {
-  return tourTopics().map((topic) => ({ params: { part: topic.part, topic: topic.id }, props: { topic } }));
+  return partIds().map((part) => ({ params: { part }, props: { id: part } }));
 }
 
 interface Props {
-  topic: Topic;
+  id: PartId;
 }
 
-const { topic } = Astro.props;
-const part = tourPart(topic.part);
-const { prev, next } = neighbours(topic);
-const title = topicTitle(topic);
-const description = topic.description;
+const { id } = Astro.props;
+const page = partPage(id);
+const { prev, next } = neighbours(id);
+const title = partTitle(page.part);
 // process.cwd() is the project root under both `astro dev` and `astro build` (see Fig.astro).
-const dateModified = lastModified(process.cwd(), topic.href);
+const dateModified = lastModified(process.cwd(), page.part.href);
 
 const siteUrl = Astro.site ? new URL("/", Astro.site).href : null;
-const pageUrl = Astro.site ? new URL(topic.href, Astro.site).href : null;
+const pageUrl = Astro.site ? new URL(page.part.href, Astro.site).href : null;
 const graph =
   siteUrl && pageUrl
     ? [
         {
           "@type": "TechArticle",
           "@id": `${pageUrl}#article`,
-          headline: topicHeadline(topic),
-          description,
+          headline: title,
+          description: page.description,
           url: pageUrl,
           mainEntityOfPage: pageUrl,
           inLanguage: config.locale ?? "en",
@@ -56,8 +55,7 @@ const graph =
           "@type": "BreadcrumbList",
           itemListElement: [
             { "@type": "ListItem", position: 1, name: config.title, item: siteUrl },
-            { "@type": "ListItem", position: 2, name: part.title, item: new URL(part.href, siteUrl).href },
-            { "@type": "ListItem", position: 3, name: topic.title },
+            { "@type": "ListItem", position: 2, name: page.part.title },
           ],
         },
       ]
@@ -74,13 +72,8 @@ const head = graph.length
   : [];
 ---
 
-<BaseLayout title={title} description={description} lastUpdated={dateModified ? new Date(dateModified) : undefined} head={head}>
-  <TourFrame part={topic.part} topic={topic} prev={prev} next={next}>
-    <div class="split">
-      <TourList part={part} current={topic} />
-      <div class="detail">
-        <TourTopic topic={topic} partTitle={part.title} prev={prev} next={next} />
-      </div>
-    </div>
+<BaseLayout title={title} description={page.description} lastUpdated={dateModified ? new Date(dateModified) : undefined} head={head}>
+  <TourFrame part={id} prev={prev?.href} next={next?.href}>
+    <PartPage page={page} />
   </TourFrame>
 </BaseLayout>

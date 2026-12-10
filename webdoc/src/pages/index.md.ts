@@ -53,9 +53,9 @@ export function homepageBody(): string {
   );
   lines.push(`${hero.talk.label} [${hero.talk.more}](${url(hero.talk.href)})`, "");
 
-  // The hero's window: the promise in code, in JavaScript; the tour has the step in every language.
+  // The hero's window: the promise in code, in JavaScript; its docs page has the step in every language.
   const step = heroStep();
-  lines.push(`One step, one commit, in JavaScript ([${hero.code.more.toLowerCase()} in every language](${url(step.topic.href)})):`, "");
+  lines.push(`One step, one commit, in JavaScript ([${hero.code.more.toLowerCase()} in every language](${url(step.href)})):`, "");
   lines.push("```js", step.js, "```", "");
 
   // The Overview's two cards, as the page shows them.

@@ -2,16 +2,16 @@
 /**
  * The Overview's hero window: the promise in code, one step that acks the
  * message, writes the order's state, pushes the next event and sets tomorrow's
- * timer in one commit. The code is the tour's own (Commit's transaction topic,
- * the tested region of the five-minute programs), in all six languages, and
- * the page's language shows one, as in every code box of the tour. It shows
- * from 1400 px up, where its lines fit beside the words (src/styles/tour.css);
- * below that the hero is the words alone.
+ * timer in one commit. The code is the tested region of the five-minute
+ * programs, in all six languages, and the page's language shows one (CSS on
+ * `data-lang`, set before the first paint). Its link goes to the docs page that
+ * explains the step. It shows from 1400 px up, where its lines fit beside the
+ * words (src/styles/tour.css); below that the hero is the words alone.
  */
 import { hero } from "@/lib/home";
 import { heroStep } from "@/lib/tour";
 
-const { topic, box } = heroStep();
+const { variants, href } = heroStep();
 ---
 
 <div class="hero-code" data-pagefind-ignore>
@@ -19,10 +19,10 @@ const { topic, box } = heroStep();
     <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
     <b>{hero.code.label}</b>
     <span class="t">{hero.code.title}</span>
-    <a href={topic.href}>{hero.code.more} ›</a>
+    <a href={href}>{hero.code.more} ›</a>
   </div>
   {
-    box.variants.map((v) =>
+    variants.map((v) =>
       v.html === null ? (
         <p class="code-note" data-l={v.lang}>
           {v.note}

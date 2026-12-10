@@ -212,19 +212,19 @@ async function render() {
 	};
 
 	// Dark boxes sit on the page's own ground and the second tier on the zone
-	// tone, read from the theme so they follow it (Night since 2026-11-26).
-	const darkInk = getThemeColor("--nb-foreground", "#f4f2ee");
-	const darkZone = getThemeColor("--nb-zone", "#1b1917");
+	// tone, read from the theme so they follow it (the console's Soft since 2026-12-10).
+	const darkInk = getThemeColor("--nb-foreground", "#f3f3f3");
+	const darkZone = getThemeColor("--nb-zone", "#262626");
 	const darkThemeVars = {
 		fontFamily,
 		primaryColor: pageBg,
 		primaryBorderColor: accent,
 		primaryTextColor: darkInk,
 		secondaryColor: darkZone,
-		secondaryBorderColor: "#75706a",
+		secondaryBorderColor: "#757575",
 		secondaryTextColor: darkInk,
 		tertiaryColor: darkZone,
-		tertiaryBorderColor: "#75706a",
+		tertiaryBorderColor: "#757575",
 		tertiaryTextColor: darkInk,
 		lineColor: accent,
 		textColor: darkInk,

@@ -1,9 +1,8 @@
 /**
  * The tour's frame in the browser (src/components/tour/TourFrame.astro): the code
- * language, copy, the language menu, the keys, a long list's filter, the picture
- * that waits behind a button when a topic does not fit the screen, and the phone's
- * sheets. Every topic is its own page, so the way on is a link: J and K follow the
- * page's previous and next stop, G and a letter open a part.
+ * language and its menu, the keys, and the phone's sheet of parts. Every part is
+ * its own page, so the way on is a link: J and K follow the page's previous and
+ * next part, G and a letter open a part.
  *
  * The theme toggle is the site's (theme-toggle.client.ts); search is the site's
  * dialog (BaseLayout), which takes ⌘K itself.
@@ -34,7 +33,6 @@ function init(frame: HTMLElement) {
     }
     items.forEach((b) => b.setAttribute("aria-checked", String(b.dataset.lang === l.id)));
     if (say) toast(`Every snippet is now in ${l.label}`);
-    fit();
   }
   items.forEach((b) => b.setAttribute("aria-checked", String(b.dataset.lang === root.getAttribute("data-lang"))));
 
@@ -115,122 +113,8 @@ function init(frame: HTMLElement) {
     toastTimer = window.setTimeout(() => t.classList.remove("on"), 1800);
   }
 
-  // ---- copy: the snippet in the language you see ----
-  async function copyText(text: string): Promise<boolean> {
-    try {
-      await navigator.clipboard.writeText(text);
-      return true;
-    } catch {
-      const ta = document.createElement("textarea");
-      ta.value = text;
-      ta.setAttribute("readonly", "");
-      ta.style.position = "fixed";
-      ta.style.opacity = "0";
-      document.body.append(ta);
-      ta.select();
-      let ok = false;
-      try {
-        ok = document.execCommand("copy");
-      } catch {
-        ok = false;
-      }
-      ta.remove();
-      return ok;
-    }
-  }
-  frame.addEventListener("click", async (e) => {
-    const b = (e.target as Element).closest<HTMLElement>("[data-copy]");
-    if (!b) return;
-    const box = b.closest(".codebox")!;
-    const pre = box.querySelector(`pre[data-l="${root.getAttribute("data-lang")}"]`) ?? box.querySelector("pre:not([data-l])");
-    if (!pre) return;
-    const text = [...pre.querySelectorAll(".ln")].map((l) => l.textContent).join("\n");
-    toast((await copyText(text)) ? "Copied" : "Could not copy: select the text instead");
-  });
-
-  // ---- a picture goes under its code only while the topic fits the screen; else it waits behind a button ----
-  const topic = $(".topic");
-  function fit() {
-    if (!topic?.querySelector(".fig")) return;
-    topic.classList.remove("tight");
-    if (root.scrollHeight > innerHeight + 1) topic.classList.add("tight");
-  }
-  fit();
-  document.fonts?.ready.then(fit);
-  addEventListener("resize", fit);
-  frame.addEventListener("click", (e) => {
-    const b = (e.target as Element).closest<HTMLElement>(".figbtn");
-    if (!b) return;
-    const fig = b.closest(".fig")!;
-    $("#figtitle")!.textContent = b.dataset.title ?? "";
-    const body = $("#figbody")!;
-    body.replaceChildren(...[...fig.querySelectorAll("img")].map((i) => {
-      const c = i.cloneNode() as HTMLImageElement;
-      c.loading = "eager";
-      return c;
-    }));
-    const p = document.createElement("p");
-    p.textContent = fig.querySelector("figcaption")?.textContent ?? "";
-    body.append(p);
-    show($("#figdlg")!, b);
-  });
-
-  // ---- the list: where you are, where it was scrolled, and a filter on a long one ----
-  const list = $(".topics-in");
-  $(".tlist a[aria-current]")?.scrollIntoView({ block: "nearest" });
-  addEventListener("pagehide", () => {
-    if (!list) return;
-    try {
-      sessionStorage.setItem("qt-list", JSON.stringify({ part: location.pathname.split("/")[2], top: list.scrollTop }));
-    } catch {
-      // private mode: the list starts at the top
-    }
-  });
-  const filter = $<HTMLInputElement>(".tfind input");
-  if (filter) {
-    const rows = $$<HTMLAnchorElement>(".tlist a");
-    const run = () => {
-      const w = filter.value.trim().toLowerCase();
-      let shown = 0;
-      for (const a of rows) {
-        const ok = !w || (a.dataset.k ?? "").includes(w);
-        a.hidden = !ok;
-        if (ok) shown++;
-      }
-      $$(".tlist .tgap").forEach((g) => (g.hidden = !!w));
-      let none = $(".tlist .none");
-      if (!shown && !none) {
-        none = document.createElement("div");
-        none.className = "none";
-        none.textContent = "No topic by that name.";
-        $(".tlist")!.append(none);
-      }
-      if (none) none.hidden = !!shown;
-    };
-    filter.addEventListener("input", run);
-    filter.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") {
-        // a row whose name holds the words goes before one that matched by a setting or another broker's name
-        const w = filter.value.trim().toLowerCase();
-        const shown = rows.filter((x) => !x.hidden);
-        const a = shown.find((x) => (x.textContent ?? "").toLowerCase().includes(w)) ?? shown[0];
-        if (a) location.href = a.href;
-      }
-      if (e.key === "Escape") {
-        e.stopPropagation();
-        filter.value = "";
-        run();
-        filter.blur();
-      }
-    });
-  }
-
-  // ---- the phone's sheets: every part, and the topics of this part ----
+  // ---- the phone's sheet: every part ----
   $("[data-sheet]")?.addEventListener("click", (e) => show($("#sheet")!, e.currentTarget as HTMLElement));
-  $("[data-topics]")?.addEventListener("click", (e) => {
-    show($("#tsheet")!, e.currentTarget as HTMLElement);
-    $("#tsheet a[aria-current]")?.scrollIntoView({ block: "nearest" });
-  });
 
   // ---- the keys, as in the console ----
   const help = $("#help")!;
@@ -278,8 +162,7 @@ function init(frame: HTMLElement) {
     }
     if (e.key === "/" && !e.shiftKey) {
       e.preventDefault();
-      if (filter && innerWidth >= 720) filter.focus();
-      else $("[data-search-trigger]")?.click();
+      $("[data-search-trigger]")?.click();
       return;
     }
     if (e.key === "?" || (e.shiftKey && e.code === "Slash")) {

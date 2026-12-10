@@ -557,93 +557,15 @@
     "/talks/coming-from-another-broker/fonts/inter-latin-wght-normal.woff2",
     "/talks/coming-from-another-broker/fonts/jetbrains-mono-latin-wght-normal.woff2",
     "/talks/coming-from-another-broker/theme.js",
-    "/tour/cluster/numbers",
-    "/tour/cluster/proven",
-    "/tour/cluster/raft",
-    "/tour/commit/conditions",
-    "/tour/commit/link",
-    "/tour/commit/once",
-    "/tour/commit/rollback",
-    "/tour/commit/transaction",
-    "/tour/connectors/connectors",
-    "/tour/connectors/kafka",
-    "/tour/connectors/mysql-source",
-    "/tour/connectors/postgres-sink",
-    "/tour/connectors/postgres-source",
-    "/tour/connectors/s3-sink",
-    "/tour/consume/batch",
-    "/tour/consume/conflation",
-    "/tour/consume/consumer-groups",
-    "/tour/consume/dead-letters",
-    "/tour/consume/fetch",
-    "/tour/consume/filtered-group",
-    "/tour/consume/four-answers",
-    "/tour/consume/group-start",
-    "/tour/consume/no-ack",
-    "/tour/consume/one-or-batch",
-    "/tour/consume/pop",
-    "/tour/consume/worker",
-    "/tour/patterns/burst",
-    "/tour/patterns/cdc",
-    "/tour/patterns/kafka",
-    "/tour/patterns/later",
-    "/tour/patterns/latest",
-    "/tour/patterns/once",
-    "/tour/patterns/pubsub",
-    "/tour/patterns/rate",
-    "/tour/patterns/reply",
-    "/tour/patterns/retry",
-    "/tour/patterns/route",
-    "/tour/patterns/window",
-    "/tour/patterns/work",
-    "/tour/patterns/workflow",
-    "/tour/queues/answers",
-    "/tour/queues/binary-push",
-    "/tour/queues/buffered-push",
-    "/tour/queues/burst-window",
-    "/tour/queues/dedup-id",
-    "/tour/queues/dedup-window",
-    "/tour/queues/delay",
-    "/tour/queues/dlq",
-    "/tour/queues/encryption",
-    "/tour/queues/ephemeral",
-    "/tour/queues/ephemeral-worker",
-    "/tour/queues/headers",
-    "/tour/queues/in-memory",
-    "/tour/queues/labels",
-    "/tour/queues/lease",
-    "/tour/queues/partition",
-    "/tour/queues/push",
-    "/tour/queues/queue",
-    "/tour/queues/reading-queue",
-    "/tour/queues/reply-inbox",
-    "/tour/queues/retention",
-    "/tour/queues/retries",
-    "/tour/start/mcp",
-    "/tour/start/next",
-    "/tour/start/run",
-    "/tour/state/cancel",
-    "/tour/state/counters",
-    "/tour/state/get-put",
-    "/tour/state/guard",
-    "/tour/state/kv",
-    "/tour/state/lock",
-    "/tour/state/prefix",
-    "/tour/state/put-if-absent",
-    "/tour/state/schedule",
-    "/tour/state/semaphore",
-    "/tour/state/timer-partition",
-    "/tour/state/timers",
-    "/tour/state/versions",
-    "/tour/streams/event-time",
-    "/tour/streams/feed",
-    "/tour/streams/gate",
-    "/tour/streams/outputs",
-    "/tour/streams/patterns-joins",
-    "/tour/streams/run-stream",
-    "/tour/streams/shape",
-    "/tour/streams/stream",
-    "/tour/streams/windows",
+    "/tour/cluster",
+    "/tour/commit",
+    "/tour/connectors",
+    "/tour/consume",
+    "/tour/patterns",
+    "/tour/queues",
+    "/tour/start",
+    "/tour/state",
+    "/tour/streams",
     "/writing-applications",
     "/writing-applications/ack",
     "/writing-applications/ack/index.md",
@@ -3960,94 +3882,874 @@
       "status": 302
     },
     {
-      "from": "/tour/queues",
-      "to": "/tour/queues/push/",
-      "status": 302
+      "from": "/tour/cluster/numbers",
+      "to": "/tour/cluster/",
+      "status": 301
     },
     {
-      "from": "/tour/queues/",
-      "to": "/tour/queues/push/",
-      "status": 302
+      "from": "/tour/cluster/numbers/",
+      "to": "/tour/cluster/",
+      "status": 301
     },
     {
-      "from": "/tour/consume",
-      "to": "/tour/consume/pop/",
-      "status": 302
+      "from": "/tour/cluster/proven",
+      "to": "/tour/cluster/",
+      "status": 301
     },
     {
-      "from": "/tour/consume/",
-      "to": "/tour/consume/pop/",
-      "status": 302
+      "from": "/tour/cluster/proven/",
+      "to": "/tour/cluster/",
+      "status": 301
     },
     {
-      "from": "/tour/streams",
-      "to": "/tour/streams/stream/",
-      "status": 302
+      "from": "/tour/cluster/raft",
+      "to": "/tour/cluster/",
+      "status": 301
     },
     {
-      "from": "/tour/streams/",
-      "to": "/tour/streams/stream/",
-      "status": 302
+      "from": "/tour/cluster/raft/",
+      "to": "/tour/cluster/",
+      "status": 301
     },
     {
-      "from": "/tour/state",
-      "to": "/tour/state/kv/",
-      "status": 302
+      "from": "/tour/commit/conditions",
+      "to": "/tour/commit/",
+      "status": 301
     },
     {
-      "from": "/tour/state/",
-      "to": "/tour/state/kv/",
-      "status": 302
+      "from": "/tour/commit/conditions/",
+      "to": "/tour/commit/",
+      "status": 301
     },
     {
-      "from": "/tour/commit",
-      "to": "/tour/commit/transaction/",
-      "status": 302
+      "from": "/tour/commit/link",
+      "to": "/tour/commit/",
+      "status": 301
     },
     {
-      "from": "/tour/commit/",
-      "to": "/tour/commit/transaction/",
-      "status": 302
+      "from": "/tour/commit/link/",
+      "to": "/tour/commit/",
+      "status": 301
     },
     {
-      "from": "/tour/patterns",
-      "to": "/tour/patterns/work/",
-      "status": 302
+      "from": "/tour/commit/once",
+      "to": "/tour/commit/",
+      "status": 301
     },
     {
-      "from": "/tour/patterns/",
-      "to": "/tour/patterns/work/",
-      "status": 302
+      "from": "/tour/commit/once/",
+      "to": "/tour/commit/",
+      "status": 301
     },
     {
-      "from": "/tour/connectors",
-      "to": "/tour/connectors/connectors/",
-      "status": 302
+      "from": "/tour/commit/rollback",
+      "to": "/tour/commit/",
+      "status": 301
     },
     {
-      "from": "/tour/connectors/",
-      "to": "/tour/connectors/connectors/",
-      "status": 302
+      "from": "/tour/commit/rollback/",
+      "to": "/tour/commit/",
+      "status": 301
     },
     {
-      "from": "/tour/cluster",
-      "to": "/tour/cluster/raft/",
-      "status": 302
+      "from": "/tour/commit/transaction",
+      "to": "/tour/commit/",
+      "status": 301
     },
     {
-      "from": "/tour/cluster/",
-      "to": "/tour/cluster/raft/",
-      "status": 302
+      "from": "/tour/commit/transaction/",
+      "to": "/tour/commit/",
+      "status": 301
     },
     {
-      "from": "/tour/start",
-      "to": "/tour/start/run/",
-      "status": 302
+      "from": "/tour/connectors/connectors",
+      "to": "/tour/connectors/",
+      "status": 301
     },
     {
-      "from": "/tour/start/",
-      "to": "/tour/start/run/",
-      "status": 302
+      "from": "/tour/connectors/connectors/",
+      "to": "/tour/connectors/",
+      "status": 301
+    },
+    {
+      "from": "/tour/connectors/kafka",
+      "to": "/tour/connectors/",
+      "status": 301
+    },
+    {
+      "from": "/tour/connectors/kafka/",
+      "to": "/tour/connectors/",
+      "status": 301
+    },
+    {
+      "from": "/tour/connectors/mysql-source",
+      "to": "/tour/connectors/",
+      "status": 301
+    },
+    {
+      "from": "/tour/connectors/mysql-source/",
+      "to": "/tour/connectors/",
+      "status": 301
+    },
+    {
+      "from": "/tour/connectors/postgres-sink",
+      "to": "/tour/connectors/",
+      "status": 301
+    },
+    {
+      "from": "/tour/connectors/postgres-sink/",
+      "to": "/tour/connectors/",
+      "status": 301
+    },
+    {
+      "from": "/tour/connectors/postgres-source",
+      "to": "/tour/connectors/",
+      "status": 301
+    },
+    {
+      "from": "/tour/connectors/postgres-source/",
+      "to": "/tour/connectors/",
+      "status": 301
+    },
+    {
+      "from": "/tour/connectors/s3-sink",
+      "to": "/tour/connectors/",
+      "status": 301
+    },
+    {
+      "from": "/tour/connectors/s3-sink/",
+      "to": "/tour/connectors/",
+      "status": 301
+    },
+    {
+      "from": "/tour/consume/batch",
+      "to": "/tour/consume/",
+      "status": 301
+    },
+    {
+      "from": "/tour/consume/batch/",
+      "to": "/tour/consume/",
+      "status": 301
+    },
+    {
+      "from": "/tour/consume/conflation",
+      "to": "/tour/consume/",
+      "status": 301
+    },
+    {
+      "from": "/tour/consume/conflation/",
+      "to": "/tour/consume/",
+      "status": 301
+    },
+    {
+      "from": "/tour/consume/consumer-groups",
+      "to": "/tour/consume/",
+      "status": 301
+    },
+    {
+      "from": "/tour/consume/consumer-groups/",
+      "to": "/tour/consume/",
+      "status": 301
+    },
+    {
+      "from": "/tour/consume/dead-letters",
+      "to": "/tour/consume/",
+      "status": 301
+    },
+    {
+      "from": "/tour/consume/dead-letters/",
+      "to": "/tour/consume/",
+      "status": 301
+    },
+    {
+      "from": "/tour/consume/fetch",
+      "to": "/tour/consume/",
+      "status": 301
+    },
+    {
+      "from": "/tour/consume/fetch/",
+      "to": "/tour/consume/",
+      "status": 301
+    },
+    {
+      "from": "/tour/consume/filtered-group",
+      "to": "/tour/consume/",
+      "status": 301
+    },
+    {
+      "from": "/tour/consume/filtered-group/",
+      "to": "/tour/consume/",
+      "status": 301
+    },
+    {
+      "from": "/tour/consume/four-answers",
+      "to": "/tour/consume/",
+      "status": 301
+    },
+    {
+      "from": "/tour/consume/four-answers/",
+      "to": "/tour/consume/",
+      "status": 301
+    },
+    {
+      "from": "/tour/consume/group-start",
+      "to": "/tour/consume/",
+      "status": 301
+    },
+    {
+      "from": "/tour/consume/group-start/",
+      "to": "/tour/consume/",
+      "status": 301
+    },
+    {
+      "from": "/tour/consume/no-ack",
+      "to": "/tour/consume/",
+      "status": 301
+    },
+    {
+      "from": "/tour/consume/no-ack/",
+      "to": "/tour/consume/",
+      "status": 301
+    },
+    {
+      "from": "/tour/consume/one-or-batch",
+      "to": "/tour/consume/",
+      "status": 301
+    },
+    {
+      "from": "/tour/consume/one-or-batch/",
+      "to": "/tour/consume/",
+      "status": 301
+    },
+    {
+      "from": "/tour/consume/pop",
+      "to": "/tour/consume/",
+      "status": 301
+    },
+    {
+      "from": "/tour/consume/pop/",
+      "to": "/tour/consume/",
+      "status": 301
+    },
+    {
+      "from": "/tour/consume/worker",
+      "to": "/tour/consume/",
+      "status": 301
+    },
+    {
+      "from": "/tour/consume/worker/",
+      "to": "/tour/consume/",
+      "status": 301
+    },
+    {
+      "from": "/tour/patterns/burst",
+      "to": "/tour/patterns/",
+      "status": 301
+    },
+    {
+      "from": "/tour/patterns/burst/",
+      "to": "/tour/patterns/",
+      "status": 301
+    },
+    {
+      "from": "/tour/patterns/cdc",
+      "to": "/tour/patterns/",
+      "status": 301
+    },
+    {
+      "from": "/tour/patterns/cdc/",
+      "to": "/tour/patterns/",
+      "status": 301
+    },
+    {
+      "from": "/tour/patterns/kafka",
+      "to": "/tour/patterns/",
+      "status": 301
+    },
+    {
+      "from": "/tour/patterns/kafka/",
+      "to": "/tour/patterns/",
+      "status": 301
+    },
+    {
+      "from": "/tour/patterns/later",
+      "to": "/tour/patterns/",
+      "status": 301
+    },
+    {
+      "from": "/tour/patterns/later/",
+      "to": "/tour/patterns/",
+      "status": 301
+    },
+    {
+      "from": "/tour/patterns/latest",
+      "to": "/tour/patterns/",
+      "status": 301
+    },
+    {
+      "from": "/tour/patterns/latest/",
+      "to": "/tour/patterns/",
+      "status": 301
+    },
+    {
+      "from": "/tour/patterns/once",
+      "to": "/tour/patterns/",
+      "status": 301
+    },
+    {
+      "from": "/tour/patterns/once/",
+      "to": "/tour/patterns/",
+      "status": 301
+    },
+    {
+      "from": "/tour/patterns/pubsub",
+      "to": "/tour/patterns/",
+      "status": 301
+    },
+    {
+      "from": "/tour/patterns/pubsub/",
+      "to": "/tour/patterns/",
+      "status": 301
+    },
+    {
+      "from": "/tour/patterns/rate",
+      "to": "/tour/patterns/",
+      "status": 301
+    },
+    {
+      "from": "/tour/patterns/rate/",
+      "to": "/tour/patterns/",
+      "status": 301
+    },
+    {
+      "from": "/tour/patterns/reply",
+      "to": "/tour/patterns/",
+      "status": 301
+    },
+    {
+      "from": "/tour/patterns/reply/",
+      "to": "/tour/patterns/",
+      "status": 301
+    },
+    {
+      "from": "/tour/patterns/retry",
+      "to": "/tour/patterns/",
+      "status": 301
+    },
+    {
+      "from": "/tour/patterns/retry/",
+      "to": "/tour/patterns/",
+      "status": 301
+    },
+    {
+      "from": "/tour/patterns/route",
+      "to": "/tour/patterns/",
+      "status": 301
+    },
+    {
+      "from": "/tour/patterns/route/",
+      "to": "/tour/patterns/",
+      "status": 301
+    },
+    {
+      "from": "/tour/patterns/window",
+      "to": "/tour/patterns/",
+      "status": 301
+    },
+    {
+      "from": "/tour/patterns/window/",
+      "to": "/tour/patterns/",
+      "status": 301
+    },
+    {
+      "from": "/tour/patterns/work",
+      "to": "/tour/patterns/",
+      "status": 301
+    },
+    {
+      "from": "/tour/patterns/work/",
+      "to": "/tour/patterns/",
+      "status": 301
+    },
+    {
+      "from": "/tour/patterns/workflow",
+      "to": "/tour/patterns/",
+      "status": 301
+    },
+    {
+      "from": "/tour/patterns/workflow/",
+      "to": "/tour/patterns/",
+      "status": 301
+    },
+    {
+      "from": "/tour/queues/answers",
+      "to": "/tour/queues/",
+      "status": 301
+    },
+    {
+      "from": "/tour/queues/answers/",
+      "to": "/tour/queues/",
+      "status": 301
+    },
+    {
+      "from": "/tour/queues/binary-push",
+      "to": "/tour/queues/",
+      "status": 301
+    },
+    {
+      "from": "/tour/queues/binary-push/",
+      "to": "/tour/queues/",
+      "status": 301
+    },
+    {
+      "from": "/tour/queues/buffered-push",
+      "to": "/tour/queues/",
+      "status": 301
+    },
+    {
+      "from": "/tour/queues/buffered-push/",
+      "to": "/tour/queues/",
+      "status": 301
+    },
+    {
+      "from": "/tour/queues/burst-window",
+      "to": "/tour/queues/",
+      "status": 301
+    },
+    {
+      "from": "/tour/queues/burst-window/",
+      "to": "/tour/queues/",
+      "status": 301
+    },
+    {
+      "from": "/tour/queues/dedup-id",
+      "to": "/tour/queues/",
+      "status": 301
+    },
+    {
+      "from": "/tour/queues/dedup-id/",
+      "to": "/tour/queues/",
+      "status": 301
+    },
+    {
+      "from": "/tour/queues/dedup-window",
+      "to": "/tour/queues/",
+      "status": 301
+    },
+    {
+      "from": "/tour/queues/dedup-window/",
+      "to": "/tour/queues/",
+      "status": 301
+    },
+    {
+      "from": "/tour/queues/delay",
+      "to": "/tour/queues/",
+      "status": 301
+    },
+    {
+      "from": "/tour/queues/delay/",
+      "to": "/tour/queues/",
+      "status": 301
+    },
+    {
+      "from": "/tour/queues/dlq",
+      "to": "/tour/queues/",
+      "status": 301
+    },
+    {
+      "from": "/tour/queues/dlq/",
+      "to": "/tour/queues/",
+      "status": 301
+    },
+    {
+      "from": "/tour/queues/encryption",
+      "to": "/tour/queues/",
+      "status": 301
+    },
+    {
+      "from": "/tour/queues/encryption/",
+      "to": "/tour/queues/",
+      "status": 301
+    },
+    {
+      "from": "/tour/queues/ephemeral-worker",
+      "to": "/tour/queues/",
+      "status": 301
+    },
+    {
+      "from": "/tour/queues/ephemeral-worker/",
+      "to": "/tour/queues/",
+      "status": 301
+    },
+    {
+      "from": "/tour/queues/ephemeral",
+      "to": "/tour/queues/",
+      "status": 301
+    },
+    {
+      "from": "/tour/queues/ephemeral/",
+      "to": "/tour/queues/",
+      "status": 301
+    },
+    {
+      "from": "/tour/queues/headers",
+      "to": "/tour/queues/",
+      "status": 301
+    },
+    {
+      "from": "/tour/queues/headers/",
+      "to": "/tour/queues/",
+      "status": 301
+    },
+    {
+      "from": "/tour/queues/in-memory",
+      "to": "/tour/queues/",
+      "status": 301
+    },
+    {
+      "from": "/tour/queues/in-memory/",
+      "to": "/tour/queues/",
+      "status": 301
+    },
+    {
+      "from": "/tour/queues/labels",
+      "to": "/tour/queues/",
+      "status": 301
+    },
+    {
+      "from": "/tour/queues/labels/",
+      "to": "/tour/queues/",
+      "status": 301
+    },
+    {
+      "from": "/tour/queues/lease",
+      "to": "/tour/queues/",
+      "status": 301
+    },
+    {
+      "from": "/tour/queues/lease/",
+      "to": "/tour/queues/",
+      "status": 301
+    },
+    {
+      "from": "/tour/queues/partition",
+      "to": "/tour/queues/",
+      "status": 301
+    },
+    {
+      "from": "/tour/queues/partition/",
+      "to": "/tour/queues/",
+      "status": 301
+    },
+    {
+      "from": "/tour/queues/push",
+      "to": "/tour/queues/",
+      "status": 301
+    },
+    {
+      "from": "/tour/queues/push/",
+      "to": "/tour/queues/",
+      "status": 301
+    },
+    {
+      "from": "/tour/queues/queue",
+      "to": "/tour/queues/",
+      "status": 301
+    },
+    {
+      "from": "/tour/queues/queue/",
+      "to": "/tour/queues/",
+      "status": 301
+    },
+    {
+      "from": "/tour/queues/reading-queue",
+      "to": "/tour/queues/",
+      "status": 301
+    },
+    {
+      "from": "/tour/queues/reading-queue/",
+      "to": "/tour/queues/",
+      "status": 301
+    },
+    {
+      "from": "/tour/queues/reply-inbox",
+      "to": "/tour/queues/",
+      "status": 301
+    },
+    {
+      "from": "/tour/queues/reply-inbox/",
+      "to": "/tour/queues/",
+      "status": 301
+    },
+    {
+      "from": "/tour/queues/retention",
+      "to": "/tour/queues/",
+      "status": 301
+    },
+    {
+      "from": "/tour/queues/retention/",
+      "to": "/tour/queues/",
+      "status": 301
+    },
+    {
+      "from": "/tour/queues/retries",
+      "to": "/tour/queues/",
+      "status": 301
+    },
+    {
+      "from": "/tour/queues/retries/",
+      "to": "/tour/queues/",
+      "status": 301
+    },
+    {
+      "from": "/tour/start/mcp",
+      "to": "/tour/start/",
+      "status": 301
+    },
+    {
+      "from": "/tour/start/mcp/",
+      "to": "/tour/start/",
+      "status": 301
+    },
+    {
+      "from": "/tour/start/next",
+      "to": "/tour/start/",
+      "status": 301
+    },
+    {
+      "from": "/tour/start/next/",
+      "to": "/tour/start/",
+      "status": 301
+    },
+    {
+      "from": "/tour/start/run",
+      "to": "/tour/start/",
+      "status": 301
+    },
+    {
+      "from": "/tour/start/run/",
+      "to": "/tour/start/",
+      "status": 301
+    },
+    {
+      "from": "/tour/state/cancel",
+      "to": "/tour/state/",
+      "status": 301
+    },
+    {
+      "from": "/tour/state/cancel/",
+      "to": "/tour/state/",
+      "status": 301
+    },
+    {
+      "from": "/tour/state/counters",
+      "to": "/tour/state/",
+      "status": 301
+    },
+    {
+      "from": "/tour/state/counters/",
+      "to": "/tour/state/",
+      "status": 301
+    },
+    {
+      "from": "/tour/state/get-put",
+      "to": "/tour/state/",
+      "status": 301
+    },
+    {
+      "from": "/tour/state/get-put/",
+      "to": "/tour/state/",
+      "status": 301
+    },
+    {
+      "from": "/tour/state/guard",
+      "to": "/tour/state/",
+      "status": 301
+    },
+    {
+      "from": "/tour/state/guard/",
+      "to": "/tour/state/",
+      "status": 301
+    },
+    {
+      "from": "/tour/state/kv",
+      "to": "/tour/state/",
+      "status": 301
+    },
+    {
+      "from": "/tour/state/kv/",
+      "to": "/tour/state/",
+      "status": 301
+    },
+    {
+      "from": "/tour/state/lock",
+      "to": "/tour/state/",
+      "status": 301
+    },
+    {
+      "from": "/tour/state/lock/",
+      "to": "/tour/state/",
+      "status": 301
+    },
+    {
+      "from": "/tour/state/prefix",
+      "to": "/tour/state/",
+      "status": 301
+    },
+    {
+      "from": "/tour/state/prefix/",
+      "to": "/tour/state/",
+      "status": 301
+    },
+    {
+      "from": "/tour/state/put-if-absent",
+      "to": "/tour/state/",
+      "status": 301
+    },
+    {
+      "from": "/tour/state/put-if-absent/",
+      "to": "/tour/state/",
+      "status": 301
+    },
+    {
+      "from": "/tour/state/schedule",
+      "to": "/tour/state/",
+      "status": 301
+    },
+    {
+      "from": "/tour/state/schedule/",
+      "to": "/tour/state/",
+      "status": 301
+    },
+    {
+      "from": "/tour/state/semaphore",
+      "to": "/tour/state/",
+      "status": 301
+    },
+    {
+      "from": "/tour/state/semaphore/",
+      "to": "/tour/state/",
+      "status": 301
+    },
+    {
+      "from": "/tour/state/timer-partition",
+      "to": "/tour/state/",
+      "status": 301
+    },
+    {
+      "from": "/tour/state/timer-partition/",
+      "to": "/tour/state/",
+      "status": 301
+    },
+    {
+      "from": "/tour/state/timers",
+      "to": "/tour/state/",
+      "status": 301
+    },
+    {
+      "from": "/tour/state/timers/",
+      "to": "/tour/state/",
+      "status": 301
+    },
+    {
+      "from": "/tour/state/versions",
+      "to": "/tour/state/",
+      "status": 301
+    },
+    {
+      "from": "/tour/state/versions/",
+      "to": "/tour/state/",
+      "status": 301
+    },
+    {
+      "from": "/tour/streams/event-time",
+      "to": "/tour/streams/",
+      "status": 301
+    },
+    {
+      "from": "/tour/streams/event-time/",
+      "to": "/tour/streams/",
+      "status": 301
+    },
+    {
+      "from": "/tour/streams/feed",
+      "to": "/tour/streams/",
+      "status": 301
+    },
+    {
+      "from": "/tour/streams/feed/",
+      "to": "/tour/streams/",
+      "status": 301
+    },
+    {
+      "from": "/tour/streams/gate",
+      "to": "/tour/streams/",
+      "status": 301
+    },
+    {
+      "from": "/tour/streams/gate/",
+      "to": "/tour/streams/",
+      "status": 301
+    },
+    {
+      "from": "/tour/streams/outputs",
+      "to": "/tour/streams/",
+      "status": 301
+    },
+    {
+      "from": "/tour/streams/outputs/",
+      "to": "/tour/streams/",
+      "status": 301
+    },
+    {
+      "from": "/tour/streams/patterns-joins",
+      "to": "/tour/streams/",
+      "status": 301
+    },
+    {
+      "from": "/tour/streams/patterns-joins/",
+      "to": "/tour/streams/",
+      "status": 301
+    },
+    {
+      "from": "/tour/streams/run-stream",
+      "to": "/tour/streams/",
+      "status": 301
+    },
+    {
+      "from": "/tour/streams/run-stream/",
+      "to": "/tour/streams/",
+      "status": 301
+    },
+    {
+      "from": "/tour/streams/shape",
+      "to": "/tour/streams/",
+      "status": 301
+    },
+    {
+      "from": "/tour/streams/shape/",
+      "to": "/tour/streams/",
+      "status": 301
+    },
+    {
+      "from": "/tour/streams/stream",
+      "to": "/tour/streams/",
+      "status": 301
+    },
+    {
+      "from": "/tour/streams/stream/",
+      "to": "/tour/streams/",
+      "status": 301
+    },
+    {
+      "from": "/tour/streams/windows",
+      "to": "/tour/streams/",
+      "status": 301
+    },
+    {
+      "from": "/tour/streams/windows/",
+      "to": "/tour/streams/",
+      "status": 301
     }
   ],
   "redirectPages": [],
@@ -4056,5 +4758,5 @@
     "docs": ""
   },
   "opaqueNamespaces": [],
-  "builtAt": "2026-12-03T15:43:36.409Z"
+  "builtAt": "2026-12-10T08:37:04.662Z"
 }
