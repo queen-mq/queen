@@ -6,6 +6,7 @@
 import { computed, nextTick, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import word from '@/assets/queenmq-wordmark.svg?raw'
+import lockup from '@/assets/queenmq-lockup.svg?raw'
 import QIcon from '@/ui/QIcon.vue'
 import { focusables, useEscape, useScrollLock } from '@/ui/overlay'
 import { useFrame } from './useFrame'
@@ -44,7 +45,7 @@ function keys(e) {
 
 <template>
   <header class="pbar">
-    <RouterLink to="/" class="pbar-word" aria-label="QueenMQ: overview" draggable="false"><span class="pbar-w" v-html="word" /></RouterLink>
+    <RouterLink to="/" class="pbar-word" aria-label="QueenMQ: overview" draggable="false"><span class="pbar-w" v-html="lockup" /></RouterLink>
     <span class="grow" />
     <HeadTools phone />
   </header>
@@ -83,8 +84,10 @@ function keys(e) {
 .pbar { --ink2: var(--bar-ink2); --ink3: var(--bar-ink3); position: sticky; top: 0; z-index: 20; display: flex; align-items: center; gap: 4px; height: calc(52px + env(safe-area-inset-top)); padding: env(safe-area-inset-top) 6px 0 16px; background: var(--side); }
 .pbar-word { flex: none; display: flex; align-items: center; padding: 10px 6px 10px 0; color: var(--ink); transform: translateY(2.4px); border-radius: var(--inner); }
 .pbar-word:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ink3); }
-/* trial 12-02: the word alone, as in the top bar on a computer */
-.pbar-w :deep(svg) { display: block; width: 108px; height: auto; }
+/* the duck beside the word, as in the top bar on a computer (12-10; the word alone until then),
+   the word at its 108 px; the bill in the yellow, gold on paper */
+.pbar-w :deep(svg) { display: block; width: 154px; height: auto; }
+.pbar-w :deep(.accent) { stroke: var(--yellow); }
 .ptabs {
   --tile-h: 64px; --ink2: var(--bar-ink2); --ink3: var(--bar-ink3);   /* the frame's inks, as on a computer (TopBar.vue, FrameSide.vue) */
   position: fixed; inset: auto 0 0; z-index: 30; display: grid; grid-template-columns: repeat(5, minmax(0, 1fr));

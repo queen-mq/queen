@@ -171,6 +171,10 @@ test('with one column, the boot frame is the frame: its top bar, word, column an
   const width = px(column, /\.rail \{\s*--tile-h: \d+px;[\s\S]*?width: (\d+)px/, 'the column\'s width')
   assert.equal(px(column, /\.rail \{[\s\S]*?top: calc\(var\(--tb, \d+px\) \+ (\d+)px\)/, 'the column starts under the top bar'), line)
   assert.match(top, /\.tb-home \{[^}]*padding: 0 \d+px 0 var\(--pad\)/, 'the word is a card\'s padding from the edge')
+  // and the right end mirrors it (12-10): a card's padding, less the user button's own padding on that side
+  const youRight = px(top, /\.tb \.you \{[^}]*padding: 0 (\d+)px/, 'the user button\'s right padding')
+  const barRight = px(top, /\.tb-r \{[^}]*padding-right: calc\(var\(--pad\) - (\d+)px\)/, 'the bar\'s right padding')
+  assert.ok(barRight >= youRight && barRight - youRight <= 4, 'the chevron is as far from the right edge as the word from the left')
 
   // the boot frame, on a computer
   assert.equal(px(html, /\.boot-top \{[^}]*height: (\d+)px/, 'the boot top bar'), tb)
@@ -231,7 +235,9 @@ test('every grey is R = G = B: only yellow is a colour', () => {
     for (const [c, r, g, b] of text.matchAll(/rgba?\(\s*(\d+)[\s,]+(\d+)[\s,]+(\d+)/g)) assert.ok(r === g && g === b, `${where}: ${c})`)
   }
   for (const [theme, all] of Object.entries(themes)) for (const [k, v] of Object.entries(all)) if (!coloured.has(k)) grey(v, `${theme} ${k}`)
-  grey(html, 'index.html')
+  // the boot frame's one colour (12-10): the duck's bill, each look's own --yellow, and no other
+  const yellows = new Set(Object.values(themes).map((t) => t['--yellow']?.toLowerCase()).filter(Boolean))
+  grey(html.replace(/#[0-9a-f]{6}\b/gi, (c) => (yellows.has(c.toLowerCase()) ? '#000000' : c)), 'index.html')
 })
 
 function files(dir) {
@@ -302,9 +308,9 @@ test('what has a tone of its own on the page keeps its labels: the page\'s are t
   assert.ok(kept.includes('field') && kept.includes('tip'), 'the list is read')
 })
 
-test('the boot frame has the word the app shows: its drawing is a copy of the file the brand script writes', () => {
+test('the boot frame has the duck and the word the bars show: its drawing is a copy of the file the brand script writes', () => {
   const drawing = (svg) => [/viewBox="([^"]+)"/.exec(svg)?.[1], ...[...svg.matchAll(/ d="([^"]+)"/g)].map((m) => m[1])]
-  const word = drawing(read('src/assets/queenmq-wordmark.svg'))
+  const word = drawing(read('src/assets/queenmq-lockup.svg'))
   assert.ok(word[0] && word.length > 1, 'the file has a drawing')
   const copies = [...html.matchAll(/<div class="boot-word">(<svg[\s\S]*?<\/svg>)/g)].map((m) => drawing(m[1]))
   assert.ok(copies.length > 0, 'the boot frame has the word')

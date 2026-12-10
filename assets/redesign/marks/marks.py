@@ -102,7 +102,10 @@ def word_path(dark=False):
     return g
 
 
-def lockup(name, dark=False, accent=True, gap=0.46, pad=0.45, ground=True):
+def lockup(name, dark=False, accent=True, gap=1.0, pad=0.45, ground=True):
+    # gap: from the mark's right end (the duck's bill tip) to the word, in X. 1.0 since 2026-12-10
+    # (her pick over 0.46, 0.75 and 1.25 in the console's bar): at 0.46 the bill, a thick bar aimed
+    # at the q's ring, read as stuck to the word; the word's own letters are 0.08 to 0.18 X apart.
     ink = LIGHT if dark else INK
     acc = (YEL if dark else GOLD) if accent else None
     body, (bx, by, bw, bh) = MARKS[name](ink, acc)

@@ -4,7 +4,7 @@
 // numbers, search, and you. What the page is and does is in the page's own bar,
 // under this one.
 import { inject } from 'vue'
-import word from '@/assets/queenmq-wordmark.svg?raw'
+import lockup from '@/assets/queenmq-lockup.svg?raw'
 import QIcon from '@/ui/QIcon.vue'
 import SystemNumbers from './SystemNumbers.vue'
 import YouMenu from './YouMenu.vue'
@@ -16,7 +16,7 @@ const openSearch = inject('openSearch', () => {})
 
 <template>
   <header class="tb">
-    <div class="tb-l"><RouterLink to="/" class="tb-home" aria-label="QueenMQ: overview" draggable="false"><span class="tb-word" v-html="word" /></RouterLink></div>
+    <div class="tb-l"><RouterLink to="/" class="tb-home" aria-label="QueenMQ: overview" draggable="false"><span class="tb-word" v-html="lockup" /></RouterLink></div>
     <SystemNumbers />
     <div class="tb-r">
       <HeadTools no-search />
@@ -43,13 +43,17 @@ const openSearch = inject('openSearch', () => {})
   background: var(--bar); box-shadow: var(--bar-edge);
 }
 .tb-l { display: flex; align-self: stretch; min-width: 0; }
-.tb-r { display: flex; align-items: center; justify-content: flex-end; gap: 4px; min-width: 0; padding-right: 10px; }
-/* the word at 96 px (its letters 11.6 px tall: 64% of the Overview title's
-   capitals, as before the 12-04 text size; 120 px until 12-07), as far from
-   the window's edge as a card's words are from the card's (--pad, 22 px) */
+/* the right end mirrors the left (12-10): the chevron's ink as far from the window's edge as the
+   word's (--pad), less the user button's 6 px of padding and the 2 px of air in the chevron's icon */
+.tb-r { display: flex; align-items: center; justify-content: flex-end; gap: 4px; min-width: 0; padding-right: calc(var(--pad) - 8px); }
+/* the duck beside the word (12-10, the README's lockup: assets/redesign/src/web.py), the x-height
+   between them, 137 px with the word at its 96 px (its letters 11.6 px tall: 64% of the Overview title's capitals, as before
+   the 12-04 text size; 120 px until 12-07), as far from the window's edge as a card's words are
+   from the card's (--pad, 22 px). The bill in the yellow, gold on paper */
 .tb-home { flex: none; align-self: stretch; display: flex; align-items: center; padding: 0 6px 0 var(--pad); color: var(--ink); }
 .tb-home:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ink3); }
-.tb-word svg { display: block; width: 96px; height: auto; }
+.tb-word svg { display: block; width: 137px; height: auto; }
+.tb-word .accent { stroke: var(--yellow); }
 .tb .iconbtn { width: 32px; height: 32px; }
 /* the six numbers: one capsule drawn by a line, in the middle of the window;
    each is its name, then its number; the whole capsule opens Cluster */
@@ -74,4 +78,8 @@ const openSearch = inject('openSearch', () => {})
 .tb .acts-i[aria-expanded='true'] { background: var(--hover); color: var(--ink); }
 /* you, at the right end: the name and the cluster, no block round them */
 .tb .you { width: auto; height: 36px; gap: 8px; padding: 0 6px 0 8px; }   /* its two lines are 35 px */
+/* a long name stops at 140 px; under 1366 px the button keeps its icon and chevron and the menu says
+   who you are, so the bar fits the window (12-10: the duck made the word 41 px wider) */
+.tb .you-w { max-width: 140px; }
+@media (max-width: 1365.98px) { .tb .you-w { display: none; } }
 </style>

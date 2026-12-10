@@ -1,5 +1,6 @@
 """The site's copies of the logo (webdoc/): the header's two inline SVGs and the browser icons; and
-the console's (app/): the word, for its pages and its sign-in page, and the browser icons.
+the console's (app/): the word, for its pages and its sign-in page, the duck beside the word for its
+bars, and the browser icons.
 
     python3 assets/redesign/src/web.py   (after make.py and marks/make_set.py, which draw the icons it copies)
 
@@ -17,7 +18,11 @@ no groups, strokes or transforms: the map's preview image (webdoc/src/pages/og/m
 box from these attributes alone.
 
 The browser icons, the site's and the console's (and the sign-in page's, which the proxy reads from the
-console's build), are the yellow duck's (assets/redesign/favicon-duck/) since 2026-12-10."""
+console's build), are the yellow duck's (assets/redesign/favicon-duck/) since 2026-12-10.
+
+The console's top bar and its phone bar show the duck beside the word since 2026-12-10 (her pick after
+a mock, over the yellow tile: in the console yellow is the colour of what needs you): the README's
+lockup (marks/marks.py lockup()) in the bar's own ink, its bill in the console's yellow."""
 import os, re, shutil, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -91,6 +96,24 @@ def icon():
     return svg((0.0, 0.0, side, side), shapes)
 
 
+def console_lockup():
+    """the duck beside the word, for the console's bars: the README's lockup (marks.lockup) with the
+    ink "currentColor", so it follows the theme, and the bill's class "accent", which the console
+    paints its yellow (gold on paper); the bill's own stroke is the yellow, for a reader with no CSS.
+    Its box runs as far above the middle of the x-height as below it, as the word's does, so a bar
+    that centres the SVG keeps the letters where the word alone has them."""
+    import marks
+    from letters import LIGHT
+    s = marks.lockup("duck", dark=True, pad=0.06, ground=False)
+    assert s.count(f'stroke="{YEL}"') == 1, "the bill is the one yellow stroke"
+    s = s.replace(f'stroke="{YEL}"', f'class="accent" stroke="{YEL}"').replace(LIGHT, "currentColor")
+    vb = re.search(r'viewBox="([^"]+)" width="[^"]+" height="[^"]+"', s)
+    x, y, w, h = map(float, vb.group(1).split())
+    mid = -X / 2
+    half = max(mid - y, y + h - mid)
+    return s.replace(vb.group(0), f'viewBox="{f(x)} {f(mid - half)} {f(w)} {f(2 * half)}"')
+
+
 def main():
     site = lambda *p: os.path.join(ROOT, "webdoc", *p)
     app = lambda *p: os.path.join(ROOT, "app", *p)
@@ -105,6 +128,9 @@ def main():
     # The sign-in page shows the same file, as one of the proxy's tests checks.
     for dst in (app("src", "assets", "queenmq-wordmark.svg"), app("public", "queen-wordmark.svg")):
         open(dst, "w").write(wordmark())
+    # The console's top bar and phone bar: the duck beside the word. index.html's boot frame has a
+    # copy, which test/theme.test.js checks.
+    open(app("src", "assets", "queenmq-lockup.svg"), "w").write(console_lockup())
     # The console's tab icons, and the placeholder the server commits for a build without the
     # console (server/webapp/dist), which the sign-in page reads its tab icon from.
     for name in ("favicon.svg", "favicon-32.png"):
