@@ -2149,9 +2149,8 @@ fn wordmark_svg() -> &'static str {
 }
 
 /// The tab icon: the webapp's own favicon, the logo's box as vector
-/// (`assets/redesign/favicon/favicon.svg`). Its box follows the viewer's
-/// colour scheme, so it reads on a light or a dark tab strip without a second
-/// file.
+/// (`assets/redesign/favicon-duck/favicon.svg`): the duck on the yellow tile,
+/// which reads on a light or a dark tab strip without a second file.
 fn favicon_data_uri() -> &'static str {
     static URI: OnceLock<String> = OnceLock::new();
     URI.get_or_init(|| match crate::webapp::embedded_asset(BRAND_FAVICON) {

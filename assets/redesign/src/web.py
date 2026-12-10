@@ -1,35 +1,36 @@
 """The site's copies of the logo (webdoc/): the header's two inline SVGs and the browser icons; and
 the console's (app/): the word, for its pages and its sign-in page, and the browser icons.
 
-    python3 assets/redesign/src/web.py          (after make.py, which draws the icons it copies)
+    python3 assets/redesign/src/web.py   (after make.py and marks/make_set.py, which draw the icons it copies)
 
 The sign-in page (proxy/src/oauth.rs inlines app/public/queen-wordmark.svg) shows the word alone, as
 the console does, with no box. Its letters are "currentColor", so one file serves its dark, soft and
 light looks.
 
 The header shows the word alone where it fits (her pick, 2026-11-25: the tab above it already shows
-the box) and the box alone where it does not. Both are inlined, so they follow the page's theme:
-- the letters and the box are "currentColor": dark on a light page, light on a dark one;
-- the sunflower's stem is the page showing through the box, filled with the page's background
-  (class "knock"; its fill attribute is the light-page colour, for a reader that has no CSS), so
-  where it reaches the box's border the box opens onto the page;
-- the petals and the seed head keep their colours.
-Every shape is one <path> with its own fill, no groups or transforms: the map's preview image
-(webdoc/src/pages/og/map.png.ts) draws the box from these attributes alone.
+the box) and the box alone where it does not. Both are inlined. The word's letters are "currentColor",
+so they follow the page's theme. The box is the icon since 2026-12-10: the one-pipe duck (its head is
+the q's ring, its body the letters' pipe) in ink on the yellow tile, which reads on light and dark
+pages alike (marks/icon.py). It is drawn with the heavier pen made for 16 to 32 px: the header shows it
+28 px tall. Every shape is one <path> with its own fill (the duck as filled outlines, marks/outline.py),
+no groups, strokes or transforms: the map's preview image (webdoc/src/pages/og/map.png.ts) draws the
+box from these attributes alone.
 
-The box uses the medium flower (16 + 16 petals, no seeds), the one drawn for 32 to 64 px: the
-header shows it 28 px tall, 56 on a retina screen."""
+The browser icons, the site's and the console's (and the sign-in page's, which the proxy reads from the
+console's build), are the yellow duck's (assets/redesign/favicon-duck/) since 2026-12-10."""
 import os, re, shutil, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-from letters import X, D1, d1_glyph, set_word, f, GOLD, YEL, LIGHT   # noqa: E402
+sys.path.insert(0, os.path.join(HERE, "..", "marks"))
+
+from letters import X, D1, d1_glyph, set_word, f, YEL, INK           # noqa: E402
 from headonly import LETTERS                                          # noqa: E402
-from sunflower import shapes, SIDE, RX, BROWN, MED                    # noqa: E402
+import outline                                                        # noqa: E402
+from icon import FILL, RX_K, PEN_SMALL                                # noqa: E402
 
 ROOT = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
-KNOCK = f'class="knock" fill="{LIGHT}" style="fill:var(--color-background,{LIGHT})"'
 
 
 def xform(d, s, tx, ty):
@@ -57,17 +58,17 @@ def rrect(x, y, w, h, r):
             f"L{f(x)},{f(y + r)}A{f(r)},{f(r)} 0 0 1 {f(x + r)},{f(y)}Z")
 
 
-def icon_paths(side_out, left_out, top_out, size=MED):
-    """the icon's shapes, back to front, scaled so its box is `side_out` square with its corner at
-    (left_out, top_out); no seeds at this size"""
-    sh = shapes(size)
-    s = side_out / SIDE
-    t = lambda d: xform(d, s, left_out, top_out)
-    return [(rrect(left_out, top_out, side_out, side_out, s * RX), 'fill="currentColor"'),
-            (t(sh["stem"]), KNOCK),
-            (t(sh["back"]), f'fill="{GOLD}"'),
-            (t(sh["front"]), f'fill="{YEL}"'),
-            (t(sh["core"]), f'fill="{BROWN}"')]
+def icon_paths(pen=PEN_SMALL):
+    """the icon's shapes, back to front, in a box whose corner is at (0, 0): the yellow tile and the
+    duck in ink, centred on the tile; returns the shapes and the tile's side"""
+    body, head, bill, (bx, by, bw, bh) = outline.duck_shapes(pen)
+    side = bw / FILL
+    tx, ty = side / 2 - (bx + bw / 2), side / 2 - (by + bh / 2)
+    t = lambda d: xform(d, 1.0, tx, ty)
+    return [(rrect(0.0, 0.0, side, side, RX_K * side), f'fill="{YEL}"'),
+            (t(body), f'fill="{INK}"'),
+            (t(head), f'fill="{INK}" fill-rule="evenodd"'),
+            (t(bill), f'fill="{INK}"')], side
 
 
 def svg(view, shapes):
@@ -86,7 +87,8 @@ def wordmark():
 
 
 def icon():
-    return svg((0.0, 0.0, 224.0, 224.0), icon_paths(224.0, 0.0, 0.0))
+    shapes, side = icon_paths()
+    return svg((0.0, 0.0, side, side), shapes)
 
 
 def main():
@@ -97,7 +99,7 @@ def main():
     open(site("src", "assets", "queenmq-icon.svg"), "w").write(icon())
     for src, dst in (("favicon.svg", "favicon.svg"), ("favicon.ico", "favicon.ico"), ("favicon-32.png", "favicon-32.png"),
                      ("apple-touch-icon.png", "apple-touch-icon.png"), ("icon-512.png", "queen-tile.png")):
-        shutil.copyfile(brand("favicon", src), site("public", dst))
+        shutil.copyfile(brand("favicon-duck", src), site("public", dst))
     # The console's sidebar, its phone bar and its start show the word as the site's header does
     # (app/src/frame, App.vue). index.html's boot frame has a copy, which test/theme.test.js checks.
     # The sign-in page shows the same file, as one of the proxy's tests checks.
@@ -107,7 +109,7 @@ def main():
     # console (server/webapp/dist), which the sign-in page reads its tab icon from.
     for name in ("favicon.svg", "favicon-32.png"):
         for dst in (app("public", name), os.path.join(ROOT, "server", "webapp", "dist", name)):
-            shutil.copyfile(brand("favicon", name), dst)
+            shutil.copyfile(brand("favicon-duck", name), dst)
 
 
 if __name__ == "__main__":

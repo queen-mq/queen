@@ -1,8 +1,8 @@
 <div align="center">
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/redesign/logo/queenmq-wordmark-on-dark.svg">
-  <img src="assets/redesign/logo/queenmq-wordmark.svg" alt="QueenMQ" width="288">
+  <source media="(prefers-color-scheme: dark)" srcset="assets/redesign/logo/queenmq-duck-logo-on-dark.svg">
+  <img src="assets/redesign/logo/queenmq-duck-logo.svg" alt="QueenMQ" width="384">
 </picture>
 
 # A kernel for distributed systems.
