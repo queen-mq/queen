@@ -6,7 +6,7 @@
 // says it does.
 //
 // Run it against a node:
-//   docker run -p 6632:6632 ghcr.io/queen-mq/queen:2.12.2
+//   docker run -p 6632:6632 ghcr.io/queen-mq/queen:2.12.3
 //   node book-use-cases.mjs
 // run.sh runs a copy with localhost:6632 replaced by $QUEEN_URL.
 
