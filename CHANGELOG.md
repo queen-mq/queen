@@ -3,7 +3,7 @@
 Release history for the Queen MQ server and client SDKs. Full release notes live on
 [GitHub Releases](https://github.com/queen-mq/queen/releases).
 
-## Unreleased
+## 2.12.3 - 2026-12-11
 
 **Upgrading from 2.12.2: the broker needs nothing.** Its code is 2.12.2's with the version moved
 to 2.12.3: nothing changes in the raft log, in the stored state or on the wire, and a cluster may
