@@ -5,12 +5,15 @@ Release history for the Queen MQ server and client SDKs. Full release notes live
 
 ## Unreleased
 
-**Upgrading from 2.12.2: nothing to restart for the broker.** The broker's code is 2.12.2's, with
-its version moved to 2.12.3: nothing changes in the raft log, in the stored state or on the wire,
-and a cluster may run both while it rolls. The release is for the Kubernetes operator: its image
-`ghcr.io/queen-mq/queen-operator:2.12.3` has the two fixes below. Apply its `install.yaml` again
-to upgrade it; that restarts no broker pod. The clients stay at 2.12.2 (the Rust client at 2.13.0),
-queenctl at 2.12.2, the supervisor at 0.10.0 and `queen-protocol` at 1.7.0.
+**Upgrading from 2.12.2: the broker needs nothing.** Its code is 2.12.2's with the version moved
+to 2.12.3: nothing changes in the raft log, in the stored state or on the wire, and a cluster may
+run both while it rolls. The release is for the Kubernetes operator, whose image
+`ghcr.io/queen-mq/queen-operator:2.12.3`, also `:latest`, has the two fixes below. To upgrade it,
+apply `install.yaml` again, for the new `containerName` field, then run
+`kubectl -n queen-system rollout restart deployment/queen-operator`: the Deployment names
+`:latest`, so applying the file alone starts no new operator. Neither step restarts a broker pod.
+The clients stay at 2.12.2 (the Rust client at 2.13.0), queenctl at 2.12.2, the supervisor at
+0.10.0 and `queen-protocol` at 1.7.0.
 
 **Kubernetes: the operator keeps a container's name.** `spec.containerName` names the broker's
 container in each pod (default `queen`). A cluster taken over from a chart can keep the chart's
