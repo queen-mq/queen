@@ -28,7 +28,7 @@ queen   2.3.0     [1,2,3]   true      Ready   40s
 |---|---|
 | `spec.version`, or anything else in the pod | Restarts the pods one at a time: the ones that do not lead from the highest ordinal, the leader last. Before each stop every other voter must be Ready for `minReadySeconds`, live and caught up as the leader sees it, and a write must commit through a pod that stays. |
 | `spec.replicas` up | Adds the pods, adds each new node as a learner once it answers, and promotes them in one change when they have caught up. |
-| `spec.replicas` down | Removes the highest node from the membership, then its pod and its volume claim, and so on. A node that leads hands leadership away first. |
+| `spec.replicas` down | Removes the highest node from the membership, then its pod, then (once the pod is gone) its volume claim, and so on. A node that leads hands leadership away first. A scale of the StatefulSet by hand, to zero included, deletes no claim. |
 | `spec.storage.size` up | Asks every claim for the new size, restarts a pod whose file system needs it, then creates the StatefulSet again around its running pods, because a StatefulSet's volume template cannot be edited. |
 | the annotation `queenmq.com/replace-pod: <pod>` | Replaces that pod's volume: the node leaves the membership, the claim is deleted, the empty pod joins as a learner and is promoted. The annotation is removed when it is a voter again. |
 
@@ -50,7 +50,8 @@ pod is your decision: set the annotation.
 A cluster made by the manifest in the docs or by a Helm chart can be handed to the operator in
 place: create a `QueenCluster` with the StatefulSet's name, in its namespace, with the labels it
 selects its pods by in `podLabels`, the directory of the volume that holds the data in
-`storage.dataSubdir` (a chart's `raftDataSubdir`), the pods' other settings in `env`, and a Secret
+`storage.dataSubdir` (a chart's `raftDataSubdir`), the container's name in `containerName` (a
+chart's is its release's; the operator's default is `queen`), the pods' other settings in `env`, and a Secret
 with the operator's key names and the values the pods use now.
 
 The operator compares that with the running pods before it touches anything: the data directory,

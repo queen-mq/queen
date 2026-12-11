@@ -3,6 +3,26 @@
 Release history for the Queen MQ server and client SDKs. Full release notes live on
 [GitHub Releases](https://github.com/queen-mq/queen/releases).
 
+## Unreleased
+
+**Kubernetes: the operator keeps a container's name.** `spec.containerName` names the broker's
+container in each pod (default `queen`). A cluster taken over from a chart can keep the chart's
+name, which is its release's, so the metrics, log queries and `kubectl exec -c` commands that name
+it go on finding it; a takeover that renames it says so in its `TakeOver` event. Changing it
+restarts the pods one at a time, the leader last.
+
+**Kubernetes: scaling the operator's StatefulSet by hand no longer loses the cluster.** With the
+2.12.2 operator the StatefulSet deleted the volume claim of every pod a scale-down removed,
+whoever scaled it: `kubectl scale --replicas=0`, in an emergency or by mistake, deleted every
+node's data. The operator also wrote the peer list for the pods the StatefulSet had at that moment,
+none, so the pods scaled back up started as single voters without a Raft network: on their old
+volumes they never elect a leader, and on empty ones each becomes a cluster of its own. Now the
+StatefulSet keeps every claim, the operator deletes a node's claim only after removing that node
+from the membership and once its pod is gone, and the peer list always names the voters the spec
+asks for. A cluster made by the 2.12.2 operator gets the new claim rule at the operator's next pass,
+with no restart. A pod already running with an empty peer list (its log says "this node runs as a
+single voter") gets the full list when it is deleted.
+
 ## 2.12.2 - 2026-12-10
 
 **Upgrading: a rolling restart.** Nothing changes in the raft log or in the stored state. The

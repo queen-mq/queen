@@ -2,6 +2,9 @@ package controller
 
 import (
 	"context"
+	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -160,6 +163,23 @@ func (r *QueenClusterReconciler) observe(ctx context.Context, qc *queenv1.QueenC
 	}
 	wg.Wait()
 
+	// The claims of the pods above the StatefulSet's count.
+	var claims corev1.PersistentVolumeClaimList
+	if err := r.List(ctx, &claims, client.InNamespace(qc.Namespace)); err != nil {
+		return nil, err
+	}
+	for i := range claims.Items {
+		c := &claims.Items[i]
+		n, ok := claimOrdinal(qc, c.Name)
+		if !ok || n < pods {
+			continue
+		}
+		o.Leftover = append(o.Leftover, LeftoverClaim{
+			Ordinal: n, UID: string(c.UID), Terminating: c.DeletionTimestamp != nil, PodExists: obs.pods[n] != nil,
+		})
+	}
+	sort.Slice(o.Leftover, func(a, b int) bool { return o.Leftover[a].Ordinal > o.Leftover[b].Ordinal })
+
 	// The membership, from the first pod that can give the leader's own view.
 	for i := 0; i < pods && o.Membership == nil; i++ {
 		ps := &o.Pods[i]
@@ -190,6 +210,17 @@ func (r *QueenClusterReconciler) observe(ctx context.Context, qc *queenv1.QueenC
 	}
 	obs.o = o
 	return obs, nil
+}
+
+// claimOrdinal is the ordinal of the pod a claim of the StatefulSet's
+// template belongs to: data-<cluster>-<n>.
+func claimOrdinal(qc *queenv1.QueenCluster, name string) (int, bool) {
+	rest, ok := strings.CutPrefix(name, dataVolume+"-"+qc.Name+"-")
+	if !ok {
+		return 0, false
+	}
+	n, err := strconv.Atoi(rest)
+	return n, err == nil && n >= 0 && strconv.Itoa(n) == rest
 }
 
 // podRunning says whether the broker container of a pod has started. The

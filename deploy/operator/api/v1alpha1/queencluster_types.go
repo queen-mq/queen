@@ -26,6 +26,15 @@ type QueenClusterSpec struct {
 
 	ImagePullSecrets []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
 
+	// The name of the broker's container in each pod. Metrics, log queries and
+	// `kubectl exec -c` commands name it, so a cluster taken over from a chart
+	// can keep the chart's name (the release's). Changing it restarts the
+	// pods, one at a time.
+	// +kubebuilder:default=queen
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	ContainerName string `json:"containerName,omitempty"`
+
 	// Voters: 1, 3 or 5. Changing it adds or removes voters through the
 	// membership API, one change at a time.
 	// +kubebuilder:validation:Enum=1;3;5

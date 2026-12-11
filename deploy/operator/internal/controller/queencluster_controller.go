@@ -183,6 +183,9 @@ func setDefaults(qc *queenv1.QueenCluster) {
 	if s.ImagePullPolicy == "" {
 		s.ImagePullPolicy = corev1.PullIfNotPresent
 	}
+	if s.ContainerName == "" {
+		s.ContainerName = containerName
+	}
 	if s.Replicas == 0 {
 		s.Replicas = 3
 	}
@@ -300,9 +303,21 @@ func (r *QueenClusterReconciler) syncStatefulSet(ctx context.Context, qc *queenv
 		return err
 	}
 	if takeover {
-		r.event(qc, "TakeOver", "took over StatefulSet %s: its pods restart into the QueenCluster's template one at a time, the leader last", sts.Name)
+		r.event(qc, "TakeOver", "took over StatefulSet %s: its pods restart into the QueenCluster's template one at a time, the leader last%s",
+			sts.Name, renamed(before, want))
 	}
 	return nil
+}
+
+// renamed says, for the TakeOver event, that the pods' container gets
+// another name: whatever names the old one (a metric's container label, a
+// `kubectl exec -c`) stops finding it.
+func renamed(before, want *appsv1.StatefulSet) string {
+	old, now := before.Spec.Template.Spec.Containers, want.Spec.Template.Spec.Containers
+	if len(old) == 0 || len(now) == 0 || old[0].Name == now[0].Name {
+		return ""
+	}
+	return fmt.Sprintf("; their container %q becomes %q (spec.containerName keeps a name)", old[0].Name, now[0].Name)
 }
 
 // act carries out the step the plan decided, and returns the action as it
@@ -401,6 +416,20 @@ func (r *QueenClusterReconciler) act(ctx context.Context, qc *queenv1.QueenClust
 	case RecreateStatefulSet:
 		if err := r.Delete(ctx, obs.sts, client.PropagationPolicy(metav1.DeletePropagationOrphan), client.Preconditions{UID: &obs.sts.UID}); err != nil && !apierrors.IsNotFound(err) {
 			return a, err
+		}
+
+	case DeleteClaim:
+		// The claim that was observed, by its UID: never one created since
+		// under the same name.
+		for _, c := range obs.o.Leftover {
+			if c.Ordinal != a.Ordinal {
+				continue
+			}
+			pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: claimName(qc, c.Ordinal), Namespace: qc.Namespace}}
+			uid := types.UID(c.UID)
+			if err := r.Delete(ctx, pvc, client.Preconditions{UID: &uid}); err != nil && !apierrors.IsNotFound(err) {
+				return a, err
+			}
 		}
 	}
 	logger.Info(a.Message, "phase", a.Phase)

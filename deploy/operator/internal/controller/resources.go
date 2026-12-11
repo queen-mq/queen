@@ -22,10 +22,11 @@ import (
 const (
 	// The hash of everything in the pod template that a running pod must be
 	// restarted to take. The peer list is left out: it changes with the
-	// number of voters, and a node reads it only on its first start.
+	// number of voters, and a running node takes its members from its log.
 	hashAnnotation = "queenmq.com/config-hash"
 
-	dataDir       = "/var/lib/queen/raft"
+	dataDir = "/var/lib/queen/raft"
+	// The broker container's name when spec.containerName does not say.
 	containerName = "queen"
 	dataVolume    = "data"
 )
@@ -95,6 +96,19 @@ func raftAddr(qc *queenv1.QueenCluster, ordinal int) string {
 
 func httpAddr(qc *queenv1.QueenCluster, ordinal int) string {
 	return fmt.Sprintf("%s.%s:%d", podName(qc, ordinal), headlessDomain(qc), qc.Spec.Port)
+}
+
+// peerCount is how many nodes the peer list names: every pod the
+// StatefulSet has, and never fewer than the voters the spec asks for. A
+// `kubectl scale` to zero leaves a StatefulSet with no pods, and a pod
+// started from a template with an empty list runs as a single voter
+// without a Raft network: one whose log names other voters never elects
+// a leader, and one with an empty volume becomes a cluster of its own.
+func peerCount(qc *queenv1.QueenCluster, pods int) int {
+	if r := int(qc.Spec.Replicas); r > pods {
+		return r
+	}
+	return pods
 }
 
 // QUEEN_RAFT_PEERS for a cluster of `pods` pods: id=raft address/HTTP address.
@@ -210,7 +224,7 @@ func podTemplate(qc *queenv1.QueenCluster, pods int) corev1.PodTemplateSpec {
 		{Name: "QUEEN_RAFT_REPLICATOR", Value: "openraft"},
 		{Name: "QUEEN_RAFT_DIR", Value: raftDir(qc)},
 		{Name: "QUEEN_RAFT_NODE_ID", Value: "ordinal"},
-		{Name: "QUEEN_RAFT_PEERS", Value: peers(qc, pods)},
+		{Name: "QUEEN_RAFT_PEERS", Value: peers(qc, peerCount(qc, pods))},
 		secretEnv(qc, "QUEEN_RAFT_TOKEN", false),
 		secretEnv(qc, "QUEEN_ENCRYPTION_KEY", true),
 		{Name: "QUEEN_SERVER_ID", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}},
@@ -295,7 +309,7 @@ func podTemplate(qc *queenv1.QueenCluster, pods int) corev1.PodTemplateSpec {
 				LabelSelector:     &metav1.LabelSelector{MatchLabels: selectorLabels(qc)},
 			}},
 			Containers: []corev1.Container{{
-				Name:            containerName,
+				Name:            spec.ContainerName,
 				Image:           spec.Image + ":" + spec.Version,
 				ImagePullPolicy: spec.ImagePullPolicy,
 				Command:         command,
@@ -362,10 +376,15 @@ func configHash(tmpl corev1.PodTemplateSpec) string {
 // statefulSet renders the StatefulSet of a cluster of `pods` pods.
 //
 // The update strategy is OnDelete: the operator restarts the pods itself, one
-// at a time, the leader last, each behind a write that commits. A scale-down
-// deletes the claims of the pods it removes, so a pod added again later
-// starts empty and never comes back with an old copy of the log; deleting the
-// StatefulSet (or the QueenCluster) keeps every claim.
+// at a time, the leader last, each behind a write that commits.
+//
+// The StatefulSet keeps every claim, whatever scales it: a `kubectl scale` to
+// zero in an emergency, or by mistake, must not delete the cluster's data,
+// and Kubernetes applies a StatefulSet's claim policy to every scale-down,
+// not only to the operator's. The claim of a node the operator removed from
+// the membership is deleted by the operator itself (planClaims), so a pod
+// added again later starts empty and never comes back with an old copy of
+// the log.
 func statefulSet(qc *queenv1.QueenCluster, pods int) *appsv1.StatefulSet {
 	return &appsv1.StatefulSet{
 		ObjectMeta: metav1.ObjectMeta{Name: qc.Name, Namespace: qc.Namespace, Labels: objectLabels(qc, "")},
@@ -378,7 +397,7 @@ func statefulSet(qc *queenv1.QueenCluster, pods int) *appsv1.StatefulSet {
 			Selector:            &metav1.LabelSelector{MatchLabels: selectorLabels(qc)},
 			PersistentVolumeClaimRetentionPolicy: &appsv1.StatefulSetPersistentVolumeClaimRetentionPolicy{
 				WhenDeleted: appsv1.RetainPersistentVolumeClaimRetentionPolicyType,
-				WhenScaled:  appsv1.DeletePersistentVolumeClaimRetentionPolicyType,
+				WhenScaled:  appsv1.RetainPersistentVolumeClaimRetentionPolicyType,
 			},
 			Template: podTemplate(qc, pods),
 			VolumeClaimTemplates: []corev1.PersistentVolumeClaim{{

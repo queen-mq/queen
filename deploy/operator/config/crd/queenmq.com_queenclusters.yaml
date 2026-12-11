@@ -73,6 +73,16 @@ spec:
                 - message: clusterDomain is part of the peer addresses and cannot
                     change
                   rule: self == oldSelf
+              containerName:
+                default: queen
+                description: |-
+                  The name of the broker's container in each pod. Metrics, log queries and
+                  `kubectl exec -c` commands name it, so a cluster taken over from a chart
+                  can keep the chart's name (the release's). Changing it restarts the
+                  pods, one at a time.
+                maxLength: 63
+                pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                type: string
               env:
                 description: Any other broker setting.
                 items:

@@ -243,6 +243,9 @@ namespace, and what the pods have:
   manifest. A StatefulSet keeps its selector for good, so the operator's pods must carry them.
 - `storage.dataSubdir`: the directory of the volume that holds the data, when it is not the volume
   itself (a chart's `raftDataSubdir`).
+- `containerName`: the name of the pods' container, which a chart takes from its release. Left
+  out, the operator names it `queen`, and whatever names the old one, a metric's `container`
+  label or a `kubectl exec -c`, stops finding it; the `TakeOver` event says so.
 - `env`: every setting of the pods that the operator does not write itself, such as
   `QUEEN_QLOG_SHARDS` and the proxy's.
 - `secretName`: one Secret with the operator's key names (`QUEEN_RAFT_TOKEN`,
@@ -303,6 +306,11 @@ an apply skip, two clusters where there was one. The operator reports the state 
 `Degraded` with the reason when a pod is down or a voter is behind, `Blocked` when only a person
 can decide. Deleting the `QueenCluster` deletes the pods and keeps every volume claim, and an
 object created again under the same name picks them up.
+
+Scaling the StatefulSet by hand deletes nothing either, down to zero in an emergency: every pod
+keeps its volume claim and comes back to it, with a peer list that names every voter. The operator
+deletes a claim only for a node it removed from the membership itself, once that node's pod is
+gone, so a node added later in its place starts empty.
 
 ## Limits
 

@@ -103,12 +103,13 @@ func chartQueenCluster() *queenv1.QueenCluster {
 		TypeMeta:   metav1.TypeMeta{APIVersion: queenv1.GroupVersion.String(), Kind: "QueenCluster"},
 		ObjectMeta: metav1.ObjectMeta{Name: chartName, Namespace: chartNS, UID: "qc-uid", Generation: 1},
 		Spec: queenv1.QueenClusterSpec{
-			Version:    "2.12.1",
-			Replicas:   3,
-			SecretName: "queen-operator",
-			Storage:    queenv1.StorageSpec{Size: resource.MustParse("50Gi"), DataSubdir: "gen2"},
-			PodLabels:  map[string]string{"run": chartName},
-			Env:        []corev1.EnvVar{{Name: "QUEEN_QLOG_SHARDS", Value: "4"}, {Name: "LOG_LEVEL", Value: "info"}},
+			Version:       "2.12.1",
+			Replicas:      3,
+			SecretName:    "queen-operator",
+			Storage:       queenv1.StorageSpec{Size: resource.MustParse("50Gi"), DataSubdir: "gen2"},
+			ContainerName: chartName,
+			PodLabels:     map[string]string{"run": chartName},
+			Env:           []corev1.EnvVar{{Name: "QUEEN_QLOG_SHARDS", Value: "4"}, {Name: "LOG_LEVEL", Value: "info"}},
 		},
 	}
 	setDefaults(qc)
@@ -392,10 +393,25 @@ func TestOnceThePodsAreLabeledTheStatefulSetIsTakenOver(t *testing.T) {
 	if sts.Spec.Selector.MatchLabels["run"] != chartName || sts.Spec.Template.Labels["run"] != chartName {
 		t.Fatalf("the template must keep what the selector asks for: selector %v, template %v", sts.Spec.Selector.MatchLabels, sts.Spec.Template.Labels)
 	}
+	if n := sts.Spec.Template.Spec.Containers[0].Name; n != chartName {
+		t.Fatalf("the container keeps the name spec.containerName gives, got %q", n)
+	}
 	if v, _ := envValue(&sts.Spec.Template.Spec.Containers[0], "QUEEN_RAFT_DIR"); v != "/var/lib/queen/raft/gen2" {
 		t.Fatalf("QUEEN_RAFT_DIR in the new template is %q", v)
 	}
 	if owner := metav1.GetControllerOf(&sts); owner == nil || owner.Kind != "QueenCluster" {
 		t.Fatalf("the StatefulSet should be the QueenCluster's now, owner %v", owner)
+	}
+}
+
+func TestATakeOverSaysWhenTheContainerIsRenamed(t *testing.T) {
+	chart := chartStatefulSet()
+	qc := chartQueenCluster()
+	if got := renamed(chart, statefulSet(qc, 3)); got != "" {
+		t.Fatalf("same name, want no note, got %q", got)
+	}
+	qc.Spec.ContainerName = "queen"
+	if got := renamed(chart, statefulSet(qc, 3)); !strings.Contains(got, `"queen-mq" becomes "queen"`) || !strings.Contains(got, "spec.containerName") {
+		t.Fatalf("want the rename in the event, got %q", got)
 	}
 }

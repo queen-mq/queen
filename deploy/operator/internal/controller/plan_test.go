@@ -410,3 +410,60 @@ func TestVolumesGrowBeforeTheStatefulSetTakesTheNewSize(t *testing.T) {
 	o.Size = resource.MustParse("20Gi")
 	expect(t, o, Wait, PhaseBlocked, "cannot shrink")
 }
+
+// A scale-down leaves the claims of the pods it removed. The operator deletes
+// one only when its node is out of the cluster and its pod is gone.
+func TestTheClaimOfANodeOutOfTheClusterGoes(t *testing.T) {
+	o := cluster(3, 3, 1)
+	o.Leftover = []LeftoverClaim{{Ordinal: 3, UID: "claim-d"}}
+	a := expect(t, o, DeleteClaim, PhaseScaling, "node 4 is out of the cluster")
+	if a.Ordinal != 3 {
+		t.Fatalf("want the claim of pod 3, got pod %d", a.Ordinal)
+	}
+
+	// Its pod is still there, or going: not yet.
+	o.Leftover[0].PodExists = true
+	expect(t, o, Done, PhaseReady, "")
+	o.Leftover[0].PodExists = false
+	o.Leftover[0].Terminating = true
+	expect(t, o, Done, PhaseReady, "")
+}
+
+// A `kubectl scale` by hand deletes nothing: every pod stopped means no
+// leader's view, and nothing is decided without one.
+func TestAScaleToZeroByHandDeletesNoClaim(t *testing.T) {
+	o := cluster(0, 3, 1)
+	o.Membership = nil
+	o.Leftover = []LeftoverClaim{{Ordinal: 2, UID: "c"}, {Ordinal: 1, UID: "b"}, {Ordinal: 0, UID: "a"}}
+	if a := plan(o); a.Kind != Wait {
+		t.Fatalf("want a wait, got kind %d: %s", a.Kind, a.Message)
+	}
+}
+
+// A scale-down by hand that leaves a majority: the nodes of the stopped pods
+// are still voters, so their claims stay for them to come back to.
+func TestAScaleDownByHandKeepsTheClaimsOfVoters(t *testing.T) {
+	// Five voters; pods 3 and 4 stopped by hand, nodes 4 and 5 still voters.
+	o := cluster(3, 5, 1)
+	o.Membership.Members[3].Live, o.Membership.Members[4].Live = false, false
+	o.Leftover = []LeftoverClaim{{Ordinal: 4, UID: "e"}, {Ordinal: 3, UID: "d"}}
+	if a := plan(o); a.Kind == DeleteClaim {
+		t.Fatalf("deleted the claim of a voter: %s", a.Message)
+	}
+}
+
+// Claims left from before go before a scale-up asks for those pods again:
+// a node added at that place starts empty.
+func TestStaleClaimsGoBeforeAScaleUp(t *testing.T) {
+	// Three voters, and spec.replicas raised to 5.
+	o := cluster(3, 3, 1)
+	o.Voters = 5
+	o.Leftover = []LeftoverClaim{{Ordinal: 4, UID: "e"}, {Ordinal: 3, UID: "d"}}
+	if a := expect(t, o, DeleteClaim, PhaseScaling, "node 5"); a.Ordinal != 4 {
+		t.Fatalf("want pod 4 first, got %d", a.Ordinal)
+	}
+	o.Leftover = o.Leftover[1:]
+	expect(t, o, DeleteClaim, PhaseScaling, "node 4")
+	o.Leftover = nil
+	expect(t, o, ScalePods, PhaseScaling, "")
+}

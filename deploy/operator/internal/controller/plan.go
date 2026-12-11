@@ -51,6 +51,15 @@ type PodState struct {
 	ClaimNeedsRestart bool
 }
 
+// LeftoverClaim is the volume claim of a pod above the StatefulSet's count.
+type LeftoverClaim struct {
+	Ordinal     int
+	UID         string
+	Terminating bool
+	// A pod of that ordinal still exists, running or going.
+	PodExists bool
+}
+
 // Observed is everything a decision reads.
 type Observed struct {
 	// Voters wanted: node ids 1..Voters, pods 0..Voters-1.
@@ -81,6 +90,9 @@ type Observed struct {
 	// How long a pod must have been Ready before another may be stopped.
 	MinReady time.Duration
 	Now      time.Time
+	// The claims of the pods the StatefulSet no longer asks for: what a
+	// scale-down left, the operator's or anyone's.
+	Leftover []LeftoverClaim
 }
 
 type ActionKind int
@@ -112,6 +124,8 @@ const (
 	// Delete the StatefulSet and leave its pods, so that it is created again
 	// with a new claim template.
 	RecreateStatefulSet
+	// Delete the claim of a node that left the membership, whose pod is gone.
+	DeleteClaim
 )
 
 // Reason names the step in the events of the QueenCluster.
@@ -137,6 +151,8 @@ func (k ActionKind) Reason() string {
 		return "ExpandClaim"
 	case RecreateStatefulSet:
 		return "RecreateStatefulSet"
+	case DeleteClaim:
+		return "DeleteClaim"
 	}
 	return "Wait"
 }
@@ -205,6 +221,9 @@ func plan(o *Observed) Action {
 			return a
 		}
 	}
+	if a, decided := planClaims(o); decided {
+		return a
+	}
 	if a, decided := planMembers(o); decided {
 		return a
 	}
@@ -269,6 +288,34 @@ func planReplace(o *Observed) (Action, bool) {
 		return wait(PhaseReplacing, "waiting for the old volume of pod %d to go", i), true
 	}
 	// The old volume is gone: the rest is adding a new voter.
+	return Action{}, false
+}
+
+// planClaims deletes the claim of a node that is out of the cluster: no
+// voter and no learner in the leader's view, its pod gone, and the
+// StatefulSet no longer asking for it. That is what the operator's own
+// scale-down leaves, and a node added later at that place must start empty:
+// a volume with an old copy of the log, under an id that was a voter's,
+// starts from a membership that is not the cluster's.
+//
+// A claim is never deleted on less. The StatefulSet itself keeps every
+// claim, so a `kubectl scale` to zero (or to any count) deletes nothing: the
+// pods come back with their data. While the leader's view cannot be read,
+// as with every pod stopped, nothing is decided at all. And a pod that is
+// gone while its node is still a member (a scale-down by hand) keeps its
+// claim, because the node may come back to it.
+//
+// It runs before planMembers, so stale claims go before a scale-up asks the
+// StatefulSet for those pods again.
+func planClaims(o *Observed) (Action, bool) {
+	m := o.Membership
+	for _, c := range o.Leftover {
+		if c.Ordinal < o.StatefulSetPods || c.PodExists || c.Terminating || m.IsMember(nodeID(c.Ordinal)) {
+			continue
+		}
+		return Action{Kind: DeleteClaim, Phase: PhaseScaling, Ordinal: c.Ordinal,
+			Message: fmt.Sprintf("deleting the volume of pod %d: node %d is out of the cluster", c.Ordinal, nodeID(c.Ordinal))}, true
+	}
 	return Action{}, false
 }
 
