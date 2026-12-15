@@ -23,6 +23,8 @@ import Figure from "../components/Figure.astro";
 import { config } from "virtual:nimbus/config";
 import { HOME_TITLE, hero, trust, why } from "../lib/home";
 import { CONSOLE_NUMBERS, benchmarks, consoleWords, features, oneStep, ordering, runNode } from "../lib/readme";
+// The blog's feed in the head, so a feed reader given queenmq.com finds it.
+import { FEED_HEAD } from "../lib/blog";
 
 const consoleSays = consoleWords();
 const featureList = features();
@@ -32,7 +34,7 @@ const bench = benchmarks();
 const run = runNode();
 ---
 
-<BaseLayout title={HOME_TITLE} description={config.description}>
+<BaseLayout title={HOME_TITLE} description={config.description} head={[FEED_HEAD]}>
   <TourFrame>
     <div class="ov">
       <div class="hero">
