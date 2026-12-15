@@ -95,6 +95,10 @@ sourceOfTruth:
 # sourceOfTruth re-read 2026-12-11 (2.12.3): server/Cargo.toml's version moves to 2.12.3,
 # server/server.json with it, for the operator's fixes; nothing else in server/ changes, and nothing
 # this page states changes.
+# sourceOfTruth re-read 2026-12-15 (4dc221fa8, the blog): webdoc/scripts/check-prose.mjs also reads
+# the blog's posts (src/content/blog) and its frame (src/pages/blog/index.astro, src/lib/blog.ts,
+# src/lib/blog-authors.ts, src/components/blog), which this page does not list. The checks the gate
+# sentence names are unchanged. Nothing this page states changes.
 ---
 
 QueenMQ is one repository with one Rust binary at its center: the broker, which links the proxy and
