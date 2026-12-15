@@ -37,6 +37,11 @@ const HOME_SOURCES = [
 ];
 const DOCS_DIR = "src/content/docs";
 
+/** Blog posts, one file each: `/blog/<slug>/` is built from `src/content/blog/<slug>.mdx`. */
+const BLOG_DIR = "src/content/blog";
+/** The blog's list page: its route and every post, so a new post moves its date. */
+const BLOG_INDEX_SOURCES = ["src/pages/blog/index.astro", BLOG_DIR];
+
 type Dates = Map<string, string>;
 
 function git(webdoc: string, args: string[]): string {
@@ -52,7 +57,7 @@ function git(webdoc: string, args: string[]): string {
 function readGitDates(webdoc: string): Dates | null {
   try {
     if (git(webdoc, ["rev-parse", "--is-shallow-repository"]).trim() === "true") return null;
-    const paths = [DOCS_DIR, ...HOME_SOURCES.filter((p) => p !== README)];
+    const paths = [DOCS_DIR, ...BLOG_INDEX_SOURCES, ...HOME_SOURCES.filter((p) => p !== README)];
     const log = git(webdoc, ["log", "--format=t:%aI", "--name-only", "--relative", "--", ...paths]);
     const dates: Dates = new Map();
     let current: string | undefined;
@@ -107,7 +112,11 @@ function files(webdoc: string, sources: string[]): string[] {
 function sourcesOf(webdoc: string, pathname: string): string[] {
   const slug = pathname.replace(/^\/+|\/+$/g, "");
   if (!slug) return files(webdoc, HOME_SOURCES);
-  const candidates = [".mdx", ".md", "/index.mdx", "/index.md"].map((ext) => `${DOCS_DIR}/${slug}${ext}`);
+  if (slug === "blog") return files(webdoc, BLOG_INDEX_SOURCES);
+  const inBlog = slug.startsWith("blog/");
+  const dir = inBlog ? BLOG_DIR : DOCS_DIR;
+  const rest = inBlog ? slug.slice("blog/".length) : slug;
+  const candidates = [".mdx", ".md", "/index.mdx", "/index.md"].map((ext) => `${dir}/${rest}${ext}`);
   return candidates.filter((file) => existsSync(join(webdoc, file))).slice(0, 1);
 }
 

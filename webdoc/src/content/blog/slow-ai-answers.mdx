@@ -1,0 +1,137 @@
+---
+title: One slow AI answer should not make every chat wait
+description: A small AI chat backend in one JavaScript file. Every chat gets its own partition, so a slow answer only holds up its own chat.
+date: 2026-12-15
+author: alice-viola
+---
+
+When you build a chat on top of an AI model, some answers come back in one second and some take a minute. A short question is quick. A long document is slow. That is fine, as long as the slow answer makes only its own user wait.
+
+We found this out on Kafka. We were building a chat product, and some of its messages went through a language model. Kafka puts many chats in the same partition, and a partition is read in order. So when one chat asked something hard, every chat behind it in that partition waited too. A simple "hello" could take a minute to get an answer.
+
+This is why QueenMQ gives each chat its own partition. Here we build a small AI chat backend on it, in one JavaScript file, and then we break it on purpose to see the difference.
+
+<Fig id="kafka-vs-queen" caption="Left: keys share three partitions, and one slow model call holds up the messages behind it. Right: one partition per customer, or here, per chat." />
+
+## One partition per chat
+
+In QueenMQ you don't create partitions. You push a message with a partition name, and the partition exists. So the chat id is the partition:
+
+```js
+async function send (chatId, messageId, text) {
+  await queen.queue('questions').partition(chatId)
+    .push([{ transactionId: messageId, data: { chatId, text } }])
+  log(`${chatId} asks: ${text}`)
+}
+```
+
+The message id comes from the user's app. If the app sends the same message twice within an hour, for example on a bad network, QueenMQ keeps one.
+
+The messages of one partition are handled in order, one at a time. Different partitions are handled at the same time. That is all we need: the questions of a chat keep their order, and a slow chat does not hold up the others.
+
+## The workers
+
+A worker takes a question, reads the chat's history, asks the model, and saves the answer:
+
+```js
+const answering = queen.queue('questions')
+  .concurrency(10)
+  .partitions(1)
+  .each()
+  .autoAck(false)
+  .timeoutMillis(1000).idleMillis(10000) // only for this demo
+  .consume(async (msg) => {
+    const { chatId, text } = msg.data
+    const saved = await queen.kv.get('history', chatId)
+    const history = saved.found ? saved.value : []
+    const messages = [...history, { role: 'user', content: text }]
+
+    const answer = await askModel(messages)
+    const reply = { role: 'assistant', content: answer }
+    const id = `answer-${msg.transactionId}`
+
+    // One commit: the answer goes out, the history grows, the question
+    // is done. All three happen, or none of them does.
+    await queen.transaction()
+      .ack(msg, 'completed')
+      .queue('answers').partition(chatId)
+      .push([{ transactionId: id, data: { chatId, answer } }])
+      .kv.put('history', chatId, [...messages, reply], { ttl: '30d' })
+      .commit()
+  })
+```
+
+`concurrency(10)` runs ten workers, and `partitions(1)` gives each worker one chat at a time. A real service leaves out the line marked "only for this demo" and runs until you stop it.
+
+The history of each chat lives in QueenMQ's key-value store, kept for 30 days. There is no Redis next to it.
+
+The commit at the end is the part we like most. The answer, the new history and the "done" mark on the question are saved together. If the worker crashes before the commit, nothing is saved: the question comes back when its lease ends (60 seconds by default), and another worker answers it. If it crashes after, everything is saved. The user never gets an answer twice, and the history never misses a line.
+
+In the demo, `askModel` only waits: 8 seconds for a long question, 1 second for a short one. Your model call goes there.
+
+## Sending the answers back
+
+Here one reader prints the answers as they arrive:
+
+```js
+const delivering = queen.queue('answers')
+  .each()
+  .timeoutMillis(1000).idleMillis(10000) // only for this demo
+  .consume(async (msg) => {
+    log(`  ${msg.data.chatId} gets ${msg.data.answer}`)
+  })
+```
+
+With several web servers, each server should get only the answers of the users it is talking to. The [request and reply](/patterns/request-reply/) pattern shows how.
+
+## Run it
+
+Start a broker in one terminal:
+
+```bash
+docker run -p 6632:6632 ghcr.io/queen-mq/queen
+```
+
+In another terminal, install the client with `npm install queen-mq` (it needs Node 24 or newer) and run the file. Ana asks a long question, Ben asks two short ones, Carla asks one:
+
+```text
+0.1s  ana asks: Can you check my rental contract?
+0.1s  ben asks: What time is check-in?
+0.1s  carla asks: Is breakfast included?
+0.1s  ben asks: And check-out?
+1.1s    ben gets an answer (history: 0 messages)
+1.1s    carla gets an answer (history: 0 messages)
+2.2s    ben gets an answer (history: 2 messages)
+8.1s    ana gets an answer (history: 0 messages)
+```
+
+Ben and Carla have their answers after one second. Ana waits eight, because her question is long, and nobody waits for her. Ben's second answer comes after his first, and the model saw his first question and its answer.
+
+## Now break it
+
+Change one line, so that every chat goes to the same partition:
+
+```js
+await queen.queue('questions').partition('all')
+```
+
+Run it again on a fresh broker:
+
+```text
+0.1s  ana asks: Can you check my rental contract?
+0.1s  ben asks: What time is check-in?
+0.1s  carla asks: Is breakfast included?
+0.1s  ben asks: And check-out?
+8.1s    ana gets an answer (history: 0 messages)
+9.1s    ben gets an answer (history: 0 messages)
+10.1s    carla gets an answer (history: 0 messages)
+11.2s    ben gets an answer (history: 2 messages)
+```
+
+Now Ben gets his first answer after 9 seconds instead of 1, and Carla after 10. They wait for Ana. This is what our users saw on Kafka, with more chats and longer waits.
+
+## The whole file
+
+The program is about 70 lines, in [`examples/blog/ai-chat.mjs`](https://github.com/queen-mq/queen/blob/master/examples/blog/ai-chat.mjs). Put your model in `askModel` and try it with your own chats.
+
+Two pages go further. Users often send three messages in a row, and [ordering and batching](/patterns/ordering-batching/) shows how to answer them once. The [transactions page](/writing-applications/transactions/) explains the commit.

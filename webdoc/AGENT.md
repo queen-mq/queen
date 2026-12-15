@@ -52,11 +52,34 @@ Rules:
 - **Page helpers use `@cloudflare/nimbus-docs/runtime`.** Keep the package root import in `astro.config.ts` so build-only dependencies stay out of page bundles.
 - **Don't remove `<AgentDirective />` from `BaseLayout.astro`.** It points agents at `/llms.txt`.
 
+## Writing a blog post
+
+A post is `src/content/blog/<slug>.mdx`, served at `/blog/<slug>/` in the docs frame: the file name is the URL. Its frontmatter is the docs schema plus three fields (`src/content.config.ts`):
+
+```mdx
+---
+title: My first post
+description: One line, under the title in the list, the feed and search results.
+date: 2026-12-18
+author: alice-viola
+---
+
+The first paragraph. The H1 is the title: start sections at `##`.
+```
+
+- `date` is the day the post is published. It orders the list and the feed, and it is the date in the byline.
+- `author` is a key of `src/lib/blog-authors.ts`. Add the person there first.
+- `metaTitle` is the `<title>` for search results when `title` is longer than 55 characters (the result shows `<metaTitle> | QueenMQ`; `check:seo` fails a `<title>` over 65).
+- `draft: true` keeps the post out of builds; `pnpm dev` shows it with a Draft badge.
+- Nothing else to register: the list (`/blog/`), the feed (`/blog/rss.xml`), the preview card (`/og/blog/<slug>.png`), the Markdown twin and the sitemap all read the collection.
+- The docs' checks apply: a description, one H1, no em dash (`check:prose`).
+
 ## Adding things
 
 | Goal | Action |
 |---|---|
 | New doc page | Create `src/content/docs/<slug>.mdx`. Sidebar picks it up. |
+| New blog post | Create `src/content/blog/<slug>.mdx`. See "Writing a blog post" below. |
 | New partial | Create `src/content/partials/<slug>.mdx`. Use via `<Render file="<slug>" />`. |
 | UI from registry | `pnpm exec nimbus-docs add <slug>`. Register in `src/components.ts` if used in MDX. |
 | Feature recipe | `pnpm exec nimbus-docs add <feature-slug>`. Pipe the printed brief to your agent. |

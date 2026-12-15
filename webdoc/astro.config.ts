@@ -114,9 +114,12 @@ const nimbusConfig = defineNimbusConfig({
     // Eight sections, in the order of the little book of QueenMQ, which the site follows:
     // what it is, how to write applications, the patterns, the systems around it, how to
     // run it, the exhaustive tables, how it works inside, and the evidence.
+    // Above them, three rows that lead out of the tree: the book, the map and
+    // the blog (src/pages/blog/, whose pages mark this row as where you are).
     items: [
       { label: "The little book (PDF)", link: "/book/" },
       { label: "Everything on one map", link: "/map/" },
+      { label: "Blog", link: "/blog/" },
       { label: "Introduction", icon: "ph:rocket-launch", autogenerate: { directory: "introduction" } },
       { label: "Writing applications", icon: "ph:code", autogenerate: { directory: "writing-applications" } },
       { label: "Patterns", icon: "ph:app-window", autogenerate: { directory: "patterns" } },

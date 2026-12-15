@@ -1,0 +1,25 @@
+---
+/**
+ * The foot of a post: who wrote it, the author's page, and the blog's feed.
+ * It stands where a docs page has "Edit this page". Kept out of the site
+ * search: it is the same line under every post by the same author.
+ */
+import { BLOG } from "@/lib/blog";
+import type { Author } from "@/lib/blog-authors";
+
+interface Props {
+  author: Author;
+}
+
+const { author } = Astro.props;
+const linkClass = "text-muted-foreground no-underline transition-colors hover:text-foreground";
+---
+
+<div data-pagefind-ignore="" class="mt-12 border-t border-line pt-5 text-[0.9375rem] leading-relaxed text-muted-foreground">
+  <p class="m-0"><span class="font-semibold text-foreground">{author.name}</span> is {author.role}.</p>
+  <p class="m-0 mt-1 text-[0.8125rem]">
+    <a href={author.link.url} class={linkClass} target="_blank" rel="noopener">{author.link.label}</a>
+    <span aria-hidden="true" class="mx-1.5 select-none opacity-50">·</span>
+    <a href={BLOG.feed} class={linkClass}>RSS feed</a>
+  </p>
+</div>

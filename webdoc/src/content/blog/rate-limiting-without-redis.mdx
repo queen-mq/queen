@@ -1,0 +1,95 @@
+---
+title: "Rate limiting without Redis: say no, or say later"
+description: Two rate limiters in JavaScript on QueenMQ. A counter that refuses requests past the limit, and a token bucket that holds messages back and sends them later, in order.
+date: 2026-12-15
+author: alice-viola
+---
+
+There are two kinds of rate limits, and they need different answers.
+
+Your API limits your users. When a user goes past the limit, the answer is no: you send back a 429 and the user tries again later.
+
+A provider limits you. An SMS gateway takes five messages a second, and past that it refuses them or blocks your account. Here the answer can't be no, because the messages still have to go out. They have to wait.
+
+Most teams keep a Redis next to their queue for both. QueenMQ does both with what it already has: a counter in its key-value store, and a gate in a stream. Here they are in JavaScript, each in one small file.
+
+## Saying no: a counter
+
+The limit is 5 requests a minute for each API key. Before we handle a request, we count it:
+
+```js
+async function check (apiKey) {
+  const minute = Math.floor(Date.now() / 60000)
+  const key = `${apiKey}:${minute}`
+  return queen.kv.incr('rate-limits', key, 1, { max: LIMIT, ttl: '2m' })
+}
+```
+
+`incr` adds one to the counter of this API key and this minute. With `max`, an increment that would go past the limit does not happen, and the answer says so. So one call counts the request and decides. The counter lives in the broker, so every copy of your API sees the same count. The `ttl` deletes the counter two minutes later, when nobody needs it anymore.
+
+acme sends eight requests, one after the other, and globex sends two:
+
+```text
+acme request 1: ok, 1 of 5 this minute
+acme request 2: ok, 2 of 5 this minute
+acme request 3: ok, 3 of 5 this minute
+acme request 4: ok, 4 of 5 this minute
+acme request 5: ok, 5 of 5 this minute
+acme request 6: refused, try again in 13 s
+acme request 7: refused, try again in 13 s
+acme request 8: refused, try again in 13 s
+globex request 1: ok, 1 of 5 this minute
+globex request 2: ok, 2 of 5 this minute
+```
+
+acme gets five, then a no until the minute ends. globex has its own counter and notices nothing.
+
+This is a fixed window: when a new minute starts, the count starts again. It is simple, but it lets a user send 5 requests at the end of one minute and 5 more at the start of the next. For most limits that is fine.
+
+One more thing: each check is one write to the broker. By default the broker takes 100 key-value writes a second, with bursts of 200. A busier API needs a higher `QUEEN_KV_WRITE_RATE`.
+
+## Saying later: a token bucket
+
+The SMS provider takes five messages a second for each customer. We read the outgoing messages with a stream, and put a gate in it:
+
+```js
+// One partition per customer, and one bucket for each:
+// 5 messages at once, then 5 a second.
+const limiter = await Stream
+  .from(queen.queue('sms-out'))
+  .gate(tokenBucketGate({ capacity: 5, refillPerSec: 5 }))
+  .foreach(sendSms)
+  .run({ queryId: 'sms-gate', url, subscriptionMode: 'all' })
+```
+
+Each customer is a partition, and each partition has its own bucket of five tokens. The bucket is kept in the broker, so it survives a restart of your program. A message takes a token and goes on. When the bucket is empty, the gate holds the message back. It stays in the queue, and it comes back, together with the messages behind it, when its lease ends. Here the queue's lease is one second (`config({ leaseTime: 1 })` in the file), so a held message comes back after one second, when the bucket has five new tokens. Nothing is lost and nothing changes order, and you don't need a waiting list of your own.
+
+customer-42 sends twelve messages at once, customer-7 sends two:
+
+```text
+0.1s  customer-42 sends 12 messages, customer-7 sends 2
+0.1s  sent to customer-42: message 1
+0.1s  sent to customer-42: message 2
+0.1s  sent to customer-42: message 3
+0.1s  sent to customer-42: message 4
+0.1s  sent to customer-42: message 5
+0.1s  sent to customer-7: message 1
+0.1s  sent to customer-7: message 2
+1.1s  sent to customer-42: message 6
+1.1s  sent to customer-42: message 7
+1.1s  sent to customer-42: message 8
+1.1s  sent to customer-42: message 9
+1.1s  sent to customer-42: message 10
+2.1s  sent to customer-42: message 11
+2.1s  sent to customer-42: message 12
+```
+
+Five messages went at once, five more one second later, then the last two. customer-7 did not wait for customer-42, because it has its own bucket.
+
+Two things to know. The lease and the bucket work together: a held message waits for its lease, so keep `capacity` close to `refillPerSec` times the lease. And `foreach` runs at least once: if your program stops after sending a message and before the stream saves its progress, that message can go out again. If your provider accepts an id for each message, send one.
+
+## Which one
+
+Use the counter when you can say no: an API, a login form, a signup page. Use the gate when the work has to happen anyway: SMS, emails, webhooks, calls to a partner's API.
+
+Both files are in [`examples/blog/`](https://github.com/queen-mq/queen/tree/master/examples/blog). The docs have more on [rate limiting](/patterns/rate-limiting/) and on the [key-value store](/writing-applications/kv-locks-timers/).

@@ -63,6 +63,13 @@
     "/benchmarks/transactions",
     "/benchmarks/transactions/index.md",
     "/benchmarks/transactions/index.mdx",
+    "/blog",
+    "/blog/llms.txt",
+    "/blog/rate-limiting-without-redis",
+    "/blog/rate-limiting-without-redis/index.md",
+    "/blog/rss.xml",
+    "/blog/slow-ai-answers",
+    "/blog/slow-ai-answers/index.md",
     "/book",
     "/book/cover.webp",
     "/book/edition.json",
@@ -377,6 +384,9 @@
     "/og/benchmarks/queen-vs-kafka.png",
     "/og/benchmarks/soak.png",
     "/og/benchmarks/transactions.png",
+    "/og/blog.png",
+    "/og/blog/rate-limiting-without-redis.png",
+    "/og/blog/slow-ai-answers.png",
     "/og/book.png",
     "/og/integrations.png",
     "/og/integrations/kafka-frameworks.png",
@@ -4837,8 +4847,9 @@
   "redirectPages": [],
   "redirectRules": "cloudflare",
   "mounts": {
-    "docs": ""
+    "docs": "",
+    "blog": "/blog"
   },
   "opaqueNamespaces": [],
-  "builtAt": "2026-12-10T11:15:01.560Z"
+  "builtAt": "2026-12-15T04:48:33.156Z"
 }

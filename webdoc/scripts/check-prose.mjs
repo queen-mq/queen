@@ -26,6 +26,7 @@ import { WEBDOC } from "./lib/source.mjs";
  */
 const TARGETS = [
   { dir: join(WEBDOC, "src", "content", "docs"), exts: [".mdx", ".md"] },
+  { dir: join(WEBDOC, "src", "content", "blog"), exts: [".mdx", ".md"] },
   { dir: join(WEBDOC, "public", "openapi"), exts: [".json"] },
   // Figure specs: their alt, caption and labels are printed on the page and
   // carried into the markdown twin.
@@ -46,6 +47,12 @@ const FILES = [
   join(WEBDOC, "src", "lib", "readme.ts"),
   join(WEBDOC, "src", "components", "tour", "TourFrame.astro"),
   join(WEBDOC, "src", "components", "tour", "LangChip.astro"),
+  // The blog's frame: its list page, its rows and the author line under a post.
+  join(WEBDOC, "src", "pages", "blog", "index.astro"),
+  join(WEBDOC, "src", "lib", "blog.ts"),
+  join(WEBDOC, "src", "lib", "blog-authors.ts"),
+  join(WEBDOC, "src", "components", "blog", "PostList.astro"),
+  join(WEBDOC, "src", "components", "blog", "AuthorLine.astro"),
 ];
 
 const BANNED = [

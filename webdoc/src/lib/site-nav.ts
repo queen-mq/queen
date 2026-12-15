@@ -8,8 +8,8 @@
  * no sidebar drawer either, a phone reader had no way into the docs but the
  * hero buttons. A docs page has the sidebar, so its header carries none.
  *
- * Five doors: where to start, what to build, how it compares, the book, and
- * the measurements. Everything else is one click away in the sidebar.
+ * Six doors: where to start, what to build, how it compares, the book, the
+ * measurements, and the blog. Everything else is one click away in the sidebar.
  */
 
 export interface SiteLink {
@@ -24,6 +24,7 @@ export const SITE_NAV: readonly SiteLink[] = [
   { label: "Compare", href: "/introduction/compare/" },
   { label: "Book", href: "/book/" },
   { label: "Benchmarks", href: "/benchmarks/" },
+  { label: "Blog", href: "/blog/" },
 ];
 
 /** Pages that are not part of the docs: they have no sidebar to navigate with. */
