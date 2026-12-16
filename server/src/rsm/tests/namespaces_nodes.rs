@@ -9,6 +9,9 @@
 //! group; a push, a pop, an ack, a renew, a KV call and the catalog itself
 //! all work from every node, whichever group they need and whether or not
 //! the node runs it; and the data of each group lives only on its members.
+//! All of it twice: with each group on its own Raft port (port + g), and with
+//! every group on its node's one Raft port (`QUEEN_RAFT_GROUP_PORTS=0`,
+//! `replicator::raft::shared_port`), where nothing listens on port + g.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -122,8 +125,11 @@ struct Node {
 }
 
 /// Node `id`: the groups it is a member of, opened; the others, remote.
-fn open_node(dir: &Path, ports: &[u16], id: u64) -> Node {
-    let base = cluster_config(ports, id);
+/// `own_ports`: `QUEEN_RAFT_GROUP_PORTS` (off: every group on the node's one
+/// Raft port).
+fn open_node(dir: &Path, ports: &[u16], id: u64, own_ports: bool) -> Node {
+    let mut base = cluster_config(ports, id);
+    base.group_ports = own_ports;
     let pins = Arc::new(HashMap::new());
     let mut groups: Vec<Arc<dyn Rsm>> = Vec::new();
     let mut local = Vec::new();
@@ -261,6 +267,31 @@ async fn close(nodes: Vec<Node>) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn every_node_serves_every_group_and_each_groups_data_lives_on_its_members() {
+    every_node_serves_every_group(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn the_same_with_one_raft_port_per_node() {
+    every_node_serves_every_group(false).await;
+}
+
+/// What a node's base Raft port says it serves.
+async fn served_on(port: u16) -> Value {
+    let client = crate::rsm::replicator::raft::rpc_client::http_client();
+    let answer = crate::rsm::replicator::raft::rpc_client::post(
+        &client,
+        &format!("http://127.0.0.1:{port}/raft/v1/groups"),
+        Some(TOKEN),
+        "application/json",
+        axum::body::Body::empty(),
+        Duration::from_secs(2),
+    )
+    .await
+    .expect("the base port answers");
+    serde_json::from_slice(&answer).expect("json")
+}
+
+async fn every_node_serves_every_group(own_ports: bool) {
     let _one = ONE_AT_A_TIME.lock().await;
     let ports = free_port_runs(4, 2);
     let dirs: Vec<PathBuf> = (0..4).map(|_| scratch("node")).collect();
@@ -268,16 +299,42 @@ async fn every_node_serves_every_group_and_each_groups_data_lives_on_its_members
     for (i, dir) in dirs.iter().enumerate() {
         let (dir, ports) = (dir.clone(), ports.clone());
         let rt = tokio::runtime::Handle::current();
-        opening.push(tokio::task::spawn_blocking(move || {
+        let (opened, open) = tokio::sync::oneshot::channel();
+        // A thread of its own, not the runtime's blocking pool, which the
+        // runtime waits for when the test ends: a fresh node waits for every
+        // peer to answer before it starts a cluster, and one that reaches
+        // none waits without end. The test fails instead.
+        std::thread::spawn(move || {
             let _guard = rt.enter();
-            open_node(&dir, &ports, i as u64 + 1)
-        }));
+            let _ = opened.send(open_node(&dir, &ports, i as u64 + 1, own_ports));
+        });
+        opening.push(open);
     }
     let mut nodes = Vec::new();
     for o in opening {
-        nodes.push(o.await.expect("open"));
+        let opened = tokio::time::timeout(Duration::from_secs(60), o)
+            .await
+            .expect("every node opens within 60 s (its peers answer it)");
+        nodes.push(opened.expect("open"));
     }
     ready(&nodes).await;
+    // Every node's base port serves its groups; with one port per node,
+    // nothing listens on port + 1, and group 1 got its leader over the base
+    // ports alone.
+    for (i, groups) in [json!([0]), json!([0, 1]), json!([0, 1]), json!([1])]
+        .into_iter()
+        .enumerate()
+    {
+        let said = served_on(ports[i]).await;
+        assert_eq!(
+            said,
+            json!({"groups": groups, "ownPorts": own_ports}),
+            "node {}",
+            i + 1
+        );
+        let own = std::net::TcpStream::connect(("127.0.0.1", ports[i] + 1)).is_ok();
+        assert_eq!(own, own_ports && i > 0, "node {}: port + 1", i + 1);
+    }
     let (n1, n4) = (&nodes[0].router, &nodes[3].router);
 
     // Placed from node 1, which does not run group 1.

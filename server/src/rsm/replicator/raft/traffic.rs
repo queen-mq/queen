@@ -93,6 +93,8 @@ pub(crate) fn channel_of(path_or_url: &str) -> Channel {
         None => path_or_url,
     };
     let path = path.split('?').next().unwrap_or_default();
+    // A group's call on its node's base port: what it calls there.
+    let path = super::shared_port::split_path(path).map_or(path, |(_, rest)| rest);
     if path == super::stream::STREAM_PATH || path == "/raft/v1/append" {
         Channel::Replication
     } else if path == super::forward::ROUTE

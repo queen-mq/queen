@@ -40,9 +40,13 @@ impl<S: Store + 'static> RaftReplicator<S> {
             .iter()
             .filter(|m| m.node_id != view.node_id && !m.raft_addr.trim().is_empty())
             .map(|m| {
-                let url = format!("http://{}/raft/v1/state", m.raft_addr.trim());
+                let addr = m.raft_addr.trim().to_string();
+                let group = self.shared.group;
                 let (client, token) = (client.clone(), token.clone());
                 async move {
+                    let url =
+                        super::shared_port::url(&addr, group, "/raft/v1/state", token.as_deref())
+                            .await;
                     let b = network::post(
                         &client,
                         &url,

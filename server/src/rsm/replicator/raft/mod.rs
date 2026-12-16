@@ -79,8 +79,11 @@ mod network;
 /// the group router's remote groups (`facade/groups/remote.rs`).
 pub(crate) mod rpc_client {
     pub(crate) use super::network::{http_client, post, Fail, HttpClient};
+    pub(crate) use super::shared_port::{refresh, url};
 }
 mod repair;
+/// One Raft port for every raft group of a node (PLAN_NAMESPACES.md decision 4).
+pub(crate) mod shared_port;
 pub mod snapshot;
 pub(crate) mod state_machine;
 mod stream;
@@ -132,6 +135,9 @@ type WriteResponder = openraft::alias::WriteResponderOf<TypeConfig>;
 /// notifier.
 pub(crate) struct Shared {
     node_id: NodeId,
+    /// Which raft group of its node this is ([`ClusterConfig::group`]): where
+    /// its peers serve it ([`shared_port`]).
+    group: usize,
     applied_index: AtomicU64,
     applied_term: AtomicU64,
     durable_index: AtomicU64,
@@ -419,15 +425,18 @@ async fn one_read_index(
     };
     let b = network::post(
         client,
-        &format!("http://{addr}/raft/v1/read_index"),
+        &shared_port::url(&addr, shared.group, "/raft/v1/read_index", token).await,
         token,
         "application/json",
         axum::body::Body::from(bytes::Bytes::new()),
         ttl,
     )
     .await
-    .map_err(|e| match e {
-        network::Fail::Unreachable(m) | network::Fail::Network(m) => RemoteError::Transport(m),
+    .map_err(|e| {
+        shared_port::refresh(&addr, shared.group, token);
+        match e {
+            network::Fail::Unreachable(m) | network::Fail::Network(m) => RemoteError::Transport(m),
+        }
     })?;
     #[derive(serde::Deserialize)]
     struct Read {
@@ -1457,8 +1466,12 @@ pub struct RaftReplicator<S: Store + 'static> {
     reader: segments::Reader,
     qlog_reader: QLogReader,
     qlog_codec: bool,
-    /// Stops the Raft RPC server (a cluster node).
+    /// Stops the group's own Raft RPC server (a group ≥ 1 with its own port).
     server_stop: Option<oneshot::Sender<()>>,
+    /// The group's hold on its node's base Raft port ([`shared_port`]): let
+    /// go when the group stops.
+    #[cfg(feature = "server")]
+    port_hold: Option<shared_port::serve::Hold>,
     /// A cluster node's client for its own calls to the leader (prepared
     /// commands, read index), and the cluster token.
     rpc: Option<(network::HttpClient, Option<Arc<str>>)>,
@@ -1574,13 +1587,35 @@ impl<S: Store + 'static> RaftReplicator<S> {
             )));
         }
 
-        // The Raft RPC port first: a taken port fails the open, not a task.
-        // It listens only once openraft exists ([`network::listen`]): until
+        // The Raft RPC ports first: a taken port fails the open, not a task.
+        // They listen only once openraft exists ([`network::listen`]): until
         // then a peer that connects is refused at once instead of waiting.
+        // Every group of the node is served on the node's base port (group
+        // 0's, [`shared_port`]); a group ≥ 1 also on its own port, base + g,
+        // unless `QUEEN_RAFT_GROUP_PORTS=0`.
         #[cfg(feature = "server")]
-        let listener = match &cluster {
-            Some(c) => Some(network::bind(&c.listen)?),
-            None => None,
+        let (listener, mut port_hold) = match &cluster {
+            Some(c) => {
+                let base = shared_port::base_of(&c.listen, c.group).ok_or_else(|| {
+                    io::Error::other(format!(
+                        "raft group {}: its listen address {} is not the base port plus {}",
+                        c.group, c.listen, c.group
+                    ))
+                })?;
+                let hold = shared_port::serve::hold(
+                    &base,
+                    c.group,
+                    c.token.as_deref().map(Arc::from),
+                    c.group_ports,
+                )?;
+                let own = if c.group != 0 && c.group_ports {
+                    Some(network::bind(&c.listen)?)
+                } else {
+                    None
+                };
+                (own, Some(hold))
+            }
+            None => (None, None),
         };
         #[cfg(not(feature = "server"))]
         if cluster.is_some() {
@@ -1651,6 +1686,7 @@ impl<S: Store + 'static> RaftReplicator<S> {
         .max(Duration::from_secs(1));
         let shared = Arc::new(Shared {
             node_id: cfg.node_id,
+            group: cluster.as_ref().map_or(0, |c| c.group),
             applied_index: AtomicU64::new(applied),
             applied_term: AtomicU64::new(term),
             durable_index: AtomicU64::new(durable),
@@ -1699,6 +1735,7 @@ impl<S: Store + 'static> RaftReplicator<S> {
                     .as_ref()
                     .and_then(|c| c.token.as_deref())
                     .map(Arc::from),
+                group: cluster.as_ref().map_or(0, |c| c.group),
             });
         }
 
@@ -1898,6 +1935,7 @@ impl<S: Store + 'static> RaftReplicator<S> {
                 snap.clone(),
                 shared.members.clone(),
                 log.clone(),
+                c.group,
             )),
             _ => Net::None(NoNetwork),
         };
@@ -1924,14 +1962,17 @@ impl<S: Store + 'static> RaftReplicator<S> {
         #[allow(unused_mut)]
         let mut server_stop = None;
         #[cfg(feature = "server")]
-        let rpc_serve = match (listener, &cluster) {
-            (Some(listener), Some(c)) => {
-                let (stop_tx, stop_rx) = oneshot::channel::<()>();
-                server_stop = Some(stop_tx);
+        let rpc_serve = match &cluster {
+            Some(c) => {
+                // The group's own port, if it has one: stopped with the group.
+                let listener = listener.map(|l| {
+                    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+                    server_stop = Some(stop_tx);
+                    (l, stop_rx)
+                });
                 Some((
                     listener,
                     c.token.clone().map(Arc::<str>::from),
-                    stop_rx,
                     Arc::new(RecvCtx {
                         data_dir: data_dir.clone(),
                         restart: restart.clone(),
@@ -1968,6 +2009,8 @@ impl<S: Store + 'static> RaftReplicator<S> {
             }
             _ => None,
         };
+        #[cfg(feature = "server")]
+        let port_hold_ref = port_hold.as_mut();
         let built: io::Result<RaftHandle<S>> = std::thread::scope(|s| {
             s.spawn(move || {
                 handle.block_on(async move {
@@ -1984,7 +2027,6 @@ impl<S: Store + 'static> RaftReplicator<S> {
                     if let Some((
                         listener,
                         token,
-                        stop_rx,
                         snap,
                         remote,
                         local,
@@ -1994,12 +2036,8 @@ impl<S: Store + 'static> RaftReplicator<S> {
                         link_rpc,
                     )) = rpc_serve
                     {
-                        // Listened on here, not in the serving task: a port
-                        // that turns out to be taken fails the open, where a
-                        // task that could not listen left a node up that no
-                        // peer could reach.
-                        let listener = network::listen(listener)?;
-                        let state = network::RpcState {
+                        let has_token = token.is_some();
+                        let router = network::router(network::RpcState {
                             raft: raft.clone(),
                             token,
                             snap,
@@ -2009,10 +2047,25 @@ impl<S: Store + 'static> RaftReplicator<S> {
                             members: view,
                             admin,
                             link: link_rpc,
-                        };
-                        tokio::spawn(network::serve(listener, state, async move {
-                            let _ = stop_rx.await;
-                        }));
+                        });
+                        // Listened on here, not in the serving task: a port
+                        // that turns out to be taken fails the open, where a
+                        // task that could not listen left a node up that no
+                        // peer could reach.
+                        if let Some((listener, stop_rx)) = listener {
+                            let listener = network::listen(listener)?;
+                            tokio::spawn(network::serve_router(
+                                listener,
+                                router.clone(),
+                                has_token,
+                                async move {
+                                    let _ = stop_rx.await;
+                                },
+                            ));
+                        }
+                        if let Some(hold) = port_hold_ref {
+                            hold.serve(router)?;
+                        }
                     }
                     if fresh {
                         // A node that joins an existing cluster must NOT
@@ -2232,6 +2285,8 @@ impl<S: Store + 'static> RaftReplicator<S> {
             qlog_reader: opened.reader,
             qlog_codec: true,
             server_stop,
+            #[cfg(feature = "server")]
+            port_hold,
             rpc,
         })
     }
@@ -2325,7 +2380,7 @@ impl<S: Store + 'static> RaftReplicator<S> {
         let Some((client, token)) = self.rpc.as_ref() else {
             return Err("not a cluster node".to_string());
         };
-        let url = format!("http://{raft_addr}{path}");
+        let url = shared_port::url(raft_addr, self.shared.group, path, token.as_deref()).await;
         network::post(
             client,
             &url,
@@ -2335,8 +2390,11 @@ impl<S: Store + 'static> RaftReplicator<S> {
             ttl,
         )
         .await
-        .map_err(|e| match e {
-            network::Fail::Unreachable(m) | network::Fail::Network(m) => m,
+        .map_err(|e| {
+            shared_port::refresh(raft_addr, self.shared.group, token.as_deref());
+            match e {
+                network::Fail::Unreachable(m) | network::Fail::Network(m) => m,
+            }
         })
     }
 
@@ -2371,7 +2429,7 @@ impl<S: Store + 'static> RaftReplicator<S> {
         let Some(addr) = self.leader_raft() else {
             return Err(RemoteError::NoLeader);
         };
-        let url = format!("http://{addr}{path}");
+        let url = shared_port::url(&addr, self.shared.group, path, token.as_deref()).await;
         // Every call holds one HTTP/1 connection to the leader while in flight,
         // so the calls in flight are the connections open. A push is forwarded
         // as one call per partition, all at once: 32 pushes of 1,000 new
@@ -2396,10 +2454,13 @@ impl<S: Store + 'static> RaftReplicator<S> {
             ttl,
         )
         .await
-        .map_err(|e| match e {
-            network::Fail::Unreachable(m) => RemoteError::Transport(m),
-            // Connected: the request may have reached the leader.
-            network::Fail::Network(m) => RemoteError::Lost(m),
+        .map_err(|e| {
+            shared_port::refresh(&addr, self.shared.group, token.as_deref());
+            match e {
+                network::Fail::Unreachable(m) => RemoteError::Transport(m),
+                // Connected: the request may have reached the leader.
+                network::Fail::Network(m) => RemoteError::Lost(m),
+            }
         })
     }
 
@@ -2422,10 +2483,10 @@ impl<S: Store + 'static> RaftReplicator<S> {
             let Some(addr) = self.shared.leader_raft.read().expect("leader_raft").clone() else {
                 return Err(RemoteError::NoLeader);
             };
-            let fwd =
-                self.shared.edge.fwd.get_or_init(|| {
-                    forward::Forwarder::new(self.shared.node_id, token.clone(), cfg)
-                });
+            let fwd = self.shared.edge.fwd.get_or_init(|| {
+                forward::Forwarder::new(self.shared.node_id, token.clone(), cfg)
+                    .for_group(self.shared.group)
+            });
             if !fwd.is_legacy(&addr) {
                 match fwd.call(&addr, body.clone(), ttl, drain).await {
                     Ok(answer) => return Ok(answer),
@@ -2927,6 +2988,10 @@ impl<S: Store + 'static> RaftReplicator<S> {
 
     fn stop(&mut self) -> io::Result<ApplyStats> {
         self.submit_tx.take();
+        // The base port first: no request of a peer is handed to this
+        // group's runtime once it goes.
+        #[cfg(feature = "server")]
+        self.port_hold.take();
         if let Some(stop) = self.server_stop.take() {
             let _ = stop.send(());
         }
@@ -3137,7 +3202,7 @@ async fn tell_peers_this_node_is_empty(c: ClusterConfig) {
             }
             let _ = network::post(
                 &client,
-                &format!("http://{}/raft/v1/state", node.raft),
+                &shared_port::url(&node.raft, c.group, "/raft/v1/state", c.token.as_deref()).await,
                 c.token.as_deref(),
                 "application/json",
                 axum::body::Body::from(body.clone()),
@@ -3165,7 +3230,8 @@ async fn peer_with_state(c: &ClusterConfig) -> Option<NodeId> {
             if *id == c.node_id || node.raft.is_empty() {
                 continue;
             }
-            let url = format!("http://{}/raft/v1/state", node.raft);
+            let url =
+                shared_port::url(&node.raft, c.group, "/raft/v1/state", c.token.as_deref()).await;
             let answer = match network::post(
                 &client,
                 &url,

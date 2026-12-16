@@ -923,7 +923,8 @@ async fn run(g: &dyn Rsm, ctx: ReqCtx, call: Call) -> Answer {
 // ---------------------------------------------------------------------------
 
 /// A raft group this node does not run: every call is sent to a member of
-/// it, on the member's Raft port for the group.
+/// it, on the member's Raft port for the group (its base port, under
+/// `/g/<group>`, when it runs its groups there: `replicator::raft::shared_port`).
 pub struct RemoteGroup {
     group: usize,
     /// The members' Raft addresses for this group (`host:port + group`).
@@ -963,7 +964,13 @@ impl RemoteGroup {
             if ctx.deadline.expired() {
                 return Err(RsmError::Timeout);
             }
-            let url = format!("http://{}{CALL_ROUTE}", self.members[i]);
+            let url = rpc_client::url(
+                &self.members[i],
+                self.group,
+                CALL_ROUTE,
+                self.token.as_deref(),
+            )
+            .await;
             let ttl = ctx.deadline.remaining() + SLACK;
             match rpc_client::post(
                 &self.client,
@@ -980,10 +987,14 @@ impl RemoteGroup {
                     return decode::<Answer>(&answer).map_err(RsmError::Internal);
                 }
                 // Not reached: nothing ran there.
-                Err(Fail::Unreachable(m)) => last = m,
+                Err(Fail::Unreachable(m)) => {
+                    rpc_client::refresh(&self.members[i], self.group, self.token.as_deref());
+                    last = m
+                }
                 // Reached, and no answer: a repeat is the same command to
                 // the leader (its request id), except what runs once.
                 Err(Fail::Network(m)) => {
+                    rpc_client::refresh(&self.members[i], self.group, self.token.as_deref());
                     if runs_once {
                         return Err(RsmError::InDoubt);
                     }

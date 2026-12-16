@@ -173,32 +173,47 @@ pub async fn http_snapshot(
     connector.set_connect_timeout(Some(Duration::from_secs(5)));
     let client = hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
         .build::<_, Body>(connector);
-    let url = format!("http://{addr}{SNAPSHOT_PATH}");
     let body = serde_json::to_vec(&SeedRequest {
         reader: reader.to_string(),
     })
     .map_err(|e| e.to_string())?;
-    let mut req = axum::http::Request::builder()
-        .method(Method::POST)
-        .uri(&url)
-        .header(header::CONTENT_TYPE, "application/json");
-    if let Some(t) = token {
-        req = req.header(TOKEN_HEADER, t);
-    }
-    if !placement.is_single() {
-        req = req.header(PLACEMENT_HEADER, placement.header());
-    }
+    use crate::rsm::replicator::raft::shared_port;
     use crate::rsm::replicator::raft::traffic::{add, Channel, Dir};
     let sent = body.len();
-    let req = req
-        .body(Body::from(body))
-        .map_err(|e| format!("{url}: {e}"))?;
-    // The source builds the snapshot (a copy of its store) before the first
-    // byte of the answer.
-    let resp = match tokio::time::timeout(Duration::from_secs(600), client.request(req)).await {
-        Err(_) => return Err(format!("{url}: no answer within 10 minutes")),
-        Ok(Err(e)) => return Err(format!("{url}: {e}")),
-        Ok(Ok(r)) => r,
+    // The group's own port on the source, or the source's base port when it
+    // runs its groups there (`link_urls`).
+    let urls = shared_port::link_urls(addr, placement.group, SNAPSHOT_PATH);
+    let mut reached = None;
+    for (k, (url, on_base)) in urls.iter().enumerate() {
+        let mut req = axum::http::Request::builder()
+            .method(Method::POST)
+            .uri(url)
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(t) = token {
+            req = req.header(TOKEN_HEADER, t);
+        }
+        if !placement.is_single() {
+            req = req.header(PLACEMENT_HEADER, placement.header());
+        }
+        let req = req
+            .body(Body::from(body.clone()))
+            .map_err(|e| format!("{url}: {e}"))?;
+        // The source builds the snapshot (a copy of its store) before the
+        // first byte of the answer.
+        match tokio::time::timeout(Duration::from_secs(600), client.request(req)).await {
+            Err(_) => return Err(format!("{url}: no answer within 10 minutes")),
+            // Nothing listens there: the other place.
+            Ok(Err(e)) if e.is_connect() && k + 1 < urls.len() => continue,
+            Ok(Err(e)) => return Err(format!("{url}: {e}")),
+            Ok(Ok(r)) => {
+                shared_port::link_reached(addr, *on_base);
+                reached = Some((url.clone(), r));
+                break;
+            }
+        }
+    }
+    let Some((url, resp)) = reached else {
+        return Err(format!("{addr}: the source was not reached"));
     };
     add(Channel::Link, Dir::Sent, sent);
     match resp.status() {

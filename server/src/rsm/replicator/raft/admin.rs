@@ -121,6 +121,8 @@ pub(crate) struct KindsCheck {
     /// A read of this node's store.
     pub(crate) cluster_version: Box<dyn Fn() -> Result<u32, String> + Send + Sync>,
     pub(crate) token: Option<std::sync::Arc<str>>,
+    /// The raft group: where a new node serves it ([`super::shared_port`]).
+    pub(crate) group: usize,
 }
 
 impl AdminCtx {
@@ -836,7 +838,7 @@ async fn check_kinds(
             .min(Duration::from_secs(2));
         let said = match super::network::post(
             &super::network::http_client(),
-            &format!("http://{}/raft/v1/state", raft.trim()),
+            &super::shared_port::url(raft, k.group, "/raft/v1/state", k.token.as_deref()).await,
             k.token.as_deref(),
             "application/json",
             axum::body::Body::empty(),

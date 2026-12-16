@@ -46,6 +46,7 @@ use crate::rsm::batcher::{
     OUT_OF_SEQUENCE_CODE,
 };
 use crate::rsm::entry::Entry;
+use crate::rsm::replicator::raft::shared_port;
 use crate::rsm::replicator::Role;
 use crate::rsm::store::Store;
 
@@ -284,32 +285,46 @@ pub fn http_fetch(token: Option<String>, placement: Placement) -> Fetch {
         let token = token.clone();
         let placement = placement.clone();
         Box::pin(async move {
-            let url = format!("http://{addr}{READ_PATH}");
             // The source holds the read up to `wait_ms`; the answer may then
             // be megabytes.
             let ttl = Duration::from_millis(req.wait_ms) + Duration::from_secs(20);
             let body = serde_json::to_vec(&req).map_err(|e| e.to_string())?;
-            let mut http = axum::http::Request::builder()
-                .method(Method::POST)
-                .uri(&url)
-                .header(header::CONTENT_TYPE, "application/json");
-            if let Some(t) = &token {
-                http = http.header(TOKEN_HEADER, &**t);
-            }
-            // One group's call is what every release before the header
-            // sent: it stays as it was.
-            if !placement.is_single() {
-                http = http.header(PLACEMENT_HEADER, placement.header());
-            }
             use crate::rsm::replicator::raft::traffic::{add, Channel, Dir};
             let sent = body.len();
-            let http = http
-                .body(Body::from(body))
-                .map_err(|e| format!("{url}: {e}"))?;
-            let resp = match tokio::time::timeout(ttl, client.request(http)).await {
-                Err(_) => return Err(format!("{url}: no answer within {ttl:?}")),
-                Ok(Err(e)) => return Err(format!("{url}: {}", chain(&e))),
-                Ok(Ok(r)) => r,
+            // The group's own port on the source, or the source's base port
+            // when it runs its groups there: where it answered last first.
+            let urls = shared_port::link_urls(&addr, placement.group, READ_PATH);
+            let mut reached = None;
+            for (k, (url, on_base)) in urls.iter().enumerate() {
+                let mut http = axum::http::Request::builder()
+                    .method(Method::POST)
+                    .uri(url)
+                    .header(header::CONTENT_TYPE, "application/json");
+                if let Some(t) = &token {
+                    http = http.header(TOKEN_HEADER, &**t);
+                }
+                // One group's call is what every release before the header
+                // sent: it stays as it was.
+                if !placement.is_single() {
+                    http = http.header(PLACEMENT_HEADER, placement.header());
+                }
+                let http = http
+                    .body(Body::from(body.clone()))
+                    .map_err(|e| format!("{url}: {e}"))?;
+                match tokio::time::timeout(ttl, client.request(http)).await {
+                    Err(_) => return Err(format!("{url}: no answer within {ttl:?}")),
+                    // Nothing listens there: the other place.
+                    Ok(Err(e)) if e.is_connect() && k + 1 < urls.len() => continue,
+                    Ok(Err(e)) => return Err(format!("{url}: {}", chain(&e))),
+                    Ok(Ok(r)) => {
+                        shared_port::link_reached(&addr, *on_base);
+                        reached = Some((url.clone(), r));
+                        break;
+                    }
+                }
+            }
+            let Some((url, resp)) = reached else {
+                return Err(format!("{addr}: the source was not reached"));
             };
             add(Channel::Link, Dir::Sent, sent);
             let status = resp.status();

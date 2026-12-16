@@ -191,6 +191,10 @@ pub(crate) struct HttpNetwork {
     members: Arc<super::members::MembersState>,
     /// This node's raft log: where it is purged ([`end_stale_session`]).
     log: LogStore,
+    /// Which raft group of its nodes this network carries: a peer that runs
+    /// without its groups' own ports is called on its base port, under
+    /// `/g/<group>` ([`super::shared_port`]).
+    group: usize,
 }
 
 impl HttpNetwork {
@@ -199,6 +203,7 @@ impl HttpNetwork {
         snap: Arc<super::snapshot::SendCtx>,
         members: Arc<super::members::MembersState>,
         log: LogStore,
+        group: usize,
     ) -> HttpNetwork {
         HttpNetwork {
             client: http_client(),
@@ -206,6 +211,7 @@ impl HttpNetwork {
             snap,
             members,
             log,
+            group,
         }
     }
 }
@@ -217,7 +223,9 @@ impl RaftNetworkFactory<TypeConfig> for HttpNetwork {
         HttpPeer {
             target,
             node: node.clone(),
-            base: format!("http://{}", node.raft),
+            group: self.group,
+            base0: format!("http://{}", node.raft.trim()).into(),
+            base: std::sync::Mutex::new(None),
             client: self.client.clone(),
             token: self.token.clone(),
             snap: self.snap.clone(),
@@ -245,7 +253,13 @@ impl RaftNetworkFactory<TypeConfig> for HttpNetwork {
 pub(crate) struct HttpPeer {
     target: NodeId,
     node: Node,
-    base: String,
+    /// The raft group this peer is called for.
+    group: usize,
+    /// The peer's address as a URL prefix: group 0's every time.
+    base0: Arc<str>,
+    /// The URL prefix of a group ≥ 1 on the peer, and the shared-port
+    /// generation it was found at ([`HttpPeer::base`]).
+    base: std::sync::Mutex<Option<(u64, Arc<str>)>>,
     client: HttpClient,
     token: Option<Arc<str>>,
     snap: Arc<super::snapshot::SendCtx>,
@@ -483,6 +497,35 @@ fn decode<T: DeserializeOwned>(bytes: &[u8], what: &str) -> Result<T, Fail> {
 }
 
 impl HttpPeer {
+    /// The peer's URL prefix for its group: for a group ≥ 1, its base port
+    /// under `/g/<g>` when the peer runs without its groups' own ports, else
+    /// the group's own port ([`super::shared_port`]). Found again only when
+    /// what a base port said changed.
+    async fn base(&self) -> Arc<str> {
+        if self.group == 0 {
+            return self.base0.clone();
+        }
+        let now = super::shared_port::generation();
+        if let Some((at, b)) = &*self.base.lock().unwrap_or_else(|p| p.into_inner()) {
+            if *at == now {
+                return b.clone();
+            }
+        }
+        let b: Arc<str> =
+            super::shared_port::prefix(&self.node.raft, self.group, self.token.as_deref())
+                .await
+                .into();
+        *self.base.lock().unwrap_or_else(|p| p.into_inner()) = Some((now, b.clone()));
+        b
+    }
+
+    /// A call to the peer failed: its base port is asked again what it
+    /// serves (a node restarted with its own ports turned off, or with an
+    /// older release, is called where it listens now).
+    fn failed(&self) {
+        super::shared_port::refresh(&self.node.raft, self.group, self.token.as_deref());
+    }
+
     async fn call<T: DeserializeOwned>(
         &self,
         path: &str,
@@ -491,7 +534,7 @@ impl HttpPeer {
         ttl: Duration,
         members: Option<axum::http::HeaderValue>,
     ) -> Result<Result<T, RaftError<TypeConfig>>, RPCError<TypeConfig>> {
-        let url = format!("{}{}", self.base, path);
+        let url = format!("{}{}", self.base().await, path);
         let bytes = post_with(
             &self.client,
             &url,
@@ -502,7 +545,10 @@ impl HttpPeer {
             members,
         )
         .await
-        .map_err(Fail::rpc)?;
+        .map_err(|f| {
+            self.failed();
+            f.rpc()
+        })?;
         decode(&bytes, path).map_err(Fail::rpc)
     }
 
@@ -590,11 +636,14 @@ impl RaftNetworkV2<TypeConfig> for HttpPeer {
             } else {
                 self.log.stream_gate().pass(self.target).await;
             }
-            let open = self
-                .stream
-                .conn(&self.client, &self.base, &self.token)
-                .await?
-                .map(|c| c.kinds);
+            let base = self.base().await;
+            let open = match self.stream.conn(&self.client, &base, &self.token).await {
+                Ok(c) => c.map(|c| c.kinds),
+                Err(e) => {
+                    self.failed();
+                    return Err(e);
+                }
+            };
             let Some(kinds) = open else {
                 return stream_append_sequential(self, input, option).await;
             };
@@ -646,7 +695,7 @@ impl RaftNetworkV2<TypeConfig> for HttpPeer {
         // view: the liveness evidence and the view of it travel together
         // (super::members).
         let t_rpc = std::time::Instant::now();
-        let url = format!("{}/raft/v1/append", self.base);
+        let url = format!("{}/raft/v1/append", self.base().await);
         let answered = post_answer(
             &self.client,
             &url,
@@ -657,7 +706,10 @@ impl RaftNetworkV2<TypeConfig> for HttpPeer {
             self.members.header(),
         )
         .await
-        .map_err(Fail::rpc)?;
+        .map_err(|f| {
+            self.failed();
+            f.rpc()
+        })?;
         self.reads_zstd = answered.reads_zstd;
         // What the follower says it reads, on every answer (D20).
         self.members.note_kinds(self.target, answered.kinds);
@@ -709,7 +761,7 @@ impl RaftNetworkV2<TypeConfig> for HttpPeer {
         cancel: impl Future<Output = ReplicationClosed> + OptionalSend + 'static,
         _option: RPCOption,
     ) -> Result<SnapshotResponse<TypeConfig>, StreamingError<TypeConfig>> {
-        let url = format!("{}/raft/v1/snapshot", self.base);
+        let url = format!("{}/raft/v1/snapshot", self.base().await);
         let target = self.target;
         let node = self.node.clone();
         tokio::select! {
@@ -727,7 +779,10 @@ impl RaftNetworkV2<TypeConfig> for HttpPeer {
                 Ok(Err(remote)) => Err(StreamingError::Network(NetworkError::new(&io::Error::other(
                     format!("node {target} ({node}) refused the snapshot: {remote}"),
                 )))),
-                Err(fail) => Err(fail.streaming()),
+                Err(fail) => {
+                    self.failed();
+                    Err(fail.streaming())
+                }
             },
         }
     }
@@ -738,7 +793,7 @@ impl RaftNetworkV2<TypeConfig> for HttpPeer {
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "server")]
-pub(crate) use server::{bind, listen, serve, LinkRpc, RpcState};
+pub(crate) use server::{bind, listen, router, serve_router, LinkRpc, RpcState};
 
 #[cfg(feature = "server")]
 mod server {
@@ -1385,29 +1440,13 @@ mod server {
         })
     }
 
-    /// Serve the Raft RPCs on `listener` until `shutdown` resolves. Runs on
-    /// openraft's runtime.
-    pub(crate) async fn serve<S: Store + 'static>(
-        listener: tokio::net::TcpListener,
-        state: RpcState<S>,
-        shutdown: impl std::future::Future<Output = ()> + Send + 'static,
-    ) {
-        if state.token.is_none() {
-            if let Ok(a) = listener.local_addr() {
-                if !a.ip().is_loopback() {
-                    tracing::warn!(
-                        target: "rsm",
-                        addr = %a,
-                        "the raft RPC listener is reachable beyond loopback without \
-                         QUEEN_RAFT_TOKEN: anyone who can reach it can vote, append and \
-                         install snapshots"
-                    );
-                }
-            }
-        }
+    /// A group's Raft RPC routes. Served on the group's own port
+    /// ([`serve_router`]) and on its node's base port
+    /// ([`super::super::shared_port`]).
+    pub(crate) fn router<S: Store + 'static>(state: RpcState<S>) -> axum::Router {
         let state = Arc::new(state);
         use axum::extract::DefaultBodyLimit;
-        let router = axum::Router::new()
+        axum::Router::new()
             .route("/raft/v1/append", post(append::<S>))
             .route("/raft/v1/submit", post(submit::<S>))
             .route("/raft/v1/call", post(call::<S>))
@@ -1456,7 +1495,30 @@ mod server {
             )
             // Outermost: every route's bytes, the guard's refusals included.
             .layer(axum::middleware::from_fn(count_traffic))
-            .with_state(state);
+            .with_state(state)
+    }
+
+    /// Serve `router` (a group's, [`router`]) on `listener` until `shutdown`
+    /// resolves. Runs on openraft's runtime.
+    pub(crate) async fn serve_router(
+        listener: tokio::net::TcpListener,
+        router: axum::Router,
+        token: bool,
+        shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
+        if !token {
+            if let Ok(a) = listener.local_addr() {
+                if !a.ip().is_loopback() {
+                    tracing::warn!(
+                        target: "rsm",
+                        addr = %a,
+                        "the raft RPC listener is reachable beyond loopback without \
+                         QUEEN_RAFT_TOKEN: anyone who can reach it can vote, append and \
+                         install snapshots"
+                    );
+                }
+            }
+        }
         // No Nagle: the append stream's answers are small frames written one
         // at a time, and a unary answer is one small body; either would wait
         // for the peer's delayed ACK.

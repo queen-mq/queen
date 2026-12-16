@@ -451,6 +451,9 @@ pub(crate) struct Forwarder {
     /// A leader that answered the route 404, and until when it is not asked
     /// again.
     legacy: std::sync::RwLock<Option<(Arc<str>, Instant)>>,
+    /// The raft group the commands are for: where its leader serves it
+    /// ([`super::shared_port`]).
+    group: usize,
 }
 
 struct Link {
@@ -602,7 +605,14 @@ impl Forwarder {
             cfg,
             link: std::sync::RwLock::new(None),
             legacy: std::sync::RwLock::new(None),
+            group: 0,
         }
+    }
+
+    /// This forwarder, for raft group `group`'s leader.
+    pub(crate) fn for_group(mut self, group: usize) -> Forwarder {
+        self.group = group;
+        self
     }
 
     /// Whether `addr` answered the route 404 a moment ago (use the
@@ -749,6 +759,7 @@ impl Forwarder {
         }
         match open(
             &link.addr,
+            self.group,
             self.token.as_deref(),
             self.from,
             deadline,
@@ -770,31 +781,50 @@ impl Forwarder {
     }
 }
 
-/// Open a stream to `addr`: the request head, then the answer's head and its
-/// hello frame, then the writer and reader tasks.
+/// Open a stream to `addr`, the leader's address for raft group `group`: the
+/// request head, then the answer's head and its hello frame, then the writer
+/// and reader tasks. The group is called on its own port, or on its node's
+/// base port under `/g/<group>` ([`super::shared_port`]).
 async fn open(
     addr: &str,
+    group: usize,
     token: Option<&str>,
     from: u64,
     deadline: tokio::time::Instant,
     cfg: &FwdConfig,
 ) -> Result<Conn, FwdError> {
+    let (at, under) =
+        match tokio::time::timeout_at(deadline, super::shared_port::endpoint(addr, group, token))
+            .await
+        {
+            Ok(e) => e,
+            Err(_) => {
+                return Err(FwdError::Transport(format!(
+                    "{addr}{ROUTE}: where the leader serves raft group {group} is not known \
+                     within the deadline"
+                )))
+            }
+        };
+    let route = format!("{under}{ROUTE}");
     let t = |e: String| {
         tracing::debug!(target: "rsm", leader = addr, error = %e, "raft forward stream: not opened");
-        FwdError::Transport(format!("{addr}{ROUTE}: {e}"))
+        FwdError::Transport(format!("{at}{route}: {e}"))
     };
     let connect_by = deadline.min(tokio::time::Instant::now() + CONNECT_WITHIN);
-    let sock = match tokio::time::timeout_at(connect_by, tokio::net::TcpStream::connect(addr)).await
+    let sock = match tokio::time::timeout_at(connect_by, tokio::net::TcpStream::connect(&at)).await
     {
         Ok(Ok(s)) => s,
-        Ok(Err(e)) => return Err(t(e.to_string())),
+        Ok(Err(e)) => {
+            super::shared_port::refresh(addr, group, token);
+            return Err(t(e.to_string()));
+        }
         Err(_) => return Err(t("no connection within the deadline".into())),
     };
     let _ = sock.set_nodelay(true);
     let (r, w) = sock.into_split();
     let mut w = BufWriter::with_capacity(256 * 1024, w);
     let mut head = format!(
-        "POST {ROUTE} HTTP/1.1\r\nhost: {addr}\r\ncontent-type: {CONTENT_TYPE}\r\n\
+        "POST {route} HTTP/1.1\r\nhost: {at}\r\ncontent-type: {CONTENT_TYPE}\r\n\
          transfer-encoding: chunked\r\n{FROM_HEADER}: {from}\r\n"
     );
     if let Some(tok) = token {

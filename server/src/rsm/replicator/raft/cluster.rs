@@ -67,6 +67,16 @@ pub struct ClusterConfig {
     /// ([`crate::rsm::facade::real::RaftFacade::open_group`]); a cluster of
     /// one group keeps the default.
     pub link_placement: crate::rsm::link::wire::Placement,
+    /// Which raft group of the node this configuration is: its addresses
+    /// are the node's base ones plus `group` ([`ClusterConfig::for_group`]).
+    /// Every group is also served on the base port ([`super::shared_port`]).
+    pub group: usize,
+    /// `QUEEN_RAFT_GROUP_PORTS` (default on): group `group` ≥ 1 also listens
+    /// on its own port, base + `group`, where every caller calls it, as
+    /// before. Off: the node's one Raft port serves every group, and callers
+    /// of this release call it there; turn it off once no node of a release
+    /// before the shared port is left ([`super::shared_port`]).
+    pub group_ports: bool,
 }
 
 pub const TOKEN_HEADER: &str = "x-queen-raft-token";
@@ -86,6 +96,12 @@ impl ClusterConfig {
             .ok()
             .filter(|t| !t.trim().is_empty());
         let mut cluster = ClusterConfig::parse(node_id, &peers, listen.as_deref(), token)?;
+        cluster.group_ports = std::env::var("QUEEN_RAFT_GROUP_PORTS").map_or(true, |v| {
+            !matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off" | "no"
+            )
+        });
         cluster.link_token = std::env::var("QUEEN_LINK_TOKEN")
             .ok()
             .map(|t| t.trim().to_string())
@@ -146,6 +162,8 @@ impl ClusterConfig {
             preferred_leader: None,
             link_token: None,
             link_placement: Default::default(),
+            group: 0,
+            group_ports: true,
         })
     }
 
@@ -170,6 +188,8 @@ impl ClusterConfig {
             preferred_leader: (ids.len() > 1).then(|| ids[group % ids.len()]),
             link_token: self.link_token.clone(),
             link_placement: self.link_placement.clone(),
+            group,
+            group_ports: self.group_ports,
         })
     }
 }
