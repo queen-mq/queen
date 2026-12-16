@@ -296,10 +296,12 @@ fn every_kind_pins_its_catalogue_version() {
         );
         all.push(v8);
     }
+    // Version 9 (namespaces) mints no effect kind: the highest an entry can
+    // carry stays 8, and a build supports 9.
     assert_eq!(kinds_version_of(&all), crate::rsm::effect::VERSION_8 as u32);
     assert_eq!(
         SUPPORTED_KINDS_VERSION,
-        crate::rsm::effect::VERSION_8 as u32
+        crate::rsm::effect::VERSION_9 as u32
     );
 }
 

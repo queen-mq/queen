@@ -340,6 +340,10 @@ pub struct Engine {
     me: Weak<Engine>,
     pub(crate) store: Arc<HeedStore>,
     pub(crate) k: Knobs,
+    /// This raft group's place among the node's groups (`crate::namespaces`):
+    /// what the pop path's namespace fence judges by. Set once by the facade
+    /// that opens the group ([`Engine::set_place`]); the single group's until.
+    place: RwLock<crate::namespaces::GroupPlace>,
     lease: RwLock<Option<LeaderLease>>,
     waker: RwLock<Option<Waker>>,
     seg: RwLock<Option<frames::SegSource>>,
@@ -464,6 +468,7 @@ impl Engine {
             me: me.clone(),
             store,
             k,
+            place: RwLock::new(crate::namespaces::GroupPlace::single()),
             lease: RwLock::new(None),
             waker: RwLock::new(None),
             seg: RwLock::new(None),
@@ -701,6 +706,17 @@ impl Engine {
     }
 
     /// Serve a consumption command on the leader (local or forwarded).
+    /// This engine's raft group's place (`crate::namespaces`): the facade
+    /// that opens a group of several says which it is.
+    pub fn set_place(&self, place: crate::namespaces::GroupPlace) {
+        *write(&self.place) = place;
+    }
+
+    /// [`Engine::set_place`]'s value.
+    pub(crate) fn place(&self) -> crate::namespaces::GroupPlace {
+        read(&self.place).clone()
+    }
+
     pub fn serve(&self, cmd: &Command, now_us: i64) -> Served {
         if !Engine::mine(cmd) {
             return Served::NotMine;

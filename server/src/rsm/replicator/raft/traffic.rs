@@ -95,7 +95,10 @@ pub(crate) fn channel_of(path_or_url: &str) -> Channel {
     let path = path.split('?').next().unwrap_or_default();
     if path == super::stream::STREAM_PATH || path == "/raft/v1/append" {
         Channel::Replication
-    } else if path == super::forward::ROUTE || path == "/raft/v1/submit" {
+    } else if path == super::forward::ROUTE
+        || path == "/raft/v1/submit"
+        || path == crate::rsm::facade::groups::remote::CALL_ROUTE
+    {
         Channel::Forward
     } else if path == "/raft/v1/snapshot" {
         Channel::Snapshot

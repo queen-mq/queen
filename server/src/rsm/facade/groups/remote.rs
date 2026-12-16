@@ -1,0 +1,1555 @@
+//! A raft group this node does not run (PLAN_NAMESPACES.md phase 2).
+//!
+//! With `QUEEN_GROUP_MEMBERS` a raft group runs on its own nodes: a node opens
+//! only the groups it is a member of. It still answers every call for every
+//! group: for a group it does not run, the router holds a [`RemoteGroup`],
+//! which sends the call to a member of the group, on that member's Raft port
+//! for the group (`/raft/v1/call`, with the cluster's token). There the
+//! member's facade of the group answers it ([`serve`]) as it answers its own
+//! clients: it plans what it leads, and forwards to its leader what it does
+//! not.
+//!
+//! # The wire
+//!
+//! One postcard frame each way: [`Request`] (the call, with the parts of the
+//! request context that travel) and [`Answer`]. Values the facades carry as
+//! JSON (KV ops, timer ops and their results) travel as JSON text inside it.
+//!
+//! # A call that gets no answer
+//!
+//! The request id travels with the call, so a call sent again — to the same
+//! member or another — is the same command to the group's leader, which
+//! answers a repeat of a logged one from its record (I6). A member that could
+//! not be reached is skipped for the next. The one exception is what the
+//! consumption engine serves from memory and must not run twice — an ack
+//! (`Command::runs_once`): one whose answer was lost is in doubt
+//! (`outcome_unknown`), as it is for a node's own forward to its leader.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+
+use crate::rsm::facade::*;
+use crate::rsm::replicator::raft::rpc_client::{self, Fail, HttpClient};
+
+/// The member route that answers a call of its group.
+pub(crate) const CALL_ROUTE: &str = "/raft/v1/call";
+
+/// Beyond a call's own deadline: how long the caller waits for the member's
+/// answer to come back (a long-poll pop is held there for its whole budget).
+const SLACK: Duration = Duration::from_secs(2);
+
+// ---------------------------------------------------------------------------
+// The wire
+// ---------------------------------------------------------------------------
+
+/// The request context's parts that travel.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+struct WireCtx {
+    tenant: String,
+    request_id: [u8; 16],
+    deadline_ms: u64,
+    producer_sub: Option<String>,
+    pop_frames: bool,
+    push_refusals: bool,
+    fetch_max_bytes: Option<usize>,
+    /// `queen_protocol::scope::Scope`, as its header encodes it.
+    scope: Option<String>,
+    cross: Option<CrossRole>,
+}
+
+impl WireCtx {
+    fn of(ctx: &ReqCtx) -> WireCtx {
+        WireCtx {
+            tenant: ctx.tenant.clone(),
+            request_id: ctx.request_id,
+            deadline_ms: ctx.deadline.remaining().as_millis() as u64,
+            producer_sub: ctx.producer_sub.clone(),
+            pop_frames: ctx.pop_frames,
+            push_refusals: ctx.push_refusals,
+            fetch_max_bytes: ctx.fetch_max_bytes,
+            scope: ctx.scope.as_ref().map(|s| s.encode()),
+            cross: ctx.cross.clone(),
+        }
+    }
+
+    fn ctx(&self) -> Result<ReqCtx, String> {
+        let mut ctx = ReqCtx::new(
+            self.tenant.clone(),
+            Deadline::after(Duration::from_millis(self.deadline_ms)),
+        );
+        ctx.request_id = self.request_id;
+        ctx.producer_sub = self.producer_sub.clone();
+        ctx.pop_frames = self.pop_frames;
+        ctx.push_refusals = self.push_refusals;
+        ctx.fetch_max_bytes = self.fetch_max_bytes;
+        ctx.cross = self.cross.clone();
+        ctx.scope = match &self.scope {
+            Some(s) => Some(Arc::new(queen_protocol::scope::Scope::decode(
+                s.as_bytes(),
+            )?)),
+            None => None,
+        };
+        Ok(ctx)
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+struct WirePopOptions {
+    max_parts: u32,
+    lease_seconds: i32,
+    subscription_mode: String,
+    subscription_from_us: Option<i64>,
+    subscription_from_now: bool,
+    conflate: bool,
+    conflate_requested: Option<bool>,
+    auto_parts: bool,
+    auto_batch: bool,
+    where_filter: Option<String>,
+}
+
+impl WirePopOptions {
+    fn of(o: &PopOptions) -> WirePopOptions {
+        WirePopOptions {
+            max_parts: o.max_parts,
+            lease_seconds: o.lease_seconds,
+            subscription_mode: o.subscription_mode.clone(),
+            subscription_from_us: o.subscription_from_us,
+            subscription_from_now: o.subscription_from_now,
+            conflate: o.conflate,
+            conflate_requested: o.conflate_requested,
+            auto_parts: o.auto_parts,
+            auto_batch: o.auto_batch,
+            where_filter: o.where_filter.clone(),
+        }
+    }
+
+    fn options(&self) -> PopOptions {
+        PopOptions {
+            max_parts: self.max_parts,
+            lease_seconds: self.lease_seconds,
+            subscription_mode: self.subscription_mode.clone(),
+            subscription_from_us: self.subscription_from_us,
+            subscription_from_now: self.subscription_from_now,
+            conflate: self.conflate,
+            conflate_requested: self.conflate_requested,
+            auto_parts: self.auto_parts,
+            auto_batch: self.auto_batch,
+            where_filter: self.where_filter.clone(),
+        }
+    }
+}
+
+/// One call of a group's facade.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+enum Call {
+    Push {
+        #[serde(with = "serde_bytes")]
+        raw: Vec<u8>,
+    },
+    PushRecords {
+        #[allow(clippy::type_complexity)]
+        items: Vec<(
+            String,
+            String,
+            serde_bytes::ByteBuf,
+            Option<String>,
+            Vec<(String, String)>,
+        )>,
+    },
+    FetchRecords {
+        entries: Vec<(String, String, u64, usize)>,
+        max_wait_ms: u64,
+        min_bytes: usize,
+        log: bool,
+    },
+    PartitionsChanged {
+        asks: Vec<(String, Option<i64>, Option<String>, usize)>,
+    },
+    PopWildcard {
+        queue: String,
+        group: Option<String>,
+        batch: u32,
+        auto_ack: bool,
+        wait: bool,
+        timeout_ms: u64,
+        options: WirePopOptions,
+    },
+    PopPinned {
+        queue: String,
+        partition: String,
+        group: Option<String>,
+        batch: u32,
+        auto_ack: bool,
+        wait: bool,
+        timeout_ms: u64,
+        options: WirePopOptions,
+    },
+    PopDiscover {
+        namespace: String,
+        task: String,
+        group: Option<String>,
+        batch: u32,
+        auto_ack: bool,
+        wait: bool,
+        timeout_ms: u64,
+        options: WirePopOptions,
+    },
+    Ack {
+        queue: Option<String>,
+        group: String,
+        #[serde(with = "serde_bytes")]
+        raw: Vec<u8>,
+    },
+    Renew {
+        lease_id: String,
+        seconds: i64,
+    },
+    Transaction {
+        #[serde(with = "serde_bytes")]
+        raw: Vec<u8>,
+    },
+    DlqHead {
+        queue: String,
+        group: String,
+    },
+    HasPending {
+        queue: String,
+        group: Option<String>,
+    },
+    Depth {
+        queue: String,
+        group: Option<String>,
+    },
+    /// `ops`: the JSON array, as text.
+    Kv {
+        ops: String,
+        raw: bool,
+    },
+    KvList {
+        namespace: String,
+        prefix: String,
+        after: Option<String>,
+        limit: Option<i64>,
+        keys_only: bool,
+        include_expired: bool,
+    },
+    KvNamespaces,
+    TimersApply {
+        ops: String,
+        producer_sub: Option<String>,
+    },
+    TimerPeek {
+        queue: String,
+        timer_key: String,
+    },
+    TimersList {
+        queue: String,
+        after: Option<String>,
+        limit: i32,
+    },
+    TimersCount {
+        queue: String,
+        prefix: String,
+    },
+    TimersListAll {
+        per_queue: i32,
+    },
+    Api {
+        method: String,
+        path: String,
+        query: Option<String>,
+        #[serde(with = "serde_bytes")]
+        body: Vec<u8>,
+    },
+    /// The catalog's rows, as JSON text of a
+    /// [`crate::rsm::planner::catalog::CatalogOp`].
+    CatalogChange {
+        op: String,
+    },
+    RaftMembership,
+    /// A `MembershipChange`, as JSON text.
+    ChangeMembership {
+        change: String,
+    },
+}
+
+impl Call {
+    /// Whether a second run of this call could answer differently from the
+    /// first: the consumption engine serves an ack from memory, and no
+    /// request-id record answers its repeat (`Command::runs_once`).
+    fn runs_once(&self) -> bool {
+        matches!(self, Call::Ack { .. })
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+struct Request {
+    ctx: WireCtx,
+    call: Call,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+enum WireErr {
+    Unsupported,
+    Retry(Option<String>),
+    NoLeader,
+    NameTooLong(String, usize, usize),
+    StorageFull,
+    Overloaded(u64),
+    Timeout,
+    InDoubt,
+    Standby,
+    Rejected(String, String),
+    Forbidden(String, String),
+    Internal(String),
+}
+
+/// A `&'static str` the wire carried as text: one of `known`, else `other`.
+fn interned(s: &str, known: &[&'static str], other: &'static str) -> &'static str {
+    known.iter().copied().find(|k| *k == s).unwrap_or(other)
+}
+
+impl WireErr {
+    fn of(e: &RsmError) -> WireErr {
+        match e {
+            RsmError::Unsupported => WireErr::Unsupported,
+            RsmError::Retry { leader_hint } => WireErr::Retry(leader_hint.clone()),
+            RsmError::NoLeader => WireErr::NoLeader,
+            RsmError::NameTooLong { field, len, limit } => {
+                WireErr::NameTooLong(field.to_string(), *len, *limit)
+            }
+            RsmError::StorageFull => WireErr::StorageFull,
+            RsmError::Overloaded { retry_after_s } => WireErr::Overloaded(*retry_after_s),
+            RsmError::Timeout => WireErr::Timeout,
+            RsmError::InDoubt => WireErr::InDoubt,
+            RsmError::Standby => WireErr::Standby,
+            RsmError::Rejected { code, message } => {
+                WireErr::Rejected(code.clone(), message.clone())
+            }
+            RsmError::Forbidden { code, message } => {
+                WireErr::Forbidden(code.to_string(), message.clone())
+            }
+            RsmError::Internal(m) => WireErr::Internal(m.clone()),
+        }
+    }
+
+    fn error(self) -> RsmError {
+        match self {
+            WireErr::Unsupported => RsmError::Unsupported,
+            WireErr::Retry(h) => RsmError::Retry { leader_hint: h },
+            WireErr::NoLeader => RsmError::NoLeader,
+            WireErr::NameTooLong(field, len, limit) => RsmError::NameTooLong {
+                field: interned(
+                    &field,
+                    &[
+                        "queue",
+                        "partition",
+                        "consumerGroup",
+                        "group",
+                        "namespace",
+                        "key",
+                        "task",
+                    ],
+                    "name",
+                ),
+                len,
+                limit,
+            },
+            WireErr::StorageFull => RsmError::StorageFull,
+            WireErr::Overloaded(s) => RsmError::Overloaded { retry_after_s: s },
+            WireErr::Timeout => RsmError::Timeout,
+            WireErr::InDoubt => RsmError::InDoubt,
+            WireErr::Standby => RsmError::Standby,
+            WireErr::Rejected(code, message) => RsmError::Rejected { code, message },
+            WireErr::Forbidden(code, message) => RsmError::Forbidden {
+                code: interned(&code, &["scope_denied"], "forbidden"),
+                message,
+            },
+            WireErr::Internal(m) => RsmError::Internal(m),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+enum WireKvErr {
+    Invalid(u16, String, String),
+    Precondition(String),
+    NotYet(String, String),
+    Rsm(WireErr),
+}
+
+impl WireKvErr {
+    fn of(e: &KvFailure) -> WireKvErr {
+        match e {
+            KvFailure::Invalid {
+                status,
+                reason,
+                detail,
+            } => WireKvErr::Invalid(*status, reason.clone(), detail.clone()),
+            KvFailure::Precondition { detail } => WireKvErr::Precondition(detail.clone()),
+            KvFailure::NotYet { reason, detail } => {
+                WireKvErr::NotYet(reason.clone(), detail.clone())
+            }
+            KvFailure::Rsm(e) => WireKvErr::Rsm(WireErr::of(e)),
+        }
+    }
+
+    fn failure(self) -> KvFailure {
+        match self {
+            WireKvErr::Invalid(status, reason, detail) => KvFailure::Invalid {
+                status,
+                reason,
+                detail,
+            },
+            WireKvErr::Precondition(detail) => KvFailure::Precondition { detail },
+            WireKvErr::NotYet(reason, detail) => KvFailure::NotYet { reason, detail },
+            WireKvErr::Rsm(e) => KvFailure::Rsm(e.error()),
+        }
+    }
+}
+
+const RECORD_ERRORS: [&str; 3] = [
+    "OFFSET_OUT_OF_RANGE",
+    "UNKNOWN_TOPIC_OR_PARTITION",
+    "BAD_CURSOR",
+];
+
+#[derive(Serialize, Deserialize, Debug)]
+struct WireRecord {
+    offset: u64,
+    created_at_us: i64,
+    #[serde(with = "serde_bytes")]
+    payload: Vec<u8>,
+    txn: Option<String>,
+    headers: Option<serde_bytes::ByteBuf>,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+struct WireFetched {
+    records: Vec<WireRecord>,
+    high_watermark: u64,
+    log_start_offset: u64,
+    error: Option<String>,
+}
+
+impl WireFetched {
+    fn of(f: RecordsFetched) -> WireFetched {
+        WireFetched {
+            records: f
+                .records
+                .into_iter()
+                .map(|r| WireRecord {
+                    offset: r.offset,
+                    created_at_us: r.created_at_us,
+                    payload: r.payload.to_vec(),
+                    txn: r.txn,
+                    headers: r.headers.map(|h| serde_bytes::ByteBuf::from(h.to_vec())),
+                })
+                .collect(),
+            high_watermark: f.high_watermark,
+            log_start_offset: f.log_start_offset,
+            error: f.error.map(str::to_string),
+        }
+    }
+
+    fn fetched(self) -> RecordsFetched {
+        RecordsFetched {
+            records: self
+                .records
+                .into_iter()
+                .map(|r| RecordRead {
+                    offset: r.offset,
+                    created_at_us: r.created_at_us,
+                    payload: bytes::Bytes::from(r.payload),
+                    txn: r.txn,
+                    headers: r.headers.map(|h| bytes::Bytes::from(h.into_vec())),
+                })
+                .collect(),
+            high_watermark: self.high_watermark,
+            log_start_offset: self.log_start_offset,
+            error: self
+                .error
+                .map(|e| interned(&e, &RECORD_ERRORS, "UNKNOWN_TOPIC_OR_PARTITION")),
+        }
+    }
+}
+
+/// One partitions-changed entry on the wire: its partitions (name, id, last
+/// offset, log start, last write), its next cursor, its error.
+type WireChanged = (
+    Vec<(String, String, i64, u64, i64)>,
+    Option<String>,
+    Option<String>,
+);
+
+/// The answer of a call.
+#[derive(Serialize, Deserialize, Debug)]
+enum Answer {
+    Err(WireErr),
+    KvErr(WireKvErr),
+    Body(String),
+    Pushed(Vec<(String, Option<u64>)>),
+    Records {
+        entries: Vec<WireFetched>,
+        waited: bool,
+        no_room_ms: Option<u64>,
+    },
+    Changed {
+        safe_time_us: i64,
+        entries: Vec<WireChanged>,
+    },
+    Pop {
+        body: String,
+        empty: bool,
+        conflation: bool,
+        conflation_conflict: bool,
+        filtered: bool,
+        frames: Option<serde_bytes::ByteBuf>,
+    },
+    DlqHead(Option<String>),
+    Pending(bool),
+    Depth(i64),
+    Txn {
+        status: u16,
+        body: String,
+        committed: bool,
+    },
+    /// JSON array text.
+    Results(String),
+    Api {
+        status: u16,
+        body: String,
+    },
+    Done,
+}
+
+fn encode<T: Serialize>(v: &T) -> Result<Vec<u8>, String> {
+    postcard::to_allocvec(v).map_err(|e| format!("encode: {e}"))
+}
+
+fn decode<T: for<'de> Deserialize<'de>>(b: &[u8]) -> Result<T, String> {
+    postcard::from_bytes(b).map_err(|e| format!("decode: {e}"))
+}
+
+// ---------------------------------------------------------------------------
+// The member's side
+// ---------------------------------------------------------------------------
+
+/// Answer one call of `group` (this node's facade of it): what
+/// `/raft/v1/call` runs. `Err`: a frame this build cannot read.
+pub(crate) async fn serve(group: &dyn Rsm, frame: &[u8]) -> Result<Vec<u8>, String> {
+    let req: Request = decode(frame)?;
+    let ctx = req.ctx.ctx()?;
+    let answer = run(group, ctx, req.call).await;
+    encode(&answer)
+}
+
+fn values(text: &str) -> Result<Vec<serde_json::Value>, String> {
+    serde_json::from_str(text).map_err(|e| format!("json: {e}"))
+}
+
+async fn run(g: &dyn Rsm, ctx: ReqCtx, call: Call) -> Answer {
+    let err = |e: RsmError| Answer::Err(WireErr::of(&e));
+    let pop_answer = |out: Result<PopOut, RsmError>| match out {
+        Ok(o) => Answer::Pop {
+            body: o.body,
+            empty: o.empty,
+            conflation: o.conflation,
+            conflation_conflict: o.conflation_conflict,
+            filtered: o.filtered,
+            frames: o.frames.map(serde_bytes::ByteBuf::from),
+        },
+        Err(e) => err(e),
+    };
+    match call {
+        Call::Push { raw } => match g.push(ctx, PushReq { raw }).await {
+            Ok(o) => Answer::Body(o.body),
+            Err(e) => err(e),
+        },
+        Call::PushRecords { items } => {
+            let items = items
+                .into_iter()
+                .map(|(queue, partition, payload, txn, headers)| RecordPush {
+                    queue,
+                    partition,
+                    payload: payload.into_vec(),
+                    txn,
+                    headers,
+                })
+                .collect();
+            match g.push_records(ctx, items).await {
+                Ok(v) => Answer::Pushed(
+                    v.into_iter()
+                        .map(|p| (p.status.to_string(), p.offset))
+                        .collect(),
+                ),
+                Err(e) => err(e),
+            }
+        }
+        Call::FetchRecords {
+            entries,
+            max_wait_ms,
+            min_bytes,
+            log,
+        } => {
+            let entries: Vec<RecordFetch> = entries
+                .into_iter()
+                .map(|(queue, partition, offset, max_bytes)| RecordFetch {
+                    queue,
+                    partition,
+                    offset,
+                    max_bytes,
+                })
+                .collect();
+            if log {
+                match g.fetch_log(ctx, entries, max_wait_ms, min_bytes).await {
+                    Ok(v) => Answer::Records {
+                        entries: v.into_iter().map(WireFetched::of).collect(),
+                        waited: false,
+                        no_room_ms: None,
+                    },
+                    Err(e) => err(e),
+                }
+            } else {
+                match g.fetch_records(ctx, entries, max_wait_ms, min_bytes).await {
+                    // The member's answers budget is held while the answer is
+                    // encoded, and given back once it is on its way.
+                    Ok(held) => Answer::Records {
+                        entries: held.entries.into_iter().map(WireFetched::of).collect(),
+                        waited: held.waited,
+                        no_room_ms: held.no_room.map(|d| d.as_millis() as u64),
+                    },
+                    Err(e) => err(e),
+                }
+            }
+        }
+        Call::PartitionsChanged { asks } => {
+            let asks = asks
+                .into_iter()
+                .map(|(queue, since_us, after, limit)| ChangedAsk {
+                    queue,
+                    since_us,
+                    after,
+                    limit,
+                })
+                .collect();
+            match g.partitions_changed(ctx, asks).await {
+                Ok(c) => Answer::Changed {
+                    safe_time_us: c.safe_time_us,
+                    entries: c
+                        .entries
+                        .into_iter()
+                        .map(|a| {
+                            (
+                                a.partitions
+                                    .into_iter()
+                                    .map(|p| {
+                                        (
+                                            p.name,
+                                            p.id,
+                                            p.last_offset,
+                                            p.log_start,
+                                            p.last_write_at_us,
+                                        )
+                                    })
+                                    .collect(),
+                                a.next,
+                                a.error.map(str::to_string),
+                            )
+                        })
+                        .collect(),
+                },
+                Err(e) => err(e),
+            }
+        }
+        Call::PopWildcard {
+            queue,
+            group,
+            batch,
+            auto_ack,
+            wait,
+            timeout_ms,
+            options,
+        } => pop_answer(
+            g.pop_wildcard(
+                ctx,
+                PopReq {
+                    queue,
+                    group,
+                    batch,
+                    auto_ack,
+                    wait,
+                    timeout_ms,
+                    options: options.options(),
+                },
+            )
+            .await,
+        ),
+        Call::PopPinned {
+            queue,
+            partition,
+            group,
+            batch,
+            auto_ack,
+            wait,
+            timeout_ms,
+            options,
+        } => pop_answer(
+            g.pop_pinned(
+                ctx,
+                PopPinnedReq {
+                    queue,
+                    partition,
+                    group,
+                    batch,
+                    auto_ack,
+                    wait,
+                    timeout_ms,
+                    options: options.options(),
+                },
+            )
+            .await,
+        ),
+        Call::PopDiscover {
+            namespace,
+            task,
+            group,
+            batch,
+            auto_ack,
+            wait,
+            timeout_ms,
+            options,
+        } => pop_answer(
+            g.pop_discover(
+                ctx,
+                PopDiscoverReq {
+                    namespace,
+                    task,
+                    group,
+                    batch,
+                    auto_ack,
+                    wait,
+                    timeout_ms,
+                    options: options.options(),
+                },
+            )
+            .await,
+        ),
+        Call::Ack { queue, group, raw } => match g.ack(ctx, AckReq { queue, group, raw }).await {
+            Ok(o) => Answer::Body(o.body),
+            Err(e) => err(e),
+        },
+        Call::Renew { lease_id, seconds } => {
+            match g.renew(ctx, RenewReq { lease_id, seconds }).await {
+                Ok(o) => Answer::Body(o.body),
+                Err(e) => err(e),
+            }
+        }
+        Call::Transaction { raw } => match g.transaction(ctx, TxnReq { raw }).await {
+            Ok(o) => Answer::Txn {
+                status: o.status,
+                body: o.body,
+                committed: o.committed,
+            },
+            Err(e) => err(e),
+        },
+        Call::DlqHead { queue, group } => {
+            match g.dlq_head(ctx, DlqHeadReq { queue, group }).await {
+                Ok(o) => Answer::DlqHead(o.body),
+                Err(e) => err(e),
+            }
+        }
+        Call::HasPending { queue, group } => {
+            match g.has_pending(ctx, PendingReq { queue, group }).await {
+                Ok(b) => Answer::Pending(b),
+                Err(e) => err(e),
+            }
+        }
+        Call::Depth { queue, group } => match g.depth(ctx, DepthReq { queue, group }).await {
+            Ok(o) => Answer::Depth(o.pending),
+            Err(e) => err(e),
+        },
+        Call::Kv { ops, raw } => {
+            let ops = match values(&ops) {
+                Ok(v) => v,
+                Err(e) => return err(RsmError::Internal(e)),
+            };
+            let out = if raw {
+                g.kv_raw(ctx, KvReq { ops }).await
+            } else {
+                g.kv(ctx, KvReq { ops }).await
+            };
+            match out {
+                Ok(o) => Answer::Results(serde_json::Value::Array(o.results).to_string()),
+                Err(e) => Answer::KvErr(WireKvErr::of(&e)),
+            }
+        }
+        Call::KvList {
+            namespace,
+            prefix,
+            after,
+            limit,
+            keys_only,
+            include_expired,
+        } => {
+            let req = KvListReq {
+                namespace,
+                prefix,
+                after,
+                limit,
+                keys_only,
+                include_expired,
+            };
+            match g.kv_list(ctx, req).await {
+                Ok(s) => Answer::Body(s),
+                Err(e) => Answer::KvErr(WireKvErr::of(&e)),
+            }
+        }
+        Call::KvNamespaces => match g.kv_namespaces(ctx).await {
+            Ok(s) => Answer::Body(s),
+            Err(e) => Answer::KvErr(WireKvErr::of(&e)),
+        },
+        Call::TimersApply { ops, producer_sub } => {
+            let ops = match values(&ops) {
+                Ok(v) => v,
+                Err(e) => return err(RsmError::Internal(e)),
+            };
+            match g.timers_apply(ctx, TimersReq { ops, producer_sub }).await {
+                Ok(o) => Answer::Results(serde_json::Value::Array(o.results).to_string()),
+                Err(e) => err(e),
+            }
+        }
+        Call::TimerPeek { queue, timer_key } => {
+            match g.timer_peek(ctx, TimerPeekReq { queue, timer_key }).await {
+                Ok(o) => Answer::Body(o.body),
+                Err(e) => err(e),
+            }
+        }
+        Call::TimersList {
+            queue,
+            after,
+            limit,
+        } => {
+            match g
+                .timers_list(
+                    ctx,
+                    TimersListReq {
+                        queue,
+                        after,
+                        limit,
+                    },
+                )
+                .await
+            {
+                Ok(o) => Answer::Body(o.body),
+                Err(e) => err(e),
+            }
+        }
+        Call::TimersCount { queue, prefix } => {
+            match g.timers_count(ctx, TimersCountReq { queue, prefix }).await {
+                Ok(o) => Answer::Body(o.body),
+                Err(e) => err(e),
+            }
+        }
+        Call::TimersListAll { per_queue } => {
+            match g.timers_list_all(ctx, TimersAllReq { per_queue }).await {
+                Ok(o) => Answer::Body(o.body),
+                Err(e) => err(e),
+            }
+        }
+        Call::Api {
+            method,
+            path,
+            query,
+            body,
+        } => match g
+            .api(
+                ctx,
+                ApiReq {
+                    method,
+                    path,
+                    query,
+                    body,
+                },
+            )
+            .await
+        {
+            Ok(o) => Answer::Api {
+                status: o.status,
+                body: o.body,
+            },
+            Err(e) => err(e),
+        },
+        Call::CatalogChange { op } => {
+            let op: crate::rsm::planner::catalog::CatalogOp = match serde_json::from_str(&op) {
+                Ok(op) => op,
+                Err(e) => return err(RsmError::Internal(format!("catalog op: {e}"))),
+            };
+            match g.catalog_change(ctx, op).await {
+                Ok(()) => Answer::Done,
+                Err(e) => err(e),
+            }
+        }
+        Call::ChangeMembership { change } => {
+            let change: crate::rsm::replicator::MembershipChange =
+                match serde_json::from_str(&change) {
+                    Ok(c) => c,
+                    Err(e) => return err(RsmError::Internal(format!("membership change: {e}"))),
+                };
+            match g.raft_change_membership(ctx, change).await {
+                Ok(o) => Answer::Api {
+                    status: o.status,
+                    body: o.body,
+                },
+                Err(e) => err(e),
+            }
+        }
+        Call::RaftMembership => match g.raft_membership(ctx).await {
+            Ok(o) => Answer::Api {
+                status: o.status,
+                body: o.body,
+            },
+            Err(e) => err(e),
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The caller's side
+// ---------------------------------------------------------------------------
+
+/// A raft group this node does not run: every call is sent to a member of
+/// it, on the member's Raft port for the group.
+pub struct RemoteGroup {
+    group: usize,
+    /// The members' Raft addresses for this group (`host:port + group`).
+    members: Vec<String>,
+    token: Option<String>,
+    client: HttpClient,
+    /// The member the last call reached: the next one starts there.
+    next: AtomicUsize,
+}
+
+impl RemoteGroup {
+    pub fn new(group: usize, members: Vec<String>, token: Option<String>) -> RemoteGroup {
+        assert!(!members.is_empty(), "a remote group has a member");
+        RemoteGroup {
+            group,
+            members,
+            token,
+            client: rpc_client::http_client(),
+            next: AtomicUsize::new(0),
+        }
+    }
+
+    /// Send `call` to a member: each member once at most, starting with the
+    /// one the last call reached.
+    async fn send(&self, ctx: &ReqCtx, call: Call) -> Result<Answer, RsmError> {
+        let runs_once = call.runs_once();
+        let frame = encode(&Request {
+            ctx: WireCtx::of(ctx),
+            call,
+        })
+        .map_err(RsmError::Internal)?;
+        let frame = bytes::Bytes::from(frame);
+        let first = self.next.load(Ordering::Relaxed);
+        let mut last = String::new();
+        for k in 0..self.members.len() {
+            let i = (first + k) % self.members.len();
+            if ctx.deadline.expired() {
+                return Err(RsmError::Timeout);
+            }
+            let url = format!("http://{}{CALL_ROUTE}", self.members[i]);
+            let ttl = ctx.deadline.remaining() + SLACK;
+            match rpc_client::post(
+                &self.client,
+                &url,
+                self.token.as_deref(),
+                "application/octet-stream",
+                axum::body::Body::from(frame.clone()),
+                ttl,
+            )
+            .await
+            {
+                Ok(answer) => {
+                    self.next.store(i, Ordering::Relaxed);
+                    return decode::<Answer>(&answer).map_err(RsmError::Internal);
+                }
+                // Not reached: nothing ran there.
+                Err(Fail::Unreachable(m)) => last = m,
+                // Reached, and no answer: a repeat is the same command to
+                // the leader (its request id), except what runs once.
+                Err(Fail::Network(m)) => {
+                    if runs_once {
+                        return Err(RsmError::InDoubt);
+                    }
+                    last = m;
+                }
+            }
+        }
+        tracing::debug!(target: "rsm", group = self.group, error = %last, "remote group: no member answered");
+        Err(RsmError::Retry { leader_hint: None })
+    }
+
+    async fn body(&self, ctx: &ReqCtx, call: Call) -> Result<String, RsmError> {
+        match self.send(ctx, call).await? {
+            Answer::Body(b) => Ok(b),
+            Answer::Err(e) => Err(e.error()),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    async fn pop(&self, ctx: &ReqCtx, call: Call) -> Result<PopOut, RsmError> {
+        match self.send(ctx, call).await? {
+            Answer::Pop {
+                body,
+                empty,
+                conflation,
+                conflation_conflict,
+                filtered,
+                frames,
+            } => Ok(PopOut {
+                body,
+                empty,
+                conflation,
+                conflation_conflict,
+                filtered,
+                frames: frames.map(serde_bytes::ByteBuf::into_vec),
+                permit: None,
+                stream: None,
+            }),
+            Answer::Err(e) => Err(e.error()),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    async fn kv_call(&self, ctx: &ReqCtx, call: Call) -> Result<Answer, KvFailure> {
+        match self.send(ctx, call).await {
+            Ok(Answer::KvErr(e)) => Err(e.failure()),
+            Ok(Answer::Err(e)) => Err(KvFailure::Rsm(e.error())),
+            Ok(a) => Ok(a),
+            Err(e) => Err(KvFailure::Rsm(e)),
+        }
+    }
+}
+
+fn unexpected(a: &Answer) -> RsmError {
+    RsmError::Internal(format!("remote group: an answer of another call: {a:?}"))
+}
+
+fn results(text: &str) -> Result<Vec<serde_json::Value>, RsmError> {
+    serde_json::from_str(text).map_err(|e| RsmError::Internal(format!("results: {e}")))
+}
+
+#[async_trait]
+impl Rsm for RemoteGroup {
+    async fn push(&self, ctx: ReqCtx, req: PushReq) -> Result<PushOut, RsmError> {
+        let body = self.body(&ctx, Call::Push { raw: req.raw }).await?;
+        Ok(PushOut { body })
+    }
+    async fn push_records(
+        &self,
+        ctx: ReqCtx,
+        items: Vec<RecordPush>,
+    ) -> Result<Vec<RecordPushed>, RsmError> {
+        let call = Call::PushRecords {
+            items: items
+                .into_iter()
+                .map(|r| {
+                    (
+                        r.queue,
+                        r.partition,
+                        serde_bytes::ByteBuf::from(r.payload),
+                        r.txn,
+                        r.headers,
+                    )
+                })
+                .collect(),
+        };
+        match self.send(&ctx, call).await? {
+            Answer::Pushed(v) => Ok(v
+                .into_iter()
+                .map(|(status, offset)| RecordPushed {
+                    status: interned(&status, &["queued", "duplicate", "error"], "error"),
+                    offset,
+                })
+                .collect()),
+            Answer::Err(e) => Err(e.error()),
+            other => Err(unexpected(&other)),
+        }
+    }
+    async fn fetch_records(
+        &self,
+        ctx: ReqCtx,
+        entries: Vec<RecordFetch>,
+        max_wait_ms: u64,
+        min_bytes: usize,
+    ) -> Result<RecordsHeld, RsmError> {
+        let call = Call::FetchRecords {
+            entries: entries
+                .into_iter()
+                .map(|e| (e.queue, e.partition, e.offset, e.max_bytes))
+                .collect(),
+            max_wait_ms,
+            min_bytes,
+            log: false,
+        };
+        match self.send(&ctx, call).await? {
+            Answer::Records {
+                entries,
+                waited,
+                no_room_ms,
+            } => Ok(RecordsHeld {
+                entries: entries.into_iter().map(WireFetched::fetched).collect(),
+                held: None,
+                waited,
+                no_room: no_room_ms.map(Duration::from_millis),
+            }),
+            Answer::Err(e) => Err(e.error()),
+            other => Err(unexpected(&other)),
+        }
+    }
+    async fn fetch_log(
+        &self,
+        ctx: ReqCtx,
+        entries: Vec<RecordFetch>,
+        max_wait_ms: u64,
+        min_bytes: usize,
+    ) -> Result<Vec<RecordsFetched>, RsmError> {
+        let call = Call::FetchRecords {
+            entries: entries
+                .into_iter()
+                .map(|e| (e.queue, e.partition, e.offset, e.max_bytes))
+                .collect(),
+            max_wait_ms,
+            min_bytes,
+            log: true,
+        };
+        match self.send(&ctx, call).await? {
+            Answer::Records { entries, .. } => {
+                Ok(entries.into_iter().map(WireFetched::fetched).collect())
+            }
+            Answer::Err(e) => Err(e.error()),
+            other => Err(unexpected(&other)),
+        }
+    }
+    async fn partitions_changed(
+        &self,
+        ctx: ReqCtx,
+        asks: Vec<ChangedAsk>,
+    ) -> Result<PartitionsChanged, RsmError> {
+        let call = Call::PartitionsChanged {
+            asks: asks
+                .into_iter()
+                .map(|a| (a.queue, a.since_us, a.after, a.limit))
+                .collect(),
+        };
+        match self.send(&ctx, call).await? {
+            Answer::Changed {
+                safe_time_us,
+                entries,
+            } => Ok(PartitionsChanged {
+                safe_time_us,
+                entries: entries
+                    .into_iter()
+                    .map(|(parts, next, error)| ChangedAnswer {
+                        partitions: parts
+                            .into_iter()
+                            .map(|(name, id, last_offset, log_start, last_write_at_us)| {
+                                ChangedPartition {
+                                    name,
+                                    id,
+                                    last_offset,
+                                    log_start,
+                                    last_write_at_us,
+                                }
+                            })
+                            .collect(),
+                        next,
+                        error: error
+                            .map(|e| interned(&e, &RECORD_ERRORS, "UNKNOWN_TOPIC_OR_PARTITION")),
+                    })
+                    .collect(),
+            }),
+            Answer::Err(e) => Err(e.error()),
+            other => Err(unexpected(&other)),
+        }
+    }
+    async fn pop_wildcard(&self, ctx: ReqCtx, req: PopReq) -> Result<PopOut, RsmError> {
+        let call = Call::PopWildcard {
+            queue: req.queue,
+            group: req.group,
+            batch: req.batch,
+            auto_ack: req.auto_ack,
+            wait: req.wait,
+            timeout_ms: req.timeout_ms,
+            options: WirePopOptions::of(&req.options),
+        };
+        self.pop(&ctx, call).await
+    }
+    async fn pop_pinned(&self, ctx: ReqCtx, req: PopPinnedReq) -> Result<PopOut, RsmError> {
+        let call = Call::PopPinned {
+            queue: req.queue,
+            partition: req.partition,
+            group: req.group,
+            batch: req.batch,
+            auto_ack: req.auto_ack,
+            wait: req.wait,
+            timeout_ms: req.timeout_ms,
+            options: WirePopOptions::of(&req.options),
+        };
+        self.pop(&ctx, call).await
+    }
+    async fn pop_discover(&self, ctx: ReqCtx, req: PopDiscoverReq) -> Result<PopOut, RsmError> {
+        let call = Call::PopDiscover {
+            namespace: req.namespace,
+            task: req.task,
+            group: req.group,
+            batch: req.batch,
+            auto_ack: req.auto_ack,
+            wait: req.wait,
+            timeout_ms: req.timeout_ms,
+            options: WirePopOptions::of(&req.options),
+        };
+        self.pop(&ctx, call).await
+    }
+    async fn ack(&self, ctx: ReqCtx, req: AckReq) -> Result<AckOut, RsmError> {
+        let body = self
+            .body(
+                &ctx,
+                Call::Ack {
+                    queue: req.queue,
+                    group: req.group,
+                    raw: req.raw,
+                },
+            )
+            .await?;
+        Ok(AckOut { body })
+    }
+    async fn renew(&self, ctx: ReqCtx, req: RenewReq) -> Result<RenewOut, RsmError> {
+        let body = self
+            .body(
+                &ctx,
+                Call::Renew {
+                    lease_id: req.lease_id,
+                    seconds: req.seconds,
+                },
+            )
+            .await?;
+        Ok(RenewOut { body })
+    }
+    async fn transaction(&self, ctx: ReqCtx, req: TxnReq) -> Result<TxnOut, RsmError> {
+        match self.send(&ctx, Call::Transaction { raw: req.raw }).await? {
+            Answer::Txn {
+                status,
+                body,
+                committed,
+            } => Ok(TxnOut {
+                status,
+                body,
+                committed,
+            }),
+            Answer::Err(e) => Err(e.error()),
+            other => Err(unexpected(&other)),
+        }
+    }
+    async fn dlq_head(&self, ctx: ReqCtx, req: DlqHeadReq) -> Result<DlqHeadOut, RsmError> {
+        match self
+            .send(
+                &ctx,
+                Call::DlqHead {
+                    queue: req.queue,
+                    group: req.group,
+                },
+            )
+            .await?
+        {
+            Answer::DlqHead(body) => Ok(DlqHeadOut { body }),
+            Answer::Err(e) => Err(e.error()),
+            other => Err(unexpected(&other)),
+        }
+    }
+    async fn has_pending(&self, ctx: ReqCtx, req: PendingReq) -> Result<bool, RsmError> {
+        match self
+            .send(
+                &ctx,
+                Call::HasPending {
+                    queue: req.queue,
+                    group: req.group,
+                },
+            )
+            .await?
+        {
+            Answer::Pending(b) => Ok(b),
+            Answer::Err(e) => Err(e.error()),
+            other => Err(unexpected(&other)),
+        }
+    }
+    async fn depth(&self, ctx: ReqCtx, req: DepthReq) -> Result<DepthOut, RsmError> {
+        match self
+            .send(
+                &ctx,
+                Call::Depth {
+                    queue: req.queue,
+                    group: req.group,
+                },
+            )
+            .await?
+        {
+            Answer::Depth(pending) => Ok(DepthOut { pending }),
+            Answer::Err(e) => Err(e.error()),
+            other => Err(unexpected(&other)),
+        }
+    }
+    async fn kv(&self, ctx: ReqCtx, req: KvReq) -> Result<KvOut, KvFailure> {
+        let ops = serde_json::Value::Array(req.ops).to_string();
+        match self.kv_call(&ctx, Call::Kv { ops, raw: false }).await? {
+            Answer::Results(r) => Ok(KvOut {
+                results: results(&r).map_err(KvFailure::Rsm)?,
+            }),
+            other => Err(KvFailure::Rsm(unexpected(&other))),
+        }
+    }
+    /// Plain values: a raw value is spliced into the HTTP answer with a
+    /// token of the process that read it (`planner::kv::to_json_spliced`),
+    /// which this node's splicer does not know.
+    async fn kv_raw(&self, ctx: ReqCtx, req: KvReq) -> Result<KvOut, KvFailure> {
+        let ops = serde_json::Value::Array(req.ops).to_string();
+        match self.kv_call(&ctx, Call::Kv { ops, raw: false }).await? {
+            Answer::Results(r) => Ok(KvOut {
+                results: results(&r).map_err(KvFailure::Rsm)?,
+            }),
+            other => Err(KvFailure::Rsm(unexpected(&other))),
+        }
+    }
+    async fn kv_list(&self, ctx: ReqCtx, req: KvListReq) -> Result<String, KvFailure> {
+        let call = Call::KvList {
+            namespace: req.namespace,
+            prefix: req.prefix,
+            after: req.after,
+            limit: req.limit,
+            keys_only: req.keys_only,
+            include_expired: req.include_expired,
+        };
+        match self.kv_call(&ctx, call).await? {
+            Answer::Body(b) => Ok(b),
+            other => Err(KvFailure::Rsm(unexpected(&other))),
+        }
+    }
+    async fn kv_namespaces(&self, ctx: ReqCtx) -> Result<String, KvFailure> {
+        match self.kv_call(&ctx, Call::KvNamespaces).await? {
+            Answer::Body(b) => Ok(b),
+            other => Err(KvFailure::Rsm(unexpected(&other))),
+        }
+    }
+    async fn catalog_change(
+        &self,
+        ctx: ReqCtx,
+        op: crate::rsm::planner::catalog::CatalogOp,
+    ) -> Result<(), RsmError> {
+        let op = serde_json::to_string(&op).map_err(|e| RsmError::Internal(e.to_string()))?;
+        match self.send(&ctx, Call::CatalogChange { op }).await? {
+            Answer::Done => Ok(()),
+            Answer::Err(e) => Err(e.error()),
+            other => Err(unexpected(&other)),
+        }
+    }
+    async fn timers_apply(&self, ctx: ReqCtx, req: TimersReq) -> Result<TimersOut, RsmError> {
+        let call = Call::TimersApply {
+            ops: serde_json::Value::Array(req.ops).to_string(),
+            producer_sub: req.producer_sub,
+        };
+        match self.send(&ctx, call).await? {
+            Answer::Results(r) => Ok(TimersOut {
+                results: results(&r)?,
+            }),
+            Answer::Err(e) => Err(e.error()),
+            other => Err(unexpected(&other)),
+        }
+    }
+    async fn timer_peek(&self, ctx: ReqCtx, req: TimerPeekReq) -> Result<TimerReadOut, RsmError> {
+        let body = self
+            .body(
+                &ctx,
+                Call::TimerPeek {
+                    queue: req.queue,
+                    timer_key: req.timer_key,
+                },
+            )
+            .await?;
+        Ok(TimerReadOut { body })
+    }
+    async fn timers_list(&self, ctx: ReqCtx, req: TimersListReq) -> Result<TimerReadOut, RsmError> {
+        let body = self
+            .body(
+                &ctx,
+                Call::TimersList {
+                    queue: req.queue,
+                    after: req.after,
+                    limit: req.limit,
+                },
+            )
+            .await?;
+        Ok(TimerReadOut { body })
+    }
+    async fn timers_count(
+        &self,
+        ctx: ReqCtx,
+        req: TimersCountReq,
+    ) -> Result<TimerReadOut, RsmError> {
+        let body = self
+            .body(
+                &ctx,
+                Call::TimersCount {
+                    queue: req.queue,
+                    prefix: req.prefix,
+                },
+            )
+            .await?;
+        Ok(TimerReadOut { body })
+    }
+    async fn timers_list_all(
+        &self,
+        ctx: ReqCtx,
+        req: TimersAllReq,
+    ) -> Result<TimerReadOut, RsmError> {
+        let body = self
+            .body(
+                &ctx,
+                Call::TimersListAll {
+                    per_queue: req.per_queue,
+                },
+            )
+            .await?;
+        Ok(TimerReadOut { body })
+    }
+    async fn api(&self, ctx: ReqCtx, req: ApiReq) -> Result<ApiOut, RsmError> {
+        let call = Call::Api {
+            method: req.method,
+            path: req.path,
+            query: req.query,
+            body: req.body,
+        };
+        match self.send(&ctx, call).await? {
+            Answer::Api { status, body } => Ok(ApiOut::json(status, body)),
+            Answer::Err(e) => Err(e.error()),
+            other => Err(unexpected(&other)),
+        }
+    }
+    async fn raft_membership(&self, ctx: ReqCtx) -> Result<ApiOut, RsmError> {
+        match self.send(&ctx, Call::RaftMembership).await? {
+            Answer::Api { status, body } => Ok(ApiOut::json(status, body)),
+            Answer::Err(e) => Err(e.error()),
+            other => Err(unexpected(&other)),
+        }
+    }
+    /// Changed by a member, on the group's leader.
+    async fn raft_change_membership(
+        &self,
+        ctx: ReqCtx,
+        change: crate::rsm::replicator::MembershipChange,
+    ) -> Result<ApiOut, RsmError> {
+        let change =
+            serde_json::to_string(&change).map_err(|e| RsmError::Internal(e.to_string()))?;
+        match self.send(&ctx, Call::ChangeMembership { change }).await? {
+            Answer::Api { status, body } => Ok(ApiOut::json(status, body)),
+            Answer::Err(e) => Err(e.error()),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    fn bootstrap(&self) -> RsmBootstrap {
+        RsmBootstrap::default()
+    }
+    fn route(&self) -> Route {
+        Route::Local
+    }
+    /// A group this node does not run says nothing of this node's health:
+    /// its members answer for it.
+    fn health(&self) -> RaftHealth {
+        RaftHealth {
+            role: "remote".into(),
+            leader_known: true,
+            term: 0,
+            applied: 0,
+            commit: 0,
+            lag_ms: 0,
+            quorum_ack_ms: None,
+            storage_ready: true,
+            apply: None,
+            cluster_version: None,
+            kinds: None,
+            link: None,
+        }
+    }
+    fn leads(&self, _tenant: &str) -> bool {
+        false
+    }
+    fn leader_node(&self, _tenant: &str) -> Option<u64> {
+        None
+    }
+    fn feed_followers(&self, _tenant: &str) -> Vec<String> {
+        Vec::new()
+    }
+    fn dlq_depth_by_queue(&self) -> Vec<(String, String, i64)> {
+        Vec::new()
+    }
+    fn prometheus(&self) -> String {
+        String::new()
+    }
+    fn notifier(&self) -> Option<&Arc<crate::notify::Notifier>> {
+        None
+    }
+    fn cluster_id(&self) -> Option<String> {
+        None
+    }
+    async fn hand_off_leadership(&self, _wait: Duration) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_call_and_its_answer_round_trip() {
+        let mut ctx = ReqCtx::new("acme", Deadline::after(Duration::from_secs(3)));
+        ctx.push_refusals = true;
+        let req = Request {
+            ctx: WireCtx::of(&ctx),
+            call: Call::Push {
+                raw: b"{\"items\":[]}".to_vec(),
+            },
+        };
+        let back: Request = decode(&encode(&req).unwrap()).unwrap();
+        assert_eq!(back.ctx.tenant, "acme");
+        assert_eq!(back.ctx.request_id, ctx.request_id);
+        assert!(back.ctx.push_refusals);
+        assert!(matches!(back.call, Call::Push { raw } if raw == b"{\"items\":[]}"));
+        let answer = Answer::Err(WireErr::of(&RsmError::Rejected {
+            code: "wrong_group".into(),
+            message: "m".into(),
+        }));
+        match decode::<Answer>(&encode(&answer).unwrap()).unwrap() {
+            Answer::Err(e) => assert!(
+                matches!(e.error(), RsmError::Rejected { code, .. } if code == "wrong_group")
+            ),
+            other => panic!("{other:?}"),
+        }
+        // A static name the wire carried as text comes back as one.
+        let e = WireErr::of(&RsmError::Forbidden {
+            code: "scope_denied",
+            message: "no".into(),
+        });
+        assert!(matches!(
+            e.error(),
+            RsmError::Forbidden {
+                code: "scope_denied",
+                ..
+            }
+        ));
+    }
+}

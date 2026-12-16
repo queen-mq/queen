@@ -415,3 +415,42 @@ func TestATakeOverSaysWhenTheContainerIsRenamed(t *testing.T) {
 		t.Fatalf("want the rename in the event, got %q", got)
 	}
 }
+
+// The namespace settings are identity settings: a takeover that would change
+// them is refused, and the same members written another way are the same.
+func TestNamespaceGroupsAreIdentity(t *testing.T) {
+	sts := chartStatefulSet()
+	qc := chartQueenCluster()
+	qc.Spec.Env = append(qc.Spec.Env, corev1.EnvVar{Name: "QUEEN_NAMESPACE_GROUPS", Value: "2"})
+	expectBlocked(t, takeoverBlocked(qc, sts, chartPods(sts, true)),
+		`QUEEN_NAMESPACE_GROUPS is "0" in its pods and would be "2"`)
+
+	withMembers := func(v string) *appsv1.StatefulSet {
+		s := chartStatefulSet()
+		s.Spec.Template.Spec.Containers[0].Env = append(s.Spec.Template.Spec.Containers[0].Env,
+			corev1.EnvVar{Name: "QUEEN_GROUP_MEMBERS", Value: v})
+		return s
+	}
+	running := withMembers("1=3,2, 1")
+	qc = chartQueenCluster()
+	qc.Spec.Env = append(qc.Spec.Env, corev1.EnvVar{Name: "QUEEN_GROUP_MEMBERS", Value: "1=1,2,3"})
+	if why := takeoverBlocked(qc, running, chartPods(running, true)); why != "" {
+		t.Fatalf("the same members written another way: want nothing in the way, got: %s", why)
+	}
+	qc = chartQueenCluster()
+	qc.Spec.Env = append(qc.Spec.Env, corev1.EnvVar{Name: "QUEEN_GROUP_MEMBERS", Value: "1=1,2"})
+	expectBlocked(t, takeoverBlocked(qc, running, chartPods(running, true)), `QUEEN_GROUP_MEMBERS`)
+}
+
+func TestGroupMembersAreReadAsTheBrokerReadsThem(t *testing.T) {
+	for in, want := range map[string]string{
+		"":               "",
+		"2=6,5,4; 1=3,1": "1=1,3;2=4,5,6",
+		"1=1,2,3":        "1=1,2,3",
+		"x=1":            "x=1",
+	} {
+		if got := canonicalGroupMembers(in); got != want {
+			t.Errorf("%q: got %q, want %q", in, got, want)
+		}
+	}
+}

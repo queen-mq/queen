@@ -48,6 +48,9 @@ mod locks;
 // The memory guard (memguard.rs): refuses heavy reads and storage-growing
 // writes near the memory limit. Twin of the `mod memguard;` in main.rs.
 mod memguard;
+// Namespaces (PLAN_NAMESPACES.md): the unit that commits together, and the
+// raft group each lives in. Twin of the `mod namespaces;` in main.rs.
+mod namespaces;
 // The memory plan and the byte budgets (membudget.rs). Twin of the
 // `mod membudget;` in main.rs.
 mod membudget;

@@ -28,6 +28,10 @@ mod kafka_inproc;
 // it. Twin of the `mod locks;` in lib.rs (the twin-list rule of its header).
 #[allow(dead_code)]
 mod locks;
+// Namespaces: the unit that commits together, and the raft group each lives
+// in. Twin of the `mod namespaces;` in lib.rs.
+#[allow(dead_code)]
+mod namespaces;
 // The memory guard: refuses heavy reads and storage-growing writes near the
 // memory limit. Twin of the `mod memguard;` in lib.rs.
 #[allow(dead_code)]

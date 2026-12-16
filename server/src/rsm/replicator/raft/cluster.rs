@@ -174,6 +174,36 @@ impl ClusterConfig {
     }
 }
 
+impl ClusterConfig {
+    /// [`ClusterConfig::for_group`] for a group that runs on some of the
+    /// nodes only (`QUEEN_GROUP_MEMBERS`, PLAN_NAMESPACES.md phase 2): its
+    /// members are `members` (node ids of the cluster), every one of which
+    /// initializes it with the same set; it prefers the member at position
+    /// `group mod n` among them as its leader. This node must be one of them.
+    pub fn for_group_members(
+        &self,
+        group: usize,
+        members: &[NodeId],
+    ) -> Result<ClusterConfig, String> {
+        if !members.contains(&self.node_id) {
+            return Err(format!(
+                "node {} is not a member of raft group {group} ({members:?})",
+                self.node_id
+            ));
+        }
+        let mut c = self.for_group(group)?;
+        c.members.retain(|id, _| members.contains(id));
+        if c.members.len() != members.len() {
+            return Err(format!(
+                "raft group {group}: its members {members:?} are not all in QUEEN_RAFT_PEERS"
+            ));
+        }
+        let ids: Vec<NodeId> = c.members.keys().copied().collect();
+        c.preferred_leader = (ids.len() > 1).then(|| ids[group % ids.len()]);
+        Ok(c)
+    }
+}
+
 /// Raft group `group`'s Raft address of a node whose group-0 Raft address is
 /// `addr`: the port plus `group` (the client address is the same for every
 /// group). What [`ClusterConfig::for_group`] applies to every member, and what

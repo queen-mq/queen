@@ -665,6 +665,17 @@ impl Engine {
         let g = match self.group_for(r, &c.tenant, queue, &c.group)? {
             Some(g) => g,
             None => {
+                // The namespace fence (`planner/catalog.rs`): a queue that
+                // does not exist here, whose home lives in another group, is
+                // that group's to serve — said, not answered empty for ever.
+                if let Err(refused) = crate::rsm::planner::catalog::absent_queue_here_committed(
+                    r,
+                    &self.place(),
+                    &c.tenant,
+                    queue,
+                )? {
+                    return Ok(PopStep::Refuse(refused));
+                }
                 // A wildcard pop MAY create a missing queue (004 ≈1046) so the
                 // group can register against it; without a create config it
                 // answers empty.
@@ -1095,6 +1106,15 @@ impl Engine {
         sink: &mut Option<oneshot::Sender<Reply>>,
     ) -> Result<PopStep> {
         let Some(g) = self.group_for(r, &c.tenant, &c.queue, &c.group)? else {
+            // The namespace fence, as for a wildcard pop.
+            if let Err(refused) = crate::rsm::planner::catalog::absent_queue_here_committed(
+                r,
+                &self.place(),
+                &c.tenant,
+                &c.queue,
+            )? {
+                return Ok(PopStep::Refuse(refused));
+            }
             return Ok(PopStep::Walked(Walk::default(), None, None));
         };
         // No such partition: empty, and not held (a pinned long poll parks
@@ -1249,6 +1269,19 @@ impl Engine {
         sink: &mut Option<oneshot::Sender<Reply>>,
     ) -> Result<PopStep> {
         let (ns, task) = (&c.namespace, &c.task);
+        // The namespace fence (`planner/catalog.rs`): a namespace is
+        // discovered in the group it lives in.
+        if !ns.is_empty() {
+            if let Err(refused) = crate::rsm::planner::catalog::namespace_here_committed(
+                r,
+                &self.place(),
+                &c.tenant,
+                ns,
+                None,
+            )? {
+                return Ok(PopStep::Refuse(refused));
+            }
+        }
         let mut queues: Vec<String> = Vec::new();
         // A filtered group's hidden queue carries its source's namespace and
         // task, and holds links to the source's messages: a discovery pop that

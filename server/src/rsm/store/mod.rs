@@ -835,6 +835,13 @@ pub struct StoreOpts {
     /// leave the lists out. Off (a store opened by a tool, or the segment
     /// path), rows are checkpointed whole.
     pub qlog_holds_hashes: bool,
+    /// The first partition id of a store whose counter was never written
+    /// ([`TypedReads::next_pid`]): 1, as every store began; a namespace
+    /// group's own range (`crate::namespaces::pid_floor`), so an ack names its
+    /// group by its partition id alone. Every replica of a group opens with
+    /// the same value, and nothing is written for it: the counter's first
+    /// write is apply's, as always.
+    pub pid_floor: u64,
     /// TEST ONLY: create a NEW store in format 0 (no checksums), as a build
     /// before format 1 did: a legacy fixture, and the A/B of the overhead.
     #[cfg(test)]
@@ -865,6 +872,7 @@ impl Default for StoreOpts {
             verify_reads: false,
             on_corrupt: None,
             qlog_holds_hashes: false,
+            pid_floor: 1,
             #[cfg(test)]
             create_legacy: false,
             #[cfg(test)]
@@ -1064,6 +1072,12 @@ pub trait Reads {
     /// the handle and not only on [`Store`], which a rebuild running against a
     /// read transaction does not hold.
     fn max_key_len(&self) -> usize;
+
+    /// The first partition id of a store whose counter was never written
+    /// ([`StoreOpts::pid_floor`]).
+    fn pid_floor(&self) -> u64 {
+        1
+    }
 
     /// The stored bytes of a RAM keyspace's values now
     /// ([`HeedStore::ram_value_bytes`]), on the handle for the same reason;

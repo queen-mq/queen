@@ -1584,6 +1584,11 @@ fn open_grouped_node(
                 node,
                 link.clone(),
                 placement(g, groups, pins),
+                crate::rsm::facade::groups::group_place(
+                    g,
+                    groups,
+                    &std::sync::Arc::new(pins.clone()),
+                ),
             )
             .unwrap_or_else(|e| panic!("open node {}, group {g}: {e}", cluster.node_id))
         })
@@ -2287,6 +2292,7 @@ async fn a_source_group_answers_only_the_standby_group_placed_as_it_is() {
     let placed = |group: usize, groups: usize, pins: &str| Placement {
         group,
         groups,
+        nsgroups: 0,
         pins: pins.to_string(),
     };
     // One read of the source's group `g` from the start of its log, as the

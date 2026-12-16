@@ -1557,7 +1557,7 @@ impl RaftFacade {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| format!("streams.{}", query.name));
-        let lease_id = uuid_bytes_to_string(&crate::util::uuidv7_bytes());
+        let lease_id = self.mint_lease_id();
         let cmd = crate::rsm::consume::IdleClaimCommand {
             tenant: ctx.tenant.clone(),
             queue: query.source_queue.clone(),

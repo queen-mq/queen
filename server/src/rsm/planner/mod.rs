@@ -82,6 +82,12 @@ use crate::rsm::state::Committed;
 use crate::rsm::store::rows::GroupRow;
 use crate::rsm::store::{keys, Keyspace, Reads, StoreError, TypedReads};
 
+/// Namespaces (PLAN_NAMESPACES.md): the fence every write passes, and the
+/// catalog command.
+pub mod catalog;
+/// Steps across namespaces (PLAN_NAMESPACES.md phase 3): a part prepared in
+/// each group with its holds, one decision, a finish in each group.
+pub mod cross;
 /// Queue deletes that cannot kill the cluster, names never taken twice (2.12).
 pub mod deleting;
 /// Homes: the shard of a key's in-flight state, by its name.
@@ -162,6 +168,10 @@ pub struct PlanConfig {
     /// The queues this leader is deleting ([`deleting::Deleting`]): one per
     /// batcher, shared by every copy of this config.
     pub deleting: std::sync::Arc<deleting::Deleting>,
+    /// This raft group's place among the node's groups
+    /// (`crate::namespaces`): what the namespace fence judges by
+    /// ([`catalog`]). The single group of a node that runs one by default.
+    pub place: crate::namespaces::GroupPlace,
 }
 
 impl Default for PlanConfig {
@@ -173,6 +183,7 @@ impl Default for PlanConfig {
             index_mode: IndexMode::Rows,
             cycle_cluster_version: None,
             deleting: Default::default(),
+            place: Default::default(),
         }
     }
 }
@@ -1634,6 +1645,53 @@ impl Overlay {
         }
     }
 
+    /// The queue rows of `tenant` that entries in flight write, the newest
+    /// layer winning (`None`: deleted in flight), into `out`. `true` when a
+    /// purge of the tenant is in flight, which masks every committed row: the
+    /// caller then cannot read committed state through this overlay.
+    pub(crate) fn tenant_queues_in_flight(
+        &self,
+        tenant: &str,
+        out: &mut HashMap<String, Option<QueueConfig>>,
+    ) -> bool {
+        let mut purged = false;
+        if self.tenant_purged_here(tenant) {
+            // Nothing below this layer is visible for the tenant.
+            out.clear();
+            purged = true;
+        } else if let Some(b) = self.base() {
+            purged = b.tenant_queues_in_flight(tenant, out);
+        }
+        for ((t, q), v) in &self.queues {
+            if t == tenant {
+                out.insert(q.clone(), v.v.clone());
+            }
+        }
+        purged
+    }
+
+    /// [`Overlay::tenant_queues_in_flight`] for the KV rows of one namespace.
+    pub(crate) fn tenant_kv_in_flight(
+        &self,
+        tenant: &str,
+        ns: &str,
+        out: &mut HashMap<String, Option<crate::rsm::store::rows::KvRow>>,
+    ) -> bool {
+        let mut purged = false;
+        if self.tenant_purged_here(tenant) {
+            out.clear();
+            purged = true;
+        } else if let Some(b) = self.base() {
+            purged = b.tenant_kv_in_flight(tenant, ns, out);
+        }
+        for ((t, n, k), v) in &self.kv {
+            if t == tenant && n == ns {
+                out.insert(k.clone(), v.v.clone());
+            }
+        }
+        purged
+    }
+
     fn kv_lookup(
         &self,
         tenant: &str,
@@ -2264,6 +2322,10 @@ pub struct Planner<'a, R: Reads + ?Sized> {
     /// ([`Planner::set_base_pid`]): a pid below it was committed before the
     /// cycle, so no entry in flight creates it. `None`: not told.
     base_pid: Option<u64>,
+    /// The step across namespaces this planner is finishing, while it plans
+    /// that step's part ([`cross`]): the keys that step holds are its own,
+    /// not a conflict. `None` everywhere else.
+    cross_owner: RefCell<Option<String>>,
 }
 
 /// The keys the footprint scheduler (`rsm/batcher_scheduler.rs`) groups and
@@ -2407,6 +2469,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
             seg_ctx_cache: RefCell::new(HashMap::new()),
             touches: None,
             base_pid: None,
+            cross_owner: RefCell::new(None),
         }
     }
 
@@ -2508,6 +2571,43 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         // Before anything folds: a store error here refuses the command whole.
         self.note_delete_steps(ov, &c.effects)?;
         let mut effects = c.effects.clone();
+        // The namespace fence of a configure (`catalog.rs`): the queue's
+        // home lives here, its label is what the fence settles, and a queue
+        // placed by its label gets its catalog row in the same entry.
+        let mut rows: Vec<kv::KvOp> = Vec::new();
+        let mut rows_tenant: Option<String> = None;
+        for e in effects.iter_mut() {
+            if let Effect::QueueUpsert { tenant, queue, cfg } = e {
+                let fence = self.check_queue_upsert(ov, tenant, queue, cfg)?;
+                if let Some(label) = fence.label {
+                    cfg.namespace = Some(label);
+                }
+                if let Some(row) = fence.row {
+                    // One tenant's rows, planned once (their KV versions are
+                    // drawn in one go): a configure is one tenant's.
+                    if rows_tenant.get_or_insert_with(|| tenant.clone()) != tenant {
+                        return Err(Refusal::client(
+                            "bad_request",
+                            "one command creates queues of one tenant",
+                        ));
+                    }
+                    if !rows.iter().any(|r| r.key() == row.key()) {
+                        rows.push(row);
+                    }
+                }
+            }
+        }
+        if let Some(tenant) = rows_tenant {
+            let plan = self.plan_kv_writes(ov, &tenant, &rows)?;
+            if plan.failed.is_some() {
+                return Err(Refusal::retry(
+                    "unavailable",
+                    "the namespace catalog changed under this configure; retry",
+                ));
+            }
+            self.check_effect_keys(ov, &plan.effects)?;
+            effects.extend(plan.effects);
+        }
         // A delete's page names no partition a delete is sweeping already.
         self.drop_pids_already_swept(ov, &mut effects)?;
         // Routing's other side of a catalog change (route.rs).

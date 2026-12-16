@@ -284,6 +284,14 @@ impl<S: Store + 'static> NodeReplicator<S> {
         }
     }
 
+    /// [`super::raft::RaftReplicator::set_call_handler`]; nothing on the
+    /// local replicator, which has no RPC server.
+    pub fn set_call_handler(&self, h: super::raft::RemoteHandler) {
+        if let NodeReplicator::Raft(r) = self {
+            r.set_call_handler(h);
+        }
+    }
+
     /// The membership as this node sees it; `None` for the local (single
     /// node, no consensus) replicator.
     pub fn cluster_view(&self) -> Option<super::raft::ClusterView> {

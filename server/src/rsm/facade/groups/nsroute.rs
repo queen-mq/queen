@@ -1,0 +1,2702 @@
+//! Namespace routing for a node that runs namespace groups
+//! (`QUEEN_NAMESPACE_GROUPS`, `crate::namespaces`, PLAN_NAMESPACES.md phase 1).
+//!
+//! Without namespace groups the router places every call on its tenant's
+//! group, as it always did ([`GroupRouter::namespaces_on`] is false). With
+//! them a call goes where the objects it names live:
+//!
+//! - a queue, to the group of its home namespace: the catalog row's, else
+//!   its name's ([`crate::namespaces::implicit_namespace`]);
+//! - a KV op, to the group of the namespace its KV namespace is;
+//! - an ack item, to the group its partition id names
+//!   ([`crate::namespaces::group_of_pid`]), or its lease id's tag; a renew,
+//!   to its lease id's;
+//! - a discovery pop, to the group of the namespace it discovers;
+//! - anything of none of these, to the tenant's default group.
+//!
+//! # The catalog cache
+//!
+//! Namespace placements and queue rows are read from the tenant's catalog
+//! (in its default group) and kept here per tenant ([`Catalogs`]). A row is
+//! written once and never changes, so the cache can only be stale by MISSING
+//! a row — and every group fences on its own rows (`planner/catalog.rs`): a
+//! call that reaches the wrong group is refused, nothing of it ran, and the
+//! refusal says where to go ([`WrongGroup`]). The router learns from it and
+//! sends the call again ([`REROUTES`] times at most). A cache older than
+//! [`CATALOG_TTL`] is read again in the background, for the calls whose
+//! answer cannot say it went astray (a read of a key that is absent here).
+//!
+//! # Several groups in one call
+//!
+//! A push or an ack batch is a list of independent items: it is cut by group,
+//! each part sent to its group, and the answers put back in item order. A KV
+//! call, a timer call and a transaction are each one atomic unit: over
+//! several groups they are refused with [`CROSS_NAMESPACE`] — phase 3 of the
+//! plan is what commits across groups.
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+use serde::Deserialize;
+use serde_json::value::RawValue;
+use serde_json::{json, Map, Value};
+
+use crate::namespaces::{self, PlacementRow, QueueRow, WrongGroup, CATALOG_KV_NS, CROSS_NAMESPACE};
+use crate::rsm::facade::{
+    AckOut, AckReq, ApiOut, ApiReq, ChangedAsk, KvFailure, KvListReq, KvOut, KvReq,
+    PartitionsChanged, PushOut, PushReq, RecordFetch, RecordPush, RecordPushed, RecordsFetched,
+    RecordsHeld, ReqCtx, Rsm, RsmError, TimerReadOut, TimersAllReq, TimersOut, TimersReq, TxnOut,
+    TxnReq,
+};
+
+use super::GroupRouter;
+
+/// How long a tenant's cached catalog is used before it is read again (in
+/// the background: the stale copy keeps routing meanwhile).
+pub(super) const CATALOG_TTL: Duration = Duration::from_secs(10);
+
+/// How many times a call refused for living in another group is sent again,
+/// each time to the group the refusal named.
+pub(super) const REROUTES: usize = 4;
+
+/// The first bytes of a binary push body (`RaftFacade::push_binary`).
+const PUSH_BINARY_MAGIC: &[u8] = b"QPB1";
+const PUSH_BINARY_ZSTD: u8 = 1;
+const PUSH_BINARY_SHORT: u8 = 2;
+const PUSH_BINARY_TXN: u8 = 4;
+const PUSH_BINARY_FRAMES: u8 = 8;
+
+/// The text a refusal of the namespace fence carries (`WrongGroup::message`):
+/// what a push answer's refused item is searched for.
+const WRONG_MARK: &str = "wrong_group: not in this raft group; ";
+
+// ---------------------------------------------------------------------------
+// The catalog cache
+// ---------------------------------------------------------------------------
+
+/// One tenant's catalog as this node last read it.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Catalog {
+    /// Declared namespace → its group.
+    namespaces: HashMap<String, usize>,
+    /// Queue with a row → its home namespace.
+    queues: HashMap<String, String>,
+}
+
+impl Catalog {
+    /// The catalog a page of rows of `queen-catalog` holds.
+    fn add_rows(&mut self, rows: &[Value]) {
+        for row in rows {
+            let (Some(key), Some(value)) =
+                (row.get("key").and_then(Value::as_str), row.get("value"))
+            else {
+                continue;
+            };
+            if let Some(ns) = key.strip_prefix("ns/") {
+                if let Some(p) = PlacementRow::from_json(value) {
+                    self.namespaces.insert(ns.to_string(), p.group);
+                }
+            } else if let Some(q) = key.strip_prefix("q/") {
+                if let Some(r) = QueueRow::from_json(value) {
+                    self.queues.insert(q.to_string(), r.namespace);
+                }
+            }
+        }
+    }
+
+    /// The home namespace of `queue`.
+    fn home<'a>(&'a self, queue: &'a str) -> &'a str {
+        self.queues
+            .get(queue)
+            .map(String::as_str)
+            .unwrap_or_else(|| namespaces::implicit_namespace(queue))
+    }
+}
+
+struct Cached {
+    catalog: Arc<Catalog>,
+    read_at: Instant,
+    refreshing: bool,
+}
+
+/// Every tenant's cached catalog.
+#[derive(Default)]
+pub(super) struct Catalogs {
+    by_tenant: RwLock<HashMap<String, Cached>>,
+}
+
+impl Catalogs {
+    fn get(&self, tenant: &str) -> Option<(Arc<Catalog>, Instant)> {
+        let map = self.by_tenant.read().unwrap_or_else(|p| p.into_inner());
+        map.get(tenant).map(|c| (c.catalog.clone(), c.read_at))
+    }
+
+    fn put(&self, tenant: &str, catalog: Arc<Catalog>) {
+        let mut map = self.by_tenant.write().unwrap_or_else(|p| p.into_inner());
+        map.insert(
+            tenant.to_string(),
+            Cached {
+                catalog,
+                read_at: Instant::now(),
+                refreshing: false,
+            },
+        );
+    }
+
+    /// Mark `tenant`'s copy as being read again: `false` when it already is.
+    fn begin_refresh(&self, tenant: &str) -> bool {
+        let mut map = self.by_tenant.write().unwrap_or_else(|p| p.into_inner());
+        match map.get_mut(tenant) {
+            Some(c) if !c.refreshing => {
+                c.refreshing = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn end_refresh(&self, tenant: &str) {
+        let mut map = self.by_tenant.write().unwrap_or_else(|p| p.into_inner());
+        if let Some(c) = map.get_mut(tenant) {
+            c.refreshing = false;
+        }
+    }
+
+    /// What a refusal that named the namespace's own group teaches: the
+    /// placement, and the queue's row when its home is not its name's.
+    fn learn(&self, tenant: &str, w: &WrongGroup) -> Arc<Catalog> {
+        let mut map = self.by_tenant.write().unwrap_or_else(|p| p.into_inner());
+        let cached = map.entry(tenant.to_string()).or_insert_with(|| Cached {
+            catalog: Arc::new(Catalog::default()),
+            read_at: Instant::now(),
+            refreshing: false,
+        });
+        let mut cat = (*cached.catalog).clone();
+        if let Some(ns) = &w.namespace {
+            cat.namespaces.insert(ns.clone(), w.group);
+            if let Some(q) = &w.queue {
+                if namespaces::implicit_namespace(q) != ns {
+                    cat.queues.insert(q.clone(), ns.clone());
+                }
+            }
+        }
+        cached.catalog = Arc::new(cat);
+        cached.catalog.clone()
+    }
+}
+
+/// Read `tenant`'s whole catalog off its default group `d`: committed rows,
+/// at the cluster's read index.
+async fn read_catalog(d: &dyn Rsm, ctx: &ReqCtx) -> Result<Catalog, String> {
+    let mut cat = Catalog::default();
+    let mut after: Option<String> = None;
+    loop {
+        let page = d
+            .kv_list(
+                ctx.clone(),
+                KvListReq {
+                    namespace: CATALOG_KV_NS.to_string(),
+                    prefix: String::new(),
+                    after: after.clone(),
+                    limit: Some(1000),
+                    keys_only: false,
+                    include_expired: false,
+                },
+            )
+            .await
+            .map_err(|e| format!("{e:?}"))?;
+        let v: Value = serde_json::from_str(&page).map_err(|e| e.to_string())?;
+        if let Some(rows) = v.get("rows").and_then(Value::as_array) {
+            cat.add_rows(rows);
+        }
+        let next = v
+            .get("nextAfter")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        match next {
+            Some(n) if v.get("truncated").and_then(Value::as_bool) == Some(true) => after = Some(n),
+            _ => return Ok(cat),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Refusals
+// ---------------------------------------------------------------------------
+
+/// The namespace fence's refusal in a facade's error, if that is what it is.
+pub(super) fn wrong_of_rsm(e: &RsmError) -> Option<WrongGroup> {
+    match e {
+        RsmError::Rejected { code, message } if code == namespaces::WRONG_GROUP => {
+            WrongGroup::parse(message)
+        }
+        _ => None,
+    }
+}
+
+fn wrong_of_kv(e: &KvFailure) -> Option<WrongGroup> {
+    match e {
+        KvFailure::Invalid { reason, detail, .. } if reason == namespaces::WRONG_GROUP => {
+            WrongGroup::parse(detail)
+        }
+        KvFailure::Rsm(e) => wrong_of_rsm(e),
+        _ => None,
+    }
+}
+
+/// The refusal of an atomic call whose objects live in several groups.
+fn cross_namespace(what: &str) -> RsmError {
+    RsmError::Rejected {
+        code: CROSS_NAMESPACE.to_string(),
+        message: format!(
+            "{what} names objects of namespaces that live in different raft groups: one call \
+             commits in one group (steps across namespaces are a later release)"
+        ),
+    }
+}
+
+/// A call that was refused for living elsewhere every time it was sent.
+fn lost_its_way() -> RsmError {
+    RsmError::Retry { leader_hint: None }
+}
+
+// ---------------------------------------------------------------------------
+// Routing
+// ---------------------------------------------------------------------------
+
+impl GroupRouter {
+    /// Whether this node runs namespace groups: only then is a call placed by
+    /// the objects it names rather than by its tenant.
+    pub(super) fn namespaces_on(&self) -> bool {
+        self.groups.len() > self.tenant_groups
+    }
+
+    /// `ctx.tenant`'s catalog: the cached copy, read again in the background
+    /// once it is older than [`CATALOG_TTL`]; read now when there is none.
+    pub(super) async fn catalog(&self, ctx: &ReqCtx) -> Arc<Catalog> {
+        let d = self.default_group(&ctx.tenant);
+        if let Some((cat, at)) = self.catalogs.get(&ctx.tenant) {
+            if at.elapsed() >= CATALOG_TTL && self.catalogs.begin_refresh(&ctx.tenant) {
+                let (group, cats, ctx) =
+                    (self.groups[d].clone(), self.catalogs.clone(), ctx.clone());
+                tokio::spawn(async move {
+                    match read_catalog(&*group, &ctx).await {
+                        Ok(cat) => cats.put(&ctx.tenant, Arc::new(cat)),
+                        Err(e) => {
+                            tracing::debug!(target: "rsm", tenant = %ctx.tenant, error = %e, "namespaces: the catalog was not read again; the cached copy stays");
+                            cats.end_refresh(&ctx.tenant);
+                        }
+                    }
+                });
+            }
+            return cat;
+        }
+        self.reload_catalog(ctx).await
+    }
+
+    /// Read `ctx.tenant`'s catalog now. A read that fails leaves what was
+    /// cached (or nothing: every call then goes to the default group, which
+    /// refuses with the right group what it does not hold).
+    async fn reload_catalog(&self, ctx: &ReqCtx) -> Arc<Catalog> {
+        let d = self.default_group(&ctx.tenant);
+        match read_catalog(&*self.groups[d], ctx).await {
+            Ok(cat) => {
+                let cat = Arc::new(cat);
+                self.catalogs.put(&ctx.tenant, cat.clone());
+                cat
+            }
+            Err(e) => {
+                tracing::debug!(target: "rsm", tenant = %ctx.tenant, error = %e, "namespaces: the catalog could not be read");
+                self.catalogs
+                    .get(&ctx.tenant)
+                    .map(|(c, _)| c)
+                    .unwrap_or_default()
+            }
+        }
+    }
+
+    /// What a [`WrongGroup`] refusal teaches, and the catalog to route with
+    /// next: the named group when it is the namespace's own (read off a
+    /// committed row), else a fresh read of the catalog.
+    async fn learn(&self, ctx: &ReqCtx, w: &WrongGroup) -> Arc<Catalog> {
+        if w.placed {
+            self.catalogs.learn(&ctx.tenant, w)
+        } else {
+            self.reload_catalog(ctx).await
+        }
+    }
+
+    pub(super) fn group_of_ns(&self, cat: &Catalog, tenant: &str, ns: &str) -> usize {
+        match cat.namespaces.get(ns) {
+            Some(g) if *g < self.groups.len() => *g,
+            _ => self.default_group(tenant),
+        }
+    }
+
+    pub(super) fn group_of_queue(&self, cat: &Catalog, tenant: &str, queue: &str) -> usize {
+        self.group_of_ns(cat, tenant, cat.home(queue))
+    }
+
+    fn group_of_kv_ns(&self, cat: &Catalog, tenant: &str, kv_ns: &str) -> usize {
+        self.group_of_ns(cat, tenant, namespaces::namespace_of_kv_ns(kv_ns))
+    }
+
+    /// The group of a partition id as a client sends it (a decimal string):
+    /// its range's, else the tenant's default group, which holds every id
+    /// minted before namespaces.
+    pub(super) fn group_of_pid_text(&self, tenant: &str, pid: &str) -> usize {
+        pid.trim()
+            .parse::<u64>()
+            .ok()
+            .and_then(namespaces::group_of_pid)
+            .filter(|g| *g < self.groups.len())
+            .unwrap_or_else(|| self.default_group(tenant))
+    }
+
+    /// The group of a lease id: its tag's, else the tenant's default group.
+    pub(super) fn group_of_lease_id(&self, tenant: &str, lease: &str) -> usize {
+        namespaces::group_of_lease(lease)
+            .filter(|g| *g < self.groups.len())
+            .unwrap_or_else(|| self.default_group(tenant))
+    }
+
+    /// Send a call of one object to the group `route` names in the tenant's
+    /// catalog; one refused for living elsewhere is sent again where the
+    /// refusal points.
+    pub(super) async fn routed<T, F, Fut>(
+        &self,
+        ctx: &ReqCtx,
+        route: impl Fn(&GroupRouter, &Catalog) -> usize,
+        call: F,
+    ) -> Result<T, RsmError>
+    where
+        F: Fn(Arc<dyn Rsm>) -> Fut,
+        Fut: std::future::Future<Output = Result<T, RsmError>>,
+    {
+        let mut cat = self.catalog(ctx).await;
+        for _ in 0..REROUTES {
+            let g = route(self, &cat);
+            match call(self.groups[g].clone()).await {
+                Err(e) => match wrong_of_rsm(&e) {
+                    Some(w) => cat = self.learn(ctx, &w).await,
+                    None => return Err(e),
+                },
+                ok => return ok,
+            }
+        }
+        Err(lost_its_way())
+    }
+
+    /// [`GroupRouter::routed`] for a KV call's failure type.
+    async fn routed_kv<T, F, Fut>(
+        &self,
+        ctx: &ReqCtx,
+        route: impl Fn(&GroupRouter, &Catalog) -> Result<usize, KvFailure>,
+        call: F,
+    ) -> Result<T, KvFailure>
+    where
+        F: Fn(Arc<dyn Rsm>) -> Fut,
+        Fut: std::future::Future<Output = Result<T, KvFailure>>,
+    {
+        let mut cat = self.catalog(ctx).await;
+        for _ in 0..REROUTES {
+            let g = route(self, &cat)?;
+            match call(self.groups[g].clone()).await {
+                Err(e) => match wrong_of_kv(&e) {
+                    Some(w) => cat = self.learn(ctx, &w).await,
+                    None => return Err(e),
+                },
+                ok => return ok,
+            }
+        }
+        Err(KvFailure::Rsm(lost_its_way()))
+    }
+
+    // -----------------------------------------------------------------------
+    // KV, timers, transactions: one atomic unit, one group
+    // -----------------------------------------------------------------------
+
+    /// The one group every op of a KV call lives in.
+    fn kv_group(&self, cat: &Catalog, tenant: &str, ops: &[Value]) -> Result<usize, KvFailure> {
+        let mut group: Option<usize> = None;
+        for op in ops {
+            let ns = op.get("ns").and_then(Value::as_str).unwrap_or("");
+            let g = self.group_of_kv_ns(cat, tenant, ns);
+            match group {
+                None => group = Some(g),
+                Some(h) if h == g => {}
+                Some(_) => {
+                    return Err(KvFailure::Rsm(RsmError::Rejected {
+                        code: CROSS_NAMESPACE.to_string(),
+                        message: "this KV call names KV namespaces that live in different raft \
+                                  groups: send its ops as the kv array of a transaction, which \
+                                  commits across them as one step"
+                            .into(),
+                    }))
+                }
+            }
+        }
+        Ok(group.unwrap_or_else(|| self.default_group(tenant)))
+    }
+
+    pub(super) async fn ns_kv(
+        &self,
+        ctx: ReqCtx,
+        req: KvReq,
+        raw: bool,
+    ) -> Result<KvOut, KvFailure> {
+        let tenant = ctx.tenant.clone();
+        self.routed_kv(
+            &ctx,
+            |r, cat| r.kv_group(cat, &tenant, &req.ops),
+            |g| {
+                let (ctx, req) = (ctx.clone(), req.clone());
+                async move {
+                    if raw {
+                        g.kv_raw(ctx, req).await
+                    } else {
+                        g.kv(ctx, req).await
+                    }
+                }
+            },
+        )
+        .await
+    }
+
+    pub(super) async fn ns_kv_list(
+        &self,
+        ctx: ReqCtx,
+        req: KvListReq,
+    ) -> Result<String, KvFailure> {
+        let tenant = ctx.tenant.clone();
+        self.routed_kv(
+            &ctx,
+            |r, cat| Ok(r.group_of_kv_ns(cat, &tenant, &req.namespace)),
+            |g| {
+                let (ctx, req) = (ctx.clone(), req.clone());
+                async move { g.kv_list(ctx, req).await }
+            },
+        )
+        .await
+    }
+
+    /// Every group's namespaces of the tenant: each KV namespace lives in one
+    /// group, so the lists are joined, in name order.
+    pub(super) async fn ns_kv_namespaces(&self, ctx: ReqCtx) -> Result<String, KvFailure> {
+        let answers = futures_util::future::join_all(
+            self.groups.iter().map(|g| g.kv_namespaces(ctx.clone())),
+        )
+        .await;
+        let mut all: Vec<Value> = Vec::new();
+        for a in answers {
+            if let Ok(Value::Array(rows)) = serde_json::from_str::<Value>(&a?) {
+                all.extend(rows);
+            }
+        }
+        all.sort_by(|a, b| {
+            let name = |v: &Value| {
+                v.get("namespace")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string()
+            };
+            name(a).cmp(&name(b))
+        });
+        all.dedup_by(|a, b| a.get("namespace") == b.get("namespace"));
+        Ok(Value::Array(all).to_string())
+    }
+
+    /// The one group every op of a timer call lives in: its queue's.
+    fn timers_group(&self, cat: &Catalog, tenant: &str, ops: &[Value]) -> Result<usize, RsmError> {
+        let mut group: Option<usize> = None;
+        for op in ops {
+            let queue = op.get("queue").and_then(Value::as_str).unwrap_or("");
+            let g = self.group_of_queue(cat, tenant, queue);
+            match group {
+                None => group = Some(g),
+                Some(h) if h == g => {}
+                Some(_) => return Err(cross_namespace("this timer call")),
+            }
+        }
+        Ok(group.unwrap_or_else(|| self.default_group(tenant)))
+    }
+
+    pub(super) async fn ns_timers_apply(
+        &self,
+        ctx: ReqCtx,
+        req: TimersReq,
+    ) -> Result<TimersOut, RsmError> {
+        let cat = self.catalog(&ctx).await;
+        // A call over several groups is refused before anything is sent.
+        self.timers_group(&cat, &ctx.tenant, &req.ops)?;
+        let tenant = ctx.tenant.clone();
+        self.routed(
+            &ctx,
+            |r, cat| {
+                r.timers_group(cat, &tenant, &req.ops)
+                    .unwrap_or_else(|_| r.default_group(&tenant))
+            },
+            |g| {
+                let (ctx, req) = (ctx.clone(), req.clone());
+                async move { g.timers_apply(ctx, req).await }
+            },
+        )
+        .await
+    }
+
+    /// The one group a transaction lives in: every push's queue, every ack's
+    /// partition (or lease), every KV op's namespace and every timer's queue
+    /// in the same group, or the refusal. `None`: a body this reads no
+    /// objects from (the default group answers it, and refuses what is wrong
+    /// with it).
+    fn txn_group(
+        &self,
+        cat: &Catalog,
+        tenant: &str,
+        body: &Value,
+    ) -> Result<Option<usize>, RsmError> {
+        let mut seen: Vec<usize> = Vec::new();
+        let list = |k: &str| {
+            body.get(k)
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+        };
+        for op in list("operations") {
+            match op.get("type").and_then(Value::as_str) {
+                Some("push") => {
+                    for item in op
+                        .get("items")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                    {
+                        seen.extend(self.element_group(cat, tenant, item));
+                    }
+                    if let Some(q) = op.get("queue").and_then(Value::as_str) {
+                        seen.push(self.group_of_queue(cat, tenant, q));
+                    }
+                }
+                _ => seen.extend(self.element_group(cat, tenant, &op)),
+            }
+        }
+        for lease in list("requiredLeases") {
+            if let Some(l) = lease.as_str() {
+                seen.push(self.group_of_lease_id(tenant, l));
+            }
+        }
+        for pos in list("positions") {
+            seen.extend(self.element_group(cat, tenant, &pos));
+        }
+        for op in list("kv") {
+            let ns = op.get("ns").and_then(Value::as_str).unwrap_or("");
+            seen.push(self.group_of_kv_ns(cat, tenant, ns));
+        }
+        for op in list("timers") {
+            if let Some(q) = op.get("queue").and_then(Value::as_str) {
+                seen.push(self.group_of_queue(cat, tenant, q));
+            }
+        }
+        match seen.first() {
+            None => Ok(None),
+            Some(&g) if seen.iter().all(|h| *h == g) => Ok(Some(g)),
+            Some(_) => Err(cross_namespace("this transaction")),
+        }
+    }
+
+    /// The group of one element of a transaction: the partition its id
+    /// names, else its lease's, else its queue's.
+    fn element_group(&self, cat: &Catalog, tenant: &str, v: &Value) -> Option<usize> {
+        if let Some(p) = text(v.get("partitionId")) {
+            return Some(self.group_of_pid_text(tenant, &p));
+        }
+        if let Some(l) = v
+            .get("leaseId")
+            .and_then(Value::as_str)
+            .filter(|l| !l.is_empty())
+        {
+            return Some(self.group_of_lease_id(tenant, l));
+        }
+        v.get("queue")
+            .and_then(Value::as_str)
+            .map(|q| self.group_of_queue(cat, tenant, q))
+    }
+
+    pub(super) async fn ns_transaction(
+        &self,
+        ctx: ReqCtx,
+        req: TxnReq,
+    ) -> Result<TxnOut, RsmError> {
+        // A binary transaction body (`QTB1`) names its objects in a layout of
+        // its own: it is the tenant's default group's to answer until the
+        // router reads that layout too. Its objects are fenced there.
+        let body: Option<Value> = serde_json::from_slice(&req.raw).ok();
+        let tenant = ctx.tenant.clone();
+        let mut cat = self.catalog(&ctx).await;
+        for _ in 0..REROUTES {
+            let g = match &body {
+                Some(b) => match self.txn_group(&cat, &tenant, b) {
+                    Ok(g) => g.unwrap_or_else(|| self.default_group(&tenant)),
+                    // Objects of several groups: a step across namespaces.
+                    Err(RsmError::Rejected { code, .. }) if code == CROSS_NAMESPACE => {
+                        return self.cross_step(ctx, b).await;
+                    }
+                    Err(e) => return Err(e),
+                },
+                None => self.default_group(&tenant),
+            };
+            let out = self.groups[g].transaction(ctx.clone(), req.clone()).await;
+            let wrong = match &out {
+                Err(e) => wrong_of_rsm(e),
+                // A refused transaction is answered with its refusal in the
+                // body (status 400), not as an error.
+                Ok(o) if !o.committed && o.status != 200 && o.body.contains(WRONG_MARK) => {
+                    WrongGroup::parse(&o.body)
+                }
+                Ok(_) => None,
+            };
+            match wrong {
+                Some(w) => cat = self.learn(&ctx, &w).await,
+                None => return out,
+            }
+        }
+        Err(lost_its_way())
+    }
+}
+
+/// A JSON value a client may send as a number or as a string (a partition id).
+fn text(v: Option<&Value>) -> Option<String> {
+    match v? {
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pushes: cut by group, answers put back in order
+// ---------------------------------------------------------------------------
+
+/// One piece of a push that goes to one group whole: a JSON item, or a binary
+/// group (one queue and partition). `slots`: the answer positions of its
+/// messages, from `first`.
+struct Unit<'a> {
+    queue: Cow<'a, str>,
+    bytes: &'a [u8],
+    first: usize,
+    slots: usize,
+}
+
+/// The form of a push body.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Form {
+    Json,
+    /// A binary body's flags, its compression of the whole taken off.
+    Binary(u8),
+}
+
+impl Form {
+    /// The body of a push of `units`, in this form.
+    fn body(self, units: &[&Unit<'_>]) -> Vec<u8> {
+        match self {
+            Form::Json => {
+                let len: usize = units.iter().map(|u| u.bytes.len() + 1).sum();
+                let mut out = Vec::with_capacity(len + 12);
+                out.extend_from_slice(b"{\"items\":[");
+                for (i, u) in units.iter().enumerate() {
+                    if i > 0 {
+                        out.push(b',');
+                    }
+                    out.extend_from_slice(u.bytes);
+                }
+                out.extend_from_slice(b"]}");
+                out
+            }
+            Form::Binary(flags) => {
+                let len: usize = units.iter().map(|u| u.bytes.len()).sum();
+                let mut out = Vec::with_capacity(len + 9);
+                out.extend_from_slice(PUSH_BINARY_MAGIC);
+                out.push(flags);
+                out.extend_from_slice(&(units.len() as u32).to_le_bytes());
+                for u in units {
+                    out.extend_from_slice(u.bytes);
+                }
+                out
+            }
+        }
+    }
+
+    fn short(self) -> bool {
+        matches!(self, Form::Binary(f) if f & PUSH_BINARY_SHORT != 0)
+    }
+}
+
+/// A JSON push body's items, as units: `None` when it is not one this reads
+/// (the default group answers it, with the exact refusal).
+fn json_units(raw: &[u8]) -> Option<Vec<Unit<'_>>> {
+    #[derive(Deserialize)]
+    struct Body<'a> {
+        #[serde(borrow)]
+        items: Vec<&'a RawValue>,
+    }
+    #[derive(Deserialize)]
+    struct Item<'a> {
+        #[serde(borrow)]
+        queue: Cow<'a, str>,
+    }
+    let body: Body<'_> = serde_json::from_slice(raw).ok()?;
+    let mut units = Vec::with_capacity(body.items.len());
+    for (i, item) in body.items.iter().enumerate() {
+        let parsed: Item<'_> = serde_json::from_str(item.get()).ok()?;
+        units.push(Unit {
+            queue: parsed.queue,
+            bytes: item.get().as_bytes(),
+            first: i,
+            slots: 1,
+        });
+    }
+    Some(units)
+}
+
+/// A binary push body's groups, as units, over `body` (the decompressed body
+/// when the whole was compressed). `None` when it is not one this reads.
+fn binary_units(body: &[u8], flags: u8) -> Option<Vec<Unit<'_>>> {
+    let mut at = 0usize;
+    let take = |at: &mut usize, n: usize| -> Option<&[u8]> {
+        let s = body.get(*at..at.checked_add(n)?)?;
+        *at += n;
+        Some(s)
+    };
+    let u16_at = |at: &mut usize| -> Option<usize> {
+        let b = take(at, 2)?;
+        Some(u16::from_le_bytes([b[0], b[1]]) as usize)
+    };
+    let u32_at = |at: &mut usize| -> Option<usize> {
+        let b = take(at, 4)?;
+        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
+    };
+    let groups = u32_at(&mut at)?;
+    let mut units = Vec::with_capacity(groups.min(4096));
+    let mut first = 0usize;
+    for _ in 0..groups {
+        let start = at;
+        let qlen = u16_at(&mut at)?;
+        let queue = std::str::from_utf8(take(&mut at, qlen)?).ok()?;
+        let plen = u16_at(&mut at)?;
+        take(&mut at, plen)?;
+        let n = u32_at(&mut at)?;
+        if flags & PUSH_BINARY_FRAMES != 0 {
+            let zlen = u32_at(&mut at)?;
+            take(&mut at, zlen)?;
+        } else {
+            for _ in 0..n {
+                if flags & PUSH_BINARY_TXN != 0 {
+                    let tlen = u16_at(&mut at)?;
+                    take(&mut at, tlen)?;
+                }
+                let len = u32_at(&mut at)?;
+                take(&mut at, len)?;
+            }
+        }
+        units.push(Unit {
+            queue: Cow::Borrowed(queue),
+            bytes: &body[start..at],
+            first,
+            slots: n,
+        });
+        first += n;
+    }
+    (at == body.len()).then_some(units)
+}
+
+/// What one group answered for its part of a push.
+enum PartAnswer {
+    /// One object per message, in its part's order.
+    Items(Vec<Map<String, Value>>),
+    /// Counts, and the refused messages by their index in the part.
+    Counts {
+        queued: u64,
+        duplicate: u64,
+        error: u64,
+        refused: Vec<(usize, String)>,
+    },
+}
+
+fn part_answer(form: Form, body: &str) -> Option<PartAnswer> {
+    if form.short() {
+        let v: Value = serde_json::from_str(body).ok()?;
+        let n = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
+        let refused = v
+            .get("refused")
+            .and_then(Value::as_array)
+            .map(|rs| {
+                rs.iter()
+                    .filter_map(|r| {
+                        Some((
+                            r.get("index")?.as_u64()? as usize,
+                            r.get("error")?.as_str()?.to_string(),
+                        ))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        return Some(PartAnswer::Counts {
+            queued: n("queued"),
+            duplicate: n("duplicate"),
+            error: n("error"),
+            refused,
+        });
+    }
+    serde_json::from_str::<Vec<Map<String, Value>>>(body)
+        .ok()
+        .map(PartAnswer::Items)
+}
+
+impl GroupRouter {
+    pub(super) async fn ns_push(&self, ctx: ReqCtx, req: PushReq) -> Result<PushOut, RsmError> {
+        // The whole body as units, in its form.
+        let inflated: Vec<u8>;
+        let (form, units) = if req.raw.starts_with(PUSH_BINARY_MAGIC) {
+            let Some(&flags) = req.raw.get(4) else {
+                return self.pick(&ctx.tenant).push(ctx, req).await;
+            };
+            let body: &[u8] = if flags & PUSH_BINARY_ZSTD != 0 && flags & PUSH_BINARY_FRAMES == 0 {
+                match req
+                    .raw
+                    .get(9..)
+                    .and_then(|z| zstd::stream::decode_all(z).ok())
+                {
+                    Some(b) => {
+                        inflated = b;
+                        &inflated
+                    }
+                    None => return self.pick(&ctx.tenant).push(ctx, req).await,
+                }
+            } else {
+                &req.raw[5..]
+            };
+            match binary_units(body, flags) {
+                Some(u) => (Form::Binary(flags & !PUSH_BINARY_ZSTD), u),
+                None => return self.pick(&ctx.tenant).push(ctx, req).await,
+            }
+        } else {
+            match json_units(&req.raw) {
+                Some(u) if !u.is_empty() => (Form::Json, u),
+                _ => return self.pick(&ctx.tenant).push(ctx, req).await,
+            }
+        };
+        let total: usize = units.iter().map(|u| u.slots).sum();
+        let mut cat = self.catalog(&ctx).await;
+
+        // One group for every unit, the common case: the body goes as it came.
+        let first = self.group_of_queue(&cat, &ctx.tenant, &units[0].queue);
+        let whole = units
+            .iter()
+            .all(|u| self.group_of_queue(&cat, &ctx.tenant, &u.queue) == first);
+        if whole && ctx.ordered.is_some() || whole && !form.short() {
+            let out = self.groups[first].push(ctx.clone(), req.clone()).await;
+            match &out {
+                // Nothing refused for living elsewhere: the answer as it is.
+                Ok(o) if !o.body.contains(WRONG_MARK) => return out,
+                Err(e) if wrong_of_rsm(e).is_none() => return out,
+                _ if ctx.ordered.is_some() => {
+                    // An ordered push is never sent twice (a part of it may be
+                    // in the log already): its caller resends it in order.
+                    return Err(RsmError::Rejected {
+                        code: namespaces::WRONG_GROUP.into(),
+                        message: "this push reached a raft group its queues do not live in; \
+                                  send it again"
+                            .into(),
+                    });
+                }
+                _ => {}
+            }
+        } else if ctx.ordered.is_some() {
+            // An ordered push over several groups would settle before every
+            // group had it: refused, so the caller keeps its order.
+            return Err(cross_namespace("this ordered push"));
+        }
+
+        // Cut by group; send again what a group refused for living elsewhere.
+        let mut slots: Vec<Option<Map<String, Value>>> = vec![None; total];
+        let mut counts = (0u64, 0u64, 0u64); // queued, duplicate, error (short)
+        let mut short_done = vec![false; total];
+        let mut pending: Vec<usize> = (0..units.len()).collect();
+        let mut failure: Option<RsmError> = None;
+        let mut answered_any = false;
+        for _ in 0..REROUTES {
+            if pending.is_empty() {
+                break;
+            }
+            let mut by_group: HashMap<usize, Vec<usize>> = HashMap::new();
+            for &u in &pending {
+                by_group
+                    .entry(self.group_of_queue(&cat, &ctx.tenant, &units[u].queue))
+                    .or_default()
+                    .push(u);
+            }
+            let sends = by_group.into_iter().map(|(g, us)| {
+                let parts: Vec<&Unit<'_>> = us.iter().map(|&u| &units[u]).collect();
+                let body = form.body(&parts);
+                let sub = ReqCtx {
+                    push_refusals: true,
+                    ..ctx.clone()
+                };
+                let group = self.groups[g].clone();
+                async move { (us, group.push(sub, PushReq { raw: body }).await) }
+            });
+            let answers = futures_util::future::join_all(sends).await;
+            pending.clear();
+            let mut learned: Vec<WrongGroup> = Vec::new();
+            for (us, out) in answers {
+                let out = match out {
+                    Ok(o) => o,
+                    Err(e) => {
+                        if let Some(w) = wrong_of_rsm(&e) {
+                            learned.push(w);
+                            pending.extend(us);
+                        } else {
+                            failure.get_or_insert(e.clone());
+                            for &u in &us {
+                                let unit = &units[u];
+                                for s in unit.first..unit.first + unit.slots {
+                                    slots[s] = Some(error_item(s, &unit.queue, &e.to_string()));
+                                    short_done[s] = true;
+                                }
+                            }
+                            counts.2 += us.iter().map(|&u| units[u].slots as u64).sum::<u64>();
+                        }
+                        continue;
+                    }
+                };
+                answered_any = true;
+                // The part's message positions, in its order.
+                let positions: Vec<(usize, usize)> = us
+                    .iter()
+                    .flat_map(|&u| {
+                        (units[u].first..units[u].first + units[u].slots).map(move |s| (u, s))
+                    })
+                    .collect();
+                match part_answer(form, &out.body) {
+                    Some(PartAnswer::Items(items)) => {
+                        let mut astray: Vec<usize> = Vec::new();
+                        for (k, mut item) in items.into_iter().enumerate() {
+                            let Some(&(u, s)) = positions.get(k) else {
+                                continue;
+                            };
+                            let error = item.get("error").and_then(Value::as_str).unwrap_or("");
+                            if let Some(w) = WrongGroup::parse(error) {
+                                learned.push(w);
+                                if !astray.contains(&u) {
+                                    astray.push(u);
+                                }
+                                continue;
+                            }
+                            item.insert("index".into(), json!(s));
+                            slots[s] = Some(item);
+                        }
+                        pending.extend(astray);
+                    }
+                    Some(PartAnswer::Counts {
+                        queued,
+                        duplicate,
+                        error,
+                        refused,
+                    }) => {
+                        let mut astray: Vec<usize> = Vec::new();
+                        let mut wrong = 0u64;
+                        for (k, e) in &refused {
+                            if let (Some(w), Some(&(u, _))) =
+                                (WrongGroup::parse(e), positions.get(*k))
+                            {
+                                learned.push(w);
+                                wrong += 1;
+                                if !astray.contains(&u) {
+                                    astray.push(u);
+                                }
+                            }
+                        }
+                        counts.0 += queued;
+                        counts.1 += duplicate;
+                        counts.2 += error - wrong.min(error);
+                        for &(u, s) in &positions {
+                            if !astray.contains(&u) {
+                                short_done[s] = true;
+                            }
+                        }
+                        pending.extend(astray);
+                    }
+                    None => {
+                        // An answer this cannot read: its part is answered
+                        // as an error rather than sent twice.
+                        failure.get_or_insert(RsmError::Internal("push part answer".into()));
+                        for &(u, s) in &positions {
+                            slots[s] = Some(error_item(s, &units[u].queue, "unreadable answer"));
+                            short_done[s] = true;
+                        }
+                    }
+                }
+            }
+            for w in &learned {
+                cat = self.learn(&ctx, w).await;
+            }
+        }
+        // Still refused after every reroute: answered as such.
+        for &u in &pending {
+            let unit = &units[u];
+            for s in unit.first..unit.first + unit.slots {
+                slots[s] = Some(error_item(s, &unit.queue, &lost_its_way().to_string()));
+                short_done[s] = true;
+            }
+            counts.2 += unit.slots as u64;
+        }
+        if !answered_any {
+            if let Some(e) = failure {
+                // Nothing of it reached any group: the error, as a push to one
+                // group would have answered it.
+                return Err(e);
+            }
+        }
+        let body = if form.short() {
+            format!(
+                "{{\"count\":{total},\"queued\":{},\"duplicate\":{},\"error\":{}}}",
+                counts.0, counts.1, counts.2
+            )
+        } else {
+            Value::Array(
+                slots
+                    .into_iter()
+                    .enumerate()
+                    .map(|(s, item)| {
+                        Value::Object(item.unwrap_or_else(|| error_item(s, "", "unanswered")))
+                    })
+                    .collect(),
+            )
+            .to_string()
+        };
+        Ok(PushOut { body })
+    }
+
+    /// [`Rsm::push_records`], cut by group; the answers in item order.
+    pub(super) async fn ns_push_records(
+        &self,
+        ctx: ReqCtx,
+        items: Vec<RecordPush>,
+    ) -> Result<Vec<RecordPushed>, RsmError> {
+        if items.is_empty() {
+            return self.pick(&ctx.tenant).push_records(ctx, items).await;
+        }
+        let mut cat = self.catalog(&ctx).await;
+        for _ in 0..REROUTES {
+            let mut by_group: HashMap<usize, Vec<usize>> = HashMap::new();
+            for (i, it) in items.iter().enumerate() {
+                by_group
+                    .entry(self.group_of_queue(&cat, &ctx.tenant, &it.queue))
+                    .or_default()
+                    .push(i);
+            }
+            if by_group.len() > 1 && ctx.ordered.is_some() {
+                return Err(cross_namespace("this ordered push"));
+            }
+            let sends = by_group.into_iter().map(|(g, idx)| {
+                let part: Vec<RecordPush> = idx.iter().map(|&i| items[i].clone()).collect();
+                let (group, sub) = (self.groups[g].clone(), ctx.clone());
+                async move { (idx, group.push_records(sub, part).await) }
+            });
+            let answers = futures_util::future::join_all(sends).await;
+            let mut out: Vec<Option<RecordPushed>> = vec![None; items.len()];
+            let mut wrong: Option<WrongGroup> = None;
+            for (idx, a) in answers {
+                match a {
+                    Ok(pushed) => {
+                        for (k, p) in pushed.into_iter().enumerate() {
+                            if let Some(&i) = idx.get(k) {
+                                out[i] = Some(p);
+                            }
+                        }
+                    }
+                    Err(e) => match wrong_of_rsm(&e) {
+                        Some(w) => wrong = Some(w),
+                        None => return Err(e),
+                    },
+                }
+            }
+            match wrong {
+                // A part refused whole for living elsewhere wrote nothing; the
+                // parts that were not refused are written. Sending everything
+                // again would write those twice, so only a call whose every
+                // part was refused is sent again.
+                Some(w) if out.iter().all(Option::is_none) => {
+                    cat = self.learn(&ctx, &w).await;
+                }
+                Some(w) => {
+                    self.learn(&ctx, &w).await;
+                    return Ok(out
+                        .into_iter()
+                        .map(|p| {
+                            p.unwrap_or(RecordPushed {
+                                status: "error",
+                                offset: None,
+                            })
+                        })
+                        .collect());
+                }
+                None => {
+                    return Ok(out
+                        .into_iter()
+                        .map(|p| {
+                            p.unwrap_or(RecordPushed {
+                                status: "error",
+                                offset: None,
+                            })
+                        })
+                        .collect())
+                }
+            }
+        }
+        Err(lost_its_way())
+    }
+
+    // -----------------------------------------------------------------------
+    // Acks: cut by partition id
+    // -----------------------------------------------------------------------
+
+    pub(super) async fn ns_ack(&self, ctx: ReqCtx, req: AckReq) -> Result<AckOut, RsmError> {
+        let Ok(body) = serde_json::from_slice::<Map<String, Value>>(&req.raw) else {
+            return self.pick(&ctx.tenant).ack(ctx, req).await;
+        };
+        let tenant = ctx.tenant.clone();
+        let item_group = |item: &Map<String, Value>| -> usize {
+            if let Some(p) = text(item.get("partitionId")) {
+                return self.group_of_pid_text(&tenant, &p);
+            }
+            match item.get("leaseId").and_then(Value::as_str) {
+                Some(l) if !l.is_empty() => self.group_of_lease_id(&tenant, l),
+                _ => self.default_group(&tenant),
+            }
+        };
+        let Some(items) = body.get("acknowledgments").and_then(Value::as_array) else {
+            // One ack: one partition.
+            let g = item_group(&body);
+            return self.groups[g].ack(ctx, req).await;
+        };
+        let groups: Vec<usize> = items
+            .iter()
+            .map(|it| {
+                it.as_object()
+                    .map_or(self.default_group(&tenant), item_group)
+            })
+            .collect();
+        let first = groups
+            .first()
+            .copied()
+            .unwrap_or_else(|| self.default_group(&tenant));
+        if groups.iter().all(|g| *g == first) {
+            return self.groups[first].ack(ctx, req).await;
+        }
+        // Cut by group: the same body, each with its own items.
+        let counts = body.get("answer").and_then(Value::as_str) == Some("counts");
+        let mut by_group: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (i, g) in groups.iter().enumerate() {
+            by_group.entry(*g).or_default().push(i);
+        }
+        let sends = by_group.into_iter().map(|(g, idx)| {
+            let mut part = body.clone();
+            part.insert(
+                "acknowledgments".into(),
+                Value::Array(idx.iter().map(|&i| items[i].clone()).collect()),
+            );
+            let sub = AckReq {
+                queue: req.queue.clone(),
+                group: req.group.clone(),
+                raw: Value::Object(part).to_string().into_bytes(),
+            };
+            let (group, ctx) = (self.groups[g].clone(), ctx.clone());
+            async move { (idx, group.ack(ctx, sub).await) }
+        });
+        let answers = futures_util::future::join_all(sends).await;
+        let mut merged: Vec<Option<Value>> = vec![None; items.len()];
+        let (mut count, mut success, mut failed) = (0u64, 0u64, 0u64);
+        let mut first_error: Option<Value> = None;
+        let mut failure: Option<RsmError> = None;
+        let mut answered_any = false;
+        for (idx, a) in answers {
+            match a {
+                Ok(o) => {
+                    answered_any = true;
+                    if counts {
+                        let v: Value = serde_json::from_str(&o.body).unwrap_or(Value::Null);
+                        let n = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
+                        count += n("count");
+                        success += n("success");
+                        failed += n("failed");
+                        if first_error.is_none() && !v.get("error").is_none_or(Value::is_null) {
+                            first_error = v.get("error").cloned();
+                        }
+                    } else {
+                        let rows: Vec<Map<String, Value>> =
+                            serde_json::from_str(&o.body).unwrap_or_default();
+                        for (k, mut row) in rows.into_iter().enumerate() {
+                            if let Some(&i) = idx.get(k) {
+                                row.insert("index".into(), json!(i));
+                                merged[i] = Some(Value::Object(row));
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    failure.get_or_insert(e);
+                    if counts {
+                        count += idx.len() as u64;
+                        failed += idx.len() as u64;
+                        first_error.get_or_insert(Value::String(msg));
+                    } else {
+                        for &i in &idx {
+                            merged[i] = Some(json!({
+                                "index": i,
+                                "transactionId": items[i].get("transactionId").cloned().unwrap_or(Value::Null),
+                                "success": false,
+                                "error": msg,
+                                "leaseReleased": false,
+                                "dlq": false,
+                                "noop": false,
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+        if !answered_any {
+            if let Some(e) = failure {
+                return Err(e);
+            }
+        }
+        let body = if counts {
+            json!({
+                "count": count,
+                "success": success,
+                "failed": failed,
+                "error": first_error.unwrap_or(Value::Null),
+            })
+            .to_string()
+        } else {
+            Value::Array(
+                merged
+                    .into_iter()
+                    .map(|v| v.unwrap_or(Value::Null))
+                    .collect(),
+            )
+            .to_string()
+        };
+        Ok(AckOut { body })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The admin routes
+// ---------------------------------------------------------------------------
+
+/// The value of `key` in a query string (`a=1&b=2`), percent-decoded.
+fn query_value(query: Option<&str>, key: &str) -> Option<String> {
+    query?.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        (k == key).then(|| percent_decode(v))
+    })
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'%' if i + 2 < b.len() => {
+                let hex = std::str::from_utf8(&b[i + 1..i + 3]).ok();
+                match hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                    Some(v) => {
+                        out.push(v);
+                        i += 3;
+                        continue;
+                    }
+                    None => out.push(b'%'),
+                }
+            }
+            b'+' => out.push(b' '),
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// What an admin route is about, for the router.
+enum Target {
+    /// The queue's group.
+    Queue(String),
+    /// The group of a partition id (a decimal string).
+    Pid(String),
+    /// The group of a namespace.
+    Namespace(String),
+    /// Every group: a list or an aggregate, joined.
+    Read,
+    /// Every group: a change of what may live in any of them.
+    Write,
+    /// Whichever group has it (a dead letter by its id).
+    Search,
+    /// The tenant's default group, as before namespaces.
+    Default,
+}
+
+/// The queues a body names: `queue` at its top, or in its entries.
+fn body_queues(body: &[u8]) -> Vec<String> {
+    let Ok(v) = serde_json::from_slice::<Value>(body) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Some(q) = v.get("queue").and_then(Value::as_str) {
+        out.push(q.to_string());
+    }
+    for key in ["entries", "partitions", "queues", "positions", "asks"] {
+        for e in v.get(key).and_then(Value::as_array).into_iter().flatten() {
+            if let Some(q) = e.get("queue").and_then(Value::as_str) {
+                out.push(q.to_string());
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn target_of(req: &ApiReq) -> Target {
+    let segs: Vec<&str> = req.path.trim_matches('/').split('/').collect();
+    let m = req.method.as_str();
+    let numeric = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+    match (m, segs.as_slice()) {
+        // A queue in the path.
+        (_, ["api", "v1", "resources", "queues", q, ..]) => Target::Queue(percent_decode(q)),
+        ("GET", ["api", "v1", "status", "queues", q]) => Target::Queue(percent_decode(q)),
+        (_, ["api", "v1", "consumer-groups", _, "queues", q, ..]) => {
+            Target::Queue(percent_decode(q))
+        }
+        // A partition id in the path.
+        (_, ["api", "v1", "messages", pid, _, ..]) if numeric(pid) => Target::Pid(pid.to_string()),
+        ("GET", ["api", "v1", "traces", pid, _]) if numeric(pid) => Target::Pid(pid.to_string()),
+        // A queue in the query.
+        ("GET", ["api", "v1", "messages"]) | (_, ["api", "v1", "dlq"]) => {
+            match query_value(req.query.as_deref(), "queue").filter(|q| !q.is_empty()) {
+                Some(q) => Target::Queue(q),
+                None => Target::Read,
+            }
+        }
+        // A queue in the body.
+        ("POST", ["api", "v1", "fetch"])
+        | ("POST", ["api", "v1", "fetch", "offsets"])
+        | ("POST", ["api", "v1", "feed"])
+        | ("POST", ["api", "v1", "partitions", "changed"])
+        | ("POST", ["api", "v1", "consumer-groups", "positions"])
+        | ("POST", ["api", "v1", "traces"]) => {
+            let qs = body_queues(&req.body);
+            match qs.as_slice() {
+                [q, ..] => Target::Queue(q.clone()),
+                [] => Target::Default,
+            }
+        }
+        ("POST", ["api", "v1", "dlq", _, "replay"]) => Target::Search,
+        // Lists and aggregates of the tenant.
+        ("GET", ["api", "v1", "resources", "queues"])
+        | ("GET", ["api", "v1", "resources", "partitions"])
+        | ("GET", ["api", "v1", "resources", "overview"])
+        | ("GET", ["api", "v1", "resources", "namespaces"])
+        | ("GET", ["api", "v1", "resources", "tasks"])
+        | ("GET", ["api", "v1", "consumer-groups"])
+        | ("GET", ["api", "v1", "consumer-groups", _])
+        | ("GET", ["api", "v1", "status"])
+        | ("GET", ["api", "v1", "status", "queues"])
+        | ("GET", ["api", "v1", "status", "analytics"])
+        | ("GET", ["api", "v1", "analytics", ..])
+        | ("GET", ["api", "v1", "traces", "names"])
+        | ("GET", ["api", "v1", "traces", "by-name", _]) => Target::Read,
+        // Changes of everything the tenant has, wherever it lives.
+        ("DELETE", ["api", "v1", "resources", "tenant"])
+        | ("DELETE", ["api", "v1", "consumer-groups", _])
+        | ("POST", ["api", "v1", "consumer-groups", _, "subscription"]) => Target::Write,
+        _ => Target::Default,
+    }
+}
+
+fn is_ok(status: u16) -> bool {
+    (200..300).contains(&status)
+}
+
+impl GroupRouter {
+    pub(super) async fn ns_api(&self, ctx: ReqCtx, req: ApiReq) -> Result<ApiOut, RsmError> {
+        if req.path.trim_matches('/').starts_with("api/v1/namespaces") {
+            return self.namespaces_api(ctx, req).await;
+        }
+        if req.method == "POST" && req.path.trim_matches('/') == "api/v1/configure" {
+            return self.ns_configure(ctx, req).await;
+        }
+        let tenant = ctx.tenant.clone();
+        match target_of(&req) {
+            Target::Queue(q) => self.api_of_queue(ctx, req, &q).await,
+            Target::Pid(pid) => {
+                let g = self.group_of_pid_text(&tenant, &pid);
+                self.groups[g].api(ctx, req).await
+            }
+            Target::Namespace(ns) => {
+                let cat = self.catalog(&ctx).await;
+                let g = self.group_of_ns(&cat, &tenant, &ns);
+                self.groups[g].api(ctx, req).await
+            }
+            Target::Read => self.api_everywhere(ctx, req, false).await,
+            Target::Write => {
+                let purge = req.method == "DELETE" && req.path.ends_with("/resources/tenant");
+                let out = self.api_everywhere(ctx.clone(), req, true).await;
+                if purge {
+                    // Its catalog went with it, in every group.
+                    self.catalogs.forget(&tenant);
+                }
+                out
+            }
+            Target::Search => {
+                for g in self.group_order(&tenant) {
+                    let out = self.groups[g].api(ctx.clone(), req.clone()).await?;
+                    if out.status != 404 {
+                        return Ok(out);
+                    }
+                }
+                self.pick(&tenant).api(ctx, req).await
+            }
+            Target::Default => self.pick(&tenant).api(ctx, req).await,
+        }
+    }
+
+    /// The groups in the order a fan-out reads them: the tenant's default
+    /// group first (its answer is the one whose fields are kept), then the
+    /// others.
+    fn group_order(&self, tenant: &str) -> Vec<usize> {
+        let d = self.default_group(tenant);
+        std::iter::once(d)
+            .chain((0..self.groups.len()).filter(move |g| *g != d))
+            .collect()
+    }
+
+    /// An admin route of one queue: to its group; again where a refusal
+    /// points; and a `404` from a group the cached catalog chose is checked
+    /// against a fresh read of the catalog once.
+    async fn api_of_queue(
+        &self,
+        ctx: ReqCtx,
+        req: ApiReq,
+        queue: &str,
+    ) -> Result<ApiOut, RsmError> {
+        let tenant = ctx.tenant.clone();
+        let out = self
+            .routed(
+                &ctx,
+                |r, cat| r.group_of_queue(cat, &tenant, queue),
+                |g| {
+                    let (ctx, req) = (ctx.clone(), req.clone());
+                    async move { g.api(ctx, req).await }
+                },
+            )
+            .await?;
+        if out.status != 404 {
+            return Ok(out);
+        }
+        let before = {
+            let cat = self.catalog(&ctx).await;
+            self.group_of_queue(&cat, &tenant, queue)
+        };
+        let fresh = self.reload_catalog(&ctx).await;
+        let now = self.group_of_queue(&fresh, &tenant, queue);
+        if now == before {
+            return Ok(out);
+        }
+        self.groups[now].api(ctx, req).await
+    }
+
+    /// A route asked of every group, the answers joined: `200` when one
+    /// group answered with success, its body merged with every other
+    /// successful one ([`merge_json`]). `write`: every group must succeed,
+    /// and the first other status is the answer's.
+    async fn api_everywhere(
+        &self,
+        ctx: ReqCtx,
+        req: ApiReq,
+        write: bool,
+    ) -> Result<ApiOut, RsmError> {
+        let order = self.group_order(&ctx.tenant);
+        let answers = futures_util::future::join_all(
+            order
+                .iter()
+                .map(|&g| self.groups[g].api(ctx.clone(), req.clone())),
+        )
+        .await;
+        let mut status: Option<u16> = None;
+        let mut failed: Option<u16> = None;
+        let mut merged: Option<Value> = None;
+        let mut first_error: Option<RsmError> = None;
+        let mut raw_first: Option<ApiOut> = None;
+        for a in answers {
+            match a {
+                Ok(out) => {
+                    if !is_ok(out.status) {
+                        failed.get_or_insert(out.status);
+                        if raw_first.is_none() {
+                            raw_first = Some(out);
+                        }
+                        continue;
+                    }
+                    status.get_or_insert(out.status);
+                    let v: Value = serde_json::from_str(&out.body).unwrap_or(Value::Null);
+                    merged = Some(match merged.take() {
+                        None => v,
+                        Some(m) => merge_json(m, v, ""),
+                    });
+                }
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                }
+            }
+        }
+        if write {
+            if let Some(e) = first_error {
+                return Err(e);
+            }
+            if let Some(f) = failed {
+                // The first group that did not succeed answers for the whole:
+                // a write repeated after it carries on (each part is idempotent).
+                return Ok(raw_first.unwrap_or_else(|| ApiOut::json(f, "{}")));
+            }
+        }
+        match (status, merged) {
+            (Some(s), Some(v)) => Ok(joined(s, v)),
+            _ => match (raw_first, first_error) {
+                (Some(out), _) => Ok(out),
+                (None, Some(e)) => Err(e),
+                (None, None) => Ok(ApiOut::json(200, "{}")),
+            },
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Configure: the queue goes to its home's group
+    // -----------------------------------------------------------------------
+
+    /// Where a configure of `queue` with label `label` puts the queue: its
+    /// home namespace and that namespace's group. A queue with a row stays
+    /// in its row's namespace. Without one, its name's namespace — unless the
+    /// label lives in another group, which the queue then joins.
+    fn configure_target(
+        &self,
+        cat: &Catalog,
+        tenant: &str,
+        queue: &str,
+        label: Option<&str>,
+    ) -> (String, usize) {
+        if let Some(home) = cat.queues.get(queue) {
+            return (home.clone(), self.group_of_ns(cat, tenant, home));
+        }
+        let named = namespaces::implicit_namespace(queue);
+        let named_group = self.group_of_ns(cat, tenant, named);
+        if let Some(l) = label.filter(|l| !l.is_empty()) {
+            let label_group = self.group_of_ns(cat, tenant, l);
+            if label_group != named_group {
+                return (l.to_string(), label_group);
+            }
+        }
+        (named.to_string(), named_group)
+    }
+
+    async fn ns_configure(&self, ctx: ReqCtx, req: ApiReq) -> Result<ApiOut, RsmError> {
+        let tenant = ctx.tenant.clone();
+        let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
+            return self.pick(&tenant).api(ctx, req).await;
+        };
+        let Some(queue) = body
+            .get("queue")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        else {
+            return self.pick(&tenant).api(ctx, req).await;
+        };
+        let label = body
+            .get("options")
+            .and_then(|o| o.get("namespace"))
+            .or_else(|| body.get("namespace"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let out = self
+            .routed(
+                &ctx,
+                |r, cat| r.configure_target(cat, &tenant, &queue, label.as_deref()).1,
+                |g| {
+                    let (ctx, req) = (ctx.clone(), req.clone());
+                    async move { g.api(ctx, req).await }
+                },
+            )
+            .await?;
+        if !is_ok(out.status) {
+            return Ok(out);
+        }
+        // A queue placed in a namespace group by its label, away from its
+        // name's: the default group's catalog row says so, for every router.
+        let cat = self.catalog(&ctx).await;
+        let (home, g) = self.configure_target(&cat, &tenant, &queue, label.as_deref());
+        let d = self.default_group(&tenant);
+        if g != d
+            && home != namespaces::implicit_namespace(&queue)
+            && !cat.queues.contains_key(&queue)
+        {
+            let op = crate::rsm::planner::catalog::CatalogOp::AssignQueue {
+                queue: queue.clone(),
+                namespace: home.clone(),
+            };
+            if let Err(e) = self.groups[d].catalog_change(next_ctx(&ctx), op).await {
+                return Ok(catalog_refused(&e));
+            }
+            self.catalogs.learn(
+                &tenant,
+                &WrongGroup {
+                    group: g,
+                    namespace: Some(home),
+                    queue: Some(queue),
+                    placed: true,
+                },
+            );
+        }
+        Ok(out)
+    }
+
+    // -----------------------------------------------------------------------
+    // The namespace routes
+    // -----------------------------------------------------------------------
+
+    /// `GET /api/v1/namespaces`, `GET /api/v1/namespaces/:name` and
+    /// `PUT /api/v1/namespaces/:name` (`{"group": g}`): the tenant's
+    /// namespaces, one of them, and placing one in a group.
+    async fn namespaces_api(&self, ctx: ReqCtx, req: ApiReq) -> Result<ApiOut, RsmError> {
+        let tenant = ctx.tenant.clone();
+        let rest = req
+            .path
+            .trim_matches('/')
+            .trim_start_matches("api/v1/namespaces")
+            .trim_matches('/')
+            .to_string();
+        let name = percent_decode(&rest);
+        let d = self.default_group(&tenant);
+        let groups = json!({
+            "default": d,
+            "tenantGroups": self.tenant_groups,
+            "namespaceGroups": (self.tenant_groups..self.groups.len()).collect::<Vec<_>>(),
+        });
+        match (req.method.as_str(), name.is_empty()) {
+            ("GET", true) => {
+                let cat = self.reload_catalog(&ctx).await;
+                let mut ns: Vec<Value> = cat
+                    .namespaces
+                    .iter()
+                    .map(|(n, g)| json!({"namespace": n, "group": g}))
+                    .collect();
+                ns.sort_by(|a, b| a["namespace"].as_str().cmp(&b["namespace"].as_str()));
+                let mut qs: Vec<Value> = cat
+                    .queues
+                    .iter()
+                    .map(|(q, n)| json!({"queue": q, "namespace": n}))
+                    .collect();
+                qs.sort_by(|a, b| a["queue"].as_str().cmp(&b["queue"].as_str()));
+                Ok(joined(
+                    200,
+                    json!({"namespaces": ns, "queues": qs, "groups": groups}),
+                ))
+            }
+            ("GET", false) => {
+                let cat = self.reload_catalog(&ctx).await;
+                let placed = cat.namespaces.get(&name).copied();
+                Ok(joined(
+                    200,
+                    json!({
+                        "namespace": name,
+                        "group": placed.unwrap_or(d),
+                        "declared": placed.is_some(),
+                    }),
+                ))
+            }
+            ("PUT", false) => {
+                let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+                let Some(group) = body
+                    .get("group")
+                    .and_then(Value::as_u64)
+                    .map(|g| g as usize)
+                else {
+                    return Ok(joined(
+                        400,
+                        json!({"code": "bad_request", "error": "group is required"}),
+                    ));
+                };
+                if !namespaces::valid_name(&name) {
+                    return Ok(joined(
+                        400,
+                        json!({"code": "bad_request", "error": format!(
+                            "namespace {name:?} does not match ^[a-z0-9][a-z0-9._-]*$ (at most {} bytes, no queen- prefix)",
+                            namespaces::MAX_NAME_LEN
+                        )}),
+                    ));
+                }
+                if group >= self.groups.len() || (group < self.tenant_groups && group != d) {
+                    return Ok(joined(
+                        400,
+                        json!({"code": "bad_request", "error": format!(
+                            "group {group} is not a namespace group of this cluster (they are {:?}), nor the tenant's default group {d}",
+                            (self.tenant_groups..self.groups.len()).collect::<Vec<_>>()
+                        )}),
+                    ));
+                }
+                // The acceptance first, in the namespace's group; then the
+                // catalog's row, which every router reads.
+                let place = crate::rsm::planner::catalog::CatalogOp::Place {
+                    namespace: name.clone(),
+                    group: group as u32,
+                };
+                if group != d {
+                    if let Err(e) = self.groups[group]
+                        .catalog_change(next_ctx(&ctx), place.clone())
+                        .await
+                    {
+                        return Ok(catalog_refused(&e));
+                    }
+                }
+                if let Err(e) = self.groups[d].catalog_change(next_ctx(&ctx), place).await {
+                    return Ok(catalog_refused(&e));
+                }
+                self.catalogs.learn(
+                    &tenant,
+                    &WrongGroup {
+                        group,
+                        namespace: Some(name.clone()),
+                        queue: None,
+                        placed: true,
+                    },
+                );
+                Ok(joined(
+                    200,
+                    json!({"namespace": name, "group": group, "declared": true}),
+                ))
+            }
+            _ => Ok(joined(
+                405,
+                json!({"code": "method_not_allowed", "error": "GET or PUT"}),
+            )),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Reads of one queue, pops, renews
+    // -----------------------------------------------------------------------
+
+    /// The group of a queue, by the cached catalog (for calls that cannot be
+    /// refused for living elsewhere, and whose stale answer is only empty).
+    pub(super) async fn queue_group(&self, ctx: &ReqCtx, queue: &str) -> usize {
+        let cat = self.catalog(ctx).await;
+        self.group_of_queue(&cat, &ctx.tenant, queue)
+    }
+
+    /// The group of a namespace, by the cached catalog.
+    pub(super) async fn namespace_group(&self, ctx: &ReqCtx, ns: &str) -> usize {
+        let cat = self.catalog(ctx).await;
+        self.group_of_ns(&cat, &ctx.tenant, ns)
+    }
+}
+
+impl Catalogs {
+    /// Drop `tenant`'s cached catalog: the next call reads it again.
+    pub(super) fn forget(&self, tenant: &str) {
+        let mut map = self.by_tenant.write().unwrap_or_else(|p| p.into_inner());
+        map.remove(tenant);
+    }
+}
+
+/// A sub-call's context: the same call, a request id of its own.
+fn next_ctx(ctx: &ReqCtx) -> ReqCtx {
+    ReqCtx {
+        request_id: crate::util::uuidv7_bytes(),
+        ..ctx.clone()
+    }
+}
+
+/// A catalog change a group refused, as the route's answer.
+fn catalog_refused(e: &RsmError) -> ApiOut {
+    let (status, code) = match e {
+        RsmError::Rejected { code, .. }
+            if code == crate::rsm::planner::catalog::NAMESPACE_HAS_DATA =>
+        {
+            (409, code.clone())
+        }
+        RsmError::Rejected { code, .. }
+            if code == crate::rsm::planner::catalog::CATALOG_CONFLICT =>
+        {
+            (409, code.clone())
+        }
+        RsmError::Rejected { code, .. }
+            if code == crate::rsm::planner::catalog::NEEDS_VERSION_9 =>
+        {
+            (503, code.clone())
+        }
+        RsmError::Rejected { code, .. } => (400, code.clone()),
+        other => (503, other.code().to_string()),
+    };
+    joined(status, json!({"code": code, "error": e.to_string()}))
+}
+
+// ---------------------------------------------------------------------------
+// Record reads: cut by group, the answers put back in entry order
+// ---------------------------------------------------------------------------
+
+impl GroupRouter {
+    /// The entries of a record read by group (`queues`: each entry's queue),
+    /// in entry order within each group.
+    async fn by_group<'q>(
+        &self,
+        ctx: &ReqCtx,
+        queues: impl Iterator<Item = &'q str>,
+    ) -> Vec<(usize, Vec<usize>)> {
+        let cat = self.catalog(ctx).await;
+        let mut by: Vec<(usize, Vec<usize>)> = Vec::new();
+        for (i, q) in queues.enumerate() {
+            let g = self.group_of_queue(&cat, &ctx.tenant, q);
+            match by.iter_mut().find(|(h, _)| *h == g) {
+                Some((_, idx)) => idx.push(i),
+                None => by.push((g, vec![i])),
+            }
+        }
+        by
+    }
+
+    pub(super) async fn ns_fetch_records(
+        &self,
+        ctx: ReqCtx,
+        entries: Vec<RecordFetch>,
+        max_wait_ms: u64,
+        min_bytes: usize,
+    ) -> Result<RecordsHeld, RsmError> {
+        let by = self
+            .by_group(&ctx, entries.iter().map(|e| e.queue.as_str()))
+            .await;
+        if by.len() <= 1 {
+            let g = by
+                .first()
+                .map_or_else(|| self.default_group(&ctx.tenant), |b| b.0);
+            return self.groups[g]
+                .fetch_records(ctx, entries, max_wait_ms, min_bytes)
+                .await;
+        }
+        let answers = futures_util::future::join_all(by.into_iter().map(|(g, idx)| {
+            let part: Vec<RecordFetch> = idx.iter().map(|&i| entries[i].clone()).collect();
+            let (group, ctx) = (self.groups[g].clone(), ctx.clone());
+            async move {
+                (
+                    idx,
+                    group.fetch_records(ctx, part, max_wait_ms, min_bytes).await,
+                )
+            }
+        }))
+        .await;
+        let mut out: Vec<Option<RecordsFetched>> = (0..entries.len()).map(|_| None).collect();
+        let mut held: Option<crate::membudget::Permit> = None;
+        let (mut waited, mut no_room) = (false, None::<Duration>);
+        for (idx, a) in answers {
+            let a = a?;
+            for (k, e) in a.entries.into_iter().enumerate() {
+                if let Some(&i) = idx.get(k) {
+                    out[i] = Some(e);
+                }
+            }
+            if let Some(p) = a.held {
+                match held.as_mut() {
+                    Some(h) => h.absorb(p),
+                    None => held = Some(p),
+                }
+            }
+            waited |= a.waited;
+            no_room = no_room.max(a.no_room);
+        }
+        Ok(RecordsHeld {
+            entries: out.into_iter().map(Option::unwrap_or_default).collect(),
+            held,
+            waited,
+            no_room,
+        })
+    }
+
+    pub(super) async fn ns_fetch_log(
+        &self,
+        ctx: ReqCtx,
+        entries: Vec<RecordFetch>,
+        max_wait_ms: u64,
+        min_bytes: usize,
+    ) -> Result<Vec<RecordsFetched>, RsmError> {
+        let by = self
+            .by_group(&ctx, entries.iter().map(|e| e.queue.as_str()))
+            .await;
+        if by.len() <= 1 {
+            let g = by
+                .first()
+                .map_or_else(|| self.default_group(&ctx.tenant), |b| b.0);
+            return self.groups[g]
+                .fetch_log(ctx, entries, max_wait_ms, min_bytes)
+                .await;
+        }
+        let answers = futures_util::future::join_all(by.into_iter().map(|(g, idx)| {
+            let part: Vec<RecordFetch> = idx.iter().map(|&i| entries[i].clone()).collect();
+            let (group, ctx) = (self.groups[g].clone(), ctx.clone());
+            async move {
+                (
+                    idx,
+                    group.fetch_log(ctx, part, max_wait_ms, min_bytes).await,
+                )
+            }
+        }))
+        .await;
+        let mut out: Vec<Option<RecordsFetched>> = (0..entries.len()).map(|_| None).collect();
+        for (idx, a) in answers {
+            for (k, e) in a?.into_iter().enumerate() {
+                if let Some(&i) = idx.get(k) {
+                    out[i] = Some(e);
+                }
+            }
+        }
+        Ok(out.into_iter().map(Option::unwrap_or_default).collect())
+    }
+
+    pub(super) async fn ns_partitions_changed(
+        &self,
+        ctx: ReqCtx,
+        asks: Vec<ChangedAsk>,
+    ) -> Result<PartitionsChanged, RsmError> {
+        let by = self
+            .by_group(&ctx, asks.iter().map(|a| a.queue.as_str()))
+            .await;
+        if by.len() <= 1 {
+            let g = by
+                .first()
+                .map_or_else(|| self.default_group(&ctx.tenant), |b| b.0);
+            return self.groups[g].partitions_changed(ctx, asks).await;
+        }
+        let answers = futures_util::future::join_all(by.into_iter().map(|(g, idx)| {
+            let part: Vec<ChangedAsk> = idx.iter().map(|&i| asks[i].clone()).collect();
+            let (group, ctx) = (self.groups[g].clone(), ctx.clone());
+            async move { (idx, group.partitions_changed(ctx, part).await) }
+        }))
+        .await;
+        let mut out: Vec<Option<crate::rsm::facade::ChangedAnswer>> =
+            (0..asks.len()).map(|_| None).collect();
+        // A window is complete everywhere only up to the least of the
+        // groups' safe times.
+        let mut safe = i64::MAX;
+        for (idx, a) in answers {
+            let a = a?;
+            safe = safe.min(a.safe_time_us);
+            for (k, e) in a.entries.into_iter().enumerate() {
+                if let Some(&i) = idx.get(k) {
+                    out[i] = Some(e);
+                }
+            }
+        }
+        let entries = out.into_iter().collect::<Option<Vec<_>>>().ok_or_else(|| {
+            RsmError::Internal("a group answered fewer partitions-changed entries".into())
+        })?;
+        Ok(PartitionsChanged {
+            safe_time_us: if safe == i64::MAX { 0 } else { safe },
+            entries,
+        })
+    }
+
+    /// Every queue's timers, from every group, joined.
+    pub(super) async fn ns_timers_list_all(
+        &self,
+        ctx: ReqCtx,
+        req: TimersAllReq,
+    ) -> Result<TimerReadOut, RsmError> {
+        let order = self.group_order(&ctx.tenant);
+        let answers = futures_util::future::join_all(
+            order
+                .iter()
+                .map(|&g| self.groups[g].timers_list_all(ctx.clone(), req.clone())),
+        )
+        .await;
+        let mut merged: Option<Value> = None;
+        for a in answers {
+            let v: Value = serde_json::from_str(&a?.body).unwrap_or(Value::Null);
+            merged = Some(match merged.take() {
+                None => v,
+                Some(m) => merge_json(m, v, ""),
+            });
+        }
+        Ok(TimerReadOut {
+            body: merged.unwrap_or(Value::Null).to_string(),
+        })
+    }
+}
+
+/// A push answer's object for a message the push could not place.
+fn error_item(index: usize, queue: &str, error: &str) -> Map<String, Value> {
+    let mut m = Map::new();
+    m.insert("index".into(), json!(index));
+    m.insert("queueName".into(), json!(queue));
+    m.insert("status".into(), json!("error"));
+    m.insert("error".into(), json!(error));
+    m
+}
+
+/// Merge two JSON answers of the same route from two groups: arrays joined,
+/// objects merged key by key, counts added, and for any other value the
+/// first group's (the tenant's default group comes first).
+pub(super) fn merge_json(a: Value, b: Value, key: &str) -> Value {
+    match (a, b) {
+        (Value::Array(mut x), Value::Array(y)) => {
+            x.extend(y);
+            Value::Array(x)
+        }
+        (Value::Object(mut x), Value::Object(y)) => {
+            for (k, v) in y {
+                let merged = match x.remove(&k) {
+                    Some(old) => merge_json(old, v, &k),
+                    None => v,
+                };
+                x.insert(k, merged);
+            }
+            Value::Object(x)
+        }
+        (Value::Number(x), Value::Number(y)) if is_count_key(key) => {
+            match (x.as_u64(), y.as_u64(), x.as_i64(), y.as_i64()) {
+                (Some(p), Some(q), _, _) => json!(p.saturating_add(q)),
+                (_, _, Some(p), Some(q)) => json!(p.saturating_add(q)),
+                _ => json!(x.as_f64().unwrap_or(0.0) + y.as_f64().unwrap_or(0.0)),
+            }
+        }
+        (Value::Number(x), Value::Number(y)) if is_max_key(key) => {
+            if y.as_f64().unwrap_or(f64::MIN) > x.as_f64().unwrap_or(f64::MIN) {
+                Value::Number(y)
+            } else {
+                Value::Number(x)
+            }
+        }
+        (Value::Null, b) => b,
+        (a, _) => a,
+    }
+}
+
+/// A field of a fan-out answer that counts something, added across groups.
+fn is_count_key(key: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    const COUNTS: [&str; 22] = [
+        "count",
+        "total",
+        "depth",
+        "pending",
+        "messages",
+        "bytes",
+        "partitions",
+        "queues",
+        "groups",
+        "consumers",
+        "inflight",
+        "leased",
+        "dlq",
+        "pushed",
+        "popped",
+        "acked",
+        "processing",
+        "completed",
+        "failed",
+        "rows",
+        "keys",
+        "timers",
+    ];
+    !is_max_key(key) && COUNTS.iter().any(|c| k.contains(c))
+}
+
+/// A field of a fan-out answer whose greatest value across groups is the
+/// answer: a lag, an age, a latest stamp.
+fn is_max_key(key: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    ["lag", "age", "oldest", "newest", "latest", "max", "last"]
+        .iter()
+        .any(|c| k.contains(c))
+}
+
+/// An [`ApiOut`] for an answer joined from every group's.
+pub(super) fn joined(status: u16, v: Value) -> ApiOut {
+    ApiOut::json(status, v.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_json_push_is_cut_into_items_and_put_back_together() {
+        let raw = br#"{"items":[{"queue":"a.x","payload":1},{"queue":"b","payload":{"k":[1,2]}}]}"#;
+        let units = json_units(raw).expect("units");
+        assert_eq!(units.len(), 2);
+        assert_eq!(
+            (units[0].queue.as_ref(), units[1].queue.as_ref()),
+            ("a.x", "b")
+        );
+        let body = Form::Json.body(&[&units[1]]);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({"items":[{"queue":"b","payload":{"k":[1,2]}}]})
+        );
+        assert!(json_units(b"{\"items\":[{\"payload\":1}]}").is_none());
+        assert!(json_units(b"not json").is_none());
+    }
+
+    #[test]
+    fn a_binary_push_is_cut_into_its_groups() {
+        // Two groups, transaction ids on.
+        let mut body = Vec::new();
+        body.extend_from_slice(&2u32.to_le_bytes());
+        for (q, n) in [("a.x", 2u32), ("b", 1)] {
+            body.extend_from_slice(&(q.len() as u16).to_le_bytes());
+            body.extend_from_slice(q.as_bytes());
+            body.extend_from_slice(&2u16.to_le_bytes());
+            body.extend_from_slice(b"p0");
+            body.extend_from_slice(&n.to_le_bytes());
+            for i in 0..n {
+                let t = format!("t{i}");
+                body.extend_from_slice(&(t.len() as u16).to_le_bytes());
+                body.extend_from_slice(t.as_bytes());
+                body.extend_from_slice(&1u32.to_le_bytes());
+                body.push(b'1');
+            }
+        }
+        let units = binary_units(&body, PUSH_BINARY_TXN).expect("units");
+        assert_eq!(units.len(), 2);
+        assert_eq!((units[0].first, units[0].slots), (0, 2));
+        assert_eq!((units[1].first, units[1].slots), (2, 1));
+        // A part is a whole body of its own.
+        let part = Form::Binary(PUSH_BINARY_TXN).body(&[&units[1]]);
+        let again = binary_units(&part[5..], PUSH_BINARY_TXN).expect("part units");
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0].queue, "b");
+        // A body cut short, or with bytes after its groups, is not read.
+        assert!(binary_units(&body[..body.len() - 1], PUSH_BINARY_TXN).is_none());
+        let mut longer = body.clone();
+        longer.push(0);
+        assert!(binary_units(&longer, PUSH_BINARY_TXN).is_none());
+    }
+
+    #[test]
+    fn fan_out_answers_add_counts_and_keep_the_rest() {
+        let a = json!({"queues":[{"name":"a"}],"total":2,"limit":100,"maxLagMs":5,"node":"n1"});
+        let b = json!({"queues":[{"name":"b"}],"total":3,"limit":100,"maxLagMs":9,"node":"n1"});
+        let m = merge_json(a, b, "");
+        assert_eq!(m["queues"].as_array().map(Vec::len), Some(2));
+        assert_eq!(m["total"], 5);
+        assert_eq!(m["limit"], 100);
+        assert_eq!(m["maxLagMs"], 9);
+        assert_eq!(m["node"], "n1");
+    }
+
+    #[test]
+    fn a_catalog_reads_its_rows_and_homes_a_queue() {
+        let mut cat = Catalog::default();
+        cat.add_rows(&[
+            json!({"key":"ns/billing","value":{"group":2}}),
+            json!({"key":"q/orders","value":{"namespace":"billing"}}),
+            json!({"key":"junk","value":1}),
+        ]);
+        assert_eq!(cat.namespaces.get("billing"), Some(&2));
+        assert_eq!(cat.home("orders"), "billing");
+        assert_eq!(cat.home("billing.invoices"), "billing");
+        assert_eq!(cat.home("shop.x"), "shop");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Steps across namespaces (phase 3, `rsm/planner/cross.rs`)
+// ---------------------------------------------------------------------------
+
+/// How long past its client's deadline a prepared step waits for its
+/// router before the resolver aborts it.
+const STEP_GRACE: Duration = Duration::from_secs(5);
+
+/// Steps across namespaces this node ran, by how they ended, and the ones
+/// its resolver finished for a router that went away: the plan's
+/// cross-step metrics (a rate of `aborted` that grows is contention on held
+/// keys; `resolved` that grows is routers dying mid-step).
+#[derive(Default)]
+pub(super) struct StepCounters {
+    committed: std::sync::atomic::AtomicU64,
+    aborted: std::sync::atomic::AtomicU64,
+    resolved: std::sync::atomic::AtomicU64,
+}
+
+impl StepCounters {
+    fn add(&self, c: &std::sync::atomic::AtomicU64, n: u64) {
+        c.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(super) fn exposition(&self) -> String {
+        let get = |c: &std::sync::atomic::AtomicU64| c.load(std::sync::atomic::Ordering::Relaxed);
+        format!(
+            "# HELP queen_cross_steps_total Transactions across raft groups, by how they ended.\n\
+             # TYPE queen_cross_steps_total counter\n\
+             queen_cross_steps_total{{outcome=\"committed\"}} {}\n\
+             queen_cross_steps_total{{outcome=\"aborted\"}} {}\n\
+             # HELP queen_cross_steps_resolved_total Prepared steps finished by the resolver.\n\
+             # TYPE queen_cross_steps_resolved_total counter\n\
+             queen_cross_steps_resolved_total {}\n",
+            get(&self.committed),
+            get(&self.aborted),
+            get(&self.resolved),
+        )
+    }
+}
+
+/// One group's part of a step: its body's arrays, and the place in the whole
+/// transaction's answer of each of its results.
+#[derive(Default)]
+struct Part {
+    operations: Vec<Value>,
+    kv: Vec<Value>,
+    timers: Vec<Value>,
+    /// The whole answer's index of the part's result `k`.
+    places: Vec<usize>,
+}
+
+impl Part {
+    fn body(&self) -> Vec<u8> {
+        let mut b = Map::new();
+        if !self.operations.is_empty() {
+            b.insert("operations".into(), Value::Array(self.operations.clone()));
+        }
+        if !self.kv.is_empty() {
+            b.insert("kv".into(), Value::Array(self.kv.clone()));
+        }
+        if !self.timers.is_empty() {
+            b.insert("timers".into(), Value::Array(self.timers.clone()));
+        }
+        Value::Object(b).to_string().into_bytes()
+    }
+}
+
+fn unsupported_step(what: &str) -> RsmError {
+    RsmError::Rejected {
+        code: crate::rsm::planner::cross::UNSUPPORTED.into(),
+        message: format!("a step across raft groups cannot carry {what} yet"),
+    }
+}
+
+/// A transaction's answer when it rolled back.
+fn rolled_back(step: &str, reason: &str, error: &str) -> TxnOut {
+    TxnOut {
+        status: 200,
+        committed: false,
+        body: json!({
+            "transactionId": step,
+            "success": false,
+            "reason": reason,
+            "error": error,
+            "results": [],
+        })
+        .to_string(),
+    }
+}
+
+fn wall_us() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_micros() as i64)
+        .unwrap_or(0)
+}
+
+impl GroupRouter {
+    /// `body`, a transaction over several groups, cut into one part per
+    /// group: pushes by their queue's group, KV ops by their namespace's,
+    /// timers by their queue's. In the whole answer a push item has its own
+    /// index, in order, then the KV ops, then the timers.
+    fn step_parts(
+        &self,
+        cat: &Catalog,
+        tenant: &str,
+        body: &Value,
+    ) -> Result<Vec<(usize, Part)>, RsmError> {
+        for k in ["positions", "requiredLeases"] {
+            if body
+                .get(k)
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+            {
+                return Err(unsupported_step(k));
+            }
+        }
+        let mut parts: Vec<(usize, Part)> = Vec::new();
+        fn part_of(parts: &mut Vec<(usize, Part)>, g: usize) -> usize {
+            match parts.iter().position(|(h, _)| *h == g) {
+                Some(i) => i,
+                None => {
+                    parts.push((g, Part::default()));
+                    parts.len() - 1
+                }
+            }
+        }
+        let mut flat = 0usize;
+        let list = |k: &str| {
+            body.get(k)
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+        };
+        let mut placed: Vec<(usize, &'static str, Value, usize)> = Vec::new();
+        for op in list("operations") {
+            match op.get("type").and_then(Value::as_str) {
+                Some("push") => match op.get("items").and_then(Value::as_array) {
+                    Some(items) => {
+                        // Each item to its queue's group, in a push of its own
+                        // there (a part keeps the order of its items).
+                        for item in items {
+                            let q = item.get("queue").and_then(Value::as_str).unwrap_or("");
+                            let g = self.group_of_queue(cat, tenant, q);
+                            let mut one = op.clone();
+                            one["items"] = Value::Array(vec![item.clone()]);
+                            placed.push((g, "operations", one, flat));
+                            flat += 1;
+                        }
+                    }
+                    None => {
+                        let q = op.get("queue").and_then(Value::as_str).unwrap_or("");
+                        let g = self.group_of_queue(cat, tenant, q);
+                        placed.push((g, "operations", op.clone(), flat));
+                        flat += 1;
+                    }
+                },
+                Some(other) => return Err(unsupported_step(&format!("{other} operations"))),
+                None => return Err(unsupported_step("an operation without a type")),
+            }
+        }
+        for op in list("kv") {
+            let kind = op.get("op").and_then(Value::as_str).unwrap_or("");
+            if matches!(kind, "get" | "getMany" | "getPrefix") {
+                return Err(unsupported_step("KV reads"));
+            }
+            let ns = op.get("ns").and_then(Value::as_str).unwrap_or("");
+            placed.push((self.group_of_kv_ns(cat, tenant, ns), "kv", op.clone(), flat));
+            flat += 1;
+        }
+        for op in list("timers") {
+            let q = op.get("queue").and_then(Value::as_str).unwrap_or("");
+            placed.push((
+                self.group_of_queue(cat, tenant, q),
+                "timers",
+                op.clone(),
+                flat,
+            ));
+            flat += 1;
+        }
+        // The answer of a part is its operations, then its KV ops, then its
+        // timers: placed in that order.
+        for kind in ["operations", "kv", "timers"] {
+            for (g, k, v, at) in &placed {
+                if *k != kind {
+                    continue;
+                }
+                let i = part_of(&mut parts, *g);
+                let p = &mut parts[i].1;
+                match kind {
+                    "operations" => p.operations.push(v.clone()),
+                    "kv" => p.kv.push(v.clone()),
+                    _ => p.timers.push(v.clone()),
+                }
+                p.places.push(*at);
+            }
+        }
+        Ok(parts)
+    }
+
+    /// A transaction over several groups, as one step: prepared in every
+    /// group, decided once in the tenant's default group, finished in every
+    /// group that prepared (`rsm/planner/cross.rs`).
+    async fn cross_step(&self, ctx: ReqCtx, body: &Value) -> Result<TxnOut, RsmError> {
+        let tenant = ctx.tenant.clone();
+        let mut cat = self.catalog(&ctx).await;
+        for _ in 0..REROUTES {
+            let parts = self.step_parts(&cat, &tenant, body)?;
+            let step = crate::frames::uuid_bytes_to_string(&crate::util::uuidv7_bytes());
+            let deadline_us =
+                wall_us() + (ctx.deadline.remaining() + STEP_GRACE).as_micros() as i64;
+            // 1. Prepare, everywhere at once.
+            let prepares = parts.iter().map(|(g, p)| {
+                let sub = ReqCtx {
+                    request_id: crate::util::uuidv7_bytes(),
+                    cross: Some(crate::rsm::facade::CrossRole::Prepare {
+                        step: step.clone(),
+                        deadline_us,
+                    }),
+                    ..ctx.clone()
+                };
+                let (group, raw) = (self.groups[*g].clone(), p.body());
+                async move { group.transaction(sub, TxnReq { raw }).await }
+            });
+            let votes = futures_util::future::join_all(prepares).await;
+            let mut no: Option<(String, String)> = None;
+            let mut astray: Option<WrongGroup> = None;
+            for v in &votes {
+                match v {
+                    Ok(out) => {
+                        let v: Value = serde_json::from_str(&out.body).unwrap_or(Value::Null);
+                        if v.get("vote").and_then(Value::as_str) != Some("yes") {
+                            let error = v
+                                .get("error")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            if let Some(w) = WrongGroup::parse(&error) {
+                                astray.get_or_insert(w);
+                            }
+                            no.get_or_insert((
+                                v.get("reason")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("cross_vote_no")
+                                    .to_string(),
+                                error,
+                            ));
+                        }
+                    }
+                    Err(e) => {
+                        no.get_or_insert((e.code().to_string(), e.to_string()));
+                    }
+                }
+            }
+            // 2. Decide, once.
+            let commit = self.decide(&ctx, &step, no.is_none()).await?;
+            // 3. Finish everywhere it may have prepared: a NO prepared
+            //    nothing, and a finish of nothing is answered at once.
+            let finishes = parts.iter().map(|(g, p)| {
+                let sub = ReqCtx {
+                    request_id: crate::util::uuidv7_bytes(),
+                    cross: Some(crate::rsm::facade::CrossRole::Finish {
+                        step: step.clone(),
+                        commit,
+                    }),
+                    ..ctx.clone()
+                };
+                let (group, raw) = (self.groups[*g].clone(), p.body());
+                async move { group.transaction(sub, TxnReq { raw }).await }
+            });
+            let done = futures_util::future::join_all(finishes).await;
+            if !commit {
+                if let Some(w) = astray {
+                    // A part reached a group its objects do not live in: the
+                    // step is let go everywhere, and made again where they do.
+                    cat = self.learn(&ctx, &w).await;
+                    continue;
+                }
+                let (reason, error) =
+                    no.unwrap_or_else(|| ("cross_aborted".into(), "the step was aborted".into()));
+                self.steps.add(&self.steps.aborted, 1);
+                return Ok(rolled_back(&step, &reason, &error));
+            }
+            // Committed: every part's results in the whole answer's order. A
+            // part whose finish did not answer still finishes (the resolver
+            // carries on): it is committed.
+            let total: usize = parts.iter().map(|(_, p)| p.places.len()).sum();
+            let mut results: Vec<Value> = vec![Value::Null; total];
+            for ((_, p), out) in parts.iter().zip(done) {
+                let rows: Vec<Value> = out
+                    .ok()
+                    .and_then(|o| serde_json::from_str::<Value>(&o.body).ok())
+                    .and_then(|v| v.get("results").and_then(Value::as_array).cloned())
+                    .unwrap_or_default();
+                for (k, at) in p.places.iter().enumerate() {
+                    let mut r = rows
+                        .get(k)
+                        .cloned()
+                        .unwrap_or_else(|| json!({"success": true, "pending": true}));
+                    if let Some(o) = r.as_object_mut() {
+                        o.insert("index".into(), json!(at));
+                    }
+                    if let Some(slot) = results.get_mut(*at) {
+                        *slot = r;
+                    }
+                }
+            }
+            self.steps.add(&self.steps.committed, 1);
+            return Ok(TxnOut {
+                status: 200,
+                committed: true,
+                body: json!({
+                    "transactionId": step,
+                    "success": true,
+                    "results": results,
+                    "groups": parts.len(),
+                })
+                .to_string(),
+            });
+        }
+        Err(lost_its_way())
+    }
+
+    /// Step `step`'s decision in the tenant's default group: `commit` unless
+    /// another was written first. The decision written is the answer.
+    async fn decide(&self, ctx: &ReqCtx, step: &str, commit: bool) -> Result<bool, RsmError> {
+        let d = self.default_group(&ctx.tenant);
+        let op = crate::rsm::planner::catalog::CatalogOp::CrossDecide {
+            step: step.to_string(),
+            commit,
+        };
+        self.groups[d].catalog_change(next_ctx(ctx), op).await?;
+        let read = self.groups[d]
+            .kv(
+                next_ctx(ctx),
+                KvReq {
+                    ops: vec![json!({
+                        "op": "get",
+                        "ns": crate::namespaces::CROSS_KV_NS,
+                        "key": crate::namespaces::cross_decision_key(step),
+                    })],
+                },
+            )
+            .await
+            .map_err(|e| match e {
+                KvFailure::Rsm(e) => e,
+                other => RsmError::Internal(format!("a step's decision: {other:?}")),
+            })?;
+        read.results
+            .first()
+            .and_then(|r| r.get("value"))
+            .and_then(|v| v.get("commit"))
+            .and_then(Value::as_bool)
+            .ok_or_else(|| RsmError::Internal(format!("step {step} has no decision")))
+    }
+
+    /// The prepared steps whose router went away, found on the groups this
+    /// node leads: each past its deadline is decided (abort, unless a
+    /// decision is written already) and finished as decided. Run by the
+    /// node's resolver loop ([`GroupRouter::spawn_cross_resolver`]).
+    pub async fn resolve_cross_steps(&self) -> usize {
+        let mut resolved = 0;
+        let now = wall_us();
+        for (g, group) in self.groups.iter().enumerate() {
+            if !self.local[g] || group.health().role != "leader" {
+                continue;
+            }
+            let index = ReqCtx::new(
+                crate::namespaces::CROSS_INDEX_TENANT,
+                crate::rsm::facade::Deadline::after(Duration::from_secs(10)),
+            );
+            let Ok(page) = group
+                .kv_list(
+                    index,
+                    KvListReq {
+                        namespace: crate::namespaces::CROSS_KV_NS.into(),
+                        prefix: "p/".into(),
+                        after: None,
+                        limit: Some(1000),
+                        keys_only: false,
+                        include_expired: false,
+                    },
+                )
+                .await
+            else {
+                continue;
+            };
+            let rows = serde_json::from_str::<Value>(&page)
+                .ok()
+                .and_then(|v| v.get("rows").and_then(Value::as_array).cloned())
+                .unwrap_or_default();
+            for row in rows {
+                let (Some(key), Some(v)) =
+                    (row.get("key").and_then(Value::as_str), row.get("value"))
+                else {
+                    continue;
+                };
+                let (Some(step), Some(tenant)) = (
+                    key.strip_prefix("p/"),
+                    v.get("tenant").and_then(Value::as_str),
+                ) else {
+                    continue;
+                };
+                if v.get("deadlineUs").and_then(Value::as_i64).unwrap_or(0) > now {
+                    continue;
+                }
+                if self.resolve_step(g, tenant, step).await.is_ok() {
+                    resolved += 1;
+                    self.steps.add(&self.steps.resolved, 1);
+                }
+            }
+        }
+        resolved
+    }
+
+    async fn resolve_step(&self, g: usize, tenant: &str, step: &str) -> Result<(), RsmError> {
+        let ctx = ReqCtx::new(
+            tenant,
+            crate::rsm::facade::Deadline::after(Duration::from_secs(10)),
+        );
+        let commit = self.decide(&ctx, step, false).await?;
+        let prep = self.groups[g]
+            .kv(
+                next_ctx(&ctx),
+                KvReq {
+                    ops: vec![json!({
+                        "op": "get",
+                        "ns": crate::namespaces::CROSS_KV_NS,
+                        "key": crate::namespaces::cross_prep_key(step),
+                    })],
+                },
+            )
+            .await
+            .map_err(|e| match e {
+                KvFailure::Rsm(e) => e,
+                other => RsmError::Internal(format!("a step's part: {other:?}")),
+            })?;
+        let body = prep
+            .results
+            .first()
+            .and_then(|r| r.get("value"))
+            .and_then(|v| v.get("body"))
+            .and_then(Value::as_str)
+            .unwrap_or("{}")
+            .to_string();
+        let sub = ReqCtx {
+            cross: Some(crate::rsm::facade::CrossRole::Finish {
+                step: step.to_string(),
+                commit,
+            }),
+            ..next_ctx(&ctx)
+        };
+        self.groups[g]
+            .transaction(
+                sub,
+                TxnReq {
+                    raw: body.into_bytes(),
+                },
+            )
+            .await
+            .map(|_| ())
+    }
+
+    /// Run [`GroupRouter::resolve_cross_steps`] every few seconds for as
+    /// long as the router lives.
+    pub fn spawn_cross_resolver(self: &Arc<Self>) {
+        if !self.namespaces_on() {
+            return;
+        }
+        let me = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let Some(r) = me.upgrade() else { return };
+                r.resolve_cross_steps().await;
+            }
+        });
+    }
+}

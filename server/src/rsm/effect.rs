@@ -166,11 +166,23 @@ pub const VERSION_7: u16 = 7;
 /// (`cluster_version`) until every member reads it.
 pub const VERSION_8: u16 = 8;
 
+/// The ninth catalogue version: namespaces (PLAN_NAMESPACES.md,
+/// `crate::namespaces`). Like [`VERSION_5`] it mints no effect kind and no
+/// entry reports it: a namespace's catalog rows are ordinary KV rows. What is
+/// new is a FORWARDED COMMAND SHAPE — the catalog command
+/// ([`crate::rsm::planner::catalog::CatalogCommand`]) — and the fence every
+/// write passes: a leader of an older release neither decodes the one nor
+/// keeps the other. So nothing places a namespace until
+/// [`cluster_allows`]`(cluster, VERSION_9)` holds on the groups it touches;
+/// below it the catalog command is refused, retryable
+/// (`namespaces_need_cluster_version_9`).
+pub const VERSION_9: u16 = 9;
+
 /// The highest catalogue version this build can decode and apply. The
 /// replicated cluster version (§12.8) may be lower; it never rises above the
 /// minimum of every member's value (D20). A node reports it to the leader on
 /// every append it answers.
-pub const SUPPORTED_KINDS_VERSION: u32 = VERSION_8 as u32;
+pub const SUPPORTED_KINDS_VERSION: u32 = VERSION_9 as u32;
 
 /// The cluster version of a store that holds none, and of a member that
 /// reports none: 3. Every node of a 2.0.0-beta.1 cluster or later reads it

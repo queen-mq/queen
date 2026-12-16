@@ -67,6 +67,46 @@ pub(super) async fn rendered(
     }
 }
 
+/// The first of `kv_namespaces` whose namespace lives in another group, as
+/// its [`crate::namespaces::WRONG_GROUP`] refusal, on committed rows: what a
+/// read that never reaches the planner is fenced by.
+fn refused_namespace(
+    r: &dyn Reads,
+    place: &crate::namespaces::GroupPlace,
+    tenant: &str,
+    kv_namespaces: &[String],
+) -> crate::rsm::store::Result<Option<crate::rsm::planner::Refusal>> {
+    let mut judged: Vec<&str> = Vec::new();
+    for kv_ns in kv_namespaces {
+        // The catalog's and the cross steps' rows are this group's own: a
+        // namespace group keeps its acceptances and its steps there too.
+        if kv_ns == crate::namespaces::CATALOG_KV_NS || kv_ns == crate::namespaces::CROSS_KV_NS {
+            continue;
+        }
+        let ns = crate::namespaces::namespace_of_kv_ns(kv_ns);
+        if judged.contains(&ns) {
+            continue;
+        }
+        judged.push(ns);
+        if let Err(refused) =
+            crate::rsm::planner::catalog::namespace_here_committed(r, place, tenant, ns, None)?
+        {
+            return Ok(Some(refused));
+        }
+    }
+    Ok(None)
+}
+
+/// A refusal of the namespace fence, in the KV vocabulary: a `400` whose
+/// reason the router reads back.
+fn refused_kv(r: crate::rsm::planner::Refusal) -> KvFailure {
+    KvFailure::Invalid {
+        status: 400,
+        reason: r.code,
+        detail: r.message,
+    }
+}
+
 fn invalid(e: KvInvalid) -> KvFailure {
     KvFailure::Invalid {
         status: e.status,
@@ -127,6 +167,9 @@ impl RaftFacade {
         self.kv_ops_admitted(&ops)?;
 
         let reads = ops.iter().any(KvOp::is_read);
+        // A read-only call never reaches the planner and its namespace fence
+        // (`planner/catalog.rs`): it is judged here, on the rows it reads.
+        let mut fence: Option<(crate::namespaces::GroupPlace, Vec<String>)> = None;
         let pre: Vec<KvOpOutcome> = if ops.iter().any(KvOp::is_planned) {
             // A call with a read, or with a put that sets a ttl, is answered
             // at its own position in the log.
@@ -226,6 +269,10 @@ impl RaftFacade {
             // entry: wait for the cluster's read index instead, or it can miss
             // a write another node already answered.
             self.linearizable(&ctx).await.map_err(KvFailure::Rsm)?;
+            fence = Some((
+                self.place.clone(),
+                ops.iter().map(|op| op.ns().to_string()).collect(),
+            ));
             vec![KvOpOutcome::Deferred; ops.len()]
         };
 
@@ -233,13 +280,19 @@ impl RaftFacade {
         // are answered at their position, above.
         let results = self
             .kv_read(&ctx, true, move |r, tenant, now| {
-                if raw {
-                    kvp::render_call_raw(r, tenant, &ops, &pre, now)
-                } else {
-                    kvp::render_call(r, tenant, &ops, &pre, now)
+                if let Some((place, kv_namespaces)) = &fence {
+                    if let Some(refused) = refused_namespace(r, place, tenant, kv_namespaces)? {
+                        return Ok(Err(refused));
+                    }
                 }
+                Ok(Ok(if raw {
+                    kvp::render_call_raw(r, tenant, &ops, &pre, now)?
+                } else {
+                    kvp::render_call(r, tenant, &ops, &pre, now)?
+                }))
             })
-            .await?;
+            .await?
+            .map_err(refused_kv)?;
         Ok(KvOut { results })
     }
 
@@ -259,7 +312,14 @@ impl RaftFacade {
             .unwrap_or(kvp::PREFIX_DEFAULT);
         let after = req.after.filter(|a| !a.is_empty());
         self.linearizable(&ctx).await.map_err(KvFailure::Rsm)?;
+        let place = self.place.clone();
         self.kv_read(&ctx, false, move |r, tenant, now| {
+            // The namespace fence (`planner/catalog.rs`), on the rows it reads.
+            if let Some(refused) =
+                refused_namespace(r, &place, tenant, std::slice::from_ref(&req.namespace))?
+            {
+                return Ok(Err(refused));
+            }
             let page = kvp::page_of(
                 r,
                 tenant,
@@ -273,15 +333,16 @@ impl RaftFacade {
                 kvp::MAX_READ_BYTES,
                 kvp::ts_list,
             )?;
-            Ok(serde_json::json!({
+            Ok(Ok(serde_json::json!({
                 "rows": page.rows,
                 "truncated": page.truncated,
                 "nextAfter": page.next_after,
                 "bytes": page.bytes,
             })
-            .to_string())
+            .to_string()))
         })
-        .await
+        .await?
+        .map_err(refused_kv)
     }
 
     /// `GET /api/v1/resources/kv/namespaces` (`kv_namespaces_v1`).

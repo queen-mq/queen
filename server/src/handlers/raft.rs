@@ -985,7 +985,16 @@ async fn membership_change(
         return r;
     }
     let ctx = ReqCtx::new(tenant.as_str(), membership_deadline(q));
-    match st.rsm.raft_change_membership(ctx, change).await {
+    // `?group=g`: one raft group's membership (groups on their own nodes,
+    // `QUEEN_GROUP_MEMBERS`).
+    let out = match q.get("group") {
+        Some(g) => match g.trim().parse::<usize>() {
+            Ok(g) => st.rsm.raft_change_group_membership(ctx, g, change).await,
+            Err(_) => return membership_bad_request(format!("group `{g}` is not a group number")),
+        },
+        None => st.rsm.raft_change_membership(ctx, change).await,
+    };
+    match out {
         Ok(out) => api_out(out),
         Err(e) => err_response(e),
     }

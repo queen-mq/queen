@@ -74,6 +74,12 @@ pub mod link;
 pub(crate) mod log_store;
 mod members;
 mod network;
+
+/// The Raft RPC client, for a call to a raft group this node does not run:
+/// the group router's remote groups (`facade/groups/remote.rs`).
+pub(crate) mod rpc_client {
+    pub(crate) use super::network::{http_client, post, Fail, HttpClient};
+}
 mod repair;
 pub mod snapshot;
 pub(crate) mod state_machine;
@@ -160,6 +166,10 @@ pub(crate) struct Shared {
     /// Answers a peer's gather of this node's node-local dashboard data
     /// (`/raft/v1/local`, set by the facade; PLAN_RAFT.md D17).
     local: Arc<std::sync::OnceLock<RemoteHandler>>,
+    /// Answers a call of this group from a node that does not run it
+    /// (`/raft/v1/call`, set by the group router's builder;
+    /// `facade/groups/remote.rs`).
+    call: Arc<std::sync::OnceLock<RemoteHandler>>,
     /// Who is in the cluster and when the leader last heard from each member:
     /// published on every append while this node leads, received on the
     /// leader's appends while it follows ([`members`]).
@@ -1661,6 +1671,7 @@ impl<S: Store + 'static> RaftReplicator<S> {
             leader_raft: std::sync::RwLock::new(None),
             remote: Arc::new(std::sync::OnceLock::new()),
             local: Arc::new(std::sync::OnceLock::new()),
+            call: Arc::new(std::sync::OnceLock::new()),
             members: Arc::new(members::MembersState::new(opts.kinds)),
             admin: Arc::new(admin::AdminCtx::new(opts.promote_max_lag, live_within)),
             apply_failure: Mutex::new(None),
@@ -1939,6 +1950,7 @@ impl<S: Store + 'static> RaftReplicator<S> {
                     }),
                     shared.remote.clone(),
                     shared.local.clone(),
+                    shared.call.clone(),
                     shared.members.clone(),
                     shared.admin.clone(),
                     // A standby cluster reads this node's log only where the
@@ -1976,6 +1988,7 @@ impl<S: Store + 'static> RaftReplicator<S> {
                         snap,
                         remote,
                         local,
+                        call,
                         view,
                         admin,
                         link_rpc,
@@ -1992,6 +2005,7 @@ impl<S: Store + 'static> RaftReplicator<S> {
                             snap,
                             remote,
                             local,
+                            call,
                             members: view,
                             admin,
                             link: link_rpc,
@@ -2243,6 +2257,12 @@ impl<S: Store + 'static> RaftReplicator<S> {
     /// this node's own dashboard data. Set once.
     pub fn set_local_handler(&self, h: RemoteHandler) {
         let _ = self.shared.local.set(h);
+    }
+
+    /// Install the handler that answers `/raft/v1/call`: a call of this
+    /// group from a node that does not run it. Set once.
+    pub fn set_call_handler(&self, h: RemoteHandler) {
+        let _ = self.shared.call.set(h);
     }
 
     /// The membership as this node sees it, with the leader's view of each

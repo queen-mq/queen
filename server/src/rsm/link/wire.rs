@@ -118,8 +118,14 @@ const PLACEMENT_SCHEME: &str = "v1";
 pub struct Placement {
     /// This group's number, from 0.
     pub group: usize,
-    /// How many groups the cluster runs.
+    /// How many groups the cluster places tenants over
+    /// (`QUEEN_RAFT_GROUPS`).
     pub groups: usize,
+    /// How many namespace groups the cluster runs after those
+    /// (`QUEEN_NAMESPACE_GROUPS`, `crate::namespaces`), numbered from
+    /// `groups`. A standby replays each with its own group of the same
+    /// number, as it does a tenant group.
+    pub nsgroups: usize,
     /// The tenants the cluster pins to another group than their name's, as a
     /// digest ([`crate::rsm::facade::groups::placement`]). Empty: none.
     pub pins: String,
@@ -134,6 +140,9 @@ impl Default for Placement {
 impl std::fmt::Display for Placement {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "raft group {} of {}", self.group, self.groups)?;
+        if self.nsgroups > 0 {
+            write!(f, "+{} namespace groups", self.nsgroups)?;
+        }
         match self.pins.as_str() {
             "" => write!(f, " (no tenant pinned)"),
             pins => write!(f, " (tenant pins {pins})"),
@@ -147,6 +156,7 @@ impl Placement {
         Placement {
             group: 0,
             groups: 1,
+            nsgroups: 0,
             pins: String::new(),
         }
     }
@@ -163,6 +173,11 @@ impl Placement {
             "{PLACEMENT_SCHEME} group={} groups={}",
             self.group, self.groups
         );
+        // Only when there are any: a cluster without namespace groups states
+        // what every release before them stated.
+        if self.nsgroups > 0 {
+            out.push_str(&format!(" nsgroups={}", self.nsgroups));
+        }
         if !self.pins.is_empty() {
             out.push_str(" pins=");
             out.push_str(&self.pins);
@@ -186,7 +201,7 @@ impl Placement {
                 ))
             }
         }
-        let (mut group, mut groups, mut pins) = (None, None, String::new());
+        let (mut group, mut groups, mut nsgroups, mut pins) = (None, None, 0, String::new());
         for word in words {
             let number = |v: &str| {
                 v.parse::<usize>()
@@ -195,6 +210,7 @@ impl Placement {
             match word.split_once('=') {
                 Some(("group", v)) => group = Some(number(v)?),
                 Some(("groups", v)) => groups = Some(number(v)?),
+                Some(("nsgroups", v)) => nsgroups = number(v)?,
                 Some(("pins", v)) => pins = v.to_string(),
                 // What a later build adds under the same scheme does not
                 // change where a tenant lives.
@@ -202,11 +218,14 @@ impl Placement {
             }
         }
         match (group, groups) {
-            (Some(group), Some(groups)) if group < groups => Ok(Placement {
-                group,
-                groups,
-                pins,
-            }),
+            (Some(group), Some(groups)) if group < groups.saturating_add(nsgroups) => {
+                Ok(Placement {
+                    group,
+                    groups,
+                    nsgroups,
+                    pins,
+                })
+            }
             _ => Err(format!(
                 "{PLACEMENT_HEADER}: `{value}` names no group of a number of groups"
             )),
@@ -224,7 +243,7 @@ impl Placement {
         // answers, and the two settings are what they need to read.
         Err(format!(
             "this source node is {self} and the standby reads it as {asked}: both clusters need \
-             the same QUEEN_RAFT_GROUPS and the same QUEEN_TENANT_GROUPS"
+             the same QUEEN_RAFT_GROUPS, QUEEN_NAMESPACE_GROUPS and QUEEN_TENANT_GROUPS"
         ))
     }
 
@@ -250,7 +269,7 @@ impl Placement {
         }
         Err(format!(
             "the source answered as {theirs}, and this standby reads as {self}: both clusters \
-             need the same QUEEN_RAFT_GROUPS and the same QUEEN_TENANT_GROUPS"
+             need the same QUEEN_RAFT_GROUPS, QUEEN_NAMESPACE_GROUPS and QUEEN_TENANT_GROUPS"
         ))
     }
 }
@@ -614,8 +633,33 @@ mod tests {
         Placement {
             group,
             groups,
+            nsgroups: 0,
             pins: pins.to_string(),
         }
+    }
+
+    #[test]
+    fn a_namespace_group_states_its_count_and_an_older_cluster_reads_none() {
+        let ns = Placement {
+            group: 2,
+            groups: 1,
+            nsgroups: 2,
+            pins: String::new(),
+        };
+        let h = ns.header();
+        assert_eq!(h, "v1 group=2 groups=1 nsgroups=2");
+        assert_eq!(Placement::parse(Some(&h)).unwrap(), ns);
+        // Without namespace groups the header is what it always was.
+        assert_eq!(placed(1, 3, "").header(), "v1 group=1 groups=3");
+        // A group past every group is refused, with them or without.
+        assert!(Placement::parse(Some("v1 group=3 groups=1 nsgroups=2")).is_err());
+        assert!(Placement::parse(Some("v1 group=1 groups=1")).is_err());
+        // Two clusters that differ only in namespace groups do not link.
+        let other = Placement {
+            nsgroups: 3,
+            ..ns.clone()
+        };
+        assert!(ns.admits(&other).is_err());
     }
 
     #[test]

@@ -768,6 +768,9 @@ mod server {
         /// Answers a peer's gather of this node's dashboard data: set by the
         /// facade ([`super::super::RaftReplicator::set_local_handler`]).
         pub(crate) local: Arc<std::sync::OnceLock<super::super::RemoteHandler>>,
+        /// Answers a call of this group from a node that does not run it
+        /// (`facade/groups/remote.rs`).
+        pub(crate) call: Arc<std::sync::OnceLock<super::super::RemoteHandler>>,
         /// This node's members view, answered to a follower's relay.
         pub(crate) members: Arc<super::super::members::MembersState>,
         /// The membership changes a follower forwards here, on the leader
@@ -1049,6 +1052,27 @@ mod server {
             )
                 .into_response(),
             Err(e) => (StatusCode::SERVICE_UNAVAILABLE, e).into_response(),
+        }
+    }
+
+    /// A call of this group from a node that does not run it: its facade
+    /// answers it (`facade/groups/remote.rs`).
+    async fn call<S: Store + 'static>(State(st): State<Arc<RpcState<S>>>, body: Bytes) -> Response {
+        let Some(h) = st.call.get().cloned() else {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "this group serves no calls on this node yet",
+            )
+                .into_response();
+        };
+        match h(body).await {
+            Ok(b) => (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/octet-stream")],
+                b,
+            )
+                .into_response(),
+            Err(e) => (StatusCode::BAD_REQUEST, e).into_response(),
         }
     }
 
@@ -1386,6 +1410,7 @@ mod server {
         let router = axum::Router::new()
             .route("/raft/v1/append", post(append::<S>))
             .route("/raft/v1/submit", post(submit::<S>))
+            .route("/raft/v1/call", post(call::<S>))
             .layer(DefaultBodyLimit::max(entry_body_cap()))
             .merge(
                 axum::Router::new()

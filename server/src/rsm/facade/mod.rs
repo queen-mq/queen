@@ -266,6 +266,25 @@ pub struct ReqCtx {
     /// are resolved ([`check_scope`]). `None`: the caller's rights are the
     /// tenant's, as before. Never sent to the leader: this node checks.
     pub scope: Option<std::sync::Arc<queen_protocol::scope::Scope>>,
+    /// An internal caller (the group router, `groups::nsroute`) asks a
+    /// counts-only push answer to name its refused items too:
+    /// `"refused":[{"index":i,"error":"…"}]`, so it can send the items a
+    /// group refused for living in another one to that group. Never set by
+    /// the HTTP layer.
+    pub push_refusals: bool,
+    /// A transaction that is one group's part of a step across namespaces
+    /// (`planner/cross.rs`): what the group router asks of the group. Never
+    /// set by the HTTP layer.
+    pub cross: Option<CrossRole>,
+}
+
+/// What the group router asks of a group for a step across namespaces.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum CrossRole {
+    /// Judge the part and hold its keys: answered `{"vote": "yes"|"no"}`.
+    Prepare { step: String, deadline_us: i64 },
+    /// Apply the part (`commit`) or let it go: answered as a transaction.
+    Finish { step: String, commit: bool },
 }
 
 /// Refuse what the caller's grants do not cover (a scoped request, see
@@ -414,6 +433,8 @@ impl ReqCtx {
             ordered: None,
             ordered_group: None,
             scope: None,
+            push_refusals: false,
+            cross: None,
         }
     }
 
@@ -1349,6 +1370,30 @@ pub trait Rsm: Send + Sync {
     /// `[{namespace, keys}]`, rendered.
     async fn kv_namespaces(&self, _ctx: ReqCtx) -> Result<String, KvFailure> {
         Err(KvFailure::Rsm(RsmError::Unsupported))
+    }
+
+    /// A membership change of raft group `group` alone (`?group=g` on the
+    /// membership routes): the group router's, on a node of several groups.
+    /// The default is the whole node's change.
+    async fn raft_change_group_membership(
+        &self,
+        ctx: ReqCtx,
+        _group: usize,
+        change: crate::rsm::replicator::MembershipChange,
+    ) -> Result<ApiOut, RsmError> {
+        self.raft_change_membership(ctx, change).await
+    }
+
+    /// Write one row of the tenant's namespace catalog on this raft group
+    /// (`crate::namespaces`, [`crate::rsm::planner::catalog::CatalogOp`]):
+    /// the group router's, when it places a namespace or a queue. `Ok` once
+    /// the row is committed (or was already there, the same).
+    async fn catalog_change(
+        &self,
+        _ctx: ReqCtx,
+        _op: crate::rsm::planner::catalog::CatalogOp,
+    ) -> Result<(), RsmError> {
+        Err(RsmError::Unsupported)
     }
 
     /// `POST /api/v1/timers` and the cancel route (WP-2.3): schedule,

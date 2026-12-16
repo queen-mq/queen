@@ -368,6 +368,10 @@ pub struct RaftFacade {
     /// while another node leads, [`RaftFacade::submit`] sends the prepared
     /// command there and waits for its own apply ([`super::remote`]).
     offload: bool,
+    /// This raft group's place among the node's groups (`crate::namespaces`):
+    /// a namespace group tags the lease ids it hands out with its number, so
+    /// a renew finds its group by the id alone.
+    place: crate::namespaces::GroupPlace,
     /// The applied index this node must reach before it sends the leader
     /// another pop: the highest a pop's answer waited for in vain
     /// ([`RaftFacade::pop_gate_open`]).
@@ -761,7 +765,15 @@ impl RaftFacade {
             // keep host disk fullness and concurrent local GC out of them.
             batcher.maintenance_every_ms = 0;
         }
-        RaftFacade::open_inner(ctx, batcher, !cfg!(test), Placement::single(), None, None)
+        RaftFacade::open_inner(
+            ctx,
+            batcher,
+            !cfg!(test),
+            Placement::single(),
+            crate::namespaces::GroupPlace::single(),
+            None,
+            None,
+        )
     }
 
     /// The raft group `placement` names, of several in this process
@@ -770,8 +782,71 @@ impl RaftFacade {
     /// addresses ([`crate::rsm::replicator::raft::ClusterConfig::for_group`])
     /// and, on a standby, its own source: the source's group of the same
     /// number ([`crate::rsm::link::driver::LinkConfig::for_group`]).
-    pub fn open_group(ctx: &RsmBuildCtx, placement: Placement) -> Result<RaftFacade, String> {
-        RaftFacade::open_inner(ctx, BatcherConfig::from_env(), true, placement, None, None)
+    ///
+    /// `place`: what the group's namespace fence judges by — its number, the
+    /// tenant groups and the pins (`crate::namespaces::GroupPlace`).
+    pub fn open_group(
+        ctx: &RsmBuildCtx,
+        placement: Placement,
+        place: crate::namespaces::GroupPlace,
+    ) -> Result<RaftFacade, String> {
+        RaftFacade::open_inner(
+            ctx,
+            BatcherConfig::from_env(),
+            true,
+            placement,
+            place,
+            None,
+            None,
+        )
+    }
+
+    /// A raft group that runs on some of the cluster's nodes only
+    /// (`QUEEN_GROUP_MEMBERS`, PLAN_NAMESPACES.md phase 2): `cluster` is the
+    /// group's own configuration, its members only
+    /// ([`crate::rsm::replicator::raft::ClusterConfig::for_group_members`]).
+    pub fn open_group_on(
+        ctx: &RsmBuildCtx,
+        placement: Placement,
+        place: crate::namespaces::GroupPlace,
+        cluster: crate::rsm::replicator::raft::ClusterConfig,
+    ) -> Result<RaftFacade, String> {
+        let opts =
+            crate::rsm::replicator::raft::RaftOpts::from_env(true).map_err(|e| e.to_string())?;
+        RaftFacade::open_inner(
+            ctx,
+            BatcherConfig::from_env(),
+            true,
+            placement,
+            place,
+            Some((cluster, opts)),
+            None,
+        )
+    }
+
+    /// Answer the calls of this group that nodes which do not run it send to
+    /// this node's Raft port for it (`/raft/v1/call`,
+    /// [`super::groups::remote`]), on `clients` (the runtime that serves the
+    /// node's own clients: the Raft RPC runtime carries votes and appends).
+    pub fn serve_group_calls(self: &Arc<Self>, clients: tokio::runtime::Handle) {
+        let weak = Arc::downgrade(self);
+        self.repl
+            .set_call_handler(Arc::new(move |body: bytes::Bytes| {
+                let weak = weak.clone();
+                let clients = clients.clone();
+                Box::pin(async move {
+                    let task = clients.spawn(async move {
+                        let Some(f) = weak.upgrade() else {
+                            return Err("this group is stopping".to_string());
+                        };
+                        super::groups::remote::serve(&*f, &body).await
+                    });
+                    match task.await {
+                        Ok(answer) => answer.map(bytes::Bytes::from),
+                        Err(e) => Err(format!("call task: {e}")),
+                    }
+                })
+            }));
     }
 
     /// A node with its part in a cluster link given instead of read from the
@@ -792,6 +867,7 @@ impl RaftFacade {
             batcher_cfg,
             false,
             Placement::single(),
+            crate::namespaces::GroupPlace::single(),
             node,
             Some(link),
         )
@@ -811,8 +887,29 @@ impl RaftFacade {
         ),
         link: crate::rsm::link::driver::LinkSetup,
         placement: Placement,
+        place: crate::namespaces::GroupPlace,
     ) -> Result<RaftFacade, String> {
-        RaftFacade::open_inner(ctx, batcher_cfg, false, placement, Some(node), Some(link))
+        RaftFacade::open_inner(
+            ctx,
+            batcher_cfg,
+            false,
+            placement,
+            place,
+            Some(node),
+            Some(link),
+        )
+    }
+
+    /// One raft group of a node that runs several, on the local replicator:
+    /// the namespace tests' seam (`rsm/tests/namespaces.rs`).
+    #[cfg(test)]
+    pub(crate) fn open_group_for_test(
+        ctx: &RsmBuildCtx,
+        batcher_cfg: BatcherConfig,
+        placement: Placement,
+        place: crate::namespaces::GroupPlace,
+    ) -> Result<RaftFacade, String> {
+        RaftFacade::open_inner(ctx, batcher_cfg, false, placement, place, None, None)
     }
 
     /// A node of an openraft cluster, with the cluster configuration and the
@@ -830,6 +927,7 @@ impl RaftFacade {
             batcher_cfg,
             false,
             Placement::single(),
+            crate::namespaces::GroupPlace::single(),
             Some((cluster, opts)),
             None,
         )
@@ -839,7 +937,15 @@ impl RaftFacade {
     /// the environment's — the tests' seam (a fast timer tick, the injected
     /// fire failure), never the boot path's.
     pub fn open_with(ctx: &RsmBuildCtx, batcher_cfg: BatcherConfig) -> Result<RaftFacade, String> {
-        RaftFacade::open_inner(ctx, batcher_cfg, false, Placement::single(), None, None)
+        RaftFacade::open_inner(
+            ctx,
+            batcher_cfg,
+            false,
+            Placement::single(),
+            crate::namespaces::GroupPlace::single(),
+            None,
+            None,
+        )
     }
 
     /// `placement`: which raft group of this process the facade is. One of
@@ -858,6 +964,7 @@ impl RaftFacade {
         mut batcher_cfg: BatcherConfig,
         storage_pressure_enabled: bool,
         placement: Placement,
+        place: crate::namespaces::GroupPlace,
         node: Option<(
             crate::rsm::replicator::raft::ClusterConfig,
             crate::rsm::replicator::raft::RaftOpts,
@@ -989,8 +1096,14 @@ impl RaftFacade {
             .map_err(|e| format!("install the received snapshot in {}: {e}", dir.display()))?;
         }
 
+        // A namespace group numbers its partitions in its own range from its
+        // birth (`crate::namespaces::pid_floor`).
+        let mut store_opts = store_opts_from_env();
+        if place.is_namespace_group() {
+            store_opts.pid_floor = crate::namespaces::pid_floor(place.group);
+        }
         let store = Arc::new(
-            HeedStore::open(&dir.join("store"), &store_opts_from_env())
+            HeedStore::open(&dir.join("store"), &store_opts)
                 .map_err(|e| format!("open store at {}/store: {e}", dir.display()))?,
         );
         // On every node: the damage it looks for is this node's own.
@@ -1012,6 +1125,10 @@ impl RaftFacade {
         // group, and the tests many per process). Apply reaches it through the
         // waker; it serves only while this node leads.
         let engine = crate::rsm::consume::Engine::new(store.clone());
+        // The namespace fences (`crate::namespaces`): the engine's on pops,
+        // the planner's on every write.
+        engine.set_place(place.clone());
+        batcher_cfg.plan.place = place.clone();
         let gates = Arc::new(WaitGates::default());
         let waker: Arc<dyn Waker> = Arc::new(NotifierWaker {
             notifier: ctx.notifier.clone(),
@@ -1298,6 +1415,7 @@ impl RaftFacade {
             engine,
             admit,
             offload,
+            place,
             pop_floor: std::sync::atomic::AtomicU64::new(0),
             data_dir: dir,
             gate,
@@ -1333,6 +1451,7 @@ impl RaftFacade {
             data_dir: _,
             gate: _,
             offload: _,
+            place: _,
             pop_floor: _,
             leader_commit: _,
             link_follower,
@@ -1622,6 +1741,18 @@ impl RaftFacade {
     /// and nothing of the command was proposed. The caller would answer them
     /// 503 and the SDK retry; across a membership change or a leader transfer
     /// that was a failed request the retry here absorbs.
+    /// A fresh lease id for a pop's claims: a uuidv7, tagged with this
+    /// group's number in a namespace group ([`crate::namespaces::tag_lease`])
+    /// so a renew finds the group by the id alone.
+    pub(crate) fn mint_lease_id(&self) -> String {
+        let id = uuid_bytes_to_string(&uuidv7_bytes());
+        if self.place.is_namespace_group() {
+            crate::namespaces::tag_lease(self.place.group, &id)
+        } else {
+            id
+        }
+    }
+
     pub(crate) fn retries_refusal(r: &crate::rsm::planner::Refusal) -> bool {
         r.retryable && r.code == "unavailable"
     }
@@ -3172,7 +3303,83 @@ impl RaftFacade {
             positions: position_ops,
             engine_acks: Default::default(),
         });
-        let out = match self.submit(&ctx, cmd).await? {
+        // One group's part of a step across namespaces (`planner/cross.rs`):
+        // the transaction travels inside the step's own command.
+        let reply = match ctx.cross.clone() {
+            None => self.submit(&ctx, cmd).await?,
+            Some(role) => {
+                let Command::Transaction(t) = &cmd else {
+                    return Err(RsmError::Internal("a step's part is a transaction".into()));
+                };
+                let bytes = postcard::to_allocvec(t)
+                    .map_err(|e| RsmError::Internal(format!("a step's part: {e}")))?;
+                use crate::rsm::planner::catalog::{CatalogCommand, CatalogOp};
+                let (op, prepare, commit) = match role {
+                    super::CrossRole::Prepare { step, deadline_us } => (
+                        CatalogOp::CrossPrepare {
+                            step,
+                            body: String::from_utf8_lossy(&req.raw).into_owned(),
+                            cmd: bytes,
+                            deadline_us,
+                        },
+                        true,
+                        false,
+                    ),
+                    super::CrossRole::Finish { step, commit } => (
+                        CatalogOp::CrossFinish {
+                            step,
+                            commit,
+                            cmd: bytes,
+                        },
+                        false,
+                        commit,
+                    ),
+                };
+                let step_cmd = Command::Catalog(CatalogCommand {
+                    request_id: ctx.request_id,
+                    tenant: ctx.tenant.clone(),
+                    op,
+                });
+                let reply = self.submit(&ctx, step_cmd).await?;
+                if prepare {
+                    let vote = match reply {
+                        Reply::Done { .. } => serde_json::json!({"vote": "yes"}),
+                        Reply::Refused(r) if !r.retryable => serde_json::json!({
+                            "vote": "no",
+                            "reason": r.code,
+                            "error": r.message,
+                        }),
+                        other => return Err(reply_error(other)),
+                    };
+                    return Ok(super::TxnOut {
+                        status: 200,
+                        committed: false,
+                        body: vote.to_string(),
+                    });
+                }
+                match reply {
+                    // Nothing was prepared here, or it finished already.
+                    Reply::Done {
+                        outcome: crate::rsm::entry::Outcome::Empty,
+                        ..
+                    } => {
+                        return Ok(super::TxnOut {
+                            status: 200,
+                            committed: commit,
+                            body: serde_json::json!({
+                                "transactionId": txn_id,
+                                "success": commit,
+                                "finished": true,
+                                "results": [],
+                            })
+                            .to_string(),
+                        })
+                    }
+                    other => other,
+                }
+            }
+        };
+        let out = match reply {
             Reply::Done { outcome, .. } => crate::rsm::batcher::TxnOutcome::from_outcome(&outcome)
                 .ok_or_else(|| {
                     RsmError::Internal("transaction got a non-transaction outcome".into())
@@ -4142,19 +4349,8 @@ impl RaftFacade {
         }
         let (resolved, out) = self.push_inputs(&ctx, &inputs, t_prep, false, None).await?;
         if flags & PUSH_BINARY_SHORT != 0 {
-            let (mut queued, mut duplicate, mut error) = (0usize, 0usize, 0usize);
-            for o in &out {
-                match o.status {
-                    "queued" => queued += 1,
-                    "duplicate" => duplicate += 1,
-                    _ => error += 1,
-                }
-            }
             return Ok(PushOut {
-                body: format!(
-                    "{{\"count\":{},\"queued\":{queued},\"duplicate\":{duplicate},\"error\":{error}}}",
-                    out.len()
-                ),
+                body: render_push_counts(&out, ctx.push_refusals),
             });
         }
         Ok(PushOut {
@@ -4293,19 +4489,8 @@ impl RaftFacade {
             .push_inputs(&ctx, &inputs, t_prep, preseeded, Some(encrypted))
             .await?;
         if flags & PUSH_BINARY_SHORT != 0 {
-            let (mut queued, mut duplicate, mut error) = (0usize, 0usize, 0usize);
-            for o in &out {
-                match o.status {
-                    "queued" => queued += 1,
-                    "duplicate" => duplicate += 1,
-                    _ => error += 1,
-                }
-            }
             return Ok(PushOut {
-                body: format!(
-                    "{{\"count\":{},\"queued\":{queued},\"duplicate\":{duplicate},\"error\":{error}}}",
-                    out.len()
-                ),
+                body: render_push_counts(&out, ctx.push_refusals),
             });
         }
         Ok(PushOut {
@@ -5021,6 +5206,42 @@ async fn collect_push(
 
 /// `[{index, message_id, transaction_id, queueName, status, offset?}]`, input
 /// order (`handlers/data.rs::render_push_results`).
+/// A counts-only push answer (`PUSH_BINARY_SHORT`). `refusals`: an internal
+/// caller's ask ([`super::ReqCtx::push_refusals`]) for the refused items too,
+/// by index, with their errors.
+fn render_push_counts(verdicts: &[PushVerdictOut], refusals: bool) -> String {
+    let (mut queued, mut duplicate, mut error) = (0usize, 0usize, 0usize);
+    let mut refused = String::new();
+    for (i, o) in verdicts.iter().enumerate() {
+        match o.status {
+            "queued" => queued += 1,
+            "duplicate" => duplicate += 1,
+            _ => {
+                error += 1;
+                if refusals {
+                    if !refused.is_empty() {
+                        refused.push(',');
+                    }
+                    refused.push_str(&format!("{{\"index\":{i},\"error\":\""));
+                    crate::util::json_escape_into(&mut refused, o.error.as_deref().unwrap_or(""));
+                    refused.push_str("\"}");
+                }
+            }
+        }
+    }
+    let mut out = format!(
+        "{{\"count\":{},\"queued\":{queued},\"duplicate\":{duplicate},\"error\":{error}",
+        verdicts.len()
+    );
+    if refusals && error > 0 {
+        out.push_str(",\"refused\":[");
+        out.push_str(&refused);
+        out.push(']');
+    }
+    out.push('}');
+    out
+}
+
 fn render_push(resolved: &[PushResolved], verdicts: &[PushVerdictOut]) -> String {
     let mut out = String::with_capacity(resolved.len() * 176 + 2);
     out.push('[');
@@ -5156,7 +5377,7 @@ impl RaftFacade {
             .unwrap_or(60)
             .max(1)
         };
-        let worker = uuid_bytes_to_string(&uuidv7_bytes());
+        let worker = self.mint_lease_id();
         // Every way in (HTTP, the Kafka facade, an embedded caller) gets the
         // same ceiling as the route (`QUEEN_POP_MAX_BATCH`).
         let batch = batch.min(crate::frames::pop_max_batch().min(i32::MAX as usize) as u32);
@@ -8039,6 +8260,35 @@ impl Rsm for RaftFacade {
         self.kv_namespaces_impl(ctx).await
     }
 
+    async fn catalog_change(
+        &self,
+        ctx: ReqCtx,
+        op: crate::rsm::planner::catalog::CatalogOp,
+    ) -> Result<(), RsmError> {
+        // D20: the command is a new forwarded shape and its fence a new
+        // rule: neither is sent before every member reads version 9.
+        if !self.cluster_allows(crate::rsm::effect::VERSION_9) {
+            return Err(RsmError::Rejected {
+                code: crate::rsm::planner::catalog::NEEDS_VERSION_9.into(),
+                message: format!(
+                    "namespaces need cluster version 9 and this raft group is at {}: a member \
+                     still runs an older release. It rises by itself once every member is \
+                     upgraded",
+                    self.cluster_version()
+                ),
+            });
+        }
+        let cmd = Command::Catalog(crate::rsm::planner::catalog::CatalogCommand {
+            request_id: ctx.request_id,
+            tenant: ctx.tenant.clone(),
+            op,
+        });
+        match self.submit(&ctx, cmd).await? {
+            Reply::Done { .. } => Ok(()),
+            other => Err(reply_error(other)),
+        }
+    }
+
     async fn timers_apply(&self, ctx: ReqCtx, req: TimersReq) -> Result<TimersOut, RsmError> {
         self.timers_apply_impl(ctx, req).await
     }
@@ -8280,7 +8530,8 @@ pub fn real_builder(ctx: &RsmBuildCtx) -> Arc<dyn Rsm> {
     // `QUEEN_RAFT_DEDUP_INDEX`, so a real node's write and read paths agree.
     crate::rsm::dedup::set_record_index_mode(crate::rsm::dedup::IndexMode::from_env());
     let groups = super::groups::groups_from_env();
-    if groups <= 1 {
+    let nsgroups = super::groups::namespace_groups_from_env(groups);
+    if groups + nsgroups <= 1 {
         return match RaftFacade::open(ctx) {
             Ok(f) => Arc::new(f),
             Err(e) => crate::obs::fatal(format!("raft storage failed to open: {e}")),
@@ -8296,15 +8547,94 @@ pub fn real_builder(ctx: &RsmBuildCtx) -> Arc<dyn Rsm> {
         Ok(o) => o,
         Err(e) => crate::obs::fatal(e),
     };
-    let mut facades: Vec<Arc<dyn super::Rsm>> = Vec::with_capacity(groups);
-    for g in 0..groups {
-        match RaftFacade::open_group(ctx, super::groups::placement(g, groups, &overrides)) {
-            Ok(f) => facades.push(Arc::new(f)),
+    let pins = Arc::new(overrides.clone());
+    let total = groups + nsgroups;
+    // Which nodes run which group (`QUEEN_GROUP_MEMBERS`): every node every
+    // group unless a group is listed.
+    let cluster = match crate::rsm::replicator::raft::ClusterConfig::from_env() {
+        Ok(c) => c,
+        Err(e) => crate::obs::fatal(e),
+    };
+    let members = match &cluster {
+        Some(c) => {
+            let ids: Vec<u64> = c.members.keys().copied().collect();
+            match super::groups::group_members_from_env(total, &ids) {
+                Ok(m) => Some(m),
+                Err(e) => crate::obs::fatal(e),
+            }
+        }
+        None => None,
+    };
+    let clients = tokio::runtime::Handle::try_current().ok();
+    let mut facades: Vec<Arc<dyn super::Rsm>> = Vec::with_capacity(total);
+    let mut local: Vec<bool> = Vec::with_capacity(total);
+    for g in 0..total {
+        let placement = super::groups::placement_with(g, groups, nsgroups, &overrides);
+        let place = super::groups::group_place(g, groups, &pins);
+        let (c, m) = match (&cluster, &members) {
+            (Some(c), Some(m)) => (c, &m[g]),
+            _ => {
+                match RaftFacade::open_group(ctx, placement, place) {
+                    Ok(f) => facades.push(Arc::new(f)),
+                    Err(e) => crate::obs::fatal(format!("raft group {g} failed to open: {e}")),
+                }
+                local.push(true);
+                continue;
+            }
+        };
+        if !m.contains(&c.node_id) {
+            // Not this node's: its members answer for it.
+            let addrs: Vec<String> = m
+                .iter()
+                .filter_map(|id| c.members.get(id))
+                .filter_map(|n| {
+                    crate::rsm::replicator::raft::cluster::group_raft_addr(&n.raft, g).ok()
+                })
+                .collect();
+            facades.push(Arc::new(super::groups::remote::RemoteGroup::new(
+                g,
+                addrs,
+                c.token.clone(),
+            )));
+            local.push(false);
+            continue;
+        }
+        let group_cluster = match c.for_group_members(g, m) {
+            Ok(gc) => gc,
+            Err(e) => crate::obs::fatal(e),
+        };
+        match RaftFacade::open_group_on(ctx, placement, place, group_cluster) {
+            Ok(f) => {
+                let f = Arc::new(f);
+                if let Some(rt) = &clients {
+                    f.serve_group_calls(rt.clone());
+                }
+                facades.push(f);
+            }
             Err(e) => crate::obs::fatal(format!("raft group {g} failed to open: {e}")),
         }
+        local.push(true);
     }
-    tracing::info!(target: "rsm", groups, pinned = overrides.len(), "raft: tenants spread over groups");
-    Arc::new(super::groups::GroupRouter::new(facades, overrides))
+    if !local.iter().any(|l| *l) {
+        crate::obs::fatal(
+            "QUEEN_GROUP_MEMBERS: this node is a member of no raft group".to_string(),
+        );
+    }
+    tracing::info!(
+        target: "rsm",
+        groups,
+        namespace_groups = nsgroups,
+        pinned = overrides.len(),
+        "raft: tenants spread over groups, namespaces over the namespace groups",
+    );
+    let router = Arc::new(super::groups::GroupRouter::with_remote(
+        facades, local, groups, overrides,
+    ));
+    // Steps across namespaces whose router went away (`planner/cross.rs`).
+    if tokio::runtime::Handle::try_current().is_ok() {
+        router.spawn_cross_resolver();
+    }
+    router
 }
 
 // ---------------------------------------------------------------------------

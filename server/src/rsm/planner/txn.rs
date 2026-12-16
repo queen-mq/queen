@@ -354,6 +354,9 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
             plan.pushes.push((k, effects, o));
         }
         if !part.kv.is_empty() {
+            // The namespace fence; a refusal sends the transaction to the
+            // single planner, which refuses it whole.
+            self.check_kv_namespaces(ov, &cmd.tenant, &cmd.kv).ok()?;
             let each = self
                 .plan_kv_each(ov, &cmd.tenant, &cmd.kv, Some(&part.kv))
                 .ok()?;
@@ -399,6 +402,9 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         // have checked them.
         self.check_effect_keys(ov, &cmd.extra_effects)?;
         check_streams_state_ops(&cmd.extra_effects)?;
+        // The namespace fence (`catalog.rs`) of the KV leg; the pushes and
+        // the timers pass theirs as they are planned.
+        self.check_kv_namespaces(ov, &cmd.tenant, &cmd.kv)?;
         if cmd.pushes.is_empty() && cmd.timers.is_empty() {
             return self.plan_riders_bundle(ov, cmd);
         }

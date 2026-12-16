@@ -130,6 +130,12 @@ pub async fn handle_locks_batch(
         Ok(ops) => ops,
         Err(e) => return bad_request(e.reason, &e.detail),
     };
+    // The namespace the permits live in (`crate::namespaces`): the default
+    // one's `queen-locks`, or the one every operation names.
+    let ns = match locks::namespace_of_call(raw) {
+        Ok(ns) => ns,
+        Err(e) => return bad_request(e.reason, &e.detail),
+    };
     if ops.is_empty() {
         return batch_response(Vec::new());
     }
@@ -155,11 +161,12 @@ pub async fn handle_locks_batch(
     use crate::metrics::KvResult;
     use crate::rsm::facade::Deadline;
     let t0 = std::time::Instant::now();
-    let res = locks::apply(
+    let res = locks::apply_in(
         st.rsm.as_ref(),
         tenant.as_str(),
         Deadline::after(st.stmt_timeout),
         &ops,
+        &ns,
     )
     .await;
     // One duration per call, shared out over its operations (as KV does).

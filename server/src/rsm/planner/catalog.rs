@@ -1,0 +1,724 @@
+//! Namespaces in the planner (`crate::namespaces`, PLAN_NAMESPACES.md): the
+//! fence every write passes, and the catalog command.
+//!
+//! # The fence
+//!
+//! A raft group holds only what lives in it. A write that CREATES an object
+//! is judged by the rows this group holds ([`GroupPlace::judge`]): a push or
+//! a timer that makes its queue, a configure that makes one, and every KV op
+//! (each writes or reads rows of its namespace). An object that already
+//! exists in this group is here by construction — nothing creates one where
+//! it does not live — so the hot path, a push into an existing queue, reads
+//! no catalog row at all.
+//!
+//! In the tenant's default group the catalog is the whole truth: a queue with
+//! a row (`q/<queue>`) is in that row's namespace, a namespace with a row
+//! (`ns/<namespace>`) lives in that row's group, and everything else lives
+//! here. In a namespace group the rows are its own acceptance: a namespace is
+//! here only when declared here, and a queue is created here only when its
+//! row says it is in such a namespace.
+//!
+//! # The refusal, and when it says where to go
+//!
+//! [`WRONG_GROUP`] is a client refusal: nothing ran. Its message carries the
+//! group to ask ([`WrongGroup`]), which the router reads back and caches. A
+//! router must only ever learn a row that is COMMITTED: a namespace group
+//! accepts writes on its own rows, so a router taught a row that never
+//! committed in the default group would send a namespace's writes to a group
+//! the catalog does not name, while another router sends them to the default
+//! group. So the refusal names a group only when every row it rests on is
+//! committed; one that rests on a row still in flight is the retryable
+//! `unavailable`, which the facade retries until the row lands.
+//!
+//! # The catalog command
+//!
+//! [`CatalogCommand`] writes the catalog's rows, alone in its cycle (the
+//! scheduler places no unknown command). Placing a namespace is two of them,
+//! in this order: the acceptance in the namespace's group, then the row in
+//! the tenant's default group, refused while the default group still holds
+//! data of that namespace — a queue configured in it, a KV row, a lock. A
+//! queue joins a namespace of another group by its configure there (which
+//! writes the group's own row for it, [`Planner::check_queue_upsert`]), then
+//! its row in the default group, refused while the queue exists there. Rows
+//! are written once and never change; a repeat answers as the first did.
+
+use std::collections::HashMap;
+
+use serde_json::Value;
+
+use crate::namespaces::{
+    self, GroupPlace, Placed, PlacementRow, QueueRow, WrongGroup, CATALOG_KV_NS, WRONG_GROUP,
+};
+use crate::rsm::effect::{cluster_allows, QueueConfig, VERSION_9};
+use crate::rsm::entry::{Outcome, RequestId};
+use crate::rsm::store::rows::KvRow;
+use crate::rsm::store::{Reads, TypedReads};
+
+use super::kv::{KvExpiry, KvOp};
+use super::{store_err, Overlay, Plan, Planned, Planner, Refusal};
+
+/// A change of one tenant's namespace catalog, planned on the group whose
+/// rows it writes.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+pub struct CatalogCommand {
+    pub request_id: RequestId,
+    pub tenant: String,
+    pub op: CatalogOp,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub enum CatalogOp {
+    /// Namespace `namespace` lives in group `group`. On the tenant's default
+    /// group: the catalog row, refused while that group holds data of the
+    /// namespace (unless `group` is the default group itself). On `group`,
+    /// when it is another: its acceptance.
+    Place { namespace: String, group: u32 },
+    /// Queue `queue` is in namespace `namespace`, placed in another group:
+    /// the catalog row on the tenant's default group, refused while the
+    /// queue exists there.
+    AssignQueue { queue: String, namespace: String },
+    /// A step across namespaces (`planner/cross.rs`): this group's part
+    /// prepared — `body` the part as the router sent it, `cmd` the
+    /// transaction the facade built of it (postcard).
+    CrossPrepare {
+        step: String,
+        body: String,
+        #[serde(with = "serde_bytes")]
+        cmd: Vec<u8>,
+        deadline_us: i64,
+    },
+    /// Its decision, in the tenant's default group: the first one stands.
+    CrossDecide { step: String, commit: bool },
+    /// Its finish in this group, as decided: `cmd` the part again (for a
+    /// commit).
+    CrossFinish {
+        step: String,
+        commit: bool,
+        #[serde(with = "serde_bytes")]
+        cmd: Vec<u8>,
+    },
+}
+
+/// What [`Planner::check_queue_upsert`] lets through: the label to give the
+/// queue instead of the configured one, and the catalog row to write with
+/// it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct QueueFence {
+    pub label: Option<String>,
+    pub row: Option<KvOp>,
+}
+
+/// The refusal of a catalog command before the whole cluster reads
+/// [`VERSION_9`].
+pub const NEEDS_VERSION_9: &str = "namespaces_need_cluster_version_9";
+
+/// The refusal of a catalog row that would change an existing one.
+pub const CATALOG_CONFLICT: &str = "namespace_conflict";
+
+/// The refusal of a placement while the default group holds data of the
+/// namespace, or of a queue's assignment while it exists there.
+pub const NAMESPACE_HAS_DATA: &str = "namespace_has_data";
+
+/// The refusal of a public KV write into the catalog's namespace.
+pub const RESERVED_NAMESPACE: &str = "kv_reserved_namespace";
+
+/// A value as the catalog writes it: compact JSON.
+fn json_bytes(v: &Value) -> Vec<u8> {
+    serde_json::to_vec(v).unwrap_or_else(|_| b"null".to_vec())
+}
+
+/// A verdict that would rest on a catalog row still in flight: retryable
+/// `unavailable`, which the facade retries itself until the row lands.
+fn catalog_changing() -> Refusal {
+    Refusal::retry(
+        "unavailable",
+        "the namespace catalog is changing under this command; retry",
+    )
+}
+
+impl<'a, R: Reads + ?Sized> Planner<'a, R> {
+    /// This raft group's place among the node's groups.
+    pub(crate) fn place(&self) -> &GroupPlace {
+        &self.cfg.place
+    }
+
+    /// Catalog row `key` of `tenant`, merged (an entry in flight first),
+    /// with whether it is what committed state holds: a decision that rests
+    /// only on rows that are committed is settled.
+    fn catalog_row(
+        &self,
+        ov: &Overlay,
+        tenant: &str,
+        key: &str,
+    ) -> Result<(Option<Value>, bool), Refusal> {
+        let merged = self.kv_row(ov, tenant, CATALOG_KV_NS, key)?;
+        let committed = self
+            .reads()
+            .kv(tenant, CATALOG_KV_NS, key)
+            .map_err(store_err)?;
+        let settled = match (&merged, &committed) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.version == b.version,
+            _ => false,
+        };
+        let value = merged.and_then(|row| serde_json::from_slice::<Value>(&row.value).ok());
+        Ok((value, settled))
+    }
+
+    fn refuse_wrong_group(&self, w: WrongGroup, settled: bool) -> Refusal {
+        if !settled {
+            return catalog_changing();
+        }
+        Refusal::client(WRONG_GROUP, w.message())
+    }
+
+    /// Namespace `ns` of `tenant` lives in this group: `Ok`. Else the
+    /// [`WRONG_GROUP`] refusal (`queue`: the queue it is about, for the
+    /// router). The default namespace is never declared, so it needs no read.
+    pub(crate) fn namespace_here(
+        &self,
+        ov: &Overlay,
+        tenant: &str,
+        ns: &str,
+        queue: Option<&str>,
+    ) -> Result<(), Refusal> {
+        let (row_group, settled) = if ns.is_empty() {
+            (None, true)
+        } else {
+            let (v, settled) = self.catalog_row(ov, tenant, &namespaces::namespace_key(ns))?;
+            (
+                v.as_ref()
+                    .and_then(PlacementRow::from_json)
+                    .map(|p| p.group),
+                settled,
+            )
+        };
+        match self.place().judge(tenant, row_group) {
+            Placed::Here => Ok(()),
+            Placed::Elsewhere(to) => Err(self.refuse_wrong_group(
+                WrongGroup {
+                    group: to,
+                    namespace: (!ns.is_empty()).then(|| ns.to_string()),
+                    queue: queue.map(str::to_string),
+                    placed: row_group.is_some(),
+                },
+                settled,
+            )),
+        }
+    }
+
+    /// Queue `queue`'s catalog row in this group: the namespace it names,
+    /// and whether the row is settled.
+    fn queue_row(
+        &self,
+        ov: &Overlay,
+        tenant: &str,
+        queue: &str,
+    ) -> Result<(Option<String>, bool), Refusal> {
+        let (row, settled) = self.catalog_row(ov, tenant, &namespaces::queue_key(queue))?;
+        Ok((
+            row.as_ref()
+                .and_then(QueueRow::from_json)
+                .map(|q| q.namespace),
+            settled,
+        ))
+    }
+
+    /// [`Planner::namespace_here`] for a verdict that also rests on a queue's
+    /// row: one still in flight turns a refusal that names a group into the
+    /// retryable one.
+    fn namespace_here_given(
+        &self,
+        ov: &Overlay,
+        tenant: &str,
+        ns: &str,
+        queue: &str,
+        row_settled: bool,
+    ) -> Result<(), Refusal> {
+        match self.namespace_here(ov, tenant, ns, Some(queue)) {
+            Err(r) if !row_settled && r.code == WRONG_GROUP => Err(catalog_changing()),
+            other => other,
+        }
+    }
+
+    /// A push or a timer is about to create queue `queue` of `tenant` here
+    /// (first contact): the namespace to label it with — its home, the one
+    /// its row names, else its name's — or the refusal when its home lives in
+    /// another group.
+    pub(crate) fn admit_implicit_queue(
+        &self,
+        ov: &Overlay,
+        tenant: &str,
+        queue: &str,
+    ) -> Result<String, Refusal> {
+        let (row, settled) = self.queue_row(ov, tenant, queue)?;
+        let home = row.unwrap_or_else(|| namespaces::implicit_namespace(queue).to_string());
+        self.namespace_here_given(ov, tenant, &home, queue, settled)?;
+        Ok(home)
+    }
+
+    /// A timer call's queues: each one that does not exist here yet is
+    /// created here by its first fire, so its home must live here.
+    pub(crate) fn check_timer_queues<'q>(
+        &self,
+        ov: &Overlay,
+        tenant: &str,
+        queues: impl Iterator<Item = &'q str>,
+    ) -> Result<(), Refusal> {
+        let mut judged: Vec<&str> = Vec::new();
+        for q in queues {
+            if judged.contains(&q) {
+                continue;
+            }
+            judged.push(q);
+            if self.queue_cfg(ov, tenant, q)?.is_none() {
+                self.admit_implicit_queue(ov, tenant, q)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Every op of a KV call, or of a transaction's KV leg: of a namespace
+    /// this group holds, and no write into the catalog, which only the
+    /// catalog command writes. Each namespace is judged once.
+    pub(crate) fn check_kv_namespaces(
+        &self,
+        ov: &Overlay,
+        tenant: &str,
+        ops: &[KvOp],
+    ) -> Result<(), Refusal> {
+        let mut judged: Vec<&str> = Vec::new();
+        for op in ops {
+            let kv_ns = op.ns();
+            if op.is_write() && (kv_ns == CATALOG_KV_NS || kv_ns == namespaces::CROSS_KV_NS) {
+                return Err(Refusal::client(
+                    RESERVED_NAMESPACE,
+                    format!(
+                        "{CATALOG_KV_NS} is the namespace catalog: it is read through the KV \
+                         routes and written only by the namespace routes"
+                    ),
+                ));
+            }
+            let ns = namespaces::namespace_of_kv_ns(kv_ns);
+            if judged.contains(&ns) {
+                continue;
+            }
+            self.namespace_here(ov, tenant, ns, None)?;
+            judged.push(ns);
+        }
+        Ok(())
+    }
+
+    /// The fence of a configure's `QueueUpsert` of `tenant`/`queue` to `cfg`
+    /// ([`QueueFence`]).
+    ///
+    /// A queue with a catalog row is in that row's namespace for good: its
+    /// label may be that namespace or none (then it is labelled with it). A
+    /// queue without one lives where its name's namespace lives, and its label
+    /// must live there too — a label that lives elsewhere asks for another
+    /// group. The one exception: a queue created here under a label that
+    /// lives here while its name's namespace does not. Its home is then its
+    /// label, which a row of this group records, written with it (in the
+    /// default group that row IS the catalog's; in a namespace group the
+    /// router then writes the catalog's, [`CatalogOp::AssignQueue`]). An
+    /// existing queue's label may change only to one that lives here.
+    pub(crate) fn check_queue_upsert(
+        &self,
+        ov: &Overlay,
+        tenant: &str,
+        queue: &str,
+        cfg: &QueueConfig,
+    ) -> Result<QueueFence, Refusal> {
+        let label = cfg.namespace.clone().unwrap_or_default();
+        let (row, settled) = self.queue_row(ov, tenant, queue)?;
+        if let Some(home) = row {
+            if !label.is_empty() && label != home {
+                return Err(Refusal::client(
+                    CATALOG_CONFLICT,
+                    format!(
+                        "queue {queue} is in namespace {home:?}: a queue's namespace cannot \
+                         change once it is placed in another group than its name's"
+                    ),
+                ));
+            }
+            self.namespace_here_given(ov, tenant, &home, queue, settled)?;
+            return Ok(QueueFence {
+                label: label.is_empty().then_some(home),
+                row: None,
+            });
+        }
+        let existing = self.queue_cfg(ov, tenant, queue)?;
+        let named = namespaces::implicit_namespace(queue);
+        if let Some(old) = &existing {
+            // It lives here (it exists here): a new label must as well.
+            if old.namespace.clone().unwrap_or_default() != label && !label.is_empty() {
+                self.namespace_here(ov, tenant, &label, Some(queue))?;
+            }
+            return Ok(QueueFence::default());
+        }
+        match self.namespace_here(ov, tenant, named, Some(queue)) {
+            Ok(()) => {
+                if !label.is_empty() && label != named {
+                    self.namespace_here(ov, tenant, &label, Some(queue))?;
+                }
+                Ok(QueueFence {
+                    // In a namespace group a queue carries its namespace.
+                    label: (label.is_empty() && self.place().is_namespace_group())
+                        .then(|| named.to_string()),
+                    row: None,
+                })
+            }
+            Err(refused) if label.is_empty() || label == named => Err(refused),
+            Err(_) => {
+                self.namespace_here(ov, tenant, &label, Some(queue))?;
+                Ok(QueueFence {
+                    label: None,
+                    row: Some(KvOp::Put {
+                        ns: CATALOG_KV_NS.to_string(),
+                        key: namespaces::queue_key(queue),
+                        value: json_bytes(
+                            &QueueRow {
+                                namespace: label.clone(),
+                            }
+                            .to_json(),
+                        ),
+                        expiry: KvExpiry::Forever,
+                        expect: None,
+                        required: true,
+                        if_absent: true,
+                    }),
+                })
+            }
+        }
+    }
+
+    /// The catalog command ([`CatalogCommand`]).
+    pub fn plan_catalog(&self, ov: &mut Overlay, c: &CatalogCommand) -> Planned {
+        if !cluster_allows(self.cluster_version()?, VERSION_9) {
+            return Err(Refusal::retry(
+                NEEDS_VERSION_9,
+                "namespaces need every member of this raft group on a release that reads \
+                 catalogue version 9",
+            ));
+        }
+        match &c.op {
+            CatalogOp::CrossPrepare {
+                step,
+                body,
+                cmd,
+                deadline_us,
+            } => return self.plan_cross_prepare(ov, &c.tenant, step, body, cmd, *deadline_us),
+            CatalogOp::CrossDecide { step, commit } => {
+                return self.plan_cross_decide(ov, &c.tenant, step, *commit)
+            }
+            CatalogOp::CrossFinish { step, commit, cmd } => {
+                let cmd = (!cmd.is_empty()).then_some(cmd.as_slice());
+                return self.plan_cross_finish(ov, &c.tenant, step, *commit, cmd);
+            }
+            _ => {}
+        }
+        let place = self.place().clone();
+        let home = place.default_group(&c.tenant) == place.group;
+        let (key, value) = match &c.op {
+            CatalogOp::Place { namespace, group } => {
+                let group = *group as usize;
+                if !namespaces::valid_name(namespace) || group >= namespaces::MAX_GROUPS {
+                    return Err(Refusal::client(
+                        "bad_request",
+                        format!("namespace {namespace:?} in group {group}: not a valid placement"),
+                    ));
+                }
+                if !home && group != place.group {
+                    return Err(Refusal::client(
+                        "bad_request",
+                        format!(
+                            "group {} holds no catalog for this tenant: it can only accept a \
+                             namespace placed in itself",
+                            place.group
+                        ),
+                    ));
+                }
+                if home && group != place.group {
+                    self.check_namespace_empty_here(ov, &c.tenant, namespace)?;
+                }
+                (
+                    namespaces::namespace_key(namespace),
+                    PlacementRow { group }.to_json(),
+                )
+            }
+            CatalogOp::AssignQueue { queue, namespace } => {
+                if !home {
+                    return Err(Refusal::client(
+                        "bad_request",
+                        format!(
+                            "group {} holds no catalog for this tenant: a queue is assigned in \
+                             the tenant's default group",
+                            place.group
+                        ),
+                    ));
+                }
+                let (row, _) =
+                    self.catalog_row(ov, &c.tenant, &namespaces::namespace_key(namespace))?;
+                match row.as_ref().and_then(PlacementRow::from_json) {
+                    Some(p) if p.group != place.group => {}
+                    _ => {
+                        return Err(Refusal::client(
+                            "bad_request",
+                            format!(
+                                "namespace {namespace:?} is not placed in another group: its \
+                                 queues live here and need no row"
+                            ),
+                        ))
+                    }
+                }
+                self.check_not_deleting(&c.tenant, queue)?;
+                if self.queue_cfg(ov, &c.tenant, queue)?.is_some() {
+                    return Err(Refusal::client(
+                        NAMESPACE_HAS_DATA,
+                        format!(
+                            "queue {queue} exists in the tenant's default group: moving it into \
+                             namespace {namespace:?} is a move, which this release does not do"
+                        ),
+                    ));
+                }
+                (
+                    namespaces::queue_key(queue),
+                    QueueRow {
+                        namespace: namespace.clone(),
+                    }
+                    .to_json(),
+                )
+            }
+            CatalogOp::CrossPrepare { .. }
+            | CatalogOp::CrossDecide { .. }
+            | CatalogOp::CrossFinish { .. } => unreachable!("planned above"),
+        };
+        let (row, _) = self.catalog_row(ov, &c.tenant, &key)?;
+        match row {
+            Some(v) if v == value => return Ok(Plan::Empty(Outcome::Empty)),
+            Some(v) => {
+                return Err(Refusal::client(
+                    CATALOG_CONFLICT,
+                    format!("the catalog holds {key} = {v}: a row is written once"),
+                ))
+            }
+            None => {}
+        }
+        let op = KvOp::Put {
+            ns: CATALOG_KV_NS.to_string(),
+            key,
+            value: json_bytes(&value),
+            expiry: KvExpiry::Forever,
+            expect: None,
+            required: true,
+            if_absent: true,
+        };
+        let plan = self.plan_kv_writes(ov, &c.tenant, std::slice::from_ref(&op))?;
+        if plan.failed.is_some() || plan.effects.is_empty() {
+            return Err(Refusal::retry(
+                "unavailable",
+                "the catalog row changed under this command; retry",
+            ));
+        }
+        self.check_effect_keys(ov, &plan.effects)?;
+        ov.apply_effects(&plan.effects);
+        Ok(Plan::logged(plan.effects, Outcome::Empty))
+    }
+
+    /// Placing `namespace` of `tenant` in another group: this, its default
+    /// group, holds nothing of it, in committed state or in flight — no queue
+    /// whose home or label it is (a queue without a row is at home in its
+    /// name's namespace), no catalog row that names it, no row of its KV
+    /// namespace or of its locks'. A row that names it for a queue that is
+    /// gone counts too: placing the namespace would send that queue's next
+    /// push to a group whose own rows do not know it.
+    fn check_namespace_empty_here(
+        &self,
+        ov: &Overlay,
+        tenant: &str,
+        namespace: &str,
+    ) -> Result<(), Refusal> {
+        let has_data = |what: String| {
+            Err(Refusal::client(
+                NAMESPACE_HAS_DATA,
+                format!(
+                    "the tenant's default group still holds {what} of namespace {namespace:?}: \
+                     moving it is a move, which this release does not do"
+                ),
+            ))
+        };
+        let busy = || {
+            Err(Refusal::retry(
+                "unavailable",
+                "a purge of this tenant is in flight; retry",
+            ))
+        };
+        // The queues' rows: which queue is at home where, and any that names
+        // the namespace.
+        let mut homes: HashMap<String, String> = HashMap::new();
+        {
+            let mut flight: HashMap<String, Option<KvRow>> = HashMap::new();
+            if ov.tenant_kv_in_flight(tenant, CATALOG_KV_NS, &mut flight) {
+                return busy();
+            }
+            let mut put = |key: &str, row: &KvRow| {
+                if let Some(q) = key.strip_prefix("q/") {
+                    let ns = serde_json::from_slice::<Value>(&row.value)
+                        .ok()
+                        .as_ref()
+                        .and_then(QueueRow::from_json)
+                        .map(|r| r.namespace);
+                    if let Some(ns) = ns {
+                        homes.insert(q.to_string(), ns);
+                    }
+                }
+            };
+            for (k, row) in &flight {
+                if let Some(row) = row {
+                    put(k, row);
+                }
+            }
+            self.reads()
+                .scan_kv(
+                    tenant,
+                    CATALOG_KV_NS,
+                    "q/",
+                    None,
+                    usize::MAX,
+                    &mut |k, row| {
+                        if !flight.contains_key(k) {
+                            put(k, &row);
+                        }
+                        true
+                    },
+                )
+                .map_err(store_err)?;
+        }
+        if let Some(q) = homes
+            .iter()
+            .find_map(|(q, ns)| (ns == namespace).then_some(q))
+        {
+            return has_data(format!("the catalog row of queue {q}"));
+        }
+        // The queues themselves.
+        let mut flight: HashMap<String, Option<QueueConfig>> = HashMap::new();
+        if ov.tenant_queues_in_flight(tenant, &mut flight) {
+            return busy();
+        }
+        let of_ns = |q: &str, cfg: &QueueConfig| {
+            cfg.namespace.as_deref() == Some(namespace)
+                || (!homes.contains_key(q) && namespaces::implicit_namespace(q) == namespace)
+        };
+        if let Some(q) = flight
+            .iter()
+            .find_map(|(q, c)| c.as_ref().filter(|c| of_ns(q, c)).map(|_| q))
+        {
+            return has_data(format!("queue {q}"));
+        }
+        let mut found: Option<String> = None;
+        self.reads()
+            .scan_queues(tenant, usize::MAX, &mut |q, cfg| {
+                if !flight.contains_key(q) && of_ns(q, &cfg) {
+                    found = Some(q.to_string());
+                    return false;
+                }
+                true
+            })
+            .map_err(store_err)?;
+        if let Some(q) = found {
+            return has_data(format!("queue {q}"));
+        }
+        // KV rows: the namespace's own, and its locks'.
+        for kv_ns in [namespace.to_string(), namespaces::locks_kv_ns(namespace)] {
+            let mut flight: HashMap<String, Option<KvRow>> = HashMap::new();
+            if ov.tenant_kv_in_flight(tenant, &kv_ns, &mut flight) {
+                return busy();
+            }
+            let now = self.now_us;
+            if flight
+                .values()
+                .any(|r| r.as_ref().is_some_and(|r| r.live(now)))
+            {
+                return has_data(format!("KV rows in {kv_ns}"));
+            }
+            let mut live = false;
+            self.reads()
+                .scan_kv(tenant, &kv_ns, "", None, usize::MAX, &mut |k, row| {
+                    if !flight.contains_key(k) && row.live(now) {
+                        live = true;
+                        return false;
+                    }
+                    true
+                })
+                .map_err(store_err)?;
+            if live {
+                return has_data(format!("KV rows in {kv_ns}"));
+            }
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The consumption engine's fence, on committed rows
+// ---------------------------------------------------------------------------
+
+/// Catalog row `key` of `tenant` in committed state.
+fn committed_row<R: Reads + ?Sized>(
+    r: &R,
+    tenant: &str,
+    key: &str,
+) -> crate::rsm::store::Result<Option<Value>> {
+    Ok(r.kv(tenant, CATALOG_KV_NS, key)?
+        .and_then(|row| serde_json::from_slice::<Value>(&row.value).ok()))
+}
+
+/// [`Planner::namespace_here`] on committed rows, for the consumption engine,
+/// which serves from committed state: `Ok(Err(refusal))` when namespace `ns`
+/// of `tenant` lives in another group.
+pub(crate) fn namespace_here_committed<R: Reads + ?Sized>(
+    r: &R,
+    place: &GroupPlace,
+    tenant: &str,
+    ns: &str,
+    queue: Option<&str>,
+) -> crate::rsm::store::Result<Result<(), Refusal>> {
+    let row_group = if ns.is_empty() {
+        None
+    } else {
+        committed_row(r, tenant, &namespaces::namespace_key(ns))?
+            .as_ref()
+            .and_then(PlacementRow::from_json)
+            .map(|p| p.group)
+    };
+    Ok(match place.judge(tenant, row_group) {
+        Placed::Here => Ok(()),
+        Placed::Elsewhere(to) => Err(Refusal::client(
+            WRONG_GROUP,
+            WrongGroup {
+                group: to,
+                namespace: (!ns.is_empty()).then(|| ns.to_string()),
+                queue: queue.map(str::to_string),
+                placed: row_group.is_some(),
+            }
+            .message(),
+        )),
+    })
+}
+
+/// A pop names queue `queue` of `tenant`, which does not exist in this
+/// group: `Ok(Err(refusal))` when its home lives in another group, where the
+/// pop belongs. (One that exists here is here.)
+pub(crate) fn absent_queue_here_committed<R: Reads + ?Sized>(
+    r: &R,
+    place: &GroupPlace,
+    tenant: &str,
+    queue: &str,
+) -> crate::rsm::store::Result<Result<(), Refusal>> {
+    let home = committed_row(r, tenant, &namespaces::queue_key(queue))?
+        .as_ref()
+        .and_then(QueueRow::from_json)
+        .map(|q| q.namespace)
+        .unwrap_or_else(|| namespaces::implicit_namespace(queue).to_string());
+    namespace_here_committed(r, place, tenant, &home, Some(queue))
+}

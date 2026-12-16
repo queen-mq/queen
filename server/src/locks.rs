@@ -218,6 +218,41 @@ fn int_of(v: &Value) -> Option<i128> {
     n.as_u64().map(i128::from)
 }
 
+/// The KV namespace a call's permits live in: [`NAMESPACE`], or
+/// `queen-locks.<namespace>` when its operations name a namespace
+/// (`crate::namespaces::locks_kv_ns`). Every operation of a call names the
+/// same one, or none: the call is one KV call, which commits in one group.
+pub fn namespace_of_call(ops: &[Value]) -> Result<String, Invalid> {
+    let mut named: Option<&str> = None;
+    for (i, op) in ops.iter().enumerate() {
+        let ns = match op.get("namespace") {
+            None | Some(Value::Null) => "",
+            Some(Value::String(s)) if s.is_empty() || crate::namespaces::valid_name(s) => s,
+            Some(_) => {
+                return Err(bad(
+                    "locks_bad_namespace",
+                    format!(
+                        "operation at index {i}: a namespace matches ^[a-z0-9][a-z0-9._-]*$, at \
+                         most {} bytes, and does not start with queen-",
+                        crate::namespaces::MAX_NAME_LEN
+                    ),
+                ))
+            }
+        };
+        match named {
+            None => named = Some(ns),
+            Some(n) if n == ns => {}
+            Some(_) => {
+                return Err(bad(
+                    "locks_mixed_namespaces",
+                    "every operation of one call names the same namespace",
+                ))
+            }
+        }
+    }
+    Ok(crate::namespaces::locks_kv_ns(named.unwrap_or("")))
+}
+
 /// Validate and type one call's operations, in order, then the two rules of
 /// the call as a whole: a lock is named once, and the slot rows fit one KV
 /// call.
@@ -452,30 +487,37 @@ fn owner_of(value: &Value) -> Option<&str> {
 
 /// The `check` that holds while the permit is still the caller's: the KV op
 /// to put in a transaction's `kv` array.
-pub fn guard(name: &str, slot: u32, token: u64) -> Value {
+pub fn guard(ns: &str, name: &str, slot: u32, token: u64) -> Value {
     json!({
         "op": "check",
-        "ns": NAMESPACE,
+        "ns": ns,
         "key": slot_key(name, slot),
         "expect": token,
         "required": true,
     })
 }
 
-fn put_if_absent(name: &str, slot: u32, owner: Option<&str>, ttl_seconds: i64) -> Value {
+fn put_if_absent(ns: &str, name: &str, slot: u32, owner: Option<&str>, ttl_seconds: i64) -> Value {
     json!({
         "op": "putIfAbsent",
-        "ns": NAMESPACE,
+        "ns": ns,
         "key": slot_key(name, slot),
         "value": value_of(owner),
         "ttlSeconds": ttl_seconds,
     })
 }
 
-fn put_expect(name: &str, slot: u32, value: &Value, ttl_seconds: i64, expect: u64) -> Value {
+fn put_expect(
+    ns: &str,
+    name: &str,
+    slot: u32,
+    value: &Value,
+    ttl_seconds: i64,
+    expect: u64,
+) -> Value {
     json!({
         "op": "put",
-        "ns": NAMESPACE,
+        "ns": ns,
         "key": slot_key(name, slot),
         "value": value,
         "ttlSeconds": ttl_seconds,
@@ -483,27 +525,27 @@ fn put_expect(name: &str, slot: u32, value: &Value, ttl_seconds: i64, expect: u6
     })
 }
 
-fn delete_expect(name: &str, slot: u32, expect: u64) -> Value {
+fn delete_expect(ns: &str, name: &str, slot: u32, expect: u64) -> Value {
     json!({
         "op": "delete",
-        "ns": NAMESPACE,
+        "ns": ns,
         "key": slot_key(name, slot),
         "expect": expect,
     })
 }
 
-fn get_slots(name: &str, limit: u32) -> Value {
+fn get_slots(ns: &str, name: &str, limit: u32) -> Value {
     json!({
         "op": "getMany",
-        "ns": NAMESPACE,
+        "ns": ns,
         "keys": (0..limit).map(|s| slot_key(name, s)).collect::<Vec<_>>(),
     })
 }
 
-fn get_page(name: &str, after: Option<&str>) -> Value {
+fn get_page(ns: &str, name: &str, after: Option<&str>) -> Value {
     let mut op = json!({
         "op": "getPrefix",
-        "ns": NAMESPACE,
+        "ns": ns,
         "prefix": format!("{name}{SLOT_SEP}"),
         "limit": GET_PAGE,
     });
@@ -513,8 +555,8 @@ fn get_page(name: &str, after: Option<&str>) -> Value {
     op
 }
 
-fn get_slot(name: &str, slot: u32) -> Value {
-    json!({ "op": "get", "ns": NAMESPACE, "key": slot_key(name, slot) })
+fn get_slot(ns: &str, name: &str, slot: u32) -> Value {
+    json!({ "op": "get", "ns": ns, "key": slot_key(name, slot) })
 }
 
 /// When the holder of `row` (a KV read of a permit) took it: the `since` a
@@ -656,6 +698,7 @@ fn holder_of_verdict(slot: u32, verdict: &Value) -> Value {
 }
 
 fn granted(
+    ns: &str,
     i: usize,
     name: &str,
     slot: u32,
@@ -671,7 +714,7 @@ fn granted(
         "slot": slot,
         "token": token,
         "owner": owner,
-        "guard": guard(name, slot, token),
+        "guard": guard(ns, name, slot, token),
     });
     if already {
         v["already"] = Value::Bool(true);
@@ -690,7 +733,7 @@ fn refused(i: usize, name: &str, reason: &str, holders: Value) -> Value {
     })
 }
 
-fn renewed(i: usize, name: &str, slot: u32, token: u64) -> Value {
+fn renewed(ns: &str, i: usize, name: &str, slot: u32, token: u64) -> Value {
     json!({
         "index": i,
         "op": "renew",
@@ -698,7 +741,7 @@ fn renewed(i: usize, name: &str, slot: u32, token: u64) -> Value {
         "renewed": true,
         "slot": slot,
         "token": token,
-        "guard": guard(name, slot, token),
+        "guard": guard(ns, name, slot, token),
     })
 }
 
@@ -819,8 +862,22 @@ pub async fn apply(
     deadline: Deadline,
     ops: &[LockOp],
 ) -> Result<Vec<Value>, Failed> {
+    apply_in(rsm, tenant, deadline, ops, NAMESPACE).await
+}
+
+/// [`apply`] for the locks of a namespace: `ns` is the KV namespace their
+/// permits live in ([`namespace_of_call`]), which the group router places
+/// with the namespace's queues and keys (`crate::namespaces`), so a guard
+/// commits in one group with them.
+pub async fn apply_in(
+    rsm: &dyn Rsm,
+    tenant: &str,
+    deadline: Deadline,
+    ops: &[LockOp],
+    ns: &str,
+) -> Result<Vec<Value>, Failed> {
     let mut wrote = false;
-    apply_steps(rsm, tenant, deadline, ops, &mut wrote)
+    apply_steps(rsm, tenant, deadline, ns, ops, &mut wrote)
         .await
         .map_err(|failure| Failed { failure, wrote })
 }
@@ -829,6 +886,7 @@ async fn apply_steps(
     rsm: &dyn Rsm,
     tenant: &str,
     deadline: Deadline,
+    ns: &str,
     ops: &[LockOp],
     sent_a_write: &mut bool,
 ) -> Result<Vec<Value>, KvFailure> {
@@ -838,9 +896,9 @@ async fn apply_steps(
     let mut reads: Vec<Value> = Vec::new();
     for (i, op) in ops.iter().enumerate() {
         let read = match op {
-            LockOp::Acquire { name, limit, .. } if *limit > 1 => get_slots(name, *limit),
-            LockOp::Renew { name, slot, .. } => get_slot(name, *slot),
-            LockOp::Get { name } => get_page(name, None),
+            LockOp::Acquire { name, limit, .. } if *limit > 1 => get_slots(ns, name, *limit),
+            LockOp::Renew { name, slot, .. } => get_slot(ns, name, *slot),
+            LockOp::Get { name } => get_page(ns, name, None),
             _ => continue,
         };
         read_at[i] = Some(reads.len());
@@ -870,18 +928,18 @@ async fn apply_steps(
                 let owner = owner.as_deref();
                 match seen {
                     // A lock: the one slot, tried at once.
-                    None => wrote(put_if_absent(name, 0, owner, *ttl_seconds), 0),
+                    None => wrote(put_if_absent(ns, name, 0, owner, *ttl_seconds), 0),
                     Some(slots) => {
                         let held = held_of(name, &slots["rows"]);
                         match next_of(&held, *limit, owner, pick()) {
                             Next::Already { slot, token } => {
-                                Step::Done(granted(i, name, slot, token, owner, true))
+                                Step::Done(granted(ns, i, name, slot, token, owner, true))
                             }
                             Next::Full => {
                                 Step::Done(refused(i, name, "held", holders_brief(&held, *limit)))
                             }
                             Next::Try(slot) => {
-                                wrote(put_if_absent(name, slot, owner, *ttl_seconds), slot)
+                                wrote(put_if_absent(ns, name, slot, owner, *ttl_seconds), slot)
                             }
                         }
                     }
@@ -896,14 +954,15 @@ async fn apply_steps(
             } => {
                 let row = seen.unwrap_or(&Value::Null);
                 match renewal_of(row, *slot, *token, owner.as_deref()) {
-                    Renewal::Put { value, expect } => {
-                        wrote(put_expect(name, *slot, &value, *ttl_seconds, expect), *slot)
-                    }
+                    Renewal::Put { value, expect } => wrote(
+                        put_expect(ns, name, *slot, &value, *ttl_seconds, expect),
+                        *slot,
+                    ),
                     Renewal::Lost(holders) => Step::Done(lost(i, "renew", name, *slot, holders)),
                 }
             }
             LockOp::Release { name, slot, token } => {
-                wrote(delete_expect(name, *slot, *token), *slot)
+                wrote(delete_expect(ns, name, *slot, *token), *slot)
             }
             LockOp::Get { name } => {
                 let page = seen.cloned().unwrap_or(Value::Null);
@@ -911,7 +970,7 @@ async fn apply_steps(
                 let mut after = page["nextAfter"].as_str().map(str::to_string);
                 // A semaphore past one page of permits: the pages that remain.
                 while let Some(a) = after {
-                    let more = kv_one(rsm, tenant, deadline, get_page(name, Some(&a))).await?;
+                    let more = kv_one(rsm, tenant, deadline, get_page(ns, name, Some(&a))).await?;
                     held.extend(held_of(name, &more["rows"]));
                     after = more["nextAfter"].as_str().map(str::to_string);
                 }
@@ -935,7 +994,7 @@ async fn apply_steps(
         let token = verdict["version"].as_u64().unwrap_or(0);
         out.push(match op {
             LockOp::Acquire { name, owner, .. } if applied(verdict) => {
-                granted(i, name, slot, token, owner.as_deref(), false)
+                granted(ns, i, name, slot, token, owner.as_deref(), false)
             }
             // The slot was taken — by this owner itself, when the answer to
             // an earlier acquire of its own was lost.
@@ -944,7 +1003,7 @@ async fn apply_steps(
                 owner: Some(owner),
                 ..
             } if owner_of(&verdict["value"]) == Some(owner.as_str()) => {
-                granted(i, name, slot, token, Some(owner), true)
+                granted(ns, i, name, slot, token, Some(owner), true)
             }
             // A lock somebody holds. Not one whose own write landed already
             // expired (`landed_expired`): nobody holds that, and the acquire
@@ -962,6 +1021,7 @@ async fn apply_steps(
                     rsm,
                     tenant,
                     deadline,
+                    ns,
                     i,
                     name,
                     *ttl_seconds,
@@ -971,7 +1031,7 @@ async fn apply_steps(
                 )
                 .await?
             }
-            LockOp::Renew { name, .. } if applied(verdict) => renewed(i, name, slot, token),
+            LockOp::Renew { name, .. } if applied(verdict) => renewed(ns, i, name, slot, token),
             // The row changed between the read and the write: it expired, it
             // went to somebody else, or this owner's other renew landed first.
             LockOp::Renew {
@@ -985,6 +1045,7 @@ async fn apply_steps(
                     rsm,
                     tenant,
                     deadline,
+                    ns,
                     i,
                     name,
                     slot,
@@ -1015,6 +1076,7 @@ async fn renew_again(
     rsm: &dyn Rsm,
     tenant: &str,
     deadline: Deadline,
+    ns: &str,
     i: usize,
     name: &str,
     slot: u32,
@@ -1024,7 +1086,7 @@ async fn renew_again(
 ) -> Result<Value, KvFailure> {
     let mut holders = json!([]);
     for _ in 1..RENEW_ATTEMPTS {
-        let row = kv_one(rsm, tenant, deadline, get_slot(name, slot)).await?;
+        let row = kv_one(rsm, tenant, deadline, get_slot(ns, name, slot)).await?;
         let (value, expect) = match renewal_of(&row, slot, token, owner) {
             Renewal::Put { value, expect } => (value, expect),
             Renewal::Lost(holders) => return Ok(lost(i, "renew", name, slot, holders)),
@@ -1033,12 +1095,12 @@ async fn renew_again(
             rsm,
             tenant,
             deadline,
-            put_expect(name, slot, &value, ttl_seconds, expect),
+            put_expect(ns, name, slot, &value, ttl_seconds, expect),
         )
         .await?;
         if applied(&verdict) {
             let token = verdict["version"].as_u64().unwrap_or(0);
-            return Ok(renewed(i, name, slot, token));
+            return Ok(renewed(ns, i, name, slot, token));
         }
         holders = holder_of_verdict(slot, &verdict);
     }
@@ -1068,6 +1130,7 @@ async fn acquire_again(
     rsm: &dyn Rsm,
     tenant: &str,
     deadline: Deadline,
+    ns: &str,
     i: usize,
     name: &str,
     ttl_seconds: i64,
@@ -1080,11 +1143,11 @@ async fn acquire_again(
         let (slot, own) = match landed.take() {
             Some(slot) => (slot, true),
             None => {
-                let slots = kv_one(rsm, tenant, deadline, get_slots(name, limit)).await?;
+                let slots = kv_one(rsm, tenant, deadline, get_slots(ns, name, limit)).await?;
                 held = held_of(name, &slots["rows"]);
                 match next_of(&held, limit, owner, pick()) {
                     Next::Already { slot, token } => {
-                        return Ok(granted(i, name, slot, token, owner, true))
+                        return Ok(granted(ns, i, name, slot, token, owner, true))
                     }
                     Next::Full => return Ok(refused(i, name, "held", holders_brief(&held, limit))),
                     Next::Try(slot) => (slot, false),
@@ -1095,17 +1158,17 @@ async fn acquire_again(
             rsm,
             tenant,
             deadline,
-            put_if_absent(name, slot, owner, ttl_seconds),
+            put_if_absent(ns, name, slot, owner, ttl_seconds),
         )
         .await?;
         let token = verdict["version"].as_u64().unwrap_or(0);
         if applied(&verdict) {
-            return Ok(granted(i, name, slot, token, owner, false));
+            return Ok(granted(ns, i, name, slot, token, owner, false));
         }
         // The owner's row: this call's own write when it is the slot that
         // write landed in, else a write of another call of the same owner.
         if owner.is_some() && owner_of(&verdict["value"]) == owner {
-            return Ok(granted(i, name, slot, token, owner, !own));
+            return Ok(granted(ns, i, name, slot, token, owner, !own));
         }
         if landed_expired(&verdict) {
             landed = Some(slot);
@@ -1124,6 +1187,35 @@ mod tests {
 
     fn reason(v: Value) -> &'static str {
         ops(v).expect_err("the call must be refused").reason
+    }
+
+    #[test]
+    fn a_call_names_one_namespace_or_none() {
+        let ns = |v: Value| namespace_of_call(v.as_array().unwrap());
+        assert_eq!(ns(json!([{"op":"get","name":"a"}])).unwrap(), NAMESPACE);
+        assert_eq!(
+            ns(json!([{"op":"get","name":"a","namespace":"billing"},
+                      {"op":"get","name":"b","namespace":"billing"}]))
+            .unwrap(),
+            "queen-locks.billing"
+        );
+        assert_eq!(
+            ns(json!([{"op":"get","name":"a","namespace":"billing"},{"op":"get","name":"b"}]))
+                .unwrap_err()
+                .reason,
+            "locks_mixed_namespaces"
+        );
+        assert_eq!(
+            ns(json!([{"op":"get","name":"a","namespace":"Not Valid"}]))
+                .unwrap_err()
+                .reason,
+            "locks_bad_namespace"
+        );
+        // A guard names the permit's own namespace.
+        assert_eq!(
+            guard("queen-locks.billing", "a", 0, 3)["ns"],
+            "queen-locks.billing"
+        );
     }
 
     #[test]
@@ -1454,14 +1546,14 @@ mod tests {
     #[test]
     fn the_guard_is_the_kv_check_of_the_permits_row() {
         assert_eq!(
-            guard("daily-report", 0, 90101),
+            guard(NAMESPACE, "daily-report", 0, 90101),
             json!({"op":"check","ns":"queen-locks","key":"daily-report#0","expect":90101,
                    "required":true})
         );
         // It is a valid op of the KV wire and of a transaction's `kv` array.
         for in_wire in [false, true] {
             let parsed = crate::rsm::planner::kv::parse_ops(
-                &[guard("daily-report", 3, 7)],
+                &[guard(NAMESPACE, "daily-report", 3, 7)],
                 "t",
                 in_wire,
                 511,
@@ -1724,6 +1816,7 @@ mod tests {
             &kv,
             "t",
             Deadline::after(std::time::Duration::from_secs(5)),
+            NAMESPACE,
             0,
             "report",
             2,

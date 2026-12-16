@@ -96,7 +96,9 @@ pub trait TypedReads: Reads {
 
     /// The next partition id the planner may assign (I18).
     fn next_pid(&self) -> Result<u64> {
-        Ok(self.meta_u64(super::meta::NEXT_PID)?.unwrap_or(1))
+        Ok(self
+            .meta_u64(super::meta::NEXT_PID)?
+            .unwrap_or_else(|| self.pid_floor()))
     }
 
     fn kv_version_next(&self) -> Result<u64> {

@@ -80,7 +80,16 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         let cfg: QueueConfig = match &existing_cfg {
             Some(c) => c.clone(),
             None => {
+                // The namespace fence (`catalog.rs`): a queue is created only
+                // in the group its home namespace lives in.
+                let home = self.admit_implicit_queue(ov, &cmd.tenant, &cmd.queue)?;
                 let mut c = cmd.create_cfg.clone();
+                // First contact labels a queue with its name's namespace; a
+                // queue whose catalog row names another is labelled with that.
+                if c.namespace.as_deref() == Some(crate::namespaces::implicit_namespace(&cmd.queue))
+                {
+                    c.namespace = Some(home);
+                }
                 // The planner stamps the creation time (D5); the receiver only
                 // minted the id.
                 c.created_at_us = self.now_us;

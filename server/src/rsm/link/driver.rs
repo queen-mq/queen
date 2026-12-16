@@ -916,6 +916,7 @@ mod tests {
         let third = Placement {
             group: 2,
             groups: 3,
+            nsgroups: 0,
             pins: String::new(),
         };
         let cfg = configured.for_group(&third).unwrap();

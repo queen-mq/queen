@@ -335,6 +335,8 @@ pub struct HeedStore {
     dir: PathBuf,
     metrics: StoreMetrics,
     max_key: usize,
+    /// [`super::StoreOpts::pid_floor`].
+    pid_floor: u64,
     max_readers: u32,
     sync_every_commit: bool,
     /// Every keyspace is RAM ([`Keyspace::is_ram`], true since Phase C). Then
@@ -585,6 +587,7 @@ impl HeedStore {
             dir: dir.to_path_buf(),
             metrics: StoreMetrics::default(),
             max_key,
+            pid_floor: opts.pid_floor.max(1),
             max_readers,
             sync_every_commit: opts.sync_every_commit,
             all_ram: Keyspace::ALL.iter().all(|k| k.is_ram()),
@@ -1980,6 +1983,10 @@ impl super::Reads for HeedRead<'_> {
         self.store.max_key
     }
 
+    fn pid_floor(&self) -> u64 {
+        self.store.pid_floor
+    }
+
     fn ram_value_bytes(&self, ks: Keyspace) -> Option<u64> {
         self.store.ram(ks).map(RamTable::value_bytes)
     }
@@ -2329,6 +2336,10 @@ impl<'s> HeedWrite<'s> {
 impl super::Reads for HeedWrite<'_> {
     fn max_key_len(&self) -> usize {
         self.store.max_key
+    }
+
+    fn pid_floor(&self) -> u64 {
+        self.store.pid_floor
     }
 
     fn ram_value_bytes(&self, ks: Keyspace) -> Option<u64> {
@@ -2720,6 +2731,10 @@ impl ShardWrite<'_> {
 impl super::Reads for ShardWrite<'_> {
     fn max_key_len(&self) -> usize {
         self.store.max_key
+    }
+
+    fn pid_floor(&self) -> u64 {
+        self.store.pid_floor
     }
 
     fn ram_value_bytes(&self, ks: Keyspace) -> Option<u64> {

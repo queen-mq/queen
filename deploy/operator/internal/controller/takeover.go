@@ -26,6 +26,11 @@ var identityEnv = []string{
 	"QUEEN_RAFT_PEERS",
 	"QUEEN_RAFT_REPLICATOR",
 	"QUEEN_RAFT_GROUPS",
+	// Namespaces (PLAN_NAMESPACES.md): the groups after the tenant groups,
+	// and which nodes run each group. A node restarted with another value
+	// would open other groups, or none of a group it holds.
+	"QUEEN_NAMESPACE_GROUPS",
+	"QUEEN_GROUP_MEMBERS",
 	"QUEEN_QLOG_SHARDS",
 	"PORT",
 }
@@ -34,12 +39,14 @@ var identityEnv = []string{
 // replicator/node.rs, raft/cluster.rs, facade/groups.rs, qlog/set.rs).
 // QUEEN_RAFT_PEERS has none: a node without it has no peers.
 var identityDefaults = map[string]string{
-	"QUEEN_RAFT_DIR":        "/var/lib/queen/raft",
-	"QUEEN_RAFT_NODE_ID":    "1",
-	"QUEEN_RAFT_REPLICATOR": "local",
-	"QUEEN_RAFT_GROUPS":     "1",
-	"QUEEN_QLOG_SHARDS":     "0",
-	"PORT":                  "6632",
+	"QUEEN_RAFT_DIR":         "/var/lib/queen/raft",
+	"QUEEN_RAFT_NODE_ID":     "1",
+	"QUEEN_RAFT_REPLICATOR":  "local",
+	"QUEEN_RAFT_GROUPS":      "1",
+	"QUEEN_NAMESPACE_GROUPS": "0",
+	"QUEEN_GROUP_MEMBERS":    "",
+	"QUEEN_QLOG_SHARDS":      "0",
+	"PORT":                   "6632",
 }
 
 // identity is a setting as the broker reads it: its default when unset, the
@@ -61,12 +68,64 @@ func identity(name, value string, set bool) (string, bool) {
 		case "raft":
 			value = "openraft"
 		}
-	case "QUEEN_RAFT_GROUPS", "QUEEN_QLOG_SHARDS", "PORT":
+	case "QUEEN_RAFT_GROUPS", "QUEEN_NAMESPACE_GROUPS", "QUEEN_QLOG_SHARDS", "PORT":
 		if n, err := strconv.ParseUint(value, 10, 64); err == nil {
 			value = strconv.FormatUint(n, 10)
 		}
+	case "QUEEN_GROUP_MEMBERS":
+		value = canonicalGroupMembers(value)
 	}
 	return value, true
+}
+
+// canonicalGroupMembers writes QUEEN_GROUP_MEMBERS as the broker reads it
+// (facade/groups.rs, parse_group_members): its groups in number order, each
+// group's nodes in id order, no spaces. A value it cannot read is kept as
+// written, and compared as such.
+func canonicalGroupMembers(raw string) string {
+	type group struct {
+		n     uint64
+		nodes []uint64
+	}
+	var groups []group
+	for _, part := range strings.Split(raw, ";") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		g, ids, ok := strings.Cut(part, "=")
+		if !ok {
+			return raw
+		}
+		n, err := strconv.ParseUint(strings.TrimSpace(g), 10, 64)
+		if err != nil {
+			return raw
+		}
+		var nodes []uint64
+		for _, id := range strings.Split(ids, ",") {
+			id = strings.TrimSpace(id)
+			if id == "" {
+				continue
+			}
+			v, err := strconv.ParseUint(id, 10, 64)
+			if err != nil {
+				return raw
+			}
+			nodes = append(nodes, v)
+		}
+		sort.Slice(nodes, func(i, j int) bool { return nodes[i] < nodes[j] })
+		groups = append(groups, group{n, nodes})
+	}
+	sort.Slice(groups, func(i, j int) bool { return groups[i].n < groups[j].n })
+	parts := make([]string, 0, len(groups))
+	for _, g := range groups {
+		ids := make([]string, len(g.nodes))
+		for i, v := range g.nodes {
+			ids[i] = strconv.FormatUint(v, 10)
+		}
+		parts = append(parts, strconv.FormatUint(g.n, 10)+"="+strings.Join(ids, ","))
+	}
+	return strings.Join(parts, ";")
 }
 
 // selectorBlocked says why the operator's pod template cannot go into this

@@ -1177,6 +1177,23 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                         format!("op at index {i}: key is too long for the store"),
                     ));
                 }
+                // A key a step across namespaces holds (`cross.rs`) is not
+                // written or checked until that step finishes: the facade
+                // retries, the hold lasts a few commits.
+                if matches!(
+                    op,
+                    KvOp::Put { .. } | KvOp::Delete { .. } | KvOp::Incr { .. } | KvOp::Check { .. }
+                ) {
+                    if let Some(step) = self.cross_hold(ov, tenant, op.ns(), k)? {
+                        return Err(Refusal::retry(
+                            "unavailable",
+                            format!(
+                                "op at index {i}: the key is held by step {step} across \
+                                 namespaces until it finishes"
+                            ),
+                        ));
+                    }
+                }
             }
             let verdict = match op {
                 KvOp::Get { ns, key } => {
@@ -1443,6 +1460,9 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
     /// the verdicts and the reads are then one point in the log, as they are
     /// for a call that wrote.
     pub fn plan_kv(&self, ov: &mut Overlay, cmd: &KvCommand) -> Planned {
+        // The namespace fence (`catalog.rs`): every op's namespace lives in
+        // this group, and none writes the catalog.
+        self.check_kv_namespaces(ov, &cmd.tenant, &cmd.ops)?;
         let plan = self.plan_kv_writes(ov, &cmd.tenant, &cmd.ops)?;
         if let Some(failed) = plan.failed {
             return Ok(Plan::Empty(Outcome::Kv(KvOutcome {

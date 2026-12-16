@@ -478,6 +478,8 @@ impl BatcherConfig {
                     "QUEEN_QUEUE_DELETE_HOLD_MS",
                     crate::rsm::planner::deleting::HOLD_MS_DEFAULT,
                 ))),
+                // The group's own: the facade sets it when it opens the group.
+                place: Default::default(),
             },
             driver_notify: flag("QUEEN_RAFT_DRIVER_NOTIFY", d.driver_notify),
             push_priority: flag("QUEEN_RAFT_PUSH_PRIORITY", d.push_priority),
@@ -604,9 +606,14 @@ pub enum Command {
     /// command per (queue, partition) group. The lanes plan its groups in
     /// parallel, each in its partition's lane, and the merge logs it as one
     /// command. Not atomic across partitions (neither was a push request):
-    /// each group is a plain push. Last in the enum so the forward codec keeps
-    /// the indices of every older variant.
+    /// each group is a plain push. After every older variant so the forward
+    /// codec keeps their indices.
     MultiPush(MultiPushCommand),
+    /// A change of a tenant's namespace catalog (`crate::namespaces`,
+    /// [`crate::rsm::planner::catalog`]): planned alone. Catalogue version 9:
+    /// sent only where the cluster reads it. Last in the enum so the forward
+    /// codec keeps the indices of every older variant.
+    Catalog(crate::rsm::planner::catalog::CatalogCommand),
 }
 
 /// A push request's per-(queue, partition) groups as one command
@@ -783,6 +790,7 @@ impl Command {
             Command::Timers(c) => c.request_id,
             Command::Effects(c) => c.request_id,
             Command::MultiPush(c) => c.request_id,
+            Command::Catalog(c) => c.request_id,
         }
     }
 
@@ -801,7 +809,7 @@ impl Command {
             Command::Transaction(_) => CommandKind::Transaction,
             Command::Kv(_) => CommandKind::Kv,
             Command::Timers(_) => CommandKind::Timers,
-            Command::Effects(_) => CommandKind::Effects,
+            Command::Effects(_) | Command::Catalog(_) => CommandKind::Effects,
         }
     }
 
@@ -922,6 +930,7 @@ impl Command {
             Command::Kv(c) => (&c.tenant, ""),
             Command::Timers(c) => (&c.tenant, c.ops.first().map_or("", |o| o.queue())),
             Command::Effects(c) => (&c.tenant, ""),
+            Command::Catalog(c) => (&c.tenant, ""),
         }
     }
 
@@ -949,6 +958,7 @@ impl Command {
             Command::Timers(c) => p.plan_timers(ov, c),
             Command::Effects(c) => p.plan_effects(ov, c),
             Command::MultiPush(c) => c.plan(p, ov),
+            Command::Catalog(c) => p.plan_catalog(ov, c),
         }
     }
 }

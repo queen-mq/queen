@@ -737,6 +737,9 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                 ));
             }
         }
+        // The namespace fence (`catalog.rs`): a timer lives with its queue,
+        // and a queue that does not exist yet is created here by the fire.
+        self.check_timer_queues(ov, tenant, ops.iter().map(|op| op.queue()))?;
         // Apply also writes the due index, 8 bytes longer than the timer key
         // read below, and the schedule's partition becomes a key at the fire.
         // Both must fit now: a key over the store's limit stops every node in

@@ -48,6 +48,11 @@ use async_trait::async_trait;
 use super::*;
 use crate::rsm::link::wire::Placement;
 
+/// Namespace routing (`QUEEN_NAMESPACE_GROUPS`, PLAN_NAMESPACES.md phase 1).
+mod nsroute;
+/// A raft group this node does not run (`QUEEN_GROUP_MEMBERS`, phase 2).
+pub mod remote;
+
 /// `QUEEN_RAFT_GROUPS`: how many Raft groups this node runs (default 1, at
 /// most 64). Every node of a cluster must use the same value.
 pub fn groups_from_env() -> usize {
@@ -56,6 +61,100 @@ pub fn groups_from_env() -> usize {
         .and_then(|v| v.trim().parse::<usize>().ok())
         .unwrap_or(1)
         .clamp(1, 64)
+}
+
+/// `QUEEN_NAMESPACE_GROUPS`: how many raft groups this node runs AFTER the
+/// tenant groups, for declared namespaces (`crate::namespaces`; default 0).
+/// A namespace group is no tenant's default: it holds only the namespaces
+/// declared in it, and numbers its partitions in its own range. Adding some
+/// leaves every tenant where `QUEEN_RAFT_GROUPS` puts it, which is why they
+/// are counted apart. Every node of a cluster must use the same value; the
+/// groups together are at most 64.
+pub fn namespace_groups_from_env(tenant_groups: usize) -> usize {
+    std::env::var("QUEEN_NAMESPACE_GROUPS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(0)
+        .min(crate::namespaces::MAX_GROUPS.saturating_sub(tenant_groups))
+}
+
+/// `QUEEN_GROUP_MEMBERS`: the nodes each raft group runs on, as
+/// `group=node,node;group=node,...` (node ids of `QUEEN_RAFT_PEERS`), so a
+/// group can live on nodes of its own (PLAN_NAMESPACES.md phase 2). A group
+/// not listed runs on every node, as every group did before. `peers`: the
+/// cluster's node ids. The answer has one member list per group, in id order.
+pub fn group_members_from_env(groups: usize, peers: &[u64]) -> Result<Vec<Vec<u64>>, String> {
+    parse_group_members(
+        &std::env::var("QUEEN_GROUP_MEMBERS").unwrap_or_default(),
+        groups,
+        peers,
+    )
+}
+
+/// [`group_members_from_env`]'s parser.
+pub fn parse_group_members(
+    raw: &str,
+    groups: usize,
+    peers: &[u64],
+) -> Result<Vec<Vec<u64>>, String> {
+    let mut all: Vec<u64> = peers.to_vec();
+    all.sort_unstable();
+    let mut out: Vec<Vec<u64>> = vec![all.clone(); groups];
+    let mut seen = vec![false; groups];
+    for part in raw.split(';').map(str::trim).filter(|p| !p.is_empty()) {
+        let (g, ids) = part
+            .split_once('=')
+            .ok_or_else(|| format!("QUEEN_GROUP_MEMBERS: `{part}` is not `group=node,node`"))?;
+        let g: usize = g
+            .trim()
+            .parse()
+            .map_err(|_| format!("QUEEN_GROUP_MEMBERS: `{g}` is not a group number"))?;
+        if g >= groups {
+            return Err(format!(
+                "QUEEN_GROUP_MEMBERS: group {g}, but this cluster runs {groups} groups"
+            ));
+        }
+        if std::mem::replace(&mut seen[g], true) {
+            return Err(format!("QUEEN_GROUP_MEMBERS: group {g} is listed twice"));
+        }
+        let mut members = Vec::new();
+        for id in ids.split(',').map(str::trim).filter(|i| !i.is_empty()) {
+            let id: u64 = id
+                .parse()
+                .map_err(|_| format!("QUEEN_GROUP_MEMBERS: `{id}` is not a node id"))?;
+            if !all.contains(&id) {
+                return Err(format!(
+                    "QUEEN_GROUP_MEMBERS: node {id} of group {g} is not in QUEEN_RAFT_PEERS"
+                ));
+            }
+            if members.contains(&id) {
+                return Err(format!(
+                    "QUEEN_GROUP_MEMBERS: node {id} is twice in group {g}"
+                ));
+            }
+            members.push(id);
+        }
+        if members.is_empty() {
+            return Err(format!("QUEEN_GROUP_MEMBERS: group {g} has no member"));
+        }
+        members.sort_unstable();
+        out[g] = members;
+    }
+    Ok(out)
+}
+
+/// Group `group`'s [`crate::namespaces::GroupPlace`]: what its namespace
+/// fences judge by.
+pub fn group_place(
+    group: usize,
+    tenant_groups: usize,
+    overrides: &Arc<HashMap<String, usize>>,
+) -> crate::namespaces::GroupPlace {
+    crate::namespaces::GroupPlace {
+        group,
+        tenant_groups: tenant_groups.max(1),
+        pins: overrides.clone(),
+    }
 }
 
 /// `QUEEN_TENANT_GROUPS`: `tenant=group,...` placements that override the hash.
@@ -99,6 +198,16 @@ pub fn group_of(tenant: &str, groups: usize, overrides: &HashMap<String, usize>)
 /// nothing and is left out, so two clusters that write their pins differently
 /// and place every tenant alike still link.
 pub fn placement(group: usize, groups: usize, overrides: &HashMap<String, usize>) -> Placement {
+    placement_with(group, groups, 0, overrides)
+}
+
+/// [`placement`] in a cluster that also runs `nsgroups` namespace groups.
+pub fn placement_with(
+    group: usize,
+    groups: usize,
+    nsgroups: usize,
+    overrides: &HashMap<String, usize>,
+) -> Placement {
     let none = HashMap::new();
     let mut moved: Vec<(&str, usize)> = overrides
         .iter()
@@ -120,6 +229,7 @@ pub fn placement(group: usize, groups: usize, overrides: &HashMap<String, usize>
     Placement {
         group,
         groups,
+        nsgroups,
         pins,
     }
 }
@@ -127,7 +237,19 @@ pub fn placement(group: usize, groups: usize, overrides: &HashMap<String, usize>
 /// Several groups behind one [`Rsm`].
 pub struct GroupRouter {
     groups: Vec<Arc<dyn Rsm>>,
+    /// How many of `groups`, from the first, place tenants
+    /// (`QUEEN_RAFT_GROUPS`); the rest are namespace groups.
+    tenant_groups: usize,
+    /// Which of `groups` this node runs; the others are
+    /// [`remote::RemoteGroup`]s (`QUEEN_GROUP_MEMBERS`).
+    local: Vec<bool>,
     overrides: HashMap<String, usize>,
+    /// Every tenant's namespace catalog as this node last read it
+    /// ([`nsroute`]): used only with namespace groups.
+    catalogs: Arc<nsroute::Catalogs>,
+    /// Steps across namespaces this node ran, by how they ended, and the
+    /// ones its resolver finished for a router that went away.
+    steps: nsroute::StepCounters,
 }
 
 /// Group `g`'s part of an answer about the cluster link: what the group
@@ -169,13 +291,63 @@ fn link_of(parts: Vec<serde_json::Value>) -> serde_json::Value {
 }
 
 impl GroupRouter {
+    /// Every group a tenant group.
     pub fn new(groups: Vec<Arc<dyn Rsm>>, overrides: HashMap<String, usize>) -> GroupRouter {
+        let tenant_groups = groups.len();
+        GroupRouter::with_namespaces(groups, tenant_groups, overrides)
+    }
+
+    /// The first `tenant_groups` of `groups` place tenants; the rest are
+    /// namespace groups (`QUEEN_NAMESPACE_GROUPS`).
+    pub fn with_namespaces(
+        groups: Vec<Arc<dyn Rsm>>,
+        tenant_groups: usize,
+        overrides: HashMap<String, usize>,
+    ) -> GroupRouter {
         assert!(!groups.is_empty(), "a group router needs a group");
-        GroupRouter { groups, overrides }
+        let local = vec![true; groups.len()];
+        GroupRouter::with_remote(groups, local, tenant_groups, overrides)
+    }
+
+    /// [`GroupRouter::with_namespaces`] on a node that runs some of the groups
+    /// only: `local[g]` says whether it runs group `g`.
+    pub fn with_remote(
+        groups: Vec<Arc<dyn Rsm>>,
+        local: Vec<bool>,
+        tenant_groups: usize,
+        overrides: HashMap<String, usize>,
+    ) -> GroupRouter {
+        assert!(!groups.is_empty(), "a group router needs a group");
+        assert!(
+            (1..=groups.len()).contains(&tenant_groups),
+            "a group router places tenants over 1..=its groups"
+        );
+        assert_eq!(local.len(), groups.len(), "one flag a group");
+        assert!(local.iter().any(|l| *l), "a node runs a group");
+        GroupRouter {
+            groups,
+            tenant_groups,
+            local,
+            overrides,
+            catalogs: Default::default(),
+            steps: Default::default(),
+        }
+    }
+
+    /// The first group this node runs: the one that answers for the node
+    /// where one group must (its bootstrap, its notifier, its cluster id).
+    fn first_local(&self) -> &Arc<dyn Rsm> {
+        let g = self.local.iter().position(|l| *l).unwrap_or(0);
+        &self.groups[g]
+    }
+
+    /// The group number of `tenant`'s default namespace.
+    fn default_group(&self, tenant: &str) -> usize {
+        group_of(tenant, self.tenant_groups, &self.overrides)
     }
 
     fn pick(&self, tenant: &str) -> &Arc<dyn Rsm> {
-        &self.groups[group_of(tenant, self.groups.len(), &self.overrides)]
+        &self.groups[self.default_group(tenant)]
     }
 
     /// One of the link's two routes, asked of every group at once. 200 when
@@ -256,7 +428,7 @@ fn label_group(text: &str, g: usize, keep_meta: bool) -> String {
 #[async_trait]
 impl Rsm for GroupRouter {
     fn bootstrap(&self) -> RsmBootstrap {
-        self.groups[0].bootstrap()
+        self.first_local().bootstrap()
     }
 
     fn route(&self) -> Route {
@@ -267,6 +439,9 @@ impl Rsm for GroupRouter {
     }
 
     async fn push(&self, ctx: ReqCtx, req: PushReq) -> Result<PushOut, RsmError> {
+        if self.namespaces_on() {
+            return self.ns_push(ctx, req).await;
+        }
         self.pick(&ctx.tenant).push(ctx, req).await
     }
     async fn push_records(
@@ -274,6 +449,9 @@ impl Rsm for GroupRouter {
         ctx: ReqCtx,
         items: Vec<RecordPush>,
     ) -> Result<Vec<RecordPushed>, RsmError> {
+        if self.namespaces_on() {
+            return self.ns_push_records(ctx, items).await;
+        }
         self.pick(&ctx.tenant).push_records(ctx, items).await
     }
     async fn fetch_records(
@@ -283,6 +461,11 @@ impl Rsm for GroupRouter {
         max_wait_ms: u64,
         min_bytes: usize,
     ) -> Result<super::RecordsHeld, RsmError> {
+        if self.namespaces_on() {
+            return self
+                .ns_fetch_records(ctx, entries, max_wait_ms, min_bytes)
+                .await;
+        }
         self.pick(&ctx.tenant)
             .fetch_records(ctx, entries, max_wait_ms, min_bytes)
             .await
@@ -294,6 +477,11 @@ impl Rsm for GroupRouter {
         max_wait_ms: u64,
         min_bytes: usize,
     ) -> Result<Vec<RecordsFetched>, RsmError> {
+        if self.namespaces_on() {
+            return self
+                .ns_fetch_log(ctx, entries, max_wait_ms, min_bytes)
+                .await;
+        }
         self.pick(&ctx.tenant)
             .fetch_log(ctx, entries, max_wait_ms, min_bytes)
             .await
@@ -303,54 +491,141 @@ impl Rsm for GroupRouter {
         ctx: ReqCtx,
         asks: Vec<ChangedAsk>,
     ) -> Result<PartitionsChanged, RsmError> {
+        if self.namespaces_on() {
+            return self.ns_partitions_changed(ctx, asks).await;
+        }
         self.pick(&ctx.tenant).partitions_changed(ctx, asks).await
     }
     async fn pop_wildcard(&self, ctx: ReqCtx, req: PopReq) -> Result<PopOut, RsmError> {
+        if self.namespaces_on() {
+            let tenant = ctx.tenant.clone();
+            return self
+                .routed(
+                    &ctx,
+                    |r, cat| r.group_of_queue(cat, &tenant, &req.queue),
+                    |g| {
+                        let (ctx, req) = (ctx.clone(), req.clone());
+                        async move { g.pop_wildcard(ctx, req).await }
+                    },
+                )
+                .await;
+        }
         self.pick(&ctx.tenant).pop_wildcard(ctx, req).await
     }
     async fn pop_pinned(&self, ctx: ReqCtx, req: PopPinnedReq) -> Result<PopOut, RsmError> {
+        if self.namespaces_on() {
+            let tenant = ctx.tenant.clone();
+            return self
+                .routed(
+                    &ctx,
+                    |r, cat| r.group_of_queue(cat, &tenant, &req.queue),
+                    |g| {
+                        let (ctx, req) = (ctx.clone(), req.clone());
+                        async move { g.pop_pinned(ctx, req).await }
+                    },
+                )
+                .await;
+        }
         self.pick(&ctx.tenant).pop_pinned(ctx, req).await
     }
     async fn pop_discover(&self, ctx: ReqCtx, req: PopDiscoverReq) -> Result<PopOut, RsmError> {
+        if self.namespaces_on() && !req.namespace.is_empty() {
+            let tenant = ctx.tenant.clone();
+            return self
+                .routed(
+                    &ctx,
+                    |r, cat| r.group_of_ns(cat, &tenant, &req.namespace),
+                    |g| {
+                        let (ctx, req) = (ctx.clone(), req.clone());
+                        async move { g.pop_discover(ctx, req).await }
+                    },
+                )
+                .await;
+        }
         self.pick(&ctx.tenant).pop_discover(ctx, req).await
     }
     async fn ack(&self, ctx: ReqCtx, req: AckReq) -> Result<AckOut, RsmError> {
+        if self.namespaces_on() {
+            return self.ns_ack(ctx, req).await;
+        }
         self.pick(&ctx.tenant).ack(ctx, req).await
     }
     async fn renew(&self, ctx: ReqCtx, req: RenewReq) -> Result<RenewOut, RsmError> {
+        if self.namespaces_on() {
+            let g = self.group_of_lease_id(&ctx.tenant, &req.lease_id);
+            return self.groups[g].renew(ctx, req).await;
+        }
         self.pick(&ctx.tenant).renew(ctx, req).await
     }
     async fn transaction(&self, ctx: ReqCtx, req: TxnReq) -> Result<TxnOut, RsmError> {
+        if self.namespaces_on() {
+            return self.ns_transaction(ctx, req).await;
+        }
         self.pick(&ctx.tenant).transaction(ctx, req).await
     }
     async fn dlq_head(&self, ctx: ReqCtx, req: DlqHeadReq) -> Result<DlqHeadOut, RsmError> {
+        if self.namespaces_on() {
+            let g = self.queue_group(&ctx, &req.queue).await;
+            return self.groups[g].dlq_head(ctx, req).await;
+        }
         self.pick(&ctx.tenant).dlq_head(ctx, req).await
     }
     async fn has_pending(&self, ctx: ReqCtx, req: PendingReq) -> Result<bool, RsmError> {
+        if self.namespaces_on() {
+            let g = self.queue_group(&ctx, &req.queue).await;
+            return self.groups[g].has_pending(ctx, req).await;
+        }
         self.pick(&ctx.tenant).has_pending(ctx, req).await
     }
     async fn depth(&self, ctx: ReqCtx, req: DepthReq) -> Result<DepthOut, RsmError> {
+        if self.namespaces_on() {
+            let g = self.queue_group(&ctx, &req.queue).await;
+            return self.groups[g].depth(ctx, req).await;
+        }
         self.pick(&ctx.tenant).depth(ctx, req).await
     }
     async fn kv(&self, ctx: ReqCtx, req: KvReq) -> Result<KvOut, KvFailure> {
+        if self.namespaces_on() {
+            return self.ns_kv(ctx, req, false).await;
+        }
         self.pick(&ctx.tenant).kv(ctx, req).await
     }
     async fn kv_raw(&self, ctx: ReqCtx, req: KvReq) -> Result<KvOut, KvFailure> {
+        if self.namespaces_on() {
+            return self.ns_kv(ctx, req, true).await;
+        }
         self.pick(&ctx.tenant).kv_raw(ctx, req).await
     }
     async fn kv_list(&self, ctx: ReqCtx, req: KvListReq) -> Result<String, KvFailure> {
+        if self.namespaces_on() {
+            return self.ns_kv_list(ctx, req).await;
+        }
         self.pick(&ctx.tenant).kv_list(ctx, req).await
     }
     async fn kv_namespaces(&self, ctx: ReqCtx) -> Result<String, KvFailure> {
+        if self.namespaces_on() {
+            return self.ns_kv_namespaces(ctx).await;
+        }
         self.pick(&ctx.tenant).kv_namespaces(ctx).await
     }
     async fn timers_apply(&self, ctx: ReqCtx, req: TimersReq) -> Result<TimersOut, RsmError> {
+        if self.namespaces_on() {
+            return self.ns_timers_apply(ctx, req).await;
+        }
         self.pick(&ctx.tenant).timers_apply(ctx, req).await
     }
     async fn timer_peek(&self, ctx: ReqCtx, req: TimerPeekReq) -> Result<TimerReadOut, RsmError> {
+        if self.namespaces_on() {
+            let g = self.queue_group(&ctx, &req.queue).await;
+            return self.groups[g].timer_peek(ctx, req).await;
+        }
         self.pick(&ctx.tenant).timer_peek(ctx, req).await
     }
     async fn timers_list(&self, ctx: ReqCtx, req: TimersListReq) -> Result<TimerReadOut, RsmError> {
+        if self.namespaces_on() {
+            let g = self.queue_group(&ctx, &req.queue).await;
+            return self.groups[g].timers_list(ctx, req).await;
+        }
         self.pick(&ctx.tenant).timers_list(ctx, req).await
     }
     async fn timers_count(
@@ -358,6 +633,10 @@ impl Rsm for GroupRouter {
         ctx: ReqCtx,
         req: TimersCountReq,
     ) -> Result<TimerReadOut, RsmError> {
+        if self.namespaces_on() {
+            let g = self.queue_group(&ctx, &req.queue).await;
+            return self.groups[g].timers_count(ctx, req).await;
+        }
         self.pick(&ctx.tenant).timers_count(ctx, req).await
     }
     async fn timers_list_all(
@@ -365,6 +644,9 @@ impl Rsm for GroupRouter {
         ctx: ReqCtx,
         req: TimersAllReq,
     ) -> Result<TimerReadOut, RsmError> {
+        if self.namespaces_on() {
+            return self.ns_timers_list_all(ctx, req).await;
+        }
         self.pick(&ctx.tenant).timers_list_all(ctx, req).await
     }
     async fn api(&self, ctx: ReqCtx, req: ApiReq) -> Result<ApiOut, RsmError> {
@@ -374,6 +656,9 @@ impl Rsm for GroupRouter {
             ("GET", crate::rsm::link::STATUS_ROUTE) => return self.link_route(ctx, req).await,
             ("POST", crate::rsm::link::PROMOTE_ROUTE) => return self.link_promote(ctx, req).await,
             _ => {}
+        }
+        if self.namespaces_on() {
+            return self.ns_api(ctx, req).await;
         }
         self.pick(&ctx.tenant).api(ctx, req).await
     }
@@ -402,12 +687,52 @@ impl Rsm for GroupRouter {
     /// `g` (`cluster::group_raft_addr`). The answer lists every group's; the
     /// changes are idempotent, so a caller repeats the whole call after a
     /// group that failed.
+    /// One group's change: to its own leader, through a member when this
+    /// node does not run it.
+    async fn raft_change_group_membership(
+        &self,
+        ctx: ReqCtx,
+        group: usize,
+        change: crate::rsm::replicator::MembershipChange,
+    ) -> Result<ApiOut, RsmError> {
+        use crate::rsm::replicator::MembershipChange;
+        let Some(r) = self.groups.get(group) else {
+            return Err(RsmError::Rejected {
+                code: "bad_request".into(),
+                message: format!("this cluster runs {} raft groups", self.groups.len()),
+            });
+        };
+        let change = match change {
+            MembershipChange::AddLearner { node, raft, http } => MembershipChange::AddLearner {
+                node,
+                raft: crate::rsm::replicator::raft::cluster::group_raft_addr(&raft, group)
+                    .map_err(|e| RsmError::Rejected {
+                        code: "bad_request".into(),
+                        message: e,
+                    })?,
+                http,
+            },
+            other => other,
+        };
+        r.raft_change_membership(ctx, change).await
+    }
+
     async fn raft_change_membership(
         &self,
         ctx: ReqCtx,
         change: crate::rsm::replicator::MembershipChange,
     ) -> Result<ApiOut, RsmError> {
         use crate::rsm::replicator::MembershipChange;
+        // Groups on their own nodes: a change of "every group" would put a
+        // node in groups it was not placed in. One group at a time.
+        if self.local.iter().any(|l| !*l) {
+            return Err(RsmError::Rejected {
+                code: "group_required".into(),
+                message: "this cluster runs raft groups on their own nodes \
+                          (QUEEN_GROUP_MEMBERS): name the group of the change, ?group=g"
+                    .into(),
+            });
+        }
         let mut groups = Vec::with_capacity(self.groups.len());
         let mut status = 200u16;
         for (g, r) in self.groups.iter().enumerate() {
@@ -470,10 +795,17 @@ impl Rsm for GroupRouter {
     }
 
     fn health(&self) -> RaftHealth {
-        let mut all: Vec<RaftHealth> = self.groups.iter().map(|g| g.health()).collect();
-        let applies: Vec<serde_json::Value> = all
+        // The groups this node runs, by number: a remote group's health is
+        // its members' to say.
+        let mut all: Vec<(usize, RaftHealth)> = self
+            .groups
             .iter()
             .enumerate()
+            .filter(|(g, _)| self.local[*g])
+            .map(|(g, r)| (g, r.health()))
+            .collect();
+        let applies: Vec<serde_json::Value> = all
+            .iter()
             .filter_map(|(g, h)| {
                 h.apply
                     .clone()
@@ -483,10 +815,9 @@ impl Rsm for GroupRouter {
         // The link, when any group has a part in one: every group's, in the
         // shape the link's own route answers with. A group with none is an
         // ordinary cluster that follows nobody and that nobody reads.
-        let link = all.iter().any(|h| h.link.is_some()).then(|| {
+        let link = all.iter().any(|(_, h)| h.link.is_some()).then(|| {
             link_of(
                 all.iter()
-                    .enumerate()
                     .map(|(g, h)| {
                         let mut part = match &h.link {
                             Some(serde_json::Value::Object(fields)) => {
@@ -500,9 +831,9 @@ impl Rsm for GroupRouter {
                     .collect(),
             )
         });
-        let mut h = all.remove(0);
+        let (_, mut h) = all.remove(0);
         h.link = link;
-        for o in all {
+        for (_, o) in all {
             h.leader_known &= o.leader_known;
             h.storage_ready &= o.storage_ready;
             h.lag_ms = h.lag_ms.max(o.lag_ms);
@@ -534,19 +865,25 @@ impl Rsm for GroupRouter {
     }
 
     fn prometheus(&self) -> String {
+        let first = self.local.iter().position(|l| *l).unwrap_or(0);
         let mut out = String::new();
         for (g, r) in self.groups.iter().enumerate() {
-            out.push_str(&label_group(&r.prometheus(), g, g == 0));
+            if self.local[g] {
+                out.push_str(&label_group(&r.prometheus(), g, g == first));
+            }
+        }
+        if self.namespaces_on() {
+            out.push_str(&self.steps.exposition());
         }
         out
     }
 
     fn notifier(&self) -> Option<&Arc<Notifier>> {
-        self.groups[0].notifier()
+        self.first_local().notifier()
     }
 
     fn cluster_id(&self) -> Option<String> {
-        self.groups[0].cluster_id()
+        self.first_local().cluster_id()
     }
 
     async fn hand_off_leadership(&self, wait: std::time::Duration) {
@@ -575,6 +912,38 @@ mod tests {
             n[group_of(&format!("t{i}"), 3, &none)] += 1;
         }
         assert!(n.iter().all(|c| *c > 50), "{n:?}");
+    }
+
+    #[test]
+    fn group_members_parse_and_refuse_what_is_not_a_cluster() {
+        let peers = [1, 2, 3, 4];
+        // Unlisted groups run on every node.
+        assert_eq!(
+            parse_group_members("", 2, &peers).unwrap(),
+            vec![vec![1, 2, 3, 4], vec![1, 2, 3, 4]]
+        );
+        assert_eq!(
+            parse_group_members("1=4,2,3", 2, &peers).unwrap(),
+            vec![vec![1, 2, 3, 4], vec![2, 3, 4]]
+        );
+        for bad in ["2=1", "1=5", "1=", "1=2,2", "x=1", "1=2;1=3", "1"] {
+            assert!(parse_group_members(bad, 2, &peers).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_group_on_some_nodes_has_their_addresses_and_prefers_one_of_them() {
+        use crate::rsm::replicator::raft::ClusterConfig;
+        let peers = "1=h1:7000/h1:6632,2=h2:7000/h2:6632,3=h3:7000/h3:6632,4=h4:7000/h4:6632";
+        let c = ClusterConfig::parse(2, peers, None, None).unwrap();
+        let g = c.for_group_members(1, &[2, 3, 4]).unwrap();
+        assert_eq!(g.members.keys().copied().collect::<Vec<_>>(), vec![2, 3, 4]);
+        assert_eq!(g.members[&3].raft, "h3:7001");
+        assert_eq!(g.members[&3].http, "h3:6632");
+        assert_eq!(g.listen, "0.0.0.0:7001");
+        assert_eq!(g.preferred_leader, Some(3));
+        // A node is not given a group it is no member of.
+        assert!(c.for_group_members(1, &[1, 3, 4]).is_err());
     }
 
     #[test]

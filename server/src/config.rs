@@ -40,7 +40,9 @@ pub const PROXY_SYSTEM_TENANT: &str = "00000000-0000-0000-0000-00000000fffe";
 /// spelling walks past.
 pub fn is_reserved_tenant(tenant: &str) -> bool {
     let t = tenant.trim();
-    t.eq_ignore_ascii_case(PROXY_SYSTEM_TENANT) || t.eq_ignore_ascii_case(SYSTEM_TENANT)
+    t.eq_ignore_ascii_case(PROXY_SYSTEM_TENANT)
+        || t.eq_ignore_ascii_case(SYSTEM_TENANT)
+        || t.eq_ignore_ascii_case(crate::namespaces::CROSS_INDEX_TENANT)
 }
 
 /// The `JWT_ALGORITHM` values the broker accepts, in the order the boot error
@@ -885,7 +887,11 @@ mod tests {
 
     #[test]
     fn the_reserved_tenants_are_recognised_in_any_spelling() {
-        for reserved in [PROXY_SYSTEM_TENANT, SYSTEM_TENANT] {
+        for reserved in [
+            PROXY_SYSTEM_TENANT,
+            SYSTEM_TENANT,
+            crate::namespaces::CROSS_INDEX_TENANT,
+        ] {
             assert!(is_reserved_tenant(reserved), "{reserved}");
             assert!(
                 is_reserved_tenant(&reserved.to_ascii_uppercase()),
@@ -900,7 +906,9 @@ mod tests {
         assert!(!is_reserved_tenant(DEFAULT_TENANT));
         assert!(!is_reserved_tenant(""));
         assert!(!is_reserved_tenant("aabbccdd-1122-3344-5566-778899aabbcc"));
-        assert!(!is_reserved_tenant("00000000-0000-0000-0000-00000000fffc"));
+        // The index of steps across namespaces took `…fffc`; its neighbour
+        // below is nobody's.
+        assert!(!is_reserved_tenant("00000000-0000-0000-0000-00000000fffb"));
     }
 }
 

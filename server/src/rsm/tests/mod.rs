@@ -84,6 +84,8 @@ mod leader_lease;
 mod link;
 mod link_cluster;
 mod multipush;
+mod namespaces;
+mod namespaces_nodes;
 mod partitions_changed;
 pub(super) mod planner_harness;
 mod planner_indexes;
