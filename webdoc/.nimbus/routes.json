@@ -70,6 +70,8 @@
     "/blog/rss.xml",
     "/blog/slow-ai-answers",
     "/blog/slow-ai-answers/index.md",
+    "/blog/write-ahead-log-for-your-app",
+    "/blog/write-ahead-log-for-your-app/index.md",
     "/book",
     "/book/cover.webp",
     "/book/edition.json",
@@ -387,6 +389,7 @@
     "/og/blog.png",
     "/og/blog/rate-limiting-without-redis.png",
     "/og/blog/slow-ai-answers.png",
+    "/og/blog/write-ahead-log-for-your-app.png",
     "/og/book.png",
     "/og/integrations.png",
     "/og/integrations/kafka-frameworks.png",
@@ -4851,5 +4854,5 @@
     "blog": "/blog"
   },
   "opaqueNamespaces": [],
-  "builtAt": "2026-12-15T04:48:33.156Z"
+  "builtAt": "2026-12-16T15:34:17.896Z"
 }

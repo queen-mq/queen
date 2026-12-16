@@ -7,6 +7,7 @@
   "mdxFiles": [
     "src/content/blog/rate-limiting-without-redis.mdx",
     "src/content/blog/slow-ai-answers.mdx",
+    "src/content/blog/write-ahead-log-for-your-app.mdx",
     "src/content/docs/architecture/consumption-engine.mdx",
     "src/content/docs/architecture/contributing.mdx",
     "src/content/docs/architecture/index.mdx",
