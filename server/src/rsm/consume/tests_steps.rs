@@ -304,3 +304,50 @@ fn a_new_leader_lets_an_aborted_steps_parts_go_as_they_were() {
         "a and b again"
     );
 }
+
+/// The stale-pin case of [`a_pin_left_by_a_finished_step_holds_nothing`],
+/// over and over on 8 threads for 90 s INSIDE the test process (it failed in
+/// 2 of 8 full-suite runs on 12-17 and never in separate processes). Runs
+/// only with `QUEEN_STALE_PIN_STRESS=1`, beside the whole suite.
+#[test]
+fn stale_pin_stress() {
+    if std::env::var("QUEEN_STALE_PIN_STRESS").is_err() {
+        return;
+    }
+    let threads: Vec<_> = (0..8)
+        .map(|t| {
+            std::thread::spawn(move || {
+                let end = std::time::Instant::now() + std::time::Duration::from_secs(90);
+                let mut n = 0u64;
+                while std::time::Instant::now() < end {
+                    let mut h = H::new(&format!("stale-stress-{t}"));
+                    let (_pid, step, part) = prepare_step(&mut h, 120_000_000);
+                    h.apply(&prepare_rows(&step, &part));
+                    let s = uuid_bytes_to_string(&step);
+                    h.apply(&[delete(CROSS_INDEX_TENANT, cross_prep_key(&s))]);
+                    h.failover_at(knobs(), 100);
+                    if h.e.step_settled(&step) {
+                        let line = h.store.read(|r| {
+                            use crate::rsm::store::TypedReads;
+                            r.kv(CROSS_INDEX_TENANT, CROSS_KV_NS, &cross_prep_key(&s))
+                                .map(|x| x.is_some())
+                        });
+                        panic!(
+                            "thread {t}, run {n}: a stale pin kept; index line now: {line:?}; \
+                             read error: {:?}; pins: {}",
+                            h.e.pins_read_error_for_test(),
+                            h.e.pins_for_test()
+                        );
+                    }
+                    n += 1;
+                }
+                n
+            })
+        })
+        .collect();
+    let runs: u64 = threads
+        .into_iter()
+        .map(|t| t.join().expect("a stress thread"))
+        .sum();
+    eprintln!("stale_pin_stress: {runs} runs, no stale pin kept");
+}

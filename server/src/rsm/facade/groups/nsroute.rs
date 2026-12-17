@@ -3108,8 +3108,10 @@ impl GroupRouter {
     /// Whether no group of `groups` holds a prepared part of `step` any more.
     async fn nothing_prepared(&self, ctx: &ReqCtx, step: &str, groups: &[usize]) -> bool {
         for &g in groups {
+            // A group this node does not know (another configuration) may
+            // still hold a part: not confirmed, so the decision stays.
             let Some(group) = self.groups.get(g) else {
-                continue;
+                return false;
             };
             let got = group
                 .kv(

@@ -2121,3 +2121,140 @@ async fn a_read_waiting_on_an_aborted_steps_key_reads_the_old_value() {
     close(groups).await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A read by prefix waits for a key a step INSERTS (2026-12-17 review): the
+/// key is in no row yet, only in the step's hold, and a page read without it
+/// after another group of the step finished would miss half the step.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_prefix_read_waits_for_a_key_a_step_inserts() {
+    let dir = scratch("cross-read-insert");
+    let groups = open_groups(&dir).await;
+    let r = std::sync::Arc::new(router(&groups));
+    assert_eq!(place(&*r, "shop", 2).await.0, 200);
+    kv(
+        &*r,
+        json!([put_kv("shop", "n-1", 1), put_kv("shop", "n-3", 3)]),
+    )
+    .await
+    .expect("put");
+    // A step inserts shop/n-2, which no row holds yet.
+    let step = "0193b1c2-0000-7000-8000-0000000eead3";
+    let body = json!({"kv": [put_kv("shop", "n-2", 2)]});
+    prepare_in(&*groups[2], step, vec![2], 20_000, body.clone()).await;
+    let prefix = |after: Option<&str>, limit: Option<u64>| {
+        let mut op = json!({"op":"getPrefix","ns":"shop","prefix":"n-"});
+        if let Some(a) = after {
+            op["after"] = json!(a);
+        }
+        if let Some(l) = limit {
+            op["limit"] = json!(l);
+        }
+        KvReq { ops: vec![op] }
+    };
+    // The whole prefix reaches it: it waits.
+    let whole = r.kv(short(400), prefix(None, None)).await;
+    assert!(timed_out(&whole), "{whole:?}");
+    let page = list(&*r, short(400), "shop", "n-").await;
+    assert!(timed_out(&page), "{page:?}");
+    // A page that ends before it reads at once; the page after it waits.
+    let first = r
+        .kv(short(300), prefix(None, Some(1)))
+        .await
+        .expect("the page [n-1] ends before n-2");
+    assert_eq!(first.results[0]["truncated"], true, "{:?}", first.results);
+    let next = r.kv(short(400), prefix(Some("n-1"), Some(1))).await;
+    assert!(timed_out(&next), "the page after n-1 reaches n-2: {next:?}");
+    // Once the step finished, the page holds the key it inserted.
+    groups[2]
+        .catalog_change(
+            ctx(),
+            crate::rsm::planner::catalog::CatalogOp::CrossDecide {
+                step: step.into(),
+                commit: true,
+            },
+        )
+        .await
+        .expect("decided");
+    finish_in(&*groups[2], step, true, body).await;
+    let all = r.kv(short(2000), prefix(None, None)).await.expect("read");
+    let keys: Vec<&str> = all.results[0]["rows"]
+        .as_array()
+        .or_else(|| all.results[0]["items"].as_array())
+        .map(|a| a.iter().filter_map(|x| x["key"].as_str()).collect())
+        .unwrap_or_default();
+    assert_eq!(keys, ["n-1", "n-2", "n-3"], "{:?}", all.results);
+
+    drop(r);
+    close(groups).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A decided commit is not forgotten while a group of the step has not
+/// finished (2026-12-17 review): the resolver forgets a decision only once no
+/// group holds a part. Forgotten early, a lagging group's resolver would find
+/// no decision and abort its part of a committed step.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_decided_commit_stays_until_every_group_finished() {
+    let dir = scratch("cross-forget");
+    let groups = open_groups(&dir).await;
+    let r = std::sync::Arc::new(router(&groups));
+    assert_eq!(place(&*r, "billing", 1).await.0, 200);
+    assert_eq!(place(&*r, "shop", 2).await.0, 200);
+    kv(&*r, json!([put_kv("billing", "a", 1)]))
+        .await
+        .expect("put");
+    kv(&*r, json!([put_kv("shop", "b", 1)])).await.expect("put");
+    // Its part in group 1 is past its deadline soon, its part in group 2
+    // later: the resolver finishes group 1 first, group 2 lags.
+    let step = "0193b1c2-0000-7000-8000-0000000eead4";
+    prepare_in(
+        &*groups[1],
+        step,
+        vec![1, 2],
+        400,
+        json!({"kv": [put_kv("billing", "a", 2)]}),
+    )
+    .await;
+    prepare_in(
+        &*groups[2],
+        step,
+        vec![1, 2],
+        2_000,
+        json!({"kv": [put_kv("shop", "b", 2)]}),
+    )
+    .await;
+    groups[1]
+        .catalog_change(
+            ctx(),
+            crate::rsm::planner::catalog::CatalogOp::CrossDecide {
+                step: step.into(),
+                commit: true,
+            },
+        )
+        .await
+        .expect("decided");
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(r.resolve_cross_steps().await, 1, "group 1's part only");
+    assert_eq!(get(&*r, "billing", "a").await["value"], 2);
+    let decision = step_row(&*groups[1], &namespaces::cross_decision_key(step)).await;
+    assert_eq!(
+        decision["value"]["commit"], true,
+        "kept while group 2 holds its part: {decision}"
+    );
+    // Group 2 finishes as decided, and only then the decision goes.
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    assert_eq!(r.resolve_cross_steps().await, 1, "group 2's part");
+    assert_eq!(
+        get(&*r, "shop", "b").await["value"],
+        2,
+        "committed, not aborted"
+    );
+    assert!(
+        step_row(&*groups[1], &namespaces::cross_decision_key(step)).await["value"].is_null(),
+        "forgotten once no group holds a part"
+    );
+
+    drop(r);
+    close(groups).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

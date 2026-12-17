@@ -638,6 +638,18 @@ async fn a_steps_ack_holds_across_a_change_of_leader_before_its_finish() {
     };
     assert_ne!(new, old);
 
+    // The new leader holds the step's cursor by its pin, read when it began
+    // to lead (every entry of the terms before applied by then).
+    let step_id = crate::frames::uuid_string_to_bytes(&step).expect("a uuid");
+    let engine = nodes[new].local[1]
+        .as_ref()
+        .expect("the leader runs group 1")
+        .engine_for_test();
+    assert!(
+        engine.step_settled(&step_id),
+        "the new leader holds no pin of the step: {}",
+        engine.pins_for_test()
+    );
     // The lease ran out: the new leader still holds the message for the step.
     tokio::time::sleep(Duration::from_millis(1600)).await;
     assert_eq!(pop(n1, "billing.x").await, Value::Null, "the step holds it");
@@ -671,7 +683,12 @@ async fn a_steps_ack_holds_across_a_change_of_leader_before_its_finish() {
                 .await;
             rows.push(format!("{key}: {got:?}"));
         }
-        panic!("b1 was acked, but came again: {after}; step rows: {rows:?}");
+        let now_leads = leader_of(&nodes, 1);
+        panic!(
+            "b1 was acked, but came again: {after}; step rows: {rows:?}; leader then {new}, \
+             now {now_leads:?}; its engine's pins: {}",
+            engine.pins_for_test()
+        );
     }
     // Read on the leader, which applied the finish before it answered it (a
     // follower may not have yet).
@@ -701,6 +718,7 @@ async fn a_steps_ack_holds_across_a_change_of_leader_before_its_finish() {
         .unwrap_or_default();
     assert_eq!(txns, ["b2"], "{next}");
 
+    drop(engine);
     close(nodes).await;
     for d in dirs {
         let _ = std::fs::remove_dir_all(d);
