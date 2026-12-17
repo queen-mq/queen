@@ -351,6 +351,23 @@ async fn every_node_serves_every_group(own_ports: bool) {
         .await
         .expect("place");
     assert_eq!(out.status, 200, "{}", out.body);
+    // In billing by its configure (`.namespace()`), from node 4, which does
+    // not run the default group that keeps its catalog row.
+    let out = n4
+        .api(
+            ctx(),
+            ApiReq {
+                method: "POST".into(),
+                path: "/api/v1/configure".into(),
+                query: None,
+                body: json!({"queue": "billing.x", "namespace": "billing"})
+                    .to_string()
+                    .into_bytes(),
+            },
+        )
+        .await
+        .expect("configure");
+    assert!(out.status < 300, "{}", out.body);
 
     // Pushed through node 1, popped through node 4, acked through node 1.
     let answers = push(

@@ -480,6 +480,11 @@ impl BatcherConfig {
                 ))),
                 // The group's own: the facade sets it when it opens the group.
                 place: Default::default(),
+                step_done_keep_s: num("QUEEN_RAFT_REQUEST_ID_WINDOW_S", d.request_id_window_s),
+                step_part_max_bytes: num(
+                    "QUEEN_CROSS_STEP_PART_MAX_BYTES",
+                    d.plan.step_part_max_bytes as u64,
+                ) as usize,
             },
             driver_notify: flag("QUEEN_RAFT_DRIVER_NOTIFY", d.driver_notify),
             push_priority: flag("QUEEN_RAFT_PUSH_PRIORITY", d.push_priority),

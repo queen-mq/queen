@@ -5,8 +5,10 @@
 //! group, as it always did ([`GroupRouter::namespaces_on`] is false). With
 //! them a call goes where the objects it names live:
 //!
-//! - a queue, to the group of its home namespace: the catalog row's, else
-//!   its name's ([`crate::namespaces::implicit_namespace`]);
+//! - a queue, to the group of its namespace: the one its configure named
+//!   (`.namespace()`), when that namespace lives in another group (the
+//!   queue's catalog row, written before the queue is made); else the
+//!   default group. A queue's name says nothing about its namespace;
 //! - a KV op, to the group of the namespace its KV namespace is;
 //! - an ack item, to the group its partition id names
 //!   ([`crate::namespaces::group_of_pid`]), or its lease id's tag; a renew,
@@ -17,11 +19,12 @@
 //! # The catalog cache
 //!
 //! Namespace placements and queue rows are read from the tenant's catalog
-//! (in its default group) and kept here per tenant ([`Catalogs`]). A row is
-//! written once and never changes, so the cache can only be stale by MISSING
-//! a row — and every group fences on its own rows (`planner/catalog.rs`): a
-//! call that reaches the wrong group is refused, nothing of it ran, and the
-//! refusal says where to go ([`WrongGroup`]). The router learns from it and
+//! (in its default group) and kept here per tenant ([`Catalogs`]). A placement
+//! row is written once and never changes; a queue's row goes when the queue is
+//! deleted. So the cache is stale by a missing row (the default group refuses
+//! a call it should not serve, and says where to go: [`WrongGroup`]) or by a
+//! row of a deleted queue (its namespace group answers that queue empty, and
+//! makes nothing, until the cache is read again). The router learns from it and
 //! sends the call again ([`REROUTES`] times at most). A cache older than
 //! [`CATALOG_TTL`] is read again in the background, for the calls whose
 //! answer cannot say it went astray (a read of a key that is absent here).
@@ -56,6 +59,12 @@ use super::GroupRouter;
 /// How long a tenant's cached catalog is used before it is read again (in
 /// the background: the stale copy keeps routing meanwhile).
 pub(super) const CATALOG_TTL: Duration = Duration::from_secs(10);
+
+/// How many prepared steps the resolver reads at a time ([`GroupRouter::resolve_cross_steps`]).
+const RESOLVE_PAGE: usize = 1000;
+
+/// A tenant's cached catalog no call used for this long is dropped.
+pub(super) const CATALOG_IDLE: Duration = Duration::from_secs(600);
 
 /// How many times a call refused for living in another group is sent again,
 /// each time to the group the refusal named.
@@ -106,12 +115,14 @@ impl Catalog {
         }
     }
 
-    /// The home namespace of `queue`.
+    /// The namespace of `queue`: the one its configure named, when that
+    /// namespace lives in another group than the default (its row); else the
+    /// default namespace. A queue's name says nothing about it.
     fn home<'a>(&'a self, queue: &'a str) -> &'a str {
         self.queues
             .get(queue)
             .map(String::as_str)
-            .unwrap_or_else(|| namespaces::implicit_namespace(queue))
+            .unwrap_or(namespaces::DEFAULT)
     }
 }
 
@@ -119,6 +130,15 @@ struct Cached {
     catalog: Arc<Catalog>,
     read_at: Instant,
     refreshing: bool,
+    /// When a call last used it ([`now_ms`]): a tenant unused for
+    /// [`CATALOG_IDLE`] is dropped ([`Catalogs::drop_idle`]).
+    used: std::sync::atomic::AtomicU64,
+}
+
+/// Milliseconds since this process first asked: the catalog cache's clock.
+fn now_ms() -> u64 {
+    static EPOCH: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+    EPOCH.elapsed().as_millis() as u64
 }
 
 /// Every tenant's cached catalog.
@@ -130,7 +150,21 @@ pub(super) struct Catalogs {
 impl Catalogs {
     fn get(&self, tenant: &str) -> Option<(Arc<Catalog>, Instant)> {
         let map = self.by_tenant.read().unwrap_or_else(|p| p.into_inner());
-        map.get(tenant).map(|c| (c.catalog.clone(), c.read_at))
+        map.get(tenant).map(|c| {
+            c.used.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
+            (c.catalog.clone(), c.read_at)
+        })
+    }
+
+    /// Drop the tenants no call used for `idle`: a tenant seen once is not
+    /// kept, and read again every [`CATALOG_TTL`], for the life of the
+    /// process (2026-12-17). Its next call reads its catalog again.
+    pub(super) fn drop_idle(&self, idle: Duration) -> usize {
+        let cut = now_ms().saturating_sub(idle.as_millis() as u64);
+        let mut map = self.by_tenant.write().unwrap_or_else(|p| p.into_inner());
+        let before = map.len();
+        map.retain(|_, c| c.used.load(std::sync::atomic::Ordering::Relaxed) >= cut);
+        before - map.len()
     }
 
     fn put(&self, tenant: &str, catalog: Arc<Catalog>) {
@@ -141,6 +175,7 @@ impl Catalogs {
                 catalog,
                 read_at: Instant::now(),
                 refreshing: false,
+                used: std::sync::atomic::AtomicU64::new(now_ms()),
             },
         );
     }
@@ -172,14 +207,13 @@ impl Catalogs {
             catalog: Arc::new(Catalog::default()),
             read_at: Instant::now(),
             refreshing: false,
+            used: std::sync::atomic::AtomicU64::new(now_ms()),
         });
         let mut cat = (*cached.catalog).clone();
-        if let Some(ns) = &w.namespace {
+        if let Some(ns) = w.namespace.as_ref().filter(|ns| !ns.is_empty()) {
             cat.namespaces.insert(ns.clone(), w.group);
             if let Some(q) = &w.queue {
-                if namespaces::implicit_namespace(q) != ns {
-                    cat.queues.insert(q.clone(), ns.clone());
-                }
+                cat.queues.insert(q.clone(), ns.clone());
             }
         }
         cached.catalog = Arc::new(cat);
@@ -1308,6 +1342,19 @@ fn query_value(query: Option<&str>, key: &str) -> Option<String> {
     })
 }
 
+/// `s` as one path segment: everything but unreserved characters escaped.
+fn percent_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
@@ -1429,6 +1476,13 @@ fn target_of(req: &ApiReq) -> Target {
     }
 }
 
+/// A delete of a queue itself (`DELETE /api/v1/resources/queues/<q>`), not of
+/// something under it.
+fn is_queue_delete(req: &ApiReq) -> bool {
+    let segs: Vec<&str> = req.path.trim_matches('/').split('/').collect();
+    req.method == "DELETE" && matches!(segs.as_slice(), ["api", "v1", "resources", "queues", _])
+}
+
 fn is_ok(status: u16) -> bool {
     (200..300).contains(&status)
 }
@@ -1506,6 +1560,9 @@ impl GroupRouter {
                 },
             )
             .await?;
+        if is_ok(out.status) && is_queue_delete(&req) {
+            self.unassign_deleted(&ctx, queue).await;
+        }
         if out.status != 404 {
             return Ok(out);
         }
@@ -1593,6 +1650,9 @@ impl GroupRouter {
     /// home namespace and that namespace's group. A queue with a row stays
     /// in its row's namespace. Without one, its name's namespace — unless the
     /// label lives in another group, which the queue then joins.
+    /// Where a configure of `queue` naming namespace `label` goes: where the
+    /// queue is (its row), else where the namespace it names lives (none: the
+    /// default namespace, the default group).
     fn configure_target(
         &self,
         cat: &Catalog,
@@ -1603,15 +1663,8 @@ impl GroupRouter {
         if let Some(home) = cat.queues.get(queue) {
             return (home.clone(), self.group_of_ns(cat, tenant, home));
         }
-        let named = namespaces::implicit_namespace(queue);
-        let named_group = self.group_of_ns(cat, tenant, named);
-        if let Some(l) = label.filter(|l| !l.is_empty()) {
-            let label_group = self.group_of_ns(cat, tenant, l);
-            if label_group != named_group {
-                return (l.to_string(), label_group);
-            }
-        }
-        (named.to_string(), named_group)
+        let home = label.unwrap_or(namespaces::DEFAULT);
+        (home.to_string(), self.group_of_ns(cat, tenant, home))
     }
 
     async fn ns_configure(&self, ctx: ReqCtx, req: ApiReq) -> Result<ApiOut, RsmError> {
@@ -1632,46 +1685,100 @@ impl GroupRouter {
             .or_else(|| body.get("namespace"))
             .and_then(Value::as_str)
             .map(str::to_string);
-        let out = self
-            .routed(
-                &ctx,
-                |r, cat| r.configure_target(cat, &tenant, &queue, label.as_deref()).1,
-                |g| {
-                    let (ctx, req) = (ctx.clone(), req.clone());
-                    async move { g.api(ctx, req).await }
+        // A queue configured into a namespace of another group than the
+        // default: the default group's catalog row FIRST, so no router and no
+        // first contact makes the queue anywhere else meanwhile (the default
+        // group refuses to, and the routers learn where it is).
+        let cat = self.catalog(&ctx).await;
+        let d = self.default_group(&tenant);
+        let label = label.filter(|l| !l.is_empty());
+        if let Some(old) = cat.queues.get(&queue).cloned() {
+            // A row of a queue that is gone (its delete's row removal did not
+            // happen): the name is free again.
+            if label.as_deref() != Some(old.as_str()) {
+                let og = self.group_of_ns(&cat, &tenant, &old);
+                if !self.queue_exists_in(&ctx, og, &queue).await? {
+                    let op = crate::rsm::planner::catalog::CatalogOp::UnassignQueue {
+                        queue: queue.clone(),
+                        namespace: old,
+                    };
+                    if let Err(e) = self.groups[d].catalog_change(next_ctx(&ctx), op).await {
+                        return Ok(catalog_refused(&e));
+                    }
+                    self.catalogs.forget(&tenant);
+                }
+            }
+        }
+        let cat = self.catalog(&ctx).await;
+        if let Some(home) = &label {
+            let g = self.group_of_ns(&cat, &tenant, home);
+            if g != d && cat.queues.get(&queue) != Some(home) {
+                let op = crate::rsm::planner::catalog::CatalogOp::AssignQueue {
+                    queue: queue.clone(),
+                    namespace: home.clone(),
+                };
+                if let Err(e) = self.groups[d].catalog_change(next_ctx(&ctx), op).await {
+                    return Ok(catalog_refused(&e));
+                }
+                self.catalogs.learn(
+                    &tenant,
+                    &WrongGroup {
+                        group: g,
+                        namespace: Some(home.clone()),
+                        queue: Some(queue.clone()),
+                        placed: true,
+                    },
+                );
+            }
+        }
+        self.routed(
+            &ctx,
+            |r, cat| r.configure_target(cat, &tenant, &queue, label.as_deref()).1,
+            |g| {
+                let (ctx, req) = (ctx.clone(), req.clone());
+                async move { g.api(ctx, req).await }
+            },
+        )
+        .await
+    }
+
+    /// A queue deleted in a namespace group: its catalog row on the default
+    /// group goes too, so its name is free again, in any namespace. A row that
+    /// stays (this call failed) is taken away by the next configure of the
+    /// name ([`Self::ns_configure`]).
+    async fn unassign_deleted(&self, ctx: &ReqCtx, queue: &str) {
+        let tenant = ctx.tenant.clone();
+        let cat = self.catalog(ctx).await;
+        let Some(home) = cat.queues.get(queue).cloned() else {
+            return;
+        };
+        let d = self.default_group(&tenant);
+        let op = crate::rsm::planner::catalog::CatalogOp::UnassignQueue {
+            queue: queue.to_string(),
+            namespace: home,
+        };
+        match self.groups[d].catalog_change(next_ctx(ctx), op).await {
+            Ok(()) => self.catalogs.forget(&tenant),
+            Err(e) => {
+                tracing::debug!(target: "rsm", tenant = %tenant, queue, error = ?e, "namespaces: a deleted queue's catalog row stays until its name is configured again")
+            }
+        }
+    }
+
+    /// Whether queue `queue` of `ctx.tenant` exists in group `g`.
+    async fn queue_exists_in(&self, ctx: &ReqCtx, g: usize, queue: &str) -> Result<bool, RsmError> {
+        let out = self.groups[g]
+            .api(
+                next_ctx(ctx),
+                ApiReq {
+                    method: "GET".into(),
+                    path: format!("/api/v1/resources/queues/{}", percent_encode(queue)),
+                    query: None,
+                    body: Vec::new(),
                 },
             )
             .await?;
-        if !is_ok(out.status) {
-            return Ok(out);
-        }
-        // A queue placed in a namespace group by its label, away from its
-        // name's: the default group's catalog row says so, for every router.
-        let cat = self.catalog(&ctx).await;
-        let (home, g) = self.configure_target(&cat, &tenant, &queue, label.as_deref());
-        let d = self.default_group(&tenant);
-        if g != d
-            && home != namespaces::implicit_namespace(&queue)
-            && !cat.queues.contains_key(&queue)
-        {
-            let op = crate::rsm::planner::catalog::CatalogOp::AssignQueue {
-                queue: queue.clone(),
-                namespace: home.clone(),
-            };
-            if let Err(e) = self.groups[d].catalog_change(next_ctx(&ctx), op).await {
-                return Ok(catalog_refused(&e));
-            }
-            self.catalogs.learn(
-                &tenant,
-                &WrongGroup {
-                    group: g,
-                    namespace: Some(home),
-                    queue: Some(queue),
-                    placed: true,
-                },
-            );
-        }
-        Ok(out)
+        Ok(out.status != 404)
     }
 
     // -----------------------------------------------------------------------
@@ -2138,6 +2245,47 @@ pub(super) fn joined(status: u16, v: Value) -> ApiOut {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_step_counts_every_pair_of_its_namespaces_up_to_a_cap() {
+        let c = super::StepCounters::default();
+        let set = |ns: &[&str]| ns.iter().map(|s| s.to_string()).collect();
+        c.add_pairs(&set(&["billing", "shop", ""]));
+        let text = c.exposition();
+        for pair in ["billing,shop", "default,billing", "default,shop"] {
+            assert!(
+                text.contains(&format!(
+                    "queen_cross_step_pairs_total{{namespaces=\"{pair}\"}} 1"
+                )),
+                "{pair}: {text}"
+            );
+        }
+        for i in 0..super::STEP_PAIRS_MAX {
+            c.add_pairs(&set(&["x", &format!("n{i:03}")]));
+        }
+        let text = c.exposition();
+        let named = text
+            .lines()
+            .filter(|l| l.starts_with("queen_cross_step_pairs_total{") && !l.contains("\"other\""))
+            .count();
+        assert_eq!(named, super::STEP_PAIRS_MAX, "named pairs are capped");
+        assert!(
+            text.contains("queen_cross_step_pairs_total{namespaces=\"other\"}"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_tenant_no_call_used_for_a_while_is_dropped_from_the_cache() {
+        let cats = super::Catalogs::default();
+        cats.put("busy", std::sync::Arc::new(super::Catalog::default()));
+        cats.put("gone", std::sync::Arc::new(super::Catalog::default()));
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        assert!(cats.get("busy").is_some());
+        assert_eq!(cats.drop_idle(std::time::Duration::from_millis(20)), 1);
+        assert!(cats.get("gone").is_none(), "an idle tenant goes");
+        assert!(cats.get("busy").is_some(), "a used one stays");
+    }
+
     use super::*;
 
     #[test]
@@ -2215,8 +2363,9 @@ mod tests {
         ]);
         assert_eq!(cat.namespaces.get("billing"), Some(&2));
         assert_eq!(cat.home("orders"), "billing");
-        assert_eq!(cat.home("billing.invoices"), "billing");
-        assert_eq!(cat.home("shop.x"), "shop");
+        // A name says nothing: without a row, the default namespace.
+        assert_eq!(cat.home("billing.invoices"), "");
+        assert_eq!(cat.home("shop.x"), "");
     }
 }
 
@@ -2237,11 +2386,65 @@ pub(super) struct StepCounters {
     committed: std::sync::atomic::AtomicU64,
     aborted: std::sync::atomic::AtomicU64,
     resolved: std::sync::atomic::AtomicU64,
+    /// Steps by the pair of namespaces they joined ("a,b", sorted; the
+    /// default namespace reads `default`): at most [`STEP_PAIRS_MAX`] pairs,
+    /// the rest counted as `other`. Shows the paths that cross namespaces
+    /// most, whose namespaces could be merged.
+    pairs: std::sync::Mutex<std::collections::BTreeMap<String, u64>>,
+    /// From the resolver's last pass over the groups this node leads: the
+    /// prepared steps waiting longer than [`step_wait_s`], and the age of the
+    /// oldest (s).
+    waiting: std::sync::atomic::AtomicU64,
+    oldest_s: std::sync::atomic::AtomicU64,
+}
+
+/// The most namespace pairs [`StepCounters`] names, per node.
+const STEP_PAIRS_MAX: usize = 100;
+
+/// `QUEEN_CROSS_STEP_WAIT_S` (default 5): a prepared step older than this is
+/// counted as waiting (`queen_cross_steps_waiting`).
+fn step_wait_s() -> u64 {
+    static WAIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *WAIT.get_or_init(|| {
+        #[allow(clippy::disallowed_methods)]
+        std::env::var("QUEEN_CROSS_STEP_WAIT_S")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(5)
+    })
 }
 
 impl StepCounters {
     fn add(&self, c: &std::sync::atomic::AtomicU64, n: u64) {
         c.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Count a step that joined `namespaces` (each once): every pair of them.
+    fn add_pairs(&self, namespaces: &std::collections::BTreeSet<String>) {
+        let names: Vec<&str> = namespaces
+            .iter()
+            .map(|n| if n.is_empty() { "default" } else { n.as_str() })
+            .collect();
+        let mut pairs = self.pairs.lock().unwrap_or_else(|p| p.into_inner());
+        for i in 0..names.len() {
+            for j in i + 1..names.len() {
+                let key = format!("{},{}", names[i], names[j]);
+                let named = pairs.contains_key(&key)
+                    || pairs.keys().filter(|k| *k != "other").count() < STEP_PAIRS_MAX;
+                *pairs
+                    .entry(if named { key } else { "other".to_string() })
+                    .or_default() += 1;
+            }
+        }
+    }
+
+    /// The resolver's pass over the prepared steps: how many waited longer
+    /// than [`step_wait_s`], and the oldest one's age.
+    fn set_waiting(&self, waiting: u64, oldest_s: u64) {
+        self.waiting
+            .store(waiting, std::sync::atomic::Ordering::Relaxed);
+        self.oldest_s
+            .store(oldest_s, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub(super) fn exposition(&self) -> String {
@@ -2253,12 +2456,66 @@ impl StepCounters {
              queen_cross_steps_total{{outcome=\"aborted\"}} {}\n\
              # HELP queen_cross_steps_resolved_total Prepared steps finished by the resolver.\n\
              # TYPE queen_cross_steps_resolved_total counter\n\
-             queen_cross_steps_resolved_total {}\n",
+             queen_cross_steps_resolved_total {}\n\
+             # HELP queen_cross_step_pairs_total Steps across namespaces, by the pair of namespaces they joined (at most 100 pairs a node; the rest as other).\n\
+             # TYPE queen_cross_step_pairs_total counter\n\
+             {}\
+             # HELP queen_cross_steps_waiting Prepared steps on the groups this node leads, not finished after QUEEN_CROSS_STEP_WAIT_S.\n\
+             # TYPE queen_cross_steps_waiting gauge\n\
+             queen_cross_steps_waiting {}\n\
+             # HELP queen_cross_step_oldest_seconds How long the oldest prepared step on the groups this node leads has waited.\n\
+             # TYPE queen_cross_step_oldest_seconds gauge\n\
+             queen_cross_step_oldest_seconds {}\n",
             get(&self.committed),
             get(&self.aborted),
             get(&self.resolved),
+            self.pairs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .map(|(k, n)| format!("queen_cross_step_pairs_total{{namespaces=\"{k}\"}} {n}\n"))
+                .collect::<String>(),
+            get(&self.waiting),
+            get(&self.oldest_s),
         )
     }
+}
+
+/// The namespaces a step's body names: its queues' (a queue's row, else the
+/// default namespace) and its KV namespaces'.
+fn step_namespaces(cat: &Catalog, body: &Value) -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    let list = |k: &str| {
+        body.get(k)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let mut queue = |q: Option<&str>| {
+        if let Some(q) = q {
+            out.insert(cat.home(q).to_string());
+        }
+    };
+    for op in list("operations") {
+        queue(op.get("queue").and_then(Value::as_str));
+        for it in op
+            .get("items")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            queue(it.get("queue").and_then(Value::as_str));
+        }
+    }
+    for op in list("timers") {
+        queue(op.get("queue").and_then(Value::as_str));
+    }
+    for op in list("kv") {
+        if let Some(ns) = op.get("ns").and_then(Value::as_str) {
+            out.insert(namespaces::namespace_of_kv_ns(ns).to_string());
+        }
+    }
+    out
 }
 
 /// One group's part of a step: its body's arrays, and the place in the whole
@@ -2383,10 +2640,9 @@ impl GroupRouter {
             }
         }
         for op in list("kv") {
-            let kind = op.get("op").and_then(Value::as_str).unwrap_or("");
-            if matches!(kind, "get" | "getMany" | "getPrefix") {
-                return Err(unsupported_step("KV reads"));
-            }
+            // A read is answered at its part's finish, its keys held since
+            // the prepare (`planner/cross.rs`); a read by prefix names no
+            // keys to hold, and its group refuses it.
             let ns = op.get("ns").and_then(Value::as_str).unwrap_or("");
             placed.push((self.group_of_kv_ns(cat, tenant, ns), "kv", op.clone(), flat));
             flat += 1;
@@ -2430,6 +2686,7 @@ impl GroupRouter {
         for _ in 0..REROUTES {
             let parts = self.step_parts(&cat, &tenant, body)?;
             let step = crate::frames::uuid_bytes_to_string(&crate::util::uuidv7_bytes());
+            let step_groups: Vec<u32> = parts.iter().map(|(g, _)| *g as u32).collect();
             let deadline_us =
                 wall_us() + (ctx.deadline.remaining() + STEP_GRACE).as_micros() as i64;
             // 1. Prepare, everywhere at once.
@@ -2439,6 +2696,7 @@ impl GroupRouter {
                     cross: Some(crate::rsm::facade::CrossRole::Prepare {
                         step: step.clone(),
                         deadline_us,
+                        groups: step_groups.clone(),
                     }),
                     ..ctx.clone()
                 };
@@ -2492,6 +2750,10 @@ impl GroupRouter {
                 async move { group.transaction(sub, TxnReq { raw }).await }
             });
             let done = futures_util::future::join_all(finishes).await;
+            // Finished in every group: its decision is no longer needed.
+            if done.iter().all(Result::is_ok) {
+                self.forget_step(&ctx, &step).await;
+            }
             if !commit {
                 if let Some(w) = astray {
                     // A part reached a group its objects do not live in: the
@@ -2502,6 +2764,7 @@ impl GroupRouter {
                 let (reason, error) =
                     no.unwrap_or_else(|| ("cross_aborted".into(), "the step was aborted".into()));
                 self.steps.add(&self.steps.aborted, 1);
+                self.steps.add_pairs(&step_namespaces(&cat, body));
                 return Ok(rolled_back(&step, &reason, &error));
             }
             // Committed: every part's results in the whole answer's order. A
@@ -2529,6 +2792,7 @@ impl GroupRouter {
                 }
             }
             self.steps.add(&self.steps.committed, 1);
+            self.steps.add_pairs(&step_namespaces(&cat, body));
             return Ok(TxnOut {
                 status: 200,
                 committed: true,
@@ -2582,57 +2846,87 @@ impl GroupRouter {
     /// decision is written already) and finished as decided. Run by the
     /// node's resolver loop ([`GroupRouter::spawn_cross_resolver`]).
     pub async fn resolve_cross_steps(&self) -> usize {
+        self.resolve_cross_steps_paged(RESOLVE_PAGE).await
+    }
+
+    /// [`Self::resolve_cross_steps`], reading the prepared steps `page` at a
+    /// time: every one of them, however many are in flight (2026-12-17: one
+    /// page of 1,000 left a stuck step past it unresolved, its keys held).
+    pub(crate) async fn resolve_cross_steps_paged(&self, page: usize) -> usize {
         let mut resolved = 0;
         let now = wall_us();
+        let (mut waiting, mut oldest_us) = (0u64, 0i64);
         for (g, group) in self.groups.iter().enumerate() {
             if !self.local[g] || group.health().role != "leader" {
                 continue;
             }
-            let index = ReqCtx::new(
-                crate::namespaces::CROSS_INDEX_TENANT,
-                crate::rsm::facade::Deadline::after(Duration::from_secs(10)),
-            );
-            let Ok(page) = group
-                .kv_list(
-                    index,
-                    KvListReq {
-                        namespace: crate::namespaces::CROSS_KV_NS.into(),
-                        prefix: "p/".into(),
-                        after: None,
-                        limit: Some(1000),
-                        keys_only: false,
-                        include_expired: false,
-                    },
-                )
-                .await
-            else {
-                continue;
-            };
-            let rows = serde_json::from_str::<Value>(&page)
-                .ok()
-                .and_then(|v| v.get("rows").and_then(Value::as_array).cloned())
-                .unwrap_or_default();
-            for row in rows {
-                let (Some(key), Some(v)) =
-                    (row.get("key").and_then(Value::as_str), row.get("value"))
+            let mut after: Option<String> = None;
+            loop {
+                let index = ReqCtx::new(
+                    crate::namespaces::CROSS_INDEX_TENANT,
+                    crate::rsm::facade::Deadline::after(Duration::from_secs(10)),
+                );
+                let Ok(body) = group
+                    .kv_list(
+                        index,
+                        KvListReq {
+                            namespace: crate::namespaces::CROSS_KV_NS.into(),
+                            prefix: "p/".into(),
+                            after: after.clone(),
+                            limit: Some(page as i64),
+                            keys_only: false,
+                            include_expired: false,
+                        },
+                    )
+                    .await
                 else {
-                    continue;
+                    break;
                 };
-                let (Some(step), Some(tenant)) = (
-                    key.strip_prefix("p/"),
-                    v.get("tenant").and_then(Value::as_str),
-                ) else {
-                    continue;
-                };
-                if v.get("deadlineUs").and_then(Value::as_i64).unwrap_or(0) > now {
-                    continue;
+                let listed = serde_json::from_str::<Value>(&body).unwrap_or_default();
+                let rows = listed
+                    .get("rows")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                for row in rows {
+                    let (Some(key), Some(v)) =
+                        (row.get("key").and_then(Value::as_str), row.get("value"))
+                    else {
+                        continue;
+                    };
+                    let (Some(step), Some(tenant)) = (
+                        key.strip_prefix("p/"),
+                        v.get("tenant").and_then(Value::as_str),
+                    ) else {
+                        continue;
+                    };
+                    if let Some(at) = v.get("preparedUs").and_then(Value::as_i64) {
+                        let age = now.saturating_sub(at);
+                        oldest_us = oldest_us.max(age);
+                        waiting += (age > step_wait_s() as i64 * 1_000_000) as u64;
+                    }
+                    if v.get("deadlineUs").and_then(Value::as_i64).unwrap_or(0) > now {
+                        continue;
+                    }
+                    if self.resolve_step(g, tenant, step).await.is_ok() {
+                        resolved += 1;
+                        self.steps.add(&self.steps.resolved, 1);
+                    }
                 }
-                if self.resolve_step(g, tenant, step).await.is_ok() {
-                    resolved += 1;
-                    self.steps.add(&self.steps.resolved, 1);
+                match listed
+                    .get("nextAfter")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(n) if listed.get("truncated").and_then(Value::as_bool) == Some(true) => {
+                        after = Some(n.to_string())
+                    }
+                    _ => break,
                 }
             }
         }
+        self.steps
+            .set_waiting(waiting, (oldest_us / 1_000_000) as u64);
         resolved
     }
 
@@ -2658,14 +2952,27 @@ impl GroupRouter {
                 KvFailure::Rsm(e) => e,
                 other => RsmError::Internal(format!("a step's part: {other:?}")),
             })?;
-        let body = prep
+        let value = prep
             .results
             .first()
             .and_then(|r| r.get("value"))
-            .and_then(|v| v.get("body"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let body = value
+            .get("body")
             .and_then(Value::as_str)
             .unwrap_or("{}")
             .to_string();
+        let step_groups: Vec<usize> = value
+            .get("groups")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_u64)
+                    .map(|g| g as usize)
+                    .collect()
+            })
+            .unwrap_or_default();
         let sub = ReqCtx {
             cross: Some(crate::rsm::facade::CrossRole::Finish {
                 step: step.to_string(),
@@ -2680,8 +2987,55 @@ impl GroupRouter {
                     raw: body.into_bytes(),
                 },
             )
-            .await
-            .map(|_| ())
+            .await?;
+        // The last part finished: the decision goes.
+        if !step_groups.is_empty() && self.nothing_prepared(&ctx, step, &step_groups).await {
+            self.forget_step(&ctx, step).await;
+        }
+        Ok(())
+    }
+
+    /// Whether no group of `groups` holds a prepared part of `step` any more.
+    async fn nothing_prepared(&self, ctx: &ReqCtx, step: &str, groups: &[usize]) -> bool {
+        for &g in groups {
+            let Some(group) = self.groups.get(g) else {
+                continue;
+            };
+            let got = group
+                .kv(
+                    next_ctx(ctx),
+                    KvReq {
+                        ops: vec![json!({
+                            "op": "get",
+                            "ns": crate::namespaces::CROSS_KV_NS,
+                            "key": crate::namespaces::cross_prep_key(step),
+                        })],
+                    },
+                )
+                .await;
+            match got {
+                Ok(out)
+                    if out
+                        .results
+                        .first()
+                        .and_then(|r| r.get("value"))
+                        .is_none_or(Value::is_null) => {}
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    /// Step `step`'s decision goes ([`CatalogOp::CrossForget`]): it finished in
+    /// every group. A failure leaves it to its 7-day expiry.
+    async fn forget_step(&self, ctx: &ReqCtx, step: &str) {
+        let d = self.default_group(&ctx.tenant);
+        let op = crate::rsm::planner::catalog::CatalogOp::CrossForget {
+            step: step.to_string(),
+        };
+        if let Err(e) = self.groups[d].catalog_change(next_ctx(ctx), op).await {
+            tracing::debug!(target: "rsm", step, error = ?e, "namespaces: a finished step's decision stays until it expires");
+        }
     }
 
     /// Run [`GroupRouter::resolve_cross_steps`] every few seconds for as
@@ -2696,6 +3050,7 @@ impl GroupRouter {
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 let Some(r) = me.upgrade() else { return };
                 r.resolve_cross_steps().await;
+                r.catalogs.drop_idle(CATALOG_IDLE);
             }
         });
     }

@@ -140,6 +140,9 @@ pub const PLAN_BUDGET_MS_DEFAULT: u64 = 5;
 /// logged WARN. The batcher owns the clock and the log.
 pub const SLOW_COMMAND_MS_DEFAULT: u64 = 50;
 
+/// The default of [`PlanConfig::step_part_max_bytes`].
+pub const STEP_PART_MAX_BYTES_DEFAULT: usize = 1 << 20;
+
 /// Config the planner reads. Nothing here is read from the environment by this
 /// module (WP-1.7 fills it); it is passed in so the planner stays testable.
 #[derive(Clone, Debug)]
@@ -172,6 +175,16 @@ pub struct PlanConfig {
     /// (`crate::namespaces`): what the namespace fence judges by
     /// ([`catalog`]). The single group of a node that runs one by default.
     pub place: crate::namespaces::GroupPlace,
+    /// How long a step's finished mark is kept (`planner/cross.rs`): the
+    /// request-id window (`QUEEN_RAFT_REQUEST_ID_WINDOW_S`), as any command's
+    /// outcome is, so a late copy of its prepare finds it finished.
+    pub step_done_keep_s: u64,
+    /// `QUEEN_CROSS_STEP_PART_MAX_BYTES` (default 1 MiB): the most a step's
+    /// part may carry (`planner/cross.rs`). A prepared part is kept whole, its
+    /// message payloads included, in RAM on every member until its finish,
+    /// and its payloads are logged twice (prepare and finish): RAM ≤ this ×
+    /// the parts in flight.
+    pub step_part_max_bytes: usize,
 }
 
 impl Default for PlanConfig {
@@ -184,6 +197,8 @@ impl Default for PlanConfig {
             cycle_cluster_version: None,
             deleting: Default::default(),
             place: Default::default(),
+            step_done_keep_s: 60,
+            step_part_max_bytes: STEP_PART_MAX_BYTES_DEFAULT,
         }
     }
 }
@@ -2571,42 +2586,16 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         // Before anything folds: a store error here refuses the command whole.
         self.note_delete_steps(ov, &c.effects)?;
         let mut effects = c.effects.clone();
-        // The namespace fence of a configure (`catalog.rs`): the queue's
-        // home lives here, its label is what the fence settles, and a queue
-        // placed by its label gets its catalog row in the same entry.
-        let mut rows: Vec<kv::KvOp> = Vec::new();
-        let mut rows_tenant: Option<String> = None;
+        // The namespace fence of a configure (`catalog.rs`): the queue lives
+        // where the namespace its configure names lives; in a namespace group
+        // a configure that names none keeps the queue's namespace.
         for e in effects.iter_mut() {
             if let Effect::QueueUpsert { tenant, queue, cfg } = e {
                 let fence = self.check_queue_upsert(ov, tenant, queue, cfg)?;
                 if let Some(label) = fence.label {
                     cfg.namespace = Some(label);
                 }
-                if let Some(row) = fence.row {
-                    // One tenant's rows, planned once (their KV versions are
-                    // drawn in one go): a configure is one tenant's.
-                    if rows_tenant.get_or_insert_with(|| tenant.clone()) != tenant {
-                        return Err(Refusal::client(
-                            "bad_request",
-                            "one command creates queues of one tenant",
-                        ));
-                    }
-                    if !rows.iter().any(|r| r.key() == row.key()) {
-                        rows.push(row);
-                    }
-                }
             }
-        }
-        if let Some(tenant) = rows_tenant {
-            let plan = self.plan_kv_writes(ov, &tenant, &rows)?;
-            if plan.failed.is_some() {
-                return Err(Refusal::retry(
-                    "unavailable",
-                    "the namespace catalog changed under this configure; retry",
-                ));
-            }
-            self.check_effect_keys(ov, &plan.effects)?;
-            effects.extend(plan.effects);
         }
         // A delete's page names no partition a delete is sweeping already.
         self.drop_pids_already_swept(ov, &mut effects)?;

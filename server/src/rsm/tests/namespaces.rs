@@ -146,6 +146,60 @@ async fn place(r: &dyn Rsm, ns: &str, group: usize) -> (u16, Value) {
     .await
 }
 
+/// Configure `queue` into namespace `ns` (`.namespace()`): the only way a
+/// queue is in a namespace.
+async fn configure(r: &dyn Rsm, queue: &str, ns: &str) {
+    let (status, body) = api(
+        r,
+        "POST",
+        "/api/v1/configure",
+        json!({"queue": queue, "namespace": ns}),
+    )
+    .await;
+    assert!(status < 300, "configure {queue} into {ns}: {status} {body}");
+}
+
+/// Now, in µs since the epoch, plus `ms`.
+fn wall_us_plus(ms: i64) -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_micros() as i64
+        + ms * 1000
+}
+
+/// `YYYY-MM-DDTHH:MM:SS[.f]+00:00` as seconds since the epoch.
+fn utc_seconds(t: &str) -> Option<i64> {
+    let (date, time) = t.split_once('T')?;
+    let mut d = date.split('-').map(|x| x.parse::<i64>().ok());
+    let (y, m, day) = (d.next()??, d.next()??, d.next()??);
+    let mut h = time.get(..8)?.split(':').map(|x| x.parse::<i64>().ok());
+    let (hh, mm, ss) = (h.next()??, h.next()??, h.next()??);
+    // Days from the civil date (H. Hinnant's algorithm).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hh * 3600 + mm * 60 + ss)
+}
+
+/// A row of the steps' KV namespace in group `g` (the tenant's), or null.
+async fn step_row(g: &dyn Rsm, key: &str) -> Value {
+    let out = g
+        .kv(
+            ctx(),
+            KvReq {
+                ops: vec![json!({"op": "get", "ns": crate::namespaces::CROSS_KV_NS, "key": key})],
+            },
+        )
+        .await
+        .expect("read a step row");
+    out.results.first().cloned().unwrap_or(Value::Null)
+}
+
 async fn push(r: &dyn Rsm, items: Value) -> Vec<Value> {
     let out = r
         .push(
@@ -245,6 +299,10 @@ async fn a_namespace_lives_in_its_group_and_every_call_finds_it() {
 
     let (status, placed) = place(&r, "billing", 1).await;
     assert_eq!(status, 200, "{placed}");
+    // In its namespace by its configure (`.namespace()`), not by its name.
+    configure(&r, "billing.invoices", "billing").await;
+    configure(&r, "billing.other", "billing").await;
+    configure(&r, "billing.refunds", "billing").await;
     let (_, list) = api(&r, "GET", "/api/v1/namespaces", Value::Null).await;
     assert_eq!(
         list["namespaces"],
@@ -390,6 +448,10 @@ async fn kv_timers_and_transactions_commit_in_one_group() {
     let groups = open_groups(&dir).await;
     let r = router(&groups);
     assert_eq!(place(&r, "billing", 1).await.0, 200);
+    // In its namespace by its configure (`.namespace()`), not by its name.
+    configure(&r, "billing.invoices", "billing").await;
+    configure(&r, "billing.steps", "billing").await;
+    configure(&r, "billing.later", "billing").await;
 
     // KV of the namespace is written in its group.
     let put = kv(
@@ -534,6 +596,8 @@ async fn a_router_that_missed_a_placement_is_refused_and_learns() {
     // B reads the catalog before anything is placed.
     push(&b, json!([item("orders", 1, "o1")])).await;
     assert_eq!(place(&a, "billing", 2).await.0, 200);
+    // In its namespace by its configure (`.namespace()`), not by its name.
+    configure(&a, "billing.x", "billing").await;
 
     // B still sends billing to the default group, which refuses and names
     // group 2; B learns and gets there.
@@ -704,6 +768,8 @@ async fn a_binary_push_over_two_groups_is_cut_by_its_groups() {
     let groups = open_groups(&dir).await;
     let r = router(&groups);
     assert_eq!(place(&r, "billing", 1).await.0, 200);
+    // In its namespace by its configure (`.namespace()`), not by its name.
+    configure(&r, "billing.x", "billing").await;
 
     // `QPB1`, transaction ids on: billing.x gets two messages, orders one.
     let body = |flags: u8| {
@@ -780,6 +846,8 @@ async fn a_namespaces_locks_live_with_it_and_guard_its_steps() {
     let groups = open_groups(&dir).await;
     let r = router(&groups);
     assert_eq!(place(&r, "billing", 1).await.0, 200);
+    // In its namespace by its configure (`.namespace()`), not by its name.
+    configure(&r, "billing.closing", "billing").await;
 
     let raw = json!([{"op": "acquire", "name": "close-month", "ttlSeconds": 30,
                       "owner": "w-1", "namespace": "billing"}]);
@@ -857,6 +925,9 @@ async fn a_step_across_namespaces_commits_everywhere_or_nowhere() {
     let r = router(&groups);
     assert_eq!(place(&r, "billing", 1).await.0, 200);
     assert_eq!(place(&r, "shop", 2).await.0, 200);
+    // In its namespace by its configure (`.namespace()`), not by its name.
+    configure(&r, "billing.invoices", "billing").await;
+    configure(&r, "shop.orders", "shop").await;
 
     // Two groups, one step: pushes and keys of both.
     let out = txn(
@@ -960,14 +1031,15 @@ async fn a_prepared_step_holds_its_keys_until_the_resolver_lets_it_go() {
     .await
     .expect("put");
 
-    // A step prepared in group 1 whose router went away (its deadline past).
+    // A step prepared in group 1 whose router goes away (its deadline near).
     let step = "0193b1c2-0000-7000-8000-00000000abcd".to_string();
     let prepared = groups[1]
         .transaction(
             ReqCtx {
                 cross: Some(crate::rsm::facade::CrossRole::Prepare {
                     step: step.clone(),
-                    deadline_us: 1,
+                    deadline_us: wall_us_plus(300),
+                    groups: vec![1],
                 }),
                 ..ctx()
             },
@@ -1002,8 +1074,14 @@ async fn a_prepared_step_holds_its_keys_until_the_resolver_lets_it_go() {
     .await
     .expect("a key nobody holds");
 
-    // The resolver aborts it (no decision was written) and lets it go.
+    // Past its deadline, the resolver aborts it (no decision was written)
+    // and lets it go; its decision goes too, the step finished everywhere.
+    tokio::time::sleep(Duration::from_millis(400)).await;
     assert_eq!(r.resolve_cross_steps().await, 1);
+    assert!(
+        step_row(&*groups[0], &namespaces::cross_decision_key(&step)).await["value"].is_null(),
+        "the decision of a finished step goes"
+    );
     assert_eq!(
         get(&*r, "billing", "held").await["value"],
         1,
@@ -1016,6 +1094,437 @@ async fn a_prepared_step_holds_its_keys_until_the_resolver_lets_it_go() {
     .await
     .expect("the key is free again");
     assert_eq!(r.resolve_cross_steps().await, 0, "nothing left to resolve");
+
+    drop(r);
+    close(groups).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The resolver reads every prepared step of a group, a page at a time: with
+/// pages of 2, a third stuck step is resolved too and lets its key go
+/// (2026-12-17: one page only left the steps past it unresolved, keys held).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_resolver_reads_every_prepared_step_past_its_first_page() {
+    let dir = scratch("cross-pages");
+    let groups = open_groups(&dir).await;
+    let r = std::sync::Arc::new(router(&groups));
+    assert_eq!(place(&*r, "billing", 1).await.0, 200);
+    for i in 0..3 {
+        let prepared = groups[1]
+            .transaction(
+                ReqCtx {
+                    cross: Some(crate::rsm::facade::CrossRole::Prepare {
+                        step: format!("0193b1c2-0000-7000-8000-00000000000{i}"),
+                        deadline_us: wall_us_plus(300),
+                        groups: vec![1],
+                    }),
+                    ..ctx()
+                },
+                TxnReq {
+                    raw: json!({"kv": [{"op":"put","ns":"billing","key":format!("k{i}"),"value":i,"ttlSeconds":600}]})
+                        .to_string()
+                        .into_bytes(),
+                },
+            )
+            .await
+            .expect("prepare");
+        assert_eq!(parse(&prepared.body)["vote"], "yes", "{}", prepared.body);
+    }
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        r.resolve_cross_steps_paged(2).await,
+        3,
+        "all three, over two pages"
+    );
+    // The last one's key is free again: its hold went with it.
+    kv(
+        &*r,
+        json!([{"op":"put","ns":"billing","key":"k2","value":9,"ttlSeconds":600}]),
+    )
+    .await
+    .expect("the key past the first page is free");
+    assert_eq!(r.resolve_cross_steps_paged(2).await, 0, "nothing left");
+
+    drop(r);
+    close(groups).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A queue is in a namespace only by its configure (`.namespace()`): its name
+/// says nothing (2026-12-17). A first contact makes a queue in the default
+/// group; a namespace group never makes one that way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_queue_is_in_a_namespace_only_by_its_configure() {
+    let dir = scratch("by-configure");
+    let groups = open_groups(&dir).await;
+    let r = router(&groups);
+    assert_eq!(place(&r, "billing", 1).await.0, 200);
+
+    // Pushed without a configure: the default group's, whatever its name.
+    let answers = push(&r, json!([item("billing.unplaced", 1, "u1")])).await;
+    assert_eq!(answers[0]["status"], "queued", "{answers:?}");
+    let got = pop(&*groups[0], "billing.unplaced").await;
+    assert_eq!(got["messages"][0]["data"]["n"], 1, "{got}");
+    assert!(
+        pid_of(&got) < namespaces::pid_floor(1),
+        "a default-group partition: {got}"
+    );
+
+    // A namespace group refuses a first contact of a queue it does not hold.
+    let out = groups[1]
+        .push(
+            ctx(),
+            PushReq {
+                raw: json!({"items": [item("billing.nobody", 2, "n2")]})
+                    .to_string()
+                    .into_bytes(),
+            },
+        )
+        .await
+        .expect("push answer");
+    let out = parse(&out.body);
+    assert_eq!(out[0]["status"], "error", "{out}");
+    assert!(
+        out[0]["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("queue_not_configured"),
+        "{out}"
+    );
+
+    // Configured into billing: group 1's, and the default group will not
+    // make it (its row came first).
+    configure(&r, "billing.invoices", "billing").await;
+    push(&r, json!([item("billing.invoices", 3, "i3")])).await;
+    let got = pop(&*groups[1], "billing.invoices").await;
+    assert_eq!(got["messages"][0]["data"]["n"], 3, "{got}");
+    let refused = groups[0]
+        .pop_wildcard(ctx(), pop_req("billing.invoices"))
+        .await
+        .expect_err("the default group does not make a configured queue");
+    assert_eq!(wrong_group(&refused).group, 1);
+
+    drop(r);
+    close(groups).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A deleted queue's catalog row goes with it, so its name is free again in
+/// any namespace; a row left behind (its removal failed) is taken away by the
+/// next configure of the name (2026-12-17: rows were never deleted, and a
+/// name once configured into a namespace could never move).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deleted_queue_frees_its_name_for_another_namespace() {
+    let dir = scratch("unassign");
+    let groups = open_groups(&dir).await;
+    let r = router(&groups);
+    assert_eq!(place(&r, "billing", 1).await.0, 200);
+    assert_eq!(place(&r, "shop", 2).await.0, 200);
+
+    configure(&r, "jobs.a", "billing").await;
+    let (status, body) = api(&r, "DELETE", "/api/v1/resources/queues/jobs.a", Value::Null).await;
+    assert!(status < 300, "delete: {status} {body}");
+    let (_, list) = api(&r, "GET", "/api/v1/namespaces", Value::Null).await;
+    assert_eq!(
+        list["queues"],
+        json!([]),
+        "the row went with the queue: {list}"
+    );
+    configure(&r, "jobs.a", "shop").await;
+    push(&r, json!([item("jobs.a", 1, "a1")])).await;
+    let got = pop(&*groups[2], "jobs.a").await;
+    assert_eq!(got["messages"][0]["data"]["n"], 1, "{got}");
+
+    // A row left behind: the queue deleted in its group, not through a
+    // router, so its row stays.
+    configure(&r, "jobs.b", "billing").await;
+    let gone = groups[1]
+        .api(
+            ctx(),
+            ApiReq {
+                method: "DELETE".into(),
+                path: "/api/v1/resources/queues/jobs.b".into(),
+                query: None,
+                body: Vec::new(),
+            },
+        )
+        .await
+        .expect("delete in group 1");
+    assert!(gone.status < 300, "{}", gone.body);
+    let (_, list) = api(&r, "GET", "/api/v1/namespaces", Value::Null).await;
+    assert!(
+        list["queues"]
+            .as_array()
+            .is_some_and(|q| q.contains(&json!({"queue": "jobs.b", "namespace": "billing"}))),
+        "the row stays: {list}"
+    );
+    configure(&r, "jobs.b", "shop").await;
+    push(&r, json!([item("jobs.b", 2, "b2")])).await;
+    let got = pop(&*groups[2], "jobs.b").await;
+    assert_eq!(got["messages"][0]["data"]["n"], 2, "{got}");
+
+    drop(r);
+    close(groups).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A step's rows do not outlive it: its decision goes once every group
+/// finished, and its finished marks live for the request-id window, not 7
+/// days (2026-12-17: both stayed a week, in RAM on every member). A prepare
+/// that comes after its deadline votes no.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_steps_rows_go_once_it_finished_everywhere() {
+    let dir = scratch("cross-rows");
+    let groups = open_groups(&dir).await;
+    let r = router(&groups);
+    assert_eq!(place(&r, "billing", 1).await.0, 200);
+    assert_eq!(place(&r, "shop", 2).await.0, 200);
+    let out = txn(
+        &r,
+        json!({"kv": [
+            {"op":"put","ns":"billing","key":"a","value":1,"ttlSeconds":600},
+            {"op":"put","ns":"shop","key":"b","value":2,"ttlSeconds":600}
+        ]}),
+    )
+    .await;
+    assert!(out.committed, "{}", out.body);
+    let step = parse(&out.body)["transactionId"]
+        .as_str()
+        .expect("the step's id")
+        .to_string();
+    assert!(
+        step_row(&*groups[0], &namespaces::cross_decision_key(&step)).await["value"].is_null(),
+        "no decision left: {}",
+        out.body
+    );
+    for g in [1, 2] {
+        let done = step_row(&*groups[g], &namespaces::cross_done_key(&step)).await;
+        assert_eq!(done["value"]["commit"], true, "group {g}: {done}");
+        let at = |k: &str| {
+            utc_seconds(done[k].as_str().unwrap_or(""))
+                .unwrap_or_else(|| panic!("group {g}: {k}: {done}"))
+        };
+        let kept = at("expiresAt") - at("updatedAt");
+        assert!(
+            (1..=60).contains(&kept),
+            "group {g}: kept for the request-id window, not a week ({kept} s): {done}"
+        );
+    }
+
+    // A late copy of a prepare: its deadline passed, it votes no.
+    let late = groups[1]
+        .transaction(
+            ReqCtx {
+                cross: Some(crate::rsm::facade::CrossRole::Prepare {
+                    step: "0193b1c2-0000-7000-8000-0000000000ff".into(),
+                    deadline_us: 1,
+                    groups: vec![1, 2],
+                }),
+                ..ctx()
+            },
+            TxnReq {
+                raw: json!({"kv": [{"op":"put","ns":"billing","key":"late","value":1,"ttlSeconds":600}]})
+                    .to_string()
+                    .into_bytes(),
+            },
+        )
+        .await
+        .expect("prepare answer");
+    assert_eq!(parse(&late.body)["vote"], "no", "{}", late.body);
+
+    drop(r);
+    close(groups).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A step reads (2026-12-17: refused before): a part's read is answered at
+/// its finish, and the keys it reads are held from its prepare, so no other
+/// write reaches them meanwhile. A read by prefix, and a read of a key the
+/// part also writes, are refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_step_reads_keys_held_since_its_prepare() {
+    let dir = scratch("cross-reads");
+    let groups = open_groups(&dir).await;
+    let r = router(&groups);
+    assert_eq!(place(&r, "billing", 1).await.0, 200);
+    assert_eq!(place(&r, "shop", 2).await.0, 200);
+    kv(
+        &r,
+        json!([{"op":"put","ns":"billing","key":"rate","value":7,"ttlSeconds":600}]),
+    )
+    .await
+    .expect("seed");
+
+    // Read in billing, write in shop: one step, the read in its answer.
+    let out = txn(
+        &r,
+        json!({"kv": [
+            {"op":"get","ns":"billing","key":"rate"},
+            {"op":"put","ns":"shop","key":"price","value":70,"ttlSeconds":600}
+        ]}),
+    )
+    .await;
+    assert!(out.committed, "{}", out.body);
+    let results = parse(&out.body)["results"].clone();
+    assert_eq!(results[0]["value"], 7, "the read, in its place: {results}");
+    assert_eq!(get(&r, "shop", "price").await["value"], 70);
+
+    // A part prepared, its read key held: a write of it waits.
+    let step = "0193b1c2-0000-7000-8000-0000000000aa".to_string();
+    let prepared = groups[1]
+        .transaction(
+            ReqCtx {
+                cross: Some(crate::rsm::facade::CrossRole::Prepare {
+                    step: step.clone(),
+                    deadline_us: wall_us_plus(300),
+                    groups: vec![1, 2],
+                }),
+                ..ctx()
+            },
+            TxnReq {
+                raw: json!({"kv": [{"op":"get","ns":"billing","key":"rate"}]})
+                    .to_string()
+                    .into_bytes(),
+            },
+        )
+        .await
+        .expect("prepare");
+    assert_eq!(parse(&prepared.body)["vote"], "yes", "{}", prepared.body);
+    let short = ReqCtx::new(TENANT, Deadline::after(Duration::from_millis(600)));
+    let blocked = r
+        .kv(
+            short,
+            KvReq {
+                ops: vec![
+                    json!({"op":"put","ns":"billing","key":"rate","value":8,"ttlSeconds":600}),
+                ],
+            },
+        )
+        .await;
+    assert!(blocked.is_err(), "a key a step read is held: {blocked:?}");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(r.resolve_cross_steps().await, 1);
+
+    // Refused: a read of a key the part also writes (a read by prefix no
+    // transaction takes at all).
+    for kvs in [json!([{"op":"get","ns":"billing","key":"rate"},
+               {"op":"put","ns":"billing","key":"rate","value":9,"ttlSeconds":600},
+               {"op":"put","ns":"shop","key":"x","value":1,"ttlSeconds":600}])]
+    {
+        let refused = r
+            .transaction(
+                ctx(),
+                TxnReq {
+                    raw: json!({ "kv": kvs }).to_string().into_bytes(),
+                },
+            )
+            .await;
+        let body = match &refused {
+            Ok(o) => o.body.clone(),
+            Err(e) => e.to_string(),
+        };
+        assert!(body.contains("a KV read of a key it also writes"), "{body}");
+        assert!(!refused.as_ref().is_ok_and(|o| o.committed), "{body}");
+    }
+
+    drop(r);
+    close(groups).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A step's part carries at most `QUEEN_CROSS_STEP_PART_MAX_BYTES` (1 MiB by
+/// default): a prepared part is kept whole, payloads included, in RAM on every
+/// member until its finish. A bigger one votes no, and the step is aborted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_steps_part_above_the_size_cap_is_refused() {
+    let dir = scratch("cross-cap");
+    let groups = open_groups(&dir).await;
+    let r = router(&groups);
+    assert_eq!(place(&r, "billing", 1).await.0, 200);
+    configure(&r, "billing.big", "billing").await;
+    let blob = "x".repeat(200 * 1024);
+    let items: Vec<Value> = (0..6)
+        .map(|i| json!({"queue": "billing.big", "partition": "p0", "payload": {"b": blob, "i": i}}))
+        .collect();
+    let out = txn(
+        &r,
+        json!({
+            "operations": [{"type": "push", "items": items}],
+            "kv": [{"op":"put","ns":"shop","key":"k","value":1,"ttlSeconds":600}]
+        }),
+    )
+    .await;
+    assert!(!out.committed, "{}", out.body);
+    assert!(out.body.contains("cross_step_too_large"), "{}", out.body);
+    let left = pop(&*groups[1], "billing.big").await;
+    assert!(left.is_null(), "nothing of it was pushed: {left}");
+
+    drop(r);
+    close(groups).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The step metrics: steps by the pair of namespaces they joined, and the
+/// prepared steps waiting (a step prepared and left: the resolver's pass sees
+/// it waiting, with its age).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_step_metrics_name_pairs_and_waiting_steps() {
+    let dir = scratch("cross-metrics");
+    let groups = open_groups(&dir).await;
+    let r = router(&groups);
+    assert_eq!(place(&r, "billing", 1).await.0, 200);
+    assert_eq!(place(&r, "shop", 2).await.0, 200);
+    let out = txn(
+        &r,
+        json!({"kv": [
+            {"op":"put","ns":"billing","key":"a","value":1,"ttlSeconds":600},
+            {"op":"put","ns":"shop","key":"b","value":2,"ttlSeconds":600}
+        ]}),
+    )
+    .await;
+    assert!(out.committed, "{}", out.body);
+    let text = r.prometheus();
+    assert!(
+        text.contains("queen_cross_step_pairs_total{namespaces=\"billing,shop\"} 1"),
+        "{text}"
+    );
+
+    // A prepared part left 6 s (QUEEN_CROSS_STEP_WAIT_S is 5): waiting.
+    let prepared = groups[1]
+        .transaction(
+            ReqCtx {
+                cross: Some(crate::rsm::facade::CrossRole::Prepare {
+                    step: "0193b1c2-0000-7000-8000-0000000000bb".into(),
+                    deadline_us: wall_us_plus(60_000),
+                    groups: vec![1, 2],
+                }),
+                ..ctx()
+            },
+            TxnReq {
+                raw: json!({"kv": [{"op":"put","ns":"billing","key":"w","value":1,"ttlSeconds":600}]})
+                    .to_string()
+                    .into_bytes(),
+            },
+        )
+        .await
+        .expect("prepare");
+    assert_eq!(parse(&prepared.body)["vote"], "yes", "{}", prepared.body);
+    r.resolve_cross_steps().await;
+    assert!(
+        r.prometheus().contains("queen_cross_steps_waiting 0\n"),
+        "not yet"
+    );
+    tokio::time::sleep(Duration::from_millis(5_600)).await;
+    assert_eq!(r.resolve_cross_steps().await, 0, "its deadline is ahead");
+    let text = r.prometheus();
+    assert!(text.contains("queen_cross_steps_waiting 1\n"), "{text}");
+    assert!(
+        text.lines()
+            .find_map(|l| l.strip_prefix("queen_cross_step_oldest_seconds "))
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .is_some_and(|s| (5..60).contains(&s)),
+        "{text}"
+    );
 
     drop(r);
     close(groups).await;

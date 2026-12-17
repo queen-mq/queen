@@ -666,20 +666,22 @@ impl Engine {
             Some(g) => g,
             None => {
                 // The namespace fence (`planner/catalog.rs`): a queue that
-                // does not exist here, whose home lives in another group, is
-                // that group's to serve — said, not answered empty for ever.
-                if let Err(refused) = crate::rsm::planner::catalog::absent_queue_here_committed(
+                // does not exist here, which the catalog gives to another
+                // group, is that group's to serve — said, not answered empty
+                // for ever; a namespace group never makes one.
+                let may_make = match crate::rsm::planner::catalog::absent_queue_here_committed(
                     r,
                     &self.place(),
                     &c.tenant,
                     queue,
                 )? {
-                    return Ok(PopStep::Refuse(refused));
-                }
+                    Ok(may) => may,
+                    Err(refused) => return Ok(PopStep::Refuse(refused)),
+                };
                 // A wildcard pop MAY create a missing queue (004 ≈1046) so the
                 // group can register against it; without a create config it
                 // answers empty.
-                let Some(create) = &c.create_cfg else {
+                let Some(create) = c.create_cfg.as_ref().filter(|_| may_make) else {
                     return Ok(PopStep::Walked(Walk::default(), None, None));
                 };
                 let mut q = create.clone();

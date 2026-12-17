@@ -3315,12 +3315,17 @@ impl RaftFacade {
                     .map_err(|e| RsmError::Internal(format!("a step's part: {e}")))?;
                 use crate::rsm::planner::catalog::{CatalogCommand, CatalogOp};
                 let (op, prepare, commit) = match role {
-                    super::CrossRole::Prepare { step, deadline_us } => (
+                    super::CrossRole::Prepare {
+                        step,
+                        deadline_us,
+                        groups,
+                    } => (
                         CatalogOp::CrossPrepare {
                             step,
                             body: String::from_utf8_lossy(&req.raw).into_owned(),
                             cmd: bytes,
                             deadline_us,
+                            groups,
                         },
                         true,
                         false,

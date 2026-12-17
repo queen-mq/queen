@@ -282,7 +282,14 @@ pub struct ReqCtx {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum CrossRole {
     /// Judge the part and hold its keys: answered `{"vote": "yes"|"no"}`.
-    Prepare { step: String, deadline_us: i64 },
+    /// `groups`: every group of the step, kept with the part, so whoever
+    /// finishes it (the router, or the resolver when the router is gone) can
+    /// tell when the whole step is done.
+    Prepare {
+        step: String,
+        deadline_us: i64,
+        groups: Vec<u32>,
+    },
     /// Apply the part (`commit`) or let it go: answered as a transaction.
     Finish { step: String, commit: bool },
 }

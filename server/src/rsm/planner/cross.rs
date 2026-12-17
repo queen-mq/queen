@@ -50,19 +50,53 @@ pub const UNSUPPORTED: &str = "cross_step_unsupported";
 /// deadline, so a prepare or a finish sent again still finds them.
 const KEEP_SECONDS: i64 = 7 * 24 * 3600;
 
-/// The KV keys a part writes or checks: what it holds.
-fn held_keys(ops: &[KvOp]) -> Vec<(String, String)> {
+/// The KV keys a part writes or checks: what its finish changes.
+fn written_keys(ops: &[KvOp]) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     for op in ops {
-        let held = matches!(
+        let written = matches!(
             op,
             KvOp::Put { .. } | KvOp::Delete { .. } | KvOp::Incr { .. } | KvOp::Check { .. }
         );
-        if let (true, Some(k)) = (held, op.key()) {
+        if let (true, Some(k)) = (written, op.key()) {
             let pair = (op.ns().to_string(), k.to_string());
             if !out.contains(&pair) {
                 out.push(pair);
             }
+        }
+    }
+    out
+}
+
+/// The KV keys a part reads (`get`, `getMany`).
+fn read_keys(ops: &[KvOp]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut add = |ns: &str, k: &str| {
+        let pair = (ns.to_string(), k.to_string());
+        if !out.contains(&pair) {
+            out.push(pair);
+        }
+    };
+    for op in ops {
+        match op {
+            KvOp::Get { ns, key } => add(ns, key),
+            KvOp::GetMany { ns, keys } => keys.iter().for_each(|k| add(ns, k)),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The KV keys a part holds from its prepare to its finish: those it writes
+/// or checks, and those it reads. A read is answered at the finish (the part
+/// planned as a transaction, apply renders its reads there), and no write of
+/// another command reaches a held key meanwhile: so it reads what it would
+/// have read at the prepare, in every group of the step at once.
+fn held_keys(ops: &[KvOp]) -> Vec<(String, String)> {
+    let mut out = written_keys(ops);
+    for pair in read_keys(ops) {
+        if !out.contains(&pair) {
+            out.push(pair);
         }
     }
     out
@@ -82,8 +116,16 @@ fn unsupported(cmd: &TxnCommand) -> Option<&'static str> {
     if !cmd.extra_effects.is_empty() {
         return Some("required leases");
     }
-    if cmd.kv.iter().any(KvOp::is_read) {
-        return Some("KV reads");
+    // A prefix names no keys to hold: a key added under it meanwhile would
+    // be missed.
+    if cmd.kv.iter().any(|op| matches!(op, KvOp::GetPrefix { .. })) {
+        return Some("a KV read by prefix");
+    }
+    // Its read is answered at the finish, after its own write of the key: the
+    // value read would not be the one the step saw when it was prepared.
+    let written = written_keys(&cmd.kv);
+    if read_keys(&cmd.kv).iter().any(|k| written.contains(k)) {
+        return Some("a KV read of a key it also writes in the same group");
     }
     None
 }
@@ -212,6 +254,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
     /// PREPARE: this group's part of step `step` of `tenant`. `Empty` when it
     /// was prepared (or finished) already; logged when prepared now; the
     /// [`VOTE_NO`] refusal when it would not commit or a key it needs is held.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn plan_cross_prepare(
         &self,
         ov: &mut Overlay,
@@ -220,6 +263,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         body: &str,
         cmd: &[u8],
         deadline_us: i64,
+        groups: &[u32],
     ) -> Planned {
         let cmd: TxnCommand = postcard::from_bytes(cmd)
             .map_err(|e| Refusal::client("bad_request", format!("a step's part: {e}")))?;
@@ -227,6 +271,18 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
             return Err(Refusal::client(
                 "bad_request",
                 "a step's part is of another tenant",
+            ));
+        }
+        if body.len() > self.cfg.step_part_max_bytes {
+            return Err(Refusal::client(
+                VOTE_NO,
+                format!(
+                    "cross_step_too_large: this part carries {} bytes, more than {} \
+                     (QUEEN_CROSS_STEP_PART_MAX_BYTES): a prepared part is kept whole in RAM \
+                     until its finish; split the transaction, or keep it in one namespace",
+                    body.len(),
+                    self.cfg.step_part_max_bytes
+                ),
             ));
         }
         if let Some(what) = unsupported(&cmd) {
@@ -243,6 +299,15 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                 .is_some()
         {
             return Ok(Plan::Empty(Outcome::Empty));
+        }
+        // A prepare that comes after its deadline (a late copy of it): the
+        // router has given the step up, and a part prepared now would only
+        // hold its keys until the resolver lets it go.
+        if deadline_us <= self.now_us {
+            return Err(Refusal::client(
+                VOTE_NO,
+                "the step's deadline passed before this part was prepared",
+            ));
         }
         let keys = held_keys(&cmd.kv);
         for (ns, key) in &keys {
@@ -282,7 +347,12 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         let mut ops = vec![put(
             CROSS_KV_NS,
             namespaces::cross_prep_key(step),
-            serde_json::json!({"body": body, "deadlineUs": deadline_us}),
+            serde_json::json!({
+                "body": body,
+                "deadlineUs": deadline_us,
+                "groups": groups,
+                "preparedUs": self.now_us,
+            }),
             KvExpiry::Forever,
         )];
         for (ns, key) in &keys {
@@ -300,7 +370,11 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
             &[put(
                 CROSS_KV_NS,
                 namespaces::cross_prep_key(step),
-                serde_json::json!({"tenant": tenant, "deadlineUs": deadline_us}),
+                serde_json::json!({
+                    "tenant": tenant,
+                    "deadlineUs": deadline_us,
+                    "preparedUs": self.now_us,
+                }),
                 KvExpiry::Forever,
             )],
         )?);
@@ -338,6 +412,25 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                 KvExpiry::TtlSeconds(KEEP_SECONDS),
             )],
         )?;
+        Ok(Plan::logged(effects, Outcome::Empty))
+    }
+
+    /// FORGET: step `step` finished in every group, so its decision (in this,
+    /// the tenant's default group) goes. A decision is kept only while a part
+    /// may still be prepared somewhere; the 7-day expiry is a backstop for a
+    /// step whose group never came back.
+    pub(crate) fn plan_cross_forget(&self, ov: &mut Overlay, tenant: &str, step: &str) -> Planned {
+        if self.place().default_group(tenant) != self.place().group {
+            return Err(Refusal::client(
+                "bad_request",
+                "a step's decision is in its tenant's default group",
+            ));
+        }
+        let key = namespaces::cross_decision_key(step);
+        if self.cross_row(ov, tenant, &key)?.is_none() {
+            return Ok(Plan::Empty(Outcome::Empty));
+        }
+        let effects = self.cross_rows(ov, tenant, &[delete(CROSS_KV_NS, key)])?;
         Ok(Plan::logged(effects, Outcome::Empty))
     }
 
@@ -419,11 +512,14 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         // Its rows go; its finished mark says how it ended.
         let mut ops = vec![
             delete(CROSS_KV_NS, namespaces::cross_prep_key(step)),
+            // Kept for the request-id window only: long enough for a late
+            // copy of the prepare to find the step finished, short enough
+            // that steps never pile up in RAM (2026-12-17: 7 days).
             put(
                 CROSS_KV_NS,
                 namespaces::cross_done_key(step),
                 serde_json::json!({ "commit": commit }),
-                KvExpiry::TtlSeconds(KEEP_SECONDS),
+                KvExpiry::TtlSeconds(self.cfg.step_done_keep_s.max(1) as i64),
             ),
         ];
         for (ns, key) in &held {

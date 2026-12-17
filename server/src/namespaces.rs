@@ -12,15 +12,16 @@
 //! group as it always did (`QUEEN_TENANT_GROUPS`, else the hash of the tenant,
 //! `rsm::facade::groups::group_of`).
 //!
-//! - A queue is in its HOME namespace: the one its catalog row names
-//!   ([`queue_key`]), else the one its name names ([`implicit_namespace`]:
-//!   `billing.invoices` is in `billing`), which is the namespace the broker
-//!   has always stamped on a queue it creates on first contact. So a router
-//!   places almost every queue by its name alone; a row exists only for a
-//!   queue configured into a namespace that lives in another group than its
-//!   name's. A queue's `namespace` setting stays its label (discovery pops,
-//!   the console); a queue created in a namespace group is labelled with its
-//!   home when its configure names none.
+//! - A queue is in a namespace only when its configure names one
+//!   (`.namespace()`): that configure makes it in the namespace's group. Every
+//!   other queue, every queue a first contact makes (a push, a timer, a pop),
+//!   is in the default namespace, in the default group. A queue's name says
+//!   nothing about its namespace (the label a first contact stamps from the
+//!   name, `billing.invoices` → `billing`, stays a label: discovery pops, the
+//!   console). A queue configured into a namespace of another group than the
+//!   default has a catalog row there ([`queue_key`]), written BEFORE the queue
+//!   is made and removed when it is deleted: the default group refuses to make
+//!   it, and every router finds it.
 //! - A KV op is in the namespace its `ns` names, the same string, except the
 //!   broker's own KV namespaces ([`namespace_of_kv_ns`]).
 //! - A lock or a semaphore is in the namespace its call names; its rows live
@@ -116,13 +117,6 @@ pub const WRONG_GROUP: &str = "wrong_group";
 /// The refusal of an atomic call (a KV call, a timer call, a transaction) whose
 /// objects live in more than one group. Phase 3 of the plan lifts it.
 pub const CROSS_NAMESPACE: &str = "cross_namespace";
-
-/// The namespace queue `queue`'s name puts it in: its name up to the first
-/// `.`, the namespace a queue created on first contact has always been given
-/// (`rsm::planner::timers::implicit_queue_config_for`).
-pub fn implicit_namespace(queue: &str) -> &str {
-    queue.split('.').next().unwrap_or_default()
-}
 
 /// Whether `name` may name a declared namespace: a KV namespace's characters
 /// (`^[a-z0-9][a-z0-9._-]*$`), at most [`MAX_NAME_LEN`] bytes, and none of the
@@ -512,23 +506,6 @@ mod tests {
         ] {
             assert!(!valid_name(bad), "{bad}");
         }
-    }
-
-    #[test]
-    fn a_queue_name_names_its_namespace_as_first_contact_always_did() {
-        for q in [
-            "billing.invoices",
-            "billing",
-            "billing.a.b",
-            ".x",
-            "",
-            "Orders.x",
-        ] {
-            let cfg = crate::rsm::planner::timers::implicit_queue_config_for(q);
-            assert_eq!(cfg.namespace.as_deref(), Some(implicit_namespace(q)), "{q}");
-        }
-        assert_eq!(implicit_namespace("billing.invoices"), "billing");
-        assert_eq!(implicit_namespace("orders"), "orders");
     }
 
     #[test]
