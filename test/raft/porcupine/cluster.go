@@ -27,6 +27,8 @@ type ClusterConfig struct {
 	WorkDir    string
 	KeepDir    bool
 	CacheBytes int64
+	DedupIndex string // "txns" or "segment"
+	BinaryTxn  bool   // enable BinaryPush + PushCompression (QTB1) on chaos clients
 	NetFaults  bool
 	Seed       int64
 }
@@ -216,6 +218,8 @@ func (c *Cluster) newClient(routing string, retryAttempts int) (*queen.Queen, er
 		RetryDelayMillis:       120,
 		HealthRetryAfterMillis: 800,
 		MaxIdleConnsPerHost:    32,
+		BinaryPush:             c.cfg.BinaryTxn,
+		PushCompression:        c.cfg.BinaryTxn,
 	}
 	if routing == "namespace" {
 		cfg.LoadBalancingStrategy = "namespace"
@@ -224,6 +228,8 @@ func (c *Cluster) newClient(routing string, retryAttempts int) (*queen.Queen, er
 			MinRefreshGapMillis: 200,
 			SuspectMillis:       800,
 			Members:             true,
+			Followers:           true,
+			Sticky:              true,
 		}
 	}
 	return queen.New(cfg)
@@ -241,6 +247,10 @@ func (c *Cluster) startNode(n *nodeProc) error {
 	}
 	_, _ = fmt.Fprintf(f, "\n=== start node %d at %s ===\n", n.id, time.Now().Format(time.RFC3339Nano))
 
+	dedupIndex := c.cfg.DedupIndex
+	if dedupIndex == "" {
+		dedupIndex = "txns"
+	}
 	cmd := exec.Command(c.cfg.QueenBin)
 	cmd.Stdout = f
 	cmd.Stderr = f
@@ -258,6 +268,7 @@ func (c *Cluster) startNode(n *nodeProc) error {
 		"QUEEN_RAFT_GROUP_PORTS=0",
 		"QUEEN_STORE_CACHE=1",
 		fmt.Sprintf("QUEEN_STORE_CACHE_BYTES=%d", c.cfg.CacheBytes),
+		fmt.Sprintf("QUEEN_RAFT_DEDUP_INDEX=%s", dedupIndex),
 		"QUEEN_RAFT_MAP_BYTES=268435456",
 		// Keep host-volume fullness out of local chaos tests (matches server/src/embedded/route_tests.rs).
 		"QUEEN_RAFT_DISK_HIGH_PCT=100",

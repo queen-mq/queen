@@ -739,6 +739,24 @@ func kvPrecondition(body []byte) *KVPreconditionError {
 	return e
 }
 
+// kvOpsNonIdempotent reports whether a batch carries any write whose blind
+// resend after a commit-then-disconnect would either double-apply (incr) or
+// turn a committed write into a false `applied:false` (putIfAbsent, CAS put,
+// delete).
+func kvOpsNonIdempotent(ops []KVOp) bool {
+	for _, op := range ops {
+		switch op.Op {
+		case "putIfAbsent", "incr", "delete":
+			return true
+		case "put":
+			if op.Expect != nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // batch sends ops to POST /api/v1/kv, the complete surface.
 func (kv *KV) batch(ctx context.Context, ops []KVOp) ([]KVResult, error) {
 	if err := validateKVOps(ops); err != nil {
@@ -747,8 +765,11 @@ func (kv *KV) batch(ctx context.Context, ops []KVOp) ([]KVResult, error) {
 	if len(ops) == 0 {
 		return nil, errors.New("queen: a KV batch needs at least one operation")
 	}
-	body, err := kv.httpClient.PostRaw(ctx, "/api/v1/kv", kvBatchRequest{Operations: ops},
-		WithRoute(RouteHint{KVNamespace: ops[0].Ns}))
+	reqOpts := []RequestOption{WithRoute(RouteHint{KVNamespace: ops[0].Ns})}
+	if kvOpsNonIdempotent(ops) {
+		reqOpts = append(reqOpts, WithoutFailoverRetry())
+	}
+	body, err := kv.httpClient.PostRaw(ctx, "/api/v1/kv", kvBatchRequest{Operations: ops}, reqOpts...)
 	if err != nil {
 		return nil, surfaceError(err)
 	}
@@ -855,13 +876,17 @@ func (kv *KV) Put(ctx context.Context, ns, key string, value interface{}, exp Ex
 	}
 	// The path route names ns and key in the URL and refuses a body that
 	// shadows them, so only the payload half travels.
+	reqOpts := []RequestOption{WithRoute(RouteHint{KVNamespace: ns})}
+	if op.Expect != nil {
+		reqOpts = append(reqOpts, WithoutFailoverRetry())
+	}
 	body, err := kv.httpClient.PutRaw(ctx, kvPath(ns, key), kvPathWrite{
 		Value:      op.Value,
 		TTLSeconds: op.TTLSeconds,
 		Forever:    op.Forever,
 		Expect:     op.Expect,
 		Required:   op.Required,
-	}, WithRoute(RouteHint{KVNamespace: ns}))
+	}, reqOpts...)
 	if err != nil {
 		return KVWrite{}, surfaceError(err)
 	}
@@ -897,7 +922,8 @@ func (kv *KV) Delete(ctx context.Context, ns, key string, opts ...KVWriteOptions
 	if op.Expect != nil || op.Required {
 		payload = kvPathWrite{Expect: op.Expect, Required: op.Required}
 	}
-	body, err := kv.httpClient.DeleteRaw(ctx, kvPath(ns, key), payload, WithRoute(RouteHint{KVNamespace: ns}))
+	body, err := kv.httpClient.DeleteRaw(ctx, kvPath(ns, key), payload,
+		WithRoute(RouteHint{KVNamespace: ns}), WithoutFailoverRetry())
 	if err != nil {
 		return KVWrite{}, surfaceError(err)
 	}

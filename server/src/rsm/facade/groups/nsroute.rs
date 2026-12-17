@@ -77,6 +77,11 @@ const PUSH_BINARY_SHORT: u8 = 2;
 const PUSH_BINARY_TXN: u8 = 4;
 const PUSH_BINARY_FRAMES: u8 = 8;
 
+/// Binary transaction body (`rsm::facade::real::TXN_BINARY_MAGIC`):
+/// `"QTB1" | u8 flags | u32 LE head_len | head | u32 LE groups | groups`.
+const TXN_BINARY_MAGIC: &[u8] = b"QTB1";
+const TXN_BINARY_SHORT: u8 = 2;
+
 /// The text a refusal of the namespace fence carries (`WrongGroup::message`):
 /// what a push answer's refused item is searched for.
 const WRONG_MARK: &str = "wrong_group: not in this raft group; ";
@@ -593,17 +598,19 @@ impl GroupRouter {
         .await
     }
 
-    /// The one group a transaction lives in: every push's queue, every ack's
-    /// partition (or lease), every KV op's namespace and every timer's queue
-    /// in the same group, or the refusal. `None`: a body this reads no
+    /// The one group a transaction lives in: every push's queue (JSON or
+    /// binary `QTB1` group), every ack's partition (or lease), every KV op's
+    /// namespace, every timer's queue, and every position's queue/partition in
+    /// the same group, or [`CROSS_NAMESPACE`]. `None`: a body this reads no
     /// objects from (the default group answers it, and refuses what is wrong
     /// with it).
     fn txn_group(
         &self,
         cat: &Catalog,
         tenant: &str,
-        body: &Value,
+        txn: &ParsedTxn<'_>,
     ) -> Result<Option<usize>, RsmError> {
+        let body = &txn.head;
         let mut seen: Vec<usize> = Vec::new();
         let list = |k: &str| {
             body.get(k)
@@ -628,6 +635,9 @@ impl GroupRouter {
                 }
                 _ => seen.extend(self.element_group(cat, tenant, &op)),
             }
+        }
+        for u in &txn.bin_groups {
+            seen.push(self.group_of_queue(cat, tenant, &u.queue));
         }
         for lease in list("requiredLeases") {
             if let Some(l) = lease.as_str() {
@@ -676,19 +686,16 @@ impl GroupRouter {
         ctx: ReqCtx,
         req: TxnReq,
     ) -> Result<TxnOut, RsmError> {
-        // A binary transaction body (`QTB1`) names its objects in a layout of
-        // its own: it is the tenant's default group's to answer until the
-        // router reads that layout too. Its objects are fenced there.
-        let body: Option<Value> = serde_json::from_slice(&req.raw).ok();
+        let parsed = parse_txn_body(&req.raw);
         let tenant = ctx.tenant.clone();
         let mut cat = self.catalog(&ctx).await;
         for _ in 0..REROUTES {
-            let g = match &body {
-                Some(b) => match self.txn_group(&cat, &tenant, b) {
+            let g = match &parsed {
+                Some(txn) => match self.txn_group(&cat, &tenant, txn) {
                     Ok(g) => g.unwrap_or_else(|| self.default_group(&tenant)),
                     // Objects of several groups: a step across namespaces.
                     Err(RsmError::Rejected { code, .. }) if code == CROSS_NAMESPACE => {
-                        return self.cross_step(ctx, b).await;
+                        return self.cross_step(ctx, txn).await;
                     }
                     Err(e) => return Err(e),
                 },
@@ -2687,7 +2694,55 @@ impl StepCounters {
 
 /// The namespaces a step's body names: its queues' (a queue's row, else the
 /// default namespace) and its KV namespaces'.
-fn step_namespaces(cat: &Catalog, body: &Value) -> std::collections::BTreeSet<String> {
+/// A parsed transaction body: plain JSON (`bin_flags == None`) or a binary
+/// `QTB1` envelope (`head` JSON + zero-copy framed push `bin_groups`).
+struct ParsedTxn<'a> {
+    head: Value,
+    bin_flags: Option<u8>,
+    bin_groups: Vec<Unit<'a>>,
+}
+
+impl ParsedTxn<'_> {
+    fn is_short(&self) -> bool {
+        self.bin_flags.is_some_and(|f| f & TXN_BINARY_SHORT != 0)
+    }
+}
+
+/// Parse a JSON or `QTB1` transaction body without decompressing any binary
+/// push frames. Returns `None` for malformed bodies so the default group
+/// answers with the exact `400 bad_request`.
+fn parse_txn_body(raw: &[u8]) -> Option<ParsedTxn<'_>> {
+    if let Some(b) = raw.strip_prefix(TXN_BINARY_MAGIC) {
+        let flags = *b.first()?;
+        if flags & !TXN_BINARY_SHORT != 0 {
+            return None;
+        }
+        let head_len = u32::from_le_bytes(b.get(1..5)?.try_into().ok()?) as usize;
+        let head_end = 5usize.checked_add(head_len)?;
+        let head_slice = b.get(5..head_end)?;
+        let head_json = if head_slice.is_empty() {
+            b"{}"
+        } else {
+            head_slice
+        };
+        let head: Value = serde_json::from_slice(head_json).ok()?;
+        let bin_groups = binary_units(b.get(head_end..)?, PUSH_BINARY_FRAMES)?;
+        return Some(ParsedTxn {
+            head,
+            bin_flags: Some(flags),
+            bin_groups,
+        });
+    }
+    let head: Value = serde_json::from_slice(raw).ok()?;
+    Some(ParsedTxn {
+        head,
+        bin_flags: None,
+        bin_groups: Vec::new(),
+    })
+}
+
+fn step_namespaces(cat: &Catalog, txn: &ParsedTxn<'_>) -> std::collections::BTreeSet<String> {
+    let body = &txn.head;
     let mut out = std::collections::BTreeSet::new();
     let list = |k: &str| {
         body.get(k)
@@ -2711,6 +2766,9 @@ fn step_namespaces(cat: &Catalog, body: &Value) -> std::collections::BTreeSet<St
             queue(it.get("queue").and_then(Value::as_str));
         }
     }
+    for u in &txn.bin_groups {
+        queue(Some(u.queue.as_ref()));
+    }
     for op in list("timers").into_iter().chain(list("positions")) {
         queue(op.get("queue").and_then(Value::as_str));
     }
@@ -2723,18 +2781,26 @@ fn step_namespaces(cat: &Catalog, body: &Value) -> std::collections::BTreeSet<St
     out
 }
 
-/// One group's part of a step: its body's arrays, and the place in the whole
-/// transaction's answer of each of its results.
+/// One group's part of a step: its body's arrays, optional binary `QTB1` push
+/// groups, and the place in the whole transaction's answer of each result.
 #[derive(Default)]
 struct Part {
     operations: Vec<Value>,
+    /// Binary `QTB1` flags (`Some(flags)` when the original transaction was `QTB1`).
+    bin_flags: Option<u8>,
+    /// Raw framed push groups (`queue | partition | count | zlen | zstd_blob`) for this group.
+    bin_groups: Vec<Vec<u8>>,
     kv: Vec<Value>,
     timers: Vec<Value>,
     positions: Vec<Value>,
     /// The step's lease hints, for a part with acks ([`GroupRouter::step_parts`]).
     required_leases: Vec<Value>,
-    /// The whole answer's index of the part's result `k`.
-    places: Vec<usize>,
+    /// The whole answer's `(flat_index, rider_op_index)` of the part's result `k`
+    /// (`short == false`). `rider_op_index` is `Some(i)` for kv/timer/position riders.
+    places: Vec<(usize, Option<usize>)>,
+    /// The whole answer's `(flat_index, op_index)` of each rider result in the
+    /// part's `short == true` answer (where push and ack slots are omitted).
+    rider_places: Vec<(usize, usize)>,
 }
 
 impl Part {
@@ -2758,7 +2824,21 @@ impl Part {
                 Value::Array(self.required_leases.clone()),
             );
         }
-        Value::Object(b).to_string().into_bytes()
+        let head = Value::Object(b).to_string().into_bytes();
+        let Some(flags) = self.bin_flags else {
+            return head;
+        };
+        let extra: usize = self.bin_groups.iter().map(Vec::len).sum();
+        let mut out = Vec::with_capacity(TXN_BINARY_MAGIC.len() + 1 + 4 + head.len() + 4 + extra);
+        out.extend_from_slice(TXN_BINARY_MAGIC);
+        out.push(flags);
+        out.extend_from_slice(&(head.len() as u32).to_le_bytes());
+        out.extend_from_slice(&head);
+        out.extend_from_slice(&(self.bin_groups.len() as u32).to_le_bytes());
+        for g in &self.bin_groups {
+            out.extend_from_slice(g);
+        }
+        out
     }
 }
 
@@ -2793,16 +2873,18 @@ fn wall_us() -> i64 {
 }
 
 impl GroupRouter {
-    /// `body`, a transaction over several groups, cut into one part per
-    /// group: pushes by their queue's group, KV ops by their namespace's,
-    /// timers by their queue's. In the whole answer a push item has its own
-    /// index, in order, then the KV ops, then the timers.
+    /// `txn`, a transaction (JSON or `QTB1`) over several groups, cut into one
+    /// part per group: pushes by their queue's group, acks by their partition's,
+    /// KV ops by their namespace's, timers and positions by their queue's.
+    /// Flat ordinals follow `real.rs`: head operations, then binary push groups'
+    /// messages, then KV ops, then timers, then positions.
     fn step_parts(
         &self,
         cat: &Catalog,
         tenant: &str,
-        body: &Value,
+        txn: &ParsedTxn<'_>,
     ) -> Result<Vec<(usize, Part)>, RsmError> {
+        let body = &txn.head;
         let mut parts: Vec<(usize, Part)> = Vec::new();
         fn part_of(parts: &mut Vec<(usize, Part)>, g: usize) -> usize {
             match parts.iter().position(|(h, _)| *h == g) {
@@ -2820,7 +2902,8 @@ impl GroupRouter {
                 .cloned()
                 .unwrap_or_default()
         };
-        let mut placed: Vec<(usize, &'static str, Value, usize)> = Vec::new();
+        let mut placed: Vec<(usize, &'static str, Value, usize, Option<usize>)> = Vec::new();
+        let mut bin_placed: Vec<(usize, &[u8], usize, usize)> = Vec::new();
         // The leases a lease-less ack may be the worker of: the body's
         // `requiredLeases` and every ack's own lease. Every part with an ack
         // gets them all, so each group finds the one hint a single-group
@@ -2850,14 +2933,14 @@ impl GroupRouter {
                             let g = self.group_of_queue(cat, tenant, q);
                             let mut one = op.clone();
                             one["items"] = Value::Array(vec![item.clone()]);
-                            placed.push((g, "operations", one, flat));
+                            placed.push((g, "operations", one, flat, None));
                             flat += 1;
                         }
                     }
                     None => {
                         let q = op.get("queue").and_then(Value::as_str).unwrap_or("");
                         let g = self.group_of_queue(cat, tenant, q);
-                        placed.push((g, "operations", op.clone(), flat));
+                        placed.push((g, "operations", op.clone(), flat, None));
                         flat += 1;
                     }
                 },
@@ -2867,63 +2950,95 @@ impl GroupRouter {
                     let g = self
                         .element_group(cat, tenant, &op)
                         .unwrap_or_else(|| self.default_group(tenant));
-                    placed.push((g, "operations", op.clone(), flat));
+                    placed.push((g, "operations", op.clone(), flat, None));
                     flat += 1;
                 }
                 Some(other) => return Err(unsupported_step(&format!("{other} operations"))),
                 None => return Err(unsupported_step("an operation without a type")),
             }
         }
-        for op in list("kv") {
+        // Binary `QTB1` framed push groups follow the head's operations in the
+        // flat result space (`real.rs::txn_impl`).
+        for u in &txn.bin_groups {
+            let g = self.group_of_queue(cat, tenant, &u.queue);
+            bin_placed.push((g, u.bytes, flat, u.slots));
+            flat += u.slots;
+        }
+        for (op_idx, op) in list("kv").into_iter().enumerate() {
             // A read is answered at its part's finish, its keys held since
             // the prepare (`planner/cross.rs`); a read by prefix names no
             // keys to hold, and its group refuses it.
             let ns = op.get("ns").and_then(Value::as_str).unwrap_or("");
-            placed.push((self.group_of_kv_ns(cat, tenant, ns), "kv", op.clone(), flat));
+            placed.push((
+                self.group_of_kv_ns(cat, tenant, ns),
+                "kv",
+                op,
+                flat,
+                Some(op_idx),
+            ));
             flat += 1;
         }
-        for op in list("timers") {
+        for (op_idx, op) in list("timers").into_iter().enumerate() {
             let q = op.get("queue").and_then(Value::as_str).unwrap_or("");
             placed.push((
                 self.group_of_queue(cat, tenant, q),
                 "timers",
-                op.clone(),
+                op,
                 flat,
+                Some(op_idx),
             ));
             flat += 1;
         }
         // A position to its queue's group. One that forgets a group's place
         // (no offset) is not a step's: its finish deletes a cursor, which a
         // new leader could not build the part from (`consume/steps.rs`).
-        for op in list("positions") {
+        for (op_idx, op) in list("positions").into_iter().enumerate() {
             if op.get("offset").is_none_or(Value::is_null) {
                 return Err(unsupported_step("a position that forgets a group's place"));
             }
             let g = self
                 .element_group(cat, tenant, &op)
                 .unwrap_or_else(|| self.default_group(tenant));
-            placed.push((g, "positions", op.clone(), flat));
+            placed.push((g, "positions", op, flat, Some(op_idx)));
             flat += 1;
         }
-        // The answer of a part is its operations, then its KV ops, then its
-        // timers, then its positions: placed in that order.
-        for kind in ["operations", "kv", "timers", "positions"] {
-            for (g, k, v, at) in &placed {
+        // The answer of a part is its head operations, then its binary push
+        // messages, then its KV ops, then its timers, then its positions.
+        for (g, k, v, at, op_idx) in &placed {
+            if *k != "operations" {
+                continue;
+            }
+            let i = part_of(&mut parts, *g);
+            let p = &mut parts[i].1;
+            p.operations.push(v.clone());
+            p.places.push((*at, *op_idx));
+        }
+        for (g, bytes, first, slots) in &bin_placed {
+            let i = part_of(&mut parts, *g);
+            let p = &mut parts[i].1;
+            p.bin_groups.push((*bytes).to_vec());
+            for k in 0..*slots {
+                p.places.push((*first + k, None));
+            }
+        }
+        for kind in ["kv", "timers", "positions"] {
+            for (g, k, v, at, op_idx) in &placed {
                 if *k != kind {
                     continue;
                 }
                 let i = part_of(&mut parts, *g);
                 let p = &mut parts[i].1;
                 match kind {
-                    "operations" => p.operations.push(v.clone()),
                     "kv" => p.kv.push(v.clone()),
                     "timers" => p.timers.push(v.clone()),
                     _ => p.positions.push(v.clone()),
                 }
-                p.places.push(*at);
+                p.places.push((*at, *op_idx));
+                p.rider_places.push((*at, op_idx.expect("rider op_idx")));
             }
         }
         for (_, p) in parts.iter_mut() {
+            p.bin_flags = txn.bin_flags;
             let acks = p
                 .operations
                 .iter()
@@ -2938,11 +3053,11 @@ impl GroupRouter {
     /// A transaction over several groups, as one step: prepared in every
     /// group, decided once in its decision group (the lowest of its groups), finished in every
     /// group that prepared (`rsm/planner/cross.rs`).
-    async fn cross_step(&self, ctx: ReqCtx, body: &Value) -> Result<TxnOut, RsmError> {
+    async fn cross_step(&self, ctx: ReqCtx, txn: &ParsedTxn<'_>) -> Result<TxnOut, RsmError> {
         let tenant = ctx.tenant.clone();
         let mut cat = self.catalog(&ctx).await;
         for _ in 0..REROUTES {
-            let parts = self.step_parts(&cat, &tenant, body)?;
+            let parts = self.step_parts(&cat, &tenant, txn)?;
             let step = crate::frames::uuid_bytes_to_string(&crate::util::uuidv7_bytes());
             let step_groups: Vec<u32> = parts.iter().map(|(g, _)| *g as u32).collect();
             let deadline_us =
@@ -3024,45 +3139,92 @@ impl GroupRouter {
                 let (reason, error) =
                     no.unwrap_or_else(|| ("cross_aborted".into(), "the step was aborted".into()));
                 self.steps.add(&self.steps.aborted, 1);
-                self.steps.add_pairs(&step_namespaces(&cat, body));
+                self.steps.add_pairs(&step_namespaces(&cat, txn));
                 return Ok(rolled_back(&step, &reason, &error));
             }
             // Committed: every part's results in the whole answer's order. A
             // part whose finish did not answer still finishes (the resolver
             // carries on): it is committed.
             let total: usize = parts.iter().map(|(_, p)| p.places.len()).sum();
-            let mut results: Vec<Value> = vec![Value::Null; total];
-            for ((_, p), out) in parts.iter().zip(done) {
-                let rows: Vec<Value> = out
-                    .ok()
-                    .and_then(|o| serde_json::from_str::<Value>(&o.body).ok())
-                    .and_then(|v| v.get("results").and_then(Value::as_array).cloned())
-                    .unwrap_or_default();
-                for (k, at) in p.places.iter().enumerate() {
-                    let mut r = rows
-                        .get(k)
+            let body = if txn.is_short() {
+                let mut pushed = 0u64;
+                let mut duplicate = 0u64;
+                let mut acked = 0u64;
+                let mut slots: Vec<Value> = vec![Value::Null; total];
+                for ((_, p), out) in parts.iter().zip(done) {
+                    let v = out
+                        .ok()
+                        .and_then(|o| serde_json::from_str::<Value>(&o.body).ok())
+                        .unwrap_or(Value::Null);
+                    pushed += v.get("pushed").and_then(Value::as_u64).unwrap_or(0);
+                    duplicate += v.get("duplicate").and_then(Value::as_u64).unwrap_or(0);
+                    acked += v.get("acked").and_then(Value::as_u64).unwrap_or(0);
+                    let rows: Vec<Value> = v
+                        .get("results")
+                        .and_then(Value::as_array)
                         .cloned()
-                        .unwrap_or_else(|| json!({"success": true, "pending": true}));
-                    if let Some(o) = r.as_object_mut() {
-                        o.insert("index".into(), json!(at));
-                    }
-                    if let Some(slot) = results.get_mut(*at) {
-                        *slot = r;
+                        .unwrap_or_default();
+                    for (k, (at, op_idx)) in p.rider_places.iter().enumerate() {
+                        let mut r = rows
+                            .get(k)
+                            .cloned()
+                            .unwrap_or_else(|| json!({"success": true, "pending": true}));
+                        if let Some(o) = r.as_object_mut() {
+                            o.insert("index".into(), json!(at));
+                            o.insert("opIndex".into(), json!(op_idx));
+                        }
+                        if let Some(slot) = slots.get_mut(*at) {
+                            *slot = r;
+                        }
                     }
                 }
-            }
-            self.steps.add(&self.steps.committed, 1);
-            self.steps.add_pairs(&step_namespaces(&cat, body));
-            return Ok(TxnOut {
-                status: 200,
-                committed: true,
-                body: json!({
+                slots.retain(|r| !r.is_null());
+                json!({
+                    "transactionId": step,
+                    "success": true,
+                    "results": slots,
+                    "pushed": pushed,
+                    "duplicate": duplicate,
+                    "acked": acked,
+                    "groups": parts.len(),
+                })
+            } else {
+                let mut results: Vec<Value> = vec![Value::Null; total];
+                for ((_, p), out) in parts.iter().zip(done) {
+                    let rows: Vec<Value> = out
+                        .ok()
+                        .and_then(|o| serde_json::from_str::<Value>(&o.body).ok())
+                        .and_then(|v| v.get("results").and_then(Value::as_array).cloned())
+                        .unwrap_or_default();
+                    for (k, (at, op_idx)) in p.places.iter().enumerate() {
+                        let mut r = rows
+                            .get(k)
+                            .cloned()
+                            .unwrap_or_else(|| json!({"success": true, "pending": true}));
+                        if let Some(o) = r.as_object_mut() {
+                            o.insert("index".into(), json!(at));
+                            if let Some(oi) = op_idx {
+                                o.insert("opIndex".into(), json!(oi));
+                            }
+                        }
+                        if let Some(slot) = results.get_mut(*at) {
+                            *slot = r;
+                        }
+                    }
+                }
+                json!({
                     "transactionId": step,
                     "success": true,
                     "results": results,
                     "groups": parts.len(),
                 })
-                .to_string(),
+            };
+            self.steps.add(&self.steps.committed, 1);
+            self.steps.add_pairs(&step_namespaces(&cat, txn));
+            return Ok(TxnOut {
+                status: 200,
+                committed: true,
+                body: body.to_string(),
             });
         }
         Err(lost_its_way())

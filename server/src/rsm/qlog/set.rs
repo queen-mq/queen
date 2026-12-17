@@ -3007,6 +3007,20 @@ impl QLogReader {
             .record_before(pid, high, before_us)
     }
 
+    /// Cache a freshly committed append's hash block in the queue log's bounded
+    /// FIFO `ReadCache` (`DEDUP_INDEX=segment` write-through on the leader's
+    /// apply path so immediate pops hit RAM instead of `pread_hashes`).
+    pub fn cache_committed_hashes(&self, queue_id: u64, pid: u64, base_offset: u64, hashes: &[u8]) {
+        if hashes.is_empty() {
+            return;
+        }
+        let Some(l) = self.log_for(queue_id, pid) else {
+            return;
+        };
+        let cache = l.read().expect("qlog poisoned").read_cache();
+        cache.cache_committed_hash(pid, base_offset, hashes);
+    }
+
     /// The O(claimed) forward claim walk of `pid` from `from_offset`, bounded to
     /// `committed_end` (the exactly-once invariant), for the dedup delivered set
     /// / resolve. The qlog twin of `segments::Reader::claim_frames`. A no-op when
@@ -3021,15 +3035,66 @@ impl QLogReader {
         want_hashes: bool,
         cb: &mut dyn FnMut(u64, u64, i64, Option<Vec<u8>>) -> bool,
     ) -> io::Result<()> {
-        match self.log_for(queue_id, pid) {
-            Some(l) => l.read().expect("qlog poisoned").claim_walk(
+        let Some(l) = self.log_for(queue_id, pid) else {
+            return Ok(());
+        };
+        if !want_hashes {
+            return l.read().expect("qlog poisoned").claim_walk_with(
                 pid,
                 from_offset,
                 committed_end,
-                want_hashes,
+                false,
+                false,
                 cb,
-            ),
-            None => Ok(()),
+            );
+        }
+        // Plan in small chunks under `l.read()`, resolving ReadCache hits in
+        // one shard lock, then drop `l.read()` before any `pread_hashes` disk
+        // I/O so cold pops never block QLog writers behind PD-SSD reads.
+        const CLAIM_WALK_CHUNK: usize = 16;
+        let mut cur = from_offset;
+        let mut hint: Option<u64> = None;
+        let mut scratch: Vec<u8> = Vec::new();
+        let mut fresh: Vec<(u64, u64, Arc<[u8]>)> = Vec::new();
+        loop {
+            let (cache, steps) = l.read().expect("qlog poisoned").claim_plan(
+                pid,
+                cur,
+                committed_end,
+                &mut hint,
+                CLAIM_WALK_CHUNK,
+            )?;
+            let planned = steps.len();
+            if planned == 0 {
+                return Ok(());
+            }
+            for step in &steps {
+                if let super::ClaimHashes::Miss(_, ref f) = step.hashes {
+                    super::fadvise_claim_step(f, &step.rec);
+                }
+            }
+            fresh.clear();
+            for step in steps {
+                let r = step.rec;
+                let hashes = match step.hashes {
+                    super::ClaimHashes::Empty => Vec::new(),
+                    super::ClaimHashes::Hit(h) => h.to_vec(),
+                    super::ClaimHashes::Miss(file_id, f) => {
+                        let h = super::read_claim_miss(&cache, file_id, &f, &r, &mut scratch)?;
+                        fresh.push((r.pid, r.base_offset, h.clone()));
+                        h.to_vec()
+                    }
+                };
+                cur = r.end;
+                if !cb(r.base_offset, r.end - 1, r.created_at_us, Some(hashes)) {
+                    cache.cache_evict_many(&fresh);
+                    return Ok(());
+                }
+            }
+            cache.cache_evict_many(&fresh);
+            if planned < CLAIM_WALK_CHUNK {
+                return Ok(());
+            }
         }
     }
 

@@ -840,6 +840,27 @@ impl Engine {
         self.resolve_txn(id, committed, self.now_us());
     }
 
+    /// Write-through a committed append's hash block into the queue log's
+    /// bounded FIFO hash cache on the leader (`DEDUP_INDEX=segment`).
+    /// Followers return immediately (zero RAM / CPU).
+    pub fn cache_committed_hashes(
+        &self,
+        tenant: &str,
+        queue: &str,
+        pid: crate::rsm::effect::Pid,
+        base_offset: u64,
+        hashes: &[u8],
+    ) {
+        if hashes.is_empty() || !self.leader.load(Ordering::Acquire) {
+            return;
+        }
+        let qlog = read(&self.seg).as_ref().and_then(|s| s.qlog.clone());
+        if let Some(qlog) = qlog {
+            let qid = QLogReader::queue_id_of(tenant, queue);
+            qlog.cache_committed_hashes(qid, pid, base_offset, hashes);
+        }
+    }
+
     /// Apply appended to `pid` up to `last_offset` (every node).
     pub fn on_append(&self, pid: crate::rsm::effect::Pid, last_offset: i64) {
         if !self.leader.load(Ordering::Acquire) {

@@ -603,3 +603,42 @@ func TestAStepThatAskedForAGuardNeverGoesOutWithoutOne(t *testing.T) {
 		t.Fatalf("%d requests left the client", n)
 	}
 }
+
+func TestLockReleaseAndRenewDoNotBlindRetryOn503(t *testing.T) {
+	fail503 := cannedResponse{
+		status: http.StatusServiceUnavailable,
+		body:   `{"error":"unavailable","reason":"leader_changing"}`,
+	}
+	makeClient := func(url string) *Queen {
+		q, err := New(ClientConfig{
+			URLs:             []string{url},
+			RetryAttempts:    3,
+			RetryDelayMillis: 1,
+			TimeoutMillis:    2000,
+		})
+		if err != nil {
+			t.Fatalf("new client: %v", err)
+		}
+		t.Cleanup(func() { _ = q.Close(context.Background()) })
+		return q
+	}
+
+	for _, tc := range []struct {
+		name string
+		op   LockOp
+	}{
+		{"release", LockReleaseOp("job", 42)},
+		{"renew", LockRenewOp("job", 42, 30*time.Second).WithOwner("w1")},
+		{"acquire-no-owner", LockAcquireOp("job", 30*time.Second)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newCaptureServer(t, fail503, fail503, fail503, fail503)
+			if _, err := makeClient(srv.URL).Locks().Send(context.Background(), tc.op); err == nil {
+				t.Fatal("expected 503 error")
+			}
+			if got := len(srv.requests()); got != 1 {
+				t.Fatalf("%s sent %d requests on 503, want 1 (no blind retry)", tc.name, got)
+			}
+		})
+	}
+}

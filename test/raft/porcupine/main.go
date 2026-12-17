@@ -21,6 +21,8 @@ func main() {
 		faults     = flag.Bool("faults", true, "enable live nemesis (SIGKILL, SIGSTOP/SIGCONT, SIGTERM handoffs)")
 		netFaults  = flag.Bool("net-faults", false, "enable Linux iptables/tc netem Raft-port partitions & delay (requires root on Linux)")
 		cacheBytes = flag.Int64("cache-bytes", 1048576, "QUEEN_STORE_CACHE_BYTES per node (default 1 MiB to exercise Phase 5 eviction)")
+		dedupIndex = flag.String("dedup-index", "segment", "QUEEN_RAFT_DEDUP_INDEX mode: segment or txns")
+		binaryTxn  = flag.Bool("binary-txn", true, "use QTB1 binary+zstd transaction bodies in chaos clients")
 		vizDir     = flag.String("viz-dir", "", "directory to write Porcupine HTML timelines even on pass (failures always save HTML)")
 		keepDir    = flag.Bool("keep-dir", false, "preserve temporary cluster directory and node logs after exit")
 		seed       = flag.Int64("seed", 0, "PRNG seed for reproducible chaos schedules (0 = current unix time)")
@@ -51,13 +53,15 @@ func main() {
 	fmt.Printf("  routing:     %s\n", strings.Join(selectedRoutings, ", "))
 	fmt.Printf("  duration:    %s per workload\n", *duration)
 	fmt.Printf("  faults:      %v (net-faults: %v)\n", *faults, *netFaults)
-	fmt.Printf("  cache-bytes: %d\n", *cacheBytes)
+	fmt.Printf("  cache-bytes: %d (dedup-index: %s, binary-txn: %v)\n", *cacheBytes, *dedupIndex, *binaryTxn)
 	fmt.Printf("  seed:        %d\n", *seed)
 
 	cl, err := StartCluster(ctx, ClusterConfig{
 		QueenBin:   *queenBin,
 		KeepDir:    *keepDir,
 		CacheBytes: *cacheBytes,
+		DedupIndex: *dedupIndex,
+		BinaryTxn:  *binaryTxn,
 		NetFaults:  *netFaults,
 		Seed:       *seed,
 	})

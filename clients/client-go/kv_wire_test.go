@@ -647,3 +647,56 @@ func TestKVRawValueSurvivesUnchanged(t *testing.T) {
 	}
 	assertJSONBody(t, srv.only(t).Body, `{"value":{"big":9007199254740993},"ttlSeconds":5}`)
 }
+
+func TestKVNonIdempotentWritesDoNotBlindRetryOn503(t *testing.T) {
+	fail503 := cannedResponse{
+		status: http.StatusServiceUnavailable,
+		body:   `{"error":"unavailable","reason":"leader_changing"}`,
+	}
+	makeClient := func(url string) *Queen {
+		q, err := New(ClientConfig{
+			URLs:             []string{url},
+			RetryAttempts:    3,
+			RetryDelayMillis: 1,
+			TimeoutMillis:    2000,
+		})
+		if err != nil {
+			t.Fatalf("new client: %v", err)
+		}
+		t.Cleanup(func() { _ = q.Close(context.Background()) })
+		return q
+	}
+
+	cases := []struct {
+		name string
+		call func(*Queen) error
+	}{
+		{"put-expect", func(q *Queen) error {
+			_, err := q.KV().Put(kvCtx(t), "orders", "k", 1, TTLSeconds(5), KVWriteOptions{Expect: Expect(7)})
+			return err
+		}},
+		{"putIfAbsent", func(q *Queen) error {
+			_, err := q.KV().PutIfAbsent(kvCtx(t), "orders", "k", 1, TTLSeconds(5))
+			return err
+		}},
+		{"incr", func(q *Queen) error {
+			_, err := q.KV().Incr(kvCtx(t), "orders", "k", 1, TTLSeconds(5))
+			return err
+		}},
+		{"delete", func(q *Queen) error {
+			_, err := q.KV().Delete(kvCtx(t), "orders", "k")
+			return err
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newCaptureServer(t, fail503, fail503, fail503, fail503)
+			if err := tc.call(makeClient(srv.URL)); err == nil {
+				t.Fatal("expected 503 error")
+			}
+			if got := len(srv.requests()); got != 1 {
+				t.Fatalf("%s sent %d requests on 503, want 1 (no blind retry)", tc.name, got)
+			}
+		})
+	}
+}

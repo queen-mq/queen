@@ -231,7 +231,17 @@ func (l *Locks) Batch(ctx context.Context, ops ...LockOp) ([]LockResult, error) 
 			return nil, fmt.Errorf("queen: lock operation at index %d: %w", i, op.err)
 		}
 	}
-	body, err := l.httpClient.PostRaw(ctx, "/api/v1/locks", lockBatchRequest{Operations: ops})
+	// release, renew, and owner-less acquire are not safe to blindly resend on
+	// a dropped connection: if the first attempt committed before disconnecting,
+	// a retry observes `released:false`/`lost` (or takes another slot).
+	var reqOpts []RequestOption
+	for _, op := range ops {
+		if op.Op == "release" || op.Op == "renew" || (op.Op == "acquire" && op.Owner == "") {
+			reqOpts = append(reqOpts, WithoutFailoverRetry())
+			break
+		}
+	}
+	body, err := l.httpClient.PostRaw(ctx, "/api/v1/locks", lockBatchRequest{Operations: ops}, reqOpts...)
 	if err != nil {
 		return nil, surfaceError(err)
 	}

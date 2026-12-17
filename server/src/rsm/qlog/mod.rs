@@ -1775,6 +1775,12 @@ impl QLog {
         out
     }
 
+    /// The shared read cache handle of this log (for off-lock committed hash
+    /// write-through from apply in `DEDUP_INDEX=segment`).
+    pub(crate) fn read_cache(&self) -> Arc<ReadCache> {
+        self.cache.clone()
+    }
+
     /// A read fd of `file_id` (the read cache's), for work done after the
     /// log's lock is released.
     pub(crate) fn read_fd(&self, file_id: u64) -> io::Result<Arc<File>> {
@@ -2481,6 +2487,72 @@ impl QLog {
         Ok(out)
     }
 
+    /// Plan up to `max` forward records of a `claim_frames` walk under the
+    /// log's read lock, resolving `ReadCache` hits in one shard lock and
+    /// attaching `Arc<File>` handles ONLY for cache misses so the caller can
+    /// release the log's read lock before any `pread_hashes` disk I/O (never
+    /// blocking `QLog` writers behind cold pop reads).
+    pub(crate) fn claim_plan(
+        &self,
+        pid: u64,
+        from: u64,
+        committed_end: u64,
+        hint: &mut Option<u64>,
+        max: usize,
+    ) -> io::Result<(Arc<ReadCache>, Vec<ClaimStep>)> {
+        let mut recs: Vec<(u64, index::Record)> = Vec::with_capacity(max.min(32));
+        let mut cur = from;
+        while cur < committed_end && recs.len() < max {
+            let Some((file_id, rec)) = self.locate_record_hinted(pid, cur, *hint) else {
+                break;
+            };
+            *hint = Some(file_id);
+            if rec.end > committed_end {
+                break;
+            }
+            cur = rec.end;
+            recs.push((file_id, rec));
+        }
+        if recs.is_empty() {
+            return Ok((self.cache.clone(), Vec::new()));
+        }
+        let mut steps: Vec<ClaimStep> = Vec::with_capacity(recs.len());
+        let mut misses: Vec<(usize, u64)> = Vec::new();
+        {
+            let hc = self.cache.hash_shard(pid).lock_unpoisoned();
+            for (file_id, rec) in recs {
+                if rec.count == 0 {
+                    steps.push(ClaimStep {
+                        rec,
+                        hashes: ClaimHashes::Empty,
+                    });
+                } else if let Some(h) = hc.map.get(&(rec.pid, rec.base_offset)).cloned() {
+                    steps.push(ClaimStep {
+                        rec,
+                        hashes: ClaimHashes::Hit(h),
+                    });
+                } else {
+                    misses.push((steps.len(), file_id));
+                    steps.push(ClaimStep {
+                        rec,
+                        hashes: ClaimHashes::Empty,
+                    });
+                }
+            }
+        }
+        if !misses.is_empty() {
+            let mut fd: Option<(u64, Arc<File>)> = None;
+            for (idx, file_id) in misses {
+                if fd.as_ref().is_none_or(|(id, _)| *id != file_id) {
+                    fd = Some((file_id, self.cache.file(file_id)?));
+                }
+                let f = fd.as_ref().expect("just set").1.clone();
+                steps[idx].hashes = ClaimHashes::Miss(file_id, f);
+            }
+        }
+        Ok((self.cache.clone(), steps))
+    }
+
     /// [`QLog::read_record_hashes`] for a forward walk, which keeps the file
     /// handle and the read buffer between its records.
     fn walk_hashes(
@@ -2506,7 +2578,7 @@ impl QLog {
         let h = pread_hashes(f, &self.dir, file_id, rec, scratch)?;
         if cache {
             self.cache
-                .hash_put_many(&[(rec.pid, rec.base_offset, h.clone())], CachePut::IfRoom);
+                .hash_put_many(&[(rec.pid, rec.base_offset, h.clone())], CachePut::Evict);
         }
         Ok(h.to_vec())
     }
@@ -4251,6 +4323,20 @@ pub(crate) struct WalkStep {
     pub(crate) rec: index::Record,
 }
 
+/// Resolution of one planned `claim_frames` step ([`QLog::claim_plan`]).
+pub(crate) enum ClaimHashes {
+    Empty,
+    Hit(Arc<[u8]>),
+    Miss(u64, Arc<File>),
+}
+
+/// One record of a `claim_frames` walk planned under the log's read lock so
+/// cache misses read from disk with the lock released.
+pub(crate) struct ClaimStep {
+    pub(crate) rec: index::Record,
+    pub(crate) hashes: ClaimHashes,
+}
+
 /// One record's read planned under the log's lock ([`QLog::plan_read`]).
 pub(crate) struct ReadStep {
     file: Arc<File>,
@@ -4283,6 +4369,23 @@ impl WalkStep {
     pub(crate) fn will_need(&self) {
         fadvise_willneed(&self.file, self.rec.offset, u64::from(self.rec.len));
     }
+}
+
+/// Advise the kernel to prefetch a missed `claim_frames` record (hashes +
+/// payload for the upcoming pop render).
+pub(crate) fn fadvise_claim_step(file: &File, rec: &index::Record) {
+    fadvise_willneed(file, rec.offset, u64::from(rec.len));
+}
+
+/// Read the hash block of a missed `claim_frames` step with no log lock held.
+pub(crate) fn read_claim_miss(
+    cache: &ReadCache,
+    file_id: u64,
+    file: &File,
+    rec: &index::Record,
+    scratch: &mut Vec<u8>,
+) -> io::Result<Arc<[u8]>> {
+    pread_hashes(file, &cache.dir, file_id, rec, scratch)
 }
 
 /// The hash block of a planned walk step, read with no lock held.
@@ -4552,7 +4655,9 @@ const FD_CACHE_DEFAULT: usize = 256;
 
 /// Default process-wide budget for cached hash blocks, in MiB
 /// (`QUEEN_RAFT_QLOG_HASH_CACHE_MB`; 0 disables the hash cache).
-const HASH_CACHE_DEFAULT_MB: usize = 64;
+/// Leader-only (followers never populate it on apply): 256 MiB holds ~16M
+/// committed hashes (~16 s at 1M msg/s), keeping steady-state pops off disk.
+const HASH_CACHE_DEFAULT_MB: usize = 256;
 
 /// What one cached hash block is charged beyond its bytes (key, fat pointer,
 /// table slot, `Arc` header) — rough, so the budget tracks RAM.
@@ -4607,13 +4712,20 @@ enum CachePut {
 /// hash blocks by bytes), so N queues never multiply the budget; a log that
 /// finds the hash budget full clears its own blocks (crude: a cold log's residue
 /// is reclaimed only on its own next insert, a retention unlink, or its drop).
-struct ReadCache {
+/// Bounded process-wide read-side caches shared by one queue log and its readers:
+/// open read fds by file id, and the hash blocks of COMMITTED records by
+/// `(pid, base_offset)` in per-shard FIFO rings (evicting oldest entries when
+/// the global byte cap is reached instead of clearing whole shards).
+pub(crate) struct ReadCache {
     dir: PathBuf,
     fds: Mutex<HashMap<u64, Arc<File>>>,
     /// Sharded by partition ([`HASH_SHARDS`]): the planner lanes of one queue
     /// (lane = pid mod lanes) and its pop readers took ONE mutex per log — a
     /// measured wait inside the lanes' critical path at 850k msg/s.
     hashes: Vec<Mutex<HashCache>>,
+    /// Round-robin cursor when a shard needs to steal oldest entries from a
+    /// sibling shard of the same log to fit within the global byte budget.
+    victim: AtomicUsize,
 }
 
 /// Hash-cache shards per log. A multiple of the usual lane counts, so the
@@ -4623,6 +4735,8 @@ const HASH_SHARDS: usize = 16;
 #[derive(Default)]
 struct HashCache {
     map: HashMap<(u64, u64), Arc<[u8]>>,
+    /// Insertion order `(key, charged_bytes)` for O(1) oldest-first FIFO eviction.
+    order: std::collections::VecDeque<((u64, u64), usize)>,
     /// Charged bytes (blocks + per-entry overhead), mirrored in
     /// [`HASH_BYTES_CACHED`].
     bytes: usize,
@@ -4636,6 +4750,7 @@ impl ReadCache {
             hashes: (0..HASH_SHARDS)
                 .map(|_| Mutex::new(HashCache::default()))
                 .collect(),
+            victim: AtomicUsize::new(0),
         }
     }
 
@@ -4687,38 +4802,113 @@ impl ReadCache {
             .cloned()
     }
 
-    /// Cache freshly read COMMITTED hash blocks `(pid, base_offset, block)`, one
-    /// lock for the batch, spending the budget as `put` allows.
+    /// Cache freshly read or committed hash blocks `(pid, base_offset, block)`,
+    /// evicting oldest entries FIFO when `put == CachePut::Evict`.
     fn hash_put_many(&self, blocks: &[(u64, u64, Arc<[u8]>)], put: CachePut) {
         if blocks.is_empty() {
             return;
         }
         let cap = hash_cache_cap();
-        // Declared before the guards so a cleared shard is freed after its unlock.
-        let mut evicted: Vec<HashCache> = Vec::new();
+        if cap == 0 {
+            return;
+        }
+        // Freed after locks are released.
+        let mut evicted: Vec<Arc<[u8]>> = Vec::new();
         for (pid, base, h) in blocks {
-            let mut hc = self.hash_shard(*pid).lock_unpoisoned();
             let add = h.len() + HASH_CACHE_ENTRY_OVERHEAD;
-            if add > cap || hc.map.contains_key(&(*pid, *base)) {
+            if add > cap {
                 continue;
             }
-            if HASH_BYTES_CACHED.load(Ordering::Relaxed) + add > cap {
-                if put == CachePut::IfRoom || hc.bytes == 0 {
-                    continue;
+            let si = (*pid % HASH_SHARDS as u64) as usize;
+            let mut hc = self.hashes[si].lock_unpoisoned();
+            if hc.map.contains_key(&(*pid, *base)) {
+                continue;
+            }
+            let mut room = HASH_BYTES_CACHED.load(Ordering::Relaxed) + add <= cap;
+            if !room && put == CachePut::Evict {
+                while HASH_BYTES_CACHED.load(Ordering::Relaxed) + add > cap {
+                    let Some((old_k, old_sz)) = hc.order.pop_front() else {
+                        break;
+                    };
+                    if let Some(old_v) = hc.map.remove(&old_k) {
+                        hc.bytes = hc.bytes.saturating_sub(old_sz);
+                        HASH_BYTES_CACHED.fetch_sub(old_sz, Ordering::Relaxed);
+                        evicted.push(old_v);
+                    }
                 }
-                // Clear-when-full: a committed block re-reads cheaply (hashes only).
-                let old = std::mem::take(&mut *hc);
-                HASH_BYTES_CACHED.fetch_sub(old.bytes, Ordering::Relaxed);
-                evicted.push(old);
-                if HASH_BYTES_CACHED.load(Ordering::Relaxed) + add > cap {
-                    continue; // the budget is held by other logs
+                room = HASH_BYTES_CACHED.load(Ordering::Relaxed) + add <= cap;
+                if !room {
+                    // This shard is empty; steal oldest entries from sibling shards
+                    // without ever holding two shard mutexes at once.
+                    drop(hc);
+                    self.evict_other_shards(si, cap, add, &mut evicted);
+                    hc = self.hashes[si].lock_unpoisoned();
+                    if hc.map.contains_key(&(*pid, *base)) {
+                        continue;
+                    }
+                    room = HASH_BYTES_CACHED.load(Ordering::Relaxed) + add <= cap;
                 }
             }
+            if !room {
+                continue;
+            }
             hc.map.insert((*pid, *base), h.clone());
+            hc.order.push_back(((*pid, *base), add));
             hc.bytes += add;
             HASH_BYTES_CACHED.fetch_add(add, Ordering::Relaxed);
         }
         drop(evicted);
+    }
+
+    /// Cache freshly read committed hash blocks with FIFO eviction.
+    pub(crate) fn cache_evict_many(&self, blocks: &[(u64, u64, Arc<[u8]>)]) {
+        if !blocks.is_empty() {
+            self.hash_put_many(blocks, CachePut::Evict);
+        }
+    }
+
+    /// Cache one committed append's hash block (used by apply in `segment` mode
+    /// so immediate pops read from RAM without `pread_hashes`).
+    pub(crate) fn cache_committed_hash(&self, pid: u64, base_offset: u64, hashes: &[u8]) {
+        if hashes.is_empty() || hash_cache_cap() == 0 {
+            return;
+        }
+        let h: Arc<[u8]> = Arc::from(hashes);
+        self.hash_put_many(&[(pid, base_offset, h)], CachePut::Evict);
+    }
+
+    /// Evict oldest entries from sibling shards of this log until `add` fits
+    /// under `cap` (non-blocking `try_lock` so concurrent lanes never stall).
+    fn evict_other_shards(
+        &self,
+        skip: usize,
+        cap: usize,
+        add: usize,
+        evicted: &mut Vec<Arc<[u8]>>,
+    ) {
+        let start = self.victim.fetch_add(1, Ordering::Relaxed) % HASH_SHARDS;
+        for step in 0..HASH_SHARDS {
+            if HASH_BYTES_CACHED.load(Ordering::Relaxed) + add <= cap {
+                return;
+            }
+            let idx = (start + step) % HASH_SHARDS;
+            if idx == skip {
+                continue;
+            }
+            let Ok(mut hc) = self.hashes[idx].try_lock() else {
+                continue;
+            };
+            while HASH_BYTES_CACHED.load(Ordering::Relaxed) + add > cap {
+                let Some((old_k, old_sz)) = hc.order.pop_front() else {
+                    break;
+                };
+                if let Some(old_v) = hc.map.remove(&old_k) {
+                    hc.bytes = hc.bytes.saturating_sub(old_sz);
+                    HASH_BYTES_CACHED.fetch_sub(old_sz, Ordering::Relaxed);
+                    evicted.push(old_v);
+                }
+            }
+        }
     }
 
     /// Free every cached hash block of this log (retention).
@@ -4777,6 +4967,23 @@ struct HashPlan {
 
 impl HashPlan {
     fn finish(self) -> io::Result<Vec<BandFrame>> {
+        // When a dedup band misses ReadCache on dropped `.qlog` pages, submit
+        // all hash-prefix reads in parallel before the first blocking pread so
+        // a multi-record band pays ~1 RTT instead of N serial PD-SSD RTTs.
+        let mut miss_count = 0usize;
+        for (_, slot) in &self.items {
+            if matches!(slot, Slot::Miss(_, _)) {
+                miss_count += 1;
+            }
+        }
+        if miss_count > 1 {
+            for (rec, slot) in &self.items {
+                if let Slot::Miss(_, Some(f)) = slot {
+                    let len = record::hashes_prefix_len(rec.count) as u64;
+                    fadvise_willneed(f, rec.offset, len);
+                }
+            }
+        }
         let empty: Arc<[u8]> = Arc::from(&[][..]);
         let mut scratch: Vec<u8> = Vec::new();
         let mut fresh: Vec<(u64, u64, Arc<[u8]>)> = Vec::new();

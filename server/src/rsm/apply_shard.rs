@@ -901,6 +901,11 @@ impl Shard {
         }
         w.put_partition(pid, &p)?;
         let (tenant, queue) = (p.tenant.as_str(), p.queue.as_str());
+        if dedup::record_index_mode() == dedup::IndexMode::Segment && !hashes.is_empty() {
+            if let Some(en) = cx.engine {
+                en.cache_committed_hashes(tenant, queue, pid, base_offset, hashes);
+            }
+        }
 
         // The apply-owned qlog record (unit tests, A1-A3a): buffered here on
         // the inline path, flushed at the end of the entry and fsync'd at the

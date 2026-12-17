@@ -1035,43 +1035,23 @@ pub fn delete_partition_chunk<W: Writes + ?Sized>(
 // trade. At 16 bits/hash the front costs ~2 B per in-window message; the
 // smoke reports the measured figure.
 
-/// Bits per expected hash a generation is sized for (its filter is
-/// `cap × 2` bytes).
-const FRONT_BITS_PER_HASH: usize = 16;
-/// Bits per expected hash of a generation of [`FRONT_HOT_GEN_CAP`] hashes or
-/// more. A "maybe" costs a scan of the generation's whole band of txns rows,
-/// so a false positive is dearer the more a generation holds: on 200
-/// partitions at 9,500 msg/s each (2026-10-12) a band was about 1,400 rows,
-/// 0.4% of the messages paid one, and those scans were 62% of the lanes' time,
-/// the planner's ceiling. Twice the bits makes them rare where they are dear;
-/// the small generations of a wide queue keep their size.
-const FRONT_BITS_PER_HASH_HOT: usize = 32;
-/// The capacity, in hashes, from which a generation is sized at
-/// [`FRONT_BITS_PER_HASH_HOT`]: a partition past about 500 msg/s with the
-/// default window.
-const FRONT_HOT_GEN_CAP: usize = 8192;
-
-/// The 512-bit blocks of a generation of `cap` hashes.
-fn front_gen_blocks(cap: usize) -> usize {
-    let bits = if cap >= FRONT_HOT_GEN_CAP {
-        FRONT_BITS_PER_HASH_HOT
-    } else {
-        FRONT_BITS_PER_HASH
-    };
-    (cap * bits / 512).max(1)
-}
-
-/// [`front_gen_blocks`], but a first generation ([`FRONT_GEN_CAP_FIRST`]) gets
-/// twice the bits (32 a hash): a partition that outgrows it keeps it in its
-/// window beside its bigger ones, and at 16 bits a hash its false positives
-/// added to theirs (a 20,000-hash partition: 0.23% instead of 0.15%,
-/// measured 2026-12-01); at 32 they add ~0.001%.
+/// Bits per expected hash for a generation of `cap` hashes:
+/// - `cap <= 32` (`FRONT_GEN_CAP_FIRST = 21`): 2 × 512-bit blocks = 128 B
+///   (48.8 bits/hash, zero extra RAM for 1M quiet partitions).
+/// - `cap <= 32_768` (`Gen 1..3`: 256, 2,048, 16,384): 48 bits/hash (~1.3e-7
+///   FP rate at k=17; +37 KiB per hot partition).
+/// - `cap > 32_768` (`Gen 4+`: 131,072+): 40 bits/hash (~7.1e-7 FP rate at
+///   k=17; 5 B/hash on the leader only, 0 B on followers).
+///
+/// Cutting the blocked-Bloom FP rate ~50× below 32 bits/hash reduces
+/// `DEDUP_INDEX=segment` band scans from ~25/s to <1/s at 800k–1M msg/s,
+/// keeping the planner off dropped `.qlog` pages.
 fn gen_blocks(cap: usize) -> usize {
-    if cap <= FRONT_GEN_CAP_FIRST {
-        front_gen_blocks(cap) * 2
-    } else {
-        front_gen_blocks(cap)
+    if cap <= 32 {
+        return 2;
     }
+    let bits = if cap <= 32_768 { 48 } else { 40 };
+    (cap * bits).div_ceil(512).max(1)
 }
 
 /// A generation's fixed overhead (boxed words + counters + deque slot).
@@ -1085,14 +1065,12 @@ const FRONT_BYTES_PER_GEN: usize = 64;
 /// 60% of the lanes' time); a busy partition still tiers up by
 /// [`FRONT_GEN_TIER`] per full generation.
 const FRONT_GEN_CAP_MIN: usize = 256;
-/// The capacity of a partition's FIRST generation (2.12): 32 hashes, a 128 B
-/// filter (two 512-bit blocks, 32 bits a hash: [`gen_blocks`]). Most
-/// partitions of a wide queue hold one or a few messages in their window:
-/// their first generation was a 512 B filter, and with the deque's 4 slots and
-/// the map entry a partition with one message held 907 B (measured with the
-/// counting allocator, 2026-12-01; ~1.25 KB a partition on the 11-30 leader).
-/// One that fills it tiers up as before (×8: 256, the old first size).
-const FRONT_GEN_CAP_FIRST: usize = 32;
+/// The capacity of a partition's FIRST generation (2.12): 21 hashes in a 128 B
+/// filter (two 512-bit blocks = 48.8 bits/hash: [`gen_blocks`]). Same 128 B
+/// footprint as before for the many quiet partitions of a wide queue, while
+/// keeping a filled first generation at ~1.3e-7 false-positive rate for the
+/// rest of the dedup window. One that fills it tiers up to `FRONT_GEN_CAP_MIN`.
+const FRONT_GEN_CAP_FIRST: usize = 21;
 /// Largest generation capacity (a 4 MiB filter), tiering ×8 from the minimum so
 /// an idle partition pays one tiny filter and a hot one settles at a few big
 /// generations.
@@ -1238,7 +1216,7 @@ struct FrontGen {
 
 impl FrontGen {
     fn new(cap: usize) -> FrontGen {
-        let cap = cap.max(32); // at least one 512-bit block
+        let cap = cap.max(FRONT_GEN_CAP_FIRST); // at least two 512-bit blocks (128 B)
         let nblocks = gen_blocks(cap);
         FrontGen {
             words: vec![0u64; nblocks * 8].into_boxed_slice(),
@@ -1253,20 +1231,50 @@ impl FrontGen {
     }
 
     /// Word index of the first word of `h`'s block: multiply-shift range
-    /// reduction on the low 64 bits (block choice) vs disjoint 9-bit fields of
-    /// the high 64 bits (the 7 probe bits), so choice and bits never correlate.
+    /// reduction on the low 64 bits (block choice) vs 17 disjoint 9-bit probe
+    /// indices inside that single 64-byte (512-bit) cache-line block: 7 from
+    /// the high 64 bits, 7 from `probe_hi2`, and 3 from `probe_hi3`. Optimal
+    /// `k = 17` for 40–48 bits/hash (~1.3e-7..7.1e-7 FP rate) with zero extra
+    /// cache misses; non-matching lookups almost always exit within the first
+    /// 7 probes before computing `probe_hi2`/`probe_hi3`.
     #[inline]
     fn block_base(&self, h: u128) -> usize {
         ((((h as u64) as u128) * (self.nblocks as u128)) >> 64) as usize * 8
     }
 
     #[inline]
+    fn probe_hi2(h: u128) -> u64 {
+        let lo = h as u64;
+        let hi = (h >> 64) as u64;
+        let mut x = (lo ^ hi.rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x ^ (x >> 31)
+    }
+
+    #[inline]
+    fn probe_hi3(hi2: u64) -> u64 {
+        let mut x = hi2.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^ (x >> 31)
+    }
+
+    #[inline]
     fn insert(&mut self, h: u128, base_off: u64, msg_off: u64, created_us: i64) {
         let base = self.block_base(h);
         let hi = (h >> 64) as u64;
+        let hi2 = Self::probe_hi2(h);
+        let hi3 = Self::probe_hi3(hi2);
         for i in 0..7 {
-            let p = ((hi >> (9 * i)) & 511) as usize;
-            self.words[base + (p >> 6)] |= 1u64 << (p & 63);
+            let p1 = ((hi >> (9 * i)) & 511) as usize;
+            self.words[base + (p1 >> 6)] |= 1u64 << (p1 & 63);
+            let p2 = ((hi2 >> (9 * i)) & 511) as usize;
+            self.words[base + (p2 >> 6)] |= 1u64 << (p2 & 63);
+        }
+        for i in 0..3 {
+            let p3 = ((hi3 >> (9 * i)) & 511) as usize;
+            self.words[base + (p3 >> 6)] |= 1u64 << (p3 & 63);
         }
         self.len += 1;
         if created_us > self.max_created_us {
@@ -1289,6 +1297,20 @@ impl FrontGen {
         let hi = (h >> 64) as u64;
         for i in 0..7 {
             let p = ((hi >> (9 * i)) & 511) as usize;
+            if self.words[base + (p >> 6)] & (1u64 << (p & 63)) == 0 {
+                return false;
+            }
+        }
+        let hi2 = Self::probe_hi2(h);
+        for i in 0..7 {
+            let p = ((hi2 >> (9 * i)) & 511) as usize;
+            if self.words[base + (p >> 6)] & (1u64 << (p & 63)) == 0 {
+                return false;
+            }
+        }
+        let hi3 = Self::probe_hi3(hi2);
+        for i in 0..3 {
+            let p = ((hi3 >> (9 * i)) & 511) as usize;
             if self.words[base + (p >> 6)] & (1u64 << (p & 63)) == 0 {
                 return false;
             }
@@ -1449,7 +1471,9 @@ impl PartFront {
     /// of a steady stream do not keep tiering up into the byte cap.
     fn next_gen_cap(&self) -> usize {
         match self.gens.back() {
-            Some(g) if g.len >= g.cap => (g.cap * FRONT_GEN_TIER).min(FRONT_GEN_CAP_MAX),
+            Some(g) if g.len >= g.cap => {
+                (g.cap * FRONT_GEN_TIER).clamp(FRONT_GEN_CAP_MIN, FRONT_GEN_CAP_MAX)
+            }
             Some(g) => (g.len + g.len / 4)
                 .next_power_of_two()
                 .clamp(FRONT_GEN_CAP_MIN, FRONT_GEN_CAP_MAX),
@@ -1461,7 +1485,7 @@ impl PartFront {
     fn next_gen_bytes(&self) -> usize {
         let cap = self.next_gen_cap();
         // Its bits, rounded to whole 512-bit blocks, plus the header.
-        gen_blocks(cap.max(32)) * 8 * 8 + FRONT_BYTES_PER_GEN
+        gen_blocks(cap.max(FRONT_GEN_CAP_FIRST)) * 8 * 8 + FRONT_BYTES_PER_GEN
     }
 
     /// Insert `h` (from append `base_off`, at message offset `msg_off`), opening

@@ -2505,3 +2505,218 @@ async fn a_push_sent_on_after_a_refusal_names_the_group_that_took_it() {
     close(groups).await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn binary_transaction_qtb1_routes_single_and_cross_group() {
+    fn qtb1_group(queue: &str, partition: &str, msgs: &[(&str, Value)]) -> Vec<u8> {
+        let mut raw = Vec::new();
+        for (txn, val) in msgs {
+            let payload = val.to_string();
+            let id = crate::util::uuidv7_bytes();
+            raw.extend_from_slice(&crate::frames::pack_frames(&[crate::frames::FrameIn {
+                message_id: id,
+                txn,
+                trace_id: None,
+                producer_sub: None,
+                payload: payload.as_bytes(),
+                encrypted: false,
+                headers: None,
+                link: None,
+            }]));
+        }
+        let z = zstd::bulk::compress(&raw, 1).expect("zstd");
+        let mut g = Vec::new();
+        g.extend_from_slice(&(queue.len() as u16).to_le_bytes());
+        g.extend_from_slice(queue.as_bytes());
+        g.extend_from_slice(&(partition.len() as u16).to_le_bytes());
+        g.extend_from_slice(partition.as_bytes());
+        g.extend_from_slice(&(msgs.len() as u32).to_le_bytes());
+        g.extend_from_slice(&(z.len() as u32).to_le_bytes());
+        g.extend_from_slice(&z);
+        g
+    }
+    fn qtb1(flags: u8, head: &Value, groups: &[Vec<u8>]) -> Vec<u8> {
+        let head = head.to_string();
+        let mut b = b"QTB1".to_vec();
+        b.push(flags);
+        b.extend_from_slice(&(head.len() as u32).to_le_bytes());
+        b.extend_from_slice(head.as_bytes());
+        b.extend_from_slice(&(groups.len() as u32).to_le_bytes());
+        for g in groups {
+            b.extend_from_slice(g);
+        }
+        b
+    }
+
+    let dir = scratch("qtb1-cross");
+    let groups = open_groups(&dir).await;
+    let r = router(&groups);
+    place(&r, "billing", 1).await;
+    configure(&r, "bill-in", "billing").await;
+    configure(&r, "bill-out", "billing").await;
+    configure(&r, "core-out", "").await;
+
+    // 1. Single-group QTB1 targeting Group 1 (billing) routes directly to Group 1.
+    let single_raw = qtb1(
+        0,
+        &json!({}),
+        &[
+            qtb1_group("bill-in", "p0", &[("s1", json!({"n": 1}))]),
+            qtb1_group("bill-in", "p1", &[("s2", json!({"n": 2}))]),
+        ],
+    );
+    let out = r
+        .transaction(ctx(), TxnReq { raw: single_raw })
+        .await
+        .expect("single-group qtb1");
+    assert!(out.committed, "single-group qtb1: {}", out.body);
+    let got = pop(&*groups[1], "bill-in").await;
+    let m0 = &got["messages"][0];
+    assert_eq!(m0["transactionId"], "s1", "{got}");
+
+    // 2. Two-group QTB1 (flags = 0, full results): ack in Group 1 + binary push
+    // to Group 0 and Group 1 + KV in both namespaces.
+    let full_raw = qtb1(
+        0,
+        &json!({
+            "operations": [{
+                "type": "ack",
+                "transactionId": "s1",
+                "partitionId": got["partitionId"],
+                "leaseId": got["leaseId"],
+                "status": "completed",
+            }],
+            "kv": [
+                {"op": "put", "ns": "core", "key": "k0", "value": 10, "ttlSeconds": 3600},
+                {"op": "put", "ns": "billing", "key": "k1", "value": 20, "ttlSeconds": 3600},
+            ],
+        }),
+        &[
+            qtb1_group("core-out", "p0", &[("c1", json!({"n": 10}))]),
+            qtb1_group("bill-out", "p0", &[("b1", json!({"n": 20}))]),
+        ],
+    );
+    let out = r
+        .transaction(ctx(), TxnReq { raw: full_raw })
+        .await
+        .expect("cross qtb1 full");
+    assert!(out.committed, "cross qtb1 full: {}", out.body);
+    let v = parse(&out.body);
+    assert_eq!(v["groups"], 2, "{v}");
+    let res = v["results"].as_array().expect("results array");
+    // Flat order: [0]=ack(s1), [1]=push(core-out/c1), [2]=push(bill-out/b1), [3]=kv(core/k0), [4]=kv(billing/k1)
+    assert_eq!(res.len(), 5, "{v}");
+    assert_eq!(res[0]["type"], "ack");
+    assert_eq!(res[0]["index"], 0);
+    assert_eq!(res[1]["type"], "push");
+    assert_eq!(res[1]["queueName"], "core-out");
+    assert_eq!(res[1]["index"], 1);
+    assert_eq!(res[2]["type"], "push");
+    assert_eq!(res[2]["queueName"], "bill-out");
+    assert_eq!(res[2]["index"], 2);
+    assert_eq!(res[3]["type"], "kv");
+    assert_eq!(res[3]["index"], 3);
+    assert_eq!(res[3]["opIndex"], 0);
+    assert_eq!(res[4]["type"], "kv");
+    assert_eq!(res[4]["index"], 4);
+    assert_eq!(res[4]["opIndex"], 1);
+    assert_eq!(
+        pop(&*groups[0], "core-out").await["messages"][0]["transactionId"],
+        "c1"
+    );
+    assert_eq!(
+        pop(&*groups[1], "bill-out").await["messages"][0]["transactionId"],
+        "b1"
+    );
+
+    // 3. Two-group QTB1 with TXN_BINARY_SHORT (flags = 2, counts only + riders).
+    let got2 = pop(&*groups[1], "bill-in").await;
+    assert_eq!(got2["messages"][0]["transactionId"], "s2", "{got2}");
+    let short_raw = qtb1(
+        2,
+        &json!({
+            "operations": [{
+                "type": "ack",
+                "transactionId": "s2",
+                "partitionId": got2["partitionId"],
+                "leaseId": got2["leaseId"],
+                "status": "completed",
+            }],
+            "kv": [
+                {"op": "put", "ns": "core", "key": "k2", "value": 30, "ttlSeconds": 3600},
+                {"op": "put", "ns": "billing", "key": "k3", "value": 40, "ttlSeconds": 3600},
+            ],
+        }),
+        &[
+            qtb1_group(
+                "core-out",
+                "p1",
+                &[("c2", json!({"n": 30})), ("c3", json!({"n": 31}))],
+            ),
+            qtb1_group("bill-out", "p1", &[("b2", json!({"n": 40}))]),
+        ],
+    );
+    let out = r
+        .transaction(ctx(), TxnReq { raw: short_raw })
+        .await
+        .expect("cross qtb1 short");
+    assert!(out.committed, "cross qtb1 short: {}", out.body);
+    let v = parse(&out.body);
+    assert_eq!(v["pushed"], 3, "{v}");
+    assert_eq!(v["duplicate"], 0, "{v}");
+    assert_eq!(v["acked"], 1, "{v}");
+    assert_eq!(v["groups"], 2, "{v}");
+    let riders = v["results"].as_array().expect("riders");
+    assert_eq!(riders.len(), 2, "{v}");
+    assert_eq!(riders[0]["key"], "k2");
+    assert_eq!(riders[0]["opIndex"], 0);
+    assert_eq!(riders[1]["key"], "k3");
+    assert_eq!(riders[1]["opIndex"], 1);
+
+    // 4. Two-group QTB1 rollback: lost required KV precondition in Group 1
+    // rolls back the binary push in Group 0.
+    let abort_raw = qtb1(
+        0,
+        &json!({
+            "kv": [{
+                "op": "put", "ns": "billing", "key": "k1", "value": 999,
+                "expect": 0, "required": true, "ttlSeconds": 3600,
+            }],
+        }),
+        &[qtb1_group(
+            "core-out",
+            "p2",
+            &[("aborted-c", json!({"n": 999}))],
+        )],
+    );
+    let out = r
+        .transaction(ctx(), TxnReq { raw: abort_raw })
+        .await
+        .expect("cross qtb1 abort");
+    assert!(!out.committed, "expected rollback: {}", out.body);
+    let empty = groups[0]
+        .pop_wildcard(
+            ctx(),
+            PopReq {
+                queue: "core-out".into(),
+                group: None,
+                batch: 10,
+                auto_ack: true,
+                wait: false,
+                timeout_ms: 50,
+                options: Default::default(),
+            },
+        )
+        .await
+        .expect("pop core-out");
+    // Only p1's c2/c3 should remain (never `aborted-c`).
+    assert!(
+        !empty.body.contains("aborted-c"),
+        "aborted binary push leaked: {}",
+        empty.body
+    );
+
+    drop(r);
+    close(groups).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
