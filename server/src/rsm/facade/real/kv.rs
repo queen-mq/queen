@@ -99,6 +99,93 @@ fn refused_namespace(
 
 /// A refusal of the namespace fence, in the KV vocabulary: a `400` whose
 /// reason the router reads back.
+/// Why a read-only call's local read stopped short of its answer.
+enum ReadStop {
+    /// The namespace fence refused it.
+    Refused(crate::rsm::planner::Refusal),
+    /// A key it reads is held by a step across namespaces: read again once
+    /// the step finished here ([`held_read`]).
+    Held,
+}
+
+/// Whether a read-only call reads a key a step across namespaces holds in
+/// this group (`planner/cross.rs`): `get`, `getMany` by their keys,
+/// `getPrefix` by the held keys its page reaches. Such a read waits for the
+/// step to finish here, as a write of the key does: the step's other groups
+/// may have finished already, and the value here is the one before it — a
+/// reader would see the step half done. One probe when the tenant holds
+/// nothing (no step in flight), which is the whole cost of every other read.
+fn held_read(
+    r: &dyn Reads,
+    tenant: &str,
+    ops: &[KvOp],
+    now: i64,
+) -> crate::rsm::store::Result<bool> {
+    use crate::rsm::planner::cross::{any_hold, hold_of, holds_under};
+    if !any_hold(r, tenant)? {
+        return Ok(false);
+    }
+    for op in ops {
+        match op {
+            KvOp::Get { ns, key } => {
+                if hold_of(r, tenant, ns, key)?.is_some() {
+                    return Ok(true);
+                }
+            }
+            KvOp::GetMany { ns, keys } => {
+                for key in keys {
+                    if hold_of(r, tenant, ns, key)?.is_some() {
+                        return Ok(true);
+                    }
+                }
+            }
+            KvOp::GetPrefix {
+                ns,
+                prefix,
+                after,
+                limit,
+                ..
+            } => {
+                let held = holds_under(r, tenant, ns, prefix, after.as_deref())?;
+                if held.is_empty() {
+                    continue;
+                }
+                // Only a held key its page reaches. Keys only, the page
+                // reaches at least as far as the call's own (its byte
+                // budget cuts fewer rows).
+                let page = kvp::page_of(
+                    r,
+                    tenant,
+                    ns,
+                    prefix,
+                    after.as_deref(),
+                    *limit,
+                    true,
+                    false,
+                    now,
+                    kvp::MAX_READ_BYTES,
+                    kvp::ts_list,
+                )?;
+                let end = page.next_after.filter(|_| page.truncated);
+                if held
+                    .iter()
+                    .any(|(k, _)| end.as_deref().is_none_or(|e| k.as_str() <= e))
+                {
+                    return Ok(true);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(false)
+}
+
+/// How long a read of a held key waits before it reads again: from 1 ms,
+/// doubling, at most 200 ms (as the facade sends a refused write again).
+fn next_wait(wait: std::time::Duration) -> std::time::Duration {
+    (wait * 2).min(std::time::Duration::from_millis(200))
+}
+
 fn refused_kv(r: crate::rsm::planner::Refusal) -> KvFailure {
     KvFailure::Invalid {
         status: 400,
@@ -277,22 +364,42 @@ impl RaftFacade {
         };
 
         // No read and no ttl put that applied got here with a write: those
-        // are answered at their position, above.
-        let results = self
-            .kv_read(&ctx, true, move |r, tenant, now| {
-                if let Some((place, kv_namespaces)) = &fence {
-                    if let Some(refused) = refused_namespace(r, place, tenant, kv_namespaces)? {
-                        return Ok(Err(refused));
+        // are answered at their position, above. A read-only call that reads
+        // a key a step holds reads again once the step finished here
+        // ([`held_read`]), until its deadline.
+        let read_only = fence.is_some();
+        let mut wait = std::time::Duration::from_millis(1);
+        let results = loop {
+            let (ops, pre, fence) = (ops.clone(), pre.clone(), fence.clone());
+            let read = self
+                .kv_read(&ctx, true, move |r, tenant, now| {
+                    if let Some((place, kv_namespaces)) = &fence {
+                        if let Some(refused) = refused_namespace(r, place, tenant, kv_namespaces)? {
+                            return Ok(Err(ReadStop::Refused(refused)));
+                        }
                     }
+                    if read_only && held_read(r, tenant, &ops, now)? {
+                        return Ok(Err(ReadStop::Held));
+                    }
+                    Ok(Ok(if raw {
+                        kvp::render_call_raw(r, tenant, &ops, &pre, now)?
+                    } else {
+                        kvp::render_call(r, tenant, &ops, &pre, now)?
+                    }))
+                })
+                .await?;
+            match read {
+                Ok(results) => break results,
+                Err(ReadStop::Refused(refused)) => return Err(refused_kv(refused)),
+                Err(ReadStop::Held) => {
+                    if ctx.deadline.expired() {
+                        return Err(KvFailure::Rsm(RsmError::Timeout));
+                    }
+                    tokio::time::sleep(wait.min(ctx.deadline.remaining())).await;
+                    wait = next_wait(wait);
                 }
-                Ok(Ok(if raw {
-                    kvp::render_call_raw(r, tenant, &ops, &pre, now)?
-                } else {
-                    kvp::render_call(r, tenant, &ops, &pre, now)?
-                }))
-            })
-            .await?
-            .map_err(refused_kv)?;
+            }
+        };
         Ok(KvOut { results })
     }
 
@@ -310,39 +417,72 @@ impl RaftFacade {
             .limit
             .map(|l| l.clamp(1, kvp::PREFIX_CAP as i64) as usize)
             .unwrap_or(kvp::PREFIX_DEFAULT);
-        let after = req.after.filter(|a| !a.is_empty());
+        let after = req.after.clone().filter(|a| !a.is_empty());
         self.linearizable(&ctx).await.map_err(KvFailure::Rsm)?;
         let place = self.place.clone();
-        self.kv_read(&ctx, false, move |r, tenant, now| {
-            // The namespace fence (`planner/catalog.rs`), on the rows it reads.
-            if let Some(refused) =
-                refused_namespace(r, &place, tenant, std::slice::from_ref(&req.namespace))?
-            {
-                return Ok(Err(refused));
+        // A page that reaches a key a step holds is read again once the step
+        // finished here ([`held_read`]), until the deadline.
+        let mut wait = std::time::Duration::from_millis(1);
+        loop {
+            let (place, req, after) = (place.clone(), req.clone(), after.clone());
+            let read = self
+                .kv_read(&ctx, false, move |r, tenant, now| {
+                    // The namespace fence (`planner/catalog.rs`), on the rows it reads.
+                    if let Some(refused) =
+                        refused_namespace(r, &place, tenant, std::slice::from_ref(&req.namespace))?
+                    {
+                        return Ok(Err(ReadStop::Refused(refused)));
+                    }
+                    let page = kvp::page_of(
+                        r,
+                        tenant,
+                        &req.namespace,
+                        &req.prefix,
+                        after.as_deref(),
+                        limit,
+                        req.keys_only,
+                        req.include_expired,
+                        now,
+                        kvp::MAX_READ_BYTES,
+                        kvp::ts_list,
+                    )?;
+                    if crate::rsm::planner::cross::any_hold(r, tenant)? {
+                        let end = page.next_after.clone().filter(|_| page.truncated);
+                        let held = crate::rsm::planner::cross::holds_under(
+                            r,
+                            tenant,
+                            &req.namespace,
+                            &req.prefix,
+                            after.as_deref(),
+                        )?;
+                        if held
+                            .iter()
+                            .any(|(k, _)| end.as_deref().is_none_or(|e| k.as_str() <= e))
+                        {
+                            return Ok(Err(ReadStop::Held));
+                        }
+                    }
+                    Ok(Ok(serde_json::json!({
+                        "rows": page.rows,
+                        "truncated": page.truncated,
+                        "nextAfter": page.next_after,
+                        "bytes": page.bytes,
+                    })
+                    .to_string()))
+                })
+                .await?;
+            match read {
+                Ok(page) => return Ok(page),
+                Err(ReadStop::Refused(refused)) => return Err(refused_kv(refused)),
+                Err(ReadStop::Held) => {
+                    if ctx.deadline.expired() {
+                        return Err(KvFailure::Rsm(RsmError::Timeout));
+                    }
+                    tokio::time::sleep(wait.min(ctx.deadline.remaining())).await;
+                    wait = next_wait(wait);
+                }
             }
-            let page = kvp::page_of(
-                r,
-                tenant,
-                &req.namespace,
-                &req.prefix,
-                after.as_deref(),
-                limit,
-                req.keys_only,
-                req.include_expired,
-                now,
-                kvp::MAX_READ_BYTES,
-                kvp::ts_list,
-            )?;
-            Ok(Ok(serde_json::json!({
-                "rows": page.rows,
-                "truncated": page.truncated,
-                "nextAfter": page.next_after,
-                "bytes": page.bytes,
-            })
-            .to_string()))
-        })
-        .await?
-        .map_err(refused_kv)
+        }
     }
 
     /// `GET /api/v1/resources/kv/namespaces` (`kv_namespaces_v1`).

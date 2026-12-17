@@ -242,7 +242,7 @@ impl Engine {
         };
         let foreign_before = self.term_start_us.load(Ordering::Acquire);
         let cfg = g.cfg();
-        let (mut cur, has_row, seed_ts) = match r.cursor(pid, &g.name)? {
+        let (mut cur, mut has_row, mut seed_ts) = match r.cursor(pid, &g.name)? {
             Some(row) => (Cur::from_row(&row, foreign_before), true, None),
             None => {
                 let (c, ts) = self.seed(
@@ -299,6 +299,24 @@ impl Engine {
         {
             return Ok(true);
         }
+        // A part a step across namespaces pinned under an earlier leader
+        // ([`super::steps`]), decided under this lock, which the step's
+        // finished mark takes too: built reserved by its step, or — the step
+        // finished before it was built, its entry perhaps not committed in the
+        // store this read saw — from the row its finish wrote.
+        let mut pinned_by = None;
+        match self.pin_build(pid, &g.name) {
+            super::steps::PinBuild::Free => {}
+            super::steps::PinBuild::Reserved(step) => pinned_by = Some(step),
+            super::steps::PinBuild::Finished(row) => {
+                cur = Cur::from_row(&row, foreign_before);
+                if let Some(l) = cur.lease.as_mut() {
+                    l.foreign = false;
+                }
+                has_row = true;
+                seed_ts = None;
+            }
+        }
         // The tail as it is NOW (under the shard lock an append's hook takes):
         // an append applied since the read above is in it, a later one finds
         // this part watching.
@@ -322,6 +340,7 @@ impl Engine {
         }
         let mut part = Part::new(cur, has_row);
         part.seed_ts = seed_ts;
+        part.reserved = pinned_by;
         let gs = sh
             .groups
             .entry(g.id)

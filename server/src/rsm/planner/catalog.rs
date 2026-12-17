@@ -89,7 +89,8 @@ pub enum CatalogOp {
         /// Every group of the step ([`crate::rsm::facade::CrossRole::Prepare`]).
         groups: Vec<u32>,
     },
-    /// Its decision, in the tenant's default group: the first one stands.
+    /// Its decision, in its decision group (the lowest of its groups, which
+    /// the router names): the first one stands.
     CrossDecide { step: String, commit: bool },
     /// Its finish in this group, as decided: `cmd` the part again (for a
     /// commit).
@@ -104,8 +105,8 @@ pub enum CatalogOp {
     /// the name is free again, in any namespace. A row that names another
     /// namespace stays.
     UnassignQueue { queue: String, namespace: String },
-    /// Step `step` finished in every group: its decision, in the tenant's
-    /// default group, is no longer needed and goes.
+    /// Step `step` finished in every group: its decision, in its decision
+    /// group, is no longer needed and goes.
     CrossForget { step: String },
 }
 

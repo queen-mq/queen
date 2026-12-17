@@ -27,7 +27,7 @@ use crate::rsm::facade::groups::remote::RemoteGroup;
 use crate::rsm::facade::groups::{group_place, placement_with, GroupRouter};
 use crate::rsm::facade::real::RaftFacade;
 use crate::rsm::facade::{
-    AckReq, ApiReq, Deadline, KvReq, PopReq, PushReq, RenewReq, ReqCtx, Rsm, RsmBuildCtx,
+    AckReq, ApiReq, Deadline, KvReq, PopReq, PushReq, RenewReq, ReqCtx, Rsm, RsmBuildCtx, TxnReq,
 };
 use crate::rsm::link::driver::LinkSetup;
 use crate::rsm::replicator::raft::cluster::group_raft_addr;
@@ -128,15 +128,19 @@ struct Node {
 /// `own_ports`: `QUEEN_RAFT_GROUP_PORTS` (off: every group on the node's one
 /// Raft port).
 fn open_node(dir: &Path, ports: &[u16], id: u64, own_ports: bool) -> Node {
+    open_node_in(dir, ports, id, own_ports, &MEMBERS)
+}
+
+/// [`open_node`] in a cluster whose group `g` runs on `members[g]`: group 0
+/// the tenant group, the others namespace groups.
+fn open_node_in(dir: &Path, ports: &[u16], id: u64, own_ports: bool, members: &[&[u64]]) -> Node {
     let mut base = cluster_config(ports, id);
     base.group_ports = own_ports;
     let pins = Arc::new(HashMap::new());
-    let mut groups: Vec<Arc<dyn Rsm>> = Vec::new();
     let mut local = Vec::new();
-    let mut flags = Vec::new();
-    for (g, members) in MEMBERS.iter().enumerate() {
-        if members.contains(&id) {
-            let cluster = base.for_group_members(g, members).expect("group config");
+    for (g, m) in members.iter().enumerate() {
+        if m.contains(&id) {
+            let cluster = base.for_group_members(g, m).expect("group config");
             let f = RaftFacade::open_link_group_for_test(
                 &build_ctx(dir),
                 BatcherConfig {
@@ -145,32 +149,48 @@ fn open_node(dir: &Path, ports: &[u16], id: u64, own_ports: bool) -> Node {
                 },
                 (cluster, test_opts()),
                 LinkSetup::default(),
-                placement_with(g, 1, 1, &pins),
+                placement_with(g, 1, members.len() - 1, &pins),
                 group_place(g, 1, &pins),
             )
             .unwrap_or_else(|e| panic!("open node {id}, group {g}: {e}"));
             let f = Arc::new(f);
             f.serve_group_calls(tokio::runtime::Handle::current());
-            groups.push(f.clone());
             local.push(Some(f));
-            flags.push(true);
         } else {
-            let addrs: Vec<String> = members
-                .iter()
-                .map(|m| {
-                    group_raft_addr(&format!("127.0.0.1:{}", ports[*m as usize - 1]), g)
-                        .expect("addr")
-                })
-                .collect();
-            groups.push(Arc::new(RemoteGroup::new(g, addrs, Some(TOKEN.into()))));
             local.push(None);
-            flags.push(false);
         }
     }
     Node {
-        router: GroupRouter::with_remote(groups, flags, 1, HashMap::new()),
+        router: router_of(&local, ports, members),
         local,
     }
+}
+
+/// A node's router over the groups it runs (`local`) and, for the others,
+/// their members over the network.
+fn router_of(local: &[Option<Arc<RaftFacade>>], ports: &[u16], members: &[&[u64]]) -> GroupRouter {
+    let mut groups: Vec<Arc<dyn Rsm>> = Vec::new();
+    let mut flags = Vec::new();
+    for (g, m) in members.iter().enumerate() {
+        match &local[g] {
+            Some(f) => {
+                groups.push(f.clone());
+                flags.push(true);
+            }
+            None => {
+                let addrs: Vec<String> = m
+                    .iter()
+                    .map(|n| {
+                        group_raft_addr(&format!("127.0.0.1:{}", ports[*n as usize - 1]), g)
+                            .expect("addr")
+                    })
+                    .collect();
+                groups.push(Arc::new(RemoteGroup::new(g, addrs, Some(TOKEN.into()))));
+                flags.push(false);
+            }
+        }
+    }
+    GroupRouter::with_remote(groups, flags, 1, HashMap::new())
 }
 
 fn ctx() -> ReqCtx {
@@ -353,21 +373,7 @@ async fn every_node_serves_every_group(own_ports: bool) {
     assert_eq!(out.status, 200, "{}", out.body);
     // In billing by its configure (`.namespace()`), from node 4, which does
     // not run the default group that keeps its catalog row.
-    let out = n4
-        .api(
-            ctx(),
-            ApiReq {
-                method: "POST".into(),
-                path: "/api/v1/configure".into(),
-                query: None,
-                body: json!({"queue": "billing.x", "namespace": "billing"})
-                    .to_string()
-                    .into_bytes(),
-            },
-        )
-        .await
-        .expect("configure");
-    assert!(out.status < 300, "{}", out.body);
+    configure_through(n4, json!({"queue": "billing.x", "namespace": "billing"})).await;
 
     // Pushed through node 1, popped through node 4, acked through node 1.
     let answers = push(
@@ -454,6 +460,557 @@ async fn every_node_serves_every_group(own_ports: bool) {
     assert!(nodes[0].local[1].is_none() && nodes[3].local[0].is_none());
     assert!(!dirs[0].join("groups").join("g1").exists());
 
+    close(nodes).await;
+    for d in dirs {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// `POST /api/v1/configure` `body` through router `r`. Right after the start
+/// a group's leadership may still move: a call that reached a node that no
+/// longer leads is answered `Retry` (or a 503 from the read it needed), as a
+/// client's would be, and the client sends it again. Not these tests'
+/// subject: their setup sends it again (5 times at most).
+async fn configure_through(r: &GroupRouter, body: Value) {
+    let mut tries = 0;
+    let out = loop {
+        let out = r
+            .api(
+                ctx(),
+                ApiReq {
+                    method: "POST".into(),
+                    path: "/api/v1/configure".into(),
+                    query: None,
+                    body: body.to_string().into_bytes(),
+                },
+            )
+            .await;
+        match out {
+            Ok(out) => break out,
+            Err(e) if tries < 5 => {
+                tries += 1;
+                eprintln!("configure, try {tries}: {e}");
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            Err(e) => panic!("configure: {e}"),
+        }
+    };
+    assert!(out.status < 300, "{}", out.body);
+}
+
+/// The four nodes, open and ready (as [`every_node_serves_every_group`]
+/// opens them): `(nodes, their directories)`.
+async fn open_cluster(own_ports: bool) -> (Vec<Node>, Vec<PathBuf>) {
+    let (nodes, dirs, _) = open_cluster_in(own_ports, &MEMBERS).await;
+    (nodes, dirs)
+}
+
+/// [`open_cluster`] with group `g` on `members[g]`: `(nodes, their
+/// directories, their base ports)`.
+async fn open_cluster_in(
+    own_ports: bool,
+    members: &'static [&'static [u64]],
+) -> (Vec<Node>, Vec<PathBuf>, Vec<u16>) {
+    let ports = free_port_runs(4, members.len());
+    let dirs: Vec<PathBuf> = (0..4).map(|_| scratch("node")).collect();
+    let mut opening = Vec::new();
+    for (i, dir) in dirs.iter().enumerate() {
+        let (dir, ports) = (dir.clone(), ports.clone());
+        let rt = tokio::runtime::Handle::current();
+        let (opened, open) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let _guard = rt.enter();
+            let _ = opened.send(open_node_in(&dir, &ports, i as u64 + 1, own_ports, members));
+        });
+        opening.push(open);
+    }
+    let mut nodes = Vec::new();
+    for o in opening {
+        let opened = tokio::time::timeout(Duration::from_secs(60), o)
+            .await
+            .expect("every node opens within 60 s (its peers answer it)");
+        nodes.push(opened.expect("open"));
+    }
+    ready(&nodes).await;
+    (nodes, dirs, ports)
+}
+
+/// The member of group `g` that leads it now, by node index.
+fn leader_of(nodes: &[Node], g: usize) -> Option<usize> {
+    nodes.iter().position(|n| {
+        n.local[g]
+            .as_ref()
+            .is_some_and(|f| Rsm::health(&**f).role == "leader")
+    })
+}
+
+/// The leader of a step's group changes between its prepare and its finish
+/// (2026-12-17): the new leader holds the step's partition for it (the
+/// prepare's pin), and takes the rows the finish writes in ITS term — rows
+/// it does not adopt as a rule — so the message the step acked never comes
+/// again, and the stored cursor is past it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_steps_ack_holds_across_a_change_of_leader_before_its_finish() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let (nodes, dirs) = open_cluster(false).await;
+    let (n1, n4) = (&nodes[0].router, &nodes[3].router);
+    let out = n1
+        .api(
+            ctx(),
+            ApiReq {
+                method: "PUT".into(),
+                path: "/api/v1/namespaces/billing".into(),
+                query: None,
+                body: json!({"group": 1}).to_string().into_bytes(),
+            },
+        )
+        .await
+        .expect("place");
+    assert_eq!(out.status, 200, "{}", out.body);
+    configure_through(
+        n4,
+        json!({"queue": "billing.x", "namespace": "billing", "options": {"leaseTime": 1}}),
+    )
+    .await;
+    push(n1, json!([item("billing.x", 1, "b1")])).await;
+    let got = pop(n4, "billing.x").await;
+    assert_eq!(got["messages"][0]["transactionId"], "b1", "{got}");
+
+    // A step that acks it, prepared in group 1 and decided commit; its router
+    // went away before the finish.
+    let step = "0193b1c2-0000-7000-8000-00000000ac02".to_string();
+    let deadline_us = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_micros() as i64
+        + 5_000_000;
+    let member = nodes[1].local[1].as_ref().expect("node 2 runs group 1");
+    let prepared = member
+        .transaction(
+            ReqCtx {
+                cross: Some(crate::rsm::facade::CrossRole::Prepare {
+                    step: step.clone(),
+                    deadline_us,
+                    groups: vec![1],
+                }),
+                ..ctx()
+            },
+            TxnReq {
+                raw: json!({"operations": [{
+                    "type": "ack", "transactionId": "b1",
+                    "partitionId": got["partitionId"], "leaseId": got["leaseId"],
+                    "status": "completed"}]})
+                .to_string()
+                .into_bytes(),
+            },
+        )
+        .await
+        .expect("prepare");
+    assert_eq!(parse(&prepared.body)["vote"], "yes", "{}", prepared.body);
+    // Decided in its decision group: group 1, its only one.
+    member
+        .catalog_change(
+            ctx(),
+            crate::rsm::planner::catalog::CatalogOp::CrossDecide {
+                step: step.clone(),
+                commit: true,
+            },
+        )
+        .await
+        .expect("decided");
+
+    // Group 1's leader hands its leadership over.
+    let old = leader_of(&nodes, 1).expect("group 1 has a leader");
+    nodes[old].local[1]
+        .as_ref()
+        .expect("a member")
+        .hand_off_leadership(Duration::from_secs(5))
+        .await;
+    let end = Instant::now() + Duration::from_secs(30);
+    let new = loop {
+        match leader_of(&nodes, 1) {
+            Some(l) if l != old => break l,
+            _ => {
+                assert!(Instant::now() < end, "group 1 got no new leader");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    };
+    assert_ne!(new, old);
+
+    // The lease ran out: the new leader still holds the message for the step.
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    assert_eq!(pop(n1, "billing.x").await, Value::Null, "the step holds it");
+
+    // Past its deadline the resolver finishes it as decided: committed (the
+    // resolver of the node that leads the group).
+    let end = Instant::now() + Duration::from_secs(20);
+    while nodes[new].router.resolve_cross_steps().await == 0 {
+        assert!(Instant::now() < end, "the resolver never finished the step");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let after = pop(n1, "billing.x").await;
+    if !after.is_null() {
+        // What the step's group holds of it: its finished mark says how it
+        // ended (a diagnostic for a failure seen 3 times on 12-17).
+        let mut rows = Vec::new();
+        for key in [
+            namespaces::cross_done_key(&step),
+            namespaces::cross_prep_key(&step),
+            namespaces::cross_decision_key(&step),
+        ] {
+            let got = nodes[new].local[1]
+                .as_ref()
+                .expect("the leader runs group 1")
+                .kv(
+                    ctx(),
+                    KvReq {
+                        ops: vec![json!({"op":"get","ns":namespaces::CROSS_KV_NS,"key":key})],
+                    },
+                )
+                .await;
+            rows.push(format!("{key}: {got:?}"));
+        }
+        panic!("b1 was acked, but came again: {after}; step rows: {rows:?}");
+    }
+    // Read on the leader, which applied the finish before it answered it (a
+    // follower may not have yet).
+    let depth = nodes[new].local[1]
+        .as_ref()
+        .expect("the leader runs group 1")
+        .depth(
+            ctx(),
+            crate::rsm::facade::DepthReq {
+                queue: "billing.x".into(),
+                group: Some("__QUEUE_MODE__".into()),
+            },
+        )
+        .await
+        .expect("depth");
+    assert_eq!(depth.pending, 0, "the stored cursor is past b1");
+    // Nothing writes the old cursor back: the next message is the only one.
+    push(n1, json!([item("billing.x", 2, "b2")])).await;
+    let next = pop(n4, "billing.x").await;
+    let txns: Vec<&str> = next["messages"]
+        .as_array()
+        .map(|m| {
+            m.iter()
+                .filter_map(|x| x["transactionId"].as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert_eq!(txns, ["b2"], "{next}");
+
+    close(nodes).await;
+    for d in dirs {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// Group `g`'s facade on node `n` stops: the node's router is built again
+/// without it (the group, if the node runs it no more, reached over the
+/// network), and the facade shuts down.
+async fn stop_group(nodes: &mut [Node], n: usize, g: usize, ports: &[u16], members: &[&[u64]]) {
+    let Some(f) = nodes[n].local[g].take() else {
+        return;
+    };
+    // The old router held the facade too.
+    nodes[n].router = router_of(&nodes[n].local, ports, members);
+    let mut f = f;
+    let end = Instant::now() + Duration::from_secs(10);
+    let f = loop {
+        match Arc::try_unwrap(f) {
+            Ok(f) => break f,
+            Err(back) => {
+                assert!(
+                    Instant::now() < end,
+                    "node {}, group {g}: still shared",
+                    n + 1
+                );
+                f = back;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    };
+    f.shutdown().await;
+}
+
+/// A read of `ns/key` through router `r`: sent again (5 times at most) while
+/// a group answers `Retry` (its leadership moving), as a client would.
+async fn kv_get(r: &GroupRouter, ns: &str, key: &str) -> Value {
+    let mut tries = 0;
+    loop {
+        let out = r
+            .kv(
+                ctx(),
+                KvReq {
+                    ops: vec![json!({"op": "get", "ns": ns, "key": key})],
+                },
+            )
+            .await;
+        match out {
+            Ok(out) => return out.results[0]["value"].clone(),
+            Err(e) if tries < 5 => {
+                tries += 1;
+                eprintln!("get {ns}/{key}, try {tries}: {e:?}");
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            Err(e) => panic!("get {ns}/{key}: {e:?}"),
+        }
+    }
+}
+
+/// Every running member of groups `gs` has a leader at version 9 (after a
+/// group stopped on some nodes: the others' leaders may have moved).
+async fn ready_groups(nodes: &[Node], gs: &[usize]) {
+    let end = Instant::now() + Duration::from_secs(60);
+    for n in nodes {
+        for &g in gs {
+            let Some(f) = &n.local[g] else { continue };
+            while !(f.cluster_allows(crate::rsm::effect::VERSION_9)
+                && Rsm::health(&**f).leader_known)
+            {
+                assert!(Instant::now() < end, "group {g}: no leader");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+}
+
+/// A part of step `step` in group `g`, prepared through node `n`'s facade of
+/// it: `body` its share, `groups` the step's groups.
+async fn prepare_part(
+    nodes: &[Node],
+    n: usize,
+    g: usize,
+    step: &str,
+    deadline_in: Duration,
+    groups: Vec<u32>,
+    body: Value,
+) {
+    let deadline_us = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_micros() as i64
+        + deadline_in.as_micros() as i64;
+    let f = nodes[n].local[g].as_ref().expect("the node runs the group");
+    let out = f
+        .transaction(
+            ReqCtx {
+                cross: Some(crate::rsm::facade::CrossRole::Prepare {
+                    step: step.to_string(),
+                    deadline_us,
+                    groups,
+                }),
+                ..ctx()
+            },
+            TxnReq {
+                raw: body.to_string().into_bytes(),
+            },
+        )
+        .await
+        .expect("prepare");
+    assert_eq!(parse(&out.body)["vote"], "yes", "group {g}: {}", out.body);
+}
+
+/// Every node's resolver, until `done` holds (at most 20 s).
+async fn resolve_until<F, Fut>(nodes: &[Node], what: &str, done: F)
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let end = Instant::now() + Duration::from_secs(20);
+    loop {
+        for n in nodes {
+            n.router.resolve_cross_steps().await;
+        }
+        if done().await {
+            return;
+        }
+        assert!(Instant::now() < end, "never resolved: {what}");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
+/// The membership of [`a_step_between_namespace_groups_needs_no_default_group`]:
+/// the tenant group on nodes 1-3, the namespace groups 1 and 2 on 2-4 and on
+/// 1, 2 and 4; node 4 runs no tenant group.
+const MEMBERS3: [&[u64]; 3] = [&[1, 2, 3], &[2, 3, 4], &[1, 2, 4]];
+
+/// A step between two namespace groups is decided in the lower of them
+/// (2026-12-17: in the tenant's default group until then), so with the
+/// default group stopped on every node such a step still commits, one whose
+/// router went away is aborted at its deadline, and one decided commit
+/// survives a change of its decision group's leader.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_step_between_namespace_groups_needs_no_default_group() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let (mut nodes, dirs, ports) = open_cluster_in(true, &MEMBERS3).await;
+    // Placed and used through node 4, which runs no tenant group: its router
+    // caches the tenant's catalog (and keeps it when a read of it fails).
+    for (ns, g) in [("billing", 1), ("shop", 2)] {
+        let out = nodes[3]
+            .router
+            .api(
+                ctx(),
+                ApiReq {
+                    method: "PUT".into(),
+                    path: format!("/api/v1/namespaces/{ns}"),
+                    query: None,
+                    body: json!({ "group": g }).to_string().into_bytes(),
+                },
+            )
+            .await
+            .expect("place");
+        assert_eq!(out.status, 200, "{}", out.body);
+    }
+    let put = |ns: &str, v: u64| json!({"op":"put","ns":ns,"key":"k","value":v,"ttlSeconds":600});
+    let out = nodes[3]
+        .router
+        .transaction(
+            ctx(),
+            TxnReq {
+                raw: json!({"kv": [put("billing", 1), put("shop", 1)]})
+                    .to_string()
+                    .into_bytes(),
+            },
+        )
+        .await
+        .expect("a step");
+    assert!(out.committed, "{}", out.body);
+
+    // The tenant group stops on nodes 1, 2 and 3: the default group is gone.
+    for n in 0..3 {
+        stop_group(&mut nodes, n, 0, &ports, &MEMBERS3).await;
+    }
+    ready_groups(&nodes, &[1, 2]).await;
+    let short = ReqCtx::new(TENANT, Deadline::after(Duration::from_secs(2)));
+    let gone = nodes[3]
+        .router
+        .kv(
+            short,
+            KvReq {
+                ops: vec![json!({"op":"put","ns":"orders","key":"k","value":1,"ttlSeconds":600})],
+            },
+        )
+        .await;
+    assert!(gone.is_err(), "the default group answers nothing: {gone:?}");
+
+    // 1. A step between billing (group 1) and shop (group 2) commits.
+    let out = nodes[3]
+        .router
+        .transaction(
+            ctx(),
+            TxnReq {
+                raw: json!({"kv": [put("billing", 2), put("shop", 2)]})
+                    .to_string()
+                    .into_bytes(),
+            },
+        )
+        .await
+        .expect("a step without the default group");
+    assert!(out.committed, "{}", out.body);
+    assert_eq!(kv_get(&nodes[3].router, "billing", "k").await, 2);
+    assert_eq!(kv_get(&nodes[3].router, "shop", "k").await, 2);
+
+    // 2. Decided commit in group 1, its decision group; group 1's leader
+    //    hands over; the resolvers finish it as decided.
+    let step = "0193b1c2-0000-7000-8000-0000000dec01";
+    prepare_part(
+        &nodes,
+        3,
+        1,
+        step,
+        Duration::from_secs(4),
+        vec![1, 2],
+        json!({"kv": [put("billing", 3)]}),
+    )
+    .await;
+    prepare_part(
+        &nodes,
+        3,
+        2,
+        step,
+        Duration::from_secs(4),
+        vec![1, 2],
+        json!({"kv": [put("shop", 3)]}),
+    )
+    .await;
+    nodes[3].local[1]
+        .as_ref()
+        .expect("node 4 runs group 1")
+        .catalog_change(
+            ctx(),
+            crate::rsm::planner::catalog::CatalogOp::CrossDecide {
+                step: step.into(),
+                commit: true,
+            },
+        )
+        .await
+        .expect("decided in group 1");
+    let old = leader_of(&nodes, 1).expect("group 1 has a leader");
+    nodes[old].local[1]
+        .as_ref()
+        .expect("a member")
+        .hand_off_leadership(Duration::from_secs(5))
+        .await;
+    let end = Instant::now() + Duration::from_secs(30);
+    while !matches!(leader_of(&nodes, 1), Some(l) if l != old) {
+        assert!(Instant::now() < end, "group 1 got no new leader");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(4200)).await;
+    let n4 = &nodes[3].router;
+    resolve_until(&nodes, "the decided step", || async {
+        kv_get(n4, "billing", "k").await == 3 && kv_get(n4, "shop", "k").await == 3
+    })
+    .await;
+
+    // 3. A step whose router went away before deciding: aborted at its
+    //    deadline, in group 1, nothing of it applied, its keys free.
+    let step = "0193b1c2-0000-7000-8000-0000000dec02";
+    prepare_part(
+        &nodes,
+        3,
+        1,
+        step,
+        Duration::from_secs(2),
+        vec![1, 2],
+        json!({"kv": [put("billing", 4)]}),
+    )
+    .await;
+    prepare_part(
+        &nodes,
+        3,
+        2,
+        step,
+        Duration::from_secs(2),
+        vec![1, 2],
+        json!({"kv": [put("shop", 4)]}),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    let free = || async {
+        let w = nodes[3]
+            .router
+            .kv(
+                ReqCtx::new(TENANT, Deadline::after(Duration::from_millis(500))),
+                KvReq {
+                    ops: vec![put("billing", 5)],
+                },
+            )
+            .await;
+        w.is_ok()
+    };
+    resolve_until(&nodes, "the step past its deadline", free).await;
+    assert_eq!(
+        kv_get(n4, "billing", "k").await,
+        5,
+        "its key was free again"
+    );
+    assert_eq!(kv_get(n4, "shop", "k").await, 3, "nothing of it applied");
+
+    // Nodes 1-3 run no tenant group any more.
     close(nodes).await;
     for d in dirs {
         let _ = std::fs::remove_dir_all(d);

@@ -3251,7 +3251,11 @@ impl RaftFacade {
             }
         }
         let mut targets: Vec<AckTarget> = Vec::new();
-        for (group, mut flats) in acks_by_group {
+        // A step's finish writes the rows its prepare's engine computed for
+        // its acks (`planner/cross.rs`): they are not resolved again (their
+        // leases are the step's since its prepare, released by this finish).
+        let finishing = matches!(ctx.cross, Some(super::CrossRole::Finish { .. }));
+        for (group, mut flats) in acks_by_group.into_iter().filter(|_| !finishing) {
             if let Some(h) = &unique_hint {
                 for f in flats.iter_mut().filter(|f| f.worker.is_empty()) {
                     f.worker = h.clone();

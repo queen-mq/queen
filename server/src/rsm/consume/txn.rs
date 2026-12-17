@@ -40,6 +40,11 @@ pub(crate) struct Reservation {
     /// held from the commit on ([`super::state::Part::hold_retry`]).
     pub holds: HashMap<(Pid, Gid), i64>,
     pub at_us: i64,
+    /// A step's part ([`super::steps`]): its deadline. Kept until the step
+    /// finishes here, not for `QUEEN_CONSUME_TXN_TTL_MS`.
+    pub step_deadline_us: Option<i64>,
+    /// When the store was last asked whether such a step is prepared here.
+    pub step_looked_us: i64,
 }
 
 #[derive(Default)]
@@ -402,6 +407,8 @@ impl Engine {
                     registers,
                     holds,
                     at_us: now,
+                    step_deadline_us: None,
+                    step_looked_us: 0,
                 },
             );
         }
@@ -409,7 +416,7 @@ impl Engine {
     }
 
     /// Release the reservation of `keys` held by `id`.
-    fn unreserve(&self, keys: &[(Pid, Gid)], id: &RequestId) {
+    pub(super) fn unreserve(&self, keys: &[(Pid, Gid)], id: &RequestId) {
         let now = self.now_us();
         let grace = self.grace();
         let mut woken = Vec::new();
@@ -578,14 +585,39 @@ impl Engine {
             }
         }
         let ttl = self.k.txn_ttl_us;
-        let stale: Vec<RequestId> = lock(&self.txns)
-            .map
-            .iter()
-            .filter(|(_, r)| now.saturating_sub(r.at_us) > ttl)
-            .map(|(id, _)| *id)
-            .collect();
+        // A step's reservation is no transaction's: it lives until the step
+        // finishes here. One whose prepare was never logged (refused, or lost
+        // with its leader's term) goes once the step's deadline is long past
+        // and the store holds no prepared part of it.
+        let mut look: Vec<RequestId> = Vec::new();
+        let stale: Vec<RequestId> = {
+            let mut t = lock(&self.txns);
+            let mut stale = Vec::new();
+            for (id, r) in t.map.iter_mut() {
+                match r.step_deadline_us {
+                    None if now.saturating_sub(r.at_us) > ttl => stale.push(*id),
+                    None => {}
+                    Some(deadline)
+                        if now > deadline.saturating_add(super::steps::STEP_LOST_AFTER_US)
+                            && now.saturating_sub(r.step_looked_us)
+                                >= super::steps::STEP_LOOK_EVERY_US =>
+                    {
+                        r.step_looked_us = now;
+                        look.push(*id);
+                    }
+                    Some(_) => {}
+                }
+            }
+            stale
+        };
         for id in stale {
             self.resolve_txn(id, false, now);
         }
+        for id in look {
+            if !self.step_prepared_here(&id) {
+                self.resolve_txn(id, false, now);
+            }
+        }
+        self.forget_finished(now);
     }
 }

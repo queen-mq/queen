@@ -50,6 +50,7 @@ mod idle;
 mod load;
 mod pop;
 mod state;
+pub(crate) mod steps;
 mod txn;
 mod unload;
 mod wait;
@@ -64,6 +65,8 @@ mod tests_ack;
 mod tests_light;
 #[cfg(test)]
 mod tests_pop;
+#[cfg(test)]
+mod tests_steps;
 #[cfg(test)]
 mod tests_stress;
 #[cfg(test)]
@@ -411,6 +414,11 @@ pub struct Engine {
     /// Groups whose catalog effects (registration, implicit queue) are owed.
     pub(crate) cat_dirty: Mutex<Vec<Arc<state::Group>>>,
     pub(crate) txns: Mutex<txn::Reservations>,
+    /// The parts steps across namespaces hold since an earlier leader
+    /// ([`steps`]).
+    pub(crate) pins: Mutex<steps::Pins>,
+    /// Whether [`Engine::pins`] holds anything: read without its lock.
+    pub(crate) pinned: AtomicBool,
     /// Commands held through a new leader's pause.
     pub(crate) paused: Mutex<Vec<Held>>,
     /// The serve thread's queue and its condition (shared with the thread,
@@ -503,6 +511,8 @@ impl Engine {
             ckpt_wake: tokio::sync::Notify::new(),
             cat_dirty: Mutex::new(Vec::new()),
             txns: Mutex::new(txn::Reservations::default()),
+            pins: Mutex::new(steps::Pins::default()),
+            pinned: AtomicBool::new(false),
             paused: Mutex::new(Vec::new()),
             waking: Arc::new(wait::Waking::default()),
             thread: Mutex::new(None),
@@ -846,6 +856,14 @@ impl Engine {
         if !self.leader.load(Ordering::Acquire) {
             return;
         }
+        // The rows a step's finish writes on parts it pinned under an earlier
+        // leader: kept for its finished mark, later in the same entry
+        // ([`steps`]).
+        if self.pinned.load(Ordering::Acquire) {
+            if let Effect::CursorSet { pid, group, row } = e {
+                self.step_row(*pid, group, row);
+            }
+        }
         // This term's cursor rows are the engine's own: nothing to adopt, and
         // no shard lock taken on apply's thread for the ~2 rows a message
         // batch writes (its lease, its ack).
@@ -902,6 +920,10 @@ impl Engine {
         self.anchor_clock(floor);
         let now = self.now_us();
         self.reset(Reply::Retry { hint: None });
+        // The parts steps across namespaces prepared under an earlier leader
+        // hold: read before anything is served (every entry before this term
+        // is applied, its pins with it).
+        self.read_pins();
         self.own_from.store(last_index, Ordering::Release);
         self.term_start_us.store(now, Ordering::Release);
         let probe = read(&self.lease).clone();
@@ -1097,6 +1119,7 @@ impl Engine {
             let _ = a.sink.send(r);
         }
         *lock(&self.txns) = txn::Reservations::default();
+        self.clear_pins();
         lock(&self.waking.q).clear();
     }
 

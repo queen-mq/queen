@@ -14,12 +14,16 @@
 //!    key waits (refused `unavailable`, which the facade retries), so what
 //!    the dry run saw stays true. A key held by another step is a NO: steps
 //!    never wait on each other, so they cannot deadlock.
-//! 2. **Decide**, once, in the tenant's default group
-//!    ([`Planner::plan_cross_decide`]): `d/<step>` → commit when every group
-//!    voted yes, abort otherwise. The first decision written is the
-//!    decision: the router's commit and a resolver's abort after the step's
-//!    deadline cannot both win. This is the one place a step is decided, so
-//!    no group decides alone and none waits forever on another.
+//! 2. **Decide**, once, in the step's DECISION GROUP: the lowest of the
+//!    groups it prepares in, which every part records (`p/<step>`), so the
+//!    router and every resolver name the same one, and a step between
+//!    namespace groups never needs the tenant's default group
+//!    ([`Planner::plan_cross_decide`]; until 12-17 it was the default
+//!    group): `d/<step>` → commit when every group voted yes, abort
+//!    otherwise. The first decision written is the decision: the router's
+//!    commit and a resolver's abort after the step's deadline cannot both
+//!    win. This is the one place a step is decided, so no group decides
+//!    alone and none waits forever on another.
 //! 3. **Finish**, in every group that prepared ([`Planner::plan_cross_finish`]):
 //!    on commit, the part planned for real with its preconditions taken off
 //!    (its held keys did not change) and duplicates accepted (the other groups
@@ -27,13 +31,27 @@
 //!    holds, its part and its index line go, and `f/<step>` says it finished,
 //!    so a prepare or a finish sent again changes nothing.
 //!
-//! Acks, positions, required leases and KV reads are not part of a step across
-//! groups yet: the consumption engine serves acks from the leader's memory,
-//! which a prepared step would have to keep across a change of leader.
+//! A part's acks and positions (its CONSUMPTION half) are the consumption
+//! engine's, which serves them from the leader's memory: the leader's intake
+//! validates and reserves them under the step's id before the prepare is
+//! planned (`crate::rsm::facade::intake`), as it does a transaction's, and
+//! the rows they write ride in the prepared part ([`Consumption`]). The
+//! prepare also PINS every cursor it reserved (`a/<pid>/<group>` in the
+//! steps' index tenant), so a leader that begins to lead before the finish
+//! holds them for the step too (`crate::rsm::consume::steps`). The finish
+//! writes the rows the prepare computed, never computes them again: the
+//! engine of a new leader would find the leases they release already gone.
+//!
+//! A step's part does not forget a position (a cursor deleted) nor set one
+//! on a partition that does not exist yet (the planner creates those, in the
+//! entry that writes the position): both are refused.
+
+use base64::Engine as _;
 
 use crate::namespaces::{self, CROSS_INDEX_TENANT, CROSS_KV_NS};
-use crate::rsm::entry::Outcome;
-use crate::rsm::store::Reads;
+use crate::rsm::effect::Effect;
+use crate::rsm::entry::{AckOutcome, Outcome};
+use crate::rsm::store::{Reads, TypedReads};
 
 use super::kv::{KvExpiry, KvOp};
 use super::txn::TxnCommand;
@@ -49,6 +67,62 @@ pub const UNSUPPORTED: &str = "cross_step_unsupported";
 /// How long a decision and a finished mark are kept: far past any step's
 /// deadline, so a prepare or a finish sent again still finds them.
 const KEEP_SECONDS: i64 = 7 * 24 * 3600;
+
+/// A prepared part's consumption half, as the leader's engine computed it at
+/// the prepare: the rows its acks and positions write (cursor rows, dead
+/// letters, a first position's group registration) and its acks' results.
+/// Kept in the part (`p/<step>`, base64 of postcard) and written by its
+/// finish as it is.
+#[derive(serde::Serialize, serde::Deserialize, Default, Debug, PartialEq, Eq)]
+pub(crate) struct Consumption {
+    pub effects: Vec<Effect>,
+    pub acks: AckOutcome,
+}
+
+impl Consumption {
+    fn of(cmd: &TxnCommand) -> Consumption {
+        Consumption {
+            effects: cmd.extra_effects.clone(),
+            acks: cmd.engine_acks.clone(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.effects.is_empty() && self.acks == AckOutcome::default()
+    }
+
+    fn encode(&self) -> Result<String, Refusal> {
+        let bytes = postcard::to_allocvec(self)
+            .map_err(|e| Refusal::client("internal", format!("a step's rows: {e}")))?;
+        Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+    }
+
+    /// The consumption half a prepared part's value keeps (none: an empty one).
+    fn of_part(part: &serde_json::Value) -> Result<Consumption, Refusal> {
+        let Some(text) = part.get("consumption").and_then(|v| v.as_str()) else {
+            return Ok(Consumption::default());
+        };
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(text)
+            .map_err(|e| Refusal::client("internal", format!("a step's rows: {e}")))?;
+        postcard::from_bytes(&bytes)
+            .map_err(|e| Refusal::client("internal", format!("a step's rows: {e}")))
+    }
+
+    /// The cursors its rows write: `(pid, group)`, each once, in order.
+    fn pins(&self) -> Vec<(u64, String)> {
+        let mut out: Vec<(u64, String)> = Vec::new();
+        for e in &self.effects {
+            if let Effect::CursorSet { pid, group, .. } = e {
+                let pin = (*pid, group.clone());
+                if !out.contains(&pin) {
+                    out.push(pin);
+                }
+            }
+        }
+        out
+    }
+}
 
 /// The KV keys a part writes or checks: what its finish changes.
 fn written_keys(ops: &[KvOp]) -> Vec<(String, String)> {
@@ -102,19 +176,28 @@ fn held_keys(ops: &[KvOp]) -> Vec<(String, String)> {
     out
 }
 
-/// What a step across groups cannot carry yet, or `None`.
+/// What a step across groups cannot carry yet, or `None`. `cmd`: the part as
+/// the leader's intake left it, its consumption half prepared by the engine.
 fn unsupported(cmd: &TxnCommand) -> Option<&'static str> {
-    if !cmd.acks.is_empty()
-        || !cmd.positional_acks.is_empty()
-        || cmd.engine_acks != Default::default()
-    {
-        return Some("acks");
+    // Left by the intake: acks it did not prepare (the part reached a
+    // planner past its engine).
+    if !cmd.acks.is_empty() || !cmd.positional_acks.is_empty() {
+        return Some("acks its leader's engine did not prepare");
     }
+    // A position on a partition that does not exist yet: the planner would
+    // create the partition at the finish, and another command may have made
+    // it in between.
     if !cmd.positions.is_empty() {
-        return Some("positions");
+        return Some("a position on a partition that does not exist yet");
     }
-    if !cmd.extra_effects.is_empty() {
-        return Some("required leases");
+    // A cursor its finish deletes: a new leader could not build the part
+    // from the finish's row (`crate::rsm::consume::steps`).
+    if cmd
+        .extra_effects
+        .iter()
+        .any(|e| matches!(e, Effect::CursorDelete { .. }))
+    {
+        return Some("a position that forgets a group's place");
     }
     // A prefix names no keys to hold: a key added under it meanwhile would
     // be missed.
@@ -158,6 +241,82 @@ fn unconditional(op: &KvOp) -> Option<KvOp> {
         }),
         other => Some(other.clone()),
     }
+}
+
+/// The step a hold row's value names.
+fn holder(value: &[u8]) -> Option<String> {
+    serde_json::from_slice::<serde_json::Value>(value)
+        .ok()?
+        .get("step")?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// Whether KV namespace `kv_ns` is the broker's own (the catalog, the steps'
+/// rows): never held, never waited for.
+fn unheld_ns(kv_ns: &str) -> bool {
+    kv_ns == CROSS_KV_NS || kv_ns == namespaces::CATALOG_KV_NS
+}
+
+/// Whether `tenant` has any key held by a step in this group: one probe, the
+/// whole cost of a read when nothing is held.
+pub(crate) fn any_hold<R: Reads + ?Sized>(r: &R, tenant: &str) -> crate::rsm::store::Result<bool> {
+    let mut found = false;
+    r.scan_kv(tenant, CROSS_KV_NS, "h/", None, 1, &mut |_, _| {
+        found = true;
+        false
+    })?;
+    Ok(found)
+}
+
+/// The step that holds KV key `key` of `kv_ns` in the state `r` reads.
+pub(crate) fn hold_of<R: Reads + ?Sized>(
+    r: &R,
+    tenant: &str,
+    kv_ns: &str,
+    key: &str,
+) -> crate::rsm::store::Result<Option<String>> {
+    if unheld_ns(kv_ns) {
+        return Ok(None);
+    }
+    Ok(
+        r.kv(tenant, CROSS_KV_NS, &namespaces::cross_hold_key(kv_ns, key))?
+            .and_then(|row| holder(&row.value)),
+    )
+}
+
+/// The held keys of `kv_ns` under `prefix`, past `after` (exclusive), in
+/// key order, each with its step: what a read by prefix may reach.
+pub(crate) fn holds_under<R: Reads + ?Sized>(
+    r: &R,
+    tenant: &str,
+    kv_ns: &str,
+    prefix: &str,
+    after: Option<&str>,
+) -> crate::rsm::store::Result<Vec<(String, String)>> {
+    if unheld_ns(kv_ns) {
+        return Ok(Vec::new());
+    }
+    let base = namespaces::cross_hold_key(kv_ns, "");
+    let mut out = Vec::new();
+    r.scan_kv(
+        tenant,
+        CROSS_KV_NS,
+        &format!("{base}{prefix}"),
+        None,
+        usize::MAX,
+        &mut |k, row| {
+            if let Some(key) = k.strip_prefix(base.as_str()) {
+                if after.is_none_or(|a| key > a) {
+                    if let Some(step) = holder(&row.value) {
+                        out.push((key.to_string(), step));
+                    }
+                }
+            }
+            true
+        },
+    )?;
+    Ok(out)
 }
 
 fn json_value(v: serde_json::Value) -> Vec<u8> {
@@ -217,6 +376,48 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         Ok(Some(holder))
     }
 
+    /// The step that holds a key read op `op` reads, when it is not the step
+    /// this planner finishes: `get` and `getMany` by their keys; `getPrefix`
+    /// by any held key under its prefix past its cursor (its page is not
+    /// known here; the facade's read-only path cuts it to the page).
+    ///
+    /// A read of a held key waits as a write of it does: a step's groups
+    /// finish one after the other, and a read here of a key whose group has
+    /// not finished yet, after another group's key of the same step changed,
+    /// would see the step half done. The holds read are the committed ones:
+    /// a step finishes nowhere before its prepare committed in every group.
+    pub(crate) fn read_hold(
+        &self,
+        ov: &Overlay,
+        tenant: &str,
+        op: &KvOp,
+    ) -> Result<Option<String>, Refusal> {
+        match op {
+            KvOp::Get { ns, key } => self.cross_hold(ov, tenant, ns, key),
+            KvOp::GetMany { ns, keys } => {
+                for key in keys {
+                    if let Some(step) = self.cross_hold(ov, tenant, ns, key)? {
+                        return Ok(Some(step));
+                    }
+                }
+                Ok(None)
+            }
+            KvOp::GetPrefix {
+                ns, prefix, after, ..
+            } => {
+                let owner = self.cross_owner.borrow().clone();
+                Ok(
+                    holds_under(self.reads(), tenant, ns, prefix, after.as_deref())
+                        .map_err(super::store_err)?
+                        .into_iter()
+                        .map(|(_, step)| step)
+                        .find(|step| owner.as_deref() != Some(step.as_str())),
+                )
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// Plan `ops` of `tenant` (rows of the cross-step tables), folded.
     fn cross_rows(
         &self,
@@ -273,24 +474,8 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                 "a step's part is of another tenant",
             ));
         }
-        if body.len() > self.cfg.step_part_max_bytes {
-            return Err(Refusal::client(
-                VOTE_NO,
-                format!(
-                    "cross_step_too_large: this part carries {} bytes, more than {} \
-                     (QUEEN_CROSS_STEP_PART_MAX_BYTES): a prepared part is kept whole in RAM \
-                     until its finish; split the transaction, or keep it in one namespace",
-                    body.len(),
-                    self.cfg.step_part_max_bytes
-                ),
-            ));
-        }
-        if let Some(what) = unsupported(&cmd) {
-            return Err(Refusal::client(
-                UNSUPPORTED,
-                format!("a step across raft groups cannot carry {what} yet"),
-            ));
-        }
+        // Prepared already, or finished: a copy of the prepare sent again
+        // (its intake reserved nothing for it, `crate::rsm::facade::intake`).
         if self
             .cross_row(ov, tenant, &namespaces::cross_prep_key(step))?
             .is_some()
@@ -308,6 +493,50 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                 VOTE_NO,
                 "the step's deadline passed before this part was prepared",
             ));
+        }
+        if let Some(what) = unsupported(&cmd) {
+            return Err(Refusal::client(
+                UNSUPPORTED,
+                format!("a step across raft groups cannot carry {what} yet"),
+            ));
+        }
+        let consumption = Consumption::of(&cmd);
+        let rows = if consumption.is_empty() {
+            None
+        } else {
+            Some(consumption.encode()?)
+        };
+        let size = body.len() + rows.as_ref().map_or(0, String::len);
+        if size > self.cfg.step_part_max_bytes {
+            return Err(Refusal::client(
+                VOTE_NO,
+                format!(
+                    "cross_step_too_large: this part carries {size} bytes, more than {} \
+                     (QUEEN_CROSS_STEP_PART_MAX_BYTES): a prepared part is kept whole in RAM \
+                     until its finish; split the transaction, or keep it in one namespace",
+                    self.cfg.step_part_max_bytes
+                ),
+            ));
+        }
+        // A cursor pinned by another step: its engine would have refused to
+        // reserve it, but a pin is the record a new leader holds it by.
+        let pins = consumption.pins();
+        for (pid, group) in &pins {
+            let holder = self
+                .kv_row(
+                    ov,
+                    CROSS_INDEX_TENANT,
+                    CROSS_KV_NS,
+                    &namespaces::cross_pin_key(*pid, group),
+                )?
+                .and_then(|r| serde_json::from_slice::<serde_json::Value>(&r.value).ok())
+                .and_then(|v| v.get("step").and_then(|s| s.as_str()).map(str::to_string));
+            if let Some(other) = holder.filter(|other| other != step) {
+                return Err(Refusal::client(
+                    VOTE_NO,
+                    format!("the cursor of {group} on partition {pid} is held by step {other}"),
+                ));
+            }
         }
         let keys = held_keys(&cmd.kv);
         for (ns, key) in &keys {
@@ -343,16 +572,21 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                 ))
             }
         }
-        // Prepared: the part, its holds, its index line.
+        // Prepared: the part (its consumption rows with it), its holds, its
+        // index line, its pins.
+        let mut part = serde_json::json!({
+            "body": body,
+            "deadlineUs": deadline_us,
+            "groups": groups,
+            "preparedUs": self.now_us,
+        });
+        if let Some(rows) = rows {
+            part["consumption"] = serde_json::Value::String(rows);
+        }
         let mut ops = vec![put(
             CROSS_KV_NS,
             namespaces::cross_prep_key(step),
-            serde_json::json!({
-                "body": body,
-                "deadlineUs": deadline_us,
-                "groups": groups,
-                "preparedUs": self.now_us,
-            }),
+            part,
             KvExpiry::Forever,
         )];
         for (ns, key) in &keys {
@@ -364,25 +598,31 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
             ));
         }
         let mut effects = self.cross_rows(ov, tenant, &ops)?;
-        effects.extend(self.cross_rows(
-            ov,
-            CROSS_INDEX_TENANT,
-            &[put(
+        let mut index = vec![put(
+            CROSS_KV_NS,
+            namespaces::cross_prep_key(step),
+            serde_json::json!({
+                "tenant": tenant,
+                "deadlineUs": deadline_us,
+                "preparedUs": self.now_us,
+            }),
+            KvExpiry::Forever,
+        )];
+        for (pid, group) in &pins {
+            index.push(put(
                 CROSS_KV_NS,
-                namespaces::cross_prep_key(step),
-                serde_json::json!({
-                    "tenant": tenant,
-                    "deadlineUs": deadline_us,
-                    "preparedUs": self.now_us,
-                }),
+                namespaces::cross_pin_key(*pid, group),
+                serde_json::json!({"step": step, "tenant": tenant}),
                 KvExpiry::Forever,
-            )],
-        )?);
+            ));
+        }
+        effects.extend(self.cross_rows(ov, CROSS_INDEX_TENANT, &index)?);
         Ok(Plan::logged(effects, Outcome::Empty))
     }
 
-    /// DECIDE: step `step`'s decision in this, the tenant's default group,
-    /// unless one is written already: the first one stands.
+    /// DECIDE: step `step`'s decision in this, its decision group (the
+    /// lowest of its groups, which the router names), unless one is written
+    /// already: the first one stands.
     pub(crate) fn plan_cross_decide(
         &self,
         ov: &mut Overlay,
@@ -390,12 +630,6 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         step: &str,
         commit: bool,
     ) -> Planned {
-        if self.place().default_group(tenant) != self.place().group {
-            return Err(Refusal::client(
-                "bad_request",
-                "a step is decided in its tenant's default group",
-            ));
-        }
         if self
             .cross_row(ov, tenant, &namespaces::cross_decision_key(step))?
             .is_some()
@@ -416,16 +650,10 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
     }
 
     /// FORGET: step `step` finished in every group, so its decision (in this,
-    /// the tenant's default group) goes. A decision is kept only while a part
-    /// may still be prepared somewhere; the 7-day expiry is a backstop for a
-    /// step whose group never came back.
+    /// its decision group) goes. A decision is kept only while a part may
+    /// still be prepared somewhere; the 7-day expiry is a backstop for a step
+    /// whose group never came back.
     pub(crate) fn plan_cross_forget(&self, ov: &mut Overlay, tenant: &str, step: &str) -> Planned {
-        if self.place().default_group(tenant) != self.place().group {
-            return Err(Refusal::client(
-                "bad_request",
-                "a step's decision is in its tenant's default group",
-            ));
-        }
         let key = namespaces::cross_decision_key(step);
         if self.cross_row(ov, tenant, &key)?.is_none() {
             return Ok(Plan::Empty(Outcome::Empty));
@@ -445,7 +673,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         commit: bool,
         cmd: Option<&[u8]>,
     ) -> Planned {
-        let Some(_prep) = self.cross_row(ov, tenant, &namespaces::cross_prep_key(step))? else {
+        let Some(prep) = self.cross_row(ov, tenant, &namespaces::cross_prep_key(step))? else {
             // Nothing prepared here (finished already, never prepared, or its
             // tenant purged): only an index line left behind goes, or the
             // resolver would find it for ever.
@@ -471,6 +699,17 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         let mut effects = Vec::new();
         let mut outcome = Outcome::Empty;
         let mut held: Vec<(String, String)> = Vec::new();
+        // The rows its acks and positions write, as its prepare computed them.
+        let consumption = Consumption::of_part(&prep)?;
+        let pins = consumption.pins();
+        if commit && cmd.is_none() && !consumption.is_empty() {
+            // Its rows are written with its part: a finish sent without it
+            // is sent again with it (the facade always sends it).
+            return Err(Refusal::retry(
+                "unavailable",
+                "a step's finish came without its part",
+            ));
+        }
         if let Some(bytes) = cmd {
             let mut cmd: TxnCommand = postcard::from_bytes(bytes)
                 .map_err(|e| Refusal::client("bad_request", format!("a step's part: {e}")))?;
@@ -480,6 +719,25 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                 // then. Duplicates are taken: every other group committed.
                 cmd.kv = cmd.kv.iter().filter_map(unconditional).collect();
                 cmd.allow_duplicate = true;
+                // Its consumption half as the prepare computed it (the cursors
+                // held for the step since): a row of a partition deleted
+                // meanwhile is dropped, as the partition's cursors were.
+                cmd.acks.clear();
+                cmd.positional_acks.clear();
+                cmd.positions.clear();
+                cmd.engine_acks = consumption.acks.clone();
+                cmd.extra_effects = Vec::with_capacity(consumption.effects.len());
+                for e in &consumption.effects {
+                    let gone = match e {
+                        Effect::CursorSet { pid, .. } | Effect::DlqInsert { pid, .. } => {
+                            !self.partition_exists(ov, *pid)?
+                        }
+                        _ => false,
+                    };
+                    if !gone {
+                        cmd.extra_effects.push(e.clone());
+                    }
+                }
                 *self.cross_owner.borrow_mut() = Some(step.to_string());
                 let planned = self.plan_transaction(ov, &cmd);
                 *self.cross_owner.borrow_mut() = None;
@@ -534,11 +792,21 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
             }
         }
         effects.extend(self.cross_rows(ov, tenant, &ops)?);
-        effects.extend(self.cross_rows(
-            ov,
-            CROSS_INDEX_TENANT,
-            &[delete(CROSS_KV_NS, namespaces::cross_prep_key(step))],
-        )?);
+        // Its index line, and its pins (after its rows and its finished mark:
+        // the engine takes the rows as the part's state at that mark).
+        let mut index = vec![delete(CROSS_KV_NS, namespaces::cross_prep_key(step))];
+        for (pid, group) in &pins {
+            let key = namespaces::cross_pin_key(*pid, group);
+            let mine = self
+                .kv_row(ov, CROSS_INDEX_TENANT, CROSS_KV_NS, &key)?
+                .and_then(|r| serde_json::from_slice::<serde_json::Value>(&r.value).ok())
+                .and_then(|v| v.get("step").and_then(|s| s.as_str()).map(str::to_string))
+                .is_some_and(|s| s == step);
+            if mine {
+                index.push(delete(CROSS_KV_NS, key));
+            }
+        }
+        effects.extend(self.cross_rows(ov, CROSS_INDEX_TENANT, &index)?);
         Ok(Plan::logged(effects, outcome))
     }
 }

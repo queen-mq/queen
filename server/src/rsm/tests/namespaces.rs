@@ -990,7 +990,8 @@ async fn a_step_across_namespaces_commits_everywhere_or_nowhere() {
     );
     assert_eq!(get(&r, "shop", "k").await["value"], 20);
 
-    // What a step across groups cannot carry yet is refused whole.
+    // What a step across groups cannot carry yet is refused whole: a
+    // position that forgets a group's place.
     let refused = r
         .transaction(
             ctx(),
@@ -998,16 +999,17 @@ async fn a_step_across_namespaces_commits_everywhere_or_nowhere() {
                 raw: json!({
                     "operations": [
                         {"type": "push", "items": [item("billing.invoices", 4, "s3")]},
-                        {"type": "ack", "transactionId": "x", "partitionId": "1", "leaseId": "l"},
                     ],
                     "kv": [{"op":"put","ns":"shop","key":"z","value":1,"ttlSeconds":600}],
+                    "positions": [{"queue": "shop.orders", "partition": "p0",
+                                   "consumerGroup": "g", "offset": null}],
                 })
                 .to_string()
                 .into_bytes(),
             },
         )
         .await
-        .expect_err("an ack in a step across groups");
+        .expect_err("a forgotten position in a step across groups");
     assert!(
         matches!(&refused, RsmError::Rejected { code, .. } if code == crate::rsm::planner::cross::UNSUPPORTED),
         "{refused:?}"
@@ -1078,8 +1080,9 @@ async fn a_prepared_step_holds_its_keys_until_the_resolver_lets_it_go() {
     // and lets it go; its decision goes too, the step finished everywhere.
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert_eq!(r.resolve_cross_steps().await, 1);
+    // (Decided in its decision group: group 1, its only one.)
     assert!(
-        step_row(&*groups[0], &namespaces::cross_decision_key(&step)).await["value"].is_null(),
+        step_row(&*groups[1], &namespaces::cross_decision_key(&step)).await["value"].is_null(),
         "the decision of a finished step goes"
     );
     assert_eq!(
@@ -1292,8 +1295,9 @@ async fn a_steps_rows_go_once_it_finished_everywhere() {
         .as_str()
         .expect("the step's id")
         .to_string();
+    // (Decided in its decision group: group 1, the lower of 1 and 2.)
     assert!(
-        step_row(&*groups[0], &namespaces::cross_decision_key(&step)).await["value"].is_null(),
+        step_row(&*groups[1], &namespaces::cross_decision_key(&step)).await["value"].is_null(),
         "no decision left: {}",
         out.body
     );
@@ -1525,6 +1529,593 @@ async fn the_step_metrics_name_pairs_and_waiting_steps() {
             .is_some_and(|s| (5..60).contains(&s)),
         "{text}"
     );
+
+    drop(r);
+    close(groups).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Configure `queue` into namespace `ns` with leases of `lease_s` seconds.
+async fn configure_leased(r: &dyn Rsm, queue: &str, ns: &str, lease_s: u64) {
+    let (status, body) = api(
+        r,
+        "POST",
+        "/api/v1/configure",
+        json!({"queue": queue, "namespace": ns, "options": {"leaseTime": lease_s}}),
+    )
+    .await;
+    assert!(status < 300, "configure {queue} into {ns}: {status} {body}");
+}
+
+/// The ack of `txn`, leased by `pop`, as a transaction's operation.
+fn ack_op(txn: &str, pop: &Value) -> Value {
+    json!({
+        "type": "ack",
+        "transactionId": txn,
+        "partitionId": pop["partitionId"],
+        "leaseId": pop["leaseId"],
+        "status": "completed",
+    })
+}
+
+/// The transaction ids of a pop's messages.
+fn txns_of(pop: &Value) -> Vec<String> {
+    pop["messages"]
+        .as_array()
+        .map(|m| {
+            m.iter()
+                .filter_map(|x| x["transactionId"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// A step acks a message in one namespace and pushes its result in another
+/// (2026-12-17: acks were refused in a step): committed, the message is gone
+/// for good; aborted, nothing of it applied and the partition is free again;
+/// an ack whose lease ran out votes no.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_step_acks_in_one_namespace_and_pushes_in_another() {
+    let dir = scratch("cross-acks");
+    let groups = open_groups(&dir).await;
+    let r = router(&groups);
+    assert_eq!(place(&r, "billing", 1).await.0, 200);
+    assert_eq!(place(&r, "shop", 2).await.0, 200);
+    configure_leased(&r, "billing.in", "billing", 1).await;
+    configure(&r, "shop.out", "shop").await;
+
+    // Committed: the ack and the push.
+    push(&r, json!([item("billing.in", 1, "in-1")])).await;
+    let p1 = pop(&r, "billing.in").await;
+    assert_eq!(txns_of(&p1), ["in-1"], "{p1}");
+    let out = txn(
+        &r,
+        json!({"operations": [
+            ack_op("in-1", &p1),
+            {"type": "push", "items": [item("shop.out", 1, "out-1")]},
+        ]}),
+    )
+    .await;
+    assert!(out.committed, "{}", out.body);
+    let body = parse(&out.body);
+    assert_eq!(body["groups"], 2, "{body}");
+    let results = body["results"].as_array().expect("results");
+    assert_eq!(results.len(), 2, "{body}");
+    assert_eq!(results[0]["type"], "ack", "{body}");
+    assert_eq!(results[0]["success"], true, "{body}");
+    assert_eq!(results[1]["type"], "push", "{body}");
+    assert_eq!(results[1]["success"], true, "{body}");
+    // In the store too, not only in its leader's memory: the finish wrote the
+    // cursor its prepare computed.
+    let depth = r
+        .depth(
+            ctx(),
+            crate::rsm::facade::DepthReq {
+                queue: "billing.in".into(),
+                group: Some("__QUEUE_MODE__".into()),
+            },
+        )
+        .await
+        .expect("depth");
+    assert_eq!(depth.pending, 0, "the stored cursor is past in-1");
+
+    // Aborted (a precondition of the shop part fails): nothing of it.
+    push(&r, json!([item("billing.in", 2, "in-2")])).await;
+    let p2 = pop(&r, "billing.in").await;
+    assert_eq!(txns_of(&p2), ["in-2"], "in-1 was acked: {p2}");
+    let out = txn(
+        &r,
+        json!({
+            "operations": [
+                ack_op("in-2", &p2),
+                {"type": "push", "items": [item("shop.out", 2, "out-2")]},
+            ],
+            "kv": [{"op":"put","ns":"shop","key":"k","value":1,"ttlSeconds":600,
+                    "expect": 12345, "required": true}],
+        }),
+    )
+    .await;
+    assert!(!out.committed, "{}", out.body);
+
+    // Its lease runs out: in-2 comes again (its ack never applied, and the
+    // step let the partition go); in-1 never does.
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    let p3 = pop(&r, "billing.in").await;
+    assert_eq!(txns_of(&p3), ["in-2"], "{p3}");
+
+    // An ack whose lease ran out votes no: the step rolls back.
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    let out = txn(
+        &r,
+        json!({"operations": [
+            ack_op("in-2", &p3),
+            {"type": "push", "items": [item("shop.out", 3, "out-3")]},
+        ]}),
+    )
+    .await;
+    assert!(!out.committed, "{}", out.body);
+    assert_eq!(parse(&out.body)["reason"], "rejected_ack", "{}", out.body);
+
+    // The shop got the committed step's push only.
+    let shop = pop(&r, "shop.out").await;
+    assert_eq!(txns_of(&shop), ["out-1"], "{shop}");
+
+    drop(r);
+    close(groups).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A prepared step's ack holds its partition until the step finishes: no
+/// pop takes the message once its lease runs out, no ack outside the step
+/// is taken; the resolver aborts the step past its deadline, and the
+/// message comes again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_prepared_steps_ack_holds_its_partition_until_the_step_finishes() {
+    let dir = scratch("cross-ack-hold");
+    let groups = open_groups(&dir).await;
+    let r = std::sync::Arc::new(router(&groups));
+    assert_eq!(place(&*r, "billing", 1).await.0, 200);
+    configure_leased(&*r, "billing.in", "billing", 1).await;
+    push(&*r, json!([item("billing.in", 1, "in-1")])).await;
+    let p1 = pop(&*r, "billing.in").await;
+    assert_eq!(txns_of(&p1), ["in-1"], "{p1}");
+
+    // A step prepared in group 1 whose router goes away.
+    let step = "0193b1c2-0000-7000-8000-00000000ac01".to_string();
+    let prepared = groups[1]
+        .transaction(
+            ReqCtx {
+                cross: Some(crate::rsm::facade::CrossRole::Prepare {
+                    step: step.clone(),
+                    deadline_us: wall_us_plus(2500),
+                    groups: vec![1],
+                }),
+                ..ctx()
+            },
+            TxnReq {
+                raw: json!({"operations": [ack_op("in-1", &p1)]})
+                    .to_string()
+                    .into_bytes(),
+            },
+        )
+        .await
+        .expect("prepare");
+    assert_eq!(parse(&prepared.body)["vote"], "yes", "{}", prepared.body);
+    let pin = step_row_in(
+        &*groups[1],
+        &namespaces::cross_pin_key(pid_of(&p1), "__QUEUE_MODE__"),
+    )
+    .await;
+    assert_eq!(
+        pin["value"]["step"],
+        step.as_str(),
+        "its cursor is pinned: {pin}"
+    );
+
+    // An ack outside the step is not taken while the step holds the cursor.
+    let short = ReqCtx::new(TENANT, Deadline::after(Duration::from_millis(600)));
+    let outside = r
+        .ack(
+            short,
+            AckReq {
+                queue: None,
+                group: String::new(),
+                raw: json!({"consumerGroup": "__QUEUE_MODE__",
+                            "acknowledgments": [ack_item("in-1", &p1)]})
+                .to_string()
+                .into_bytes(),
+            },
+        )
+        .await;
+    let taken = outside.as_ref().is_ok_and(|o| {
+        parse(&o.body)
+            .as_array()
+            .is_some_and(|a| a.iter().all(|i| i["success"] == true))
+    });
+    assert!(!taken, "an ack outside the step: {outside:?}");
+    // Its lease ran out, and still no pop takes it.
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    assert_eq!(
+        pop(&*r, "billing.in").await,
+        Value::Null,
+        "the step holds it"
+    );
+
+    // Past its deadline the resolver aborts it: the message comes again.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(r.resolve_cross_steps().await, 1);
+    assert!(
+        step_row_in(
+            &*groups[1],
+            &namespaces::cross_pin_key(pid_of(&p1), "__QUEUE_MODE__")
+        )
+        .await["value"]
+            .is_null(),
+        "its pin goes"
+    );
+    let again = pop(&*r, "billing.in").await;
+    assert_eq!(txns_of(&again), ["in-1"], "{again}");
+
+    drop(r);
+    close(groups).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A row of the steps' index tenant in group `g` (pins, index lines), or null.
+async fn step_row_in(g: &dyn Rsm, key: &str) -> Value {
+    let out = g
+        .kv(
+            ReqCtx::new(
+                namespaces::CROSS_INDEX_TENANT,
+                Deadline::after(Duration::from_secs(10)),
+            ),
+            KvReq {
+                ops: vec![json!({"op": "get", "ns": namespaces::CROSS_KV_NS, "key": key})],
+            },
+        )
+        .await
+        .expect("read a step index row");
+    out.results.first().cloned().unwrap_or(Value::Null)
+}
+
+/// A step sets a consumer group's position in one namespace and pushes in
+/// another (2026-12-17: positions were refused in a step).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_step_sets_a_position_in_one_namespace_and_pushes_in_another() {
+    let dir = scratch("cross-position");
+    let groups = open_groups(&dir).await;
+    let r = router(&groups);
+    assert_eq!(place(&r, "billing", 1).await.0, 200);
+    assert_eq!(place(&r, "shop", 2).await.0, 200);
+    configure(&r, "billing.in", "billing").await;
+    configure(&r, "shop.out", "shop").await;
+    push(
+        &r,
+        json!([item("billing.in", 1, "in-a"), item("billing.in", 2, "in-b")]),
+    )
+    .await;
+
+    let out = txn(
+        &r,
+        json!({
+            "operations": [{"type": "push", "items": [item("shop.out", 1, "out-1")]}],
+            "positions": [{"queue": "billing.in", "partition": "p0",
+                           "consumerGroup": "g1", "offset": 1}],
+        }),
+    )
+    .await;
+    assert!(out.committed, "{}", out.body);
+    let body = parse(&out.body);
+    let results = body["results"].as_array().expect("results");
+    assert_eq!(results.len(), 2, "{body}");
+    assert_eq!(results[1]["type"], "position", "{body}");
+    // In the store, not only in its leader's memory.
+    let depth = r
+        .depth(
+            ctx(),
+            crate::rsm::facade::DepthReq {
+                queue: "billing.in".into(),
+                group: Some("g1".into()),
+            },
+        )
+        .await
+        .expect("depth");
+    assert_eq!(depth.pending, 1, "the stored cursor of g1 is past in-a");
+
+    // Group g1 reads from offset 1: in-b only.
+    let mut req = pop_req("billing.in");
+    req.group = Some("g1".into());
+    let got = r.pop_wildcard(ctx(), req).await.expect("pop");
+    assert!(!got.empty, "g1 has in-b");
+    assert_eq!(txns_of(&parse(&got.body)), ["in-b"], "{}", got.body);
+    assert_eq!(txns_of(&pop(&r, "shop.out").await), ["out-1"]);
+
+    drop(r);
+    close(groups).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A part of step `step` prepared in group `g` (its router's call, sent
+/// straight to the group): `groups` the step's groups, `body` its share.
+async fn prepare_in(g: &dyn Rsm, step: &str, groups: Vec<u32>, deadline_ms: i64, body: Value) {
+    let out = g
+        .transaction(
+            ReqCtx {
+                cross: Some(crate::rsm::facade::CrossRole::Prepare {
+                    step: step.to_string(),
+                    deadline_us: wall_us_plus(deadline_ms),
+                    groups,
+                }),
+                ..ctx()
+            },
+            TxnReq {
+                raw: body.to_string().into_bytes(),
+            },
+        )
+        .await
+        .expect("prepare");
+    assert_eq!(parse(&out.body)["vote"], "yes", "{}", out.body);
+}
+
+/// The finish of step `step` in group `g`, as decided.
+async fn finish_in(g: &dyn Rsm, step: &str, commit: bool, body: Value) {
+    g.transaction(
+        ReqCtx {
+            cross: Some(crate::rsm::facade::CrossRole::Finish {
+                step: step.to_string(),
+                commit,
+            }),
+            ..ctx()
+        },
+        TxnReq {
+            raw: body.to_string().into_bytes(),
+        },
+    )
+    .await
+    .expect("finish");
+}
+
+fn short(ms: u64) -> ReqCtx {
+    ReqCtx::new(TENANT, Deadline::after(Duration::from_millis(ms)))
+}
+
+fn put_kv(ns: &str, key: &str, v: u64) -> Value {
+    json!({"op":"put","ns":ns,"key":key,"value":v,"ttlSeconds":600})
+}
+
+async fn list(r: &dyn Rsm, cx: ReqCtx, ns: &str, prefix: &str) -> Result<String, KvFailure> {
+    r.kv_list(
+        cx,
+        crate::rsm::facade::KvListReq {
+            namespace: ns.into(),
+            prefix: prefix.into(),
+            after: None,
+            limit: None,
+            keys_only: false,
+            include_expired: false,
+        },
+    )
+    .await
+}
+
+/// Not answered, to be sent again: a read-only call that waited out its
+/// deadline (`Timeout`), or a call the planner kept refusing until then
+/// (`Retry`, as a write of a held key ends).
+fn timed_out<T: std::fmt::Debug>(r: &Result<T, KvFailure>) -> bool {
+    matches!(
+        r,
+        Err(KvFailure::Rsm(RsmError::Timeout | RsmError::Retry { .. }))
+    )
+}
+
+/// A read of a key a step holds waits until the step finished in the key's
+/// group (2026-12-17: it was answered the value before the step). Between
+/// the finishes of a step's groups, a reader that saw one group's new value
+/// never reads another group's old one; keys nobody holds read at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_of_a_held_key_waits_until_its_step_finished_there() {
+    let dir = scratch("cross-read");
+    let groups = open_groups(&dir).await;
+    let r = std::sync::Arc::new(router(&groups));
+    assert_eq!(place(&*r, "billing", 1).await.0, 200);
+    assert_eq!(place(&*r, "shop", 2).await.0, 200);
+    kv(&*r, json!([put_kv("billing", "a", 1)]))
+        .await
+        .expect("put");
+    kv(
+        &*r,
+        json!([
+            put_kv("shop", "k-b", 1),
+            put_kv("shop", "k-c", 1),
+            put_kv("shop", "k-d", 1)
+        ]),
+    )
+    .await
+    .expect("put");
+
+    // A step that writes billing/a and shop/k-b and shop/k-z, decided commit in
+    // group 1 (its decision group); group 1 finished, group 2 not yet.
+    let step = "0193b1c2-0000-7000-8000-0000000eead1";
+    let a = json!({"kv": [put_kv("billing", "a", 2)]});
+    let bz = json!({"kv": [put_kv("shop", "k-b", 2), put_kv("shop", "k-z", 2)]});
+    prepare_in(&*groups[1], step, vec![1, 2], 20_000, a.clone()).await;
+    prepare_in(&*groups[2], step, vec![1, 2], 20_000, bz.clone()).await;
+    groups[1]
+        .catalog_change(
+            ctx(),
+            crate::rsm::planner::catalog::CatalogOp::CrossDecide {
+                step: step.into(),
+                commit: true,
+            },
+        )
+        .await
+        .expect("decided");
+    finish_in(&*groups[1], step, true, a).await;
+    assert_eq!(
+        get(&*r, "billing", "a").await["value"],
+        2,
+        "group 1 finished"
+    );
+
+    // shop/k-b is not read while group 2 holds it: its value now is the one
+    // before the step, which a reader of billing/a already saw past.
+    let get_b = r
+        .kv(
+            short(400),
+            KvReq {
+                ops: vec![json!({"op":"get","ns":"shop","key":"k-b"})],
+            },
+        )
+        .await;
+    assert!(timed_out(&get_b), "{get_b:?}");
+    let many = r
+        .kv(
+            short(400),
+            KvReq {
+                ops: vec![json!({"op":"getMany","ns":"shop","keys":["k-c","k-b"]})],
+            },
+        )
+        .await;
+    assert!(timed_out(&many), "{many:?}");
+    let by_prefix = r
+        .kv(
+            short(400),
+            KvReq {
+                ops: vec![json!({"op":"getPrefix","ns":"shop","prefix":"k-"})],
+            },
+        )
+        .await;
+    assert!(timed_out(&by_prefix), "{by_prefix:?}");
+    let page = list(&*r, short(400), "shop", "").await;
+    assert!(timed_out(&page), "{page:?}");
+    // Nor by a call that also writes (answered at its place in the log).
+    let with_write = r
+        .kv(
+            short(400),
+            KvReq {
+                ops: vec![
+                    put_kv("shop", "k-w", 1),
+                    json!({"op":"get","ns":"shop","key":"k-b"}),
+                ],
+            },
+        )
+        .await;
+    assert!(timed_out(&with_write), "{with_write:?}");
+    // Nor by a transaction of the group (its KV rider read at its place).
+    let in_txn = r
+        .transaction(
+            short(400),
+            TxnReq {
+                raw: json!({"kv": [{"op":"get","ns":"shop","key":"k-b"}]})
+                    .to_string()
+                    .into_bytes(),
+            },
+        )
+        .await;
+    // (Refused to be sent again: a facade that does not forward sends it
+    // back at once, `unavailable`, as it does a write of a held key; a
+    // cluster's facade sends it again until its deadline.)
+    let refused = match &in_txn {
+        Ok(out) => !out.committed && parse(&out.body)["reason"] == "unavailable",
+        Err(e) => matches!(e, RsmError::Timeout | RsmError::Retry { .. }),
+    };
+    assert!(refused, "{in_txn:?}");
+
+    // What nobody holds reads at once: another key, a prefix that does not
+    // reach a held key, a page that ends before one.
+    let started = Instant::now();
+    let c = r
+        .kv(
+            short(300),
+            KvReq {
+                ops: vec![json!({"op":"get","ns":"shop","key":"k-c"})],
+            },
+        )
+        .await
+        .expect("an unheld key");
+    assert_eq!(c.results[0]["value"], 1);
+    r.kv(
+        short(300),
+        KvReq {
+            ops: vec![json!({"op":"getPrefix","ns":"shop","prefix":"k-c"})],
+        },
+    )
+    .await
+    .expect("a prefix with no held key");
+    r.kv(
+        short(300),
+        KvReq {
+            ops: vec![json!({"op":"getPrefix","ns":"shop","prefix":"k-","after":"k-b","limit":1})],
+        },
+    )
+    .await
+    .expect("a page that ends before the held k-z");
+    list(&*r, short(300), "shop", "k-c")
+        .await
+        .expect("a list with no held key");
+    assert!(
+        started.elapsed() < Duration::from_millis(900),
+        "{:?}",
+        started.elapsed()
+    );
+
+    // A read that waits reads the step's value once group 2 finishes.
+    let r2 = r.clone();
+    let waiting = tokio::spawn(async move {
+        r2.kv(
+            ReqCtx::new(TENANT, Deadline::after(Duration::from_secs(5))),
+            KvReq {
+                ops: vec![json!({"op":"get","ns":"shop","key":"k-b"})],
+            },
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!waiting.is_finished(), "it waits for the step");
+    finish_in(&*groups[2], step, true, bz).await;
+    let got = waiting.await.expect("join").expect("read once finished");
+    assert_eq!(got.results[0]["value"], 2, "{:?}", got.results);
+
+    drop(r);
+    close(groups).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A step let go without committing frees the keys it held: a read that
+/// waited on one reads the value before the step.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_waiting_on_an_aborted_steps_key_reads_the_old_value() {
+    let dir = scratch("cross-read-abort");
+    let groups = open_groups(&dir).await;
+    let r = std::sync::Arc::new(router(&groups));
+    assert_eq!(place(&*r, "shop", 2).await.0, 200);
+    kv(&*r, json!([put_kv("shop", "b", 1)])).await.expect("put");
+    // Prepared in group 2, its router gone; its deadline near.
+    let step = "0193b1c2-0000-7000-8000-0000000eead2";
+    prepare_in(
+        &*groups[2],
+        step,
+        vec![2],
+        600,
+        json!({"kv": [put_kv("shop", "b", 9)]}),
+    )
+    .await;
+    let r2 = r.clone();
+    let waiting = tokio::spawn(async move {
+        r2.kv(
+            ReqCtx::new(TENANT, Deadline::after(Duration::from_secs(5))),
+            KvReq {
+                ops: vec![json!({"op":"get","ns":"shop","key":"b"})],
+            },
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert!(!waiting.is_finished(), "it waits for the step");
+    // Past its deadline the resolver aborts it: the key is free, unchanged.
+    assert_eq!(r.resolve_cross_steps().await, 1);
+    let got = waiting.await.expect("join").expect("read once let go");
+    assert_eq!(got.results[0]["value"], 1, "{:?}", got.results);
 
     drop(r);
     close(groups).await;

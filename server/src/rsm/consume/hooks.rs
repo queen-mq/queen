@@ -338,7 +338,15 @@ impl Engine {
                         // reports the effect before its store commit, so a pop
                         // that built the part from the store now could read
                         // the row before it (2.12).
-                        let mut cur = super::state::Cur::from_row(row, term);
+                        // (A part a step pinned is its step's: reserved by
+                        // it, or built from its finish's row, [`super::steps`].)
+                        let pin = self.pin_build(*pid, group);
+                        let mut cur = match &pin {
+                            super::steps::PinBuild::Finished(r) => {
+                                super::state::Cur::from_row(r, term)
+                            }
+                            _ => super::state::Cur::from_row(row, term),
+                        };
                         if let Some(l) = cur.lease.as_mut() {
                             // As below: this node's clock, no delivered set.
                             l.foreign = false;
@@ -347,6 +355,9 @@ impl Engine {
                             cur.lease = None;
                         }
                         let mut part = super::state::Part::new(cur, true);
+                        if let super::steps::PinBuild::Reserved(step) = pin {
+                            part.reserved = Some(step);
+                        }
                         // Adopted, durable: never "untouched" for a stopped load.
                         part.ver = 1;
                         part.durable_ver = 1;
@@ -449,6 +460,21 @@ impl Engine {
                 let mut st = lock(&g.st);
                 if st.load != Load::Partial {
                     st.late.push(*pid);
+                }
+            }
+            // A step's finished mark (`planner/cross.rs`): its reservation
+            // resolves and its pins go ([`super::steps`]). Clients cannot
+            // write this namespace.
+            Effect::KvPut { ns, key, value, .. } if ns == crate::namespaces::CROSS_KV_NS => {
+                let step = key
+                    .strip_prefix("f/")
+                    .and_then(crate::frames::uuid_string_to_bytes);
+                if let Some(step) = step {
+                    let commit = serde_json::from_slice::<serde_json::Value>(value)
+                        .ok()
+                        .and_then(|v| v.get("commit").and_then(serde_json::Value::as_bool))
+                        .unwrap_or(false);
+                    self.step_finished(step, commit);
                 }
             }
             _ => {}

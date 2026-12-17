@@ -79,9 +79,10 @@ pub const MAX_NAME_LEN: usize = 64 - LOCKS_KV_NS_PREFIX.len();
 
 /// The KV namespace of steps across namespaces (phase 3,
 /// `rsm::planner::cross`): in each group a step touches, its prepared part
-/// (`p/<step>`), its holds on the keys it writes (`h/<kv ns>/<key>`) and its
-/// finished mark (`f/<step>`); in the tenant's default group, its decision
-/// (`d/<step>`). Written only by the cross-step commands.
+/// (`p/<step>`), its holds on the keys it writes, checks or reads
+/// (`h/<kv ns>/<key>`) and its finished mark (`f/<step>`); in its decision
+/// group (the lowest of its groups), its decision (`d/<step>`). Written only
+/// by the cross-step commands.
 pub const CROSS_KV_NS: &str = "queen-cross";
 
 /// The tenant whose `queen-cross` rows list every group's prepared steps
@@ -100,7 +101,7 @@ pub fn cross_hold_key(kv_ns: &str, key: &str) -> String {
     format!("h/{kv_ns}/{key}")
 }
 
-/// A step's decision, in the tenant's default group.
+/// A step's decision, in its decision group (the lowest of its groups).
 pub fn cross_decision_key(step: &str) -> String {
     format!("d/{step}")
 }
@@ -108,6 +109,24 @@ pub fn cross_decision_key(step: &str) -> String {
 /// A step's finished mark in a group.
 pub fn cross_done_key(step: &str) -> String {
     format!("f/{step}")
+}
+
+/// A step's pin on the cursor of consumer group `group` on partition `pid`,
+/// in [`CROSS_INDEX_TENANT`]: the part its prepare reserved, which a leader
+/// that begins to lead holds for it until its finish
+/// (`crate::rsm::consume::steps`).
+pub fn cross_pin_key(pid: u64, group: &str) -> String {
+    format!("a/{pid}/{group}")
+}
+
+/// The pins' prefix ([`cross_pin_key`]).
+pub const CROSS_PIN_PREFIX: &str = "a/";
+
+/// `(pid, group)` of a pin's key, or `None` for another key.
+pub fn parse_cross_pin_key(key: &str) -> Option<(u64, &str)> {
+    let rest = key.strip_prefix(CROSS_PIN_PREFIX)?;
+    let (pid, group) = rest.split_once('/')?;
+    Some((pid.parse().ok()?, group))
 }
 
 /// The refusal of a write that reached a group its namespace does not live in:

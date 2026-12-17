@@ -1195,6 +1195,20 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                     }
                 }
             }
+            // A read of a held key waits too (`cross.rs`, `read_hold`): it is
+            // answered at this call's place in the log, and a step whose other
+            // groups finished already would be read half done.
+            if op.is_read() {
+                if let Some(step) = self.read_hold(ov, tenant, op)? {
+                    return Err(Refusal::retry(
+                        "unavailable",
+                        format!(
+                            "op at index {i}: a key it reads is held by step {step} across \
+                             namespaces until it finishes"
+                        ),
+                    ));
+                }
+            }
             let verdict = match op {
                 KvOp::Get { ns, key } => {
                     // This must be read BEFORE the later write of the same key; a

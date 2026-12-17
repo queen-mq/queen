@@ -172,10 +172,16 @@ impl H {
     }
 
     pub fn failover_with(&mut self, k: Knobs) {
+        self.failover_at(k, u64::MAX);
+    }
+
+    /// A new leader that begins at log index `last_index`: an entry applied
+    /// past it is this term's ([`H::apply_at`]).
+    pub fn failover_at(&mut self, k: Knobs, last_index: u64) {
         self.e.on_step_down();
         let e = Engine::with_knobs(self.store.clone(), k);
         e.set_mode(IndexMode::Txns);
-        e.on_leader(2, u64::MAX);
+        e.on_leader(2, last_index);
         e.serve_after_us.store(0, Ordering::Release);
         self.e = e;
     }
@@ -407,6 +413,33 @@ impl H {
             Effect::QueueUpsert { tenant, queue, cfg } => {
                 w.put_queue(tenant, queue, cfg).expect("queue")
             }
+            // A step's rows (`tests_steps`): its pins, its finished mark.
+            Effect::KvPut {
+                tenant,
+                ns,
+                key,
+                value,
+                version,
+                expires_at_us,
+                created_at_us,
+                updated_at_us,
+            } => w
+                .put_kv(
+                    tenant,
+                    ns,
+                    key,
+                    &crate::rsm::store::rows::KvRow {
+                        value: value.clone(),
+                        version: *version,
+                        expires_at_us: *expires_at_us,
+                        created_at_us: *created_at_us,
+                        updated_at_us: *updated_at_us,
+                    },
+                )
+                .expect("kv"),
+            Effect::KvDelete { tenant, ns, key } => {
+                w.del_kv(tenant, ns, key).expect("kv delete");
+            }
             other => panic!("the engine logged an unexpected effect: {other:?}"),
         }
     }
@@ -414,6 +447,12 @@ impl H {
     /// Apply a list of effects (a checkpoint's, a transaction's) and report
     /// them to the engine as apply does.
     pub fn apply(&mut self, effects: &[Effect]) {
+        self.apply_at(effects, 0);
+    }
+
+    /// [`H::apply`] of an entry at log index `index`: past the index a leader
+    /// began at, its cursor rows are that leader's own term's.
+    pub fn apply_at(&mut self, effects: &[Effect], index: u64) {
         let mut w = self.store.write().expect("write");
         for e in effects {
             H::apply_effect(&mut w, e);
@@ -421,7 +460,7 @@ impl H {
         w.commit().expect("commit");
         drop(w);
         for e in effects {
-            self.e.on_effect(e, 0);
+            self.e.on_effect(e, index);
         }
         self.logged.extend_from_slice(effects);
     }

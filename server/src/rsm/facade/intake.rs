@@ -25,6 +25,7 @@ use crate::rsm::batcher::{Command, CommandTx, Reply, Submission};
 use crate::rsm::consume::{Engine, Served, RESERVED};
 use crate::rsm::effect::Effect;
 use crate::rsm::entry::RequestId;
+use crate::rsm::planner::catalog::{CatalogCommand, CatalogOp};
 use crate::rsm::planner::txn::TxnCommand;
 use crate::rsm::planner::{EffectsCommand, Refusal};
 
@@ -97,6 +98,9 @@ pub(super) async fn submit_here(
     {
         return Ok(Reply::Refused(crate::rsm::link::standby_refusal()));
     }
+    // A step's prepare whose consumption half this call reserved: released
+    // when the prepare is refused (nothing of it was logged).
+    let mut reserved_step: Option<RequestId> = None;
     let command = match command {
         // A retry of a transaction that committed (its reply lost, or the
         // leader changed under it): the batcher answers it from the record
@@ -104,6 +108,18 @@ pub(super) async fn submit_here(
         // — their leases released — and roll it back, although it committed.
         Command::Transaction(t) if has_consumption_half(&t) && engine.recorded(&t.request_id) => {
             Command::Transaction(t)
+        }
+        Command::Catalog(c) if matches!(c.op, CatalogOp::CrossPrepare { .. }) => {
+            match prepare_step(engine, c, deadline).await {
+                Ok((c, created)) => {
+                    reserved_step = created;
+                    Command::Catalog(c)
+                }
+                Err(refusal) if refusal.retryable && refusal.code == "not_leader" => {
+                    return Ok(Reply::Retry { hint: None })
+                }
+                Err(refusal) => return Ok(Reply::Refused(refusal)),
+            }
         }
         Command::Transaction(t) if has_consumption_half(&t) => {
             match prepare(engine, t, deadline).await {
@@ -131,9 +147,80 @@ pub(super) async fn submit_here(
         }
     }
     let Some(tx) = batcher() else {
+        if let Some(step) = reserved_step {
+            engine.txn_resolve(step, false);
+        }
         return Err(RsmError::Internal("planner channel closed".into()));
     };
-    to_batcher(tx, command, deadline, proposed).await
+    let reply = to_batcher(tx, command, deadline, proposed).await;
+    if let (Some(step), Ok(Reply::Refused(_))) = (reserved_step, &reply) {
+        // Refused (a NO, or a refusal to try again): nothing of it was
+        // logged, and its parts are free again. An outcome not known keeps
+        // them: its entry may still land, and its finish releases them (or,
+        // past its deadline, the engine's own look, `Engine::expire_txns`).
+        engine.txn_resolve(step, false);
+    }
+    reply
+}
+
+/// A step's prepare (`planner/cross.rs`) whose part carries a consumption
+/// half — acks, positions: the engine validates and reserves it here, as it
+/// does a transaction's ([`prepare`]), but under the STEP's id, and keeps the
+/// reservation until the step finishes, not for `QUEEN_CONSUME_TXN_TTL_MS`
+/// ([`Engine::hold_for_step`]). The part's rows ride in its prepare, and its
+/// finish writes them. `Some(step)` when this call made the reservation.
+///
+/// A step this engine already knows as prepared by an earlier leader (its
+/// parts pinned) or as finished is not prepared again: the planner answers
+/// it as prepared or finished, and a reservation made now would hold parts
+/// nobody finishes.
+async fn prepare_step(
+    engine: &Engine,
+    mut c: CatalogCommand,
+    deadline: Instant,
+) -> Result<(CatalogCommand, Option<RequestId>), Refusal> {
+    let CatalogOp::CrossPrepare {
+        step,
+        cmd,
+        deadline_us,
+        ..
+    } = &mut c.op
+    else {
+        return Ok((c, None));
+    };
+    let Ok(t) = postcard::from_bytes::<TxnCommand>(cmd) else {
+        // The planner refuses what it cannot read.
+        return Ok((c, None));
+    };
+    if !has_consumption_half(&t) {
+        return Ok((c, None));
+    }
+    let Some(step_id) = crate::frames::uuid_string_to_bytes(step) else {
+        return Err(Refusal::client("bad_request", "a step id is a uuid"));
+    };
+    if engine.recorded(&c.request_id) || engine.step_settled(&step_id) {
+        return Ok((c, None));
+    }
+    let existing = engine.holds_reservation(&step_id);
+    let own_id = t.request_id;
+    let mut t = t;
+    t.request_id = step_id;
+    let Command::Transaction(mut t) = prepare(engine, t, deadline).await? else {
+        unreachable!("prepare answers a transaction");
+    };
+    t.request_id = own_id;
+    let created = (!existing).then_some(step_id);
+    match postcard::to_allocvec(&t) {
+        Ok(bytes) => *cmd = bytes,
+        Err(e) => {
+            if let Some(step) = created {
+                engine.txn_resolve(step, false);
+            }
+            return Err(Refusal::client("internal", format!("a step's part: {e}")));
+        }
+    }
+    engine.hold_for_step(&step_id, *deadline_us);
+    Ok((c, created))
 }
 
 /// The engine's half of a transaction: validated and reserved against its

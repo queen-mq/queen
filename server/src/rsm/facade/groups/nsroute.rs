@@ -2507,7 +2507,7 @@ fn step_namespaces(cat: &Catalog, body: &Value) -> std::collections::BTreeSet<St
             queue(it.get("queue").and_then(Value::as_str));
         }
     }
-    for op in list("timers") {
+    for op in list("timers").into_iter().chain(list("positions")) {
         queue(op.get("queue").and_then(Value::as_str));
     }
     for op in list("kv") {
@@ -2515,6 +2515,7 @@ fn step_namespaces(cat: &Catalog, body: &Value) -> std::collections::BTreeSet<St
             out.insert(namespaces::namespace_of_kv_ns(ns).to_string());
         }
     }
+    // (An ack names its partition, not its queue: it is not counted.)
     out
 }
 
@@ -2525,6 +2526,9 @@ struct Part {
     operations: Vec<Value>,
     kv: Vec<Value>,
     timers: Vec<Value>,
+    positions: Vec<Value>,
+    /// The step's lease hints, for a part with acks ([`GroupRouter::step_parts`]).
+    required_leases: Vec<Value>,
     /// The whole answer's index of the part's result `k`.
     places: Vec<usize>,
 }
@@ -2540,6 +2544,15 @@ impl Part {
         }
         if !self.timers.is_empty() {
             b.insert("timers".into(), Value::Array(self.timers.clone()));
+        }
+        if !self.positions.is_empty() {
+            b.insert("positions".into(), Value::Array(self.positions.clone()));
+        }
+        if !self.required_leases.is_empty() {
+            b.insert(
+                "requiredLeases".into(),
+                Value::Array(self.required_leases.clone()),
+            );
         }
         Value::Object(b).to_string().into_bytes()
     }
@@ -2586,15 +2599,6 @@ impl GroupRouter {
         tenant: &str,
         body: &Value,
     ) -> Result<Vec<(usize, Part)>, RsmError> {
-        for k in ["positions", "requiredLeases"] {
-            if body
-                .get(k)
-                .and_then(Value::as_array)
-                .is_some_and(|a| !a.is_empty())
-            {
-                return Err(unsupported_step(k));
-            }
-        }
         let mut parts: Vec<(usize, Part)> = Vec::new();
         fn part_of(parts: &mut Vec<(usize, Part)>, g: usize) -> usize {
             match parts.iter().position(|(h, _)| *h == g) {
@@ -2613,6 +2617,24 @@ impl GroupRouter {
                 .unwrap_or_default()
         };
         let mut placed: Vec<(usize, &'static str, Value, usize)> = Vec::new();
+        // The leases a lease-less ack may be the worker of: the body's
+        // `requiredLeases` and every ack's own lease. Every part with an ack
+        // gets them all, so each group finds the one hint a single-group
+        // transaction would (the facade: one distinct lease, or none).
+        let mut hints: Vec<Value> = Vec::new();
+        let mut hint = |l: &str| {
+            if !l.is_empty() && !hints.iter().any(|h| h.as_str() == Some(l)) {
+                hints.push(Value::String(l.to_string()));
+            }
+        };
+        for l in list("requiredLeases") {
+            hint(l.as_str().unwrap_or(""));
+        }
+        for op in list("operations") {
+            if op.get("type").and_then(Value::as_str) == Some("ack") {
+                hint(op.get("leaseId").and_then(Value::as_str).unwrap_or(""));
+            }
+        }
         for op in list("operations") {
             match op.get("type").and_then(Value::as_str) {
                 Some("push") => match op.get("items").and_then(Value::as_array) {
@@ -2635,6 +2657,15 @@ impl GroupRouter {
                         flat += 1;
                     }
                 },
+                // An ack to the group of its partition (a partition id names
+                // its group), where the engine that leased it serves it.
+                Some("ack") => {
+                    let g = self
+                        .element_group(cat, tenant, &op)
+                        .unwrap_or_else(|| self.default_group(tenant));
+                    placed.push((g, "operations", op.clone(), flat));
+                    flat += 1;
+                }
                 Some(other) => return Err(unsupported_step(&format!("{other} operations"))),
                 None => return Err(unsupported_step("an operation without a type")),
             }
@@ -2657,9 +2688,22 @@ impl GroupRouter {
             ));
             flat += 1;
         }
+        // A position to its queue's group. One that forgets a group's place
+        // (no offset) is not a step's: its finish deletes a cursor, which a
+        // new leader could not build the part from (`consume/steps.rs`).
+        for op in list("positions") {
+            if op.get("offset").is_none_or(Value::is_null) {
+                return Err(unsupported_step("a position that forgets a group's place"));
+            }
+            let g = self
+                .element_group(cat, tenant, &op)
+                .unwrap_or_else(|| self.default_group(tenant));
+            placed.push((g, "positions", op.clone(), flat));
+            flat += 1;
+        }
         // The answer of a part is its operations, then its KV ops, then its
-        // timers: placed in that order.
-        for kind in ["operations", "kv", "timers"] {
+        // timers, then its positions: placed in that order.
+        for kind in ["operations", "kv", "timers", "positions"] {
             for (g, k, v, at) in &placed {
                 if *k != kind {
                     continue;
@@ -2669,16 +2713,26 @@ impl GroupRouter {
                 match kind {
                     "operations" => p.operations.push(v.clone()),
                     "kv" => p.kv.push(v.clone()),
-                    _ => p.timers.push(v.clone()),
+                    "timers" => p.timers.push(v.clone()),
+                    _ => p.positions.push(v.clone()),
                 }
                 p.places.push(*at);
+            }
+        }
+        for (_, p) in parts.iter_mut() {
+            let acks = p
+                .operations
+                .iter()
+                .any(|op| op.get("type").and_then(Value::as_str) == Some("ack"));
+            if acks {
+                p.required_leases = hints.clone();
             }
         }
         Ok(parts)
     }
 
     /// A transaction over several groups, as one step: prepared in every
-    /// group, decided once in the tenant's default group, finished in every
+    /// group, decided once in its decision group (the lowest of its groups), finished in every
     /// group that prepared (`rsm/planner/cross.rs`).
     async fn cross_step(&self, ctx: ReqCtx, body: &Value) -> Result<TxnOut, RsmError> {
         let tenant = ctx.tenant.clone();
@@ -2734,7 +2788,9 @@ impl GroupRouter {
                 }
             }
             // 2. Decide, once.
-            let commit = self.decide(&ctx, &step, no.is_none()).await?;
+            let decider =
+                self.decision_group(&tenant, &parts.iter().map(|(g, _)| *g).collect::<Vec<_>>());
+            let commit = self.decide(&ctx, decider, &step, no.is_none()).await?;
             // 3. Finish everywhere it may have prepared: a NO prepared
             //    nothing, and a finish of nothing is answered at once.
             let finishes = parts.iter().map(|(g, p)| {
@@ -2752,7 +2808,7 @@ impl GroupRouter {
             let done = futures_util::future::join_all(finishes).await;
             // Finished in every group: its decision is no longer needed.
             if done.iter().all(Result::is_ok) {
-                self.forget_step(&ctx, &step).await;
+                self.forget_step(&ctx, decider, &step).await;
             }
             if !commit {
                 if let Some(w) = astray {
@@ -2808,10 +2864,55 @@ impl GroupRouter {
         Err(lost_its_way())
     }
 
-    /// Step `step`'s decision in the tenant's default group: `commit` unless
-    /// another was written first. The decision written is the answer.
-    async fn decide(&self, ctx: &ReqCtx, step: &str, commit: bool) -> Result<bool, RsmError> {
-        let d = self.default_group(&ctx.tenant);
+    /// The group that holds step `groups`' decision: the lowest of the
+    /// groups the step prepares in, so a step between namespace groups never
+    /// needs the tenant's default group. Every part keeps the step's groups
+    /// (`p/<step>`), so the router and every resolver find the same one. A
+    /// part prepared without them (none since 12-17) was decided in the
+    /// tenant's default group.
+    pub(super) fn decision_group(&self, tenant: &str, groups: &[usize]) -> usize {
+        groups
+            .iter()
+            .copied()
+            .filter(|g| *g < self.groups.len())
+            .min()
+            .unwrap_or_else(|| self.default_group(tenant))
+    }
+
+    /// Step `step`'s decision in its decision group `d`
+    /// ([`GroupRouter::decision_group`]): `commit` unless another was written
+    /// first. The decision written is the answer.
+    ///
+    /// Sent again, until `ctx`'s deadline, while the group answers that it
+    /// cannot take it now (its leader changing): a decision written twice is
+    /// the first one, and a step left undecided holds its keys and cursors
+    /// until the resolver aborts it, seconds later.
+    async fn decide(
+        &self,
+        ctx: &ReqCtx,
+        d: usize,
+        step: &str,
+        commit: bool,
+    ) -> Result<bool, RsmError> {
+        let mut wait = Duration::from_millis(5);
+        loop {
+            match self.decide_once(ctx, d, step, commit).await {
+                Err(RsmError::Retry { .. } | RsmError::NoLeader) if !ctx.deadline.expired() => {
+                    tokio::time::sleep(wait.min(ctx.deadline.remaining())).await;
+                    wait = (wait * 2).min(Duration::from_millis(200));
+                }
+                other => return other,
+            }
+        }
+    }
+
+    async fn decide_once(
+        &self,
+        ctx: &ReqCtx,
+        d: usize,
+        step: &str,
+        commit: bool,
+    ) -> Result<bool, RsmError> {
         let op = crate::rsm::planner::catalog::CatalogOp::CrossDecide {
             step: step.to_string(),
             commit,
@@ -2935,7 +3036,8 @@ impl GroupRouter {
             tenant,
             crate::rsm::facade::Deadline::after(Duration::from_secs(10)),
         );
-        let commit = self.decide(&ctx, step, false).await?;
+        // Its part here first: the step's groups, which name the group that
+        // holds its decision.
         let prep = self.groups[g]
             .kv(
                 next_ctx(&ctx),
@@ -2958,11 +3060,6 @@ impl GroupRouter {
             .and_then(|r| r.get("value"))
             .cloned()
             .unwrap_or(Value::Null);
-        let body = value
-            .get("body")
-            .and_then(Value::as_str)
-            .unwrap_or("{}")
-            .to_string();
         let step_groups: Vec<usize> = value
             .get("groups")
             .and_then(Value::as_array)
@@ -2973,6 +3070,18 @@ impl GroupRouter {
                     .collect()
             })
             .unwrap_or_default();
+        // Decided where its groups say (a part read as gone — finished, or an
+        // index line left behind — names none: the tenant's default group,
+        // where a step was decided until 12-17). The finish reads the part
+        // again where it is planned: a read here that missed it never turns a
+        // decided commit into an abort.
+        let decider = self.decision_group(tenant, &step_groups);
+        let commit = self.decide(&ctx, decider, step, false).await?;
+        let body = value
+            .get("body")
+            .and_then(Value::as_str)
+            .unwrap_or("{}")
+            .to_string();
         let sub = ReqCtx {
             cross: Some(crate::rsm::facade::CrossRole::Finish {
                 step: step.to_string(),
@@ -2990,7 +3099,8 @@ impl GroupRouter {
             .await?;
         // The last part finished: the decision goes.
         if !step_groups.is_empty() && self.nothing_prepared(&ctx, step, &step_groups).await {
-            self.forget_step(&ctx, step).await;
+            let decider = self.decision_group(tenant, &step_groups);
+            self.forget_step(&ctx, decider, step).await;
         }
         Ok(())
     }
@@ -3026,10 +3136,10 @@ impl GroupRouter {
         true
     }
 
-    /// Step `step`'s decision goes ([`CatalogOp::CrossForget`]): it finished in
-    /// every group. A failure leaves it to its 7-day expiry.
-    async fn forget_step(&self, ctx: &ReqCtx, step: &str) {
-        let d = self.default_group(&ctx.tenant);
+    /// Step `step`'s decision goes from its decision group `d`
+    /// ([`CatalogOp::CrossForget`]): it finished in every group. A failure
+    /// leaves it to its 7-day expiry.
+    async fn forget_step(&self, ctx: &ReqCtx, d: usize, step: &str) {
         let op = crate::rsm::planner::catalog::CatalogOp::CrossForget {
             step: step.to_string(),
         };
