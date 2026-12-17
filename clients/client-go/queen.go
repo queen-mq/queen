@@ -136,7 +136,8 @@ func (q *Queen) Ack(ctx context.Context, messages interface{}, success bool, opt
 			ConsumerGroup: opts.ConsumerGroup,
 		}
 
-		result, err := q.httpClient.Post(ctx, "/api/v1/ack", req)
+		result, err := q.httpClient.Post(ctx, "/api/v1/ack", req,
+			WithRoute(RouteHint{PartitionID: msg.PartitionID, LeaseID: msg.LeaseID}))
 		if err != nil {
 			return nil, fmt.Errorf("ack request failed: %w", err)
 		}
@@ -173,7 +174,9 @@ func (q *Queen) Ack(ctx context.Context, messages interface{}, success bool, opt
 		ConsumerGroup:   opts.ConsumerGroup,
 	}
 
-	result, err := q.httpClient.Post(ctx, "/api/v1/ack/batch", req)
+	// Routed by its first message: the broker cuts a batch over several groups.
+	result, err := q.httpClient.Post(ctx, "/api/v1/ack/batch", req,
+		WithRoute(RouteHint{PartitionID: msgs[0].PartitionID, LeaseID: msgs[0].LeaseID}))
 	if err != nil {
 		return nil, fmt.Errorf("batch ack request failed: %w", err)
 	}
@@ -299,7 +302,8 @@ func (q *Queen) Renew(ctx context.Context, messages interface{}) ([]RenewRespons
 	var responses []RenewResponse
 	for _, leaseID := range leaseIDs {
 		path := fmt.Sprintf("/api/v1/lease/%s/extend", leaseID)
-		result, err := q.httpClient.Post(ctx, path, map[string]interface{}{})
+		result, err := q.httpClient.Post(ctx, path, map[string]interface{}{},
+			WithRoute(RouteHint{LeaseID: leaseID}))
 
 		resp := RenewResponse{LeaseID: leaseID}
 		if err != nil {

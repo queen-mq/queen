@@ -2637,6 +2637,24 @@ async fn the_group_lag_sample_counts_every_partition_by_its_subscription() {
     assert!(cut.is_none(), "a cut walk answers nothing: {cut:?}");
     assert!(at > 1, "pairs walked before the cut: {at}");
 
+    // Phase 5: what the export falls back to then — each group's pending
+    // counter — says what the walk says, one read per group.
+    let counted = facade.group_pending_counters_for_test();
+    let count_of = |g: &str| {
+        counted
+            .iter()
+            .find(|l| {
+                l.tenant == crate::config::DEFAULT_TENANT && l.queue == "lag-q" && l.group == g
+            })
+            .map(|l| l.pending)
+            .unwrap_or_else(|| panic!("{g} in {counted:?}"))
+    };
+    assert_eq!(
+        (count_of("g1"), count_of("g2")),
+        (g1.pending, g2.pending),
+        "the counters against the walk: {counted:?}"
+    );
+
     facade.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }

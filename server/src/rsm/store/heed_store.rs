@@ -128,8 +128,8 @@ use std::cell::{Cell, RefCell};
 use std::io::Write as _;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use heed::types::Bytes;
 use heed::{Database, Env, EnvFlags, EnvOpenOptions, RwTxn, WithoutTls};
@@ -140,7 +140,8 @@ use super::integrity::{
 };
 pub(crate) use super::ram::RamKey;
 use super::ram::{
-    range_is_walkable, Arena, DirtyMap, PooledBuf, RamTable, RamVal, RepackPos, Repacked, ScanBuf,
+    range_is_walkable, Arena, DirtyMap, EvictPos, Evicted, PooledBuf, Probe, RamTable, RamVal,
+    RepackPos, Repacked, ScanBuf, ROW_OVERHEAD,
 };
 use super::sigbus::{self, MapWatch};
 use super::{
@@ -389,6 +390,142 @@ pub struct HeedStore {
     txns_without_hashes: Option<bool>,
     /// [`StoreOpts::qlog_holds_hashes`].
     qlog_holds_hashes: bool,
+    /// Phase 5, by keyspace slot: the table is a CACHE of LMDB
+    /// ([`Keyspace::cacheable`] and [`StoreOpts::cache`]; [`super::ram`]'s
+    /// "Partial tables").
+    partial: Vec<bool>,
+    /// By slot: a cache that holds EVERY row of its keyspace — loaded whole
+    /// at open, nothing dropped since. Its miss is no row, read from nowhere,
+    /// and its scans read RAM only, as a full table's. Cleared for good
+    /// before its first eviction, and read AFTER a probe found nothing, so a
+    /// reader that missed a dropped row sees it cleared.
+    complete: Vec<AtomicBool>,
+    /// Checkpoint cuts settled (written, or handed back to the dirty sets). A
+    /// miss caches what it read from LMDB only when none settled since the
+    /// read began: a settle is what lets a row LMDB just took be dropped, and
+    /// a slow miss must not put back the row it replaced.
+    settled: AtomicU64,
+    /// [`StoreOpts::cache_bytes`] (0: no limit), changed at runtime by
+    /// [`HeedStore::set_cache_budget`].
+    cache_budget: AtomicU64,
+    /// The eviction sweeps ([`HeedStore::trim_cache`]).
+    evictor: Mutex<Evictor>,
+    /// This store's share of the process's cache budget.
+    cache_slot: CacheSlot,
+}
+
+/// Where the eviction sweeps are: one position per keyspace slot, the next
+/// keyspace to sweep, and each cached table's mean value size (a dense or
+/// prefixed table keeps no byte count): from the load, then from the sweeps.
+struct Evictor {
+    pos: Vec<EvictPos>,
+    next: usize,
+    avg_val: Vec<u64>,
+}
+
+/// A cached keyspace's mean value size before anything measured it.
+const DEFAULT_AVG_VAL: u64 = 64;
+
+/// Where a miss gets its LMDB snapshot: a FRESH read transaction for each,
+/// which sees every commit before it, so the row it reads is current
+/// ([`super::ram`]'s "Partial tables").
+///
+/// Keeping one per read handle while no cut settled is sound — a cut's keys
+/// stay visible in RAM from before its commit until its settle — and takes
+/// LMDB's reader-table mutex (`MDB_NOTLS`) once instead of once a miss. It
+/// made cold pushes 12 times slower on 3 VMs (2026-12-17: 81k pushes a minute
+/// against 1.64M, 1M partitions, a 256 MB cache): every read then held a
+/// reader slot and a snapshot for its whole call, with up to 512 blocking
+/// threads reading at once. The type stays the one place a miss's snapshot
+/// comes from (`a_kept_miss_snapshot_is_not_read_after_a_cut_settles` holds
+/// any reuse to the settle rule).
+pub(crate) struct MissTxn<'s> {
+    _store: std::marker::PhantomData<&'s HeedStore>,
+}
+
+impl<'s> MissTxn<'s> {
+    pub(crate) fn new() -> MissTxn<'s> {
+        MissTxn {
+            _store: std::marker::PhantomData,
+        }
+    }
+
+    /// `f` over a fresh read transaction and the settle count read before it
+    /// opened (the `seen` a fill of what it read is checked against).
+    fn with<R>(
+        &self,
+        store: &'s HeedStore,
+        f: impl FnOnce(&heed::RoTxn<'s, WithoutTls>, u64) -> Result<R>,
+    ) -> Result<R> {
+        let tag = store.settled.load(Ordering::Acquire);
+        let txn = store.env.read_txn().map_err(|e| err(store, e))?;
+        f(&txn, tag)
+    }
+}
+
+/// TEST ONLY: a hook a test arms for this thread ([`AFTER_MISS_READ`]).
+#[cfg(test)]
+pub(crate) type Hook = std::cell::RefCell<Option<Box<dyn FnOnce()>>>;
+
+#[cfg(test)]
+thread_local! {
+    /// TEST ONLY: run once on this thread between a miss's LMDB read and its
+    /// fill — the window in which a newer row can land, settle and be dropped.
+    pub(crate) static AFTER_MISS_READ: Hook = const { std::cell::RefCell::new(None) };
+    /// TEST ONLY: run once on this thread between a merged scan chunk's LMDB
+    /// read and its look into RAM — the window in which a cut can settle.
+    pub(crate) static AFTER_SCAN_READ: Hook = const { std::cell::RefCell::new(None) };
+}
+
+/// TEST ONLY: run a hook a test armed, once.
+#[cfg(test)]
+fn run_hook(hook: &'static std::thread::LocalKey<Hook>) {
+    if let Some(f) = hook.with(|h| h.borrow_mut().take()) {
+        f();
+    }
+}
+
+/// Every open store's cached bytes, by store: the stores of one process (one
+/// per namespace group) share the one budget ([`StoreOpts::cache_bytes`]),
+/// each trimming its share in proportion to what it holds.
+static CACHES: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+static CACHE_IDS: AtomicU64 = AtomicU64::new(1);
+
+/// A store's entry in [`CACHES`], let go of with the store.
+struct CacheSlot(u64);
+
+impl CacheSlot {
+    fn new() -> CacheSlot {
+        let id = CACHE_IDS.fetch_add(1, Ordering::Relaxed);
+        CACHES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((id, 0));
+        CacheSlot(id)
+    }
+
+    /// Record what this store's cache holds; answer what every store's
+    /// holds together.
+    fn report(&self, used: u64) -> u64 {
+        let mut all = CACHES.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut total = 0u64;
+        for e in all.iter_mut() {
+            if e.0 == self.0 {
+                e.1 = used;
+            }
+            total = total.saturating_add(e.1);
+        }
+        total
+    }
+}
+
+impl Drop for CacheSlot {
+    fn drop(&mut self) {
+        CACHES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|e| e.0 != self.0);
+    }
 }
 
 impl HeedStore {
@@ -555,15 +692,60 @@ impl HeedStore {
         // (format 1). No key is dirty afterwards — the RAM image IS the LMDB
         // image, sealed values included.
         let mut ram: Vec<Option<RamTable>> = (0..dbs.len()).map(|_| None).collect();
+        // Phase 5: the cached keyspaces load whole when they fit in half the
+        // cache budget (or there is none), and are then complete; otherwise
+        // none of their rows is loaded, and each is read when first asked for.
+        let partial: Vec<bool> = Keyspace::ALL
+            .iter()
+            .map(|ks| opts.cache && ks.cacheable())
+            .collect();
+        let complete: Vec<AtomicBool> = (0..dbs.len()).map(|_| AtomicBool::new(false)).collect();
+        let mut avg_val: Vec<u64> = vec![DEFAULT_AVG_VAL; dbs.len()];
         {
             let r = env
                 .read_txn()
                 .map_err(|e| StoreError::Mdb(format!("open load txn: {e}")))?;
+            let mut on_disk = 0u64;
+            for ks in Keyspace::ALL {
+                if partial[ks.slot()] {
+                    let st = dbs[ks.slot()]
+                        .stat(&r)
+                        .map_err(|e| StoreError::Mdb(format!("stat {}: {e}", ks.name())))?;
+                    on_disk += (st.leaf_pages + st.overflow_pages) as u64 * u64::from(st.page_size);
+                }
+            }
+            let lazy = opts.cache_bytes > 0 && on_disk > opts.cache_bytes / 2;
+            if partial.iter().any(|p| *p) {
+                tracing::info!(
+                    target: "rsm",
+                    dir = %dir.display(),
+                    cached_keyspaces_on_disk = on_disk,
+                    cache_bytes = opts.cache_bytes,
+                    loaded = !lazy,
+                    "store: the cached keyspaces are {}",
+                    if lazy {
+                        "read from LMDB as they are asked for"
+                    } else {
+                        "loaded whole"
+                    },
+                );
+            }
             for ks in Keyspace::ALL {
                 if !ks.is_ram() {
                     continue;
                 }
+                if partial[ks.slot()] && lazy {
+                    ram[ks.slot()] = Some(RamTable::new(ks));
+                    continue;
+                }
                 let rows = load_keyspace(&r, dbs[ks.slot()], ks, format, seeds[ks.slot()])?;
+                if partial[ks.slot()] {
+                    complete[ks.slot()].store(true, Ordering::Relaxed);
+                    if !rows.is_empty() {
+                        let bytes: u64 = rows.iter().map(|(_, v)| v.len() as u64).sum();
+                        avg_val[ks.slot()] = (bytes / rows.len() as u64).max(1);
+                    }
+                }
                 ram[ks.slot()] = Some(RamTable::load(ks, rows));
             }
         }
@@ -607,6 +789,16 @@ impl HeedStore {
             #[cfg(test)]
             txns_without_hashes: opts.txns_without_hashes,
             qlog_holds_hashes: opts.qlog_holds_hashes,
+            evictor: Mutex::new(Evictor {
+                pos: (0..partial.len()).map(|_| EvictPos::default()).collect(),
+                next: 0,
+                avg_val,
+            }),
+            partial,
+            complete,
+            settled: AtomicU64::new(0),
+            cache_budget: AtomicU64::new(opts.cache_bytes),
+            cache_slot: CacheSlot::new(),
         })
     }
 
@@ -849,25 +1041,49 @@ impl HeedStore {
         let mut bad: Option<Mismatch> = None;
         let mut written: Option<usize> = None;
         let seed = self.seeds[ks.slot()];
-        let u = t.upsert(key, scratch, |stored, out| {
-            let cur = match stored.map(|s| self.logical(ks, key, s)) {
-                None => None,
-                Some(Ok(v)) => Some(v),
-                Some(Err(m)) => {
-                    bad = Some(m);
-                    return false;
+        // A cached keyspace's key with no row in RAM and no unsettled change:
+        // the upsert starts from LMDB's row, read on the first try's miss.
+        let mut base: Option<Option<RamVal>> = if self.is_partial(ks) {
+            None
+        } else {
+            Some(None)
+        };
+        let u = loop {
+            let got = t.upsert_base(
+                key,
+                base.as_ref().map(|b| b.as_deref()),
+                scratch,
+                |stored, out| {
+                    let cur = match stored.map(|s| self.logical(ks, key, s)) {
+                        None => None,
+                        Some(Ok(v)) => Some(v),
+                        Some(Err(m)) => {
+                            bad = Some(m);
+                            return false;
+                        }
+                    };
+                    if !f(cur, out) {
+                        return false;
+                    }
+                    written = Some(out.len());
+                    if self.checksummed {
+                        let sum = integrity::checksum(seed, key, out);
+                        out.extend_from_slice(&sum.to_le_bytes());
+                    }
+                    true
+                },
+            );
+            match got {
+                Some(u) => break u,
+                None if self.is_complete(ks) => base = Some(None),
+                None => {
+                    StoreMetrics::inc(&self.metrics.cache_misses, 1);
+                    base = Some(self.lmdb_row(&MissTxn::new(), ks, key)?.0);
+                    #[cfg(test)]
+                    crate::rsm::faults::test_point("store.upsert.after_lmdb_read");
                 }
-            };
-            if !f(cur, out) {
-                return false;
             }
-            written = Some(out.len());
-            if self.checksummed {
-                let sum = integrity::checksum(seed, key, out);
-                out.extend_from_slice(&sum.to_le_bytes());
-            }
-            true
-        });
+        };
         // A value the rewrite could not reuse is freed here, outside the lock.
         drop(u.replaced);
         if let Some(m) = bad {
@@ -1281,8 +1497,8 @@ impl HeedStore {
         let mut keys_total = 0usize;
         for ks in Keyspace::ALL {
             let Some(t) = self.ram(ks) else { continue };
-            let mut maps: Vec<DirtyMap> = Vec::new();
-            t.take_dirty(&mut maps);
+            let mut maps: Vec<Arc<DirtyMap>> = Vec::new();
+            t.take_dirty_flying(&mut maps);
             if maps.is_empty() {
                 continue;
             }
@@ -1531,13 +1747,284 @@ impl HeedStore {
         Ok(())
     }
 
-    /// A cut that was not written: its keys go back to their dirty sets.
+    /// A cut that was not written: its keys go back to their dirty sets, and
+    /// then the cut settles.
     fn restore_cut_inner(&self, cut: CheckpointCut) {
-        for (ks, maps) in cut.rows {
-            if let Some(t) = self.ram(ks) {
-                t.restore_dirty(maps.into_iter().flat_map(|m| m.into_keys()));
+        for (ks, maps) in &cut.rows {
+            if let Some(t) = self.ram(*ks) {
+                t.restore_dirty(maps.iter().flat_map(|m| m.keys().cloned()));
             }
         }
+        self.settle_cut();
+        drop(cut);
+    }
+
+    /// The cut in flight settled — in LMDB and synced, or handed back to the
+    /// dirty sets: count it, then let every table drop its sets. Counted
+    /// FIRST: a miss that read LMDB before the cut's commit and caches after
+    /// its sets are gone sees the count move, and does not cache what it read.
+    fn settle_cut(&self) {
+        self.settled.fetch_add(1, Ordering::AcqRel);
+        #[cfg(test)]
+        crate::rsm::faults::test_point("store.settle_cut.after_count");
+        for t in self.ram.iter().flatten() {
+            t.settle();
+        }
+    }
+
+    #[inline]
+    fn is_partial(&self, ks: Keyspace) -> bool {
+        self.partial[ks.slot()]
+    }
+
+    /// A cached keyspace whose table holds every row (see `complete`).
+    #[inline]
+    fn is_complete(&self, ks: Keyspace) -> bool {
+        self.complete[ks.slot()].load(Ordering::Acquire)
+    }
+
+    /// One row straight from LMDB through `miss`'s transaction ([`MissTxn`]:
+    /// current for a key that misses), VERIFIED (format 1); and the tag of
+    /// that transaction, the `seen` of a fill.
+    fn lmdb_row<'s>(
+        &'s self,
+        miss: &MissTxn<'s>,
+        ks: Keyspace,
+        key: &[u8],
+    ) -> Result<(Option<RamVal>, u64)> {
+        miss.with(self, |txn, tag| {
+            let Some(stored) = self.db(ks).get(txn, key).map_err(|e| err(self, e))? else {
+                return Ok((None, tag));
+            };
+            self.open_value(ks, key, stored)?;
+            Ok((Some(RamVal::from(stored)), tag))
+        })
+    }
+
+    /// A cached keyspace's miss ([`Probe::Miss`]): the row LMDB holds now,
+    /// cached clean unless a cut settled since the read began. A complete
+    /// table's miss is no row.
+    fn load_row<'s>(
+        &'s self,
+        miss: &MissTxn<'s>,
+        t: &RamTable,
+        ks: Keyspace,
+        key: &[u8],
+    ) -> Result<Option<RamVal>> {
+        if self.is_complete(ks) {
+            return Ok(None);
+        }
+        StoreMetrics::inc(&self.metrics.cache_misses, 1);
+        let (v, seen) = self.lmdb_row(miss, ks, key)?;
+        let Some(v) = v else {
+            return Ok(None);
+        };
+        #[cfg(test)]
+        run_hook(&AFTER_MISS_READ);
+        t.fill(key, v.clone(), || {
+            self.settled.load(Ordering::Acquire) == seen
+        });
+        Ok(Some(v))
+    }
+
+    /// Up to `take` rows of `(lo, hi)` straight from LMDB, in walk order, in
+    /// a fresh read transaction: keys and STORED values (verified when they
+    /// are handed out).
+    #[allow(clippy::too_many_arguments)]
+    fn lmdb_range_in(
+        &self,
+        txn: &heed::RoTxn<'_, WithoutTls>,
+        ks: Keyspace,
+        lo: Bound<&[u8]>,
+        hi: Bound<&[u8]>,
+        rev: bool,
+        take: usize,
+        out: &mut Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> Result<()> {
+        let db = self.db(ks);
+        let range = (lo, hi);
+        macro_rules! walk {
+            ($it:expr) => {{
+                for row in $it {
+                    let (k, v) = row.map_err(|e| err(self, e))?;
+                    if is_format_row(ks, k) {
+                        continue;
+                    }
+                    out.push((k.to_vec(), v.to_vec()));
+                    if out.len() >= take {
+                        break;
+                    }
+                }
+            }};
+        }
+        if rev {
+            walk!(db.rev_range(txn, &range).map_err(|e| err(self, e))?);
+        } else {
+            walk!(db.range(txn, &range).map_err(|e| err(self, e))?);
+        }
+        Ok(())
+    }
+
+    /// `del_raw` of a RAM table: whether there was a row. A cached keyspace
+    /// marks the delete even when it caches no row, since LMDB may hold one,
+    /// and asks LMDB whether there was one when RAM cannot tell.
+    fn table_remove(&self, t: &RamTable, ks: Keyspace, key: &[u8]) -> Result<bool> {
+        if !self.is_partial(ks) {
+            return Ok(t.remove(key).is_some());
+        }
+        match t.probe(key, |_| ()) {
+            Probe::Hit(()) => {
+                drop(t.remove_marking(key));
+                Ok(true)
+            }
+            Probe::Gone => Ok(false),
+            Probe::Miss if self.is_complete(ks) => Ok(false),
+            Probe::Miss => {
+                if self.lmdb_row(&MissTxn::new(), ks, key)?.0.is_some() {
+                    drop(t.remove_marking(key));
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            }
+        }
+    }
+
+    /// Empty a cached keyspace: its cached rows and every row LMDB holds
+    /// become dirty deletes.
+    fn clear_partial(&self, t: &RamTable, ks: Keyspace) -> Result<()> {
+        t.clear();
+        let mut keys: Vec<Vec<u8>> = Vec::new();
+        {
+            let txn = self.env.read_txn().map_err(|e| err(self, e))?;
+            for row in self.db(ks).iter(&txn).map_err(|e| err(self, e))? {
+                let (k, _) = row.map_err(|e| err(self, e))?;
+                keys.push(k.to_vec());
+            }
+        }
+        for k in keys {
+            drop(t.remove_marking(&k));
+        }
+        Ok(())
+    }
+
+    /// What the cached keyspaces' rows hold in RAM: a tree's value bytes as
+    /// it counts them, a dense or prefixed table's rows times their mean
+    /// value, plus [`ROW_OVERHEAD`] a row.
+    fn cache_used(&self, avg_val: &[u64]) -> u64 {
+        let mut used = 0u64;
+        for ks in Keyspace::ALL {
+            if !self.is_partial(ks) {
+                continue;
+            }
+            let Some(t) = self.ram(ks) else { continue };
+            let rows = t.len() as u64;
+            let values = match t {
+                RamTable::Tree(_) => t.value_bytes(),
+                _ => rows * avg_val[ks.slot()],
+            };
+            used += values + rows * ROW_OVERHEAD;
+        }
+        used
+    }
+
+    /// Phase 5: every cached keyspace holds every row (each table loaded whole
+    /// and nothing dropped since): nothing is ever read from LMDB.
+    pub fn cache_whole(&self) -> bool {
+        Keyspace::ALL
+            .iter()
+            .all(|ks| !self.is_partial(*ks) || self.is_complete(*ks))
+    }
+
+    /// A read of `key` that never leaves RAM: `Some(row or none)` when RAM
+    /// can answer, `None` when only LMDB can (a cached keyspace's miss). The
+    /// logical bytes.
+    pub fn peek(&self, ks: Keyspace, key: &[u8]) -> Option<Option<Vec<u8>>> {
+        let t = self.ram(ks)?;
+        let got = t.probe(key, |v| self.logical(ks, key, v).map(<[u8]>::to_vec));
+        match got {
+            Probe::Hit(Ok(v)) => Some(Some(v)),
+            // A damaged value: the read that meets it reports it.
+            Probe::Hit(Err(_)) => None,
+            Probe::Gone => Some(None),
+            Probe::Miss if !self.is_partial(ks) || self.is_complete(ks) => Some(None),
+            Probe::Miss => None,
+        }
+    }
+
+    /// The cache's budget now (0: none) and what its rows hold, estimated.
+    pub fn cache_usage(&self) -> (u64, u64) {
+        let ev = self.evictor.lock().unwrap_or_else(PoisonError::into_inner);
+        (
+            self.cache_budget.load(Ordering::Relaxed),
+            self.cache_used(&ev.avg_val),
+        )
+    }
+
+    /// Change the cache's budget (0: none). The next [`HeedStore::trim_cache`]
+    /// applies it.
+    pub fn set_cache_budget(&self, bytes: u64) {
+        self.cache_budget.store(bytes, Ordering::Relaxed);
+    }
+
+    /// Bring the cached keyspaces back under their budget, down to 90% of it
+    /// so the next point does not sweep again: a stripe (or a run of a tree)
+    /// of each cached table in turn, dropping the rows LMDB holds as they are,
+    /// until enough is gone or every table was swept once. The budget is the
+    /// process's: with several stores open, each trims in proportion to what
+    /// it holds. Returns what went.
+    pub fn trim_cache(&self) -> Evicted {
+        let mut total = Evicted::default();
+        let budget = self.cache_budget.load(Ordering::Relaxed);
+        if budget == 0 || self.check_poison().is_err() {
+            return total;
+        }
+        let mut guard = self.evictor.lock().unwrap_or_else(PoisonError::into_inner);
+        let ev = &mut *guard;
+        let used = self.cache_used(&ev.avg_val);
+        let all = self.cache_slot.report(used);
+        if all <= budget || used == 0 {
+            return total;
+        }
+        // This store's share of the budget, as its share of what is held.
+        let share = (u128::from(used) * u128::from(budget) / u128::from(all)) as u64;
+        let want = used.saturating_sub(share / 10 * 9);
+        let slots: Vec<usize> = Keyspace::ALL
+            .iter()
+            .filter(|ks| self.is_partial(**ks))
+            .map(|ks| ks.slot())
+            .collect();
+        if slots.is_empty() {
+            return total;
+        }
+        let mut lapped = vec![false; slots.len()];
+        while total.bytes + total.rows * ROW_OVERHEAD < want && lapped.iter().any(|l| !l) {
+            let i = ev.next % slots.len();
+            ev.next = ev.next.wrapping_add(1);
+            if lapped[i] {
+                continue;
+            }
+            let slot = slots[i];
+            let Some(t) = self.ram[slot].as_ref() else {
+                lapped[i] = true;
+                continue;
+            };
+            // Before the first row goes (see `complete`).
+            self.complete[slot].store(false, Ordering::Release);
+            let mut one = Evicted::default();
+            // One stripe, or one run of a tree: the tables take turns.
+            t.evict(&mut ev.pos[slot], 1, &mut one);
+            if let Some(avg) = one.bytes.checked_div(one.rows) {
+                ev.avg_val[slot] = (ev.avg_val[slot] * 3 + avg.max(1)) / 4;
+            }
+            lapped[i] = one.lap;
+            total.rows += one.rows;
+            total.bytes += one.bytes;
+            total.walked += one.walked;
+        }
+        StoreMetrics::inc(&self.metrics.cache_evicted_rows, total.rows);
+        self.cache_slot.report(self.cache_used(&ev.avg_val));
+        total
     }
 }
 
@@ -1576,6 +2063,7 @@ impl Store for HeedStore {
             store: self,
             txn,
             arena: RefCell::new(Arena::new()),
+            miss: MissTxn::new(),
         };
         f(&handle)
     }
@@ -1687,6 +2175,7 @@ impl Store for HeedStore {
         let written = self.check_poison().and_then(|()| self.write_cut_inner(cut));
         match written {
             Ok(()) => {
+                self.settle_cut();
                 StoreMetrics::inc(&self.metrics.durable_commits, 1);
                 Ok(())
             }
@@ -1702,6 +2191,10 @@ impl Store for HeedStore {
 
     fn restore_cut(&self, cut: CheckpointCut) {
         self.restore_cut_inner(cut)
+    }
+
+    fn trim_cache(&self) {
+        HeedStore::trim_cache(self);
     }
 }
 
@@ -1954,6 +2447,284 @@ fn ram_get_with(
     }
 }
 
+/// `get_raw` of any RAM table: [`ram_get`], or over a cached keyspace the
+/// probe and, on a miss, LMDB.
+#[inline]
+fn table_get<'a, 's>(
+    store: &'s HeedStore,
+    miss: &MissTxn<'s>,
+    t: &RamTable,
+    arena: &'a RefCell<Arena>,
+    ks: Keyspace,
+    key: &[u8],
+) -> Result<Option<&'a [u8]>> {
+    if !store.is_partial(ks) {
+        return ram_get(store, t, arena, ks, key);
+    }
+    let held = {
+        let mut a = arena.borrow_mut();
+        t.probe(key, |v| a.hold(v))
+    };
+    let p = match held {
+        Probe::Hit(p) => p,
+        Probe::Gone => return Ok(None),
+        Probe::Miss => match store.load_row(miss, t, ks, key)? {
+            None => return Ok(None),
+            Some(v) => arena.borrow_mut().hold(&v),
+        },
+    };
+    store.ram_value(ks, key, arena_slice(arena, p)).map(Some)
+}
+
+/// `get_with` of any RAM table ([`ram_get_with`], or the cached path).
+#[inline]
+fn table_get_with<'s>(
+    store: &'s HeedStore,
+    miss: &MissTxn<'s>,
+    t: &RamTable,
+    ks: Keyspace,
+    key: &[u8],
+    f: &mut dyn FnMut(&[u8]),
+) -> Result<bool> {
+    if !store.is_partial(ks) {
+        return ram_get_with(store, t, ks, key, f);
+    }
+    let got = t.probe(key, |v| match store.logical(ks, key, v) {
+        Ok(b) => {
+            f(b);
+            Ok(())
+        }
+        Err(m) => Err(m),
+    });
+    match got {
+        Probe::Hit(Ok(())) => Ok(true),
+        Probe::Hit(Err(m)) => {
+            Err(store.corrupt_found(integrity::mismatch_error(ks, key, m, "by a read")))
+        }
+        Probe::Gone => Ok(false),
+        Probe::Miss => match store.load_row(miss, t, ks, key)? {
+            None => Ok(false),
+            Some(v) => {
+                f(store.ram_value(ks, key, &v)?);
+                Ok(true)
+            }
+        },
+    }
+}
+
+/// A scan of any RAM table ([`ram_scan`], or the merged walk of a cached one).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn table_scan<'s>(
+    store: &'s HeedStore,
+    miss: &MissTxn<'s>,
+    t: &RamTable,
+    ks: Keyspace,
+    from: &[u8],
+    prefix: &[u8],
+    limit: usize,
+    rev: bool,
+    cb: &mut dyn FnMut(&[u8], &[u8]) -> bool,
+) -> Result<usize> {
+    if !store.is_partial(ks) {
+        return ram_scan(store, t, ks, from, prefix, limit, rev, cb);
+    }
+    partial_scan(store, miss, t, ks, from, prefix, limit, rev, cb)
+}
+
+/// `count` of any RAM table: its row count, or a cached keyspace's walk.
+fn table_count<'s>(
+    store: &'s HeedStore,
+    miss: &MissTxn<'s>,
+    t: &RamTable,
+    ks: Keyspace,
+) -> Result<u64> {
+    if !store.is_partial(ks) || store.is_complete(ks) {
+        return Ok(t.len() as u64);
+    }
+    let mut n = 0u64;
+    partial_scan(
+        store,
+        miss,
+        t,
+        ks,
+        &[],
+        &[],
+        usize::MAX,
+        false,
+        &mut |_k, _v| {
+            n += 1;
+            true
+        },
+    )?;
+    Ok(n)
+}
+
+/// One row of a merged chunk ([`partial_scan`]).
+enum Pick {
+    /// The chunk's RAM copy, at this index.
+    Ram(usize),
+    /// LMDB's row, at this index of the disk list.
+    Disk(usize),
+    /// A row of the disk list's key that RAM holds NOW (written or cached
+    /// after the copy): its value now.
+    Live(usize, RamVal),
+}
+
+/// The scan of a cached keyspace: [`ram_scan`]'s bounds, limit, order and
+/// chunks, each chunk the RAM copy merged with LMDB's rows of the same range.
+///
+/// The two lists are cut at the nearer of their last keys (when one is full,
+/// the other may hold keys past it). RAM wins a key both hold; a key only
+/// LMDB holds is looked up in RAM again — written or cached since the copy:
+/// that row; an unsettled delete: no row; neither: LMDB's row, which is then
+/// the row, PROVIDED no cut settled meanwhile (one could have taken a delete
+/// out of RAM's sight after LMDB's read): the chunk is read again when one did.
+/// A complete table's chunk is its RAM copy alone, as a full table's.
+#[allow(clippy::too_many_arguments)]
+fn partial_scan<'s>(
+    store: &'s HeedStore,
+    miss: &MissTxn<'s>,
+    table: &RamTable,
+    ks: Keyspace,
+    from: &[u8],
+    prefix: &[u8],
+    limit: usize,
+    rev: bool,
+    cb: &mut dyn FnMut(&[u8], &[u8]) -> bool,
+) -> Result<usize> {
+    if !from.is_empty() {
+        store.check_key(ks, from)?;
+    }
+    let end = if prefix.is_empty() {
+        None
+    } else {
+        super::prefix_end(prefix)
+    };
+    let (lo, hi) = scan_bounds(from, prefix, end.as_deref(), rev);
+    let want = limit.max(1);
+    let mut n = 0usize;
+    let mut buf = PooledBuf::take();
+    let mut disk: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut picks: Vec<Pick> = Vec::new();
+    let mut last: Vec<u8> = Vec::new();
+    let mut have_last = false;
+    let mut chunk = RAM_SCAN_FIRST;
+    loop {
+        let take = (want - n).min(chunk).max(1);
+        chunk = (chunk * 2).min(RAM_SCAN_MAX_CHUNK);
+        let (clo, chi) = match (have_last, rev) {
+            (false, _) => (lo, hi),
+            (true, false) => (Bound::Excluded(&last[..]), hi),
+            (true, true) => (lo, Bound::Excluded(&last[..])),
+        };
+        if !range_is_walkable(clo, chi) {
+            break;
+        }
+        // The last key this chunk covers; `None`: the rest of the range.
+        let front: Option<Vec<u8>> = loop {
+            let mut seen = store.settled.load(Ordering::Acquire);
+            buf.clear();
+            table.copy_range(clo, chi, rev, take, &mut buf);
+            let ram_full = buf.len() == take;
+            picks.clear();
+            disk.clear();
+            if store.is_complete(ks) {
+                picks.extend((0..buf.len()).map(Pick::Ram));
+                break ram_full.then(|| buf.key(buf.len() - 1).to_vec());
+            }
+            // A kept snapshot may be older than `seen`: the check below is
+            // then against its own tag.
+            miss.with(store, |txn, tag| {
+                seen = seen.min(tag);
+                store.lmdb_range_in(txn, ks, clo, chi, rev, take, &mut disk)
+            })?;
+            #[cfg(test)]
+            run_hook(&AFTER_SCAN_READ);
+            let disk_full = disk.len() == take;
+            let ram_end = ram_full.then(|| buf.key(buf.len() - 1));
+            let disk_end = disk_full.then(|| &disk[disk.len() - 1].0[..]);
+            let front: Option<Vec<u8>> = match (ram_end, disk_end) {
+                (None, None) => None,
+                (Some(a), None) => Some(a.to_vec()),
+                (None, Some(b)) => Some(b.to_vec()),
+                // The nearer in walk order.
+                (Some(a), Some(b)) => Some(if (a <= b) != rev { a } else { b }.to_vec()),
+            };
+            let within = |k: &[u8]| match &front {
+                None => true,
+                Some(f) if rev => k >= &f[..],
+                Some(f) => k <= &f[..],
+            };
+            let (mut i, mut j) = (0usize, 0usize);
+            loop {
+                let ki = (i < buf.len()).then(|| buf.key(i)).filter(|k| within(k));
+                let kj = (j < disk.len())
+                    .then(|| &disk[j].0[..])
+                    .filter(|k| within(k));
+                let take_disk = match (ki, kj) {
+                    (None, None) => break,
+                    (Some(_), None) => false,
+                    (None, Some(_)) => true,
+                    (Some(a), Some(b)) => {
+                        let ord = if rev { b.cmp(a) } else { a.cmp(b) };
+                        match ord {
+                            std::cmp::Ordering::Less => false,
+                            std::cmp::Ordering::Equal => {
+                                // RAM's row wins.
+                                j += 1;
+                                false
+                            }
+                            std::cmp::Ordering::Greater => true,
+                        }
+                    }
+                };
+                if !take_disk {
+                    picks.push(Pick::Ram(i));
+                    i += 1;
+                    continue;
+                }
+                match table.probe(&disk[j].0, |v| v.clone()) {
+                    Probe::Hit(v) => picks.push(Pick::Live(j, v)),
+                    Probe::Gone => {}
+                    Probe::Miss => picks.push(Pick::Disk(j)),
+                }
+                j += 1;
+            }
+            if store.settled.load(Ordering::Acquire) == seen {
+                break front;
+            }
+        };
+        for p in &picks {
+            let (k, val) = match p {
+                Pick::Ram(i) => {
+                    let k = buf.key(*i);
+                    (k, store.ram_value(ks, k, buf.stored(*i))?)
+                }
+                Pick::Disk(j) => {
+                    let (k, v) = &disk[*j];
+                    (&k[..], store.open_value(ks, k, v)?)
+                }
+                Pick::Live(j, v) => {
+                    let k = &disk[*j].0[..];
+                    (k, store.ram_value(ks, k, v)?)
+                }
+            };
+            if !prefix.is_empty() && !k.starts_with(prefix) {
+                return Ok(n);
+            }
+            n += 1;
+            if !cb(k, val) || n >= want {
+                return Ok(n);
+            }
+        }
+        let Some(f) = front else { break };
+        last = f;
+        have_last = true;
+    }
+    Ok(n)
+}
+
 /// A read transaction. It cannot outlive the [`Store::read`] call that made
 /// it.
 ///
@@ -1967,6 +2738,8 @@ pub struct HeedRead<'s> {
     /// The RAM values this handle has returned from `get_raw`, kept for as
     /// long as the handle ([`Arena`], [`arena_slice`]).
     arena: RefCell<Arena>,
+    /// Its misses' LMDB snapshot ([`MissTxn`]), for its one call.
+    miss: MissTxn<'s>,
 }
 
 impl<'s> HeedRead<'s> {
@@ -1995,7 +2768,7 @@ impl super::Reads for HeedRead<'_> {
         self.store.check_key(ks, key)?;
         self.store.check_poison()?;
         if let Some(t) = self.store.ram(ks) {
-            return ram_get(self.store, t, &self.arena, ks, key);
+            return table_get(self.store, &self.miss, t, &self.arena, ks, key);
         }
         if is_format_row(ks, key) {
             return Ok(None);
@@ -2015,7 +2788,7 @@ impl super::Reads for HeedRead<'_> {
         self.store.check_key(ks, key)?;
         self.store.check_poison()?;
         if let Some(t) = self.store.ram(ks) {
-            return ram_get_with(self.store, t, ks, key, f);
+            return table_get_with(self.store, &self.miss, t, ks, key, f);
         }
         match self.get_raw(ks, key)? {
             Some(v) => {
@@ -2036,7 +2809,9 @@ impl super::Reads for HeedRead<'_> {
     ) -> Result<usize> {
         self.store.check_poison()?;
         if let Some(t) = self.store.ram(ks) {
-            return ram_scan(self.store, t, ks, from, prefix, limit, false, cb);
+            return table_scan(
+                self.store, &self.miss, t, ks, from, prefix, limit, false, cb,
+            );
         }
         scan_with(self.store, self.lmdb()?, ks, from, prefix, limit, false, cb)
     }
@@ -2051,7 +2826,7 @@ impl super::Reads for HeedRead<'_> {
     ) -> Result<usize> {
         self.store.check_poison()?;
         if let Some(t) = self.store.ram(ks) {
-            return ram_scan(self.store, t, ks, from, prefix, limit, true, cb);
+            return table_scan(self.store, &self.miss, t, ks, from, prefix, limit, true, cb);
         }
         scan_with(self.store, self.lmdb()?, ks, from, prefix, limit, true, cb)
     }
@@ -2060,7 +2835,7 @@ impl super::Reads for HeedRead<'_> {
         self.store.check_poison()?;
         match self.store.ram(ks) {
             // The table's own row counts, not a walk of every row.
-            Some(t) => Ok(t.len() as u64),
+            Some(t) => table_count(self.store, &self.miss, t, ks),
             None => ram_count_by_scan(self, ks),
         }
     }
@@ -2305,7 +3080,10 @@ impl<'s> HeedWrite<'s> {
         let cut = self.store.cut_dirty();
         match self.store.write_cut_inner(&cut) {
             Ok(()) => {
+                self.store.settle_cut();
+                drop(cut);
                 StoreMetrics::inc(&self.store.metrics.durable_commits, 1);
+                self.store.trim_cache();
                 Ok(())
             }
             Err(inner) => {
@@ -2324,6 +3102,9 @@ impl<'s> HeedWrite<'s> {
         let store = self.store;
         if let Some(t) = store.ram(ks) {
             self.usable()?;
+            if store.is_partial(ks) {
+                return store.clear_partial(t, ks);
+            }
             t.clear();
             return Ok(());
         }
@@ -2350,7 +3131,7 @@ impl super::Reads for HeedWrite<'_> {
         self.store.check_key(ks, key)?;
         if let Some(t) = self.store.ram(ks) {
             self.usable()?;
-            return ram_get(self.store, t, &self.arena, ks, key);
+            return table_get(self.store, &MissTxn::new(), t, &self.arena, ks, key);
         }
         if is_format_row(ks, key) {
             return Ok(None);
@@ -2370,7 +3151,7 @@ impl super::Reads for HeedWrite<'_> {
         self.store.check_key(ks, key)?;
         if let Some(t) = self.store.ram(ks) {
             self.usable()?;
-            return ram_get_with(self.store, t, ks, key, f);
+            return table_get_with(self.store, &MissTxn::new(), t, ks, key, f);
         }
         match self.get_raw(ks, key)? {
             Some(v) => {
@@ -2391,7 +3172,17 @@ impl super::Reads for HeedWrite<'_> {
     ) -> Result<usize> {
         if let Some(t) = self.store.ram(ks) {
             self.usable()?;
-            return ram_scan(self.store, t, ks, from, prefix, limit, false, cb);
+            return table_scan(
+                self.store,
+                &MissTxn::new(),
+                t,
+                ks,
+                from,
+                prefix,
+                limit,
+                false,
+                cb,
+            );
         }
         let txn = self.txn()?;
         scan_with(self.store, txn, ks, from, prefix, limit, false, cb)
@@ -2407,7 +3198,17 @@ impl super::Reads for HeedWrite<'_> {
     ) -> Result<usize> {
         if let Some(t) = self.store.ram(ks) {
             self.usable()?;
-            return ram_scan(self.store, t, ks, from, prefix, limit, true, cb);
+            return table_scan(
+                self.store,
+                &MissTxn::new(),
+                t,
+                ks,
+                from,
+                prefix,
+                limit,
+                true,
+                cb,
+            );
         }
         let txn = self.txn()?;
         scan_with(self.store, txn, ks, from, prefix, limit, true, cb)
@@ -2417,7 +3218,7 @@ impl super::Reads for HeedWrite<'_> {
         match self.store.ram(ks) {
             Some(t) => {
                 self.usable()?;
-                Ok(t.len() as u64)
+                table_count(self.store, &MissTxn::new(), t, ks)
             }
             None => ram_count_by_scan(self, ks),
         }
@@ -2490,7 +3291,7 @@ impl super::Writes for HeedWrite<'_> {
         let had = if let Some(t) = store.ram(ks) {
             self.usable()?;
             // The removed value is freed here, outside the table's lock.
-            t.remove(key).is_some()
+            store.table_remove(t, ks, key)?
         } else {
             let db = *store.db(ks);
             let txn = self.txn_mut()?;
@@ -2744,13 +3545,13 @@ impl super::Reads for ShardWrite<'_> {
     fn get_raw(&self, ks: Keyspace, key: &[u8]) -> Result<Option<&[u8]>> {
         self.store.check_key(ks, key)?;
         let t = self.table(ks)?;
-        ram_get(self.store, t, &self.arena, ks, key)
+        table_get(self.store, &MissTxn::new(), t, &self.arena, ks, key)
     }
 
     fn get_with(&self, ks: Keyspace, key: &[u8], f: &mut dyn FnMut(&[u8])) -> Result<bool> {
         self.store.check_key(ks, key)?;
         let t = self.table(ks)?;
-        ram_get_with(self.store, t, ks, key, f)
+        table_get_with(self.store, &MissTxn::new(), t, ks, key, f)
     }
 
     fn scan_raw(
@@ -2762,7 +3563,17 @@ impl super::Reads for ShardWrite<'_> {
         cb: &mut dyn FnMut(&[u8], &[u8]) -> bool,
     ) -> Result<usize> {
         let t = self.table(ks)?;
-        ram_scan(self.store, t, ks, from, prefix, limit, false, cb)
+        table_scan(
+            self.store,
+            &MissTxn::new(),
+            t,
+            ks,
+            from,
+            prefix,
+            limit,
+            false,
+            cb,
+        )
     }
 
     fn scan_rev_raw(
@@ -2774,11 +3585,22 @@ impl super::Reads for ShardWrite<'_> {
         cb: &mut dyn FnMut(&[u8], &[u8]) -> bool,
     ) -> Result<usize> {
         let t = self.table(ks)?;
-        ram_scan(self.store, t, ks, from, prefix, limit, true, cb)
+        table_scan(
+            self.store,
+            &MissTxn::new(),
+            t,
+            ks,
+            from,
+            prefix,
+            limit,
+            true,
+            cb,
+        )
     }
 
     fn count(&self, ks: Keyspace) -> Result<u64> {
-        Ok(self.table(ks)?.len() as u64)
+        let t = self.table(ks)?;
+        table_count(self.store, &MissTxn::new(), t, ks)
     }
 }
 
@@ -2823,7 +3645,7 @@ impl super::Writes for ShardWrite<'_> {
         }
         let t = self.table(ks)?;
         // The removed value is freed here, outside the table's lock.
-        let had = t.remove(key).is_some();
+        let had = self.store.table_remove(t, ks, key)?;
         if had {
             self.rows_deleted += 1;
         }

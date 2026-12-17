@@ -94,11 +94,42 @@ func NewHttpClient(config ClientConfig) (*HttpClient, error) {
 		Transport: transport,
 	}
 
-	return &HttpClient{
+	hc := &HttpClient{
 		loadBalancer: lb,
 		config:       config,
 		client:       httpClient,
-	}, nil
+	}
+	if lb.strategy == StrategyNamespace {
+		// The broker's routing map, read from any node (namespace_router.go).
+		nr := config.NamespaceRouting
+		if nr == nil {
+			nr = &NamespaceRoutingConfig{}
+		}
+		suspect := nr.SuspectMillis
+		if suspect <= 0 {
+			suspect = config.HealthRetryAfterMillis
+		}
+		router := NewNamespaceRouter(NamespaceRouterOptions{
+			URLs:          validatedURLs,
+			Fetch:         hc.fetchRoutes,
+			Refresh:       time.Duration(nr.RefreshMillis) * time.Millisecond,
+			MinGap:        time.Duration(nr.MinRefreshGapMillis) * time.Millisecond,
+			SuspectFor:    time.Duration(suspect) * time.Millisecond,
+			Members:       nr.Members,
+			Followers:     nr.Followers,
+			Sticky:        nr.Sticky,
+			KnownURLsOnly: nr.KnownURLsOnly,
+		})
+		lb.SetNamespaceRouter(router)
+		router.Start()
+	}
+	return hc, nil
+}
+
+// fetchRoutes reads the broker's routing map from any node: the routing
+// call itself names no route.
+func (hc *HttpClient) fetchRoutes(ctx context.Context) ([]byte, error) {
+	return hc.doRequestRaw(ctx, http.MethodGet, RoutesPath, nil, 0, "", requestOptions{})
 }
 
 // RequestOption configures per-request behavior, currently just which 429
@@ -118,6 +149,20 @@ type requestOptions struct {
 	// TimeoutMillis (a feed long poll holds a read up to 30 s, and its HTTP
 	// deadline is 10 s past that). See PostRawTimeout.
 	ownTimeout bool
+
+	// route: what the broker routes this request by. Under
+	// StrategyNamespace its first attempt goes to the leader of that
+	// namespace's raft group. See WithRoute.
+	route *RouteHint
+}
+
+// WithRoute names what the broker routes a request by (a queue, a partition
+// or lease id, a KV namespace). Under the "namespace" load-balancing
+// strategy the request's first attempt goes straight to the leader of that
+// namespace's raft group; its retries, and every request under another
+// strategy, go where they always did.
+func WithRoute(h RouteHint) RequestOption {
+	return func(o *requestOptions) { o.route = &h }
 }
 
 // WithLongPollRetry marks a request as a long-poll pop (wait=true): on a
@@ -270,8 +315,17 @@ func (hc *HttpClient) doRequestRaw(ctx context.Context, method, path string, bod
 		maxRetries = 0
 	}
 	for attempt := 0; attempt <= maxRetries; attempt++ {
-		// Get URL from load balancer
-		baseURL := hc.loadBalancer.GetURL(affinityKey)
+		// Get URL from load balancer. Under StrategyNamespace the first
+		// attempt of a request that names its route goes to the leader of its
+		// namespace's group; whatever it cannot place, and every retry, goes
+		// to any node.
+		baseURL, group, routed := "", 0, false
+		if attempt == 0 && ro.route != nil {
+			baseURL, group, routed = hc.loadBalancer.RouteURL(*ro.route)
+		}
+		if !routed {
+			baseURL = hc.loadBalancer.GetURL(affinityKey)
+		}
 		if baseURL == "" {
 			return nil, fmt.Errorf("no available servers")
 		}
@@ -284,7 +338,12 @@ func (hc *HttpClient) doRequestRaw(ctx context.Context, method, path string, bod
 			"attempt": attempt,
 		})
 
-		result, err := hc.doRequestWithRetry429Raw(ctx, method, url, body, timeout, ro)
+		// A routed answer's headers say whether the map went stale.
+		var observe func(http.Header)
+		if routed {
+			observe = func(h http.Header) { hc.loadBalancer.ObserveRoute(baseURL, group, h) }
+		}
+		result, err := hc.doRequestWithRetry429Raw(ctx, method, url, body, timeout, ro, observe)
 		if err == nil {
 			hc.loadBalancer.MarkHealthy(baseURL)
 			return result, nil
@@ -313,11 +372,20 @@ func (hc *HttpClient) doRequestRaw(ctx context.Context, method, path string, bod
 					"body":    httpErr.Body,
 					"noRetry": true,
 				})
+				if routed && httpErr.Code == wrongGroupCode {
+					hc.loadBalancer.RouteFailed(baseURL, true)
+				}
 				return nil, httpErr
 			}
 			// Mark unhealthy on 5xx
+			if routed {
+				hc.loadBalancer.RouteFailed(baseURL, false)
+			}
 			hc.loadBalancer.MarkUnhealthy(baseURL)
 		} else {
+			if routed {
+				hc.loadBalancer.RouteFailed(baseURL, false)
+			}
 			hc.loadBalancer.MarkUnhealthy(baseURL)
 
 			// Check if this is a timeout error (expected for long polling)
@@ -423,7 +491,10 @@ func computeRetry429Delay(attemptIndex int, retryAfterSeconds *float64, baseMs, 
 // returned immediately -- 429 is the only status this layer treats as
 // retryable; 5xx/network retry and cross-backend failover are the caller's
 // job (doRequest). The one exception is a 401 with a token source, below.
-func (hc *HttpClient) doRequestWithRetry429Raw(ctx context.Context, method, url string, body interface{}, timeout int, ro requestOptions) ([]byte, error) {
+//
+// observe, when set, is handed every answer's headers (a routed request's,
+// NamespaceRouter.Observe).
+func (hc *HttpClient) doRequestWithRetry429Raw(ctx context.Context, method, url string, body interface{}, timeout int, ro requestOptions, observe func(http.Header)) ([]byte, error) {
 	policy := hc.retry429PolicyFor(ro.retryKind)
 	tries := 0
 	refreshed := false
@@ -435,7 +506,7 @@ func (hc *HttpClient) doRequestWithRetry429Raw(ctx context.Context, method, url 
 		if err != nil {
 			return nil, err
 		}
-		result, err := hc.attemptOnceRawWith(ctx, hc.httpFor(ro, timeout), method, url, body, timeout, token)
+		result, err := hc.attemptOnceRawWith(ctx, hc.httpFor(ro, timeout), method, url, body, timeout, token, observe)
 		if err == nil {
 			return result, nil
 		}
@@ -504,7 +575,7 @@ func (hc *HttpClient) attemptOnceRaw(ctx context.Context, method, url string, bo
 	if err != nil {
 		return nil, err
 	}
-	return hc.attemptOnceRawWith(ctx, hc.client, method, url, body, timeout, token)
+	return hc.attemptOnceRawWith(ctx, hc.client, method, url, body, timeout, token, nil)
 }
 
 // bearerToken is the credential one attempt sends: the token source's token
@@ -528,8 +599,8 @@ func (hc *HttpClient) httpFor(ro requestOptions, timeout int) *http.Client {
 
 // attemptOnceRawWith is attemptOnceRaw through client, with token as the
 // attempt's credential (see bearerToken): sent as "Authorization: Bearer
-// <token>" unless empty.
-func (hc *HttpClient) attemptOnceRawWith(ctx context.Context, client *http.Client, method, url string, body interface{}, timeout int, token string) ([]byte, error) {
+// <token>" unless empty. observe, when set, gets the answer's headers.
+func (hc *HttpClient) attemptOnceRawWith(ctx context.Context, client *http.Client, method, url string, body interface{}, timeout int, token string, observe func(http.Header)) ([]byte, error) {
 	// Create request body
 	var bodyReader io.Reader
 	contentType := "application/json"
@@ -584,6 +655,9 @@ func (hc *HttpClient) attemptOnceRawWith(ctx context.Context, client *http.Clien
 	if err != nil {
 		cancel()
 		return nil, err
+	}
+	if observe != nil {
+		observe(resp.Header)
 	}
 
 	// Read response body. Body must be fully read before cancel() so the
@@ -748,6 +822,10 @@ func (hc *HttpClient) GetLoadBalancer() *LoadBalancer {
 
 // Close closes the HTTP client.
 func (hc *HttpClient) Close() {
+	// Stop reading the routing map (StrategyNamespace).
+	if r := hc.loadBalancer.NamespaceRouter(); r != nil {
+		r.Close()
+	}
 	// Release pooled keep-alive connections, then reset load balancer state.
 	if hc.client != nil {
 		if tr, ok := hc.client.Transport.(*http.Transport); ok {

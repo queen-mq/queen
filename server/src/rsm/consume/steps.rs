@@ -171,9 +171,15 @@ impl Engine {
             {
                 seen = format!("scanned {by_part:?}; prepared {prepared:?}");
             }
+            #[cfg(test)]
+            if let Some(msg) = crate::rsm::faults::test_point_err("consume.read_pins.err") {
+                return Err(crate::rsm::store::StoreError::Io(msg));
+            }
             by_part.retain(|_, step| prepared.get(step).copied().unwrap_or(false));
             Ok(())
         });
+        #[cfg(test)]
+        crate::rsm::faults::test_point("consume.read_pins.after_scan");
         #[cfg(test)]
         let seen = format!("{seen}; read {read:?}; kept {by_part:?}");
         if let Err(e) = read {
@@ -205,6 +211,46 @@ impl Engine {
         self.pinned.store(p.any(), Ordering::Release);
     }
 
+    /// Partition `pid`'s state for consumer group `group` in this engine, as
+    /// text (test-only diagnostic): whether it is built, its reservation, its
+    /// cursor and lease, the partition's tail, and the engine's leadership.
+    #[cfg(test)]
+    pub(crate) fn part_for_test(&self, pid: Pid, group: &str) -> String {
+        let now = self.now_us();
+        let leads = self.leader.load(Ordering::Acquire);
+        let sh = lock(&self.shards[shard_of(pid)]);
+        let tail = sh.pids.get(&pid).map(|pi| (pi.tail, pi.watchers.clone()));
+        let part = sh
+            .groups
+            .values()
+            .filter(|gs| gs.g.name == group)
+            .find_map(|gs| gs.parts.get(&pid).map(|p| (gs.g.id, p)));
+        match part {
+            None => format!("leads {leads}; pid {pid} ({group}) not built; tail {tail:?}"),
+            Some((gid, p)) => format!(
+                "leads {leads}; pid {pid} ({group}) gid {gid}: reserved {:?}, committed {}, \
+                 lease {:?}, queued {}, ready_stale {}, ready_at {}, retry_at {}, dirty {}, \
+                 has_row {}, ver {}/{}, now {now}; tail {tail:?}",
+                p.reserved.map(|r| crate::frames::uuid_bytes_to_string(&r)),
+                p.cur.committed,
+                p.cur.lease.as_ref().map(|l| (
+                    l.worker.to_string(),
+                    l.batch_end,
+                    l.expires_us,
+                    l.foreign
+                )),
+                p.queued,
+                p.ready_stale,
+                p.ready_at,
+                p.retry_at,
+                p.dirty,
+                p.has_row,
+                p.ver,
+                p.durable_ver,
+            ),
+        }
+    }
+
     /// The pins as this engine holds them, and what its last read of them saw
     /// (test-only diagnostic).
     #[cfg(test)]
@@ -232,6 +278,8 @@ impl Engine {
         if !self.pinned.load(Ordering::Acquire) {
             return PinBuild::Free;
         }
+        #[cfg(test)]
+        crate::rsm::faults::test_point("consume.pin_build.before_lock");
         let mut p = lock(&self.pins);
         let key = (pid, group.to_string());
         if let Some((row, _)) = p.finished.remove(&key) {
@@ -329,6 +377,8 @@ impl Engine {
         if built.is_empty() {
             return;
         }
+        #[cfg(test)]
+        crate::rsm::faults::test_point("consume.step_finished.before_resolve");
         // The built parts: what the finish wrote is their state, durable with
         // its entry, as a transaction's shadows are when its entry lands.
         let shadows: Vec<(Pid, Gid, Cur, bool, bool)> = built

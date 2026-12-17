@@ -98,6 +98,9 @@ pub(super) async fn submit_here(
     {
         return Ok(Reply::Refused(crate::rsm::link::standby_refusal()));
     }
+    // Phase 5: the rows planning and apply will read, into the store's cache
+    // on this request's thread rather than the planner's ([`super::warm`]).
+    super::warm::warm(&engine.store, &command).await;
     // A step's prepare whose consumption half this call reserved: released
     // when the prepare is refused (nothing of it was logged).
     let mut reserved_step: Option<RequestId> = None;

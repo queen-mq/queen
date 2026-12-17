@@ -200,7 +200,7 @@ func (pb *PushBuilder) executeDirect(ctx context.Context, items []PushItem) ([]P
 	hc := pb.qb.queen.httpClient
 	if hc.config.BinaryPush {
 		if body, ok := binaryPushBody(items, hc.config.PushCompression); ok {
-			raw, err := hc.PostRaw(ctx, "/api/v1/push", rawRequestBody(body))
+			raw, err := hc.PostRaw(ctx, "/api/v1/push", rawRequestBody(body), pushRoute(items)...)
 			if err != nil {
 				return nil, fmt.Errorf("push request failed: %w", err)
 			}
@@ -239,7 +239,7 @@ func (pb *PushBuilder) executeDirect(ctx context.Context, items []PushItem) ([]P
 	req := pushRequest{Items: reqItems}
 
 	// Make request
-	result, err := pb.qb.queen.httpClient.Post(ctx, "/api/v1/push", req)
+	result, err := pb.qb.queen.httpClient.Post(ctx, "/api/v1/push", req, pushRoute(items)...)
 	if err != nil {
 		return nil, fmt.Errorf("push request failed: %w", err)
 	}

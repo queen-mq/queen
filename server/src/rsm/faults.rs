@@ -230,6 +230,158 @@ pub(crate) fn mid_entry_hook() {
 }
 
 // ---------------------------------------------------------------------------
+// Non-fatal test failpoints (Layer 2 deterministic race & fault testing)
+//
+// Process-wide (so background threads — apply, checkpointer, engine — see
+// them), zero cost in non-test builds, and one relaxed load when unarmed.
+// Tests arm a point via [`arm_test_point`] / [`arm_test_err`] and get a
+// [`TestPointGuard`] that removes it on drop (even across a panic).
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+type TestPointFn = std::sync::Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
+#[cfg(test)]
+static TEST_POINTS_ARMED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+static TEST_POINTS: OnceLock<Mutex<HashMap<&'static str, (u64, TestPointFn)>>> = OnceLock::new();
+
+#[cfg(test)]
+static TEST_POINT_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Removes the armed test failpoint on drop (only if still the same generation).
+#[cfg(test)]
+pub(crate) struct TestPointGuard {
+    point: &'static str,
+    gen_id: u64,
+}
+
+#[cfg(test)]
+impl Drop for TestPointGuard {
+    fn drop(&mut self) {
+        if let Some(m) = TEST_POINTS.get() {
+            let mut g = m.lock().unwrap_or_else(|p| p.into_inner());
+            if g.get(self.point).is_some_and(|(id, _)| *id == self.gen_id) {
+                g.remove(self.point);
+            }
+            TEST_POINTS_ARMED.store(!g.is_empty(), Ordering::Release);
+        }
+    }
+}
+
+/// Arm a non-fatal callback at `point`. Returning `Some(msg)` also injects an
+/// error at call sites that inspect [`test_point_err`].
+#[cfg(test)]
+pub(crate) fn arm_test_point(
+    point: &'static str,
+    f: impl Fn() -> Option<String> + Send + Sync + 'static,
+) -> TestPointGuard {
+    let gen_id = TEST_POINT_GEN.fetch_add(1, Ordering::Relaxed);
+    let m = TEST_POINTS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut g = m.lock().unwrap_or_else(|p| p.into_inner());
+    g.insert(point, (gen_id, std::sync::Arc::new(f)));
+    TEST_POINTS_ARMED.store(true, Ordering::Release);
+    TestPointGuard { point, gen_id }
+}
+
+/// Fire a non-fatal test failpoint if armed; ignores any returned error string.
+#[cfg(test)]
+#[inline]
+pub(crate) fn test_point(point: &'static str) {
+    let _ = test_point_err(point);
+}
+
+/// Fire a non-fatal test failpoint if armed, returning an optional injected
+/// error message. The callback runs with no registry lock held so it may block
+/// on a [`TestGate`] or trigger other failpoints safely.
+#[cfg(test)]
+#[inline]
+pub(crate) fn test_point_err(point: &'static str) -> Option<String> {
+    if !TEST_POINTS_ARMED.load(Ordering::Acquire) {
+        return None;
+    }
+    let cb = {
+        let m = TEST_POINTS.get()?;
+        let g = m.lock().unwrap_or_else(|p| p.into_inner());
+        g.get(point).map(|(_, cb)| cb.clone())
+    }?;
+    cb()
+}
+
+/// Deterministic two-sided pause gate for Layer 2 race tests: the thread
+/// hitting a failpoint calls [`TestGate::pause`] (signalling arrival and
+/// waiting until released); the test thread calls [`TestGate::wait_arrived`],
+/// runs the racing action, and calls [`TestGate::release`]. Both sides time
+/// out loudly instead of hanging a test run.
+#[cfg(test)]
+pub(crate) struct TestGate {
+    st: Mutex<(bool, bool)>,
+    cv: std::sync::Condvar,
+}
+
+#[cfg(test)]
+impl TestGate {
+    pub(crate) fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            st: Mutex::new((false, false)),
+            cv: std::sync::Condvar::new(),
+        })
+    }
+
+    /// Called from the failpoint callback: signals arrival and blocks until
+    /// [`Self::release`] is called (at most `timeout`).
+    pub(crate) fn pause(&self, timeout: std::time::Duration) {
+        let mut g = self.st.lock().unwrap_or_else(|p| p.into_inner());
+        g.0 = true;
+        self.cv.notify_all();
+        let deadline = std::time::Instant::now() + timeout;
+        while !g.1 {
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            let (ng, res) = self
+                .cv
+                .wait_timeout(g, rem)
+                .unwrap_or_else(|p| p.into_inner());
+            g = ng;
+            if res.timed_out() {
+                break;
+            }
+        }
+    }
+
+    /// Wait until the failpoint thread has entered [`Self::pause`].
+    pub(crate) fn wait_arrived(&self, timeout: std::time::Duration) -> bool {
+        let mut g = self.st.lock().unwrap_or_else(|p| p.into_inner());
+        let deadline = std::time::Instant::now() + timeout;
+        while !g.0 {
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            if rem.is_zero() {
+                return false;
+            }
+            let (ng, res) = self
+                .cv
+                .wait_timeout(g, rem)
+                .unwrap_or_else(|p| p.into_inner());
+            g = ng;
+            if res.timed_out() {
+                return g.0;
+            }
+        }
+        true
+    }
+
+    /// Let the paused failpoint thread resume.
+    pub(crate) fn release(&self) {
+        let mut g = self.st.lock().unwrap_or_else(|p| p.into_inner());
+        g.1 = true;
+        self.cv.notify_all();
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Apply refusals: a deterministic apply failure, on every node, for the tests
 // of the operator's skip (`QUEEN_RAFT_APPLY_SKIP`)
 // ---------------------------------------------------------------------------

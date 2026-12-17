@@ -186,6 +186,15 @@ impl<S: Store + 'static> NodeReplicator<S> {
         }
     }
 
+    /// This node's id (`QUEEN_RAFT_NODE_ID`): a field read, cheap enough for
+    /// every request (the group router's answer headers).
+    pub fn node_id(&self) -> NodeId {
+        match self {
+            NodeReplicator::Local(r) => r.node_id(),
+            NodeReplicator::Raft(r) => r.node_id(),
+        }
+    }
+
     /// This node's log as a standby cluster reads it
     /// ([`super::raft::link::LinkSource`]); `None` for the local replicator,
     /// which no standby can reach.

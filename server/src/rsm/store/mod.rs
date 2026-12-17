@@ -163,6 +163,8 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(test)]
+mod cache_tests;
 pub mod heed_store;
 pub mod integrity;
 #[cfg(test)]
@@ -432,6 +434,37 @@ impl Keyspace {
     /// qlog + `DEDUP_INDEX=segment` path.
     pub fn is_ram(self) -> bool {
         true
+    }
+
+    /// Phase 5: a keyspace whose RAM table may be a CACHE of LMDB — rows
+    /// loaded when a read misses, clean rows dropped to keep the cache in its
+    /// budget — rather than every row ([`ram`]'s "Partial tables"). The
+    /// visibility and durability horizons above do not move: a write still
+    /// lands in RAM and reaches LMDB at the checkpoint, and only a row LMDB
+    /// holds as it is may leave RAM.
+    ///
+    /// The keyspaces that grow with partitions and with user state and are
+    /// read by key. Not the ones read mostly for keys that are NOT there —
+    /// every such read would be an LMDB read (the request ids, the dedup
+    /// rows, the pending index the pops walk) — nor the ones with memory rules
+    /// of their own (the dead letters' budget, the `txns` rows the boot
+    /// refills), nor the small ones.
+    pub fn cacheable(self) -> bool {
+        matches!(
+            self,
+            Keyspace::Partitions
+                | Keyspace::PartitionsByKey
+                | Keyspace::QueuePartitions
+                | Keyspace::PartitionFiles
+                | Keyspace::Cursors
+                | Keyspace::Counters
+                | Keyspace::SegLoc
+                | Keyspace::Kv
+                | Keyspace::KvExpiry
+                | Keyspace::Timers
+                | Keyspace::TimersDue
+                | Keyspace::StreamsState
+        )
     }
 }
 
@@ -842,6 +875,15 @@ pub struct StoreOpts {
     /// the same value, and nothing is written for it: the counter's first
     /// write is apply's, as always.
     pub pid_floor: u64,
+    /// `QUEEN_STORE_CACHE` (on by default): the [`Keyspace::cacheable`]
+    /// keyspaces are served as caches of LMDB. Off, every keyspace is loaded
+    /// whole and kept whole, as before Phase 5.
+    pub cache: bool,
+    /// `QUEEN_STORE_CACHE_BYTES`: what the cached keyspaces' rows may hold
+    /// in RAM, values and an estimate of their overhead; 0 is no limit. With
+    /// a limit and more rows than half of it in LMDB, the boot loads none of
+    /// them: each is read when first asked for.
+    pub cache_bytes: u64,
     /// TEST ONLY: create a NEW store in format 0 (no checksums), as a build
     /// before format 1 did: a legacy fixture, and the A/B of the overhead.
     #[cfg(test)]
@@ -873,6 +915,20 @@ impl Default for StoreOpts {
             on_corrupt: None,
             qlog_holds_hashes: false,
             pid_floor: 1,
+            cache: true,
+            // A test run with `QUEEN_STORE_CACHE_BYTES` set runs every store
+            // a test opens with that budget: 1 drops every clean row at each
+            // durable point, so every read after it is a miss.
+            // A test run's setting, read where no store reads the
+            // environment otherwise (I2 holds for the production default).
+            #[cfg(test)]
+            #[allow(clippy::disallowed_methods)]
+            cache_bytes: std::env::var("QUEEN_STORE_CACHE_BYTES")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0),
+            #[cfg(not(test))]
+            cache_bytes: 0,
             #[cfg(test)]
             create_legacy: false,
             #[cfg(test)]
@@ -988,6 +1044,10 @@ pub struct StoreMetrics {
     pub repacked_bytes: AtomicU64,
     /// Repack passes that walked every RAM keyspace.
     pub repack_passes: AtomicU64,
+    /// Phase 5: reads of a cached keyspace that found no row in RAM and went
+    /// to LMDB, and rows the cache dropped to stay in its budget.
+    pub cache_misses: AtomicU64,
+    pub cache_evicted_rows: AtomicU64,
 }
 
 impl StoreMetrics {
@@ -1020,6 +1080,8 @@ impl StoreMetrics {
             ("repacked_rows", Self::get(&self.repacked_rows)),
             ("repacked_bytes", Self::get(&self.repacked_bytes)),
             ("repack_passes", Self::get(&self.repack_passes)),
+            ("cache_misses", Self::get(&self.cache_misses)),
+            ("cache_evicted_rows", Self::get(&self.cache_evicted_rows)),
         ]
     }
 }
@@ -1385,6 +1447,12 @@ pub trait Store: Send + Sync {
     /// the next checkpoint still carries them.
     fn restore_cut(&self, _cut: CheckpointCut) {}
 
+    /// Phase 5: bring the cached keyspaces back under their budget, dropping
+    /// rows LMDB holds as they are. The checkpoint thread calls it after each
+    /// cut, once the durable point is reported: right after a cut settles is
+    /// when the most rows are clean.
+    fn trim_cache(&self) {}
+
     /// The `txns` rows this store loaded without their hash lists (a
     /// checkpoint keeps them in the queue logs,
     /// [`crate::rsm::dedup::txns_without_hashes`]), per partition in key
@@ -1404,7 +1472,7 @@ pub trait Store: Send + Sync {
 
 /// One keyspace's rows in a [`CheckpointCut`]: its dirty sets as they were
 /// taken (one per lock of its table), key → value (`None`: deleted).
-pub(crate) type CutRows = Vec<ram::DirtyMap>;
+pub(crate) type CutRows = Vec<std::sync::Arc<ram::DirtyMap>>;
 
 /// A checkpoint cut ([`Writes::take_cut`]): every RAM row changed since the
 /// last checkpoint and its value at the cut (`None` = deleted), keyspace by

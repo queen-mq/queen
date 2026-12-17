@@ -18,8 +18,9 @@
 //! | answers being built or sent (pops, fetch, feed, pages, Kafka fetch) | 12% (32 MiB to 4 GiB) | `QUEEN_ANSWER_BUDGET_MB` |
 //! | commands in the write pipeline (push admission) | at most 12% | `QUEEN_RAFT_ADMIT_MAX_MB` |
 //! | the leader's dedup front | at most 25% | `QUEEN_RAFT_DEDUP_FRONT_MB` |
+//! | the stored rows kept as caches of LMDB (partitions, cursors, KV, timers…) | 30% (at least 64 MiB) | `QUEEN_STORE_CACHE_MB` |
 //!
-//! What is not in the table (the stored rows every node keeps in RAM, the
+//! What is not in the table (the other stored rows every node keeps in RAM, the
 //! leader's consumer state) is watched by the memory guard
 //! ([`crate::memguard`]): work that would add to it asks
 //! [`crate::memguard::headroom_bytes`] first.
@@ -145,6 +146,19 @@ pub fn push_admission_cap_bytes(wanted: u64) -> u64 {
 /// memory, never under 32 MiB (`rsm/dedup.rs`).
 pub fn dedup_front_cap_bytes() -> u64 {
     share(25, 32 * MIB, u64::MAX)
+}
+
+/// Phase 5: what the stored keyspaces kept as caches of LMDB may hold in RAM,
+/// every store of the node together (one per namespace group,
+/// [`crate::rsm::store::Keyspace::cacheable`]): `QUEEN_STORE_CACHE_MB` (0: no
+/// limit), else 30% of the plan's memory, never under 64 MiB. A store whose
+/// cached rows on disk are more than half of it opens without loading them.
+pub fn store_cache_cap_bytes() -> u64 {
+    static V: OnceLock<u64> = OnceLock::new();
+    *V.get_or_init(|| match env_u64("QUEEN_STORE_CACHE_MB") {
+        Some(mb) => mb.saturating_mul(MIB),
+        None => share(30, 64 * MIB, u64::MAX),
+    })
 }
 
 // ---------------------------------------------------------------------------

@@ -48,6 +48,21 @@
 //! count. A scan copies its rows out in chunks ([`ScanBuf`]: small values as
 //! bytes, large ones as a shared reference) and hands them to its callback with
 //! no lock held.
+//!
+//! # Partial tables (Phase 5)
+//!
+//! A table can be a CACHE of its keyspace instead of all of it: the store loads
+//! a row from LMDB when a read misses ([`RamTable::fill`]) and drops rows that
+//! LMDB already holds as they are ([`RamTable::evict`]). One rule makes that
+//! safe: a key with a change no checkpoint has settled — dirty, or in the cut
+//! being written ([`RamTable::take_dirty_flying`] keeps that cut's dirty sets
+//! beside the rows until [`RamTable::settle`]) — is never dropped, and a read
+//! that finds neither a row nor such a change ([`Probe::Miss`]) may read LMDB,
+//! whose row is then the current one. A delete of a key the table does not
+//! cache still marks it ([`RamTable::remove_marking`]), and an upsert of one
+//! starts from the row the caller read from LMDB ([`RamTable::upsert_base`]).
+//! Every check is made under the lock of the row's stripe, so a fill, an
+//! eviction, a write and a cut of one key are each one moment.
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
@@ -704,6 +719,9 @@ struct TreeRows {
     /// The live rows, in `memcmp` order.
     map: BTreeMap<RamKey, RamVal>,
     dirty: DirtyMap,
+    /// The dirty set of the checkpoint cut being written, until it settles
+    /// (module header, "Partial tables").
+    flying: Option<Arc<DirtyMap>>,
     /// The stored bytes of `map`'s values, kept by every change these methods
     /// and the loads make: [`RamTable::value_bytes`] of a tree is a read, not
     /// a walk under its one lock.
@@ -794,6 +812,147 @@ fn upsert_existing(
     }
 }
 
+/// A change no checkpoint has settled: `key` is dirty, or in the cut being
+/// written. Such a key's LMDB row is stale (module header, "Partial tables").
+#[inline]
+fn is_pending(dirty: &DirtyMap, flying: &Option<Arc<DirtyMap>>, key: &[u8]) -> bool {
+    dirty.contains_key(key) || flying.as_ref().is_some_and(|m| m.contains_key(key))
+}
+
+/// What an upsert of a key with no row in its table starts from: no row for a
+/// key with an unsettled change (a delete: the row is gone), else `base` — the
+/// row the caller read from LMDB (`Some`), or `None` when it did not read one
+/// (a partial table's miss: the caller reads LMDB and comes back). A full
+/// table's caller passes `Some(None)`: no row here is no row at all.
+#[inline]
+fn absent_base<'b>(
+    dirty: &DirtyMap,
+    flying: &Option<Arc<DirtyMap>>,
+    key: &[u8],
+    base: Option<Option<&'b [u8]>>,
+) -> Option<Option<&'b [u8]>> {
+    if is_pending(dirty, flying, key) {
+        return Some(None);
+    }
+    base
+}
+
+/// What a partial table holds for a key ([`RamTable::probe`]).
+pub(crate) enum Probe<T> {
+    /// The cached row (the closure's answer over it).
+    Hit(T),
+    /// No row here and an unsettled change of the key (a delete): there is no
+    /// row, whatever LMDB still holds.
+    Gone,
+    /// Not cached and no unsettled change: LMDB holds the row as it is now,
+    /// or there is none.
+    Miss,
+}
+
+/// Where a table's eviction sweep stopped ([`RamTable::evict`]).
+#[derive(Default)]
+pub(crate) struct EvictPos {
+    stripe: usize,
+    after: Option<RamKey>,
+}
+
+/// What eviction sweeps did.
+#[derive(Default, Debug, Clone, Copy)]
+pub(crate) struct Evicted {
+    /// Rows dropped.
+    pub(crate) rows: u64,
+    /// Their stored bytes.
+    pub(crate) bytes: u64,
+    /// Rows looked at, dropped or kept.
+    pub(crate) walked: u64,
+    /// The sweep reached the end of the table (the next one starts over).
+    pub(crate) lap: bool,
+}
+
+/// Rows a tree's eviction looks at under one hold of its lock.
+const EVICT_CHUNK: usize = 4096;
+
+/// What a cached row costs besides its value's bytes — its key, its slot or
+/// tree entry, the value's reference count — for the cache budget: an
+/// estimate, the same for every container.
+pub(crate) const ROW_OVERHEAD: u64 = 80;
+
+impl TreeRows {
+    fn pending(&self, key: &[u8]) -> bool {
+        is_pending(&self.dirty, &self.flying, key)
+    }
+
+    fn probe<T>(&self, key: &[u8], f: impl FnOnce(&RamVal) -> T) -> Probe<T> {
+        match self.map.get(key) {
+            Some(v) => Probe::Hit(f(v)),
+            None if self.pending(key) => Probe::Gone,
+            None => Probe::Miss,
+        }
+    }
+
+    fn fill(&mut self, key: &[u8], v: RamVal, ok: impl FnOnce() -> bool) -> bool {
+        if self.map.contains_key(key) || self.pending(key) || !ok() {
+            return false;
+        }
+        self.bytes += v.len() as u64;
+        self.map.insert(RamKey::from(key), v);
+        true
+    }
+
+    fn remove_marking(&mut self, key: &[u8]) -> Option<RamVal> {
+        let v = self.map.remove(key);
+        if let Some(v) = &v {
+            swap_len(&mut self.bytes, v.len(), 0);
+        }
+        match self.dirty.get_mut(key) {
+            Some(d) => *d = None,
+            None => {
+                self.dirty.insert(RamKey::from(key), None);
+            }
+        }
+        v
+    }
+
+    /// Drop the clean rows among the first `walk` rows past `after` (from the
+    /// start: `None`), their values into `out` to be freed off the lock.
+    /// Returns the last key looked at, or `None` when the walk reached the end.
+    fn evict_after(
+        &mut self,
+        after: Option<&[u8]>,
+        walk: usize,
+        out: &mut Vec<RamVal>,
+        ev: &mut Evicted,
+    ) -> Option<RamKey> {
+        let lo = match after {
+            Some(a) => Bound::Excluded(a),
+            None => Bound::Unbounded,
+        };
+        let mut victims: Vec<RamKey> = Vec::new();
+        let mut last: Option<RamKey> = None;
+        let mut walked = 0usize;
+        for (k, _) in self.map.range::<[u8], _>((lo, Bound::Unbounded)) {
+            walked += 1;
+            if !is_pending(&self.dirty, &self.flying, k) {
+                victims.push(k.clone());
+            }
+            if walked >= walk {
+                last = Some(k.clone());
+                break;
+            }
+        }
+        ev.walked += walked as u64;
+        for k in victims {
+            if let Some(v) = self.map.remove(&k[..]) {
+                swap_len(&mut self.bytes, v.len(), 0);
+                ev.rows += 1;
+                ev.bytes += v.len() as u64;
+                out.push(v);
+            }
+        }
+        last
+    }
+}
+
 impl TreeRows {
     fn put_in_map(
         map: &mut BTreeMap<RamKey, RamVal>,
@@ -849,7 +1008,9 @@ impl TreeRows {
     }
 
     fn put(&mut self, key: &[u8], val: &[u8], trailer: &[u8]) -> Put {
-        let TreeRows { map, dirty, bytes } = self;
+        let TreeRows {
+            map, dirty, bytes, ..
+        } = self;
         let p = match dirty.get_mut(key) {
             Some(d) => {
                 // The dirty set holds the same `Arc` as the map: let go of it
@@ -875,33 +1036,46 @@ impl TreeRows {
         p
     }
 
+    /// [`RamTable::upsert_base`]: `None` when the key is a partial table's
+    /// miss and `base` was not read.
     fn upsert(
         &mut self,
         key: &[u8],
+        base: Option<Option<&[u8]>>,
         scratch: &mut Vec<u8>,
         f: impl FnOnce(Option<&[u8]>, &mut Vec<u8>) -> bool,
-    ) -> Upserted {
-        let TreeRows { map, dirty, bytes } = self;
+    ) -> Option<Upserted> {
+        let TreeRows {
+            map,
+            dirty,
+            flying,
+            bytes,
+        } = self;
         match map.get_mut(key) {
             Some(v) => {
                 let u = upsert_existing(v, dirty, key, scratch, f);
                 if let Some(old) = &u.replaced {
                     swap_len(bytes, old.len(), v.len());
                 }
-                u
+                Some(u)
             }
             None => {
+                let cur = absent_base(dirty, flying, key, base)?;
+                let existed = cur.is_some();
                 scratch.clear();
-                if !f(None, scratch) {
-                    return Upserted::default();
+                if !f(cur, scratch) {
+                    return Some(Upserted {
+                        existed,
+                        ..Upserted::default()
+                    });
                 }
                 let p = self.put(key, scratch, &[]);
-                Upserted {
-                    existed: false,
+                Some(Upserted {
+                    existed,
                     written: true,
                     replaced: p.replaced,
                     added: p.added,
-                }
+                })
             }
         }
     }
@@ -998,6 +1172,7 @@ impl TreeTable {
                 // collect's sort is a single linear pass before the bulk build.
                 map: rows.into_iter().collect(),
                 dirty: DirtyMap::default(),
+                flying: None,
             }),
         }
     }
@@ -1341,6 +1516,8 @@ struct Stripe {
     blocks: HashMap<u64, Block, FxBuild>,
     dirty: DirtyMap,
     rows: usize,
+    /// As [`TreeRows`]'s.
+    flying: Option<Arc<DirtyMap>>,
 }
 
 /// Where a bound falls among the dense keys: the first (or last) pid it lets
@@ -1494,6 +1671,7 @@ impl DenseTable {
             blocks,
             dirty,
             rows,
+            ..
         } = &mut *g;
         let mut new_block = false;
         let block = blocks.entry(row).or_insert_with(|| {
@@ -1586,15 +1764,16 @@ impl DenseTable {
     fn upsert(
         &self,
         key: &[u8],
+        base: Option<Option<&[u8]>>,
         scratch: &mut Vec<u8>,
         f: impl FnOnce(Option<&[u8]>, &mut Vec<u8>) -> bool,
-    ) -> Upserted {
+    ) -> Option<Upserted> {
         let Some((pid, sfx)) = self.split(key) else {
             let mut ov = wr(&self.overflow);
-            let u = ov.upsert(key, scratch, f);
+            let u = ov.upsert(key, base, scratch, f);
             self.overflow_rows.store(ov.map.len(), Ordering::Relaxed);
             drop(ov);
-            if u.added {
+            if u.as_ref().is_some_and(|u| u.added) {
                 self.live_add();
             }
             return u;
@@ -1606,16 +1785,22 @@ impl DenseTable {
             blocks,
             dirty,
             rows,
+            flying,
         } = &mut *g;
         if let Some(v) = blocks
             .get_mut(&row)
             .and_then(|b| b.slots[slot_of(pid)].get_mut(sfx))
         {
-            return upsert_existing(v, dirty, key, scratch, f);
+            return Some(upsert_existing(v, dirty, key, scratch, f));
         }
+        let cur = absent_base(dirty, flying, key, base)?;
+        let existed = cur.is_some();
         scratch.clear();
-        if !f(None, scratch) {
-            return Upserted::default();
+        if !f(cur, scratch) {
+            return Some(Upserted {
+                existed,
+                ..Upserted::default()
+            });
         }
         let mut new_block = false;
         let block = blocks.entry(row).or_insert_with(|| {
@@ -1635,18 +1820,33 @@ impl DenseTable {
             *wr(&self.rows_index).entry(row).or_insert(0) |= 1u64 << s;
         }
         drop(g);
-        Upserted {
-            existed: false,
+        Some(Upserted {
+            existed,
             written: true,
             replaced: p.replaced,
             added: true,
-        }
+        })
     }
 
     fn remove(&self, key: &[u8]) -> Option<RamVal> {
+        self.remove_in(key, false)
+    }
+
+    /// [`RamTable::remove_marking`].
+    fn remove_marking(&self, key: &[u8]) -> Option<RamVal> {
+        self.remove_in(key, true)
+    }
+
+    /// Remove `key`'s row; mark the key a dirty delete when it had one — or
+    /// always, with `mark`.
+    fn remove_in(&self, key: &[u8], mark: bool) -> Option<RamVal> {
         let Some((pid, sfx)) = self.split(key) else {
             let mut ov = wr(&self.overflow);
-            let v = ov.remove(key);
+            let v = if mark {
+                ov.remove_marking(key)
+            } else {
+                ov.remove(key)
+            };
             self.overflow_rows.store(ov.map.len(), Ordering::Relaxed);
             drop(ov);
             if v.is_some() {
@@ -1658,35 +1858,199 @@ impl DenseTable {
         let row = pid >> ROW_SHIFT;
         let mut g = wr(&self.stripes[s].0);
         let st = &mut *g;
-        let block = st.blocks.get_mut(&row)?;
-        let slot = &mut block.slots[slot_of(pid)];
-        let v = slot.remove(sfx)?;
-        st.rows -= 1;
         let mut freed: Option<Block> = None;
-        if slot.is_empty() {
-            block.used -= 1;
-            if block.used == 0 {
-                freed = st.blocks.remove(&row);
-                let mut index = wr(&self.rows_index);
-                if let Some(mask) = index.get_mut(&row) {
-                    *mask &= !(1u64 << s);
-                    if *mask == 0 {
-                        index.remove(&row);
+        let mut v: Option<RamVal> = None;
+        if let Some(block) = st.blocks.get_mut(&row) {
+            let slot = &mut block.slots[slot_of(pid)];
+            v = slot.remove(sfx);
+            if v.is_some() && slot.is_empty() {
+                block.used -= 1;
+                if block.used == 0 {
+                    freed = st.blocks.remove(&row);
+                    let mut index = wr(&self.rows_index);
+                    if let Some(mask) = index.get_mut(&row) {
+                        *mask &= !(1u64 << s);
+                        if *mask == 0 {
+                            index.remove(&row);
+                        }
                     }
                 }
             }
         }
-        // Already dirty: `insert` keeps the set's key and replaces the value.
-        match st.dirty.get_mut(key) {
-            Some(d) => *d = None,
-            None => {
-                st.dirty.insert(RamKey::from(key), None);
+        if v.is_some() {
+            st.rows -= 1;
+        }
+        if v.is_some() || mark {
+            // Already dirty: `insert` keeps the set's key and replaces the value.
+            match st.dirty.get_mut(key) {
+                Some(d) => *d = None,
+                None => {
+                    st.dirty.insert(RamKey::from(key), None);
+                }
             }
         }
         drop(g);
         drop(freed);
-        self.live_sub(1);
-        Some(v)
+        if v.is_some() {
+            self.live_sub(1);
+        }
+        v
+    }
+
+    /// [`RamTable::probe`]. The overflow's lock is taken even when it holds no
+    /// row: its dirty set may hold a delete.
+    fn probe<T>(&self, key: &[u8], f: impl FnOnce(&RamVal) -> T) -> Probe<T> {
+        match self.split(key) {
+            None => rd(&self.overflow).probe(key, f),
+            Some((pid, sfx)) => {
+                let g = rd(self.stripe(pid));
+                if let Some(v) = g
+                    .blocks
+                    .get(&(pid >> ROW_SHIFT))
+                    .and_then(|b| b.slots[slot_of(pid)].get(sfx))
+                {
+                    return Probe::Hit(f(v));
+                }
+                if is_pending(&g.dirty, &g.flying, key) {
+                    Probe::Gone
+                } else {
+                    Probe::Miss
+                }
+            }
+        }
+    }
+
+    /// [`RamTable::fill`].
+    fn fill(&self, key: &[u8], v: RamVal, ok: impl FnOnce() -> bool) -> bool {
+        let Some((pid, sfx)) = self.split(key) else {
+            let mut ov = wr(&self.overflow);
+            if !ov.fill(key, v, ok) {
+                return false;
+            }
+            self.overflow_rows.store(ov.map.len(), Ordering::Relaxed);
+            drop(ov);
+            self.live_add();
+            return true;
+        };
+        let s = stripe_of(pid);
+        let row = pid >> ROW_SHIFT;
+        let mut g = wr(&self.stripes[s].0);
+        let st = &mut *g;
+        let cached = st
+            .blocks
+            .get(&row)
+            .is_some_and(|b| b.slots[slot_of(pid)].get(sfx).is_some());
+        if cached || is_pending(&st.dirty, &st.flying, key) || !ok() {
+            return false;
+        }
+        let mut new_block = false;
+        let block = st.blocks.entry(row).or_insert_with(|| {
+            new_block = true;
+            Block::new()
+        });
+        let slot = &mut block.slots[slot_of(pid)];
+        if slot.is_empty() {
+            block.used += 1;
+        }
+        let old = slot.put_arc(sfx, v);
+        debug_assert!(old.is_none(), "a fill over a cached row");
+        st.rows += 1;
+        self.live_add();
+        if new_block {
+            *wr(&self.rows_index).entry(row).or_insert(0) |= 1u64 << s;
+        }
+        drop(g);
+        drop(old);
+        true
+    }
+
+    fn take_dirty_flying(&self, out: &mut Vec<Arc<DirtyMap>>) {
+        for stripe in self.stripes.iter() {
+            take_flying(
+                &stripe.0,
+                |st: &mut Stripe| (&mut st.dirty, &mut st.flying),
+                out,
+            );
+        }
+        take_flying(
+            &self.overflow,
+            |t: &mut TreeRows| (&mut t.dirty, &mut t.flying),
+            out,
+        );
+    }
+
+    fn settle(&self) {
+        for stripe in self.stripes.iter() {
+            settle_one(&stripe.0, |st: &mut Stripe| &mut st.flying);
+        }
+        settle_one(&self.overflow, |t: &mut TreeRows| &mut t.flying);
+    }
+
+    /// Drop stripe `s`'s clean rows (the overflow, which no caller of this
+    /// build writes, is left as it is). One hold of the stripe's lock.
+    fn evict_stripe(&self, s: usize, out: &mut Vec<RamVal>, ev: &mut Evicted) {
+        let mut g = wr(&self.stripes[s].0);
+        let Stripe {
+            blocks,
+            dirty,
+            rows,
+            flying,
+        } = &mut *g;
+        let check = !dirty.is_empty() || flying.as_ref().is_some_and(|m| !m.is_empty());
+        let mut key: Vec<u8> = Vec::with_capacity(self.lead.len() + 8 + RAM_KEY_INLINE);
+        let before = ev.rows;
+        let mut emptied: Vec<u64> = Vec::new();
+        for (&row, block) in blocks.iter_mut() {
+            for idx in 0..SLOTS {
+                let slot = &mut block.slots[idx];
+                if slot.is_empty() {
+                    continue;
+                }
+                let pid = pid_at(row, idx, s);
+                let mut keep: Vec<(RamKey, RamVal)> = Vec::new();
+                for (sfx, v) in std::mem::take(slot).into_rows() {
+                    ev.walked += 1;
+                    if check {
+                        key.clear();
+                        key.extend_from_slice(self.lead);
+                        key.extend_from_slice(&pid.to_be_bytes());
+                        key.extend_from_slice(&sfx);
+                        if is_pending(dirty, flying, &key) {
+                            keep.push((sfx, v));
+                            continue;
+                        }
+                    }
+                    ev.rows += 1;
+                    ev.bytes += v.len() as u64;
+                    out.push(v);
+                }
+                for (sfx, v) in keep {
+                    drop(slot.put_arc(&sfx, v));
+                }
+                if slot.is_empty() {
+                    block.used -= 1;
+                }
+            }
+            if block.used == 0 {
+                emptied.push(row);
+            }
+        }
+        if !emptied.is_empty() {
+            let mut index = wr(&self.rows_index);
+            for row in &emptied {
+                blocks.remove(row);
+                if let Some(mask) = index.get_mut(row) {
+                    *mask &= !(1u64 << s);
+                    if *mask == 0 {
+                        index.remove(row);
+                    }
+                }
+            }
+        }
+        let n = (ev.rows - before) as usize;
+        *rows -= n;
+        drop(g);
+        self.live_sub(n);
     }
 
     fn clear(&self) {
@@ -2035,6 +2399,38 @@ impl DenseTable {
 
 /// Swap one lock's dirty set for an empty one sized like it (allocated outside
 /// the lock), and keep the taken set if it held anything.
+/// [`take_one`] for a checkpoint cut the store writes ([`RamTable::take_dirty_flying`]):
+/// the taken set stays beside the rows as `flying`, shared with the cut, until
+/// the cut settles ([`settle_one`]).
+fn take_flying<T>(
+    lock: &RwLock<T>,
+    parts: impl Fn(&mut T) -> (&mut DirtyMap, &mut Option<Arc<DirtyMap>>),
+    out: &mut Vec<Arc<DirtyMap>>,
+) {
+    let n = parts(&mut wr(lock)).0.len();
+    if n == 0 {
+        return;
+    }
+    let fresh = DirtyMap::with_capacity_and_hasher(n, FxBuild::default());
+    let mut g = wr(lock);
+    let (dirty, flying) = parts(&mut g);
+    let taken = Arc::new(std::mem::replace(dirty, fresh));
+    debug_assert!(
+        flying.is_none(),
+        "a checkpoint cut taken while the last one has not settled"
+    );
+    let old = flying.replace(taken.clone());
+    drop(g);
+    drop(old);
+    out.push(taken);
+}
+
+/// The cut in flight settled: its sets leave the rows ([`RamTable::settle`]).
+fn settle_one<T>(lock: &RwLock<T>, flying: impl Fn(&mut T) -> &mut Option<Arc<DirtyMap>>) {
+    let old = flying(&mut wr(lock)).take();
+    drop(old);
+}
+
 fn take_one<T>(lock: &RwLock<T>, field: impl Fn(&mut T) -> &mut DirtyMap, out: &mut Vec<DirtyMap>) {
     let n = field(&mut wr(lock)).len();
     if n == 0 {
@@ -2108,6 +2504,8 @@ struct PrefixStripe {
     groups: HashMap<RamKey, BTreeMap<RamKey, RamVal>, FxBuild>,
     dirty: DirtyMap,
     rows: usize,
+    /// As [`TreeRows`]'s.
+    flying: Option<Arc<DirtyMap>>,
 }
 
 /// Where a bound falls among the prefixes: the bound on the prefix itself,
@@ -2275,6 +2673,7 @@ impl PrefixTable {
             groups,
             dirty,
             rows,
+            ..
         } = &mut *g;
         let mut new_group = false;
         let group = match groups.get_mut(p) {
@@ -2343,12 +2742,13 @@ impl PrefixTable {
     fn upsert(
         &self,
         key: &[u8],
+        base: Option<Option<&[u8]>>,
         scratch: &mut Vec<u8>,
         f: impl FnOnce(Option<&[u8]>, &mut Vec<u8>) -> bool,
-    ) -> Upserted {
+    ) -> Option<Upserted> {
         let Some((p, sfx)) = self.split(key) else {
             let mut ov = wr(&self.overflow);
-            let u = ov.upsert(key, scratch, f);
+            let u = ov.upsert(key, base, scratch, f);
             self.overflow_rows.store(ov.map.len(), Ordering::Relaxed);
             return u;
         };
@@ -2358,13 +2758,19 @@ impl PrefixTable {
             groups,
             dirty,
             rows,
+            flying,
         } = &mut *g;
         if let Some(v) = groups.get_mut(p).and_then(|g| g.get_mut(sfx)) {
-            return upsert_existing(v, dirty, key, scratch, f);
+            return Some(upsert_existing(v, dirty, key, scratch, f));
         }
+        let cur = absent_base(dirty, flying, key, base)?;
+        let existed = cur.is_some();
         scratch.clear();
-        if !f(None, scratch) {
-            return Upserted::default();
+        if !f(cur, scratch) {
+            return Some(Upserted {
+                existed,
+                ..Upserted::default()
+            });
         }
         let mut new_group = false;
         let group = match groups.get_mut(p) {
@@ -2381,41 +2787,175 @@ impl PrefixTable {
             self.index_set(p, s, true);
         }
         drop(g);
-        Upserted {
-            existed: false,
+        Some(Upserted {
+            existed,
             written: true,
             replaced: put.replaced,
             added: true,
-        }
+        })
     }
 
     fn remove(&self, key: &[u8]) -> Option<RamVal> {
+        self.remove_in(key, false)
+    }
+
+    /// [`RamTable::remove_marking`].
+    fn remove_marking(&self, key: &[u8]) -> Option<RamVal> {
+        self.remove_in(key, true)
+    }
+
+    /// As [`DenseTable::remove_in`].
+    fn remove_in(&self, key: &[u8], mark: bool) -> Option<RamVal> {
         let Some((p, sfx)) = self.split(key) else {
             let mut ov = wr(&self.overflow);
-            let v = ov.remove(key);
+            let v = if mark {
+                ov.remove_marking(key)
+            } else {
+                ov.remove(key)
+            };
             self.overflow_rows.store(ov.map.len(), Ordering::Relaxed);
             return v;
         };
         let s = self.stripe_for(p, sfx);
         let mut g = wr(&self.stripes[s].0);
         let st = &mut *g;
-        let group = st.groups.get_mut(p)?;
-        let v = group.remove(sfx)?;
-        st.rows -= 1;
         let mut freed = None;
-        if group.is_empty() {
-            freed = st.groups.remove(p);
-            self.index_set(p, s, false);
+        let v = match st.groups.get_mut(p) {
+            Some(group) => {
+                let v = group.remove(sfx);
+                if v.is_some() && group.is_empty() {
+                    freed = st.groups.remove(p);
+                    self.index_set(p, s, false);
+                }
+                v
+            }
+            None => None,
+        };
+        if v.is_some() {
+            st.rows -= 1;
         }
-        match st.dirty.get_mut(key) {
-            Some(d) => *d = None,
-            None => {
-                st.dirty.insert(RamKey::from(key), None);
+        if v.is_some() || mark {
+            match st.dirty.get_mut(key) {
+                Some(d) => *d = None,
+                None => {
+                    st.dirty.insert(RamKey::from(key), None);
+                }
             }
         }
         drop(g);
         drop(freed);
-        Some(v)
+        v
+    }
+
+    /// [`RamTable::probe`].
+    fn probe<T>(&self, key: &[u8], f: impl FnOnce(&RamVal) -> T) -> Probe<T> {
+        match self.split(key) {
+            None => rd(&self.overflow).probe(key, f),
+            Some((p, sfx)) => {
+                let g = rd(&self.stripes[self.stripe_for(p, sfx)].0);
+                if let Some(v) = g.groups.get(p).and_then(|m| m.get(sfx)) {
+                    return Probe::Hit(f(v));
+                }
+                if is_pending(&g.dirty, &g.flying, key) {
+                    Probe::Gone
+                } else {
+                    Probe::Miss
+                }
+            }
+        }
+    }
+
+    /// [`RamTable::fill`].
+    fn fill(&self, key: &[u8], v: RamVal, ok: impl FnOnce() -> bool) -> bool {
+        let Some((p, sfx)) = self.split(key) else {
+            let mut ov = wr(&self.overflow);
+            let filled = ov.fill(key, v, ok);
+            self.overflow_rows.store(ov.map.len(), Ordering::Relaxed);
+            return filled;
+        };
+        let s = self.stripe_for(p, sfx);
+        let mut g = wr(&self.stripes[s].0);
+        let st = &mut *g;
+        let cached = st.groups.get(p).is_some_and(|m| m.contains_key(sfx));
+        if cached || is_pending(&st.dirty, &st.flying, key) || !ok() {
+            return false;
+        }
+        let mut new_group = false;
+        let group = match st.groups.get_mut(p) {
+            Some(g) => g,
+            None => {
+                new_group = true;
+                st.groups.entry(RamKey::from(p)).or_default()
+            }
+        };
+        group.insert(RamKey::from(sfx), v);
+        st.rows += 1;
+        if new_group {
+            self.index_set(p, s, true);
+        }
+        true
+    }
+
+    fn take_dirty_flying(&self, out: &mut Vec<Arc<DirtyMap>>) {
+        for stripe in self.stripes.iter() {
+            take_flying(
+                &stripe.0,
+                |st: &mut PrefixStripe| (&mut st.dirty, &mut st.flying),
+                out,
+            );
+        }
+        take_flying(
+            &self.overflow,
+            |t: &mut TreeRows| (&mut t.dirty, &mut t.flying),
+            out,
+        );
+    }
+
+    fn settle(&self) {
+        for stripe in self.stripes.iter() {
+            settle_one(&stripe.0, |st: &mut PrefixStripe| &mut st.flying);
+        }
+        settle_one(&self.overflow, |t: &mut TreeRows| &mut t.flying);
+    }
+
+    /// As [`DenseTable::evict_stripe`].
+    fn evict_stripe(&self, s: usize, out: &mut Vec<RamVal>, ev: &mut Evicted) {
+        let mut g = wr(&self.stripes[s].0);
+        let PrefixStripe {
+            groups,
+            dirty,
+            rows,
+            flying,
+        } = &mut *g;
+        let check = !dirty.is_empty() || flying.as_ref().is_some_and(|m| !m.is_empty());
+        let mut key: Vec<u8> = Vec::new();
+        let before = ev.rows;
+        let mut emptied: Vec<RamKey> = Vec::new();
+        for (p, group) in groups.iter_mut() {
+            group.retain(|sfx, v| {
+                ev.walked += 1;
+                if check {
+                    key.clear();
+                    key.extend_from_slice(p);
+                    key.extend_from_slice(sfx);
+                    if is_pending(dirty, flying, &key) {
+                        return true;
+                    }
+                }
+                ev.rows += 1;
+                ev.bytes += v.len() as u64;
+                out.push(v.clone());
+                false
+            });
+            if group.is_empty() {
+                emptied.push(p.clone());
+            }
+        }
+        for p in &emptied {
+            groups.remove(&p[..]);
+            self.index_set(p, s, false);
+        }
+        *rows -= (ev.rows - before) as usize;
     }
 
     fn clear(&self) {
@@ -3270,10 +3810,132 @@ impl RamTable {
         scratch: &mut Vec<u8>,
         f: impl FnOnce(Option<&[u8]>, &mut Vec<u8>) -> bool,
     ) -> Upserted {
+        self.upsert_base(key, Some(None), scratch, f)
+            .expect("an upsert with its base read never misses")
+    }
+
+    /// [`RamTable::upsert`] of a PARTIAL table (module header): for a key with
+    /// no row here and no unsettled change, `f` starts from `base` — the row
+    /// the caller read from LMDB (`Some(row)`, `Some(None)` for none) — and
+    /// with `base` `None` nothing happens and the answer is `None`: read LMDB
+    /// and come back. A key with an unsettled delete starts from no row.
+    pub(crate) fn upsert_base(
+        &self,
+        key: &[u8],
+        base: Option<Option<&[u8]>>,
+        scratch: &mut Vec<u8>,
+        f: impl FnOnce(Option<&[u8]>, &mut Vec<u8>) -> bool,
+    ) -> Option<Upserted> {
         match self {
-            RamTable::Tree(t) => wr(&t.rows).upsert(key, scratch, f),
-            RamTable::Dense(t) => t.upsert(key, scratch, f),
-            RamTable::Prefixed(t) => t.upsert(key, scratch, f),
+            RamTable::Tree(t) => wr(&t.rows).upsert(key, base, scratch, f),
+            RamTable::Dense(t) => t.upsert(key, base, scratch, f),
+            RamTable::Prefixed(t) => t.upsert(key, base, scratch, f),
+        }
+    }
+
+    /// A partial table's read of `key` (module header): `f` over the cached
+    /// row, else whether the key has an unsettled delete ([`Probe::Gone`]) or
+    /// LMDB holds its current row ([`Probe::Miss`]). One read-lock hold, so the
+    /// answer is one moment's. `f` must not call back into the store.
+    pub(crate) fn probe<T>(&self, key: &[u8], f: impl FnOnce(&RamVal) -> T) -> Probe<T> {
+        #[cfg(debug_assertions)]
+        let _g = InTable::enter();
+        match self {
+            RamTable::Tree(t) => rd(&t.rows).probe(key, f),
+            RamTable::Dense(t) => t.probe(key, f),
+            RamTable::Prefixed(t) => t.probe(key, f),
+        }
+    }
+
+    /// Cache `v`, a row just read from LMDB, CLEAN: only when the key has no
+    /// row here, no unsettled change, and `ok()` — the store's check that no
+    /// cut settled since the read began — all under the row's write lock.
+    /// Whether it was cached.
+    pub(crate) fn fill(&self, key: &[u8], v: RamVal, ok: impl FnOnce() -> bool) -> bool {
+        match self {
+            RamTable::Tree(t) => wr(&t.rows).fill(key, v, ok),
+            RamTable::Dense(t) => t.fill(key, v, ok),
+            RamTable::Prefixed(t) => t.fill(key, v, ok),
+        }
+    }
+
+    /// Remove `key` and mark it a dirty delete whether or not a row was cached
+    /// here: a partial table's delete of a row LMDB may hold.
+    pub(crate) fn remove_marking(&self, key: &[u8]) -> Option<RamVal> {
+        match self {
+            RamTable::Tree(t) => wr(&t.rows).remove_marking(key),
+            RamTable::Dense(t) => t.remove_marking(key),
+            RamTable::Prefixed(t) => t.remove_marking(key),
+        }
+    }
+
+    /// [`RamTable::take_dirty`] for a cut the store writes: each taken set
+    /// also stays beside the rows until [`RamTable::settle`], so a partial
+    /// table's miss sees the cut's deletes and its eviction keeps the cut's
+    /// rows.
+    pub(crate) fn take_dirty_flying(&self, out: &mut Vec<Arc<DirtyMap>>) {
+        match self {
+            RamTable::Tree(t) => take_flying(
+                &t.rows,
+                |r: &mut TreeRows| (&mut r.dirty, &mut r.flying),
+                out,
+            ),
+            RamTable::Dense(t) => t.take_dirty_flying(out),
+            RamTable::Prefixed(t) => t.take_dirty_flying(out),
+        }
+    }
+
+    /// The cut taken by [`RamTable::take_dirty_flying`] is in LMDB (or its
+    /// keys are dirty again): let go of its sets.
+    pub(crate) fn settle(&self) {
+        match self {
+            RamTable::Tree(t) => settle_one(&t.rows, |r: &mut TreeRows| &mut r.flying),
+            RamTable::Dense(t) => t.settle(),
+            RamTable::Prefixed(t) => t.settle(),
+        }
+    }
+
+    /// Drop CLEAN rows — no unsettled change — from where `pos` stopped,
+    /// until `ev` holds `want` bytes (values plus [`ROW_OVERHEAD`] a row) or
+    /// the sweep reaches the end of the table ([`Evicted::lap`]). A partial table only: LMDB holds each dropped
+    /// row as it is. Locks are held a stripe (or [`EVICT_CHUNK`] rows) at a
+    /// time; the dropped values are freed off them.
+    pub(crate) fn evict(&self, pos: &mut EvictPos, want: u64, ev: &mut Evicted) {
+        let mut out: Vec<RamVal> = Vec::new();
+        match self {
+            RamTable::Tree(t) => loop {
+                let next = wr(&t.rows).evict_after(pos.after.as_deref(), EVICT_CHUNK, &mut out, ev);
+                out.clear();
+                pos.after = next;
+                if pos.after.is_none() {
+                    ev.lap = true;
+                }
+                if ev.bytes + ev.rows * ROW_OVERHEAD >= want || ev.lap {
+                    break;
+                }
+            },
+            RamTable::Dense(t) => loop {
+                t.evict_stripe(pos.stripe % STRIPES, &mut out, ev);
+                out.clear();
+                pos.stripe = (pos.stripe + 1) % STRIPES;
+                if pos.stripe == 0 {
+                    ev.lap = true;
+                }
+                if ev.bytes + ev.rows * ROW_OVERHEAD >= want || ev.lap {
+                    break;
+                }
+            },
+            RamTable::Prefixed(t) => loop {
+                t.evict_stripe(pos.stripe % PREFIX_STRIPES, &mut out, ev);
+                out.clear();
+                pos.stripe = (pos.stripe + 1) % PREFIX_STRIPES;
+                if pos.stripe == 0 {
+                    ev.lap = true;
+                }
+                if ev.bytes + ev.rows * ROW_OVERHEAD >= want || ev.lap {
+                    break;
+                }
+            },
         }
     }
 

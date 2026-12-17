@@ -62,6 +62,7 @@ mod batcher;
 #[cfg(feature = "kafka")]
 mod body_router;
 mod cluster_version;
+mod cross_sim;
 mod dedup_txns;
 mod delete_facade;
 mod delete_race;
@@ -87,6 +88,7 @@ mod multipush;
 mod namespaces;
 mod namespaces_nodes;
 mod partitions_changed;
+mod pin_cache_races;
 pub(super) mod planner_harness;
 mod planner_indexes;
 mod planner_overlay;

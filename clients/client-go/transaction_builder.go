@@ -229,14 +229,15 @@ func (tb *TransactionBuilder) Commit(ctx context.Context) (*TransactionResponse,
 		var err error
 		var order []int
 		framed := false
+		route := transactionRoute(tb.operations, leases, kv, tb.timers)
 		if cfg := tb.httpClient.config; cfg.BinaryPush && cfg.PushCompression {
 			var raw []byte
 			if raw, order, framed = transactionFrames(tb.operations, leases, kv, tb.timers); framed {
-				body, err = tb.httpClient.PostRaw(ctx, "/api/v1/transaction", rawRequestBody(raw))
+				body, err = tb.httpClient.PostRaw(ctx, "/api/v1/transaction", rawRequestBody(raw), route...)
 			}
 		}
 		if !framed {
-			body, err = tb.httpClient.PostRaw(ctx, "/api/v1/transaction", req)
+			body, err = tb.httpClient.PostRaw(ctx, "/api/v1/transaction", req, route...)
 		}
 		if err != nil {
 			// A 4xx from this endpoint still carries the transaction failure

@@ -775,6 +775,26 @@ fn render_group_lag(body: &mut String, g: &crate::rsm::dashboard::collector::Gro
         "# HELP queen_consumer_group_lag_cursors Cursors (one per consumer group and partition) read for the per-group families at the last metrics bucket (exported by the raft leader only)\n# TYPE queen_consumer_group_lag_cursors gauge\n",
     );
     body.push_str(&format!("queen_consumer_group_lag_cursors {}\n", g.cursors));
+    if !g.complete && !g.counted.is_empty() {
+        // Phase 5: past the walk's budget, each group's pending count from
+        // its counter, so an alert on a group falling behind works at any
+        // partition count. The families the counters do not give stay out.
+        body.push_str(
+            "# HELP queen_consumer_group_lag_from_counters 1 when queen_consumer_group_lag_messages comes from each group's pending counter because the cursor walk stopped at its budget (no seconds or partition families then)\n# TYPE queen_consumer_group_lag_from_counters gauge\nqueen_consumer_group_lag_from_counters 1\n",
+        );
+        body.push_str(
+            "# HELP queen_consumer_group_lag_messages Messages a consumer group has not consumed on a queue, summed over the queue's partitions, at the last metrics bucket (exported by the raft leader only)\n# TYPE queen_consumer_group_lag_messages gauge\n",
+        );
+        for l in &g.counted {
+            body.push_str(&format!(
+                "queen_consumer_group_lag_messages{{{},group=\"{}\"}} {}\n",
+                queue_labels(&l.tenant, &l.queue),
+                crate::metrics::escape_label(&l.group),
+                l.pending
+            ));
+        }
+        return;
+    }
     if !g.queues.is_empty() {
         body.push_str(
             "# HELP queen_queue_partitions Partitions of a queue, as the queue list counts them, at the last metrics bucket (exported by the raft leader only)\n# TYPE queen_queue_partitions gauge\n",
@@ -1413,6 +1433,9 @@ pub(crate) fn build_raft_router(
         // Phase-2 /api and /streams are served by the generic RSM facade;
         // everything else falls through to the SPA/static handler.
         .fallback(raft_fallback)
+        // Innermost, around every handler: the raft group the router served
+        // the request from and its leader, as two headers (`served_headers`).
+        .layer(axum::middleware::from_fn(served_headers))
         .layer(axum::extract::DefaultBodyLimit::max(
             std::env::var("QUEEN_MAX_BODY_BYTES")
                 .ok()
@@ -1458,6 +1481,31 @@ pub(crate) fn build_raft_router(
             forward_to_leader,
         ))
         .with_state(state)
+}
+
+/// The group router's two answer headers (`rsm::facade::groups::served`):
+/// which raft group served the request (`x-queen-group`) and which node leads
+/// that group (`x-queen-group-leader`, absent while the node that answered
+/// does not know). A client that sends each request to the leader of its
+/// namespace's group notices on the answer itself that its map went stale or
+/// that the group failed over. Neither header on an answer no single group
+/// gave: a request the router never saw (`/health`, a refusal at the edge),
+/// one answered from several groups, a node of one group (no router).
+#[cfg(feature = "server")]
+async fn served_headers(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    use crate::rsm::facade::groups::served;
+    let (mut resp, by) = served::scope(next.run(req)).await;
+    if let Some((group, leader)) = by {
+        let h = resp.headers_mut();
+        h.insert(
+            served::GROUP_HEADER,
+            axum::http::HeaderValue::from(group as u64),
+        );
+        if let Some(leader) = leader {
+            h.insert(served::LEADER_HEADER, axum::http::HeaderValue::from(leader));
+        }
+    }
+    resp
 }
 
 /// Push admission at the HTTP edge ([`crate::rsm::admit`]): the permits are
@@ -2314,6 +2362,7 @@ mod tests {
                 ],
                 cursors: 7,
                 complete: true,
+                counted: vec![],
             },
         );
         for line in [
@@ -2344,6 +2393,7 @@ mod tests {
                 queues: vec![],
                 cursors: 200_001,
                 complete: false,
+                counted: vec![],
             },
         );
         assert!(
@@ -2356,6 +2406,43 @@ mod tests {
             "queen_queue_partitions",
         ] {
             assert!(!cut.contains(family), "{family} in\n{cut}");
+        }
+        // Phase 5: past the budget, each group's backlog from its counter.
+        let mut counted = String::new();
+        super::render_group_lag(
+            &mut counted,
+            &GroupLagSample {
+                groups: vec![],
+                queues: vec![],
+                cursors: 200_001,
+                complete: false,
+                counted: vec![lag(
+                    crate::config::DEFAULT_TENANT,
+                    "orders",
+                    "billing",
+                    1_234_567,
+                    0,
+                    0,
+                    0,
+                )],
+            },
+        );
+        for line in [
+            "queen_consumer_group_lag_complete 0",
+            "queen_consumer_group_lag_from_counters 1",
+            "queen_consumer_group_lag_messages{queue=\"orders\",group=\"billing\"} 1234567",
+        ] {
+            assert!(
+                counted.lines().any(|l| l == line),
+                "missing {line:?} in\n{counted}"
+            );
+        }
+        for family in [
+            "queen_consumer_group_lag_seconds",
+            "queen_consumer_group_partitions",
+            "queen_queue_partitions",
+        ] {
+            assert!(!counted.contains(family), "{family} in\n{counted}");
         }
     }
 
@@ -4013,5 +4100,203 @@ mod tests {
             .await,
         )
         .await
+    }
+
+    /// The group router's two answer headers through the whole HTTP router
+    /// (`served_headers`, `rsm::facade::groups::served`): an answer one raft
+    /// group gave names that group and the node that leads it; an answer of
+    /// two groups, an answer the router gives itself (the routing call) and
+    /// the edge's own (`/health`) name none. One node that runs a tenant
+    /// group and two namespace groups on the local replicator: node 1 leads
+    /// every group.
+    #[cfg(all(feature = "server", feature = "kafka"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn the_routers_answers_name_the_group_that_served_and_its_leader() {
+        use std::collections::HashMap;
+
+        use axum::http::{HeaderMap, Method, Request};
+        use serde_json::{json, Value};
+        use tower::ServiceExt;
+
+        use crate::rsm::facade::groups::{group_place, placement_with, served, GroupRouter};
+        use crate::rsm::facade::real::RaftFacade;
+        use crate::rsm::facade::{Rsm, RsmBuildCtx};
+
+        async fn call(
+            router: &axum::Router,
+            method: Method,
+            path: &str,
+            body: Option<Value>,
+        ) -> (StatusCode, HeaderMap, Value) {
+            let req = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    body.map(|b| b.to_string()).unwrap_or_default(),
+                ))
+                .expect("request");
+            let resp = router.clone().oneshot(req).await.expect("answer");
+            let headers = resp.headers().clone();
+            let (status, text) = body_of(resp).await;
+            (
+                status,
+                headers,
+                serde_json::from_str(&text).unwrap_or(Value::Null),
+            )
+        }
+        fn served_by(h: &HeaderMap) -> (Option<&str>, Option<&str>) {
+            let get = |k: &str| h.get(k).and_then(|v| v.to_str().ok());
+            (get(served::GROUP_HEADER), get(served::LEADER_HEADER))
+        }
+
+        std::env::set_var("QUEEN_RAFT_MAP_BYTES", (256usize << 20).to_string());
+        let dir = std::env::temp_dir().join(format!(
+            "queen-raft-served-headers-{}-{}",
+            std::process::id(),
+            crate::util::uuidv7_bytes()[15]
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pins = Arc::new(HashMap::new());
+        let mut groups = Vec::new();
+        for g in 0..3 {
+            let f = RaftFacade::open_group_for_test(
+                &RsmBuildCtx {
+                    data_dir: dir.display().to_string(),
+                    notifier: crate::notify::Notifier::new(false),
+                    disk_high_pct: 99.0,
+                    disk_low_pct: 98.0,
+                },
+                crate::rsm::batcher::BatcherConfig {
+                    maintenance_every_ms: 0,
+                    ..crate::rsm::batcher::BatcherConfig::from_env()
+                },
+                placement_with(g, 1, 2, &pins),
+                group_place(g, 1, &pins),
+            )
+            .unwrap_or_else(|e| panic!("open group {g}: {e}"));
+            groups.push(Arc::new(f));
+        }
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        for f in &groups {
+            while !f.cluster_allows(crate::rsm::effect::VERSION_9) {
+                assert!(std::time::Instant::now() < end, "version 9");
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }
+        let rsm: Arc<dyn Rsm> = Arc::new(GroupRouter::with_namespaces(
+            groups.iter().map(|f| f.clone() as Arc<dyn Rsm>).collect(),
+            1,
+            HashMap::new(),
+        ));
+        let st = super::build_raft_state_with(&raft_config(), Some(rsm)).expect("raft state");
+        let auth = crate::auth::Authenticator::new(crate::config::AuthConfig {
+            enabled: false,
+            algorithm: "HS256".into(),
+            secret: String::new(),
+            public_key: String::new(),
+            jwks_url: String::new(),
+            jwks_refresh_interval_seconds: 3600,
+            jwks_request_timeout_ms: 5000,
+            issuer: String::new(),
+            audience: String::new(),
+            clock_skew_seconds: 30,
+            skip_paths: Vec::new(),
+            roles_claim: "role".into(),
+            roles_array_claim: "roles".into(),
+            role_admin: "admin".into(),
+            role_read_write: "read-write".into(),
+            role_read_only: "read-only".into(),
+            role_write_only: "write-only".into(),
+        });
+        let app = super::build_raft_router(st.clone(), auth, false);
+
+        let (s, _, v) = call(
+            &app,
+            Method::PUT,
+            "/api/v1/namespaces/billing",
+            Some(json!({"group": 1})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "place: {v}");
+        let (s, _, v) = call(
+            &app,
+            Method::POST,
+            "/api/v1/configure",
+            Some(json!({"queue": "invoices", "namespace": "billing"})),
+        )
+        .await;
+        assert!(s.is_success(), "configure: {s} {v}");
+        let item = |q: &str, n: u64| json!({"queue": q, "partition": "p0", "payload": {"n": n}});
+
+        // A push of a queue of billing: group 1, led by node 1.
+        let (s, h, v) = call(
+            &app,
+            Method::POST,
+            "/api/v1/push",
+            Some(json!({"items": [item("invoices", 1)]})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{v}");
+        assert_eq!(served_by(&h), (Some("1"), Some("1")), "{h:?}");
+        // A queue of the default namespace: the tenant's group 0.
+        let (s, h, _) = call(
+            &app,
+            Method::POST,
+            "/api/v1/push",
+            Some(json!({"items": [item("orders", 2)]})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED);
+        assert_eq!(served_by(&h), (Some("0"), Some("1")), "{h:?}");
+        // Its pop and its ack: group 1.
+        let (s, h, got) = call(
+            &app,
+            Method::GET,
+            "/api/v1/pop/queue/invoices?batch=10",
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{got}");
+        assert_eq!(served_by(&h), (Some("1"), Some("1")), "{h:?}");
+        let m = &got["messages"][0];
+        let (s, h, acked) = call(
+            &app,
+            Method::POST,
+            "/api/v1/ack",
+            Some(
+                json!({"transactionId": m["transactionId"], "partitionId": m["partitionId"],
+                        "leaseId": m["leaseId"], "status": "completed"}),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{acked}");
+        assert_eq!(served_by(&h), (Some("1"), Some("1")), "{h:?}");
+
+        // Two groups in one push, the routing call, the health probe: none.
+        let (s, h, _) = call(
+            &app,
+            Method::POST,
+            "/api/v1/push",
+            Some(json!({"items": [item("invoices", 3), item("orders", 4)]})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED);
+        assert_eq!(served_by(&h), (None, None), "{h:?}");
+        let (s, h, map) = call(&app, Method::GET, "/api/v1/namespaces", None).await;
+        assert_eq!(s, StatusCode::OK, "{map}");
+        assert_eq!(map["routes"].as_array().map(Vec::len), Some(3), "{map}");
+        assert_eq!(served_by(&h), (None, None), "{h:?}");
+        let (_, h, _) = call(&app, Method::GET, "/health", None).await;
+        assert_eq!(served_by(&h), (None, None), "{h:?}");
+
+        drop(app);
+        drop(st);
+        for f in groups {
+            if let Ok(f) = Arc::try_unwrap(f) {
+                f.shutdown().await;
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

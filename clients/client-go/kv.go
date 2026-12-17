@@ -747,7 +747,8 @@ func (kv *KV) batch(ctx context.Context, ops []KVOp) ([]KVResult, error) {
 	if len(ops) == 0 {
 		return nil, errors.New("queen: a KV batch needs at least one operation")
 	}
-	body, err := kv.httpClient.PostRaw(ctx, "/api/v1/kv", kvBatchRequest{Operations: ops})
+	body, err := kv.httpClient.PostRaw(ctx, "/api/v1/kv", kvBatchRequest{Operations: ops},
+		WithRoute(RouteHint{KVNamespace: ops[0].Ns}))
 	if err != nil {
 		return nil, surfaceError(err)
 	}
@@ -792,7 +793,7 @@ func (kv *KV) Batch(ctx context.Context, ops ...KVOp) ([]KVResult, error) {
 //
 // A miss is Found:false with no error: the status code describes the call.
 func (kv *KV) Get(ctx context.Context, ns, key string) (KVEntry, error) {
-	body, err := kv.httpClient.GetRaw(ctx, kvPath(ns, key))
+	body, err := kv.httpClient.GetRaw(ctx, kvPath(ns, key), WithRoute(RouteHint{KVNamespace: ns}))
 	if err != nil {
 		return KVEntry{}, surfaceError(err)
 	}
@@ -860,7 +861,7 @@ func (kv *KV) Put(ctx context.Context, ns, key string, value interface{}, exp Ex
 		Forever:    op.Forever,
 		Expect:     op.Expect,
 		Required:   op.Required,
-	})
+	}, WithRoute(RouteHint{KVNamespace: ns}))
 	if err != nil {
 		return KVWrite{}, surfaceError(err)
 	}
@@ -896,7 +897,7 @@ func (kv *KV) Delete(ctx context.Context, ns, key string, opts ...KVWriteOptions
 	if op.Expect != nil || op.Required {
 		payload = kvPathWrite{Expect: op.Expect, Required: op.Required}
 	}
-	body, err := kv.httpClient.DeleteRaw(ctx, kvPath(ns, key), payload)
+	body, err := kv.httpClient.DeleteRaw(ctx, kvPath(ns, key), payload, WithRoute(RouteHint{KVNamespace: ns}))
 	if err != nil {
 		return KVWrite{}, surfaceError(err)
 	}

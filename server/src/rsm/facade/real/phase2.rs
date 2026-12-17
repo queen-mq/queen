@@ -2234,6 +2234,14 @@ pub(crate) fn group_lags_of(
     store.read(|r| reads::group_lags(r, qlog, reader, now, budget))
 }
 
+/// Every consumer group's pending count from its group counter
+/// ([`reads::group_pending_counters`]).
+pub(crate) fn group_pending_counters_of(
+    store: &std::sync::Arc<crate::rsm::store::heed_store::HeedStore>,
+) -> Result<Vec<crate::rsm::dashboard::collector::GroupLag>, StoreError> {
+    store.read(|r| reads::group_pending_counters(r))
+}
+
 /// [`tenant_backlogs`] of `store`, with the figures of its last walks for the
 /// queues past the read budget.
 pub(crate) fn tenant_backlogs_of(

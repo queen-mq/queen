@@ -2258,3 +2258,250 @@ async fn a_decided_commit_stays_until_every_group_finished() {
     close(groups).await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The routing call (`GET /api/v1/namespaces`, PLAN_NAMESPACES.md "Clients
+/// that route by namespace"): every placed namespace and its group, every
+/// queue configured into a namespace of another group (and only those: a
+/// queue's name says nothing), the tenant's default group, every group's
+/// route, and a version that is the same for the same map, from any router,
+/// and another as soon as a placement or a queue row changes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_routing_call_maps_namespaces_queues_and_groups_under_one_version() {
+    let dir = scratch("routes");
+    let groups = open_groups(&dir).await;
+    let r = router(&groups);
+    let routing = |r: GroupRouter| async move {
+        let (status, map) = api(&r, "GET", "/api/v1/namespaces", Value::Null).await;
+        assert_eq!(status, 200, "{map}");
+        map
+    };
+    let version = |m: &Value| -> String {
+        let v = m["version"]
+            .as_str()
+            .unwrap_or_else(|| panic!("a version: {m}"));
+        assert_eq!(v.len(), 16, "{m}");
+        v.to_string()
+    };
+
+    // Nothing placed: the default group, a route for every group.
+    let empty = routing(router(&groups)).await;
+    assert_eq!(empty["groups"]["default"], 0, "{empty}");
+    assert_eq!(empty["namespaces"], json!([]), "{empty}");
+    let routes = empty["routes"].as_array().expect("routes").clone();
+    assert_eq!(routes.len(), TENANT_GROUPS + NS_GROUPS, "{empty}");
+    for (g, route) in routes.iter().enumerate() {
+        assert_eq!(route["group"], g, "{route}");
+        assert!(route["nodes"].is_array(), "{route}");
+    }
+    let v0 = version(&empty);
+
+    assert_eq!(place(&r, "billing", 1).await.0, 200);
+    assert_eq!(place(&r, "shop", 2).await.0, 200);
+    let placed = routing(router(&groups)).await;
+    assert_eq!(
+        placed["namespaces"],
+        json!([{"namespace": "billing", "group": 1}, {"namespace": "shop", "group": 2}]),
+        "{placed}"
+    );
+    let v1 = version(&placed);
+    assert_ne!(v1, v0, "a placement is a new map");
+
+    // Queues: one configured into billing has its row; one configured into
+    // no namespace, and one a push made, have none, whatever their names.
+    configure(&r, "invoices", "billing").await;
+    let (status, body) = api(
+        &r,
+        "POST",
+        "/api/v1/configure",
+        json!({"queue": "shop.carts", "options": {"leaseTime": 30}}),
+    )
+    .await;
+    assert!(status < 300, "{status} {body}");
+    push(&r, json!([item("billing.x", 1, "x1")])).await;
+    let rows = routing(router(&groups)).await;
+    assert_eq!(
+        rows["queues"],
+        json!([{"queue": "invoices", "namespace": "billing"}]),
+        "{rows}"
+    );
+    let v2 = version(&rows);
+    assert_ne!(v2, v1, "a queue's row is a new map");
+
+    // The same map from another node's router (a cache of its own): the
+    // same version, asked twice.
+    assert_eq!(version(&routing(router(&groups)).await), v2);
+    assert_eq!(version(&routing(r).await), v2);
+
+    // The queue deleted, its row goes: the map of before, its version again.
+    let r = router(&groups);
+    let (status, body) = api(
+        &r,
+        "DELETE",
+        "/api/v1/resources/queues/invoices",
+        Value::Null,
+    )
+    .await;
+    assert!(status < 300, "delete: {status} {body}");
+    let back = routing(router(&groups)).await;
+    assert_eq!(back["queues"], json!([]), "{back}");
+    assert_eq!(version(&back), v1, "{back}");
+
+    drop(r);
+    close(groups).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A router of tenant groups only (`QUEEN_RAFT_GROUPS=2`, no namespace
+/// groups) answers the routing call too — every queue of a tenant is in its
+/// group — and names the group that served each of its answers
+/// (`groups::served`), so a routing client sends a tenant's calls to its
+/// group's leader.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_router_of_tenant_groups_answers_the_routing_call_and_names_its_group() {
+    use crate::rsm::facade::groups::{group_of, served};
+
+    let dir = scratch("tenant-routes");
+    let pins = Arc::new(HashMap::new());
+    let mut groups = Vec::new();
+    for g in 0..2 {
+        let f = RaftFacade::open_group_for_test(
+            &build_ctx(&dir),
+            BatcherConfig {
+                maintenance_every_ms: 0,
+                ..BatcherConfig::from_env()
+            },
+            placement_with(g, 2, 0, &pins),
+            group_place(g, 2, &pins),
+        )
+        .unwrap_or_else(|e| panic!("open group {g}: {e}"));
+        groups.push(Arc::new(f));
+    }
+    let r = GroupRouter::new(
+        groups.iter().map(|f| f.clone() as Arc<dyn Rsm>).collect(),
+        HashMap::new(),
+    );
+    let home = group_of(TENANT, 2, &HashMap::new());
+
+    let (status, map) = api(&r, "GET", "/api/v1/namespaces", Value::Null).await;
+    assert_eq!(status, 200, "{map}");
+    assert_eq!(map["groups"]["default"], home, "{map}");
+    assert_eq!(map["groups"]["namespaceGroups"], json!([]), "{map}");
+    assert_eq!(map["routes"].as_array().map(Vec::len), Some(2), "{map}");
+    assert!(map["version"].is_string(), "{map}");
+
+    // The tenant's calls: its group, led by this node (node 1).
+    let (answers, by) = served::scope(push(&r, json!([item("orders", 1, "o1")]))).await;
+    assert_eq!(answers[0]["status"], "queued", "{answers:?}");
+    assert_eq!(by, Some((home, Some(1))));
+    let (got, by) = served::scope(pop(&r, "orders")).await;
+    assert_eq!(got["messages"][0]["data"]["n"], 1, "{got}");
+    assert_eq!(by, Some((home, Some(1))));
+
+    drop(r);
+    close(groups).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A push a router first sends to the wrong group (its cached catalog lacks
+/// the queue's row, written by another node's router) is refused there and
+/// sent on: its answer names the group that took it, not both
+/// A push sent whole to one group (the router's catalog put all its queues
+/// there) that took some items and refused the others as living elsewhere:
+/// the router sends the body on by group, and the group that took items
+/// answers them from its request-id record, so an item without a transaction
+/// id is written once, not twice (the routing work of 12-17 suspected a double
+/// write here; this did not reproduce it).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_refused_in_part_sends_on_only_the_refused_items() {
+    let dir = scratch("astray-part");
+    let groups = open_groups(&dir).await;
+    let (a, b) = (router(&groups), router(&groups));
+    assert_eq!(place(&a, "billing", 1).await.0, 200);
+    // Router b reads its catalog before `invoices` moves into billing: to it,
+    // both queues live in the default group.
+    let (status, _) = api(&b, "GET", "/api/v1/namespaces", Value::Null).await;
+    assert_eq!(status, 200);
+    configure(&a, "invoices", "billing").await;
+    // The body as a client writes it (its own key order and spacing), not as
+    // the router would write it again.
+    let raw = br#"{ "items": [
+        { "payload": {"n": 1}, "queue": "plain", "partition": "p0" },
+        { "payload": {"n": 2}, "queue": "invoices", "partition": "p0" } ] }"#;
+    let out = b
+        .push(ctx(), PushReq { raw: raw.to_vec() })
+        .await
+        .expect("push");
+    let answers = parse(&out.body).as_array().expect("push answer").clone();
+    assert_eq!(answers.len(), 2, "{answers:?}");
+    for a in &answers {
+        assert_eq!(a["status"], "queued", "{answers:?}");
+    }
+    let plain = pop(&*groups[0], "plain").await;
+    assert_eq!(
+        plain["messages"].as_array().map(Vec::len),
+        Some(1),
+        "the item the first group took, once: {plain}"
+    );
+    let invoices = pop(&*groups[1], "invoices").await;
+    assert_eq!(
+        invoices["messages"].as_array().map(Vec::len),
+        Some(1),
+        "{invoices}"
+    );
+    drop((a, b));
+    close(groups).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// (`groups::served`: a group that refused every item of its part served
+/// none of the answer).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_sent_on_after_a_refusal_names_the_group_that_took_it() {
+    use crate::rsm::facade::groups::served;
+
+    let dir = scratch("astray-headers");
+    let groups = open_groups(&dir).await;
+    let (a, b) = (router(&groups), router(&groups));
+    assert_eq!(place(&a, "billing", 1).await.0, 200);
+    // Router b reads its catalog now, before the queue's row exists.
+    let (status, _) = api(&b, "GET", "/api/v1/namespaces", Value::Null).await;
+    assert_eq!(status, 200);
+    configure(&a, "invoices", "billing").await;
+
+    // A JSON push: one object per message.
+    let (answers, by) = served::scope(push(&b, json!([item("invoices", 1, "i1")]))).await;
+    assert_eq!(answers[0]["status"], "queued", "{answers:?}");
+    assert_eq!(by, Some((1, Some(1))), "the group that took it");
+    let got = pop(&*groups[1], "invoices").await;
+    assert_eq!(got["messages"][0]["data"]["n"], 1, "{got}");
+
+    // A binary push answered with counts (`QPB1`, flags 4 | 2: transaction
+    // ids, counts only), through a third router that missed the row too.
+    let c = router(&groups);
+    let (status, _) = api(&c, "GET", "/api/v1/namespaces", Value::Null).await;
+    assert_eq!(status, 200);
+    configure(&a, "receipts", "billing").await;
+    let mut body = b"QPB1".to_vec();
+    body.push(4 | 2);
+    body.extend_from_slice(&1u32.to_le_bytes());
+    body.extend_from_slice(&8u16.to_le_bytes());
+    body.extend_from_slice(b"receipts");
+    body.extend_from_slice(&2u16.to_le_bytes());
+    body.extend_from_slice(b"p0");
+    body.extend_from_slice(&1u32.to_le_bytes());
+    body.extend_from_slice(&2u16.to_le_bytes());
+    body.extend_from_slice(b"r1");
+    body.extend_from_slice(&7u32.to_le_bytes());
+    body.extend_from_slice(b"{\"n\":2}");
+    let (out, by) = served::scope(c.push(ctx(), PushReq { raw: body })).await;
+    let out = out.expect("binary push");
+    assert_eq!(
+        parse(&out.body),
+        json!({"count": 1, "queued": 1, "duplicate": 0, "error": 0})
+    );
+    assert_eq!(by, Some((1, Some(1))), "the group that took it");
+
+    drop((a, b, c));
+    close(groups).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

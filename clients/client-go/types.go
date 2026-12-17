@@ -86,7 +86,11 @@ type ClientConfig struct {
 	RetryAttempts int
 	// RetryDelayMillis is the initial retry delay in milliseconds (exponential backoff)
 	RetryDelayMillis int
-	// LoadBalancingStrategy is the strategy for load balancing ("round-robin", "session", "affinity")
+	// LoadBalancingStrategy is the strategy for load balancing ("round-robin",
+	// "session", "affinity", "namespace"). "namespace" sends each request to
+	// the leader of its namespace's raft group, from the broker's routing map
+	// (GET /api/v1/namespaces), and anything it cannot place round-robin; see
+	// NamespaceRouting.
 	LoadBalancingStrategy string
 	// AffinityHashRing is the number of virtual nodes per server for affinity strategy
 	AffinityHashRing int
@@ -142,6 +146,35 @@ type ClientConfig struct {
 	// (or a zero-value field within it) falls back to kind-based defaults; see
 	// Retry429Config. PLAN_QUEEN_PROXY_CLOUD.md §4/§9 (client 429 backoff, B4).
 	Retry429 *Retry429Config
+	// NamespaceRouting tunes the "namespace" load-balancing strategy; nil
+	// keeps its defaults.
+	NamespaceRouting *NamespaceRoutingConfig
+}
+
+// NamespaceRoutingConfig tunes the "namespace" load-balancing strategy
+// (namespace_router.go). Zero values keep the defaults.
+type NamespaceRoutingConfig struct {
+	// RefreshMillis: the routing map is read again at least this often
+	// (default 5000), besides whenever an answer's headers say it went stale.
+	RefreshMillis int
+	// MinRefreshGapMillis: at most one such read this often (default 500).
+	MinRefreshGapMillis int
+	// SuspectMillis: a node a routed request failed on gets no routed
+	// request for this long (default HealthRetryAfterMillis).
+	SuspectMillis int
+	// Members spreads a group's requests over its members (followers forward
+	// to the leader) instead of sending them all to the leader.
+	Members bool
+	// Followers, with Members: a group's followers only (its leader only when
+	// it has none to reach): the leader's CPU is a group's ceiling, and the
+	// node that takes a request parses it and prepares its command.
+	Followers bool
+	// Sticky, with Members: one node of each group for the client's life, not
+	// the next one each request, so a consumer's pops and acks keep to one node.
+	Sticky bool
+	// KnownURLsOnly routes only to nodes whose address is the host of one of
+	// the configured URLs.
+	KnownURLsOnly bool
 }
 
 // Retry429Config is the backoff policy applied when a request is rate

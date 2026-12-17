@@ -416,9 +416,15 @@ impl GroupRouter {
             match call(self.groups[g].clone()).await {
                 Err(e) => match wrong_of_rsm(&e) {
                     Some(w) => cat = self.learn(ctx, &w).await,
-                    None => return Err(e),
+                    None => {
+                        self.note(g);
+                        return Err(e);
+                    }
                 },
-                ok => return ok,
+                ok => {
+                    self.note(g);
+                    return ok;
+                }
             }
         }
         Err(lost_its_way())
@@ -441,9 +447,15 @@ impl GroupRouter {
             match call(self.groups[g].clone()).await {
                 Err(e) => match wrong_of_kv(&e) {
                     Some(w) => cat = self.learn(ctx, &w).await,
-                    None => return Err(e),
+                    None => {
+                        self.note(g);
+                        return Err(e);
+                    }
                 },
-                ok => return ok,
+                ok => {
+                    self.note(g);
+                    return ok;
+                }
             }
         }
         Err(KvFailure::Rsm(lost_its_way()))
@@ -694,7 +706,10 @@ impl GroupRouter {
             };
             match wrong {
                 Some(w) => cat = self.learn(&ctx, &w).await,
-                None => return out,
+                None => {
+                    self.note(g);
+                    return out;
+                }
             }
         }
         Err(lost_its_way())
@@ -895,7 +910,7 @@ impl GroupRouter {
         let inflated: Vec<u8>;
         let (form, units) = if req.raw.starts_with(PUSH_BINARY_MAGIC) {
             let Some(&flags) = req.raw.get(4) else {
-                return self.pick(&ctx.tenant).push(ctx, req).await;
+                return self.serve(&ctx.tenant).push(ctx, req).await;
             };
             let body: &[u8] = if flags & PUSH_BINARY_ZSTD != 0 && flags & PUSH_BINARY_FRAMES == 0 {
                 match req
@@ -907,19 +922,19 @@ impl GroupRouter {
                         inflated = b;
                         &inflated
                     }
-                    None => return self.pick(&ctx.tenant).push(ctx, req).await,
+                    None => return self.serve(&ctx.tenant).push(ctx, req).await,
                 }
             } else {
                 &req.raw[5..]
             };
             match binary_units(body, flags) {
                 Some(u) => (Form::Binary(flags & !PUSH_BINARY_ZSTD), u),
-                None => return self.pick(&ctx.tenant).push(ctx, req).await,
+                None => return self.serve(&ctx.tenant).push(ctx, req).await,
             }
         } else {
             match json_units(&req.raw) {
                 Some(u) if !u.is_empty() => (Form::Json, u),
-                _ => return self.pick(&ctx.tenant).push(ctx, req).await,
+                _ => return self.serve(&ctx.tenant).push(ctx, req).await,
             }
         };
         let total: usize = units.iter().map(|u| u.slots).sum();
@@ -934,8 +949,14 @@ impl GroupRouter {
             let out = self.groups[first].push(ctx.clone(), req.clone()).await;
             match &out {
                 // Nothing refused for living elsewhere: the answer as it is.
-                Ok(o) if !o.body.contains(WRONG_MARK) => return out,
-                Err(e) if wrong_of_rsm(e).is_none() => return out,
+                Ok(o) if !o.body.contains(WRONG_MARK) => {
+                    self.note(first);
+                    return out;
+                }
+                Err(e) if wrong_of_rsm(e).is_none() => {
+                    self.note(first);
+                    return out;
+                }
                 _ if ctx.ordered.is_some() => {
                     // An ordered push is never sent twice (a part of it may be
                     // in the log already): its caller resends it in order.
@@ -980,12 +1001,12 @@ impl GroupRouter {
                     ..ctx.clone()
                 };
                 let group = self.groups[g].clone();
-                async move { (us, group.push(sub, PushReq { raw: body }).await) }
+                async move { (g, us, group.push(sub, PushReq { raw: body }).await) }
             });
             let answers = futures_util::future::join_all(sends).await;
             pending.clear();
             let mut learned: Vec<WrongGroup> = Vec::new();
-            for (us, out) in answers {
+            for (g, us, out) in answers {
                 let out = match out {
                     Ok(o) => o,
                     Err(e) => {
@@ -993,6 +1014,7 @@ impl GroupRouter {
                             learned.push(w);
                             pending.extend(us);
                         } else {
+                            self.note(g);
                             failure.get_or_insert(e.clone());
                             for &u in &us {
                                 let unit = &units[u];
@@ -1032,6 +1054,11 @@ impl GroupRouter {
                             item.insert("index".into(), json!(s));
                             slots[s] = Some(item);
                         }
+                        // A group whose every item went elsewhere served none
+                        // of the answer: only one that kept some is noted.
+                        if astray.len() < us.len() {
+                            self.note(g);
+                        }
                         pending.extend(astray);
                     }
                     Some(PartAnswer::Counts {
@@ -1061,11 +1088,15 @@ impl GroupRouter {
                                 short_done[s] = true;
                             }
                         }
+                        if astray.len() < us.len() {
+                            self.note(g);
+                        }
                         pending.extend(astray);
                     }
                     None => {
                         // An answer this cannot read: its part is answered
                         // as an error rather than sent twice.
+                        self.note(g);
                         failure.get_or_insert(RsmError::Internal("push part answer".into()));
                         for &(u, s) in &positions {
                             slots[s] = Some(error_item(s, &units[u].queue, "unreadable answer"));
@@ -1121,7 +1152,7 @@ impl GroupRouter {
         items: Vec<RecordPush>,
     ) -> Result<Vec<RecordPushed>, RsmError> {
         if items.is_empty() {
-            return self.pick(&ctx.tenant).push_records(ctx, items).await;
+            return self.serve(&ctx.tenant).push_records(ctx, items).await;
         }
         let mut cat = self.catalog(&ctx).await;
         for _ in 0..REROUTES {
@@ -1200,7 +1231,7 @@ impl GroupRouter {
 
     pub(super) async fn ns_ack(&self, ctx: ReqCtx, req: AckReq) -> Result<AckOut, RsmError> {
         let Ok(body) = serde_json::from_slice::<Map<String, Value>>(&req.raw) else {
-            return self.pick(&ctx.tenant).ack(ctx, req).await;
+            return self.serve(&ctx.tenant).ack(ctx, req).await;
         };
         let tenant = ctx.tenant.clone();
         let item_group = |item: &Map<String, Value>| -> usize {
@@ -1215,7 +1246,7 @@ impl GroupRouter {
         let Some(items) = body.get("acknowledgments").and_then(Value::as_array) else {
             // One ack: one partition.
             let g = item_group(&body);
-            return self.groups[g].ack(ctx, req).await;
+            return self.serving(g).ack(ctx, req).await;
         };
         let groups: Vec<usize> = items
             .iter()
@@ -1229,7 +1260,7 @@ impl GroupRouter {
             .copied()
             .unwrap_or_else(|| self.default_group(&tenant));
         if groups.iter().all(|g| *g == first) {
-            return self.groups[first].ack(ctx, req).await;
+            return self.serving(first).ack(ctx, req).await;
         }
         // Cut by group: the same body, each with its own items.
         let counts = body.get("answer").and_then(Value::as_str) == Some("counts");
@@ -1249,7 +1280,7 @@ impl GroupRouter {
                 raw: Value::Object(part).to_string().into_bytes(),
             };
             let (group, ctx) = (self.groups[g].clone(), ctx.clone());
-            async move { (idx, group.ack(ctx, sub).await) }
+            async move { (g, idx, group.ack(ctx, sub).await) }
         });
         let answers = futures_util::future::join_all(sends).await;
         let mut merged: Vec<Option<Value>> = vec![None; items.len()];
@@ -1257,7 +1288,8 @@ impl GroupRouter {
         let mut first_error: Option<Value> = None;
         let mut failure: Option<RsmError> = None;
         let mut answered_any = false;
-        for (idx, a) in answers {
+        for (g, idx, a) in answers {
+            self.note(g);
             match a {
                 Ok(o) => {
                     answered_any = true;
@@ -1487,6 +1519,51 @@ fn is_ok(status: u16) -> bool {
     (200..300).contains(&status)
 }
 
+/// How long the routing call waits for one group's membership.
+const ROUTE_GROUP_WAIT: Duration = Duration::from_secs(2);
+
+/// The routing call (`GET /api/v1/namespaces`, [`GroupRouter::routing_map`]):
+/// the router's own on any node of several groups.
+pub(super) fn is_routing_call(req: &ApiReq) -> bool {
+    req.method == "GET" && req.path.trim_matches('/') == "api/v1/namespaces"
+}
+
+/// The leader and the nodes (`{id, address, voter}`, in id order) of a raft
+/// membership answer (`{"engine":"raft","membership":{...}}`, the
+/// `MembershipStatus` of `replicator/raft/admin.rs`). `address` is the
+/// member's CLIENT address, as `QUEEN_RAFT_PEERS` gives it. A leader that is
+/// not one of the members is not named.
+fn route_of_membership(body: &str) -> (Option<u64>, Vec<Value>) {
+    let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let m = &v["membership"];
+    let mut nodes: Vec<(u64, Value)> = m["members"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|x| {
+            let id = x.get("nodeId")?.as_u64()?;
+            let address = x.get("http").and_then(Value::as_str).unwrap_or("");
+            let voter = x.get("voter").and_then(Value::as_bool).unwrap_or(false);
+            Some((id, json!({"id": id, "address": address, "voter": voter})))
+        })
+        .collect();
+    nodes.sort_by_key(|(id, _)| *id);
+    nodes.dedup_by_key(|(id, _)| *id);
+    let leader = m["leader"]
+        .as_u64()
+        .filter(|l| nodes.iter().any(|(id, _)| id == l));
+    (leader, nodes.into_iter().map(|(_, n)| n).collect())
+}
+
+/// The routing map's `version`: a hash of its text (keys in order, lists
+/// sorted), so every node that reads the same map says the same version.
+fn routing_version(map: &Value) -> String {
+    format!(
+        "{:016x}",
+        xxhash_rust::xxh3::xxh3_64(map.to_string().as_bytes())
+    )
+}
+
 impl GroupRouter {
     pub(super) async fn ns_api(&self, ctx: ReqCtx, req: ApiReq) -> Result<ApiOut, RsmError> {
         if req.path.trim_matches('/').starts_with("api/v1/namespaces") {
@@ -1500,12 +1577,12 @@ impl GroupRouter {
             Target::Queue(q) => self.api_of_queue(ctx, req, &q).await,
             Target::Pid(pid) => {
                 let g = self.group_of_pid_text(&tenant, &pid);
-                self.groups[g].api(ctx, req).await
+                self.serving(g).api(ctx, req).await
             }
             Target::Namespace(ns) => {
                 let cat = self.catalog(&ctx).await;
                 let g = self.group_of_ns(&cat, &tenant, &ns);
-                self.groups[g].api(ctx, req).await
+                self.serving(g).api(ctx, req).await
             }
             Target::Read => self.api_everywhere(ctx, req, false).await,
             Target::Write => {
@@ -1521,12 +1598,13 @@ impl GroupRouter {
                 for g in self.group_order(&tenant) {
                     let out = self.groups[g].api(ctx.clone(), req.clone()).await?;
                     if out.status != 404 {
+                        self.note(g);
                         return Ok(out);
                     }
                 }
-                self.pick(&tenant).api(ctx, req).await
+                self.serve(&tenant).api(ctx, req).await
             }
-            Target::Default => self.pick(&tenant).api(ctx, req).await,
+            Target::Default => self.serve(&tenant).api(ctx, req).await,
         }
     }
 
@@ -1575,7 +1653,7 @@ impl GroupRouter {
         if now == before {
             return Ok(out);
         }
-        self.groups[now].api(ctx, req).await
+        self.serving(now).api(ctx, req).await
     }
 
     /// A route asked of every group, the answers joined: `200` when one
@@ -1670,14 +1748,14 @@ impl GroupRouter {
     async fn ns_configure(&self, ctx: ReqCtx, req: ApiReq) -> Result<ApiOut, RsmError> {
         let tenant = ctx.tenant.clone();
         let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
-            return self.pick(&tenant).api(ctx, req).await;
+            return self.serve(&tenant).api(ctx, req).await;
         };
         let Some(queue) = body
             .get("queue")
             .and_then(Value::as_str)
             .map(str::to_string)
         else {
-            return self.pick(&tenant).api(ctx, req).await;
+            return self.serve(&tenant).api(ctx, req).await;
         };
         let label = body
             .get("options")
@@ -1804,25 +1882,7 @@ impl GroupRouter {
             "namespaceGroups": (self.tenant_groups..self.groups.len()).collect::<Vec<_>>(),
         });
         match (req.method.as_str(), name.is_empty()) {
-            ("GET", true) => {
-                let cat = self.reload_catalog(&ctx).await;
-                let mut ns: Vec<Value> = cat
-                    .namespaces
-                    .iter()
-                    .map(|(n, g)| json!({"namespace": n, "group": g}))
-                    .collect();
-                ns.sort_by(|a, b| a["namespace"].as_str().cmp(&b["namespace"].as_str()));
-                let mut qs: Vec<Value> = cat
-                    .queues
-                    .iter()
-                    .map(|(q, n)| json!({"queue": q, "namespace": n}))
-                    .collect();
-                qs.sort_by(|a, b| a["queue"].as_str().cmp(&b["queue"].as_str()));
-                Ok(joined(
-                    200,
-                    json!({"namespaces": ns, "queues": qs, "groups": groups}),
-                ))
-            }
+            ("GET", true) => Ok(self.routing_map(&ctx, groups).await),
             ("GET", false) => {
                 let cat = self.reload_catalog(&ctx).await;
                 let placed = cat.namespaces.get(&name).copied();
@@ -1901,6 +1961,87 @@ impl GroupRouter {
                 json!({"code": "method_not_allowed", "error": "GET or PUT"}),
             )),
         }
+    }
+
+    /// The routing call, `GET /api/v1/namespaces`: what a client needs to
+    /// send each request straight to the leader of its namespace's group,
+    /// read now (the catalog at its group's read index, each group's
+    /// membership from the group itself), from any node:
+    ///
+    /// - `namespaces`: every placed namespace and its group;
+    /// - `queues`: every queue configured into a namespace of another group
+    ///   than the tenant's default (its catalog row). Every other queue is in
+    ///   the default namespace, in `groups.default`, whatever its name;
+    /// - `groups`: the tenant's default group, how many groups place
+    ///   tenants, the namespace groups;
+    /// - `routes`: each group's nodes (`id`, client `address`, `voter`, in id
+    ///   order) and its `leader` (null while not known);
+    /// - `version`: a hash of all the rest, the same from every node that
+    ///   reads the same, another as soon as any of it changes (a placement, a
+    ///   queue's row, a member, a leader).
+    ///
+    /// The map only saves a client a hop: the router still routes and fences
+    /// every call. A catalog that cannot be read is a `503` (a client keeps
+    /// the map it has); a group whose membership does not come back within
+    /// [`ROUTE_GROUP_WAIT`] is listed with no node and no leader.
+    async fn routing_map(&self, ctx: &ReqCtx, groups: Value) -> ApiOut {
+        let d = self.default_group(&ctx.tenant);
+        let cat = match read_catalog(&*self.groups[d], ctx).await {
+            Ok(cat) => {
+                let cat = Arc::new(cat);
+                self.catalogs.put(&ctx.tenant, cat.clone());
+                cat
+            }
+            Err(e) => {
+                return joined(
+                    503,
+                    json!({"code": "unavailable", "error": format!(
+                        "the tenant's namespace catalog could not be read from group {d}: {e}"
+                    )}),
+                )
+            }
+        };
+        let mut ns: Vec<Value> = cat
+            .namespaces
+            .iter()
+            .map(|(n, g)| json!({"namespace": n, "group": g}))
+            .collect();
+        ns.sort_by(|a, b| a["namespace"].as_str().cmp(&b["namespace"].as_str()));
+        let mut qs: Vec<Value> = cat
+            .queues
+            .iter()
+            .map(|(q, n)| json!({"queue": q, "namespace": n}))
+            .collect();
+        qs.sort_by(|a, b| a["queue"].as_str().cmp(&b["queue"].as_str()));
+        let routes: Vec<Value> = futures_util::future::join_all(
+            (0..self.groups.len()).map(|g| self.group_route(ctx, g)),
+        )
+        .await;
+        let mut map = json!({"namespaces": ns, "queues": qs, "groups": groups, "routes": routes});
+        map["version"] = json!(routing_version(&map));
+        joined(200, map)
+    }
+
+    /// Group `g`'s route: its members as its raft membership lists them and
+    /// its leader, asked of the group itself (this node's member of it, which
+    /// asks its leader, or a member over the network). Bounded by
+    /// [`ROUTE_GROUP_WAIT`]: no answer is no node and no leader.
+    async fn group_route(&self, ctx: &ReqCtx, g: usize) -> Value {
+        let wait = ctx.deadline.remaining().min(ROUTE_GROUP_WAIT);
+        let sub = ReqCtx {
+            deadline: crate::rsm::facade::Deadline::after(wait),
+            ..next_ctx(ctx)
+        };
+        let answer = tokio::time::timeout(
+            wait + Duration::from_secs(1),
+            self.groups[g].raft_membership(sub),
+        )
+        .await;
+        let (leader, nodes) = match answer {
+            Ok(Ok(out)) if is_ok(out.status) => route_of_membership(&out.body),
+            _ => (None, Vec::new()),
+        };
+        json!({"group": g, "leader": leader, "nodes": nodes})
     }
 
     // -----------------------------------------------------------------------
@@ -2351,6 +2492,69 @@ mod tests {
         assert_eq!(m["limit"], 100);
         assert_eq!(m["maxLagMs"], 9);
         assert_eq!(m["node"], "n1");
+    }
+
+    #[test]
+    fn a_groups_route_is_its_members_client_addresses_and_its_leader() {
+        let body = json!({"engine": "raft", "membership": {
+            "nodeId": 3, "source": "leader", "leader": 5, "term": 4,
+            "voters": [4, 5, 6], "learners": [7],
+            "members": [
+                {"nodeId": 6, "voter": true, "raft": "10.0.0.6:7400", "http": "10.0.0.6:6632", "live": true},
+                {"nodeId": 4, "voter": true, "raft": "10.0.0.4:7400", "http": "10.0.0.4:6632", "live": true},
+                {"nodeId": 7, "voter": false, "raft": "10.0.0.7:7400", "http": "10.0.0.7:6632", "live": true},
+                {"nodeId": 5, "voter": true, "raft": "10.0.0.5:7400", "http": "10.0.0.5:6632", "live": true},
+            ]}})
+        .to_string();
+        let (leader, nodes) = route_of_membership(&body);
+        assert_eq!(leader, Some(5));
+        // In id order, the CLIENT address, never the raft one.
+        assert_eq!(
+            Value::Array(nodes),
+            json!([
+                {"id": 4, "address": "10.0.0.4:6632", "voter": true},
+                {"id": 5, "address": "10.0.0.5:6632", "voter": true},
+                {"id": 6, "address": "10.0.0.6:6632", "voter": true},
+                {"id": 7, "address": "10.0.0.7:6632", "voter": false},
+            ])
+        );
+        // No leader known, a leader that is no member, an answer that is not
+        // a membership (a node without the raft replicator): no leader.
+        let none =
+            json!({"membership": {"leader": null, "members": [{"nodeId": 1, "http": "h:1"}]}});
+        assert_eq!(route_of_membership(&none.to_string()).0, None);
+        let stray = json!({"membership": {"leader": 9, "members": [{"nodeId": 1, "http": "h:1"}]}});
+        assert_eq!(route_of_membership(&stray.to_string()).0, None);
+        let other = json!({"ok": false, "code": "unsupported"}).to_string();
+        assert_eq!(route_of_membership(&other), (None, Vec::new()));
+    }
+
+    #[test]
+    fn the_routing_version_changes_with_any_part_of_the_map_and_only_then() {
+        let map = |leader: u64, queue: &str| {
+            json!({
+                "namespaces": [{"namespace": "billing", "group": 1}],
+                "queues": [{"queue": queue, "namespace": "billing"}],
+                "groups": {"default": 0, "tenantGroups": 1, "namespaceGroups": [1]},
+                "routes": [{"group": 0, "leader": 1, "nodes": []}, {"group": 1, "leader": leader, "nodes": []}],
+            })
+        };
+        let v = routing_version(&map(4, "invoices"));
+        assert_eq!(v.len(), 16, "{v}");
+        assert_eq!(v, routing_version(&map(4, "invoices")), "the same map");
+        assert_ne!(v, routing_version(&map(5, "invoices")), "another leader");
+        assert_ne!(v, routing_version(&map(4, "refunds")), "another queue row");
+        // Only `GET /api/v1/namespaces` itself is the routing call.
+        let req = |m: &str, p: &str| ApiReq {
+            method: m.into(),
+            path: p.into(),
+            query: None,
+            body: Vec::new(),
+        };
+        assert!(is_routing_call(&req("GET", "/api/v1/namespaces")));
+        assert!(is_routing_call(&req("GET", "/api/v1/namespaces/")));
+        assert!(!is_routing_call(&req("GET", "/api/v1/namespaces/billing")));
+        assert!(!is_routing_call(&req("PUT", "/api/v1/namespaces")));
     }
 
     #[test]

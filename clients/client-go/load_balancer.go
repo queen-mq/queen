@@ -3,8 +3,10 @@ package queen
 import (
 	"fmt"
 	"hash/fnv"
+	"net/http"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -18,6 +20,14 @@ const (
 	StrategySession LoadBalancerStrategy = "session"
 	// StrategyAffinity uses consistent hashing with virtual nodes.
 	StrategyAffinity LoadBalancerStrategy = "affinity"
+	// StrategyNamespace sends each request that names what the broker routes
+	// it by (a queue, a partition or lease id, a KV namespace: RouteHint) to
+	// the leader of its namespace's raft group, from the broker's routing map
+	// (GET /api/v1/namespaces, namespace_router.go), read again when its
+	// answers say it went stale and every few seconds. Everything else, and
+	// any request it cannot place or whose node failed, goes round-robin, as
+	// StrategyRoundRobin.
+	StrategyNamespace LoadBalancerStrategy = "namespace"
 )
 
 // LoadBalancer manages server selection and health tracking.
@@ -33,6 +43,9 @@ type LoadBalancer struct {
 	roundRobinIdx int
 	sessionMap    map[string]string
 	virtualNodes  []virtualNode
+
+	// router places requests by namespace (StrategyNamespace); nil otherwise.
+	router atomic.Pointer[NamespaceRouter]
 }
 
 // serverHealth tracks the health status of a server.
@@ -72,6 +85,10 @@ func NewLoadBalancer(urls []string, strategy LoadBalancerStrategy, affinityHashR
 
 	return lb
 }
+
+// wrongGroupCode is the broker's refusal of a call that reached a raft group
+// its objects do not live in.
+const wrongGroupCode = "wrong_group"
 
 // buildVirtualNodeRing builds the consistent hash ring with virtual nodes.
 func (lb *LoadBalancer) buildVirtualNodeRing() {
@@ -117,11 +134,61 @@ func (lb *LoadBalancer) GetURL(affinityKey string) string {
 		return lb.getAffinityURL(affinityKey)
 	case StrategySession:
 		return lb.getSessionURL(affinityKey)
+	case StrategyNamespace:
+		// What RouteURL could not place: any node.
+		return lb.getRoundRobinURL()
 	case StrategyRoundRobin:
 		fallthrough
 	default:
 		return lb.getRoundRobinURL()
 	}
+}
+
+// SetNamespaceRouter gives the load balancer the router StrategyNamespace
+// places requests with.
+func (lb *LoadBalancer) SetNamespaceRouter(r *NamespaceRouter) {
+	lb.router.Store(r)
+}
+
+// NamespaceRouter is the router StrategyNamespace places requests with; nil
+// under the other strategies.
+func (lb *LoadBalancer) NamespaceRouter() *NamespaceRouter {
+	return lb.router.Load()
+}
+
+// RouteURL is the URL of the node a request with hint h goes to under
+// StrategyNamespace: the leader of its namespace's group. False when there
+// is no router, no map yet, no leader known, or a routed request failed on
+// that node within the router's SuspectFor: the request then takes GetURL
+// (any node).
+func (lb *LoadBalancer) RouteURL(h RouteHint) (string, int, bool) {
+	r := lb.router.Load()
+	if r == nil {
+		return "", 0, false
+	}
+	return r.Route(h)
+}
+
+// ObserveRoute reads the routing headers of the answer to a request RouteURL
+// sent to base for group (NamespaceRouter.Observe).
+func (lb *LoadBalancer) ObserveRoute(base string, group int, h http.Header) {
+	if r := lb.router.Load(); r != nil {
+		r.Observe(base, group, h)
+	}
+}
+
+// RouteFailed: a request RouteURL sent to base got no answer, a 5xx, or a
+// refusal for living in another group (wrongGroup).
+func (lb *LoadBalancer) RouteFailed(base string, wrongGroup bool) {
+	r := lb.router.Load()
+	if r == nil {
+		return
+	}
+	if wrongGroup {
+		r.WrongGroup()
+		return
+	}
+	r.Failed(base)
 }
 
 // getAffinityURL returns a URL using consistent hashing.

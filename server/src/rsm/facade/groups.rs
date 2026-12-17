@@ -52,6 +52,8 @@ use crate::rsm::link::wire::Placement;
 mod nsroute;
 /// A raft group this node does not run (`QUEEN_GROUP_MEMBERS`, phase 2).
 pub mod remote;
+/// Which group served a request and who leads it: the answer's headers.
+pub mod served;
 
 /// `QUEEN_RAFT_GROUPS`: how many Raft groups this node runs (default 1, at
 /// most 64). Every node of a cluster must use the same value.
@@ -350,6 +352,27 @@ impl GroupRouter {
         &self.groups[self.default_group(tenant)]
     }
 
+    /// Note that group `g` answers the request in flight: the HTTP edge names
+    /// it and its leader in the answer's headers ([`served`]). Its leader is
+    /// read only inside a request's scope.
+    fn note(&self, g: usize) {
+        if let Some(r) = self.groups.get(g) {
+            served::note(g, || r.group_leader());
+        }
+    }
+
+    /// Group `g`, noted as the one that answers ([`GroupRouter::note`]): for a
+    /// call sent to one group, with no refusal to send it elsewhere.
+    fn serving(&self, g: usize) -> &Arc<dyn Rsm> {
+        self.note(g);
+        &self.groups[g]
+    }
+
+    /// The tenant's default group, noted as the one that answers.
+    fn serve(&self, tenant: &str) -> &Arc<dyn Rsm> {
+        self.serving(self.default_group(tenant))
+    }
+
     /// One of the link's two routes, asked of every group at once. 200 when
     /// every group answered 200, else the first other status; the body lists
     /// every group's answer either way.
@@ -442,7 +465,7 @@ impl Rsm for GroupRouter {
         if self.namespaces_on() {
             return self.ns_push(ctx, req).await;
         }
-        self.pick(&ctx.tenant).push(ctx, req).await
+        self.serve(&ctx.tenant).push(ctx, req).await
     }
     async fn push_records(
         &self,
@@ -452,7 +475,7 @@ impl Rsm for GroupRouter {
         if self.namespaces_on() {
             return self.ns_push_records(ctx, items).await;
         }
-        self.pick(&ctx.tenant).push_records(ctx, items).await
+        self.serve(&ctx.tenant).push_records(ctx, items).await
     }
     async fn fetch_records(
         &self,
@@ -466,7 +489,7 @@ impl Rsm for GroupRouter {
                 .ns_fetch_records(ctx, entries, max_wait_ms, min_bytes)
                 .await;
         }
-        self.pick(&ctx.tenant)
+        self.serve(&ctx.tenant)
             .fetch_records(ctx, entries, max_wait_ms, min_bytes)
             .await
     }
@@ -482,7 +505,7 @@ impl Rsm for GroupRouter {
                 .ns_fetch_log(ctx, entries, max_wait_ms, min_bytes)
                 .await;
         }
-        self.pick(&ctx.tenant)
+        self.serve(&ctx.tenant)
             .fetch_log(ctx, entries, max_wait_ms, min_bytes)
             .await
     }
@@ -494,7 +517,7 @@ impl Rsm for GroupRouter {
         if self.namespaces_on() {
             return self.ns_partitions_changed(ctx, asks).await;
         }
-        self.pick(&ctx.tenant).partitions_changed(ctx, asks).await
+        self.serve(&ctx.tenant).partitions_changed(ctx, asks).await
     }
     async fn pop_wildcard(&self, ctx: ReqCtx, req: PopReq) -> Result<PopOut, RsmError> {
         if self.namespaces_on() {
@@ -510,7 +533,7 @@ impl Rsm for GroupRouter {
                 )
                 .await;
         }
-        self.pick(&ctx.tenant).pop_wildcard(ctx, req).await
+        self.serve(&ctx.tenant).pop_wildcard(ctx, req).await
     }
     async fn pop_pinned(&self, ctx: ReqCtx, req: PopPinnedReq) -> Result<PopOut, RsmError> {
         if self.namespaces_on() {
@@ -526,7 +549,7 @@ impl Rsm for GroupRouter {
                 )
                 .await;
         }
-        self.pick(&ctx.tenant).pop_pinned(ctx, req).await
+        self.serve(&ctx.tenant).pop_pinned(ctx, req).await
     }
     async fn pop_discover(&self, ctx: ReqCtx, req: PopDiscoverReq) -> Result<PopOut, RsmError> {
         if self.namespaces_on() && !req.namespace.is_empty() {
@@ -542,91 +565,91 @@ impl Rsm for GroupRouter {
                 )
                 .await;
         }
-        self.pick(&ctx.tenant).pop_discover(ctx, req).await
+        self.serve(&ctx.tenant).pop_discover(ctx, req).await
     }
     async fn ack(&self, ctx: ReqCtx, req: AckReq) -> Result<AckOut, RsmError> {
         if self.namespaces_on() {
             return self.ns_ack(ctx, req).await;
         }
-        self.pick(&ctx.tenant).ack(ctx, req).await
+        self.serve(&ctx.tenant).ack(ctx, req).await
     }
     async fn renew(&self, ctx: ReqCtx, req: RenewReq) -> Result<RenewOut, RsmError> {
         if self.namespaces_on() {
             let g = self.group_of_lease_id(&ctx.tenant, &req.lease_id);
-            return self.groups[g].renew(ctx, req).await;
+            return self.serving(g).renew(ctx, req).await;
         }
-        self.pick(&ctx.tenant).renew(ctx, req).await
+        self.serve(&ctx.tenant).renew(ctx, req).await
     }
     async fn transaction(&self, ctx: ReqCtx, req: TxnReq) -> Result<TxnOut, RsmError> {
         if self.namespaces_on() {
             return self.ns_transaction(ctx, req).await;
         }
-        self.pick(&ctx.tenant).transaction(ctx, req).await
+        self.serve(&ctx.tenant).transaction(ctx, req).await
     }
     async fn dlq_head(&self, ctx: ReqCtx, req: DlqHeadReq) -> Result<DlqHeadOut, RsmError> {
         if self.namespaces_on() {
             let g = self.queue_group(&ctx, &req.queue).await;
-            return self.groups[g].dlq_head(ctx, req).await;
+            return self.serving(g).dlq_head(ctx, req).await;
         }
-        self.pick(&ctx.tenant).dlq_head(ctx, req).await
+        self.serve(&ctx.tenant).dlq_head(ctx, req).await
     }
     async fn has_pending(&self, ctx: ReqCtx, req: PendingReq) -> Result<bool, RsmError> {
         if self.namespaces_on() {
             let g = self.queue_group(&ctx, &req.queue).await;
-            return self.groups[g].has_pending(ctx, req).await;
+            return self.serving(g).has_pending(ctx, req).await;
         }
-        self.pick(&ctx.tenant).has_pending(ctx, req).await
+        self.serve(&ctx.tenant).has_pending(ctx, req).await
     }
     async fn depth(&self, ctx: ReqCtx, req: DepthReq) -> Result<DepthOut, RsmError> {
         if self.namespaces_on() {
             let g = self.queue_group(&ctx, &req.queue).await;
-            return self.groups[g].depth(ctx, req).await;
+            return self.serving(g).depth(ctx, req).await;
         }
-        self.pick(&ctx.tenant).depth(ctx, req).await
+        self.serve(&ctx.tenant).depth(ctx, req).await
     }
     async fn kv(&self, ctx: ReqCtx, req: KvReq) -> Result<KvOut, KvFailure> {
         if self.namespaces_on() {
             return self.ns_kv(ctx, req, false).await;
         }
-        self.pick(&ctx.tenant).kv(ctx, req).await
+        self.serve(&ctx.tenant).kv(ctx, req).await
     }
     async fn kv_raw(&self, ctx: ReqCtx, req: KvReq) -> Result<KvOut, KvFailure> {
         if self.namespaces_on() {
             return self.ns_kv(ctx, req, true).await;
         }
-        self.pick(&ctx.tenant).kv_raw(ctx, req).await
+        self.serve(&ctx.tenant).kv_raw(ctx, req).await
     }
     async fn kv_list(&self, ctx: ReqCtx, req: KvListReq) -> Result<String, KvFailure> {
         if self.namespaces_on() {
             return self.ns_kv_list(ctx, req).await;
         }
-        self.pick(&ctx.tenant).kv_list(ctx, req).await
+        self.serve(&ctx.tenant).kv_list(ctx, req).await
     }
     async fn kv_namespaces(&self, ctx: ReqCtx) -> Result<String, KvFailure> {
         if self.namespaces_on() {
             return self.ns_kv_namespaces(ctx).await;
         }
-        self.pick(&ctx.tenant).kv_namespaces(ctx).await
+        self.serve(&ctx.tenant).kv_namespaces(ctx).await
     }
     async fn timers_apply(&self, ctx: ReqCtx, req: TimersReq) -> Result<TimersOut, RsmError> {
         if self.namespaces_on() {
             return self.ns_timers_apply(ctx, req).await;
         }
-        self.pick(&ctx.tenant).timers_apply(ctx, req).await
+        self.serve(&ctx.tenant).timers_apply(ctx, req).await
     }
     async fn timer_peek(&self, ctx: ReqCtx, req: TimerPeekReq) -> Result<TimerReadOut, RsmError> {
         if self.namespaces_on() {
             let g = self.queue_group(&ctx, &req.queue).await;
-            return self.groups[g].timer_peek(ctx, req).await;
+            return self.serving(g).timer_peek(ctx, req).await;
         }
-        self.pick(&ctx.tenant).timer_peek(ctx, req).await
+        self.serve(&ctx.tenant).timer_peek(ctx, req).await
     }
     async fn timers_list(&self, ctx: ReqCtx, req: TimersListReq) -> Result<TimerReadOut, RsmError> {
         if self.namespaces_on() {
             let g = self.queue_group(&ctx, &req.queue).await;
-            return self.groups[g].timers_list(ctx, req).await;
+            return self.serving(g).timers_list(ctx, req).await;
         }
-        self.pick(&ctx.tenant).timers_list(ctx, req).await
+        self.serve(&ctx.tenant).timers_list(ctx, req).await
     }
     async fn timers_count(
         &self,
@@ -635,9 +658,9 @@ impl Rsm for GroupRouter {
     ) -> Result<TimerReadOut, RsmError> {
         if self.namespaces_on() {
             let g = self.queue_group(&ctx, &req.queue).await;
-            return self.groups[g].timers_count(ctx, req).await;
+            return self.serving(g).timers_count(ctx, req).await;
         }
-        self.pick(&ctx.tenant).timers_count(ctx, req).await
+        self.serve(&ctx.tenant).timers_count(ctx, req).await
     }
     async fn timers_list_all(
         &self,
@@ -647,7 +670,7 @@ impl Rsm for GroupRouter {
         if self.namespaces_on() {
             return self.ns_timers_list_all(ctx, req).await;
         }
-        self.pick(&ctx.tenant).timers_list_all(ctx, req).await
+        self.serve(&ctx.tenant).timers_list_all(ctx, req).await
     }
     async fn api(&self, ctx: ReqCtx, req: ApiReq) -> Result<ApiOut, RsmError> {
         // The cluster link is the node's, not a tenant's: every group has its
@@ -657,10 +680,13 @@ impl Rsm for GroupRouter {
             ("POST", crate::rsm::link::PROMOTE_ROUTE) => return self.link_promote(ctx, req).await,
             _ => {}
         }
-        if self.namespaces_on() {
+        // The routing call (`GET /api/v1/namespaces`) is the router's own,
+        // with or without namespace groups: a client learns from it where a
+        // tenant's groups and their leaders are.
+        if self.namespaces_on() || nsroute::is_routing_call(&req) {
             return self.ns_api(ctx, req).await;
         }
-        self.pick(&ctx.tenant).api(ctx, req).await
+        self.serve(&ctx.tenant).api(ctx, req).await
     }
 
     /// Every group's membership: each group is a Raft cluster of its own.

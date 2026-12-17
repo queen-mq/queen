@@ -81,11 +81,11 @@ pub struct GroupLagRead {
 }
 
 /// One facade's group lag reading at `now_us`, walking at most `budget`
-/// cursors: `(read, cursors walked)`, the read `None` past the budget;
-/// `None` altogether when this node does not read it (it does not lead the
-/// group, or the facade is gone).
+/// cursors: `(read, every group's pending count from its counter, cursors
+/// walked)`, the read `None` past the budget; `None` altogether when this
+/// node does not read it (it does not lead the group, or the facade is gone).
 pub type GroupLagSampler =
-    Arc<dyn Fn(i64, usize) -> Option<(Option<GroupLagRead>, usize)> + Send + Sync>;
+    Arc<dyn Fn(i64, usize) -> Option<(Option<GroupLagRead>, Vec<GroupLag>, usize)> + Send + Sync>;
 
 /// The last flush's group lag, as `/metrics/prometheus` exports it.
 #[derive(Clone, Debug, Default)]
@@ -99,6 +99,11 @@ pub struct GroupLagSample {
     /// False when the cursor budget stopped the walk: `groups` and `queues`
     /// are then empty.
     pub complete: bool,
+    /// Phase 5: every group's pending count from its group counter, which
+    /// apply keeps on every append and ack — what the export falls back to
+    /// when the walk stopped, at a cost that follows the groups, not the
+    /// partitions. Only `pending` is filled.
+    pub counted: Vec<GroupLag>,
 }
 
 static GROUP_LAG_SAMPLERS: std::sync::Mutex<Vec<GroupLagSampler>> =
@@ -136,7 +141,7 @@ fn sample_group_lag(now_us: i64) {
         let mut out: Option<GroupLagSample> = None;
         let mut left = budget;
         for f in &samplers {
-            let Some((read, walked)) = f(now_us, left) else {
+            let Some((read, counted, walked)) = f(now_us, left) else {
                 continue;
             };
             let s = out.get_or_insert_with(|| GroupLagSample {
@@ -144,6 +149,7 @@ fn sample_group_lag(now_us: i64) {
                 ..Default::default()
             });
             s.cursors += walked;
+            s.counted.extend(counted);
             left = left.saturating_sub(walked);
             match read {
                 Some(r) if s.complete => {

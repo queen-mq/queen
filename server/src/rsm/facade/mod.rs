@@ -43,6 +43,7 @@ mod intake;
 pub mod pop_stream;
 pub mod real;
 mod remote;
+mod warm;
 #[cfg(test)]
 pub(crate) use remote::fwd_faults;
 
@@ -1481,6 +1482,16 @@ pub trait Rsm: Send + Sync {
     /// follows it and knows it: where a client's produce is relayed to by
     /// the Kafka facade of a follower.
     fn leader_node(&self, _tenant: &str) -> Option<u64> {
+        None
+    }
+
+    /// The node that leads this raft group now, as this node knows it: its
+    /// own id when it leads. What the group router puts in an answer's
+    /// `x-queen-group-leader` header (`groups::served`), so it is read on
+    /// every request: a role read, nothing more. `None`: not known (an
+    /// election), or not one raft group of this node (a remote group, whose
+    /// members answer for it).
+    fn group_leader(&self) -> Option<u64> {
         None
     }
 

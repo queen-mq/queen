@@ -74,11 +74,18 @@ fn free_port_runs(n: usize, groups: usize) -> Vec<u16> {
     ports
 }
 
+/// Node `n`'s client (HTTP) address in these tests: `127.0.0.1:n`, a port
+/// nothing listens on (no call here goes to a client address), one a node so
+/// the routing map's addresses can be told apart.
+fn client_addr(n: u64) -> String {
+    format!("127.0.0.1:{n}")
+}
+
 fn cluster_config(ports: &[u16], id: u64) -> ClusterConfig {
     let peers = ports
         .iter()
         .enumerate()
-        .map(|(i, p)| format!("{}=127.0.0.1:{p}/127.0.0.1:1", i + 1))
+        .map(|(i, p)| format!("{}=127.0.0.1:{p}/{}", i + 1, client_addr(i as u64 + 1)))
         .collect::<Vec<_>>()
         .join(",");
     ClusterConfig::parse(
@@ -716,7 +723,30 @@ async fn a_steps_ack_holds_across_a_change_of_leader_before_its_finish() {
                 .collect()
         })
         .unwrap_or_default();
-    assert_eq!(txns, ["b2"], "{next}");
+    if txns != ["b2"] {
+        // A diagnostic for the failure seen on Linux CI on 12-17 (the next
+        // message not delivered after the step finished).
+        let pid: u64 = got["partitionId"].as_str().unwrap().parse().unwrap();
+        let states: Vec<String> = nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, n)| {
+                n.local[1].as_ref().map(|f| {
+                    format!(
+                        "node {}: {}",
+                        i + 1,
+                        f.engine_for_test().part_for_test(pid, "__QUEUE_MODE__")
+                    )
+                })
+            })
+            .collect();
+        let again = pop(n4, "billing.x").await;
+        panic!(
+            "b2 was not delivered: {next}; a second pop: {again}; leader then {new}, now \
+             {:?}; group 1's engines: {states:?}",
+            leader_of(&nodes, 1)
+        );
+    }
 
     drop(engine);
     close(nodes).await;
@@ -1029,6 +1059,198 @@ async fn a_step_between_namespace_groups_needs_no_default_group() {
     assert_eq!(kv_get(n4, "shop", "k").await, 3, "nothing of it applied");
 
     // Nodes 1-3 run no tenant group any more.
+    close(nodes).await;
+    for d in dirs {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// Until every member of group `g` names `leader` as its leader (what a
+/// member's answer header says, `Rsm::group_leader`), at most `within`.
+async fn members_name(nodes: &[Node], g: usize, leader: u64, within: Duration) {
+    let end = Instant::now() + within;
+    loop {
+        let said: Vec<Option<u64>> = nodes
+            .iter()
+            .filter_map(|n| n.local[g].as_ref())
+            .map(|f| Rsm::group_leader(&**f))
+            .collect();
+        if said.iter().all(|l| *l == Some(leader)) {
+            return;
+        }
+        assert!(
+            Instant::now() < end,
+            "group {g}: its members name {said:?}, not node {leader}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The routing call through router `r` (`GET /api/v1/namespaces`).
+async fn routing_map(r: &GroupRouter) -> Value {
+    let out = r
+        .api(
+            ctx(),
+            ApiReq {
+                method: "GET".into(),
+                path: "/api/v1/namespaces".into(),
+                query: None,
+                body: Vec::new(),
+            },
+        )
+        .await
+        .expect("the routing call");
+    assert_eq!(out.status, 200, "{}", out.body);
+    parse(&out.body)
+}
+
+/// Clients that route by namespace (PLAN_NAMESPACES.md): every node answers
+/// the same routing map — each group's members by their CLIENT addresses and
+/// its leader, under one version — and every answer the router serves names
+/// the group that served it and the node that leads that group, as the node
+/// that answered knows it (`groups::served`, the HTTP edge's two headers).
+/// When group 1's leader hands over, the map and the answers name the new one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn every_node_answers_one_routing_map_and_names_who_served_and_leads() {
+    use crate::rsm::facade::groups::served;
+
+    let _one = ONE_AT_A_TIME.lock().await;
+    let (nodes, dirs) = open_cluster(false).await;
+    let (n1, n2, n4) = (&nodes[0].router, &nodes[1].router, &nodes[3].router);
+    let out = n1
+        .api(
+            ctx(),
+            ApiReq {
+                method: "PUT".into(),
+                path: "/api/v1/namespaces/billing".into(),
+                query: None,
+                body: json!({"group": 1}).to_string().into_bytes(),
+            },
+        )
+        .await
+        .expect("place");
+    assert_eq!(out.status, 200, "{}", out.body);
+    configure_through(n4, json!({"queue": "billing.x", "namespace": "billing"})).await;
+
+    // Right after the start each group hands its leadership to its
+    // preferred member (position g mod n, `ClusterConfig::for_group_members`),
+    // which keeps it: wait until every member names it, so the leaders below
+    // do not move under the answers.
+    let preferred = |g: usize| MEMBERS[g][g % MEMBERS[g].len()];
+    for g in 0..MEMBERS.len() {
+        members_name(&nodes, g, preferred(g), Duration::from_secs(30)).await;
+    }
+    // From node 1 (no group 1) and node 4 (no group 0): one map.
+    let end = Instant::now() + Duration::from_secs(20);
+    let map = loop {
+        let (a, b) = (routing_map(n1).await, routing_map(n4).await);
+        let settled = (0..MEMBERS.len()).all(|g| a["routes"][g]["leader"] == preferred(g));
+        if a == b && settled {
+            break a;
+        }
+        assert!(
+            Instant::now() < end,
+            "nodes 1 and 4 never agreed: {a} / {b}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert_eq!(
+        map["namespaces"],
+        json!([{"namespace": "billing", "group": 1}])
+    );
+    assert_eq!(
+        map["queues"],
+        json!([{"queue": "billing.x", "namespace": "billing"}])
+    );
+    assert_eq!(map["groups"]["default"], 0, "{map}");
+    for (g, members) in MEMBERS.iter().enumerate() {
+        let route = &map["routes"][g];
+        let want: Vec<Value> = members
+            .iter()
+            .map(|n| json!({"id": n, "address": client_addr(*n), "voter": true}))
+            .collect();
+        assert_eq!(route["nodes"], Value::Array(want), "group {g}: {map}");
+        let leads = leader_of(&nodes, g).expect("a leader") as u64 + 1;
+        assert_eq!(route["leader"], leads, "group {g}: {map}");
+    }
+    let version = map["version"].as_str().expect("a version").to_string();
+    let (leader0, leader1) = (
+        map["routes"][0]["leader"]
+            .as_u64()
+            .expect("group 0's leader"),
+        map["routes"][1]["leader"]
+            .as_u64()
+            .expect("group 1's leader"),
+    );
+
+    // Who served. A push of billing.x through node 2, a member of group 1:
+    // group 1 and its leader.
+    let (pushed, by) = served::scope(push(n2, json!([item("billing.x", 1, "s1")]))).await;
+    assert_eq!(pushed[0]["status"], "queued", "{pushed:?}");
+    assert_eq!(by, Some((1, Some(leader1))));
+    // Through node 1, which does not run group 1: the group, and no leader
+    // (its members answer for it).
+    let (_, by) = served::scope(push(n1, json!([item("billing.x", 2, "s2")]))).await;
+    assert_eq!(by, Some((1, None)));
+    // A pop through node 4, a member of group 1; the default group's queue
+    // through node 2, a member of group 0.
+    let (got, by) = served::scope(pop(n4, "billing.x")).await;
+    assert_eq!(got["messages"][0]["data"]["n"], 1, "{got}");
+    assert_eq!(by, Some((1, Some(leader1))));
+    let (_, by) = served::scope(push(n2, json!([item("orders", 3, "s3")]))).await;
+    assert_eq!(by, Some((0, Some(leader0))));
+    // One push over both groups is answered by both: it names neither.
+    let (_, by) = served::scope(push(
+        n2,
+        json!([item("billing.x", 4, "s4"), item("orders", 5, "s5")]),
+    ))
+    .await;
+    assert_eq!(by, None);
+
+    // Group 1's leader hands over.
+    let old = leader_of(&nodes, 1).expect("group 1 has a leader");
+    nodes[old].local[1]
+        .as_ref()
+        .expect("a member")
+        .hand_off_leadership(Duration::from_secs(5))
+        .await;
+    let end = Instant::now() + Duration::from_secs(30);
+    let new = loop {
+        match leader_of(&nodes, 1) {
+            Some(l) if l != old => break l as u64 + 1,
+            _ => {
+                assert!(Instant::now() < end, "group 1 got no new leader");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    };
+    // It keeps it: a node that handed leadership away is not handed it back
+    // for a minute.
+    members_name(&nodes, 1, new, Duration::from_secs(20)).await;
+    // The map names it, under another version, from any node; and so does
+    // the next answer of group 1 through a member.
+    let end = Instant::now() + Duration::from_secs(20);
+    loop {
+        let m = routing_map(n1).await;
+        if m["routes"][1]["leader"] == new {
+            assert_ne!(m["version"], version.as_str(), "{m}");
+            assert_eq!(routing_map(n4).await["version"], m["version"]);
+            break;
+        }
+        assert!(
+            Instant::now() < end,
+            "the map never named the new leader: {m}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (_, by) = served::scope(push(n2, json!([item("billing.x", 6, "s6")]))).await;
+    assert_eq!(
+        by,
+        Some((1, Some(new))),
+        "the old leader was node {}",
+        old + 1
+    );
+
     close(nodes).await;
     for d in dirs {
         let _ = std::fs::remove_dir_all(d);

@@ -482,7 +482,7 @@ func (qb *QueueBuilder) PopResult(ctx context.Context) (PopResult, error) {
 	}
 	// wait=true is a long-poll: on a 429 it should back off and keep waiting
 	// rather than give up after the bounded push-like attempt budget.
-	var opts []RequestOption
+	opts := popRoute(qb.queueName, qb.namespace)
 	if *wait {
 		timeout += 5000 // Add 5s buffer for long polling
 		opts = append(opts, WithLongPollRetry())

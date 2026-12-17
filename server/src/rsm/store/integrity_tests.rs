@@ -45,6 +45,11 @@ fn tmp_dir(tag: &str) -> PathBuf {
 fn opts() -> StoreOpts {
     StoreOpts {
         map_bytes: Some(64 << 20),
+        // These tests are about the load and the RAM image: no cache budget,
+        // so every row is loaded and stays (whatever `QUEEN_STORE_CACHE_BYTES`
+        // the run sets). `a_damaged_row_the_boot_did_not_load_is_refused_at_its_first_read`
+        // is the cached path's.
+        cache_bytes: 0,
         ..Default::default()
     }
 }

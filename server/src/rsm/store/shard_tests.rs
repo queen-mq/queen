@@ -212,7 +212,7 @@ fn cut_rows(cut: &CheckpointCut) -> HashMap<(&'static str, Vec<u8>), Option<Vec<
     let mut out = HashMap::new();
     for (ks, maps) in &cut.rows {
         for m in maps {
-            for (k, v) in m {
+            for (k, v) in m.iter() {
                 let prev = out.insert((ks.name(), k.to_vec()), v.as_ref().map(|v| v.to_vec()));
                 assert!(prev.is_none(), "a key in two dirty sets");
             }

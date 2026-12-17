@@ -404,7 +404,8 @@ func (t *Timers) apply(ctx context.Context, ops []TimerOp) ([]TimerResult, error
 	if len(ops) == 0 {
 		return nil, errors.New("queen: a timer batch needs at least one operation")
 	}
-	body, err := t.httpClient.PostRaw(ctx, "/api/v1/timers", timerBatchRequest{Operations: ops})
+	body, err := t.httpClient.PostRaw(ctx, "/api/v1/timers", timerBatchRequest{Operations: ops},
+		WithRoute(RouteHint{Queue: ops[0].Queue}))
 	if err != nil {
 		return nil, surfaceError(err)
 	}
@@ -473,7 +474,7 @@ func (t *Timers) Cancel(ctx context.Context, queue, timerKey string, opts ...Tim
 	if len(opts) == 1 && opts[0].ExpectedTransactionID != "" {
 		path += "?txn=" + url.QueryEscape(opts[0].ExpectedTransactionID)
 	}
-	body, err := t.httpClient.DeleteRaw(ctx, path, nil)
+	body, err := t.httpClient.DeleteRaw(ctx, path, nil, WithRoute(RouteHint{Queue: queue}))
 	if err != nil {
 		return TimerResult{}, surfaceError(err)
 	}
@@ -487,7 +488,7 @@ func (t *Timers) Cancel(ctx context.Context, queue, timerKey string, opts ...Tim
 // Peek reads one pending timer, payload included. A miss is Found:false with no
 // error.
 func (t *Timers) Peek(ctx context.Context, queue, timerKey string) (TimerInfo, error) {
-	body, err := t.httpClient.GetRaw(ctx, timerPath(queue, timerKey))
+	body, err := t.httpClient.GetRaw(ctx, timerPath(queue, timerKey), WithRoute(RouteHint{Queue: queue}))
 	if err != nil {
 		return TimerInfo{}, surfaceError(err)
 	}
@@ -523,7 +524,7 @@ func (t *Timers) List(ctx context.Context, queue string, opts ...TimerListOption
 			path += "?" + q.Encode()
 		}
 	}
-	body, err := t.httpClient.GetRaw(ctx, path)
+	body, err := t.httpClient.GetRaw(ctx, path, WithRoute(RouteHint{Queue: queue}))
 	if err != nil {
 		return TimerPage{}, surfaceError(err)
 	}

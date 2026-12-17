@@ -3095,6 +3095,51 @@ pub(crate) fn group_lags<R: Reads + ?Sized>(
     ))
 }
 
+/// Phase 5: every consumer group's pending count, from the group counter apply
+/// keeps on every append and ack ([`keys::Counter::Pending`]): the group lag
+/// at any partition count, one read per group and none per partition. What
+/// the metrics export falls back to when the walk of [`group_lags`] stops at
+/// its budget; only `pending` is filled.
+pub(crate) fn group_pending_counters<R: Reads + ?Sized>(
+    r: &R,
+) -> crate::rsm::store::Result<Vec<GroupLag>> {
+    let mut out = Vec::new();
+    for (tenant, queue) in super::stats::all_queues(r)? {
+        let shown = crate::rsm::route::shown_name(&queue).to_string();
+        let mut prefix = vec![keys::CounterScope::Group as u8];
+        keys::push_name(&mut prefix, &tenant);
+        keys::push_name(&mut prefix, &queue);
+        r.scan_raw(
+            Keyspace::Counters,
+            &prefix,
+            &prefix,
+            usize::MAX,
+            &mut |k, v| {
+                let Some((group, at)) = keys::read_name(k, prefix.len()) else {
+                    return true;
+                };
+                let pending = k.len() == at + 2
+                    && u16::from_be_bytes([k[at], k[at + 1]]) == keys::Counter::Pending as u16;
+                if pending {
+                    if let Ok(n) = rows::i64_decode(v) {
+                        out.push(GroupLag {
+                            tenant: tenant.clone(),
+                            queue: shown.clone(),
+                            group,
+                            pending: n.max(0) as u64,
+                            lag_seconds: 0,
+                            partitions_behind: 0,
+                            partitions: 0,
+                        });
+                    }
+                }
+                true
+            },
+        )?;
+    }
+    Ok(out)
+}
+
 /// What a group's first read of `p` would take, starting at `seed` (`None`:
 /// from the floor): `(messages, the oldest one's stamp)`. Stamps only grow
 /// along a partition, so the first message at or after `seed` is found by

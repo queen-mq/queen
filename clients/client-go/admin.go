@@ -29,6 +29,46 @@ func (a *Admin) GetNamespaces(ctx context.Context) (map[string]interface{}, erro
 	return a.httpClient.Get(ctx, "/api/v1/resources/namespaces", 0, "")
 }
 
+// === Namespaces in raft groups (PLAN_NAMESPACES.md) ===
+
+// PlaceNamespace places namespace ns in raft group group
+// (PUT /api/v1/namespaces/<ns>, {"group": g}): a namespace group of the
+// cluster, or the tenant's default group. A placement is written once:
+// another group is refused (409 namespace_conflict), and so is a namespace
+// the default group already holds data of (409 namespace_has_data) — which,
+// on brokers of 2026-12-17, includes placing it again in the same group once
+// a queue is configured into it: read it first (GetNamespace) when the call
+// may repeat. A queue is in the namespace only once its configure names it:
+// Queue(q).Namespace(ns).Create().
+func (a *Admin) PlaceNamespace(ctx context.Context, ns string, group int) (map[string]interface{}, error) {
+	path := "/api/v1/namespaces/" + url.PathEscape(ns)
+	raw, err := a.httpClient.PutRaw(ctx, path, map[string]interface{}{"group": group})
+	if err != nil {
+		return nil, err
+	}
+	return parseBody(raw)
+}
+
+// GetNamespace reads one namespace's group (GET /api/v1/namespaces/<ns>):
+// `declared` false for a namespace nobody placed, which lives in the
+// tenant's default group.
+func (a *Admin) GetNamespace(ctx context.Context, ns string) (map[string]interface{}, error) {
+	return a.httpClient.Get(ctx, "/api/v1/namespaces/"+url.PathEscape(ns), 0, "")
+}
+
+// Routes reads the broker's routing map (GET /api/v1/namespaces): every
+// placed namespace and its group, every queue configured into a namespace of
+// another group, the tenant's default group, each group's nodes and leader,
+// and a version of all of it. An error from a broker without the routing
+// call (one raft group, or older than the call).
+func (a *Admin) Routes(ctx context.Context) (*RouteMap, error) {
+	raw, err := a.httpClient.GetRaw(ctx, RoutesPath)
+	if err != nil {
+		return nil, err
+	}
+	return ParseRouteMap(raw)
+}
+
 // GetTasks returns all tasks.
 func (a *Admin) GetTasks(ctx context.Context) (map[string]interface{}, error) {
 	return a.httpClient.Get(ctx, "/api/v1/resources/tasks", 0, "")

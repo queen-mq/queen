@@ -4748,6 +4748,10 @@ impl Checkpointer {
                     if dtx.send(d).is_err() {
                         return;
                     }
+                    // Phase 5: the cut settled, so its rows are clean — the
+                    // moment the cache can drop the most. After the report, so
+                    // the durable point is not later for it.
+                    store.trim_cache();
                 }
             })
             .expect("spawn the checkpoint thread");

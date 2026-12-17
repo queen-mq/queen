@@ -1229,13 +1229,15 @@ impl RaftFacade {
                         if !repl.role().is_leader() {
                             return None;
                         }
-                        match phase2::group_lags_of(
+                        let walked = phase2::group_lags_of(
                             &store,
                             qlog_g.as_ref(),
                             &reader_g,
                             now_us,
                             budget,
-                        ) {
+                        );
+                        let counted = phase2::group_pending_counters_of(&store);
+                        match walked.and_then(|(read, n)| Ok((read, counted?, n))) {
                             Ok(v) => Some(v),
                             Err(e) => {
                                 tracing::warn!(target: "metrics", error = %e, "group lag sample unreadable");
@@ -2027,6 +2029,14 @@ impl RaftFacade {
         .expect("read group lags")
     }
 
+    /// Test-only: every group's pending count from its counter.
+    #[cfg(test)]
+    pub(crate) fn group_pending_counters_for_test(
+        &self,
+    ) -> Vec<crate::rsm::dashboard::collector::GroupLag> {
+        phase2::group_pending_counters_of(&self.store).expect("read the group counters")
+    }
+
     /// Test-only: what the dashboard's backlog sampler reads on this node.
     #[cfg(test)]
     pub(crate) fn backlogs(&self) -> Vec<(String, String, i64, i64)> {
@@ -2356,6 +2366,12 @@ thread_local! {
     /// size every other test of the process opens with.
     pub(crate) static TEST_SEGMENT_BYTES: std::cell::Cell<Option<u64>> =
         const { std::cell::Cell::new(None) };
+
+    /// TEST ONLY: `(cache, cache_bytes)` for the next store a facade opens ON
+    /// THIS THREAD, instead of `QUEEN_STORE_CACHE*` (parallel-safe Phase 5
+    /// differential tests).
+    pub(crate) static TEST_CACHE: std::cell::Cell<Option<(bool, u64)>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// The store options, honouring `QUEEN_RAFT_MAP_BYTES`, `QUEEN_STORE_VERIFY`
@@ -2383,6 +2399,19 @@ fn store_opts_from_env() -> StoreOpts {
     o.verify_at_open = env_flag("QUEEN_STORE_VERIFY", false);
     o.verify_reads = env_flag("QUEEN_STORE_VERIFY_READS", false);
     o.migrate_legacy = env_flag("QUEEN_STORE_MIGRATE", true);
+    // Phase 5: the per-partition and user-state keyspaces are caches of LMDB,
+    // in the memory plan's share for them (`crate::membudget`), or exactly
+    // `QUEEN_STORE_CACHE_BYTES`.
+    o.cache = env_flag("QUEEN_STORE_CACHE", true);
+    o.cache_bytes = std::env::var("QUEEN_STORE_CACHE_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or_else(crate::membudget::store_cache_cap_bytes);
+    #[cfg(test)]
+    if let Some((cache, bytes)) = TEST_CACHE.with(|c| c.get()) {
+        o.cache = cache;
+        o.cache_bytes = bytes;
+    }
     // The store has already refused every later call; ending the process makes
     // leadership move and stops whatever swallowed the error. The restart's load
     // verifies the last checkpoint: a damaged file refuses to boot with the
@@ -8385,6 +8414,14 @@ impl Rsm for RaftFacade {
     fn leader_node(&self, _tenant: &str) -> Option<u64> {
         match self.repl.role() {
             crate::rsm::replicator::Role::Follower { leader } => leader.map(|n| n as u64),
+            _ => None,
+        }
+    }
+
+    fn group_leader(&self) -> Option<u64> {
+        match self.repl.role() {
+            crate::rsm::replicator::Role::Leader { .. } => Some(self.repl.node_id()),
+            crate::rsm::replicator::Role::Follower { leader } => leader,
             _ => None,
         }
     }

@@ -204,7 +204,7 @@ func (cm *ConsumerManager) worker(
 
 		// wait=true is a long-poll: mark it so a 429 backs off and keeps
 		// waiting instead of giving up after the bounded push-like budget.
-		var getOpts []RequestOption
+		getOpts := popRoute(opts.Queue, opts.Namespace)
 		if opts.Wait {
 			getOpts = append(getOpts, WithLongPollRetry())
 		}
