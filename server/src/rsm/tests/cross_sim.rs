@@ -207,6 +207,11 @@ struct FaultPlan {
     before_finish: Mutex<Option<AsyncHook>>,
     /// Optional async hook fired right AFTER `CrossPrepare` commits on a group.
     after_prepare: Mutex<Option<AsyncHook>>,
+    /// How many of the next `api` calls answer "not the leader" before they
+    /// reach the group: what a node that has just lost leadership answers.
+    api_refusals: Mutex<u64>,
+    /// `api` calls refused so far.
+    api_refused: AtomicU64,
 }
 
 impl FaultPlan {
@@ -221,6 +226,8 @@ impl FaultPlan {
             finish_pause: Mutex::new(None),
             before_finish: Mutex::new(None),
             after_prepare: Mutex::new(None),
+            api_refusals: Mutex::new(0),
+            api_refused: AtomicU64::new(0),
         })
     }
 
@@ -242,6 +249,22 @@ impl FaultPlan {
 
     fn set_after_prepare(&self, hook: Option<AsyncHook>) {
         *self.after_prepare.lock().unwrap() = hook;
+    }
+
+    /// The next `n` `api` calls answer "not the leader; retry against 3".
+    fn refuse_api_calls(&self, n: u64) {
+        *self.api_refusals.lock().unwrap() = n;
+    }
+
+    /// Takes one refusal if any is left.
+    fn take_api_refusal(&self) -> bool {
+        let mut left = self.api_refusals.lock().unwrap();
+        if *left == 0 {
+            return false;
+        }
+        *left -= 1;
+        self.api_refused.fetch_add(1, Ordering::SeqCst);
+        true
     }
 
     fn stats(&self) -> FaultStats {
@@ -506,6 +529,11 @@ impl Rsm for FaultyRsm {
         self.inner.timers_list_all(ctx, req).await
     }
     async fn api(&self, ctx: ReqCtx, req: ApiReq) -> Result<ApiOut, RsmError> {
+        if self.plan.take_api_refusal() {
+            return Err(RsmError::Retry {
+                leader_hint: Some("3".into()),
+            });
+        }
         self.inner.api(ctx, req).await
     }
     async fn raft_membership(&self, ctx: ReqCtx) -> Result<ApiOut, RsmError> {
@@ -648,24 +676,36 @@ fn parse(s: &str) -> Value {
     serde_json::from_str(s).unwrap_or_else(|e| panic!("json {s}: {e}"))
 }
 
+/// One admin call, sent again while the answer is "not the leader" or "no
+/// leader", as a client does with that 503: right after a start, and after a
+/// forced hand-off, the node called can be one that has just lost
+/// leadership. Any other failure panics; so does a refusal that lasts 30 s.
 async fn api(r: &dyn Rsm, method: &str, path: &str, body: Value) -> (u16, Value) {
-    let out = r
-        .api(
-            ctx(),
-            ApiReq {
-                method: method.into(),
-                path: path.into(),
-                query: None,
-                body: if body.is_null() {
-                    Vec::new()
-                } else {
-                    body.to_string().into_bytes()
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let sent = r
+            .api(
+                ctx(),
+                ApiReq {
+                    method: method.into(),
+                    path: path.into(),
+                    query: None,
+                    body: if body.is_null() {
+                        Vec::new()
+                    } else {
+                        body.to_string().into_bytes()
+                    },
                 },
-            },
-        )
-        .await
-        .unwrap_or_else(|e| panic!("{method} {path}: {e}"));
-    (out.status, parse(&out.body))
+            )
+            .await;
+        match sent {
+            Ok(out) => return (out.status, parse(&out.body)),
+            Err(RsmError::Retry { .. } | RsmError::NoLeader) if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(e) => panic!("{method} {path}: {e}"),
+        }
+    }
 }
 
 async fn place(r: &dyn Rsm, ns: &str, group: usize) {
@@ -1617,6 +1657,35 @@ async fn sim_phase5_cache_differential_across_namespaces() {
     close_groups(groups_on).await;
     let _ = std::fs::remove_dir_all(&dir_off);
     let _ = std::fs::remove_dir_all(&dir_on);
+}
+
+/// The setup helper `api` sends a call again when the answer is "not the
+/// leader", as a client does with that 503. Test 5 reached its configure
+/// through a node that had just lost leadership (right after the start) and
+/// the helper panicked on the first such answer (seen once in a whole Linux
+/// run, 2026-12-18).
+#[tokio::test]
+async fn sim_api_helper_sends_again_after_not_the_leader() {
+    let dir = scratch("api-not-leader");
+    let groups = open_groups(&dir, None).await;
+    let plan = FaultPlan::quiet(0xA91);
+    let r = faulty_router(&groups, &plan);
+
+    // A placement writes catalog rows (no `api` call reaches a group); the
+    // configure of a namespaced queue is an `api` call in group 1, as in
+    // test 5.
+    place(&r, "billing", 1).await;
+    plan.refuse_api_calls(2);
+    configure(&r, "billing.work", "billing").await;
+    assert_eq!(
+        plan.api_refused.load(Ordering::SeqCst),
+        2,
+        "both refusals reached the configure"
+    );
+
+    drop(r);
+    close_groups(groups).await;
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ---------------------------------------------------------------------------
