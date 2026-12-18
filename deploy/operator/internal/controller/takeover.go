@@ -31,6 +31,10 @@ var identityEnv = []string{
 	// would open other groups, or none of a group it holds.
 	"QUEEN_NAMESPACE_GROUPS",
 	"QUEEN_GROUP_MEMBERS",
+	// A cluster made of sub-clusters (PLAN_GROUPS_AND_MOVES.md): the node's
+	// sub-cluster, for life. Restarted with another, it would open another
+	// group.
+	"QUEEN_SUB_CLUSTER",
 	"QUEEN_QLOG_SHARDS",
 	"PORT",
 }
@@ -45,6 +49,7 @@ var identityDefaults = map[string]string{
 	"QUEEN_RAFT_GROUPS":      "1",
 	"QUEEN_NAMESPACE_GROUPS": "0",
 	"QUEEN_GROUP_MEMBERS":    "",
+	"QUEEN_SUB_CLUSTER":      "",
 	"QUEEN_QLOG_SHARDS":      "0",
 	"PORT":                   "6632",
 }

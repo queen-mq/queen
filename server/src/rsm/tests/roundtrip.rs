@@ -64,6 +64,10 @@ fn kind_ids_are_stable_and_bijective() {
         (32, Kind::TenantPurge),
         (33, Kind::TraceRecord),
         (34, Kind::TraceTrim),
+        (35, Kind::ImportRows),
+        (36, Kind::CountersRaise),
+        (37, Kind::MoveUnindex),
+        (38, Kind::MoveDrop),
     ];
     assert_eq!(
         expected.len(),
@@ -134,6 +138,11 @@ fn every_kind_pins_its_catalogue_version() {
         // Traces on disk.
         (Kind::TraceRecord, crate::rsm::effect::VERSION_4),
         (Kind::TraceTrim, crate::rsm::effect::VERSION_4),
+        // Moves of a namespace between groups.
+        (Kind::ImportRows, crate::rsm::effect::VERSION_10),
+        (Kind::CountersRaise, crate::rsm::effect::VERSION_10),
+        (Kind::MoveUnindex, crate::rsm::effect::VERSION_10),
+        (Kind::MoveDrop, crate::rsm::effect::VERSION_10),
     ];
     assert_eq!(
         expected.len(),
@@ -206,6 +215,14 @@ fn every_kind_pins_its_catalogue_version() {
     // The highest version an EFFECT was minted at before version 6
     // (catalogue version 5 is a forwarded command shape, the KV `check` op,
     // which logs nothing, so no entry ever reports it).
+    // The kinds of a move between groups are minted at version 10; the
+    // history below is the one of the kinds before them.
+    assert_eq!(
+        kinds_version_of(&all),
+        crate::rsm::effect::VERSION_10 as u32,
+        "the kinds of a move are minted at version 10"
+    );
+    all.retain(|e| e.version() < crate::rsm::effect::VERSION_10);
     assert_eq!(kinds_version_of(&all), crate::rsm::effect::VERSION_4 as u32);
     // Version 6 is one shape of one kind: a watermark carrying its rows
     // tail. It round-trips whole, with and without the oldest stamp, and the
@@ -296,12 +313,12 @@ fn every_kind_pins_its_catalogue_version() {
         );
         all.push(v8);
     }
-    // Version 9 (namespaces) mints no effect kind: the highest an entry can
-    // carry stays 8, and a build supports 9.
+    // Version 9 (namespaces) mints no effect kind: the highest an entry of
+    // these samples carries stays 8. A build supports 10 (moves).
     assert_eq!(kinds_version_of(&all), crate::rsm::effect::VERSION_8 as u32);
     assert_eq!(
         SUPPORTED_KINDS_VERSION,
-        crate::rsm::effect::VERSION_9 as u32
+        crate::rsm::effect::VERSION_10 as u32
     );
 }
 

@@ -248,6 +248,10 @@ pub struct WrongGroup {
     /// (true), or only the catalog's group (false): a router caches the first
     /// and drops what it holds for the object on the second.
     pub placed: bool,
+    /// The placement's version, when the refusing group read it off an owner
+    /// row (PLAN_GROUPS_AND_MOVES.md, rule 4): a router never replaces what
+    /// it holds by an older one.
+    pub version: Option<u64>,
 }
 
 impl WrongGroup {
@@ -264,6 +268,9 @@ impl WrongGroup {
         } else {
             " placed=0"
         });
+        if let Some(v) = self.version {
+            out.push_str(&format!(" version={v}"));
+        }
         if let Some(ns) = &self.namespace {
             out.push_str(" namespace=");
             out.push_str(ns);
@@ -287,11 +294,12 @@ impl WrongGroup {
             Some((h, q)) => (h, Some(q.to_string())),
             None => (rest, None),
         };
-        let (mut group, mut placed, mut namespace) = (None, None, None);
+        let (mut group, mut placed, mut namespace, mut version) = (None, None, None, None);
         for word in head.split(' ') {
             match word.split_once('=') {
                 Some(("group", v)) => group = v.parse::<usize>().ok(),
                 Some(("placed", v)) => placed = Some(v == "1"),
+                Some(("version", v)) => version = v.parse::<u64>().ok(),
                 Some(("namespace", v)) => namespace = Some(v.to_string()),
                 _ => {}
             }
@@ -301,6 +309,7 @@ impl WrongGroup {
             namespace,
             queue,
             placed: placed?,
+            version,
         })
     }
 }
@@ -310,13 +319,19 @@ impl WrongGroup {
 // ---------------------------------------------------------------------------
 
 /// The bits of a partition id below its group: group `g` ≥ 1 numbers its
-/// partitions in `[g << 40, (g + 1) << 40)`. With at most 64 groups the
-/// largest id is below 2^46, so a JavaScript client that reads one as a
+/// partitions in `[g << 40, (g + 1) << 40)`. With at most 4,096 groups the
+/// largest id is below 2^52, so a JavaScript client that reads one as a
 /// number still holds it exactly (2^53).
 pub const PID_GROUP_SHIFT: u32 = 40;
 
-/// The most raft groups a cluster may run (`QUEEN_RAFT_GROUPS`).
-pub const MAX_GROUPS: usize = 64;
+/// The most raft group NUMBERS a cluster may ever use: a sub-cluster's data
+/// group and the catalog (PLAN_GROUPS_AND_MOVES.md). A number is in every
+/// partition id and lease the group mints, so it is never used twice.
+/// `QUEEN_RAFT_GROUPS`, the groups one process runs, stays at most 64.
+pub const MAX_GROUPS: usize = 4096;
+
+/// The number of the catalog group: the last one.
+pub const CATALOG_GROUP: usize = MAX_GROUPS - 1;
 
 /// The first partition id group `group` mints: 1 for group 0, as a fresh
 /// store always began, and `group << 40` for every other group.
@@ -364,7 +379,7 @@ pub fn group_of_lease(lease: &str) -> Option<usize> {
     let dot = rest.find('.')?;
     let (digits, tail) = (&rest[..dot], &rest[dot + 1..]);
     if digits.is_empty()
-        || digits.len() > 2
+        || digits.len() > 4
         || digits.starts_with('0')
         || !digits.bytes().all(|c| c.is_ascii_digit())
         || tail.is_empty()
@@ -390,6 +405,23 @@ pub fn namespace_of_kv_ns(kv_ns: &str) -> &str {
         Some(ns) if !ns.is_empty() => ns,
         _ => kv_ns,
     }
+}
+
+/// An alias row (PLAN_GROUPS_AND_MOVES.md, part 5): a KV namespace (`kv`) or
+/// the locks of a name (`lock`) that belong to a namespace other than their
+/// own name's. Its catalog key.
+pub fn alias_key(kind: &str, name: &str) -> String {
+    format!("alias/{kind}/{name}")
+}
+
+/// [`alias_key`]'s kinds.
+pub const ALIAS_KV: &str = "kv";
+pub const ALIAS_LOCK: &str = "lock";
+
+/// The lock a key of a locks KV namespace is a permit of: the part before
+/// the slot separator (`<name>#<slot>`).
+pub fn lock_name_of_key(key: &str) -> Option<&str> {
+    key.split_once(crate::locks::SLOT_SEP).map(|(name, _)| name)
 }
 
 /// The KV namespace that holds the permits of `namespace`'s locks.
@@ -492,7 +524,7 @@ mod tests {
             assert!(tagged.ends_with(uuid));
         }
         for bad in [
-            "g0.x", "g01.x", "g64.x", "g100.x", "g.x", "g1.", "gx.y", "G1.x", "g1", "", "1.x",
+            "g0.x", "g01.x", "g4096.x", "g10000.x", "g.x", "g1.", "gx.y", "G1.x", "g1", "", "1.x",
         ] {
             assert_eq!(group_of_lease(bad), None, "{bad}");
         }
@@ -569,12 +601,21 @@ mod tests {
                 namespace: Some("billing".into()),
                 queue: Some("orders with spaces".into()),
                 placed: true,
+                version: None,
+            },
+            WrongGroup {
+                group: 7,
+                namespace: Some("billing".into()),
+                queue: None,
+                placed: true,
+                version: Some(4),
             },
             WrongGroup {
                 group: 0,
                 namespace: None,
                 queue: None,
                 placed: false,
+                version: None,
             },
         ] {
             let m = w.message();
@@ -583,7 +624,7 @@ mod tests {
         }
         assert_eq!(WrongGroup::parse("partition vanished"), None);
         assert_eq!(
-            WrongGroup::parse("wrong_group: not in this raft group; group=99 placed=1"),
+            WrongGroup::parse("wrong_group: not in this raft group; group=4096 placed=1"),
             None
         );
     }

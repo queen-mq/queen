@@ -1309,7 +1309,13 @@ mod server {
                 .into_response();
         }
         match st.snap.basis.as_ref() {
-            Some(basis) => match serde_json::to_vec(&basis()) {
+            // It reads a resumable stream, and says what it kept of one that
+            // broke (`snapshot::Kept`).
+            Some(basis) => match serde_json::to_vec(&super::super::snapshot::Basis {
+                resume: true,
+                kept: super::super::snapshot::kept(&st.snap.data_dir),
+                ..basis()
+            }) {
                 Ok(body) => (
                     StatusCode::OK,
                     [(header::CONTENT_TYPE, "application/json")],

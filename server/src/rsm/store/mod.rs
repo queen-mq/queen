@@ -182,6 +182,7 @@ pub mod rows;
 mod shard_tests;
 pub(crate) mod sigbus;
 pub mod typed;
+pub mod watch;
 
 pub use heed_store::HeedStore;
 pub use heed_store::RepackCursor;

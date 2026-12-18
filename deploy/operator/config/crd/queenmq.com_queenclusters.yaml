@@ -450,6 +450,111 @@ spec:
                     - message: storageClassName cannot change
                       rule: self == oldSelf
                 type: object
+              subClusters:
+                description: |-
+                  More sub-clusters beside this one (a cluster made of sub-clusters,
+                  PLAN_GROUPS_AND_MOVES.md): each its own StatefulSet,
+                  <name>-sc<number>, numbered for life. Empty: one cluster, as before.
+                  With any, this StatefulSet is sub-cluster 0, its pods hold the
+                  catalog, and every tenant's home is here. A sub-cluster leaves the
+                  list only once the catalog says it is retired (POST
+                  /api/v1/cluster/sub-clusters/<n>/retire); until then the operator
+                  keeps it and says so.
+                items:
+                  description: |-
+                    SubClusterSpec is one more sub-cluster: a StatefulSet of 1, 3 or 5 pods
+                    that run one data group, number `number`.
+                  properties:
+                    nodeSelector:
+                      additionalProperties:
+                        type: string
+                      type: object
+                    number:
+                      description: |-
+                        Never 0 (the cluster's own StatefulSet) and never used twice: the
+                        number is in every partition id and lease the sub-cluster makes.
+                      format: int32
+                      maximum: 4094
+                      minimum: 1
+                      type: integer
+                    replicas:
+                      default: 3
+                      description: |-
+                        1, 3 or 5, fixed once the sub-cluster exists. A sub-cluster of one pod
+                        keeps one copy of its data and takes no part in transactions across
+                        namespaces unless QUEEN_SINGLE_NODE_CROSS_STEPS=1.
+                      enum:
+                      - 1
+                      - 3
+                      - 5
+                      format: int32
+                      type: integer
+                    resources:
+                      description: The cluster's when empty.
+                      properties:
+                        claims:
+                          description: |-
+                            Claims lists the names of resources, defined in spec.resourceClaims,
+                            that are used by this container.
+
+                            This field depends on the
+                            DynamicResourceAllocation feature gate.
+
+                            This field is immutable. It can only be set for containers.
+                          items:
+                            description: ResourceClaim references one entry in PodSpec.ResourceClaims.
+                            properties:
+                              name:
+                                description: |-
+                                  Name must match the name of one entry in pod.spec.resourceClaims of
+                                  the Pod where this field is used. It makes that resource available
+                                  inside a container.
+                                type: string
+                              request:
+                                description: |-
+                                  Request is the name chosen for a request in the referenced claim.
+                                  If empty, everything from the claim is made available, otherwise
+                                  only the result of this request.
+                                type: string
+                            required:
+                            - name
+                            type: object
+                          type: array
+                          x-kubernetes-list-map-keys:
+                          - name
+                          x-kubernetes-list-type: map
+                        limits:
+                          additionalProperties:
+                            anyOf:
+                            - type: integer
+                            - type: string
+                            pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                            x-kubernetes-int-or-string: true
+                          description: |-
+                            Limits describes the maximum amount of compute resources allowed.
+                            More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+                          type: object
+                        requests:
+                          additionalProperties:
+                            anyOf:
+                            - type: integer
+                            - type: string
+                            pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                            x-kubernetes-int-or-string: true
+                          description: |-
+                            Requests describes the minimum amount of compute resources required.
+                            If Requests is omitted for a container, it defaults to Limits if that is explicitly specified,
+                            otherwise to an implementation-defined value. Requests cannot exceed Limits.
+                            More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+                          type: object
+                      type: object
+                  required:
+                  - number
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - number
+                x-kubernetes-list-type: map
               terminationGracePeriodSeconds:
                 default: 90
                 format: int64
@@ -641,6 +746,91 @@ spec:
                 required:
                 - pod
                 type: object
+              subClusters:
+                description: Each listed sub-cluster as the operator last saw it.
+                items:
+                  description: |-
+                    SubClusterStatus is one sub-cluster's part of the status: what the
+                    cluster's own fields say of the cluster, for its own StatefulSet.
+                  properties:
+                    commits:
+                      type: boolean
+                    lastProbeTime:
+                      format: date-time
+                      type: string
+                    leader:
+                      format: int64
+                      type: integer
+                    learners:
+                      items:
+                        format: int64
+                        type: integer
+                      type: array
+                    members:
+                      items:
+                        properties:
+                          lag:
+                            description: Entries behind the leader's last one.
+                            format: int64
+                            type: integer
+                          live:
+                            description: The leader heard from it within its liveness
+                              window.
+                            type: boolean
+                          nodeId:
+                            format: int64
+                            type: integer
+                          pod:
+                            type: string
+                          ready:
+                            description: The pod is Ready.
+                            type: boolean
+                          version:
+                            type: string
+                          voter:
+                            type: boolean
+                        required:
+                        - live
+                        - nodeId
+                        - pod
+                        - ready
+                        - voter
+                        type: object
+                      type: array
+                    message:
+                      type: string
+                    number:
+                      format: int32
+                      type: integer
+                    phase:
+                      type: string
+                    replace:
+                      description: |-
+                        ReplaceStatus records the volume a replacement started from, so a restart
+                        of the operator in the middle of one never wipes the new volume.
+                      properties:
+                        claimUID:
+                          description: The UID of the claim that is being replaced.
+                          type: string
+                        pod:
+                          type: string
+                      required:
+                      - pod
+                      type: object
+                    term:
+                      format: int64
+                      type: integer
+                    version:
+                      type: string
+                    voters:
+                      items:
+                        format: int64
+                        type: integer
+                      type: array
+                  required:
+                  - number
+                  type: object
+                type: array
               term:
                 format: int64
                 type: integer

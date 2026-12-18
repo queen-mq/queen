@@ -681,7 +681,11 @@ fn home_may_log(e: &Effect) -> bool {
         | Effect::FlagSet { .. }
         | Effect::QuotaSet { .. }
         | Effect::EphemeralConfigSet { .. }
-        | Effect::EphemeralConfigDelete { .. } => false,
+        | Effect::EphemeralConfigDelete { .. }
+        | Effect::ImportRows { .. }
+        | Effect::CountersRaise { .. }
+        | Effect::MoveUnindex { .. }
+        | Effect::MoveDrop { .. } => false,
     }
 }
 
@@ -767,11 +771,14 @@ enum Out {
     /// The planning budget was spent before it: the next cycle plans it.
     Deferred,
     /// A multi-push piece: its effects (none when it wrote nothing) and its
-    /// items' verdicts; `refused` when the whole push was refused.
+    /// items' verdicts; `refused` when the whole push was refused. `guarded`:
+    /// the guard refused it (its namespace is not active here), and with it
+    /// the whole push, as the single planner refuses it.
     Piece {
         effects: Vec<Effect>,
         items: Vec<PushVerdict>,
         refused: Option<Refusal>,
+        guarded: bool,
     },
 }
 
@@ -894,26 +901,46 @@ fn plan_group<R: Reads + ?Sized>(
                     Command::MultiPush(m) => m.pushes.get(push),
                     _ => None,
                 };
-                match push {
-                    Some(p) => match planner.plan_push(&mut ov, p) {
+                // The guard (PLAN_GROUPS_AND_MOVES.md, rule 2), which
+                // `Command::plan` runs for a whole command: here for the
+                // piece's own queue. A piece it refuses writes nothing.
+                let guarded = match push {
+                    Some(p) if planner.owners().any() => planner
+                        .guard_queue(&ov, &p.tenant, &p.queue, Some(&p.create_cfg))
+                        .err(),
+                    _ => None,
+                };
+                match (push, guarded) {
+                    (Some(p), Some(r)) => Out::Piece {
+                        items: refused_items(&r, p.items.len()),
+                        effects: Vec::new(),
+                        refused: Some(r),
+                        guarded: true,
+                    },
+                    (Some(p), None) => match planner.plan_push(&mut ov, p) {
                         Ok(Plan::Logged { effects, outcome }) => Out::Piece {
                             items: push_items(outcome, p.items.len()),
                             effects,
                             refused: None,
+                            guarded: false,
                         },
                         Ok(Plan::Empty(o)) => Out::Piece {
                             items: push_items(o, p.items.len()),
                             effects: Vec::new(),
                             refused: None,
+                            guarded: false,
                         },
                         Ok(Plan::Refused(r)) | Err(r) => Out::Piece {
                             items: refused_items(&r, p.items.len()),
                             effects: Vec::new(),
                             refused: Some(r),
+                            guarded: false,
                         },
                     },
                     // Unreachable: the router made the piece from the push.
-                    None => Out::Refused(Refusal::retry("internal", "a piece without its push")),
+                    (None, _) => {
+                        Out::Refused(Refusal::retry("internal", "a piece without its push"))
+                    }
                 }
             }
         };
@@ -944,6 +971,14 @@ fn plan_group<R: Reads + ?Sized>(
                 yes = false;
                 break;
             };
+            // The guard (rule 2), for the whole transaction as
+            // `Command::plan` runs it: a share of one that writes a namespace
+            // not active here goes back, and the cycle thread plans the
+            // command, which refuses it.
+            if planner.owners().any() && sh.cmds[*cmd].guard(planner, &ov).is_err() {
+                yes = false;
+                break;
+            }
             let folds0 = ov.folds();
             let t0 = part.lead.then(crate::rsm::timing::stamp).flatten();
             let Some(plan) = planner.plan_transaction_part(&mut ov, c, part) else {
@@ -1274,7 +1309,13 @@ impl Numbering {
             | Effect::MembershipNote { .. }
             | Effect::TenantPurge { .. }
             | Effect::TraceRecord { .. }
-            | Effect::TraceTrim { .. } => {}
+            | Effect::TraceTrim { .. }
+            // A move's own effects carry the source's ids, never a
+            // placeholder (`planner/moving.rs`).
+            | Effect::ImportRows { .. }
+            | Effect::CountersRaise { .. }
+            | Effect::MoveUnindex { .. }
+            | Effect::MoveDrop { .. } => {}
         }
     }
 
@@ -1866,10 +1907,18 @@ fn plan_serial<R: Reads + ?Sized>(
         }
         let id = cmd.request_id();
         let t1 = crate::rsm::timing::stamp();
+        let cuts = cmd.cuts_entry();
         let slot = match cmd.plan(planner, ov) {
             Ok(Plan::Logged { effects, outcome }) => {
                 match entry.add_command(id, outcome, effects) {
-                    Ok(()) => Slot::Logged(id),
+                    Ok(()) => {
+                        // A move's take ends its entry: the KV counter rises
+                        // for the entries after it (`planner/moving.rs`).
+                        if cuts {
+                            *cut = true;
+                        }
+                        Slot::Logged(id)
+                    }
                     Err(e) => Slot::Immediate(Reply::Refused(Refusal::retry(
                         "internal",
                         format!("entry build: {e:?}"),
@@ -1883,7 +1932,7 @@ fn plan_serial<R: Reads + ?Sized>(
             super::record_command(&cmd, t1.elapsed(), cx.cfg.slow_command_ms, batch_len as u64);
         }
         slots[i] = Some(slot);
-        *cut = cx.started.elapsed() > cx.budget;
+        *cut = *cut || cx.started.elapsed() > cx.budget;
     }
 }
 
@@ -2264,13 +2313,24 @@ fn assemble<R: Reads + ?Sized>(
             let mut effects = Vec::new();
             let mut items = Vec::new();
             let mut refused_whole = None;
+            // The guard's refusal of a piece, and whether it refused each.
+            let mut guarded: Option<Refusal> = None;
+            let mut each_guarded = true;
             for (_, out) in parts {
                 match out {
                     Out::Piece {
                         effects: e,
                         items: it,
                         refused,
+                        guarded: g,
                     } => {
+                        if g {
+                            if guarded.is_none() {
+                                guarded = refused.clone();
+                            }
+                        } else {
+                            each_guarded = false;
+                        }
                         if single {
                             refused_whole = refused;
                         }
@@ -2283,6 +2343,16 @@ fn assemble<R: Reads + ?Sized>(
                             Some(Refusal::retry("internal", "a piece planned as a command"))
                     }
                 }
+            }
+            // A push that names a namespace not active here is refused whole,
+            // as the single planner refuses it (retryable: it runs once the
+            // move ends). Its other pieces planned: their effects are in
+            // their homes' overlays, so the run goes to the single planner.
+            if let Some(r) = guarded {
+                if !each_guarded {
+                    whole.set(false);
+                }
+                refused_whole = Some(r);
             }
             slots[i] = Some(if let Some(r) = refused_whole {
                 Slot::Immediate(Reply::Refused(r))

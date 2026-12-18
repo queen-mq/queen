@@ -270,6 +270,16 @@ enum Call {
     CatalogChange {
         op: String,
     },
+    /// A namespace move's call (`crate::rsm::moving::MoveReq`, postcard).
+    Moving {
+        #[serde(with = "serde_bytes")]
+        req: Vec<u8>,
+    },
+    /// A call to the catalog group (`crate::rsm::catalog::ClusterReq`, as
+    /// JSON text: its rows carry free JSON).
+    Cluster {
+        req: String,
+    },
     RaftMembership,
     /// A `MembershipChange`, as JSON text.
     ChangeMembership {
@@ -525,6 +535,10 @@ enum Answer {
         body: String,
     },
     Done,
+    /// A namespace move's answer (`crate::rsm::moving::MoveOut`, postcard).
+    Moving(serde_bytes::ByteBuf),
+    /// The catalog's answer (`crate::rsm::catalog::ClusterOut`, JSON text).
+    Cluster(String),
 }
 
 fn encode<T: Serialize>(v: &T) -> Result<Vec<u8>, String> {
@@ -884,6 +898,32 @@ async fn run(g: &dyn Rsm, ctx: ReqCtx, call: Call) -> Answer {
             },
             Err(e) => err(e),
         },
+        Call::Cluster { req } => {
+            let req: crate::rsm::catalog::ClusterReq = match serde_json::from_str(&req) {
+                Ok(r) => r,
+                Err(e) => return err(RsmError::Internal(format!("catalog call: {e}"))),
+            };
+            match g.cluster(ctx, req).await {
+                Ok(out) => match serde_json::to_string(&out) {
+                    Ok(b) => Answer::Cluster(b),
+                    Err(e) => err(RsmError::Internal(e.to_string())),
+                },
+                Err(e) => err(e),
+            }
+        }
+        Call::Moving { req } => {
+            let req: crate::rsm::moving::MoveReq = match decode(&req) {
+                Ok(r) => r,
+                Err(e) => return err(RsmError::Internal(format!("move call: {e}"))),
+            };
+            match g.moving(ctx, req).await {
+                Ok(out) => match encode(&out) {
+                    Ok(b) => Answer::Moving(serde_bytes::ByteBuf::from(b)),
+                    Err(e) => err(RsmError::Internal(e)),
+                },
+                Err(e) => err(e),
+            }
+        }
         Call::CatalogChange { op } => {
             let op: crate::rsm::planner::catalog::CatalogOp = match serde_json::from_str(&op) {
                 Ok(op) => op,
@@ -936,8 +976,11 @@ pub struct RemoteGroup {
 }
 
 impl RemoteGroup {
+    /// With no member, a group number whose nodes this node has not learned
+    /// (yet: its copy of the catalog loads at boot, a sub-cluster's nodes
+    /// appear with their first reports): every call answers retry, and
+    /// nothing is sent.
     pub fn new(group: usize, members: Vec<String>, token: Option<String>) -> RemoteGroup {
-        assert!(!members.is_empty(), "a remote group has a member");
         RemoteGroup {
             group,
             members,
@@ -945,6 +988,11 @@ impl RemoteGroup {
             client: rpc_client::http_client(),
             next: AtomicUsize::new(0),
         }
+    }
+
+    /// The member addresses this handle sends to.
+    pub fn members(&self) -> &[String] {
+        &self.members
     }
 
     /// Send `call` to a member: each member once at most, starting with the
@@ -957,6 +1005,10 @@ impl RemoteGroup {
         })
         .map_err(RsmError::Internal)?;
         let frame = bytes::Bytes::from(frame);
+        if self.members.is_empty() {
+            tracing::debug!(target: "rsm", sub_cluster = self.group, "groups: no node of this sub-cluster is known here yet: retry");
+            return Err(RsmError::Retry { leader_hint: None });
+        }
         let first = self.next.load(Ordering::Relaxed);
         let mut last = String::new();
         for k in 0..self.members.len() {
@@ -983,8 +1035,15 @@ impl RemoteGroup {
             .await
             {
                 Ok(answer) => {
+                    let answer = decode::<Answer>(&answer).map_err(RsmError::Internal)?;
+                    // A member that does not lead says so before anything
+                    // runs: the next member is asked.
+                    if let Answer::Err(WireErr::Retry(_) | WireErr::NoLeader) = &answer {
+                        last = format!("member {} does not lead", self.members[i]);
+                        continue;
+                    }
                     self.next.store(i, Ordering::Relaxed);
-                    return decode::<Answer>(&answer).map_err(RsmError::Internal);
+                    return Ok(answer);
                 }
                 // Not reached: nothing ran there.
                 Err(Fail::Unreachable(m)) => {
@@ -1357,6 +1416,33 @@ impl Rsm for RemoteGroup {
             other => Err(KvFailure::Rsm(unexpected(&other))),
         }
     }
+    async fn cluster(
+        &self,
+        ctx: ReqCtx,
+        req: crate::rsm::catalog::ClusterReq,
+    ) -> Result<crate::rsm::catalog::ClusterOut, RsmError> {
+        let req = serde_json::to_string(&req).map_err(|e| RsmError::Internal(e.to_string()))?;
+        match self.send(&ctx, Call::Cluster { req }).await? {
+            Answer::Cluster(b) => {
+                serde_json::from_str(&b).map_err(|e| RsmError::Internal(e.to_string()))
+            }
+            Answer::Err(e) => Err(e.error()),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    async fn moving(
+        &self,
+        ctx: ReqCtx,
+        req: crate::rsm::moving::MoveReq,
+    ) -> Result<crate::rsm::moving::MoveOut, RsmError> {
+        let req = encode(&req).map_err(RsmError::Internal)?;
+        match self.send(&ctx, Call::Moving { req }).await? {
+            Answer::Moving(b) => decode(&b).map_err(RsmError::Internal),
+            Answer::Err(e) => Err(e.error()),
+            other => Err(unexpected(&other)),
+        }
+    }
     async fn catalog_change(
         &self,
         ctx: ReqCtx,
@@ -1524,6 +1610,24 @@ impl Rsm for RemoteGroup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// At boot a node's copy of the catalog is empty: a call for another
+    /// sub-cluster waits like a call with no leader, it is not a client error.
+    #[tokio::test]
+    async fn a_sub_cluster_not_learned_yet_answers_retry() {
+        let g = RemoteGroup::new(3, Vec::new(), None);
+        let ctx = ReqCtx::new("acme", Deadline::after(Duration::from_secs(3)));
+        let req = ApiReq {
+            method: "GET".into(),
+            path: "/api/v1/kv/acme/orders/k".into(),
+            query: None,
+            body: Vec::new(),
+        };
+        match g.api(ctx, req).await {
+            Err(RsmError::Retry { .. }) => {}
+            other => panic!("expected retry, got {other:?}"),
+        }
+    }
 
     #[test]
     fn a_call_and_its_answer_round_trip() {

@@ -192,6 +192,7 @@ pub mod kv_reads;
 /// Not replicated; gated by `QUEEN_RAFT_METRICS` (default on).
 pub mod timing;
 
+pub mod catalog;
 /// The consumption engine: the one writer of every group's cursors and leases.
 pub mod consume;
 /// TEMPORARY claim-scarcity diagnostics (2026-09-21). Not for merge.
@@ -199,6 +200,12 @@ pub mod dbgctr;
 /// The cluster link: a standby cluster replays a source cluster's committed
 /// entries until it is promoted.
 pub mod link;
+/// Moves of namespaces between sub-clusters: owner states, the guard's list,
+/// what the groups of a move say to each other (PLAN_GROUPS_AND_MOVES.md).
+pub mod moving;
+/// Who owns what: the rule a namespace move, its guard and its cleanup share
+/// (PLAN_GROUPS_AND_MOVES.md, rule 3).
+pub mod owner;
 /// Routing without copies (PLAN_ROUTING.md): the `where` language, reading
 /// queues and filtered groups, and the link frames they are made of.
 pub mod route;

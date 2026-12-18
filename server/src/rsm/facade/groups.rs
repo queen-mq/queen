@@ -48,8 +48,12 @@ use async_trait::async_trait;
 use super::*;
 use crate::rsm::link::wire::Placement;
 
+/// A node of a cluster made of sub-clusters: its catalog copy and report.
+pub mod cluster;
+/// The driver of a namespace move (PLAN_GROUPS_AND_MOVES.md, part 4).
+pub mod mover;
 /// Namespace routing (`QUEEN_NAMESPACE_GROUPS`, PLAN_NAMESPACES.md phase 1).
-mod nsroute;
+pub(crate) mod nsroute;
 /// A raft group this node does not run (`QUEEN_GROUP_MEMBERS`, phase 2).
 pub mod remote;
 /// Which group served a request and who leads it: the answer's headers.
@@ -238,13 +242,16 @@ pub fn placement_with(
 
 /// Several groups behind one [`Rsm`].
 pub struct GroupRouter {
-    groups: Vec<Arc<dyn Rsm>>,
-    /// How many of `groups`, from the first, place tenants
+    /// Who answers for each group number, and whether this node runs it:
+    /// swapped whole when a sub-cluster joins (part 2 of
+    /// PLAN_GROUPS_AND_MOVES.md).
+    table: std::sync::RwLock<Arc<Table>>,
+    /// How many of the groups, from the first, place tenants
     /// (`QUEEN_RAFT_GROUPS`); the rest are namespace groups.
     tenant_groups: usize,
-    /// Which of `groups` this node runs; the others are
-    /// [`remote::RemoteGroup`]s (`QUEEN_GROUP_MEMBERS`).
-    local: Vec<bool>,
+    /// The first local group's notifier, kept: the trait hands out a
+    /// reference, and the table is swapped.
+    notifier: Option<Arc<Notifier>>,
     overrides: HashMap<String, usize>,
     /// Every tenant's namespace catalog as this node last read it
     /// ([`nsroute`]): used only with namespace groups.
@@ -252,6 +259,16 @@ pub struct GroupRouter {
     /// Steps across namespaces this node ran, by how they ended, and the
     /// ones its resolver finished for a router that went away.
     steps: nsroute::StepCounters,
+    /// On a node of sub-clusters: its catalog copy and report (part 1).
+    cluster: Option<Arc<cluster::ClusterView>>,
+}
+
+/// The router's groups ([`GroupRouter::table`]).
+pub struct Table {
+    /// The handle of each group number: this node's facade, or a remote one.
+    pub groups: Vec<Arc<dyn Rsm>>,
+    /// Whether this node runs each group.
+    pub local: Vec<bool>,
 }
 
 /// Group `g`'s part of an answer about the cluster link: what the group
@@ -326,21 +343,72 @@ impl GroupRouter {
         );
         assert_eq!(local.len(), groups.len(), "one flag a group");
         assert!(local.iter().any(|l| *l), "a node runs a group");
+        let first = local.iter().position(|l| *l).unwrap_or(0);
+        let notifier = groups[first].notifier().cloned();
         GroupRouter {
-            groups,
+            table: std::sync::RwLock::new(Arc::new(Table { groups, local })),
             tenant_groups,
-            local,
+            notifier,
             overrides,
             catalogs: Default::default(),
             steps: Default::default(),
+            cluster: None,
         }
+    }
+
+    /// The groups as they are now.
+    pub(crate) fn table(&self) -> Arc<Table> {
+        self.table.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Group `g`'s handle. A number past the table is a broken caller, as an
+    /// index past a vector was.
+    pub(crate) fn group(&self, g: usize) -> Arc<dyn Rsm> {
+        self.table().groups[g].clone()
+    }
+
+    /// Group `g`'s handle, when the table has it.
+    pub(crate) fn group_opt(&self, g: usize) -> Option<Arc<dyn Rsm>> {
+        self.table().groups.get(g).cloned()
+    }
+
+    /// How many group numbers the table holds.
+    pub(crate) fn group_count(&self) -> usize {
+        self.table().groups.len()
+    }
+
+    /// Whether this node runs group `g`.
+    pub(crate) fn is_local(&self, g: usize) -> bool {
+        self.table().local.get(g).copied().unwrap_or(false)
+    }
+
+    /// Put `handle` at group number `g`: a sub-cluster that joined, or new
+    /// addresses for one. Numbers between the last and `g` get a handle with
+    /// no address, which answers that it cannot reach its group. The table is
+    /// swapped whole: a call in flight keeps the one it started with.
+    pub fn set_group(&self, g: usize, handle: Arc<dyn Rsm>, local: bool) {
+        let mut t = self.table.write().unwrap_or_else(|e| e.into_inner());
+        let mut groups = t.groups.clone();
+        let mut flags = t.local.clone();
+        while groups.len() <= g {
+            let n = groups.len();
+            groups.push(Arc::new(remote::RemoteGroup::new(n, Vec::new(), None)));
+            flags.push(false);
+        }
+        groups[g] = handle;
+        flags[g] = local;
+        *t = Arc::new(Table {
+            groups,
+            local: flags,
+        });
     }
 
     /// The first group this node runs: the one that answers for the node
     /// where one group must (its bootstrap, its notifier, its cluster id).
-    fn first_local(&self) -> &Arc<dyn Rsm> {
-        let g = self.local.iter().position(|l| *l).unwrap_or(0);
-        &self.groups[g]
+    fn first_local(&self) -> Arc<dyn Rsm> {
+        let t = self.table();
+        let g = t.local.iter().position(|l| *l).unwrap_or(0);
+        t.groups[g].clone()
     }
 
     /// The group number of `tenant`'s default namespace.
@@ -348,28 +416,28 @@ impl GroupRouter {
         group_of(tenant, self.tenant_groups, &self.overrides)
     }
 
-    fn pick(&self, tenant: &str) -> &Arc<dyn Rsm> {
-        &self.groups[self.default_group(tenant)]
+    fn pick(&self, tenant: &str) -> Arc<dyn Rsm> {
+        self.group(self.default_group(tenant))
     }
 
     /// Note that group `g` answers the request in flight: the HTTP edge names
     /// it and its leader in the answer's headers ([`served`]). Its leader is
     /// read only inside a request's scope.
     fn note(&self, g: usize) {
-        if let Some(r) = self.groups.get(g) {
+        if let Some(r) = self.group_opt(g) {
             served::note(g, || r.group_leader());
         }
     }
 
     /// Group `g`, noted as the one that answers ([`GroupRouter::note`]): for a
     /// call sent to one group, with no refusal to send it elsewhere.
-    fn serving(&self, g: usize) -> &Arc<dyn Rsm> {
+    fn serving(&self, g: usize) -> Arc<dyn Rsm> {
         self.note(g);
-        &self.groups[g]
+        self.group(g)
     }
 
     /// The tenant's default group, noted as the one that answers.
-    fn serve(&self, tenant: &str) -> &Arc<dyn Rsm> {
+    fn serve(&self, tenant: &str) -> Arc<dyn Rsm> {
         self.serving(self.default_group(tenant))
     }
 
@@ -378,7 +446,10 @@ impl GroupRouter {
     /// every group's answer either way.
     async fn link_route(&self, ctx: ReqCtx, req: ApiReq) -> Result<ApiOut, RsmError> {
         let answers = futures_util::future::join_all(
-            self.groups.iter().map(|g| g.api(ctx.clone(), req.clone())),
+            self.table()
+                .groups
+                .iter()
+                .map(|g| g.api(ctx.clone(), req.clone())),
         )
         .await;
         let mut status = 200u16;
@@ -680,6 +751,10 @@ impl Rsm for GroupRouter {
             ("POST", crate::rsm::link::PROMOTE_ROUTE) => return self.link_promote(ctx, req).await,
             _ => {}
         }
+        // A cluster of sub-clusters' own routes (part 7).
+        if let Some(out) = self.cluster_api(&ctx, &req).await {
+            return out;
+        }
         // The routing call (`GET /api/v1/namespaces`) is the router's own,
         // with or without namespace groups: a client learns from it where a
         // tenant's groups and their leaders are.
@@ -691,8 +766,8 @@ impl Rsm for GroupRouter {
 
     /// Every group's membership: each group is a Raft cluster of its own.
     async fn raft_membership(&self, ctx: ReqCtx) -> Result<ApiOut, RsmError> {
-        let mut groups = Vec::with_capacity(self.groups.len());
-        for (g, r) in self.groups.iter().enumerate() {
+        let mut groups = Vec::with_capacity(self.group_count());
+        for (g, r) in self.table().groups.iter().enumerate() {
             let out = r.raft_membership(ctx.clone()).await?;
             groups.push(serde_json::json!({
                 "group": g,
@@ -722,10 +797,10 @@ impl Rsm for GroupRouter {
         change: crate::rsm::replicator::MembershipChange,
     ) -> Result<ApiOut, RsmError> {
         use crate::rsm::replicator::MembershipChange;
-        let Some(r) = self.groups.get(group) else {
+        let Some(r) = self.group_opt(group) else {
             return Err(RsmError::Rejected {
                 code: "bad_request".into(),
-                message: format!("this cluster runs {} raft groups", self.groups.len()),
+                message: format!("this cluster runs {} raft groups", self.group_count()),
             });
         };
         let change = match change {
@@ -751,7 +826,7 @@ impl Rsm for GroupRouter {
         use crate::rsm::replicator::MembershipChange;
         // Groups on their own nodes: a change of "every group" would put a
         // node in groups it was not placed in. One group at a time.
-        if self.local.iter().any(|l| !*l) {
+        if self.table().local.iter().any(|l| !*l) {
             return Err(RsmError::Rejected {
                 code: "group_required".into(),
                 message: "this cluster runs raft groups on their own nodes \
@@ -759,9 +834,9 @@ impl Rsm for GroupRouter {
                     .into(),
             });
         }
-        let mut groups = Vec::with_capacity(self.groups.len());
+        let mut groups = Vec::with_capacity(self.group_count());
         let mut status = 200u16;
-        for (g, r) in self.groups.iter().enumerate() {
+        for (g, r) in self.table().groups.iter().enumerate() {
             let this = match &change {
                 MembershipChange::AddLearner { node, raft, http } => {
                     let raft = crate::rsm::replicator::raft::cluster::group_raft_addr(raft, g)
@@ -823,11 +898,12 @@ impl Rsm for GroupRouter {
     fn health(&self) -> RaftHealth {
         // The groups this node runs, by number: a remote group's health is
         // its members' to say.
-        let mut all: Vec<(usize, RaftHealth)> = self
+        let t = self.table();
+        let mut all: Vec<(usize, RaftHealth)> = t
             .groups
             .iter()
             .enumerate()
-            .filter(|(g, _)| self.local[*g])
+            .filter(|(g, _)| t.local.get(*g).copied().unwrap_or(false))
             .map(|(g, r)| (g, r.health()))
             .collect();
         let applies: Vec<serde_json::Value> = all
@@ -884,28 +960,30 @@ impl Rsm for GroupRouter {
     fn dlq_depth_by_queue(&self) -> Vec<(String, String, i64)> {
         // A tenant lives in exactly one group, so the groups' lists never
         // name the same queue twice.
-        self.groups
+        self.table()
+            .groups
             .iter()
             .flat_map(|g| g.dlq_depth_by_queue())
             .collect()
     }
 
     fn prometheus(&self) -> String {
-        let first = self.local.iter().position(|l| *l).unwrap_or(0);
+        let first = self.table().local.iter().position(|l| *l).unwrap_or(0);
         let mut out = String::new();
-        for (g, r) in self.groups.iter().enumerate() {
-            if self.local[g] {
+        for (g, r) in self.table().groups.iter().enumerate() {
+            if self.is_local(g) {
                 out.push_str(&label_group(&r.prometheus(), g, g == first));
             }
         }
         if self.namespaces_on() {
             out.push_str(&self.steps.exposition());
         }
+        out.push_str(&self.cluster_exposition());
         out
     }
 
     fn notifier(&self) -> Option<&Arc<Notifier>> {
-        self.first_local().notifier()
+        self.notifier.as_ref()
     }
 
     fn cluster_id(&self) -> Option<String> {
@@ -913,8 +991,13 @@ impl Rsm for GroupRouter {
     }
 
     async fn hand_off_leadership(&self, wait: std::time::Duration) {
-        futures_util::future::join_all(self.groups.iter().map(|g| g.hand_off_leadership(wait)))
-            .await;
+        futures_util::future::join_all(
+            self.table()
+                .groups
+                .iter()
+                .map(|g| g.hand_off_leadership(wait)),
+        )
+        .await;
     }
 }
 

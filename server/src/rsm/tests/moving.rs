@@ -1,0 +1,1316 @@
+//! Moves of a namespace between groups, end to end (PLAN_GROUPS_AND_MOVES.md,
+//! parts 3 and 4): one node runs three groups (the tenant's default group 0
+//! and two more), each a whole state machine; the driver moves a namespace
+//! through their [`Rsm`] handles as it would across sub-clusters.
+//!
+//! What they prove:
+//! - a namespace moves with its messages, partitions, consumer positions,
+//!   dead letters, KV rows, timers and dedup window, and is served by its new
+//!   group only: the old one refuses and names the new one;
+//! - a key's next version after a move is above every version it had
+//!   (the fencing contract);
+//! - a frozen namespace takes no write, no pop, no timer fire, no expiry;
+//! - a move called off before its give-away changes nothing;
+//! - the old group's kept rows go with the cleanup, and the namespace can
+//!   come back.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+use crate::namespaces::{WrongGroup, WRONG_GROUP};
+use crate::rsm::batcher::BatcherConfig;
+use crate::rsm::facade::groups::mover::{self, MoveGroups, MoveOptions};
+use crate::rsm::facade::groups::{group_place, placement_with};
+use crate::rsm::facade::real::RaftFacade;
+use crate::rsm::facade::{
+    AckReq, ApiReq, Deadline, KvReq, PopReq, PushReq, ReqCtx, Rsm, RsmBuildCtx, RsmError,
+};
+use crate::rsm::moving::{MoveOp, MoveOut, MoveReq, MoveSpec};
+use crate::rsm::owner::{for_each_row, NsKey};
+
+const TENANT: &str = "acme";
+const TENANT_GROUPS: usize = 1;
+const NS_GROUPS: usize = 2;
+
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn scratch(tag: &str) -> PathBuf {
+    std::env::set_var("QUEEN_RAFT_MAP_BYTES", (256usize << 20).to_string());
+    let dir = std::env::temp_dir().join(format!(
+        "queen-rsm-moving-{tag}-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+fn build_ctx(dir: &Path) -> RsmBuildCtx {
+    RsmBuildCtx {
+        data_dir: dir.display().to_string(),
+        notifier: crate::notify::Notifier::new(false),
+        disk_high_pct: 99.0,
+        disk_low_pct: 98.0,
+    }
+}
+
+fn ctx() -> ReqCtx {
+    ReqCtx::new(TENANT, Deadline::after(Duration::from_secs(10)))
+}
+
+async fn open_groups(dir: &Path, timer_tick_ms: u64) -> Vec<Arc<RaftFacade>> {
+    let pins = Arc::new(HashMap::new());
+    let mut groups = Vec::new();
+    for g in 0..TENANT_GROUPS + NS_GROUPS {
+        let mut batcher = BatcherConfig {
+            maintenance_every_ms: 50,
+            ..BatcherConfig::from_env()
+        };
+        batcher.timer_tick_ms = timer_tick_ms;
+        batcher.kv_sweep_every_ms = 50;
+        let f = RaftFacade::open_group_for_test(
+            &build_ctx(dir),
+            batcher,
+            placement_with(g, TENANT_GROUPS, NS_GROUPS, &pins),
+            group_place(g, TENANT_GROUPS, &pins),
+        )
+        .unwrap_or_else(|e| panic!("open group {g}: {e}"));
+        groups.push(Arc::new(f));
+    }
+    let end = Instant::now() + Duration::from_secs(20);
+    for (g, f) in groups.iter().enumerate() {
+        while !f.cluster_allows(crate::rsm::effect::VERSION_10) {
+            assert!(Instant::now() < end, "group {g} never reached version 10");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    groups
+}
+
+async fn close(groups: Vec<Arc<RaftFacade>>) {
+    for f in groups {
+        match Arc::try_unwrap(f) {
+            Ok(f) => f.shutdown().await,
+            Err(_) => panic!("a group is still shared"),
+        }
+    }
+}
+
+fn parse(s: &str) -> Value {
+    serde_json::from_str(s).unwrap_or_else(|e| panic!("json {s}: {e}"))
+}
+
+async fn api(r: &dyn Rsm, method: &str, path: &str, body: Value) -> (u16, Value) {
+    let (path, query) = match path.split_once('?') {
+        Some((p, q)) => (p, Some(q.to_string())),
+        None => (path, None),
+    };
+    let out = r
+        .api(
+            ctx(),
+            ApiReq {
+                method: method.into(),
+                path: path.into(),
+                query,
+                body: if body.is_null() {
+                    Vec::new()
+                } else {
+                    body.to_string().into_bytes()
+                },
+            },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{method} {path}: {e}"));
+    (out.status, parse(&out.body))
+}
+
+async fn push(r: &dyn Rsm, items: Value) -> Result<Vec<Value>, RsmError> {
+    let out = r
+        .push(
+            ctx(),
+            PushReq {
+                raw: json!({ "items": items }).to_string().into_bytes(),
+            },
+        )
+        .await?;
+    Ok(parse(&out.body).as_array().expect("push answer").clone())
+}
+
+fn item(queue: &str, partition: &str, n: u64) -> Value {
+    json!({"queue": queue, "partition": partition, "payload": {"n": n},
+           "transactionId": format!("t-{queue}-{partition}-{n}")})
+}
+
+fn pop_req(queue: &str, group: Option<&str>, batch: u32) -> PopReq {
+    PopReq {
+        queue: queue.into(),
+        group: group.map(str::to_string),
+        batch,
+        auto_ack: false,
+        wait: false,
+        timeout_ms: 1000,
+        options: Default::default(),
+    }
+}
+
+async fn pop(r: &dyn Rsm, queue: &str, group: Option<&str>, batch: u32) -> Result<Value, RsmError> {
+    let out = r.pop_wildcard(ctx(), pop_req(queue, group, batch)).await?;
+    if out.empty {
+        return Ok(Value::Null);
+    }
+    Ok(parse(&out.body))
+}
+
+async fn ack_all(r: &dyn Rsm, popped: &Value, group: &str, status: &str) {
+    let mut items = Vec::new();
+    for m in popped["messages"].as_array().cloned().unwrap_or_default() {
+        items.push(json!({
+            "transactionId": m["transactionId"],
+            "partitionId": popped["partitionId"],
+            "leaseId": popped["leaseId"],
+            "status": status,
+            "error": "boom",
+        }));
+    }
+    r.ack(
+        ctx(),
+        AckReq {
+            queue: None,
+            group: String::new(),
+            raw: json!({"consumerGroup": group, "acknowledgments": items})
+                .to_string()
+                .into_bytes(),
+        },
+    )
+    .await
+    .expect("ack");
+}
+
+async fn kv(r: &dyn Rsm, ops: Value) -> Result<Vec<Value>, crate::rsm::facade::KvFailure> {
+    r.kv(
+        ctx(),
+        KvReq {
+            ops: ops.as_array().expect("ops").clone(),
+        },
+    )
+    .await
+    .map(|o| o.results)
+}
+
+/// A namespace's rows in a group, counted by keyspace.
+fn rows_of(f: &RaftFacade, ns: &str) -> HashMap<String, u64> {
+    let k = NsKey::new(TENANT, ns);
+    f.with_store_for_test(|r| {
+        let mut out: HashMap<String, u64> = HashMap::new();
+        for_each_row(r, &k, &[], &mut |ks, _k, _v| {
+            *out.entry(format!("{ks:?}")).or_default() += 1;
+            true
+        })?;
+        Ok(out)
+    })
+}
+
+/// Whether timer `key` of `queue` is in group `f`'s store.
+fn timer_exists(f: &RaftFacade, queue: &str, key: &str) -> bool {
+    use crate::rsm::store::TypedReads;
+    f.with_store_for_test(|r| Ok(r.timer(TENANT, queue, key)?.is_some()))
+}
+
+fn wrong_group(e: &RsmError) -> WrongGroup {
+    match e {
+        RsmError::Rejected { code, message } if code == WRONG_GROUP => {
+            WrongGroup::parse(message).unwrap_or_else(|| panic!("a readable refusal: {message}"))
+        }
+        other => panic!("not a wrong_group refusal: {other:?}"),
+    }
+}
+
+fn spec(id: &str, ns: &str, from: usize, to: usize) -> MoveSpec {
+    MoveSpec {
+        id: id.into(),
+        tenant: TENANT.into(),
+        namespace: ns.into(),
+        from,
+        to,
+        version: 0,
+    }
+}
+
+fn groups_of(gs: &[Arc<RaftFacade>], from: usize, to: usize) -> MoveGroups {
+    MoveGroups {
+        source: gs[from].clone(),
+        target: gs[to].clone(),
+        home: gs[0].clone(),
+    }
+}
+
+/// The workload of namespace `billing` in group 0: two queues, messages in
+/// three partitions, a consumer group, a dead letter, KV rows with and
+/// without an expiry, a timer.
+async fn billing_workload(g0: &dyn Rsm) -> u64 {
+    for q in ["billing.orders", "billing.invoices"] {
+        let (s, b) = api(
+            g0,
+            "POST",
+            "/api/v1/configure",
+            json!({"queue": q, "namespace": "billing",
+                   "options": {"retryLimit": 0, "dlqAfterMaxRetries": true}}),
+        )
+        .await;
+        assert!(s < 300, "configure {q}: {s} {b}");
+    }
+    let mut items = Vec::new();
+    for n in 0..20 {
+        items.push(item("billing.orders", "p0", n));
+        items.push(item("billing.orders", "p1", n));
+        items.push(item("billing.invoices", "p0", n));
+    }
+    let out = push(g0, Value::Array(items)).await.expect("push");
+    assert!(out.iter().all(|a| a["status"] == "queued"), "{out:?}");
+    // Queue mode reads some and acks them; one batch fails into the DLQ.
+    let popped = pop(g0, "billing.orders", None, 5).await.expect("pop");
+    ack_all(g0, &popped, "__QUEUE_MODE__", "completed").await;
+    let popped = pop(g0, "billing.orders", None, 2).await.expect("pop");
+    ack_all(g0, &popped, "__QUEUE_MODE__", "failed").await;
+    // A consumer group reads too.
+    let popped = pop(g0, "billing.invoices", Some("ledger"), 3)
+        .await
+        .expect("pop");
+    ack_all(g0, &popped, "ledger", "completed").await;
+    // KV: one forever, one with an expiry; versions of the key move.
+    kv(
+        g0,
+        json!([{"op": "put", "ns": "billing", "key": "rate", "value": {"v": 1}, "forever": true},
+               {"op": "put", "ns": "billing", "key": "session", "value": {"s": 1}, "ttlSeconds": 3600}]),
+    )
+    .await
+    .expect("kv");
+    let r = kv(
+        g0,
+        json!([{"op": "put", "ns": "billing", "key": "rate", "value": {"v": 2}, "forever": true}]),
+    )
+    .await
+    .expect("kv");
+    let version = r[0]["version"].as_u64().expect("a version");
+    // A timer due in ten minutes.
+    g0.timers_apply(
+        ctx(),
+        crate::rsm::facade::TimersReq {
+            ops: vec![
+                json!({"op": "schedule", "queue": "billing.orders", "timerKey": "remind",
+                             "delayMs": 600_000, "txn": "tm-remind", "payload": "aGk="}),
+            ],
+            producer_sub: None,
+        },
+    )
+    .await
+    .expect("timer");
+    version
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_namespace_moves_with_everything_and_only_its_new_group_serves_it() {
+    let dir = scratch("move");
+    let gs = open_groups(&dir, 50).await;
+    let g0: &dyn Rsm = &*gs[0];
+    let g1: &dyn Rsm = &*gs[1];
+    let old_version = billing_workload(g0).await;
+    // Something of another namespace stays where it is.
+    let (s, _) = api(g0, "POST", "/api/v1/configure", json!({"queue": "other.q"})).await;
+    assert!(s < 300);
+    push(g0, json!([item("other.q", "p0", 1)]))
+        .await
+        .expect("push");
+    let before = rows_of(&gs[0], "billing");
+    assert!(
+        before.get("Partitions").copied().unwrap_or(0) == 3,
+        "{before:?}"
+    );
+
+    let moved = mover::run(
+        &groups_of(&gs, 0, 1),
+        spec("m-1", "billing", 0, 1),
+        MoveOptions::default(),
+        &|_p| {},
+    )
+    .await
+    .unwrap_or_else(|e| panic!("move: {} {}", e.code, e.message));
+    assert!(moved.paused < Duration::from_secs(10), "{moved:?}");
+
+    // Every row arrived.
+    let after = rows_of(&gs[1], "billing");
+    assert_eq!(before, after, "the target holds the same rows");
+
+    // The old group refuses and names the new one.
+    let e = push(g0, json!([item("billing.orders", "p0", 99)]))
+        .await
+        .map(|v| v[0].clone());
+    match e {
+        Ok(v) => assert!(
+            v["error"].as_str().unwrap_or("").contains(WRONG_GROUP) || v["status"] == "error",
+            "the old group takes no push: {v}"
+        ),
+        Err(e) => assert_eq!(wrong_group(&e).group, 1),
+    }
+    match kv(g0, json!([{"op": "get", "ns": "billing", "key": "rate"}])).await {
+        Err(crate::rsm::facade::KvFailure::Invalid { reason, detail, .. }) => {
+            assert_eq!(reason, WRONG_GROUP, "{detail}");
+            assert_eq!(
+                WrongGroup::parse(&detail).map(|w| w.group),
+                Some(1),
+                "{detail}"
+            );
+        }
+        other => panic!("the old group answers no read of the moved KV: {other:?}"),
+    }
+    // Lists joined from every group show the namespace once: the old group's
+    // kept copy is not listed.
+    let (_, listed) = api(g0, "GET", "/api/v1/resources/queues", Value::Null).await;
+    assert!(
+        !listed.to_string().contains("billing."),
+        "the kept copy is not listed: {listed}"
+    );
+    let (_, listed) = api(g1, "GET", "/api/v1/resources/queues", Value::Null).await;
+    assert!(listed.to_string().contains("billing.orders"), "{listed}");
+
+    // The new group serves it: the messages left, the dedup window, the KV
+    // rows, the timer, the dead letter.
+    let dup = push(g1, json!([item("billing.orders", "p0", 3)]))
+        .await
+        .expect("push");
+    assert_eq!(
+        dup[0]["status"], "duplicate",
+        "the dedup window moved: {dup:?}"
+    );
+    let fresh = push(g1, json!([item("billing.orders", "p0", 100)]))
+        .await
+        .expect("push");
+    assert_eq!(fresh[0]["status"], "queued", "{fresh:?}");
+    let got = kv(g1, json!([{"op": "get", "ns": "billing", "key": "rate"}]))
+        .await
+        .expect("kv get");
+    assert_eq!(got[0]["value"], json!({"v": 2}), "{got:?}");
+    assert_eq!(
+        got[0]["version"].as_u64(),
+        Some(old_version),
+        "the version came along"
+    );
+    let r = kv(
+        g1,
+        json!([{"op": "put", "ns": "billing", "key": "rate", "value": {"v": 3}, "forever": true}]),
+    )
+    .await
+    .expect("kv put");
+    let new_version = r[0]["version"].as_u64().expect("a version");
+    assert!(
+        new_version > old_version,
+        "a key's next version is above every earlier one: {new_version} after {old_version}"
+    );
+    assert!(
+        timer_exists(&gs[1], "billing.orders", "remind"),
+        "the timer moved"
+    );
+    let (s, dlq) = api(g1, "GET", "/api/v1/dlq?queue=billing.orders", Value::Null).await;
+    assert_eq!(s, 200, "{dlq}");
+    assert!(
+        dlq.to_string().contains("billing.orders"),
+        "the dead letter moved: {dlq}"
+    );
+    // The consumer group carries on from its position: the 17 it had not
+    // read, plus the one pushed after the move.
+    let mut left = 0usize;
+    loop {
+        let p = pop(g1, "billing.invoices", Some("ledger"), 100)
+            .await
+            .expect("pop");
+        if p.is_null() {
+            break;
+        }
+        left += p["messages"].as_array().map_or(0, Vec::len);
+        ack_all(g1, &p, "ledger", "completed").await;
+    }
+    assert_eq!(left, 17, "the group's position moved");
+    // The other namespace stayed.
+    assert!(
+        rows_of(&gs[1], "").get("Queues").is_none(),
+        "nothing of the default moved"
+    );
+
+    // An undo: the kept copy goes, then the namespace comes back.
+    let s1 = MoveSpec {
+        version: 2,
+        ..spec("m-1", "billing", 0, 1)
+    };
+    mover::undo(
+        &groups_of(&gs, 0, 1),
+        &s1,
+        "m-2",
+        MoveOptions::default(),
+        &|_p| {},
+    )
+    .await
+    .unwrap_or_else(|e| panic!("undo: {} {}", e.code, e.message));
+    let back = rows_of(&gs[0], "billing");
+    assert!(back.get("Partitions").copied() == Some(3), "{back:?}");
+    let got = kv(g0, json!([{"op": "get", "ns": "billing", "key": "rate"}]))
+        .await
+        .expect("kv get");
+    assert_eq!(got[0]["value"], json!({"v": 3}), "{got:?}");
+    let r = kv(
+        g0,
+        json!([{"op": "put", "ns": "billing", "key": "rate", "value": {"v": 4}, "forever": true}]),
+    )
+    .await
+    .expect("kv put");
+    assert!(
+        r[0]["version"].as_u64().unwrap_or(0) > new_version,
+        "versions still rise: {r:?}"
+    );
+
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+async fn write(g: &dyn Rsm, op: MoveOp) -> Result<MoveOut, RsmError> {
+    g.moving(ctx(), MoveReq::Write(op)).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_frozen_namespace_takes_no_write_no_pop_and_fires_nothing() {
+    let dir = scratch("frozen");
+    let gs = open_groups(&dir, 50).await;
+    let g0: &dyn Rsm = &*gs[0];
+    billing_workload(g0).await;
+    // A timer due at once, and a key that expires at once.
+    g0.timers_apply(
+        ctx(),
+        crate::rsm::facade::TimersReq {
+            ops: vec![
+                json!({"op": "schedule", "queue": "billing.orders", "timerKey": "now",
+                             "delayMs": 1, "txn": "tm-now", "payload": "aGk="}),
+            ],
+            producer_sub: None,
+        },
+    )
+    .await
+    .expect("timer");
+    let s = MoveSpec {
+        version: 2,
+        ..spec("m-f", "billing", 0, 1)
+    };
+    // Freeze it before the timer's tick.
+    write(
+        g0,
+        MoveOp::Freeze {
+            spec: s.clone(),
+            max_ms: 60_000,
+        },
+    )
+    .await
+    .expect("freeze");
+    let before = rows_of(&gs[0], "billing");
+    // No push, no KV write, no pop.
+    let p = push(g0, json!([item("billing.orders", "p0", 500)])).await;
+    assert!(
+        p.is_err() || p.as_ref().is_ok_and(|v| v[0]["status"] != "queued"),
+        "a frozen namespace takes no push: {p:?}"
+    );
+    let k = kv(
+        g0,
+        json!([{"op": "put", "ns": "billing", "key": "rate", "value": {"v": 9}, "forever": true}]),
+    )
+    .await;
+    assert!(k.is_err(), "a frozen namespace takes no KV write: {k:?}");
+    let got = pop(g0, "billing.orders", None, 10).await;
+    assert!(
+        got.is_err() || got.as_ref().is_ok_and(Value::is_null),
+        "a frozen namespace serves no pop: {got:?}"
+    );
+    // Other namespaces carry on.
+    let (st, _) = api(g0, "POST", "/api/v1/configure", json!({"queue": "other.q"})).await;
+    assert!(st < 300);
+    let ok = push(g0, json!([item("other.q", "p0", 1)]))
+        .await
+        .expect("push");
+    assert_eq!(ok[0]["status"], "queued");
+    // A second of ticks: the due timer does not fire.
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(
+        before,
+        rows_of(&gs[0], "billing"),
+        "nothing of it changed while frozen"
+    );
+    // Thaw: it serves again, and the timer fires.
+    write(g0, MoveOp::Thaw { spec: s.clone() })
+        .await
+        .expect("thaw");
+    let ok = push(g0, json!([item("billing.orders", "p0", 501)]))
+        .await
+        .expect("push");
+    assert_eq!(ok[0]["status"], "queued", "{ok:?}");
+    let end = Instant::now() + Duration::from_secs(10);
+    while timer_exists(&gs[0], "billing.orders", "now") {
+        assert!(Instant::now() < end, "the timer fires once thawed");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Seen on a local cluster of sub-clusters: a push planned after the freeze
+/// reached apply, whose backstop stopped the group. Each kind of push of a
+/// frozen namespace is refused, and the group goes on serving the others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_frozen_namespace_takes_no_new_partition_by_any_kind_of_push() {
+    let dir = scratch("frozen-new-part");
+    let gs = open_groups(&dir, 50).await;
+    let g0: &dyn Rsm = &*gs[0];
+    billing_workload(g0).await;
+    let (st, _) = api(g0, "POST", "/api/v1/configure", json!({"queue": "other.q"})).await;
+    assert!(st < 300);
+    // A queue its first push made, its namespace from its name.
+    let made = push(g0, json!([item("billing.created", "c-0", 1)]))
+        .await
+        .expect("first push");
+    assert_eq!(made[0]["status"], "queued", "{made:?}");
+    let s = MoveSpec {
+        version: 2,
+        ..spec("m-np", "billing", 0, 1)
+    };
+    write(
+        g0,
+        MoveOp::Freeze {
+            spec: s.clone(),
+            max_ms: 60_000,
+        },
+    )
+    .await
+    .expect("freeze");
+    let refused = |p: &Result<Vec<Value>, RsmError>| {
+        p.is_err() || p.as_ref().is_ok_and(|v| v[0]["status"] != "queued")
+    };
+    let before = rows_of(&gs[0], "billing");
+    for (what, items) in [
+        (
+            "a new partition",
+            json!([item("billing.orders", "fresh-1", 1)]),
+        ),
+        (
+            "a new partition of a queue a push made",
+            json!([item("billing.created", "c-1", 2)]),
+        ),
+        (
+            "beside an item of another namespace",
+            json!([item("billing.created", "c-2", 3), item("other.q", "p0", 4)]),
+        ),
+    ] {
+        let p = push(g0, items).await;
+        assert!(refused(&p), "{what}: {p:?}");
+        // The group did not stop on it.
+        let ok = push(g0, json!([item("other.q", "after", 6)]))
+            .await
+            .unwrap_or_else(|e| panic!("after {what}, the group serves: {e:?}"));
+        assert_ne!(ok[0]["status"], "error", "after {what}: {ok:?}");
+    }
+    // A transaction whose pushes name many partitions (planned in shares, one
+    // per home of its partitions): refused while one of them is frozen.
+    let many: Vec<Value> = (0..16)
+        .map(|i| {
+            item(
+                if i % 2 == 0 {
+                    "billing.created"
+                } else {
+                    "other.q"
+                },
+                &format!("tx-{i}"),
+                9,
+            )
+        })
+        .collect();
+    let t = g0
+        .transaction(
+            ctx(),
+            crate::rsm::facade::TxnReq {
+                raw: json!({"operations": [{"type": "push", "items": many}]})
+                    .to_string()
+                    .into_bytes(),
+            },
+        )
+        .await;
+    assert!(
+        t.as_ref().map_or(true, |o| !o.committed),
+        "a transaction into a frozen namespace is refused: {t:?}"
+    );
+    let ok = push(g0, json!([item("other.q", "after-txn", 10)]))
+        .await
+        .expect("after the transaction, the group serves");
+    assert_ne!(ok[0]["status"], "error", "{ok:?}");
+    // A queue a first push would make: never in a namespace that is not
+    // active here (`first_contact_label`), so it is made outside it.
+    let _ = push(
+        g0,
+        json!([item("billing.new", "n-0", 5), item("other.q", "p1", 7)]),
+    )
+    .await;
+    let ok = push(g0, json!([item("other.q", "last", 8)]))
+        .await
+        .expect("the group serves");
+    assert_ne!(ok[0]["status"], "error", "{ok:?}");
+    assert_eq!(
+        before,
+        rows_of(&gs[0], "billing"),
+        "nothing wrote the frozen namespace"
+    );
+    write(g0, MoveOp::Thaw { spec: s }).await.expect("thaw");
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_move_past_its_freeze_deadline_is_called_off_and_changes_nothing() {
+    let dir = scratch("off");
+    let gs = open_groups(&dir, 0).await;
+    let g0: &dyn Rsm = &*gs[0];
+    billing_workload(g0).await;
+    let before = rows_of(&gs[0], "billing");
+    // A last pass slower than the freeze allows: the give-away comes too late.
+    let opts = MoveOptions {
+        freeze_max_ms: 300,
+        stall_after_freeze: Some(Duration::from_millis(500)),
+        ..MoveOptions::default()
+    };
+    let e = mover::run(
+        &groups_of(&gs, 0, 1),
+        spec("m-x", "billing", 0, 1),
+        opts,
+        &|_p| {},
+    )
+    .await
+    .expect_err("the move is called off");
+    assert!(!e.given_away, "{} {}", e.code, e.message);
+    assert_eq!(e.code, "move_deadline", "{}", e.message);
+    assert_eq!(
+        rows_of(&gs[0], "billing"),
+        before,
+        "the source holds what it held"
+    );
+    assert!(
+        rows_of(&gs[1], "billing").is_empty(),
+        "the target dropped what it copied"
+    );
+    // The source serves it.
+    let ok = push(g0, json!([item("billing.orders", "p0", 700)]))
+        .await
+        .expect("push");
+    assert_eq!(ok[0]["status"], "queued", "{ok:?}");
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// One look of the move watcher in group `g`.
+async fn watch(gs: &[Arc<RaftFacade>], g: usize) -> mover::Watched {
+    let handles: Vec<Arc<dyn Rsm>> = gs.iter().map(|f| f.clone() as Arc<dyn Rsm>).collect();
+    let group = move |n: usize| handles.get(n).cloned();
+    mover::watch(g, &*gs[g], &group, 1000)
+        .await
+        .unwrap_or_else(|e| panic!("watch {g}: {} {}", e.code, e.message))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_driver_that_dies_after_the_give_away_leaves_the_target_to_take_it() {
+    let dir = scratch("died-given");
+    let gs = open_groups(&dir, 50).await;
+    let g0: &dyn Rsm = &*gs[0];
+    let old_version = billing_workload(g0).await;
+    let before = rows_of(&gs[0], "billing");
+    let opts = MoveOptions {
+        die_after: Some("givenAway"),
+        ..MoveOptions::default()
+    };
+    let e = mover::run(
+        &groups_of(&gs, 0, 1),
+        spec("m-d", "billing", 0, 1),
+        opts,
+        &|_p| {},
+    )
+    .await
+    .expect_err("the driver died");
+    assert_eq!(e.code, mover::DRIVER_DIED, "{}", e.message);
+    // Nobody serves it yet: the source gave it away, the target has not
+    // taken it.
+    let k = kv(
+        g0,
+        json!([{"op": "put", "ns": "billing", "key": "rate", "value": {"v": 7}, "forever": true}]),
+    )
+    .await;
+    assert!(
+        k.is_err(),
+        "the source takes no write once it gave it away: {k:?}"
+    );
+    // The target's watcher asks the source, and takes it.
+    let w = watch(&gs, 1).await;
+    assert_eq!(w.taken, 1, "{w:?}");
+    assert_eq!(rows_of(&gs[1], "billing"), before, "every row arrived");
+    let r = kv(
+        &*gs[1],
+        json!([{"op": "put", "ns": "billing", "key": "rate", "value": {"v": 8}, "forever": true}]),
+    )
+    .await
+    .expect("the target serves it");
+    assert!(
+        r[0]["version"].as_u64().unwrap_or(0) > old_version,
+        "versions rise across a take the watcher made: {r:?}"
+    );
+    // Nothing more to do in either group.
+    assert_eq!(watch(&gs, 1).await, mover::Watched::default());
+    assert_eq!(watch(&gs, 0).await, mover::Watched::default());
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_driver_that_dies_after_the_freeze_leaves_the_source_to_thaw_and_the_target_to_drop() {
+    let dir = scratch("died-frozen");
+    let gs = open_groups(&dir, 50).await;
+    let g0: &dyn Rsm = &*gs[0];
+    billing_workload(g0).await;
+    let before = rows_of(&gs[0], "billing");
+    let opts = MoveOptions {
+        die_after: Some("frozen"),
+        freeze_max_ms: 500,
+        ..MoveOptions::default()
+    };
+    let e = mover::run(
+        &groups_of(&gs, 0, 1),
+        spec("m-f", "billing", 0, 1),
+        opts,
+        &|_p| {},
+    )
+    .await
+    .expect_err("the driver died");
+    assert_eq!(e.code, mover::DRIVER_DIED, "{}", e.message);
+    // Before the deadline: the source holds it frozen, the target waits.
+    assert_eq!(
+        watch(&gs, 1).await,
+        mover::Watched::default(),
+        "the target waits"
+    );
+    let p = push(g0, json!([item("billing.orders", "p0", 900)])).await;
+    assert!(
+        p.is_err() || p.as_ref().is_ok_and(|v| v[0]["status"] != "queued"),
+        "frozen: {p:?}"
+    );
+    assert_eq!(
+        watch(&gs, 0).await,
+        mover::Watched::default(),
+        "the source keeps it frozen until its deadline"
+    );
+    // Past it: the source gives it back to itself, the target drops its copy.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(watch(&gs, 0).await.thawed, 1);
+    let end = Instant::now() + Duration::from_secs(20);
+    loop {
+        let w = watch(&gs, 1).await;
+        if w.dropped == 0 && rows_of(&gs[1], "billing").is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < end,
+            "the target drops what it copied: {:?}",
+            rows_of(&gs[1], "billing")
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        rows_of(&gs[0], "billing"),
+        before,
+        "the source holds what it held"
+    );
+    let ok = push(g0, json!([item("billing.orders", "p0", 901)]))
+        .await
+        .expect("push");
+    assert_eq!(
+        ok[0]["status"], "queued",
+        "the source serves it again: {ok:?}"
+    );
+    // The copy is gone and nothing is left to watch.
+    assert_eq!(watch(&gs, 1).await, mover::Watched::default());
+    // A new move of it runs from the start.
+    mover::run(
+        &groups_of(&gs, 0, 1),
+        spec("m-f2", "billing", 0, 1),
+        MoveOptions::default(),
+        &|_p| {},
+    )
+    .await
+    .unwrap_or_else(|e| panic!("move again: {} {}", e.code, e.message));
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A writer of namespace `billing` in group `g` until `stop`: KV puts of
+/// `w-<i>`, every third one deleted again, and pushes. What it saw land:
+/// (key, value or `None` when deleted) and the pushes queued.
+async fn writer(
+    g: Arc<RaftFacade>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+) -> (HashMap<String, Option<u64>>, u64) {
+    let mut kvs: HashMap<String, Option<u64>> = HashMap::new();
+    let mut pushed = 0u64;
+    let mut i = 0u64;
+    while !stop.load(Ordering::Relaxed) {
+        i += 1;
+        let key = format!("w-{}", i % 40);
+        let put = kv(
+            &*g,
+            json!([{"op": "put", "ns": "billing", "key": key, "value": {"i": i}, "forever": true}]),
+        )
+        .await;
+        if put.is_ok() {
+            kvs.insert(key.clone(), Some(i));
+            if i % 3 == 0 {
+                let del = kv(&*g, json!([{"op": "delete", "ns": "billing", "key": key}])).await;
+                if del.is_ok() {
+                    kvs.insert(key, None);
+                }
+            }
+        }
+        if let Ok(out) = push(&*g, json!([item("billing.orders", "p9", 10_000 + i)])).await {
+            pushed += out.iter().filter(|a| a["status"] == "queued").count() as u64;
+        }
+        // Moved or frozen: the source refuses; a short wait, as a client's.
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    (kvs, pushed)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rows_written_during_the_copy_arrive_and_the_pause_is_the_last_pass() {
+    let dir = scratch("live");
+    let gs = open_groups(&dir, 50).await;
+    let g0: &dyn Rsm = &*gs[0];
+    billing_workload(g0).await;
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let w = tokio::spawn(writer(gs[0].clone(), stop.clone()));
+    // Let it write for a while first.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let moved = mover::run(
+        &groups_of(&gs, 0, 1),
+        spec("m-live", "billing", 0, 1),
+        MoveOptions::default(),
+        &|_p| {},
+    )
+    .await
+    .unwrap_or_else(|e| panic!("move: {} {}", e.code, e.message));
+    stop.store(true, Ordering::Relaxed);
+    let (kvs, pushed) = w.await.expect("writer");
+    assert!(moved.passes >= 2, "a whole copy, then changes: {moved:?}");
+    assert!(
+        moved.paused < Duration::from_secs(2),
+        "the pause is the last pass: {moved:?}"
+    );
+    assert!(
+        pushed > 0 && !kvs.is_empty(),
+        "the writer wrote: {pushed} {}",
+        kvs.len()
+    );
+    // Every write the source answered is in the target: the value it last
+    // took, or no key when it was deleted last.
+    for (key, want) in &kvs {
+        let got = kv(&*gs[1], json!([{"op": "get", "ns": "billing", "key": key}]))
+            .await
+            .unwrap_or_else(|e| panic!("get {key}: {e:?}"));
+        match want {
+            Some(i) => assert_eq!(got[0]["value"], json!({"i": i}), "{key}: {got:?}"),
+            None => assert!(
+                got[0]["value"].is_null() && got[0]["found"] != true,
+                "{key} was deleted last: {got:?}"
+            ),
+        }
+    }
+    // Every message pushed to p9 before the freeze is there: pop them all.
+    let mut seen = 0u64;
+    loop {
+        let p = pop(&*gs[1], "billing.orders", Some("count"), 1000)
+            .await
+            .expect("pop");
+        if p.is_null() {
+            break;
+        }
+        if p["partition"] == "p9" || p["partitionName"] == "p9" {
+            seen += p["messages"].as_array().map_or(0, |m| m.len() as u64);
+        } else {
+            seen += p["messages"].as_array().map_or(0, |m| {
+                m.iter()
+                    .filter(|x| {
+                        x["transactionId"]
+                            .as_str()
+                            .is_some_and(|t| t.contains("-p9-"))
+                    })
+                    .count() as u64
+            });
+        }
+        ack_all(&*gs[1], &p, "count", "completed").await;
+    }
+    assert_eq!(seen, pushed, "every message the source queued moved");
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn changes_the_source_lost_start_the_row_copy_again() {
+    let dir = scratch("lost");
+    let gs = open_groups(&dir, 50).await;
+    let g0: &dyn Rsm = &*gs[0];
+    billing_workload(g0).await;
+    let before = rows_of(&gs[0], "billing");
+    let opts = MoveOptions {
+        lose_changes_once: true,
+        ..MoveOptions::default()
+    };
+    let moved = mover::run(
+        &groups_of(&gs, 0, 1),
+        spec("m-lost", "billing", 0, 1),
+        opts,
+        &|_p| {},
+    )
+    .await
+    .unwrap_or_else(|e| panic!("move: {} {}", e.code, e.message));
+    assert_eq!(moved.restarts, 1, "{moved:?}");
+    assert_eq!(rows_of(&gs[1], "billing"), before, "every row arrived");
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_driver_dead_at_any_step_leaves_one_owner_once_settled() {
+    let points = [
+        ("registered", false),
+        ("copyingMessages", false),
+        ("copyingRows", false),
+        ("following", false),
+        ("frozen", false),
+        ("givenAway", true),
+        ("taken", true),
+    ];
+    for (point, moved) in points {
+        let dir = scratch("settle");
+        let gs = open_groups(&dir, 50).await;
+        let g0: &dyn Rsm = &*gs[0];
+        billing_workload(g0).await;
+        let before = rows_of(&gs[0], "billing");
+        let s = spec(&format!("m-{point}"), "billing", 0, 1);
+        let opts = MoveOptions {
+            die_after: Some(point),
+            ..MoveOptions::default()
+        };
+        let e = mover::run(&groups_of(&gs, 0, 1), s.clone(), opts, &|_p| {})
+            .await
+            .expect_err("the driver died");
+        assert_eq!(e.code, mover::DRIVER_DIED, "{point}: {}", e.message);
+        let end = Instant::now() + Duration::from_secs(20);
+        let settled = loop {
+            let out = mover::settle(&groups_of(&gs, 0, 1), &s, 1000)
+                .await
+                .unwrap_or_else(|e| panic!("{point}: settle: {} {}", e.code, e.message));
+            if out != mover::Settled::Pending {
+                break out;
+            }
+            assert!(Instant::now() < end, "{point}: the copy is dropped");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let pushed = |g: usize, n: u64| {
+            let g = gs[g].clone();
+            async move {
+                push(&*g, json!([item("billing.orders", "p0", n)]))
+                    .await
+                    .map(|v| v[0]["status"] == "queued")
+                    .unwrap_or(false)
+            }
+        };
+        if moved {
+            assert_eq!(settled, mover::Settled::Moved, "{point}");
+            assert_eq!(
+                rows_of(&gs[1], "billing"),
+                before,
+                "{point}: the target holds every row"
+            );
+            assert!(pushed(1, 800).await, "{point}: the target serves it");
+            assert!(!pushed(0, 801).await, "{point}: the source does not");
+        } else {
+            assert_eq!(settled, mover::Settled::CalledOff, "{point}");
+            assert_eq!(
+                rows_of(&gs[0], "billing"),
+                before,
+                "{point}: the source holds what it held"
+            );
+            assert!(
+                rows_of(&gs[1], "billing").is_empty(),
+                "{point}: the copy is gone"
+            );
+            assert!(
+                pushed(0, 802).await,
+                "{point}: the source serves it at once"
+            );
+        }
+        // Settling again changes nothing.
+        let again = mover::settle(&groups_of(&gs, 0, 1), &s, 1000)
+            .await
+            .expect("settle");
+        assert_eq!(again, settled, "{point}: settled once and for all");
+        close(gs).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Copy directory `from` to `to`, leaving out `skip` at its top.
+fn copy_dir(from: &Path, to: &Path, skip: &[&str]) {
+    std::fs::create_dir_all(to).expect("mkdir");
+    for e in std::fs::read_dir(from).expect("read dir") {
+        let e = e.expect("entry");
+        let name = e.file_name();
+        if skip.iter().any(|s| name == *s) {
+            continue;
+        }
+        let (src, dst) = (e.path(), to.join(&name));
+        if e.file_type().expect("type").is_dir() {
+            copy_dir(&src, &dst, &[]);
+        } else {
+            std::fs::copy(&src, &dst).expect("copy");
+        }
+    }
+}
+
+/// Put directory `snap` back as `dir`, leaving `keep` at its top alone.
+fn restore_dir(snap: &Path, dir: &Path, keep: &[&str]) {
+    for e in std::fs::read_dir(dir).expect("read dir") {
+        let e = e.expect("entry");
+        if keep.iter().any(|k| e.file_name() == *k) {
+            continue;
+        }
+        if e.file_type().expect("type").is_dir() {
+            std::fs::remove_dir_all(e.path()).expect("rm");
+        } else {
+            std::fs::remove_file(e.path()).expect("rm");
+        }
+    }
+    copy_dir(snap, dir, &[]);
+}
+
+fn given_away(id: &str, from: usize, to: usize) -> crate::rsm::catalog::MoveRow {
+    let step = |s: &str| crate::rsm::catalog::StepAt {
+        step: s.into(),
+        at_us: 1,
+    };
+    crate::rsm::catalog::MoveRow {
+        id: id.into(),
+        tenant: TENANT.into(),
+        namespace: "billing".into(),
+        from,
+        to,
+        step: "keeping".into(),
+        started_us: 1,
+        updated_us: 2,
+        steps: vec![
+            step("registered"),
+            step("frozen"),
+            step("givenAway"),
+            step("keeping"),
+        ],
+        error: None,
+        bytes_copied: 0,
+        rows_copied: 0,
+        rows_total: 0,
+        passes: 1,
+        estimated_pause_ms: None,
+        paused_ms: None,
+        keep_until_us: None,
+        undoes: None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_group_restored_from_before_a_move_serves_nothing_until_checked() {
+    for restored in [0usize, 1] {
+        let dir = scratch("restore");
+        let snap = scratch("restore-snap");
+        let gs = open_groups(&dir, 50).await;
+        billing_workload(&*gs[0]).await;
+        let (s, _) = api(
+            &*gs[0],
+            "POST",
+            "/api/v1/configure",
+            json!({"queue": "other.q"}),
+        )
+        .await;
+        assert!(s < 300);
+        close(gs).await;
+        // The copy a restore will bring back: the group as it was before the move.
+        let gdir = |g: usize| {
+            if g == 0 {
+                dir.clone()
+            } else {
+                dir.join("groups").join(format!("g{g}"))
+            }
+        };
+        let skip: &[&str] = if restored == 0 { &["groups"] } else { &[] };
+        copy_dir(&gdir(restored), &snap, skip);
+        let gs = open_groups(&dir, 50).await;
+        mover::run(
+            &groups_of(&gs, 0, 1),
+            spec("m-r", "billing", 0, 1),
+            MoveOptions::default(),
+            &|_p| {},
+        )
+        .await
+        .unwrap_or_else(|e| panic!("move: {} {}", e.code, e.message));
+        close(gs).await;
+        restore_dir(&snap, &gdir(restored), skip);
+        let gs = open_groups(&dir, 50).await;
+        gs[restored].hold_for_restore();
+        let g: &dyn Rsm = &*gs[restored];
+        // Held: nothing is served, not even another namespace or a read.
+        let p = push(g, json!([item("other.q", "p0", 1)])).await;
+        assert!(
+            p.is_err() || p.as_ref().is_ok_and(|v| v[0]["status"] != "queued"),
+            "{restored}: held: {p:?}"
+        );
+        assert!(
+            kv(g, json!([{"op": "get", "ns": "billing", "key": "rate"}]))
+                .await
+                .is_err(),
+            "{restored}: no read while held"
+        );
+        let checked = mover::check_after_restore(g, g, restored, &[given_away("m-r", 0, 1)])
+            .await
+            .unwrap_or_else(|e| panic!("check: {} {}", e.code, e.message));
+        let billing_here = push(g, json!([item("billing.orders", "p0", 900)]))
+            .await
+            .map(|v| v[0]["status"] == "queued")
+            .unwrap_or(false);
+        if restored == 0 {
+            assert_eq!(checked.away, vec!["billing".to_string()], "{checked:?}");
+            assert!(
+                !billing_here,
+                "the restored source gives billing to its owner"
+            );
+            let ok = push(g, json!([item("other.q", "p0", 2)]))
+                .await
+                .expect("push");
+            assert_eq!(ok[0]["status"], "queued", "the rest is served again");
+            let at_owner = push(&*gs[1], json!([item("billing.orders", "p0", 901)]))
+                .await
+                .expect("push");
+            assert_eq!(at_owner[0]["status"], "queued", "billing lives in group 1");
+        } else {
+            assert_eq!(checked.held, vec!["billing".to_string()], "{checked:?}");
+            assert!(
+                !billing_here,
+                "the restored target holds an old copy of billing: it stays frozen"
+            );
+            // A person's release (`/moves/<id>/release`): served from what the
+            // restore brought back.
+            let release = MoveSpec {
+                from: 1,
+                to: 1,
+                ..spec("m-r", "billing", 1, 1)
+            };
+            write(g, MoveOp::Thaw { spec: release })
+                .await
+                .expect("release");
+            // What it holds is from before the move: no queue of billing yet.
+            let (s, b) = api(
+                g,
+                "POST",
+                "/api/v1/configure",
+                json!({"queue": "billing.orders", "namespace": "billing"}),
+            )
+            .await;
+            assert!(s < 300, "released, it takes billing's writes: {s} {b}");
+            let ok = push(g, json!([item("billing.orders", "p0", 902)]))
+                .await
+                .expect("push");
+            assert_eq!(ok[0]["status"], "queued", "released: {ok:?}");
+        }
+        close(gs).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&snap);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn aliased_kv_namespaces_and_locks_move_with_their_namespace() {
+    use crate::rsm::planner::catalog::CatalogOp;
+    let dir = scratch("alias");
+    let gs = open_groups(&dir, 50).await;
+    let g0: &dyn Rsm = &*gs[0];
+    billing_workload(g0).await;
+    // An app that never named a namespace: its KV namespace and its lock.
+    kv(
+        g0,
+        json!([{"op": "put", "ns": "rates", "key": "eur", "value": {"r": 1.1}, "forever": true},
+               {"op": "put", "ns": "queen-locks", "key": "invoice-run#0", "value": {"owner": "w1"}, "forever": true},
+               {"op": "put", "ns": "queen-locks", "key": "other-run#0", "value": {"owner": "w2"}, "forever": true},
+               {"op": "put", "ns": "audit-kv", "key": "a", "value": 1, "forever": true}]),
+    )
+    .await
+    .expect("kv");
+    for (kind, name) in [("kv", "rates"), ("lock", "invoice-run")] {
+        g0.catalog_change(
+            ctx(),
+            CatalogOp::Alias {
+                kind: kind.into(),
+                name: name.into(),
+                namespace: "billing".into(),
+            },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("alias {kind}/{name}: {e}"));
+    }
+    let before = rows_of(&gs[0], "billing");
+    mover::run(
+        &groups_of(&gs, 0, 1),
+        spec("m-a", "billing", 0, 1),
+        MoveOptions::default(),
+        &|_p| {},
+    )
+    .await
+    .unwrap_or_else(|e| panic!("move: {} {}", e.code, e.message));
+    assert_eq!(
+        rows_of(&gs[1], "billing"),
+        before,
+        "every row arrived, aliased ones too"
+    );
+    let get = |g: usize, ns: &'static str, key: &'static str| {
+        let g = gs[g].clone();
+        async move { kv(&*g, json!([{"op": "get", "ns": ns, "key": key}])).await }
+    };
+    let here = get(1, "rates", "eur").await.expect("get at the owner");
+    assert_eq!(here[0]["value"], json!({"r": 1.1}), "{here:?}");
+    assert!(
+        get(0, "rates", "eur").await.is_err(),
+        "the old group refuses the aliased KV"
+    );
+    let lock = get(1, "queen-locks", "invoice-run#0")
+        .await
+        .expect("lock at the owner");
+    assert_eq!(lock[0]["value"], json!({"owner": "w1"}), "{lock:?}");
+    assert!(
+        get(0, "queen-locks", "invoice-run#0").await.is_err(),
+        "the old group refuses the aliased lock"
+    );
+    // What no alias names stays: another lock, another KV namespace.
+    let other = get(0, "queen-locks", "other-run#0")
+        .await
+        .expect("other lock");
+    assert_eq!(other[0]["value"], json!({"owner": "w2"}), "{other:?}");
+    let audit = get(0, "audit-kv", "a").await.expect("audit");
+    assert_eq!(audit[0]["value"], json!(1), "{audit:?}");
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

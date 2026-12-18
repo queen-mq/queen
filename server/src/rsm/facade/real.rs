@@ -88,10 +88,17 @@ use super::{
     TimerPeekReq, TimerReadOut, TimersAllReq, TimersCountReq, TimersListReq, TimersOut, TimersReq,
 };
 
+/// The catalog group's calls (PLAN_GROUPS_AND_MOVES.md, part 1).
+mod cluster;
+pub use cluster::single_node_cross_steps;
+#[cfg(test)]
+pub use cluster::{NODE_CHANGED_SUB_CLUSTER, SUB_CLUSTER_RETIRED};
 /// The KV receiver (WP-2.2): 024's pass 1 here, the writes through the planner,
 /// the reads off this node's applied state. A child module so it shares the
 /// facade's private plumbing (`submit`, the store handle).
 mod kv;
+/// A namespace move's calls to this group (`crate::rsm::moving`).
+mod moving;
 mod phase2;
 #[cfg(test)]
 mod pop_pieces_tests;
@@ -399,6 +406,8 @@ pub struct RaftFacade {
     link_source: Option<crate::rsm::link::driver::LinkConfig>,
     /// The queue deletes running on this node (`phase2/delete.rs`).
     deletes: Arc<phase2::delete::DeleteJobs>,
+    /// When this is the catalog group: the node reports it holds (part 1).
+    reports: Arc<crate::rsm::catalog::Reports>,
 }
 
 /// How many source entries a standby's follower may have handed to the
@@ -1144,6 +1153,24 @@ impl RaftFacade {
         // the planner's on every write.
         engine.set_place(place.clone());
         batcher_cfg.plan.place = place.clone();
+        // The guard's list (PLAN_GROUPS_AND_MOVES.md): one per group, shared
+        // by the engine, the planner and apply; what the store's flags list
+        // at its durable point, and every flag the replay applies after it.
+        {
+            use crate::rsm::store::Store;
+            let listed = store
+                .read(|r| crate::rsm::moving::listed_in(r))
+                .map_err(|e| format!("read the moving flags: {e}"))?;
+            engine.owners().set_applied(listed);
+        }
+        // Rule 4: a data group of a sub-cluster started from a restore or a
+        // forced recovery serves no namespace until its node has checked the
+        // catalog's moves that name it (`groups/cluster.rs`).
+        if place.group != crate::rsm::catalog::GROUP && restore_hold_from_env() {
+            tracing::warn!(target: "rsm", group = place.group, "raft: restored or recovered: every namespace is held until the catalog's moves are checked");
+            engine.owners().hold();
+        }
+        batcher_cfg.plan.owners = engine.owners().clone();
         let gates = Arc::new(WaitGates::default());
         // The dedup front: the batcher's planner probes and feeds it, and
         // apply feeds it on every node (warm followers, 2026-12-18), so a node
@@ -1505,6 +1532,7 @@ impl RaftFacade {
             link_follower,
             link_source: link.source,
             deletes: Default::default(),
+            reports: Default::default(),
         })
     }
 
@@ -1540,6 +1568,7 @@ impl RaftFacade {
             link_follower,
             link_source: _,
             deletes,
+            reports: _,
         } = self;
         // The source's follower first: it feeds the batcher's link channel.
         if let Some(f) = link_follower {
@@ -8411,6 +8440,53 @@ impl Rsm for RaftFacade {
         }
     }
 
+    async fn cluster(
+        &self,
+        ctx: ReqCtx,
+        req: crate::rsm::catalog::ClusterReq,
+    ) -> Result<crate::rsm::catalog::ClusterOut, RsmError> {
+        self.cluster_impl(ctx, req).await
+    }
+
+    fn cluster_reports(&self) -> Option<Arc<crate::rsm::catalog::Reports>> {
+        (self.place.group == crate::rsm::catalog::GROUP).then(|| self.reports.clone())
+    }
+
+    fn namespace_loads(&self) -> Vec<crate::rsm::catalog::NsLoad> {
+        self.namespace_loads_impl()
+    }
+
+    fn restore_held(&self) -> bool {
+        self.engine.owners().held()
+    }
+
+    fn release_restore_hold(&self) {
+        self.engine.owners().release_hold();
+    }
+
+    fn owner_counts(&self) -> [(&'static str, u64); 3] {
+        use crate::rsm::moving::OwnerState;
+        self.engine.owners().counts().map(|(s, n)| {
+            (
+                match s {
+                    OwnerState::Arriving => "arriving",
+                    OwnerState::Frozen => "frozen",
+                    OwnerState::Moved => "moved",
+                    OwnerState::Active => "active",
+                },
+                n,
+            )
+        })
+    }
+
+    async fn moving(
+        &self,
+        ctx: ReqCtx,
+        req: crate::rsm::moving::MoveReq,
+    ) -> Result<crate::rsm::moving::MoveOut, RsmError> {
+        self.moving_impl(ctx, req).await
+    }
+
     async fn timers_apply(&self, ctx: ReqCtx, req: TimersReq) -> Result<TimersOut, RsmError> {
         self.timers_apply_impl(ctx, req).await
     }
@@ -8659,6 +8735,11 @@ pub fn real_builder(ctx: &RsmBuildCtx) -> Arc<dyn Rsm> {
     // independently in `BatcherConfig::from_env`; both read the same
     // `QUEEN_RAFT_DEDUP_INDEX`, so a real node's write and read paths agree.
     crate::rsm::dedup::set_record_index_mode(crate::rsm::dedup::IndexMode::from_env());
+    // A node of a cluster made of sub-clusters (PLAN_GROUPS_AND_MOVES.md,
+    // part 2): one data group, numbered by its sub-cluster.
+    if let Some(n) = sub_cluster_from_env() {
+        return sub_cluster_builder(ctx, n);
+    }
     let groups = super::groups::groups_from_env();
     let nsgroups = super::groups::namespace_groups_from_env(groups);
     if groups + nsgroups <= 1 {
@@ -8763,7 +8844,217 @@ pub fn real_builder(ctx: &RsmBuildCtx) -> Arc<dyn Rsm> {
     // Steps across namespaces whose router went away (`planner/cross.rs`).
     if tokio::runtime::Handle::try_current().is_ok() {
         router.spawn_cross_resolver();
+        // Moves whose driver went away end in their groups (`mover::watch`).
+        router.spawn_move_watcher();
     }
+    router
+}
+
+/// Whether this node's data group starts held (rule 4): a node of
+/// sub-clusters (`QUEEN_SUB_CLUSTER`) started from a restore
+/// (`QUEEN_RESTORED=1`) or a forced recovery (`QUEEN_RAFT_FORCE_RECOVER`).
+fn restore_hold_from_env() -> bool {
+    std::env::var("QUEEN_SUB_CLUSTER").is_ok()
+        && (std::env::var("QUEEN_RESTORED").is_ok_and(|v| v.trim() == "1")
+            || std::env::var("QUEEN_RAFT_FORCE_RECOVER").is_ok())
+}
+
+/// `QUEEN_SUB_CLUSTER`: this node's sub-cluster, for life (part 2). Unset:
+/// the node is not one of sub-clusters.
+pub fn sub_cluster_from_env() -> Option<usize> {
+    let v = std::env::var("QUEEN_SUB_CLUSTER").ok()?;
+    match v.trim().parse::<usize>() {
+        Ok(n) if n < crate::rsm::catalog::GROUP => Some(n),
+        _ => crate::obs::fatal(format!(
+            "QUEEN_SUB_CLUSTER={v}: a sub-cluster is a number below {}",
+            crate::rsm::catalog::GROUP
+        )),
+    }
+}
+
+/// Whether `entry` of `QUEEN_CATALOG_PEERS` is this node: its id and the
+/// raft address of its own entry of `QUEEN_RAFT_PEERS`. Every sub-cluster
+/// numbers its nodes from 1, so an id alone names a node in each one: node 1
+/// of sub-cluster 1 is not the catalog's node 1.
+pub(crate) fn catalog_entry_is_me(
+    entry: &(u64, String, String),
+    me_id: u64,
+    me_raft: &str,
+) -> bool {
+    entry.0 == me_id && entry.1.trim().eq_ignore_ascii_case(me_raft.trim())
+}
+
+/// The name a node of sub-cluster `n` goes by when `QUEEN_NODE_NAME` is
+/// unset: `node-<id>` in sub-cluster 0, `sc<n>-node-<id>` in the others (each
+/// numbers its nodes from 1).
+pub(crate) fn default_node_name(n: usize, id: u64) -> String {
+    if n == 0 {
+        format!("node-{id}")
+    } else {
+        format!("sc{n}-node-{id}")
+    }
+}
+
+/// A node of sub-cluster `n`: its one data group with the peers of
+/// `QUEEN_RAFT_PEERS` (its sub-cluster's nodes), the catalog group when
+/// `QUEEN_CATALOG_PEERS` names it, every group on the node's one Raft port,
+/// and a router whose table comes from its copy of the catalog. The other
+/// sub-clusters are learned from the catalog: none is configured here.
+fn sub_cluster_builder(ctx: &RsmBuildCtx, n: usize) -> Arc<dyn Rsm> {
+    use crate::rsm::catalog as cat;
+    if !crate::rsm::replicator::raft::client_offload_from_env() {
+        crate::obs::fatal("QUEEN_SUB_CLUSTER needs QUEEN_RAFT_CLIENT_OFFLOAD on".to_string());
+    }
+    let mut cluster = match crate::rsm::replicator::raft::ClusterConfig::from_env() {
+        Ok(Some(c)) => c,
+        Ok(None) => crate::obs::fatal(
+            "QUEEN_SUB_CLUSTER needs QUEEN_RAFT_PEERS: the nodes of this sub-cluster, one or more"
+                .to_string(),
+        ),
+        Err(e) => crate::obs::fatal(e),
+    };
+    cluster.group_ports = false;
+    let overrides = match super::groups::overrides_from_env(1) {
+        Ok(o) => o,
+        Err(e) => crate::obs::fatal(e),
+    };
+    let pins = Arc::new(overrides.clone());
+    let me_id = cluster.node_id;
+    let peers: Vec<u64> = cluster.members.keys().copied().collect();
+    let data_cluster = match cluster.for_group_members(n, &peers) {
+        Ok(c) => c,
+        Err(e) => crate::obs::fatal(e),
+    };
+    let rt = tokio::runtime::Handle::try_current().ok();
+    // The link's placement: group `n` after the one tenant group; for
+    // sub-cluster 0 it is a single-group cluster's, so a cluster switched to
+    // sub-clusters keeps its group 0 (and its data directory) as it was.
+    let data = match RaftFacade::open_group_on(
+        ctx,
+        super::groups::placement_with(n, 1, n, &overrides),
+        super::groups::group_place(n, 1, &pins),
+        data_cluster,
+    ) {
+        Ok(f) => Arc::new(f),
+        Err(e) => crate::obs::fatal(format!("sub-cluster {n}'s raft group failed to open: {e}")),
+    };
+    if let Some(rt) = &rt {
+        data.serve_group_calls(rt.clone());
+    }
+    // The catalog.
+    let members = match cat::members_from_env() {
+        Ok(m) if !m.is_empty() => m,
+        Ok(_) => crate::obs::fatal(
+            "QUEEN_SUB_CLUSTER needs QUEEN_CATALOG_PEERS: the catalog's members, id=raft/http"
+                .to_string(),
+        ),
+        Err(e) => crate::obs::fatal(e),
+    };
+    let member_ids: Vec<u64> = members.iter().map(|(id, _, _)| *id).collect();
+    // This node's address as the others reach it: its own entry of
+    // QUEEN_RAFT_PEERS (QUEEN_RAFT_LISTEN is where it binds, 0.0.0.0 by
+    // default).
+    let me_node = cluster.members.get(&me_id).cloned().unwrap_or_default();
+    let is_me = |e: &(u64, String, String)| catalog_entry_is_me(e, me_id, &me_node.raft);
+    let catalog: Option<Arc<RaftFacade>> = members.iter().any(is_me).then(|| {
+        let peers = members
+            .iter()
+            .map(|(id, raft, http)| format!("{id}={raft}/{http}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut cc = match crate::rsm::replicator::raft::ClusterConfig::parse(
+            me_id,
+            &peers,
+            Some(&cluster.listen),
+            cluster.token.clone(),
+        ) {
+            Ok(c) => c,
+            Err(e) => crate::obs::fatal(format!("QUEEN_CATALOG_PEERS: {e}")),
+        };
+        cc.group_ports = false;
+        let cc = match cc.for_group_members(cat::GROUP, &member_ids) {
+            Ok(c) => c,
+            Err(e) => crate::obs::fatal(e),
+        };
+        match RaftFacade::open_group_on(
+            ctx,
+            super::groups::placement_with(cat::GROUP, 1, cat::GROUP, &overrides),
+            cat::place(),
+            cc,
+        ) {
+            Ok(f) => {
+                let f = Arc::new(f);
+                if let Some(rt) = &rt {
+                    f.serve_group_calls(rt.clone());
+                }
+                f
+            }
+            Err(e) => crate::obs::fatal(format!("the catalog's raft group failed to open: {e}")),
+        }
+    });
+    let member_handles: Vec<Arc<dyn super::Rsm>> = members
+        .iter()
+        .map(|e| -> Arc<dyn super::Rsm> {
+            let raft = &e.1;
+            match &catalog {
+                Some(c) if is_me(e) => c.clone(),
+                _ => Arc::new(super::groups::remote::RemoteGroup::new(
+                    cat::GROUP,
+                    crate::rsm::replicator::raft::cluster::group_raft_addr(raft, cat::GROUP)
+                        .into_iter()
+                        .collect(),
+                    cluster.token.clone(),
+                )),
+            }
+        })
+        .collect();
+    // The router: this node's group at its number, the others learned.
+    let mut groups: Vec<Arc<dyn Rsm>> = Vec::with_capacity(n + 1);
+    let mut local = Vec::with_capacity(n + 1);
+    for g in 0..=n {
+        if g == n {
+            groups.push(data.clone());
+            local.push(true);
+        } else {
+            groups.push(Arc::new(super::groups::remote::RemoteGroup::new(
+                g,
+                Vec::new(),
+                cluster.token.clone(),
+            )));
+            local.push(false);
+        }
+    }
+    let me = cat::NodeRow {
+        id: me_id,
+        name: std::env::var("QUEEN_NODE_NAME")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| default_node_name(n, me_id)),
+        sub_cluster: n,
+        raft: me_node.raft.clone(),
+        http: me_node.http.clone(),
+        zone: std::env::var("QUEEN_ZONE").ok().filter(|z| !z.is_empty()),
+        catalog_member: catalog.is_some(),
+    };
+    let dir = std::path::PathBuf::from(&ctx.data_dir);
+    let view = super::groups::cluster::ClusterView::new(
+        me,
+        member_handles,
+        Some(dir.join("catalog-copy.json")),
+        dir,
+        cluster.token.clone(),
+    );
+    tracing::info!(target: "rsm", sub_cluster = n, catalog_member = catalog.is_some(), "raft: a node of sub-cluster {n}");
+    let router = Arc::new(
+        super::groups::GroupRouter::with_remote(groups, local, 1, overrides).with_cluster(view),
+    );
+    if tokio::runtime::Handle::try_current().is_ok() {
+        router.spawn_cross_resolver();
+        router.spawn_move_watcher();
+        router.spawn_reporter();
+    }
+    // The catalog facade lives as long as the process: its handle is held
+    // by the view (this node's member handle) and by the call server.
     router
 }
 

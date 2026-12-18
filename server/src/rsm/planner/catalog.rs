@@ -73,6 +73,14 @@ pub enum CatalogOp {
     /// namespace (unless `group` is the default group itself). On `group`,
     /// when it is another: its acceptance.
     Place { namespace: String, group: u32 },
+    /// Alias row `kind`/`name` (part 5): KV namespace (`kv`) or the locks of
+    /// a name (`lock`) belong to `namespace`. Written once, on the tenant's
+    /// default group and on the namespace's own group.
+    Alias {
+        kind: String,
+        name: String,
+        namespace: String,
+    },
     /// Queue `queue` is in namespace `namespace`, placed in another group:
     /// the catalog row on the tenant's default group, refused while the
     /// queue exists there.
@@ -108,6 +116,9 @@ pub enum CatalogOp {
     /// Step `step` finished in every group: its decision, in its decision
     /// group, is no longer needed and goes.
     CrossForget { step: String },
+    /// A command of a namespace move (catalogue version 10,
+    /// `planner/moving.rs`).
+    Move(crate::rsm::moving::MoveOp),
 }
 
 /// What [`Planner::check_queue_upsert`] lets through: the label to give the
@@ -190,6 +201,21 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         Ok((value, settled))
     }
 
+    /// [`Planner::catalog_row`], for the move commands (`planner/moving.rs`).
+    pub(crate) fn catalog_row_pub(
+        &self,
+        ov: &Overlay,
+        tenant: &str,
+        key: &str,
+    ) -> Result<(Option<Value>, bool), Refusal> {
+        self.catalog_row(ov, tenant, key)
+    }
+
+    /// [`Planner::refuse_wrong_group`], for the guard (`planner/moving.rs`).
+    pub(crate) fn refuse_wrong_group_pub(&self, w: WrongGroup, settled: bool) -> Refusal {
+        self.refuse_wrong_group(w, settled)
+    }
+
     fn refuse_wrong_group(&self, w: WrongGroup, settled: bool) -> Refusal {
         if !settled {
             return catalog_changing();
@@ -226,6 +252,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                     namespace: (!ns.is_empty()).then(|| ns.to_string()),
                     queue: queue.map(str::to_string),
                     placed: row_group.is_some(),
+                    version: None,
                 },
                 settled,
             )),
@@ -320,7 +347,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         tenant: &str,
         ops: &[KvOp],
     ) -> Result<(), Refusal> {
-        let mut judged: Vec<&str> = Vec::new();
+        let mut judged: Vec<String> = Vec::new();
         for op in ops {
             let kv_ns = op.ns();
             if op.is_write() && (kv_ns == CATALOG_KV_NS || kv_ns == namespaces::CROSS_KV_NS) {
@@ -332,14 +359,66 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                     ),
                 ));
             }
-            let ns = namespaces::namespace_of_kv_ns(kv_ns);
+            let ns = self.kv_namespace(ov, tenant, kv_ns, op.first_key())?;
             if judged.contains(&ns) {
                 continue;
             }
-            self.namespace_here(ov, tenant, ns, None)?;
+            self.namespace_here(ov, tenant, &ns, None)?;
             judged.push(ns);
         }
         Ok(())
+    }
+
+    /// The namespace a KV op of `kv_ns` (first key `key`) of `tenant`
+    /// belongs to: the one an alias row names for the KV namespace, or for
+    /// the lock a key of the default namespace's locks is a permit of
+    /// (part 5); else the KV namespace's own.
+    pub(crate) fn kv_namespace(
+        &self,
+        ov: &Overlay,
+        tenant: &str,
+        kv_ns: &str,
+        key: Option<&str>,
+    ) -> Result<String, Refusal> {
+        if let Some(ns) = self.alias_row(ov, tenant, namespaces::ALIAS_KV, kv_ns)? {
+            return Ok(ns);
+        }
+        if kv_ns == namespaces::LOCKS_KV_NS {
+            if let Some(name) = key.and_then(namespaces::lock_name_of_key) {
+                if let Some(ns) = self.alias_row(ov, tenant, namespaces::ALIAS_LOCK, name)? {
+                    return Ok(ns);
+                }
+            }
+        }
+        Ok(namespaces::namespace_of_kv_ns(kv_ns).to_string())
+    }
+
+    /// The namespace alias row `kind`/`name` names, with what this cycle
+    /// wrote.
+    fn alias_row(
+        &self,
+        ov: &Overlay,
+        tenant: &str,
+        kind: &str,
+        name: &str,
+    ) -> Result<Option<String>, Refusal> {
+        let (row, _) = self.catalog_row(ov, tenant, &namespaces::alias_key(kind, name))?;
+        Ok(row.and_then(|v| {
+            v.get("namespace")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        }))
+    }
+
+    /// [`Planner::kv_namespace`] for the guard.
+    pub(crate) fn kv_namespace_pub(
+        &self,
+        ov: &Overlay,
+        tenant: &str,
+        kv_ns: &str,
+        key: Option<&str>,
+    ) -> Result<String, Refusal> {
+        self.kv_namespace(ov, tenant, kv_ns, key)
     }
 
     /// The fence of a configure's `QueueUpsert` of `tenant`/`queue` to `cfg`
@@ -428,6 +507,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                 )
             }
             CatalogOp::CrossForget { step } => return self.plan_cross_forget(ov, &c.tenant, step),
+            CatalogOp::Move(op) => return self.plan_move(ov, &c.tenant, op),
             CatalogOp::CrossDecide { step, commit } => {
                 return self.plan_cross_decide(ov, &c.tenant, step, *commit)
             }
@@ -512,11 +592,58 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                     .to_json(),
                 )
             }
+            CatalogOp::Alias {
+                kind,
+                name,
+                namespace,
+            } => {
+                let reserved = name == CATALOG_KV_NS
+                    || name == namespaces::CROSS_KV_NS
+                    || name.starts_with(namespaces::LOCKS_KV_NS);
+                let ok = match kind.as_str() {
+                    namespaces::ALIAS_KV => !reserved && name != namespace,
+                    namespaces::ALIAS_LOCK => {
+                        !name.is_empty() && !name.contains(crate::locks::SLOT_SEP)
+                    }
+                    _ => false,
+                };
+                if !ok || namespace.is_empty() || !namespaces::valid_name(namespace) {
+                    return Err(Refusal::client(
+                        "bad_request",
+                        format!("alias {kind}/{name} -> {namespace:?}: not a valid alias"),
+                    ));
+                }
+                if !home {
+                    // Only the namespace's own group keeps its aliases, beside
+                    // the catalog.
+                    let placed = self
+                        .catalog_row(ov, &c.tenant, &namespaces::namespace_key(namespace))?
+                        .0
+                        .as_ref()
+                        .and_then(PlacementRow::from_json)
+                        .map(|p| p.group);
+                    if placed != Some(place.group) {
+                        return Err(Refusal::client(
+                            "bad_request",
+                            format!(
+                                "namespace {namespace:?} does not live in group {}: its aliases \
+                                 are kept by its own group and the catalog",
+                                place.group
+                            ),
+                        ));
+                    }
+                }
+                (
+                    namespaces::alias_key(kind, name),
+                    serde_json::json!({ "namespace": namespace }),
+                )
+            }
             CatalogOp::CrossPrepare { .. }
             | CatalogOp::CrossDecide { .. }
             | CatalogOp::CrossFinish { .. }
             | CatalogOp::UnassignQueue { .. }
-            | CatalogOp::CrossForget { .. } => unreachable!("planned above"),
+            | CatalogOp::CrossForget { .. }
+            | CatalogOp::Move(_) => unreachable!("planned above"),
         };
         let (row, _) = self.catalog_row(ov, &c.tenant, &key)?;
         match row {
@@ -740,14 +867,20 @@ pub(crate) fn namespace_here_committed<R: Reads + ?Sized>(
     ns: &str,
     queue: Option<&str>,
 ) -> crate::rsm::store::Result<Result<(), Refusal>> {
-    let row_group = if ns.is_empty() {
+    let row = if ns.is_empty() {
         None
     } else {
         committed_row(r, tenant, &namespaces::namespace_key(ns))?
-            .as_ref()
-            .and_then(PlacementRow::from_json)
-            .map(|p| p.group)
     };
+    let row_group = row
+        .as_ref()
+        .and_then(PlacementRow::from_json)
+        .map(|p| p.group);
+    // The placement's version (an owner row's; a row without one is 1).
+    let version = row
+        .as_ref()
+        .and_then(crate::rsm::moving::OwnerRow::from_json)
+        .map(|o| o.version);
     Ok(match place.judge(tenant, row_group) {
         Placed::Here => Ok(()),
         Placed::Elsewhere(to) => Err(Refusal::client(
@@ -757,6 +890,7 @@ pub(crate) fn namespace_here_committed<R: Reads + ?Sized>(
                 namespace: (!ns.is_empty()).then(|| ns.to_string()),
                 queue: queue.map(str::to_string),
                 placed: row_group.is_some(),
+                version,
             }
             .message(),
         )),

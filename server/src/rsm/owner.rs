@@ -1,0 +1,705 @@
+//! Who owns what (`PLAN_GROUPS_AND_MOVES.md`, rule 3).
+//!
+//! A namespace changes sub-cluster by a move: its rows are copied into
+//! another sub-cluster, and one record in its owner's log gives it away. Three
+//! things must agree on what "its rows" are — the guard that keeps a frozen or
+//! moved namespace still, the copy, and the cleanup — so one place says it:
+//! this module. It answers two questions, each with an exhaustive `match` and
+//! no catch-all arm, so a new kind of effect or a new keyspace does not build
+//! until someone decides who owns it.
+//!
+//! - [`effect_owners`]: whose state an effect changes.
+//! - [`keyspace_role`] and [`row_owner`]: what a stored row is — one of a
+//!   namespace's rows, which a move copies; an index built from such rows,
+//!   which a move rebuilds instead of copying; the group's own bookkeeping;
+//!   or the node's, which is never replicated.
+//!
+//! # A namespace's objects
+//!
+//! - A queue is in the namespace its configuration is labelled with; a queue
+//!   with no label is in the default namespace (the empty name). The label is
+//!   what an operator sees and what a move carries: a queue configured into
+//!   `billing`, or labelled `billing` by the first contact of
+//!   `billing.invoices`, moves with `billing` (`planner/catalog.rs` judged
+//!   both as data of the namespace already). A first contact never stamps the
+//!   label of a namespace that is not active where it lands.
+//! - Everything of a queue goes with it: its consumer groups, partitions,
+//!   messages, cursors, dead letters, timers, dedup rows and counters. A
+//!   discovery group, which names no queue, is in the namespace it discovers.
+//! - A KV namespace is the namespace of the same name; the permits of a
+//!   namespace's locks live in `queen-locks.<namespace>`, the default
+//!   namespace's in `queen-locks`. The broker's own KV namespaces (the
+//!   catalog, the steps across namespaces) are the group's.
+//! - A stream query is its source queue's, and so is its state.
+//! - Request ids, flags, meta, quotas, ephemeral configurations, traces and a
+//!   tenant's totals are the group's: they stay where they were written.
+//!   Partition files, segment locations and the file table are the node's.
+
+use crate::namespaces::{self, CATALOG_KV_NS, CROSS_KV_NS};
+use crate::rsm::effect::{Effect, Pid, QueueConfig};
+use crate::rsm::store::keys::{self, CounterScope};
+use crate::rsm::store::{rows, Keyspace, Reads, Result as StoreResult, TypedReads};
+
+/// One namespace of one tenant.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct NsKey {
+    pub tenant: String,
+    /// The empty name is the default namespace.
+    pub namespace: String,
+}
+
+impl NsKey {
+    pub fn new(tenant: &str, namespace: &str) -> NsKey {
+        NsKey {
+            tenant: tenant.to_string(),
+            namespace: namespace.to_string(),
+        }
+    }
+}
+
+/// Whose state something is.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Owner {
+    /// One namespace's: moves with it.
+    Namespace(NsKey),
+    /// Every namespace of a tenant at once (a tenant purge).
+    Tenant(String),
+    /// The group's own: never moves.
+    Group,
+    /// The node's own, outside the replicated state.
+    Node,
+}
+
+impl Owner {
+    fn ns(tenant: &str, namespace: &str) -> Owner {
+        Owner::Namespace(NsKey::new(tenant, namespace))
+    }
+
+    /// Whether this owner is, or includes, namespace `k`.
+    pub fn covers(&self, k: &NsKey) -> bool {
+        match self {
+            Owner::Namespace(n) => n == k,
+            Owner::Tenant(t) => *t == k.tenant,
+            Owner::Group | Owner::Node => false,
+        }
+    }
+}
+
+/// What the owner of a row or an effect needs to know that the row or the
+/// effect does not say. The planner answers from its overlay, apply from the
+/// store it is writing, a copy from the store it reads.
+pub trait OwnerReads {
+    /// The label of queue `queue` of `tenant`: `None` when no such queue
+    /// exists, `Some(None)` for a queue with no label.
+    fn queue_label(&self, tenant: &str, queue: &str) -> Option<Option<String>>;
+    /// The tenant and queue of partition `pid`, when it exists.
+    fn partition_queue(&self, pid: Pid) -> Option<(String, String)>;
+    /// The namespace an alias row gives KV namespace `kv_ns` of `tenant`
+    /// (part 5), when one does.
+    fn kv_alias(&self, _tenant: &str, _kv_ns: &str) -> Option<String> {
+        None
+    }
+    /// The namespace an alias row gives the locks of `name` of `tenant`
+    /// (their permits in the default namespace's locks), when one does.
+    fn lock_alias(&self, _tenant: &str, _name: &str) -> Option<String> {
+        None
+    }
+}
+
+/// The namespace a queue's configuration puts it in.
+pub fn namespace_of_config(cfg: &QueueConfig) -> &str {
+    cfg.namespace.as_deref().unwrap_or(namespaces::DEFAULT)
+}
+
+/// The namespace of queue `queue`: its label, the default namespace for a
+/// queue with none or one that does not exist yet (a first contact makes it
+/// there, a timer's fire too).
+pub fn queue_owner(r: &dyn OwnerReads, tenant: &str, queue: &str) -> Owner {
+    match r.queue_label(tenant, queue) {
+        Some(Some(label)) => Owner::ns(tenant, &label),
+        _ => Owner::ns(tenant, namespaces::DEFAULT),
+    }
+}
+
+/// The owner of partition `pid`; the group's when it is gone (a delete in
+/// chunks finishing a partition the group itself retired).
+pub fn pid_owner(r: &dyn OwnerReads, pid: Pid) -> Owner {
+    match r.partition_queue(pid) {
+        Some((tenant, queue)) => queue_owner(r, &tenant, &queue),
+        None => Owner::Group,
+    }
+}
+
+/// The owner of key `key` (when known) of KV namespace `kv_ns` of `tenant`:
+/// the namespace an alias gives the KV namespace, or the locks of the key's
+/// name in the default namespace's locks; else the KV namespace's own.
+pub fn kv_owner(r: &dyn OwnerReads, tenant: &str, kv_ns: &str, key: Option<&str>) -> Owner {
+    if kv_ns == CATALOG_KV_NS || kv_ns == CROSS_KV_NS {
+        return Owner::Group;
+    }
+    if let Some(ns) = r.kv_alias(tenant, kv_ns) {
+        return Owner::ns(tenant, &ns);
+    }
+    if kv_ns == namespaces::LOCKS_KV_NS {
+        if let Some(ns) = key
+            .and_then(namespaces::lock_name_of_key)
+            .and_then(|name| r.lock_alias(tenant, name))
+        {
+            return Owner::ns(tenant, &ns);
+        }
+    }
+    Owner::ns(tenant, namespaces::namespace_of_kv_ns(kv_ns))
+}
+
+/// The namespace alias row `kind`/`name` of `tenant` names, committed.
+pub fn alias_of<R: Reads + ?Sized>(
+    r: &R,
+    tenant: &str,
+    kind: &str,
+    name: &str,
+) -> StoreResult<Option<String>> {
+    Ok(
+        r.kv(tenant, CATALOG_KV_NS, &namespaces::alias_key(kind, name))?
+            .and_then(|row| serde_json::from_slice::<serde_json::Value>(&row.value).ok())
+            .and_then(|v| {
+                v.get("namespace")
+                    .and_then(|n| n.as_str())
+                    .map(str::to_string)
+            }),
+    )
+}
+
+/// Every alias of `tenant` that names namespace `ns`: `(kind, name)`.
+pub fn aliases_to<R: Reads + ?Sized>(
+    r: &R,
+    tenant: &str,
+    ns: &str,
+) -> StoreResult<Vec<(String, String)>> {
+    let mut out = Vec::new();
+    r.scan_kv(
+        tenant,
+        CATALOG_KV_NS,
+        "alias/",
+        None,
+        usize::MAX,
+        &mut |key, row| {
+            let named = serde_json::from_slice::<serde_json::Value>(&row.value)
+                .ok()
+                .and_then(|v| {
+                    v.get("namespace")
+                        .and_then(|n| n.as_str())
+                        .map(str::to_string)
+                });
+            if named.as_deref() == Some(ns) {
+                if let Some((kind, name)) = key.trim_start_matches("alias/").split_once('/') {
+                    out.push((kind.to_string(), name.to_string()));
+                }
+            }
+            true
+        },
+    )?;
+    Ok(out)
+}
+
+/// The KV rows of namespace `k`, as `(KV namespace, key prefix)` scans: its
+/// own KV namespace and locks, but not one an alias gives another namespace,
+/// and the KV namespaces and lock names aliases give it.
+pub fn kv_scopes_of<R: Reads + ?Sized>(r: &R, k: &NsKey) -> StoreResult<Vec<(String, String)>> {
+    let mut out = Vec::new();
+    for kv_ns in kv_namespaces_of(&k.namespace) {
+        match alias_of(r, &k.tenant, namespaces::ALIAS_KV, &kv_ns)? {
+            Some(other) if other != k.namespace => {}
+            _ => out.push((kv_ns, String::new())),
+        }
+    }
+    for (kind, name) in aliases_to(r, &k.tenant, &k.namespace)? {
+        match kind.as_str() {
+            namespaces::ALIAS_KV => out.push((name, String::new())),
+            namespaces::ALIAS_LOCK => out.push((
+                namespaces::LOCKS_KV_NS.to_string(),
+                format!("{name}{}", crate::locks::SLOT_SEP),
+            )),
+            _ => {}
+        }
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
+/// Every owner whose state `e` changes, pushed onto `out` (one for most
+/// effects; two for a configure that moves a queue's label).
+pub fn effect_owners(e: &Effect, r: &dyn OwnerReads, out: &mut Vec<Owner>) {
+    match e {
+        Effect::Noop => out.push(Owner::Group),
+        Effect::QueueUpsert { tenant, queue, cfg } => {
+            let new = Owner::ns(tenant, namespace_of_config(cfg));
+            if let Some(old_label) = r.queue_label(tenant, queue) {
+                let old = Owner::ns(tenant, old_label.as_deref().unwrap_or(namespaces::DEFAULT));
+                if old != new {
+                    out.push(old);
+                }
+            }
+            out.push(new);
+        }
+        Effect::QueueDelete { tenant, queue }
+        | Effect::DlqInsert { tenant, queue, .. }
+        | Effect::DlqDelete { tenant, queue, .. }
+        | Effect::PartitionCreate { tenant, queue, .. }
+        | Effect::TimerUpsert { tenant, queue, .. }
+        | Effect::TimerDelete { tenant, queue, .. }
+        | Effect::TimerBackoff { tenant, queue, .. } => out.push(queue_owner(r, tenant, queue)),
+        Effect::GroupUpsert {
+            tenant,
+            queue,
+            meta,
+            ..
+        } => {
+            if queue.is_empty() {
+                // A discovery group: the namespace it discovers.
+                out.push(Owner::ns(tenant, &meta.namespace));
+            } else {
+                out.push(queue_owner(r, tenant, queue));
+            }
+        }
+        Effect::GroupDelete { tenant, queue, .. } => {
+            if queue.is_empty() {
+                out.push(Owner::Tenant(tenant.clone()));
+            } else {
+                out.push(queue_owner(r, tenant, queue));
+            }
+        }
+        Effect::PartitionDelete { pid }
+        | Effect::Append { pid, .. }
+        | Effect::CursorSet { pid, .. }
+        | Effect::CursorDelete { pid, .. }
+        | Effect::Watermark { pid, .. }
+        | Effect::StreamsStatePut { pid, .. }
+        | Effect::StreamsStateDelete { pid, .. } => out.push(pid_owner(r, *pid)),
+        Effect::KvPut {
+            tenant, ns, key, ..
+        }
+        | Effect::KvDelete {
+            tenant, ns, key, ..
+        } => out.push(kv_owner(r, tenant, ns, Some(key))),
+        Effect::StreamsQueryUpsert { tenant, row, .. } => {
+            out.push(queue_owner(r, tenant, &row.source_queue))
+        }
+        Effect::TenantPurge { tenant } => out.push(Owner::Tenant(tenant.clone())),
+        // Bookkeeping of the group: partitions it already retired (their
+        // queue is gone), its clock of request ids, its version, its members,
+        // its flags, quotas and ephemeral configurations, and traces, which
+        // stay where they were written.
+        Effect::GarbageAdd { .. }
+        | Effect::DeleteChunk { .. }
+        | Effect::RequestIdsExpire { .. }
+        | Effect::ClusterVersionSet { .. }
+        | Effect::MembershipNote { .. }
+        | Effect::FlagSet { .. }
+        | Effect::QuotaSet { .. }
+        | Effect::EphemeralConfigSet { .. }
+        | Effect::EphemeralConfigDelete { .. }
+        | Effect::TraceAppend { .. }
+        | Effect::TraceExpire { .. }
+        | Effect::TraceRecord { .. }
+        | Effect::TraceTrim { .. }
+        | Effect::CountersRaise { .. } => out.push(Owner::Group),
+        // A move's own effects write a namespace that is not active here:
+        // the guard lets them through by kind (`rsm/moving.rs`).
+        Effect::MoveUnindex { tenant, namespace }
+        | Effect::MoveDrop {
+            tenant, namespace, ..
+        } => out.push(Owner::ns(tenant, namespace)),
+        Effect::ImportRows { rows } => {
+            for row in rows {
+                let Some(ks) = crate::rsm::store::Keyspace::ALL.get(row.ks as usize) else {
+                    continue;
+                };
+                if let Some(v) = &row.value {
+                    if let Some(o) = row_owner(*ks, &row.key, v, r) {
+                        if !out.contains(&o) {
+                            out.push(o);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// What the rows of a keyspace are, for a move.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyspaceRole {
+    /// A namespace's rows: copied by a move.
+    Row,
+    /// Built from rows of another keyspace: rebuilt where the rows arrive,
+    /// never copied.
+    Index,
+    /// The group's own bookkeeping: never copied.
+    Group,
+    /// The node's own, outside the replicated state: never copied.
+    Node,
+}
+
+/// [`KeyspaceRole`] of every keyspace.
+pub fn keyspace_role(ks: Keyspace) -> KeyspaceRole {
+    use KeyspaceRole::*;
+    match ks {
+        Keyspace::Queues
+        | Keyspace::Groups
+        | Keyspace::Partitions
+        | Keyspace::Cursors
+        | Keyspace::Pending
+        | Keyspace::Dlq
+        | Keyspace::Dedup
+        | Keyspace::Txns
+        | Keyspace::Counters
+        | Keyspace::Kv
+        | Keyspace::Timers
+        | Keyspace::StreamsQueries
+        | Keyspace::StreamsState => Row,
+        Keyspace::PartitionsByKey
+        | Keyspace::QueuePartitions
+        | Keyspace::LeasesByWorker
+        | Keyspace::DlqByPos
+        | Keyspace::KvExpiry
+        | Keyspace::TimersDue => Index,
+        Keyspace::Meta
+        | Keyspace::Garbage
+        | Keyspace::RequestIds
+        | Keyspace::RequestExpiry
+        | Keyspace::Flags
+        | Keyspace::Quotas
+        | Keyspace::EphConfig
+        | Keyspace::Traces
+        | Keyspace::TraceNames
+        | Keyspace::TraceExpiry => Group,
+        Keyspace::PartitionFiles | Keyspace::SegLoc | Keyspace::Files => Node,
+    }
+}
+
+/// The owner of one stored row, read from its key and its value. `None` when
+/// the key or the value cannot be read as the keyspace's (a corrupt row: the
+/// caller says so). Counters of a tenant are the group's, like every row of
+/// a [`KeyspaceRole::Group`] keyspace.
+pub fn row_owner(ks: Keyspace, key: &[u8], value: &[u8], r: &dyn OwnerReads) -> Option<Owner> {
+    match keyspace_role(ks) {
+        KeyspaceRole::Group => return Some(Owner::Group),
+        KeyspaceRole::Node => return Some(Owner::Node),
+        KeyspaceRole::Row | KeyspaceRole::Index => {}
+    }
+    let tenant_queue = |k: &[u8], at: usize| -> Option<(String, String, usize)> {
+        let (t, at) = keys::read_name(k, at)?;
+        let (q, at) = keys::read_name(k, at)?;
+        Some((t, q, at))
+    };
+    Some(match ks {
+        Keyspace::Queues => {
+            let (t, _q, _) = tenant_queue(key, 0)?;
+            let cfg = rows::queue_decode(value).ok()?;
+            Owner::ns(&t, namespace_of_config(&cfg))
+        }
+        Keyspace::Groups => {
+            let (t, q, _) = tenant_queue(key, 0)?;
+            if q.is_empty() {
+                let g = rows::group_decode(value).ok()?;
+                Owner::ns(&t, &g.meta.namespace)
+            } else {
+                queue_owner(r, &t, &q)
+            }
+        }
+        Keyspace::Pending
+        | Keyspace::Dlq
+        | Keyspace::Timers
+        | Keyspace::PartitionsByKey
+        | Keyspace::QueuePartitions => {
+            let (t, q, _) = tenant_queue(key, 0)?;
+            queue_owner(r, &t, &q)
+        }
+        Keyspace::Partitions => {
+            let p = rows::partition_decode(value).ok()?;
+            queue_owner(r, &p.tenant, &p.queue)
+        }
+        Keyspace::Cursors | Keyspace::Dedup | Keyspace::Txns | Keyspace::DlqByPos => {
+            pid_owner(r, keys::read_u64(key, 0)?)
+        }
+        Keyspace::LeasesByWorker => {
+            let (_w, pid, _g) = keys::leases_by_worker_parts(key)?;
+            pid_owner(r, pid)
+        }
+        Keyspace::StreamsState => pid_owner(r, keys::read_u64(key, 16)?),
+        Keyspace::StreamsQueries => {
+            let (t, _) = keys::read_name(key, 0)?;
+            let q = rows::streams_query_decode(value).ok()?;
+            queue_owner(r, &t, &q.source_queue)
+        }
+        Keyspace::Kv => {
+            let (t, kv_ns, k) = keys::kv_parts(key)?;
+            kv_owner(r, &t, &kv_ns, Some(&k))
+        }
+        Keyspace::KvExpiry => {
+            let kv_key = rows::kv_expiry_decode(value).ok()?;
+            let (t, kv_ns, k) = keys::kv_parts(&kv_key)?;
+            kv_owner(r, &t, &kv_ns, Some(&k))
+        }
+        Keyspace::TimersDue => {
+            let (_due, t, q, _key) = keys::timers_due_parts(key)?;
+            queue_owner(r, &t, &q)
+        }
+        Keyspace::Counters => match *key.first()? {
+            s if s == CounterScope::Partition as u8 => pid_owner(r, keys::read_u64(key, 1)?),
+            s if s == CounterScope::Queue as u8 || s == CounterScope::Group as u8 => {
+                let (t, q, _) = tenant_queue(key, 1)?;
+                if q.is_empty() {
+                    Owner::Tenant(t)
+                } else {
+                    queue_owner(r, &t, &q)
+                }
+            }
+            s if s == CounterScope::Tenant as u8 => Owner::Group,
+            _ => return None,
+        },
+        Keyspace::Meta
+        | Keyspace::Garbage
+        | Keyspace::RequestIds
+        | Keyspace::RequestExpiry
+        | Keyspace::Flags
+        | Keyspace::Quotas
+        | Keyspace::EphConfig
+        | Keyspace::Traces
+        | Keyspace::TraceNames
+        | Keyspace::TraceExpiry
+        | Keyspace::PartitionFiles
+        | Keyspace::SegLoc
+        | Keyspace::Files => unreachable!("answered by the role above"),
+    })
+}
+
+/// [`OwnerReads`] over a store's committed state.
+pub struct StoreOwner<'a, R: Reads + ?Sized>(pub &'a R);
+
+impl<R: Reads + ?Sized> OwnerReads for StoreOwner<'_, R> {
+    fn queue_label(&self, tenant: &str, queue: &str) -> Option<Option<String>> {
+        self.0
+            .queue(tenant, queue)
+            .ok()
+            .flatten()
+            .map(|c| c.namespace)
+    }
+
+    fn partition_queue(&self, pid: Pid) -> Option<(String, String)> {
+        self.0
+            .partition(pid)
+            .ok()
+            .flatten()
+            .map(|p| (p.tenant, p.queue))
+    }
+
+    fn kv_alias(&self, tenant: &str, kv_ns: &str) -> Option<String> {
+        alias_of(self.0, tenant, namespaces::ALIAS_KV, kv_ns)
+            .ok()
+            .flatten()
+    }
+
+    fn lock_alias(&self, tenant: &str, name: &str) -> Option<String> {
+        alias_of(self.0, tenant, namespaces::ALIAS_LOCK, name)
+            .ok()
+            .flatten()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A namespace's rows
+// ---------------------------------------------------------------------------
+
+/// The KV namespaces of namespace `ns`: its own and its locks'. The default
+/// namespace has no KV namespace of its own name; its locks are in
+/// `queen-locks`.
+pub fn kv_namespaces_of(ns: &str) -> Vec<String> {
+    if ns.is_empty() {
+        vec![namespaces::locks_kv_ns(ns)]
+    } else {
+        vec![ns.to_string(), namespaces::locks_kv_ns(ns)]
+    }
+}
+
+/// The queues of namespace `k`, read from `r`: every queue of the tenant whose
+/// label is the namespace.
+pub fn queues_of<R: Reads + ?Sized>(r: &R, k: &NsKey) -> StoreResult<Vec<String>> {
+    let mut out = Vec::new();
+    r.scan_queues(&k.tenant, usize::MAX, &mut |q, cfg| {
+        if namespace_of_config(&cfg) == k.namespace {
+            out.push(q.to_string());
+        }
+        true
+    })?;
+    Ok(out)
+}
+
+/// Every [`KeyspaceRole::Row`] row of namespace `k`, in a fixed order —
+/// queue by queue, then KV — with prefix scans only: `f(keyspace, key, value)`
+/// for each, until it returns false. `extra_kv` adds KV namespaces an alias
+/// gives it. Returns whether the walk ran to the end.
+///
+/// What a move copies is exactly this, and what the compare digests.
+pub fn for_each_row<R: Reads + ?Sized>(
+    r: &R,
+    k: &NsKey,
+    extra_kv: &[String],
+    f: &mut dyn FnMut(Keyspace, &[u8], &[u8]) -> bool,
+) -> StoreResult<bool> {
+    let mut go = true;
+    let queues = queues_of(r, k)?;
+    let mut query_ids: Vec<[u8; 16]> = Vec::new();
+    r.scan_streams_queries(&k.tenant, usize::MAX, &mut |id, row| {
+        if queues.iter().any(|q| *q == row.source_queue) {
+            query_ids.push(id);
+        }
+        true
+    })?;
+    for q in &queues {
+        let qk = keys::queues(&k.tenant, q);
+        one(r, Keyspace::Queues, &qk, f, &mut go)?;
+        scan_into(
+            r,
+            Keyspace::Groups,
+            &keys::groups_prefix(&k.tenant, q),
+            f,
+            &mut go,
+        )?;
+        scan_into(
+            r,
+            Keyspace::Pending,
+            &keys::queues(&k.tenant, q),
+            f,
+            &mut go,
+        )?;
+        scan_into(
+            r,
+            Keyspace::Dlq,
+            &keys::dlq_prefix(&k.tenant, q),
+            f,
+            &mut go,
+        )?;
+        scan_into(
+            r,
+            Keyspace::Timers,
+            &keys::timers_prefix(&k.tenant, q),
+            f,
+            &mut go,
+        )?;
+        let mut qc = vec![CounterScope::Queue as u8];
+        keys::push_name(&mut qc, &k.tenant);
+        keys::push_name(&mut qc, q);
+        scan_into(r, Keyspace::Counters, &qc, f, &mut go)?;
+        let mut gc = vec![CounterScope::Group as u8];
+        keys::push_name(&mut gc, &k.tenant);
+        keys::push_name(&mut gc, q);
+        scan_into(r, Keyspace::Counters, &gc, f, &mut go)?;
+        let mut pids = Vec::new();
+        r.scan_queue_partitions(&k.tenant, q, None, usize::MAX, &mut |p| {
+            pids.push(p);
+            true
+        })?;
+        for pid in pids {
+            one(r, Keyspace::Partitions, &keys::pid_key(pid), f, &mut go)?;
+            scan_into(r, Keyspace::Cursors, &keys::cursors_prefix(pid), f, &mut go)?;
+            scan_into(r, Keyspace::Dedup, &keys::dedup_prefix(pid), f, &mut go)?;
+            scan_into(r, Keyspace::Txns, &keys::txns_prefix(pid), f, &mut go)?;
+            scan_into(
+                r,
+                Keyspace::Counters,
+                &keys::counter_partition_prefix(pid),
+                f,
+                &mut go,
+            )?;
+            for id in &query_ids {
+                scan_into(
+                    r,
+                    Keyspace::StreamsState,
+                    &keys::streams_state_prefix(id, pid),
+                    f,
+                    &mut go,
+                )?;
+            }
+        }
+    }
+    for id in &query_ids {
+        one(
+            r,
+            Keyspace::StreamsQueries,
+            &keys::streams_query(&k.tenant, id),
+            f,
+            &mut go,
+        )?;
+    }
+    let mut scopes = kv_scopes_of(r, k)?;
+    scopes.extend(extra_kv.iter().map(|ns| (ns.clone(), String::new())));
+    for (kv_ns, prefix) in scopes {
+        scan_into(
+            r,
+            Keyspace::Kv,
+            &keys::kv(&k.tenant, &kv_ns, &prefix),
+            f,
+            &mut go,
+        )?;
+    }
+    // Discovery groups of the namespace (no queue): their rows sit under the
+    // tenant with an empty queue name.
+    let mut disc = Vec::new();
+    r.scan_raw(
+        Keyspace::Groups,
+        &[],
+        &keys::groups_prefix(&k.tenant, ""),
+        usize::MAX,
+        &mut |key, v| {
+            if let Ok(g) = rows::group_decode(v) {
+                if g.meta.namespace == k.namespace {
+                    disc.push((key.to_vec(), v.to_vec()));
+                }
+            }
+            true
+        },
+    )?;
+    for (key, v) in disc {
+        if go {
+            go = f(Keyspace::Groups, &key, &v);
+        }
+    }
+    Ok(go)
+}
+
+/// `f` over every row of `ks` under `prefix`, while `go` holds.
+fn scan_into<R: Reads + ?Sized>(
+    r: &R,
+    ks: Keyspace,
+    prefix: &[u8],
+    f: &mut dyn FnMut(Keyspace, &[u8], &[u8]) -> bool,
+    go: &mut bool,
+) -> StoreResult<()> {
+    if !*go {
+        return Ok(());
+    }
+    r.scan_raw(ks, &[], prefix, usize::MAX, &mut |key, v| {
+        *go = f(ks, key, v);
+        *go
+    })?;
+    Ok(())
+}
+
+/// `f` over the one row of `ks` at `key`, when it exists and `go` holds.
+fn one<R: Reads + ?Sized>(
+    r: &R,
+    ks: Keyspace,
+    key: &[u8],
+    f: &mut dyn FnMut(Keyspace, &[u8], &[u8]) -> bool,
+    go: &mut bool,
+) -> StoreResult<()> {
+    if !*go {
+        return Ok(());
+    }
+    if let Some(v) = r.get_raw(ks, key)?.map(<[u8]>::to_vec) {
+        *go = f(ks, key, &v);
+    }
+    Ok(())
+}

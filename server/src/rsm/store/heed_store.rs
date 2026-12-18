@@ -335,6 +335,8 @@ pub struct HeedStore {
     ram: Vec<Option<RamTable>>,
     dir: PathBuf,
     metrics: StoreMetrics,
+    /// Writes followed for a move between groups ([`super::watch`]).
+    watches: std::sync::Arc<super::watch::WriteWatches>,
     max_key: usize,
     /// [`super::StoreOpts::pid_floor`].
     pid_floor: u64,
@@ -529,6 +531,11 @@ impl Drop for CacheSlot {
 }
 
 impl HeedStore {
+    /// The writes followed for a move between groups ([`super::watch`]).
+    pub fn watches(&self) -> &std::sync::Arc<super::watch::WriteWatches> {
+        &self.watches
+    }
+
     /// Open (or create) the store under `dir`.
     ///
     /// `dir` is the `store/` directory of the live state directory
@@ -768,6 +775,7 @@ impl HeedStore {
             ram,
             dir: dir.to_path_buf(),
             metrics: StoreMetrics::default(),
+            watches: Default::default(),
             max_key,
             pid_floor: opts.pid_floor.max(1),
             max_readers,
@@ -3233,6 +3241,9 @@ impl super::Writes for HeedWrite<'_> {
             return Err(format_row_refused());
         }
         let store = self.store;
+        if store.watches.on() {
+            store.watches.note(&*self, ks, key, Some(val));
+        }
         let n = (key.len() + val.len()) as u64;
         if let Some(t) = store.ram(ks) {
             self.usable()?;
@@ -3277,6 +3288,10 @@ impl super::Writes for HeedWrite<'_> {
         if let Some(n) = written {
             StoreMetrics::inc(&store.metrics.rows_put, 1);
             StoreMetrics::inc(&store.metrics.logical_bytes, (key.len() + n) as u64);
+            if store.watches.on() {
+                let now = super::Reads::get_raw(&*self, ks, key)?.map(<[u8]>::to_vec);
+                store.watches.note(&*self, ks, key, now.as_deref());
+            }
         }
         Ok(existed)
     }
@@ -3288,6 +3303,9 @@ impl super::Writes for HeedWrite<'_> {
             return Err(format_row_refused());
         }
         let store = self.store;
+        if store.watches.on() {
+            store.watches.note(&*self, ks, key, None);
+        }
         let had = if let Some(t) = store.ram(ks) {
             self.usable()?;
             // The removed value is freed here, outside the table's lock.
@@ -3612,6 +3630,10 @@ impl super::Writes for ShardWrite<'_> {
             return Err(format_row_refused());
         }
         let t = self.table(ks)?;
+        if self.store.watches.on() {
+            let store = self.store;
+            store.watches.note(&*self, ks, key, Some(val));
+        }
         self.store.ram_put(t, ks, key, val);
         self.rows_put += 1;
         self.logical_bytes += (key.len() + val.len()) as u64;
@@ -3633,6 +3655,10 @@ impl super::Writes for ShardWrite<'_> {
         if let Some(n) = written {
             self.rows_put += 1;
             self.logical_bytes += (key.len() + n) as u64;
+            if store.watches.on() {
+                let now = super::Reads::get_raw(&*self, ks, key)?.map(<[u8]>::to_vec);
+                store.watches.note(&*self, ks, key, now.as_deref());
+            }
         }
         Ok(existed)
     }
@@ -3644,6 +3670,10 @@ impl super::Writes for ShardWrite<'_> {
             return Err(format_row_refused());
         }
         let t = self.table(ks)?;
+        if self.store.watches.on() {
+            let store = self.store;
+            store.watches.note(&*self, ks, key, None);
+        }
         // The removed value is freed here, outside the table's lock.
         let had = self.store.table_remove(t, ks, key)?;
         if had {

@@ -1404,6 +1404,53 @@ pub trait Rsm: Send + Sync {
         Err(RsmError::Unsupported)
     }
 
+    /// A call to the catalog group (PLAN_GROUPS_AND_MOVES.md, part 1): a
+    /// node's report, the rows since a version, a conditional write.
+    async fn cluster(
+        &self,
+        _ctx: ReqCtx,
+        _req: crate::rsm::catalog::ClusterReq,
+    ) -> Result<crate::rsm::catalog::ClusterOut, RsmError> {
+        Err(RsmError::Unsupported)
+    }
+
+    /// The node reports this catalog member holds; `None` where this is not
+    /// a local catalog group.
+    fn cluster_reports(&self) -> Option<Arc<crate::rsm::catalog::Reports>> {
+        None
+    }
+
+    /// Whether this group holds every namespace until its node has checked
+    /// the catalog's moves (rule 4; local groups only).
+    fn restore_held(&self) -> bool {
+        false
+    }
+
+    /// The check is done: the hold is over.
+    fn release_restore_hold(&self) {}
+
+    /// How many namespaces are arriving, frozen and moved in this group
+    /// (local groups only).
+    fn owner_counts(&self) -> [(&'static str, u64); 3] {
+        [("arriving", 0), ("frozen", 0), ("moved", 0)]
+    }
+
+    /// Each namespace this group holds, with its size and the messages ever
+    /// pushed to it (the node report's loads; local groups only).
+    fn namespace_loads(&self) -> Vec<crate::rsm::catalog::NsLoad> {
+        Vec::new()
+    }
+
+    /// A namespace move's call to this group (`crate::rsm::moving`): a read
+    /// of the source, or one of the move's commands.
+    async fn moving(
+        &self,
+        _ctx: ReqCtx,
+        _req: crate::rsm::moving::MoveReq,
+    ) -> Result<crate::rsm::moving::MoveOut, RsmError> {
+        Err(RsmError::Unsupported)
+    }
+
     /// `POST /api/v1/timers` and the cancel route (WP-2.3): schedule,
     /// reschedule and cancel in ONE command (025 `log_timers_apply_v1`). The
     /// default is the phase-1 answer, so a facade without timers says so.

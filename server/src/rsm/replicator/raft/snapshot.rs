@@ -79,12 +79,67 @@ use crate::rsm::store::Store;
 
 const MAGIC: &[u8; 4] = b"QSNP";
 const VERSION: u8 = 1;
+/// Version 2: each file's bytes are followed by their own xxh3, and a file
+/// the member kept from a stream that broke (`have`) is not in the stream.
+/// Sent only to a member that says it reads it ([`Basis::resume`]).
+const VERSION_RESUME: u8 = 2;
+/// Under [`SNAP_DIR`]: the files a whole-state stream brought, each checked
+/// against its own checksum, kept when the stream breaks so that the next one
+/// sends only the rest; and their list.
+const PARTIAL: &str = "recv-partial";
+const PARTIAL_LIST: &str = "received.json";
+/// A kept partial older than this is removed at boot: no sender is coming
+/// back for it.
+const PARTIAL_KEEP: Duration = Duration::from_secs(24 * 3600);
 /// The data directory's snapshot area: `send-*` (links being sent),
 /// `recv-*` (a received snapshot, staged), `replaced` (what a swap moved out).
 pub const SNAP_DIR: &str = "snapshots";
 pub const PENDING: &str = "snapshot.pending";
 pub const SWAPPING: &str = "snapshot.swapping";
 const CHUNK: usize = 1 << 20;
+
+/// `QUEEN_RAFT_SNAPSHOT_BYTES_PER_S`: the most bytes a second this node
+/// sends of a snapshot (to a member, or a standby's seed). `0`, the default:
+/// as fast as the disk and the network go. A limit spares the leader's disk
+/// and network while it serves (replacing a node of a big sub-cluster); the
+/// cost is a longer transfer, during which the member is not a voter yet.
+pub(crate) fn send_limit_from_env() -> u64 {
+    std::env::var("QUEEN_RAFT_SNAPSHOT_BYTES_PER_S")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+/// Keeps a sender at `limit` bytes a second (`0`: no limit): after each
+/// piece, it sleeps for as long as the bytes so far are ahead of the limit.
+struct Pace {
+    limit: u64,
+    started: std::time::Instant,
+    sent: u64,
+}
+
+impl Pace {
+    fn new(limit: u64) -> Pace {
+        Pace {
+            limit,
+            started: std::time::Instant::now(),
+            sent: 0,
+        }
+    }
+
+    /// `n` more bytes went out: wait as long as they are early.
+    fn sent(&mut self, n: usize) {
+        if self.limit == 0 {
+            return;
+        }
+        self.sent += n as u64;
+        let due = Duration::from_secs_f64(self.sent as f64 / self.limit as f64);
+        let at = self.started.elapsed();
+        if due > at {
+            std::thread::sleep(due - at);
+        }
+    }
+}
 
 /// A restart this node asked for: a received snapshot waits to be swapped in.
 #[derive(Default)]
@@ -216,6 +271,11 @@ struct FileEntry {
     /// Relative to the snapshot root, `/`-separated.
     path: String,
     len: u64,
+    /// [`VERSION_RESUME`]: the member kept this file from a stream that
+    /// broke, and the sender's copy has this xxh3 too; its bytes are not in
+    /// the stream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    have: Option<u64>,
     /// Where the sender reads it, when not at `path` from its first byte: a
     /// file under the staging directory and an offset (a delta's run is a
     /// slice of a queue-log file). Never sent.
@@ -225,7 +285,7 @@ struct FileEntry {
 
 /// Where a member's log stands, as it answers `/raft/v1/snapshot/basis`
 /// before a snapshot is built for it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Basis {
     /// The RSM index the member applied: its queue logs hold every record up
     /// to it.
@@ -234,6 +294,50 @@ pub(crate) struct Basis {
     /// a delta's runs land in the logs of the same name only under the same.
     pub(crate) lanes: u64,
     pub(crate) shards: u64,
+    /// It reads a [`VERSION_RESUME`] stream. A member before it says nothing.
+    #[serde(default)]
+    pub(crate) resume: bool,
+    /// The files it kept from a whole-state stream that broke ([`PARTIAL`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) kept: Vec<Kept>,
+}
+
+/// A file a member kept from a stream that broke, with the xxh3 its bytes
+/// were checked against.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Kept {
+    pub(crate) path: String,
+    pub(crate) len: u64,
+    pub(crate) xxh3: u64,
+}
+
+/// The files kept under `data_dir` from a stream that broke.
+pub(crate) fn kept(data_dir: &Path) -> Vec<Kept> {
+    let dir = data_dir.join(SNAP_DIR).join(PARTIAL);
+    fs::read(dir.join(PARTIAL_LIST))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Vec<Kept>>(&b).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|k| {
+            safe_rel(&k.path).is_ok_and(|rel| {
+                fs::metadata(dir.join(rel)).is_ok_and(|m| m.is_file() && m.len() == k.len)
+            })
+        })
+        .collect()
+}
+
+/// Remove a kept partial older than [`PARTIAL_KEEP`] (boot).
+fn prune_partial(data_dir: &Path) {
+    let dir = data_dir.join(SNAP_DIR).join(PARTIAL);
+    let old = fs::metadata(dir.join(PARTIAL_LIST))
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_none_or(|age| age > PARTIAL_KEEP);
+    if old && dir.exists() {
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
 
 /// Answers `/raft/v1/snapshot/basis` on a member.
@@ -331,6 +435,7 @@ fn link_tree(src: &Path, dst: &Path, rel: &str, out: &mut Vec<FileEntry>) -> io:
         out.push(FileEntry {
             path: child_rel,
             len,
+            have: None,
             source: None,
         });
     }
@@ -352,6 +457,7 @@ fn materialize(
     let mut files = vec![FileEntry {
         path: "store/data.mdb".into(),
         len: fs::metadata(dir.join("store").join("data.mdb"))?.len(),
+        have: None,
         source: None,
     }];
     // The trace environment AFTER the store: every trace of an entry at or
@@ -363,6 +469,7 @@ fn materialize(
         files.push(FileEntry {
             path: format!("{}/data.mdb", crate::rsm::traces::DIR),
             len: fs::metadata(traces.join("data.mdb"))?.len(),
+            have: None,
             source: None,
         });
     }
@@ -412,6 +519,7 @@ fn materialize_runs(
         files.push(FileEntry {
             path: format!("qdelta/{}/r{:08}.part", run.log_dir, run.file_id),
             len: run.end - run.start,
+            have: None,
             source: Some((link_rel, run.start)),
         });
     }
@@ -422,12 +530,18 @@ fn materialize_runs(
 /// which holds `keep` (the staging directory the files are read from) until
 /// it has read the last of them or the receiver went away, and calls
 /// `reading` after every piece of a file the receiver made room for.
+/// The stream of `files` under `dir` after `prefix`, at most `limit` bytes
+/// a second (`0`: no limit, [`send_limit_from_env`]). `per_file`
+/// ([`VERSION_RESUME`]): each file's bytes are followed by their own xxh3,
+/// and a file the member has (`have`) is left out.
 fn body_of(
     dir: PathBuf,
     prefix: Vec<u8>,
     files: Vec<FileEntry>,
     keep: Option<Arc<Staging>>,
     reading: Option<Box<dyn Fn() + Send>>,
+    limit: u64,
+    per_file: bool,
 ) -> Body {
     let (tx, rx) = tokio::sync::mpsc::channel::<io::Result<Bytes>>(8);
     std::thread::Builder::new()
@@ -438,8 +552,13 @@ fn body_of(
                 if tx.blocking_send(Ok(Bytes::from(prefix))).is_err() {
                     return Ok(());
                 }
+                let mut pace = Pace::new(limit);
                 let mut h = xxhash_rust::xxh3::Xxh3::new();
                 for f in &files {
+                    if per_file && f.have.is_some() {
+                        continue;
+                    }
+                    let mut one = xxhash_rust::xxh3::Xxh3::new();
                     let mut file = match &f.source {
                         Some((rel, at)) => {
                             let mut file = fs::File::open(dir.join(rel))?;
@@ -454,12 +573,20 @@ fn body_of(
                         let mut buf = vec![0u8; n];
                         file.read_exact(&mut buf)?;
                         h.update(&buf);
+                        one.update(&buf);
                         left -= n as u64;
                         if tx.blocking_send(Ok(Bytes::from(buf))).is_err() {
                             return Ok(());
                         }
+                        pace.sent(n);
                         if let Some(reading) = &reading {
                             reading();
+                        }
+                    }
+                    if per_file {
+                        let d = Bytes::copy_from_slice(&one.digest().to_le_bytes());
+                        if tx.blocking_send(Ok(d)).is_err() {
+                            return Ok(());
                         }
                     }
                 }
@@ -537,13 +664,23 @@ const BASIS_TTL: Duration = Duration::from_millis(300);
 /// `Err`: the member did not answer, and nothing is built for it — the whole
 /// state is sent only to a member that says it needs it (it answers with no
 /// log, or a node before 2.6 answers 404), never for want of an answer.
+/// What a member's answer lets the sender do ([`ask_basis`]).
+struct Plan {
+    /// Send a delta above this index ([`Header::basis`]).
+    delta: Option<u64>,
+    /// The member reads a [`VERSION_RESUME`] stream.
+    resume: bool,
+    /// What it kept from a whole-state stream that broke.
+    kept: Vec<Kept>,
+}
+
 async fn ask_basis(
     ctx: &SendCtx,
     client: &HttpClient,
     url: &str,
     token: Option<&str>,
     target: NodeId,
-) -> Result<Option<u64>, String> {
+) -> Result<Plan, String> {
     let answer = match ask_member(client, url, token).await {
         Asked::Silent(why) => {
             return Err(format!(
@@ -554,15 +691,57 @@ async fn ask_basis(
         Asked::Answered(answer) => answer,
     };
     let usable = answer
+        .as_ref()
         .filter(|b| b.applied > 0 && b.lanes == ctx.qlog.lanes() && b.shards == ctx.qlog.shards());
     tracing::info!(
         target: "rsm",
         target_node = target,
-        basis = ?answer,
+        applied = answer.as_ref().map(|b| b.applied),
+        kept = answer.as_ref().map_or(0, |b| b.kept.len()),
         delta = usable.is_some(),
         "raft: a member's log, before a snapshot is built for it",
     );
-    Ok(usable.map(|b| b.applied))
+    Ok(Plan {
+        delta: usable.map(|b| b.applied),
+        resume: answer.as_ref().is_some_and(|b| b.resume),
+        kept: answer.map(|b| b.kept).unwrap_or_default(),
+    })
+}
+
+/// The xxh3 of `len` bytes of the file at `path`.
+fn xxh3_of(path: &Path, len: u64) -> io::Result<u64> {
+    let mut file = fs::File::open(path)?;
+    let mut h = xxhash_rust::xxh3::Xxh3::new();
+    let mut buf = vec![0u8; CHUNK];
+    let mut left = len;
+    while left > 0 {
+        let n = (left as usize).min(CHUNK);
+        file.read_exact(&mut buf[..n])?;
+        h.update(&buf[..n]);
+        left -= n as u64;
+    }
+    Ok(h.digest())
+}
+
+/// Mark the files of a whole-state snapshot staged under `dir` that the
+/// member kept from a stream that broke: the same path and length, and the
+/// same xxh3 read off this node's copy (the store is copied anew each time,
+/// so only queue-log and segment files can match). Returns the bytes spared.
+fn mark_kept(dir: &Path, files: &mut [FileEntry], kept: &[Kept]) -> io::Result<u64> {
+    let mut spared = 0;
+    for f in files.iter_mut() {
+        if f.source.is_some() || !(f.path.starts_with("qlog/") || f.path.starts_with("seg/")) {
+            continue;
+        }
+        let Some(k) = kept.iter().find(|k| k.path == f.path && k.len == f.len) else {
+            continue;
+        };
+        if xxh3_of(&dir.join(&f.path), f.len)? == k.xxh3 {
+            f.have = Some(k.xxh3);
+            spared += f.len;
+        }
+    }
+    Ok(spared)
 }
 
 /// Send `snapshot` to the node at `url`. `Ok(Err(..))` is the follower's
@@ -584,9 +763,10 @@ pub(crate) async fn send(
     // a member that was starting, asked before it served, got the whole state
     // for want of an answer: 566 GB in 15 minutes where 1.3 GB would do
     // (three GCP nodes, 2026-10-20).
-    let asked = ask_basis(ctx, client, url, token, target)
+    let plan = ask_basis(ctx, client, url, token, target)
         .await
         .map_err(Fail::Unreachable)?;
+    let asked = plan.delta;
     let dir = ctx
         .data_dir
         .join(SNAP_DIR)
@@ -599,8 +779,24 @@ pub(crate) async fn send(
     let made = tokio::task::spawn_blocking(move || materialize(&c, &s.0, asked))
         .await
         .map_err(|e| Fail::Network(format!("snapshot build: {e}")))?;
-    let (applied, applied_term, files, basis) =
+    let (applied, applied_term, mut files, basis) =
         made.map_err(|e| Fail::Network(format!("snapshot build: {e}")))?;
+    // A member that kept files from a whole-state stream that broke is sent
+    // the rest only.
+    let version = if plan.resume { VERSION_RESUME } else { VERSION };
+    let mut spared = 0;
+    if plan.resume && basis.is_none() && !plan.kept.is_empty() {
+        let d = dir.clone();
+        let kept = plan.kept;
+        let (marked, n) = tokio::task::spawn_blocking(move || {
+            let n = mark_kept(&d, &mut files, &kept);
+            (files, n)
+        })
+        .await
+        .map_err(|e| Fail::Network(format!("snapshot build: {e}")))?;
+        files = marked;
+        spared = n.map_err(|e| Fail::Network(format!("snapshot build: {e}")))?;
+    }
     if let Some(sending) = &ctx.sending {
         sending(target, applied);
     }
@@ -615,7 +811,11 @@ pub(crate) async fn send(
              known; the next attempt copies a later checkpoint"
         )));
     };
-    let total: u64 = files.iter().map(|f| f.len).sum();
+    let total: u64 = files
+        .iter()
+        .filter(|f| f.have.is_none())
+        .map(|f| f.len)
+        .sum();
     tracing::info!(
         target: "rsm",
         target_node = target,
@@ -625,6 +825,8 @@ pub(crate) async fn send(
         delta_after = ?basis,
         files = files.len(),
         bytes = total,
+        kept_by_member = spared,
+        version,
         "raft: sending a snapshot",
     );
     let header = Header {
@@ -641,11 +843,17 @@ pub(crate) async fn send(
     let header = serde_json::to_vec(&header).map_err(|e| Fail::Network(e.to_string()))?;
     let mut prefix = Vec::with_capacity(9 + header.len());
     prefix.extend_from_slice(MAGIC);
-    prefix.push(VERSION);
+    prefix.push(version);
     prefix.extend_from_slice(&(header.len() as u32).to_le_bytes());
     prefix.extend_from_slice(&header);
-    // A floor of 10 MB/s, plus a minute for the follower's fsyncs.
-    let ttl = Duration::from_secs(60 + total / (10 << 20));
+    // A floor of 10 MB/s (or the speed limit, when lower), plus a minute for
+    // the follower's fsyncs.
+    let limit = send_limit_from_env();
+    let floor = match limit {
+        0 => 10 << 20,
+        l => l.min(10 << 20),
+    };
+    let ttl = Duration::from_secs(60 + total / floor);
     let reading = ctx
         .sending
         .clone()
@@ -655,7 +863,15 @@ pub(crate) async fn send(
         url,
         token,
         "application/octet-stream",
-        body_of(dir.clone(), prefix, files, None, reading),
+        body_of(
+            dir.clone(),
+            prefix,
+            files,
+            None,
+            reading,
+            limit,
+            version == VERSION_RESUME,
+        ),
         ttl,
     )
     .await;
@@ -733,7 +949,15 @@ pub(crate) async fn stream_checkpoint(ctx: &Arc<SendCtx>, held: Option<Held>) ->
     prefix.extend_from_slice(&(header.len() as u32).to_le_bytes());
     prefix.extend_from_slice(&header);
     let reading = held.map(|held| Box::new(move || held(applied)) as Box<dyn Fn() + Send>);
-    Ok(body_of(dir, prefix, files, Some(staging), reading))
+    Ok(body_of(
+        dir,
+        prefix,
+        files,
+        Some(staging),
+        reading,
+        send_limit_from_env(),
+        false,
+    ))
 }
 
 /// A sender's staging directory (an LMDB copy, hard links to every queue-log
@@ -768,10 +992,45 @@ enum W {
     Open(PathBuf),
     Data(Bytes),
     Close,
+    /// The file just closed matched its own checksum: keep it for a next
+    /// stream, should this one break ([`PARTIAL`]).
+    Keep(PathBuf, Kept),
+}
+
+/// Where a whole-state [`VERSION_RESUME`] stream keeps what it checked, and
+/// the list so far.
+struct Keeping {
+    dir: PathBuf,
+    list: Vec<Kept>,
+}
+
+impl Keeping {
+    /// Link `root/rel` into the kept files and write the list.
+    fn keep(&mut self, root: &Path, rel: &Path, k: Kept) -> io::Result<()> {
+        let to = self.dir.join(rel);
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let _ = fs::remove_file(&to);
+        fs::hard_link(root.join(rel), &to)?;
+        self.list.push(k);
+        let tmp = self.dir.join(format!("{PARTIAL_LIST}.tmp"));
+        fs::write(
+            &tmp,
+            serde_json::to_vec(&self.list).map_err(io::Error::other)?,
+        )?;
+        fs::File::open(&tmp)?.sync_all()?;
+        fs::rename(&tmp, self.dir.join(PARTIAL_LIST))?;
+        sync_dir(&self.dir)
+    }
 }
 
 /// Write the files the stream carries; returns their xxh3.
-fn writer(root: PathBuf, mut rx: tokio::sync::mpsc::Receiver<W>) -> io::Result<u64> {
+fn writer(
+    root: PathBuf,
+    mut rx: tokio::sync::mpsc::Receiver<W>,
+    mut keeping: Option<Keeping>,
+) -> io::Result<u64> {
     let mut h = xxhash_rust::xxh3::Xxh3::new();
     let mut cur: Option<fs::File> = None;
     let mut dirs: Vec<PathBuf> = vec![root.clone()];
@@ -798,12 +1057,86 @@ fn writer(root: PathBuf, mut rx: tokio::sync::mpsc::Receiver<W>) -> io::Result<u
                     f.sync_all()?;
                 }
             }
+            W::Keep(rel, k) => {
+                if let Some(keeping) = keeping.as_mut() {
+                    keeping.keep(&root, &rel, k)?;
+                }
+            }
         }
     }
     for d in dirs.iter().rev() {
         sync_dir(d)?;
     }
     Ok(h.digest())
+}
+
+/// The next 8 bytes of a stream, after what `pending` holds.
+async fn eight<St, E>(pending: &mut Bytes, stream: &mut St, what: &str) -> io::Result<[u8; 8]>
+where
+    St: futures_util::Stream<Item = Result<Bytes, E>> + Unpin,
+    E: std::fmt::Display,
+{
+    let mut out = Vec::with_capacity(8);
+    while out.len() < 8 {
+        if pending.is_empty() {
+            *pending = match stream.next().await {
+                Some(Ok(b)) => b,
+                Some(Err(e)) => return Err(io::Error::other(format!("snapshot stream: {e}"))),
+                None => return Err(bad(format!("snapshot stream ended before {what}"))),
+            };
+            continue;
+        }
+        let n = (8 - out.len()).min(pending.len());
+        out.extend_from_slice(&pending.split_to(n));
+    }
+    Ok(out[..8].try_into().expect("8"))
+}
+
+/// Before a whole-state [`VERSION_RESUME`] stream: link the files the sender
+/// left out (`have`) from the kept ones into `staged`, then keep only those,
+/// for the stream to add to. A file the header says is kept that is not
+/// (gone, or another checksum) fails the stream: the next one sends it.
+fn take_kept(data_dir: &Path, staged: &Path, header: &Header) -> io::Result<Keeping> {
+    let dir = data_dir.join(SNAP_DIR).join(PARTIAL);
+    let had = kept(data_dir);
+    let mut list = Vec::new();
+    for f in header.files.iter().filter(|f| f.have.is_some()) {
+        let rel = safe_rel(&f.path)?;
+        let ok = had
+            .iter()
+            .any(|k| k.path == f.path && k.len == f.len && Some(k.xxh3) == f.have);
+        if !ok {
+            return Err(bad(format!(
+                "snapshot: {} is said to be kept here, and is not",
+                f.path
+            )));
+        }
+        let to = staged.join(&rel);
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::hard_link(dir.join(&rel), &to)?;
+        if let Some(parent) = to.parent() {
+            sync_dir(parent)?;
+        }
+        list.push(Kept {
+            path: f.path.clone(),
+            len: f.len,
+            xxh3: f.have.expect("filtered"),
+        });
+    }
+    // Only what this stream uses stays kept.
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir)?;
+    let mut keeping = Keeping {
+        dir,
+        list: Vec::new(),
+    };
+    for k in list {
+        let rel = safe_rel(&k.path)?;
+        keeping.keep(staged, &rel, k)?;
+    }
+    Ok(keeping)
 }
 
 fn bad(msg: impl Into<String>) -> io::Error {
@@ -999,17 +1332,18 @@ where
 {
     let mut buf: Vec<u8> = Vec::new();
     // The prefix and header.
-    let header: Header = loop {
+    let (version, header): (u8, Header) = loop {
         if buf.len() >= 9 {
-            if &buf[..4] != MAGIC || buf[4] != VERSION {
+            if &buf[..4] != MAGIC || !(buf[4] == VERSION || buf[4] == VERSION_RESUME) {
                 return Err(bad("not a Queen snapshot stream"));
             }
+            let version = buf[4];
             let hlen = u32::from_le_bytes(buf[5..9].try_into().expect("4")) as usize;
             if buf.len() >= 9 + hlen {
                 let h: Header = serde_json::from_slice(&buf[9..9 + hlen])
                     .map_err(|e| bad(format!("snapshot header: {e}")))?;
                 buf.drain(..9 + hlen);
-                break h;
+                break (version, h);
             }
         }
         match stream.next().await {
@@ -1028,18 +1362,37 @@ where
     let staged = data_dir.join(&rel_dir);
     let _ = fs::remove_dir_all(&staged);
     fs::create_dir_all(&staged)?;
+    // Version 2 of the whole state: what this node kept of a stream that
+    // broke is linked in, and each file checked here is kept in turn.
+    let per_file = version == VERSION_RESUME;
+    let keeping = if per_file && header.basis.is_none() {
+        match take_kept(data_dir, &staged, &header) {
+            Ok(k) => Some(k),
+            Err(e) => {
+                let _ = fs::remove_dir_all(&staged);
+                return Err(e);
+            }
+        }
+    } else {
+        None
+    };
+    let keeps = keeping.is_some();
 
     let (tx, rx) = tokio::sync::mpsc::channel::<W>(16);
     let root = staged.clone();
     let join = std::thread::Builder::new()
         .name("queen-raft-snap-recv".into())
-        .spawn(move || writer(root, rx))
+        .spawn(move || writer(root, rx, keeping))
         .map_err(|e| io::Error::other(format!("spawn the snapshot writer: {e}")))?;
     let stream_result: io::Result<[u8; 8]> = async {
         let closed = || io::Error::other("the snapshot writer stopped");
         let mut pending: Bytes = Bytes::from(std::mem::take(&mut buf));
         for (f, rel) in header.files.iter().zip(&rels) {
+            if per_file && f.have.is_some() {
+                continue;
+            }
             tx.send(W::Open(rel.clone())).await.map_err(|_| closed())?;
+            let mut one = xxhash_rust::xxh3::Xxh3::new();
             let mut left = f.len;
             while left > 0 {
                 if pending.is_empty() {
@@ -1055,9 +1408,28 @@ where
                 let n = (left as usize).min(pending.len());
                 let part = pending.split_to(n);
                 left -= n as u64;
+                if per_file {
+                    one.update(&part);
+                }
                 tx.send(W::Data(part)).await.map_err(|_| closed())?;
             }
             tx.send(W::Close).await.map_err(|_| closed())?;
+            if per_file {
+                let said = u64::from_le_bytes(eight(&mut pending, &mut stream, &f.path).await?);
+                if said != one.digest() {
+                    return Err(bad(format!("snapshot checksum mismatch in {}", f.path)));
+                }
+                if keeps {
+                    let k = Kept {
+                        path: f.path.clone(),
+                        len: f.len,
+                        xxh3: said,
+                    };
+                    tx.send(W::Keep(rel.clone(), k))
+                        .await
+                        .map_err(|_| closed())?;
+                }
+            }
         }
         let mut trailer: Vec<u8> = pending.to_vec();
         while trailer.len() < 8 {
@@ -1089,6 +1461,10 @@ where
         }
     };
     let _ = trailer;
+    // Whole: nothing more to keep for a next stream.
+    if keeps {
+        let _ = fs::remove_dir_all(data_dir.join(SNAP_DIR).join(PARTIAL));
+    }
     Ok((header, rel_dir))
 }
 
@@ -1165,6 +1541,7 @@ fn apply_runs(data_dir: &Path, staged: &Path, after: u64, qopts: QLogOptions) ->
 /// At boot, before the store opens: swap a received snapshot in, if one is
 /// pending. Returns whether it did.
 pub fn apply_pending(data_dir: &Path, qopts: QLogOptions) -> io::Result<bool> {
+    prune_partial(data_dir);
     let pending_path = data_dir.join(PENDING);
     let swapping_path = data_dir.join(SWAPPING);
     let resuming = swapping_path.exists();
@@ -1344,6 +1721,7 @@ mod tests {
                         applied: 42,
                         lanes: 1,
                         shards: 0,
+                        ..Default::default()
                     })
                     .unwrap()
                 }),
@@ -1375,7 +1753,7 @@ mod tests {
         tokio::spawn(async move { axum::serve(l, basis_route()).await.unwrap() });
         let asked = ask_member(&client, &url, None).await;
         assert!(
-            matches!(asked, Asked::Answered(Some(b)) if b.applied == 42 && b.lanes == 1),
+            matches!(&asked, Asked::Answered(Some(b)) if b.applied == 42 && b.lanes == 1),
             "{asked:?}"
         );
 
@@ -1455,6 +1833,7 @@ mod tests {
             vec![FileEntry {
                 path: "store/data.mdb".into(),
                 len: (PIECES * CHUNK) as u64,
+                have: None,
                 source: None,
             }]
         };
@@ -1463,7 +1842,16 @@ mod tests {
             let reading: Box<dyn Fn() + Send> = Box::new(move || {
                 said.fetch_add(1, Ordering::SeqCst);
             });
-            body_of(dir.clone(), b"head".to_vec(), files(), None, Some(reading)).into_data_stream()
+            body_of(
+                dir.clone(),
+                b"head".to_vec(),
+                files(),
+                None,
+                Some(reading),
+                0,
+                false,
+            )
+            .into_data_stream()
         };
         // The sender is gone once it let go of what it was given.
         async fn sender_gone(said: &Arc<AtomicUsize>) {
@@ -1494,6 +1882,221 @@ mod tests {
         sender_gone(&said).await;
         let n = said.load(Ordering::SeqCst);
         assert!(n < PIECES, "{n} pieces said to a receiver that took one");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A whole-state stream that breaks keeps the files it brought, each
+    /// checked against its own checksum; the next stream leaves those out
+    /// (once the sender found the same bytes in its own copy) and the member
+    /// ends up with every file, byte for byte. A file said to be kept that
+    /// is not fails the stream instead of staging a hole.
+    #[tokio::test]
+    async fn a_broken_whole_state_stream_is_resumed_from_the_files_it_brought() {
+        use super::{
+            kept, mark_kept, stage_stream, Header, MAGIC, PARTIAL, SNAP_DIR, VERSION_RESUME,
+        };
+        use crate::rsm::replicator::raft::types::Vote;
+        use bytes::Bytes;
+        use futures_util::StreamExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "queen-snap-resume-{}-{}",
+            std::process::id(),
+            super::stamp()
+        ));
+        let (src, member) = (root.join("src"), root.join("member"));
+        let parts: [(&str, usize, u8); 4] = [
+            ("store/data.mdb", CHUNK, 1),
+            ("qlog/l0/f1", 2 * CHUNK + 7, 2),
+            ("qlog/l0/f2", 2 * CHUNK, 3),
+            ("seg/s1", CHUNK / 2, 4),
+        ];
+        for (path, len, b) in parts {
+            let at = src.join(path);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(&at, vec![b; len]).unwrap();
+        }
+        std::fs::create_dir_all(&member).unwrap();
+        let files = || -> Vec<FileEntry> {
+            parts
+                .iter()
+                .map(|(path, len, _)| FileEntry {
+                    path: (*path).into(),
+                    len: *len as u64,
+                    have: None,
+                    source: None,
+                })
+                .collect()
+        };
+        let prefix = |files: &[FileEntry]| {
+            let h = serde_json::to_vec(&Header {
+                vote: Vote::new(3, 1),
+                meta: meta_at(200, 3),
+                applied: 200,
+                applied_term: 3,
+                files: files.to_vec(),
+                basis: None,
+            })
+            .unwrap();
+            let mut p = MAGIC.to_vec();
+            p.push(VERSION_RESUME);
+            p.extend_from_slice(&(h.len() as u32).to_le_bytes());
+            p.extend_from_slice(&h);
+            p
+        };
+        let all = |files: Vec<FileEntry>| {
+            let src = src.clone();
+            async move {
+                let p = prefix(&files);
+                let mut out: Vec<Bytes> = Vec::new();
+                let mut s = body_of(src, p, files, None, None, 0, true).into_data_stream();
+                while let Some(b) = s.next().await {
+                    out.push(b.expect("a piece"));
+                }
+                out
+            }
+        };
+        // The first stream breaks in the middle of f2.
+        let pieces = all(files()).await;
+        let full: usize = pieces.iter().map(|b| b.len()).sum();
+        let cut_at = full - (CHUNK / 2 + 8) - (2 * CHUNK) / 2 - 8 - 8;
+        let mut cut: Vec<Result<Bytes, String>> = Vec::new();
+        let mut n = 0;
+        for b in pieces {
+            if n + b.len() > cut_at {
+                cut.push(Ok(b.slice(..cut_at - n)));
+                break;
+            }
+            n += b.len();
+            cut.push(Ok(b));
+        }
+        cut.push(Err("the leader went away".into()));
+        let e = match stage_stream(&member, futures_util::stream::iter(cut)).await {
+            Err(e) => e,
+            Ok(_) => panic!("a broken stream staged"),
+        };
+        assert!(e.to_string().contains("went away"), "{e}");
+        let have = kept(&member);
+        let names: Vec<&str> = have.iter().map(|k| k.path.as_str()).collect();
+        assert_eq!(
+            names,
+            ["store/data.mdb", "qlog/l0/f1"],
+            "what came whole is kept"
+        );
+
+        // Same path and length, other bytes on the sender: sent again.
+        let f1 = src.join("qlog/l0/f1");
+        std::fs::write(&f1, vec![9u8; 2 * CHUNK + 7]).unwrap();
+        let mut other = files();
+        assert_eq!(
+            mark_kept(&src, &mut other, &have).unwrap(),
+            0,
+            "other bytes"
+        );
+        assert!(other.iter().all(|f| f.have.is_none()));
+        std::fs::write(&f1, vec![2u8; 2 * CHUNK + 7]).unwrap();
+
+        // The next stream: the sender leaves out what the member kept and it
+        // holds the same bytes of (the store is copied anew: always sent).
+        let mut again = files();
+        let spared = mark_kept(&src, &mut again, &have).unwrap();
+        assert_eq!(spared, (2 * CHUNK + 7) as u64, "only f1 is spared");
+        let pieces = all(again.clone()).await;
+        let sent: usize = pieces.iter().map(|b| b.len()).sum();
+        // f1's bytes and checksum are left out; the header grew by its marks.
+        assert!(
+            full - sent >= (2 * CHUNK + 7 + 8) - 256,
+            "f1 is not sent again: {sent} of {full}"
+        );
+        let s = futures_util::stream::iter(pieces.into_iter().map(Ok::<_, String>));
+        let rel = match stage_stream(&member, s).await {
+            Ok((_, rel)) => rel,
+            Err(e) => panic!("the rest: {e}"),
+        };
+        for (path, len, b) in parts {
+            let got = std::fs::read(member.join(&rel).join(path)).unwrap();
+            assert_eq!(got, vec![b; len], "{path} whole");
+        }
+        assert!(
+            !member.join(SNAP_DIR).join(PARTIAL).exists(),
+            "nothing kept once whole"
+        );
+
+        // A byte changed on the way: that file fails its own checksum, and
+        // what came before it is kept.
+        let mut pieces = all(files()).await;
+        let at = pieces.iter().take(1).map(|b| b.len()).sum::<usize>() + CHUNK + 8 + CHUNK;
+        let mut flat: Vec<u8> = pieces.drain(..).flat_map(|b| b.to_vec()).collect();
+        flat[at] ^= 0xff;
+        let s = futures_util::stream::iter([Ok::<_, String>(Bytes::from(flat))]);
+        let e = match stage_stream(&member, s).await {
+            Err(e) => e,
+            Ok(_) => panic!("a changed byte staged"),
+        };
+        assert!(e.to_string().contains("mismatch in qlog/l0/f1"), "{e}");
+        let names: Vec<String> = kept(&member).into_iter().map(|k| k.path).collect();
+        assert_eq!(names, ["store/data.mdb"], "only what came whole");
+        let _ = std::fs::remove_dir_all(member.join(SNAP_DIR));
+
+        // A file said to be kept that is not: the stream fails, no hole.
+        let mut lie = files();
+        lie[1].have = Some(42);
+        let pieces = all(lie).await;
+        let s = futures_util::stream::iter(pieces.into_iter().map(Ok::<_, String>));
+        let e = match stage_stream(&member, s).await {
+            Err(e) => e,
+            Ok(_) => panic!("a stream with a hole staged"),
+        };
+        assert!(e.to_string().contains("said to be kept"), "{e}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// `QUEEN_RAFT_SNAPSHOT_BYTES_PER_S`: a sender with a limit takes as long
+    /// as its bytes at that speed; without one, as long as the disk does.
+    #[tokio::test]
+    async fn a_paced_snapshot_keeps_to_its_speed_limit() {
+        use futures_util::StreamExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "queen-snap-paced-{}-{}",
+            std::process::id(),
+            super::stamp()
+        ));
+        std::fs::create_dir_all(dir.join("store")).unwrap();
+        const PIECES: usize = 6;
+        std::fs::write(
+            dir.join("store").join("data.mdb"),
+            vec![3u8; PIECES * CHUNK],
+        )
+        .unwrap();
+        let read_all = |limit: u64| {
+            let dir = dir.clone();
+            async move {
+                let files = vec![FileEntry {
+                    path: "store/data.mdb".into(),
+                    len: (PIECES * CHUNK) as u64,
+                    have: None,
+                    source: None,
+                }];
+                let t = Instant::now();
+                let mut stream = body_of(dir, b"head".to_vec(), files, None, None, limit, false)
+                    .into_data_stream();
+                let mut bytes = 0usize;
+                while let Some(piece) = stream.next().await {
+                    bytes += piece.expect("a piece").len();
+                }
+                assert_eq!(bytes, 4 + PIECES * CHUNK + 8);
+                t.elapsed()
+            }
+        };
+        // 6 MiB at 4 MiB/s: 1.5 s.
+        let paced = read_all(4 << 20).await;
+        assert!(
+            paced >= Duration::from_millis(1400) && paced < Duration::from_secs(5),
+            "6 MiB at 4 MiB/s took {paced:?}"
+        );
+        let free = read_all(0).await;
+        assert!(free < Duration::from_millis(1000), "no limit took {free:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

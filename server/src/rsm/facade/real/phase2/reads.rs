@@ -2108,7 +2108,7 @@ impl RaftFacade {
                 if let Some(q) = queue {
                     qs.push(q)
                 } else {
-                    r.scan_queues(&tenant, usize::MAX, &mut |q, _| {
+                    crate::rsm::moving::scan_awake_queues(r, &tenant, usize::MAX, &mut |q, _| {
                         qs.push(q.to_string());
                         true
                     })?;
@@ -2899,7 +2899,7 @@ fn cursor_lags<R: Reads + ?Sized>(
     now: i64,
 ) -> crate::rsm::store::Result<Vec<CursorLag>> {
     let mut queues = Vec::new();
-    r.scan_queues(tenant, usize::MAX, &mut |q, _| {
+    crate::rsm::moving::scan_awake_queues(r, tenant, usize::MAX, &mut |q, _| {
         queues.push(q.to_string());
         true
     })?;

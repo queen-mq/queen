@@ -63,6 +63,10 @@ fn fixture(kind: Kind) -> &'static [u8] {
         Kind::TenantPurge => include_bytes!("golden/effect_tenant_purge.bin"),
         Kind::TraceRecord => include_bytes!("golden/effect_trace_record.bin"),
         Kind::TraceTrim => include_bytes!("golden/effect_trace_trim.bin"),
+        Kind::ImportRows => include_bytes!("golden/effect_import_rows.bin"),
+        Kind::CountersRaise => include_bytes!("golden/effect_counters_raise.bin"),
+        Kind::MoveUnindex => include_bytes!("golden/effect_move_unindex.bin"),
+        Kind::MoveDrop => include_bytes!("golden/effect_move_drop.bin"),
     }
 }
 

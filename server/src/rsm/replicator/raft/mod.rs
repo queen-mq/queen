@@ -1990,6 +1990,7 @@ impl<S: Store + 'static> RaftReplicator<S> {
                                 applied: shared.applied_index.load(Ordering::Acquire),
                                 lanes: reader.lanes(),
                                 shards: reader.shards(),
+                                ..Default::default()
                             }))
                         },
                     }),

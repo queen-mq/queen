@@ -916,6 +916,10 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
 
         let mut cands: BTreeMap<(i64, String, String, String), TimerRow> = BTreeMap::new();
         let mut seen: HashSet<TimerKey> = HashSet::with_capacity(due_keys.len());
+        // A timer of a namespace that is not active here does not fire: its
+        // queue moves (PLAN_GROUPS_AND_MOVES.md, the guard).
+        let movable = self.owners().any();
+        due_keys.retain(|tk| !movable || self.guard_queue(ov, &tk.0, &tk.1, None).is_ok());
         for tk in due_keys {
             if !seen.insert(tk.clone()) {
                 continue;

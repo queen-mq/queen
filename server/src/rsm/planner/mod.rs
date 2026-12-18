@@ -99,6 +99,8 @@ pub(crate) mod keycheck;
 /// KV: versions from `kv_version_base + ordinal`, TTL, prefix lists,
 /// `required`, and the leader's expiry sweep. WP-2.2.
 pub mod kv;
+/// The commands of a namespace move, and the guard (PLAN_GROUPS_AND_MOVES.md).
+pub mod moving;
 pub mod push;
 /// Routing: links into the readers of a queue (PLAN_ROUTING.md).
 pub mod route;
@@ -185,6 +187,10 @@ pub struct PlanConfig {
     /// and its payloads are logged twice (prepare and finish): RAM ≤ this ×
     /// the parts in flight.
     pub step_part_max_bytes: usize,
+    /// This group's namespaces that are not plainly active
+    /// (`crate::rsm::moving::OwnerStates`): the guard's list, shared with the
+    /// consumption engine and apply.
+    pub owners: std::sync::Arc<crate::rsm::moving::OwnerStates>,
 }
 
 impl Default for PlanConfig {
@@ -199,6 +205,7 @@ impl Default for PlanConfig {
             place: Default::default(),
             step_done_keep_s: 60,
             step_part_max_bytes: STEP_PART_MAX_BYTES_DEFAULT,
+            owners: Default::default(),
         }
     }
 }
@@ -1277,6 +1284,13 @@ impl Overlay {
     /// key replaced still counts, I18).
     pub(crate) fn raise_counters(&mut self, pid: u64, kv: u64) {
         self.next_pid = self.next_pid.max(pid);
+        self.next_kv_version = self.next_kv_version.max(kv);
+    }
+
+    /// A move's take (`planner/moving.rs`): the KV version counter rises to
+    /// at least `kv` for every entry after this one. The batcher ends the
+    /// entry with the take, so nothing of this entry draws a version above.
+    pub(crate) fn next_kv_version_after_entry(&mut self, kv: u64) {
         self.next_kv_version = self.next_kv_version.max(kv);
     }
 

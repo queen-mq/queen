@@ -1501,8 +1501,16 @@ async fn served_headers(req: axum::extract::Request, next: axum::middleware::Nex
             served::GROUP_HEADER,
             axum::http::HeaderValue::from(group as u64),
         );
+        h.insert(
+            served::SUB_CLUSTER_HEADER,
+            axum::http::HeaderValue::from(group as u64),
+        );
         if let Some(leader) = leader {
             h.insert(served::LEADER_HEADER, axum::http::HeaderValue::from(leader));
+            h.insert(
+                served::SUB_CLUSTER_LEADER_HEADER,
+                axum::http::HeaderValue::from(leader),
+            );
         }
     }
     resp
@@ -4147,6 +4155,12 @@ mod tests {
         }
         fn served_by(h: &HeaderMap) -> (Option<&str>, Option<&str>) {
             let get = |k: &str| h.get(k).and_then(|v| v.to_str().ok());
+            // The sub-cluster's word carries the same values.
+            assert_eq!(get(served::SUB_CLUSTER_HEADER), get(served::GROUP_HEADER));
+            assert_eq!(
+                get(served::SUB_CLUSTER_LEADER_HEADER),
+                get(served::LEADER_HEADER)
+            );
             (get(served::GROUP_HEADER), get(served::LEADER_HEADER))
         }
 

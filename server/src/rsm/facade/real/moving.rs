@@ -1,0 +1,322 @@
+//! A namespace move's calls to this group (`crate::rsm::moving`,
+//! `PLAN_GROUPS_AND_MOVES.md` part 4): the reads a source answers, and the
+//! commands a move plans here.
+//!
+//! Every read waits until this node has applied what the group had committed
+//! when the read began, so a read that follows a freeze sees the frozen state
+//! whichever member answers it.
+
+use crate::rsm::batcher::{Command, Reply};
+use crate::rsm::facade::{ReqCtx, RsmError};
+use crate::rsm::moving::{
+    self as mv, ImportAppend, MoveOp, MoveOut, MoveReq, OwnerRow, PartInfo, Survey,
+};
+use crate::rsm::owner::NsKey;
+use crate::rsm::planner::catalog::{CatalogCommand, CatalogOp};
+use crate::rsm::qlog::set::QLogReader;
+use crate::rsm::store::{Keyspace, Store, TypedReads};
+
+use super::{reply_error, wall_micros, RaftFacade};
+
+fn store_err(e: crate::rsm::store::StoreError) -> RsmError {
+    RsmError::Internal(format!("store: {e}"))
+}
+
+impl RaftFacade {
+    pub(super) async fn moving_impl(&self, ctx: ReqCtx, req: MoveReq) -> Result<MoveOut, RsmError> {
+        if !self.cluster_allows(crate::rsm::effect::VERSION_10) {
+            return Err(RsmError::Rejected {
+                code: crate::rsm::planner::moving::NEEDS_VERSION_10.into(),
+                message: format!(
+                    "moves need cluster version 10 and this sub-cluster is at {}: a member still \
+                     runs an older release",
+                    self.cluster_version()
+                ),
+            });
+        }
+        match req {
+            MoveReq::Write(op) => self.move_write(&ctx, op).await,
+            MoveReq::Follow {
+                tenant,
+                namespace,
+                move_id,
+            } => {
+                self.lead_for_move(&ctx).await?;
+                mv::follow(
+                    self.store.watches(),
+                    &move_id,
+                    NsKey::new(&tenant, &namespace),
+                );
+                Ok(MoveOut::Following)
+            }
+            MoveReq::Unfollow { move_id } => {
+                mv::unfollow(self.store.watches(), &move_id);
+                Ok(MoveOut::Following)
+            }
+            MoveReq::Changes {
+                tenant,
+                namespace,
+                move_id,
+                max_rows,
+                partitions,
+            } => {
+                self.lead_for_move(&ctx).await?;
+                let k = NsKey::new(&tenant, &namespace);
+                let watches = self.store.watches().clone();
+                let out = self
+                    .store
+                    .read(|r| {
+                        let Some((mut at, left)) =
+                            mv::take_changes(&watches, &move_id, max_rows.max(1))
+                        else {
+                            return Ok(None);
+                        };
+                        if partitions {
+                            for pid in mv::pids_of(r, &k)? {
+                                at.push((
+                                    Keyspace::Partitions.slot() as u8,
+                                    crate::rsm::store::keys::pid_key(pid).to_vec(),
+                                ));
+                            }
+                        }
+                        Ok(Some((mv::rows_at(r, at)?, left)))
+                    })
+                    .map_err(store_err)?;
+                match out {
+                    Some((rows, left)) => Ok(MoveOut::Changes { rows, left }),
+                    None => Err(RsmError::Rejected {
+                        code: mv::CHANGES_LOST.into(),
+                        message: format!(
+                            "this node does not follow the changes of move {move_id:?}: its rows \
+                             are copied again"
+                        ),
+                    }),
+                }
+            }
+            MoveReq::Owner { tenant, namespace } => {
+                self.lead_for_move(&ctx).await?;
+                Ok(MoveOut::Owner(self.owner_row(&tenant, &namespace)?))
+            }
+            MoveReq::Listed => {
+                // Nothing moves here (one atomic load): no read of the store,
+                // no read index. The watcher asks every second.
+                if !self.engine.owners().any() {
+                    return Ok(MoveOut::Listed {
+                        now_us: wall_micros(),
+                        rows: Vec::new(),
+                    });
+                }
+                self.lead_for_move(&ctx).await?;
+                let keys = self.store.read(|r| mv::listed_in(r)).map_err(store_err)?;
+                let mut rows = Vec::with_capacity(keys.len());
+                for (k, _) in keys {
+                    if let Some(row) = self.owner_row(&k.tenant, &k.namespace)? {
+                        rows.push(mv::ListedOwner {
+                            tenant: k.tenant,
+                            namespace: k.namespace,
+                            row,
+                        });
+                    }
+                }
+                Ok(MoveOut::Listed {
+                    now_us: wall_micros(),
+                    rows,
+                })
+            }
+            MoveReq::Survey {
+                tenant, namespace, ..
+            } => {
+                self.lead_for_move(&ctx).await?;
+                let k = NsKey::new(&tenant, &namespace);
+                let mut s: Survey = self
+                    .store
+                    .read(|r| mv::survey(r, &k, &[]))
+                    .map_err(store_err)?;
+                s.owner = self.owner_row(&tenant, &namespace)?;
+                s.now_us = wall_micros();
+                Ok(MoveOut::Survey(s))
+            }
+            MoveReq::Rows {
+                tenant,
+                namespace,
+                cursor,
+                max_bytes,
+                ..
+            } => {
+                self.lead_for_move(&ctx).await?;
+                let k = NsKey::new(&tenant, &namespace);
+                let (rows, next, applied_index) = self
+                    .store
+                    .read(|r| {
+                        let (rows, next) = mv::page_rows(r, &k, &[], &cursor, max_bytes)?;
+                        Ok((rows, next, r.applied_index()?))
+                    })
+                    .map_err(store_err)?;
+                Ok(MoveOut::Rows {
+                    rows,
+                    next,
+                    applied_index,
+                })
+            }
+            MoveReq::Records {
+                tenant,
+                queue,
+                pid,
+                from,
+                upto,
+                max_bytes,
+                ..
+            } => {
+                self.lead_for_move(&ctx).await?;
+                self.records(&tenant, &queue, pid, from, upto, max_bytes)
+            }
+            MoveReq::Digest {
+                tenant, namespace, ..
+            } => {
+                self.lead_for_move(&ctx).await?;
+                let k = NsKey::new(&tenant, &namespace);
+                let d = self
+                    .store
+                    .read(|r| mv::digest(r, &k, &[]))
+                    .map_err(store_err)?;
+                Ok(MoveOut::Digest(d))
+            }
+        }
+    }
+
+    /// The owner row of `namespace` of `tenant` here, committed.
+    fn owner_row(&self, tenant: &str, namespace: &str) -> Result<Option<OwnerRow>, RsmError> {
+        let key = crate::namespaces::namespace_key(namespace);
+        let row = self
+            .store
+            .read(|r| r.kv(tenant, crate::namespaces::CATALOG_KV_NS, &key))
+            .map_err(store_err)?;
+        Ok(row
+            .and_then(|r| serde_json::from_slice::<serde_json::Value>(&r.value).ok())
+            .as_ref()
+            .and_then(OwnerRow::from_json))
+    }
+
+    /// A command of the move, planned here; the index it applied at.
+    async fn move_write(&self, ctx: &ReqCtx, op: MoveOp) -> Result<MoveOut, RsmError> {
+        let cmd = Command::Catalog(CatalogCommand {
+            request_id: ctx.request_id,
+            tenant: ctx.tenant.clone(),
+            op: CatalogOp::Move(op),
+        });
+        match self.submit(ctx, cmd).await? {
+            Reply::Done { at, .. } => Ok(MoveOut::Written {
+                index: at.map(|a| a.index).unwrap_or(0),
+            }),
+            other => Err(reply_error(other)),
+        }
+    }
+
+    /// Every read of a move is the group's leader's: the node that answers a
+    /// follow keeps what it follows in memory, and a member that does not
+    /// lead answers `retry` (a remote handle then asks the next member)
+    /// rather than a read index through another node.
+    async fn lead_for_move(&self, ctx: &ReqCtx) -> Result<(), RsmError> {
+        use crate::rsm::facade::Rsm;
+        if !self.leads(&ctx.tenant) {
+            return Err(RsmError::Retry {
+                leader_hint: self.leader_node(&ctx.tenant).map(|n| n.to_string()),
+            });
+        }
+        self.linearizable(ctx).await
+    }
+
+    /// Message records of partition `pid` of `tenant`/`queue` from `from` up
+    /// to `upto`, whole records only, at most about `max_bytes` of them.
+    fn records(
+        &self,
+        tenant: &str,
+        queue: &str,
+        pid: u64,
+        from: u64,
+        upto: u64,
+        max_bytes: usize,
+    ) -> Result<MoveOut, RsmError> {
+        let Some(reader) = self.qlog_reader.as_ref() else {
+            return Err(RsmError::Rejected {
+                code: "move_needs_queue_logs".into(),
+                message: "a move copies messages from the queue logs (QUEEN_RAFT_QLOG)".into(),
+            });
+        };
+        let part = self
+            .store
+            .read(|r| r.partition(pid))
+            .map_err(store_err)?
+            .ok_or_else(|| RsmError::Rejected {
+                code: "unknown_partition".into(),
+                message: format!("partition {pid} is not here"),
+            })?;
+        let bucket = crate::rsm::planner::bucket_of(tenant, queue, &part.partition);
+        let qid = QLogReader::queue_id_of(tenant, queue);
+        let mut off = from.max(part.log_start);
+        let last = (part.last_offset.max(-1) + 1) as u64;
+        let upto = upto.min(last.saturating_sub(1));
+        let mut appends: Vec<ImportAppend> = Vec::new();
+        let mut bytes = 0usize;
+        while off <= upto && last > 0 {
+            let rec = reader
+                .read_owned(qid, pid, off)
+                .map_err(|e| RsmError::Internal(format!("queue log read: {e}")))?;
+            let Some(rec) = rec else {
+                // A gap: retention took it since the copy began. Nothing below
+                // the partition's start is wanted.
+                return Err(RsmError::Rejected {
+                    code: "records_gone".into(),
+                    message: format!(
+                        "partition {pid}: offset {off} is not in its queue log any more"
+                    ),
+                });
+            };
+            if rec.count == 0 || rec.base_offset > off {
+                return Err(RsmError::Internal(format!(
+                    "partition {pid}: the record at {off} starts at {}",
+                    rec.base_offset
+                )));
+            }
+            off = rec.base_offset + u64::from(rec.count);
+            bytes += rec.payload.len() + rec.hashes.len() + 48;
+            appends.push(ImportAppend {
+                pid,
+                bucket,
+                base_offset: rec.base_offset,
+                count: rec.count,
+                created_at_us: rec.created_at_us,
+                hashes: rec.hashes,
+                blob: rec.payload,
+            });
+            if bytes >= max_bytes {
+                break;
+            }
+        }
+        let next = (off <= upto).then_some(off);
+        let (partition_row, queue_row) = self
+            .store
+            .read(|r| {
+                use crate::rsm::store::{keys, Keyspace, Reads};
+                let p = r
+                    .get_raw(Keyspace::Partitions, &keys::pid_key(pid))?
+                    .map(<[u8]>::to_vec)
+                    .unwrap_or_default();
+                let q = r
+                    .get_raw(Keyspace::Queues, &keys::queues(tenant, queue))?
+                    .map(<[u8]>::to_vec);
+                Ok((p, q))
+            })
+            .map_err(store_err)?;
+        Ok(MoveOut::Records {
+            appends,
+            next,
+            log_start: part.log_start,
+            partition_row: serde_bytes::ByteBuf::from(partition_row),
+            queue_row: queue_row.map(serde_bytes::ByteBuf::from),
+        })
+    }
+}
+
+/// [`PartInfo`] is what a survey says; re-exported for the driver's tests.
+pub type Part = PartInfo;

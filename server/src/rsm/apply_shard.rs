@@ -587,7 +587,7 @@ impl Shard {
                 hashes,
                 blob,
             } => {
-                self.append(
+                let imported = self.append(
                     w,
                     cx,
                     side,
@@ -602,7 +602,7 @@ impl Shard {
                         blob,
                     },
                 )?;
-                if let (Some(en), true) = (cx.engine, *count > 0) {
+                if let (Some(en), true, false) = (cx.engine, *count > 0, imported) {
                     en.on_append(*pid, (*base_offset + u64::from(*count) - 1) as i64);
                 }
                 Ok(())
@@ -741,6 +741,10 @@ impl Shard {
 
     // -- append ------------------------------------------------------------
 
+    /// `Ok(true)`: the append of a move's import (its namespace is arriving
+    /// here, `rsm/moving.rs`), which writes the bytes and the partition's
+    /// offsets only: the rows the source derived from it (dedup rows,
+    /// counters, the groups' work) arrive with the move's rows.
     fn append<W: Writes + ?Sized>(
         &mut self,
         w: &mut W,
@@ -748,7 +752,7 @@ impl Shard {
         side: &mut Side<'_>,
         ord: u32,
         a: AppendArgs<'_>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let AppendArgs {
             pid,
             bucket,
@@ -780,6 +784,20 @@ impl Shard {
                 detail: format!("pid {pid}: an append of no messages"),
             });
         }
+        let importing = cx.engine.is_some_and(|en| {
+            let owners = en.owners();
+            owners.any_applied() && {
+                let label = w
+                    .queue(&p.tenant, &p.queue)
+                    .ok()
+                    .flatten()
+                    .and_then(|c| c.namespace);
+                owners.applied_state(&crate::rsm::owner::NsKey::new(
+                    &p.tenant,
+                    label.as_deref().unwrap_or(crate::namespaces::DEFAULT),
+                )) == Some(crate::rsm::moving::OwnerState::Arriving)
+            }
+        });
 
         // A3b (`ALICE_PGLESS_NEWARCH.md` §5, the double-write kill): on the LIVE
         // path (`qlog_writer_external`) the payload lives ONCE, in the qlog —
@@ -886,7 +904,7 @@ impl Shard {
         // view forward: the probe ran in another transaction, on another node.
         // `DEDUP_INDEX=segment` records no row at all, so the list is not built.
         let end = base_offset + count as u64 - 1;
-        if dedup::record_index_mode() != dedup::IndexMode::Segment {
+        if !importing && dedup::record_index_mode() != dedup::IndexMode::Segment {
             self.accepted.clear();
             self.accepted
                 .extend(hashes.chunks_exact(16).enumerate().map(|(i, h)| {
@@ -917,6 +935,8 @@ impl Shard {
         }
         w.put_partition(pid, &p)?;
         let (tenant, queue) = (p.tenant.as_str(), p.queue.as_str());
+        // Imported records feed it too: `segment` mode serves the window
+        // from these hashes, and it must be whole when the namespace is taken.
         if dedup::record_index_mode() == dedup::IndexMode::Segment && !hashes.is_empty() {
             if let Some(en) = cx.engine {
                 en.cache_committed_hashes(
@@ -979,6 +999,9 @@ impl Shard {
         if created_at_us > self.max_created_at_us {
             self.max_created_at_us = created_at_us;
         }
+        if importing {
+            return Ok(true);
+        }
 
         // Counters (§6.4, D16): O(1) per effect at queue and tenant scope (and
         // the partition's retained bytes), plus O(subscribed groups) below.
@@ -1018,7 +1041,7 @@ impl Shard {
         self.stats.appends += 1;
         self.stats.messages += count as u64;
         self.stats.bytes_appended += retained_len;
-        Ok(())
+        Ok(false)
     }
 
     /// The queue's subscribed group names, in key order. With

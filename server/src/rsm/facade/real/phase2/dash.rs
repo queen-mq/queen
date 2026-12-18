@@ -292,7 +292,7 @@ impl RaftFacade {
             store.read(|r| {
                 let mut leases = Vec::new();
                 let mut qs = Vec::new();
-                r.scan_queues(&t, usize::MAX, &mut |q, _| {
+                crate::rsm::moving::scan_awake_queues(r, &t, usize::MAX, &mut |q, _| {
                     qs.push(q.to_string());
                     true
                 })?;

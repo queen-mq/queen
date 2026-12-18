@@ -824,7 +824,7 @@ fn feed_read(
             let applied = r.applied_index()?;
             let safe = now.saturating_sub(1).max(0);
             let mut names: Vec<String> = Vec::new();
-            r.scan_queues(tenant, usize::MAX, &mut |name, _cfg| {
+            crate::rsm::moving::scan_awake_queues(r, tenant, usize::MAX, &mut |name, _cfg| {
                 if ask.selects_queue(name) {
                     names.push(name.to_string());
                 }

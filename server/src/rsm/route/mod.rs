@@ -59,7 +59,9 @@ pub fn scan_visible<R: crate::rsm::store::TypedReads + ?Sized>(
     cb: &mut dyn FnMut(&str, QueueConfig) -> bool,
 ) -> crate::rsm::store::Result<usize> {
     let mut n = 0usize;
-    r.scan_queues(tenant, usize::MAX, &mut |name, cfg| {
+    // A namespace whose rows sleep here (arriving, or kept after a move) is
+    // its owner's to show.
+    crate::rsm::moving::scan_awake_queues(r, tenant, usize::MAX, &mut |name, cfg| {
         if is_hidden(name) {
             return true;
         }

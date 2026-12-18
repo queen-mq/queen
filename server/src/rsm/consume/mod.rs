@@ -347,6 +347,10 @@ pub struct Engine {
     /// what the pop path's namespace fence judges by. Set once by the facade
     /// that opens the group ([`Engine::set_place`]); the single group's until.
     place: RwLock<crate::namespaces::GroupPlace>,
+    /// This group's namespaces that are not plainly active
+    /// (`crate::rsm::moving::OwnerStates`): the guard's list, shared with the
+    /// planner and kept by apply. The engine serves none of them.
+    owners: Arc<crate::rsm::moving::OwnerStates>,
     lease: RwLock<Option<LeaderLease>>,
     waker: RwLock<Option<Waker>>,
     seg: RwLock<Option<frames::SegSource>>,
@@ -477,6 +481,7 @@ impl Engine {
             store,
             k,
             place: RwLock::new(crate::namespaces::GroupPlace::single()),
+            owners: Arc::new(crate::rsm::moving::OwnerStates::new()),
             lease: RwLock::new(None),
             waker: RwLock::new(None),
             seg: RwLock::new(None),
@@ -727,6 +732,180 @@ impl Engine {
         read(&self.place).clone()
     }
 
+    /// The guard's list of this group (`crate::rsm::moving::OwnerStates`).
+    pub fn owners(&self) -> &Arc<crate::rsm::moving::OwnerStates> {
+        &self.owners
+    }
+
+    /// Forget every group this engine holds of namespace `k`, which is not
+    /// active here any more (apply, when its flag lists it): its parts, its
+    /// waiters (answered empty), what it holds. What it changed and did not
+    /// checkpoint goes with it, unanswered, as on a change of leader; its
+    /// committed rows are what the move copies.
+    pub fn forget_namespace(&self, k: &crate::rsm::owner::NsKey) -> usize {
+        let groups: Vec<Arc<state::Group>> = read(&self.reg)
+            .by_id
+            .values()
+            .filter(|g| g.tenant == k.tenant)
+            .filter(|g| {
+                let cfg = read(&g.cfg).clone();
+                let ns = if g.queue.is_empty() {
+                    cfg.meta
+                        .as_ref()
+                        .map(|m| m.namespace.clone())
+                        .unwrap_or_default()
+                } else {
+                    cfg.queue.namespace.clone().unwrap_or_default()
+                };
+                ns == k.namespace
+            })
+            .cloned()
+            .collect();
+        for g in &groups {
+            self.drop_group(g);
+        }
+        groups.len()
+    }
+
+    /// The guard (PLAN_GROUPS_AND_MOVES.md, rule 2) for a consumption
+    /// command: the namespace of every queue it touches is active here.
+    /// `None` when it may run; else the refusal. One atomic load while
+    /// nothing moves.
+    fn owner_guard(&self, cmd: &Command) -> Option<Refusal> {
+        if !self.owners.any() {
+            return None;
+        }
+        // The restore hold (rule 4): nothing is served until the catalog's
+        // moves were checked.
+        if self.owners.held() {
+            return Some(Refusal::retry(
+                "unavailable",
+                "this sub-cluster was restored or recovered: it serves no namespace until it has \
+                 checked the catalog's moves",
+            ));
+        }
+        use crate::rsm::store::{Store, TypedReads};
+        type Touched = (crate::rsm::owner::NsKey, Option<String>);
+        let queue_of = |tenant: &str, queue: &str| -> Option<Touched> {
+            let label = self
+                .store
+                .read(|r| r.queue(tenant, queue))
+                .ok()
+                .flatten()
+                .and_then(|c| c.namespace);
+            Some((
+                crate::rsm::owner::NsKey::new(
+                    tenant,
+                    label.as_deref().unwrap_or(crate::namespaces::DEFAULT),
+                ),
+                Some(queue.to_string()),
+            ))
+        };
+        let pid_ns = |pid: u64| -> Option<Touched> {
+            let p = self.store.read(|r| r.partition(pid)).ok().flatten()?;
+            queue_of(&p.tenant, &p.queue)
+        };
+        let mut touched: Vec<Touched> = Vec::new();
+        match cmd {
+            Command::PopWildcard(c) | Command::PopPinned(c) => {
+                touched.extend(queue_of(&c.tenant, &c.queue));
+            }
+            Command::PopDiscover(c) => {
+                touched.push((crate::rsm::owner::NsKey::new(&c.tenant, &c.namespace), None));
+            }
+            Command::Ack(c) => {
+                for t in &c.targets {
+                    touched.extend(pid_ns(t.pid));
+                }
+            }
+            Command::AckPositional(c) => touched.extend(pid_ns(c.pid)),
+            Command::Nack(c) => touched.extend(pid_ns(c.pid)),
+            // A renew names a worker, not a queue: the engine holds no part of
+            // a namespace that is not active here, so it finds nothing of one.
+            Command::Renew(_) => {}
+            Command::DlqHead(c) => touched.extend(queue_of(&c.tenant, &c.queue)),
+            Command::Effects(c) => {
+                for e in &c.effects {
+                    if let Some(pid) = crate::rsm::moving::pid_of_effect(e) {
+                        touched.extend(pid_ns(pid));
+                    }
+                }
+            }
+            _ => {}
+        }
+        for (k, queue) in touched {
+            if !self.owners.might(&k) {
+                continue;
+            }
+            if self.owners.quiesced(&k) {
+                return Some(Refusal::retry(
+                    "unavailable",
+                    format!(
+                        "namespace {:?} is pausing while it moves to another sub-cluster",
+                        k.namespace
+                    ),
+                ));
+            }
+            if let Some(state) = self.owners.applied_state(&k) {
+                use crate::rsm::moving::OwnerState;
+                // Moved away, or arriving: the owner row names the group that
+                // serves it, and the refusal sends the call there (with the
+                // queue, so a router learns which namespace it is in).
+                if matches!(state, OwnerState::Moved | OwnerState::Arriving) {
+                    if let Some(w) = self.elsewhere(&k, state, queue) {
+                        return Some(Refusal::client(crate::namespaces::WRONG_GROUP, w.message()));
+                    }
+                }
+                if state != OwnerState::Active {
+                    return Some(Refusal::retry(
+                        "unavailable",
+                        format!(
+                            "namespace {:?} is not served by this sub-cluster now ({state:?})",
+                            k.namespace
+                        ),
+                    ));
+                }
+            }
+        }
+        None
+    }
+
+    /// Where namespace `k` is served while this group's row says `state`
+    /// (moved: the row's group; arriving: the group it comes from), read off
+    /// its owner row; `None` when the row cannot be read.
+    fn elsewhere(
+        &self,
+        k: &crate::rsm::owner::NsKey,
+        state: crate::rsm::moving::OwnerState,
+        queue: Option<String>,
+    ) -> Option<crate::namespaces::WrongGroup> {
+        use crate::rsm::moving::{OwnerRow, OwnerState};
+        use crate::rsm::store::{Store, TypedReads};
+        let row = self
+            .store
+            .read(|r| {
+                r.kv(
+                    &k.tenant,
+                    crate::namespaces::CATALOG_KV_NS,
+                    &crate::namespaces::namespace_key(&k.namespace),
+                )
+            })
+            .ok()
+            .flatten()?;
+        let row = OwnerRow::from_json(&serde_json::from_slice(&row.value).ok()?)?;
+        let group = match state {
+            OwnerState::Arriving => row.from.unwrap_or(row.group),
+            _ => row.group,
+        };
+        Some(crate::namespaces::WrongGroup {
+            group,
+            namespace: Some(k.namespace.clone()),
+            queue,
+            placed: true,
+            version: Some(row.version),
+        })
+    }
+
     pub fn serve(&self, cmd: &Command, now_us: i64) -> Served {
         if !Engine::mine(cmd) {
             return Served::NotMine;
@@ -770,6 +949,9 @@ impl Engine {
                 self.nudge();
                 return None;
             }
+        }
+        if let Some(refusal) = self.owner_guard(cmd) {
+            return Some(Reply::Refused(refusal));
         }
         let out = match cmd {
             Command::PopWildcard(c) => self.pop(c, pop::Kind::Wildcard, now_us, sink),
@@ -930,6 +1112,9 @@ impl Engine {
         // Nothing runs on the incarnation being replaced while it is (a term
         // change without a step-down in between: the batcher's first look).
         self.leader.store(false, Ordering::Release);
+        // What an earlier leadership of this node planned of a move is
+        // applied (and listed) by now, or gone (`rsm/moving.rs`).
+        self.owners.clear_planned();
         // The cluster version as the store has it now: never above the
         // cluster's (the batcher's cycles move it up as their reads see more,
         // `note_cluster_version`); the baseline if the read fails.
