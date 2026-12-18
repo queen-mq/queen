@@ -77,6 +77,45 @@ fn op_first_key(op: &Value) -> Option<&str> {
         .or_else(|| op.get("prefix").and_then(Value::as_str))
 }
 
+/// A step whose decision would sit on a sub-cluster of one node while a
+/// bigger one takes part: refused even where one-node sub-clusters may take
+/// part, so a step's outcome is never on one disk when a safer place exists
+/// (part 11). The decision group stays the lowest of the step's groups, the
+/// rule every router and resolver shares.
+pub const SINGLE_NODE_DECIDER: &str = "single_node_decider";
+
+/// Part 2's and part 11's refusals of a step over `groups`, decided in
+/// `decider`, by how many nodes each sub-cluster has (`0`: not known, not
+/// judged). `allowed`: `QUEEN_SINGLE_NODE_CROSS_STEPS=1`.
+pub(crate) fn single_node_refusal(
+    groups: &[usize],
+    decider: usize,
+    nodes_of: impl Fn(usize) -> usize,
+    allowed: bool,
+) -> Option<RsmError> {
+    let one = groups.iter().copied().find(|g| nodes_of(*g) == 1)?;
+    if !allowed {
+        return Some(RsmError::Rejected {
+            code: SINGLE_NODE_CROSS_STEP.into(),
+            message: format!(
+                "sub-cluster {one} has one node: it takes no part in a transaction across \
+                 namespaces (QUEEN_SINGLE_NODE_CROSS_STEPS=1 allows it)"
+            ),
+        });
+    }
+    if nodes_of(decider) == 1 && groups.iter().any(|g| nodes_of(*g) > 1) {
+        return Some(RsmError::Rejected {
+            code: SINGLE_NODE_DECIDER.into(),
+            message: format!(
+                "this transaction would be decided in sub-cluster {decider}, which has one node, \
+                 while a sub-cluster with more takes part: number the one-node sub-clusters above \
+                 the others, or keep the namespaces together"
+            ),
+        });
+    }
+    None
+}
+
 /// How many prepared steps the resolver reads at a time ([`GroupRouter::resolve_cross_steps`]).
 const RESOLVE_PAGE: usize = 1000;
 
@@ -2662,6 +2701,37 @@ pub(super) fn joined(status: u16, v: Value) -> ApiOut {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_one_node_sub_cluster_never_holds_a_decision_a_bigger_one_could() {
+        let nodes = |g: usize| match g {
+            0 => 3,
+            1 => 1,
+            2 => 3,
+            _ => 0,
+        };
+        let code = |r: Option<RsmError>| match r {
+            Some(RsmError::Rejected { code, .. }) => Some(code),
+            Some(other) => panic!("{other:?}"),
+            None => None,
+        };
+        // Off: no one-node sub-cluster in a step.
+        assert_eq!(
+            code(single_node_refusal(&[0, 1], 0, nodes, false)).as_deref(),
+            Some(SINGLE_NODE_CROSS_STEP)
+        );
+        // On: decided in a three-node sub-cluster, fine.
+        assert_eq!(code(single_node_refusal(&[0, 1], 0, nodes, true)), None);
+        // On, but the lowest is the one-node one and a bigger one takes part.
+        assert_eq!(
+            code(single_node_refusal(&[1, 2], 1, nodes, true)).as_deref(),
+            Some(SINGLE_NODE_DECIDER)
+        );
+        // Only three-node sub-clusters: nothing to judge.
+        assert_eq!(code(single_node_refusal(&[0, 2], 0, nodes, false)), None);
+        // Not known yet (0 nodes in the copy): not judged.
+        assert_eq!(code(single_node_refusal(&[0, 7], 0, nodes, false)), None);
+    }
+
+    #[test]
     fn a_router_never_learns_an_older_placement() {
         let cats = Catalogs::default();
         let w = |group: usize, version: Option<u64>| WrongGroup {
@@ -3396,16 +3466,14 @@ impl GroupRouter {
             // (QUEEN_SINGLE_NODE_CROSS_STEPS=1).
             if let Some(view) = self.cluster_view() {
                 let copy = view.copy();
-                if let Some((g, _)) = parts.iter().find(|(g, _)| copy.nodes_of(*g) == 1) {
-                    if !crate::rsm::facade::real::single_node_cross_steps() {
-                        return Err(RsmError::Rejected {
-                            code: SINGLE_NODE_CROSS_STEP.into(),
-                            message: format!(
-                                "sub-cluster {g} has one node: it takes no part in a transaction \
-                                 across namespaces (QUEEN_SINGLE_NODE_CROSS_STEPS=1 allows it)"
-                            ),
-                        });
-                    }
+                let groups: Vec<usize> = parts.iter().map(|(g, _)| *g).collect();
+                if let Some(refused) = single_node_refusal(
+                    &groups,
+                    self.decision_group(&tenant, &groups),
+                    |g| copy.nodes_of(g),
+                    crate::rsm::facade::real::single_node_cross_steps(),
+                ) {
+                    return Err(refused);
                 }
             }
             let step = crate::frames::uuid_bytes_to_string(&crate::util::uuidv7_bytes());
