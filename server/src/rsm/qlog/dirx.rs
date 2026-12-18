@@ -286,6 +286,12 @@ impl Run {
         (lo, hi)
     }
 
+    /// This run's extents of `pid`, in offset order. O(log n) to find them.
+    pub fn extents_of_pid(&self, pid: u64) -> impl Iterator<Item = Extent> + '_ {
+        let (lo, hi) = self.span_of(pid);
+        (lo..hi).map(move |i| self.extent(i))
+    }
+
     /// Where `(pid, offset)` falls among this run's extents. O(log n).
     pub fn find(&self, pid: u64, offset: u64) -> Find {
         let (lo, hi) = self.span_of(pid);

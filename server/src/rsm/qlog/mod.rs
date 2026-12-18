@@ -2119,6 +2119,53 @@ impl QLog {
         }
     }
 
+    /// The sealed files that can hold a record of `pid` with `end > lo` and
+    /// `base_offset <= hi`, NEWEST first: every file no directory run covers
+    /// yet, and of the files a run covers only those it names for `pid` in that
+    /// range, so a walk costs one lookup per run plus one per file outside the
+    /// runs, whatever the log retains. A run only names candidates: the file's own
+    /// index stays the authority (retention may have rewritten or removed it).
+    ///
+    /// 2026-12-18: the walks over a partition's committed records
+    /// ([`QLog::committed_candidates`], [`QLog::band_plan`]) asked EVERY sealed
+    /// file's index, two binary searches each. A dedup seed is such a walk:
+    /// at 30,000 new partitions a second, each last written minutes before,
+    /// the 700 files two minutes of 3M msg/s seal took 60% of the planner's
+    /// time and stalled the pushes (segment mode, 10M partitions, on VMs).
+    fn sealed_files_of(&self, pid: u64, lo: u64, hi: u64) -> Vec<u64> {
+        let mut out = Vec::new();
+        // Exclusive upper bound of the file ids still to visit.
+        let mut upper: Option<u64> = None;
+        loop {
+            let next = match upper {
+                None => self.sealed.keys().next_back(),
+                Some(u) => self.sealed.range(..u).next_back().map(|(id, _)| id),
+            };
+            let Some(&file_id) = next else {
+                break;
+            };
+            match self.dirx_run_of(file_id) {
+                Some(run) => {
+                    // `e.file_id <= file_id`: a run reaching past what is left
+                    // to visit names nothing twice.
+                    out.extend(
+                        run.extents_of_pid(pid)
+                            .filter(|e| e.end > lo && e.first <= hi && e.file_id <= file_id)
+                            .map(|e| e.file_id),
+                    );
+                    upper = Some(run.files().0);
+                }
+                None => {
+                    out.push(file_id);
+                    upper = Some(file_id);
+                }
+            }
+        }
+        out.sort_unstable_by(|a, b| b.cmp(a));
+        out.dedup();
+        out
+    }
+
     /// Read one record by its position, checksum-verified. `file_id`/`offset`
     /// come from a [`Loc`] returned by [`QLog::append_group`], or from a
     /// [`ScanEntry`]. The record's own `len` bounds the read.
@@ -2874,12 +2921,20 @@ impl QLog {
         }
         // Newest first, stopping at the first file whose records of `pid` all
         // end at or below `from_base`: offsets only grow with the file id.
-        for (file_id, view) in self.sealed.iter().rev() {
+        // Only the files that can hold a record ending in `(from_base,
+        // committed_end]` are asked ([`QLog::sealed_files_of`]).
+        if committed_end <= from_base {
+            return cand;
+        }
+        for file_id in self.sealed_files_of(pid, from_base, committed_end) {
+            let Some(view) = self.sealed.get(&file_id) else {
+                continue; // a run names a file retention removed since
+            };
             let recs = view.records_of(pid);
             let all_below = !recs.is_empty() && recs.iter().all(|r| r.end <= from_base);
             for r in recs {
                 if r.end > from_base && r.end <= committed_end {
-                    cand.entry(r.base_offset).or_insert((*file_id, r));
+                    cand.entry(r.base_offset).or_insert((file_id, r));
                 }
             }
             if all_below {
@@ -3016,13 +3071,17 @@ impl QLog {
                 }
                 // Newest first; a file whose records of `pid` all end at or
                 // below `lo` ends the walk (older files are older still).
-                for (file_id, view) in self.sealed.iter().rev() {
+                // Only the files that can hold the band are asked.
+                for file_id in self.sealed_files_of(pid, lo, hi) {
+                    let Some(view) = self.sealed.get(&file_id) else {
+                        continue;
+                    };
                     if view.pid_end(pid).is_some_and(|end| end <= lo) {
                         break;
                     }
                     for r in view.records_overlapping(pid, lo, hi) {
                         if r.end <= committed_end {
-                            cand.entry(r.base_offset).or_insert((*file_id, r));
+                            cand.entry(r.base_offset).or_insert((file_id, r));
                         }
                     }
                 }

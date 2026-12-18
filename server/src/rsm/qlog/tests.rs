@@ -2727,7 +2727,8 @@ fn dirx_settle(q: &mut QLog) -> usize {
 }
 
 /// What a log answers for every offset of `pids` up to `upto`, plus its
-/// answers to a grid of searches by time and a claim walk of each partition.
+/// answers to a grid of searches by time, a claim walk of each partition, and
+/// the dedup reads of its committed records (whole and by band).
 #[allow(clippy::type_complexity)]
 fn dirx_answers(
     q: &QLog,
@@ -2737,10 +2738,46 @@ fn dirx_answers(
     Vec<Option<Vec<u8>>>,
     Vec<Option<(u64, u64)>>,
     Vec<Vec<(u64, u64, i64)>>,
+    Vec<Vec<(u64, u64, i64, Vec<u8>)>>,
 ) {
     let mut reads = Vec::new();
     let mut befores = Vec::new();
     let mut walks = Vec::new();
+    let mut dedup = Vec::new();
+    for &pid in pids {
+        for (from, end) in [
+            (0, u64::MAX),
+            (0, upto / 2),
+            (2, upto),
+            (upto / 3, u64::MAX),
+            (upto, u64::MAX),
+        ] {
+            let frames = q.committed_frames(pid, from, end, true).expect("frames");
+            dedup.push(
+                frames
+                    .into_iter()
+                    .map(|f| (f.base_offset, f.end, f.created_at_us, f.hashes))
+                    .collect(),
+            );
+        }
+        for bands in [
+            vec![(0, 0)],
+            vec![(3, 9), (upto / 2, upto / 2 + 5)],
+            vec![(upto / 3, u64::MAX - 1)],
+        ] {
+            for end in [upto, u64::MAX] {
+                let frames = q
+                    .committed_hashes_in_bands(pid, &bands, end)
+                    .expect("bands");
+                dedup.push(
+                    frames
+                        .into_iter()
+                        .map(|f| (f.base_offset, f.end, f.created_at_us, f.hashes.to_vec()))
+                        .collect(),
+                );
+            }
+        }
+    }
     for &pid in pids {
         for off in 0..upto {
             reads.push(q.read_payload(pid, off).expect("read"));
@@ -2767,7 +2804,55 @@ fn dirx_answers(
         }
     }
     hints_agree(q, pids, upto);
-    (reads, befores, walks)
+    candidates_agree(q, pids, upto);
+    (reads, befores, walks, dedup)
+}
+
+/// The committed records of `pid` as a walk found them before 2026-12-18:
+/// every sealed file's index asked, newest first, as `(base, end, file)`.
+fn committed_by_every_file(q: &QLog, pid: u64, from: u64, end: u64) -> Vec<(u64, u64, u64)> {
+    let mut cand = std::collections::BTreeMap::new();
+    if let Some(active) = q.active_index.file_id() {
+        for r in q.active_index.records_of_from(pid, from) {
+            if r.end <= end {
+                cand.entry(r.base_offset).or_insert((r.end, active));
+            }
+        }
+    }
+    for (file_id, view) in q.sealed.iter().rev() {
+        let recs = view.records_of(pid);
+        let all_below = !recs.is_empty() && recs.iter().all(|r| r.end <= from);
+        for r in recs {
+            if r.end > from && r.end <= end {
+                cand.entry(r.base_offset).or_insert((r.end, *file_id));
+            }
+        }
+        if all_below {
+            break;
+        }
+    }
+    cand.into_iter().map(|(b, (e, f))| (b, e, f)).collect()
+}
+
+/// The walk that asks only the files the directory names finds every record,
+/// in the same file, that asking every file found.
+fn candidates_agree(q: &QLog, pids: &[u64], upto: u64) {
+    for &pid in pids {
+        for from in [0, 1, 2, upto / 3, upto / 2, upto] {
+            for end in [0, 1, upto / 2, upto, u64::MAX] {
+                let got: Vec<(u64, u64, u64)> = q
+                    .committed_candidates(pid, from, end)
+                    .into_iter()
+                    .map(|(b, (f, r))| (b, r.end, f))
+                    .collect();
+                assert_eq!(
+                    got,
+                    committed_by_every_file(q, pid, from, end),
+                    "pid {pid} from {from} end {end}"
+                );
+            }
+        }
+    }
 }
 
 /// A hint only says where to look first: from every sealed file, from the
@@ -2885,6 +2970,8 @@ fn the_directory_answers_exactly_what_the_files_answer() {
         starts.insert(pid, 0);
     }
     assert!(reclaim_all(&mut q, &starts) > 0);
+    // Runs built before retention name files it removed or rewrote since.
+    candidates_agree(&q, &pids, upto);
     for off in 0..upto {
         assert_eq!(q.read_payload(4, off).unwrap(), None, "pid 4 offset {off}");
         let want = truth.0[off as usize].clone();
@@ -2906,6 +2993,7 @@ fn the_directory_answers_exactly_what_the_files_answer() {
     }
     dirx_settle(&mut q);
     assert!(!q.dirx_has_dead_runs());
+    candidates_agree(&q, &pids, upto);
     for off in 60..upto {
         assert_eq!(
             q.read_payload(3, off).unwrap(),
@@ -2913,6 +3001,47 @@ fn the_directory_answers_exactly_what_the_files_answer() {
             "pid 3 offset {off} after the directory caught up"
         );
     }
+}
+
+/// 2026-12-18: a partition written long ago is read from the files that hold
+/// it, not from every sealed file. A dedup seed reads a partition's committed
+/// records (`segment` mode seeds each partition its filter forgot, when a push
+/// touches it again), and each asked every sealed file's index: 30,000 seeds a
+/// second over 700 files took 60% of the planner and stalled the pushes (VMs,
+/// 10M partitions at 3M msg/s). A "maybe" of its filter reads by band, the
+/// same walk.
+#[test]
+fn a_partition_written_long_ago_is_read_only_from_the_files_that_hold_it() {
+    use super::index::SPANS_ASKED;
+    let td = TmpDir::new("dirx-seed");
+    let (mut q, _) = QLog::open(td.path(), 77, QLogOptions::testing(300)).unwrap();
+    // Partition 9 is written once, first; partition 3 then fills the files.
+    append_one(&mut q, 1, 9, 0, 10_000);
+    for i in 0..400u64 {
+        append_one(&mut q, i + 2, 3, i, 10_001 + i as i64);
+    }
+    let files = q.file_count();
+    assert!(files > 100, "the fixture needs many files, got {files}");
+    dirx_settle(&mut q);
+    let (runs, uncovered) = q.dirx_stats();
+    let asked = |read: &dyn Fn() -> usize| {
+        SPANS_ASKED.with(|n| n.set(0));
+        let frames = read();
+        (frames, SPANS_ASKED.with(|n| n.get()) as usize)
+    };
+    let (frames, n) = asked(&|| q.committed_frames(9, 0, 1, true).unwrap().len());
+    assert_eq!(frames, 1, "the seed finds the partition's one message");
+    assert!(
+        n <= uncovered + 1,
+        "the seed asked {n} of {files} files ({runs} runs, {uncovered} files outside them)"
+    );
+    let (frames, n) = asked(&|| q.committed_hashes_in_bands(9, &[(0, 0)], 1).unwrap().len());
+    assert_eq!(frames, 1, "the band read finds it");
+    // Two lookups a file asked: where its records of 9 end, then the band's.
+    assert!(
+        n <= 2 * (uncovered + 1),
+        "the band read asked {n} of {files} files ({runs} runs, {uncovered} files outside them)"
+    );
 }
 
 /// A log that seals more than a build's worth of files between two passes

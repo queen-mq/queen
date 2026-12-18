@@ -257,6 +257,13 @@ pub const SMALL_INDEX: usize = 4096;
 /// Sealed-file indexes this process holds mapped ([`mapped_views`]).
 static MAPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+#[cfg(test)]
+thread_local! {
+    /// Sealed-file indexes this thread asked for a partition's records
+    /// (tests: how many files a walk visits).
+    pub(crate) static SPANS_ASKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// How many sealed-file indexes are memory-mapped right now, in every log.
 pub fn mapped_views() -> u64 {
     MAPPED.load(std::sync::atomic::Ordering::Relaxed)
@@ -561,6 +568,8 @@ impl View {
 
     /// The half-open range of records belonging to `pid`.
     fn span_of(&self, pid: u64) -> (usize, usize) {
+        #[cfg(test)]
+        SPANS_ASKED.with(|n| n.set(n.get() + 1));
         let lo = self.partition_point(|r| r.pid < pid);
         let hi = self.partition_point(|r| r.pid <= pid);
         (lo, hi)
