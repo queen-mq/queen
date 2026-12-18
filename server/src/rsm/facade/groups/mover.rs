@@ -117,7 +117,7 @@ fn waits(e: &MoveFailed) -> bool {
 }
 
 /// The knobs of one move.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct MoveOptions {
     pub page_bytes: usize,
     pub freeze_max_ms: u64,
@@ -138,6 +138,9 @@ pub struct MoveOptions {
     /// whole copy of the rows (a new leader, a restart).
     #[doc(hidden)]
     pub lose_changes_once: bool,
+    /// Asked between steps until the give-away: `true` calls the move off
+    /// (a person cancelled it).
+    pub cancelled: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 impl Default for MoveOptions {
@@ -153,6 +156,7 @@ impl Default for MoveOptions {
             die_after: None,
             stall_after_freeze: None,
             lose_changes_once: false,
+            cancelled: None,
         }
     }
 }
@@ -286,6 +290,15 @@ impl Run<'_> {
     fn step(&mut self, step: &'static str) {
         self.progress.step = step;
         (self.report)(&self.progress);
+    }
+
+    /// A person cancelled the move: it is called off (before the give-away
+    /// only; after it the move only goes forward).
+    fn check_cancel(&self) -> Result<(), MoveFailed> {
+        match &self.opts.cancelled {
+            Some(c) if c() => Err(MoveFailed::of("cancelled", "the move was cancelled")),
+            _ => Ok(()),
+        }
     }
 
     /// Tests: the driver dies here when asked to ([`MoveOptions::die_after`]).
@@ -909,6 +922,7 @@ async fn run_copy(run: &mut Run<'_>, s: &Survey) -> Result<Moved, MoveFailed> {
     }
     // 4. Rows, while clients keep working: a whole copy, then passes of what
     //    changed, until one is small (part 4b).
+    run.check_cancel()?;
     run.step("copyingRows");
     let mut restarts = 0u32;
     let mut rows = run.copy_all_rows().await?;
@@ -936,6 +950,7 @@ async fn run_copy(run: &mut Run<'_>, s: &Survey) -> Result<Moved, MoveFailed> {
         rows += n;
         run.progress.passes += 1;
         run.progress.rows_copied = rows;
+        run.check_cancel()?;
         let took = started.elapsed();
         // The pause is about the last pass again: what changed meanwhile.
         run.progress.estimated_pause_ms = Some(took.as_millis() as u64);
@@ -1000,6 +1015,7 @@ async fn run_copy(run: &mut Run<'_>, s: &Survey) -> Result<Moved, MoveFailed> {
             format!("the copy differs from the source: {a:?} against {b:?}"),
         ));
     }
+    run.check_cancel()?;
     // 8. The decision.
     run.step("givenAway");
     write(

@@ -1,0 +1,1117 @@
+//! A node of a cluster made of sub-clusters (PLAN_GROUPS_AND_MOVES.md,
+//! parts 1 and 2): its copy of the catalog, its report every 5 seconds to
+//! each catalog member, and its router's table kept from the copy.
+//!
+//! The router holds one handle per sub-cluster number: this node's own data
+//! group, and a remote handle for each other sub-cluster made from the node
+//! rows of the copy. A sub-cluster that joins later is a new handle in a new
+//! table; no node restarts.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+use crate::rsm::catalog::{
+    self as cat, CatalogCopy, ClusterOut, ClusterReq, NodeReport, NodeRow, PairLoad, ReportIn,
+    SubState,
+};
+use crate::rsm::facade::{Deadline, ReqCtx, Rsm, RsmError};
+
+use super::remote::RemoteGroup;
+use super::GroupRouter;
+
+/// What a node of a sub-cluster knows of the cluster.
+pub struct ClusterView {
+    /// This node, as it reports itself.
+    pub me: NodeRow,
+    /// One handle per catalog member: this node's own catalog group when it
+    /// is one, a remote handle with that member's address otherwise.
+    members: Vec<Arc<dyn Rsm>>,
+    copy: RwLock<CatalogCopy>,
+    /// Where the copy is kept for the next boot.
+    path: Option<PathBuf>,
+    /// The data directory: its disk is in the report.
+    data_dir: PathBuf,
+    token: Option<String>,
+    /// The addresses each sub-cluster's handle was made with.
+    made: Mutex<HashMap<usize, Vec<String>>>,
+    /// The catalog's last refusal of this node, if any.
+    refused: Mutex<Option<String>>,
+    /// This node's own catalog group, when it is a member: it writes the
+    /// advice once a minute while it leads.
+    local_catalog: Option<Arc<dyn Rsm>>,
+    prev: Mutex<Option<Prev>>,
+}
+
+/// The readings of the last report, for rates.
+struct Prev {
+    at: Instant,
+    cpu_us: u64,
+    net: Option<(u64, u64)>,
+    pushed: HashMap<(String, String), u64>,
+    pairs: HashMap<(String, String, String), u64>,
+}
+
+impl ClusterView {
+    /// `members`: one handle per catalog member. `path`: the copy's file.
+    pub fn new(
+        me: NodeRow,
+        members: Vec<Arc<dyn Rsm>>,
+        path: Option<PathBuf>,
+        data_dir: PathBuf,
+        token: Option<String>,
+    ) -> ClusterView {
+        // The member handle that is this node's own facade, if any.
+        let local_catalog = members
+            .iter()
+            .find(|m| m.cluster_reports().is_some())
+            .cloned();
+        let copy = path
+            .as_deref()
+            .and_then(CatalogCopy::load)
+            .unwrap_or_default();
+        ClusterView {
+            me,
+            members,
+            copy: RwLock::new(copy),
+            path,
+            data_dir,
+            token,
+            made: Mutex::new(HashMap::new()),
+            refused: Mutex::new(None),
+            local_catalog,
+            prev: Mutex::new(None),
+        }
+    }
+
+    /// The catalog as this node holds it.
+    pub fn copy(&self) -> CatalogCopy {
+        self.copy.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The catalog's last refusal of this node.
+    pub fn refused(&self) -> Option<String> {
+        self.refused
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// The handles of the catalog members.
+    pub fn members(&self) -> &[Arc<dyn Rsm>] {
+        &self.members
+    }
+}
+
+fn ctx() -> ReqCtx {
+    ReqCtx::new(cat::TENANT, Deadline::after(Duration::from_secs(4)))
+}
+
+impl GroupRouter {
+    /// This node's view of the cluster, when it is a node of sub-clusters.
+    pub fn cluster_view(&self) -> Option<&Arc<ClusterView>> {
+        self.cluster.as_ref()
+    }
+
+    /// This router on a node of sub-clusters ([`ClusterView`]): its table
+    /// is made from the view's copy now and on every change.
+    pub fn with_cluster(mut self, view: ClusterView) -> GroupRouter {
+        self.cluster = Some(Arc::new(view));
+        self.refresh_table();
+        self
+    }
+
+    /// The sub-cluster this node is a member of: its one local data group.
+    pub fn local_sub_cluster(&self) -> usize {
+        let t = self.table();
+        t.local.iter().position(|l| *l).unwrap_or(0)
+    }
+
+    /// One remote handle per sub-cluster of the copy, other than this
+    /// node's own; a handle is made again only when its addresses changed.
+    /// A retired sub-cluster keeps the handle it had (its number answers no
+    /// new placement; a stale call still reaches it while it runs).
+    fn refresh_table(&self) {
+        let Some(view) = &self.cluster else { return };
+        let copy = view.copy();
+        let me = self.local_sub_cluster();
+        let mut made = view.made.lock().unwrap_or_else(|e| e.into_inner());
+        for (n, sub) in &copy.subs {
+            if *n == me || *n >= cat::GROUP || sub.state == SubState::Retired {
+                continue;
+            }
+            let addrs: Vec<String> = copy
+                .raft_addrs_of(*n)
+                .iter()
+                .filter_map(|a| crate::rsm::replicator::raft::cluster::group_raft_addr(a, *n).ok())
+                .collect();
+            if addrs.is_empty() || made.get(n) == Some(&addrs) {
+                continue;
+            }
+            tracing::info!(target: "rsm", sub_cluster = n, members = ?addrs, "cluster: a sub-cluster is reachable");
+            self.set_group(
+                *n,
+                Arc::new(RemoteGroup::new(*n, addrs.clone(), view.token.clone())),
+                false,
+            );
+            made.insert(*n, addrs);
+        }
+    }
+
+    /// This node's report: its role in its sub-cluster, its machine, and
+    /// when it leads, its sub-cluster's namespaces and pairs.
+    fn build_report(&self, view: &ClusterView) -> NodeReport {
+        let me = self.local_sub_cluster();
+        let group = self.group(me);
+        let h = group.health();
+        let now = Instant::now();
+        let (user, sys, rss) = crate::syscollect::rusage();
+        let cpu_us = user + sys;
+        let net = crate::syscollect::net_bytes();
+        let leads = h.role == "leader";
+        let role = if leads {
+            "leader"
+        } else if !h.leader_known {
+            "unknown"
+        } else if h.lag_ms > 5_000 {
+            "catchingUp"
+        } else {
+            "follower"
+        };
+        let disk = crate::syscollect::filesystem_usage(&view.data_dir);
+        let mut report = NodeReport {
+            node: view.me.id,
+            sub_cluster: me,
+            at_us: wall_us(),
+            role: role.to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            uptime_seconds: started().elapsed().as_secs(),
+            term: h.term,
+            applied: h.applied,
+            lag_ms: h.lag_ms,
+            cluster_version: h.cluster_version,
+            cpus: crate::syscollect::cpus(),
+            mem_bytes: crate::syscollect::anon_bytes().or(Some(rss)),
+            mem_limit_bytes: crate::syscollect::memory_limit_bytes(),
+            disk_used_bytes: disk.map(|(total, avail)| total.saturating_sub(avail)),
+            disk_total_bytes: disk.map(|(total, _)| total),
+            ..NodeReport::default()
+        };
+        let loads = if leads {
+            group.namespace_loads()
+        } else {
+            Vec::new()
+        };
+        let touched = self.steps.touched();
+        let mut prev = view.prev.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = prev.as_ref() {
+            let dt = now.duration_since(p.at).as_secs_f64().max(0.001);
+            report.cpu_cores = Some(cpu_us.saturating_sub(p.cpu_us) as f64 / 1e6 / dt);
+            if let (Some((i, o)), Some((pi, po))) = (net, p.net) {
+                report.net_in_per_s = Some(i.saturating_sub(pi) as f64 / dt);
+                report.net_out_per_s = Some(o.saturating_sub(po) as f64 / dt);
+            }
+            report.namespaces = loads
+                .iter()
+                .map(|l| {
+                    let was = p
+                        .pushed
+                        .get(&(l.tenant.clone(), l.namespace.clone()))
+                        .copied()
+                        .unwrap_or(l.messages);
+                    let mut l = l.clone();
+                    l.push_per_s = l.messages.saturating_sub(was) as f64 / dt;
+                    l
+                })
+                .collect();
+            report.pairs = touched
+                .iter()
+                .filter_map(|((t, a, b), n)| {
+                    let was = p
+                        .pairs
+                        .get(&(t.clone(), a.clone(), b.clone()))
+                        .copied()
+                        .unwrap_or(0);
+                    (*n > was).then(|| PairLoad {
+                        tenant: t.clone(),
+                        a: a.clone(),
+                        b: b.clone(),
+                        steps_per_s: (n - was) as f64 / dt,
+                    })
+                })
+                .collect();
+        } else {
+            report.namespaces = loads.clone();
+        }
+        *prev = Some(Prev {
+            at: now,
+            cpu_us,
+            net,
+            pushed: loads
+                .iter()
+                .map(|l| ((l.tenant.clone(), l.namespace.clone()), l.messages))
+                .collect(),
+            pairs: touched.into_iter().collect(),
+        });
+        drop(prev);
+        report.cap();
+        report
+    }
+
+    /// Report to every catalog member at once and take the catalog's changes
+    /// in. How many members answered.
+    pub async fn report_once(&self) -> usize {
+        let Some(view) = self.cluster.clone() else {
+            return 0;
+        };
+        let report = self.build_report(&view);
+        let have = view.copy.read().unwrap_or_else(|e| e.into_inner()).version;
+        let calls = view.members.iter().map(|m| {
+            let req = ClusterReq::Report(ReportIn {
+                node: view.me.clone(),
+                report: report.clone(),
+                have,
+            });
+            let m = m.clone();
+            async move { m.cluster(ctx(), req).await }
+        });
+        let answers = futures_util::future::join_all(calls).await;
+        let mut answered = 0;
+        let mut changed = false;
+        for a in answers {
+            match a {
+                Ok(ClusterOut::Report(out)) => {
+                    answered += 1;
+                    if let Some(why) = &out.refused {
+                        tracing::error!(target: "rsm", reason = %why, "cluster: the catalog refuses this node");
+                    }
+                    *view.refused.lock().unwrap_or_else(|e| e.into_inner()) = out.refused.clone();
+                    let mut copy = view.copy.write().unwrap_or_else(|e| e.into_inner());
+                    changed |= copy.apply(&out.rows);
+                }
+                Ok(other) => {
+                    tracing::warn!(target: "rsm", answer = ?other, "cluster: a catalog member answered a report with something else")
+                }
+                Err(e) => log_unanswered(&e),
+            }
+        }
+        if changed {
+            self.refresh_table();
+            if let Some(path) = &view.path {
+                if let Err(e) = view.copy().save(path) {
+                    tracing::warn!(target: "rsm", error = %e, "cluster: the catalog copy could not be written");
+                }
+            }
+        }
+        answered
+    }
+
+    /// Report every [`cat::REPORT_EVERY`] for as long as the router lives;
+    /// once a minute, write the advice where this node's catalog leads.
+    pub fn spawn_reporter(self: &Arc<Self>) {
+        if self.cluster.is_none() {
+            return;
+        }
+        let me = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut n = 0u64;
+            loop {
+                let Some(r) = me.upgrade() else { return };
+                r.report_once().await;
+                n += 1;
+                if n % 12 == 0 {
+                    r.advise_once().await;
+                }
+                drop(r);
+                tokio::time::sleep(cat::REPORT_EVERY).await;
+            }
+        });
+    }
+
+    /// Ask this node's catalog group to write its advice: pieces written,
+    /// `None` when it does not lead (or is not here).
+    pub async fn advise_once(&self) -> Option<u64> {
+        let local = self.cluster.as_ref()?.local_catalog.clone()?;
+        match local.cluster(ctx(), ClusterReq::Advise).await {
+            Ok(ClusterOut::Written(n)) => n,
+            _ => None,
+        }
+    }
+}
+
+fn log_unanswered(e: &RsmError) {
+    tracing::debug!(target: "rsm", error = %e, "cluster: a catalog member did not take this node's report");
+}
+
+fn wall_us() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_micros() as i64)
+        .unwrap_or(0)
+}
+
+/// When this process started (first asked): the report's uptime.
+fn started() -> Instant {
+    static AT: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *AT.get_or_init(Instant::now)
+}
+
+// ---------------------------------------------------------------------------
+// The routes of `/api/v1/cluster` (PLAN_GROUPS_AND_MOVES_API.md)
+// ---------------------------------------------------------------------------
+
+use crate::rsm::catalog::{CatalogWrite, MoveRow, StepAt};
+use crate::rsm::facade::{ApiOut, ApiReq};
+use serde_json::{json, Value};
+
+fn refusal(status: u16, code: &str, message: impl Into<String>, extra: Value) -> ApiOut {
+    let mut body = json!({"code": code, "error": message.into()});
+    if let (Some(b), Some(e)) = (body.as_object_mut(), extra.as_object()) {
+        for (k, v) in e {
+            b.insert(k.clone(), v.clone());
+        }
+    }
+    ApiOut::json(status, &body.to_string())
+}
+
+/// An instant of a query: epoch milliseconds, or ISO-8601 UTC
+/// (`2026-12-18T09:00:05.123Z`).
+pub(crate) fn parse_instant_us(v: &str) -> Option<i64> {
+    if let Ok(ms) = v.parse::<i64>() {
+        return Some(ms * 1000);
+    }
+    let v = v.trim_end_matches('Z');
+    let (date, time) = v.split_once('T')?;
+    let mut d = date.split('-').map(|x| x.parse::<i64>());
+    let (y, m, day) = (d.next()?.ok()?, d.next()?.ok()?, d.next()?.ok()?);
+    let (hms, frac) = time.split_once('.').unwrap_or((time, "0"));
+    let mut t = hms.split(':').map(|x| x.parse::<i64>());
+    let (h, mi, s) = (t.next()?.ok()?, t.next()?.ok()?, t.next()?.ok()?);
+    let ms: i64 = format!("{frac:0<3}")[..3].parse().ok()?;
+    // Days from civil (Howard Hinnant's algorithm).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(((days * 86_400 + h * 3600 + mi * 60 + s) * 1000 + ms) * 1000)
+}
+
+fn query<'a>(q: Option<&'a str>, key: &str) -> Option<&'a str> {
+    q?.split('&').find_map(|kv| {
+        let (k, v) = kv.split_once('=')?;
+        (k == key).then_some(v)
+    })
+}
+
+impl GroupRouter {
+    /// A call to the catalog: its members in turn until one answers.
+    async fn ask_catalog(&self, req: ClusterReq) -> Result<ClusterOut, RsmError> {
+        let Some(view) = &self.cluster else {
+            return Err(RsmError::Rejected {
+                code: "no_catalog".into(),
+                message: "this node is not one of sub-clusters".into(),
+            });
+        };
+        let mut last = RsmError::NoLeader;
+        for m in view.members() {
+            match m.cluster(ctx(), req.clone()).await {
+                Ok(out) => return Ok(out),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+
+    async fn overview_json(&self) -> Result<Value, RsmError> {
+        match self.ask_catalog(ClusterReq::Overview).await? {
+            ClusterOut::Json(v) => Ok(v),
+            other => Err(RsmError::Internal(format!("overview: {other:?}"))),
+        }
+    }
+
+    /// Write one catalog row through a member.
+    async fn write_catalog(&self, w: CatalogWrite) -> Result<Option<u64>, RsmError> {
+        match self.ask_catalog(ClusterReq::Write(w)).await? {
+            ClusterOut::Written(v) => Ok(v),
+            other => Err(RsmError::Internal(format!("catalog write: {other:?}"))),
+        }
+    }
+
+    /// `/api/v1/cluster` and below; `None` for any other path.
+    pub(super) async fn cluster_api(
+        self: &Self,
+        ctx: &ReqCtx,
+        req: &ApiReq,
+    ) -> Option<Result<ApiOut, RsmError>> {
+        let path = req.path.as_str();
+        if !(path == "/api/v1/cluster" || path.starts_with("/api/v1/cluster/")) {
+            return None;
+        }
+        if self.cluster.is_none() {
+            return Some(Ok(refusal(
+                404,
+                "no_catalog",
+                "this cluster has no catalog: it is not made of sub-clusters",
+                Value::Null,
+            )));
+        }
+        let parts: Vec<&str> = path
+            .trim_start_matches("/api/v1/cluster")
+            .split('/')
+            .filter(|p| !p.is_empty())
+            .collect();
+        Some(self.cluster_route(ctx, req, &parts).await)
+    }
+
+    async fn cluster_route(
+        &self,
+        ctx: &ReqCtx,
+        req: &ApiReq,
+        parts: &[&str],
+    ) -> Result<ApiOut, RsmError> {
+        let ok = |v: Value| Ok(ApiOut::json(200, &v.to_string()));
+        match (req.method.as_str(), parts) {
+            ("GET", []) => ok(self.overview_json().await?),
+            ("GET", ["history"]) => {
+                let now = wall_us();
+                let q = req.query.as_deref();
+                let to = query(q, "to").and_then(parse_instant_us).unwrap_or(now);
+                let from = query(q, "from")
+                    .and_then(parse_instant_us)
+                    .unwrap_or(to - 3_600_000_000)
+                    .max(to - 86_400_000_000);
+                match self
+                    .ask_catalog(ClusterReq::History {
+                        from_us: from,
+                        to_us: to,
+                    })
+                    .await?
+                {
+                    ClusterOut::Json(v) => ok(v),
+                    other => Err(RsmError::Internal(format!("history: {other:?}"))),
+                }
+            }
+            ("GET", ["sub-clusters"]) => {
+                let o = self.overview_json().await?;
+                ok(json!({"subClusters": o["subClusters"]}))
+            }
+            ("POST", ["sub-clusters", n, "retire"]) => self.retire(n).await,
+            ("GET", ["moves"]) => {
+                let o = self.overview_json().await?;
+                let running = query(req.query.as_deref(), "state") == Some("running");
+                let moves: Vec<Value> = o["moves"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|m| !running || m["endedAt"].is_null())
+                    .collect();
+                ok(json!({ "moves": moves }))
+            }
+            ("GET", ["moves", id]) => {
+                let o = self.overview_json().await?;
+                match o["moves"]
+                    .as_array()
+                    .and_then(|ms| ms.iter().find(|m| m["id"] == *id))
+                {
+                    Some(m) => ok(m.clone()),
+                    None => Ok(refusal(
+                        404,
+                        "unknown_move",
+                        format!("no move {id}"),
+                        Value::Null,
+                    )),
+                }
+            }
+            ("POST", ["moves"]) => {
+                let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+                let tenant = body["tenant"].as_str().unwrap_or(&ctx.tenant).to_string();
+                let ns = body["namespaces"]
+                    .as_array()
+                    .and_then(|a| a.first())
+                    .or_else(|| body.get("namespace"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let to = body["to"].as_u64().map(|t| t as usize);
+                match (ns, to) {
+                    (Some(ns), Some(to)) => self.start_move(&tenant, &ns, to, None).await,
+                    _ => Ok(refusal(
+                        400,
+                        "bad_request",
+                        "a move names its namespace and the sub-cluster it goes to: \
+                         {\"namespaces\": [\"billing\"], \"to\": 1}",
+                        Value::Null,
+                    )),
+                }
+            }
+            ("POST", ["moves", id, "cancel"]) => self.cancel_move(id).await,
+            ("POST", ["moves", id, "undo"]) => self.undo_move(id).await,
+            ("GET", ["advice"]) => {
+                let o = self.overview_json().await?;
+                ok(json!({"advice": o["advice"]}))
+            }
+            ("POST", ["advice", id, action]) => self.advice_action(id, action).await,
+            _ => Ok(refusal(404, "no_such_route", "not found", Value::Null)),
+        }
+    }
+
+    /// `POST /api/v1/cluster/sub-clusters/<n>/retire`.
+    async fn retire(&self, n: &str) -> Result<ApiOut, RsmError> {
+        let Ok(n) = n.parse::<usize>() else {
+            return Ok(refusal(
+                404,
+                "unknown_sub_cluster",
+                format!("{n} is not a sub-cluster"),
+                Value::Null,
+            ));
+        };
+        let view = self.cluster.as_ref().expect("checked");
+        // The copy as fresh as the catalog's.
+        let rows = match self.ask_catalog(ClusterReq::Rows { since: 0 }).await? {
+            ClusterOut::Rows(out) => out.rows,
+            other => return Err(RsmError::Internal(format!("rows: {other:?}"))),
+        };
+        let mut copy = cat::CatalogCopy::default();
+        copy.apply(&rows);
+        let Some(sub) = copy.subs.get(&n).cloned() else {
+            return Ok(refusal(
+                404,
+                "unknown_sub_cluster",
+                format!("no sub-cluster {n}"),
+                Value::Null,
+            ));
+        };
+        if sub.state == SubState::Retired {
+            return Ok(ApiOut::json(
+                200,
+                &serde_json::to_string(&sub).unwrap_or_default(),
+            ));
+        }
+        if n == 0 {
+            return Ok(refusal(
+                409,
+                "is_home",
+                "sub-cluster 0 is every tenant's home",
+                Value::Null,
+            ));
+        }
+        if let Some(m) = copy
+            .moves
+            .values()
+            .find(|m| (m.from == n || m.to == n) && (!m.ended() || m.step == "keeping"))
+        {
+            return Ok(refusal(
+                409,
+                "move_running",
+                format!(
+                    "move {} still runs or keeps its copy in sub-cluster {n}",
+                    m.id
+                ),
+                json!({"move": m.id, "subCluster": n}),
+            ));
+        }
+        if copy
+            .nodes
+            .values()
+            .any(|x| x.sub_cluster == n && x.catalog_member)
+        {
+            return Ok(refusal(
+                409,
+                "holds_catalog",
+                format!("a node of sub-cluster {n} is a catalog member: move the member first"),
+                Value::Null,
+            ));
+        }
+        // What it holds, by its leader's last report.
+        let o = self.overview_json().await?;
+        let held: Vec<Value> = o["namespaces"]["shown"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|x| x["subCluster"] == n)
+            .map(|x| x["name"].clone())
+            .collect();
+        let s = o["subClusters"]
+            .as_array()
+            .and_then(|a| a.iter().find(|x| x["id"] == n).cloned())
+            .unwrap_or(Value::Null);
+        if s["leader"].is_null() {
+            return Ok(refusal(
+                503,
+                "no_leader",
+                format!("sub-cluster {n} has no leader reporting: what it holds is not known"),
+                Value::Null,
+            ));
+        }
+        if !held.is_empty() {
+            return Ok(refusal(
+                409,
+                "not_empty",
+                format!("sub-cluster {n} still holds namespaces: move them first"),
+                json!({"namespaces": held, "holdsHistoryFor": []}),
+            ));
+        }
+        let version = rows
+            .iter()
+            .find(|r| r.key == cat::sub_key(n))
+            .map(|r| r.version);
+        let retired = cat::SubClusterRow {
+            state: SubState::Retired,
+            retired_us: Some(wall_us()),
+            ..sub
+        };
+        let w = CatalogWrite {
+            key: cat::sub_key(n),
+            value: serde_json::to_value(&retired).map_err(|e| RsmError::Internal(e.to_string()))?,
+            if_version: version,
+        };
+        match self.write_catalog(w).await? {
+            Some(_) => {
+                view.copy
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .subs
+                    .insert(n, retired.clone());
+                Ok(ApiOut::json(
+                    200,
+                    &serde_json::to_string(&retired).unwrap_or_default(),
+                ))
+            }
+            None => Ok(refusal(
+                409,
+                "changed",
+                "the sub-cluster changed meanwhile; try again",
+                Value::Null,
+            )),
+        }
+    }
+}
+
+/// The step names the driver reports, as the catalog and the API name them.
+fn step_name(driver: &str) -> &'static str {
+    match driver {
+        "registered" => "registered",
+        "copyingMessages" => "copyingMessages",
+        "copyingRows" => "copyingRows",
+        "following" => "following",
+        "frozen" => "frozen",
+        "givenAway" => "givenAway",
+        "taken" => "taken",
+        "keeping" => "keeping",
+        "calledOff" => "calledOff",
+        _ => "registered",
+    }
+}
+
+/// A move's row, brought to `p`.
+fn advance(row: &mut MoveRow, p: &super::mover::Progress) {
+    let step = step_name(p.step);
+    if row.step != step {
+        row.step = step.to_string();
+        row.steps.push(StepAt {
+            step: step.to_string(),
+            at_us: wall_us(),
+        });
+    }
+    row.bytes_copied = p.bytes_copied;
+    row.rows_copied = p.rows_copied;
+    row.rows_total = p.rows_total;
+    row.passes = p.passes;
+    row.estimated_pause_ms = p.estimated_pause_ms;
+    row.paused_ms = p.paused_ms;
+    row.updated_us = wall_us();
+}
+
+/// Write move row `row` through any catalog member (best effort: the next
+/// write carries everything).
+async fn put_move(view: &ClusterView, row: &MoveRow) {
+    let Ok(value) = serde_json::to_value(row) else {
+        return;
+    };
+    let w = CatalogWrite {
+        key: cat::move_key(&row.id),
+        value,
+        if_version: None,
+    };
+    for m in view.members() {
+        if m.cluster(ctx(), ClusterReq::Write(w.clone())).await.is_ok() {
+            break;
+        }
+    }
+    let mut copy = view.copy.write().unwrap_or_else(|e| e.into_inner());
+    copy.moves.insert(row.id.clone(), row.clone());
+}
+
+impl GroupRouter {
+    /// Start moving namespace `ns` of `tenant` to sub-cluster `to`
+    /// (`undoes`: the move this one undoes). The driver runs here, in the
+    /// background; its row in the catalog follows it.
+    async fn start_move(
+        &self,
+        tenant: &str,
+        ns: &str,
+        to: usize,
+        undoes: Option<MoveRow>,
+    ) -> Result<ApiOut, RsmError> {
+        let view = self.cluster.clone().expect("checked");
+        let rows = match self.ask_catalog(ClusterReq::Rows { since: 0 }).await? {
+            ClusterOut::Rows(out) => out.rows,
+            other => return Err(RsmError::Internal(format!("rows: {other:?}"))),
+        };
+        let mut copy = cat::CatalogCopy::default();
+        copy.apply(&rows);
+        match copy.subs.get(&to) {
+            None => {
+                return Ok(refusal(
+                    404,
+                    "unknown_sub_cluster",
+                    format!("no sub-cluster {to}"),
+                    Value::Null,
+                ))
+            }
+            Some(s) if s.state != SubState::Active => {
+                return Ok(refusal(
+                    409,
+                    "sub_cluster_not_active",
+                    format!("sub-cluster {to} is not active"),
+                    Value::Null,
+                ))
+            }
+            Some(_) => {}
+        }
+        if to >= self.group_count() {
+            return Ok(refusal(
+                503,
+                "unknown_sub_cluster",
+                format!("this node has not learned sub-cluster {to} yet; try again in 5 seconds"),
+                Value::Null,
+            ));
+        }
+        let tctx = ReqCtx::new(tenant, Deadline::after(Duration::from_secs(10)));
+        let _ = self.reload_catalog(&tctx).await;
+        let from = self.namespace_group(&tctx, ns).await;
+        if from == to {
+            return Ok(refusal(
+                409,
+                "same_sub_cluster",
+                format!("namespace {ns:?} already lives in sub-cluster {to}"),
+                Value::Null,
+            ));
+        }
+        if let Some(m) = copy
+            .moves
+            .values()
+            .find(|m| !m.ended() && [m.from, m.to].iter().any(|g| *g == from || *g == to))
+        {
+            let busy = if m.from == from || m.to == from {
+                from
+            } else {
+                to
+            };
+            return Ok(refusal(
+                409,
+                "move_running",
+                format!(
+                    "move {} is running in sub-cluster {busy}: one at a time",
+                    m.id
+                ),
+                json!({"move": m.id, "subCluster": busy}),
+            ));
+        }
+        let id = format!("m-{}", uuid_hex());
+        let now = wall_us();
+        let mut row = MoveRow {
+            id: id.clone(),
+            tenant: tenant.to_string(),
+            namespace: ns.to_string(),
+            from,
+            to,
+            step: "registered".into(),
+            started_us: now,
+            updated_us: now,
+            steps: vec![StepAt {
+                step: "registered".into(),
+                at_us: now,
+            }],
+            error: None,
+            bytes_copied: 0,
+            rows_copied: 0,
+            rows_total: 0,
+            passes: 0,
+            estimated_pause_ms: None,
+            paused_ms: None,
+            keep_until_us: None,
+            undoes: undoes.as_ref().map(|u| u.id.clone()),
+        };
+        let w = CatalogWrite {
+            key: cat::move_key(&id),
+            value: serde_json::to_value(&row).map_err(|e| RsmError::Internal(e.to_string()))?,
+            if_version: Some(0),
+        };
+        if self.write_catalog(w).await?.is_none() {
+            return Ok(refusal(
+                409,
+                "move_running",
+                "a move with this id exists",
+                Value::Null,
+            ));
+        }
+        let groups = super::mover::MoveGroups {
+            source: self.group(from),
+            target: self.group(to),
+            home: self.group(self.default_group(tenant)),
+        };
+        let catalogs = self.catalogs.clone();
+        let cancel_view = view.clone();
+        let cancel_id = id.clone();
+        let opts = super::mover::MoveOptions {
+            cancelled: Some(Arc::new(move || {
+                cancel_view.copy().cancels.contains(&cancel_id)
+            })),
+            ..super::mover::MoveOptions::default()
+        };
+        let spec = crate::rsm::moving::MoveSpec {
+            id: id.clone(),
+            tenant: tenant.to_string(),
+            namespace: ns.to_string(),
+            from,
+            to,
+            version: 0,
+        };
+        let tenant_s = tenant.to_string();
+        tokio::spawn(async move {
+            let latest: Arc<Mutex<Option<super::mover::Progress>>> = Arc::new(Mutex::new(None));
+            let feed = latest.clone();
+            let report = move |p: &super::mover::Progress| {
+                *feed.lock().unwrap_or_else(|e| e.into_inner()) = Some(p.clone());
+            };
+            let writer_row = Arc::new(Mutex::new(row.clone()));
+            let (wv, wl, wr) = (view.clone(), latest.clone(), writer_row.clone());
+            let writer = tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    let p = wl.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    if let Some(p) = p {
+                        let r = {
+                            let mut r = wr.lock().unwrap_or_else(|e| e.into_inner());
+                            advance(&mut r, &p);
+                            r.clone()
+                        };
+                        put_move(&wv, &r).await;
+                    }
+                }
+            });
+            let out = match &undoes {
+                Some(u) => {
+                    let original = crate::rsm::moving::MoveSpec {
+                        id: u.id.clone(),
+                        tenant: u.tenant.clone(),
+                        namespace: u.namespace.clone(),
+                        from: u.from,
+                        to: u.to,
+                        version: 0,
+                    };
+                    let g = super::mover::MoveGroups {
+                        source: groups.target.clone(),
+                        target: groups.source.clone(),
+                        home: groups.home.clone(),
+                    };
+                    super::mover::undo(&g, &original, &spec.id, opts, &report).await
+                }
+                None => super::mover::run(&groups, spec, opts, &report).await,
+            };
+            writer.abort();
+            row = writer_row.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(p) = latest.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                advance(&mut row, &p);
+            }
+            match out {
+                Ok(moved) => {
+                    row.step = "keeping".into();
+                    row.paused_ms = Some(moved.paused.as_millis() as u64);
+                    row.passes = moved.passes;
+                    row.keep_until_us =
+                        Some(wall_us() + crate::rsm::moving::keep_seconds() as i64 * 1_000_000);
+                }
+                Err(e) => {
+                    row.step = if e.given_away { "failed" } else { "calledOff" }.into();
+                    row.error = Some(format!("{}: {}", e.code, e.message));
+                }
+            }
+            row.steps.push(StepAt {
+                step: row.step.clone(),
+                at_us: wall_us(),
+            });
+            row.updated_us = wall_us();
+            put_move(&view, &row).await;
+            catalogs.forget(&tenant_s);
+        });
+        Ok(ApiOut::json(201, &json!({ "id": id }).to_string()))
+    }
+
+    /// `POST /api/v1/cluster/moves/<id>/cancel`.
+    async fn cancel_move(&self, id: &str) -> Result<ApiOut, RsmError> {
+        let o = self.overview_json().await?;
+        let Some(m) = o["moves"]
+            .as_array()
+            .and_then(|a| a.iter().find(|m| m["id"] == id))
+            .cloned()
+        else {
+            return Ok(refusal(
+                404,
+                "unknown_move",
+                format!("no move {id}"),
+                Value::Null,
+            ));
+        };
+        if m["canCancel"] != true {
+            return Ok(refusal(
+                409,
+                "move_given_away",
+                "the move is past the point of return (or over): undo it instead",
+                Value::Null,
+            ));
+        }
+        self.write_catalog(CatalogWrite {
+            key: cat::cancel_key(id),
+            value: json!({"at": wall_us()}),
+            if_version: Some(0),
+        })
+        .await?;
+        if let Some(view) = &self.cluster {
+            view.copy
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .cancels
+                .insert(id.to_string());
+        }
+        Ok(ApiOut::json(200, &m.to_string()))
+    }
+
+    /// `POST /api/v1/cluster/moves/<id>/undo`: the move back, inside the
+    /// keep time.
+    async fn undo_move(&self, id: &str) -> Result<ApiOut, RsmError> {
+        let rows = match self.ask_catalog(ClusterReq::Rows { since: 0 }).await? {
+            ClusterOut::Rows(out) => out.rows,
+            other => return Err(RsmError::Internal(format!("rows: {other:?}"))),
+        };
+        let mut copy = cat::CatalogCopy::default();
+        copy.apply(&rows);
+        let Some(m) = copy.moves.get(id).cloned() else {
+            return Ok(refusal(
+                404,
+                "unknown_move",
+                format!("no move {id}"),
+                Value::Null,
+            ));
+        };
+        let kept = m.step == "keeping" && m.keep_until_us.is_some_and(|k| wall_us() < k);
+        if !kept {
+            return Ok(refusal(
+                409,
+                "move_not_kept",
+                "outside the keep time",
+                Value::Null,
+            ));
+        }
+        let (tenant, ns, to) = (m.tenant.clone(), m.namespace.clone(), m.from);
+        self.start_move(&tenant, &ns, to, Some(m)).await
+    }
+}
+
+fn uuid_hex() -> String {
+    crate::util::uuidv7_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+impl GroupRouter {
+    /// `POST /api/v1/cluster/advice/<id>/start|dismiss`.
+    async fn advice_action(&self, id: &str, action: &str) -> Result<ApiOut, RsmError> {
+        let rows = match self.ask_catalog(ClusterReq::Rows { since: 0 }).await? {
+            ClusterOut::Rows(out) => out.rows,
+            other => return Err(RsmError::Internal(format!("rows: {other:?}"))),
+        };
+        let Some(row) = rows.iter().find(|r| r.key == cat::advice_key(id)) else {
+            return Ok(refusal(
+                404,
+                "unknown_advice",
+                format!("no advice {id}"),
+                Value::Null,
+            ));
+        };
+        let mut v = row.value.clone();
+        if v["state"] != "waiting" {
+            return Ok(refusal(
+                409,
+                "advice_not_waiting",
+                format!("advice {id} is {}", v["state"]),
+                Value::Null,
+            ));
+        }
+        match action {
+            "dismiss" => {
+                v["state"] = json!("dismissed");
+                v["endedAt"] = json!(cat::overview::iso(wall_us()));
+            }
+            "start" => {
+                if v["kind"] != "move" {
+                    return Ok(refusal(
+                        409,
+                        "advice_not_a_move",
+                        "this advice is not a move",
+                        Value::Null,
+                    ));
+                }
+                let m = &v["move"];
+                let (Some(ns), Some(to)) = (m["namespaces"][0].as_str(), m["to"].as_u64()) else {
+                    return Ok(refusal(
+                        409,
+                        "advice_not_a_move",
+                        "this advice names no move",
+                        Value::Null,
+                    ));
+                };
+                let tenant = m["tenant"].as_str().unwrap_or("").to_string();
+                let out = self.start_move(&tenant, ns, to as usize, None).await?;
+                if out.status != 201 {
+                    return Ok(out);
+                }
+                let started: Value = serde_json::from_str(&out.body).unwrap_or(Value::Null);
+                v["state"] = json!("started");
+                v["endedAt"] = json!(cat::overview::iso(wall_us()));
+                v["startedMove"] = started["id"].clone();
+                self.write_catalog(CatalogWrite {
+                    key: cat::advice_key(id),
+                    value: v,
+                    if_version: Some(row.version),
+                })
+                .await?;
+                return Ok(out);
+            }
+            _ => return Ok(refusal(404, "no_such_route", "not found", Value::Null)),
+        }
+        match self
+            .write_catalog(CatalogWrite {
+                key: cat::advice_key(id),
+                value: v.clone(),
+                if_version: Some(row.version),
+            })
+            .await?
+        {
+            Some(_) => Ok(ApiOut::json(200, &v.to_string())),
+            None => Ok(refusal(
+                409,
+                "changed",
+                "the advice changed meanwhile; try again",
+                Value::Null,
+            )),
+        }
+    }
+}

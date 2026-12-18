@@ -60,6 +60,10 @@ use super::GroupRouter;
 /// the background: the stale copy keeps routing meanwhile).
 pub(super) const CATALOG_TTL: Duration = Duration::from_secs(10);
 
+/// A transaction across namespaces that a sub-cluster of one node would
+/// take part in (PLAN_GROUPS_AND_MOVES.md, part 2).
+pub const SINGLE_NODE_CROSS_STEP: &str = "single_node_cross_step";
+
 /// How many prepared steps the resolver reads at a time ([`GroupRouter::resolve_cross_steps`]).
 const RESOLVE_PAGE: usize = 1000;
 
@@ -310,7 +314,7 @@ impl GroupRouter {
     /// Whether this node runs namespace groups: only then is a call placed by
     /// the objects it names rather than by its tenant.
     pub(super) fn namespaces_on(&self) -> bool {
-        self.groups.len() > self.tenant_groups
+        self.group_count() > self.tenant_groups
     }
 
     /// `ctx.tenant`'s catalog: the cached copy, read again in the background
@@ -319,8 +323,7 @@ impl GroupRouter {
         let d = self.default_group(&ctx.tenant);
         if let Some((cat, at)) = self.catalogs.get(&ctx.tenant) {
             if at.elapsed() >= CATALOG_TTL && self.catalogs.begin_refresh(&ctx.tenant) {
-                let (group, cats, ctx) =
-                    (self.groups[d].clone(), self.catalogs.clone(), ctx.clone());
+                let (group, cats, ctx) = (self.group(d), self.catalogs.clone(), ctx.clone());
                 tokio::spawn(async move {
                     match read_catalog(&*group, &ctx).await {
                         Ok(cat) => cats.put(&ctx.tenant, Arc::new(cat)),
@@ -339,9 +342,9 @@ impl GroupRouter {
     /// Read `ctx.tenant`'s catalog now. A read that fails leaves what was
     /// cached (or nothing: every call then goes to the default group, which
     /// refuses with the right group what it does not hold).
-    async fn reload_catalog(&self, ctx: &ReqCtx) -> Arc<Catalog> {
+    pub(super) async fn reload_catalog(&self, ctx: &ReqCtx) -> Arc<Catalog> {
         let d = self.default_group(&ctx.tenant);
-        match read_catalog(&*self.groups[d], ctx).await {
+        match read_catalog(&*self.group(d), ctx).await {
             Ok(cat) => {
                 let cat = Arc::new(cat);
                 self.catalogs.put(&ctx.tenant, cat.clone());
@@ -370,7 +373,7 @@ impl GroupRouter {
 
     pub(super) fn group_of_ns(&self, cat: &Catalog, tenant: &str, ns: &str) -> usize {
         match cat.namespaces.get(ns) {
-            Some(g) if *g < self.groups.len() => *g,
+            Some(g) if *g < self.group_count() => *g,
             _ => self.default_group(tenant),
         }
     }
@@ -391,14 +394,14 @@ impl GroupRouter {
             .parse::<u64>()
             .ok()
             .and_then(namespaces::group_of_pid)
-            .filter(|g| *g < self.groups.len())
+            .filter(|g| *g < self.group_count())
             .unwrap_or_else(|| self.default_group(tenant))
     }
 
     /// The group of a lease id: its tag's, else the tenant's default group.
     pub(super) fn group_of_lease_id(&self, tenant: &str, lease: &str) -> usize {
         namespaces::group_of_lease(lease)
-            .filter(|g| *g < self.groups.len())
+            .filter(|g| *g < self.group_count())
             .unwrap_or_else(|| self.default_group(tenant))
     }
 
@@ -418,7 +421,7 @@ impl GroupRouter {
         let mut cat = self.catalog(ctx).await;
         for _ in 0..REROUTES {
             let g = route(self, &cat);
-            match call(self.groups[g].clone()).await {
+            match call(self.group(g)).await {
                 Err(e) => match wrong_of_rsm(&e) {
                     Some(w) => cat = self.learn(ctx, &w).await,
                     None => {
@@ -449,7 +452,7 @@ impl GroupRouter {
         let mut cat = self.catalog(ctx).await;
         for _ in 0..REROUTES {
             let g = route(self, &cat)?;
-            match call(self.groups[g].clone()).await {
+            match call(self.group(g)).await {
                 Err(e) => match wrong_of_kv(&e) {
                     Some(w) => cat = self.learn(ctx, &w).await,
                     None => {
@@ -538,7 +541,10 @@ impl GroupRouter {
     /// group, so the lists are joined, in name order.
     pub(super) async fn ns_kv_namespaces(&self, ctx: ReqCtx) -> Result<String, KvFailure> {
         let answers = futures_util::future::join_all(
-            self.groups.iter().map(|g| g.kv_namespaces(ctx.clone())),
+            self.table()
+                .groups
+                .iter()
+                .map(|g| g.kv_namespaces(ctx.clone())),
         )
         .await;
         let mut all: Vec<Value> = Vec::new();
@@ -689,6 +695,9 @@ impl GroupRouter {
         let parsed = parse_txn_body(&req.raw);
         let tenant = ctx.tenant.clone();
         let mut cat = self.catalog(&ctx).await;
+        if let Some(txn) = &parsed {
+            self.steps.add_touched(&tenant, &step_namespaces(&cat, txn));
+        }
         for _ in 0..REROUTES {
             let g = match &parsed {
                 Some(txn) => match self.txn_group(&cat, &tenant, txn) {
@@ -701,7 +710,7 @@ impl GroupRouter {
                 },
                 None => self.default_group(&tenant),
             };
-            let out = self.groups[g].transaction(ctx.clone(), req.clone()).await;
+            let out = self.group(g).transaction(ctx.clone(), req.clone()).await;
             let wrong = match &out {
                 Err(e) => wrong_of_rsm(e),
                 // A refused transaction is answered with its refusal in the
@@ -953,7 +962,7 @@ impl GroupRouter {
             .iter()
             .all(|u| self.group_of_queue(&cat, &ctx.tenant, &u.queue) == first);
         if whole && ctx.ordered.is_some() || whole && !form.short() {
-            let out = self.groups[first].push(ctx.clone(), req.clone()).await;
+            let out = self.group(first).push(ctx.clone(), req.clone()).await;
             match &out {
                 // Nothing refused for living elsewhere: the answer as it is.
                 Ok(o) if !o.body.contains(WRONG_MARK) => {
@@ -1007,7 +1016,7 @@ impl GroupRouter {
                     push_refusals: true,
                     ..ctx.clone()
                 };
-                let group = self.groups[g].clone();
+                let group = self.group(g);
                 async move { (g, us, group.push(sub, PushReq { raw: body }).await) }
             });
             let answers = futures_util::future::join_all(sends).await;
@@ -1175,7 +1184,7 @@ impl GroupRouter {
             }
             let sends = by_group.into_iter().map(|(g, idx)| {
                 let part: Vec<RecordPush> = idx.iter().map(|&i| items[i].clone()).collect();
-                let (group, sub) = (self.groups[g].clone(), ctx.clone());
+                let (group, sub) = (self.group(g), ctx.clone());
                 async move { (idx, group.push_records(sub, part).await) }
             });
             let answers = futures_util::future::join_all(sends).await;
@@ -1286,7 +1295,7 @@ impl GroupRouter {
                 group: req.group.clone(),
                 raw: Value::Object(part).to_string().into_bytes(),
             };
-            let (group, ctx) = (self.groups[g].clone(), ctx.clone());
+            let (group, ctx) = (self.group(g), ctx.clone());
             async move { (g, idx, group.ack(ctx, sub).await) }
         });
         let answers = futures_util::future::join_all(sends).await;
@@ -1603,7 +1612,7 @@ impl GroupRouter {
             }
             Target::Search => {
                 for g in self.group_order(&tenant) {
-                    let out = self.groups[g].api(ctx.clone(), req.clone()).await?;
+                    let out = self.group(g).api(ctx.clone(), req.clone()).await?;
                     if out.status != 404 {
                         self.note(g);
                         return Ok(out);
@@ -1621,7 +1630,7 @@ impl GroupRouter {
     fn group_order(&self, tenant: &str) -> Vec<usize> {
         let d = self.default_group(tenant);
         std::iter::once(d)
-            .chain((0..self.groups.len()).filter(move |g| *g != d))
+            .chain((0..self.group_count()).filter(move |g| *g != d))
             .collect()
     }
 
@@ -1674,11 +1683,10 @@ impl GroupRouter {
         write: bool,
     ) -> Result<ApiOut, RsmError> {
         let order = self.group_order(&ctx.tenant);
-        let answers = futures_util::future::join_all(
-            order
-                .iter()
-                .map(|&g| self.groups[g].api(ctx.clone(), req.clone())),
-        )
+        let answers = futures_util::future::join_all(order.iter().map(|&g| {
+            let (h, c, r) = (self.group(g), ctx.clone(), req.clone());
+            async move { h.api(c, r).await }
+        }))
         .await;
         let mut status: Option<u16> = None;
         let mut failed: Option<u16> = None;
@@ -1787,7 +1795,7 @@ impl GroupRouter {
                         queue: queue.clone(),
                         namespace: old,
                     };
-                    if let Err(e) = self.groups[d].catalog_change(next_ctx(&ctx), op).await {
+                    if let Err(e) = self.group(d).catalog_change(next_ctx(&ctx), op).await {
                         return Ok(catalog_refused(&e));
                     }
                     self.catalogs.forget(&tenant);
@@ -1802,7 +1810,7 @@ impl GroupRouter {
                     queue: queue.clone(),
                     namespace: home.clone(),
                 };
-                if let Err(e) = self.groups[d].catalog_change(next_ctx(&ctx), op).await {
+                if let Err(e) = self.group(d).catalog_change(next_ctx(&ctx), op).await {
                     return Ok(catalog_refused(&e));
                 }
                 self.catalogs.learn(
@@ -1842,7 +1850,7 @@ impl GroupRouter {
             queue: queue.to_string(),
             namespace: home,
         };
-        match self.groups[d].catalog_change(next_ctx(ctx), op).await {
+        match self.group(d).catalog_change(next_ctx(ctx), op).await {
             Ok(()) => self.catalogs.forget(&tenant),
             Err(e) => {
                 tracing::debug!(target: "rsm", tenant = %tenant, queue, error = ?e, "namespaces: a deleted queue's catalog row stays until its name is configured again")
@@ -1852,7 +1860,8 @@ impl GroupRouter {
 
     /// Whether queue `queue` of `ctx.tenant` exists in group `g`.
     async fn queue_exists_in(&self, ctx: &ReqCtx, g: usize, queue: &str) -> Result<bool, RsmError> {
-        let out = self.groups[g]
+        let out = self
+            .group(g)
             .api(
                 next_ctx(ctx),
                 ApiReq {
@@ -1886,7 +1895,7 @@ impl GroupRouter {
         let groups = json!({
             "default": d,
             "tenantGroups": self.tenant_groups,
-            "namespaceGroups": (self.tenant_groups..self.groups.len()).collect::<Vec<_>>(),
+            "namespaceGroups": (self.tenant_groups..self.group_count()).collect::<Vec<_>>(),
         });
         match (req.method.as_str(), name.is_empty()) {
             ("GET", true) => Ok(self.routing_map(&ctx, groups).await),
@@ -1923,12 +1932,12 @@ impl GroupRouter {
                         )}),
                     ));
                 }
-                if group >= self.groups.len() || (group < self.tenant_groups && group != d) {
+                if group >= self.group_count() || (group < self.tenant_groups && group != d) {
                     return Ok(joined(
                         400,
                         json!({"code": "bad_request", "error": format!(
                             "group {group} is not a namespace group of this cluster (they are {:?}), nor the tenant's default group {d}",
-                            (self.tenant_groups..self.groups.len()).collect::<Vec<_>>()
+                            (self.tenant_groups..self.group_count()).collect::<Vec<_>>()
                         )}),
                     ));
                 }
@@ -1939,14 +1948,15 @@ impl GroupRouter {
                     group: group as u32,
                 };
                 if group != d {
-                    if let Err(e) = self.groups[group]
+                    if let Err(e) = self
+                        .group(group)
                         .catalog_change(next_ctx(&ctx), place.clone())
                         .await
                     {
                         return Ok(catalog_refused(&e));
                     }
                 }
-                if let Err(e) = self.groups[d].catalog_change(next_ctx(&ctx), place).await {
+                if let Err(e) = self.group(d).catalog_change(next_ctx(&ctx), place).await {
                     return Ok(catalog_refused(&e));
                 }
                 self.catalogs.learn(
@@ -1993,7 +2003,7 @@ impl GroupRouter {
     /// [`ROUTE_GROUP_WAIT`] is listed with no node and no leader.
     async fn routing_map(&self, ctx: &ReqCtx, groups: Value) -> ApiOut {
         let d = self.default_group(&ctx.tenant);
-        let cat = match read_catalog(&*self.groups[d], ctx).await {
+        let cat = match read_catalog(&*self.group(d), ctx).await {
             Ok(cat) => {
                 let cat = Arc::new(cat);
                 self.catalogs.put(&ctx.tenant, cat.clone());
@@ -2021,7 +2031,7 @@ impl GroupRouter {
             .collect();
         qs.sort_by(|a, b| a["queue"].as_str().cmp(&b["queue"].as_str()));
         let routes: Vec<Value> = futures_util::future::join_all(
-            (0..self.groups.len()).map(|g| self.group_route(ctx, g)),
+            (0..self.group_count()).map(|g| self.group_route(ctx, g)),
         )
         .await;
         let mut map = json!({"namespaces": ns, "queues": qs, "groups": groups, "routes": routes});
@@ -2041,7 +2051,7 @@ impl GroupRouter {
         };
         let answer = tokio::time::timeout(
             wait + Duration::from_secs(1),
-            self.groups[g].raft_membership(sub),
+            self.group(g).raft_membership(sub),
         )
         .await;
         let (leader, nodes) = match answer {
@@ -2147,13 +2157,14 @@ impl GroupRouter {
             let g = by
                 .first()
                 .map_or_else(|| self.default_group(&ctx.tenant), |b| b.0);
-            return self.groups[g]
+            return self
+                .group(g)
                 .fetch_records(ctx, entries, max_wait_ms, min_bytes)
                 .await;
         }
         let answers = futures_util::future::join_all(by.into_iter().map(|(g, idx)| {
             let part: Vec<RecordFetch> = idx.iter().map(|&i| entries[i].clone()).collect();
-            let (group, ctx) = (self.groups[g].clone(), ctx.clone());
+            let (group, ctx) = (self.group(g), ctx.clone());
             async move {
                 (
                     idx,
@@ -2203,13 +2214,14 @@ impl GroupRouter {
             let g = by
                 .first()
                 .map_or_else(|| self.default_group(&ctx.tenant), |b| b.0);
-            return self.groups[g]
+            return self
+                .group(g)
                 .fetch_log(ctx, entries, max_wait_ms, min_bytes)
                 .await;
         }
         let answers = futures_util::future::join_all(by.into_iter().map(|(g, idx)| {
             let part: Vec<RecordFetch> = idx.iter().map(|&i| entries[i].clone()).collect();
-            let (group, ctx) = (self.groups[g].clone(), ctx.clone());
+            let (group, ctx) = (self.group(g), ctx.clone());
             async move {
                 (
                     idx,
@@ -2241,11 +2253,11 @@ impl GroupRouter {
             let g = by
                 .first()
                 .map_or_else(|| self.default_group(&ctx.tenant), |b| b.0);
-            return self.groups[g].partitions_changed(ctx, asks).await;
+            return self.group(g).partitions_changed(ctx, asks).await;
         }
         let answers = futures_util::future::join_all(by.into_iter().map(|(g, idx)| {
             let part: Vec<ChangedAsk> = idx.iter().map(|&i| asks[i].clone()).collect();
-            let (group, ctx) = (self.groups[g].clone(), ctx.clone());
+            let (group, ctx) = (self.group(g), ctx.clone());
             async move { (idx, group.partitions_changed(ctx, part).await) }
         }))
         .await;
@@ -2279,11 +2291,10 @@ impl GroupRouter {
         req: TimersAllReq,
     ) -> Result<TimerReadOut, RsmError> {
         let order = self.group_order(&ctx.tenant);
-        let answers = futures_util::future::join_all(
-            order
-                .iter()
-                .map(|&g| self.groups[g].timers_list_all(ctx.clone(), req.clone())),
-        )
+        let answers = futures_util::future::join_all(order.iter().map(|&g| {
+            let (h, c, r) = (self.group(g), ctx.clone(), req.clone());
+            async move { h.timers_list_all(c, r).await }
+        }))
         .await;
         let mut merged: Option<Value> = None;
         for a in answers {
@@ -2602,6 +2613,10 @@ pub(super) struct StepCounters {
     /// the rest counted as `other`. Shows the paths that cross namespaces
     /// most, whose namespaces could be merged.
     pairs: std::sync::Mutex<std::collections::BTreeMap<String, u64>>,
+    /// Transactions by tenant and pair of namespaces they touched, whether
+    /// their namespaces live together or not: what a move would make cross
+    /// (the node report's pairs, part 1). At most [`TOUCHED_MAX`] pairs.
+    touched: std::sync::Mutex<std::collections::HashMap<(String, String, String), u64>>,
     /// From the resolver's last pass over the groups this node leads: the
     /// prepared steps waiting longer than [`step_wait_s`], and the age of the
     /// oldest (s).
@@ -2611,6 +2626,9 @@ pub(super) struct StepCounters {
 
 /// The most namespace pairs [`StepCounters`] names, per node.
 const STEP_PAIRS_MAX: usize = 100;
+
+/// The most (tenant, pair) entries the report's counter keeps, per node.
+const TOUCHED_MAX: usize = 10_000;
 
 /// `QUEEN_CROSS_STEP_WAIT_S` (default 5): a prepared step older than this is
 /// counted as waiting (`queen_cross_steps_waiting`).
@@ -2647,6 +2665,34 @@ impl StepCounters {
                     .or_default() += 1;
             }
         }
+    }
+
+    /// Count a transaction of `tenant` that touched `namespaces` (each
+    /// once): every pair of them, for the node report.
+    pub(super) fn add_touched(
+        &self,
+        tenant: &str,
+        namespaces: &std::collections::BTreeSet<String>,
+    ) {
+        if namespaces.len() < 2 {
+            return;
+        }
+        let names: Vec<&String> = namespaces.iter().collect();
+        let mut t = self.touched.lock().unwrap_or_else(|p| p.into_inner());
+        for i in 0..names.len() {
+            for j in i + 1..names.len() {
+                let k = (tenant.to_string(), names[i].clone(), names[j].clone());
+                if t.contains_key(&k) || t.len() < TOUCHED_MAX {
+                    *t.entry(k).or_default() += 1;
+                }
+            }
+        }
+    }
+
+    /// The pairs counted so far (totals since boot).
+    pub(super) fn touched(&self) -> Vec<((String, String, String), u64)> {
+        let t = self.touched.lock().unwrap_or_else(|p| p.into_inner());
+        t.iter().map(|(k, n)| (k.clone(), *n)).collect()
     }
 
     /// The resolver's pass over the prepared steps: how many waited longer
@@ -3058,6 +3104,23 @@ impl GroupRouter {
         let mut cat = self.catalog(&ctx).await;
         for _ in 0..REROUTES {
             let parts = self.step_parts(&cat, &tenant, txn)?;
+            // A sub-cluster of one node keeps one copy of its data: it takes
+            // no part in a step across namespaces unless the cluster says so
+            // (QUEEN_SINGLE_NODE_CROSS_STEPS=1).
+            if let Some(view) = self.cluster_view() {
+                let copy = view.copy();
+                if let Some((g, _)) = parts.iter().find(|(g, _)| copy.nodes_of(*g) == 1) {
+                    if !crate::rsm::facade::real::single_node_cross_steps() {
+                        return Err(RsmError::Rejected {
+                            code: SINGLE_NODE_CROSS_STEP.into(),
+                            message: format!(
+                                "sub-cluster {g} has one node: it takes no part in a transaction \
+                                 across namespaces (QUEEN_SINGLE_NODE_CROSS_STEPS=1 allows it)"
+                            ),
+                        });
+                    }
+                }
+            }
             let step = crate::frames::uuid_bytes_to_string(&crate::util::uuidv7_bytes());
             let step_groups: Vec<u32> = parts.iter().map(|(g, _)| *g as u32).collect();
             let deadline_us =
@@ -3073,7 +3136,7 @@ impl GroupRouter {
                     }),
                     ..ctx.clone()
                 };
-                let (group, raw) = (self.groups[*g].clone(), p.body());
+                let (group, raw) = (self.group(*g), p.body());
                 async move { group.transaction(sub, TxnReq { raw }).await }
             });
             let votes = futures_util::future::join_all(prepares).await;
@@ -3121,7 +3184,7 @@ impl GroupRouter {
                     }),
                     ..ctx.clone()
                 };
-                let (group, raw) = (self.groups[*g].clone(), p.body());
+                let (group, raw) = (self.group(*g), p.body());
                 async move { group.transaction(sub, TxnReq { raw }).await }
             });
             let done = futures_util::future::join_all(finishes).await;
@@ -3240,7 +3303,7 @@ impl GroupRouter {
         groups
             .iter()
             .copied()
-            .filter(|g| *g < self.groups.len())
+            .filter(|g| *g < self.group_count())
             .min()
             .unwrap_or_else(|| self.default_group(tenant))
     }
@@ -3283,8 +3346,9 @@ impl GroupRouter {
             step: step.to_string(),
             commit,
         };
-        self.groups[d].catalog_change(next_ctx(ctx), op).await?;
-        let read = self.groups[d]
+        self.group(d).catalog_change(next_ctx(ctx), op).await?;
+        let read = self
+            .group(d)
             .kv(
                 next_ctx(ctx),
                 KvReq {
@@ -3323,8 +3387,8 @@ impl GroupRouter {
         let mut resolved = 0;
         let now = wall_us();
         let (mut waiting, mut oldest_us) = (0u64, 0i64);
-        for (g, group) in self.groups.iter().enumerate() {
-            if !self.local[g] || group.health().role != "leader" {
+        for (g, group) in self.table().groups.iter().enumerate() {
+            if !self.is_local(g) || group.health().role != "leader" {
                 continue;
             }
             let mut after: Option<String> = None;
@@ -3404,7 +3468,8 @@ impl GroupRouter {
         );
         // Its part here first: the step's groups, which name the group that
         // holds its decision.
-        let prep = self.groups[g]
+        let prep = self
+            .group(g)
             .kv(
                 next_ctx(&ctx),
                 KvReq {
@@ -3455,7 +3520,7 @@ impl GroupRouter {
             }),
             ..next_ctx(&ctx)
         };
-        self.groups[g]
+        self.group(g)
             .transaction(
                 sub,
                 TxnReq {
@@ -3476,7 +3541,7 @@ impl GroupRouter {
         for &g in groups {
             // A group this node does not know (another configuration) may
             // still hold a part: not confirmed, so the decision stays.
-            let Some(group) = self.groups.get(g) else {
+            let Some(group) = self.group_opt(g) else {
                 return false;
             };
             let got = group
@@ -3511,7 +3576,7 @@ impl GroupRouter {
         let op = crate::rsm::planner::catalog::CatalogOp::CrossForget {
             step: step.to_string(),
         };
-        if let Err(e) = self.groups[d].catalog_change(next_ctx(ctx), op).await {
+        if let Err(e) = self.group(d).catalog_change(next_ctx(ctx), op).await {
             tracing::debug!(target: "rsm", step, error = ?e, "namespaces: a finished step's decision stays until it expires");
         }
     }
@@ -3520,10 +3585,10 @@ impl GroupRouter {
     /// this node runs and leads.
     pub async fn watch_moves(&self) -> super::mover::Watched {
         let mut all = super::mover::Watched::default();
-        let groups = self.groups.clone();
-        let group = move |g: usize| groups.get(g).cloned();
-        for (g, h) in self.groups.iter().enumerate() {
-            if !self.local.get(g).copied().unwrap_or(false) || !h.leads("") {
+        let table = self.table();
+        let group = move |g: usize| table.groups.get(g).cloned();
+        for (g, h) in self.table().groups.iter().enumerate() {
+            if !self.is_local(g) || !h.leads("") {
                 continue;
             }
             match super::mover::watch(g, &**h, &group, 2_000).await {
@@ -3559,7 +3624,9 @@ impl GroupRouter {
     /// Run [`GroupRouter::resolve_cross_steps`] every few seconds for as
     /// long as the router lives.
     pub fn spawn_cross_resolver(self: &Arc<Self>) {
-        if !self.namespaces_on() {
+        // A node of sub-clusters learns the others after boot: its resolver
+        // runs from the start.
+        if !self.namespaces_on() && self.cluster.is_none() {
             return;
         }
         let me = Arc::downgrade(self);

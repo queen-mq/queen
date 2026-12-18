@@ -121,6 +121,7 @@ mod store_integrity;
 mod store_scrub;
 mod store_sigbus;
 mod streams_json;
+mod sub_clusters;
 mod timers;
 mod timers_crash;
 mod traces;

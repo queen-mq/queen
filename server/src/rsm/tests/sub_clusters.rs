@@ -1,0 +1,681 @@
+//! A cluster made of sub-clusters (PLAN_GROUPS_AND_MOVES.md, parts 1 and 2):
+//! sub-cluster 0 on nodes 1-3, which also run the catalog group; sub-cluster
+//! 1 on nodes 4-6, started later. Each node runs its one data group on its
+//! one Raft port, real openraft over localhost.
+//!
+//! What it proves: the nodes of sub-cluster 1 are listed by their first
+//! reports, no node of sub-cluster 0 restarts, and every node's router
+//! reaches the sub-cluster it learned about after boot; a namespace placed
+//! in sub-cluster 1 is served from a node of sub-cluster 0; a sub-cluster
+//! number seen before (retired) is refused; reports keep flowing when the
+//! catalog's leader stops.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+use crate::rsm::batcher::BatcherConfig;
+use crate::rsm::catalog::{self as cat, ClusterOut, ClusterReq, NodeRow, SubState};
+use crate::rsm::facade::groups::cluster::ClusterView;
+use crate::rsm::facade::groups::remote::RemoteGroup;
+use crate::rsm::facade::groups::{group_place, placement_with, GroupRouter};
+use crate::rsm::facade::real::RaftFacade;
+use crate::rsm::facade::{ApiReq, Deadline, PushReq, ReqCtx, Rsm, RsmBuildCtx};
+use crate::rsm::link::driver::LinkSetup;
+use crate::rsm::replicator::raft::cluster::group_raft_addr;
+use crate::rsm::replicator::raft::{ClusterConfig, RaftOpts};
+
+const TENANT: &str = "acme";
+const TOKEN: &str = "the-sub-clusters-token";
+/// The nodes of each sub-cluster, and the catalog's.
+const SUB0: &[u64] = &[1, 2, 3];
+const SUB1: &[u64] = &[4, 5, 6];
+const CATALOG: &[u64] = &[1, 2, 3];
+
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn scratch(tag: &str) -> PathBuf {
+    std::env::set_var("QUEEN_RAFT_MAP_BYTES", (256usize << 20).to_string());
+    let dir = std::env::temp_dir().join(format!(
+        "queen-rsm-subs-{tag}-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+    dir
+}
+
+/// One free port per node, in a range of their own.
+fn free_ports(n: usize) -> Vec<u16> {
+    const FIRST: u64 = 41_000;
+    const SPAN: u64 = 4_000;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let mut ports = Vec::new();
+    while ports.len() < n {
+        let slot = NEXT.fetch_add(1, Ordering::Relaxed);
+        let port = (FIRST + (std::process::id() as u64 * 7919 + slot * 3) % SPAN) as u16;
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() && !ports.contains(&port) {
+            ports.push(port);
+        }
+    }
+    ports
+}
+
+fn raft_addr(ports: &[u16], id: u64) -> String {
+    format!("127.0.0.1:{}", ports[id as usize - 1])
+}
+
+fn base_config(ports: &[u16], id: u64) -> ClusterConfig {
+    let peers = ports
+        .iter()
+        .enumerate()
+        .map(|(i, p)| format!("{}=127.0.0.1:{p}/127.0.0.1:{}", i + 1, i + 1))
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut c = ClusterConfig::parse(id, &peers, Some(&raft_addr(ports, id)), Some(TOKEN.into()))
+        .expect("cluster config");
+    // Every group of a node on its one Raft port.
+    c.group_ports = false;
+    c
+}
+
+fn test_opts() -> RaftOpts {
+    RaftOpts {
+        exit_on_restart: false,
+        purge_hold: Duration::from_secs(600),
+        log_keep: 4096,
+        purge_batch: 1024,
+        cache_cap: 512 << 20,
+        join: false,
+        force_recover: None,
+        apply_skip: Vec::new(),
+        promote_max_lag: 1000,
+        kinds: Some(crate::rsm::effect::SUPPORTED_KINDS_VERSION),
+        link_hold: Duration::from_secs(3600),
+        link_hold_disk_pct: 100.0,
+        member_hold: Duration::ZERO,
+        member_hold_disk_pct: 100.0,
+    }
+}
+
+fn build_ctx(dir: &Path) -> RsmBuildCtx {
+    RsmBuildCtx {
+        data_dir: dir.display().to_string(),
+        notifier: crate::notify::Notifier::new(false),
+        disk_high_pct: 99.0,
+        disk_low_pct: 98.0,
+    }
+}
+
+fn open_group(dir: &Path, ports: &[u16], id: u64, g: usize, members: &[u64]) -> Arc<RaftFacade> {
+    let cluster = base_config(ports, id)
+        .for_group_members(g, members)
+        .expect("group config");
+    let pins = Arc::new(HashMap::new());
+    let place = if g == cat::GROUP {
+        cat::place()
+    } else {
+        group_place(g, 1, &pins)
+    };
+    let f = RaftFacade::open_link_group_for_test(
+        &build_ctx(dir),
+        BatcherConfig {
+            maintenance_every_ms: 0,
+            ..BatcherConfig::from_env()
+        },
+        (cluster, test_opts()),
+        LinkSetup::default(),
+        placement_with(g.min(1), 1, 1, &pins),
+        place,
+    )
+    .unwrap_or_else(|e| panic!("open node {id}, group {g}: {e}"));
+    let f = Arc::new(f);
+    f.serve_group_calls(tokio::runtime::Handle::current());
+    f
+}
+
+struct Node {
+    id: u64,
+    router: Arc<GroupRouter>,
+    data: Arc<RaftFacade>,
+    catalog: Option<Arc<RaftFacade>>,
+}
+
+/// Node `id` of sub-cluster `sub`: its data group, the catalog group when
+/// it is a member, and its router over its copy of the catalog.
+fn open_node(root: &Path, ports: &[u16], id: u64, sub: usize, members: &[u64]) -> Node {
+    let dir = root.join(format!("node-{id}"));
+    std::fs::create_dir_all(&dir).expect("node dir");
+    let data = open_group(&dir, ports, id, sub, members);
+    let catalog = CATALOG
+        .contains(&id)
+        .then(|| open_group(&dir, ports, id, cat::GROUP, CATALOG));
+    // The router's table: this node's group at its number; the others are
+    // learned from the catalog.
+    let mut groups: Vec<Arc<dyn Rsm>> = Vec::new();
+    let mut local = Vec::new();
+    for g in 0..=sub {
+        if g == sub {
+            groups.push(data.clone());
+            local.push(true);
+        } else {
+            groups.push(Arc::new(RemoteGroup::new(
+                g,
+                Vec::new(),
+                Some(TOKEN.into()),
+            )));
+            local.push(false);
+        }
+    }
+    let members_of_catalog: Vec<Arc<dyn Rsm>> = CATALOG
+        .iter()
+        .map(|m| -> Arc<dyn Rsm> {
+            match (&catalog, *m == id) {
+                (Some(c), true) => c.clone(),
+                _ => Arc::new(RemoteGroup::new(
+                    cat::GROUP,
+                    vec![group_raft_addr(&raft_addr(ports, *m), cat::GROUP).expect("addr")],
+                    Some(TOKEN.into()),
+                )),
+            }
+        })
+        .collect();
+    let me = NodeRow {
+        id,
+        name: format!("node-{id}"),
+        sub_cluster: sub,
+        raft: raft_addr(ports, id),
+        http: format!("127.0.0.1:{id}"),
+        zone: None,
+        catalog_member: CATALOG.contains(&id),
+    };
+    let view = ClusterView::new(
+        me,
+        members_of_catalog,
+        Some(dir.join("catalog-copy.json")),
+        dir.clone(),
+        Some(TOKEN.into()),
+    );
+    let router = GroupRouter::with_remote(groups, local, 1, HashMap::new()).with_cluster(view);
+    Node {
+        id,
+        router: Arc::new(router),
+        data,
+        catalog,
+    }
+}
+
+/// Open nodes `ids` of sub-cluster `sub` at once: a fresh node founds its
+/// cluster only once its peers answer.
+async fn open_nodes(
+    root: &Path,
+    ports: &[u16],
+    ids: &[u64],
+    sub: usize,
+    members: &'static [u64],
+) -> Vec<Node> {
+    let mut opening = Vec::new();
+    for id in ids {
+        let (root, ports, id) = (root.to_path_buf(), ports.to_vec(), *id);
+        let rt = tokio::runtime::Handle::current();
+        let (opened, open) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let _guard = rt.enter();
+            let _ = opened.send(open_node(&root, &ports, id, sub, members));
+        });
+        opening.push(open);
+    }
+    let mut nodes = Vec::new();
+    for o in opening {
+        let opened = tokio::time::timeout(Duration::from_secs(60), o)
+            .await
+            .expect("every node opens within 60 s (its peers answer it)");
+        nodes.push(opened.expect("open"));
+    }
+    nodes
+}
+
+async fn ready(nodes: &[&Node]) {
+    let end = Instant::now() + Duration::from_secs(60);
+    for n in nodes {
+        let mut fs: Vec<&Arc<RaftFacade>> = vec![&n.data];
+        fs.extend(n.catalog.iter());
+        for f in fs {
+            while !(f.cluster_allows(crate::rsm::effect::VERSION_10)
+                && Rsm::health(&**f).leader_known)
+            {
+                assert!(Instant::now() < end, "node {}: a group has no leader", n.id);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+}
+
+/// Two rounds of reports from every node, each until a catalog member
+/// answered: the second round brings each node what the others listed in
+/// the first, as the loop does 5 seconds later.
+async fn report_all(nodes: &[&Node]) {
+    let end = Instant::now() + Duration::from_secs(30);
+    for _ in 0..2 {
+        for n in nodes {
+            while n.router.report_once().await == 0 {
+                assert!(
+                    Instant::now() < end,
+                    "node {}: no catalog member answered",
+                    n.id
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+}
+
+async fn close(nodes: Vec<Node>) {
+    let mut facades = Vec::new();
+    for n in nodes {
+        drop(n.router);
+        facades.push(n.data);
+        facades.extend(n.catalog);
+    }
+    for f in facades {
+        let mut f = f;
+        let end = Instant::now() + Duration::from_secs(10);
+        let f = loop {
+            match Arc::try_unwrap(f) {
+                Ok(f) => break f,
+                Err(back) => {
+                    assert!(Instant::now() < end, "a facade is still shared");
+                    f = back;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        };
+        f.shutdown().await;
+    }
+}
+
+fn ctx() -> ReqCtx {
+    ReqCtx::new(TENANT, Deadline::after(Duration::from_secs(15)))
+}
+
+async fn api(r: &dyn Rsm, method: &str, path: &str, body: Value) -> (u16, Value) {
+    let out = r
+        .api(
+            ctx(),
+            ApiReq {
+                method: method.into(),
+                path: path.into(),
+                query: None,
+                body: if body.is_null() {
+                    Vec::new()
+                } else {
+                    body.to_string().into_bytes()
+                },
+            },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{method} {path}: {e}"));
+    (
+        out.status,
+        serde_json::from_str(&out.body).unwrap_or(Value::Null),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_sub_cluster_joins_by_reporting_and_every_router_reaches_it() {
+    let root = scratch("join");
+    let ports = free_ports(6);
+    // Sub-cluster 0 and the catalog, alone first.
+    let mut sub0 = open_nodes(&root, &ports, SUB0, 0, SUB0).await.into_iter();
+    let (n1, n2, n3) = (
+        sub0.next().unwrap(),
+        sub0.next().unwrap(),
+        sub0.next().unwrap(),
+    );
+    ready(&[&n1, &n2, &n3]).await;
+    report_all(&[&n1, &n2, &n3]).await;
+    let copy = n1.router.cluster_view().expect("a view").copy();
+    assert_eq!(copy.nodes.len(), 3, "{copy:?}");
+    assert_eq!(copy.subs.get(&0).map(|s| s.state), Some(SubState::Active));
+    assert_eq!(n1.router.group_count(), 1, "nothing else known yet");
+
+    // Sub-cluster 1 starts: three new nodes; no node of sub-cluster 0 restarts.
+    let mut sub1 = open_nodes(&root, &ports, SUB1, 1, SUB1).await.into_iter();
+    let (n4, n5, n6) = (
+        sub1.next().unwrap(),
+        sub1.next().unwrap(),
+        sub1.next().unwrap(),
+    );
+    ready(&[&n4, &n5, &n6]).await;
+    report_all(&[&n4, &n5, &n6]).await;
+    report_all(&[&n1, &n2, &n3, &n4]).await;
+    let copy = n1.router.cluster_view().expect("a view").copy();
+    assert_eq!(copy.nodes.len(), 6, "{copy:?}");
+    assert_eq!(copy.subs.get(&1).map(|s| s.state), Some(SubState::Active));
+    assert_eq!(
+        n1.router.group_count(),
+        2,
+        "sub-cluster 0's node reaches sub-cluster 1"
+    );
+    assert_eq!(n4.router.group_count(), 2);
+
+    // A namespace placed in sub-cluster 1 from a node of sub-cluster 0, and
+    // served there: its data lives on nodes 4-6 only.
+    let (s, b) = api(
+        &*n1.router,
+        "PUT",
+        "/api/v1/namespaces/billing",
+        json!({"group": 1}),
+    )
+    .await;
+    assert!(s < 300, "place: {s} {b}");
+    let (s, b) = api(
+        &*n1.router,
+        "POST",
+        "/api/v1/configure",
+        json!({"queue": "billing.orders", "namespace": "billing"}),
+    )
+    .await;
+    assert!(s < 300, "configure: {s} {b}");
+    let out = n2
+        .router
+        .push(
+            ctx(),
+            PushReq {
+                raw: json!({"items": [{"queue": "billing.orders", "partition": "p0",
+                                       "payload": {"n": 1}, "transactionId": "t-1"}]})
+                .to_string()
+                .into_bytes(),
+            },
+        )
+        .await
+        .expect("push from sub-cluster 0");
+    assert!(out.body.contains("queued"), "{}", out.body);
+    let held_by = |f: &RaftFacade| {
+        f.with_store_for_test(|r| {
+            use crate::rsm::store::TypedReads;
+            Ok(r.queue(TENANT, "billing.orders")?.is_some())
+        })
+    };
+    assert!(held_by(&n5.data), "sub-cluster 1 holds it");
+    assert!(!held_by(&n1.data), "sub-cluster 0 does not");
+
+    // The catalog holds each node's last report; one of sub-cluster 1's says
+    // it leads (once its lease holds: report again until then).
+    let held = n1
+        .catalog
+        .as_ref()
+        .and_then(|c| c.cluster_reports())
+        .expect("a catalog member keeps reports");
+    let end = Instant::now() + Duration::from_secs(20);
+    loop {
+        let reports = held.last();
+        assert_eq!(reports.len(), 6, "{reports:?}");
+        if reports
+            .iter()
+            .any(|r| r.sub_cluster == 1 && r.role == "leader")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < end,
+            "a leader of sub-cluster 1 reports: {reports:?}"
+        );
+        report_all(&[&n4, &n5, &n6]).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // The overview, asked of a node that holds no catalog: one hop, from
+    // the reports the members hold.
+    report_all(&[&n1, &n2, &n3, &n4, &n5, &n6]).await;
+    let (s, o) = api(&*n4.router, "GET", "/api/v1/cluster", Value::Null).await;
+    assert_eq!(s, 200, "{o}");
+    assert_eq!(o["totals"]["nodes"], 6, "{o}");
+    assert_eq!(o["totals"]["subClusters"], 2);
+    assert_eq!(o["catalog"]["hasMajority"], true);
+    let shown = o["namespaces"]["shown"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        shown
+            .iter()
+            .any(|x| x["name"] == "billing" && x["subCluster"] == 1),
+        "{shown:?}"
+    );
+    // A move through the API, from a node of the sub-cluster it leaves: the
+    // driver's calls to the other sub-cluster go over the network.
+    let (s, b) = api(
+        &*n5.router,
+        "POST",
+        "/api/v1/cluster/moves",
+        json!({"tenant": TENANT, "namespaces": ["billing"], "to": 0}),
+    )
+    .await;
+    assert_eq!(s, 201, "{b}");
+    let id = b["id"].as_str().expect("an id").to_string();
+    // A second move of the same sub-clusters waits its turn.
+    let (s, b) = api(
+        &*n5.router,
+        "POST",
+        "/api/v1/cluster/moves",
+        json!({"tenant": TENANT, "namespaces": ["other"], "to": 1}),
+    )
+    .await;
+    assert!(s == 409 && b["code"] == "move_running", "{s} {b}");
+    let end = Instant::now() + Duration::from_secs(60);
+    let done = loop {
+        report_all(&[&n1, &n5]).await;
+        let (s, m) = api(
+            &*n1.router,
+            "GET",
+            &format!("/api/v1/cluster/moves/{id}"),
+            Value::Null,
+        )
+        .await;
+        if s == 200 && !m["endedAt"].is_null() {
+            break m;
+        }
+        assert!(Instant::now() < end, "the move ends: {s} {m}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert_eq!(done["step"], "keeping", "{done}");
+    assert_eq!(done["canUndo"], true, "{done}");
+    assert!(held_by(&n1.data), "sub-cluster 0 holds it now");
+    // Served from a node of the sub-cluster it left.
+    let out = n6
+        .router
+        .push(
+            ctx(),
+            PushReq {
+                raw: json!({"items": [{"queue": "billing.orders", "partition": "p0",
+                                       "payload": {"n": 2}, "transactionId": "t-2"}]})
+                .to_string()
+                .into_bytes(),
+            },
+        )
+        .await
+        .expect("push after the move");
+    assert!(out.body.contains("queued"), "{}", out.body);
+    // Sub-cluster 1 keeps the copy: it cannot be retired yet.
+    let (s, b) = api(
+        &*n1.router,
+        "POST",
+        "/api/v1/cluster/sub-clusters/1/retire",
+        Value::Null,
+    )
+    .await;
+    assert!(s == 409 && b["code"] == "move_running", "{s} {b}");
+    // Sub-cluster 0 is every tenant's home.
+    let (s, b) = api(
+        &*n1.router,
+        "POST",
+        "/api/v1/cluster/sub-clusters/0/retire",
+        Value::Null,
+    )
+    .await;
+    assert!(s == 409 && b["code"] == "is_home", "{s} {b}");
+
+    close(vec![n1, n2, n3, n4, n5, n6]).await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_retired_number_is_refused_and_a_node_keeps_its_sub_cluster() {
+    let root = scratch("retired");
+    let ports = free_ports(6);
+    let mut sub0 = open_nodes(&root, &ports, SUB0, 0, SUB0).await.into_iter();
+    let (n1, n2, n3) = (
+        sub0.next().unwrap(),
+        sub0.next().unwrap(),
+        sub0.next().unwrap(),
+    );
+    ready(&[&n1, &n2, &n3]).await;
+    report_all(&[&n1, &n2, &n3]).await;
+    // Sub-cluster 7 was retired once.
+    let catalog: &dyn Rsm = &**n1.catalog.as_ref().expect("member");
+    let retired = cat::SubClusterRow {
+        id: 7,
+        state: SubState::Retired,
+        created_us: 1,
+        retired_us: Some(2),
+    };
+    let w = catalog
+        .cluster(
+            ctx(),
+            ClusterReq::Write(cat::CatalogWrite {
+                key: cat::sub_key(7),
+                value: serde_json::to_value(&retired).unwrap(),
+                if_version: Some(0),
+            }),
+        )
+        .await
+        .expect("write");
+    assert!(matches!(w, ClusterOut::Written(Some(_))), "{w:?}");
+    // A node started with that number again is refused, and not listed.
+    let report = |node: NodeRow| {
+        ClusterReq::Report(cat::ReportIn {
+            node,
+            report: cat::NodeReport::default(),
+            have: 0,
+        })
+    };
+    let stranger = NodeRow {
+        id: 9,
+        name: "node-9".into(),
+        sub_cluster: 7,
+        raft: "127.0.0.1:1".into(),
+        http: "127.0.0.1:2".into(),
+        zone: None,
+        catalog_member: false,
+    };
+    let out = catalog
+        .cluster(ctx(), report(stranger.clone()))
+        .await
+        .expect("report");
+    let ClusterOut::Report(out) = out else {
+        panic!("{out:?}")
+    };
+    let why = out.refused.expect("refused");
+    assert!(
+        why.starts_with(crate::rsm::facade::real::SUB_CLUSTER_RETIRED),
+        "{why}"
+    );
+    assert!(
+        !out.rows.iter().any(|r| r.key == cat::node_key(9)),
+        "not listed"
+    );
+    // A listed node that reports another sub-cluster is refused too.
+    let moved = NodeRow {
+        sub_cluster: 1,
+        ..n2.router.cluster_view().unwrap().me.clone()
+    };
+    let out = catalog.cluster(ctx(), report(moved)).await.expect("report");
+    let ClusterOut::Report(out) = out else {
+        panic!("{out:?}")
+    };
+    assert!(
+        out.refused
+            .as_deref()
+            .is_some_and(|w| w.starts_with(crate::rsm::facade::real::NODE_CHANGED_SUB_CLUSTER)),
+        "{out:?}"
+    );
+    // A conditional write that does not hold writes nothing.
+    let w = catalog
+        .cluster(
+            ctx(),
+            ClusterReq::Write(cat::CatalogWrite {
+                key: cat::sub_key(7),
+                value: json!({"id": 7, "state": "active", "createdUs": 3}),
+                if_version: Some(0),
+            }),
+        )
+        .await
+        .expect("write");
+    assert!(matches!(w, ClusterOut::Written(None)), "{w:?}");
+    close(vec![n1, n2, n3]).await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_one_node_sub_cluster_takes_no_part_in_steps_across_namespaces() {
+    const ONE: &[u64] = &[4];
+    let root = scratch("one");
+    let ports = free_ports(6);
+    let mut sub0 = open_nodes(&root, &ports, SUB0, 0, SUB0).await.into_iter();
+    let (n1, n2, n3) = (
+        sub0.next().unwrap(),
+        sub0.next().unwrap(),
+        sub0.next().unwrap(),
+    );
+    ready(&[&n1, &n2, &n3]).await;
+    let mut sub1 = open_nodes(&root, &ports, ONE, 1, ONE).await.into_iter();
+    let n4 = sub1.next().unwrap();
+    ready(&[&n4]).await;
+    report_all(&[&n1, &n2, &n3, &n4]).await;
+    assert_eq!(n1.router.group_count(), 2);
+    let (s, b) = api(
+        &*n1.router,
+        "PUT",
+        "/api/v1/namespaces/billing",
+        json!({"group": 1}),
+    )
+    .await;
+    assert!(s < 300, "{s} {b}");
+    for (q, ns) in [("billing.orders", Some("billing")), ("audit.log", None)] {
+        let mut body = json!({"queue": q});
+        if let Some(ns) = ns {
+            body["namespace"] = json!(ns);
+        }
+        let (s, b) = api(&*n1.router, "POST", "/api/v1/configure", body).await;
+        assert!(s < 300, "configure {q}: {s} {b}");
+    }
+    let txn = json!({"operations": [{"type": "push", "items": [
+        {"queue": "billing.orders", "partition": "p0", "payload": {"n": 1}, "transactionId": "x1"},
+        {"queue": "audit.log", "partition": "p0", "payload": {"n": 1}, "transactionId": "x2"}]}]});
+    let out = n1
+        .router
+        .transaction(
+            ctx(),
+            crate::rsm::facade::TxnReq {
+                raw: txn.to_string().into_bytes(),
+            },
+        )
+        .await;
+    match out {
+        Err(crate::rsm::facade::RsmError::Rejected { code, .. }) => {
+            assert_eq!(
+                code,
+                crate::rsm::facade::groups::nsroute::SINGLE_NODE_CROSS_STEP
+            )
+        }
+        other => panic!("refused, not {other:?}"),
+    }
+    close(vec![n1, n2, n3, n4]).await;
+    let _ = std::fs::remove_dir_all(&root);
+}

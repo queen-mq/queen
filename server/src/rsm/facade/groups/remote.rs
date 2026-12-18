@@ -29,6 +29,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// A call for a group number no member of which is known here.
+pub const UNKNOWN_SUB_CLUSTER: &str = "unknown_sub_cluster";
+
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
@@ -274,6 +277,11 @@ enum Call {
     Moving {
         #[serde(with = "serde_bytes")]
         req: Vec<u8>,
+    },
+    /// A call to the catalog group (`crate::rsm::catalog::ClusterReq`, as
+    /// JSON text: its rows carry free JSON).
+    Cluster {
+        req: String,
     },
     RaftMembership,
     /// A `MembershipChange`, as JSON text.
@@ -532,6 +540,8 @@ enum Answer {
     Done,
     /// A namespace move's answer (`crate::rsm::moving::MoveOut`, postcard).
     Moving(serde_bytes::ByteBuf),
+    /// The catalog's answer (`crate::rsm::catalog::ClusterOut`, JSON text).
+    Cluster(String),
 }
 
 fn encode<T: Serialize>(v: &T) -> Result<Vec<u8>, String> {
@@ -891,6 +901,19 @@ async fn run(g: &dyn Rsm, ctx: ReqCtx, call: Call) -> Answer {
             },
             Err(e) => err(e),
         },
+        Call::Cluster { req } => {
+            let req: crate::rsm::catalog::ClusterReq = match serde_json::from_str(&req) {
+                Ok(r) => r,
+                Err(e) => return err(RsmError::Internal(format!("catalog call: {e}"))),
+            };
+            match g.cluster(ctx, req).await {
+                Ok(out) => match serde_json::to_string(&out) {
+                    Ok(b) => Answer::Cluster(b),
+                    Err(e) => err(RsmError::Internal(e.to_string())),
+                },
+                Err(e) => err(e),
+            }
+        }
         Call::Moving { req } => {
             let req: crate::rsm::moving::MoveReq = match decode(&req) {
                 Ok(r) => r,
@@ -956,8 +979,9 @@ pub struct RemoteGroup {
 }
 
 impl RemoteGroup {
+    /// With no member, a group number the cluster does not know (yet): every
+    /// call is refused with `unknown_sub_cluster`, and nothing is sent.
     pub fn new(group: usize, members: Vec<String>, token: Option<String>) -> RemoteGroup {
-        assert!(!members.is_empty(), "a remote group has a member");
         RemoteGroup {
             group,
             members,
@@ -965,6 +989,11 @@ impl RemoteGroup {
             client: rpc_client::http_client(),
             next: AtomicUsize::new(0),
         }
+    }
+
+    /// The member addresses this handle sends to.
+    pub fn members(&self) -> &[String] {
+        &self.members
     }
 
     /// Send `call` to a member: each member once at most, starting with the
@@ -977,6 +1006,15 @@ impl RemoteGroup {
         })
         .map_err(RsmError::Internal)?;
         let frame = bytes::Bytes::from(frame);
+        if self.members.is_empty() {
+            return Err(RsmError::Rejected {
+                code: UNKNOWN_SUB_CLUSTER.into(),
+                message: format!(
+                    "sub-cluster {} is not known to this node's copy of the catalog",
+                    self.group
+                ),
+            });
+        }
         let first = self.next.load(Ordering::Relaxed);
         let mut last = String::new();
         for k in 0..self.members.len() {
@@ -1377,6 +1415,21 @@ impl Rsm for RemoteGroup {
             other => Err(KvFailure::Rsm(unexpected(&other))),
         }
     }
+    async fn cluster(
+        &self,
+        ctx: ReqCtx,
+        req: crate::rsm::catalog::ClusterReq,
+    ) -> Result<crate::rsm::catalog::ClusterOut, RsmError> {
+        let req = serde_json::to_string(&req).map_err(|e| RsmError::Internal(e.to_string()))?;
+        match self.send(&ctx, Call::Cluster { req }).await? {
+            Answer::Cluster(b) => {
+                serde_json::from_str(&b).map_err(|e| RsmError::Internal(e.to_string()))
+            }
+            Answer::Err(e) => Err(e.error()),
+            other => Err(unexpected(&other)),
+        }
+    }
+
     async fn moving(
         &self,
         ctx: ReqCtx,

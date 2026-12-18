@@ -192,6 +192,7 @@ pub mod kv_reads;
 /// Not replicated; gated by `QUEEN_RAFT_METRICS` (default on).
 pub mod timing;
 
+pub mod catalog;
 /// The consumption engine: the one writer of every group's cursors and leases.
 pub mod consume;
 /// TEMPORARY claim-scarcity diagnostics (2026-09-21). Not for merge.

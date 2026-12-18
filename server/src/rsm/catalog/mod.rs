@@ -1,0 +1,690 @@
+//! The cluster's catalog and the node report (PLAN_GROUPS_AND_MOVES.md,
+//! part 1).
+//!
+//! The catalog is one more Raft group ([`GROUP`]), run by the nodes started
+//! with `QUEEN_CATALOG_PEERS` naming them. Its rows are KV rows of a reserved
+//! tenant ([`TENANT`], KV namespace [`KV_NS`]): the nodes, the sub-clusters
+//! and their state, and the moves with their step. A row's version is the
+//! KV version of its last write: one counter per group that only rises, so
+//! "the changes since version v" is every row above v. Rows are never
+//! deleted: a sub-cluster is retired, a move ends.
+//!
+//! It decides nothing about who owns a namespace (the sub-clusters' own logs
+//! do): it is the directory and the register of moves.
+//!
+//! Every 5 seconds each node sends its [`NodeReport`] to every catalog member
+//! and gets the catalog's changes since the version it holds. Members keep
+//! the reports in memory only ([`Reports`]); nothing of a report enters a
+//! Raft log.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::Path;
+use std::sync::Mutex;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+pub mod advice;
+pub mod overview;
+
+/// The catalog's group number.
+pub const GROUP: usize = crate::namespaces::CATALOG_GROUP;
+
+/// The reserved tenant whose KV rows the catalog is.
+pub const TENANT: &str = "queen-cluster";
+
+/// The KV namespace of the catalog's rows.
+pub const KV_NS: &str = "cluster";
+
+/// The catalog group's place: its reserved tenant lives in it, every other
+/// tenant elsewhere (the catalog takes no client traffic).
+pub fn place() -> crate::namespaces::GroupPlace {
+    let pins = std::sync::Arc::new(std::collections::HashMap::from([(
+        TENANT.to_string(),
+        GROUP,
+    )]));
+    crate::rsm::facade::groups::group_place(GROUP, 1, &pins)
+}
+
+/// How often a node reports.
+pub const REPORT_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A report is cut to this size: the most loaded namespaces and pairs first,
+/// the rest summed.
+pub const REPORT_CAP_BYTES: usize = 64 << 10;
+
+/// Namespaces and pairs a report names at most.
+pub const REPORT_TOP: usize = 200;
+
+/// A node: its number for life, its sub-cluster, where it listens.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeRow {
+    pub id: u64,
+    /// Unique in the cluster; the node id when nothing else is given.
+    pub name: String,
+    pub sub_cluster: usize,
+    /// The node's base Raft address (group `g` is reached at its port + `g`,
+    /// or on this one port when the node shares it).
+    pub raft: String,
+    /// The node's client address.
+    pub http: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone: Option<String>,
+    #[serde(default)]
+    pub catalog_member: bool,
+}
+
+/// Where a sub-cluster stands.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum SubState {
+    /// Listed, its group still forming.
+    Joining,
+    Active,
+    /// Owns nothing; its number is never used again.
+    Retired,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SubClusterRow {
+    pub id: usize,
+    pub state: SubState,
+    pub created_us: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired_us: Option<i64>,
+}
+
+/// One step of a move and when it was reached.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StepAt {
+    pub step: String,
+    pub at_us: i64,
+}
+
+/// A move as the catalog registers it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MoveRow {
+    pub id: String,
+    pub tenant: String,
+    pub namespace: String,
+    pub from: usize,
+    pub to: usize,
+    /// registered, copyingMessages, copyingRows, following, frozen,
+    /// givenAway, taken, keeping, cleaning, done, calledOff, failed.
+    pub step: String,
+    pub started_us: i64,
+    pub updated_us: i64,
+    #[serde(default)]
+    pub steps: Vec<StepAt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub bytes_copied: u64,
+    #[serde(default)]
+    pub rows_copied: u64,
+    #[serde(default)]
+    pub rows_total: u64,
+    #[serde(default)]
+    pub passes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_pause_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_until_us: Option<i64>,
+    /// The move this one undoes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undoes: Option<String>,
+}
+
+impl MoveRow {
+    /// A move whose copy is over, one way or the other: from `keeping` on,
+    /// clients are served by the new owner and another move may start.
+    pub fn ended(&self) -> bool {
+        matches!(
+            self.step.as_str(),
+            "keeping" | "cleaning" | "done" | "calledOff" | "failed"
+        )
+    }
+}
+
+pub fn cancel_key(id: &str) -> String {
+    format!("cancel/{id}")
+}
+
+pub fn advice_key(id: &str) -> String {
+    format!("advice/{id}")
+}
+
+pub fn node_key(id: u64) -> String {
+    format!("node/{id}")
+}
+
+pub fn sub_key(n: usize) -> String {
+    format!("sub/{n}")
+}
+
+pub fn move_key(id: &str) -> String {
+    format!("move/{id}")
+}
+
+/// One row of the catalog as read: key, value and the version of its last
+/// write.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct CatalogRow {
+    pub key: String,
+    pub value: Value,
+    pub version: u64,
+}
+
+/// A node's copy of the catalog, kept in memory and in a file for its next
+/// boot: it routes before the first report is answered.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct CatalogCopy {
+    /// The highest version this copy holds.
+    pub version: u64,
+    pub nodes: BTreeMap<u64, NodeRow>,
+    pub subs: BTreeMap<usize, SubClusterRow>,
+    pub moves: BTreeMap<String, MoveRow>,
+    /// Moves a person asked to cancel.
+    #[serde(default)]
+    pub cancels: std::collections::BTreeSet<String>,
+    /// The pieces of advice (part 6), as written.
+    #[serde(default)]
+    pub advice: BTreeMap<String, Value>,
+}
+
+impl CatalogCopy {
+    /// Take `rows` in (rows at or below the copy's version are known).
+    /// Whether anything changed.
+    pub fn apply(&mut self, rows: &[CatalogRow]) -> bool {
+        let mut changed = false;
+        for r in rows {
+            if r.version <= self.version && self.has(&r.key) {
+                continue;
+            }
+            changed = true;
+            if let Some(id) = r.key.strip_prefix("node/") {
+                if let (Ok(id), Ok(row)) = (
+                    id.parse::<u64>(),
+                    serde_json::from_value::<NodeRow>(r.value.clone()),
+                ) {
+                    self.nodes.insert(id, row);
+                }
+            } else if let Some(n) = r.key.strip_prefix("sub/") {
+                if let (Ok(n), Ok(row)) = (
+                    n.parse::<usize>(),
+                    serde_json::from_value::<SubClusterRow>(r.value.clone()),
+                ) {
+                    self.subs.insert(n, row);
+                }
+            } else if let Some(id) = r.key.strip_prefix("move/") {
+                if let Ok(row) = serde_json::from_value::<MoveRow>(r.value.clone()) {
+                    self.moves.insert(id.to_string(), row);
+                }
+            } else if let Some(id) = r.key.strip_prefix("cancel/") {
+                self.cancels.insert(id.to_string());
+            } else if let Some(id) = r.key.strip_prefix("advice/") {
+                self.advice.insert(id.to_string(), r.value.clone());
+            }
+        }
+        if let Some(v) = rows.iter().map(|r| r.version).max() {
+            self.version = self.version.max(v);
+        }
+        changed
+    }
+
+    fn has(&self, key: &str) -> bool {
+        if let Some(id) = key.strip_prefix("node/") {
+            return id
+                .parse::<u64>()
+                .is_ok_and(|id| self.nodes.contains_key(&id));
+        }
+        if let Some(n) = key.strip_prefix("sub/") {
+            return n.parse::<usize>().is_ok_and(|n| self.subs.contains_key(&n));
+        }
+        if let Some(id) = key.strip_prefix("move/") {
+            return self.moves.contains_key(id);
+        }
+        if let Some(id) = key.strip_prefix("cancel/") {
+            return self.cancels.contains(id);
+        }
+        if let Some(id) = key.strip_prefix("advice/") {
+            return self.advice.contains_key(id);
+        }
+        false
+    }
+
+    /// The base Raft addresses of the nodes of sub-cluster `n`, in node order.
+    pub fn raft_addrs_of(&self, n: usize) -> Vec<String> {
+        self.nodes
+            .values()
+            .filter(|node| node.sub_cluster == n)
+            .map(|node| node.raft.clone())
+            .collect()
+    }
+
+    /// How many nodes sub-cluster `n` has.
+    pub fn nodes_of(&self, n: usize) -> usize {
+        self.nodes
+            .values()
+            .filter(|node| node.sub_cluster == n)
+            .count()
+    }
+
+    /// The copy written at boot by an earlier run, if any.
+    pub fn load(path: &Path) -> Option<CatalogCopy> {
+        let bytes = std::fs::read(path).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    /// Write the copy for the next boot (a temporary file, then a rename).
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        let tmp = path.with_extension("tmp");
+        let bytes = serde_json::to_vec(self).map_err(std::io::Error::other)?;
+        std::fs::write(&tmp, bytes)?;
+        std::fs::rename(&tmp, path)
+    }
+}
+
+/// A namespace's load, as its sub-cluster's leader sees it.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct NsLoad {
+    pub tenant: String,
+    pub namespace: String,
+    pub queues: u64,
+    pub partitions: u64,
+    pub messages: u64,
+    pub bytes: u64,
+    /// Messages pushed per second, over the last report interval.
+    pub push_per_s: f64,
+}
+
+/// Two namespaces one transaction touched together.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PairLoad {
+    pub tenant: String,
+    pub a: String,
+    pub b: String,
+    pub steps_per_s: f64,
+}
+
+/// What a node reports every 5 seconds.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeReport {
+    pub node: u64,
+    pub sub_cluster: usize,
+    pub at_us: i64,
+    /// leader, follower, catchingUp, or unknown.
+    pub role: String,
+    /// The binary's release.
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub uptime_seconds: u64,
+    pub term: u64,
+    pub applied: u64,
+    pub lag_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster_version: Option<u32>,
+    /// Cores used, over the last interval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_cores: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_limit_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_used_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_total_bytes: Option<u64>,
+    /// Bytes per second in and out over the network, over the last interval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_in_per_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_out_per_s: Option<f64>,
+    /// When it leads: its sub-cluster's namespaces, most loaded first.
+    #[serde(default)]
+    pub namespaces: Vec<NsLoad>,
+    /// When it leads: pairs of namespaces touched together, most first.
+    #[serde(default)]
+    pub pairs: Vec<PairLoad>,
+    /// The namespaces past the cap, summed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rest: Option<NsLoad>,
+    /// Pairs past the cap.
+    #[serde(default)]
+    pub pairs_rest: u64,
+}
+
+impl NodeReport {
+    /// Cut the report to [`REPORT_TOP`] namespaces and pairs and to
+    /// [`REPORT_CAP_BYTES`]: the most loaded kept, the rest summed. A report
+    /// is cut, never refused.
+    pub fn cap(&mut self) {
+        let load = |n: &NsLoad| n.push_per_s * 1e6 + n.bytes as f64;
+        self.namespaces.sort_by(|a, b| {
+            load(b)
+                .partial_cmp(&load(a))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        self.pairs.sort_by(|a, b| {
+            b.steps_per_s
+                .partial_cmp(&a.steps_per_s)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let mut top = REPORT_TOP;
+        loop {
+            self.cut(top);
+            let size = serde_json::to_vec(self).map(|v| v.len()).unwrap_or(0);
+            if size <= REPORT_CAP_BYTES || top == 0 {
+                return;
+            }
+            top /= 2;
+        }
+    }
+
+    fn cut(&mut self, top: usize) {
+        if self.namespaces.len() > top {
+            let rest = self.namespaces.split_off(top);
+            let sum = self.rest.get_or_insert_with(|| NsLoad {
+                namespace: "(rest)".into(),
+                ..NsLoad::default()
+            });
+            for n in rest {
+                sum.queues += n.queues;
+                sum.partitions += n.partitions;
+                sum.messages += n.messages;
+                sum.bytes += n.bytes;
+                sum.push_per_s += n.push_per_s;
+            }
+        }
+        if self.pairs.len() > top {
+            self.pairs_rest += (self.pairs.len() - top) as u64;
+            self.pairs.truncate(top);
+        }
+    }
+}
+
+/// A node's report to a catalog member, with the catalog version it holds.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct ReportIn {
+    pub node: NodeRow,
+    pub report: NodeReport,
+    pub have: u64,
+}
+
+/// A member's answer: the catalog's changes above `have`, and why the node
+/// is refused when it is (a sub-cluster number seen before, a node that
+/// changed sub-cluster).
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct ReportOut {
+    pub version: u64,
+    pub rows: Vec<CatalogRow>,
+    #[serde(default)]
+    pub refused: Option<String>,
+}
+
+/// A conditional write of one catalog row.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct CatalogWrite {
+    pub key: String,
+    pub value: Value,
+    /// `Some(0)`: only when the row is absent; `Some(v)`: only when its
+    /// version is `v`; `None`: whatever it is.
+    pub if_version: Option<u64>,
+}
+
+/// A call to the catalog group (`Rsm::cluster`).
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub enum ClusterReq {
+    Report(ReportIn),
+    /// The rows above version `since`.
+    Rows {
+        since: u64,
+    },
+    Write(CatalogWrite),
+    /// `GET /api/v1/cluster`, answered from the member's reports.
+    Overview,
+    /// `GET /api/v1/cluster/history` between two instants (µs).
+    History {
+        from_us: i64,
+        to_us: i64,
+    },
+    /// The catalog leader writes its advice from the reports it holds
+    /// (part 6); another member does nothing.
+    Advise,
+}
+
+/// Its answer.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub enum ClusterOut {
+    Report(ReportOut),
+    Rows(ReportOut),
+    /// The row's version after the write; `None`: its condition did not hold.
+    Written(Option<u64>),
+    /// A JSON answer (the overview, the history).
+    Json(Value),
+}
+
+/// The reports a catalog member holds: each node's last, and one per minute
+/// for 24 hours.
+#[derive(Default)]
+pub struct Reports {
+    by_node: Mutex<HashMap<u64, NodeReports>>,
+}
+
+struct NodeReports {
+    last: NodeReport,
+    /// (minute, the last report of that minute), oldest first.
+    minutes: VecDeque<(i64, NodeReport)>,
+}
+
+/// Minutes of history a member keeps.
+const HISTORY_MINUTES: usize = 24 * 60;
+
+impl Reports {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<u64, NodeReports>> {
+        self.by_node.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn put(&self, r: NodeReport) {
+        let minute = r.at_us.div_euclid(60_000_000);
+        let mut all = self.lock();
+        let e = all.entry(r.node).or_insert_with(|| NodeReports {
+            last: r.clone(),
+            minutes: VecDeque::new(),
+        });
+        match e.minutes.back_mut() {
+            Some((m, last)) if *m == minute => *last = r.clone(),
+            _ => {
+                e.minutes.push_back((minute, r.clone()));
+                while e.minutes.len() > HISTORY_MINUTES {
+                    e.minutes.pop_front();
+                }
+            }
+        }
+        e.last = r;
+    }
+
+    /// Each node's last report, by node.
+    pub fn last(&self) -> Vec<NodeReport> {
+        let mut v: Vec<NodeReport> = self.lock().values().map(|n| n.last.clone()).collect();
+        v.sort_by_key(|r| r.node);
+        v
+    }
+
+    /// Node `node`'s reports by minute since `since_us`.
+    pub fn history(&self, node: u64, since_us: i64) -> Vec<NodeReport> {
+        self.lock()
+            .get(&node)
+            .map(|n| {
+                n.minutes
+                    .iter()
+                    .filter(|(_, r)| r.at_us >= since_us)
+                    .map(|(_, r)| r.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+/// The catalog members as `QUEEN_CATALOG_PEERS` lists them (the format of
+/// `QUEEN_RAFT_PEERS`: `id=raft/http,...`): `(id, raft, http)`.
+pub fn members_from_env() -> Result<Vec<(u64, String, String)>, String> {
+    let Ok(v) = std::env::var("QUEEN_CATALOG_PEERS") else {
+        return Ok(Vec::new());
+    };
+    parse_members(&v)
+}
+
+/// [`members_from_env`]'s parser.
+pub fn parse_members(v: &str) -> Result<Vec<(u64, String, String)>, String> {
+    let mut out = Vec::new();
+    for part in v.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let (id, rest) = part
+            .split_once('=')
+            .ok_or_else(|| format!("QUEEN_CATALOG_PEERS: `{part}` is not id=raft/http"))?;
+        let id: u64 = id
+            .trim()
+            .parse()
+            .map_err(|_| format!("QUEEN_CATALOG_PEERS: `{id}` is not a node id"))?;
+        let (raft, http) = rest.split_once('/').unwrap_or((rest, ""));
+        out.push((id, raft.trim().to_string(), http.trim().to_string()));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(key: &str, value: Value, version: u64) -> CatalogRow {
+        CatalogRow {
+            key: key.into(),
+            value,
+            version,
+        }
+    }
+
+    #[test]
+    fn a_copy_takes_changes_in_and_says_who_is_where() {
+        let mut c = CatalogCopy::default();
+        let n1 = serde_json::to_value(NodeRow {
+            id: 1,
+            name: "n1".into(),
+            sub_cluster: 0,
+            raft: "10.0.0.1:6633".into(),
+            http: "10.0.0.1:6632".into(),
+            zone: None,
+            catalog_member: true,
+        })
+        .unwrap();
+        let n4 = serde_json::to_value(NodeRow {
+            id: 4,
+            name: "n4".into(),
+            sub_cluster: 1,
+            raft: "10.0.0.4:6633".into(),
+            http: "10.0.0.4:6632".into(),
+            zone: None,
+            catalog_member: false,
+        })
+        .unwrap();
+        let s1 = serde_json::to_value(SubClusterRow {
+            id: 1,
+            state: SubState::Active,
+            created_us: 5,
+            retired_us: None,
+        })
+        .unwrap();
+        assert!(c.apply(&[
+            row("node/1", n1, 3),
+            row("node/4", n4, 7),
+            row("sub/1", s1, 8)
+        ]));
+        assert_eq!(c.version, 8);
+        assert_eq!(c.raft_addrs_of(1), vec!["10.0.0.4:6633".to_string()]);
+        assert_eq!(c.nodes_of(0), 1);
+        assert!(!c.apply(&[]), "nothing new");
+        let dir = std::env::temp_dir().join(format!("queen-catalog-copy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("catalog.json");
+        c.save(&p).unwrap();
+        assert_eq!(CatalogCopy::load(&p), Some(c));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_report_over_the_cap_is_cut_not_refused() {
+        let mut r = NodeReport {
+            node: 1,
+            ..NodeReport::default()
+        };
+        for i in 0..1_000u64 {
+            r.namespaces.push(NsLoad {
+                tenant: "acme".into(),
+                namespace: format!("ns-{i:04}-with-a-long-name-to-fill-the-report"),
+                bytes: i,
+                push_per_s: i as f64,
+                ..NsLoad::default()
+            });
+            r.pairs.push(PairLoad {
+                tenant: "acme".into(),
+                a: format!("a-{i}"),
+                b: format!("b-{i}"),
+                steps_per_s: i as f64,
+            });
+        }
+        r.cap();
+        assert!(r.namespaces.len() <= REPORT_TOP);
+        assert!(serde_json::to_vec(&r).unwrap().len() <= REPORT_CAP_BYTES);
+        assert_eq!(r.namespaces[0].bytes, 999, "the most loaded kept first");
+        let rest = r.rest.as_ref().expect("the rest summed");
+        let kept: u64 = r.namespaces.iter().map(|n| n.bytes).sum();
+        assert_eq!(
+            rest.bytes + kept,
+            (0..1_000u64).sum::<u64>(),
+            "nothing lost"
+        );
+        assert_eq!(r.pairs_rest + r.pairs.len() as u64, 1_000);
+    }
+
+    #[test]
+    fn members_parse_as_the_raft_peers_do() {
+        assert_eq!(
+            parse_members("1=10.0.0.1:6633/10.0.0.1:6632, 2=10.0.0.2:6633").unwrap(),
+            vec![
+                (1, "10.0.0.1:6633".into(), "10.0.0.1:6632".into()),
+                (2, "10.0.0.2:6633".into(), "".into())
+            ]
+        );
+        assert!(parse_members("x=1").is_err());
+        assert!(parse_members("1").is_err());
+    }
+
+    #[test]
+    fn reports_keep_the_last_and_one_a_minute() {
+        let reports = Reports::default();
+        for s in 0..180 {
+            reports.put(NodeReport {
+                node: 7,
+                at_us: s * 1_000_000,
+                applied: s as u64,
+                ..NodeReport::default()
+            });
+        }
+        assert_eq!(reports.last()[0].applied, 179);
+        let h = reports.history(7, 0);
+        assert_eq!(h.len(), 3, "three minutes");
+        assert_eq!(h[0].applied, 59, "the last of each minute");
+    }
+}

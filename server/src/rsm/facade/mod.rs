@@ -1404,6 +1404,28 @@ pub trait Rsm: Send + Sync {
         Err(RsmError::Unsupported)
     }
 
+    /// A call to the catalog group (PLAN_GROUPS_AND_MOVES.md, part 1): a
+    /// node's report, the rows since a version, a conditional write.
+    async fn cluster(
+        &self,
+        _ctx: ReqCtx,
+        _req: crate::rsm::catalog::ClusterReq,
+    ) -> Result<crate::rsm::catalog::ClusterOut, RsmError> {
+        Err(RsmError::Unsupported)
+    }
+
+    /// The node reports this catalog member holds; `None` where this is not
+    /// a local catalog group.
+    fn cluster_reports(&self) -> Option<Arc<crate::rsm::catalog::Reports>> {
+        None
+    }
+
+    /// Each namespace this group holds, with its size and the messages ever
+    /// pushed to it (the node report's loads; local groups only).
+    fn namespace_loads(&self) -> Vec<crate::rsm::catalog::NsLoad> {
+        Vec::new()
+    }
+
     /// A namespace move's call to this group (`crate::rsm::moving`): a read
     /// of the source, or one of the move's commands.
     async fn moving(
