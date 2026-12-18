@@ -125,7 +125,8 @@ fn open_group(dir: &Path, ports: &[u16], id: u64, g: usize, members: &[u64]) -> 
     let f = RaftFacade::open_link_group_for_test(
         &build_ctx(dir),
         BatcherConfig {
-            maintenance_every_ms: 0,
+            // On: a dropped copy's partitions go by the delete in chunks.
+            maintenance_every_ms: 50,
             ..BatcherConfig::from_env()
         },
         (cluster, test_opts()),
@@ -726,5 +727,116 @@ async fn a_one_node_sub_cluster_takes_no_part_in_steps_across_namespaces() {
         other => panic!("refused, not {other:?}"),
     }
     close(vec![n1, n2, n3, n4]).await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_move_whose_driver_died_is_settled_by_the_catalog() {
+    let root = scratch("died");
+    let ports = free_ports(6);
+    let mut sub0 = open_nodes(&root, &ports, SUB0, 0, SUB0).await.into_iter();
+    let (n1, n2, n3) = (
+        sub0.next().unwrap(),
+        sub0.next().unwrap(),
+        sub0.next().unwrap(),
+    );
+    ready(&[&n1, &n2, &n3]).await;
+    let mut sub1 = open_nodes(&root, &ports, SUB1, 1, SUB1).await.into_iter();
+    let (n4, n5, n6) = (
+        sub1.next().unwrap(),
+        sub1.next().unwrap(),
+        sub1.next().unwrap(),
+    );
+    ready(&[&n4, &n5, &n6]).await;
+    let all = [&n1, &n2, &n3, &n4, &n5, &n6];
+    report_all(&all).await;
+    let (s, b) = api(
+        &*n1.router,
+        "PUT",
+        "/api/v1/namespaces/billing",
+        json!({"group": 1}),
+    )
+    .await;
+    assert!(s < 300, "{s} {b}");
+    let (s, b) = api(
+        &*n1.router,
+        "POST",
+        "/api/v1/configure",
+        json!({"queue": "billing.orders", "namespace": "billing"}),
+    )
+    .await;
+    assert!(s < 300, "{s} {b}");
+    let push = |r: Arc<GroupRouter>, n: u64| async move {
+        r.push(
+            ctx(),
+            PushReq {
+                raw: json!({"items": [{"queue": "billing.orders", "partition": "p0",
+                                       "payload": {"n": n}, "transactionId": format!("d-{n}")}]})
+                .to_string()
+                .into_bytes(),
+            },
+        )
+        .await
+        .map(|o| o.body.contains("queued"))
+        .unwrap_or(false)
+    };
+    assert!(push(n2.router.clone(), 1).await);
+    // The node that runs the move stops after the whole copy of the rows.
+    *n5.router
+        .cluster_view()
+        .expect("a view")
+        .test_die_after
+        .lock()
+        .unwrap() = Some("copyingRows");
+    let (s, b) = api(
+        &*n5.router,
+        "POST",
+        "/api/v1/cluster/moves",
+        json!({"tenant": TENANT, "namespaces": ["billing"], "to": 0}),
+    )
+    .await;
+    assert_eq!(s, 201, "{b}");
+    let id = b["id"].as_str().expect("an id").to_string();
+    // The catalog sees the row stop and settles the move.
+    for n in [&n1, &n2, &n3] {
+        n.router
+            .cluster_view()
+            .unwrap()
+            .stale_move_us
+            .store(0, Ordering::Relaxed);
+    }
+    let end = Instant::now() + Duration::from_secs(60);
+    let done = loop {
+        report_all(&all).await;
+        for n in [&n1, &n2, &n3] {
+            n.router.supervise_moves().await;
+        }
+        let (s, m) = api(
+            &*n4.router,
+            "GET",
+            &format!("/api/v1/cluster/moves/{id}"),
+            Value::Null,
+        )
+        .await;
+        if s == 200 && m["step"] == "calledOff" {
+            break m;
+        }
+        assert!(
+            Instant::now() < end,
+            "the catalog settles the move: {s} {m}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert!(done["error"]["code"] == "driver_stopped", "{done}");
+    let held_by = |f: &RaftFacade| {
+        f.with_store_for_test(|r| {
+            use crate::rsm::store::TypedReads;
+            Ok(r.queue(TENANT, "billing.orders")?.is_some())
+        })
+    };
+    assert!(!held_by(&n1.data), "sub-cluster 0 dropped the copy");
+    assert!(held_by(&n4.data), "sub-cluster 1 still holds it");
+    assert!(push(n3.router.clone(), 2).await, "and serves it");
+    close(vec![n1, n2, n3, n4, n5, n6]).await;
     let _ = std::fs::remove_dir_all(&root);
 }

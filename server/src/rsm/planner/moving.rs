@@ -44,8 +44,10 @@ fn refuse(code: &str, msg: impl Into<String>) -> Refusal {
 /// A cleanup that waits for the delete in chunks of its partitions.
 pub const CLEANUP_WAITS: &str = "move_cleanup_waits";
 
+/// Not retryable on purpose: "retry" says nothing ran and sends a call to
+/// another member; this one ran, and its caller asks again later.
 fn cleanup_waits() -> Refusal {
-    Refusal::retry(
+    Refusal::client(
         CLEANUP_WAITS,
         "the namespace's partitions are still being deleted in chunks; its queue rows go after",
     )

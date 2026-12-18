@@ -877,3 +877,84 @@ async fn changes_the_source_lost_start_the_row_copy_again() {
     close(gs).await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_driver_dead_at_any_step_leaves_one_owner_once_settled() {
+    let points = [
+        ("registered", false),
+        ("copyingMessages", false),
+        ("copyingRows", false),
+        ("following", false),
+        ("frozen", false),
+        ("givenAway", true),
+        ("taken", true),
+    ];
+    for (point, moved) in points {
+        let dir = scratch("settle");
+        let gs = open_groups(&dir, 50).await;
+        let g0: &dyn Rsm = &*gs[0];
+        billing_workload(g0).await;
+        let before = rows_of(&gs[0], "billing");
+        let s = spec(&format!("m-{point}"), "billing", 0, 1);
+        let opts = MoveOptions {
+            die_after: Some(point),
+            ..MoveOptions::default()
+        };
+        let e = mover::run(&groups_of(&gs, 0, 1), s.clone(), opts, &|_p| {})
+            .await
+            .expect_err("the driver died");
+        assert_eq!(e.code, mover::DRIVER_DIED, "{point}: {}", e.message);
+        let end = Instant::now() + Duration::from_secs(20);
+        let settled = loop {
+            let out = mover::settle(&groups_of(&gs, 0, 1), &s, 1000)
+                .await
+                .unwrap_or_else(|e| panic!("{point}: settle: {} {}", e.code, e.message));
+            if out != mover::Settled::Pending {
+                break out;
+            }
+            assert!(Instant::now() < end, "{point}: the copy is dropped");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let pushed = |g: usize, n: u64| {
+            let g = gs[g].clone();
+            async move {
+                push(&*g, json!([item("billing.orders", "p0", n)]))
+                    .await
+                    .map(|v| v[0]["status"] == "queued")
+                    .unwrap_or(false)
+            }
+        };
+        if moved {
+            assert_eq!(settled, mover::Settled::Moved, "{point}");
+            assert_eq!(
+                rows_of(&gs[1], "billing"),
+                before,
+                "{point}: the target holds every row"
+            );
+            assert!(pushed(1, 800).await, "{point}: the target serves it");
+            assert!(!pushed(0, 801).await, "{point}: the source does not");
+        } else {
+            assert_eq!(settled, mover::Settled::CalledOff, "{point}");
+            assert_eq!(
+                rows_of(&gs[0], "billing"),
+                before,
+                "{point}: the source holds what it held"
+            );
+            assert!(
+                rows_of(&gs[1], "billing").is_empty(),
+                "{point}: the copy is gone"
+            );
+            assert!(
+                pushed(0, 802).await,
+                "{point}: the source serves it at once"
+            );
+        }
+        // Settling again changes nothing.
+        let again = mover::settle(&groups_of(&gs, 0, 1), &s, 1000)
+            .await
+            .expect("settle");
+        assert_eq!(again, settled, "{point}: settled once and for all");
+        close(gs).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

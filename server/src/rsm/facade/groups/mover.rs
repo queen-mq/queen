@@ -793,6 +793,119 @@ pub async fn watch(
     Ok(w)
 }
 
+/// How [`settle`] left a move whose driver is gone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Settled {
+    /// The target owns the namespace.
+    Moved,
+    /// Nothing changed for clients, and the target holds none of its copy.
+    CalledOff,
+    /// Its copy is still being dropped, a chunk a call: ask again.
+    Pending,
+}
+
+/// The owner row of `spec`'s namespace in group `g`.
+async fn owner_in(g: &dyn Rsm, spec: &MoveSpec) -> Result<Option<OwnerRow>, MoveFailed> {
+    match call(
+        g,
+        &spec.tenant,
+        MoveReq::Owner {
+            tenant: spec.tenant.clone(),
+            namespace: spec.namespace.clone(),
+        },
+    )
+    .await?
+    {
+        MoveOut::Owner(o) => Ok(o),
+        other => Err(MoveFailed::of(
+            "internal",
+            format!("an owner read answered {other:?}"),
+        )),
+    }
+}
+
+/// End move `spec` whose driver is gone, wherever it stopped, from what the
+/// two groups' own rows say (not from what the driver last wrote):
+///
+/// - taken by the target: done (the tenant's default group records it);
+/// - given away by the source: the target takes it (the decision is made);
+/// - frozen for it: the source thaws now, without waiting for the deadline
+///   (nothing was given away, so the move is off);
+/// - before the freeze: the move is off.
+///
+/// A move that is off loses the target's copy, a chunk a call. Safe to run
+/// while the driver still lives: every step it would take next is refused
+/// once the move is off, and it calls the move off itself.
+pub async fn settle(g: &MoveGroups, spec: &MoveSpec, limit: u32) -> Result<Settled, MoveFailed> {
+    let ours = |o: &OwnerRow| o.move_id.as_deref() == Some(spec.id.as_str());
+    let record = |version: u64| MoveOp::Record {
+        namespace: spec.namespace.clone(),
+        group: spec.to,
+        version,
+    };
+    let dst = owner_in(&*g.target, spec).await?;
+    if let Some(d) = dst
+        .as_ref()
+        .filter(|o| ours(o) && o.here(spec.to) == mv::Here::Active)
+    {
+        let _ = write(&*g.home, &spec.tenant, record(d.version)).await;
+        return Ok(Settled::Moved);
+    }
+    let src = owner_in(&*g.source, spec).await?;
+    if let Some(s) = src
+        .as_ref()
+        .filter(|o| ours(o) && o.state == Some(OwnerState::Moved) && o.group == spec.to)
+    {
+        let take = MoveSpec {
+            version: s.version,
+            ..spec.clone()
+        };
+        write(
+            &*g.target,
+            &spec.tenant,
+            MoveOp::Take {
+                spec: take,
+                kv_next: s.kv_next.unwrap_or(0),
+            },
+        )
+        .await?;
+        let _ = write(&*g.home, &spec.tenant, record(s.version)).await;
+        return Ok(Settled::Moved);
+    }
+    if src
+        .as_ref()
+        .is_some_and(|o| ours(o) && o.state == Some(OwnerState::Frozen))
+    {
+        write(
+            &*g.source,
+            &spec.tenant,
+            MoveOp::Thaw { spec: spec.clone() },
+        )
+        .await?;
+    }
+    if let Some(d) = dst
+        .as_ref()
+        .filter(|o| ours(o) && o.state == Some(OwnerState::Arriving))
+    {
+        let drop = MoveSpec {
+            version: d.version,
+            ..spec.clone()
+        };
+        let done = one_chunk(
+            &*g.target,
+            &spec.tenant,
+            MoveOp::DropArrived { spec: drop, limit },
+        )
+        .await?;
+        return Ok(if done {
+            Settled::CalledOff
+        } else {
+            Settled::Pending
+        });
+    }
+    Ok(Settled::CalledOff)
+}
+
 /// Undo move `spec` (the move as it ran, from its source to its target): the
 /// source drops the copy it kept, then the namespace moves back as any move
 /// does, with a new version. `g` is the groups of the move being undone.
@@ -900,6 +1013,7 @@ pub async fn run(
         MoveOp::Arrive { spec: spec.clone() },
     )
     .await?;
+    run.dies("registered")?;
     let result = run_copy(&mut run, &s).await;
     match result {
         Ok(moved) => Ok(moved),
@@ -920,12 +1034,14 @@ async fn run_copy(run: &mut Run<'_>, s: &Survey) -> Result<Moved, MoveFailed> {
         let i = run.part_index(p.pid, &p.queue);
         run.copy_records(i, p.last_offset).await?;
     }
+    run.dies("copyingMessages")?;
     // 4. Rows, while clients keep working: a whole copy, then passes of what
     //    changed, until one is small (part 4b).
     run.check_cancel()?;
     run.step("copyingRows");
     let mut restarts = 0u32;
     let mut rows = run.copy_all_rows().await?;
+    run.dies("copyingRows")?;
     if run.opts.lose_changes_once {
         run.unfollow().await;
     }
@@ -950,6 +1066,7 @@ async fn run_copy(run: &mut Run<'_>, s: &Survey) -> Result<Moved, MoveFailed> {
         rows += n;
         run.progress.passes += 1;
         run.progress.rows_copied = rows;
+        run.dies("following")?;
         run.check_cancel()?;
         let took = started.elapsed();
         // The pause is about the last pass again: what changed meanwhile.
@@ -1085,6 +1202,7 @@ async fn run_copy(run: &mut Run<'_>, s: &Survey) -> Result<Moved, MoveFailed> {
     let paused = frozen_at.elapsed();
     run.progress.paused_ms = Some(paused.as_millis() as u64);
     run.step("taken");
+    run.dies("taken")?;
     // The tenant's default group names the new owner (a no-op where it takes
     // part in the move itself).
     let _ = write(

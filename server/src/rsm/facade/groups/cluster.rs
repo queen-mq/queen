@@ -42,6 +42,14 @@ pub struct ClusterView {
     /// advice once a minute while it leads.
     local_catalog: Option<Arc<dyn Rsm>>,
     prev: Mutex<Option<Prev>>,
+    /// Tests: a move started here dies after this step
+    /// ([`super::mover::MoveOptions::die_after`]).
+    #[doc(hidden)]
+    pub test_die_after: Mutex<Option<&'static str>>,
+    /// A move whose row has not changed for this long has lost its driver
+    /// (µs; 60 s).
+    #[doc(hidden)]
+    pub stale_move_us: std::sync::atomic::AtomicI64,
     /// Report calls answered by a member, and not.
     reports_ok: std::sync::atomic::AtomicU64,
     reports_failed: std::sync::atomic::AtomicU64,
@@ -87,6 +95,8 @@ impl ClusterView {
             prev: Mutex::new(None),
             reports_ok: Default::default(),
             reports_failed: Default::default(),
+            test_die_after: Mutex::new(None),
+            stale_move_us: std::sync::atomic::AtomicI64::new(STALE_MOVE_US),
         }
     }
 
@@ -330,6 +340,7 @@ impl GroupRouter {
             loop {
                 let Some(r) = me.upgrade() else { return };
                 r.report_once().await;
+                r.supervise_moves().await;
                 n += 1;
                 if n % 12 == 0 {
                     r.advise_once().await;
@@ -875,23 +886,7 @@ impl GroupRouter {
         // Every group through its members, this node's own too: a move's
         // reads are its leader's, and the leader may be another node or
         // change while the move runs.
-        let handle = |g: usize| -> Arc<dyn Rsm> {
-            let addrs: Vec<String> = copy
-                .raft_addrs_of(g)
-                .iter()
-                .filter_map(|a| crate::rsm::replicator::raft::cluster::group_raft_addr(a, g).ok())
-                .collect();
-            if addrs.is_empty() {
-                self.group(g)
-            } else {
-                Arc::new(RemoteGroup::new(g, addrs, view.token.clone()))
-            }
-        };
-        let groups = super::mover::MoveGroups {
-            source: handle(from),
-            target: handle(to),
-            home: handle(self.default_group(tenant)),
-        };
+        let groups = self.move_groups(&view, &copy, tenant, from, to);
         let catalogs = self.catalogs.clone();
         let cancel_view = view.clone();
         let cancel_id = id.clone();
@@ -899,6 +894,10 @@ impl GroupRouter {
             cancelled: Some(Arc::new(move || {
                 cancel_view.copy().cancels.contains(&cancel_id)
             })),
+            die_after: *view
+                .test_die_after
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
             ..super::mover::MoveOptions::default()
         };
         let spec = crate::rsm::moving::MoveSpec {
@@ -919,17 +918,26 @@ impl GroupRouter {
             let writer_row = Arc::new(Mutex::new(row.clone()));
             let (wv, wl, wr) = (view.clone(), latest.clone(), writer_row.clone());
             let writer = tokio::spawn(async move {
+                // The row follows the driver every second it moves, and at
+                // least every 10 seconds: a row that stops changing tells the
+                // catalog the driver is gone (`supervise_moves`).
+                let mut beat = Instant::now();
                 loop {
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     let p = wl.lock().unwrap_or_else(|e| e.into_inner()).take();
-                    if let Some(p) = p {
-                        let r = {
-                            let mut r = wr.lock().unwrap_or_else(|e| e.into_inner());
-                            advance(&mut r, &p);
-                            r.clone()
-                        };
-                        put_move(&wv, &r).await;
+                    if p.is_none() && beat.elapsed() < MOVE_HEARTBEAT {
+                        continue;
                     }
+                    beat = Instant::now();
+                    let r = {
+                        let mut r = wr.lock().unwrap_or_else(|e| e.into_inner());
+                        match &p {
+                            Some(p) => advance(&mut r, p),
+                            None => r.updated_us = wall_us(),
+                        }
+                        r.clone()
+                    };
+                    put_move(&wv, &r).await;
                 }
             });
             let out = match &undoes {
@@ -952,6 +960,11 @@ impl GroupRouter {
                 None => super::mover::run(&groups, spec, opts, &report).await,
             };
             writer.abort();
+            // Tests: a driver that "died" takes its whole task with it, as a
+            // node that stops would: no last row; the catalog settles it.
+            if matches!(&out, Err(e) if e.code == super::mover::DRIVER_DIED) {
+                return;
+            }
             row = writer_row.lock().unwrap_or_else(|e| e.into_inner()).clone();
             if let Some(p) = latest.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 advance(&mut row, &p);
@@ -1311,5 +1324,116 @@ impl GroupRouter {
              queen_moves_running {running}"
         );
         out
+    }
+}
+
+/// How often a move's row is written while its driver lives, at least.
+const MOVE_HEARTBEAT: Duration = Duration::from_secs(10);
+
+/// A move whose row has not changed for this long has lost its driver.
+const STALE_MOVE_US: i64 = 60_000_000;
+
+impl GroupRouter {
+    /// The three groups of a move, each through its members (this node's
+    /// own group too): a move's reads are its leader's, wherever it is.
+    pub(super) fn move_groups(
+        &self,
+        view: &ClusterView,
+        copy: &cat::CatalogCopy,
+        tenant: &str,
+        from: usize,
+        to: usize,
+    ) -> super::mover::MoveGroups {
+        let handle = |g: usize| -> Arc<dyn Rsm> {
+            let addrs: Vec<String> = copy
+                .raft_addrs_of(g)
+                .iter()
+                .filter_map(|a| crate::rsm::replicator::raft::cluster::group_raft_addr(a, g).ok())
+                .collect();
+            if addrs.is_empty() {
+                self.group(g)
+            } else {
+                Arc::new(RemoteGroup::new(g, addrs, view.token.clone()))
+            }
+        };
+        super::mover::MoveGroups {
+            source: handle(from),
+            target: handle(to),
+            home: handle(self.default_group(tenant)),
+        }
+    }
+
+    /// Moves whose driver is gone (their row stopped changing) are ended
+    /// from the groups' own rows ([`super::mover::settle`]) by the node
+    /// whose catalog group leads, and their row says how. How many it
+    /// looked at.
+    pub async fn supervise_moves(&self) -> usize {
+        let Some(view) = self.cluster.clone() else {
+            return 0;
+        };
+        let Some(local) = view.local_catalog.clone() else {
+            return 0;
+        };
+        if !local.leads(cat::TENANT) {
+            return 0;
+        }
+        let copy = view.copy();
+        let now = wall_us();
+        let stale = view
+            .stale_move_us
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let mut looked = 0;
+        for m in copy
+            .moves
+            .values()
+            .filter(|m| !m.ended() && now - m.updated_us > stale)
+        {
+            looked += 1;
+            let groups = self.move_groups(&view, &copy, &m.tenant, m.from, m.to);
+            let spec = crate::rsm::moving::MoveSpec {
+                id: m.id.clone(),
+                tenant: m.tenant.clone(),
+                namespace: m.namespace.clone(),
+                from: m.from,
+                to: m.to,
+                version: 0,
+            };
+            let out = super::mover::settle(&groups, &spec, 2_000).await;
+            let mut row = m.clone();
+            match out {
+                Ok(super::mover::Settled::Moved) => {
+                    row.step = "keeping".into();
+                    row.keep_until_us =
+                        Some(now + crate::rsm::moving::keep_seconds() as i64 * 1_000_000);
+                    row.error = Some(
+                        "driver_stopped: the node that ran the move stopped after the give-away; \
+                         the catalog finished it"
+                            .into(),
+                    );
+                }
+                Ok(super::mover::Settled::CalledOff) => {
+                    row.step = "calledOff".into();
+                    row.error = Some(
+                        "driver_stopped: the node that ran the move stopped before the give-away; \
+                         nothing changed for clients"
+                            .into(),
+                    );
+                }
+                // The copy still goes, a chunk at a time: the next look goes on.
+                Ok(super::mover::Settled::Pending) => continue,
+                Err(e) => {
+                    tracing::warn!(target: "rsm", move_id = %m.id, code = %e.code, error = %e.message, "moves: a move whose driver stopped could not be settled; again in 5 seconds");
+                    continue;
+                }
+            }
+            row.steps.push(StepAt {
+                step: row.step.clone(),
+                at_us: now,
+            });
+            row.updated_us = now;
+            put_move(&view, &row).await;
+            self.catalogs.forget(&m.tenant);
+        }
+        looked
     }
 }
