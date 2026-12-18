@@ -356,6 +356,11 @@ impl RaftFacade {
             // entry: wait for the cluster's read index instead, or it can miss
             // a write another node already answered.
             self.linearizable(&ctx).await.map_err(KvFailure::Rsm)?;
+            // The restore hold (rule 4): no read either, until the catalog's
+            // moves were checked: a namespace that left may still look here.
+            if self.engine.owners().held() {
+                return Err(KvFailure::Rsm(RsmError::Retry { leader_hint: None }));
+            }
             fence = Some((
                 self.place.clone(),
                 ops.iter().map(|op| op.ns().to_string()).collect(),

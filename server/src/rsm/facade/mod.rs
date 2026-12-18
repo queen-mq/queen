@@ -1420,6 +1420,15 @@ pub trait Rsm: Send + Sync {
         None
     }
 
+    /// Whether this group holds every namespace until its node has checked
+    /// the catalog's moves (rule 4; local groups only).
+    fn restore_held(&self) -> bool {
+        false
+    }
+
+    /// The check is done: the hold is over.
+    fn release_restore_hold(&self) {}
+
     /// How many namespaces are arriving, frozen and moved in this group
     /// (local groups only).
     fn owner_counts(&self) -> [(&'static str, u64); 3] {

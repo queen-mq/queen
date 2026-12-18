@@ -1148,6 +1148,13 @@ impl RaftFacade {
                 .map_err(|e| format!("read the moving flags: {e}"))?;
             engine.owners().set_applied(listed);
         }
+        // Rule 4: a data group of a sub-cluster started from a restore or a
+        // forced recovery serves no namespace until its node has checked the
+        // catalog's moves that name it (`groups/cluster.rs`).
+        if place.group != crate::rsm::catalog::GROUP && restore_hold_from_env() {
+            tracing::warn!(target: "rsm", group = place.group, "raft: restored or recovered: every namespace is held until the catalog's moves are checked");
+            engine.owners().hold();
+        }
         batcher_cfg.plan.owners = engine.owners().clone();
         let gates = Arc::new(WaitGates::default());
         let waker: Arc<dyn Waker> = Arc::new(NotifierWaker {
@@ -8365,6 +8372,14 @@ impl Rsm for RaftFacade {
         self.namespace_loads_impl()
     }
 
+    fn restore_held(&self) -> bool {
+        self.engine.owners().held()
+    }
+
+    fn release_restore_hold(&self) {
+        self.engine.owners().release_hold();
+    }
+
     fn owner_counts(&self) -> [(&'static str, u64); 3] {
         use crate::rsm::moving::OwnerState;
         self.engine.owners().counts().map(|(s, n)| {
@@ -8749,6 +8764,15 @@ pub fn real_builder(ctx: &RsmBuildCtx) -> Arc<dyn Rsm> {
         router.spawn_move_watcher();
     }
     router
+}
+
+/// Whether this node's data group starts held (rule 4): a node of
+/// sub-clusters (`QUEEN_SUB_CLUSTER`) started from a restore
+/// (`QUEEN_RESTORED=1`) or a forced recovery (`QUEEN_RAFT_FORCE_RECOVER`).
+fn restore_hold_from_env() -> bool {
+    std::env::var("QUEEN_SUB_CLUSTER").is_ok()
+        && (std::env::var("QUEEN_RESTORED").is_ok_and(|v| v.trim() == "1")
+            || std::env::var("QUEEN_RAFT_FORCE_RECOVER").is_ok())
 }
 
 /// `QUEEN_SUB_CLUSTER`: this node's sub-cluster, for life (part 2). Unset:

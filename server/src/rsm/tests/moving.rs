@@ -958,3 +958,178 @@ async fn a_driver_dead_at_any_step_leaves_one_owner_once_settled() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// Copy directory `from` to `to`, leaving out `skip` at its top.
+fn copy_dir(from: &Path, to: &Path, skip: &[&str]) {
+    std::fs::create_dir_all(to).expect("mkdir");
+    for e in std::fs::read_dir(from).expect("read dir") {
+        let e = e.expect("entry");
+        let name = e.file_name();
+        if skip.iter().any(|s| name == *s) {
+            continue;
+        }
+        let (src, dst) = (e.path(), to.join(&name));
+        if e.file_type().expect("type").is_dir() {
+            copy_dir(&src, &dst, &[]);
+        } else {
+            std::fs::copy(&src, &dst).expect("copy");
+        }
+    }
+}
+
+/// Put directory `snap` back as `dir`, leaving `keep` at its top alone.
+fn restore_dir(snap: &Path, dir: &Path, keep: &[&str]) {
+    for e in std::fs::read_dir(dir).expect("read dir") {
+        let e = e.expect("entry");
+        if keep.iter().any(|k| e.file_name() == *k) {
+            continue;
+        }
+        if e.file_type().expect("type").is_dir() {
+            std::fs::remove_dir_all(e.path()).expect("rm");
+        } else {
+            std::fs::remove_file(e.path()).expect("rm");
+        }
+    }
+    copy_dir(snap, dir, &[]);
+}
+
+fn given_away(id: &str, from: usize, to: usize) -> crate::rsm::catalog::MoveRow {
+    let step = |s: &str| crate::rsm::catalog::StepAt {
+        step: s.into(),
+        at_us: 1,
+    };
+    crate::rsm::catalog::MoveRow {
+        id: id.into(),
+        tenant: TENANT.into(),
+        namespace: "billing".into(),
+        from,
+        to,
+        step: "keeping".into(),
+        started_us: 1,
+        updated_us: 2,
+        steps: vec![
+            step("registered"),
+            step("frozen"),
+            step("givenAway"),
+            step("keeping"),
+        ],
+        error: None,
+        bytes_copied: 0,
+        rows_copied: 0,
+        rows_total: 0,
+        passes: 1,
+        estimated_pause_ms: None,
+        paused_ms: None,
+        keep_until_us: None,
+        undoes: None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_group_restored_from_before_a_move_serves_nothing_until_checked() {
+    for restored in [0usize, 1] {
+        let dir = scratch("restore");
+        let snap = scratch("restore-snap");
+        let gs = open_groups(&dir, 50).await;
+        billing_workload(&*gs[0]).await;
+        let (s, _) = api(
+            &*gs[0],
+            "POST",
+            "/api/v1/configure",
+            json!({"queue": "other.q"}),
+        )
+        .await;
+        assert!(s < 300);
+        close(gs).await;
+        // The copy a restore will bring back: the group as it was before the move.
+        let gdir = |g: usize| {
+            if g == 0 {
+                dir.clone()
+            } else {
+                dir.join("groups").join(format!("g{g}"))
+            }
+        };
+        let skip: &[&str] = if restored == 0 { &["groups"] } else { &[] };
+        copy_dir(&gdir(restored), &snap, skip);
+        let gs = open_groups(&dir, 50).await;
+        mover::run(
+            &groups_of(&gs, 0, 1),
+            spec("m-r", "billing", 0, 1),
+            MoveOptions::default(),
+            &|_p| {},
+        )
+        .await
+        .unwrap_or_else(|e| panic!("move: {} {}", e.code, e.message));
+        close(gs).await;
+        restore_dir(&snap, &gdir(restored), skip);
+        let gs = open_groups(&dir, 50).await;
+        gs[restored].hold_for_restore();
+        let g: &dyn Rsm = &*gs[restored];
+        // Held: nothing is served, not even another namespace or a read.
+        let p = push(g, json!([item("other.q", "p0", 1)])).await;
+        assert!(
+            p.is_err() || p.as_ref().is_ok_and(|v| v[0]["status"] != "queued"),
+            "{restored}: held: {p:?}"
+        );
+        assert!(
+            kv(g, json!([{"op": "get", "ns": "billing", "key": "rate"}]))
+                .await
+                .is_err(),
+            "{restored}: no read while held"
+        );
+        let checked = mover::check_after_restore(g, g, restored, &[given_away("m-r", 0, 1)])
+            .await
+            .unwrap_or_else(|e| panic!("check: {} {}", e.code, e.message));
+        let billing_here = push(g, json!([item("billing.orders", "p0", 900)]))
+            .await
+            .map(|v| v[0]["status"] == "queued")
+            .unwrap_or(false);
+        if restored == 0 {
+            assert_eq!(checked.away, vec!["billing".to_string()], "{checked:?}");
+            assert!(
+                !billing_here,
+                "the restored source gives billing to its owner"
+            );
+            let ok = push(g, json!([item("other.q", "p0", 2)]))
+                .await
+                .expect("push");
+            assert_eq!(ok[0]["status"], "queued", "the rest is served again");
+            let at_owner = push(&*gs[1], json!([item("billing.orders", "p0", 901)]))
+                .await
+                .expect("push");
+            assert_eq!(at_owner[0]["status"], "queued", "billing lives in group 1");
+        } else {
+            assert_eq!(checked.held, vec!["billing".to_string()], "{checked:?}");
+            assert!(
+                !billing_here,
+                "the restored target holds an old copy of billing: it stays frozen"
+            );
+            // A person's release (`/moves/<id>/release`): served from what the
+            // restore brought back.
+            let release = MoveSpec {
+                from: 1,
+                to: 1,
+                ..spec("m-r", "billing", 1, 1)
+            };
+            write(g, MoveOp::Thaw { spec: release })
+                .await
+                .expect("release");
+            // What it holds is from before the move: no queue of billing yet.
+            let (s, b) = api(
+                g,
+                "POST",
+                "/api/v1/configure",
+                json!({"queue": "billing.orders", "namespace": "billing"}),
+            )
+            .await;
+            assert!(s < 300, "released, it takes billing's writes: {s} {b}");
+            let ok = push(g, json!([item("billing.orders", "p0", 902)]))
+                .await
+                .expect("push");
+            assert_eq!(ok[0]["status"], "queued", "released: {ok:?}");
+        }
+        close(gs).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&snap);
+    }
+}

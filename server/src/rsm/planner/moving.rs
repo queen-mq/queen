@@ -106,6 +106,8 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
             MoveOp::GiveAway { spec } => self.plan_give_away(ov, spec),
             MoveOp::Thaw { spec } => self.plan_thaw(ov, spec, false),
             MoveOp::Expire { spec } => self.plan_thaw(ov, spec, true),
+            MoveOp::RestoredAway { spec } => self.plan_restored_away(ov, spec),
+            MoveOp::RestoredHold { spec } => self.plan_restored_hold(ov, spec),
             MoveOp::Record {
                 namespace,
                 group,
@@ -543,6 +545,51 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
         self.logged(ov, effects)
     }
 
+    /// Rule 4: this group was restored from before move `spec` gave the
+    /// namespace away. It is the target's: the row says so, and the stale
+    /// rows leave the indexes the sweeps walk, as at a give-away.
+    fn plan_restored_away(&self, ov: &mut Overlay, spec: &MoveSpec) -> Planned {
+        let k = spec.key();
+        let (row, _) = self.owner_row(ov, &spec.tenant, &spec.namespace)?;
+        if row.as_ref().is_some_and(|r| {
+            r.state == Some(OwnerState::Moved) && r.move_id.as_deref() == Some(spec.id.as_str())
+        }) {
+            return Ok(Plan::Empty(Outcome::Empty));
+        }
+        let moved = OwnerRow {
+            state: Some(OwnerState::Moved),
+            move_id: Some(spec.id.clone()),
+            keep_until_us: Some(self.now_us),
+            ..OwnerRow::active(spec.to, spec.version.max(1))
+        };
+        let mut effects = self.owner_effects(ov, &k, Some(&moved))?;
+        effects.push(Effect::MoveUnindex {
+            tenant: spec.tenant.clone(),
+            namespace: spec.namespace.clone(),
+        });
+        self.logged(ov, effects)
+    }
+
+    /// Rule 4: this group was restored from before move `spec` brought the
+    /// namespace here. Frozen with no deadline, under the move's id: no
+    /// write, no read, no timer, until a thaw of that id.
+    fn plan_restored_hold(&self, ov: &mut Overlay, spec: &MoveSpec) -> Planned {
+        let k = spec.key();
+        let (row, _) = self.owner_row(ov, &spec.tenant, &spec.namespace)?;
+        if row.as_ref().is_some_and(|r| {
+            r.state == Some(OwnerState::Frozen) && r.move_id.as_deref() == Some(spec.id.as_str())
+        }) {
+            return Ok(Plan::Empty(Outcome::Empty));
+        }
+        let frozen = OwnerRow {
+            state: Some(OwnerState::Frozen),
+            move_id: Some(spec.id.clone()),
+            ..OwnerRow::active(self.me(), row.as_ref().map_or(1, |r| r.version))
+        };
+        let effects = self.owner_effects(ov, &k, Some(&frozen))?;
+        self.logged(ov, effects)
+    }
+
     /// The move is off: active again at the version it had. The row keeps
     /// the move's id: the target that reads it knows its copy is to go.
     /// `past_deadline`: only once the freeze's deadline has passed.
@@ -641,6 +688,13 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
         let k = NsKey::new(tenant, ns);
         if !self.cfg.owners.might(&k) {
             return Ok(());
+        }
+        if self.cfg.owners.held() {
+            return Err(Refusal::retry(
+                "unavailable",
+                "this sub-cluster was restored or recovered: it serves no namespace until it \
+                 has checked the catalog's moves",
+            ));
         }
         let (row, settled) = self.owner_row(ov, tenant, ns)?;
         let version = row.as_ref().map(|r| r.version);

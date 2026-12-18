@@ -314,6 +314,10 @@ struct Sets {
 #[derive(Default)]
 pub struct OwnerStates {
     any: AtomicBool,
+    /// The restore hold (rule 4): a group started from a restore or a forced
+    /// recovery serves no namespace until it has checked the catalog's moves
+    /// that name it.
+    held: AtomicBool,
     sets: RwLock<Sets>,
 }
 
@@ -336,9 +340,27 @@ impl OwnerStates {
         self.any.load(Ordering::Acquire)
     }
 
+    /// Hold every namespace (the restore hold).
+    pub fn hold(&self) {
+        self.held.store(true, Ordering::Release);
+        self.any.store(true, Ordering::Release);
+    }
+
+    /// The restore hold is over.
+    pub fn release_hold(&self) {
+        self.held.store(false, Ordering::Release);
+        let s = self.sets.read_unpoisoned();
+        self.refresh_any(&s);
+    }
+
+    /// Whether the restore hold is on.
+    pub fn held(&self) -> bool {
+        self.held.load(Ordering::Acquire)
+    }
+
     fn refresh_any(&self, s: &Sets) {
         self.any.store(
-            !(s.applied.is_empty() && s.planned.is_empty() && s.quiesced.is_empty()),
+            self.held() || !(s.applied.is_empty() && s.planned.is_empty() && s.quiesced.is_empty()),
             Ordering::Release,
         );
     }
@@ -348,12 +370,18 @@ impl OwnerStates {
         if !self.any() {
             return false;
         }
+        if self.held() {
+            return true;
+        }
         let s = self.sets.read_unpoisoned();
         s.applied.contains_key(k) || s.planned.contains(k) || s.quiesced.contains(k)
     }
 
     /// Whether some namespace of `tenant` may be not active here.
     pub fn might_tenant(&self, tenant: &str) -> bool {
+        if self.held() {
+            return true;
+        }
         if !self.any() {
             return false;
         }
@@ -743,6 +771,14 @@ pub enum MoveOp {
     /// planner's clock, and nothing before it. The source's own way out when
     /// no driver is left.
     Expire { spec: MoveSpec },
+    /// A group restored from before move `spec` gave the namespace away: it
+    /// is the target's (rule 4). The rows here are stale; they go with the
+    /// cleanup.
+    RestoredAway { spec: MoveSpec },
+    /// A group restored from before move `spec` brought the namespace here:
+    /// what it holds of it is older than what it served, so it stays frozen
+    /// until a person decides (a thaw of move `spec.id`).
+    RestoredHold { spec: MoveSpec },
     /// The tenant's default group: its catalog row names the new owner.
     Record {
         namespace: String,
@@ -765,6 +801,8 @@ impl MoveOp {
             | MoveOp::GiveAway { spec }
             | MoveOp::Thaw { spec }
             | MoveOp::Expire { spec }
+            | MoveOp::RestoredAway { spec }
+            | MoveOp::RestoredHold { spec }
             | MoveOp::Cleanup { spec, .. } => Some(spec),
             MoveOp::Record { .. } => None,
         }

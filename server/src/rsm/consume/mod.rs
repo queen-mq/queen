@@ -775,6 +775,15 @@ impl Engine {
         if !self.owners.any() {
             return None;
         }
+        // The restore hold (rule 4): nothing is served until the catalog's
+        // moves were checked.
+        if self.owners.held() {
+            return Some(Refusal::retry(
+                "unavailable",
+                "this sub-cluster was restored or recovered: it serves no namespace until it has \
+                 checked the catalog's moves",
+            ));
+        }
         use crate::rsm::store::{Store, TypedReads};
         let queue_of = |tenant: &str, queue: &str| -> Option<crate::rsm::owner::NsKey> {
             let label = self

@@ -355,3 +355,11 @@ impl RaftFacade {
         read.unwrap_or_default()
     }
 }
+
+impl RaftFacade {
+    /// Tests: hold every namespace, as a restored group starts.
+    #[cfg(test)]
+    pub(crate) fn hold_for_restore(&self) {
+        self.engine.owners().hold();
+    }
+}

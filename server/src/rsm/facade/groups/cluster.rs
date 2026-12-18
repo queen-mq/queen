@@ -317,6 +317,27 @@ impl GroupRouter {
                 Err(e) => log_unanswered(&e),
             }
         }
+        // Rule 4: this node's group restored or recovered, and the catalog
+        // heard: check the moves that name it, then serve.
+        if answered > 0 {
+            let me = self.local_sub_cluster();
+            let local = self.group(me);
+            if local.restore_held() {
+                let copy = view.copy();
+                let moves: Vec<cat::MoveRow> = copy.moves.values().cloned().collect();
+                // The group's rows through its members: its leader may be
+                // another node; each node releases its own hold.
+                let ops = self.move_groups(&view, &copy, "", me, me).source;
+                match super::mover::check_after_restore(&*ops, &*local, me, &moves).await {
+                    Ok(c) => {
+                        tracing::warn!(target: "rsm", away = ?c.away, held = ?c.held, "cluster: the restore check is done; namespaces that left are marked, namespaces that came after the restore stay frozen")
+                    }
+                    Err(e) => {
+                        tracing::warn!(target: "rsm", code = %e.code, error = %e.message, "cluster: the restore check failed; the group stays held, again at the next report")
+                    }
+                }
+            }
+        }
         if changed {
             self.refresh_table();
             if let Some(path) = &view.path {
@@ -572,6 +593,7 @@ impl GroupRouter {
             }
             ("POST", ["moves", id, "cancel"]) => self.cancel_move(id).await,
             ("POST", ["moves", id, "undo"]) => self.undo_move(id).await,
+            ("POST", ["moves", id, "release"]) => self.release_after_restore(id).await,
             ("GET", ["advice"]) => {
                 let o = self.overview_json().await?;
                 ok(json!({"advice": o["advice"]}))
@@ -1030,6 +1052,47 @@ impl GroupRouter {
                 .insert(id.to_string());
         }
         Ok(ApiOut::json(200, &m.to_string()))
+    }
+
+    /// `POST /api/v1/cluster/moves/<id>/release`: a person's decision after
+    /// a restore (rule 4). The move's target was restored from before the
+    /// move took the namespace, so it holds it frozen; this serves what it
+    /// holds there, older than what it served before the restore.
+    async fn release_after_restore(&self, id: &str) -> Result<ApiOut, RsmError> {
+        let view = self.cluster.clone().expect("checked");
+        let copy = view.copy();
+        let Some(m) = copy.moves.get(id).cloned() else {
+            return Ok(refusal(
+                404,
+                "unknown_move",
+                format!("no move {id}"),
+                Value::Null,
+            ));
+        };
+        let groups = self.move_groups(&view, &copy, &m.tenant, m.from, m.to);
+        let spec = crate::rsm::moving::MoveSpec {
+            id: m.id.clone(),
+            tenant: m.tenant.clone(),
+            namespace: m.namespace.clone(),
+            from: m.to,
+            to: m.to,
+            version: 0,
+        };
+        let req = crate::rsm::moving::MoveReq::Write(crate::rsm::moving::MoveOp::Thaw { spec });
+        match groups.target.moving(ctx(), req).await {
+            Ok(crate::rsm::moving::MoveOut::Written { index }) if index > 0 => Ok(ApiOut::json(
+                200,
+                &json!({"move": id, "namespace": m.namespace, "subCluster": m.to, "released": true})
+                    .to_string(),
+            )),
+            Ok(_) => Ok(refusal(
+                409,
+                "not_held",
+                format!("namespace {} is not held after a restore in sub-cluster {}", m.namespace, m.to),
+                Value::Null,
+            )),
+            Err(e) => Err(e),
+        }
     }
 
     /// `POST /api/v1/cluster/moves/<id>/undo`: the move back, inside the

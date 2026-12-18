@@ -906,6 +906,80 @@ pub async fn settle(g: &MoveGroups, spec: &MoveSpec, limit: u32) -> Result<Settl
     Ok(Settled::CalledOff)
 }
 
+/// What [`check_after_restore`] did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RestoreChecked {
+    /// Namespaces marked as given away: they left after the restored state.
+    pub away: Vec<String>,
+    /// Namespaces held frozen: they arrived after the restored state.
+    pub held: Vec<String>,
+}
+
+/// Rule 4 for group `me` (`here`), restored or recovered: from the catalog's
+/// moves, for each namespace the latest move that gave it away and named
+/// `me`. Left from here: marked as the target's. Came here: held frozen
+/// unless the restored rows say it was taken by that very move. Then the
+/// group's hold is released. Moves called off, and moves before their
+/// give-away, change nothing: the restored state is theirs.
+/// `here` reaches the group's leader (its rows are read and written there);
+/// `local` is this node's own facade of it, whose hold is released.
+pub async fn check_after_restore(
+    here: &dyn Rsm,
+    local: &dyn Rsm,
+    me: usize,
+    moves: &[crate::rsm::catalog::MoveRow],
+) -> Result<RestoreChecked, MoveFailed> {
+    use std::collections::BTreeMap;
+    let given = |m: &crate::rsm::catalog::MoveRow| {
+        m.step != "calledOff"
+            && (m.steps.iter().any(|s| s.step == "givenAway")
+                || matches!(
+                    m.step.as_str(),
+                    "givenAway" | "taken" | "keeping" | "cleaning" | "done"
+                ))
+    };
+    let mut latest: BTreeMap<(String, String), &crate::rsm::catalog::MoveRow> = BTreeMap::new();
+    for m in moves
+        .iter()
+        .filter(|m| (m.from == me || m.to == me) && given(m))
+    {
+        let k = (m.tenant.clone(), m.namespace.clone());
+        if latest.get(&k).is_none_or(|l| l.started_us < m.started_us) {
+            latest.insert(k, m);
+        }
+    }
+    let mut out = RestoreChecked::default();
+    for m in latest.values() {
+        let spec = MoveSpec {
+            id: m.id.clone(),
+            tenant: m.tenant.clone(),
+            namespace: m.namespace.clone(),
+            from: m.from,
+            to: m.to,
+            version: 0,
+        };
+        let row = owner_in(here, &spec).await?;
+        let ours = row
+            .as_ref()
+            .is_some_and(|o| o.move_id.as_deref() == Some(m.id.as_str()));
+        if m.from == me {
+            if !(ours
+                && row
+                    .as_ref()
+                    .is_some_and(|o| o.state == Some(OwnerState::Moved)))
+            {
+                write(here, &m.tenant, MoveOp::RestoredAway { spec }).await?;
+                out.away.push(m.namespace.clone());
+            }
+        } else if !(ours && row.as_ref().is_some_and(|o| o.here(me) == mv::Here::Active)) {
+            write(here, &m.tenant, MoveOp::RestoredHold { spec }).await?;
+            out.held.push(m.namespace.clone());
+        }
+    }
+    local.release_restore_hold();
+    Ok(out)
+}
+
 /// Undo move `spec` (the move as it ran, from its source to its target): the
 /// source drops the copy it kept, then the namespace moves back as any move
 /// does, with a new version. `g` is the groups of the move being undone.
