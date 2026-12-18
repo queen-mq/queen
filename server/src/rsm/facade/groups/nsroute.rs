@@ -99,6 +99,9 @@ const WRONG_MARK: &str = "wrong_group: not in this raft group; ";
 pub(super) struct Catalog {
     /// Declared namespace → its group.
     namespaces: HashMap<String, usize>,
+    /// Declared namespace → its placement's version (an owner row's; 1 for
+    /// a row without one). A refusal naming an older one is not learned.
+    versions: HashMap<String, u64>,
     /// Queue with a row → its home namespace.
     queues: HashMap<String, String>,
 }
@@ -115,6 +118,8 @@ impl Catalog {
             if let Some(ns) = key.strip_prefix("ns/") {
                 if let Some(p) = PlacementRow::from_json(value) {
                     self.namespaces.insert(ns.to_string(), p.group);
+                    let v = value.get("version").and_then(Value::as_u64).unwrap_or(1);
+                    self.versions.insert(ns.to_string(), v);
                 }
             } else if let Some(q) = key.strip_prefix("q/") {
                 if let Some(r) = QueueRow::from_json(value) {
@@ -220,6 +225,15 @@ impl Catalogs {
         });
         let mut cat = (*cached.catalog).clone();
         if let Some(ns) = w.namespace.as_ref().filter(|ns| !ns.is_empty()) {
+            // Rule 4: an older placement never replaces a newer one.
+            if let (Some(v), Some(have)) = (w.version, cat.versions.get(ns)) {
+                if v < *have {
+                    return cached.catalog.clone();
+                }
+            }
+            if let Some(v) = w.version {
+                cat.versions.insert(ns.clone(), v);
+            }
             cat.namespaces.insert(ns.clone(), w.group);
             if let Some(q) = &w.queue {
                 cat.queues.insert(q.clone(), ns.clone());
@@ -396,6 +410,11 @@ impl GroupRouter {
             .and_then(namespaces::group_of_pid)
             .filter(|g| *g < self.group_count())
             .unwrap_or_else(|| self.default_group(tenant))
+    }
+
+    /// The group a lease id's tag names, when it has one this router knows.
+    pub(super) fn tagged_lease_group(&self, lease: &str) -> Option<usize> {
+        namespaces::group_of_lease(lease).filter(|g| *g < self.group_count())
     }
 
     /// The group of a lease id: its tag's, else the tenant's default group.
@@ -669,9 +688,18 @@ impl GroupRouter {
         }
     }
 
-    /// The group of one element of a transaction: the partition its id
-    /// names, else its lease's, else its queue's.
+    /// The group of one element of a transaction: its lease's tag first
+    /// (the group that leased it: a partition id keeps naming the group that
+    /// made it after its namespace moved), else the partition its id names,
+    /// else its lease's, else its queue's.
     fn element_group(&self, cat: &Catalog, tenant: &str, v: &Value) -> Option<usize> {
+        if let Some(g) = v
+            .get("leaseId")
+            .and_then(Value::as_str)
+            .and_then(|l| self.tagged_lease_group(l))
+        {
+            return Some(g);
+        }
         if let Some(p) = text(v.get("partitionId")) {
             return Some(self.group_of_pid_text(tenant, &p));
         }
@@ -1251,6 +1279,15 @@ impl GroupRouter {
         };
         let tenant = ctx.tenant.clone();
         let item_group = |item: &Map<String, Value>| -> usize {
+            // The lease's tag first: the group that leased it (see
+            // `element_group`).
+            if let Some(g) = item
+                .get("leaseId")
+                .and_then(Value::as_str)
+                .and_then(|l| self.tagged_lease_group(l))
+            {
+                return g;
+            }
             if let Some(p) = text(item.get("partitionId")) {
                 return self.group_of_pid_text(&tenant, &p);
             }
@@ -1820,6 +1857,7 @@ impl GroupRouter {
                         namespace: Some(home.clone()),
                         queue: Some(queue.clone()),
                         placed: true,
+                        version: None,
                     },
                 );
             }
@@ -1902,17 +1940,26 @@ impl GroupRouter {
             ("GET", false) => {
                 let cat = self.reload_catalog(&ctx).await;
                 let placed = cat.namespaces.get(&name).copied();
+                let version = cat.versions.get(&name).copied();
                 Ok(joined(
                     200,
                     json!({
                         "namespace": name,
                         "group": placed.unwrap_or(d),
+                        "subCluster": placed.unwrap_or(d),
+                        "placementVersion": version,
                         "declared": placed.is_some(),
                     }),
                 ))
             }
             ("PUT", false) => {
                 let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+                // A cluster of sub-clusters places by a move (part 5): a
+                // number, or "auto" for the one with the most room, picked
+                // once.
+                if body.get("subCluster").is_some() {
+                    return self.place_by_move(&ctx, &name, &body["subCluster"]).await;
+                }
                 let Some(group) = body
                     .get("group")
                     .and_then(Value::as_u64)
@@ -1966,6 +2013,7 @@ impl GroupRouter {
                         namespace: Some(name.clone()),
                         queue: None,
                         placed: true,
+                        version: None,
                     },
                 );
                 Ok(joined(
@@ -2404,6 +2452,36 @@ pub(super) fn joined(status: u16, v: Value) -> ApiOut {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_router_never_learns_an_older_placement() {
+        let cats = Catalogs::default();
+        let w = |group: usize, version: Option<u64>| WrongGroup {
+            group,
+            namespace: Some("billing".into()),
+            queue: None,
+            placed: true,
+            version,
+        };
+        assert_eq!(
+            cats.learn("acme", &w(2, Some(3))).namespaces.get("billing"),
+            Some(&2)
+        );
+        assert_eq!(
+            cats.learn("acme", &w(1, Some(2))).namespaces.get("billing"),
+            Some(&2),
+            "an older view is not learned"
+        );
+        assert_eq!(
+            cats.learn("acme", &w(5, Some(4))).namespaces.get("billing"),
+            Some(&5)
+        );
+        assert_eq!(
+            cats.learn("acme", &w(6, None)).namespaces.get("billing"),
+            Some(&6),
+            "a refusal without a version is learned as before"
+        );
+    }
+
     #[test]
     fn a_step_counts_every_pair_of_its_namespaces_up_to_a_cap() {
         let c = super::StepCounters::default();

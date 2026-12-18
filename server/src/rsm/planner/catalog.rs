@@ -244,6 +244,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                     namespace: (!ns.is_empty()).then(|| ns.to_string()),
                     queue: queue.map(str::to_string),
                     placed: row_group.is_some(),
+                    version: None,
                 },
                 settled,
             )),
@@ -760,14 +761,20 @@ pub(crate) fn namespace_here_committed<R: Reads + ?Sized>(
     ns: &str,
     queue: Option<&str>,
 ) -> crate::rsm::store::Result<Result<(), Refusal>> {
-    let row_group = if ns.is_empty() {
+    let row = if ns.is_empty() {
         None
     } else {
         committed_row(r, tenant, &namespaces::namespace_key(ns))?
-            .as_ref()
-            .and_then(PlacementRow::from_json)
-            .map(|p| p.group)
     };
+    let row_group = row
+        .as_ref()
+        .and_then(PlacementRow::from_json)
+        .map(|p| p.group);
+    // The placement's version (an owner row's; a row without one is 1).
+    let version = row
+        .as_ref()
+        .and_then(crate::rsm::moving::OwnerRow::from_json)
+        .map(|o| o.version);
     Ok(match place.judge(tenant, row_group) {
         Placed::Here => Ok(()),
         Placed::Elsewhere(to) => Err(Refusal::client(
@@ -777,6 +784,7 @@ pub(crate) fn namespace_here_committed<R: Reads + ?Sized>(
                 namespace: (!ns.is_empty()).then(|| ns.to_string()),
                 queue: queue.map(str::to_string),
                 placed: row_group.is_some(),
+                version,
             }
             .message(),
         )),

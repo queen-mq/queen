@@ -144,6 +144,20 @@ func (r *QueenClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	// The other sub-clusters (a cluster made of sub-clusters): each runs on
+	// its own; what holds one up is said, and does not hold this one.
+	if len(qc.Spec.SubClusters) > 0 || r.hasSubClusters(ctx, &qc) {
+		held, err := r.syncSubClusters(ctx, &qc, bc)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if held != "" {
+			r.event(&qc, "SubClusters", "%s", held)
+			if action.Message == "" {
+				action.Message = held
+			}
+		}
+	}
 	return r.finish(ctx, &qc, obs, action)
 }
 
@@ -563,4 +577,14 @@ func (r *QueenClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&policyv1.PodDisruptionBudget{}).
 		Watches(&corev1.Pod{}, podToCluster).
 		Complete(r)
+}
+
+// hasSubClusters says whether StatefulSets of this cluster's sub-clusters
+// exist: with the list emptied, the last ones still need their removal.
+func (r *QueenClusterReconciler) hasSubClusters(ctx context.Context, qc *queenv1.QueenCluster) bool {
+	var all appsv1.StatefulSetList
+	if err := r.List(ctx, &all, client.InNamespace(qc.Namespace), client.MatchingLabels{clusterLabel: qc.Name}); err != nil {
+		return false
+	}
+	return len(all.Items) > 0
 }

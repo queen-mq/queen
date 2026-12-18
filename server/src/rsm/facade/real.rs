@@ -8364,6 +8364,21 @@ impl Rsm for RaftFacade {
         self.namespace_loads_impl()
     }
 
+    fn owner_counts(&self) -> [(&'static str, u64); 3] {
+        use crate::rsm::moving::OwnerState;
+        self.engine.owners().counts().map(|(s, n)| {
+            (
+                match s {
+                    OwnerState::Arriving => "arriving",
+                    OwnerState::Frozen => "frozen",
+                    OwnerState::Moved => "moved",
+                    OwnerState::Active => "active",
+                },
+                n,
+            )
+        })
+    }
+
     async fn moving(
         &self,
         ctx: ReqCtx,
@@ -8779,9 +8794,12 @@ fn sub_cluster_builder(ctx: &RsmBuildCtx, n: usize) -> Arc<dyn Rsm> {
         Err(e) => crate::obs::fatal(e),
     };
     let rt = tokio::runtime::Handle::try_current().ok();
+    // The link's placement: group `n` after the one tenant group; for
+    // sub-cluster 0 it is a single-group cluster's, so a cluster switched to
+    // sub-clusters keeps its group 0 (and its data directory) as it was.
     let data = match RaftFacade::open_group_on(
         ctx,
-        super::groups::placement_with(n.min(1), 1, 1, &overrides),
+        super::groups::placement_with(n, 1, n, &overrides),
         super::groups::group_place(n, 1, &pins),
         data_cluster,
     ) {
@@ -8823,7 +8841,7 @@ fn sub_cluster_builder(ctx: &RsmBuildCtx, n: usize) -> Arc<dyn Rsm> {
         };
         match RaftFacade::open_group_on(
             ctx,
-            super::groups::placement_with(1, 1, 1, &overrides),
+            super::groups::placement_with(cat::GROUP, 1, cat::GROUP, &overrides),
             cat::place(),
             cc,
         ) {

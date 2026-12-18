@@ -26,6 +26,12 @@ pub const GROUP_HEADER: &str = "x-queen-group";
 /// when it does not know (an election, or a group it does not run).
 pub const LEADER_HEADER: &str = "x-queen-group-leader";
 
+/// The same two, in the word of a cluster made of sub-clusters
+/// (PLAN_GROUPS_AND_MOVES_API.md): a sub-cluster's number is its data
+/// group's, so both carry the same values.
+pub const SUB_CLUSTER_HEADER: &str = "x-queen-sub-cluster";
+pub const SUB_CLUSTER_LEADER_HEADER: &str = "x-queen-sub-cluster-leader";
+
 /// What a request's scope holds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Noted {

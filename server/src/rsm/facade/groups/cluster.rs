@@ -42,6 +42,9 @@ pub struct ClusterView {
     /// advice once a minute while it leads.
     local_catalog: Option<Arc<dyn Rsm>>,
     prev: Mutex<Option<Prev>>,
+    /// Report calls answered by a member, and not.
+    reports_ok: std::sync::atomic::AtomicU64,
+    reports_failed: std::sync::atomic::AtomicU64,
 }
 
 /// The readings of the last report, for rates.
@@ -82,6 +85,8 @@ impl ClusterView {
             refused: Mutex::new(None),
             local_catalog,
             prev: Mutex::new(None),
+            reports_ok: Default::default(),
+            reports_failed: Default::default(),
         }
     }
 
@@ -280,6 +285,12 @@ impl GroupRouter {
         let mut answered = 0;
         let mut changed = false;
         for a in answers {
+            let counter = if a.is_ok() {
+                &view.reports_ok
+            } else {
+                &view.reports_failed
+            };
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             match a {
                 Ok(ClusterOut::Report(out)) => {
                     answered += 1;
@@ -861,10 +872,25 @@ impl GroupRouter {
                 Value::Null,
             ));
         }
+        // Every group through its members, this node's own too: a move's
+        // reads are its leader's, and the leader may be another node or
+        // change while the move runs.
+        let handle = |g: usize| -> Arc<dyn Rsm> {
+            let addrs: Vec<String> = copy
+                .raft_addrs_of(g)
+                .iter()
+                .filter_map(|a| crate::rsm::replicator::raft::cluster::group_raft_addr(a, g).ok())
+                .collect();
+            if addrs.is_empty() {
+                self.group(g)
+            } else {
+                Arc::new(RemoteGroup::new(g, addrs, view.token.clone()))
+            }
+        };
         let groups = super::mover::MoveGroups {
-            source: self.group(from),
-            target: self.group(to),
-            home: self.group(self.default_group(tenant)),
+            source: handle(from),
+            target: handle(to),
+            home: handle(self.default_group(tenant)),
         };
         let catalogs = self.catalogs.clone();
         let cancel_view = view.clone();
@@ -1113,5 +1139,177 @@ impl GroupRouter {
                 Value::Null,
             )),
         }
+    }
+}
+
+impl GroupRouter {
+    /// `PUT /api/v1/namespaces/<ns>` with `{"subCluster": n | "auto"}`:
+    /// `200` when it lives there already, else `202 {"move": id}`: placing a
+    /// namespace elsewhere is a move, whatever it holds.
+    pub(super) async fn place_by_move(
+        &self,
+        ctx: &ReqCtx,
+        ns: &str,
+        to: &Value,
+    ) -> Result<ApiOut, RsmError> {
+        if self.cluster.is_none() {
+            return Ok(refusal(
+                404,
+                "no_catalog",
+                "this cluster is not made of sub-clusters: place with {\"group\": n}",
+                Value::Null,
+            ));
+        }
+        if !crate::namespaces::valid_name(ns) {
+            return Ok(refusal(
+                400,
+                "bad_request",
+                format!("namespace {ns:?} is not a valid name"),
+                Value::Null,
+            ));
+        }
+        let target = match to {
+            Value::Number(n) => n.as_u64().map(|n| n as usize),
+            Value::String(s) if s == "auto" => self.most_room().await?,
+            _ => None,
+        };
+        let Some(target) = target else {
+            return Ok(refusal(
+                400,
+                "bad_request",
+                "subCluster is a sub-cluster's number, or \"auto\"",
+                Value::Null,
+            ));
+        };
+        let tctx = ReqCtx::new(&ctx.tenant, Deadline::after(Duration::from_secs(10)));
+        let _ = self.reload_catalog(&tctx).await;
+        if self.namespace_group(&tctx, ns).await == target {
+            return Ok(ApiOut::json(
+                200,
+                &json!({"namespace": ns, "subCluster": target, "group": target}).to_string(),
+            ));
+        }
+        let out = self.start_move(&ctx.tenant, ns, target, None).await?;
+        if out.status != 201 {
+            return Ok(out);
+        }
+        let started: Value = serde_json::from_str(&out.body).unwrap_or(Value::Null);
+        Ok(ApiOut::json(
+            202,
+            &json!({"move": started["id"], "subCluster": target}).to_string(),
+        ))
+    }
+
+    /// The active sub-cluster with the most room: the one whose busiest node
+    /// uses the smallest share of its cores (the lowest number when equal).
+    async fn most_room(&self) -> Result<Option<usize>, RsmError> {
+        let o = self.overview_json().await?;
+        let mut best: Option<(f64, usize)> = None;
+        for s in o["subClusters"].as_array().cloned().unwrap_or_default() {
+            if s["state"] != "active" {
+                continue;
+            }
+            let Some(id) = s["id"].as_u64().map(|v| v as usize) else {
+                continue;
+            };
+            if id >= self.group_count() {
+                continue;
+            }
+            let used = s["busiestNode"]["usedCores"].as_f64().unwrap_or(0.0);
+            let cores = s["busiestNode"]["cores"].as_f64().unwrap_or(1.0).max(1.0);
+            let share = used / cores;
+            if best.is_none_or(|(b, bid)| share < b || (share == b && id < bid)) {
+                best = Some((share, id));
+            }
+        }
+        Ok(best.map(|(_, id)| id))
+    }
+}
+
+impl GroupRouter {
+    /// The cluster's metrics on this node (part 7): its copy of the catalog,
+    /// its reports, and each local group's namespaces that are not active.
+    pub(super) fn cluster_exposition(&self) -> String {
+        use std::fmt::Write;
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "# HELP queen_namespace_guard_backstop_hits_total Effects of a namespace that is not active here that reached the propose or apply check: a path that skipped the guard. Must stay 0.\n\
+             # TYPE queen_namespace_guard_backstop_hits_total counter\n\
+             queen_namespace_guard_backstop_hits_total {}",
+            crate::rsm::moving::backstop_hits()
+        );
+        let _ = writeln!(
+            out,
+            "# HELP queen_namespaces_not_active Namespaces arriving, frozen or moved (kept) in this node's groups.\n\
+             # TYPE queen_namespaces_not_active gauge"
+        );
+        let t = self.table();
+        for (g, h) in t.groups.iter().enumerate() {
+            if !t.local.get(g).copied().unwrap_or(false) {
+                continue;
+            }
+            for (state, n) in h.owner_counts() {
+                let _ = writeln!(
+                    out,
+                    "queen_namespaces_not_active{{group=\"{g}\",state=\"{state}\"}} {n}"
+                );
+            }
+        }
+        let Some(view) = &self.cluster else {
+            return out;
+        };
+        let copy = view.copy();
+        let get = |c: &std::sync::atomic::AtomicU64| c.load(std::sync::atomic::Ordering::Relaxed);
+        let _ = writeln!(
+            out,
+            "# HELP queen_catalog_version The catalog version this node's copy holds.\n\
+             # TYPE queen_catalog_version gauge\n\
+             queen_catalog_version {}\n\
+             # HELP queen_catalog_refused Whether the catalog refuses this node (1): a retired number, or a node that changed sub-cluster.\n\
+             # TYPE queen_catalog_refused gauge\n\
+             queen_catalog_refused {}\n\
+             # HELP queen_cluster_reports_total This node's reports to catalog members, by whether one answered.\n\
+             # TYPE queen_cluster_reports_total counter\n\
+             queen_cluster_reports_total{{outcome=\"answered\"}} {}\n\
+             queen_cluster_reports_total{{outcome=\"failed\"}} {}",
+            copy.version,
+            u8::from(view.refused().is_some()),
+            get(&view.reports_ok),
+            get(&view.reports_failed),
+        );
+        let _ = writeln!(
+            out,
+            "# HELP queen_cluster_sub_clusters Sub-clusters the catalog lists, by state.\n\
+             # TYPE queen_cluster_sub_clusters gauge"
+        );
+        for (state, name) in [
+            (SubState::Joining, "joining"),
+            (SubState::Active, "active"),
+            (SubState::Retired, "retired"),
+        ] {
+            let n = copy.subs.values().filter(|s| s.state == state).count();
+            let _ = writeln!(out, "queen_cluster_sub_clusters{{state=\"{name}\"}} {n}");
+        }
+        let _ = writeln!(
+            out,
+            "# HELP queen_cluster_nodes Nodes the catalog lists, by sub-cluster.\n\
+             # TYPE queen_cluster_nodes gauge"
+        );
+        for n in copy.subs.keys() {
+            let _ = writeln!(
+                out,
+                "queen_cluster_nodes{{sub_cluster=\"{n}\"}} {}",
+                copy.nodes_of(*n)
+            );
+        }
+        let running = copy.moves.values().filter(|m| !m.ended()).count();
+        let _ = writeln!(
+            out,
+            "# HELP queen_moves_running Moves of namespaces not over yet.\n\
+             # TYPE queen_moves_running gauge\n\
+             queen_moves_running {running}"
+        );
+        out
     }
 }

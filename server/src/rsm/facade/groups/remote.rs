@@ -1041,8 +1041,15 @@ impl RemoteGroup {
             .await
             {
                 Ok(answer) => {
+                    let answer = decode::<Answer>(&answer).map_err(RsmError::Internal)?;
+                    // A member that does not lead says so before anything
+                    // runs: the next member is asked.
+                    if let Answer::Err(WireErr::Retry(_) | WireErr::NoLeader) = &answer {
+                        last = format!("member {} does not lead", self.members[i]);
+                        continue;
+                    }
                     self.next.store(i, Ordering::Relaxed);
-                    return decode::<Answer>(&answer).map_err(RsmError::Internal);
+                    return Ok(answer);
                 }
                 // Not reached: nothing ran there.
                 Err(Fail::Unreachable(m)) => {

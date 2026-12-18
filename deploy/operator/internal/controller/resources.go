@@ -230,6 +230,15 @@ func podTemplate(qc *queenv1.QueenCluster, pods int) corev1.PodTemplateSpec {
 		{Name: "QUEEN_SERVER_ID", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}},
 		{Name: "QUEEN_LOG_JSON", Value: "true"},
 	}
+	// A cluster made of sub-clusters: these pods are sub-cluster 0 and hold
+	// the catalog.
+	if len(spec.SubClusters) > 0 {
+		env = append(env,
+			corev1.EnvVar{Name: "QUEEN_SUB_CLUSTER", Value: "0"},
+			corev1.EnvVar{Name: "QUEEN_CATALOG_PEERS", Value: peers(qc, peerCount(qc, pods))},
+			corev1.EnvVar{Name: "QUEEN_NODE_NAME", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}},
+		)
+	}
 	ports := []corev1.ContainerPort{
 		{Name: "http", ContainerPort: spec.Port},
 		{Name: "raft", ContainerPort: spec.RaftPort},
@@ -416,4 +425,64 @@ func statefulSet(qc *queenv1.QueenCluster, pods int) *appsv1.StatefulSet {
 
 func claimName(qc *queenv1.QueenCluster, ordinal int) string {
 	return fmt.Sprintf("%s-%s", dataVolume, podName(qc, ordinal))
+}
+
+// Labels of a sub-cluster's objects: which cluster, which number.
+const (
+	clusterLabel    = "queenmq.com/cluster"
+	subClusterLabel = "queenmq.com/sub-cluster"
+)
+
+// subView is the QueenCluster as sub-cluster sc sees it: its own name
+// (<cluster>-sc<number>), size, resources and machines, and neither the
+// proxy nor the Kafka facade (the cluster's own pods run those). Every
+// name the builders make from it is the sub-cluster's own.
+func subView(qc *queenv1.QueenCluster, sc queenv1.SubClusterSpec) *queenv1.QueenCluster {
+	v := qc.DeepCopy()
+	v.Name = subName(qc, sc.Number)
+	v.Spec.Replicas = sc.Replicas
+	if v.Spec.Replicas == 0 {
+		v.Spec.Replicas = 3
+	}
+	if sc.Resources != nil {
+		v.Spec.Resources = sc.Resources
+	}
+	if sc.NodeSelector != nil {
+		v.Spec.NodeSelector = sc.NodeSelector
+	}
+	v.Spec.SubClusters = nil
+	v.Spec.Proxy.Enabled = false
+	v.Spec.Kafka.Enabled = false
+	return v
+}
+
+func subName(qc *queenv1.QueenCluster, number int32) string {
+	return fmt.Sprintf("%s-sc%d", qc.Name, number)
+}
+
+// subStatefulSet is sub-cluster sc's StatefulSet with `pods` pods: the
+// cluster's template under its own name, its number, and the catalog's
+// addresses (the cluster's own pods). Kubernetes rolls it, one pod at a
+// time, each Ready for minReadySeconds before the next.
+func subStatefulSet(qc *queenv1.QueenCluster, sc queenv1.SubClusterSpec, pods int) *appsv1.StatefulSet {
+	v := subView(qc, sc)
+	sts := statefulSet(v, pods)
+	sts.Labels[clusterLabel] = qc.Name
+	sts.Labels[subClusterLabel] = strconv.Itoa(int(sc.Number))
+	sts.Spec.UpdateStrategy = appsv1.StatefulSetUpdateStrategy{Type: appsv1.RollingUpdateStatefulSetStrategyType}
+	c := &sts.Spec.Template.Spec.Containers[0]
+	c.Env = append(c.Env,
+		corev1.EnvVar{Name: "QUEEN_SUB_CLUSTER", Value: strconv.Itoa(int(sc.Number))},
+		corev1.EnvVar{Name: "QUEEN_CATALOG_PEERS", Value: peers(qc, peerCount(qc, int(qc.Spec.Replicas)))},
+		corev1.EnvVar{Name: "QUEEN_NODE_NAME", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}},
+	)
+	return sts
+}
+
+// subHeadlessService is sub-cluster sc's peer Service.
+func subHeadlessService(qc *queenv1.QueenCluster, sc queenv1.SubClusterSpec) *corev1.Service {
+	s := headlessService(subView(qc, sc))
+	s.Labels[clusterLabel] = qc.Name
+	s.Labels[subClusterLabel] = strconv.Itoa(int(sc.Number))
+	return s
 }

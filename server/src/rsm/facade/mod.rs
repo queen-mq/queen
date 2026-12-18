@@ -1420,6 +1420,12 @@ pub trait Rsm: Send + Sync {
         None
     }
 
+    /// How many namespaces are arriving, frozen and moved in this group
+    /// (local groups only).
+    fn owner_counts(&self) -> [(&'static str, u64); 3] {
+        [("arriving", 0), ("frozen", 0), ("moved", 0)]
+    }
+
     /// Each namespace this group holds, with its size and the messages ever
     /// pushed to it (the node report's loads; local groups only).
     fn namespace_loads(&self) -> Vec<crate::rsm::catalog::NsLoad> {

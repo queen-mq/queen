@@ -127,3 +127,60 @@ func TestThePeerListNamesTheVotersWhateverThePodCount(t *testing.T) {
 		}
 	}
 }
+
+func TestASubClusterIsTheClustersTemplateUnderItsOwnNameAndNumber(t *testing.T) {
+	qc := &queenv1.QueenCluster{ObjectMeta: metav1.ObjectMeta{Name: "queen", Namespace: "queen"},
+		Spec: queenv1.QueenClusterSpec{Version: "2.13.0", SecretName: "queen", Proxy: queenv1.ProxySpec{Enabled: true}}}
+	setDefaults(qc)
+	// Without sub-clusters the cluster's pods are what they were.
+	before := podTemplate(qc, 3)
+	if _, ok := envValue(&before.Spec.Containers[0], "QUEEN_SUB_CLUSTER"); ok {
+		t.Fatalf("no sub-cluster env without sub-clusters")
+	}
+
+	qc.Spec.SubClusters = []queenv1.SubClusterSpec{{Number: 2, Replicas: 1}}
+	main := &podTemplate(qc, 3).Spec.Containers[0]
+	if v, _ := envValue(main, "QUEEN_SUB_CLUSTER"); v != "0" {
+		t.Fatalf("the cluster's own pods are sub-cluster 0, got %q", v)
+	}
+	mainPeers, _ := envValue(main, "QUEEN_RAFT_PEERS")
+	if v, _ := envValue(main, "QUEEN_CATALOG_PEERS"); v != mainPeers {
+		t.Fatalf("the catalog is the cluster's own pods: %q, not %q", v, mainPeers)
+	}
+
+	sts := subStatefulSet(qc, qc.Spec.SubClusters[0], 1)
+	if sts.Name != "queen-sc2" || *sts.Spec.Replicas != 1 {
+		t.Fatalf("StatefulSet %s with %d pods", sts.Name, *sts.Spec.Replicas)
+	}
+	if sts.Spec.ServiceName != "queen-sc2-headless" {
+		t.Fatalf("its peer Service: %s", sts.Spec.ServiceName)
+	}
+	if sts.Spec.UpdateStrategy.Type != appsv1.RollingUpdateStatefulSetStrategyType {
+		t.Fatalf("a sub-cluster rolls by itself, got %s", sts.Spec.UpdateStrategy.Type)
+	}
+	if sts.Labels[clusterLabel] != "queen" || sts.Labels[subClusterLabel] != "2" {
+		t.Fatalf("labels %v", sts.Labels)
+	}
+	if sts.Spec.Selector.MatchLabels["app.kubernetes.io/instance"] != "queen-sc2" {
+		t.Fatalf("a selector of its own: %v", sts.Spec.Selector.MatchLabels)
+	}
+	c := &sts.Spec.Template.Spec.Containers[0]
+	if v, _ := envValue(c, "QUEEN_SUB_CLUSTER"); v != "2" {
+		t.Fatalf("QUEEN_SUB_CLUSTER %q", v)
+	}
+	if v, _ := envValue(c, "QUEEN_CATALOG_PEERS"); v != mainPeers {
+		t.Fatalf("QUEEN_CATALOG_PEERS %q, not the cluster's pods %q", v, mainPeers)
+	}
+	peers, _ := envValue(c, "QUEEN_RAFT_PEERS")
+	if !strings.HasPrefix(peers, "1=queen-sc2-0.queen-sc2-headless.") || strings.Contains(peers, ",") {
+		t.Fatalf("its own one pod as its peers: %q", peers)
+	}
+	// Neither the proxy nor Kafka: the cluster's own pods run them.
+	if _, ok := envValue(c, "QUEEN_PROXY_EMBEDDED"); ok {
+		t.Fatalf("no proxy in a sub-cluster")
+	}
+	svc := subHeadlessService(qc, qc.Spec.SubClusters[0])
+	if svc.Name != "queen-sc2-headless" || svc.Spec.Selector["app.kubernetes.io/instance"] != "queen-sc2" {
+		t.Fatalf("service %s selects %v", svc.Name, svc.Spec.Selector)
+	}
+}

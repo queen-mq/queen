@@ -52,9 +52,9 @@ pub fn iso(us: i64) -> String {
     )
 }
 
-fn name_of(copy: &CatalogCopy, id: u64) -> Value {
+fn name_of(copy: &CatalogCopy, gid: u64) -> Value {
     copy.nodes
-        .get(&id)
+        .get(&gid)
         .map(|n| Value::String(n.name.clone()))
         .unwrap_or(Value::Null)
 }
@@ -98,13 +98,13 @@ pub fn move_json(m: &MoveRow, now_us: i64) -> Value {
 /// The whole overview.
 pub fn overview(i: &OverviewIn<'_>) -> Value {
     let copy = i.copy;
-    let last: HashMap<u64, &NodeReport> = i.reports.iter().map(|r| (r.node, r)).collect();
+    let last: HashMap<u64, &NodeReport> = i.reports.iter().map(|r| (r.gid(), r)).collect();
     let fresh = |r: &NodeReport| i.now_us - r.at_us <= NOT_REPORTING_US;
     // Nodes.
     let mut nodes = Vec::new();
     let mut up = 0;
     for n in copy.nodes.values() {
-        let r: Option<&NodeReport> = last.get(&n.id).copied().filter(|r| fresh(r));
+        let r: Option<&NodeReport> = last.get(&n.gid()).copied().filter(|r| fresh(r));
         let state = match r {
             None => "notReporting",
             Some(r) if r.role == "catchingUp" || r.role == "unknown" => "joining",
@@ -127,7 +127,7 @@ pub fn overview(i: &OverviewIn<'_>) -> Value {
             "version": r.map(|r| r.version.clone()),
             "clientAddress": n.http,
             "raftAddress": n.raft,
-            "reportedAt": last.get(&n.id).map(|r| iso(r.at_us)),
+            "reportedAt": last.get(&n.gid()).map(|r| iso(r.at_us)),
             "uptimeSeconds": r.map(|r| r.uptime_seconds),
             "cpu": {"cores": r.and_then(|r| r.cpus), "usedCores": r.and_then(|r| r.cpu_cores)},
             "memory": {"limitBytes": r.and_then(|r| r.mem_limit_bytes),
@@ -222,7 +222,7 @@ pub fn overview(i: &OverviewIn<'_>) -> Value {
             .collect();
         let reps: Vec<&&NodeReport> = members
             .iter()
-            .filter_map(|m| last.get(&m.id))
+            .filter_map(|m| last.get(&m.gid()))
             .filter(|r| fresh(r))
             .collect();
         let leader = reps.iter().find(|r| r.role == "leader");
@@ -241,7 +241,7 @@ pub fn overview(i: &OverviewIn<'_>) -> Value {
             "id": n,
             "state": match s.state { SubState::Joining => "joining", SubState::Active => "active", SubState::Retired => "retired" },
             "nodes": members.iter().map(|m| m.name.clone()).collect::<Vec<_>>(),
-            "leader": leader.map(|l| name_of(copy, l.node)),
+            "leader": leader.map(|l| name_of(copy, l.gid())),
             "term": leader.map(|l| l.term),
             "lagEntriesMax": Value::Null,
             "clusterVersion": leader.and_then(|l| l.cluster_version),
@@ -255,7 +255,7 @@ pub fn overview(i: &OverviewIn<'_>) -> Value {
             "popPerSecond": Value::Null,
             "ackPerSecond": Value::Null,
             "pending": Value::Null, "processing": Value::Null, "deadLetters": Value::Null,
-            "busiestNode": busiest.map(|b| json!({"name": name_of(copy, b.node),
+            "busiestNode": busiest.map(|b| json!({"name": name_of(copy, b.gid()),
                                                   "usedCores": b.cpu_cores, "cores": b.cpus})),
             "hot": false,
             "crossSteps": members.len() > 1 || i.single_node_cross_steps,
@@ -274,7 +274,7 @@ pub fn overview(i: &OverviewIn<'_>) -> Value {
         "catalogVersion": copy.version,
         "at": iso(i.now_us),
         "catalog": {"members": members,
-                    "leader": i.catalog_leader.map(|l| name_of(copy, l)),
+                    "leader": i.catalog_leader.and_then(|l| copy.nodes.values().find(|n| n.catalog_member && n.id == l)).map(|n| n.name.clone()),
                     "hasMajority": i.has_majority},
         "totals": {"nodes": copy.nodes.len(), "nodesUp": up, "subClusters": copy.subs.len(),
                    "namespaces": shown.len() + rest.as_ref().map_or(0, |r| r.messages as usize),
@@ -317,7 +317,7 @@ pub fn history(
         let (push, busiest) = subs
             .entry(node.sub_cluster)
             .or_insert_with(|| (vec![Value::Null; n], vec![Value::Null; n]));
-        for r in by_node.get(&node.id).into_iter().flatten() {
+        for r in by_node.get(&node.gid()).into_iter().flatten() {
             let Some(k) = slot(r.at_us) else { continue };
             cpu[k] = json!(r.cpu_cores);
             mem[k] = json!(r.mem_bytes);
@@ -388,7 +388,8 @@ mod tests {
     fn the_overview_names_leaders_busiest_nodes_pairs_and_silent_nodes() {
         let mut copy = CatalogCopy::default();
         for (id, sub) in [(1, 0), (2, 0), (3, 1), (4, 1)] {
-            copy.nodes.insert(id, node(id, sub));
+            copy.nodes
+                .insert(crate::rsm::catalog::gid(sub, id), node(id, sub));
         }
         for s in [0, 1] {
             copy.subs.insert(

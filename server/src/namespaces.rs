@@ -248,6 +248,10 @@ pub struct WrongGroup {
     /// (true), or only the catalog's group (false): a router caches the first
     /// and drops what it holds for the object on the second.
     pub placed: bool,
+    /// The placement's version, when the refusing group read it off an owner
+    /// row (PLAN_GROUPS_AND_MOVES.md, rule 4): a router never replaces what
+    /// it holds by an older one.
+    pub version: Option<u64>,
 }
 
 impl WrongGroup {
@@ -264,6 +268,9 @@ impl WrongGroup {
         } else {
             " placed=0"
         });
+        if let Some(v) = self.version {
+            out.push_str(&format!(" version={v}"));
+        }
         if let Some(ns) = &self.namespace {
             out.push_str(" namespace=");
             out.push_str(ns);
@@ -287,11 +294,12 @@ impl WrongGroup {
             Some((h, q)) => (h, Some(q.to_string())),
             None => (rest, None),
         };
-        let (mut group, mut placed, mut namespace) = (None, None, None);
+        let (mut group, mut placed, mut namespace, mut version) = (None, None, None, None);
         for word in head.split(' ') {
             match word.split_once('=') {
                 Some(("group", v)) => group = v.parse::<usize>().ok(),
                 Some(("placed", v)) => placed = Some(v == "1"),
+                Some(("version", v)) => version = v.parse::<u64>().ok(),
                 Some(("namespace", v)) => namespace = Some(v.to_string()),
                 _ => {}
             }
@@ -301,6 +309,7 @@ impl WrongGroup {
             namespace,
             queue,
             placed: placed?,
+            version,
         })
     }
 }
@@ -575,12 +584,21 @@ mod tests {
                 namespace: Some("billing".into()),
                 queue: Some("orders with spaces".into()),
                 placed: true,
+                version: None,
+            },
+            WrongGroup {
+                group: 7,
+                namespace: Some("billing".into()),
+                queue: None,
+                placed: true,
+                version: Some(4),
             },
             WrongGroup {
                 group: 0,
                 namespace: None,
                 queue: None,
                 placed: false,
+                version: None,
             },
         ] {
             let m = w.message();

@@ -95,6 +95,39 @@ type QueenClusterSpec struct {
 
 	// +kubebuilder:default=90
 	TerminationGracePeriodSeconds int64 `json:"terminationGracePeriodSeconds,omitempty"`
+
+	// More sub-clusters beside this one (a cluster made of sub-clusters,
+	// PLAN_GROUPS_AND_MOVES.md): each its own StatefulSet,
+	// <name>-sc<number>, numbered for life. Empty: one cluster, as before.
+	// With any, this StatefulSet is sub-cluster 0, its pods hold the
+	// catalog, and every tenant's home is here. A sub-cluster leaves the
+	// list only once the catalog says it is retired (POST
+	// /api/v1/cluster/sub-clusters/<n>/retire); until then the operator
+	// keeps it and says so.
+	// +listType=map
+	// +listMapKey=number
+	SubClusters []SubClusterSpec `json:"subClusters,omitempty"`
+}
+
+// SubClusterSpec is one more sub-cluster: a StatefulSet of 1, 3 or 5 pods
+// that run one data group, number `number`.
+type SubClusterSpec struct {
+	// Never 0 (the cluster's own StatefulSet) and never used twice: the
+	// number is in every partition id and lease the sub-cluster makes.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=4094
+	Number int32 `json:"number"`
+
+	// 1, 3 or 5, fixed once the sub-cluster exists. A sub-cluster of one pod
+	// keeps one copy of its data and takes no part in transactions across
+	// namespaces unless QUEEN_SINGLE_NODE_CROSS_STEPS=1.
+	// +kubebuilder:validation:Enum=1;3;5
+	// +kubebuilder:default=3
+	Replicas int32 `json:"replicas,omitempty"`
+
+	// The cluster's when empty.
+	Resources    *corev1.ResourceRequirements `json:"resources,omitempty"`
+	NodeSelector map[string]string            `json:"nodeSelector,omitempty"`
 }
 
 type StorageSpec struct {

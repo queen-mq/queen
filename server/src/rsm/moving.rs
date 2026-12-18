@@ -405,6 +405,24 @@ impl OwnerStates {
         self.any() && !self.sets.read_unpoisoned().applied.is_empty()
     }
 
+    /// How many namespaces are in each state that is not active here
+    /// (metrics: `queen_namespaces_not_active`).
+    pub fn counts(&self) -> [(OwnerState, u64); 3] {
+        let mut c = [
+            (OwnerState::Arriving, 0u64),
+            (OwnerState::Frozen, 0),
+            (OwnerState::Moved, 0),
+        ];
+        if self.any() {
+            for st in self.sets.read_unpoisoned().applied.values() {
+                if let Some(e) = c.iter_mut().find(|(s, _)| s == st) {
+                    e.1 += 1;
+                }
+            }
+        }
+        c
+    }
+
     /// Every namespace of `tenant` the applied flags list.
     pub fn applied_of_tenant(&self, tenant: &str) -> Vec<(NsKey, OwnerState)> {
         if !self.any() {
@@ -571,6 +589,7 @@ pub struct Survey {
     /// Whether partitions of the namespace are being deleted.
     pub deleting: bool,
     /// The owner row, when there is one.
+    #[serde(with = "owner_json_opt")]
     pub owner: Option<OwnerRow>,
     pub applied_index: u64,
 }
@@ -647,6 +666,7 @@ pub enum MoveReq {
 pub struct ListedOwner {
     pub tenant: String,
     pub namespace: String,
+    #[serde(with = "owner_json")]
     pub row: OwnerRow,
 }
 
@@ -676,7 +696,7 @@ pub enum MoveOut {
     Written {
         index: u64,
     },
-    Owner(Option<OwnerRow>),
+    Owner(#[serde(with = "owner_json_opt")] Option<OwnerRow>),
     /// Rows changed for a move, and how many changed keys are left.
     Changes {
         rows: Vec<WireRow>,
@@ -1318,4 +1338,44 @@ pub fn rows_at<R: Reads + ?Sized>(r: &R, at: Vec<(u8, Vec<u8>)>) -> StoreResult<
         out.push(WireRow { ks, key, value });
     }
     Ok(out)
+}
+
+/// An owner row on the wire of a move's calls (postcard) as its JSON text:
+/// the row skips its empty fields, which only a self-describing format
+/// reads back.
+mod owner_json {
+    use super::OwnerRow;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(row: &OwnerRow, s: S) -> Result<S::Ok, S::Error> {
+        serde_json::to_string(row)
+            .map_err(serde::ser::Error::custom)?
+            .serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<OwnerRow, D::Error> {
+        let text = String::deserialize(d)?;
+        serde_json::from_str(&text).map_err(serde::de::Error::custom)
+    }
+}
+
+/// [`owner_json`] for an optional row.
+mod owner_json_opt {
+    use super::OwnerRow;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(row: &Option<OwnerRow>, s: S) -> Result<S::Ok, S::Error> {
+        row.as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(serde::ser::Error::custom)?
+            .serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<OwnerRow>, D::Error> {
+        let text = Option::<String>::deserialize(d)?;
+        text.map(|t| serde_json::from_str(&t))
+            .transpose()
+            .map_err(serde::de::Error::custom)
+    }
 }

@@ -85,7 +85,7 @@ pub fn advise(
             copy.nodes
                 .values()
                 .filter(|x| x.sub_cluster == *n)
-                .filter_map(|x| last(x.id).and_then(|r| share(r).map(|s| (x.id, s))))
+                .filter_map(|x| last(x.gid()).and_then(|r| share(r).map(|s| (x.gid(), s))))
                 .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
                 .map(|b| (*n, b))
         })
@@ -106,7 +106,7 @@ pub fn advise(
             .nodes
             .values()
             .filter(|x| x.sub_cluster == *s)
-            .filter_map(|x| hot_node(x.id).map(|h| (x.id, h)))
+            .filter_map(|x| hot_node(x.gid()).map(|h| (x.gid(), h)))
             .max_by(|a, b| {
                 a.1 .0
                     .partial_cmp(&b.1 .0)
@@ -129,7 +129,7 @@ pub fn advise(
             .nodes
             .values()
             .filter(|x| x.sub_cluster == *s)
-            .filter_map(|x| last(x.id))
+            .filter_map(|x| last(x.gid()))
             .find(|r| r.role == "leader")
             .map(|r| r.namespaces.iter().collect())
             .unwrap_or_default();
@@ -265,7 +265,7 @@ mod tests {
         let mut c = CatalogCopy::default();
         for (id, sub) in [(1, 0), (2, 0), (3, 0), (4, 1), (5, 1), (6, 1)] {
             c.nodes.insert(
-                id,
+                crate::rsm::catalog::gid(sub, id),
                 NodeRow {
                     id,
                     name: format!("queen-{sub}-{id}"),
@@ -289,6 +289,10 @@ mod tests {
             );
         }
         c
+    }
+
+    fn g(id: u64) -> u64 {
+        crate::rsm::catalog::gid(if id <= 3 { 0 } else { 1 }, id)
     }
 
     fn minutes(
@@ -345,7 +349,7 @@ mod tests {
         let c = cluster();
         let mut h = HashMap::new();
         h.insert(
-            1,
+            g(1),
             minutes(
                 1,
                 0,
@@ -355,11 +359,11 @@ mod tests {
                 &[],
             ),
         );
-        h.insert(2, minutes(2, 0, "follower", 7.4, &[], &[]));
-        h.insert(3, minutes(3, 0, "follower", 6.0, &[], &[]));
+        h.insert(g(2), minutes(2, 0, "follower", 7.4, &[], &[]));
+        h.insert(g(3), minutes(3, 0, "follower", 6.0, &[], &[]));
         for id in [4, 5, 6] {
             h.insert(
-                id,
+                g(id),
                 minutes(
                     id,
                     1,
@@ -394,7 +398,7 @@ mod tests {
         let c = cluster();
         let mut h = HashMap::new();
         h.insert(
-            1,
+            g(1),
             minutes(
                 1,
                 0,
@@ -405,10 +409,10 @@ mod tests {
             ),
         );
         for id in [2, 3] {
-            h.insert(id, minutes(id, 0, "follower", 6.0, &[], &[]));
+            h.insert(g(id), minutes(id, 0, "follower", 6.0, &[], &[]));
         }
         for id in [4, 5, 6] {
-            h.insert(id, minutes(id, 1, "follower", 2.0, &[], &[]));
+            h.insert(g(id), minutes(id, 1, "follower", 2.0, &[], &[]));
         }
         let a = advise(&c, &h, &BTreeMap::new(), 1, &cfg());
         let piece = a.values().next().unwrap();
@@ -419,7 +423,10 @@ mod tests {
             .contains("must stay together"));
         // A sub-cluster with one namespace: bigger machines too.
         let mut h1 = h.clone();
-        h1.insert(1, minutes(1, 0, "leader", 7.5, &[("orders", 900.0)], &[]));
+        h1.insert(
+            g(1),
+            minutes(1, 0, "leader", 7.5, &[("orders", 900.0)], &[]),
+        );
         let a = advise(&c, &h1, &BTreeMap::new(), 1, &cfg());
         assert!(a.values().next().unwrap()["why"]
             .as_str()
@@ -433,7 +440,7 @@ mod tests {
         let mut h = HashMap::new();
         for id in 1..=6 {
             h.insert(
-                id,
+                g(id),
                 minutes(id, if id <= 3 { 0 } else { 1 }, "follower", 3.0, &[], &[]),
             );
         }
@@ -454,7 +461,7 @@ mod tests {
         );
         // A node hot for less than the window gets nothing.
         let mut short = h.clone();
-        short.insert(2, minutes(2, 0, "follower", 7.9, &[], &[])[..5].to_vec());
+        short.insert(g(2), minutes(2, 0, "follower", 7.9, &[], &[])[..5].to_vec());
         assert!(advise(&c, &short, &BTreeMap::new(), 1, &cfg()).is_empty());
     }
 }

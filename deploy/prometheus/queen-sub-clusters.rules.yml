@@ -1,0 +1,52 @@
+# Prometheus alert rules for a cluster made of sub-clusters
+# (PLAN_GROUPS_AND_MOVES.md, part 7). Every node exports these; the
+# catalog's lines are the same on every node, so `max` reads one.
+#
+#   rule_files:
+#     - queen-sub-clusters.rules.yml
+groups:
+  - name: queen-sub-clusters
+    rules:
+      - alert: QueenNamespaceGuardBypassed
+        expr: increase(queen_namespace_guard_backstop_hits_total[5m]) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "A write of a namespace that is not active reached the backstop on {{ $labels.instance }}"
+          description: >-
+            An effect of a namespace that is moving or moved away reached the check
+            before the propose or at apply: a path that writes skipped the guard. The
+            group stops at apply; report it with the node's log.
+
+      - alert: QueenCatalogRefusesNode
+        expr: max by (instance) (queen_catalog_refused) == 1
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "The catalog refuses {{ $labels.instance }}"
+          description: >-
+            The node was started with a sub-cluster number that was retired, or with
+            another sub-cluster than it had. Start it with its own number.
+
+      - alert: QueenNodeNotReporting
+        expr: rate(queen_cluster_reports_total{outcome="answered"}[2m]) == 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }} reaches no catalog member"
+          description: >-
+            Its reports are not answered: it learns no new sub-cluster and no move,
+            and the overview shows it as not reporting.
+
+      - alert: QueenNamespaceFrozenTooLong
+        expr: max by (instance, group) (queen_namespaces_not_active{state="frozen"}) > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "A namespace has been frozen for 2 minutes in group {{ $labels.group }}"
+          description: >-
+            A move freezes a namespace for seconds. One frozen this long means the
+            move's driver and the group's own watcher both failed to end it.

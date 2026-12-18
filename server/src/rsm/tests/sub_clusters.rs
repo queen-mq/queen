@@ -511,6 +511,55 @@ async fn a_sub_cluster_joins_by_reporting_and_every_router_reaches_it() {
     )
     .await;
     assert!(s == 409 && b["code"] == "move_running", "{s} {b}");
+    // Placing a namespace is a move, an empty one too.
+    let (s, b) = api(
+        &*n2.router,
+        "PUT",
+        "/api/v1/namespaces/fresh",
+        json!({"subCluster": 1}),
+    )
+    .await;
+    assert_eq!(s, 202, "{b}");
+    let id = b["move"].as_str().expect("a move").to_string();
+    let end = Instant::now() + Duration::from_secs(60);
+    loop {
+        report_all(&[&n2]).await;
+        let (s, m) = api(
+            &*n2.router,
+            "GET",
+            &format!("/api/v1/cluster/moves/{id}"),
+            Value::Null,
+        )
+        .await;
+        if s == 200 && !m["endedAt"].is_null() {
+            assert_eq!(m["step"], "keeping", "{m}");
+            break;
+        }
+        assert!(Instant::now() < end, "the placement ends: {s} {m}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let (s, b) = api(&*n3.router, "GET", "/api/v1/namespaces/fresh", Value::Null).await;
+    assert!(s == 200 && b["group"] == 1, "{s} {b}");
+    // Placing it where it lives answers at once.
+    let (s, b) = api(
+        &*n3.router,
+        "PUT",
+        "/api/v1/namespaces/fresh",
+        json!({"subCluster": 1}),
+    )
+    .await;
+    assert_eq!(s, 200, "{b}");
+    // The metrics of a node of sub-clusters.
+    let m = Rsm::prometheus(&*n1.router);
+    for line in [
+        "queen_cluster_sub_clusters{state=\"active\"} 2",
+        "queen_cluster_nodes{sub_cluster=\"1\"} 3",
+        "queen_namespace_guard_backstop_hits_total 0",
+        "queen_catalog_refused 0",
+    ] {
+        assert!(m.contains(line), "{line} in:\n{m}");
+    }
+    assert!(m.contains("queen_catalog_version "), "{m}");
     // Sub-cluster 0 is every tenant's home.
     let (s, b) = api(
         &*n1.router,
@@ -587,7 +636,7 @@ async fn a_retired_number_is_refused_and_a_node_keeps_its_sub_cluster() {
         "{why}"
     );
     assert!(
-        !out.rows.iter().any(|r| r.key == cat::node_key(9)),
+        !out.rows.iter().any(|r| r.key == cat::node_key(7, 9)),
         "not listed"
     );
     // A listed node that reports another sub-cluster is refused too.

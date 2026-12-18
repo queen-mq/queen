@@ -641,6 +641,7 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
             return Ok(());
         }
         let (row, settled) = self.owner_row(ov, tenant, ns)?;
+        let version = row.as_ref().map(|r| r.version);
         let wrong = |group: usize| {
             self.refuse_wrong_group_pub(
                 namespaces::WrongGroup {
@@ -648,6 +649,7 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
                     namespace: Some(ns.to_string()),
                     queue: None,
                     placed: true,
+                    version,
                 },
                 settled,
             )

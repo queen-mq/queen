@@ -978,6 +978,7 @@ impl Rsm for GroupRouter {
         if self.namespaces_on() {
             out.push_str(&self.steps.exposition());
         }
+        out.push_str(&self.cluster_exposition());
         out
     }
 

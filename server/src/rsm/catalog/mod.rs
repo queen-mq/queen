@@ -160,8 +160,28 @@ pub fn advice_key(id: &str) -> String {
     format!("advice/{id}")
 }
 
-pub fn node_key(id: u64) -> String {
-    format!("node/{id}")
+/// A node's key in the cluster: its id is unique only inside its
+/// sub-cluster (the operator numbers each sub-cluster's pods from 1).
+pub fn gid(sub_cluster: usize, id: u64) -> u64 {
+    ((sub_cluster as u64) << 32) | (id & 0xffff_ffff)
+}
+
+pub fn node_key(sub_cluster: usize, id: u64) -> String {
+    format!("node/{sub_cluster}/{id}")
+}
+
+impl NodeRow {
+    /// [`gid`] of this node.
+    pub fn gid(&self) -> u64 {
+        gid(self.sub_cluster, self.id)
+    }
+}
+
+impl NodeReport {
+    /// [`gid`] of the node that made it.
+    pub fn gid(&self) -> u64 {
+        gid(self.sub_cluster, self.node)
+    }
 }
 
 pub fn sub_key(n: usize) -> String {
@@ -208,12 +228,9 @@ impl CatalogCopy {
                 continue;
             }
             changed = true;
-            if let Some(id) = r.key.strip_prefix("node/") {
-                if let (Ok(id), Ok(row)) = (
-                    id.parse::<u64>(),
-                    serde_json::from_value::<NodeRow>(r.value.clone()),
-                ) {
-                    self.nodes.insert(id, row);
+            if r.key.starts_with("node/") {
+                if let Ok(row) = serde_json::from_value::<NodeRow>(r.value.clone()) {
+                    self.nodes.insert(row.gid(), row);
                 }
             } else if let Some(n) = r.key.strip_prefix("sub/") {
                 if let (Ok(n), Ok(row)) = (
@@ -239,10 +256,13 @@ impl CatalogCopy {
     }
 
     fn has(&self, key: &str) -> bool {
-        if let Some(id) = key.strip_prefix("node/") {
-            return id
-                .parse::<u64>()
-                .is_ok_and(|id| self.nodes.contains_key(&id));
+        if let Some(rest) = key.strip_prefix("node/") {
+            return rest.split_once('/').is_some_and(|(s, id)| {
+                matches!(
+                    (s.parse::<usize>(), id.parse::<u64>()),
+                    (Ok(s), Ok(id)) if self.nodes.contains_key(&gid(s, id))
+                )
+            });
         }
         if let Some(n) = key.strip_prefix("sub/") {
             return n.parse::<usize>().is_ok_and(|n| self.subs.contains_key(&n));
@@ -500,7 +520,7 @@ impl Reports {
     pub fn put(&self, r: NodeReport) {
         let minute = r.at_us.div_euclid(60_000_000);
         let mut all = self.lock();
-        let e = all.entry(r.node).or_insert_with(|| NodeReports {
+        let e = all.entry(r.gid()).or_insert_with(|| NodeReports {
             last: r.clone(),
             minutes: VecDeque::new(),
         });
@@ -519,7 +539,7 @@ impl Reports {
     /// Each node's last report, by node.
     pub fn last(&self) -> Vec<NodeReport> {
         let mut v: Vec<NodeReport> = self.lock().values().map(|n| n.last.clone()).collect();
-        v.sort_by_key(|r| r.node);
+        v.sort_by_key(|r| r.gid());
         v
     }
 
@@ -607,8 +627,8 @@ mod tests {
         })
         .unwrap();
         assert!(c.apply(&[
-            row("node/1", n1, 3),
-            row("node/4", n4, 7),
+            row("node/0/1", n1, 3),
+            row("node/1/4", n4, 7),
             row("sub/1", s1, 8)
         ]));
         assert_eq!(c.version, 8);
@@ -621,6 +641,35 @@ mod tests {
         c.save(&p).unwrap();
         assert_eq!(CatalogCopy::load(&p), Some(c));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nodes_with_one_id_in_two_sub_clusters_are_two_nodes() {
+        let node = |sub: usize| NodeRow {
+            id: 1,
+            name: format!("queen-{sub}-0"),
+            sub_cluster: sub,
+            raft: format!("queen-{sub}-0:7400"),
+            http: format!("queen-{sub}-0:6632"),
+            zone: None,
+            catalog_member: sub == 0,
+        };
+        let mut c = CatalogCopy::default();
+        c.apply(&[
+            row(&node_key(0, 1), serde_json::to_value(node(0)).unwrap(), 1),
+            row(&node_key(1, 1), serde_json::to_value(node(1)).unwrap(), 2),
+        ]);
+        assert_eq!(c.nodes.len(), 2);
+        assert_eq!(c.raft_addrs_of(1), vec!["queen-1-0:7400".to_string()]);
+        let reports = Reports::default();
+        for sub in [0, 1] {
+            reports.put(NodeReport {
+                node: 1,
+                sub_cluster: sub,
+                ..NodeReport::default()
+            });
+        }
+        assert_eq!(reports.last().len(), 2, "two nodes, two reports");
     }
 
     #[test]
@@ -683,7 +732,7 @@ mod tests {
             });
         }
         assert_eq!(reports.last()[0].applied, 179);
-        let h = reports.history(7, 0);
+        let h = reports.history(gid(0, 7), 0);
         assert_eq!(h.len(), 3, "three minutes");
         assert_eq!(h[0].applied, 59, "the last of each minute");
     }

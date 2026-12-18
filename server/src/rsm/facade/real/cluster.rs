@@ -247,23 +247,29 @@ impl RaftFacade {
                 wrote = true;
             }
         }
-        // The node: listed at its first report, its addresses kept current;
-        // its sub-cluster is its for life.
+        // The node: listed at its first report, its addresses kept current.
+        // Its name is unique in the cluster and its sub-cluster is its for
+        // life: a name listed in another sub-cluster is refused.
         if refused.is_none() {
-            let have = find(&cat::node_key(r.node.id));
+            let elsewhere = all
+                .iter()
+                .filter(|row| row.key.starts_with("node/"))
+                .filter_map(|row| serde_json::from_value::<cat::NodeRow>(row.value.clone()).ok())
+                .find(|n| n.name == r.node.name && n.sub_cluster != r.node.sub_cluster);
+            let have = find(&cat::node_key(r.node.sub_cluster, r.node.id));
             let row =
                 have.and_then(|row| serde_json::from_value::<cat::NodeRow>(row.value.clone()).ok());
-            match row {
-                Some(n) if n.sub_cluster != r.node.sub_cluster => {
+            match (elsewhere, row) {
+                (Some(n), _) => {
                     refused = Some(format!(
                         "{NODE_CHANGED_SUB_CLUSTER}: node {} belongs to sub-cluster {}, not {}",
-                        r.node.id, n.sub_cluster, r.node.sub_cluster
+                        r.node.name, n.sub_cluster, r.node.sub_cluster
                     ));
                 }
-                Some(n) if n == r.node => {}
+                (None, Some(n)) if n == r.node => {}
                 _ => {
                     let w = CatalogWrite {
-                        key: cat::node_key(r.node.id),
+                        key: cat::node_key(r.node.sub_cluster, r.node.id),
                         value: serde_json::to_value(&r.node)
                             .map_err(|e| RsmError::Internal(e.to_string()))?,
                         if_version: Some(have.map_or(0, |h| h.version)),
