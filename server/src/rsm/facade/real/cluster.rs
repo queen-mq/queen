@@ -69,7 +69,9 @@ impl RaftFacade {
                     copy: &copy,
                     reports: self.reports.last(),
                     now_us: wall_micros(),
-                    catalog_leader: crate::rsm::facade::Rsm::leader_node(self, cat::TENANT),
+                    // The catalog's leader as this member knows it: itself
+                    // when it leads (`leader_node` names only another node).
+                    catalog_leader: crate::rsm::facade::Rsm::group_leader(self),
                     has_majority: h.leader_known,
                     advice,
                     single_node_cross_steps: single_node_cross_steps(),

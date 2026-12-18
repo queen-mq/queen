@@ -451,6 +451,16 @@ async fn a_sub_cluster_joins_by_reporting_and_every_router_reaches_it() {
     assert_eq!(o["totals"]["nodes"], 6, "{o}");
     assert_eq!(o["totals"]["subClusters"], 2);
     assert_eq!(o["catalog"]["hasMajority"], true);
+    // Every member names the catalog's leader, the leader too.
+    for n in [&n1, &n2, &n3, &n4] {
+        let (_, o) = api(&*n.router, "GET", "/api/v1/cluster", Value::Null).await;
+        assert!(
+            o["catalog"]["leader"].is_string(),
+            "the catalog's leader, asked of node {}: {}",
+            n.id,
+            o["catalog"]
+        );
+    }
     let shown = o["namespaces"]["shown"]
         .as_array()
         .cloned()
