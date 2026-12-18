@@ -10,10 +10,16 @@ import { nsOptions } from '@/console/namespaces'
 
 const props = defineProps({
   scope: { type: Object, required: true },   // useNamespaceScope()
+  // where each namespace lives, in a cluster of sub-clusters (console/cluster/catalog.js
+  // placesOf): name -> sub-cluster, said quietly beside its name
+  places: { type: Map, default: null },
 })
 const qs = useQueuesStore()
 onMounted(() => { qs.fetchQueues({ ttlMs: 60_000 }).catch(() => {}) })
-const options = computed(() => nsOptions(qs.queues.value || []))
+const options = computed(() => nsOptions(qs.queues.value || []).map((o) => {
+  const at = props.places?.get(o.words ? (o.value === '-' ? '' : null) : o.value)
+  return at == null ? o : { ...o, note: `sub-cluster ${at}` }
+}))
 </script>
 
 <template>

@@ -152,12 +152,15 @@ export function useOverview(win, frame, { full = null } = {}) {
     return sev ? { sev, failed: f, succeeded: s, queues: k } : null
   })
   const cellIssues = computed(() => frame.cell.value.issues || [])
+  // the sub-clusters' (useFrame.js catalogNeeds): a sub-cluster without a leader, a node not reporting, a failed move
+  const catalogIssues = computed(() => (frame.catalogNeeds?.value || []).map((x) => ({ key: `cluster:${x.key}`, sev: x.sev, words: x.title, why: x.why })))
 
   // The worst first; among equals, the order they were first seen in.
   let steadyNeeds = makeSteady()
   const allIssues = computed(() => {
     const out = []
     for (const c of cellIssues.value) out.push({ kind: 'cell', sev: c.sev, key: c.key, issue: c })
+    for (const c of catalogIssues.value) out.push({ kind: 'cell', sev: c.sev, key: c.key, issue: c })
     for (const q of queueIssues.value) out.push({ kind: 'queue', sev: q.sev, key: `q:${q.name}`, issue: q })
     if (tenantAcks.value) out.push({ kind: 'tenant', sev: tenantAcks.value.sev, key: 'acks', issue: tenantAcks.value })
     const order = { cell: 0, queue: 1, tenant: 2 }

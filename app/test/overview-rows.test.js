@@ -107,3 +107,29 @@ test('the nodes on top: with no score, the console\'s own reading of the nodes; 
   const quorum = overviewTop(null, { system, cell: [{ key: 'cell:quorum', words: 'No quorum', why: 'No quorum: 1 of 3 voters answer' }] })
   assert.deepEqual([quorum.title, quorum.checks[0].tone], ['The cluster needs you', 'needs'])
 })
+
+// The cluster of sub-clusters (console/cluster/catalog.js clusterNeeds): what
+// needs a person there joins the voters, worst first, and opens its own tab.
+test('a sub-cluster without a leader, a node not reporting and a failed move need you on top, and open their tab', () => {
+  const cluster = [
+    { key: 'sc:2:leader', title: 'Sub-cluster 2 has no leader', why: 'Its 3 nodes report, but none leads.', tab: 'subclusters', open: { sc: '2' } },
+    { key: 'node:queen-1-2:silent', title: 'queen-1-2 is not reporting', why: 'Its last report was 3 min ago.', node: 'queen-1-2', tab: 'nodes', open: { node: 'queen-1-2' } },
+  ]
+  const top = overviewTop(stage, { system, canOperate: true, cluster })
+  assert.equal(top.tone, 'needs')
+  assert.equal(top.title, 'The cluster needs you')
+  assert.deepEqual(top.checks[0], {
+    id: 'voters', tone: 'needs', name: 'Sub-cluster 2 has no leader', fact: 'Its 3 nodes report, but none leads, and 1 more',
+    act: 'Open Cluster', to: { path: '/cluster', query: { tab: 'subclusters', sc: '2' } },
+  })
+  // a node alone: a node needs you, and its button opens it
+  const one = overviewTop(stage, { system, canOperate: true, cluster: [cluster[1]] })
+  assert.equal(one.title, 'A node needs you')
+  assert.deepEqual(one.checks[0].to, { path: '/cluster', query: { tab: 'nodes', node: 'queen-1-2' } })
+  // a tenant cannot open Cluster: no button
+  assert.equal(overviewTop(stage, { system, cluster }).checks[0].act, undefined)
+  // without the console's own reading of the nodes, and with no score, nothing is said yet
+  assert.equal(overviewTop(null, { cluster }), null)
+  // nothing to say: as before
+  assert.deepEqual(overviewTop(stage, { system, canOperate: true, cluster: [] }), overviewTop(stage, { system, canOperate: true }))
+})
