@@ -88,7 +88,7 @@ use super::{
     TimerPeekReq, TimerReadOut, TimersAllReq, TimersCountReq, TimersListReq, TimersOut, TimersReq,
 };
 
-/// A namespace move's calls to this group (`crate::rsm::moving`).
+/// The catalog group's calls (PLAN_GROUPS_AND_MOVES.md, part 1).
 mod cluster;
 pub use cluster::single_node_cross_steps;
 #[cfg(test)]
@@ -97,6 +97,7 @@ pub use cluster::{NODE_CHANGED_SUB_CLUSTER, SUB_CLUSTER_RETIRED};
 /// the reads off this node's applied state. A child module so it shares the
 /// facade's private plumbing (`submit`, the store handle).
 mod kv;
+/// A namespace move's calls to this group (`crate::rsm::moving`).
 mod moving;
 mod phase2;
 #[cfg(test)]

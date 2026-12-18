@@ -94,7 +94,7 @@ impl RaftFacade {
                 }
             }
             MoveReq::Owner { tenant, namespace } => {
-                self.linearizable(&ctx).await?;
+                self.lead_for_move(&ctx).await?;
                 Ok(MoveOut::Owner(self.owner_row(&tenant, &namespace)?))
             }
             MoveReq::Listed => {
@@ -106,7 +106,7 @@ impl RaftFacade {
                         rows: Vec::new(),
                     });
                 }
-                self.linearizable(&ctx).await?;
+                self.lead_for_move(&ctx).await?;
                 let keys = self.store.read(|r| mv::listed_in(r)).map_err(store_err)?;
                 let mut rows = Vec::with_capacity(keys.len());
                 for (k, _) in keys {
@@ -126,7 +126,7 @@ impl RaftFacade {
             MoveReq::Survey {
                 tenant, namespace, ..
             } => {
-                self.linearizable(&ctx).await?;
+                self.lead_for_move(&ctx).await?;
                 let k = NsKey::new(&tenant, &namespace);
                 let mut s: Survey = self
                     .store
@@ -143,7 +143,7 @@ impl RaftFacade {
                 max_bytes,
                 ..
             } => {
-                self.linearizable(&ctx).await?;
+                self.lead_for_move(&ctx).await?;
                 let k = NsKey::new(&tenant, &namespace);
                 let (rows, next, applied_index) = self
                     .store
@@ -167,13 +167,13 @@ impl RaftFacade {
                 max_bytes,
                 ..
             } => {
-                self.linearizable(&ctx).await?;
+                self.lead_for_move(&ctx).await?;
                 self.records(&tenant, &queue, pid, from, upto, max_bytes)
             }
             MoveReq::Digest {
                 tenant, namespace, ..
             } => {
-                self.linearizable(&ctx).await?;
+                self.lead_for_move(&ctx).await?;
                 let k = NsKey::new(&tenant, &namespace);
                 let d = self
                     .store
@@ -212,11 +212,10 @@ impl RaftFacade {
         }
     }
 
-    /// Message records of partition `pid` of `tenant`/`queue` from `from` up
-    /// to `upto`, whole records only, at most about `max_bytes` of them.
-    /// A move's reads that follow changes are this group's leader's: the
-    /// node that answers a follow keeps what it follows in memory, and a move
-    /// asks it, not another member.
+    /// Every read of a move is the group's leader's: the node that answers a
+    /// follow keeps what it follows in memory, and a member that does not
+    /// lead answers `retry` (a remote handle then asks the next member)
+    /// rather than a read index through another node.
     async fn lead_for_move(&self, ctx: &ReqCtx) -> Result<(), RsmError> {
         use crate::rsm::facade::Rsm;
         if !self.leads(&ctx.tenant) {
@@ -227,6 +226,8 @@ impl RaftFacade {
         self.linearizable(ctx).await
     }
 
+    /// Message records of partition `pid` of `tenant`/`queue` from `from` up
+    /// to `upto`, whole records only, at most about `max_bytes` of them.
     fn records(
         &self,
         tenant: &str,
