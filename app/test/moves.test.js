@@ -45,6 +45,7 @@ test('sizes in the unit of the total, and what a move copied', () => {
   assert.deepEqual(got, { messages: '1 of 4 GB', share: 0.25, rows: '31,022 of 31,022', passes: '2 passes, the last of 120 rows' })
   assert.deepEqual(copiedOf(one({})), { messages: '–', share: null, rows: '–', passes: '' }, 'unknown is a dash, never 0')
   assert.equal(copiedOf(one({ rows: { copied: 0, total: 9, passes: 0 } })).passes, '', 'no pass yet: nothing to say')
+  assert.equal(copiedOf(one({ rows: { copied: 163, total: 109, passes: 2 } })).rows, '163 copied', 'copies past the first count')
 })
 
 test('the moves in rows: what runs first, then what ended, the newest first; a failure that needs a person', () => {
@@ -65,6 +66,8 @@ test('the moves in rows: what runs first, then what ended, the newest first; a f
   assert.equal(progress({ copied: 18000, total: 18000, passes: 3, lastPassRows: 210 }), '18,000 rows, 3 passes')
   assert.equal(progress({ copied: 120, total: 18000, passes: 0 }), '120 of 18,000 rows')
   assert.equal(progress({ copied: 1, total: 1, passes: 1 }), '1 row, 1 pass')
+  // Rows written during the copy are copied again: never "163 of 109".
+  assert.equal(progress({ copied: 163, total: 109, passes: 2 }), '163 rows, 2 passes')
   assert.deepEqual([rows[2].needs, rows[2].failed, rows[2].words], [true, true, 'failed: the clocks differ'])
   assert.equal(rows[3].paused, '1.2 s')
   assert.equal(rows.filter((r) => r.needs).length, 1)

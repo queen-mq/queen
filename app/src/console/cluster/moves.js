@@ -53,10 +53,14 @@ export function copiedOf(m) {
   const msg = m?.messages || {}
   const rows = m?.rows || {}
   const passes = num(rows.passes)
+  // `total` is what the copy found when it began; `copied` counts every pass,
+  // so a row written during the copy is copied again and `copied` can pass
+  // `total`: then only the copies are said, never "163 of 109".
+  const over = num(rows.copied) != null && num(rows.total) != null && num(rows.copied) > num(rows.total)
   return {
     messages: sizeOf(msg.bytesCopied, msg.bytesTotal),
     share: num(msg.bytesTotal) ? Math.min(1, (num(msg.bytesCopied) || 0) / num(msg.bytesTotal)) : null,
-    rows: num(rows.total) == null && num(rows.copied) == null ? '–' : `${whole(rows.copied)} of ${whole(rows.total)}`,
+    rows: num(rows.total) == null && num(rows.copied) == null ? '–' : over ? `${whole(rows.copied)} copied` : `${whole(rows.copied)} of ${whole(rows.total)}`,
     // passes only once it follows changes (part 4b), and has made one
     passes: !passes ? '' : `${whole(passes)} ${passes === 1 ? 'pass' : 'passes'}${num(rows.lastPassRows) != null ? `, the last of ${whole(rows.lastPassRows)} rows` : ''}`,
   }
@@ -82,7 +86,7 @@ export function moveRows(c, { clock = hhmm } = {}) {
       copied: got.messages, share: got.share, rows: got.rows, passes: got.passes,
       // its rows in one short line under its messages: "120 of 18,000 rows", "18,000 rows, 3 passes"
       progress: [
-        got.rows === '–' ? '' : num(m.rows?.copied) != null && num(m.rows.copied) === num(m.rows.total) ? `${whole(m.rows.total)} ${num(m.rows.total) === 1 ? 'row' : 'rows'}` : `${got.rows} rows`,
+        got.rows === '–' ? '' : num(m.rows?.copied) != null && num(m.rows.copied) >= num(m.rows.total) ? `${whole(m.rows.copied)} ${num(m.rows.copied) === 1 ? 'row' : 'rows'}` : `${got.rows} rows`,
         num(m.rows?.passes) ? `${whole(m.rows.passes)} ${num(m.rows.passes) === 1 ? 'pass' : 'passes'}` : '',
       ].filter(Boolean).join(', '),
       paused: num(m.pausedMs) != null ? wait(m.pausedMs) : '–',
