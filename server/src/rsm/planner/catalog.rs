@@ -108,6 +108,9 @@ pub enum CatalogOp {
     /// Step `step` finished in every group: its decision, in its decision
     /// group, is no longer needed and goes.
     CrossForget { step: String },
+    /// A command of a namespace move (catalogue version 10,
+    /// `planner/moving.rs`).
+    Move(crate::rsm::moving::MoveOp),
 }
 
 /// What [`Planner::check_queue_upsert`] lets through: the label to give the
@@ -188,6 +191,21 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         };
         let value = merged.and_then(|row| serde_json::from_slice::<Value>(&row.value).ok());
         Ok((value, settled))
+    }
+
+    /// [`Planner::catalog_row`], for the move commands (`planner/moving.rs`).
+    pub(crate) fn catalog_row_pub(
+        &self,
+        ov: &Overlay,
+        tenant: &str,
+        key: &str,
+    ) -> Result<(Option<Value>, bool), Refusal> {
+        self.catalog_row(ov, tenant, key)
+    }
+
+    /// [`Planner::refuse_wrong_group`], for the guard (`planner/moving.rs`).
+    pub(crate) fn refuse_wrong_group_pub(&self, w: WrongGroup, settled: bool) -> Refusal {
+        self.refuse_wrong_group(w, settled)
     }
 
     fn refuse_wrong_group(&self, w: WrongGroup, settled: bool) -> Refusal {
@@ -428,6 +446,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                 )
             }
             CatalogOp::CrossForget { step } => return self.plan_cross_forget(ov, &c.tenant, step),
+            CatalogOp::Move(op) => return self.plan_move(ov, &c.tenant, op),
             CatalogOp::CrossDecide { step, commit } => {
                 return self.plan_cross_decide(ov, &c.tenant, step, *commit)
             }
@@ -516,7 +535,8 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
             | CatalogOp::CrossDecide { .. }
             | CatalogOp::CrossFinish { .. }
             | CatalogOp::UnassignQueue { .. }
-            | CatalogOp::CrossForget { .. } => unreachable!("planned above"),
+            | CatalogOp::CrossForget { .. }
+            | CatalogOp::Move(_) => unreachable!("planned above"),
         };
         let (row, _) = self.catalog_row(ov, &c.tenant, &key)?;
         match row {

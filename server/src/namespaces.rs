@@ -498,7 +498,7 @@ mod tests {
             assert!(tagged.ends_with(uuid));
         }
         for bad in [
-            "g0.x", "g01.x", "g64.x", "g100.x", "g.x", "g1.", "gx.y", "G1.x", "g1", "", "1.x",
+            "g0.x", "g01.x", "g4096.x", "g10000.x", "g.x", "g1.", "gx.y", "G1.x", "g1", "", "1.x",
         ] {
             assert_eq!(group_of_lease(bad), None, "{bad}");
         }
@@ -589,7 +589,7 @@ mod tests {
         }
         assert_eq!(WrongGroup::parse("partition vanished"), None);
         assert_eq!(
-            WrongGroup::parse("wrong_group: not in this raft group; group=99 placed=1"),
+            WrongGroup::parse("wrong_group: not in this raft group; group=4096 placed=1"),
             None
         );
     }

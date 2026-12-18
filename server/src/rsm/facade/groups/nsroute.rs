@@ -3516,6 +3516,46 @@ impl GroupRouter {
         }
     }
 
+    /// One look of the move watcher ([`super::mover::watch`]) in every group
+    /// this node runs and leads.
+    pub async fn watch_moves(&self) -> super::mover::Watched {
+        let mut all = super::mover::Watched::default();
+        let groups = self.groups.clone();
+        let group = move |g: usize| groups.get(g).cloned();
+        for (g, h) in self.groups.iter().enumerate() {
+            if !self.local.get(g).copied().unwrap_or(false) || !h.leads("") {
+                continue;
+            }
+            match super::mover::watch(g, &**h, &group, 2_000).await {
+                Ok(w) => {
+                    all.thawed += w.thawed;
+                    all.taken += w.taken;
+                    all.dropped += w.dropped;
+                    all.cleaned += w.cleaned;
+                }
+                // Below cluster version 10 there is nothing to watch.
+                Err(e) if e.code == crate::rsm::planner::moving::NEEDS_VERSION_10 => {}
+                Err(e) => {
+                    tracing::warn!(target: "rsm", group = g, code = %e.code, error = %e.message, "moves: the watcher's look failed; again in a second");
+                }
+            }
+        }
+        all
+    }
+
+    /// Run [`GroupRouter::watch_moves`] every second for as long as the
+    /// router lives.
+    pub fn spawn_move_watcher(self: &Arc<Self>) {
+        let me = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let Some(r) = me.upgrade() else { return };
+                r.watch_moves().await;
+            }
+        });
+    }
+
     /// Run [`GroupRouter::resolve_cross_steps`] every few seconds for as
     /// long as the router lives.
     pub fn spawn_cross_resolver(self: &Arc<Self>) {

@@ -208,7 +208,28 @@ pub fn effect_owners(e: &Effect, r: &dyn OwnerReads, out: &mut Vec<Owner>) {
         | Effect::TraceAppend { .. }
         | Effect::TraceExpire { .. }
         | Effect::TraceRecord { .. }
-        | Effect::TraceTrim { .. } => out.push(Owner::Group),
+        | Effect::TraceTrim { .. }
+        | Effect::CountersRaise { .. } => out.push(Owner::Group),
+        // A move's own effects write a namespace that is not active here:
+        // the guard lets them through by kind (`rsm/moving.rs`).
+        Effect::MoveUnindex { tenant, namespace }
+        | Effect::MoveDrop {
+            tenant, namespace, ..
+        } => out.push(Owner::ns(tenant, namespace)),
+        Effect::ImportRows { rows } => {
+            for row in rows {
+                let Some(ks) = crate::rsm::store::Keyspace::ALL.get(row.ks as usize) else {
+                    continue;
+                };
+                if let Some(v) = &row.value {
+                    if let Some(o) = row_owner(*ks, &row.key, v, r) {
+                        if !out.contains(&o) {
+                            out.push(o);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

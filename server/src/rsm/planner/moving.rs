@@ -1,0 +1,757 @@
+//! The commands of a move, planned in the group they name
+//! (`PLAN_GROUPS_AND_MOVES.md`, part 4; `crate::rsm::moving`).
+//!
+//! Every command checks the owner row it rests on before it writes, and is
+//! idempotent: sent again after a lost answer, it finds its own row and
+//! answers as the first did. A command of another move, or one that would
+//! change a state its move does not hold, is refused and writes nothing.
+//!
+//! A state change is two writes in one command: the owner row (a catalog row,
+//! `ns/<namespace>`) and the group flag that lists the namespace for the
+//! guard. The planner adds the namespace to its own list at once, so every
+//! command it plans after this one, applied or not, is judged by it.
+
+use crate::namespaces::{self, CATALOG_KV_NS};
+use crate::rsm::effect::{cluster_allows, Effect, GarbageScope, ImportedRow, VERSION_10};
+use crate::rsm::entry::Outcome;
+use crate::rsm::moving::{
+    moving_flag, moving_flag_value, ImportAppend, MoveOp, MoveSpec, OwnerRow, OwnerState,
+};
+use crate::rsm::owner::{self, NsKey};
+use crate::rsm::store::{Reads, TypedReads};
+
+use super::kv::{KvExpiry, KvOp};
+use super::{store_err, Overlay, Plan, Planned, Planner, Refusal};
+
+/// The refusal of a move command before both groups read version 10.
+pub const NEEDS_VERSION_10: &str = "moves_need_cluster_version_10";
+/// Another move holds the namespace here.
+pub const MOVE_RUNNING: &str = "move_running";
+/// The command's move does not hold the namespace here (it was called off, or
+/// it never reached this step).
+pub const MOVE_NOT_HERE: &str = "move_not_here";
+/// The rows of an earlier move are still kept here: they go first.
+pub const KEPT_COPY: &str = "kept_copy";
+/// The namespace is already active here.
+pub const SAME_SUB_CLUSTER: &str = "same_sub_cluster";
+/// This group holds data of the namespace while not its owner.
+pub const NAMESPACE_HAS_DATA: &str = "namespace_has_data";
+
+fn refuse(code: &str, msg: impl Into<String>) -> Refusal {
+    Refusal::client(code, msg)
+}
+
+/// A cleanup that waits for the delete in chunks of its partitions.
+pub const CLEANUP_WAITS: &str = "move_cleanup_waits";
+
+fn cleanup_waits() -> Refusal {
+    Refusal::retry(
+        CLEANUP_WAITS,
+        "the namespace's partitions are still being deleted in chunks; its queue rows go after",
+    )
+}
+
+/// [`Planner::drop_next`]'s answer.
+enum DropNext {
+    Effects(Vec<Effect>),
+    Wait,
+    Done,
+}
+
+impl<R: Reads + ?Sized> Planner<'_, R> {
+    /// The owner row of `ns` of `tenant` here, merged with what is in flight,
+    /// and whether it is committed.
+    pub(crate) fn owner_row(
+        &self,
+        ov: &Overlay,
+        tenant: &str,
+        ns: &str,
+    ) -> Result<(Option<OwnerRow>, bool), Refusal> {
+        let (v, settled) = self.catalog_row_pub(ov, tenant, &namespaces::namespace_key(ns))?;
+        Ok((v.as_ref().and_then(OwnerRow::from_json), settled))
+    }
+
+    /// A [`MoveOp`], planned here.
+    pub(crate) fn plan_move(&self, ov: &mut Overlay, tenant: &str, op: &MoveOp) -> Planned {
+        if !cluster_allows(self.cluster_version()?, VERSION_10) {
+            return Err(Refusal::retry(
+                NEEDS_VERSION_10,
+                "moves need every member of this sub-cluster on a release that reads catalogue \
+                 version 10",
+            ));
+        }
+        if let Some(spec) = op.spec() {
+            if spec.tenant != tenant {
+                return Err(refuse("bad_request", "a move command names another tenant"));
+            }
+        }
+        match op {
+            MoveOp::Arrive { spec } => self.plan_arrive(ov, spec),
+            MoveOp::Import {
+                spec,
+                rows,
+                appends,
+            } => self.plan_import(ov, spec, rows, appends),
+            MoveOp::Clear { spec, limit } => self.plan_clear(ov, spec, *limit),
+            MoveOp::Take { spec, kv_next } => self.plan_take(ov, spec, *kv_next),
+            MoveOp::DropArrived { spec, limit } => self.plan_drop_arrived(ov, spec, *limit),
+            MoveOp::Freeze { spec, max_ms } => self.plan_freeze(
+                ov,
+                spec,
+                self.now_us
+                    .saturating_add((*max_ms).min(i64::MAX as u64 / 1000) as i64 * 1000),
+            ),
+            MoveOp::GiveAway { spec } => self.plan_give_away(ov, spec),
+            MoveOp::Thaw { spec } => self.plan_thaw(ov, spec, false),
+            MoveOp::Expire { spec } => self.plan_thaw(ov, spec, true),
+            MoveOp::Record {
+                namespace,
+                group,
+                version,
+            } => self.plan_record(ov, tenant, namespace, *group, *version),
+            MoveOp::Cleanup { spec, limit } => self.plan_cleanup(ov, spec, *limit),
+        }
+    }
+
+    fn me(&self) -> usize {
+        self.place().group
+    }
+
+    fn is_home(&self, tenant: &str) -> bool {
+        let p = self.place();
+        p.default_group(tenant) == p.group
+    }
+
+    /// The effects that write owner row `row` (`None`: remove it) and the
+    /// namespace's flag, and the planner's own list.
+    fn owner_effects(
+        &self,
+        ov: &Overlay,
+        k: &NsKey,
+        row: Option<&OwnerRow>,
+    ) -> Result<Vec<Effect>, Refusal> {
+        let key = namespaces::namespace_key(&k.namespace);
+        let op = match row {
+            Some(r) => KvOp::Put {
+                ns: CATALOG_KV_NS.to_string(),
+                key,
+                value: serde_json::to_vec(&r.to_json()).expect("json"),
+                expiry: KvExpiry::Forever,
+                expect: None,
+                required: false,
+                if_absent: false,
+            },
+            None => KvOp::Delete {
+                ns: CATALOG_KV_NS.to_string(),
+                key,
+                expect: None,
+                required: false,
+            },
+        };
+        let plan = self.plan_kv_writes(ov, &k.tenant, std::slice::from_ref(&op))?;
+        if plan.failed.is_some() {
+            return Err(Refusal::retry(
+                "unavailable",
+                "the owner row changed under this command; retry",
+            ));
+        }
+        let mut effects = plan.effects;
+        let state = row.and_then(|r| r.guarded().then_some(r.state).flatten());
+        effects.push(Effect::FlagSet {
+            key: moving_flag(k),
+            value: moving_flag_value(state),
+        });
+        self.cfg.owners.add_planned(k.clone());
+        Ok(effects)
+    }
+
+    fn logged(&self, ov: &mut Overlay, effects: Vec<Effect>) -> Planned {
+        self.check_effect_keys(ov, &effects)?;
+        ov.apply_effects(&effects);
+        // The dedup front forgets the partitions a drop deletes, as for any
+        // delete (B26), and those of a namespace that changes owner here: its
+        // pushes went through another group's front meanwhile, and a front
+        // that remembers an older window would answer "new" for a message
+        // pushed there. An unknown partition is seeded afresh.
+        for e in &effects {
+            match e {
+                Effect::GarbageAdd { pids, .. } => self.front().forget(pids),
+                Effect::FlagSet { key, .. } => {
+                    if let Some(k) = crate::rsm::moving::moving_flag_key(key) {
+                        self.front().forget(&self.pids_of(&k)?);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(Plan::logged(effects, Outcome::Empty))
+    }
+
+    /// Whether this group holds rows of namespace `k` (committed).
+    fn holds_rows(&self, k: &NsKey) -> Result<bool, Refusal> {
+        let mut any = false;
+        owner::for_each_row(self.reads(), k, &[], &mut |_ks, _k, _v| {
+            any = true;
+            false
+        })
+        .map_err(store_err)?;
+        Ok(any)
+    }
+
+    // --------------------------------------------------------------- target
+
+    fn plan_arrive(&self, ov: &mut Overlay, spec: &MoveSpec) -> Planned {
+        let me = self.me();
+        if spec.to != me {
+            return Err(refuse("bad_request", "arrive names another group"));
+        }
+        let k = spec.key();
+        let (row, _) = self.owner_row(ov, &spec.tenant, &spec.namespace)?;
+        match row.as_ref().map(|r| (r.here(me), r)) {
+            Some((crate::rsm::moving::Here::Arriving { .. }, r)) => {
+                if r.move_id.as_deref() == Some(spec.id.as_str()) {
+                    return Ok(Plan::Empty(Outcome::Empty));
+                }
+                return Err(refuse(
+                    MOVE_RUNNING,
+                    "another move brings this namespace here",
+                ));
+            }
+            Some((crate::rsm::moving::Here::Active, _)) => {
+                return Err(refuse(SAME_SUB_CLUSTER, "the namespace is active here"))
+            }
+            Some((crate::rsm::moving::Here::Frozen { .. }, _)) => {
+                return Err(refuse(MOVE_RUNNING, "the namespace is leaving this group"))
+            }
+            Some((crate::rsm::moving::Here::Moved { .. }, _)) => {
+                return Err(refuse(
+                    KEPT_COPY,
+                    "the rows an earlier move left here are still kept: they go first",
+                ))
+            }
+            Some((crate::rsm::moving::Here::Elsewhere { .. }, _)) => {}
+            None => {
+                if self.is_home(&spec.tenant) {
+                    return Err(refuse(
+                        SAME_SUB_CLUSTER,
+                        "the namespace lives here: this is its tenant's default group",
+                    ));
+                }
+            }
+        }
+        if self.holds_rows(&k)? {
+            return Err(refuse(
+                NAMESPACE_HAS_DATA,
+                "this group holds rows of the namespace though it does not own it",
+            ));
+        }
+        let row = OwnerRow {
+            group: spec.from,
+            version: spec.version,
+            state: Some(OwnerState::Arriving),
+            move_id: Some(spec.id.clone()),
+            from: Some(spec.from),
+            ..OwnerRow::active(spec.from, spec.version)
+        };
+        let effects = self.owner_effects(ov, &k, Some(&row))?;
+        self.logged(ov, effects)
+    }
+
+    /// The owner row of an arriving namespace, for move `spec`.
+    fn arriving(&self, ov: &Overlay, spec: &MoveSpec) -> Result<OwnerRow, Refusal> {
+        let (row, _) = self.owner_row(ov, &spec.tenant, &spec.namespace)?;
+        match row {
+            Some(r)
+                if r.state == Some(OwnerState::Arriving)
+                    && r.move_id.as_deref() == Some(spec.id.as_str()) =>
+            {
+                Ok(r)
+            }
+            _ => Err(refuse(
+                MOVE_NOT_HERE,
+                "this move does not bring the namespace here (called off, or not started)",
+            )),
+        }
+    }
+
+    fn plan_import(
+        &self,
+        ov: &mut Overlay,
+        spec: &MoveSpec,
+        rows: &[crate::rsm::moving::WireRow],
+        appends: &[ImportAppend],
+    ) -> Planned {
+        self.arriving(ov, spec)?;
+        let mut effects = Vec::new();
+        if !rows.is_empty() {
+            let rows: Vec<ImportedRow> = rows.iter().cloned().map(Into::into).collect();
+            for r in &rows {
+                let ks = crate::rsm::store::Keyspace::ALL.get(r.ks as usize);
+                let ok = ks.is_some_and(|ks| owner::keyspace_role(*ks) == owner::KeyspaceRole::Row);
+                if !ok {
+                    return Err(refuse("bad_request", "a move imports rows only"));
+                }
+            }
+            effects.push(Effect::ImportRows { rows });
+        }
+        for a in appends {
+            effects.push(Effect::Append {
+                pid: a.pid,
+                bucket: a.bucket,
+                base_offset: a.base_offset,
+                count: a.count,
+                created_at_us: a.created_at_us,
+                hashes: a.hashes.clone(),
+                blob: a.blob.clone(),
+            });
+        }
+        if effects.is_empty() {
+            return Ok(Plan::Empty(Outcome::Empty));
+        }
+        self.logged(ov, effects)
+    }
+
+    fn plan_clear(&self, ov: &mut Overlay, spec: &MoveSpec, limit: u32) -> Planned {
+        use crate::rsm::store::Keyspace;
+        self.arriving(ov, spec)?;
+        // Anything left but the partitions and the queues (which the import
+        // of the rows writes again)? Nothing: done.
+        let mut left = false;
+        owner::for_each_row(self.reads(), &spec.key(), &[], &mut |ks, _k, _v| {
+            if !matches!(ks, Keyspace::Partitions | Keyspace::Queues) {
+                left = true;
+                return false;
+            }
+            true
+        })
+        .map_err(store_err)?;
+        if !left {
+            return Ok(Plan::Empty(Outcome::Empty));
+        }
+        let effects = vec![Effect::MoveDrop {
+            tenant: spec.tenant.clone(),
+            namespace: spec.namespace.clone(),
+            limit: limit.max(1),
+        }];
+        self.logged(ov, effects)
+    }
+
+    fn plan_take(&self, ov: &mut Overlay, spec: &MoveSpec, kv_next: u64) -> Planned {
+        let me = self.me();
+        let k = spec.key();
+        let (row, _) = self.owner_row(ov, &spec.tenant, &spec.namespace)?;
+        if let Some(r) = &row {
+            if r.here(me) == crate::rsm::moving::Here::Active && r.version >= spec.version {
+                return Ok(Plan::Empty(Outcome::Empty));
+            }
+        }
+        self.arriving(ov, spec)?;
+        let row = OwnerRow::active(me, spec.version);
+        let mut effects = self.owner_effects(ov, &k, Some(&row))?;
+        // The counter rises after this entry: the batcher ends the entry
+        // here (`Command::cuts_entry`), so no version of it is drawn above.
+        effects.push(Effect::CountersRaise {
+            kv_version_next: kv_next,
+        });
+        ov.next_kv_version_after_entry(kv_next);
+        self.logged(ov, effects)
+    }
+
+    /// The partitions of namespace `k` here, committed.
+    fn pids_of(&self, k: &NsKey) -> Result<Vec<u64>, Refusal> {
+        let r = self.reads();
+        let mut out = Vec::new();
+        for q in owner::queues_of(r, k).map_err(store_err)? {
+            r.scan_queue_partitions(&k.tenant, &q, None, usize::MAX, &mut |p| {
+                out.push(p);
+                true
+            })
+            .map_err(store_err)?;
+        }
+        Ok(out)
+    }
+
+    /// The next step of removing a namespace this group does not own: its
+    /// partitions by the delete in chunks every partition delete uses, its
+    /// other rows a chunk at a time, its queue rows last, once the delete in
+    /// chunks took every partition.
+    fn drop_next(&self, k: &NsKey, limit: u32) -> Result<DropNext, Refusal> {
+        use crate::rsm::store::{keys, Keyspace};
+        let r = self.reads();
+        let mut pids = Vec::new();
+        for p in self.pids_of(k)? {
+            if !r.is_garbage(p).map_err(store_err)? {
+                pids.push(p);
+            }
+        }
+        let mut effects = Vec::new();
+        if !pids.is_empty() {
+            effects.push(Effect::GarbageAdd {
+                pids,
+                scope: GarbageScope::Queue,
+                deleted_at_us: self.now_us,
+            });
+        }
+        let (mut named, mut parts, mut queues) = (false, false, false);
+        owner::for_each_row(r, k, &[], &mut |ks, key, _v| {
+            match ks {
+                Keyspace::Queues => queues = true,
+                Keyspace::Partitions => parts = true,
+                Keyspace::Cursors | Keyspace::Dedup | Keyspace::Txns | Keyspace::StreamsState => {}
+                Keyspace::Counters
+                    if key.first() == Some(&(keys::CounterScope::Partition as u8)) => {}
+                _ => named = true,
+            }
+            true
+        })
+        .map_err(store_err)?;
+        let drop = Effect::MoveDrop {
+            tenant: k.tenant.clone(),
+            namespace: k.namespace.clone(),
+            limit: limit.max(1),
+        };
+        if named || !effects.is_empty() {
+            if named {
+                effects.push(drop);
+            }
+            return Ok(DropNext::Effects(effects));
+        }
+        if parts {
+            return Ok(DropNext::Wait);
+        }
+        if queues {
+            return Ok(DropNext::Effects(vec![drop]));
+        }
+        Ok(DropNext::Done)
+    }
+
+    fn plan_drop_arrived(&self, ov: &mut Overlay, spec: &MoveSpec, limit: u32) -> Planned {
+        let k = spec.key();
+        let (row, _) = self.owner_row(ov, &spec.tenant, &spec.namespace)?;
+        let ours = row.as_ref().is_some_and(|r| {
+            r.state == Some(OwnerState::Arriving) && r.move_id.as_deref() == Some(spec.id.as_str())
+        });
+        if !ours {
+            return Ok(Plan::Empty(Outcome::Empty));
+        }
+        match self.drop_next(&k, limit)? {
+            DropNext::Effects(effects) => self.logged(ov, effects),
+            DropNext::Wait => Err(cleanup_waits()),
+            DropNext::Done => {
+                // Nothing left of it here: the row goes back to what it was
+                // before the move. In the tenant's default group that is the
+                // placement naming the source; anywhere else, no row.
+                let back = self
+                    .is_home(&spec.tenant)
+                    .then(|| OwnerRow::active(spec.from, spec.version.saturating_sub(1)));
+                let effects = self.owner_effects(ov, &k, back.as_ref())?;
+                self.logged(ov, effects)
+            }
+        }
+    }
+
+    // --------------------------------------------------------------- source
+
+    fn plan_freeze(&self, ov: &mut Overlay, spec: &MoveSpec, deadline_us: i64) -> Planned {
+        let me = self.me();
+        if spec.from != me {
+            return Err(refuse("bad_request", "freeze names another group"));
+        }
+        let k = spec.key();
+        let (row, _) = self.owner_row(ov, &spec.tenant, &spec.namespace)?;
+        let version = match row.as_ref().map(|r| (r.here(me), r)) {
+            Some((crate::rsm::moving::Here::Frozen { .. }, r)) => {
+                if r.move_id.as_deref() == Some(spec.id.as_str()) {
+                    return Ok(Plan::Empty(Outcome::Empty));
+                }
+                return Err(refuse(MOVE_RUNNING, "another move holds this namespace"));
+            }
+            Some((crate::rsm::moving::Here::Active, r)) => r.version,
+            None if self.is_home(&spec.tenant) => 1,
+            _ => {
+                return Err(refuse(
+                    MOVE_NOT_HERE,
+                    "the namespace is not active here: there is nothing to give away",
+                ))
+            }
+        };
+        if spec.version <= version {
+            return Err(refuse(
+                "bad_request",
+                format!("a move takes the namespace at a version above {version}"),
+            ));
+        }
+        let row = OwnerRow {
+            state: Some(OwnerState::Frozen),
+            move_id: Some(spec.id.clone()),
+            to: Some(spec.to),
+            deadline_us: Some(deadline_us),
+            ..OwnerRow::active(me, version)
+        };
+        let effects = self.owner_effects(ov, &k, Some(&row))?;
+        self.logged(ov, effects)
+    }
+
+    /// The owner row of a frozen namespace, for move `spec`.
+    fn frozen(&self, ov: &Overlay, spec: &MoveSpec) -> Result<Option<OwnerRow>, Refusal> {
+        let (row, _) = self.owner_row(ov, &spec.tenant, &spec.namespace)?;
+        Ok(row.filter(|r| {
+            r.state == Some(OwnerState::Frozen) && r.move_id.as_deref() == Some(spec.id.as_str())
+        }))
+    }
+
+    fn plan_give_away(&self, ov: &mut Overlay, spec: &MoveSpec) -> Planned {
+        let k = spec.key();
+        let (row, _) = self.owner_row(ov, &spec.tenant, &spec.namespace)?;
+        if let Some(r) = &row {
+            if r.state == Some(OwnerState::Moved) && r.move_id.as_deref() == Some(spec.id.as_str())
+            {
+                return Ok(Plan::Empty(Outcome::Empty));
+            }
+        }
+        let Some(frozen) = self.frozen(ov, spec)? else {
+            return Err(refuse(
+                MOVE_NOT_HERE,
+                "the namespace is not frozen for this move (called off, or past its deadline)",
+            ));
+        };
+        if frozen.deadline_us.is_some_and(|d| self.now_us >= d) {
+            return Err(refuse(
+                "move_deadline",
+                "the freeze passed its deadline: the move is off",
+            ));
+        }
+        let row = OwnerRow {
+            group: spec.to,
+            version: spec.version,
+            state: Some(OwnerState::Moved),
+            move_id: Some(spec.id.clone()),
+            kv_next: Some(ov.next_kv_version),
+            keep_until_us: Some(
+                self.now_us
+                    .saturating_add((crate::rsm::moving::keep_seconds() as i64) * 1_000_000),
+            ),
+            ..OwnerRow::active(spec.to, spec.version)
+        };
+        let mut effects = self.owner_effects(ov, &k, Some(&row))?;
+        effects.push(Effect::MoveUnindex {
+            tenant: spec.tenant.clone(),
+            namespace: spec.namespace.clone(),
+        });
+        self.logged(ov, effects)
+    }
+
+    /// The move is off: active again at the version it had. The row keeps
+    /// the move's id: the target that reads it knows its copy is to go.
+    /// `past_deadline`: only once the freeze's deadline has passed.
+    fn plan_thaw(&self, ov: &mut Overlay, spec: &MoveSpec, past_deadline: bool) -> Planned {
+        let k = spec.key();
+        let Some(frozen) = self.frozen(ov, spec)? else {
+            return Ok(Plan::Empty(Outcome::Empty));
+        };
+        if past_deadline && frozen.deadline_us.is_some_and(|d| self.now_us < d) {
+            return Ok(Plan::Empty(Outcome::Empty));
+        }
+        let mut row = OwnerRow::active(self.me(), frozen.version);
+        row.move_id = frozen.move_id.clone();
+        let effects = self.owner_effects(ov, &k, Some(&row))?;
+        self.logged(ov, effects)
+    }
+
+    fn plan_cleanup(&self, ov: &mut Overlay, spec: &MoveSpec, limit: u32) -> Planned {
+        let k = spec.key();
+        let (row, _) = self.owner_row(ov, &spec.tenant, &spec.namespace)?;
+        let moved = row
+            .as_ref()
+            .is_some_and(|r| r.state == Some(OwnerState::Moved) && r.group != self.me());
+        if !moved {
+            return Ok(Plan::Empty(Outcome::Empty));
+        }
+        match self.drop_next(&k, limit)? {
+            DropNext::Effects(effects) => self.logged(ov, effects),
+            DropNext::Wait => Err(cleanup_waits()),
+            DropNext::Done => {
+                // Nothing kept any more: the row stays as a placement that
+                // names the new owner (routers learn from it), the flag goes.
+                let r = row.expect("moved");
+                let mut kept = OwnerRow::active(r.group, r.version);
+                kept.move_id = r.move_id.clone();
+                if self.is_home(&spec.tenant) {
+                    let effects = self.owner_effects(ov, &k, Some(&kept))?;
+                    return self.logged(ov, effects);
+                }
+                // Not the tenant's default group: no placement to keep here.
+                let effects = self.owner_effects(ov, &k, None)?;
+                self.logged(ov, effects)
+            }
+        }
+    }
+
+    // --------------------------------------------------------- default group
+
+    fn plan_record(
+        &self,
+        ov: &mut Overlay,
+        tenant: &str,
+        namespace: &str,
+        group: usize,
+        version: u64,
+    ) -> Planned {
+        if !self.is_home(tenant) {
+            return Err(refuse(
+                "bad_request",
+                "the placement is recorded in the tenant's default group",
+            ));
+        }
+        let me = self.me();
+        let (row, _) = self.owner_row(ov, tenant, namespace)?;
+        if let Some(r) = &row {
+            if r.version >= version || r.guarded() {
+                // Newer, or this group takes part in a move of it: the
+                // move's own commands keep its row.
+                return Ok(Plan::Empty(Outcome::Empty));
+            }
+        }
+        if group == me {
+            return Ok(Plan::Empty(Outcome::Empty));
+        }
+        let k = NsKey::new(tenant, namespace);
+        let effects = self.owner_effects(ov, &k, Some(&OwnerRow::active(group, version)))?;
+        self.logged(ov, effects)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The guard (rule 2)
+// ---------------------------------------------------------------------------
+
+impl<R: Reads + ?Sized> Planner<'_, R> {
+    /// The guard's list, for the walks of the leader's own steps.
+    pub(crate) fn owners(&self) -> &crate::rsm::moving::OwnerStates {
+        &self.cfg.owners
+    }
+
+    /// Namespace `ns` of `tenant` is active here, or the command is refused:
+    /// `unavailable` while it is frozen (the facade sends the command again
+    /// until the move ends one way or the other), `wrong_group` naming its
+    /// owner once it moved or while it arrives here.
+    pub(crate) fn guard_owner(&self, ov: &Overlay, tenant: &str, ns: &str) -> Result<(), Refusal> {
+        let k = NsKey::new(tenant, ns);
+        if !self.cfg.owners.might(&k) {
+            return Ok(());
+        }
+        let (row, settled) = self.owner_row(ov, tenant, ns)?;
+        let wrong = |group: usize| {
+            self.refuse_wrong_group_pub(
+                namespaces::WrongGroup {
+                    group,
+                    namespace: Some(ns.to_string()),
+                    queue: None,
+                    placed: true,
+                },
+                settled,
+            )
+        };
+        match row.map(|r| r.here(self.me())) {
+            Some(crate::rsm::moving::Here::Frozen { .. }) => Err(Refusal::retry(
+                "unavailable",
+                format!(
+                    "namespace {ns:?} is pausing while it moves to another sub-cluster; this \
+                     call runs once the move is done or called off"
+                ),
+            )),
+            Some(crate::rsm::moving::Here::Moved { to }) => Err(wrong(to)),
+            Some(crate::rsm::moving::Here::Arriving { from }) => Err(wrong(from)),
+            _ => Ok(()),
+        }
+    }
+
+    /// The label a first contact may stamp on a queue it makes: its name's,
+    /// unless that namespace is not active here (a queue's label is its
+    /// namespace, and a first contact never makes a queue of a namespace that
+    /// is not here, `crate::rsm::owner`).
+    pub(crate) fn first_contact_label(
+        &self,
+        ov: &Overlay,
+        tenant: &str,
+        label: Option<&str>,
+    ) -> Result<Option<String>, Refusal> {
+        let Some(l) = label.filter(|l| !l.is_empty()) else {
+            return Ok(None);
+        };
+        if self.cfg.owners.might(&NsKey::new(tenant, l)) && self.guard_owner(ov, tenant, l).is_err()
+        {
+            return Ok(None);
+        }
+        Ok(Some(l.to_string()))
+    }
+
+    /// The guard for a write to queue `queue`; `create` is the configuration a
+    /// first contact would make it with.
+    pub(crate) fn guard_queue(
+        &self,
+        ov: &Overlay,
+        tenant: &str,
+        queue: &str,
+        create: Option<&crate::rsm::effect::QueueConfig>,
+    ) -> Result<(), Refusal> {
+        if !self.cfg.owners.might_tenant(tenant) {
+            return Ok(());
+        }
+        let ns = match self.queue_cfg(ov, tenant, queue)? {
+            Some(cfg) => owner::namespace_of_config(&cfg).to_string(),
+            None => self
+                .first_contact_label(ov, tenant, create.and_then(|c| c.namespace.as_deref()))?
+                .unwrap_or_default(),
+        };
+        self.guard_owner(ov, tenant, &ns)
+    }
+
+    /// The guard for a KV op of KV namespace `kv_ns`.
+    pub(crate) fn guard_kv(&self, ov: &Overlay, tenant: &str, kv_ns: &str) -> Result<(), Refusal> {
+        if !self.cfg.owners.might_tenant(tenant) {
+            return Ok(());
+        }
+        if kv_ns == CATALOG_KV_NS || kv_ns == namespaces::CROSS_KV_NS {
+            return Ok(());
+        }
+        self.guard_owner(ov, tenant, namespaces::namespace_of_kv_ns(kv_ns))
+    }
+
+    /// The guard for a write to partition `pid`.
+    pub(crate) fn guard_pid(&self, ov: &Overlay, pid: u64) -> Result<(), Refusal> {
+        if !self.cfg.owners.any() {
+            return Ok(());
+        }
+        match self.reads().partition(pid).map_err(store_err)? {
+            Some(p) => self.guard_queue(ov, &p.tenant, &p.queue, None),
+            None => Ok(()),
+        }
+    }
+
+    /// The guard for explicit effects (an `Effects` command: the consumption
+    /// engine's checkpoints, a seek, the admin routes).
+    pub(crate) fn guard_effects(&self, ov: &Overlay, effects: &[Effect]) -> Result<(), Refusal> {
+        if !self.cfg.owners.any() {
+            return Ok(());
+        }
+        let reads = owner::StoreOwner(self.reads());
+        let mut owners = Vec::new();
+        for e in effects {
+            owners.clear();
+            owner::effect_owners(e, &reads, &mut owners);
+            for o in &owners {
+                match o {
+                    owner::Owner::Namespace(k) => self.guard_owner(ov, &k.tenant, &k.namespace)?,
+                    owner::Owner::Tenant(t) => {
+                        for (k, _) in self.cfg.owners.applied_of_tenant(t) {
+                            self.guard_owner(ov, &k.tenant, &k.namespace)?;
+                        }
+                    }
+                    owner::Owner::Group | owner::Owner::Node => {}
+                }
+            }
+        }
+        Ok(())
+    }
+}

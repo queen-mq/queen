@@ -41,7 +41,7 @@ impl RaftFacade {
                 if let Some(q) = queue_s {
                     queues.push(q)
                 } else {
-                    r.scan_queues(&tenant, usize::MAX, &mut |q, _| {
+                    crate::rsm::moving::scan_awake_queues(r, &tenant, usize::MAX, &mut |q, _| {
                         queues.push(q.to_string());
                         true
                     })?;
@@ -139,7 +139,7 @@ impl RaftFacade {
             store.read(|r| {
                 let mut effects = Vec::new();
                 let mut qs = Vec::new();
-                r.scan_queues(&tenant, usize::MAX, &mut |q, _| {
+                crate::rsm::moving::scan_awake_queues(r, &tenant, usize::MAX, &mut |q, _| {
                     qs.push(q.to_string());
                     true
                 })?;

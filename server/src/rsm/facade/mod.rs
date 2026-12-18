@@ -1404,6 +1404,16 @@ pub trait Rsm: Send + Sync {
         Err(RsmError::Unsupported)
     }
 
+    /// A namespace move's call to this group (`crate::rsm::moving`): a read
+    /// of the source, or one of the move's commands.
+    async fn moving(
+        &self,
+        _ctx: ReqCtx,
+        _req: crate::rsm::moving::MoveReq,
+    ) -> Result<crate::rsm::moving::MoveOut, RsmError> {
+        Err(RsmError::Unsupported)
+    }
+
     /// `POST /api/v1/timers` and the cancel route (WP-2.3): schedule,
     /// reschedule and cancel in ONE command (025 `log_timers_apply_v1`). The
     /// default is the phase-1 answer, so a facade without timers says so.

@@ -347,6 +347,32 @@ pub fn effect_sample(kind: Kind) -> Effect {
             cutoff_us: 1_767_395_200_000_000,
             limit: 512,
         },
+        Kind::ImportRows => Effect::ImportRows {
+            rows: vec![
+                ImportedRow {
+                    ks: crate::rsm::store::Keyspace::Kv.slot() as u8,
+                    key: crate::rsm::store::keys::kv(T0, "billing", "rate"),
+                    value: Some(b"{\"v\":2}".to_vec()),
+                },
+                ImportedRow {
+                    ks: crate::rsm::store::Keyspace::Partitions.slot() as u8,
+                    key: crate::rsm::store::keys::pid_key(7).to_vec(),
+                    value: None,
+                },
+            ],
+        },
+        Kind::CountersRaise => Effect::CountersRaise {
+            kv_version_next: 1_234_567,
+        },
+        Kind::MoveUnindex => Effect::MoveUnindex {
+            tenant: T0.into(),
+            namespace: "billing".into(),
+        },
+        Kind::MoveDrop => Effect::MoveDrop {
+            tenant: T0.into(),
+            namespace: "billing".into(),
+            limit: 2_000,
+        },
     }
 }
 

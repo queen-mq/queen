@@ -199,6 +199,9 @@ pub mod dbgctr;
 /// The cluster link: a standby cluster replays a source cluster's committed
 /// entries until it is promoted.
 pub mod link;
+/// Moves of namespaces between sub-clusters: owner states, the guard's list,
+/// what the groups of a move say to each other (PLAN_GROUPS_AND_MOVES.md).
+pub mod moving;
 /// Who owns what: the rule a namespace move, its guard and its cleanup share
 /// (PLAN_GROUPS_AND_MOVES.md, rule 3).
 pub mod owner;

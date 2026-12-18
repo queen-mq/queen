@@ -92,6 +92,8 @@ use super::{
 /// the reads off this node's applied state. A child module so it shares the
 /// facade's private plumbing (`submit`, the store handle).
 mod kv;
+/// A namespace move's calls to this group (`crate::rsm::moving`).
+mod moving;
 mod phase2;
 #[cfg(test)]
 mod pop_pieces_tests;
@@ -1129,6 +1131,17 @@ impl RaftFacade {
         // the planner's on every write.
         engine.set_place(place.clone());
         batcher_cfg.plan.place = place.clone();
+        // The guard's list (PLAN_GROUPS_AND_MOVES.md): one per group, shared
+        // by the engine, the planner and apply; what the store's flags list
+        // at its durable point, and every flag the replay applies after it.
+        {
+            use crate::rsm::store::Store;
+            let listed = store
+                .read(|r| crate::rsm::moving::listed_in(r))
+                .map_err(|e| format!("read the moving flags: {e}"))?;
+            engine.owners().set_applied(listed);
+        }
+        batcher_cfg.plan.owners = engine.owners().clone();
         let gates = Arc::new(WaitGates::default());
         let waker: Arc<dyn Waker> = Arc::new(NotifierWaker {
             notifier: ctx.notifier.clone(),
@@ -8327,6 +8340,14 @@ impl Rsm for RaftFacade {
         }
     }
 
+    async fn moving(
+        &self,
+        ctx: ReqCtx,
+        req: crate::rsm::moving::MoveReq,
+    ) -> Result<crate::rsm::moving::MoveOut, RsmError> {
+        self.moving_impl(ctx, req).await
+    }
+
     async fn timers_apply(&self, ctx: ReqCtx, req: TimersReq) -> Result<TimersOut, RsmError> {
         self.timers_apply_impl(ctx, req).await
     }
@@ -8679,6 +8700,8 @@ pub fn real_builder(ctx: &RsmBuildCtx) -> Arc<dyn Rsm> {
     // Steps across namespaces whose router went away (`planner/cross.rs`).
     if tokio::runtime::Handle::try_current().is_ok() {
         router.spawn_cross_resolver();
+        // Moves whose driver went away end in their groups (`mover::watch`).
+        router.spawn_move_watcher();
     }
     router
 }

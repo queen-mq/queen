@@ -270,6 +270,11 @@ enum Call {
     CatalogChange {
         op: String,
     },
+    /// A namespace move's call (`crate::rsm::moving::MoveReq`, postcard).
+    Moving {
+        #[serde(with = "serde_bytes")]
+        req: Vec<u8>,
+    },
     RaftMembership,
     /// A `MembershipChange`, as JSON text.
     ChangeMembership {
@@ -525,6 +530,8 @@ enum Answer {
         body: String,
     },
     Done,
+    /// A namespace move's answer (`crate::rsm::moving::MoveOut`, postcard).
+    Moving(serde_bytes::ByteBuf),
 }
 
 fn encode<T: Serialize>(v: &T) -> Result<Vec<u8>, String> {
@@ -884,6 +891,19 @@ async fn run(g: &dyn Rsm, ctx: ReqCtx, call: Call) -> Answer {
             },
             Err(e) => err(e),
         },
+        Call::Moving { req } => {
+            let req: crate::rsm::moving::MoveReq = match decode(&req) {
+                Ok(r) => r,
+                Err(e) => return err(RsmError::Internal(format!("move call: {e}"))),
+            };
+            match g.moving(ctx, req).await {
+                Ok(out) => match encode(&out) {
+                    Ok(b) => Answer::Moving(serde_bytes::ByteBuf::from(b)),
+                    Err(e) => err(RsmError::Internal(e)),
+                },
+                Err(e) => err(e),
+            }
+        }
         Call::CatalogChange { op } => {
             let op: crate::rsm::planner::catalog::CatalogOp = match serde_json::from_str(&op) {
                 Ok(op) => op,
@@ -1355,6 +1375,18 @@ impl Rsm for RemoteGroup {
         match self.kv_call(&ctx, Call::KvNamespaces).await? {
             Answer::Body(b) => Ok(b),
             other => Err(KvFailure::Rsm(unexpected(&other))),
+        }
+    }
+    async fn moving(
+        &self,
+        ctx: ReqCtx,
+        req: crate::rsm::moving::MoveReq,
+    ) -> Result<crate::rsm::moving::MoveOut, RsmError> {
+        let req = encode(&req).map_err(RsmError::Internal)?;
+        match self.send(&ctx, Call::Moving { req }).await? {
+            Answer::Moving(b) => decode(&b).map_err(RsmError::Internal),
+            Answer::Err(e) => Err(e.error()),
+            other => Err(unexpected(&other)),
         }
     }
     async fn catalog_change(

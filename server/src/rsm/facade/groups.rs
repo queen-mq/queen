@@ -48,6 +48,8 @@ use async_trait::async_trait;
 use super::*;
 use crate::rsm::link::wire::Placement;
 
+/// The driver of a namespace move (PLAN_GROUPS_AND_MOVES.md, part 4).
+pub mod mover;
 /// Namespace routing (`QUEEN_NAMESPACE_GROUPS`, PLAN_NAMESPACES.md phase 1).
 mod nsroute;
 /// A raft group this node does not run (`QUEEN_GROUP_MEMBERS`, phase 2).

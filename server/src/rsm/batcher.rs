@@ -485,6 +485,7 @@ impl BatcherConfig {
                     "QUEEN_CROSS_STEP_PART_MAX_BYTES",
                     d.plan.step_part_max_bytes as u64,
                 ) as usize,
+                owners: Default::default(),
             },
             driver_notify: flag("QUEEN_RAFT_DRIVER_NOTIFY", d.driver_notify),
             push_priority: flag("QUEEN_RAFT_PUSH_PRIORITY", d.push_priority),
@@ -939,12 +940,87 @@ impl Command {
         }
     }
 
+    /// Whether planning this command ends its entry: a move's take raises the
+    /// KV version counter for the entries after it (`planner/moving.rs`).
+    pub(crate) fn cuts_entry(&self) -> bool {
+        matches!(
+            self,
+            Command::Catalog(c) if matches!(
+                c.op,
+                crate::rsm::planner::catalog::CatalogOp::Move(
+                    crate::rsm::moving::MoveOp::Take { .. }
+                )
+            )
+        )
+    }
+
+    /// The guard of [`Command::plan`]: every namespace the command writes is
+    /// active here. A move's own commands, and the steps across namespaces
+    /// (judged by their parts' guard when they finish), pass.
+    fn guard<R: Reads + ?Sized>(&self, p: &Planner<'_, R>, ov: &Overlay) -> Result<(), Refusal> {
+        match self {
+            Command::Push(c) => p.guard_queue(ov, &c.tenant, &c.queue, Some(&c.create_cfg)),
+            Command::MultiPush(m) => {
+                for c in &m.pushes {
+                    p.guard_queue(ov, &c.tenant, &c.queue, Some(&c.create_cfg))?;
+                }
+                Ok(())
+            }
+            Command::Transaction(t) => {
+                for c in &t.pushes {
+                    p.guard_queue(ov, &c.tenant, &c.queue, Some(&c.create_cfg))?;
+                }
+                for a in &t.acks {
+                    p.guard_queue(ov, &a.tenant, &a.queue, None)?;
+                }
+                for a in &t.positional_acks {
+                    p.guard_queue(ov, &a.tenant, &a.queue, None)?;
+                }
+                for op in &t.kv {
+                    p.guard_kv(ov, &t.tenant, op.ns())?;
+                }
+                for op in &t.timers {
+                    p.guard_queue(ov, &t.tenant, op.queue(), None)?;
+                }
+                p.guard_effects(ov, &t.extra_effects)
+            }
+            Command::Kv(c) => {
+                for op in &c.ops {
+                    p.guard_kv(ov, &c.tenant, op.ns())?;
+                }
+                Ok(())
+            }
+            Command::Timers(c) => {
+                for op in &c.ops {
+                    p.guard_queue(ov, &c.tenant, op.queue(), None)?;
+                }
+                Ok(())
+            }
+            Command::Effects(c) => p.guard_effects(ov, &c.effects),
+            Command::Catalog(_)
+            | Command::PopPinned(_)
+            | Command::PopWildcard(_)
+            | Command::PopDiscover(_)
+            | Command::Ack(_)
+            | Command::AckPositional(_)
+            | Command::Nack(_)
+            | Command::Renew(_)
+            | Command::DlqHead(_) => Ok(()),
+        }
+    }
+
     /// Dispatch to the matching `plan_*`. The planner folds a `Logged` plan's
     /// effects into the overlay before returning, so the next command in the
     /// cycle sees them (§7.2). Consumption is the engine's
     /// ([`crate::rsm::consume`]) and never reaches a planner: one that does is
     /// refused.
     fn plan<R: Reads + ?Sized>(&self, p: &Planner<'_, R>, ov: &mut Overlay) -> Planned {
+        // The guard (PLAN_GROUPS_AND_MOVES.md, rule 2): nothing writes a
+        // namespace that is not active in this group. One atomic load while
+        // nothing moves.
+        if p.owners().any() {
+            self.guard(p, ov)?;
+        }
         match self {
             Command::Push(c) => p.plan_push(ov, c),
             Command::PopPinned(_)
@@ -1761,6 +1837,13 @@ pub(crate) fn plan_cycle_blocking<S: Store + 'static>(
                 }
                 _ => true,
             });
+            // Nothing of a namespace that is not active here: it moves
+            // (PLAN_GROUPS_AND_MOVES.md, the guard).
+            if planner.owners().any() {
+                planned
+                    .effects
+                    .retain(|e| planner.guard_effects(ov, std::slice::from_ref(e)).is_ok());
+            }
             if !planned.effects.is_empty() {
                 let id = crate::util::uuidv7_bytes();
                 if entry

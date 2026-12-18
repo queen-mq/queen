@@ -84,6 +84,7 @@ mod kv_crash;
 mod leader_lease;
 mod link;
 mod link_cluster;
+mod moving;
 mod multipush;
 mod namespaces;
 mod namespaces_nodes;

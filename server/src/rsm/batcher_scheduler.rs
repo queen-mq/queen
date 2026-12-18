@@ -681,7 +681,11 @@ fn home_may_log(e: &Effect) -> bool {
         | Effect::FlagSet { .. }
         | Effect::QuotaSet { .. }
         | Effect::EphemeralConfigSet { .. }
-        | Effect::EphemeralConfigDelete { .. } => false,
+        | Effect::EphemeralConfigDelete { .. }
+        | Effect::ImportRows { .. }
+        | Effect::CountersRaise { .. }
+        | Effect::MoveUnindex { .. }
+        | Effect::MoveDrop { .. } => false,
     }
 }
 
@@ -1274,7 +1278,13 @@ impl Numbering {
             | Effect::MembershipNote { .. }
             | Effect::TenantPurge { .. }
             | Effect::TraceRecord { .. }
-            | Effect::TraceTrim { .. } => {}
+            | Effect::TraceTrim { .. }
+            // A move's own effects carry the source's ids, never a
+            // placeholder (`planner/moving.rs`).
+            | Effect::ImportRows { .. }
+            | Effect::CountersRaise { .. }
+            | Effect::MoveUnindex { .. }
+            | Effect::MoveDrop { .. } => {}
         }
     }
 
@@ -1866,10 +1876,18 @@ fn plan_serial<R: Reads + ?Sized>(
         }
         let id = cmd.request_id();
         let t1 = crate::rsm::timing::stamp();
+        let cuts = cmd.cuts_entry();
         let slot = match cmd.plan(planner, ov) {
             Ok(Plan::Logged { effects, outcome }) => {
                 match entry.add_command(id, outcome, effects) {
-                    Ok(()) => Slot::Logged(id),
+                    Ok(()) => {
+                        // A move's take ends its entry: the KV counter rises
+                        // for the entries after it (`planner/moving.rs`).
+                        if cuts {
+                            *cut = true;
+                        }
+                        Slot::Logged(id)
+                    }
                     Err(e) => Slot::Immediate(Reply::Refused(Refusal::retry(
                         "internal",
                         format!("entry build: {e:?}"),
@@ -1883,7 +1901,7 @@ fn plan_serial<R: Reads + ?Sized>(
             super::record_command(&cmd, t1.elapsed(), cx.cfg.slow_command_ms, batch_len as u64);
         }
         slots[i] = Some(slot);
-        *cut = cx.started.elapsed() > cx.budget;
+        *cut = *cut || cx.started.elapsed() > cx.budget;
     }
 }
 

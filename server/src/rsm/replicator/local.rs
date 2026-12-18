@@ -615,6 +615,18 @@ impl QlogWrite {
                             }
                             q.pid_qid.remove(pid);
                         }
+                        // A move's import (`rsm/moving.rs`): a partition row it
+                        // brings names its queue, as a create does, so the
+                        // records after it are routed before it is applied.
+                        Effect::ImportRows { rows } => {
+                            for (pid, qid) in imported_partitions(rows) {
+                                q.pid_qid.insert(pid, qid);
+                                let lane = lane_for(pid);
+                                let log = route_log(qid, pid, lanes, shards);
+                                lane_of_log.insert(log, lane_key(log, lane));
+                                touched.insert(log);
+                            }
+                        }
                         Effect::CursorSet { pid, .. }
                         | Effect::CursorDelete { pid, .. }
                         | Effect::Watermark { pid, .. } => {
@@ -2121,6 +2133,19 @@ pub(crate) fn decode_replayed(index: u64, body: &[u8]) -> io::Result<Entry> {
     })
 }
 
+/// The partitions a move's import brings, each with its queue log's id.
+pub(crate) fn imported_partitions(rows: &[crate::rsm::effect::ImportedRow]) -> Vec<(u64, u64)> {
+    let slot = crate::rsm::store::Keyspace::Partitions.slot() as u8;
+    rows.iter()
+        .filter(|r| r.ks == slot)
+        .filter_map(|r| {
+            let pid = crate::rsm::store::keys::pid_of(&r.key)?;
+            let row = crate::rsm::store::rows::partition_decode(r.value.as_deref()?).ok()?;
+            Some((pid, QLogSet::queue_id_of(&row.tenant, &row.queue)))
+        })
+        .collect()
+}
+
 /// Seed the writer's `pid -> queue_id` map from a replayed entry's
 /// `PartitionCreate`/`PartitionDelete` (qlog path): partitions created above
 /// the store's durable point are not in the committed catalog the writer's
@@ -2136,6 +2161,11 @@ pub(crate) fn seed_pid_qid_from(map: &mut HashMap<u64, u64>, entry: &Entry) {
             }
             crate::rsm::effect::Effect::PartitionDelete { pid } => {
                 map.remove(pid);
+            }
+            crate::rsm::effect::Effect::ImportRows { rows } => {
+                for (pid, qid) in imported_partitions(rows) {
+                    map.insert(pid, qid);
+                }
             }
             _ => {}
         }

@@ -271,6 +271,19 @@ pub enum Kind {
     /// from the legacy RAM keyspaces and at most `limit` from the trace
     /// environment (catalogue version 4): the bounded [`Kind::TraceExpire`].
     TraceTrim = 34,
+    /// Rows of a namespace arriving by a move (catalogue version 10,
+    /// PLAN_GROUPS_AND_MOVES.md), written as the sub-cluster that gives it
+    /// away holds them, each with the indexes built from it.
+    ImportRows = 35,
+    /// Raise the KV version counter, after this entry, to at least a value:
+    /// a move's take, so a key's versions never go back (version 10).
+    CountersRaise = 36,
+    /// Take a namespace that moved away out of the indexes the leader's
+    /// steps walk; its rows stay until the cleanup (version 10).
+    MoveUnindex = 37,
+    /// Delete a bounded chunk of the name-keyed rows of a namespace this
+    /// group does not own any more (version 10).
+    MoveDrop = 38,
 }
 
 /// `Effect` travels between nodes (a follower's prepared command) in its own
@@ -336,6 +349,10 @@ impl Kind {
             32 => Kind::TenantPurge,
             33 => Kind::TraceRecord,
             34 => Kind::TraceTrim,
+            35 => Kind::ImportRows,
+            36 => Kind::CountersRaise,
+            37 => Kind::MoveUnindex,
+            38 => Kind::MoveDrop,
             _ => return None,
         })
     }
@@ -378,12 +395,16 @@ impl Kind {
             Kind::TenantPurge => "tenant_purge",
             Kind::TraceRecord => "trace_record",
             Kind::TraceTrim => "trace_trim",
+            Kind::ImportRows => "import_rows",
+            Kind::CountersRaise => "counters_raise",
+            Kind::MoveUnindex => "move_unindex",
+            Kind::MoveDrop => "move_drop",
         }
     }
 
     /// Every kind, in id order. The golden test walks this, so a kind added
     /// without a fixture fails the build.
-    pub const ALL: [Kind; 35] = [
+    pub const ALL: [Kind; 39] = [
         Kind::Noop,
         Kind::QueueUpsert,
         Kind::QueueDelete,
@@ -419,6 +440,10 @@ impl Kind {
         Kind::TenantPurge,
         Kind::TraceRecord,
         Kind::TraceTrim,
+        Kind::ImportRows,
+        Kind::CountersRaise,
+        Kind::MoveUnindex,
+        Kind::MoveDrop,
     ];
 }
 
@@ -1124,6 +1149,28 @@ pub enum Effect {
     /// trace environment (catalogue version 4). `limit` travels in the effect
     /// so every node deletes the same rows.
     TraceTrim { cutoff_us: i64, limit: u32 },
+    /// [`Kind::ImportRows`].
+    ImportRows { rows: Vec<ImportedRow> },
+    /// [`Kind::CountersRaise`].
+    CountersRaise { kv_version_next: u64 },
+    /// [`Kind::MoveUnindex`].
+    MoveUnindex { tenant: String, namespace: String },
+    /// [`Kind::MoveDrop`].
+    MoveDrop {
+        tenant: String,
+        namespace: String,
+        limit: u32,
+    },
+}
+
+/// One row a move imports: the keyspace by its slot, the key, and the value
+/// (`None`: the row is gone in the sub-cluster that gives the namespace
+/// away, so it goes here too).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportedRow {
+    pub ks: u8,
+    pub key: Vec<u8>,
+    pub value: Option<Vec<u8>>,
 }
 
 /// The counter an effect consumes from the entry header's bases (I18, §5.1).
@@ -1176,6 +1223,10 @@ impl Effect {
             Effect::TenantPurge { .. } => Kind::TenantPurge,
             Effect::TraceRecord { .. } => Kind::TraceRecord,
             Effect::TraceTrim { .. } => Kind::TraceTrim,
+            Effect::ImportRows { .. } => Kind::ImportRows,
+            Effect::CountersRaise { .. } => Kind::CountersRaise,
+            Effect::MoveUnindex { .. } => Kind::MoveUnindex,
+            Effect::MoveDrop { .. } => Kind::MoveDrop,
         }
     }
 
@@ -1253,6 +1304,10 @@ impl Effect {
             Kind::TenantPurge => VERSION_1,
             // Traces on disk: emitted only where the cluster version admits 4.
             Kind::TraceRecord | Kind::TraceTrim => VERSION_4,
+            // Moves: emitted only where the cluster version admits 10.
+            Kind::ImportRows | Kind::CountersRaise | Kind::MoveUnindex | Kind::MoveDrop => {
+                VERSION_10
+            }
         }
     }
 
@@ -1273,7 +1328,14 @@ impl Effect {
             Effect::PartitionCreate { pid, .. } => Assigns::Pid(*pid),
             Effect::KvPut { version, .. } => Assigns::KvVersion(*version),
 
-            Effect::Noop
+            // A move's import writes rows as they are: their partition ids
+            // and versions were handed out by the sub-cluster that gives the
+            // namespace away, never from this entry's bases.
+            Effect::ImportRows { .. }
+            | Effect::CountersRaise { .. }
+            | Effect::MoveUnindex { .. }
+            | Effect::MoveDrop { .. }
+            | Effect::Noop
             | Effect::QueueUpsert { .. }
             | Effect::QueueDelete { .. }
             | Effect::GroupUpsert { .. }
@@ -1638,6 +1700,35 @@ impl Effect {
                 w.blob(value);
             }
 
+            Effect::ImportRows { rows } => {
+                w.u32(rows.len() as u32);
+                for row in rows {
+                    w.u8(row.ks);
+                    w.blob(&row.key);
+                    match &row.value {
+                        Some(v) => {
+                            w.bool(true);
+                            w.blob(v);
+                        }
+                        None => w.bool(false),
+                    }
+                }
+            }
+            Effect::CountersRaise { kv_version_next } => w.u64(*kv_version_next),
+            Effect::MoveUnindex { tenant, namespace } => {
+                w.str(tenant);
+                w.str(namespace);
+            }
+            Effect::MoveDrop {
+                tenant,
+                namespace,
+                limit,
+            } => {
+                w.str(tenant);
+                w.str(namespace);
+                w.u32(*limit);
+            }
+
             Effect::QuotaSet {
                 kind,
                 tenant,
@@ -1746,6 +1837,9 @@ impl Effect {
         // other version ([`VERSION_4`]).
         let known = match kind {
             Kind::TraceRecord | Kind::TraceTrim => version == VERSION_4,
+            Kind::ImportRows | Kind::CountersRaise | Kind::MoveUnindex | Kind::MoveDrop => {
+                version == VERSION_10
+            }
             Kind::CursorSet => version == VERSION_1 || version == VERSION_2 || version == VERSION_3,
             // Version 6: the watermark with its rows tail ([`RowsMark`]).
             Kind::Watermark => version == VERSION_1 || version == VERSION_6,
@@ -2022,6 +2116,37 @@ impl Effect {
             Kind::FlagSet => Effect::FlagSet {
                 key: r.str("key")?,
                 value: r.blob("value")?,
+            },
+
+            Kind::ImportRows => {
+                let n = r.u32("rows")? as usize;
+                if n > body.len() {
+                    return Err(CodecError::Field("rows"));
+                }
+                let mut rows = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let ks = r.u8("keyspace")?;
+                    let key = r.blob("key")?;
+                    let value = if r.bool("has value")? {
+                        Some(r.blob("value")?)
+                    } else {
+                        None
+                    };
+                    rows.push(ImportedRow { ks, key, value });
+                }
+                Effect::ImportRows { rows }
+            }
+            Kind::CountersRaise => Effect::CountersRaise {
+                kv_version_next: r.u64("kv version next")?,
+            },
+            Kind::MoveUnindex => Effect::MoveUnindex {
+                tenant: r.str("tenant")?,
+                namespace: r.str("namespace")?,
+            },
+            Kind::MoveDrop => Effect::MoveDrop {
+                tenant: r.str("tenant")?,
+                namespace: r.str("namespace")?,
+                limit: r.u32("limit")?,
             },
 
             Kind::QuotaSet => Effect::QuotaSet {

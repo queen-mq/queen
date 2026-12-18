@@ -1,0 +1,1108 @@
+//! Moves of namespaces between sub-clusters (`PLAN_GROUPS_AND_MOVES.md`,
+//! parts 3 and 4): what the groups of a move keep, what they say to each
+//! other, and the walks a copy and a compare make.
+//!
+//! # One owner
+//!
+//! A sub-cluster keeps, per namespace it knows, one OWNER ROW: the catalog
+//! row `ns/<namespace>` of the tenant's `queen-catalog`, which the namespaces
+//! of phase 1 already wrote as a placement ([`crate::namespaces::PlacementRow`])
+//! and which a move extends with a state ([`OwnerRow`]):
+//!
+//! - no state, or `active`, and the row names this group: the namespace is
+//!   active here (no row at all: the tenant's default group owns it, as it
+//!   always did);
+//! - `arriving`: a move copies it in; nothing serves it, the copy writes it;
+//! - `frozen`: a move is about to give it away; reads work, writes wait;
+//! - `moved`: given away, to the group the row names; a write is refused and
+//!   told where to go. The rows stay until the keep time ends.
+//!
+//! The row changes only by a command of the owner's own log, so there is no
+//! moment with two owners: the source's `moved` record IS the decision, and
+//! the target becomes active only once it has read that record. No clock of
+//! one node is compared with another's.
+//!
+//! # The guard
+//!
+//! A group accepts no write to a namespace that is not active there. The
+//! list of such namespaces is one group flag ([`MOVING_FLAG`]), written in the
+//! same command as each owner row it lists, so every member knows it from the
+//! applied state, and a leader from the moment it plans the change
+//! ([`OwnerStates`]). While the list is empty the guard costs one atomic load.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::RwLock;
+
+use serde::{Deserialize, Serialize};
+
+use crate::obs::panic_policy::RwLockExt;
+use crate::rsm::effect::{ImportedRow, Pid};
+use crate::rsm::owner::{self, NsKey};
+use crate::rsm::store::keys::{self, CounterScope};
+use crate::rsm::store::{rows, Keyspace, Reads, Result as StoreResult, TypedReads};
+
+/// The prefix of the group flags that list the namespaces whose owner row is
+/// not plainly active here: one flag a namespace, `moving/<tenant>␟<namespace>`,
+/// whose value is its state (empty: listed no more). One flag each, so two
+/// moves planned in one cycle never write the same row.
+pub const MOVING_FLAG: &str = "moving/";
+
+/// The flag of namespace `k` ([`MOVING_FLAG`]).
+pub fn moving_flag(k: &NsKey) -> String {
+    format!("{MOVING_FLAG}{}\u{1f}{}", k.tenant, k.namespace)
+}
+
+/// The namespace a [`moving_flag`] names, or `None` for another flag.
+pub fn moving_flag_key(name: &str) -> Option<NsKey> {
+    let rest = name.strip_prefix(MOVING_FLAG)?;
+    let (tenant, namespace) = rest.split_once('\u{1f}')?;
+    Some(NsKey::new(tenant, namespace))
+}
+
+/// A [`moving_flag`]'s value for `state` (`None`: listed no more).
+pub fn moving_flag_value(state: Option<OwnerState>) -> Vec<u8> {
+    match state {
+        Some(s) => serde_json::to_vec(&s).expect("a state is JSON"),
+        None => Vec::new(),
+    }
+}
+
+/// The state a [`moving_flag`]'s value holds.
+pub fn moving_flag_state(v: &[u8]) -> Option<OwnerState> {
+    if v.is_empty() {
+        return None;
+    }
+    serde_json::from_slice(v).ok()
+}
+
+/// Every listed namespace of a store, with its state: read when a group
+/// opens.
+pub fn listed_in<R: Reads + ?Sized>(r: &R) -> StoreResult<Vec<(NsKey, OwnerState)>> {
+    let mut out = Vec::new();
+    r.scan_raw(
+        Keyspace::Flags,
+        &[],
+        MOVING_FLAG.as_bytes(),
+        usize::MAX,
+        &mut |k, v| {
+            if let Some((name, _)) = keys::read_name(k, 0) {
+                if let (Some(key), Some(state)) = (moving_flag_key(&name), moving_flag_state(v)) {
+                    out.push((key, state));
+                }
+            }
+            true
+        },
+    )?;
+    Ok(out)
+}
+
+/// The namespaces whose rows sleep in this group: a copy not yet taken
+/// (`arriving`) or the copy kept after a give-away (`moved`). A frozen one is
+/// still this group's: reads of it work.
+pub fn sleeping<R: Reads + ?Sized>(r: &R) -> StoreResult<HashSet<NsKey>> {
+    Ok(listed_in(r)?
+        .into_iter()
+        .filter(|(_, s)| matches!(s, OwnerState::Arriving | OwnerState::Moved))
+        .map(|(k, _)| k)
+        .collect())
+}
+
+/// Every queue of `tenant` this group serves, as `scan_queues` gives them,
+/// without the queues of a namespace whose rows sleep here: a list joined
+/// from every group shows a moved namespace once, from its owner. One probe
+/// of the flags when nothing moves.
+pub fn scan_awake_queues<R: Reads + ?Sized>(
+    r: &R,
+    tenant: &str,
+    limit: usize,
+    cb: &mut dyn FnMut(&str, crate::rsm::effect::QueueConfig) -> bool,
+) -> StoreResult<usize> {
+    let asleep = sleeping(r)?;
+    if asleep.iter().all(|k| k.tenant != tenant) {
+        return r.scan_queues(tenant, limit, cb);
+    }
+    r.scan_queues(tenant, limit, &mut |q, cfg| {
+        if asleep.contains(&NsKey::new(tenant, owner::namespace_of_config(&cfg))) {
+            return true;
+        }
+        cb(q, cfg)
+    })
+}
+
+/// Whether queue `queue` of `tenant` belongs to a namespace whose rows sleep
+/// here (`asleep`, from [`sleeping`]).
+pub fn queue_sleeps<R: Reads + ?Sized>(
+    r: &R,
+    asleep: &HashSet<NsKey>,
+    tenant: &str,
+    queue: &str,
+) -> StoreResult<bool> {
+    if asleep.iter().all(|k| k.tenant != tenant) {
+        return Ok(false);
+    }
+    Ok(r.queue(tenant, queue)?
+        .is_some_and(|cfg| asleep.contains(&NsKey::new(tenant, owner::namespace_of_config(&cfg)))))
+}
+
+/// How long a sub-cluster keeps the rows of a namespace it gave away, so an
+/// undo can bring them back (`QUEEN_MOVE_KEEP_S`, default an hour).
+pub fn keep_seconds() -> u64 {
+    std::env::var("QUEEN_MOVE_KEEP_S")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(3600)
+}
+
+/// The longest a namespace may stay frozen before its source calls the move
+/// off (`QUEEN_MOVE_FREEZE_MAX_MS`, default 10 s).
+pub fn freeze_max_ms() -> u64 {
+    std::env::var("QUEEN_MOVE_FREEZE_MAX_MS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(10_000)
+}
+
+/// The most bytes of rows or records one copy page carries
+/// (`QUEEN_MOVE_PAGE_BYTES`, default 2 MiB): one import command each.
+pub fn page_bytes() -> usize {
+    std::env::var("QUEEN_MOVE_PAGE_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(2 << 20)
+}
+
+// ---------------------------------------------------------------------------
+// The owner row
+// ---------------------------------------------------------------------------
+
+/// A namespace's state in one group, beyond a plain placement.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum OwnerState {
+    Active,
+    Arriving,
+    Frozen,
+    Moved,
+}
+
+fn one() -> u64 {
+    1
+}
+
+/// The owner row: a placement row with a state. Every field after `group` is
+/// optional, so a placement row of phase 1 reads as an active one.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OwnerRow {
+    /// The group that owns the namespace, as this group knows it.
+    pub group: usize,
+    /// Raised by every move; a router never replaces a version by an older one.
+    #[serde(default = "one")]
+    pub version: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<OwnerState>,
+    #[serde(default, rename = "move", skip_serializing_if = "Option::is_none")]
+    pub move_id: Option<String>,
+    /// While `arriving`: the group that owns it now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<usize>,
+    /// While `frozen`: the group it is about to go to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<usize>,
+    /// While `frozen`: the instant past which the source calls it off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_us: Option<i64>,
+    /// While `moved`: the KV version counter of the source when it gave the
+    /// namespace away; the target raises its own above it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_next: Option<u64>,
+    /// While `moved`: until when the rows are kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_until_us: Option<i64>,
+}
+
+/// What an owner row means for the group that holds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Here {
+    Active,
+    Arriving {
+        from: usize,
+    },
+    Frozen {
+        to: usize,
+    },
+    Moved {
+        to: usize,
+    },
+    /// A placement that names another group (a namespace placed there by
+    /// phase 1): not here, and not a move.
+    Elsewhere {
+        group: usize,
+    },
+}
+
+impl OwnerRow {
+    pub fn active(group: usize, version: u64) -> OwnerRow {
+        OwnerRow {
+            group,
+            version,
+            state: None,
+            move_id: None,
+            from: None,
+            to: None,
+            deadline_us: None,
+            kv_next: None,
+            keep_until_us: None,
+        }
+    }
+
+    pub fn from_json(v: &serde_json::Value) -> Option<OwnerRow> {
+        let row: OwnerRow = serde_json::from_value(v.clone()).ok()?;
+        (row.group < crate::namespaces::MAX_GROUPS).then_some(row)
+    }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::to_value(self).expect("an owner row is JSON")
+    }
+
+    /// The row as group `me` reads it.
+    pub fn here(&self, me: usize) -> Here {
+        match self.state {
+            Some(OwnerState::Arriving) => Here::Arriving {
+                from: self.from.unwrap_or(self.group),
+            },
+            Some(OwnerState::Frozen) => Here::Frozen {
+                to: self.to.unwrap_or(self.group),
+            },
+            Some(OwnerState::Moved) => Here::Moved { to: self.group },
+            Some(OwnerState::Active) | None if self.group == me => Here::Active,
+            Some(OwnerState::Active) | None => Here::Elsewhere { group: self.group },
+        }
+    }
+
+    /// Whether the row is one the guard lists ([`MOVING_FLAG`]).
+    pub fn guarded(&self) -> bool {
+        matches!(
+            self.state,
+            Some(OwnerState::Arriving | OwnerState::Frozen | OwnerState::Moved)
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The list the guard reads
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct Sets {
+    /// What the applied flags list, with each state: the same on every
+    /// member, so apply's backstop reads only this.
+    applied: HashMap<NsKey, OwnerState>,
+    /// What this node's planner changed since it began to lead: a change it
+    /// planned is in force for every command it plans after it, applied or
+    /// not.
+    planned: HashSet<NsKey>,
+    /// What this node's consumption engine stopped serving ahead of a freeze.
+    quiesced: HashSet<NsKey>,
+}
+
+/// One group's namespaces that are not plainly active: the guard's list.
+/// A superset is harmless (a command of a listed namespace reads its owner
+/// row before it runs); a missing one is not, so the planner adds what it
+/// plans at once and only a new leadership clears it.
+#[derive(Default)]
+pub struct OwnerStates {
+    any: AtomicBool,
+    sets: RwLock<Sets>,
+}
+
+impl std::fmt::Debug for OwnerStates {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OwnerStates")
+            .field("listed", &self.listed())
+            .finish()
+    }
+}
+
+impl OwnerStates {
+    pub fn new() -> OwnerStates {
+        OwnerStates::default()
+    }
+
+    /// Whether anything is listed: the guard's whole cost when nothing moves.
+    #[inline]
+    pub fn any(&self) -> bool {
+        self.any.load(Ordering::Acquire)
+    }
+
+    fn refresh_any(&self, s: &Sets) {
+        self.any.store(
+            !(s.applied.is_empty() && s.planned.is_empty() && s.quiesced.is_empty()),
+            Ordering::Release,
+        );
+    }
+
+    /// Whether namespace `k` may be not active here.
+    pub fn might(&self, k: &NsKey) -> bool {
+        if !self.any() {
+            return false;
+        }
+        let s = self.sets.read_unpoisoned();
+        s.applied.contains_key(k) || s.planned.contains(k) || s.quiesced.contains(k)
+    }
+
+    /// Whether some namespace of `tenant` may be not active here.
+    pub fn might_tenant(&self, tenant: &str) -> bool {
+        if !self.any() {
+            return false;
+        }
+        let s = self.sets.read_unpoisoned();
+        s.applied.keys().any(|k| k.tenant == tenant)
+            || s.planned
+                .iter()
+                .chain(s.quiesced.iter())
+                .any(|k| k.tenant == tenant)
+    }
+
+    /// Whether this node's engine stopped serving `k`.
+    pub fn quiesced(&self, k: &NsKey) -> bool {
+        self.any() && self.sets.read_unpoisoned().quiesced.contains(k)
+    }
+
+    /// The applied flags' list (the open of a group).
+    pub fn set_applied(&self, list: Vec<(NsKey, OwnerState)>) {
+        let mut s = self.sets.write_unpoisoned();
+        s.applied = list.into_iter().collect();
+        self.refresh_any(&s);
+    }
+
+    /// One applied flag (apply).
+    pub fn apply_flag(&self, k: NsKey, state: Option<OwnerState>) {
+        let mut s = self.sets.write_unpoisoned();
+        match state {
+            Some(st) => {
+                s.applied.insert(k, st);
+            }
+            None => {
+                s.applied.remove(&k);
+            }
+        }
+        self.refresh_any(&s);
+    }
+
+    /// The applied state of `k`, when its flag lists it: what apply's
+    /// backstop judges by (the same on every member).
+    pub fn applied_state(&self, k: &NsKey) -> Option<OwnerState> {
+        if !self.any() {
+            return None;
+        }
+        self.sets.read_unpoisoned().applied.get(k).copied()
+    }
+
+    /// Whether any flag is applied (apply's backstop runs only then).
+    pub fn any_applied(&self) -> bool {
+        self.any() && !self.sets.read_unpoisoned().applied.is_empty()
+    }
+
+    /// Every namespace of `tenant` the applied flags list.
+    pub fn applied_of_tenant(&self, tenant: &str) -> Vec<(NsKey, OwnerState)> {
+        if !self.any() {
+            return Vec::new();
+        }
+        self.sets
+            .read_unpoisoned()
+            .applied
+            .iter()
+            .filter(|(k, _)| k.tenant == tenant)
+            .map(|(k, s)| (k.clone(), *s))
+            .collect()
+    }
+
+    /// A change the planner just planned.
+    pub fn add_planned(&self, k: NsKey) {
+        let mut s = self.sets.write_unpoisoned();
+        s.planned.insert(k);
+        self.refresh_any(&s);
+    }
+
+    /// A new leadership: what an older one planned is either applied (and in
+    /// the applied list) or gone.
+    pub fn clear_planned(&self) {
+        let mut s = self.sets.write_unpoisoned();
+        s.planned.clear();
+        s.quiesced.clear();
+        self.refresh_any(&s);
+    }
+
+    pub fn quiesce(&self, k: NsKey) {
+        let mut s = self.sets.write_unpoisoned();
+        s.quiesced.insert(k);
+        self.refresh_any(&s);
+    }
+
+    pub fn unquiesce(&self, k: &NsKey) {
+        let mut s = self.sets.write_unpoisoned();
+        s.quiesced.remove(k);
+        self.refresh_any(&s);
+    }
+
+    /// Every listed namespace (tests and the status view).
+    pub fn listed(&self) -> Vec<NsKey> {
+        let s = self.sets.read_unpoisoned();
+        let mut v: Vec<NsKey> = s
+            .applied
+            .keys()
+            .chain(s.planned.iter())
+            .chain(s.quiesced.iter())
+            .cloned()
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        v.sort();
+        v
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What the groups of a move say to each other
+// ---------------------------------------------------------------------------
+
+/// One move, as every command of it names it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct MoveSpec {
+    pub id: String,
+    pub tenant: String,
+    pub namespace: String,
+    pub from: usize,
+    pub to: usize,
+    /// The placement version the target takes the namespace at.
+    pub version: u64,
+}
+
+impl MoveSpec {
+    pub fn key(&self) -> NsKey {
+        NsKey::new(&self.tenant, &self.namespace)
+    }
+}
+
+/// One message record a move copies: an `Append` as the source logged it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ImportAppend {
+    pub pid: Pid,
+    pub bucket: u16,
+    pub base_offset: u64,
+    pub count: u32,
+    pub created_at_us: i64,
+    #[serde(with = "serde_bytes")]
+    pub hashes: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    pub blob: Vec<u8>,
+}
+
+/// A row as it travels: [`ImportedRow`] with its bytes as bytes.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct WireRow {
+    pub ks: u8,
+    #[serde(with = "serde_bytes")]
+    pub key: Vec<u8>,
+    pub value: Option<serde_bytes::ByteBuf>,
+}
+
+impl From<WireRow> for ImportedRow {
+    fn from(w: WireRow) -> ImportedRow {
+        ImportedRow {
+            ks: w.ks,
+            key: w.key,
+            value: w.value.map(serde_bytes::ByteBuf::into_vec),
+        }
+    }
+}
+
+impl From<ImportedRow> for WireRow {
+    fn from(r: ImportedRow) -> WireRow {
+        WireRow {
+            ks: r.ks,
+            key: r.key,
+            value: r.value.map(serde_bytes::ByteBuf::from),
+        }
+    }
+}
+
+/// Where a walk over a namespace's rows stopped ([`walk_rows`]).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct RowCursor {
+    /// 0: queue by queue; 1: the rest (stream queries, KV, discovery groups);
+    /// 2: done.
+    pub phase: u8,
+    /// Phase 0: the queue being walked.
+    pub queue: String,
+    /// The job within the queue (phase 0) or within the rest (phase 1).
+    pub job: u32,
+    /// The last key emitted by that job; empty: the job has not started.
+    #[serde(with = "serde_bytes")]
+    pub key: Vec<u8>,
+}
+
+/// One partition of a namespace, as the source holds it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct PartInfo {
+    pub pid: Pid,
+    pub queue: String,
+    pub partition: String,
+    pub log_start: u64,
+    pub last_offset: i64,
+}
+
+/// What a source says of a namespace before a move.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Survey {
+    pub queues: Vec<String>,
+    pub partitions: Vec<PartInfo>,
+    /// Rows and their bytes (keys and values).
+    pub rows: u64,
+    pub row_bytes: u64,
+    /// The queues outside the namespace a route of it names: a move that
+    /// would part them is refused.
+    pub outside_routes: Vec<String>,
+    /// The planner's clock of the group that answered (µs).
+    pub now_us: i64,
+    pub cluster_version: u32,
+    /// Whether partitions of the namespace are being deleted.
+    pub deleting: bool,
+    /// The owner row, when there is one.
+    pub owner: Option<OwnerRow>,
+    pub applied_index: u64,
+}
+
+/// Per keyspace, a count and a digest of every row of a namespace.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Digest {
+    pub per_keyspace: Vec<(u8, u64, u64)>,
+}
+
+/// A move's call to one group.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub enum MoveReq {
+    /// Source: the namespace's queues, partitions, size and routes.
+    Survey {
+        tenant: String,
+        namespace: String,
+        at_least: u64,
+    },
+    /// Source: rows from `cursor`, at most `max_bytes` of them.
+    Rows {
+        tenant: String,
+        namespace: String,
+        cursor: RowCursor,
+        max_bytes: usize,
+        at_least: u64,
+    },
+    /// Source: message records of one partition from `from`, up to
+    /// `upto` (inclusive), at most `max_bytes` of them.
+    Records {
+        tenant: String,
+        queue: String,
+        pid: Pid,
+        from: u64,
+        upto: u64,
+        max_bytes: usize,
+        at_least: u64,
+    },
+    /// Either side: the digest of the namespace's rows.
+    Digest {
+        tenant: String,
+        namespace: String,
+        at_least: u64,
+    },
+    /// A command of the move (`planner/moving.rs`).
+    Write(MoveOp),
+    /// Either side: the namespace's owner row as committed.
+    Owner { tenant: String, namespace: String },
+    /// Either side: every namespace that is not active here, with its row.
+    Listed,
+}
+
+/// A namespace that is not active in a group, and its owner row there.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct ListedOwner {
+    pub tenant: String,
+    pub namespace: String,
+    pub row: OwnerRow,
+}
+
+/// A move's answer.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub enum MoveOut {
+    Survey(Survey),
+    Rows {
+        rows: Vec<WireRow>,
+        next: Option<RowCursor>,
+        applied_index: u64,
+    },
+    Records {
+        appends: Vec<ImportAppend>,
+        /// The first offset not sent; `None` when the partition is done up
+        /// to `upto`.
+        next: Option<u64>,
+        /// The partition's first offset the source still holds.
+        log_start: u64,
+        /// The partition's row and its queue's, as stored: the target's
+        /// first rows of it, before its records.
+        partition_row: serde_bytes::ByteBuf,
+        queue_row: Option<serde_bytes::ByteBuf>,
+    },
+    Digest(Digest),
+    /// A command committed and applied on the node that answered, at `index`.
+    Written {
+        index: u64,
+    },
+    Owner(Option<OwnerRow>),
+    /// `now_us`: the answering node's clock, which the deadlines of the rows
+    /// were set by when it leads.
+    Listed {
+        now_us: i64,
+        rows: Vec<ListedOwner>,
+    },
+}
+
+/// The commands of a move, planned by `planner/moving.rs` in the group they
+/// name.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub enum MoveOp {
+    /// Target: the namespace is arriving.
+    Arrive { spec: MoveSpec },
+    /// Target: rows, then records, of the arriving namespace.
+    Import {
+        spec: MoveSpec,
+        rows: Vec<WireRow>,
+        appends: Vec<ImportAppend>,
+    },
+    /// Target, before the last pass of rows: every row of the arriving
+    /// namespace but its partitions and their records goes (what importing
+    /// the records left behind is the source's to say).
+    Clear { spec: MoveSpec, limit: u32 },
+    /// Target: the namespace is active here, at the source's KV counter.
+    Take { spec: MoveSpec, kv_next: u64 },
+    /// Target, a move called off: what was copied goes, then the row.
+    DropArrived { spec: MoveSpec, limit: u32 },
+    /// Source: the namespace is frozen for at most `max_ms`, by the source's
+    /// own clock (no clock of one node is compared with another's).
+    Freeze { spec: MoveSpec, max_ms: u64 },
+    /// Source: the namespace is the target's. The decision.
+    GiveAway { spec: MoveSpec },
+    /// Source: the move is off; the namespace is active here again.
+    Thaw { spec: MoveSpec },
+    /// Source: [`MoveOp::Thaw`] once the freeze's deadline has passed by the
+    /// planner's clock, and nothing before it. The source's own way out when
+    /// no driver is left.
+    Expire { spec: MoveSpec },
+    /// The tenant's default group: its catalog row names the new owner.
+    Record {
+        namespace: String,
+        group: usize,
+        version: u64,
+    },
+    /// Source, after the keep time: the kept rows go.
+    Cleanup { spec: MoveSpec, limit: u32 },
+}
+
+impl MoveOp {
+    pub fn spec(&self) -> Option<&MoveSpec> {
+        match self {
+            MoveOp::Arrive { spec }
+            | MoveOp::Import { spec, .. }
+            | MoveOp::Clear { spec, .. }
+            | MoveOp::Take { spec, .. }
+            | MoveOp::DropArrived { spec, .. }
+            | MoveOp::Freeze { spec, .. }
+            | MoveOp::GiveAway { spec }
+            | MoveOp::Thaw { spec }
+            | MoveOp::Expire { spec }
+            | MoveOp::Cleanup { spec, .. } => Some(spec),
+            MoveOp::Record { .. } => None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Walks over a namespace's rows
+// ---------------------------------------------------------------------------
+
+/// One step of a walk: a single row, or a prefix scan.
+enum Job {
+    One(Keyspace, Vec<u8>),
+    Scan(Keyspace, Vec<u8>),
+    /// The tenant's discovery groups, those of the namespace only.
+    Discovery(Vec<u8>),
+}
+
+/// The jobs of queue `q`: its rows, then each partition's.
+fn queue_jobs<R: Reads + ?Sized>(
+    r: &R,
+    k: &NsKey,
+    q: &str,
+    query_ids: &[[u8; 16]],
+) -> StoreResult<Vec<Job>> {
+    let mut jobs = vec![
+        Job::One(Keyspace::Queues, keys::queues(&k.tenant, q)),
+        Job::Scan(Keyspace::Groups, keys::groups_prefix(&k.tenant, q)),
+        Job::Scan(Keyspace::Pending, keys::queues(&k.tenant, q)),
+        Job::Scan(Keyspace::Dlq, keys::dlq_prefix(&k.tenant, q)),
+        Job::Scan(Keyspace::Timers, keys::timers_prefix(&k.tenant, q)),
+    ];
+    let mut qc = vec![CounterScope::Queue as u8];
+    keys::push_name(&mut qc, &k.tenant);
+    keys::push_name(&mut qc, q);
+    jobs.push(Job::Scan(Keyspace::Counters, qc));
+    let mut gc = vec![CounterScope::Group as u8];
+    keys::push_name(&mut gc, &k.tenant);
+    keys::push_name(&mut gc, q);
+    jobs.push(Job::Scan(Keyspace::Counters, gc));
+    let mut pids = Vec::new();
+    r.scan_queue_partitions(&k.tenant, q, None, usize::MAX, &mut |p| {
+        pids.push(p);
+        true
+    })?;
+    for pid in pids {
+        jobs.push(Job::One(Keyspace::Partitions, keys::pid_key(pid).to_vec()));
+        jobs.push(Job::Scan(Keyspace::Cursors, keys::cursors_prefix(pid)));
+        jobs.push(Job::Scan(Keyspace::Dedup, keys::dedup_prefix(pid)));
+        jobs.push(Job::Scan(Keyspace::Txns, keys::txns_prefix(pid)));
+        jobs.push(Job::Scan(
+            Keyspace::Counters,
+            keys::counter_partition_prefix(pid),
+        ));
+        for id in query_ids {
+            jobs.push(Job::Scan(
+                Keyspace::StreamsState,
+                keys::streams_state_prefix(id, pid),
+            ));
+        }
+    }
+    Ok(jobs)
+}
+
+/// The jobs after the queues: stream queries, KV namespaces, discovery
+/// groups.
+fn rest_jobs(k: &NsKey, query_ids: &[[u8; 16]], extra_kv: &[String]) -> Vec<Job> {
+    let mut jobs = Vec::new();
+    for id in query_ids {
+        jobs.push(Job::One(
+            Keyspace::StreamsQueries,
+            keys::streams_query(&k.tenant, id),
+        ));
+    }
+    let mut kv = owner::kv_namespaces_of(&k.namespace);
+    kv.extend(extra_kv.iter().cloned());
+    for ns in kv {
+        jobs.push(Job::Scan(Keyspace::Kv, keys::kv_ns_prefix(&k.tenant, &ns)));
+    }
+    jobs.push(Job::Discovery(keys::groups_prefix(&k.tenant, "")));
+    jobs
+}
+
+/// The stream queries whose source is one of `queues`.
+fn query_ids_of<R: Reads + ?Sized>(
+    r: &R,
+    k: &NsKey,
+    queues: &[String],
+) -> StoreResult<Vec<[u8; 16]>> {
+    let mut ids = Vec::new();
+    r.scan_streams_queries(&k.tenant, usize::MAX, &mut |id, row| {
+        if queues.iter().any(|q| *q == row.source_queue) {
+            ids.push(id);
+        }
+        true
+    })?;
+    Ok(ids)
+}
+
+/// Run `job` from after `after` (empty: from its start), `f` for each row
+/// until it returns false; the last key `f` took, when it stopped early.
+fn run_job<R: Reads + ?Sized>(
+    r: &R,
+    k: &NsKey,
+    job: &Job,
+    after: &[u8],
+    f: &mut dyn FnMut(Keyspace, &[u8], &[u8]) -> bool,
+) -> StoreResult<Option<Vec<u8>>> {
+    match job {
+        Job::One(ks, key) => {
+            if !after.is_empty() {
+                return Ok(None);
+            }
+            if let Some(v) = r.get_raw(*ks, key)?.map(<[u8]>::to_vec) {
+                if !f(*ks, key, &v) {
+                    return Ok(Some(key.clone()));
+                }
+            }
+            Ok(None)
+        }
+        Job::Scan(ks, prefix) => {
+            let mut stopped: Option<Vec<u8>> = None;
+            r.scan_raw(*ks, after, prefix, usize::MAX, &mut |key, v| {
+                if !after.is_empty() && key <= after {
+                    return true;
+                }
+                if f(*ks, key, v) {
+                    true
+                } else {
+                    stopped = Some(key.to_vec());
+                    false
+                }
+            })?;
+            Ok(stopped)
+        }
+        Job::Discovery(prefix) => {
+            let mut stopped: Option<Vec<u8>> = None;
+            r.scan_raw(
+                Keyspace::Groups,
+                after,
+                prefix,
+                usize::MAX,
+                &mut |key, v| {
+                    if !after.is_empty() && key <= after {
+                        return true;
+                    }
+                    let ours = rows::group_decode(v).is_ok_and(|g| g.meta.namespace == k.namespace);
+                    if !ours || f(Keyspace::Groups, key, v) {
+                        true
+                    } else {
+                        stopped = Some(key.to_vec());
+                        false
+                    }
+                },
+            )?;
+            Ok(stopped)
+        }
+    }
+}
+
+/// Walk namespace `k`'s rows from `cursor`, `f` for each, until `f` returns
+/// false: the cursor to resume AFTER the last row `f` took, or `None` once the
+/// walk is done. The walk is the one [`owner::for_each_row`] makes, in pages:
+/// queue by queue (sorted by name), each queue's rows and then its
+/// partitions'; then the stream queries, KV and discovery groups. A queue or
+/// a row that appears or goes between two pages is found or skipped by its
+/// place in that order, so a copy that follows the changes of the rows it
+/// already sent (part 4b) misses nothing.
+pub fn walk_rows<R: Reads + ?Sized>(
+    r: &R,
+    k: &NsKey,
+    extra_kv: &[String],
+    cursor: &RowCursor,
+    f: &mut dyn FnMut(Keyspace, &[u8], &[u8]) -> bool,
+) -> StoreResult<Option<RowCursor>> {
+    let queues = owner::queues_of(r, k)?;
+    let query_ids = query_ids_of(r, k, &queues)?;
+    if cursor.phase == 0 {
+        for q in queues
+            .iter()
+            .filter(|q| q.as_str() >= cursor.queue.as_str())
+        {
+            let resume = *q == cursor.queue;
+            let jobs = queue_jobs(r, k, q, &query_ids)?;
+            let first = if resume { cursor.job as usize } else { 0 };
+            for (i, job) in jobs.iter().enumerate().skip(first) {
+                let after: &[u8] = if resume && i == first {
+                    &cursor.key
+                } else {
+                    &[]
+                };
+                if let Some(last) = run_job(r, k, job, after, f)? {
+                    return Ok(Some(RowCursor {
+                        phase: 0,
+                        queue: q.clone(),
+                        job: i as u32,
+                        key: last,
+                    }));
+                }
+            }
+        }
+    }
+    if cursor.phase <= 1 {
+        let jobs = rest_jobs(k, &query_ids, extra_kv);
+        let first = if cursor.phase == 1 {
+            cursor.job as usize
+        } else {
+            0
+        };
+        for (i, job) in jobs.iter().enumerate().skip(first) {
+            let after: &[u8] = if cursor.phase == 1 && i == first {
+                &cursor.key
+            } else {
+                &[]
+            };
+            if let Some(last) = run_job(r, k, job, after, f)? {
+                return Ok(Some(RowCursor {
+                    phase: 1,
+                    queue: String::new(),
+                    job: i as u32,
+                    key: last,
+                }));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Up to about `max_bytes` of namespace `k`'s rows from `cursor`, and where
+/// the next page starts (`None`: the walk is done).
+pub fn page_rows<R: Reads + ?Sized>(
+    r: &R,
+    k: &NsKey,
+    extra_kv: &[String],
+    cursor: &RowCursor,
+    max_bytes: usize,
+) -> StoreResult<(Vec<WireRow>, Option<RowCursor>)> {
+    let mut out: Vec<WireRow> = Vec::new();
+    let mut bytes = 0usize;
+    let next = walk_rows(r, k, extra_kv, cursor, &mut |ks, key, v| {
+        out.push(WireRow {
+            ks: ks.slot() as u8,
+            key: key.to_vec(),
+            value: Some(serde_bytes::ByteBuf::from(v.to_vec())),
+        });
+        bytes += key.len() + v.len() + 8;
+        bytes < max_bytes
+    })?;
+    Ok((out, next))
+}
+
+/// The digest of namespace `k`'s rows: per keyspace, the count and a hash of
+/// every key and value in walk order. Two groups that hold the same rows of
+/// it answer the same digest.
+pub fn digest<R: Reads + ?Sized>(r: &R, k: &NsKey, extra_kv: &[String]) -> StoreResult<Digest> {
+    use std::collections::BTreeMap;
+    use xxhash_rust::xxh3::xxh3_64;
+    let mut per: BTreeMap<u8, (u64, u64)> = BTreeMap::new();
+    owner::for_each_row(r, k, extra_kv, &mut |ks, key, v| {
+        let e = per.entry(ks.slot() as u8).or_insert((0, 0));
+        e.0 += 1;
+        let mut buf = Vec::with_capacity(16 + key.len() + v.len());
+        buf.extend_from_slice(&e.1.to_le_bytes());
+        buf.extend_from_slice(&(key.len() as u32).to_le_bytes());
+        buf.extend_from_slice(key);
+        buf.extend_from_slice(&canonical(ks, v));
+        e.1 = xxh3_64(&buf);
+        true
+    })?;
+    Ok(Digest {
+        per_keyspace: per.into_iter().map(|(ks, (n, h))| (ks, n, h)).collect(),
+    })
+}
+
+/// A row in the one form both sides hold it: a dedup row without its hash
+/// list (a checkpoint stores it so, and a restart reads the list back from
+/// the queue logs, `rsm/txns_refill.rs`).
+fn canonical(ks: Keyspace, v: &[u8]) -> Vec<u8> {
+    if ks == Keyspace::Txns {
+        if let Some(bare) = crate::rsm::dedup::txns_without_hashes(v) {
+            return bare;
+        }
+    }
+    v.to_vec()
+}
+
+/// What a source says of namespace `k` before a move ([`Survey`]), its
+/// owner row and clock filled in by the caller.
+pub fn survey<R: Reads + ?Sized>(r: &R, k: &NsKey, extra_kv: &[String]) -> StoreResult<Survey> {
+    let queues = owner::queues_of(r, k)?;
+    let mut partitions = Vec::new();
+    let mut deleting = false;
+    for q in &queues {
+        let mut pids = Vec::new();
+        r.scan_queue_partitions(&k.tenant, q, None, usize::MAX, &mut |p| {
+            pids.push(p);
+            true
+        })?;
+        for pid in pids {
+            if r.is_garbage(pid)? {
+                deleting = true;
+                continue;
+            }
+            if let Some(p) = r.partition(pid)? {
+                partitions.push(PartInfo {
+                    pid,
+                    queue: q.clone(),
+                    partition: p.partition.clone(),
+                    log_start: p.log_start,
+                    last_offset: p.last_offset,
+                });
+            }
+        }
+    }
+    let mut outside: Vec<String> = Vec::new();
+    for q in &queues {
+        if let Some(cfg) = r.queue(&k.tenant, q)? {
+            if let Some(route) = cfg.route() {
+                let named = route
+                    .sources
+                    .iter()
+                    .map(|s| s.queue.clone())
+                    .chain(route.readers.iter().cloned())
+                    .chain(route.holders.iter().cloned());
+                for n in named {
+                    if !queues.contains(&n) && !outside.contains(&n) {
+                        outside.push(n);
+                    }
+                }
+            }
+        }
+    }
+    let ids = query_ids_of(r, k, &queues)?;
+    for id in &ids {
+        if let Some(row) = r.streams_query(&k.tenant, id)? {
+            if let Some(sink) = row.sink_queue {
+                if !queues.contains(&sink) && !outside.contains(&sink) {
+                    outside.push(sink);
+                }
+            }
+        }
+    }
+    let (mut rows_n, mut bytes) = (0u64, 0u64);
+    owner::for_each_row(r, k, extra_kv, &mut |_ks, key, v| {
+        rows_n += 1;
+        bytes += (key.len() + v.len()) as u64;
+        true
+    })?;
+    Ok(Survey {
+        queues,
+        partitions,
+        rows: rows_n,
+        row_bytes: bytes,
+        outside_routes: outside,
+        now_us: 0,
+        cluster_version: r.cluster_version()?,
+        deleting,
+        owner: None,
+        applied_index: r.applied_index()?,
+    })
+}
+
+/// The backstop's hits since this process began: a metric that must stay at
+/// zero (`queen_move_guard_backstop_total`).
+static BACKSTOP_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn note_backstop_hit() {
+    BACKSTOP_HITS.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn backstop_hits() -> u64 {
+    BACKSTOP_HITS.load(Ordering::Relaxed)
+}
+
+/// The partition a pid-keyed effect writes, when it is one.
+pub fn pid_of_effect(e: &crate::rsm::effect::Effect) -> Option<Pid> {
+    use crate::rsm::effect::Effect;
+    match e {
+        Effect::Append { pid, .. }
+        | Effect::CursorSet { pid, .. }
+        | Effect::CursorDelete { pid, .. }
+        | Effect::Watermark { pid, .. }
+        | Effect::DlqInsert { pid, .. }
+        | Effect::PartitionDelete { pid } => Some(*pid),
+        _ => None,
+    }
+}

@@ -1318,6 +1318,9 @@ pub struct Applier<'s, S: Store> {
     durable_index: u64,
     next_pid: u64,
     kv_version_next: u64,
+    /// A move's take in the entry being applied ([`Effect::CountersRaise`]):
+    /// the KV counter rises to at least this once the entry is done.
+    kv_raise: u64,
     last_now_us: i64,
     max_created_at_us: i64,
     /// A3b (`ALICE_PGLESS_NEWARCH.md` §5): the highest entry index that carried an
@@ -1624,6 +1627,7 @@ impl<'s, S: Store> Applier<'s, S> {
             durable_index,
             next_pid,
             kv_version_next,
+            kv_raise: 0,
             last_now_us,
             max_created_at_us,
             last_append_index: qlog_durable_index,
@@ -2076,6 +2080,19 @@ impl<'s, S: Store> Applier<'s, S> {
                 Assigns::Nothing => {}
             }
             let o = ord as u32;
+            if self
+                .engine
+                .as_ref()
+                .is_some_and(|en| en.owners().any_applied())
+            {
+                // Judged against the flags applied so far: they change only by
+                // a flag effect, which never joins a run, so the runs pending
+                // here cannot change the verdict.
+                if let Err(err) = self.backstop(e) {
+                    self.failed_effect = Some(o);
+                    return Err(err);
+                }
+            }
             if let Some((at, why)) = &refuse_at {
                 if *at == ord {
                     // Everything before it lands first, as on one thread: the
@@ -2182,6 +2199,13 @@ impl<'s, S: Store> Applier<'s, S> {
         self.last_now_us = c.entry.now_us;
         self.next_pid += pids_assigned;
         self.kv_version_next += kv_versions_assigned;
+        // A move's take: the counter rises for the entries after this one,
+        // as the planner raised its own (`planner/moving.rs`).
+        let raise = std::mem::take(&mut self.kv_raise);
+        let raised = raise > self.kv_version_next;
+        if raised {
+            self.kv_version_next = raise;
+        }
         self.writes
             .set_meta_i64(meta::LAST_NOW_US, c.entry.now_us)?;
         // Only when an `Append` moved it: this is a random put, and an entry
@@ -2193,7 +2217,7 @@ impl<'s, S: Store> Applier<'s, S> {
         if pids_assigned > 0 {
             self.writes.set_meta_u64(meta::NEXT_PID, self.next_pid)?;
         }
-        if kv_versions_assigned > 0 {
+        if kv_versions_assigned > 0 || raised {
             self.writes
                 .set_meta_u64(meta::KV_VERSION_NEXT, self.kv_version_next)?;
         }
@@ -3154,8 +3178,40 @@ impl<'s, S: Store> Applier<'s, S> {
 
             Effect::FlagSet { key, value } => {
                 self.writes.put_flag(key, value)?;
+                // The guard's list (`rsm/moving.rs`): one flag a namespace.
+                if let Some(k) = crate::rsm::moving::moving_flag_key(key) {
+                    if let Some(en) = &self.engine {
+                        let state = crate::rsm::moving::moving_flag_state(value);
+                        en.owners().apply_flag(k.clone(), state);
+                        // A leader's engine serves nothing of it from now on.
+                        if state.is_some_and(|s| s != crate::rsm::moving::OwnerState::Active) {
+                            en.forget_namespace(&k);
+                        }
+                    }
+                }
                 Ok(())
             }
+            Effect::ImportRows { rows } => {
+                for row in rows {
+                    self.import_row(row)?;
+                }
+                Ok(())
+            }
+            Effect::CountersRaise { kv_version_next } => {
+                self.kv_raise = self.kv_raise.max(*kv_version_next);
+                Ok(())
+            }
+            Effect::MoveUnindex { tenant, namespace } => {
+                self.move_unindex(&crate::rsm::owner::NsKey::new(tenant, namespace))
+            }
+            Effect::MoveDrop {
+                tenant,
+                namespace,
+                limit,
+            } => self.move_drop(
+                &crate::rsm::owner::NsKey::new(tenant, namespace),
+                *limit as usize,
+            ),
             Effect::QuotaSet {
                 kind,
                 tenant,
@@ -3916,6 +3972,346 @@ impl<'s, S: Store> Applier<'s, S> {
 
     /// Drop every overlay's pending deltas under `prefix`: the rows are about
     /// to be swept, and a later flush must not recreate them.
+    /// One row of a move's import ([`Effect::ImportRows`]): written as the
+    /// sub-cluster that gave it holds it, with every index built from it, or
+    /// removed with them. Only a namespace's own rows come this way
+    /// (`crate::rsm::owner::KeyspaceRole::Row`); the planner refused the rest.
+    fn import_row(&mut self, row: &crate::rsm::effect::ImportedRow) -> Result<()> {
+        use crate::rsm::store::{keys, rows};
+        let Some(ks) = Keyspace::ALL.get(row.ks as usize).copied() else {
+            return Err(ApplyError::Inconsistent {
+                what: "ImportRows",
+                detail: format!("keyspace slot {}", row.ks),
+            });
+        };
+        let bad = |what: &str| ApplyError::Inconsistent {
+            what: "ImportRows",
+            detail: format!("{ks:?}: {what}"),
+        };
+        let key = row.key.as_slice();
+        let codec = |e: crate::rsm::effect::CodecError| ApplyError::Inconsistent {
+            what: "ImportRows",
+            detail: format!("{ks:?}: {e}"),
+        };
+        let two = |k: &[u8]| -> Option<(String, String)> {
+            let (a, at) = keys::read_name(k, 0)?;
+            let (b, _) = keys::read_name(k, at)?;
+            Some((a, b))
+        };
+        match ks {
+            Keyspace::Queues => {
+                let (t, q) = two(key).ok_or_else(|| bad("key"))?;
+                match &row.value {
+                    Some(v) => {
+                        let cfg = rows::queue_decode(v).map_err(codec)?;
+                        self.writes.put_queue(&t, &q, &cfg)?;
+                    }
+                    None => {
+                        self.writes.del_queue(&t, &q)?;
+                    }
+                }
+                self.invalidate_queue(&t, &q);
+            }
+            Keyspace::Groups => {
+                let (t, q) = two(key).ok_or_else(|| bad("key"))?;
+                match &row.value {
+                    Some(v) => self.writes.put_raw(ks, key, v)?,
+                    None => {
+                        self.writes.del_raw(ks, key)?;
+                    }
+                }
+                self.invalidate_queue(&t, &q);
+            }
+            Keyspace::Partitions => {
+                let pid = keys::pid_of(key).ok_or_else(|| bad("key"))?;
+                let old = self.writes.partition(pid)?;
+                match &row.value {
+                    Some(v) => {
+                        let new = rows::partition_decode(v).map_err(codec)?;
+                        match &old {
+                            Some(o)
+                                if o.tenant == new.tenant
+                                    && o.queue == new.queue
+                                    && o.partition == new.partition =>
+                            {
+                                self.writes.put_partition(pid, &new)?
+                            }
+                            Some(o) => {
+                                self.writes.del_partition(pid, o)?;
+                                self.writes.create_partition(pid, &new)?;
+                            }
+                            None => self.writes.create_partition(pid, &new)?,
+                        }
+                    }
+                    None => {
+                        if let Some(o) = old {
+                            self.writes.del_partition(pid, &o)?;
+                        }
+                    }
+                }
+            }
+            Keyspace::Cursors => {
+                let pid = keys::read_u64(key, 0).ok_or_else(|| bad("key"))?;
+                let group = keys::cursors_group_of(key).ok_or_else(|| bad("key"))?;
+                if let Some(worker) = self.writes.cursor(pid, &group)?.and_then(|c| c.worker) {
+                    self.writes.del_lease(&worker, pid, &group)?;
+                }
+                match &row.value {
+                    Some(v) => {
+                        let c = rows::cursor_decode(v).map_err(codec)?;
+                        if let (Some(worker), Some(exp)) = (&c.worker, c.lease_expires_at_us) {
+                            self.writes.put_lease(worker, pid, &group, exp)?;
+                        }
+                        self.writes.put_raw(ks, key, v)?;
+                    }
+                    None => {
+                        self.writes.del_raw(ks, key)?;
+                    }
+                }
+            }
+            Keyspace::Dlq => {
+                let (t, q, id) = keys::dlq_parts(key).ok_or_else(|| bad("key"))?;
+                if let Some(old) = self.writes.dlq(&t, &q, &id)? {
+                    self.writes.del_dlq(&t, &q, &id, &old)?;
+                }
+                if let Some(v) = &row.value {
+                    let d = rows::dlq_decode(v).map_err(codec)?;
+                    self.writes.put_dlq(&t, &q, &id, &d)?;
+                }
+            }
+            Keyspace::Kv => {
+                let (t, ns, k) = keys::kv_parts(key).ok_or_else(|| bad("key"))?;
+                match &row.value {
+                    Some(v) => {
+                        let r = rows::kv_decode(v).map_err(codec)?;
+                        self.writes.put_kv(&t, &ns, &k, &r)?;
+                    }
+                    None => {
+                        self.writes.del_kv(&t, &ns, &k)?;
+                    }
+                }
+            }
+            Keyspace::Timers => {
+                let (t, q, k) = keys::timers_parts(key).ok_or_else(|| bad("key"))?;
+                match &row.value {
+                    Some(v) => {
+                        let r = rows::timer_decode(v).map_err(codec)?;
+                        self.writes.put_timer(&t, &q, &k, &r)?;
+                    }
+                    None => {
+                        if let Some(old) = self.writes.timer(&t, &q, &k)? {
+                            self.writes.del_timer(&t, &q, &k, &old)?;
+                        }
+                    }
+                }
+            }
+            Keyspace::Counters => {
+                // A delta still in RAM for this counter would land on top of
+                // the imported value at the next flush.
+                self.forget_counters(key);
+                match &row.value {
+                    Some(v) => self.writes.put_raw(ks, key, v)?,
+                    None => {
+                        self.writes.del_raw(ks, key)?;
+                    }
+                }
+            }
+            Keyspace::Pending
+            | Keyspace::Dedup
+            | Keyspace::Txns
+            | Keyspace::StreamsQueries
+            | Keyspace::StreamsState => match &row.value {
+                Some(v) => self.writes.put_raw(ks, key, v)?,
+                None => {
+                    self.writes.del_raw(ks, key)?;
+                }
+            },
+            _ => return Err(bad("not a row a move copies")),
+        }
+        Ok(())
+    }
+
+    /// [`Effect::MoveUnindex`]: a namespace this group gave away leaves the
+    /// indexes the leader's steps walk (timers due, KV expiry, partitions
+    /// with work, leases by worker). Its rows stay for the keep time.
+    fn move_unindex(&mut self, k: &crate::rsm::owner::NsKey) -> Result<()> {
+        use crate::rsm::store::keys;
+        let mut timers: Vec<(String, String, String, crate::rsm::effect::TimerRow)> = Vec::new();
+        let mut kvs: Vec<(Vec<u8>, i64, u64)> = Vec::new();
+        let mut pending: Vec<Vec<u8>> = Vec::new();
+        let mut leases: Vec<(String, u64, String)> = Vec::new();
+        crate::rsm::owner::for_each_row(&self.writes, k, &[], &mut |ks, key, v| {
+            match ks {
+                Keyspace::Timers => {
+                    if let (Some((t, q, tk)), Ok(row)) = (
+                        keys::timers_parts(key),
+                        crate::rsm::store::rows::timer_decode(v),
+                    ) {
+                        timers.push((t, q, tk, row));
+                    }
+                }
+                Keyspace::Kv => {
+                    if let Ok(row) = crate::rsm::store::rows::kv_decode(v) {
+                        if let Some(at) = row.expires_at_us {
+                            kvs.push((key.to_vec(), at, row.version));
+                        }
+                    }
+                }
+                Keyspace::Pending => pending.push(key.to_vec()),
+                Keyspace::Cursors => {
+                    if let (Some(pid), Some(g), Ok(c)) = (
+                        keys::read_u64(key, 0),
+                        keys::cursors_group_of(key),
+                        crate::rsm::store::rows::cursor_decode(v),
+                    ) {
+                        if let Some(w) = c.worker {
+                            leases.push((w, pid, g));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            true
+        })?;
+        for (t, q, tk, row) in timers {
+            let due = keys::timers_due(crate::rsm::store::rows::timer_due_us(&row), &t, &q, &tk);
+            self.writes.del_raw(Keyspace::TimersDue, &due)?;
+        }
+        for (key, at, version) in kvs {
+            self.writes.del_kv_expiry(at, version, &key)?;
+        }
+        for key in pending {
+            self.writes.del_raw(Keyspace::Pending, &key)?;
+        }
+        for (w, pid, g) in leases {
+            self.writes.del_lease(&w, pid, &g)?;
+        }
+        Ok(())
+    }
+
+    /// [`Effect::MoveDrop`]: at most `limit` rows of a namespace this group
+    /// does not own go, with their indexes; a partition's rows are left to
+    /// the delete in chunks when its partition is garbage, and partition rows
+    /// always are. A queue's row goes once nothing else of it is left.
+    fn move_drop(&mut self, k: &crate::rsm::owner::NsKey, limit: usize) -> Result<()> {
+        use crate::rsm::store::keys;
+        let mut doomed: Vec<crate::rsm::effect::ImportedRow> = Vec::new();
+        let mut queue_rows: Vec<Vec<u8>> = Vec::new();
+        let mut live_parts = false;
+        let writes = &self.writes;
+        crate::rsm::owner::for_each_row(writes, k, &[], &mut |ks, key, _v| {
+            let pid_of = |ks: Keyspace| match ks {
+                Keyspace::Cursors | Keyspace::Dedup | Keyspace::Txns | Keyspace::Partitions => {
+                    keys::read_u64(key, 0)
+                }
+                Keyspace::StreamsState => keys::read_u64(key, 16),
+                Keyspace::Counters
+                    if key.first() == Some(&(keys::CounterScope::Partition as u8)) =>
+                {
+                    keys::read_u64(key, 1)
+                }
+                _ => None,
+            };
+            if ks == Keyspace::Queues {
+                queue_rows.push(key.to_vec());
+                return true;
+            }
+            if ks == Keyspace::Partitions {
+                // Partition rows stay: the delete in chunks takes a garbage
+                // one, and a move keeps a live one. Its queue's row waits.
+                live_parts = true;
+                return true;
+            }
+            if let Some(pid) = pid_of(ks) {
+                if writes.is_garbage(pid).unwrap_or(false) {
+                    return true;
+                }
+            }
+            doomed.push(crate::rsm::effect::ImportedRow {
+                ks: ks.slot() as u8,
+                key: key.to_vec(),
+                value: None,
+            });
+            doomed.len() < limit
+        })?;
+        let none_left = doomed.is_empty();
+        for row in &doomed {
+            self.import_row(row)?;
+        }
+        if none_left && !live_parts {
+            for key in queue_rows.into_iter().take(limit.max(1)) {
+                self.import_row(&crate::rsm::effect::ImportedRow {
+                    ks: Keyspace::Queues.slot() as u8,
+                    key,
+                    value: None,
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Apply's backstop of the guard (PLAN_GROUPS_AND_MOVES.md, rule 2): an
+    /// effect that writes a namespace the applied flags list is refused,
+    /// unless it is the move's own work in that state. Read only from applied
+    /// state, so every member judges an entry the same; a hit stops this
+    /// group, as every other refusal of apply does.
+    fn backstop(&self, e: &Effect) -> Result<()> {
+        use crate::rsm::moving::OwnerState;
+        let Some(en) = &self.engine else {
+            return Ok(());
+        };
+        let owners = en.owners();
+        if !owners.any_applied() {
+            return Ok(());
+        }
+        let mut found = Vec::new();
+        crate::rsm::owner::effect_owners(
+            e,
+            &crate::rsm::owner::StoreOwner(&self.writes),
+            &mut found,
+        );
+        for o in found {
+            let crate::rsm::owner::Owner::Namespace(k) = o else {
+                continue;
+            };
+            let Some(state) = owners.applied_state(&k) else {
+                continue;
+            };
+            let allowed = match state {
+                OwnerState::Arriving => matches!(
+                    e,
+                    Effect::Append { .. }
+                        | Effect::ImportRows { .. }
+                        | Effect::MoveDrop { .. }
+                        | Effect::GarbageAdd { .. }
+                        | Effect::DeleteChunk { .. }
+                ),
+                OwnerState::Frozen | OwnerState::Moved => matches!(
+                    e,
+                    Effect::MoveUnindex { .. }
+                        | Effect::MoveDrop { .. }
+                        | Effect::GarbageAdd { .. }
+                        | Effect::DeleteChunk { .. }
+                ),
+                OwnerState::Active => true,
+            };
+            if !allowed {
+                crate::rsm::moving::note_backstop_hit();
+                return Err(ApplyError::Inconsistent {
+                    what: "the namespace guard",
+                    detail: format!(
+                        "a {} effect writes namespace {:?} of tenant {:?}, which is {state:?} \
+                         here: a path that writes skipped the guard",
+                        e.kind().name(),
+                        k.namespace,
+                        k.tenant
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
     fn forget_counters(&mut self, prefix: &[u8]) {
         self.counters.forget_prefix(prefix);
         for s in &mut self.shards {

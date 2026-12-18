@@ -618,6 +618,8 @@ pub(super) fn visible_queues<R: Reads + ?Sized>(
 }
 
 /// Every (tenant, queue) of the store, a tenant's queues side by side.
+/// A namespace whose rows sleep here (a copy arriving, or the copy kept after
+/// a move) is left out: its owner lists it.
 pub(super) fn all_queues<R: Reads + ?Sized>(r: &R) -> Result<Vec<(String, String)>, StoreError> {
     let mut queues: Vec<(String, String)> = Vec::new();
     r.scan_raw(Keyspace::Queues, &[], &[], usize::MAX, &mut |k, _| {
@@ -628,6 +630,16 @@ pub(super) fn all_queues<R: Reads + ?Sized>(r: &R) -> Result<Vec<(String, String
         }
         true
     })?;
+    let asleep = crate::rsm::moving::sleeping(r)?;
+    if !asleep.is_empty() {
+        let mut keep = Vec::with_capacity(queues.len());
+        for (t, q) in queues {
+            if !crate::rsm::moving::queue_sleeps(r, &asleep, &t, &q)? {
+                keep.push((t, q));
+            }
+        }
+        queues = keep;
+    }
     Ok(queues)
 }
 

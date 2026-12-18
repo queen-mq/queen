@@ -1554,6 +1554,11 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
             let Some((tenant, ns, key)) = keys::kv_parts(&kv_key) else {
                 continue;
             };
+            // A key of a namespace that is not active here does not expire
+            // here: it moves (PLAN_GROUPS_AND_MOVES.md, the guard).
+            if self.owners().any() && self.guard_kv(ov, &tenant, &ns).is_err() {
+                continue;
+            }
             match self.kv_row(ov, &tenant, &ns, &key)? {
                 Some(row) if row.version == version && !row.live(now) => {
                     effects.push(Effect::KvDelete { tenant, ns, key });
