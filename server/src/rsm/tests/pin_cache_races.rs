@@ -21,8 +21,8 @@ use crate::rsm::batcher::BatcherConfig;
 use crate::rsm::facade::groups::{group_place, placement_with, GroupRouter};
 use crate::rsm::facade::real::RaftFacade;
 use crate::rsm::facade::{
-    AckReq, ApiReq, CrossRole, Deadline, KvReq, PopOptions, PopPinnedReq, PopReq, PushReq, ReqCtx,
-    Rsm, RsmBuildCtx, TxnReq,
+    AckReq, ApiReq, CrossRole, Deadline, PopOptions, PopPinnedReq, PopReq, PushReq, ReqCtx, Rsm,
+    RsmBuildCtx, TxnReq,
 };
 use crate::rsm::faults::{self, TestGate};
 use crate::rsm::store::{

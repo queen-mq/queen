@@ -1185,15 +1185,47 @@ pub trait TypedWrites: Writes {
         let k = keys::kv(tenant, ns, key);
         if let Some(old) = self.kv(tenant, ns, key)? {
             if let Some(at) = old.expires_at_us {
-                self.del_raw(Keyspace::KvExpiry, &keys::kv_expiry(at, old.version))?;
+                self.del_kv_expiry(at, old.version, &k)?;
             }
         }
         self.put_raw(Keyspace::Kv, &k, &rows::kv_encode(row))?;
         if let Some(at) = row.expires_at_us {
-            self.put_raw(
+            // The short form, unless it already names another key: a row
+            // that arrived by a move may carry a version this store gave
+            // another key ([`keys::kv_expiry_long`]).
+            let short = keys::kv_expiry(at, row.version);
+            let taken = match self.get_raw(Keyspace::KvExpiry, &short)? {
+                Some(v) => {
+                    rows::kv_expiry_decode(v).map_err(|e| {
+                        StoreError::corrupt(Keyspace::KvExpiry, format!("kv_expiry row: {e}"))
+                    })? != k
+                }
+                None => false,
+            };
+            let index = if taken {
+                keys::kv_expiry_long(at, row.version, &k)
+            } else {
+                short
+            };
+            self.put_raw(Keyspace::KvExpiry, &index, &rows::kv_expiry_encode(&k))?;
+        }
+        Ok(())
+    }
+
+    /// Remove the expiry index entry of the row at `kv_key`: the short form
+    /// when it names this key, else the long form.
+    fn del_kv_expiry(&mut self, at: i64, version: u64, kv_key: &[u8]) -> Result<()> {
+        let short = keys::kv_expiry(at, version);
+        let mine = match self.get_raw(Keyspace::KvExpiry, &short)? {
+            Some(v) => rows::kv_expiry_decode(v).map_or(true, |named| named == kv_key),
+            None => false,
+        };
+        if mine {
+            self.del_raw(Keyspace::KvExpiry, &short)?;
+        } else {
+            self.del_raw(
                 Keyspace::KvExpiry,
-                &keys::kv_expiry(at, row.version),
-                &rows::kv_expiry_encode(&k),
+                &keys::kv_expiry_long(at, version, kv_key),
             )?;
         }
         Ok(())
@@ -1205,10 +1237,11 @@ pub trait TypedWrites: Writes {
         let Some(old) = self.kv(tenant, ns, key)? else {
             return Ok(None);
         };
+        let k = keys::kv(tenant, ns, key);
         if let Some(at) = old.expires_at_us {
-            self.del_raw(Keyspace::KvExpiry, &keys::kv_expiry(at, old.version))?;
+            self.del_kv_expiry(at, old.version, &k)?;
         }
-        self.del_raw(Keyspace::Kv, &keys::kv(tenant, ns, key))?;
+        self.del_raw(Keyspace::Kv, &k)?;
         Ok(Some(old))
     }
 

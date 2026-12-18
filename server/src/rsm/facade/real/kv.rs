@@ -538,6 +538,16 @@ impl RaftFacade {
         self.store.entry_gate().whole()
     }
 
+    /// Test-only: `f` over this group's committed store.
+    #[cfg(test)]
+    pub(crate) fn with_store_for_test<T>(
+        &self,
+        f: impl FnOnce(&dyn crate::rsm::store::Reads) -> crate::rsm::store::Result<T>,
+    ) -> T {
+        use crate::rsm::store::Store;
+        self.store.read(|r| f(r)).expect("read the store")
+    }
+
     /// Test-only: the raw row count of the two KV keyspaces, expired rows
     /// included — what the sweep is judged by.
     #[cfg(test)]

@@ -701,8 +701,25 @@ pub fn kv_expiry(expires_at_us: i64, version: u64) -> Vec<u8> {
     k
 }
 
+/// The LONG form of [`kv_expiry`]: `(expires_at_us, version, kv key)`. A
+/// version is unique in the store that issued it, but a row that arrived by a
+/// namespace move (PLAN_GROUPS_AND_MOVES.md) keeps the version its old
+/// sub-cluster gave it, which this store may have given another key. So the
+/// short form is written while it is free, and the long form only when the
+/// short one already names another key (`TypedWrites::put_kv`). The long
+/// form sorts right after the short one with the same pair, so the sweep
+/// still meets the oldest expiry first.
+pub fn kv_expiry_long(expires_at_us: i64, version: u64, kv_key: &[u8]) -> Vec<u8> {
+    let mut k = with(16 + kv_key.len());
+    push_i64(&mut k, expires_at_us);
+    push_u64(&mut k, version);
+    k.extend_from_slice(kv_key);
+    k
+}
+
+/// `(expires_at_us, version)` of a [`kv_expiry`] key, short or long.
 pub fn kv_expiry_parts(k: &[u8]) -> Option<(i64, u64)> {
-    if k.len() != 16 {
+    if k.len() < 16 {
         return None;
     }
     Some((read_i64(k, 0)?, read_u64(k, 8)?))

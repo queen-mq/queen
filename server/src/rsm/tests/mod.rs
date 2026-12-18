@@ -87,6 +87,7 @@ mod link_cluster;
 mod multipush;
 mod namespaces;
 mod namespaces_nodes;
+mod owner;
 mod partitions_changed;
 mod pin_cache_races;
 pub(super) mod planner_harness;

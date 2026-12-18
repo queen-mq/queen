@@ -310,13 +310,19 @@ impl WrongGroup {
 // ---------------------------------------------------------------------------
 
 /// The bits of a partition id below its group: group `g` ≥ 1 numbers its
-/// partitions in `[g << 40, (g + 1) << 40)`. With at most 64 groups the
-/// largest id is below 2^46, so a JavaScript client that reads one as a
+/// partitions in `[g << 40, (g + 1) << 40)`. With at most 4,096 groups the
+/// largest id is below 2^52, so a JavaScript client that reads one as a
 /// number still holds it exactly (2^53).
 pub const PID_GROUP_SHIFT: u32 = 40;
 
-/// The most raft groups a cluster may run (`QUEEN_RAFT_GROUPS`).
-pub const MAX_GROUPS: usize = 64;
+/// The most raft group NUMBERS a cluster may ever use: a sub-cluster's data
+/// group and the catalog (PLAN_GROUPS_AND_MOVES.md). A number is in every
+/// partition id and lease the group mints, so it is never used twice.
+/// `QUEEN_RAFT_GROUPS`, the groups one process runs, stays at most 64.
+pub const MAX_GROUPS: usize = 4096;
+
+/// The number of the catalog group: the last one.
+pub const CATALOG_GROUP: usize = MAX_GROUPS - 1;
 
 /// The first partition id group `group` mints: 1 for group 0, as a fresh
 /// store always began, and `group << 40` for every other group.
@@ -364,7 +370,7 @@ pub fn group_of_lease(lease: &str) -> Option<usize> {
     let dot = rest.find('.')?;
     let (digits, tail) = (&rest[..dot], &rest[dot + 1..]);
     if digits.is_empty()
-        || digits.len() > 2
+        || digits.len() > 4
         || digits.starts_with('0')
         || !digits.bytes().all(|c| c.is_ascii_digit())
         || tail.is_empty()

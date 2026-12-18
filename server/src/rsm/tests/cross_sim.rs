@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
-use crate::namespaces::{self, CROSS_INDEX_TENANT, CROSS_KV_NS};
+use crate::namespaces::{CROSS_INDEX_TENANT, CROSS_KV_NS};
 use crate::rsm::batcher::BatcherConfig;
 use crate::rsm::facade::groups::remote::RemoteGroup;
 use crate::rsm::facade::groups::{group_place, placement_with, GroupRouter};

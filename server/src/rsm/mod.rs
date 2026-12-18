@@ -199,6 +199,9 @@ pub mod dbgctr;
 /// The cluster link: a standby cluster replays a source cluster's committed
 /// entries until it is promoted.
 pub mod link;
+/// Who owns what: the rule a namespace move, its guard and its cleanup share
+/// (PLAN_GROUPS_AND_MOVES.md, rule 3).
+pub mod owner;
 /// Routing without copies (PLAN_ROUTING.md): the `where` language, reading
 /// queues and filtered groups, and the link frames they are made of.
 pub mod route;

@@ -178,11 +178,19 @@ pub const VERSION_8: u16 = 8;
 /// (`namespaces_need_cluster_version_9`).
 pub const VERSION_9: u16 = 9;
 
+/// The tenth catalogue version: a cluster made of sub-clusters, and moves of
+/// namespaces between them (PLAN_GROUPS_AND_MOVES.md). Every effect kind a
+/// move writes is minted at it, and so are the owner states a sub-cluster
+/// keeps of its namespaces. Nothing of it is written, and no namespace moves,
+/// until [`cluster_allows`]`(cluster, VERSION_10)` holds on both sub-clusters
+/// of a move.
+pub const VERSION_10: u16 = 10;
+
 /// The highest catalogue version this build can decode and apply. The
 /// replicated cluster version (§12.8) may be lower; it never rises above the
 /// minimum of every member's value (D20). A node reports it to the leader on
 /// every append it answers.
-pub const SUPPORTED_KINDS_VERSION: u32 = VERSION_9 as u32;
+pub const SUPPORTED_KINDS_VERSION: u32 = VERSION_10 as u32;
 
 /// The cluster version of a store that holds none, and of a member that
 /// reports none: 3. Every node of a 2.0.0-beta.1 cluster or later reads it
