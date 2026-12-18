@@ -7,6 +7,7 @@
                     [history :as h]
                     [util :as util]]
             [jepsen.generator.test :as gt]
+            [jepsen.queen.kv]
             [jepsen.queen.workload.txnelle :as w]))
 
 (def test-map
@@ -90,6 +91,27 @@
       (is (= [[:r 0 5] [:r 1 nil] [:w 1 2]]
              (w/read-values [[:r 0 nil] [:r 1 nil] [:w 1 2]] results)))
       (is (nil? (w/read-values [[:r 0 nil] [:r 4 nil] [:w 1 2]] (take 2 results)))))))
+
+(deftest w32-namespace-steps
+  (testing "normalize-for-steps: as normalize, without the reads of keys the transaction writes (a step refuses them)"
+    (is (= [[:r 2 nil] [:w 3 1] [:w 1 4]]
+           (w/normalize-for-steps [[:w 1 3] [:r 2 nil] [:r 1 nil] [:w 3 1] [:w 1 4] [:r 2 nil]]))))
+  (testing "--namespace-groups: no generated transaction reads a key it writes"
+    (let [ops (gt/perfect (gen/clients (gen/limit 400 (:generator (w/workload {:namespace-groups 2})))))]
+      (is (= 400 (count ops)))
+      (is (every? (fn [op]
+                    (let [written (set (keep (fn [[f k _]] (when (= :w f) k)) (:value op)))]
+                      (not-any? (fn [[f k _]] (and (= :r f) (written k))) (:value op))))
+                  ops))))
+  (testing "--namespace-groups: each KV op in its key's namespace, the keys spread over the groups"
+    (let [tm   (assoc test-map :namespace-groups 2)
+          b    (w/body tm {:t 7, :value (vec (for [k (range 16)] [:w k k])), :appends [], :loser? true})
+          nss  (map :ns (:kv b))]
+      (is (= (map #(jepsen.queen.kv/ns-of tm (:key %)) (:kv b)) nss))
+      (is (= #{"jepsen" "jns1" "jns2"} (set nss)))))
+  (testing "without namespace groups every KV op stays in the one namespace"
+    (let [b (w/body test-map {:t 7, :value (vec (for [k (range 16)] [:w k k])), :appends [], :loser? true})]
+      (is (= #{"jepsen"} (set (map :ns (:kv b))))))))
 
 (deftest w32-generator
   (testing "the main phase: normalised transactions, each with its own number, unique appended values, some losers"

@@ -33,6 +33,16 @@
   At the end: Elle's final read of every key, as transactions, then every
   client reads every list and marker partition by offset from its own node.
 
+  --namespace-groups: the keys are spread over every group (kv/ns-of) and the
+  two queues live in different namespaces (the first in jns1, the second in
+  jns2: jepsen.queen.namespaces), so most transactions are steps
+  across namespaces: prepared in each group, decided once, finished in each.
+  A step refuses a read of a key it also writes (its reads are answered at
+  the finish), so in this mode a transaction never reads a key it writes:
+  such a read is left out of the generated transaction (normalize-for-steps).
+  Elle then checks the steps the same way: a step seen in one group and not
+  in another is a G-single or a G1c, a torn marker/appends pair is :torn.
+
   The checker runs Elle twice, at strict serializability: rw-register on the
   KV part (keys linearizable, writes follow reads inside a transaction) and
   list-append on the appends with the final reads. It rejects, besides
@@ -51,7 +61,8 @@
                     [store :as store]]
             [jepsen.tests.cycle.wr :as wr]
             [jepsen.queen [http :as qh]
-                          [kv :as kv]]
+                          [kv :as kv]
+                          [namespaces :as nsm]]
             ; Loads elle.clj's fix for bifurcan's union, which rw-register needs.
             [jepsen.queen.workload.elle]
             [jepsen.queen.workload.log :as log]
@@ -84,18 +95,29 @@
         writes (->> txn (filter (comp #{:w} first)) reverse once reverse vec)]
     (into (vec reads) writes)))
 
+(defn normalize-for-steps
+  "normalize, without the reads of keys the transaction writes: a step
+  across namespaces refuses those (its reads are answered at the finish,
+  after its own writes)."
+  [txn]
+  (let [n       (normalize txn)
+        written (set (keep (fn [[f k _]] (when (= :w f) k)) n))]
+    (vec (remove (fn [[f k _]] (and (= :r f) (written k))) n))))
+
 (defn with-parts
   "The op as it is sent: its transaction normalised, its number t, and on the
   main phase its appends and, one time in ten, a loser. `counter` numbers
-  both transactions and appended values, so every value is unique."
-  [counter main? op]
+  both transactions and appended values, so every value is unique. `steps?`:
+  namespace mode (normalize-for-steps)."
+  [counter steps? main? op]
   (let [t       (swap! counter inc)
         appends (if main?
                   (vec (for [_ (range (rand/long 3))]
                          [:append (list-partition (rand/long lists)) (swap! counter inc)]))
-                  [])]
+                  [])
+        norm    (if steps? normalize-for-steps normalize)]
     (assoc op
-           :value   (normalize (:value op))
+           :value   (norm (:value op))
            :t       t
            :appends appends
            :loser?  (boolean (and main? (< (rand/double) loser-share))))))
@@ -115,12 +137,12 @@
                                       appends)}))
         kvops   (cond-> (mapv (fn [[f k v]]
                                 (case f
-                                  :r {:op "get", :ns kv/ns-name*, :key (key-str k)}
-                                  :w {:op "put", :ns kv/ns-name*, :key (key-str k)
+                                  :r {:op "get", :ns (kv/ns-of test (key-str k)), :key (key-str k)}
+                                  :w {:op "put", :ns (kv/ns-of test (key-str k)), :key (key-str k)
                                       :value v, :forever true}))
                               value)
                   loser?
-                  (conj {:op "put", :ns kv/ns-name*, :key "exists", :value t
+                  (conj {:op "put", :ns (kv/ns-of test "exists"), :key "exists", :value t
                          :expect 0, :required true, :forever true}))]
     {:operations pushes, :kv kvops}))
 
@@ -314,14 +336,15 @@
                           :min-txn-length     1
                           :max-txn-length     4
                           :max-writes-per-key (:max-writes-per-key opts 256)})
-        counter (atom 0)]
+        counter (atom 0)
+        steps?  (nsm/on? opts)]
     ; gen/map picks (f op) or (f op test ctx) by f's arity: a one-argument fn,
     ; not a partial (variadic, so called with three).
     {:client          (->Client nil nil nil)
      :checker         (checker)
      :db-env          kv/db-env
-     :generator       (gen/map (fn [op] (with-parts counter true op)) (:generator w))
+     :generator       (gen/map (fn [op] (with-parts counter steps? true op)) (:generator w))
      :final-generator (gen/phases
-                        (gen/map (fn [op] (with-parts counter false op)) (:final-generator w))
+                        (gen/map (fn [op] (with-parts counter steps? false op)) (:final-generator w))
                         (gen/each-thread (gen/once {:f :final, :value nil})))
      :wrap-generator  (:wrap-generator w)}))

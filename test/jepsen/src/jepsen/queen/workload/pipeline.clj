@@ -17,6 +17,11 @@
     final phase     :process until `in` is empty, then :final-read: every
                     record of `out` (fetch from offset 0) and every counter.
 
+  --namespace-groups: `in` lives in namespace jns1, `out` in jns2 and the
+  counters in every group, the default one too (kv/ns-of), so each
+  :process is a step across two or three groups: the ack in one, the push in
+  another, the incr in either or the third. The checks are the same.
+
   Checker (the last :final-read is the end state):
     1. no input lost: every acknowledged enqueue has an `out` record;
     2. no input committed twice: at most one `out` record per m;
@@ -99,7 +104,7 @@
                                  :partition     (str "o" (mod (long m) (partitions test)))
                                  :payload       v
                                  :transactionId id}]}]
-                      :kv [{:op "incr", :ns kv/ns-name*, :key (str "c:" k)
+                      :kv [{:op "incr", :ns (kv/ns-of test (str "c:" k)), :key (str "c:" k)
                             :delta 1, :forever true}]}
                 op   (assoc op :value v, :attempt (:deliveryAttempt msg))
                 url  (str (:base client) "/api/v1/transaction")
@@ -138,12 +143,14 @@
                      :error [:txn (:status t) (:body t)]))))))))
 
 (defn- read-counters!
+  "getMany of every counter, one call per namespace with --namespace-groups
+  (kv/get-many!): the checker bounds each counter on its own."
   [client test op]
   (let [ks (mapv #(str "c:" %) (range (counter-keys test)))
-        r  (kv/batch! test client [{:op "getMany", :keys ks}])]
+        r  (kv/get-many! test client ks)]
     (if (:error r)
       (assoc op :type :fail, :error (:error r))
-      (let [rows (into {} (map (juxt :key :value)) (:rows (first (:results r))))]
+      (let [rows (update-vals (:rows r) :value)]
         (assoc op :type :ok
                :value (into (sorted-map)
                             (map (fn [k] [k (long (or (get rows (str "c:" k)) 0))]))

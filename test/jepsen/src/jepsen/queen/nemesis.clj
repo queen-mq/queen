@@ -27,7 +27,8 @@
             [jepsen.nemesis.file :as nf]
             [jepsen.queen [db :as qdb]
                           [http :as qh]
-                          [membership :as qm]]))
+                          [membership :as qm]
+                          [namespaces :as nsm]]))
 
 (defn- roles
   "A fresh random split: {:behind #{...} :crasher n :rest #{...}}."
@@ -165,10 +166,12 @@
                                 (case mode
                                   :responses
                                   ; Every raft group's port: group g listens on
-                                  ; the raft port + g (--raft-groups).
+                                  ; the raft port + g (--raft-groups, and the
+                                  ; namespace groups), unless --raft-one-port
+                                  ; puts them all on the raft port.
                                   (c/exec :iptables :-A :INPUT :-s (cn/ip f)
-                                          :-p :tcp :--sport (let [g (long (:raft-groups test 1))]
-                                                              (if (< 1 g)
+                                          :-p :tcp :--sport (let [g (nsm/total-groups test)]
+                                                              (if (and (< 1 g) (not (:raft-one-port test)))
                                                                 (str raft-port ":" (+ raft-port (dec g)))
                                                                 raft-port))
                                           :-m :length :--length "100:65535"
@@ -923,6 +926,89 @@
 ;; ---------------------------------------------------------------------------
 ;; What the fault ops did, counted (informational: always valid).
 
+(defn group-nemesis
+  "Faults aimed at ONE raft group (--namespace-groups), drawn by
+  :start-group-fault, whose value says what to do:
+
+    {:kind :leader}  the group's leader, as the routing map names it
+    {:kind :quorum}  two of the group's three members: no quorum in that
+                     group while the others go on, so a step across it waits
+                     (one not decided yet is aborted at its deadline, a
+                     decided one finishes when the group is back)
+    {:how :pause}    SIGSTOP (it wakes up stale)
+    {:how :kill}     SIGKILL (a power loss with --lazyfs)
+
+  The group is drawn at random among the namespace groups and the default
+  group. The completion's value names the group, its members and the nodes
+  hit. :stop-group-fault resumes and starts every node."
+  [db]
+  (let [http (delay (qh/client))]
+    (reify
+      n/Reflection
+      (fs [_] #{:start-group-fault :stop-group-fault})
+
+      n/Nemesis
+      (setup! [this test] this)
+
+      (invoke! [this test op]
+        (case (:f op)
+          :start-group-fault
+          (let [{:keys [kind how]} (:value op)
+                nodes   (qdb/source-nodes test)
+                groups  (nsm/group-nodes test nodes)
+                g       (rand/nth (vec (keys groups)))
+                members (get groups g)
+                targets (case kind
+                          :leader (if-let [l (get (nsm/leaders @http nodes nodes 1000) g)]
+                                    [l]
+                                    [])
+                          :quorum (vec (take (inc (quot (count members) 2))
+                                             (rand/shuffle members))))
+                v       {:group g, :members members, :kind kind, :how how
+                         :targets targets}]
+            (if (empty? targets)
+              (assoc op :value (assoc v :skipped :no-leader-known))
+              (do (c/on-nodes test targets
+                              (fn [test node]
+                                (case how
+                                  :pause (db/pause! db test node)
+                                  :kill  (db/kill! db test node))))
+                  (assoc op :value v))))
+
+          :stop-group-fault
+          (do (c/on-nodes test (:nodes test)
+                          (fn [test node]
+                            (db/resume! db test node)
+                            (db/start! db test node)))
+              (assoc op :value :healed))))
+
+      (teardown! [this test]))))
+
+(defn group-package
+  "--nemesis group-leader and/or group-quorum: one group's leader, or a
+  majority of one group, paused or killed for 5 to 30 s, then every node
+  resumed and started; then the interval."
+  [{:keys [faults interval db]}]
+  (let [kinds   (cond-> []
+                  (contains? faults :group-leader) (conj :leader)
+                  (contains? faults :group-quorum) (conj :quorum))
+        needed? (seq kinds)]
+    {:nemesis   (group-nemesis db)
+     :generator
+     (when needed?
+       (fn group-cycle [test ctx]
+         [{:type :info, :f :start-group-fault
+           :value {:kind (rand/nth kinds), :how (rand/nth [:pause :kill])}}
+          (gen/sleep (+ 5 (rand/long 26)))
+          {:type :info, :f :stop-group-fault, :value nil}
+          (gen/sleep interval)]))
+     :final-generator
+     (when needed? {:type :info, :f :stop-group-fault, :value nil})
+     :perf #{{:name  "group"
+              :start #{:start-group-fault}
+              :stop  #{:stop-group-fault}
+              :color "#A0C8E9"}}}))
+
 (defn fault-summary-checker
   "Counts the corrupt-file trials by class, outcome and remedy, and the
   membership cycles by result, from the nemesis ops' values."
@@ -990,6 +1076,12 @@
                                   (mapcat vals)
                                   (keep :restarted)
                                   frequencies)
+         ; --nemesis group-leader / group-quorum: what hit which group.
+         :group-faults     (->> done
+                                (filter #(= :start-group-fault (:f %)))
+                                (map (comp (juxt :group :kind :how :skipped) :value))
+                                frequencies
+                                (into (sorted-map-by #(compare (str %1) (str %2)))))
          :upgrades         (->> done
                                 (filter #(#{:upgrade-node :downgrade-node} (:f %)))
                                 (map (comp (juxt :from :to :rc) :value))

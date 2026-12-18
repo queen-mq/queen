@@ -12,12 +12,29 @@
   ladder's 429 are refusals before anything was planned (:fail); every 503
   (kv_timeout, kv_retry, kv_no_leader) and 5xx is unknown (:info)."
   (:require [clojure.string :as str]
-            [jepsen.queen.http :as qh])
+            [jepsen.queen.http :as qh]
+            [jepsen.queen.namespaces :as nsm])
   (:import (java.net URLEncoder)))
 
 (def ns-name*
-  "The namespace every KV workload writes."
+  "The namespace every KV workload writes (with --namespace-groups: the one
+  in the default group; see ns-of)."
   "jepsen")
+
+(defn ns-of
+  "The KV namespace of key k: ns-name*, or with --namespace-groups the
+  namespace its name hashes to (jepsen.queen.namespaces/kv-namespace), so a
+  workload's keys are spread over every group."
+  [test k]
+  (nsm/kv-namespace test ns-name* k))
+
+(defn batch-ns
+  "The KV namespace of a batch sent through POST /api/v1/kv: ns-name*, or
+  with --namespace-groups the first namespace group's. The broker refuses a
+  KV call whose ops live in several groups (cross_namespace): a batch stays
+  in one, and steps across groups go through /api/v1/transaction."
+  [test]
+  (nsm/first-namespace test ns-name*))
 
 (defn- enc
   [s]
@@ -62,7 +79,7 @@
   "GET one key: {:found? bool :value v :version n}, or throws via qh."
   [test client k]
   (let [r (qh/request! (:http client) :get
-                       (str (base test client) "/api/v1/kv/" ns-name* "/" (enc k))
+                       (str (base test client) "/api/v1/kv/" (ns-of test k) "/" (enc k))
                        nil (:client-timeout-ms test))]
     (if (= 200 (:status r))
       (let [b (:body r)]
@@ -80,7 +97,7 @@
    (let [body (cond-> {:value v, :forever true}
                 (some? expect) (assoc :expect expect))
          r    (qh/request! (:http client) :put
-                           (str (base test client) "/api/v1/kv/" ns-name* "/" (enc k))
+                           (str (base test client) "/api/v1/kv/" (ns-of test k) "/" (enc k))
                            body (:client-timeout-ms test))]
      (if (= 200 (:status r))
        (let [b (:body r)]
@@ -91,16 +108,35 @@
        {:error [(:status r) (:body r)]}))))
 
 (defn batch!
-  "POST /api/v1/kv with these ops (the namespace is filled in). The results
-  vector on 200, else {:error ...}."
+  "POST /api/v1/kv with these ops (an op without :ns gets batch-ns; one that
+  names its own keeps it). The results vector on 200, else {:error ...}."
   [test client ops]
-  (let [ops (mapv #(assoc % :ns ns-name*) ops)
+  (let [ops (mapv #(if (:ns %) % (assoc % :ns (batch-ns test))) ops)
         r   (qh/request! (:http client) :post
                          (str (base test client) "/api/v1/kv")
                          {:operations ops} (:client-timeout-ms test))]
     (if (= 200 (:status r))
       {:results (vec (:results (:body r)))}
       {:error [(:status r) (:body r)]})))
+
+(defn get-many!
+  "The values of keys `ks`, each read in its own namespace (ns-of): one
+  getMany per namespace, so with --namespace-groups keys of several groups
+  are read by several calls, not at one instant (for per-key checks only).
+  {:rows {key row}} (each row as the broker answers it: :value, :version)
+  when every call answered 200, else {:error ...}."
+  [test client ks]
+  (reduce (fn [acc [ns keys]]
+            (let [r (qh/request! (:http client) :post
+                                 (str (base test client) "/api/v1/kv")
+                                 {:operations [{:op "getMany", :ns ns, :keys (vec keys)}]}
+                                 (:client-timeout-ms test))]
+              (if (= 200 (:status r))
+                (update acc :rows into (map (juxt :key identity))
+                        (:rows (first (:results (:body r)))))
+                (reduced {:error [(:status r) (:body r)]}))))
+          {:rows {}}
+          (sort-by key (group-by #(ns-of test %) ks))))
 
 (defn write-failure
   "The completion type of a KV write that did not answer 200."

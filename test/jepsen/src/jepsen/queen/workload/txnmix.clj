@@ -22,6 +22,11 @@
   At the end every marker and data partition is read by offset, and every
   counter and cas key read.
 
+  --namespace-groups: the two queues and the KV keys are spread over the
+  groups (db/configure-queues!, kv/ns-of), so a transaction is a step across
+  namespaces as soon as it names two groups, and its rollbacks on purpose
+  take the step's abort path. The checks are the same.
+
   The checker rejects: an :ok transaction whose marker is not in the log; a
   :fail (rolled back) one whose marker is; a transaction partly visible (its
   marker without all its data pushes, or data without its marker); a dup or
@@ -88,14 +93,14 @@
                  (conj {:type  "push"
                         :items [{:queue (first qs), :partition (marker-partition dup-of)
                                  :payload {:t dup-of}, :transactionId (marker-id dup-of)}]}))
-        kvops  (cond-> (mapv (fn [k] {:op "incr", :ns kv/ns-name*, :key (str "c:" k)
+        kvops  (cond-> (mapv (fn [k] {:op "incr", :ns (kv/ns-of test (str "c:" k)), :key (str "c:" k)
                                       :delta 1, :forever true})
                              incrs)
                  (= :cas extra)
-                 (conj {:op "put", :ns kv/ns-name*, :key (str "cas:" cas-j), :value t
+                 (conj {:op "put", :ns (kv/ns-of test (str "cas:" cas-j)), :key (str "cas:" cas-j), :value t
                         :expect cas-v, :required true, :forever true})
                  (= :loser extra)
-                 (conj {:op "put", :ns kv/ns-name*, :key "exists", :value t
+                 (conj {:op "put", :ns (kv/ns-of test "exists"), :key "exists", :value t
                         :expect 0, :required true, :forever true}))]
     {:body   {:operations pushes, :kv kvops}
      :record {:t t, :data (mapv #(select-keys % [:queue :partition :i]) data)
@@ -141,13 +146,13 @@
                                                            (map #(str "d" %) (range parts))))]
                                   [(second qs) (mapv #(str "d" %) (range parts))]])
         k  (when (= :ok (:type q))
-             (kv/batch! test client [{:op "getMany"
-                                      :keys (vec (concat (map #(str "c:" %) (range counters))
-                                                         (map #(str "cas:" %) (range cas-keys))))}]))]
+             (kv/get-many! test client
+                           (vec (concat (map #(str "c:" %) (range counters))
+                                        (map #(str "cas:" %) (range cas-keys))))))]
     (cond
       (not= :ok (:type q)) q
       (:error k) (assoc op :type :fail, :error [:kv (:error k)])
-      :else (let [rows (into {} (map (juxt :key identity)) (:rows (first (:results k))))]
+      :else (let [rows (:rows k)]
               (assoc q :kv (into (sorted-map)
                                  (for [[key row] rows] [key (select-keys row [:value :version])])))))))
 

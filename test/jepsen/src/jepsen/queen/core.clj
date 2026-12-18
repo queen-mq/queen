@@ -16,7 +16,8 @@
             [jepsen.queen [db :as db]
                           [http :as qh]
                           [nemesis :as qn]]
-            [jepsen.queen.workload [dedup :as dedup]
+            [jepsen.queen.workload [bank :as bank]
+                                   [dedup :as dedup]
                                    [duppush :as duppush]
                                    [dlq :as dlq]
                                    [elle :as elle]
@@ -80,12 +81,13 @@
    :pgsink   connectors/pgsink-workload   ; W29, the PostgreSQL sink
    :s3sink   connectors/s3sink-workload   ; W30, the S3 sink
    :duppush  duppush/workload   ; W31, copies of one push sent together (dedup in flight)
-   :txnelle  txnelle/workload}) ; W32, Elle over /api/v1/transaction
+   :txnelle  txnelle/workload   ; W32, Elle over /api/v1/transaction
+   :bank     bank/workload})    ; W33, transfers across namespaces (--namespace-groups)
 
 (def all-faults
   #{:pause :kill :partition :clock :pause-kill :part-kill :bridge :leader-deaf
     :snap-kill :corrupt :restart :membership :packet :disk-full :upgrade
-    :runner})
+    :runner :group-leader :group-quorum})
 
 (def packet-behaviors
   "What --nemesis packet draws from (tc netem on the nodes' interface, all
@@ -382,6 +384,14 @@
        (when (:feed-relay opts) "_relay")
        (when (pos? (long (:tenants opts 0))) (str "_tenants=" (:tenants opts)))
        (when (< 1 (long (:raft-groups opts 1))) (str "_groups=" (:raft-groups opts)))
+       (when (pos? (long (:namespace-groups opts 0)))
+         (str "_ns=" (:namespace-groups opts)
+              (when (:group-members opts)
+                (str "_members=" (-> (:group-members opts)
+                                     (str/replace ";" "_")
+                                     (str/replace "=" "-")
+                                     (str/replace "," "."))))
+              (when (:raft-one-port opts) "_oneport")))
        (when (:encrypt opts) "_encrypted")
        (when (:via-proxy opts) "_proxy")
        (when (:binary opts) "_binary")
@@ -497,6 +507,9 @@
 
                      (contains? (:faults nopts) :upgrade)
                      (conj (qn/upgrade-package nopts))
+
+                     (some (:faults nopts) [:group-leader :group-quorum])
+                     (conj (qn/group-package nopts))
 
                      ; A workload's own nemesis steps (W12: the failover).
                      (:nemesis-package workload)
@@ -662,7 +675,7 @@
     :default 256
     :parse-fn parse-long]
 
-   [nil "--nemesis FAULTS" "Comma-separated faults: pause,kill,partition,clock,pause-kill,part-kill,bridge,leader-deaf,snap-kill,corrupt,restart (graceful), membership (remove, wipe, rejoin through the admin API), runner (feedstream: kill or pause the active SDK runner), packet (tc netem: delay, loss, duplication, reordering, corruption, rate), disk-full (the data disk filled to the last block, then freed), upgrade (a rolling upgrade from --bin-old to --bin while the clients run), or none/all."
+   [nil "--nemesis FAULTS" "Comma-separated faults: pause,kill,partition,clock,pause-kill,part-kill,bridge,leader-deaf,snap-kill,corrupt,restart (graceful), membership (remove, wipe, rejoin through the admin API), runner (feedstream: kill or pause the active SDK runner), packet (tc netem: delay, loss, duplication, reordering, corruption, rate), disk-full (the data disk filled to the last block, then freed), upgrade (a rolling upgrade from --bin-old to --bin while the clients run), group-leader / group-quorum (--namespace-groups: one group's leader, or a majority of one group, paused or killed), or none/all."
     :default #{}
     :parse-fn parse-nemesis-spec
     :validate [(partial every? all-faults)
@@ -716,6 +729,21 @@
     :default 1
     :parse-fn parse-long
     :validate [#(<= 1 % 64) "1 to 64"]]
+
+   [nil "--namespace-groups N" "QUEEN_NAMESPACE_GROUPS: raft groups for namespaces besides the default group, each on three nodes (a ring: group g on node ids 2g+1.. wrapping; --group-members to choose). Namespace jns<g> is placed in group g at setup, test queue i is configured into namespace (i+1) mod (N+1) (0: default; the first queue in jns1) and KV keys are spread over the groups by name (jepsen.queen.namespaces)."
+    :default 0
+    :parse-fn parse-long
+    :validate [#(<= 0 % 63) "0 to 63"]]
+
+   [nil "--group-members SPEC" "--namespace-groups: QUEEN_GROUP_MEMBERS as the broker reads it (group=id,id;group=id,...), in place of the ring."]
+
+   [nil "--raft-one-port" "--namespace-groups: QUEEN_RAFT_GROUP_PORTS=0, every group on the node's raft port (default: group g on the raft port + g)."
+    :default false]
+
+   [nil "--bank-accounts N" "bank workload: accounts (KV keys acct<i>, spread over the namespaces)."
+    :default 8
+    :parse-fn parse-long
+    :validate [#(<= 2 %) "at least 2"]]
 
    [nil "--binary" "log, queue and pipeline workloads: the binary bodies of 2.3.0 (a binary push, a framed pop, a binary transaction) in place of JSON. filtered and reading workloads: framed pops (a record with headers or a link must come back as JSON)."
     :default false]
@@ -855,7 +883,7 @@
     :parse-fn #(mapv keyword (remove str/blank? (str/split % #",")))
     :validate [#(every? #{:push :multi :multi-twice :txn} %) "push, multi, multi-twice, txn"]]
 
-   ["-w" "--workload NAME" "Workload: log (W1), queue (W2), register (W3), counter (W3b), claim (W3c), elle (W4), pipeline (W5), dedup (W6), dlq (W7), retention (W8), streams (W9), timers (W10), locks (W11), semaphore (W11b), failover (W12), feed (W13), kafka (W14), filtered (W15), reading (W16), link (W17), txnmix (W18), feedstream (W19), ephemeral (W20), tenants (W21), scoped (W22), dlqops (W23), queueopts (W24), kvttl (W25), seek (W26), lifecycle (W27), pgsource (W28), pgsink (W29), s3sink (W30), duppush (W31), txnelle (W32)."
+   ["-w" "--workload NAME" "Workload: log (W1), queue (W2), register (W3), counter (W3b), claim (W3c), elle (W4), pipeline (W5), dedup (W6), dlq (W7), retention (W8), streams (W9), timers (W10), locks (W11), semaphore (W11b), failover (W12), feed (W13), kafka (W14), filtered (W15), reading (W16), link (W17), txnmix (W18), feedstream (W19), ephemeral (W20), tenants (W21), scoped (W22), dlqops (W23), queueopts (W24), kvttl (W25), seek (W26), lifecycle (W27), pgsource (W28), pgsink (W29), s3sink (W30), duppush (W31), txnelle (W32), bank (W33)."
     :default :log
     :parse-fn keyword
     :validate [workloads (cli/one-of workloads)]]])

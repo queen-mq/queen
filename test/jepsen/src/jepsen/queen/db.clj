@@ -16,6 +16,7 @@
             [jepsen.control.util :as cu]
             [jepsen.queen.http :as qh]
             [jepsen.queen.lazyfs :as qlazyfs]
+            [jepsen.queen.namespaces :as nsm]
             [jepsen.queen.runners :as runners])
   (:import (java.security MessageDigest)
            (java.io FileInputStream)))
@@ -140,6 +141,10 @@
       ; --tenants / --raft-groups (jepsen.queen.workload.tenants/db-env).
       (when (or (pos? (long (:tenants test 0))) (< 1 (long (:raft-groups test 1))))
         ((requiring-resolve 'jepsen.queen.workload.tenants/db-env) test))
+      ; --namespace-groups: raft groups for namespaces, each on three nodes
+      ; of the source (jepsen.queen.namespaces).
+      (when (nsm/on? test)
+        (nsm/db-env test (count (source-nodes test))))
       ; --via-proxy: the embedded proxy on its own port; QUEEN_PROXY_ENFORCE
       ; off (the dev plans cap requests far below a test's rate).
       (when (:via-proxy test)
@@ -516,15 +521,19 @@
     (:encrypt test) (assoc :encryptionEnabled true)))
 
 (defn configure-queues!
-  "POST /api/v1/configure for each test queue, via `node`; retried until 200."
+  "POST /api/v1/configure for each test queue, via `node`; retried until 200.
+  --namespace-groups: each queue into its namespace (a namespace group makes
+  no queue by first contact)."
   [test node]
   (let [http (qh/client)]
-    (doseq [q (:queue-names test)]
+    (doseq [[i q] (map-indexed vector (:queue-names test))
+            :let [ns (nsm/queue-namespace test i)]]
       (util/await-fn
         (fn []
           (let [r (qh/request! http :post
                                (str (qh/base-url node) "/api/v1/configure")
-                               {:queue q, :options (queue-config test)}
+                               (cond-> {:queue q, :options (queue-config test)}
+                                 ns (assoc :namespace ns))
                                10000)]
             (when-not (= 200 (:status r))
               (throw (ex-info "configure failed" r)))
@@ -672,6 +681,9 @@
     ; The first node is always a node of the source: a standby takes no
     ; write, and gets the queues from the source's log.
     (when (= node (jepsen/primary test))
+      ; --namespace-groups: the namespaces first, so their queues can be made.
+      (when (nsm/on? test)
+        (nsm/place! test node))
       (configure-queues! test node))
     (jepsen/synchronize test)
     ; --standby-nodes: the test begins on a standby that reads its source.
@@ -747,15 +759,22 @@
           now (System/nanoTime)]
       (if (and at (< (- now at) 1000000000))
         nodes
-        (let [nodes (->> (:nodes test)
-                         (util/real-pmap
-                           (fn [n]
-                             (when (= "leader"
-                                      (get-in (qh/health @shared-http n 500)
-                                              [:raft :role]))
-                               n)))
-                         (remove nil?)
-                         vec)]
+        (let [nodes (if (nsm/on? test)
+                      ; Every group's leader, from the routing map.
+                      (->> (nsm/leaders @shared-http (source-nodes test)
+                                        (source-nodes test) 500)
+                           vals
+                           distinct
+                           vec)
+                      (->> (:nodes test)
+                           (util/real-pmap
+                             (fn [n]
+                               (when (= "leader"
+                                        (get-in (qh/health @shared-http n 500)
+                                                [:raft :role]))
+                                 n)))
+                           (remove nil?)
+                           vec))]
           (reset! primaries-cache {:at (System/nanoTime), :nodes nodes})
           nodes)))))
 

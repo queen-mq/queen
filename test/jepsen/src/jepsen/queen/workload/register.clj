@@ -85,7 +85,10 @@
 (defn- invoke-counter
   [test client op]
   (case (:f op)
-    :add  (let [r (kv/batch! test client [{:op "incr", :key "counter",
+    ; The incr in the counter's own namespace (kv/ns-of), where :read's GET
+    ; reads it.
+    :add  (let [r (kv/batch! test client [{:op "incr", :key "counter"
+                                           :ns (kv/ns-of test "counter")
                                            :delta (:value op), :forever true}])]
             (if (:error r)
               (do (kv/forget-leader!)

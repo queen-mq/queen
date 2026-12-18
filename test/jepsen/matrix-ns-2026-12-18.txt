@@ -1,0 +1,206 @@
+# Namespace mode (2026-12-18): three raft groups on five nodes (the ring: 0 = n1,n2,n3;
+# 1 = n3,n4,n5; 2 = n5,n1,n2), namespaces jns1/jns2 placed in groups 1/2, test queue i in
+# namespace (i+1) mod 3 (the first queue in jns1), KV keys spread by name (jepsen.queen.namespaces). Run beside campaign
+# 10's 568 lines in plain mode on the same build. Needs nothing on the controller beyond
+# what campaign 10 needed (no connectors, no runners, no queen-old here).
+
+# Steps across namespaces: every fault family
+ns-txnelle-none                   --workload txnelle --nemesis none --namespace-groups 2 --queues 3 --time-limit 300
+ns-txnelle-kill                   --workload txnelle --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300
+ns-txnelle-pause                  --workload txnelle --nemesis pause --namespace-groups 2 --queues 3 --time-limit 300
+ns-txnelle-part                   --workload txnelle --nemesis partition --namespace-groups 2 --queues 3 --time-limit 300
+ns-txnelle-clock                  --workload txnelle --nemesis clock --namespace-groups 2 --queues 3 --time-limit 300
+ns-txnelle-gleader                --workload txnelle --nemesis group-leader --namespace-groups 2 --queues 3 --time-limit 300
+ns-txnelle-gquorum                --workload txnelle --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300
+ns-txnelle-restart                --workload txnelle --nemesis restart --namespace-groups 2 --queues 3 --time-limit 300
+ns-txnelle-member                 --workload txnelle --nemesis membership --namespace-groups 2 --queues 3 --time-limit 300
+ns-txnelle-packet                 --workload txnelle --nemesis packet --namespace-groups 2 --queues 3 --time-limit 300
+ns-txnelle-deaf                   --workload txnelle --nemesis leader-deaf --namespace-groups 2 --queues 3 --time-limit 300
+ns-txnelle-partkill               --workload txnelle --nemesis part-kill --namespace-groups 2 --queues 3 --time-limit 300
+ns-txnelle-pausekill              --workload txnelle --nemesis pause-kill --namespace-groups 2 --queues 3 --time-limit 300
+ns-txnelle-lz-kill                --workload txnelle --lazyfs --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300
+ns-pipe-none                      --workload pipeline --nemesis none --namespace-groups 2 --queues 3 --time-limit 300
+ns-pipe-kill                      --workload pipeline --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300
+ns-pipe-pause                     --workload pipeline --nemesis pause --namespace-groups 2 --queues 3 --time-limit 300
+ns-pipe-part                      --workload pipeline --nemesis partition --namespace-groups 2 --queues 3 --time-limit 300
+ns-pipe-clock                     --workload pipeline --nemesis clock --namespace-groups 2 --queues 3 --time-limit 300
+ns-pipe-gleader                   --workload pipeline --nemesis group-leader --namespace-groups 2 --queues 3 --time-limit 300
+ns-pipe-gquorum                   --workload pipeline --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300
+ns-pipe-restart                   --workload pipeline --nemesis restart --namespace-groups 2 --queues 3 --time-limit 300
+ns-pipe-member                    --workload pipeline --nemesis membership --namespace-groups 2 --queues 3 --time-limit 300
+ns-pipe-packet                    --workload pipeline --nemesis packet --namespace-groups 2 --queues 3 --time-limit 300
+ns-pipe-deaf                      --workload pipeline --nemesis leader-deaf --namespace-groups 2 --queues 3 --time-limit 300
+ns-pipe-partkill                  --workload pipeline --nemesis part-kill --namespace-groups 2 --queues 3 --time-limit 300
+ns-pipe-pausekill                 --workload pipeline --nemesis pause-kill --namespace-groups 2 --queues 3 --time-limit 300
+ns-pipe-lz-kill                   --workload pipeline --lazyfs --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300
+ns-txnmix-none                    --workload txnmix --nemesis none --namespace-groups 2 --queues 3 --time-limit 300
+ns-txnmix-kill                    --workload txnmix --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300
+ns-txnmix-pause                   --workload txnmix --nemesis pause --namespace-groups 2 --queues 3 --time-limit 300
+ns-txnmix-part                    --workload txnmix --nemesis partition --namespace-groups 2 --queues 3 --time-limit 300
+ns-txnmix-clock                   --workload txnmix --nemesis clock --namespace-groups 2 --queues 3 --time-limit 300
+ns-txnmix-gleader                 --workload txnmix --nemesis group-leader --namespace-groups 2 --queues 3 --time-limit 300
+ns-txnmix-gquorum                 --workload txnmix --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300
+ns-txnmix-restart                 --workload txnmix --nemesis restart --namespace-groups 2 --queues 3 --time-limit 300
+ns-txnmix-member                  --workload txnmix --nemesis membership --namespace-groups 2 --queues 3 --time-limit 300
+ns-txnmix-packet                  --workload txnmix --nemesis packet --namespace-groups 2 --queues 3 --time-limit 300
+ns-txnmix-deaf                    --workload txnmix --nemesis leader-deaf --namespace-groups 2 --queues 3 --time-limit 300
+ns-txnmix-partkill                --workload txnmix --nemesis part-kill --namespace-groups 2 --queues 3 --time-limit 300
+ns-txnmix-pausekill               --workload txnmix --nemesis pause-kill --namespace-groups 2 --queues 3 --time-limit 300
+ns-txnmix-lz-kill                 --workload txnmix --lazyfs --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300
+ns-bank-none                      --workload bank --nemesis none --namespace-groups 2 --queues 3 --time-limit 300
+ns-bank-kill                      --workload bank --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300
+ns-bank-pause                     --workload bank --nemesis pause --namespace-groups 2 --queues 3 --time-limit 300
+ns-bank-part                      --workload bank --nemesis partition --namespace-groups 2 --queues 3 --time-limit 300
+ns-bank-clock                     --workload bank --nemesis clock --namespace-groups 2 --queues 3 --time-limit 300
+ns-bank-gleader                   --workload bank --nemesis group-leader --namespace-groups 2 --queues 3 --time-limit 300
+ns-bank-gquorum                   --workload bank --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300
+ns-bank-restart                   --workload bank --nemesis restart --namespace-groups 2 --queues 3 --time-limit 300
+ns-bank-member                    --workload bank --nemesis membership --namespace-groups 2 --queues 3 --time-limit 300
+ns-bank-packet                    --workload bank --nemesis packet --namespace-groups 2 --queues 3 --time-limit 300
+ns-bank-deaf                      --workload bank --nemesis leader-deaf --namespace-groups 2 --queues 3 --time-limit 300
+ns-bank-partkill                  --workload bank --nemesis part-kill --namespace-groups 2 --queues 3 --time-limit 300
+ns-bank-pausekill                 --workload bank --nemesis pause-kill --namespace-groups 2 --queues 3 --time-limit 300
+ns-bank-lz-kill                   --workload bank --lazyfs --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300
+
+# Steps across namespaces, with every row out of the cache at each durable point
+ns-txnelle-cache1-kill            --workload txnelle --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_CACHE_BYTES=1
+ns-txnelle-cache1-part            --workload txnelle --nemesis partition --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_CACHE_BYTES=1
+ns-txnelle-cache1-gquorum         --workload txnelle --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_CACHE_BYTES=1
+ns-txnelle-cache1-lz-kill         --workload txnelle --lazyfs --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_CACHE_BYTES=1
+ns-pipe-cache1-kill               --workload pipeline --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_CACHE_BYTES=1
+ns-pipe-cache1-part               --workload pipeline --nemesis partition --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_CACHE_BYTES=1
+ns-pipe-cache1-gquorum            --workload pipeline --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_CACHE_BYTES=1
+ns-pipe-cache1-lz-kill            --workload pipeline --lazyfs --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_CACHE_BYTES=1
+ns-txnmix-cache1-kill             --workload txnmix --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_CACHE_BYTES=1
+ns-txnmix-cache1-part             --workload txnmix --nemesis partition --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_CACHE_BYTES=1
+ns-txnmix-cache1-gquorum          --workload txnmix --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_CACHE_BYTES=1
+ns-txnmix-cache1-lz-kill          --workload txnmix --lazyfs --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_CACHE_BYTES=1
+ns-bank-cache1-kill               --workload bank --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_CACHE_BYTES=1
+ns-bank-cache1-part               --workload bank --nemesis partition --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_CACHE_BYTES=1
+ns-bank-cache1-gquorum            --workload bank --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_CACHE_BYTES=1
+ns-bank-cache1-lz-kill            --workload bank --lazyfs --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_CACHE_BYTES=1
+
+# Steps across namespaces, every group on the node's one raft port
+ns-txnelle-oneport-kill           --workload txnelle --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --raft-one-port
+ns-txnelle-oneport-part           --workload txnelle --nemesis partition --namespace-groups 2 --queues 3 --time-limit 300 --raft-one-port
+ns-txnelle-oneport-gquorum        --workload txnelle --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300 --raft-one-port
+ns-pipe-oneport-kill              --workload pipeline --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --raft-one-port
+ns-pipe-oneport-part              --workload pipeline --nemesis partition --namespace-groups 2 --queues 3 --time-limit 300 --raft-one-port
+ns-pipe-oneport-gquorum           --workload pipeline --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300 --raft-one-port
+ns-txnmix-oneport-kill            --workload txnmix --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --raft-one-port
+ns-txnmix-oneport-part            --workload txnmix --nemesis partition --namespace-groups 2 --queues 3 --time-limit 300 --raft-one-port
+ns-txnmix-oneport-gquorum         --workload txnmix --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300 --raft-one-port
+ns-bank-oneport-kill              --workload bank --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --raft-one-port
+ns-bank-oneport-part              --workload bank --nemesis partition --namespace-groups 2 --queues 3 --time-limit 300 --raft-one-port
+ns-bank-oneport-gquorum           --workload bank --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300 --raft-one-port
+
+# Steps across namespaces in segment dedup mode, and binary transaction bodies
+ns-pipe-segment-kill              --workload pipeline --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --dedup-index segment
+ns-pipe-segment-part              --workload pipeline --nemesis partition --namespace-groups 2 --queues 3 --time-limit 300 --dedup-index segment
+ns-pipe-segment-gquorum           --workload pipeline --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300 --dedup-index segment
+ns-txnmix-segment-kill            --workload txnmix --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --dedup-index segment
+ns-txnmix-segment-part            --workload txnmix --nemesis partition --namespace-groups 2 --queues 3 --time-limit 300 --dedup-index segment
+ns-txnmix-segment-gquorum         --workload txnmix --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300 --dedup-index segment
+ns-pipe-binary-kill               --workload pipeline --binary --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300
+ns-pipe-binary-gquorum            --workload pipeline --binary --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300
+
+# Pushes across namespaces in one transaction (W1 --txn: 1-4 pushes, queues in three groups)
+ns-log-txn-none                   --workload log --txn --nemesis none --namespace-groups 2 --queues 3 --time-limit 300 --rate 200
+ns-log-txn-kill                   --workload log --txn --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --rate 200
+ns-log-txn-pause                  --workload log --txn --nemesis pause --namespace-groups 2 --queues 3 --time-limit 300 --rate 200
+ns-log-txn-part                   --workload log --txn --nemesis partition --namespace-groups 2 --queues 3 --time-limit 300 --rate 200
+ns-log-txn-clock                  --workload log --txn --nemesis clock --namespace-groups 2 --queues 3 --time-limit 300 --rate 200
+ns-log-txn-gleader                --workload log --txn --nemesis group-leader --namespace-groups 2 --queues 3 --time-limit 300 --rate 200
+ns-log-txn-gquorum                --workload log --txn --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300 --rate 200
+ns-log-txn-restart                --workload log --txn --nemesis restart --namespace-groups 2 --queues 3 --time-limit 300 --rate 200
+ns-log-txn-member                 --workload log --txn --nemesis membership --namespace-groups 2 --queues 3 --time-limit 300 --rate 200
+ns-log-txn-packet                 --workload log --txn --nemesis packet --namespace-groups 2 --queues 3 --time-limit 300 --rate 200
+ns-log-txn-deaf                   --workload log --txn --nemesis leader-deaf --namespace-groups 2 --queues 3 --time-limit 300 --rate 200
+ns-log-txn-partkill               --workload log --txn --nemesis part-kill --namespace-groups 2 --queues 3 --time-limit 300 --rate 200
+ns-log-txn-pausekill              --workload log --txn --nemesis pause-kill --namespace-groups 2 --queues 3 --time-limit 300 --rate 200
+ns-log-txn-lz-kill                --workload log --txn --lazyfs --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --rate 200
+
+# One group at a time: each workload's data in the namespace groups, faults on every group.
+# Not W13 feed: it reads the tenant feed, all pushes in ONE raft-log order, and with several
+# groups there are several logs (a feed read without a queue goes to the default group only).
+ns-log-none                       --workload log --rate 200 --nemesis none --namespace-groups 2 --queues 3 --time-limit 300
+ns-log-kill                       --workload log --rate 200 --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300
+ns-log-pause                      --workload log --rate 200 --nemesis pause --namespace-groups 2 --queues 3 --time-limit 300
+ns-log-part                       --workload log --rate 200 --nemesis partition --namespace-groups 2 --queues 3 --time-limit 300
+ns-log-gleader                    --workload log --rate 200 --nemesis group-leader --namespace-groups 2 --queues 3 --time-limit 300
+ns-log-gquorum                    --workload log --rate 200 --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300
+ns-log-lz-kill                    --workload log --rate 200 --lazyfs --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300
+ns-queue-none                     --workload queue --nemesis none --namespace-groups 2 --queues 3 --time-limit 300
+ns-queue-kill                     --workload queue --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300
+ns-queue-pause                    --workload queue --nemesis pause --namespace-groups 2 --queues 3 --time-limit 300
+ns-queue-part                     --workload queue --nemesis partition --namespace-groups 2 --queues 3 --time-limit 300
+ns-queue-gleader                  --workload queue --nemesis group-leader --namespace-groups 2 --queues 3 --time-limit 300
+ns-queue-gquorum                  --workload queue --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300
+ns-queue-lz-kill                  --workload queue --lazyfs --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300
+ns-register-none                  --workload register --nemesis none --namespace-groups 2 --queues 3 --time-limit 300
+ns-register-kill                  --workload register --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300
+ns-register-pause                 --workload register --nemesis pause --namespace-groups 2 --queues 3 --time-limit 300
+ns-register-part                  --workload register --nemesis partition --namespace-groups 2 --queues 3 --time-limit 300
+ns-register-gleader               --workload register --nemesis group-leader --namespace-groups 2 --queues 3 --time-limit 300
+ns-register-gquorum               --workload register --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300
+ns-register-lz-kill               --workload register --lazyfs --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300
+ns-counter-none                   --workload counter --nemesis none --namespace-groups 2 --queues 3 --time-limit 300
+ns-counter-kill                   --workload counter --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300
+ns-counter-pause                  --workload counter --nemesis pause --namespace-groups 2 --queues 3 --time-limit 300
+ns-counter-part                   --workload counter --nemesis partition --namespace-groups 2 --queues 3 --time-limit 300
+ns-counter-gleader                --workload counter --nemesis group-leader --namespace-groups 2 --queues 3 --time-limit 300
+ns-counter-gquorum                --workload counter --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300
+ns-counter-lz-kill                --workload counter --lazyfs --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300
+ns-claim-none                     --workload claim --nemesis none --namespace-groups 2 --queues 3 --time-limit 300
+ns-claim-kill                     --workload claim --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300
+ns-claim-pause                    --workload claim --nemesis pause --namespace-groups 2 --queues 3 --time-limit 300
+ns-claim-part                     --workload claim --nemesis partition --namespace-groups 2 --queues 3 --time-limit 300
+ns-claim-gleader                  --workload claim --nemesis group-leader --namespace-groups 2 --queues 3 --time-limit 300
+ns-claim-gquorum                  --workload claim --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300
+ns-claim-lz-kill                  --workload claim --lazyfs --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300
+ns-elle-none                      --workload elle --nemesis none --namespace-groups 2 --queues 3 --time-limit 300
+ns-elle-kill                      --workload elle --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300
+ns-elle-pause                     --workload elle --nemesis pause --namespace-groups 2 --queues 3 --time-limit 300
+ns-elle-part                      --workload elle --nemesis partition --namespace-groups 2 --queues 3 --time-limit 300
+ns-elle-gleader                   --workload elle --nemesis group-leader --namespace-groups 2 --queues 3 --time-limit 300
+ns-elle-gquorum                   --workload elle --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300
+ns-elle-lz-kill                   --workload elle --lazyfs --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300
+ns-dedup-none                     --workload dedup --nemesis none --namespace-groups 2 --queues 3 --time-limit 300
+ns-dedup-kill                     --workload dedup --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300
+ns-dedup-pause                    --workload dedup --nemesis pause --namespace-groups 2 --queues 3 --time-limit 300
+ns-dedup-part                     --workload dedup --nemesis partition --namespace-groups 2 --queues 3 --time-limit 300
+ns-dedup-gleader                  --workload dedup --nemesis group-leader --namespace-groups 2 --queues 3 --time-limit 300
+ns-dedup-gquorum                  --workload dedup --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300
+ns-dedup-lz-kill                  --workload dedup --lazyfs --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300
+ns-duppush-none                   --workload duppush --nemesis none --namespace-groups 2 --queues 3 --time-limit 300
+ns-duppush-kill                   --workload duppush --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300
+ns-duppush-pause                  --workload duppush --nemesis pause --namespace-groups 2 --queues 3 --time-limit 300
+ns-duppush-part                   --workload duppush --nemesis partition --namespace-groups 2 --queues 3 --time-limit 300
+ns-duppush-gleader                --workload duppush --nemesis group-leader --namespace-groups 2 --queues 3 --time-limit 300
+ns-duppush-gquorum                --workload duppush --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300
+ns-duppush-lz-kill                --workload duppush --lazyfs --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300
+ns-locks-none                     --workload locks --nemesis none --namespace-groups 2 --queues 3 --time-limit 300
+ns-locks-kill                     --workload locks --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300
+ns-locks-pause                    --workload locks --nemesis pause --namespace-groups 2 --queues 3 --time-limit 300
+ns-locks-part                     --workload locks --nemesis partition --namespace-groups 2 --queues 3 --time-limit 300
+ns-locks-gleader                  --workload locks --nemesis group-leader --namespace-groups 2 --queues 3 --time-limit 300
+ns-locks-gquorum                  --workload locks --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300
+ns-locks-lz-kill                  --workload locks --lazyfs --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300
+ns-sem-none                       --workload semaphore --nemesis none --namespace-groups 2 --queues 3 --time-limit 300
+ns-sem-kill                       --workload semaphore --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300
+ns-sem-pause                      --workload semaphore --nemesis pause --namespace-groups 2 --queues 3 --time-limit 300
+ns-sem-part                       --workload semaphore --nemesis partition --namespace-groups 2 --queues 3 --time-limit 300
+ns-sem-gleader                    --workload semaphore --nemesis group-leader --namespace-groups 2 --queues 3 --time-limit 300
+ns-sem-gquorum                    --workload semaphore --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300
+ns-sem-lz-kill                    --workload semaphore --lazyfs --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300
+
+# Variants
+ns-queue-qmode-kill               --workload queue --w2-group none --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300
+ns-queue-qmode-gquorum            --workload queue --w2-group none --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300
+ns-queue-extend-kill              --workload queue --w2-extend --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300
+ns-log-segment-kill               --workload log --dedup-index segment --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --rate 200
+ns-log-segment-gquorum            --workload log --dedup-index segment --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300 --rate 200
+ns-log-cache1-kill                --workload log --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --rate 200 --env QUEEN_STORE_CACHE_BYTES=1
+ns-log-cache1-lz-kill             --workload log --lazyfs --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --rate 200 --env QUEEN_STORE_CACHE_BYTES=1
+ns-register-cache1-kill           --workload register --nemesis kill --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_CACHE_BYTES=1
+ns-elle-cache1-gquorum            --workload elle --nemesis group-quorum --namespace-groups 2 --queues 3 --time-limit 300 --env QUEEN_STORE_CACHE_BYTES=1
