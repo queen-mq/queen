@@ -9,8 +9,11 @@
 //                      analytics/workload?groupBy=queue, the alert lines
 //   operators only:
 //   GET /api/v1/raft/members              the nodes
+//   GET /api/v1/cluster                   the sub-clusters, namespaces, moves and advice
+//                                         (a 404: no catalog, and none of it is shown)
 import { computed, inject, provide, watch } from 'vue'
-import { operator, system as systemApi } from '@/api'
+import { cluster as clusterApi, operator, system as systemApi } from '@/api'
+import { clusterNeeds, isNoCatalog, readCluster } from '@/console/cluster/catalog'
 import { useApi } from '@/composables/useApi'
 import { useAutoRefresh } from '@/composables/useRefresh'
 import { brokerStatus, cellIssues, workChip } from '@/composables/useBrokerStatus'
@@ -99,6 +102,32 @@ export function provideFrame() {
   useAutoRefresh(refreshCell)
   watch(canOperate, (live) => { if (live) refreshCell() })
 
+  // ---- the cluster of sub-clusters (PLAN_GROUPS_AND_MOVES_API.md): one read for
+  // the Cluster page's tabs, the Overview and the Queues page. A cluster without
+  // a catalog answers 404 no_catalog, remembered for the session like any route
+  // a broker lacks (stores/routeSupport.js): then nothing of it is shown.
+  const catalogRead = useApi(
+    routeSupport.guard('cluster', (config) => clusterApi.overview({ ...config, probe: true })),
+    { immediate: false },
+  )
+  const refreshCatalog = () => (canOperate.value ? catalogRead.refresh() : undefined)
+  refreshCatalog()
+  useAutoRefresh(refreshCatalog)
+  watch(canOperate, (live) => { if (live) refreshCatalog() })
+  const catalog = computed(() => {
+    const data = readCluster(catalogRead.data.value)
+    const error = catalogRead.error.value
+    return {
+      data,
+      error,
+      absent: !data && isNoCatalog(error),
+      failed: !data && !!error && !isNoCatalog(error),
+      waiting: !data && !error,
+    }
+  })
+  // What of it needs a person: a sub-cluster without a leader, a node not reporting, a failed move.
+  const catalogNeeds = computed(() => clusterNeeds(catalog.value.data))
+
   // The six numbers. A share is the node that runs out first.
   const system = computed(() => {
     if (!canOperate.value) return []
@@ -167,7 +196,7 @@ export function provideFrame() {
   const attention = computed(() => {
     const cellSevs = cell.value.issues.map((i) => i.sev)
     const queues = judged.value && qs.queues.value?.length ? queueAttention(qs.queues.value, gs.groups.value, ss.linesFor, os.ops.value).map((i) => i.sev) : []
-    return { count: cellSevs.length + queues.length }
+    return { count: cellSevs.length + queues.length + catalogNeeds.value.length }
   })
 
   // ---- ⌘K ----
@@ -220,6 +249,9 @@ export function provideFrame() {
     health,
     readHealth,
     refreshCell,
+    catalog,
+    catalogNeeds,
+    refreshCatalog,
     attention,
     canOperate,
     can: id.can,

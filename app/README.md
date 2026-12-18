@@ -40,6 +40,15 @@ many pages at once against a cluster other people use.
 `QUEEN_APP_BASE=/console/ npm run build` makes a build that is served under a
 prefix. `QUEEN_APP_OUT` changes where the build goes.
 
+`QUEEN_DEV_CLUSTER_FIXTURE=<state>` (dev only) answers the cluster API of
+sub-clusters and moves (`GET /api/v1/cluster` and the routes of
+`PLAN_GROUPS_AND_MOVES_API.md`) from `dev/cluster`, and sends every other call
+to the API above, as before. The states are `calm`, `moving`, `advice`,
+`joining`, `trouble`, `single` and `none` (no catalog: the page is as it was);
+`/__cluster-fixture/<state>` starts again in another one. Its starts, cancels,
+undos, advice and retires change what it answers, so every button can be
+tried. A build never has it.
+
 ## Where things are
 
 | Folder | What is in it |
@@ -53,6 +62,7 @@ prefix. `QUEEN_APP_OUT` changes where the build goes.
 | `src/ui` | The parts pages are made of: cards, lists, charts, details, dialogs |
 | `src/styles` | Colours, type and space (`tokens.css`), then the shared styles |
 | `index.html` | The theme, and the empty frame shown until the app starts |
+| `dev` | What the dev server answers by itself: the cluster fixture |
 | `test` | Tests of the plain modules, which need no browser |
 
 Addresses of the first console redirect to their page here (`src/router`).

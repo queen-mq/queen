@@ -28,6 +28,7 @@ import { bytes, plural, short, whole } from '@/ui/numbers'
 import { makeRowClick, useMore } from '@/ui/rows'
 import { acksText } from '@/composables/queueOps'
 import { HOUR_S, SORTS } from '@/console/queues/queuesView'
+import { placesOf } from '@/console/cluster/catalog'
 import { useQueuesPage } from '@/console/useQueuesPage'
 import { clock } from '@/console/useWindow'
 import { rate, span } from '@/console/words'
@@ -153,6 +154,9 @@ const allSpaces = ref(false)
 const most = computed(() => q.spaces.value[0]?.bytes || 1)
 const spaces = computed(() => (isStacked.value && !allSpaces.value ? q.spaces.value.slice(0, 8) : q.spaces.value))
 const spacesOut = computed(() => (allSpaces.value ? 0 : q.spaces.value.length - spaces.value.length + (out.value.ns || 0)))
+// in a cluster of sub-clusters, where each namespace lives: a quiet fact where the namespaces are named
+const places = computed(() => placesOf(frame.catalog.value.data))
+const placeOf = (ns) => places.value.get(ns || '')
 const KEEP = 4
 const keptBytes = computed(() => q.keepers.value.reduce((s, r) => s + (r.stored || 0), 0))
 </script>
@@ -169,7 +173,7 @@ const keptBytes = computed(() => q.keepers.value.reduce((s, r) => s + (r.stored 
       <QTabs :tabs="tabs" current="queues" label="Lists of this page" />
       <div class="fbar ql-bar">
         <QFind v-model="q.find.value" label="Find a queue" placeholder="Find a queue" slash />
-        <QNsPick :scope="q.scope" />
+        <QNsPick :scope="q.scope" :places="places.size ? places : null" />
         <QPick v-if="isStacked" v-model="sortKey" :options="sortOptions" label="Order" icon="sort" />
         <QSeg v-model="q.show.value" :options="shows" label="Show" />
       </div>
@@ -272,16 +276,17 @@ const keptBytes = computed(() => q.keepers.value.reduce((s, r) => s + (r.stored 
     </section>
 
     <div class="b-side pair" :class="{ two: q.keepers.value.length }">
-      <section class="card" aria-labelledby="ql-spaces">
+      <section class="card ql-spaces" aria-labelledby="ql-spaces">
         <div class="card-h"><QIcon name="entities" /><h2 id="ql-spaces" class="t-title">Namespaces</h2><span v-if="q.loaded.value" class="count">{{ whole(q.spaces.value.length) }}</span><span class="grow" /><span class="meta">stored</span></div>
         <div v-if="!q.loaded.value" class="list-b" aria-busy="true">
           <QSkelRows v-if="!q.listError.value" :rows="isStacked ? 5 : 9" line="ql-ns" bare :cols="['56%', { w: '100%' }, { r: 46 }]" />
         </div>
         <div v-else :key="String(allSpaces)" v-fit="(o) => { out = o }" :class="allSpaces && !isStacked ? 'list-s scroll' : 'list-b'">
           <button
-            v-for="s in spaces" :key="s.ns" class="line bare ql-ns" type="button" data-kind="ns" :aria-pressed="q.ns.value === s.ns" :title="q.ns.value === s.ns ? 'Show every queue' : 'Show only its queues'" @click="q.pickNs(s.ns)"
+            v-for="s in spaces" :key="s.ns" class="line bare ql-ns" type="button" data-kind="ns" :aria-pressed="q.ns.value === s.ns"
+            :title="`${q.ns.value === s.ns ? 'Show every queue' : 'Show only its queues'}${placeOf(s.ns) != null ? `. It lives in sub-cluster ${placeOf(s.ns)}` : ''}`" @click="q.pickNs(s.ns)"
           >
-            <span class="ql-nsn"><span class="name" :class="{ words: !s.ns }">{{ s.ns || 'no namespace' }}</span><span class="ink3">{{ whole(s.queues) }}</span></span>
+            <span class="ql-nsn"><span class="name" :class="{ words: !s.ns }">{{ s.ns || 'no namespace' }}</span><span class="ink3">{{ whole(s.queues) }}</span><span v-if="placeOf(s.ns) != null" class="ql-nsc">sub-cluster {{ placeOf(s.ns) }}</span></span>
             <span class="level"><i :style="{ width: `${((s.bytes || 0) / most) * 100}%` }" /></span>
             <span class="r ink2">{{ bytes(s.bytes) }}</span>
           </button>
@@ -329,6 +334,10 @@ const keptBytes = computed(() => q.keepers.value.reduce((s, r) => s + (r.stored 
 .ql-ns { grid-template-columns: minmax(0, 1fr) 33% 64px; column-gap: 16px; }
 .ql-nsn { display: flex; align-items: baseline; gap: 10px; min-width: 0; font-variant-numeric: tabular-nums; }
 .ql-nsn .name { flex: 0 1 auto; }
+/* its sub-cluster, in a cluster of them: only where the card has room for it whole */
+.ql-spaces { container: qlspaces / inline-size; }
+.ql-nsc { flex: none; font-size: var(--t-label); color: var(--ink3); white-space: nowrap; }
+@container qlspaces (max-width: 479px) { .ql-nsc { display: none; } }
 .ql-keep { grid-template-columns: minmax(0, 1fr) auto; min-height: 36px; }
 @container queues (min-width: 1240px) {
   .ql { grid-template-columns: minmax(0, 1fr) 124px 60px 84px 52px 64px 52px 72px 76px 120px; column-gap: 16px; }

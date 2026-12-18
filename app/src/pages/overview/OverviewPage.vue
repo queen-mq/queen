@@ -108,7 +108,7 @@ const top = computed(() => {
   if (!ov.ready.value || ov.error.value) return null
   const health = frame.health?.value || null
   const cell = frame.cell.value
-  return overviewTop(health, { system: frame.system.value, cell: !health && ov.settled.value && cell.status ? cell.issues : null, canOperate: frame.canOperate.value })
+  return overviewTop(health, { system: frame.system.value, cell: !health && ov.settled.value && cell.status ? cell.issues : null, canOperate: frame.canOperate.value, cluster: frame.catalogNeeds.value })
 })
 const plain = computed(() => !!ov.error.value || (ov.ready.value && ov.settled.value && !top.value))
 // 12-03, her pick A: each check is a cell that opens where it is explained, an

@@ -5,6 +5,11 @@
 // first. A node opens beside the list (?node=), and so does what the standby
 // link says (?standby=1). The one thing to do to a cell from here is to
 // promote it, when it is a standby.
+//
+// A cluster with a catalog (PLAN_GROUPS_AND_MOVES.md) has three tabs more:
+// Sub-clusters, Namespaces and Moves (SubClustersTab.vue, NamespacesTab.vue,
+// MovesTab.vue), and the Nodes tab says each node's sub-cluster. Without one
+// (GET /api/v1/cluster answers 404 no_catalog) the page is as it was.
 import { computed, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { describeApiError } from '@/api/errors'
@@ -31,7 +36,13 @@ import QTabs from '@/ui/QTabs.vue'
 import { col, colClass, gridOf, nameCol, skelOf } from '@/ui/grid'
 import { whole } from '@/ui/numbers'
 import { useOpen } from '@/ui/useOpen'
+import { catalogTabs } from '@/console/cluster/catalog'
+import { namespacesAnswer, nodeReport, otherNodes, subClustersAnswer } from '@/console/cluster/catalogRows'
+import { movesAnswer } from '@/console/cluster/moves'
+import MovesTab from './MovesTab.vue'
+import NamespacesTab from './NamespacesTab.vue'
 import NodeDetail from './NodeDetail.vue'
+import SubClustersTab from './SubClustersTab.vue'
 import PromoteCluster from './PromoteCluster.vue'
 import StandbyDetail from './StandbyDetail.vue'
 import HealthPanel from './HealthPanel.vue'
@@ -48,23 +59,40 @@ watch(() => route.query, (q) => { if (route.path === '/cluster') query.value = q
 // trial 12-02: with a health score (2.12), Health is the first tab and the page
 // opens on it; a broker without the score keeps Nodes first, as before.
 const hasHealth = computed(() => !!frame.health.value)
+// the cluster of sub-clusters: its tabs while its first read is on the way or
+// failed (they say so), never once it said there is no catalog
+const cat = computed(() => frame.catalog.value)
+const CATALOG = { subclusters: SubClustersTab, namespaces: NamespacesTab, moves: MovesTab }
+const hasCatalog = computed(() => !!cat.value.data)
 const shown = computed(() => {
   const t = query.value.tab
   if (t === 'log' || t === 'nodes') return t
+  if (CATALOG[t] && !cat.value.absent) return t
   return hasHealth.value ? 'health' : 'nodes'
 })
+const catalogTab = computed(() => (CATALOG[shown.value] ? shown.value : ''))
 // what the rest of the page draws (columns, charts): the nodes' unless the log's
 const tab = computed(() => (shown.value === 'log' ? 'log' : 'nodes'))
-const tabTo = (id) => {
-  const { tab: _tab, node: _node, standby: _standby, ...rest } = query.value
+// A tab's address: what another tab keeps open or narrowed is left behind; `extra` opens something there.
+const tabTo = (id, extra = {}) => {
+  const { tab: _tab, node: _node, standby: _standby, sc: _sc, namespace: _ns, tenant: _tenant, move: _move, nsq: _nsq, nshow: _nshow, ...rest } = query.value
   const first = hasHealth.value ? 'health' : 'nodes'
-  return { path: '/cluster', query: id === first ? rest : { ...rest, tab: id } }
+  return { path: '/cluster', query: id === first ? { ...rest, ...extra } : { ...rest, tab: id, ...extra } }
 }
-const tabs = computed(() => [
-  ...(hasHealth.value ? [{ id: 'health', label: 'Health', n: frame.health.value.score, ring: ['act_today', 'act_now', 'down'].includes(frame.health.value.band), to: tabTo('health') }] : []),
-  { id: 'nodes', label: 'Nodes', to: tabTo('nodes') },
-  { id: 'log', label: 'Log and store', to: tabTo('log') },
-])
+const tabs = computed(() => {
+  const counts = catalogTabs(cat.value.data)
+  const show = hasCatalog.value || !!catalogTab.value
+  return [
+    ...(hasHealth.value ? [{ id: 'health', label: 'Health', n: frame.health.value.score, ring: ['act_today', 'act_now', 'down'].includes(frame.health.value.band), to: tabTo('health') }] : []),
+    { id: 'nodes', label: 'Nodes', to: tabTo('nodes') },
+    { id: 'log', label: 'Log and store', to: tabTo('log') },
+    ...(show ? [
+      { id: 'subclusters', label: 'Sub-clusters', ...counts.subclusters, to: tabTo('subclusters') },
+      { id: 'namespaces', label: 'Namespaces', ...counts.namespaces, to: tabTo('namespaces') },
+      { id: 'moves', label: 'Moves', ...counts.moves, to: tabTo('moves') },
+    ] : []),
+  ]
+})
 
 // ---- the rows ----
 const status = computed(() => c.status.value)
@@ -91,6 +119,12 @@ const LOG = [
 ]
 const columns = computed(() => (tab.value === 'log' ? LOG : NODES.value))
 const rows = computed(() => (tab.value === 'log' ? storeCells(status.value, c.view.value) : nodeCells(status.value, c.view.value)))
+// What the catalog says of each node (its sub-cluster, its part there, the
+// catalog, its state); a node it says is not reporting needs you.
+const reports = computed(() => new Map(rows.value.map((r) => [r.key, nodeReport(cat.value.data, r.name, { now: Date.now() })])))
+const reportOf = (r) => reports.value.get(r.key) || null
+// the nodes of the other sub-clusters: their tab lists them
+const others = computed(() => otherNodes(cat.value.data, rows.value.map((r) => r.name)))
 function small(r) {
   if (r.error) return { main: 'unreachable', sub: r.error, side: '' }
   const x = r.cells
@@ -107,11 +141,18 @@ const open = useOpen({
 }, () => rows.value.map((r) => `node:${r.key}`))
 const picked = computed(() => (open.key.value?.startsWith('node:') ? open.key.value.slice(5) : ''))
 const detail = computed(() => (picked.value ? c.detail(picked.value) : null))
+const pickedReport = computed(() => (picked.value ? nodeReport(cat.value.data, picked.value, { now: Date.now() }) : null))
 const promoting = ref(false)
 
 // ---- the header ----
 // on a computer the bar keeps it only when it needs you (12-03): the cards say the rest
 const answer = computed(() => {
+  if (catalogTab.value) {
+    const data = cat.value.data
+    if (!data) return cat.value.failed ? false : null
+    // the tab's first block says it, needs included: the bar keeps its room for the six tabs
+    return { subclusters: subClustersAnswer, namespaces: namespacesAnswer, moves: movesAnswer }[catalogTab.value](data)
+  }
   const a = cellAnswer(c.verdict.value, { issues: c.issues.value, status: status.value, view: c.view.value, link: c.linkRow.value })
   return a?.needs ? { ...a, keep: true } : a
 })
@@ -177,6 +218,9 @@ const height = computed(() => {
     <section class="card b-main"><QState title="Only an operator can open this page">It covers every tenant on {{ where }}, so it takes an operator who is signed in as one now.</QState></section>
   </QBoard>
 
+  <!-- the cluster of sub-clusters: each tab is a list and a column beside it -->
+  <component :is="CATALOG[catalogTab]" v-else-if="catalogTab" :key="catalogTab" :tabs="tabs" :tab-to="tabTo" />
+
   <!-- trial 12-02: the Health tab is one card and "In this cell", one window tall (QBoard's
        list); the nodes' charts stay on Nodes and Log and store -->
   <QBoard v-else :shape="shown === 'health' ? 'list' : 'cell'" :style="height">
@@ -197,14 +241,17 @@ const height = computed(() => {
         <div v-else class="list-s scroll cn-list" :style="gridOf(columns)" :role="isPhone ? undefined : 'table'" aria-label="Nodes" tabindex="-1">
           <template v-if="isPhone">
             <button v-for="r in rows" :key="r.key" class="line small-row" type="button" :data-key="`node:${r.key}`" :aria-current="open.is(`node:${r.key}`)" aria-haspopup="dialog" @click="open.toggle(`node:${r.key}`)">
-              <span class="cn-n"><QRing :grey="!r.needs" /><QMid class="name" :text="r.name" /></span><span class="r ink2">{{ small(r).main }}</span>
-              <span class="small-sub ink3"><span class="ell">{{ small(r).sub }}</span></span><span class="r ink2">{{ small(r).side }}</span>
+              <span class="cn-n"><QRing :grey="!r.needs && !reportOf(r)?.needs" /><QMid class="name" :text="r.name" /></span><span class="r ink2">{{ small(r).main }}</span>
+              <span class="small-sub ink3"><span class="ell">{{ [reportOf(r)?.tag, small(r).sub].filter(Boolean).join(', ') }}</span></span><span class="r ink2">{{ small(r).side }}</span>
             </button>
           </template>
           <template v-else>
             <div class="lab top cols" role="row"><span v-for="(x, i) in columns" :key="x.key" role="columnheader" :class="colClass(x, i)" :title="x.title || undefined">{{ x.label }}</span></div>
             <div v-for="r in rows" :key="r.key" class="line click cols" role="row" :data-key="`node:${r.key}`" :aria-current="open.is(`node:${r.key}`)" @click="open.toggle(`node:${r.key}`)">
-              <span class="cn-n" role="rowheader"><QRing :grey="!r.needs" /><button class="open" type="button" :aria-expanded="open.is(`node:${r.key}`)"><QMid :text="r.name" /></button></span>
+              <span class="cn-n" role="rowheader">
+                <QRing :grey="!r.needs && !reportOf(r)?.needs" /><button class="open" type="button" :aria-expanded="open.is(`node:${r.key}`)"><QMid :text="r.name" /></button>
+                <span v-if="reportOf(r)?.tag" class="tag cn-tag" :title="[reportOf(r).tag, reportOf(r).zone && `in ${reportOf(r).zone}`].filter(Boolean).join(', ')">{{ reportOf(r).tag }}</span>
+              </span>
               <span v-if="r.error" class="cn-gone ell" role="cell" :title="r.error"><span class="ink">{{ r.role }}</span> {{ r.error }}</span>
               <template v-else><QCell v-for="x in columns.slice(1)" :key="x.key" :col="x" :cell="r.cells[x.key]" /></template>
             </div>
@@ -212,6 +259,7 @@ const height = computed(() => {
         </div>
         <div class="card-f">
           <span :class="{ ink2: says.needs, ell: !isPhone }" :title="says.title || says.text"><QRing v-if="says.needs" class="mark" />{{ says.text }}</span><span class="grow" />
+          <RouterLink v-if="others.length" class="link cn-more" :to="tabTo('subclusters')" :title="`The nodes of the other sub-clusters: ${others.map((n) => n.name).join(', ')}`">{{ whole(others.length) }} more in other sub-clusters <QIcon name="right" sm /></RouterLink>
           <QApi v-if="!isPhone" call="GET /api/v1/raft/members" />
         </div>
       </template>
@@ -248,7 +296,7 @@ const height = computed(() => {
     </template>
 
     <StandbyDetail v-if="open.key.value === 'standby'" :link="c.linkRow.value" :words="segments(c.linkRow.value.text)" @close="open.close()" @promote="promoting = true" />
-    <NodeDetail v-else-if="picked && loaded" :node="detail" :name="picked" :issues="issues" @close="open.close()" />
+    <NodeDetail v-else-if="picked && loaded" :node="detail" :name="picked" :issues="issues" :report="pickedReport" :sc-to="(n) => tabTo('subclusters', { sc: String(n) })" @close="open.close()" />
   </QBoard>
 
   <PromoteCluster :open="promoting" :where="where" :source="c.linkRow.value.source || ''" @close="promoting = false" @done="c.reread()" />
@@ -257,6 +305,10 @@ const height = computed(() => {
 <style>
 .cn-n { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .cn-n > .open, .cn-n > .name { flex: 0 1 auto; }
+/* the node's sub-cluster, when the cluster has a catalog: quiet words after its name, the first to go */
+.cn-n > .cn-tag { flex: 0 10 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cn-n:has(> .cn-tag) > .open { width: auto; }
+.card-f > .cn-more { flex: none; }
 .cn-pro { display: inline-flex; align-items: center; gap: 9px; }
 .cn-gone { grid-column: 2 / -1; color: var(--ink3); }
 .cn-extra { color: var(--ink3); }

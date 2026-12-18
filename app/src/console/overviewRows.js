@@ -49,10 +49,14 @@ const sentence = (s) => (s ? s[0].toUpperCase() + s.slice(1) : '')
  * @param {{ id: string, value: string|null }[]} o.system  the top bar's numbers (useFrame.js)
  * @param {{ key: string, words: string, why?: string }[]|null} o.cell  the console's node issues; null: not read
  * @param {boolean} o.canOperate  an operator: a node that needs you gets Open Cluster
+ * @param {{ key: string, title: string, why: string, node?: string, tab: string, open: object }[]} o.cluster
+ *   what of the sub-clusters needs a person (console/cluster/catalog.js clusterNeeds): a
+ *   sub-cluster without a leader, a node not reporting, a failed move. With the voters, as
+ *   they are about who leads and who answers; each opens its tab of Cluster.
  * @returns {null | { tone: 'ok'|'watch'|'needs', title: string,
  *   checks: { id: 'voters'|'limits'|'risk', tone: string, name: string, fact: string, act?: string, to?: string|object }[] }}
  */
-export function overviewTop(health, { system = [], cell = null, canOperate = false } = {}) {
+export function overviewTop(health, { system = [], cell = null, canOperate = false, cluster = [] } = {}) {
   if (!health && !cell) return null
   const at = Object.fromEntries(system.filter((s) => s.value != null).map((s) => [s.id, String(s.value)]))
   const commits = at.commits ? at.commits.replace(/\/s$/, '') : ''
@@ -88,6 +92,12 @@ export function overviewTop(health, { system = [], cell = null, canOperate = fal
       low[id].push({ tone: 'needs', name: i.words, fact: i.why || '', node, queue: null })
     }
   }
+  // the sub-clusters' (PLAN_GROUPS_AND_MOVES_API.md), first: each needs a person
+  low.voters.unshift(...(cluster || []).map((x) => ({
+    // its first sentence, as the health score's facts are: one fact, no full stop
+    score: -1, tone: 'needs', name: x.title, fact: String(x.why || '').split(/\.\s/)[0].replace(/\.$/, ''), node: x.node ?? null, queue: null,
+    to: { path: '/cluster', query: { tab: x.tab, ...x.open } },
+  })))
 
   const ids = health ? ['voters', 'limits', 'risk'] : ['voters', 'limits']
   const checks = ids.map((id) => {
@@ -97,7 +107,7 @@ export function overviewTop(health, { system = [], cell = null, canOperate = fal
     const check = { id, tone: worst.tone, name: worst.name, fact: `${worst.fact}${more}` }
     if (worst.tone !== 'needs') return check
     if (id === 'risk' && worst.queue) return { ...check, act: 'Open the queue', to: `/queues/${encodeURIComponent(worst.queue)}` }
-    if (id !== 'risk' && canOperate) return { ...check, act: 'Open Cluster', to: health ? { path: '/cluster', query: { tab: 'health' } } : '/cluster' }
+    if (id !== 'risk' && canOperate) return { ...check, act: 'Open Cluster', to: worst.to || (health ? { path: '/cluster', query: { tab: 'health' } } : '/cluster') }
     return check
   })
 

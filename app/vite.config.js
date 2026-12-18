@@ -1,6 +1,7 @@
 import { defineConfig } from 'vite'
 import vue from '@vitejs/plugin-vue'
 import { fileURLToPath, URL } from 'node:url'
+import { clusterFixture } from './dev/cluster/fixture.js'
 
 // Development points at the PROXY, not the broker: sign-in, tenancy, role
 // checks and 429s live there, and they are what the console has to behave
@@ -12,9 +13,14 @@ const UPSTREAM = process.env.QUEEN_DEV_UPSTREAM || 'http://localhost:6711'
 // found by its name, so it gets that, and only reads work there.
 const here = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:|\/|$)/.test(UPSTREAM)
 const upstream = { target: UPSTREAM, changeOrigin: !here }
+// QUEEN_DEV_CLUSTER_FIXTURE=<state> (dev only, off unless set): the cluster API
+// of sub-clusters and moves (PLAN_GROUPS_AND_MOVES_API.md) is answered from
+// dev/cluster, and every other call still goes to the upstream above. The
+// states are listed in dev/cluster/states.js. A build never has it.
+const FIXTURE = process.env.QUEEN_DEV_CLUSTER_FIXTURE || ''
 
 export default defineConfig({
-  plugins: [vue()],
+  plugins: [vue(), ...(FIXTURE ? [clusterFixture(FIXTURE)] : [])],
   // Served at the root today; a variable, so the same bundle can be mounted
   // under a prefix.
   base: process.env.QUEEN_APP_BASE || '/',

@@ -339,6 +339,48 @@ export const system = {
 }
 
 // ============================================
+// CLUSTER API — CELL-LEVEL: the cluster of sub-clusters
+// (PLAN_GROUPS_AND_MOVES_API.md, version 2.1). Reads for whoever may read
+// GET /api/v1/raft/members, writes for the operator and admin roles. A cluster
+// without a catalog answers 404 `no_catalog` on every route, as an older
+// broker answers 404: a state to render (the views are hidden), never a
+// failure to retry. Callers guard the reads with stores/routeSupport.js.
+//
+// A sub-cluster is a number; a namespace a string, '' the default one. The
+// branch says `group` until the rename (decision 2): console/cluster/catalog.js
+// reads `subCluster`, then `group`.
+// ============================================
+const sc = (n) => encodeURIComponent(String(n))
+export const cluster = {
+  /** The whole overview: catalog, totals, nodes, subClusters, namespaces {total, shown, rest}, pairs, moves, advice. */
+  overview: (config) => client.get('/api/v1/cluster', config),
+  /** `{from?, to?}` (the last hour by default, 24 h at most) → one value a step per node and per sub-cluster. */
+  history: (params, config) => client.get('/api/v1/cluster/history', { params, ...config }),
+  subClusters: (config) => client.get('/api/v1/cluster/sub-clusters', config),
+  /** 200 the sub-cluster, retired; 409 not_empty | holds_catalog | is_home. */
+  retire: (n, config) => client.post(`/api/v1/cluster/sub-clusters/${sc(n)}/retire`, null, config),
+  /** `{state: 'running' | 'all'}` → `{moves}`. */
+  moves: (params, config) => client.get('/api/v1/cluster/moves', { params, ...config }),
+  move: (id, config) => client.get(`/api/v1/cluster/moves/${encodeURIComponent(id)}`, config),
+  /** `{tenant, namespaces, to, copy?}` → 201 `{id}`; the refusals are console/cluster/refusals.js. */
+  startMove: (body, config) => client.post('/api/v1/cluster/moves', body, config),
+  /** 200 the move; 409 move_given_away past the point of return. */
+  cancelMove: (id, config) => client.post(`/api/v1/cluster/moves/${encodeURIComponent(id)}/cancel`, null, config),
+  /** 201 `{id}` of the move back; 409 move_not_kept outside the keep time. */
+  undoMove: (id, config) => client.post(`/api/v1/cluster/moves/${encodeURIComponent(id)}/undo`, null, config),
+  advice: (config) => client.get('/api/v1/cluster/advice', config),
+  /** 201 `{id}` of the move it describes; 409 advice_not_waiting, or a move's refusals. */
+  startAdvice: (id, config) => client.post(`/api/v1/cluster/advice/${encodeURIComponent(id)}/start`, null, config),
+  dismissAdvice: (id, config) => client.post(`/api/v1/cluster/advice/${encodeURIComponent(id)}/dismiss`, null, config),
+  namespaces: (config) => client.get('/api/v1/namespaces', config),
+  namespace: (ns, config) => client.get(`/api/v1/namespaces/${encodeURIComponent(ns)}`, config),
+  /** A sub-cluster's number, or 'auto' (the one with the most room, picked once) → 202 `{move}`, 200 when it lives there already. */
+  place: (ns, to, config) => client.put(`/api/v1/namespaces/${encodeURIComponent(ns)}`, { subCluster: to }, config),
+  /** `{kv: [...], locks: [...]}` → 200; 409 alias_elsewhere. */
+  setAliases: (ns, aliases, config) => client.put(`/api/v1/namespaces/${encodeURIComponent(ns)}/aliases`, aliases, config),
+}
+
+// ============================================
 // ACCESS API — TENANT-SCOPED, CLUSTER ADMINS ONLY. Who may use the acting
 // cluster and with which credentials: the proxy's /api/console/* routes
 // (proxy/src/console.rs), every one behind `require_admin`. The proxy owns
