@@ -99,6 +99,11 @@ pub trait OwnerReads {
     fn kv_alias(&self, _tenant: &str, _kv_ns: &str) -> Option<String> {
         None
     }
+    /// The namespace an alias row gives the locks of `name` of `tenant`
+    /// (their permits in the default namespace's locks), when one does.
+    fn lock_alias(&self, _tenant: &str, _name: &str) -> Option<String> {
+        None
+    }
 }
 
 /// The namespace a queue's configuration puts it in.
@@ -125,15 +130,101 @@ pub fn pid_owner(r: &dyn OwnerReads, pid: Pid) -> Owner {
     }
 }
 
-/// The owner of KV namespace `kv_ns` of `tenant`.
-pub fn kv_owner(r: &dyn OwnerReads, tenant: &str, kv_ns: &str) -> Owner {
+/// The owner of key `key` (when known) of KV namespace `kv_ns` of `tenant`:
+/// the namespace an alias gives the KV namespace, or the locks of the key's
+/// name in the default namespace's locks; else the KV namespace's own.
+pub fn kv_owner(r: &dyn OwnerReads, tenant: &str, kv_ns: &str, key: Option<&str>) -> Owner {
     if kv_ns == CATALOG_KV_NS || kv_ns == CROSS_KV_NS {
         return Owner::Group;
     }
     if let Some(ns) = r.kv_alias(tenant, kv_ns) {
         return Owner::ns(tenant, &ns);
     }
+    if kv_ns == namespaces::LOCKS_KV_NS {
+        if let Some(ns) = key
+            .and_then(namespaces::lock_name_of_key)
+            .and_then(|name| r.lock_alias(tenant, name))
+        {
+            return Owner::ns(tenant, &ns);
+        }
+    }
     Owner::ns(tenant, namespaces::namespace_of_kv_ns(kv_ns))
+}
+
+/// The namespace alias row `kind`/`name` of `tenant` names, committed.
+pub fn alias_of<R: Reads + ?Sized>(
+    r: &R,
+    tenant: &str,
+    kind: &str,
+    name: &str,
+) -> StoreResult<Option<String>> {
+    Ok(
+        r.kv(tenant, CATALOG_KV_NS, &namespaces::alias_key(kind, name))?
+            .and_then(|row| serde_json::from_slice::<serde_json::Value>(&row.value).ok())
+            .and_then(|v| {
+                v.get("namespace")
+                    .and_then(|n| n.as_str())
+                    .map(str::to_string)
+            }),
+    )
+}
+
+/// Every alias of `tenant` that names namespace `ns`: `(kind, name)`.
+pub fn aliases_to<R: Reads + ?Sized>(
+    r: &R,
+    tenant: &str,
+    ns: &str,
+) -> StoreResult<Vec<(String, String)>> {
+    let mut out = Vec::new();
+    r.scan_kv(
+        tenant,
+        CATALOG_KV_NS,
+        "alias/",
+        None,
+        usize::MAX,
+        &mut |key, row| {
+            let named = serde_json::from_slice::<serde_json::Value>(&row.value)
+                .ok()
+                .and_then(|v| {
+                    v.get("namespace")
+                        .and_then(|n| n.as_str())
+                        .map(str::to_string)
+                });
+            if named.as_deref() == Some(ns) {
+                if let Some((kind, name)) = key.trim_start_matches("alias/").split_once('/') {
+                    out.push((kind.to_string(), name.to_string()));
+                }
+            }
+            true
+        },
+    )?;
+    Ok(out)
+}
+
+/// The KV rows of namespace `k`, as `(KV namespace, key prefix)` scans: its
+/// own KV namespace and locks, but not one an alias gives another namespace,
+/// and the KV namespaces and lock names aliases give it.
+pub fn kv_scopes_of<R: Reads + ?Sized>(r: &R, k: &NsKey) -> StoreResult<Vec<(String, String)>> {
+    let mut out = Vec::new();
+    for kv_ns in kv_namespaces_of(&k.namespace) {
+        match alias_of(r, &k.tenant, namespaces::ALIAS_KV, &kv_ns)? {
+            Some(other) if other != k.namespace => {}
+            _ => out.push((kv_ns, String::new())),
+        }
+    }
+    for (kind, name) in aliases_to(r, &k.tenant, &k.namespace)? {
+        match kind.as_str() {
+            namespaces::ALIAS_KV => out.push((name, String::new())),
+            namespaces::ALIAS_LOCK => out.push((
+                namespaces::LOCKS_KV_NS.to_string(),
+                format!("{name}{}", crate::locks::SLOT_SEP),
+            )),
+            _ => {}
+        }
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
 }
 
 /// Every owner whose state `e` changes, pushed onto `out` (one for most
@@ -185,9 +276,12 @@ pub fn effect_owners(e: &Effect, r: &dyn OwnerReads, out: &mut Vec<Owner>) {
         | Effect::Watermark { pid, .. }
         | Effect::StreamsStatePut { pid, .. }
         | Effect::StreamsStateDelete { pid, .. } => out.push(pid_owner(r, *pid)),
-        Effect::KvPut { tenant, ns, .. } | Effect::KvDelete { tenant, ns, .. } => {
-            out.push(kv_owner(r, tenant, ns))
+        Effect::KvPut {
+            tenant, ns, key, ..
         }
+        | Effect::KvDelete {
+            tenant, ns, key, ..
+        } => out.push(kv_owner(r, tenant, ns, Some(key))),
         Effect::StreamsQueryUpsert { tenant, row, .. } => {
             out.push(queue_owner(r, tenant, &row.source_queue))
         }
@@ -340,13 +434,13 @@ pub fn row_owner(ks: Keyspace, key: &[u8], value: &[u8], r: &dyn OwnerReads) -> 
             queue_owner(r, &t, &q.source_queue)
         }
         Keyspace::Kv => {
-            let (t, kv_ns, _key) = keys::kv_parts(key)?;
-            kv_owner(r, &t, &kv_ns)
+            let (t, kv_ns, k) = keys::kv_parts(key)?;
+            kv_owner(r, &t, &kv_ns, Some(&k))
         }
         Keyspace::KvExpiry => {
             let kv_key = rows::kv_expiry_decode(value).ok()?;
-            let (t, kv_ns, _key) = keys::kv_parts(&kv_key)?;
-            kv_owner(r, &t, &kv_ns)
+            let (t, kv_ns, k) = keys::kv_parts(&kv_key)?;
+            kv_owner(r, &t, &kv_ns, Some(&k))
         }
         Keyspace::TimersDue => {
             let (_due, t, q, _key) = keys::timers_due_parts(key)?;
@@ -399,6 +493,18 @@ impl<R: Reads + ?Sized> OwnerReads for StoreOwner<'_, R> {
             .ok()
             .flatten()
             .map(|p| (p.tenant, p.queue))
+    }
+
+    fn kv_alias(&self, tenant: &str, kv_ns: &str) -> Option<String> {
+        alias_of(self.0, tenant, namespaces::ALIAS_KV, kv_ns)
+            .ok()
+            .flatten()
+    }
+
+    fn lock_alias(&self, tenant: &str, name: &str) -> Option<String> {
+        alias_of(self.0, tenant, namespaces::ALIAS_LOCK, name)
+            .ok()
+            .flatten()
     }
 }
 
@@ -527,13 +633,13 @@ pub fn for_each_row<R: Reads + ?Sized>(
             &mut go,
         )?;
     }
-    let mut kv_nss = kv_namespaces_of(&k.namespace);
-    kv_nss.extend(extra_kv.iter().cloned());
-    for kv_ns in kv_nss {
+    let mut scopes = kv_scopes_of(r, k)?;
+    scopes.extend(extra_kv.iter().map(|ns| (ns.clone(), String::new())));
+    for (kv_ns, prefix) in scopes {
         scan_into(
             r,
             Keyspace::Kv,
-            &keys::kv_ns_prefix(&k.tenant, &kv_ns),
+            &keys::kv(&k.tenant, &kv_ns, &prefix),
             f,
             &mut go,
         )?;

@@ -88,7 +88,7 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
             }
         }
         match op {
-            MoveOp::Arrive { spec } => self.plan_arrive(ov, spec),
+            MoveOp::Arrive { spec, aliases } => self.plan_arrive(ov, spec, aliases),
             MoveOp::Import {
                 spec,
                 rows,
@@ -204,7 +204,12 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
 
     // --------------------------------------------------------------- target
 
-    fn plan_arrive(&self, ov: &mut Overlay, spec: &MoveSpec) -> Planned {
+    fn plan_arrive(
+        &self,
+        ov: &mut Overlay,
+        spec: &MoveSpec,
+        aliases: &[(String, String)],
+    ) -> Planned {
         let me = self.me();
         if spec.to != me {
             return Err(refuse("bad_request", "arrive names another group"));
@@ -257,7 +262,29 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
             from: Some(spec.from),
             ..OwnerRow::active(spec.from, spec.version)
         };
-        let effects = self.owner_effects(ov, &k, Some(&row))?;
+        let mut effects = self.owner_effects(ov, &k, Some(&row))?;
+        // The namespace's aliases, before any of its rows: this group judges
+        // an aliased KV namespace or lock as the namespace's from here on.
+        let ops: Vec<KvOp> = aliases
+            .iter()
+            .map(|(kind, name)| KvOp::Put {
+                ns: CATALOG_KV_NS.to_string(),
+                key: namespaces::alias_key(kind, name),
+                value: serde_json::json!({ "namespace": spec.namespace })
+                    .to_string()
+                    .into_bytes(),
+                expiry: crate::rsm::planner::kv::KvExpiry::Forever,
+                expect: None,
+                required: false,
+                if_absent: true,
+            })
+            .collect();
+        if !ops.is_empty() {
+            ov.apply_effects(&effects);
+            let plan = self.plan_kv_writes(ov, &spec.tenant, &ops)?;
+            effects.extend(plan.effects);
+            return Ok(Plan::logged(effects, Outcome::Empty));
+        }
         self.logged(ov, effects)
     }
 
@@ -766,14 +793,21 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
     }
 
     /// The guard for a KV op of KV namespace `kv_ns`.
-    pub(crate) fn guard_kv(&self, ov: &Overlay, tenant: &str, kv_ns: &str) -> Result<(), Refusal> {
+    pub(crate) fn guard_kv(
+        &self,
+        ov: &Overlay,
+        tenant: &str,
+        kv_ns: &str,
+        key: Option<&str>,
+    ) -> Result<(), Refusal> {
         if !self.cfg.owners.might_tenant(tenant) {
             return Ok(());
         }
         if kv_ns == CATALOG_KV_NS || kv_ns == namespaces::CROSS_KV_NS {
             return Ok(());
         }
-        self.guard_owner(ov, tenant, namespaces::namespace_of_kv_ns(kv_ns))
+        let ns = self.kv_namespace_pub(ov, tenant, kv_ns, key)?;
+        self.guard_owner(ov, tenant, &ns)
     }
 
     /// The guard for a write to partition `pid`.

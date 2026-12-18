@@ -1084,7 +1084,10 @@ pub async fn run(
     write(
         &*g.target,
         &spec.tenant,
-        MoveOp::Arrive { spec: spec.clone() },
+        MoveOp::Arrive {
+            spec: spec.clone(),
+            aliases: s.aliases.clone(),
+        },
     )
     .await?;
     run.dies("registered")?;

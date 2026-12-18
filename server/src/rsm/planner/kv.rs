@@ -473,6 +473,16 @@ impl KvOp {
         }
     }
 
+    /// The first key the op names, a prefix included: what an alias of a
+    /// lock's name is judged by (a lock's ops name the permits of one name).
+    pub fn first_key(&self) -> Option<&str> {
+        match self {
+            KvOp::GetMany { keys, .. } => keys.first().map(String::as_str),
+            KvOp::GetPrefix { prefix, .. } => Some(prefix),
+            _ => self.key(),
+        }
+    }
+
     fn required(&self) -> bool {
         match self {
             KvOp::Put { required, .. }
@@ -1556,7 +1566,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
             };
             // A key of a namespace that is not active here does not expire
             // here: it moves (PLAN_GROUPS_AND_MOVES.md, the guard).
-            if self.owners().any() && self.guard_kv(ov, &tenant, &ns).is_err() {
+            if self.owners().any() && self.guard_kv(ov, &tenant, &ns, Some(&key)).is_err() {
                 continue;
             }
             match self.kv_row(ov, &tenant, &ns, &key)? {

@@ -1133,3 +1133,75 @@ async fn a_group_restored_from_before_a_move_serves_nothing_until_checked() {
         let _ = std::fs::remove_dir_all(&snap);
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn aliased_kv_namespaces_and_locks_move_with_their_namespace() {
+    use crate::rsm::planner::catalog::CatalogOp;
+    let dir = scratch("alias");
+    let gs = open_groups(&dir, 50).await;
+    let g0: &dyn Rsm = &*gs[0];
+    billing_workload(g0).await;
+    // An app that never named a namespace: its KV namespace and its lock.
+    kv(
+        g0,
+        json!([{"op": "put", "ns": "rates", "key": "eur", "value": {"r": 1.1}, "forever": true},
+               {"op": "put", "ns": "queen-locks", "key": "invoice-run#0", "value": {"owner": "w1"}, "forever": true},
+               {"op": "put", "ns": "queen-locks", "key": "other-run#0", "value": {"owner": "w2"}, "forever": true},
+               {"op": "put", "ns": "audit-kv", "key": "a", "value": 1, "forever": true}]),
+    )
+    .await
+    .expect("kv");
+    for (kind, name) in [("kv", "rates"), ("lock", "invoice-run")] {
+        g0.catalog_change(
+            ctx(),
+            CatalogOp::Alias {
+                kind: kind.into(),
+                name: name.into(),
+                namespace: "billing".into(),
+            },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("alias {kind}/{name}: {e}"));
+    }
+    let before = rows_of(&gs[0], "billing");
+    mover::run(
+        &groups_of(&gs, 0, 1),
+        spec("m-a", "billing", 0, 1),
+        MoveOptions::default(),
+        &|_p| {},
+    )
+    .await
+    .unwrap_or_else(|e| panic!("move: {} {}", e.code, e.message));
+    assert_eq!(
+        rows_of(&gs[1], "billing"),
+        before,
+        "every row arrived, aliased ones too"
+    );
+    let get = |g: usize, ns: &'static str, key: &'static str| {
+        let g = gs[g].clone();
+        async move { kv(&*g, json!([{"op": "get", "ns": ns, "key": key}])).await }
+    };
+    let here = get(1, "rates", "eur").await.expect("get at the owner");
+    assert_eq!(here[0]["value"], json!({"r": 1.1}), "{here:?}");
+    assert!(
+        get(0, "rates", "eur").await.is_err(),
+        "the old group refuses the aliased KV"
+    );
+    let lock = get(1, "queen-locks", "invoice-run#0")
+        .await
+        .expect("lock at the owner");
+    assert_eq!(lock[0]["value"], json!({"owner": "w1"}), "{lock:?}");
+    assert!(
+        get(0, "queen-locks", "invoice-run#0").await.is_err(),
+        "the old group refuses the aliased lock"
+    );
+    // What no alias names stays: another lock, another KV namespace.
+    let other = get(0, "queen-locks", "other-run#0")
+        .await
+        .expect("other lock");
+    assert_eq!(other[0]["value"], json!({"owner": "w2"}), "{other:?}");
+    let audit = get(0, "audit-kv", "a").await.expect("audit");
+    assert_eq!(audit[0]["value"], json!(1), "{audit:?}");
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -64,6 +64,19 @@ pub(super) const CATALOG_TTL: Duration = Duration::from_secs(10);
 /// take part in (PLAN_GROUPS_AND_MOVES.md, part 2).
 pub const SINGLE_NODE_CROSS_STEP: &str = "single_node_cross_step";
 
+/// The first key a KV op of a call names (`key`, `keys[0]` or `prefix`):
+/// what a lock's alias is judged by.
+fn op_first_key(op: &Value) -> Option<&str> {
+    op.get("key")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            op.get("keys")
+                .and_then(|k| k.get(0))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| op.get("prefix").and_then(Value::as_str))
+}
+
 /// How many prepared steps the resolver reads at a time ([`GroupRouter::resolve_cross_steps`]).
 const RESOLVE_PAGE: usize = 1000;
 
@@ -99,6 +112,10 @@ const WRONG_MARK: &str = "wrong_group: not in this raft group; ";
 pub(super) struct Catalog {
     /// Declared namespace → its group.
     namespaces: HashMap<String, usize>,
+    /// KV namespace, and lock name, → the namespace an alias row gives it
+    /// (part 5).
+    kv_aliases: HashMap<String, String>,
+    lock_aliases: HashMap<String, String>,
     /// Declared namespace → its placement's version (an owner row's; 1 for
     /// a row without one). A refusal naming an older one is not learned.
     versions: HashMap<String, u64>,
@@ -115,7 +132,18 @@ impl Catalog {
             else {
                 continue;
             };
-            if let Some(ns) = key.strip_prefix("ns/") {
+            if let Some(rest) = key.strip_prefix("alias/") {
+                let named = value.get("namespace").and_then(Value::as_str);
+                match (rest.split_once('/'), named) {
+                    (Some((namespaces::ALIAS_KV, name)), Some(ns)) => {
+                        self.kv_aliases.insert(name.to_string(), ns.to_string());
+                    }
+                    (Some((namespaces::ALIAS_LOCK, name)), Some(ns)) => {
+                        self.lock_aliases.insert(name.to_string(), ns.to_string());
+                    }
+                    _ => {}
+                }
+            } else if let Some(ns) = key.strip_prefix("ns/") {
                 if let Some(p) = PlacementRow::from_json(value) {
                     self.namespaces.insert(ns.to_string(), p.group);
                     let v = value.get("version").and_then(Value::as_u64).unwrap_or(1);
@@ -127,6 +155,24 @@ impl Catalog {
                 }
             }
         }
+    }
+
+    /// The namespace a KV op of `kv_ns` (first key `key`) belongs to: an
+    /// alias's for the KV namespace or the lock a key is a permit of; else
+    /// the KV namespace's own.
+    pub(super) fn kv_namespace<'a>(&'a self, kv_ns: &'a str, key: Option<&str>) -> &'a str {
+        if let Some(ns) = self.kv_aliases.get(kv_ns) {
+            return ns;
+        }
+        if kv_ns == namespaces::LOCKS_KV_NS {
+            if let Some(ns) = key
+                .and_then(namespaces::lock_name_of_key)
+                .and_then(|name| self.lock_aliases.get(name))
+            {
+                return ns;
+            }
+        }
+        namespaces::namespace_of_kv_ns(kv_ns)
     }
 
     /// The namespace of `queue`: the one its configure named, when that
@@ -396,8 +442,8 @@ impl GroupRouter {
         self.group_of_ns(cat, tenant, cat.home(queue))
     }
 
-    fn group_of_kv_ns(&self, cat: &Catalog, tenant: &str, kv_ns: &str) -> usize {
-        self.group_of_ns(cat, tenant, namespaces::namespace_of_kv_ns(kv_ns))
+    fn group_of_kv_ns(&self, cat: &Catalog, tenant: &str, kv_ns: &str, key: Option<&str>) -> usize {
+        self.group_of_ns(cat, tenant, cat.kv_namespace(kv_ns, key))
     }
 
     /// The group of a partition id as a client sends it (a decimal string):
@@ -473,7 +519,16 @@ impl GroupRouter {
             let g = route(self, &cat)?;
             match call(self.group(g)).await {
                 Err(e) => match wrong_of_kv(&e) {
-                    Some(w) => cat = self.learn(ctx, &w).await,
+                    Some(w) => {
+                        cat = self.learn(ctx, &w).await;
+                        // What the refusal taught may not change this call's
+                        // route: an alias that gives the KV namespace (or a
+                        // lock) to another namespace is new. Read the whole
+                        // catalog again.
+                        if route(self, &cat)? == g {
+                            cat = self.reload_catalog(ctx).await;
+                        }
+                    }
                     None => {
                         self.note(g);
                         return Err(e);
@@ -497,7 +552,7 @@ impl GroupRouter {
         let mut group: Option<usize> = None;
         for op in ops {
             let ns = op.get("ns").and_then(Value::as_str).unwrap_or("");
-            let g = self.group_of_kv_ns(cat, tenant, ns);
+            let g = self.group_of_kv_ns(cat, tenant, ns, op_first_key(op));
             match group {
                 None => group = Some(g),
                 Some(h) if h == g => {}
@@ -547,7 +602,7 @@ impl GroupRouter {
         let tenant = ctx.tenant.clone();
         self.routed_kv(
             &ctx,
-            |r, cat| Ok(r.group_of_kv_ns(cat, &tenant, &req.namespace)),
+            |r, cat| Ok(r.group_of_kv_ns(cat, &tenant, &req.namespace, Some(req.prefix.as_str()))),
             |g| {
                 let (ctx, req) = (ctx.clone(), req.clone());
                 async move { g.kv_list(ctx, req).await }
@@ -674,7 +729,7 @@ impl GroupRouter {
         }
         for op in list("kv") {
             let ns = op.get("ns").and_then(Value::as_str).unwrap_or("");
-            seen.push(self.group_of_kv_ns(cat, tenant, ns));
+            seen.push(self.group_of_kv_ns(cat, tenant, ns, op_first_key(&op)));
         }
         for op in list("timers") {
             if let Some(q) = op.get("queue").and_then(Value::as_str) {
@@ -1929,6 +1984,19 @@ impl GroupRouter {
             .trim_matches('/')
             .to_string();
         let name = percent_decode(&rest);
+        // `<ns>/aliases` (part 5).
+        if let Some(ns) = name.strip_suffix("/aliases") {
+            return match req.method.as_str() {
+                "PUT" => {
+                    let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+                    self.put_aliases(&ctx, ns, &body).await
+                }
+                _ => Ok(joined(
+                    405,
+                    json!({"code": "method_not_allowed", "error": "PUT"}),
+                )),
+            };
+        }
         let d = self.default_group(&tenant);
         let groups = json!({
             "default": d,
@@ -1941,6 +2009,17 @@ impl GroupRouter {
                 let cat = self.reload_catalog(&ctx).await;
                 let placed = cat.namespaces.get(&name).copied();
                 let version = cat.versions.get(&name).copied();
+                let named = |m: &HashMap<String, String>| -> Vec<String> {
+                    let mut v: Vec<String> = m
+                        .iter()
+                        .filter(|(_, ns)| **ns == name)
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    v.sort();
+                    v
+                };
+                let aliases =
+                    json!({"kv": named(&cat.kv_aliases), "locks": named(&cat.lock_aliases)});
                 Ok(joined(
                     200,
                     json!({
@@ -1948,6 +2027,7 @@ impl GroupRouter {
                         "group": placed.unwrap_or(d),
                         "subCluster": placed.unwrap_or(d),
                         "placementVersion": version,
+                        "aliases": aliases,
                         "declared": placed.is_some(),
                     }),
                 ))
@@ -2144,6 +2224,135 @@ fn next_ctx(ctx: &ReqCtx) -> ReqCtx {
 }
 
 /// A catalog change a group refused, as the route's answer.
+impl GroupRouter {
+    /// `PUT /api/v1/namespaces/<ns>/aliases` with `{"kv": [...], "locks":
+    /// [...]}`: those KV namespaces, and the locks of those names, belong to
+    /// `ns` (part 5), so a move takes them with it. Refused (`409
+    /// alias_elsewhere`) when one holds data in another group than `ns`'s:
+    /// an alias moves no data. Written in `ns`'s group first, then in the
+    /// catalog; each row once.
+    async fn put_aliases(&self, ctx: &ReqCtx, ns: &str, body: &Value) -> Result<ApiOut, RsmError> {
+        let tenant = ctx.tenant.clone();
+        let names = |k: &str| -> Vec<String> {
+            body.get(k)
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let (kv, locks) = (names("kv"), names("locks"));
+        if !namespaces::valid_name(ns) || ns.is_empty() {
+            return Ok(joined(
+                400,
+                json!({"code": "bad_request", "error": format!("namespace {ns:?} is not a valid name")}),
+            ));
+        }
+        let cat = self.reload_catalog(ctx).await;
+        let g = self.group_of_ns(&cat, &tenant, ns);
+        let d = self.default_group(&tenant);
+        // Where each named thing holds data today.
+        for x in &kv {
+            let gx = self.group_of_kv_ns(&cat, &tenant, x, None);
+            if gx != g && self.holds_kv(ctx, gx, x, "").await? {
+                return Ok(joined(
+                    409,
+                    json!({"code": "alias_elsewhere", "kvNamespace": x, "subCluster": gx,
+                           "error": format!("KV namespace {x:?} holds data in sub-cluster {gx}, \
+                                             not in {ns:?}'s ({g}): an alias moves no data")}),
+                ));
+            }
+        }
+        for l in &locks {
+            let gl = self.group_of_kv_ns(
+                &cat,
+                &tenant,
+                namespaces::LOCKS_KV_NS,
+                Some(&format!("{l}#")),
+            );
+            if gl != g
+                && self
+                    .holds_kv(
+                        ctx,
+                        gl,
+                        namespaces::LOCKS_KV_NS,
+                        &format!("{l}{}", crate::locks::SLOT_SEP),
+                    )
+                    .await?
+            {
+                return Ok(joined(
+                    409,
+                    json!({"code": "alias_elsewhere", "lock": l, "subCluster": gl,
+                           "error": format!("lock {l:?} is held in sub-cluster {gl}, not in \
+                                             {ns:?}'s ({g}): release it first")}),
+                ));
+            }
+        }
+        let ops = kv
+            .iter()
+            .map(|x| (namespaces::ALIAS_KV, x))
+            .chain(locks.iter().map(|l| (namespaces::ALIAS_LOCK, l)))
+            .map(
+                |(kind, name)| crate::rsm::planner::catalog::CatalogOp::Alias {
+                    kind: kind.to_string(),
+                    name: name.clone(),
+                    namespace: ns.to_string(),
+                },
+            );
+        for op in ops {
+            for group in if g != d { vec![g, d] } else { vec![d] } {
+                if let Err(e) = self
+                    .group(group)
+                    .catalog_change(next_ctx(ctx), op.clone())
+                    .await
+                {
+                    return Ok(catalog_refused(&e));
+                }
+            }
+        }
+        self.catalogs.forget(&tenant);
+        Ok(joined(
+            200,
+            json!({"namespace": ns, "aliases": {"kv": kv, "locks": locks}}),
+        ))
+    }
+
+    /// Whether group `g` holds a key of KV namespace `kv_ns` under `prefix`.
+    async fn holds_kv(
+        &self,
+        ctx: &ReqCtx,
+        g: usize,
+        kv_ns: &str,
+        prefix: &str,
+    ) -> Result<bool, RsmError> {
+        let page = self
+            .group(g)
+            .kv_list(
+                next_ctx(ctx),
+                KvListReq {
+                    namespace: kv_ns.to_string(),
+                    prefix: prefix.to_string(),
+                    after: None,
+                    limit: Some(1),
+                    keys_only: true,
+                    include_expired: false,
+                },
+            )
+            .await
+            .map_err(|e| match e {
+                KvFailure::Rsm(e) => e,
+                other => RsmError::Internal(format!("an alias's check: {other:?}")),
+            })?;
+        let v: Value = serde_json::from_str(&page).unwrap_or(Value::Null);
+        Ok(v.get("rows")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty()))
+    }
+}
+
 fn catalog_refused(e: &RsmError) -> ApiOut {
     let (status, code) = match e {
         RsmError::Rejected { code, .. }
@@ -2898,7 +3107,7 @@ fn step_namespaces(cat: &Catalog, txn: &ParsedTxn<'_>) -> std::collections::BTre
     }
     for op in list("kv") {
         if let Some(ns) = op.get("ns").and_then(Value::as_str) {
-            out.insert(namespaces::namespace_of_kv_ns(ns).to_string());
+            out.insert(cat.kv_namespace(ns, op_first_key(&op)).to_string());
         }
     }
     // (An ack names its partition, not its queue: it is not counted.)
@@ -3094,7 +3303,7 @@ impl GroupRouter {
             // keys to hold, and its group refuses it.
             let ns = op.get("ns").and_then(Value::as_str).unwrap_or("");
             placed.push((
-                self.group_of_kv_ns(cat, tenant, ns),
+                self.group_of_kv_ns(cat, tenant, ns, op_first_key(&op)),
                 "kv",
                 op,
                 flat,

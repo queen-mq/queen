@@ -74,25 +74,31 @@ fn refused_namespace(
     r: &dyn Reads,
     place: &crate::namespaces::GroupPlace,
     tenant: &str,
-    kv_namespaces: &[String],
+    kv_namespaces: &[(String, Option<String>)],
 ) -> crate::rsm::store::Result<Option<crate::rsm::planner::Refusal>> {
-    let mut judged: Vec<&str> = Vec::new();
-    for kv_ns in kv_namespaces {
+    let mut judged: Vec<String> = Vec::new();
+    for (kv_ns, key) in kv_namespaces {
         // The catalog's and the cross steps' rows are this group's own: a
         // namespace group keeps its acceptances and its steps there too.
         if kv_ns == crate::namespaces::CATALOG_KV_NS || kv_ns == crate::namespaces::CROSS_KV_NS {
             continue;
         }
-        let ns = crate::namespaces::namespace_of_kv_ns(kv_ns);
+        // An alias gives the KV namespace, or a lock's permits, to another
+        // namespace (part 5).
+        let owner = crate::rsm::owner::StoreOwner(r);
+        let ns = match crate::rsm::owner::kv_owner(&owner, tenant, kv_ns, key.as_deref()) {
+            crate::rsm::owner::Owner::Namespace(k) => k.namespace,
+            _ => continue,
+        };
         if judged.contains(&ns) {
             continue;
         }
-        judged.push(ns);
         if let Err(refused) =
-            crate::rsm::planner::catalog::namespace_here_committed(r, place, tenant, ns, None)?
+            crate::rsm::planner::catalog::namespace_here_committed(r, place, tenant, &ns, None)?
         {
             return Ok(Some(refused));
         }
+        judged.push(ns);
     }
     Ok(None)
 }
@@ -256,7 +262,8 @@ impl RaftFacade {
         let reads = ops.iter().any(KvOp::is_read);
         // A read-only call never reaches the planner and its namespace fence
         // (`planner/catalog.rs`): it is judged here, on the rows it reads.
-        let mut fence: Option<(crate::namespaces::GroupPlace, Vec<String>)> = None;
+        let mut fence: Option<(crate::namespaces::GroupPlace, Vec<(String, Option<String>)>)> =
+            None;
         let pre: Vec<KvOpOutcome> = if ops.iter().any(KvOp::is_planned) {
             // A call with a read, or with a put that sets a ttl, is answered
             // at its own position in the log.
@@ -363,7 +370,9 @@ impl RaftFacade {
             }
             fence = Some((
                 self.place.clone(),
-                ops.iter().map(|op| op.ns().to_string()).collect(),
+                ops.iter()
+                    .map(|op| (op.ns().to_string(), op.first_key().map(str::to_string)))
+                    .collect(),
             ));
             vec![KvOpOutcome::Deferred; ops.len()]
         };
@@ -433,9 +442,8 @@ impl RaftFacade {
             let read = self
                 .kv_read(&ctx, false, move |r, tenant, now| {
                     // The namespace fence (`planner/catalog.rs`), on the rows it reads.
-                    if let Some(refused) =
-                        refused_namespace(r, &place, tenant, std::slice::from_ref(&req.namespace))?
-                    {
+                    let scope = [(req.namespace.clone(), Some(req.prefix.clone()))];
+                    if let Some(refused) = refused_namespace(r, &place, tenant, &scope)? {
                         return Ok(Err(ReadStop::Refused(refused)));
                     }
                     let page = kvp::page_of(

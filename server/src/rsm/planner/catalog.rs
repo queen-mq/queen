@@ -73,6 +73,14 @@ pub enum CatalogOp {
     /// namespace (unless `group` is the default group itself). On `group`,
     /// when it is another: its acceptance.
     Place { namespace: String, group: u32 },
+    /// Alias row `kind`/`name` (part 5): KV namespace (`kv`) or the locks of
+    /// a name (`lock`) belong to `namespace`. Written once, on the tenant's
+    /// default group and on the namespace's own group.
+    Alias {
+        kind: String,
+        name: String,
+        namespace: String,
+    },
     /// Queue `queue` is in namespace `namespace`, placed in another group:
     /// the catalog row on the tenant's default group, refused while the
     /// queue exists there.
@@ -339,7 +347,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         tenant: &str,
         ops: &[KvOp],
     ) -> Result<(), Refusal> {
-        let mut judged: Vec<&str> = Vec::new();
+        let mut judged: Vec<String> = Vec::new();
         for op in ops {
             let kv_ns = op.ns();
             if op.is_write() && (kv_ns == CATALOG_KV_NS || kv_ns == namespaces::CROSS_KV_NS) {
@@ -351,14 +359,66 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                     ),
                 ));
             }
-            let ns = namespaces::namespace_of_kv_ns(kv_ns);
+            let ns = self.kv_namespace(ov, tenant, kv_ns, op.first_key())?;
             if judged.contains(&ns) {
                 continue;
             }
-            self.namespace_here(ov, tenant, ns, None)?;
+            self.namespace_here(ov, tenant, &ns, None)?;
             judged.push(ns);
         }
         Ok(())
+    }
+
+    /// The namespace a KV op of `kv_ns` (first key `key`) of `tenant`
+    /// belongs to: the one an alias row names for the KV namespace, or for
+    /// the lock a key of the default namespace's locks is a permit of
+    /// (part 5); else the KV namespace's own.
+    pub(crate) fn kv_namespace(
+        &self,
+        ov: &Overlay,
+        tenant: &str,
+        kv_ns: &str,
+        key: Option<&str>,
+    ) -> Result<String, Refusal> {
+        if let Some(ns) = self.alias_row(ov, tenant, namespaces::ALIAS_KV, kv_ns)? {
+            return Ok(ns);
+        }
+        if kv_ns == namespaces::LOCKS_KV_NS {
+            if let Some(name) = key.and_then(namespaces::lock_name_of_key) {
+                if let Some(ns) = self.alias_row(ov, tenant, namespaces::ALIAS_LOCK, name)? {
+                    return Ok(ns);
+                }
+            }
+        }
+        Ok(namespaces::namespace_of_kv_ns(kv_ns).to_string())
+    }
+
+    /// The namespace alias row `kind`/`name` names, with what this cycle
+    /// wrote.
+    fn alias_row(
+        &self,
+        ov: &Overlay,
+        tenant: &str,
+        kind: &str,
+        name: &str,
+    ) -> Result<Option<String>, Refusal> {
+        let (row, _) = self.catalog_row(ov, tenant, &namespaces::alias_key(kind, name))?;
+        Ok(row.and_then(|v| {
+            v.get("namespace")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        }))
+    }
+
+    /// [`Planner::kv_namespace`] for the guard.
+    pub(crate) fn kv_namespace_pub(
+        &self,
+        ov: &Overlay,
+        tenant: &str,
+        kv_ns: &str,
+        key: Option<&str>,
+    ) -> Result<String, Refusal> {
+        self.kv_namespace(ov, tenant, kv_ns, key)
     }
 
     /// The fence of a configure's `QueueUpsert` of `tenant`/`queue` to `cfg`
@@ -530,6 +590,52 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                         namespace: namespace.clone(),
                     }
                     .to_json(),
+                )
+            }
+            CatalogOp::Alias {
+                kind,
+                name,
+                namespace,
+            } => {
+                let reserved = name == CATALOG_KV_NS
+                    || name == namespaces::CROSS_KV_NS
+                    || name.starts_with(namespaces::LOCKS_KV_NS);
+                let ok = match kind.as_str() {
+                    namespaces::ALIAS_KV => !reserved && name != namespace,
+                    namespaces::ALIAS_LOCK => {
+                        !name.is_empty() && !name.contains(crate::locks::SLOT_SEP)
+                    }
+                    _ => false,
+                };
+                if !ok || namespace.is_empty() || !namespaces::valid_name(namespace) {
+                    return Err(Refusal::client(
+                        "bad_request",
+                        format!("alias {kind}/{name} -> {namespace:?}: not a valid alias"),
+                    ));
+                }
+                if !home {
+                    // Only the namespace's own group keeps its aliases, beside
+                    // the catalog.
+                    let placed = self
+                        .catalog_row(ov, &c.tenant, &namespaces::namespace_key(namespace))?
+                        .0
+                        .as_ref()
+                        .and_then(PlacementRow::from_json)
+                        .map(|p| p.group);
+                    if placed != Some(place.group) {
+                        return Err(Refusal::client(
+                            "bad_request",
+                            format!(
+                                "namespace {namespace:?} does not live in group {}: its aliases \
+                                 are kept by its own group and the catalog",
+                                place.group
+                            ),
+                        ));
+                    }
+                }
+                (
+                    namespaces::alias_key(kind, name),
+                    serde_json::json!({ "namespace": namespace }),
                 )
             }
             CatalogOp::CrossPrepare { .. }

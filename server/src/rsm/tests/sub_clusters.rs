@@ -24,7 +24,7 @@ use crate::rsm::facade::groups::cluster::ClusterView;
 use crate::rsm::facade::groups::remote::RemoteGroup;
 use crate::rsm::facade::groups::{group_place, placement_with, GroupRouter};
 use crate::rsm::facade::real::RaftFacade;
-use crate::rsm::facade::{ApiReq, Deadline, PushReq, ReqCtx, Rsm, RsmBuildCtx};
+use crate::rsm::facade::{ApiReq, Deadline, PushReq, ReqCtx, Rsm, RsmBuildCtx, RsmError};
 use crate::rsm::link::driver::LinkSetup;
 use crate::rsm::replicator::raft::cluster::group_raft_addr;
 use crate::rsm::replicator::raft::{ClusterConfig, RaftOpts};
@@ -304,23 +304,35 @@ fn ctx() -> ReqCtx {
     ReqCtx::new(TENANT, Deadline::after(Duration::from_secs(15)))
 }
 
+/// A call of the API, sent again on a 503 or a timeout as a client does
+/// (these tests run several clusters at once on one machine).
 async fn api(r: &dyn Rsm, method: &str, path: &str, body: Value) -> (u16, Value) {
-    let out = r
-        .api(
-            ctx(),
-            ApiReq {
-                method: method.into(),
-                path: path.into(),
-                query: None,
-                body: if body.is_null() {
-                    Vec::new()
-                } else {
-                    body.to_string().into_bytes()
+    let end = Instant::now() + Duration::from_secs(30);
+    let out = loop {
+        let out = r
+            .api(
+                ctx(),
+                ApiReq {
+                    method: method.into(),
+                    path: path.into(),
+                    query: None,
+                    body: if body.is_null() {
+                        Vec::new()
+                    } else {
+                        body.to_string().into_bytes()
+                    },
                 },
-            },
-        )
-        .await
-        .unwrap_or_else(|e| panic!("{method} {path}: {e}"));
+            )
+            .await;
+        match out {
+            Err(RsmError::Retry { .. } | RsmError::NoLeader | RsmError::Timeout)
+                if Instant::now() < end =>
+            {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            other => break other.unwrap_or_else(|e| panic!("{method} {path}: {e}")),
+        }
+    };
     (
         out.status,
         serde_json::from_str(&out.body).unwrap_or(Value::Null),
@@ -449,6 +461,81 @@ async fn a_sub_cluster_joins_by_reporting_and_every_router_reaches_it() {
             .any(|x| x["name"] == "billing" && x["subCluster"] == 1),
         "{shown:?}"
     );
+    // Aliases (part 5): an app's KV namespace that never named billing.
+    // As a client does: a 503 (retry) is sent again, for a while.
+    let kv_on = |r: Arc<GroupRouter>, ops: Value| async move {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            let out = r
+                .kv(
+                    ctx(),
+                    crate::rsm::facade::KvReq {
+                        ops: ops.as_array().expect("ops").clone(),
+                    },
+                )
+                .await;
+            match out {
+                Err(crate::rsm::facade::KvFailure::Rsm(RsmError::Retry { .. }))
+                    if Instant::now() < end =>
+                {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                other => break other,
+            }
+        }
+    };
+    // One that holds data in another sub-cluster than billing's is refused.
+    kv_on(
+        n2.router.clone(),
+        json!([{"op": "put", "ns": "audit-kv", "key": "a", "value": 1, "forever": true}]),
+    )
+    .await
+    .expect("audit-kv lives at home");
+    let (s, b) = api(
+        &*n1.router,
+        "PUT",
+        "/api/v1/namespaces/billing/aliases",
+        json!({"kv": ["audit-kv"]}),
+    )
+    .await;
+    assert!(s == 409 && b["code"] == "alias_elsewhere", "{s} {b}");
+    let (s, b) = api(
+        &*n1.router,
+        "PUT",
+        "/api/v1/namespaces/billing/aliases",
+        json!({"kv": ["rates"], "locks": ["invoice-run"]}),
+    )
+    .await;
+    assert_eq!(s, 200, "{b}");
+    let (s, b) = api(
+        &*n3.router,
+        "GET",
+        "/api/v1/namespaces/billing",
+        Value::Null,
+    )
+    .await;
+    assert!(
+        s == 200 && b["aliases"]["kv"] == json!(["rates"]),
+        "{s} {b}"
+    );
+    // Written from a node of sub-cluster 0, it lands in billing's.
+    kv_on(
+        n2.router.clone(),
+        json!([{"op": "put", "ns": "rates", "key": "eur", "value": {"r": 1.1}, "forever": true}]),
+    )
+    .await
+    .expect("put rates");
+    let kv_held = |f: &RaftFacade, ns: &str, key: &str| {
+        f.with_store_for_test(|r| {
+            use crate::rsm::store::TypedReads;
+            Ok(r.kv(TENANT, ns, key)?.is_some())
+        })
+    };
+    assert!(
+        kv_held(&n5.data, "rates", "eur"),
+        "rates lives with billing, in sub-cluster 1"
+    );
+    assert!(!kv_held(&n1.data, "rates", "eur"), "not at home");
     // A move through the API, from a node of the sub-cluster it leaves: the
     // driver's calls to the other sub-cluster go over the network.
     let (s, b) = api(
@@ -503,6 +590,24 @@ async fn a_sub_cluster_joins_by_reporting_and_every_router_reaches_it() {
         .await
         .expect("push after the move");
     assert!(out.body.contains("queued"), "{}", out.body);
+    // The alias moved with billing: rates is read from sub-cluster 0 now,
+    // asked of a node of the sub-cluster it left.
+    let got = kv_on(
+        n6.router.clone(),
+        json!([{"op": "get", "ns": "rates", "key": "eur"}]),
+    )
+    .await
+    .expect("get rates");
+    assert_eq!(
+        got.results[0]["value"],
+        json!({"r": 1.1}),
+        "{:?}",
+        got.results
+    );
+    assert!(
+        kv_held(&n1.data, "rates", "eur"),
+        "rates moved to sub-cluster 0"
+    );
     // Sub-cluster 1 keeps the copy: it cannot be retired yet.
     let (s, b) = api(
         &*n1.router,

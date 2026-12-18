@@ -977,7 +977,7 @@ impl Command {
                     p.guard_queue(ov, &a.tenant, &a.queue, None)?;
                 }
                 for op in &t.kv {
-                    p.guard_kv(ov, &t.tenant, op.ns())?;
+                    p.guard_kv(ov, &t.tenant, op.ns(), op.first_key())?;
                 }
                 for op in &t.timers {
                     p.guard_queue(ov, &t.tenant, op.queue(), None)?;
@@ -986,7 +986,7 @@ impl Command {
             }
             Command::Kv(c) => {
                 for op in &c.ops {
-                    p.guard_kv(ov, &c.tenant, op.ns())?;
+                    p.guard_kv(ov, &c.tenant, op.ns(), op.first_key())?;
                 }
                 Ok(())
             }

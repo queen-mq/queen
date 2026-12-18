@@ -620,6 +620,9 @@ pub struct Survey {
     #[serde(with = "owner_json_opt")]
     pub owner: Option<OwnerRow>,
     pub applied_index: u64,
+    /// The aliases that give the namespace KV namespaces or lock names
+    /// (`(kind, name)`, part 5): they go with it, before any row.
+    pub aliases: Vec<(String, String)>,
 }
 
 /// Per keyspace, a count and a digest of every row of a namespace.
@@ -744,8 +747,13 @@ pub enum MoveOut {
 /// name.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum MoveOp {
-    /// Target: the namespace is arriving.
-    Arrive { spec: MoveSpec },
+    /// Target: the namespace is arriving, with the aliases that give it KV
+    /// namespaces or lock names (`(kind, name)`): written here before any of
+    /// its rows, so this group judges them as the namespace's.
+    Arrive {
+        spec: MoveSpec,
+        aliases: Vec<(String, String)>,
+    },
     /// Target: rows, then records, of the arriving namespace.
     Import {
         spec: MoveSpec,
@@ -792,7 +800,7 @@ pub enum MoveOp {
 impl MoveOp {
     pub fn spec(&self) -> Option<&MoveSpec> {
         match self {
-            MoveOp::Arrive { spec }
+            MoveOp::Arrive { spec, .. }
             | MoveOp::Import { spec, .. }
             | MoveOp::Clear { spec, .. }
             | MoveOp::Take { spec, .. }
@@ -867,9 +875,9 @@ fn queue_jobs<R: Reads + ?Sized>(
     Ok(jobs)
 }
 
-/// The jobs after the queues: stream queries, KV namespaces, discovery
-/// groups.
-fn rest_jobs(k: &NsKey, query_ids: &[[u8; 16]], extra_kv: &[String]) -> Vec<Job> {
+/// The jobs after the queues: stream queries, KV rows (by
+/// [`owner::kv_scopes_of`]), discovery groups.
+fn rest_jobs(k: &NsKey, query_ids: &[[u8; 16]], kv_scopes: &[(String, String)]) -> Vec<Job> {
     let mut jobs = Vec::new();
     for id in query_ids {
         jobs.push(Job::One(
@@ -877,10 +885,8 @@ fn rest_jobs(k: &NsKey, query_ids: &[[u8; 16]], extra_kv: &[String]) -> Vec<Job>
             keys::streams_query(&k.tenant, id),
         ));
     }
-    let mut kv = owner::kv_namespaces_of(&k.namespace);
-    kv.extend(extra_kv.iter().cloned());
-    for ns in kv {
-        jobs.push(Job::Scan(Keyspace::Kv, keys::kv_ns_prefix(&k.tenant, &ns)));
+    for (ns, prefix) in kv_scopes {
+        jobs.push(Job::Scan(Keyspace::Kv, keys::kv(&k.tenant, ns, prefix)));
     }
     jobs.push(Job::Discovery(keys::groups_prefix(&k.tenant, "")));
     jobs
@@ -1006,7 +1012,9 @@ pub fn walk_rows<R: Reads + ?Sized>(
         }
     }
     if cursor.phase <= 1 {
-        let jobs = rest_jobs(k, &query_ids, extra_kv);
+        let mut scopes = owner::kv_scopes_of(r, k)?;
+        scopes.extend(extra_kv.iter().map(|ns| (ns.clone(), String::new())));
+        let jobs = rest_jobs(k, &query_ids, &scopes);
         let first = if cursor.phase == 1 {
             cursor.job as usize
         } else {
@@ -1162,6 +1170,7 @@ pub fn survey<R: Reads + ?Sized>(r: &R, k: &NsKey, extra_kv: &[String]) -> Store
         deleting,
         owner: None,
         applied_index: r.applied_index()?,
+        aliases: owner::aliases_to(r, &k.tenant, &k.namespace)?,
     })
 }
 

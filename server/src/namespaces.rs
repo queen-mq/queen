@@ -407,6 +407,23 @@ pub fn namespace_of_kv_ns(kv_ns: &str) -> &str {
     }
 }
 
+/// An alias row (PLAN_GROUPS_AND_MOVES.md, part 5): a KV namespace (`kv`) or
+/// the locks of a name (`lock`) that belong to a namespace other than their
+/// own name's. Its catalog key.
+pub fn alias_key(kind: &str, name: &str) -> String {
+    format!("alias/{kind}/{name}")
+}
+
+/// [`alias_key`]'s kinds.
+pub const ALIAS_KV: &str = "kv";
+pub const ALIAS_LOCK: &str = "lock";
+
+/// The lock a key of a locks KV namespace is a permit of: the part before
+/// the slot separator (`<name>#<slot>`).
+pub fn lock_name_of_key(key: &str) -> Option<&str> {
+    key.split_once(crate::locks::SLOT_SEP).map(|(name, _)| name)
+}
+
 /// The KV namespace that holds the permits of `namespace`'s locks.
 pub fn locks_kv_ns(namespace: &str) -> String {
     if namespace.is_empty() {
