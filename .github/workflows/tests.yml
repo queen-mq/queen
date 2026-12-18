@@ -66,6 +66,59 @@ jobs:
       - name: ${{ matrix.suite }}
         run: test/run.sh --suite ${{ matrix.suite }} --no-build-broker -j 1
 
+  # test/raft/porcupine: the product binary as four local nodes in two raft
+  # groups (namespace `billing` in group 1), clients through any node and
+  # through namespace routing, while the harness kills, pauses and hands off
+  # leaders and cuts a node's Raft port (iptables, so the binary runs as root).
+  # Porcupine checks the KV and lock histories for linearizability; the steps
+  # across groups are checked for atomicity and conservation. The seed is the
+  # run id, printed in the log: `go run . -seed <id>` replays the schedule.
+  # On a failure the node logs and the Porcupine timelines are uploaded.
+  porcupine:
+    needs: broker-image
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      GOWORK: "off"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: test/raft/porcupine/go.mod
+          cache-dependency-path: test/raft/porcupine/go.sum
+      - uses: actions/download-artifact@v4
+        with:
+          name: queen-test-image
+          path: /tmp
+      - name: The broker binary from queen:test
+        run: |
+          docker load -i /tmp/queen-test.tar
+          id=$(docker create queen:test)
+          docker cp "$id":/app/bin/queen "$RUNNER_TEMP/queen"
+          docker rm "$id"
+      - name: The models reject the bugs they are meant to catch
+        working-directory: test/raft/porcupine
+        run: go test -race -count=1 ./...
+      - name: Build the harness
+        working-directory: test/raft/porcupine
+        run: go build -o "$RUNNER_TEMP/porcupine" .
+      - name: Chaos run (kills, pauses, hand-offs, Raft-port partitions)
+        run: |
+          mkdir -p "$RUNNER_TEMP/porcupine-work"
+          sudo modprobe sch_netem || echo "no sch_netem: the delay fault will not run"
+          sudo env TMPDIR="$RUNNER_TEMP/porcupine-work" "$RUNNER_TEMP/porcupine" \
+            -queen-bin "$RUNNER_TEMP/queen" -net-faults -duration 20s \
+            -seed ${{ github.run_id }}
+      - name: Make the run's files readable
+        if: always()
+        run: sudo chmod -R a+rX "$RUNNER_TEMP/porcupine-work" || true
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: porcupine-failure
+          path: ${{ runner.temp }}/porcupine-work
+          retention-days: 7
+
   # The JS client's TypeScript declarations (client-v2/*.d.ts), checked against
   # a strict and a loose consumer profile and against the JS modules they
   # describe (types-test/exportsParity.js). No broker: the type tests compile

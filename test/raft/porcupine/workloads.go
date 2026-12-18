@@ -802,6 +802,12 @@ func RunCrossKV(ctx context.Context, cl *Cluster, opts WorkloadOptions) Workload
 
 		const numWorkers = 4
 		const maxOpsPerWindow = 90
+		// The window's ops are spread over the whole window: unpaced, the 90
+		// ops of a window took under a second on a laptop, before the
+		// nemesis (started with the window) had faulted anything (CI replay
+		// 2026-12-18: kills=0 pauses=0 in every cross-kv run). The history
+		// stays at most 90 ops a window, so the solver stays fast.
+		pace := winDur * numWorkers / maxOpsPerWindow
 		var wg sync.WaitGroup
 		for wid := 0; wid < numWorkers; wid++ {
 			wg.Add(1)
@@ -810,6 +816,10 @@ func RunCrossKV(ctx context.Context, cl *Cluster, opts WorkloadOptions) Workload
 				rng := rand.New(rand.NewSource(opts.Seed + int64(w)*9973 + int64(wid)*3571 + 3))
 
 				for winCtx.Err() == nil && winCount.Load() < maxOpsPerWindow {
+					sleepCtx(winCtx, time.Duration(rng.Int63n(int64(2*pace)+1)))
+					if winCtx.Err() != nil {
+						break
+					}
 					if rng.Intn(100) < 35 {
 						// Single-group reader probing for torn 2PC reads.
 						ai := rng.Intn(CrossAccounts)
