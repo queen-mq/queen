@@ -120,6 +120,8 @@ struct NotifierWaker {
     notifier: Arc<Notifier>,
     gates: Arc<WaitGates>,
     engine: Arc<crate::rsm::consume::Engine>,
+    /// The batcher's dedup front, which apply feeds too (warm followers).
+    front: Arc<crate::rsm::dedup::DedupFront>,
 }
 
 impl Waker for NotifierWaker {
@@ -140,6 +142,10 @@ impl Waker for NotifierWaker {
 
     fn engine(&self) -> Option<Arc<crate::rsm::consume::Engine>> {
         Some(self.engine.clone())
+    }
+
+    fn dedup_front(&self) -> Option<Arc<crate::rsm::dedup::DedupFront>> {
+        Some(self.front.clone())
     }
 
     fn wants_append_wakes(&self) -> bool {
@@ -361,6 +367,9 @@ pub struct RaftFacade {
     /// ack, nack, renew, DLQ head and positional ack, and a transaction's
     /// consumption half, is its to serve while this node leads.
     engine: Arc<crate::rsm::consume::Engine>,
+    /// This node's dedup front: the batcher's planner and apply both feed it
+    /// (warm followers, 2026-12-18).
+    front: Arc<crate::rsm::dedup::DedupFront>,
     /// Push admission budget ([`crate::rsm::admit`], one per process);
     /// `None` when disabled.
     admit: Option<&'static crate::rsm::admit::AdmitGate>,
@@ -452,6 +461,12 @@ fn spawn_leader_commit_probe(repl: &Arc<NodeReplicator<HeedStore>>, lc: Arc<Lead
 }
 
 impl RaftFacade {
+    /// This node's dedup front (tests: warm followers).
+    #[cfg(test)]
+    pub(crate) fn dedup_front_for_test(&self) -> Arc<crate::rsm::dedup::DedupFront> {
+        self.front.clone()
+    }
+
     /// `/health`'s lag (ms): how far behind the leader this node's apply is,
     /// as the age of the last entry it applied — but only while it is more
     /// than [`ready_lag_entries`] behind the leader's commit index (read in
@@ -1130,10 +1145,16 @@ impl RaftFacade {
         engine.set_place(place.clone());
         batcher_cfg.plan.place = place.clone();
         let gates = Arc::new(WaitGates::default());
+        // The dedup front: the batcher's planner probes and feeds it, and
+        // apply feeds it on every node (warm followers, 2026-12-18), so a node
+        // that becomes leader holds every partition's ids.
+        let front = Arc::new(crate::rsm::dedup::DedupFront::from_env());
+        crate::rsm::dedup::DedupFront::spawn_sweeper(&front);
         let waker: Arc<dyn Waker> = Arc::new(NotifierWaker {
             notifier: ctx.notifier.clone(),
             gates: gates.clone(),
             engine: engine.clone(),
+            front: front.clone(),
         });
         let repl = Arc::new(
             NodeReplicator::open_with_opts(
@@ -1287,7 +1308,65 @@ impl RaftFacade {
         // is a standby by its own state can be promoted whatever this node's
         // configuration says today.
         let (link_tx, link_rx) = tokio::sync::mpsc::channel(LINK_QUEUE_DEPTH);
+        // Warm followers (2026-12-18): a partition this node's front does not
+        // hold when apply meets one of its appends is loaded in the background,
+        // from this node's store (its watermarks and its queue's window) and
+        // queue log (its committed ids from `txns_start`, below which they are
+        // gone).
+        if let Some(reader) = qlog_reader.clone() {
+            // Weak: the front outlives the facade's own store handle in a
+            // shutdown, which closes the store only once every handle is gone.
+            let store = Arc::downgrade(&store);
+            let src: crate::rsm::dedup::SeedSource = Arc::new(move |pid| {
+                let store = store.upgrade()?;
+                let (part, window_s) = store
+                    .read(|r| {
+                        let Some(part) = r.partition(pid)? else {
+                            return Ok(None);
+                        };
+                        let w = r
+                            .queue(&part.tenant, &part.queue)?
+                            .map_or(0, |q| q.dedup_window_seconds);
+                        Ok(Some((part, w)))
+                    })
+                    .ok()??;
+                if window_s <= 0 {
+                    return None;
+                }
+                let now_us = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_micros() as i64);
+                let floor_us = now_us.saturating_sub(i64::from(window_s) * 1_000_000);
+                let end = (part.last_offset + 1).max(0) as u64;
+                let queue_id = QLogReader::queue_id_of(&part.tenant, &part.queue);
+                let mut appends: Vec<(u64, i64, Vec<u8>)> = Vec::new();
+                reader
+                    .claim_frames(
+                        queue_id,
+                        pid,
+                        part.txns_start,
+                        end,
+                        true,
+                        &mut |base, _end, created_us, hashes| {
+                            if created_us >= floor_us {
+                                if let Some(h) = hashes {
+                                    appends.push((base, created_us, h));
+                                }
+                            }
+                            true
+                        },
+                    )
+                    .ok()?;
+                Some(crate::rsm::dedup::SeedRead {
+                    appends,
+                    end,
+                    floor_us,
+                })
+            });
+            front.set_seed_source(src);
+        }
         let batcher = Batcher::new(store.clone(), repl.clone(), batcher_cfg)
+            .with_front(front.clone())
             .with_reader(reader.clone())
             .with_qlog_reader(qlog_reader.clone())
             .with_quiesce(quiesce_rx)
@@ -1415,6 +1494,7 @@ impl RaftFacade {
             ),
             autopilot: super::autopilot::Autopilot::from_env(),
             engine,
+            front,
             admit,
             offload,
             place,
@@ -1449,6 +1529,7 @@ impl RaftFacade {
             pop_park_recheck: _,
             autopilot: _,
             engine,
+            front,
             admit: _,
             data_dir: _,
             gate: _,
@@ -1468,6 +1549,9 @@ impl RaftFacade {
         deletes.stop_all().await;
         drop(cmd_tx); // the batcher sees a closed channel, drains, and exits
         let _ = batcher_join.await; // its Arc<repl>/Arc<store> drop here
+                                    // The dedup front's background loader reads the queue logs: the
+                                    // facade's share goes now, apply's when its thread is joined below.
+        drop(front);
         drop(engine); // it holds the store too (its ticker's and the replicator's go with them)
         drop(reader); // the segment Shared reference the facade held
         drop(qlog_reader); // the qlog Shared reference the facade held

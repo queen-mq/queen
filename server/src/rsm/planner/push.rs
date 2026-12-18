@@ -180,6 +180,36 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         let base = (part_last_offset + 1) as u64;
         let created_at = self.now_us.max(part_last_created + 1);
 
+        // 2026-12-18: room in the dedup front for the survivors' hashes, taken
+        // before anything is planned. A front at its cap used to take them
+        // anyway and send the partition to whole-window scans for every later
+        // push (VM run, `segment` mode, 600k msg/s: after ~25 min the leader
+        // read 15 GB in 6 minutes and pushes fell to 0/s); now this push is
+        // refused (`429` + `Retry-After`), nothing of it runs, and the
+        // partition keeps its filter ([`crate::rsm::dedup::DedupFront::reserve`]).
+        let fronted =
+            self.front().enabled() && cfg.dedup_window_seconds > 0 && !super::is_placeholder(pid);
+        if fronted {
+            let floor = self
+                .now_us
+                .saturating_sub(cfg.dedup_window_seconds as i64 * SEC_US);
+            if !self.front().reserve(
+                pid,
+                survivors.len(),
+                created_at,
+                floor,
+                existing_pid.is_none(),
+            ) {
+                return Err(super::Refusal::overloaded(format!(
+                    "the dedup filter is full: no room for the {} new message ids of this push \
+                     to {}/{}; retry after older messages leave the dedup window",
+                    survivors.len(),
+                    cmd.queue,
+                    cmd.partition
+                )));
+            }
+        }
+
         // ---- assemble the append: survivors' frames concatenated (O20), their
         // hashes concatenated in frame order (16 B each, the codec asserts the
         // stride).
@@ -262,7 +292,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         // cycle: its id is a placeholder until the entry is numbered, and the
         // front's entries belong to real ids (its first push after it commits
         // seeds it from committed state, which is sound).
-        if self.front().enabled() && cfg.dedup_window_seconds > 0 && !super::is_placeholder(pid) {
+        if fronted {
             if existing_pid.is_none() {
                 self.front().note_created(pid);
             }
@@ -278,6 +308,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                 base,
                 created_at,
                 floor,
+                true,
             );
         }
         // Links into an ordinary queue (a transaction's `link`): it holds them,

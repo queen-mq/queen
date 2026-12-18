@@ -317,6 +317,140 @@ fn front_skips_the_committed_probe_for_unique_traffic() {
     assert!(s.bytes > 0, "front holds no filter bytes: {s:?}");
 }
 
+/// 2026-12-18: a front at its cap REFUSES a push that needs new filter room
+/// (`429` overloaded, nothing planned) instead of taking it and sending the
+/// partition to whole-window scans for every later push (the VM run that
+/// stopped at 0 msg/s). The partition keeps its filter, so a repeat of a stored
+/// message is still answered as a duplicate, and the room comes back once its
+/// older messages leave the dedup window.
+#[test]
+fn a_full_dedup_front_refuses_the_push_instead_of_scanning_the_whole_window() {
+    let mut cfg = qcfg();
+    cfg.dedup_window_seconds = 3600;
+    let mut c = Cell::new("front-full");
+    // 64 KiB: room for the partition's first three generations (21, 256 and
+    // 2,048 ids, ~14 KB); the fourth (16,384 ids, ~98 KB) does not fit.
+    c.enable_front_bytes(64 << 10);
+    let words: Vec<String> = (0..10_000).map(|i| format!("m{i}")).collect();
+    let mut refused_at = None;
+    for (k, chunk) in words.chunks(500).enumerate() {
+        c.advance(1_000);
+        let batch: Vec<&str> = chunk.iter().map(|s| s.as_str()).collect();
+        let cy = c.run(&[push_cfg(1 + k as u64, "q", "p0", &batch, cfg.clone())]);
+        if let Err(r) = cy.plan(0) {
+            assert!(
+                r.is_overloaded(),
+                "refused, but not as 429 overloaded: {r:?}"
+            );
+            assert!(!cy.logged, "a refused push must plan nothing");
+            refused_at = Some(k);
+            break;
+        }
+    }
+    let k = refused_at.expect("the front never filled: the push was taken past its cap");
+    assert_eq!(
+        k, 4,
+        "2,325 ids fit; the push of ids 2,000..2,500 is the first refused"
+    );
+    let s = c.front().stats();
+    assert_eq!(s.fallback_partitions, 0, "a partition fell back: {s:?}");
+    assert_eq!(
+        s.fallback_cap, 0,
+        "the cap sent a partition to fallback: {s:?}"
+    );
+    assert_eq!(s.probes_whole, 0, "a push scanned its whole window: {s:?}");
+    assert_eq!(s.refused, 1, "{s:?}");
+    assert!(s.bytes <= s.cap_bytes, "the front grew past its cap: {s:?}");
+
+    // The filter kept everything it was given: a repeat is still found.
+    c.advance(1_000);
+    let cy = c.run(&[push_cfg(100, "q", "p0", &["m7", "m1999"], cfg.clone())]);
+    let o = cy.outcome(0);
+    for v in verdicts(&o) {
+        assert!(
+            matches!(v, PushVerdict::Duplicate { .. }),
+            "repeat not found: {v:?}"
+        );
+    }
+
+    // Past the window the oldest generations age out and the refused push fits.
+    c.advance(3_601 * 1_000_000);
+    let batch: Vec<&str> = words[k * 500..(k + 1) * 500]
+        .iter()
+        .map(|s| s.as_str())
+        .collect();
+    let cy = c.run(&[push_cfg(101, "q", "p0", &batch, cfg.clone())]);
+    assert!(
+        cy.plan(0).is_ok(),
+        "still refused after the window: {:?}",
+        cy.plan(0)
+    );
+    let s = c.front().stats();
+    assert_eq!(s.fallback_partitions, 0, "{s:?}");
+    assert_eq!(s.refused, 1, "{s:?}");
+}
+
+/// 2026-12-18: a NEW leader's front (a reset after a leader change) that has
+/// no room to load a partition's ids refuses the push (`429`) instead of
+/// installing the partition as fallback, whose every later push scans its whole
+/// dedup window; for a second the partition's pushes are refused without
+/// reading its window again; with room it loads, and a repeat is still found.
+#[test]
+fn a_seed_with_no_room_refuses_the_push_instead_of_falling_back() {
+    let mut cfg = qcfg();
+    cfg.dedup_window_seconds = 3600;
+    let mut c = Cell::new("seed-full");
+    c.enable_front_bytes(1 << 20);
+    let words: Vec<String> = (0..3_000).map(|i| format!("s{i}")).collect();
+    for (k, chunk) in words.chunks(500).enumerate() {
+        c.advance(1_000);
+        let batch: Vec<&str> = chunk.iter().map(|s| s.as_str()).collect();
+        let cy = c.run(&[push_cfg(1 + k as u64, "q", "p0", &batch, cfg.clone())]);
+        assert!(cy.plan(0).is_ok(), "{:?}", cy.plan(0));
+    }
+    // A new leader: its front is empty, and 16 KiB cannot hold 3,000 ids
+    // (they need the 16,384-id generation, ~98 KB).
+    c.enable_front_bytes(16 << 10);
+    c.advance(1_000);
+    let cy = c.run(&[push_cfg(50, "q", "p0", &["n0", "n1"], cfg.clone())]);
+    match cy.plan(0) {
+        Err(r) => assert!(
+            r.is_overloaded(),
+            "refused, but not as 429 overloaded: {r:?}"
+        ),
+        Ok(p) => panic!("planned with no room for the seed: {p:?}"),
+    }
+    let s = c.front().stats();
+    assert_eq!(s.fallback_partitions, 0, "the seed went to fallback: {s:?}");
+    assert_eq!(s.partitions, 0, "nothing installed: {s:?}");
+    assert_eq!(s.refused, 1, "{s:?}");
+    // 2026-12-18: refused before the window is read (3,000 ids counted at
+    // 8 bytes do not fit in 16 KiB): a full front rereads nothing.
+    assert_eq!(s.seed_reads, 0, "a window that cannot fit was read: {s:?}");
+    // Within the second: refused again, without a second seed.
+    c.advance(1_000);
+    let cy = c.run(&[push_cfg(51, "q", "p0", &["n0", "n1"], cfg.clone())]);
+    assert!(
+        matches!(cy.plan(0), Err(r) if r.is_overloaded()),
+        "{:?}",
+        cy.plan(0)
+    );
+    assert_eq!(c.front().stats().refused, 1, "the window was read again");
+    // With room the partition loads, and a repeat is still a duplicate.
+    c.enable_front_bytes(1 << 20);
+    c.advance(1_000);
+    let cy = c.run(&[push_cfg(52, "q", "p0", &["s7", "n0"], cfg.clone())]);
+    let o = cy.outcome(0);
+    let v = verdicts(&o);
+    assert!(
+        matches!(v[0], PushVerdict::Duplicate { .. }),
+        "repeat not found: {:?}",
+        v[0]
+    );
+    assert!(matches!(v[1], PushVerdict::Created { .. }), "{:?}", v[1]);
+    assert_eq!(c.front().stats().fallback_partitions, 0);
+}
+
 /// Laptop micro-measurement (PERF-B): the planning cost and the committed
 /// probes-per-message the front removes, front OFF vs ON, isolated from apply
 /// (`plan_only` never writes). Not a gate; run with

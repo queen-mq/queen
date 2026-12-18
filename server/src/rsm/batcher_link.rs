@@ -423,6 +423,7 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
     /// waited for this node to lead when it does not.
     pub(super) fn adopt_link(&mut self, mode: LinkMode) {
         self.link = mode;
+        self.sync_front_term();
         if let Some(e) = &self.engine {
             e.set_standby(matches!(self.link, LinkMode::Standby(_)));
         }
@@ -636,6 +637,7 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
     pub(super) fn lose_link(&mut self, hint: Option<NodeId>) {
         self.fail_link(hint);
         self.link = LinkMode::Unknown;
+        self.sync_front_term();
         if let Some(e) = &self.engine {
             e.set_standby(false);
         }
@@ -736,6 +738,7 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
     pub(super) fn link_settle(&mut self) {
         if matches!(&self.link, LinkMode::Standby(s) if s.attach.is_some()) {
             self.link = LinkMode::Unknown;
+            self.sync_front_term();
         }
     }
 
@@ -774,7 +777,11 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
             "rsm link: this standby is promoted; it serves as an ordinary cluster from here",
         );
         self.link = LinkMode::Primary { promoted: true };
-        self.front.reset();
+        // Warm followers: as a standby every node's apply added the copied
+        // entries (`sync_front_term`), so the front is whole; from here the
+        // push planner adds this term's.
+        self.sync_front_term();
+        self.reset_front();
         self.invalidate_kept();
         self.begin_term_clock();
         if let Some(e) = &self.engine {

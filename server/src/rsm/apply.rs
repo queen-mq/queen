@@ -526,6 +526,13 @@ pub trait Notify: Send + Sync {
     fn engine(&self) -> Option<Arc<crate::rsm::consume::Engine>> {
         None
     }
+
+    /// The facade's dedup front: apply adds every committed append's ids to it
+    /// under `DEDUP_INDEX=segment` (warm followers, 2026-12-18;
+    /// [`crate::rsm::dedup::DedupFront::apply_append`]). `None`: it adds none.
+    fn dedup_front(&self) -> Option<Arc<crate::rsm::dedup::DedupFront>> {
+        None
+    }
 }
 
 /// Why apply stopped this node at one entry, as the operator needs it: which
@@ -1284,6 +1291,9 @@ pub struct Applier<'s, S: Store> {
     /// The consumption engine this apply feeds ([`Notify::engine`], resolved
     /// once at open): appends and catalog effects are reported to it.
     engine: Option<Arc<crate::rsm::consume::Engine>>,
+    /// The dedup front this apply feeds ([`Notify::dedup_front`], resolved once
+    /// at open): every committed append's ids under `DEDUP_INDEX=segment`.
+    front: Option<Arc<crate::rsm::dedup::DedupFront>>,
 
     /// PERF-D: the counter overlay of the effects the apply thread executes
     /// itself (the global ones), §6.4. Each shard keeps its own
@@ -1381,6 +1391,9 @@ pub struct Applier<'s, S: Store> {
 #[derive(Clone, Copy)]
 struct EntryCx {
     index: u64,
+    /// The entry's raft term: apply adds an append's ids to the dedup front
+    /// unless this node planned them in that term (warm followers).
+    term: u64,
     now_us: i64,
     /// [`Notify::wants_appended`], read once per entry.
     wants_appended: bool,
@@ -1618,6 +1631,7 @@ impl<'s, S: Store> Applier<'s, S> {
             req_row: Vec::with_capacity(256),
             cfg,
             engine: notify.engine(),
+            front: notify.dedup_front(),
             notify,
             applied_index,
             applied_term,
@@ -2042,6 +2056,7 @@ impl<'s, S: Store> Applier<'s, S> {
         }
         let ecx = EntryCx {
             index: c.index,
+            term: c.term,
             now_us: c.entry.now_us,
             wants_appended: self.notify.wants_appended(),
             wants_append_wakes: self.notify.wants_append_wakes(),
@@ -2503,6 +2518,8 @@ impl<'s, S: Store> Applier<'s, S> {
                 wants_append_wakes: ecx.wants_append_wakes,
                 positions: &self.positions,
                 engine: self.engine.as_ref(),
+                term: ecx.term,
+                front: self.front.as_ref(),
             };
             let ords = &self.run.ords;
             let busy = ords.iter().filter(|o| !o.is_empty()).count();
@@ -2617,6 +2634,8 @@ impl<'s, S: Store> Applier<'s, S> {
             wants_append_wakes: ecx.wants_append_wakes,
             positions: &[],
             engine: self.engine.as_ref(),
+            term: ecx.term,
+            front: self.front.as_ref(),
         };
         let mut side = shard::Side::Inline {
             segments: &mut self.segments,

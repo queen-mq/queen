@@ -57,7 +57,7 @@ const T: &str = crate::config::DEFAULT_TENANT;
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
-fn scratch(tag: &str) -> PathBuf {
+pub(super) fn scratch(tag: &str) -> PathBuf {
     std::env::set_var("QUEEN_RAFT_MAP_BYTES", (256usize << 20).to_string());
     let dir = std::env::temp_dir().join(format!(
         "queen-rsm-rowless-{tag}-{}-{}",
@@ -70,7 +70,7 @@ fn scratch(tag: &str) -> PathBuf {
 
 /// A node whose rows live for the queue's own window and nothing more, judged
 /// every 20 ms, and whose cluster version rises as soon as it can.
-fn open(dir: &Path) -> RaftFacade {
+pub(super) fn open(dir: &Path) -> RaftFacade {
     let mut cfg = BatcherConfig::from_env();
     cfg.maintenance_every_ms = 20;
     cfg.cluster_version_every_ms = 10;
@@ -87,15 +87,15 @@ fn open(dir: &Path) -> RaftFacade {
     .expect("open facade")
 }
 
-fn ctx() -> ReqCtx {
+pub(super) fn ctx() -> ReqCtx {
     ReqCtx::new(T, Deadline::after(Duration::from_secs(5)))
 }
 
-fn parse(body: &str) -> Value {
+pub(super) fn parse(body: &str) -> Value {
     serde_json::from_str(body).unwrap_or_else(|e| panic!("bad JSON body: {e}\n{body}"))
 }
 
-async fn configure(facade: &RaftFacade, q: &str, options: Value) {
+pub(super) async fn configure(facade: &RaftFacade, q: &str, options: Value) {
     let out = facade
         .api(
             ctx(),
@@ -114,7 +114,7 @@ async fn configure(facade: &RaftFacade, q: &str, options: Value) {
 /// Push `n` messages to `(q, part)` in one request, numbered from `from`: the
 /// tests push each partition in order from 0, so a message's number is its
 /// offset.
-async fn push(facade: &RaftFacade, q: &str, part: &str, from: u64, n: u64) {
+pub(super) async fn push(facade: &RaftFacade, q: &str, part: &str, from: u64, n: u64) {
     let items: Vec<Value> = (from..from + n)
         .map(|i| {
             json!({
@@ -144,7 +144,7 @@ async fn push(facade: &RaftFacade, q: &str, part: &str, from: u64, n: u64) {
 }
 
 /// `(txns rows in the whole store, each partition's row)`.
-fn state(facade: &RaftFacade, q: &str, parts: &[&str]) -> (u64, Vec<PartitionRow>) {
+pub(super) fn state(facade: &RaftFacade, q: &str, parts: &[&str]) -> (u64, Vec<PartitionRow>) {
     let store = facade.store_for_test();
     store
         .read(|r| {
@@ -235,7 +235,7 @@ async fn pop(
     panic!("the pop of {q} was told to retry for ever");
 }
 
-fn all() -> PopOptions {
+pub(super) fn all() -> PopOptions {
     PopOptions {
         subscription_mode: "all".into(),
         max_parts: 2,
@@ -247,7 +247,7 @@ fn all() -> PopOptions {
 /// acked it. Every message must be the one pushed at its offset, and every
 /// partition must come out in order with no gap after its first message.
 /// The offsets delivered, per partition.
-async fn drain(
+pub(super) async fn drain(
     facade: &RaftFacade,
     q: &str,
     group: Option<&str>,
@@ -338,7 +338,7 @@ fn expect_all(seen: &HashMap<String, Vec<u64>>, parts: &[&str], from: u64, end: 
     }
 }
 
-async fn version_six(facade: &RaftFacade) {
+pub(super) async fn version_six(facade: &RaftFacade) {
     for _ in 0..1_000 {
         if facade.cluster_version() >= u32::from(crate::rsm::effect::VERSION_6) {
             return;

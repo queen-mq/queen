@@ -1178,6 +1178,11 @@ pub fn front_stats_all() -> Option<FrontStats> {
         all.forgotten_quiet += s.forgotten_quiet;
         all.evicted += s.evicted;
         all.fallback_cap += s.fallback_cap;
+        all.refused += s.refused;
+        all.warm_inserts += s.warm_inserts;
+        all.loads += s.loads;
+        all.planner_seeds += s.planner_seeds;
+        all.seed_reads += s.seed_reads;
     }
     Some(all)
 }
@@ -1185,6 +1190,18 @@ pub fn front_stats_all() -> Option<FrontStats> {
 /// The shortest time between two warnings of the front falling back for its
 /// cap ([`DedupFront::insert`]): one line a minute names the setting.
 const FRONT_CAP_WARN_EVERY_US: i64 = 60_000_000;
+/// After an eviction for a reservation freed too little, the next one waits
+/// this long ([`DedupFront::reserve`]): quiet partitions appear over seconds,
+/// and a full front refuses thousands of pushes a second.
+const FRONT_EVICT_RETRY_US: i64 = 100_000;
+/// After a seed was refused for room, the partition's pushes are refused this
+/// long without reading its window again ([`DedupFront::install_seed`]).
+pub const FRONT_SEED_RETRY_US: i64 = 1_000_000;
+/// [`FRONT_SEED_MAX`] under `DEDUP_INDEX=segment` (2026-12-18): there a
+/// partition past it scans its whole window FROM DISK for every push after a
+/// leader change, so the seed reads up to 4M ids (a 1-hour window at about
+/// 1,100 msg/s a partition; 160 MB while it is built) before giving up.
+pub const FRONT_SEED_MAX_SEGMENT: usize = 1 << 22;
 /// The most hashes one first-touch seed scan of a pre-existing partition will
 /// read before giving up and marking it FALLBACK. Bounds the one-off planning
 /// stall a large preloaded partition can cause; fresh partitions are born
@@ -1221,14 +1238,7 @@ impl FrontGen {
     fn new(cap: usize, stagger: u16) -> FrontGen {
         let cap = cap.max(FRONT_GEN_CAP_FIRST); // at least two 512-bit blocks (128 B)
         let nblocks = gen_blocks(cap);
-        // Stagger large generations (`cap >= 4096`) across [75%..100%] of cap
-        // so 1,000 uniform partitions roll smoothly over several seconds
-        // instead of allocating 320+ KiB filters in lockstep inside one cycle.
-        let roll_at = if cap >= 4_096 {
-            cap - ((stagger as usize) % (cap / 4))
-        } else {
-            cap
-        };
+        let roll_at = gen_roll_at(cap, stagger);
         FrontGen {
             words: vec![0u64; nblocks * 8].into_boxed_slice(),
             nblocks: nblocks as u64,
@@ -1332,6 +1342,88 @@ impl FrontGen {
 
     fn bytes(&self) -> usize {
         self.words.len() * 8 + FRONT_BYTES_PER_GEN
+    }
+}
+
+/// Where a generation of `cap` hashes rolls: large ones (`cap >= 4096`) at a
+/// per-partition point in (75%..100%] of `cap`, so 1,000 uniform partitions
+/// roll smoothly over several seconds instead of allocating 320+ KiB filters
+/// in lockstep inside one cycle; smaller ones when full.
+fn gen_roll_at(cap: usize, stagger: u16) -> usize {
+    if cap >= 4_096 {
+        cap - ((stagger as usize) % (cap / 4))
+    } else {
+        cap
+    }
+}
+
+/// The bytes a generation of `cap` hashes takes: its bits in whole 512-bit
+/// blocks, plus the header ([`FrontGen::bytes`]).
+fn gen_bytes_of(cap: usize) -> usize {
+    gen_blocks(cap.max(FRONT_GEN_CAP_FIRST)) * 8 * 8 + FRONT_BYTES_PER_GEN
+}
+
+/// What a roll decision reads of a partition's newest generation
+/// ([`PartFront::needs_new_gen`], [`PartFront::next_gen_cap`]), so
+/// [`PartFront::bytes_to_insert`] plays rolls forward without building filters.
+#[derive(Clone, Copy)]
+struct GenShape {
+    cap: usize,
+    len: usize,
+    roll_at: usize,
+    min_created_us: i64,
+}
+
+impl GenShape {
+    fn of(g: &FrontGen) -> GenShape {
+        GenShape {
+            cap: g.cap,
+            len: g.len,
+            roll_at: g.roll_at,
+            min_created_us: g.min_created_us,
+        }
+    }
+
+    /// An empty generation of `cap` hashes, as [`FrontGen::new`] opens it.
+    fn opened(cap: usize, stagger: u16) -> GenShape {
+        let cap = cap.max(FRONT_GEN_CAP_FIRST);
+        GenShape {
+            cap,
+            len: 0,
+            roll_at: gen_roll_at(cap, stagger),
+            min_created_us: i64::MAX,
+        }
+    }
+}
+
+/// Whether a hash stamped `created_us` opens a new generation after `back`
+/// (the newest one; `None`: none left).
+fn gen_rolls(back: Option<GenShape>, created_us: i64, slice_us: i64) -> bool {
+    match back {
+        Some(g) => {
+            g.len >= g.roll_at
+                || (g.len > 0 && created_us.saturating_sub(g.min_created_us) >= slice_us)
+        }
+        None => true,
+    }
+}
+
+/// Capacity of the generation a roll opens after `back`: tier up when it
+/// filled by count (×8 up to 16,384, then ×4 to 65,536 / 262,144 / 1,048,576
+/// so hot-partition RAM and per-roll zeroing stay bounded); when it closed by
+/// time, fit the successor to the rate it observed (×1.25, rounded up to a
+/// power of two); with none left, `gen_next_cap` (the last one opened).
+fn gen_cap_after(back: Option<GenShape>, gen_next_cap: usize) -> usize {
+    match back {
+        Some(g) if g.len >= g.roll_at => {
+            let tier = if g.cap >= 16_384 { 4 } else { FRONT_GEN_TIER };
+            (g.cap * tier).clamp(FRONT_GEN_CAP_MIN, FRONT_GEN_CAP_MAX)
+        }
+        Some(g) => (g.len + g.len / 4)
+            .next_power_of_two()
+            .clamp(FRONT_GEN_CAP_MIN, FRONT_GEN_CAP_MAX),
+        None if gen_next_cap == 0 => FRONT_GEN_CAP_FIRST,
+        None => gen_next_cap,
     }
 }
 
@@ -1472,38 +1564,43 @@ impl PartFront {
     }
 
     fn needs_new_gen(&self, created_us: i64, slice_us: i64) -> bool {
-        match self.gens.back() {
-            Some(g) => {
-                g.len >= g.roll_at
-                    || (g.len > 0 && created_us.saturating_sub(g.min_created_us) >= slice_us)
-            }
-            None => true,
-        }
+        gen_rolls(self.gens.back().map(GenShape::of), created_us, slice_us)
     }
 
-    /// Capacity of the generation the next roll opens: tier up when the
-    /// current one filled by count (×8 up to 16,384, then ×4 to 65,536 /
-    /// 262,144 / 1,048,576 so hot-partition RAM and per-roll zeroing stay
-    /// bounded); when it closed by time, fit the successor to the rate it
-    /// observed (×1.25, rounded up to a power of two).
+    /// Capacity of the generation the next roll opens ([`gen_cap_after`]).
     fn next_gen_cap(&self) -> usize {
-        match self.gens.back() {
-            Some(g) if g.len >= g.roll_at => {
-                let tier = if g.cap >= 16_384 { 4 } else { FRONT_GEN_TIER };
-                (g.cap * tier).clamp(FRONT_GEN_CAP_MIN, FRONT_GEN_CAP_MAX)
-            }
-            Some(g) => (g.len + g.len / 4)
-                .next_power_of_two()
-                .clamp(FRONT_GEN_CAP_MIN, FRONT_GEN_CAP_MAX),
-            None if self.gen_next_cap == 0 => FRONT_GEN_CAP_FIRST,
-            None => self.gen_next_cap,
-        }
+        gen_cap_after(self.gens.back().map(GenShape::of), self.gen_next_cap)
     }
 
     fn next_gen_bytes(&self) -> usize {
-        let cap = self.next_gen_cap();
-        // Its bits, rounded to whole 512-bit blocks, plus the header.
-        gen_blocks(cap.max(FRONT_GEN_CAP_FIRST)) * 8 * 8 + FRONT_BYTES_PER_GEN
+        gen_bytes_of(self.next_gen_cap())
+    }
+
+    /// The filter bytes inserting `n` more hashes stamped `created_us` would
+    /// open: the generations [`PartFront::insert`] rolls to on the way, played
+    /// forward on their shapes, nothing allocated. 2026-12-18: a push reserves
+    /// this room before it is planned ([`DedupFront::reserve`]).
+    fn bytes_to_insert(&self, n: usize, created_us: i64, slice_us: i64) -> usize {
+        let mut back = self.gens.back().map(GenShape::of);
+        let mut next_cap = self.gen_next_cap;
+        let mut need = 0;
+        let mut left = n;
+        while left > 0 {
+            if gen_rolls(back, created_us, slice_us) {
+                let cap = gen_cap_after(back, next_cap);
+                need += gen_bytes_of(cap);
+                next_cap = cap;
+                back = Some(GenShape::opened(cap, self.stagger));
+            }
+            let Some(g) = back.as_mut() else {
+                break; // never: a roll always leaves a generation
+            };
+            let take = left.min(g.roll_at.saturating_sub(g.len)).max(1);
+            g.len += take;
+            g.min_created_us = g.min_created_us.min(created_us);
+            left -= take;
+        }
+        need
     }
 
     /// Insert `h` (from append `base_off`, at message offset `msg_off`), opening
@@ -1587,6 +1684,18 @@ pub struct FrontStats {
     /// Partitions sent to fallback (whole-window scans) by the cap, with
     /// nothing quiet left to evict.
     pub fallback_cap: u64,
+    /// Pushes refused (`429`) because the front had no room for their hashes
+    /// ([`DedupFront::reserve`], 2026-12-18).
+    pub refused: u64,
+    /// Warm followers (2026-12-18): ids apply added, background loads done,
+    /// and seeds the planner had to read itself (a partition the front did
+    /// not hold when it was pushed to).
+    pub warm_inserts: u64,
+    pub loads: u64,
+    pub planner_seeds: u64,
+    /// Windows the planner read from disk to seed a partition (a seed that
+    /// then found no room included).
+    pub seed_reads: u64,
 }
 
 impl FrontStats {
@@ -1651,6 +1760,29 @@ pub struct DedupFront {
     fallback_cap: AtomicU64,
     /// Where the next eviction starts looking (rotates over the shards).
     evict_from: std::sync::atomic::AtomicUsize,
+    /// Pushes refused because the front had no room for their hashes
+    /// ([`DedupFront::reserve`]).
+    refused: AtomicU64,
+    /// The planning stamp of the last warning of such a refusal.
+    refuse_warned_us: AtomicI64,
+    /// The planning stamp of the last eviction a reservation tried and that
+    /// freed too little: the next one waits [`FRONT_EVICT_RETRY_US`], so a
+    /// front that stays full does not walk its shards for every push it
+    /// refuses.
+    evict_missed_us: AtomicI64,
+    /// Warm followers (2026-12-18): the term this node plans in (`0`: it does
+    /// not plan). Apply adds the ids of every append to the front except the
+    /// ones of this term, which the planner added when it planned them
+    /// ([`DedupFront::apply_append`]).
+    planning_term: AtomicU64,
+    /// The background loads' reader and queue ([`DedupFront::set_seed_source`]).
+    loader: std::sync::OnceLock<(SeedSource, std::sync::mpsc::Sender<Pid>)>,
+    /// Ids added by apply, appends merged into loads, loads done in the
+    /// background, and seeds the planner had to read itself.
+    warm_inserts: AtomicU64,
+    loads: AtomicU64,
+    planner_seeds: AtomicU64,
+    seed_reads: AtomicU64,
 }
 
 /// One shard of the front: its partitions and the per-message counters of the
@@ -1658,11 +1790,60 @@ pub struct DedupFront {
 #[derive(Default)]
 struct Shard {
     map: HashMap<Pid, PartFront>,
+    /// Partitions whose seed was refused for room, and when
+    /// ([`DedupFront::install_seed`]).
+    seed_refused: HashMap<Pid, i64>,
+    /// Warm followers (2026-12-18): partitions whose ids are being loaded in
+    /// the background ([`DedupFront::apply_append`]), with the appends applied
+    /// meanwhile. Not in `map` until the load ends, so every reader takes them
+    /// for unseeded; the planner refuses their pushes meanwhile
+    /// ([`DedupFront::is_seeding`]).
+    seeding: HashMap<Pid, Vec<PendingAppend>>,
     messages: u64,
     probes_issued: u64,
     probes_skipped: u64,
     probes_whole: u64,
     inserts: u64,
+}
+
+/// An append applied while its partition's ids load in the background
+/// ([`DedupFront::apply_append`]): merged into the load when it ends.
+#[derive(Clone, Debug)]
+pub struct PendingAppend {
+    pub base: u64,
+    pub created_us: i64,
+    /// `16 × count` hash bytes, in message order.
+    pub hashes: Vec<u8>,
+}
+
+/// What a background load read of one partition ([`SeedSource`]): its
+/// committed appends in `[txns_start, end)` stamped at or after `floor_us`, in
+/// offset order, as `(base, created_us, 16 × count hash bytes)`.
+pub struct SeedRead {
+    pub appends: Vec<(u64, i64, Vec<u8>)>,
+    pub end: u64,
+    pub floor_us: i64,
+}
+
+/// Reads a partition's committed ids for a background load: this node's
+/// store and queue log, installed by the facade
+/// ([`DedupFront::set_seed_source`]). `None`: the partition is gone, or the
+/// queue keeps no dedup window.
+pub type SeedSource = Arc<dyn Fn(Pid) -> Option<SeedRead> + Send + Sync>;
+
+/// How long a background load refused for room is not tried again.
+const FRONT_LOAD_RETRY_US: i64 = 10_000_000;
+
+/// What a background load is counted at per id before it reads (warm
+/// followers): 64 bits, above the 40-48 a generation spends.
+const FRONT_LOAD_BYTES_PER_ID: u64 = 8;
+
+/// Wall-clock microseconds (a refused background load's stamp: apply compares
+/// it with entry stamps, which the leader took from its own wall clock).
+fn wall_us() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_micros() as i64)
 }
 
 /// One in-window occurrence the seed scan collected, with everything the front
@@ -1732,6 +1913,15 @@ impl DedupFront {
             evicted: AtomicU64::new(0),
             fallback_cap: AtomicU64::new(0),
             evict_from: std::sync::atomic::AtomicUsize::new(0),
+            refused: AtomicU64::new(0),
+            refuse_warned_us: AtomicI64::new(i64::MIN),
+            evict_missed_us: AtomicI64::new(i64::MIN),
+            planning_term: AtomicU64::new(0),
+            loader: std::sync::OnceLock::new(),
+            warm_inserts: AtomicU64::new(0),
+            loads: AtomicU64::new(0),
+            planner_seeds: AtomicU64::new(0),
+            seed_reads: AtomicU64::new(0),
         }
     }
 
@@ -2015,7 +2205,10 @@ impl DedupFront {
             return;
         }
         for shard in &self.parts {
-            shard.lock().unwrap().map.clear();
+            let mut sh = shard.lock().unwrap();
+            sh.map.clear();
+            sh.seed_refused.clear();
+            sh.seeding.clear();
         }
         self.total_bytes.store(0, Ordering::Relaxed);
         self.n_parts.store(0, Ordering::Relaxed);
@@ -2044,17 +2237,24 @@ impl DedupFront {
     }
 
     /// Install a first-touch seed the planner collected. `Complete` builds the
-    /// generations (respecting the global cap); `Overflow` marks fallback.
-    pub fn install_seed(&self, pid: Pid, seed: Seed, floor_us: i64) {
+    /// generations; `Overflow` marks fallback. `false`: the front is at its
+    /// cap and evicting quiet partitions freed too little, so NOTHING was
+    /// installed and the caller refuses the push (`429`) — 2026-12-18, as
+    /// [`DedupFront::reserve`]: it used to install the partition as fallback,
+    /// whose every later push scans its whole dedup window (in `segment`
+    /// mode, from disk). The refusal is remembered for
+    /// [`FRONT_SEED_RETRY_US`] ([`DedupFront::seed_refused_recently`]), so
+    /// pushes do not read the partition's window again and again meanwhile.
+    pub fn install_seed(&self, pid: Pid, seed: Seed, floor_us: i64) -> bool {
         if !self.enabled {
-            return;
+            return true;
         }
         let mut parts = self.shard(pid);
         let own = (pid % FRONT_SHARDS as u64) as usize;
         // A concurrent path never runs (single planning thread), but a second
         // seed of the same pid this cycle is a no-op.
         if parts.map.contains_key(&pid) {
-            return;
+            return true;
         }
         match seed {
             Seed::Overflow => {
@@ -2088,13 +2288,14 @@ impl DedupFront {
                             > cap
                         && !self.evict_for(pf.next_gen_bytes() as u64, own, sh.created_us)
                     {
-                        self.fallback_cap.fetch_add(1, Ordering::Relaxed);
-                        // Cap pressure mid-seed: give up on this partition.
-                        let freed = pf.mark_fallback();
-                        self.total_bytes.fetch_sub(freed as u64, Ordering::Relaxed);
-                        let n = self.n_fallback.fetch_add(1, Ordering::Relaxed) + 1;
-                        self.warn_cap(pid, sh.created_us, n);
-                        break;
+                        // Cap pressure mid-seed: install nothing, give back
+                        // what this seed took, and have the push refused.
+                        self.total_bytes
+                            .fetch_sub(pf.bytes as u64, Ordering::Relaxed);
+                        drop(parts);
+                        let refused = self.refused.fetch_add(1, Ordering::Relaxed) + 1;
+                        self.warn_refused(pid, sh.created_us, refused);
+                        return false;
                     }
                     let added = pf.insert(
                         u128::from_le_bytes(sh.hash),
@@ -2107,9 +2308,312 @@ impl DedupFront {
                         self.total_bytes.fetch_add(added as u64, Ordering::Relaxed);
                     }
                 }
+                parts.seed_refused.remove(&pid);
                 parts.map.insert(pid, pf);
                 self.n_parts.fetch_add(1, Ordering::Relaxed);
+                self.planner_seeds.fetch_add(1, Ordering::Relaxed);
             }
+        }
+        true
+    }
+
+    /// Warm followers (2026-12-18): the term this node now plans in (`None`:
+    /// it does not plan). Apply skips the appends of that term: the planner
+    /// added their ids when it planned them.
+    /// Whether `ids` more message ids, counted at [`FRONT_LOAD_BYTES_PER_ID`],
+    /// fit under the cap now: asked before a partition's window is read from
+    /// disk (a background load, a planner seed), so a full front refuses
+    /// without reading.
+    pub fn room_for_ids(&self, ids: u64) -> bool {
+        let need = ids.saturating_mul(FRONT_LOAD_BYTES_PER_ID);
+        self.total_bytes
+            .load(Ordering::Relaxed)
+            .saturating_add(need)
+            <= self.byte_cap as u64
+    }
+
+    /// The term apply skips (`0`: none), for tests.
+    #[cfg(test)]
+    pub(crate) fn planning_term_for_test(&self) -> u64 {
+        self.planning_term.load(Ordering::Relaxed)
+    }
+
+    pub fn set_planning_term(&self, term: Option<u64>) {
+        self.planning_term
+            .store(term.unwrap_or(0), Ordering::Release);
+    }
+
+    /// Whether apply adds the ids of an entry of `term`: every entry but the
+    /// ones of the term this node plans in.
+    fn applies_term(&self, term: u64) -> bool {
+        let planning = self.planning_term.load(Ordering::Acquire);
+        planning == 0 || planning != term
+    }
+
+    /// Warm followers (2026-12-18): a partition created by an entry of `term`
+    /// is born seeded on every node, not only on the leader that planned it.
+    pub fn apply_created(&self, pid: Pid, term: u64) {
+        if self.enabled && self.applies_term(term) {
+            self.note_created(pid);
+        }
+    }
+
+    /// Warm followers (2026-12-18): add the ids of an applied append (`16 ×
+    /// count` bytes in `hashes`, from message offset `base`, stamped
+    /// `created_us`, its queue's window floor `floor_us`) to this node's
+    /// front, so a node that becomes leader holds every partition's ids and
+    /// plans at once. Until this date a new leader dropped its front and read
+    /// each partition's window again on its first push: at 300k msg/s on 1,000
+    /// partitions with a 15-minute window, a ~70 s stall after a leader kill
+    /// (VM run 2026-12-18), and past [`FRONT_SEED_MAX`] ids a partition fell
+    /// to whole-window scans.
+    ///
+    /// Skipped for the entries of the term this node plans in (the planner
+    /// added them). A partition the front holds gets the ids; one it is
+    /// loading gets them queued for the load; one it does not hold yet is
+    /// loaded in the background ([`DedupFront::set_seed_source`]): its window
+    /// read from this node's queue log, merged with what apply adds meanwhile.
+    /// At the cap the partition is forgotten here (it is loaded again when it
+    /// is pushed to on this node), never sent to fallback. A load starts only
+    /// if the partition's `window_ids` (its messages from `txns_start`, at most
+    /// what a load reads) fit under the cap, so a full front never rereads
+    /// partitions from disk.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_append(
+        &self,
+        pid: Pid,
+        term: u64,
+        hashes: &[u8],
+        base: u64,
+        created_us: i64,
+        floor_us: i64,
+        window_ids: u64,
+    ) {
+        if !self.enabled || hashes.is_empty() || !self.applies_term(term) {
+            return;
+        }
+        let mut guard = self.shard(pid);
+        let parts = &mut *guard;
+        if let Some(pending) = parts.seeding.get_mut(&pid) {
+            pending.push(PendingAppend {
+                base,
+                created_us,
+                hashes: hashes.to_vec(),
+            });
+            return;
+        }
+        if let Some(pf) = parts.map.get_mut(&pid) {
+            if pf.fallback {
+                return;
+            }
+            pf.window_us = created_us.saturating_sub(floor_us);
+            pf.last_created_us = pf.last_created_us.max(created_us);
+            let freed = pf.age(floor_us);
+            if freed > 0 {
+                self.total_bytes.fetch_sub(freed as u64, Ordering::Relaxed);
+            }
+            if self.insert_ids(pf, hashes, base, created_us, floor_us) {
+                self.warm_inserts
+                    .fetch_add((hashes.len() / 16) as u64, Ordering::Relaxed);
+            } else {
+                // No room on this node: forget it (sound: an absent partition
+                // is loaded again before it answers).
+                let gone = pf.bytes;
+                parts.map.remove(&pid);
+                self.total_bytes.fetch_sub(gone as u64, Ordering::Relaxed);
+                self.n_parts.fetch_sub(1, Ordering::Relaxed);
+            }
+            return;
+        }
+        let Some((_, tx)) = self.loader.get() else {
+            return;
+        };
+        if !self.room_for_ids(window_ids) {
+            return;
+        }
+        if parts
+            .seed_refused
+            .get(&pid)
+            .is_some_and(|at| created_us.saturating_sub(*at) < FRONT_LOAD_RETRY_US)
+        {
+            return;
+        }
+        parts.seeding.insert(
+            pid,
+            vec![PendingAppend {
+                base,
+                created_us,
+                hashes: hashes.to_vec(),
+            }],
+        );
+        let _ = tx.send(pid);
+    }
+
+    /// Insert `hashes` (from offset `base`, stamped `created_us`) into `pf`,
+    /// opening generations within the cap (evicting quiet partitions first).
+    /// `false`: no room; what was added stays counted in `pf.bytes`.
+    fn insert_ids(
+        &self,
+        pf: &mut PartFront,
+        hashes: &[u8],
+        base: u64,
+        created_us: i64,
+        floor_us: i64,
+    ) -> bool {
+        let slice_us = gen_slice_us(created_us, floor_us);
+        let cap = self.byte_cap as u64;
+        // A shard this thread holds is skipped by `evict_for`'s `try_lock`.
+        let own = usize::MAX;
+        for (i, h) in hashes.chunks_exact(16).enumerate() {
+            if pf.needs_new_gen(created_us, slice_us) {
+                let need = pf.next_gen_bytes() as u64;
+                if self.total_bytes.load(Ordering::Relaxed) + need > cap
+                    && !self.evict_for(need, own, created_us)
+                {
+                    return false;
+                }
+            }
+            let mut a = [0u8; 16];
+            a.copy_from_slice(h);
+            let added = pf.insert(
+                u128::from_le_bytes(a),
+                base,
+                base + i as u64,
+                created_us,
+                slice_us,
+            );
+            if added > 0 {
+                self.total_bytes.fetch_add(added as u64, Ordering::Relaxed);
+            }
+        }
+        true
+    }
+
+    /// Whether `pid`'s ids are loading in the background: the planner refuses
+    /// its pushes meanwhile, to be sent again (`unavailable`).
+    pub fn is_seeding(&self, pid: Pid) -> bool {
+        self.enabled && self.shard(pid).seeding.contains_key(&pid)
+    }
+
+    /// Install the background loads' reader and start their thread (once).
+    /// Without one, apply adds ids only to the partitions the front holds.
+    pub fn set_seed_source(self: &Arc<Self>, src: SeedSource) {
+        if !self.enabled {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<Pid>();
+        if self.loader.set((src.clone(), tx)).is_err() {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        let spawned = std::thread::Builder::new()
+            .name("queen-dedup-load".into())
+            .spawn(move || {
+                while let Ok(pid) = rx.recv() {
+                    let Some(front) = weak.upgrade() else {
+                        break;
+                    };
+                    front.load_one(&src, pid);
+                }
+            });
+        if let Err(e) = spawned {
+            tracing::warn!(target: "rsm", error = %e, "dedup front: the load thread did not start");
+        }
+    }
+
+    /// One background load: read the partition's committed window (no lock
+    /// held), build its front, then under the shard lock merge the appends
+    /// apply queued at or past where the read ended and install it. Dropped
+    /// (the partition stays absent, tried again after [`FRONT_LOAD_RETRY_US`])
+    /// when it does not fit under the cap.
+    fn load_one(&self, src: &SeedSource, pid: Pid) {
+        let read = src(pid);
+        let mut pf = PartFront::seeded(pid);
+        let mut fits = true;
+        if let Some(read) = &read {
+            pf.aged_floor = read.floor_us;
+            for (base, created_us, hashes) in &read.appends {
+                if *created_us < read.floor_us {
+                    continue;
+                }
+                pf.last_created_us = pf.last_created_us.max(*created_us);
+                if !self.insert_ids(&mut pf, hashes, *base, *created_us, read.floor_us) {
+                    fits = false;
+                    break;
+                }
+            }
+        }
+        let mut guard = self.shard(pid);
+        let parts = &mut *guard;
+        let pending = parts.seeding.remove(&pid);
+        let (Some(read), Some(pending), true) = (read, pending, fits) else {
+            self.total_bytes
+                .fetch_sub(pf.bytes as u64, Ordering::Relaxed);
+            if !fits {
+                parts.seed_refused.insert(pid, wall_us());
+            }
+            return;
+        };
+        if parts.map.contains_key(&pid) {
+            self.total_bytes
+                .fetch_sub(pf.bytes as u64, Ordering::Relaxed);
+            return;
+        }
+        for p in pending.iter().filter(|p| p.base >= read.end) {
+            pf.last_created_us = pf.last_created_us.max(p.created_us);
+            if !self.insert_ids(&mut pf, &p.hashes, p.base, p.created_us, read.floor_us) {
+                self.total_bytes
+                    .fetch_sub(pf.bytes as u64, Ordering::Relaxed);
+                parts.seed_refused.insert(pid, wall_us());
+                return;
+            }
+        }
+        parts.map.insert(pid, pf);
+        self.n_parts.fetch_add(1, Ordering::Relaxed);
+        self.loads.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Remember that a seed of `pid` was refused for room at `now_us` (the
+    /// planner's clock), so its pushes are refused for [`FRONT_SEED_RETRY_US`]
+    /// without reading its window again.
+    /// The planner reads a partition's window to seed it.
+    pub fn note_seed_read(&self) {
+        self.seed_reads.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A seed refused before its window is read ([`Self::room_for_ids`]):
+    /// counted and warned as a refusal at the cap, and remembered like one.
+    pub fn refuse_seed_unread(&self, pid: Pid, now_us: i64) {
+        if !self.enabled {
+            return;
+        }
+        let refused = self.refused.fetch_add(1, Ordering::Relaxed) + 1;
+        self.warn_refused(pid, now_us, refused);
+        self.note_seed_refused(pid, now_us);
+    }
+
+    pub fn note_seed_refused(&self, pid: Pid, now_us: i64) {
+        if self.enabled {
+            self.shard(pid).seed_refused.insert(pid, now_us);
+        }
+    }
+
+    /// Whether a seed of `pid` was refused for room less than
+    /// [`FRONT_SEED_RETRY_US`] before `now_us`: the planner then refuses the
+    /// push without reading the partition's window again
+    /// ([`DedupFront::install_seed`]).
+    pub fn seed_refused_recently(&self, pid: Pid, now_us: i64) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let mut parts = self.shard(pid);
+        match parts.seed_refused.get(&pid).copied() {
+            Some(at) if now_us.saturating_sub(at) < FRONT_SEED_RETRY_US => true,
+            Some(_) => {
+                parts.seed_refused.remove(&pid);
+                false
+            }
+            None => false,
         }
     }
 
@@ -2280,10 +2784,101 @@ impl DedupFront {
         true
     }
 
+    /// Room for `n` more hashes of `pid` stamped `created_us`, asked BEFORE a
+    /// push is planned. `false`: the front is at its cap and evicting quiet
+    /// partitions freed too little, so the caller refuses the push (`429` +
+    /// `Retry-After`) and nothing of it runs. The partition keeps its filter:
+    /// room comes back as its oldest generations leave the dedup window, or
+    /// as other partitions go quiet.
+    ///
+    /// Why (2026-12-18, VM run, `segment` mode, 600k msg/s, 1 h window): a full
+    /// front used to take the hashes anyway and send the partition to
+    /// whole-window scans for every later push — in `segment` mode a read of
+    /// up to an hour of its hashes from disk per push. 326 partitions did; the
+    /// leader read 15 GB in 6 minutes and pushes fell to 0/s for every
+    /// partition. Refusing keeps the front a superset of what committed (no
+    /// duplicate is missed), and keeps the other partitions, pops and acks
+    /// going.
+    ///
+    /// `true` with nothing to reserve: the front off, nothing to insert, a
+    /// fallback partition (it inserts nothing), or a partition the front does
+    /// not hold and the push does not create (the planner seeds a partition
+    /// before it plans a push to it). `created`: the push creates the
+    /// partition, so its first generations are counted from empty. A `true`
+    /// is followed by [`DedupFront::insert_many`] with `reserved`, which then
+    /// never sends the partition to fallback.
+    pub fn reserve(
+        &self,
+        pid: Pid,
+        n: usize,
+        created_us: i64,
+        floor_us: i64,
+        created: bool,
+    ) -> bool {
+        if !self.enabled || n == 0 {
+            return true;
+        }
+        let mut parts = self.shard(pid);
+        let slice_us = gen_slice_us(created_us, floor_us);
+        let need = match parts.map.get_mut(&pid) {
+            None if created => PartFront::seeded(pid).bytes_to_insert(n, created_us, slice_us),
+            None => return true,
+            Some(pf) => {
+                if pf.fallback && !self.recover(pf, floor_us) {
+                    return true;
+                }
+                let freed = pf.age(floor_us);
+                if freed > 0 {
+                    self.total_bytes.fetch_sub(freed as u64, Ordering::Relaxed);
+                }
+                pf.bytes_to_insert(n, created_us, slice_us)
+            }
+        } as u64;
+        if need == 0 || self.total_bytes.load(Ordering::Relaxed) + need <= self.byte_cap as u64 {
+            return true;
+        }
+        let last = self.evict_missed_us.load(Ordering::Relaxed);
+        if created_us.saturating_sub(last) >= FRONT_EVICT_RETRY_US
+            && self.evict_for(need, (pid % FRONT_SHARDS as u64) as usize, created_us)
+        {
+            return true;
+        }
+        self.evict_missed_us.store(created_us, Ordering::Relaxed);
+        drop(parts);
+        let refused = self.refused.fetch_add(1, Ordering::Relaxed) + 1;
+        self.warn_refused(pid, created_us, refused);
+        false
+    }
+
+    /// Say, at most once a minute, that a full front refuses pushes.
+    fn warn_refused(&self, pid: Pid, created_us: i64, refused: u64) {
+        let last = self.refuse_warned_us.load(Ordering::Relaxed);
+        if created_us.saturating_sub(last) < FRONT_CAP_WARN_EVERY_US
+            || self
+                .refuse_warned_us
+                .compare_exchange(last, created_us, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+        {
+            return;
+        }
+        tracing::warn!(
+            target: "rsm",
+            partition = pid,
+            cap_mb = self.byte_cap >> 20,
+            refused_pushes = refused,
+            "dedup front full: pushes to partitions with no room for their hashes are refused \
+             (429) until older messages leave the dedup window; raise QUEEN_RAFT_DEDUP_FRONT_MB \
+             or shorten the queue's dedupWindowSeconds"
+        );
+    }
+
     /// B31: [`DedupFront::insert`] of every survivor of one push — `(hash,
     /// message offset)` in offset order, all from append `base_off` stamped
     /// `created_us` — under one hold of the shard. Exactly the inserts one by
-    /// one.
+    /// one, except that a push that [`DedupFront::reserve`]d its room
+    /// (`reserved`) opens the generations it needs even past the cap (by at
+    /// most what lanes reserving at the same moment add), instead of sending
+    /// the partition to fallback.
     pub fn insert_many<'h>(
         &self,
         pid: Pid,
@@ -2291,6 +2886,7 @@ impl DedupFront {
         base_off: u64,
         created_us: i64,
         floor_us: i64,
+        reserved: bool,
     ) {
         if !self.enabled {
             return;
@@ -2312,7 +2908,7 @@ impl DedupFront {
                 self.total_bytes.fetch_sub(freed as u64, Ordering::Relaxed);
             }
             let slice_us = gen_slice_us(created_us, floor_us);
-            if pf.needs_new_gen(created_us, slice_us) {
+            if !reserved && pf.needs_new_gen(created_us, slice_us) {
                 let cap = self.byte_cap as u64;
                 let need = pf.next_gen_bytes() as u64;
                 if self.total_bytes.load(Ordering::Relaxed) + need > cap
@@ -2439,6 +3035,11 @@ impl DedupFront {
             forgotten_quiet: self.forgotten_quiet.load(Ordering::Relaxed),
             evicted: self.evicted.load(Ordering::Relaxed),
             fallback_cap: self.fallback_cap.load(Ordering::Relaxed),
+            refused: self.refused.load(Ordering::Relaxed),
+            warm_inserts: self.warm_inserts.load(Ordering::Relaxed),
+            loads: self.loads.load(Ordering::Relaxed),
+            planner_seeds: self.planner_seeds.load(Ordering::Relaxed),
+            seed_reads: self.seed_reads.load(Ordering::Relaxed),
         };
         for shard in &self.parts {
             let sh = shard.lock().unwrap();
@@ -2465,6 +3066,151 @@ impl DedupFront {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Warm followers (2026-12-18): apply adds an append's ids to a partition
+    /// the front holds, except the entries of the term this node plans in
+    /// (the planner added those); a partition it does not hold, with no
+    /// loader installed, is left alone.
+    #[test]
+    fn apply_adds_ids_except_the_planning_terms() {
+        let f = DedupFront::new(true, 64 << 20);
+        let ids =
+            |r: std::ops::RangeInclusive<u8>| -> Vec<u8> { r.flat_map(|i| [i; 16]).collect() };
+        f.note_created(1);
+        f.apply_append(1, 3, &ids(1..=3), 0, 1_000, 0, 0);
+        for i in 1..=3u8 {
+            assert!(f.should_probe(1, &[i; 16], 0), "id {i} not added");
+        }
+        f.set_planning_term(Some(5));
+        f.apply_append(1, 5, &ids(9..=9), 3, 2_000, 0, 0);
+        assert!(
+            !f.should_probe(1, &[9; 16], 0),
+            "the planning term's id was added"
+        );
+        f.apply_append(1, 4, &ids(8..=8), 4, 3_000, 0, 0);
+        assert!(
+            f.should_probe(1, &[8; 16], 0),
+            "another term's id was skipped"
+        );
+        f.set_planning_term(None);
+        f.apply_append(1, 5, &ids(7..=7), 5, 4_000, 0, 0);
+        assert!(
+            f.should_probe(1, &[7; 16], 0),
+            "a former planning term's id was skipped"
+        );
+        assert_eq!(f.stats().warm_inserts, 5);
+        f.apply_append(2, 3, &ids(1..=1), 0, 1_000, 0, 0);
+        assert!(
+            f.needs_seed(2) && !f.is_seeding(2),
+            "no loader: nothing to do"
+        );
+    }
+
+    /// Warm followers (2026-12-18): a partition whose window cannot fit under
+    /// the cap is not loaded, so a full front never rereads partitions from
+    /// disk; one that fits is.
+    #[test]
+    fn a_partition_whose_window_cannot_fit_is_not_read() {
+        let f = Arc::new(DedupFront::new(true, 1 << 20));
+        let reads = Arc::new(AtomicU64::new(0));
+        let counted = reads.clone();
+        let src: SeedSource = Arc::new(move |_pid| {
+            counted.fetch_add(1, Ordering::Relaxed);
+            Some(SeedRead {
+                appends: Vec::new(),
+                end: 0,
+                floor_us: 0,
+            })
+        });
+        f.set_seed_source(src);
+        // 1M ids counted at 8 bytes: 8 MiB, over the 1 MiB cap.
+        f.apply_append(7, 2, &[6u8; 16], 5, 2_000, 0, 1 << 20);
+        f.apply_append(8, 2, &[6u8; 16], 5, 2_000, 0, 10);
+        for _ in 0..400 {
+            if !f.is_seeding(7) && !f.is_seeding(8) && f.stats().loads >= 1 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            reads.load(Ordering::Relaxed),
+            1,
+            "a partition whose window cannot fit was read from disk"
+        );
+        assert_eq!(f.stats().loads, 1, "the partition that fits was not loaded");
+        assert!(f.needs_seed(7) && !f.needs_seed(8));
+    }
+
+    /// Warm followers (2026-12-18): a partition the front does not hold is
+    /// loaded in the background, and the appends apply meets meanwhile — the
+    /// first one included — are merged into the load from where its read
+    /// ended; nothing is lost and nothing is answered before the load ends.
+    #[test]
+    fn a_background_load_merges_the_appends_applied_meanwhile() {
+        let f = Arc::new(DedupFront::new(true, 64 << 20));
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let go_rx = Mutex::new(go_rx);
+        let src: SeedSource = Arc::new(move |pid| {
+            assert_eq!(pid, 7);
+            go_rx.lock().unwrap().recv().unwrap();
+            Some(SeedRead {
+                appends: vec![(0, 1_000, (1..=5u8).flat_map(|i| [i; 16]).collect())],
+                end: 5,
+                floor_us: 0,
+            })
+        });
+        f.set_seed_source(src);
+        f.apply_append(7, 2, &[6u8; 16], 5, 2_000, 0, 0);
+        assert!(
+            f.is_seeding(7) && f.needs_seed(7),
+            "loading, and not answering yet"
+        );
+        f.apply_append(7, 2, &[7u8; 16], 6, 3_000, 0, 0);
+        go_tx.send(()).unwrap();
+        for _ in 0..400 {
+            if !f.is_seeding(7) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!f.is_seeding(7) && !f.needs_seed(7), "the load never ended");
+        for i in 1..=7u8 {
+            assert!(f.should_probe(7, &[i; 16], 0), "id {i} lost by the load");
+        }
+        assert!(!f.should_probe(7, &[99u8; 16], 0));
+        assert_eq!(f.stats().loads, 1);
+    }
+
+    /// 2026-12-18: what [`PartFront::bytes_to_insert`] predicts is exactly
+    /// what inserting opens — across first generations, count rolls, the
+    /// staggered large ones and time-sliced rolls — since a push reserves that
+    /// much room before it is planned ([`DedupFront::reserve`]).
+    #[test]
+    fn bytes_to_insert_is_exactly_what_inserting_opens() {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let slice_us = 900 * 1_000_000;
+        for pid in 1..=60u64 {
+            let mut pf = PartFront::seeded(pid);
+            let mut t = 1_000_000_000_000i64;
+            for round in 0..20 {
+                t += (next() % 600_000_000) as i64;
+                let n = (next() % 6_000) as usize + 1;
+                let predicted = pf.bytes_to_insert(n, t, slice_us);
+                let mut added = 0;
+                for i in 0..n {
+                    let h = (next() as u128) | ((next() as u128) << 64);
+                    added += pf.insert(h, 0, i as u64, t, slice_us);
+                }
+                assert_eq!(predicted, added, "pid {pid} round {round}: {n} ids at {t}");
+            }
+        }
+    }
 
     #[test]
     fn txns_row_round_trips() {
@@ -2950,7 +3696,7 @@ mod tests {
         f.sweep_all(t2);
         assert!(f.needs_seed(7));
         f.insert(7, &fh(2), 1, 1, t2, t2 - w);
-        f.insert_many(7, [(&fh(3), 2u64)].into_iter(), 2, t2, t2 - w);
+        f.insert_many(7, [(&fh(3), 2u64)].into_iter(), 2, t2, t2 - w, false);
         assert!(f.needs_seed(7), "an insert never seeds a partition");
         assert_eq!(f.stats().partitions, 0);
         for h in [1u64, 2, 3] {
@@ -3133,6 +3879,7 @@ mod tests {
                     base,
                     now,
                     floor,
+                    false,
                 );
                 assert_eq!(a.stats(), b.stats(), "round {round}");
             }

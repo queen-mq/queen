@@ -117,8 +117,9 @@ static SAMPLER: AtomicBool = AtomicBool::new(false);
 
 /// Every request this node refused so far for lack of room: the memory guard
 /// (`memory_pressure`, `busy`), the push admission budget, the write gate
-/// (memory, disk, the voters' quorum), the connection caps and the budget for
-/// answers being written. Acks, renewals and deletes are never among them.
+/// (memory, disk, the voters' quorum), the connection caps, the budget for
+/// answers being written, and (2026-12-18) the pushes the dedup front had no
+/// room for. Acks, renewals and deletes are never among them.
 pub(crate) fn refused_total_now() -> u64 {
     let (pressure, busy) = crate::memguard::refused_totals();
     let gate: u64 = crate::rsm::facade::gate::stats()
@@ -134,7 +135,8 @@ pub(crate) fn refused_total_now() -> u64 {
         .iter()
         .map(|b| b.stats().refused_total)
         .sum();
-    pressure + busy + gate + crate::rsm::admit::refused_total() + conns + answers
+    let dedup = crate::rsm::dedup::front_stats_all().map_or(0, |f| f.refused);
+    pressure + busy + gate + crate::rsm::admit::refused_total() + conns + answers + dedup
 }
 
 fn sample_now() -> Sample {
@@ -220,6 +222,13 @@ pub fn local_facts_json() -> Value {
         )
     };
     let cpu = cpu.or_else(crate::rsm::dashboard::cpu_pct);
+    let front = crate::rsm::dedup::front_stats_all().map(|f| {
+        json!({
+            "usedBytes":f.bytes,
+            "capBytes":f.cap_bytes,
+            "fallbackPartitions":f.fallback_partitions,
+        })
+    });
     let listeners: Vec<Value> = crate::metrics::listeners(false)
         .iter()
         .map(|l| json!({"listener":l.name,"open":l.open,"cap":l.cap}))
@@ -243,6 +252,7 @@ pub fn local_facts_json() -> Value {
             "last5m":r5.map(|r| r.0),"last5mSeconds":r5.map(|r| r.1),
             "last15m":r15.map(|r| r.0),"last15mSeconds":r15.map(|r| r.1),
         },
+        "dedupFront":front,
     })
 }
 
@@ -303,6 +313,12 @@ pub struct NodeFacts {
     pub parked_max: Option<f64>,
     pub refused_5m: Option<f64>,
     pub refused_15m: Option<f64>,
+    /// The dedup front's filter bytes against its cap, and its partitions
+    /// scanning their whole window for every push (2026-12-18): `None` on a
+    /// node that does not say.
+    pub dedup_used_bytes: Option<f64>,
+    pub dedup_cap_bytes: Option<f64>,
+    pub dedup_fallback: Option<f64>,
     /// Whether the block carries the `health` object (2.12 and later).
     pub has_health: bool,
 }
@@ -373,6 +389,9 @@ impl NodeFacts {
             parked_max: f(m, "/health/parkedPopsMax"),
             refused_5m: f(m, "/health/refused/last5m"),
             refused_15m: f(m, "/health/refused/last15m"),
+            dedup_used_bytes: f(m, "/health/dedupFront/usedBytes"),
+            dedup_cap_bytes: f(m, "/health/dedupFront/capBytes"),
+            dedup_fallback: f(m, "/health/dedupFront/fallbackPartitions"),
             has_health: m.get("health").is_some_and(Value::is_object),
         }
     }
@@ -981,6 +1000,43 @@ fn capacity_checks(inp: &Inputs, out: &mut Vec<Check>, nm: &mut Vec<NotMeasured>
                 format!("{} has {p:.0} pops waiting of {max:.0}", n.label()),
             ));
         }
+        // 2026-12-18: the dedup front at its cap refuses the pushes that need
+        // more room (429) until older messages leave the dedup window; a VM
+        // run at 600k msg/s with a 1 h window filled 7 GB in ~25 minutes.
+        if let (Some(used), Some(cap)) =
+            (n.dedup_used_bytes, n.dedup_cap_bytes.filter(|c| *c > 0.0))
+        {
+            let pct = used * 100.0 / cap;
+            let fallback = n.dedup_fallback.unwrap_or(0.0);
+            let lvl = lin(
+                pct,
+                &[(70.0, 100.0), (85.0, 60.0), (95.0, 25.0), (100.0, 0.0)],
+            );
+            let cap_mb = cap / 1_048_576.0;
+            out.push(check(
+                K,
+                "dedupFilter",
+                n.subject(),
+                if fallback > 0.0 { lvl.min(10.0) } else { lvl },
+                json!(r1(pct)),
+                "%",
+                json!({"watch":70,"actToday":85,"refusesAt":100}),
+                if fallback > 0.0 {
+                    format!(
+                        "{} dedup filter at {pct:.0}% of its {cap_mb:.0} MB cap; {fallback:.0} \
+                         partitions scan their whole dedup window for every push",
+                        n.label()
+                    )
+                } else {
+                    format!(
+                        "{} dedup filter at {pct:.0}% of its {cap_mb:.0} MB cap \
+                         (QUEEN_RAFT_DEDUP_FRONT_MB): at the cap, pushes that need more room \
+                         are refused (429) until older messages leave the dedup window",
+                        n.label()
+                    )
+                },
+            ));
+        }
     }
 }
 
@@ -1413,6 +1469,9 @@ mod tests {
             parked_max: Some(50_000.0),
             refused_5m: Some(0.0),
             refused_15m: Some(0.0),
+            dedup_used_bytes: None,
+            dedup_cap_bytes: None,
+            dedup_fallback: None,
             has_health: true,
         }
     }
@@ -1439,6 +1498,34 @@ mod tests {
             .filter(|c| c.check == id)
             .map(|c| c.score)
             .fold(100.0, f64::min)
+    }
+
+    /// 2026-12-18: the dedup front near its cap lowers capacity before it
+    /// starts refusing pushes, and partitions in whole-window scans drag it
+    /// down at once; the facts come from the node's `health.dedupFront`.
+    #[test]
+    fn a_dedup_filter_near_its_cap_lowers_capacity() {
+        let mut i = healthy();
+        assert_eq!(worst(&i, "dedupFilter"), 100.0, "no facts, no check");
+        i.nodes[0].dedup_used_bytes = Some(3.0e9);
+        i.nodes[0].dedup_cap_bytes = Some(7.0e9);
+        i.nodes[0].dedup_fallback = Some(0.0);
+        assert_eq!(worst(&i, "dedupFilter"), 100.0, "43% of the cap is fine");
+        i.nodes[0].dedup_used_bytes = Some(6.9e9);
+        let near = worst(&i, "dedupFilter");
+        assert!(near < 30.0, "99% of the cap scored {near}");
+        i.nodes[0].dedup_used_bytes = Some(3.0e9);
+        i.nodes[0].dedup_fallback = Some(326.0);
+        assert!(
+            worst(&i, "dedupFilter") <= 10.0,
+            "partitions in whole-window scans"
+        );
+        let m = json!({"nodeId":2,"reachable":true,"health":{"dedupFront":
+            {"usedBytes":5.0e9,"capBytes":7.0e9,"fallbackPartitions":3}}});
+        let n = NodeFacts::from_member(&m);
+        assert_eq!(n.dedup_used_bytes, Some(5.0e9));
+        assert_eq!(n.dedup_cap_bytes, Some(7.0e9));
+        assert_eq!(n.dedup_fallback, Some(3.0));
     }
 
     #[test]

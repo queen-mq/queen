@@ -309,6 +309,12 @@ impl Cell {
         self
     }
 
+    /// [`Cell::enable_front`] with a cap in bytes: a front a few pushes fill.
+    pub fn enable_front_bytes(&mut self, cap: usize) -> &mut Cell {
+        self.front = DedupFront::new(true, cap);
+        self
+    }
+
     /// The cell's persistent dedup front, for asserting on its stats.
     pub fn front(&self) -> &DedupFront {
         &self.front

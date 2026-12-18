@@ -514,6 +514,10 @@ impl Notify for RaftNotify {
         self.waker.engine()
     }
 
+    fn dedup_front(&self) -> Option<Arc<crate::rsm::dedup::DedupFront>> {
+        self.waker.dedup_front()
+    }
+
     fn durable(&self, index: u64) {
         self.shared.durable_index.fetch_max(index, Ordering::AcqRel);
         // The queue logs may now give up files wholly at or below `index` —

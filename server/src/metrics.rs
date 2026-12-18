@@ -2296,6 +2296,12 @@ fn render_guard_families(s: &mut String) {
                 ("{kind=\"fallback\"}", f.fallback_cap),
             ],
         );
+        fam(
+            "queen_dedup_front_refused_total",
+            "Pushes refused (429) because the dedup front had no room for their message ids: it is at its cap QUEEN_RAFT_DEDUP_FRONT_MB, and room comes back as older messages leave the dedup window",
+            "counter",
+            &[("", f.refused)],
+        );
     }
 
     // ---- 2.12, writes and failures: its families go between this line and the next marker ----

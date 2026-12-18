@@ -3309,8 +3309,54 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         if !self.front.needs_seed(pid) {
             return Ok(());
         }
+        // 2026-12-18: a front at its cap refuses the push (`429`) instead of
+        // installing the partition as fallback, whose every later push scans
+        // its whole window (from disk in `segment` mode); a seed refused a
+        // moment ago is refused again without reading the window again.
+        let full = || {
+            Refusal::overloaded(
+                "the dedup filter is full: no room to load this partition's message ids; retry \
+                 after older messages leave the dedup window",
+            )
+        };
+        if self.front.seed_refused_recently(pid, self.now_us) {
+            return Err(full());
+        }
+        // Warm followers (2026-12-18): this node is loading the partition's ids
+        // in the background (it held none when it applied an append to it):
+        // the push is sent again (`unavailable`) until the load ends, which is
+        // no slower than reading the window here and keeps the lane free.
+        if self.front.is_seeding(pid) {
+            return Err(Refusal::retry(
+                "unavailable",
+                "the dedup filter of this partition is loading; retry",
+            ));
+        }
+        // A window that cannot fit is not read (2026-12-18): at the cap a
+        // refused seed was read again from disk every retry. Counted from the
+        // partition's messages since `txns_start`, at most what the seed reads.
+        let window_ids = self
+            .reads()
+            .partition_with(pid, |p| {
+                ((p.head.last_offset + 1).max(0) as u64).saturating_sub(p.head.txns_start)
+            })
+            .map_err(store_err)?
+            .unwrap_or(0);
+        if !self.front.room_for_ids(window_ids) {
+            self.front.refuse_seed_unread(pid, self.now_us);
+            return Err(full());
+        }
+        self.front.note_seed_read();
         let seed = self.front_collect_seed(ov, pid, floor_us)?;
-        self.front.install_seed(pid, seed, floor_us);
+        // The whole committed window a `segment` seed read: the probes that
+        // follow read bands, not it, so its memory goes now.
+        if self.cfg.index_mode == IndexMode::Segment {
+            self.seg_cache.borrow_mut().remove(&pid);
+        }
+        if !self.front.install_seed(pid, seed, floor_us) {
+            self.front.note_seed_refused(pid, self.now_us);
+            return Err(full());
+        }
         Ok(())
     }
 
@@ -3320,6 +3366,11 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
     /// partition whose recent appends are still in flight (not yet in `txns`).
     fn front_collect_seed(&self, ov: &Overlay, pid: Pid, floor_us: i64) -> Result<Seed, Refusal> {
         let mut buf: Vec<SeedHash> = Vec::new();
+        let seed_max = if self.cfg.index_mode == IndexMode::Segment {
+            dedup::FRONT_SEED_MAX_SEGMENT
+        } else {
+            dedup::FRONT_SEED_MAX
+        };
         // B26: every committed append is stamped at or before the partition
         // row's `last_created_at_us` (apply sets it per append, and stamps are
         // monotone per partition), so a partition whose newest committed
@@ -3349,7 +3400,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                             msg_off: base + i as u64,
                         });
                     }
-                    if buf.len() > dedup::FRONT_SEED_MAX {
+                    if buf.len() > seed_max {
                         return Ok(Seed::Overflow);
                     }
                 }
@@ -3375,7 +3426,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                                         msg_off: base + i as u64,
                                     });
                                 }
-                                if buf.len() > dedup::FRONT_SEED_MAX {
+                                if buf.len() > seed_max {
                                     overflow = true;
                                     return false;
                                 }
@@ -3406,7 +3457,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                         msg_off: a.base + i as u64,
                     });
                 }
-                if buf.len() > dedup::FRONT_SEED_MAX {
+                if buf.len() > seed_max {
                     return Ok(Seed::Overflow);
                 }
             }

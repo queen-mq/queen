@@ -900,14 +900,16 @@ impl QLogSet {
     }
 
     /// The rewrite threshold this set's logs get
-    /// ([`QLog::set_compact_min_dead_pct`]): shared logs mix queues, so they
-    /// wait for half a file to be dead; per-queue logs keep the old rule.
+    /// ([`QLog::set_compact_min_dead_pct`]): a file is copied forward only
+    /// once half of it is dead. Shared logs mix queues whose messages die at
+    /// different times. Per-queue logs mix partitions whose watermarks move a
+    /// few seconds apart: with the old rule (rewrite on the first dead
+    /// message) nearly every file was copied forward moments before it died
+    /// whole — 2026-12-18 VM run, 1,000 partitions at 300k msg/s: 1.5-2.4 GB a
+    /// minute read and as much written again on every node, from the moment
+    /// retention began to free files.
     fn compact_pct(&self) -> u8 {
-        if self.shards() > 0 {
-            SHARED_COMPACT_MIN_DEAD_PCT
-        } else {
-            0
-        }
+        SHARED_COMPACT_MIN_DEAD_PCT
     }
 
     /// Read `qlog/SHARDS`, or create it: a new directory takes
@@ -1939,6 +1941,9 @@ struct FileProgress {
     /// openraft need none of them, and a rewrite keeps none
     /// ([`super::copy_forward`]): they are dead from the start.
     entry_bytes: u64,
+    /// When this file was first found worth rewriting
+    /// ([`ReclaimBudget::rewrite_grace`]).
+    worth_since: Option<std::time::Instant>,
 }
 
 /// What one retention pass may still spend, across every log it visits.
@@ -1953,6 +1958,15 @@ pub(crate) struct ReclaimBudget {
     /// for the next while it has some left (more than one under a backlog,
     /// [`crate::rsm::maintenance::reclaim_qlogs`]).
     pub rewrites: usize,
+    /// How long a file must have stayed worth rewriting before it is copied
+    /// forward (2026-12-18). Where every partition expires by the same clock
+    /// (a queue's dedup window or retention), a file is mixed only for the
+    /// seconds the partitions' watermarks take to pass it, then dies whole:
+    /// copying it then read and wrote tens of MiB of records dead moments
+    /// later (~1.2 GB/min read on every node of a 300k msg/s run, from the
+    /// minute retention started). A file mixed for good (a shared log, a
+    /// queue kept longer) is copied one grace later than before.
+    pub rewrite_grace: std::time::Duration,
 }
 
 impl ReclaimBudget {
@@ -2622,6 +2636,7 @@ impl QLogReader {
                         entry_bytes: bytes
                             .saturating_sub(super::FILE_HEADER_LEN)
                             .saturating_sub(msg_bytes),
+                        worth_since: None,
                     })
                 }
             };
@@ -2633,6 +2648,14 @@ impl QLogReader {
                         if let Some(starts) =
                             rewrite_starts(progress, at, cand.compact_pct, live_start, budget)?
                         {
+                            // Not before it has stayed worth it for the grace:
+                            // most mixed files die whole within seconds.
+                            let since = *progress
+                                .worth_since
+                                .get_or_insert_with(std::time::Instant::now);
+                            if since.elapsed() < budget.rewrite_grace {
+                                continue;
+                            }
                             rewrite = Some((id, bytes, starts));
                             if budget.rewrites > 1 {
                                 // The pass calls again for its next rewrite:

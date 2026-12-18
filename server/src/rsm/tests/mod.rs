@@ -112,6 +112,7 @@ mod rowless;
 pub(super) mod samples;
 #[cfg(feature = "server")]
 mod scope;
+mod segment_retention;
 mod stale_leader;
 pub(super) mod store;
 mod store_crash;
@@ -125,4 +126,5 @@ mod traces;
 mod txn_reads;
 mod txn_reserved;
 mod txns_refill;
+mod warm_followers;
 mod write_gate;

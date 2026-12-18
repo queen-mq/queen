@@ -413,15 +413,22 @@ impl Cluster {
     }
 
     fn start_with(&mut self, cfg: BatcherConfig, boot: Option<LinkBoot>) {
-        self.start_driver(cfg, boot, None);
+        self.start_driver(cfg, boot, None, None);
     }
 
     /// Start a driver that has a consumption engine, as a facade's does: the
     /// engine is what a leader's intake asks whether its cluster is a standby.
     fn start_with_engine(&mut self, boot: Option<LinkBoot>) -> Arc<Engine> {
         let engine = Engine::new(self.store.clone());
-        self.start_driver(driver_cfg(), boot, Some(engine.clone()));
+        self.start_driver(driver_cfg(), boot, Some(engine.clone()), None);
         engine
+    }
+
+    /// Start a driver with a dedup front (warm followers), as a facade's has.
+    fn start_with_front(&mut self, boot: Option<LinkBoot>) -> Arc<crate::rsm::dedup::DedupFront> {
+        let front = Arc::new(crate::rsm::dedup::DedupFront::new(true, 64 << 20));
+        self.start_driver(driver_cfg(), boot, None, Some(front.clone()));
+        front
     }
 
     fn start_driver(
@@ -429,12 +436,16 @@ impl Cluster {
         cfg: BatcherConfig,
         boot: Option<LinkBoot>,
         engine: Option<Arc<Engine>>,
+        front: Option<Arc<crate::rsm::dedup::DedupFront>>,
     ) {
         let (link, link_rx) = tokio::sync::mpsc::channel(64);
         let mut batcher =
             Batcher::new(self.store.clone(), self.repl.clone(), cfg).with_link(link_rx, boot);
         if let Some(engine) = engine {
             batcher = batcher.with_engine(engine);
+        }
+        if let Some(front) = front {
+            batcher = batcher.with_front(front);
         }
         let (tx, handle) = batcher.spawn();
         self.driver = Some(Driver { tx, link, handle });
@@ -843,6 +854,43 @@ async fn a_standby_replays_its_source_restarts_and_is_promoted() {
     b.shut().await;
     let _ = std::fs::remove_dir_all(da);
     let _ = std::fs::remove_dir_all(db);
+}
+
+/// Warm followers (2026-12-18): a standby's leader proposes the entries it
+/// copies from its source without planning them, so no planner adds their
+/// message ids to its dedup front: apply must, on every node, the leader's
+/// included, until the cluster is promoted and its push planner adds its own.
+/// Had apply skipped the standby leader's term, a partition its front already
+/// held would miss those ids after the promotion, and a repeat of one of them
+/// would be written again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_standby_leaves_the_ids_of_what_it_copies_to_apply_until_it_is_promoted() {
+    let mut b = Cluster::open(scratch("front-standby"));
+    let front = b.start_with_front(Some(LinkBoot::empty("test://source")));
+    refused(
+        b.command(push(1, "q", "p0", &["before"])).await,
+        link::STANDBY_CODE,
+        true,
+        "a client write on a standby",
+    );
+    assert_eq!(
+        front.planning_term_for_test(),
+        0,
+        "a standby's leader left its copied entries out of its dedup front"
+    );
+    done(b.link(LinkOp::Promote).await, "the promotion");
+    done(
+        b.command(push(2, "q", "p0", &["after"])).await,
+        "a push after the promotion",
+    );
+    assert_ne!(
+        front.planning_term_for_test(),
+        0,
+        "a promoted leader's planner adds its pushes, so apply skips its term"
+    );
+    let dir = b.dir.clone();
+    b.shut().await;
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// The waker of a promotion's answer. A oneshot's send wakes its receiver

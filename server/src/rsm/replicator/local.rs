@@ -131,6 +131,12 @@ pub trait Waker: Send + Sync {
     fn engine(&self) -> Option<Arc<crate::rsm::consume::Engine>> {
         None
     }
+
+    /// The facade's dedup front, for apply (see `apply::Notify::dedup_front`).
+    /// `None` by default.
+    fn dedup_front(&self) -> Option<Arc<crate::rsm::dedup::DedupFront>> {
+        None
+    }
 }
 
 /// A waker that drops every wake. Boot before the seam, and every test that
@@ -254,6 +260,10 @@ impl Notify for ReplNotify {
 
     fn engine(&self) -> Option<Arc<crate::rsm::consume::Engine>> {
         self.waker.engine()
+    }
+
+    fn dedup_front(&self) -> Option<Arc<crate::rsm::dedup::DedupFront>> {
+        self.waker.dedup_front()
     }
 
     fn durable(&self, index: u64) {

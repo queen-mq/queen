@@ -299,6 +299,7 @@ pub fn reclaim_qlogs<R: Reads + ?Sized>(r: &R, qlogs: &QLogReader) -> Result<usi
         lookups: RECLAIM_LOOKUPS_PER_PASS * boost,
         deadline: std::time::Instant::now() + RECLAIM_PASS_BUDGET * boost as u32,
         rewrites: boost,
+        rewrite_grace: reclaim_rewrite_grace(),
     };
     let mut removed = 0usize;
     let mut backlog = false;
@@ -390,6 +391,23 @@ fn reclaim_boost() -> usize {
 
 /// The most sealed queue-log files one retention pass judges.
 const RECLAIM_EXAMINE_PER_PASS: usize = 256;
+
+/// `QUEEN_QLOG_REWRITE_GRACE_MS` (default 60,000): how long a queue-log file
+/// must stay worth rewriting before retention copies its live records forward
+/// ([`crate::rsm::qlog::set::ReclaimBudget::rewrite_grace`]). `0` copies as
+/// soon as a file is worth it (before 2026-12-18). Cost of the default: a file
+/// mixed for good gives its dead bytes back one minute later.
+fn reclaim_rewrite_grace() -> std::time::Duration {
+    static GRACE: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *GRACE.get_or_init(|| {
+        std::time::Duration::from_millis(
+            std::env::var("QUEEN_QLOG_REWRITE_GRACE_MS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(60_000),
+        )
+    })
+}
 
 /// The most partitions one retention pass looks up (one per partition run in a
 /// judged file; a file bigger than this is judged over several passes).
@@ -1133,6 +1151,9 @@ fn judge_with<R: Reads + ?Sized>(
     cut: &Cutoffs,
     skip: bool,
 ) -> Result<Option<Verdict>> {
+    if crate::rsm::dedup::record_index_mode() == crate::rsm::dedup::IndexMode::Segment {
+        return judge_segment(r, now_us, cfg, pid, part, cut);
+    }
     let log_cut = cut.log_cut();
     // Where the partition's rows begin (catalogue version 6: at or above
     // `txns_start`, and past `log_start` when retained messages already lost
@@ -1387,13 +1408,134 @@ fn unrowed_appends(
     rows_at: u64,
     limit: usize,
 ) -> Result<Vec<(u64, TxnsRow)>> {
+    qlog_appends(q, part, pid, part.log_start, rows_at, limit)
+}
+
+/// [`judge_partition`] under `DEDUP_INDEX=segment` (2026-12-18). That mode
+/// writes no `txns` row and never moves `rows_start`, so [`judge_with`], which
+/// reads a message's age from its row, found none: every partition read as
+/// fresh, no watermark moved and no queue-log file was reclaimed (VM run
+/// 2026-12-18: 1,000 partitions still at `log_start` 0 after 31 minutes of a
+/// 5-minute completed retention, the disk growing 2.4 GB a minute).
+///
+/// Here every age comes from this node's queue-log index, as it does for
+/// messages without a row ([`unrowed_appends`]). The LOG moves by the log
+/// cutoffs as in `txns` mode (`all`, `max_wait`, and `completed` up to the
+/// slowest group's cursor). The hash watermark `txns_start` — below which a
+/// record may be reclaimed, and the hashes dedup reads go with it — moves by
+/// the dedup window and never past the log, so a repeat of a message
+/// retention removed is still found while it is in the window.
+fn judge_segment<R: Reads + ?Sized>(
+    r: &R,
+    now_us: i64,
+    cfg: &Config,
+    pid: Pid,
+    part: &rows::PartitionRow,
+    cut: &Cutoffs,
+) -> Result<Option<Verdict>> {
+    // A node without a queue-log reader has nothing to read ages from.
+    let Some(q) = cfg.qlog.as_ref() else {
+        return idle_verdict(r, now_us, cfg, pid, part, cut.txns);
+    };
+    let end = part.last_offset.saturating_add(1).max(0) as u64;
+    let log_cut = cut.log_cut();
+    // The log moves only through a log cutoff its oldest retained message is
+    // older than (an unknown stamp lets the walk below decide).
+    let log_may_move = part.log_start < end
+        && log_cut.is_some_and(|c| part.oldest_live_at_us.is_none_or(|at| at < c));
+    // Hashes of messages that already left the log, `[txns_start,
+    // log_start)`, leave by the dedup window; with none, they only follow the
+    // log.
+    if !log_may_move && part.txns_start >= part.log_start {
+        return idle_verdict(r, now_us, cfg, pid, part, cut.txns);
+    }
+    let mut more = false;
+    let mut log_target = part.log_start;
+    // The stamp of the oldest message left: apply has no row to read it from.
+    let mut oldest_carry: Option<i64> = None;
+    if log_may_move {
+        // The cap of the completed-retention cutoff: one past the lowest
+        // committed cursor (`None`: no group reads the partition, nothing is
+        // "completed").
+        let mut completed_cap: Option<u64> = None;
+        if cut.completed.is_some() {
+            let mut min_committed: Option<i64> = None;
+            r.scan_cursors(pid, usize::MAX, &mut |_group, cursor| {
+                min_committed =
+                    Some(min_committed.map_or(cursor.committed, |old| old.min(cursor.committed)));
+                true
+            })?;
+            completed_cap = min_committed.map(|v| v.saturating_add(1).max(0) as u64);
+        }
+        // `row_limit + 1`: the append right after a full step is read too, so
+        // its stamp is the one carried.
+        let found = qlog_appends(q, part, pid, part.log_start, end, cfg.row_limit + 1)?;
+        let mut take = |cutoff: i64, cap: Option<u64>| {
+            let (t, n) = stale_boundary_n(&found, part.log_start, cutoff, cap, cfg.row_limit);
+            more |= n >= cfg.row_limit.max(1);
+            log_target = log_target.max(t);
+        };
+        if let Some(cutoff) = cut.all {
+            take(cutoff, None);
+        }
+        if let Some(cutoff) = cut.max_wait {
+            take(cutoff, None);
+        }
+        if let (Some(cutoff), Some(cap)) = (cut.completed, completed_cap) {
+            take(cutoff, Some(cap));
+        }
+        if log_target > part.log_start {
+            oldest_carry = found
+                .iter()
+                .find(|(base, _)| *base >= log_target)
+                .map(|(_, row)| row.created_at_us);
+        }
+    }
+    let mut txn_target = part.txns_start;
+    if part.txns_start < log_target {
+        let found = qlog_appends(q, part, pid, part.txns_start, log_target, cfg.row_limit + 1)?;
+        let (t, n) = stale_boundary_n(
+            &found,
+            part.txns_start,
+            cut.txns,
+            Some(log_target),
+            cfg.row_limit,
+        );
+        more |= n >= cfg.row_limit.max(1);
+        txn_target = t.min(log_target).max(part.txns_start);
+    }
+    if log_target > part.log_start || txn_target > part.txns_start {
+        return Ok(Some(Verdict::Watermark {
+            log_start: log_target,
+            txns_start: txn_target,
+            rows: cut.v6.then_some(RowsMark {
+                rows_start: part.rows_start.max(txn_target),
+                oldest_live_at_us: oldest_carry,
+            }),
+            more,
+        }));
+    }
+    idle_verdict(r, now_us, cfg, pid, part, cut.txns)
+}
+
+/// The appends of `part` in `[from, to)`, oldest first and at most `limit`,
+/// read from this node's queue-log index: `(base, end, created_at)` in a
+/// [`TxnsRow`] with no hashes, the shape [`stale_boundary`] judges.
+fn qlog_appends(
+    q: &QLogReader,
+    part: &rows::PartitionRow,
+    pid: Pid,
+    from: u64,
+    to: u64,
+    limit: usize,
+) -> Result<Vec<(u64, TxnsRow)>> {
     let queue_id = QLogReader::queue_id_of(&part.tenant, &part.queue);
     let mut out: Vec<(u64, TxnsRow)> = Vec::new();
     q.claim_frames(
         queue_id,
         pid,
-        part.log_start,
-        rows_at,
+        from,
+        to,
         false,
         &mut |base, end, created_at_us, _hashes| {
             out.push((

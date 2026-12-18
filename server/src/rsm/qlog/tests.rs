@@ -1960,6 +1960,7 @@ fn unlimited_budget() -> super::set::ReclaimBudget {
         lookups: usize::MAX,
         deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
         rewrites: 1,
+        rewrite_grace: std::time::Duration::ZERO,
     }
 }
 
@@ -2098,6 +2099,83 @@ fn per_file_retention_rewrites_mixed_files_and_keeps_their_live_records() {
         sealed_pid10, 0,
         "no expired pid 10 record is left in a sealed file"
     );
+}
+
+/// 2026-12-18: a mixed file is copied forward only once it has stayed worth
+/// rewriting for the budget's `rewrite_grace`. Where partitions expire by the
+/// same clock (segment mode's dedup window), a file is mixed only for the
+/// seconds their watermarks take to pass it, then dies whole: the copy read
+/// and wrote tens of MiB of records dead moments later (VM run fixA300, ~1.2
+/// GB/min read on every node from the minute retention started).
+fn grace_pass(
+    reader: &super::set::QLogReader,
+    log: u64,
+    starts: &std::collections::HashMap<u64, u64>,
+    grace: std::time::Duration,
+) -> (usize, usize) {
+    let mut live_start =
+        |pid: u64| -> std::io::Result<Option<u64>> { Ok(starts.get(&pid).copied()) };
+    let mut budget = super::set::ReclaimBudget {
+        rewrites: 64,
+        rewrite_grace: grace,
+        ..unlimited_budget()
+    };
+    let (mut changed, mut compacted) = (0, 0);
+    for _ in 0..256 {
+        let p = reader
+            .reclaim_log(log, &mut live_start, &mut budget)
+            .unwrap();
+        changed += p.changed;
+        compacted += p.compacted;
+        if !p.more {
+            break;
+        }
+    }
+    (changed, compacted)
+}
+
+#[test]
+fn a_file_mixed_for_less_than_the_grace_dies_whole_without_a_copy() {
+    use std::collections::HashMap;
+    let (_td, set, log) = per_file_set("per-file-grace", 1200, &[10, 11], 40);
+    let reader = set.reader();
+    assert!(sealed_files(&set, log) >= 2);
+    let grace = std::time::Duration::from_secs(30);
+    // pid 10 expired, pid 11 live: every sealed file is mixed, just now.
+    let half: HashMap<u64, u64> = [(10, u64::MAX), (11, 0)].into();
+    let (_, compacted) = grace_pass(&reader, log, &half, grace);
+    assert_eq!(
+        compacted, 0,
+        "a file mixed for less than the grace was copied"
+    );
+    // pid 11 expires inside the grace: the files die whole, nothing copied.
+    let (_, compacted) = grace_pass(&reader, log, &HashMap::new(), grace);
+    assert_eq!(compacted, 0);
+    assert_eq!(sealed_files(&set, log), 0, "the files that died whole went");
+}
+
+#[test]
+fn a_file_still_mixed_after_the_grace_is_rewritten() {
+    use std::collections::HashMap;
+    let (_td, set, log) = per_file_set("per-file-grace-past", 1200, &[10, 11], 40);
+    let reader = set.reader();
+    let grace = std::time::Duration::from_millis(300);
+    let half: HashMap<u64, u64> = [(10, u64::MAX), (11, 0)].into();
+    assert_eq!(grace_pass(&reader, log, &half, grace).1, 0);
+    std::thread::sleep(grace + std::time::Duration::from_millis(50));
+    let (_, compacted) = grace_pass(&reader, log, &half, grace);
+    assert!(
+        compacted >= 1,
+        "a file mixed past the grace was never rewritten"
+    );
+    let q = set.log(log).unwrap();
+    let q = q.read().unwrap();
+    for offset in 0..20 {
+        assert!(
+            q.read_payload(11, offset).unwrap().is_some(),
+            "live pid 11 offset {offset} survives"
+        );
+    }
 }
 
 /// A pass under a backlog may rewrite several files: one per `reclaim_log`

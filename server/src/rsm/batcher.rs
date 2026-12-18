@@ -2178,6 +2178,14 @@ impl<S: Store + 'static, R: Replicator> Batcher<S, R> {
     }
 
     /// Hand the driver the facade's consumption engine (see [`Batcher::engine`]).
+    /// Use `front` as this batcher's dedup front: the facade's, which apply
+    /// also feeds (warm followers, 2026-12-18). The one `new` made goes, with
+    /// its sweeper.
+    pub fn with_front(mut self, front: Arc<DedupFront>) -> Batcher<S, R> {
+        self.front = front;
+        self
+    }
+
     pub fn with_engine(mut self, engine: Arc<crate::rsm::consume::Engine>) -> Batcher<S, R> {
         self.engine = Some(engine);
         self
@@ -2389,6 +2397,9 @@ impl<S: Store + 'static, R: Replicator> Batcher<S, R> {
             link: link_mode::LinkMode::Unknown,
             link_queue: VecDeque::new(),
         };
+        // Warm followers (2026-12-18): apply skips the entries of the term this
+        // node plans in (`DedupFront::apply_append`).
+        st.sync_front_term();
         if let Role::Leader { term } = role {
             st.begin_term_clock();
             // The link state read at spawn, unless the term changed since.
@@ -4093,7 +4104,35 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
 
     /// §7.1: drop the whole overlay, fail every waiter `Retry`, and stop
     /// planning until this node is leader again (I13).
+    /// Drop the dedup front before planning again (a regain, a realign, a
+    /// resume): a prior leader may have committed appends it never planned.
+    /// Not under `DEDUP_INDEX=segment` (warm followers, 2026-12-18): there
+    /// apply adds every committed append's ids on every node
+    /// ([`DedupFront::apply_append`]) and this node applied every earlier
+    /// term before it plans (I13), so the front is already whole; dropping it
+    /// made a new leader read each partition's window from disk on its first
+    /// push (a ~70 s stall after a leader kill at 300k msg/s, 2026-12-18).
+    /// Warm followers (2026-12-18): tell the front the term whose appends the
+    /// push planner adds itself, so apply skips them. Only while this cluster
+    /// takes client commands: a standby's leader proposes the entries it copies
+    /// without planning them, and before its link role is read it plans
+    /// nothing, so there apply adds every entry, on every node.
+    pub(super) fn sync_front_term(&self) {
+        let plans = matches!(self.link, link_mode::LinkMode::Primary { .. });
+        self.front
+            .set_planning_term(if plans { self.planning_term } else { None });
+    }
+
+    fn reset_front(&self) {
+        if self.cfg.plan.index_mode != crate::rsm::dedup::IndexMode::Segment {
+            self.front.reset();
+        }
+    }
+
     fn lose_leadership(&mut self, hint: Option<NodeId>) {
+        // Warm followers (2026-12-18): from here apply adds every entry's ids,
+        // this node's own late ones included (added twice: harmless).
+        self.front.set_planning_term(None);
         // The consumption engine stops serving with the pipeline: whatever
         // it held answers `Retry`, and what it reserved or leased is loaded
         // again from committed state if this node plans again.
@@ -4185,6 +4224,7 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
                 if self.paused {
                     self.realign_at = None;
                     self.planning_term = Some(term);
+                    self.sync_front_term();
                     self.begin_term_clock();
                     // I13: a new leader plans only after applying the first
                     // entry of its own term. On a single node with the
@@ -4198,7 +4238,7 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
                     // partition re-seeds from the committed snapshot this leader
                     // is guaranteed to hold complete. A single-node
                     // LocalReplicator never regains, so this is inert in phase 1.
-                    self.front.reset();
+                    self.reset_front();
                     // Everything logged before this term is applied: the
                     // cluster's place in a link is what the store says now.
                     self.load_link();
@@ -4254,7 +4294,7 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
             if self.paused && self.planning_term == Some(term) {
                 self.paused = false;
                 self.next_index = self.repl.metrics().last_log_index + 1;
-                self.front.reset();
+                self.reset_front();
                 self.invalidate_kept();
                 self.load_link();
                 if let Some(e) = &self.engine {
@@ -4332,7 +4372,7 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
                 self.repl.drop_unlogged();
             }
             self.next_index = self.repl.metrics().last_log_index + 1;
-            self.front.reset();
+            self.reset_front();
             self.invalidate_kept();
         }
     }

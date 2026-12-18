@@ -240,6 +240,11 @@ pub(super) struct Cx<'a> {
     pub(super) positions: &'a [Option<Position>],
     /// The consumption engine appends and cursor effects are reported to.
     pub(super) engine: Option<&'a std::sync::Arc<crate::rsm::consume::Engine>>,
+    /// The entry's raft term ([`super::EntryCx`]).
+    pub(super) term: u64,
+    /// The dedup front committed appends' ids go to (warm followers,
+    /// [`crate::rsm::dedup::DedupFront::apply_append`]).
+    pub(super) front: Option<&'a std::sync::Arc<crate::rsm::dedup::DedupFront>>,
 }
 
 /// Where a pid-keyed effect's NODE-LOCAL side effects go (module header).
@@ -288,6 +293,9 @@ pub(super) struct QueueCtx {
     /// The registered groups in key order (what `scan_groups` gives), `None`
     /// until read and after a change to the queue's group set.
     groups: Option<Arc<[Arc<str>]>>,
+    /// The queue's dedup window in microseconds (`0`: no dedup), `None` until
+    /// read and after a change to the queue (warm followers, 2026-12-18).
+    dedup_window_us: Option<i64>,
     /// This entry's APPEND wakes, parallel to `groups` (valid only for the
     /// list they were counted against; frozen into `named` when it goes).
     by_index: Vec<u32>,
@@ -306,6 +314,7 @@ impl QueueCtx {
             tenant: Arc::from(tenant),
             queue: Arc::from(queue),
             groups: None,
+            dedup_window_us: None,
             by_index: Vec::new(),
             named: Vec::new(),
             all: false,
@@ -385,6 +394,7 @@ impl QueueCache {
             let q = &mut self.slots[i as usize];
             q.freeze();
             q.groups = None;
+            q.dedup_window_us = None;
         }
     }
 
@@ -680,6 +690,12 @@ impl Shard {
                 }
                 let row = PartitionRow::new(*uuid, tenant, queue, partition, *created_at_us);
                 w.create_partition(*pid, &row)?;
+                // Warm followers (2026-12-18): born seeded on every node.
+                if dedup::record_index_mode() == dedup::IndexMode::Segment {
+                    if let Some(front) = cx.front {
+                        front.apply_created(*pid, cx.term);
+                    }
+                }
                 // The dashboard's partition churn (node-local, D17).
                 match side {
                     Side::Inline { metrics, .. } => {
@@ -913,6 +929,26 @@ impl Shard {
                     hashes,
                 );
             }
+            // Warm followers (2026-12-18): this node's dedup front gets the ids
+            // too, so if it becomes leader it plans at once instead of reading
+            // every partition's window from disk (the front skips this node's
+            // own entries of the term it plans in).
+            if let Some(front) = cx.front {
+                let window_us = self.dedup_window_us(w, tenant, queue)?;
+                if window_us > 0 {
+                    let window_ids =
+                        ((p.last_offset + 1).max(0) as u64).saturating_sub(p.txns_start);
+                    front.apply_append(
+                        pid,
+                        cx.term,
+                        hashes,
+                        base_offset,
+                        created_at_us,
+                        created_at_us.saturating_sub(window_us),
+                        window_ids,
+                    );
+                }
+            }
         }
 
         // The apply-owned qlog record (unit tests, A1-A3a): buffered here on
@@ -989,6 +1025,25 @@ impl Shard {
     /// `batch_counters` on they are cached in the slot across commits and
     /// invalidated on any change to the queue's group set; with it off, a
     /// fresh scan each call, exactly as before (the ablation path).
+    /// `(tenant, queue)`'s dedup window in microseconds (`0`: none or no
+    /// queue), from the slot cache ([`QueueCtx::dedup_window_us`]).
+    fn dedup_window_us<R: Reads + ?Sized>(
+        &mut self,
+        r: &R,
+        tenant: &str,
+        queue: &str,
+    ) -> Result<i64> {
+        let slot = self.queues.slot(tenant, queue);
+        if let Some(v) = self.queues.slots[slot as usize].dedup_window_us {
+            return Ok(v);
+        }
+        let v = r
+            .queue(tenant, queue)?
+            .map_or(0, |q| i64::from(q.dedup_window_seconds.max(0)) * 1_000_000);
+        self.queues.slots[slot as usize].dedup_window_us = Some(v);
+        Ok(v)
+    }
+
     fn groups_of<R: Reads + ?Sized>(
         &mut self,
         r: &R,
@@ -1192,9 +1247,13 @@ impl Shard {
         // The stamp of the oldest message left, read while its row is still
         // here: the frame at the new `log_start` keeps a row through this
         // watermark only if it had one before it.
+        // `DEDUP_INDEX=segment` has no row to read it from: retention carries
+        // it (`maintenance::judge_segment`), as for messages without a row.
         let oldest_after = if log_start as i64 > p.last_offset {
             None
-        } else if log_start >= old_rows_start {
+        } else if log_start >= old_rows_start
+            && dedup::record_index_mode() != dedup::IndexMode::Segment
+        {
             frame_stamp_from(w, pid, log_start)?.or(p.oldest_live_at_us)
         } else {
             rows.and_then(|m| m.oldest_live_at_us)
