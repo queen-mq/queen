@@ -762,6 +762,108 @@ async fn a_queue_configured_into_a_namespace_of_another_group_lives_there() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A JSON fetch, or a read of offsets, whose entries name queues of two
+/// groups: each group answers its own entries, the answer keeps the order
+/// asked. The router used to send the whole call to the first queue's group,
+/// and the other queues' entries came back empty with
+/// UNKNOWN_TOPIC_OR_PARTITION (Jepsen W1 in namespace mode, 2026-12-18).
+/// A call with queues in its body that cannot be cut by entry is refused
+/// when they live in two groups, not answered by one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fetch_naming_queues_of_two_groups_reads_each_in_its_group() {
+    let dir = scratch("fetch-two-groups");
+    let groups = open_groups(&dir).await;
+    let r = router(&groups);
+    assert_eq!(place(&r, "billing", 1).await.0, 200);
+    configure(&r, "bills", "billing").await;
+    push(
+        &r,
+        json!([item("orders", 1, "o1"), item("orders", 2, "o2")]),
+    )
+    .await;
+    push(&r, json!([item("bills", 3, "b3")])).await;
+
+    let entry = |q: &str, offset: u64| json!({"queue": q, "partition": "p0", "offset": offset});
+    let (status, out) = api(
+        &r,
+        "POST",
+        "/api/v1/fetch",
+        json!({"entries": [entry("bills", 0), entry("orders", 0), entry("orders", 1)],
+               "maxWaitMs": 0}),
+    )
+    .await;
+    assert_eq!(status, 200, "{out}");
+    let entries = out["entries"].as_array().expect("entries");
+    assert_eq!(entries.len(), 3, "{out}");
+    let first_n = |e: &Value| e["records"][0]["payload"]["n"].as_u64();
+    assert_eq!(
+        (entries[0]["queue"].as_str(), first_n(&entries[0])),
+        (Some("bills"), Some(3)),
+        "{out}"
+    );
+    assert_eq!(
+        (entries[1]["queue"].as_str(), first_n(&entries[1])),
+        (Some("orders"), Some(1)),
+        "{out}"
+    );
+    assert_eq!(first_n(&entries[2]), Some(2), "{out}");
+    assert!(
+        entries.iter().all(|e| e.get("error").is_none()),
+        "no entry answered as unknown: {out}"
+    );
+
+    let (status, out) = api(
+        &r,
+        "POST",
+        "/api/v1/fetch/offsets",
+        json!({"entries": [{"queue": "orders", "partition": "p0", "timestamp": 0},
+                           {"queue": "bills", "partition": "p0", "timestamp": 0}]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{out}");
+    let marks: Vec<_> = out["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .map(|e| {
+            (
+                e["queue"].as_str().map(str::to_string),
+                e["highWatermark"].as_u64(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        marks,
+        vec![
+            (Some("orders".to_string()), Some(2)),
+            (Some("bills".to_string()), Some(1))
+        ],
+        "{out}"
+    );
+
+    let refused = r
+        .api(
+            ctx(),
+            ApiReq {
+                method: "POST".into(),
+                path: "/api/v1/partitions/changed".into(),
+                query: None,
+                body: json!({"queues": [{"queue": "orders"}, {"queue": "bills"}]})
+                    .to_string()
+                    .into_bytes(),
+            },
+        )
+        .await;
+    match refused {
+        Err(RsmError::Rejected { code, .. }) => assert_eq!(code, "cross_namespace"),
+        other => panic!("refused as cross_namespace, not answered by one group: {other:?}"),
+    }
+
+    drop(r);
+    close(groups).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_binary_push_over_two_groups_is_cut_by_its_groups() {
     let dir = scratch("binary");

@@ -1579,6 +1579,9 @@ impl GroupRouter {
         if req.method == "POST" && req.path.trim_matches('/') == "api/v1/configure" {
             return self.ns_configure(ctx, req).await;
         }
+        if let Some(out) = self.body_queues_across_groups(&ctx, &req).await {
+            return out;
+        }
         let tenant = ctx.tenant.clone();
         match target_of(&req) {
             Target::Queue(q) => self.api_of_queue(ctx, req, &q).await,
@@ -1613,6 +1616,115 @@ impl GroupRouter {
             }
             Target::Default => self.serve(&tenant).api(ctx, req).await,
         }
+    }
+
+    /// A call with queues in its body ([`target_of`]'s "a queue in the body")
+    /// whose queues live in more than one group. A read answered entry by
+    /// entry (`POST /api/v1/fetch`, `/api/v1/fetch/offsets`) is cut by group
+    /// ([`GroupRouter::api_entries_by_group`]); any other such call is
+    /// refused with `cross_namespace`. Sent whole to its first queue's group,
+    /// as before, the other groups' queues were answered as unknown
+    /// (UNKNOWN_TOPIC_OR_PARTITION, no records) although they hold data.
+    /// `None`: not such a call, or its queues live in one group.
+    async fn body_queues_across_groups(
+        &self,
+        ctx: &ReqCtx,
+        req: &ApiReq,
+    ) -> Option<Result<ApiOut, RsmError>> {
+        let segs: Vec<&str> = req.path.trim_matches('/').split('/').collect();
+        let by_entry = match (req.method.as_str(), segs.as_slice()) {
+            ("POST", ["api", "v1", "fetch"]) | ("POST", ["api", "v1", "fetch", "offsets"]) => true,
+            ("POST", ["api", "v1", "feed"])
+            | ("POST", ["api", "v1", "partitions", "changed"])
+            | ("POST", ["api", "v1", "consumer-groups", "positions"])
+            | ("POST", ["api", "v1", "traces"]) => false,
+            _ => return None,
+        };
+        let queues = body_queues(&req.body);
+        if queues.len() < 2 {
+            return None;
+        }
+        let cat = self.catalog(ctx).await;
+        let mut groups: Vec<usize> = queues
+            .iter()
+            .map(|q| self.group_of_queue(&cat, &ctx.tenant, q))
+            .collect();
+        groups.sort_unstable();
+        groups.dedup();
+        if groups.len() < 2 {
+            return None;
+        }
+        if !by_entry {
+            return Some(Err(RsmError::Rejected {
+                code: CROSS_NAMESPACE.to_string(),
+                message: format!(
+                    "this call names queues that live in different raft groups ({groups:?}): \
+                     send one call per namespace"
+                ),
+            }));
+        }
+        Some(self.api_entries_by_group(ctx, req).await)
+    }
+
+    /// A read whose body's `entries` name queues of several groups: each
+    /// group asked for its own entries (the rest of the body as sent), every
+    /// group at once; the answers' `entries`, one per entry asked, put back
+    /// in the order asked. The first group's answer that is not a success is
+    /// the answer.
+    async fn api_entries_by_group(&self, ctx: &ReqCtx, req: &ApiReq) -> Result<ApiOut, RsmError> {
+        let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+        let entries: Vec<Value> = body
+            .get("entries")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let by = self
+            .by_group(
+                ctx,
+                entries
+                    .iter()
+                    .map(|e| e.get("queue").and_then(Value::as_str).unwrap_or("")),
+            )
+            .await;
+        let answers = futures_util::future::join_all(by.into_iter().map(|(g, idx)| {
+            let mut part = body.clone();
+            part["entries"] = Value::Array(idx.iter().map(|&i| entries[i].clone()).collect());
+            let sub = ApiReq {
+                body: part.to_string().into_bytes(),
+                ..req.clone()
+            };
+            let (group, ctx) = (self.groups[g].clone(), ctx.clone());
+            async move { (g, idx, group.api(ctx, sub).await) }
+        }))
+        .await;
+        let mut out: Vec<Value> = vec![Value::Null; entries.len()];
+        let mut first: Option<Value> = None;
+        for (g, idx, answer) in answers {
+            let answer = answer?;
+            if !is_ok(answer.status) {
+                return Ok(answer);
+            }
+            let v: Value = serde_json::from_str(&answer.body).unwrap_or(Value::Null);
+            let got = v
+                .get("entries")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if got.len() != idx.len() {
+                return Err(RsmError::Internal(format!(
+                    "group {g} answered {} entries for the {} asked",
+                    got.len(),
+                    idx.len()
+                )));
+            }
+            for (k, e) in got.into_iter().enumerate() {
+                out[idx[k]] = e;
+            }
+            first.get_or_insert(v);
+        }
+        let mut v = first.unwrap_or_else(|| json!({}));
+        v["entries"] = Value::Array(out);
+        Ok(joined(200, v))
     }
 
     /// The groups in the order a fan-out reads them: the tenant's default
