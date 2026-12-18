@@ -197,6 +197,26 @@ type QueenClusterStatus struct {
 	Replace *ReplaceStatus `json:"replace,omitempty"`
 
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
+
+	// Each listed sub-cluster as the operator last saw it.
+	SubClusters []SubClusterStatus `json:"subClusters,omitempty"`
+}
+
+// SubClusterStatus is one sub-cluster's part of the status: what the
+// cluster's own fields say of the cluster, for its own StatefulSet.
+type SubClusterStatus struct {
+	Number        int32          `json:"number"`
+	Phase         string         `json:"phase,omitempty"`
+	Message       string         `json:"message,omitempty"`
+	Version       string         `json:"version,omitempty"`
+	Leader        int64          `json:"leader,omitempty"`
+	Term          int64          `json:"term,omitempty"`
+	Voters        []int64        `json:"voters,omitempty"`
+	Learners      []int64        `json:"learners,omitempty"`
+	Members       []MemberStatus `json:"members,omitempty"`
+	Commits       bool           `json:"commits,omitempty"`
+	LastProbeTime *metav1.Time   `json:"lastProbeTime,omitempty"`
+	Replace       *ReplaceStatus `json:"replace,omitempty"`
 }
 
 type MemberStatus struct {

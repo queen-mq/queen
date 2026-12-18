@@ -746,6 +746,91 @@ spec:
                 required:
                 - pod
                 type: object
+              subClusters:
+                description: Each listed sub-cluster as the operator last saw it.
+                items:
+                  description: |-
+                    SubClusterStatus is one sub-cluster's part of the status: what the
+                    cluster's own fields say of the cluster, for its own StatefulSet.
+                  properties:
+                    commits:
+                      type: boolean
+                    lastProbeTime:
+                      format: date-time
+                      type: string
+                    leader:
+                      format: int64
+                      type: integer
+                    learners:
+                      items:
+                        format: int64
+                        type: integer
+                      type: array
+                    members:
+                      items:
+                        properties:
+                          lag:
+                            description: Entries behind the leader's last one.
+                            format: int64
+                            type: integer
+                          live:
+                            description: The leader heard from it within its liveness
+                              window.
+                            type: boolean
+                          nodeId:
+                            format: int64
+                            type: integer
+                          pod:
+                            type: string
+                          ready:
+                            description: The pod is Ready.
+                            type: boolean
+                          version:
+                            type: string
+                          voter:
+                            type: boolean
+                        required:
+                        - live
+                        - nodeId
+                        - pod
+                        - ready
+                        - voter
+                        type: object
+                      type: array
+                    message:
+                      type: string
+                    number:
+                      format: int32
+                      type: integer
+                    phase:
+                      type: string
+                    replace:
+                      description: |-
+                        ReplaceStatus records the volume a replacement started from, so a restart
+                        of the operator in the middle of one never wipes the new volume.
+                      properties:
+                        claimUID:
+                          description: The UID of the claim that is being replaced.
+                          type: string
+                        pod:
+                          type: string
+                      required:
+                      - pod
+                      type: object
+                    term:
+                      format: int64
+                      type: integer
+                    version:
+                      type: string
+                    voters:
+                      items:
+                        format: int64
+                        type: integer
+                      type: array
+                  required:
+                  - number
+                  type: object
+                type: array
               term:
                 format: int64
                 type: integer

@@ -155,8 +155,8 @@ func TestASubClusterIsTheClustersTemplateUnderItsOwnNameAndNumber(t *testing.T) 
 	if sts.Spec.ServiceName != "queen-sc2-headless" {
 		t.Fatalf("its peer Service: %s", sts.Spec.ServiceName)
 	}
-	if sts.Spec.UpdateStrategy.Type != appsv1.RollingUpdateStatefulSetStrategyType {
-		t.Fatalf("a sub-cluster rolls by itself, got %s", sts.Spec.UpdateStrategy.Type)
+	if sts.Spec.UpdateStrategy.Type != appsv1.OnDeleteStatefulSetStrategyType {
+		t.Fatalf("the operator rolls a sub-cluster as it rolls the cluster: OnDelete, got %s", sts.Spec.UpdateStrategy.Type)
 	}
 	if sts.Labels[clusterLabel] != "queen" || sts.Labels[subClusterLabel] != "2" {
 		t.Fatalf("labels %v", sts.Labels)

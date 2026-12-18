@@ -453,6 +453,7 @@ func subView(qc *queenv1.QueenCluster, sc queenv1.SubClusterSpec) *queenv1.Queen
 	v.Spec.SubClusters = nil
 	v.Spec.Proxy.Enabled = false
 	v.Spec.Kafka.Enabled = false
+	v.Status = queenv1.QueenClusterStatus{}
 	return v
 }
 
@@ -462,14 +463,13 @@ func subName(qc *queenv1.QueenCluster, number int32) string {
 
 // subStatefulSet is sub-cluster sc's StatefulSet with `pods` pods: the
 // cluster's template under its own name, its number, and the catalog's
-// addresses (the cluster's own pods). Kubernetes rolls it, one pod at a
-// time, each Ready for minReadySeconds before the next.
+// addresses (the cluster's own pods). The operator rolls it as it rolls the
+// cluster's own: one pod at a time, the leader last (OnDelete).
 func subStatefulSet(qc *queenv1.QueenCluster, sc queenv1.SubClusterSpec, pods int) *appsv1.StatefulSet {
 	v := subView(qc, sc)
 	sts := statefulSet(v, pods)
 	sts.Labels[clusterLabel] = qc.Name
 	sts.Labels[subClusterLabel] = strconv.Itoa(int(sc.Number))
-	sts.Spec.UpdateStrategy = appsv1.StatefulSetUpdateStrategy{Type: appsv1.RollingUpdateStatefulSetStrategyType}
 	c := &sts.Spec.Template.Spec.Containers[0]
 	c.Env = append(c.Env,
 		corev1.EnvVar{Name: "QUEEN_SUB_CLUSTER", Value: strconv.Itoa(int(sc.Number))},

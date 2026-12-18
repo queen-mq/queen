@@ -140,7 +140,7 @@ func (r *QueenClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return ctrl.Result{}, err
 	}
 	action := plan(&obs.o)
-	action, err = r.act(ctx, &qc, obs, bc, action)
+	action, err = r.act(ctx, &qc, obs, bc, action, &qc)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -336,7 +336,10 @@ func renamed(before, want *appsv1.StatefulSet) string {
 
 // act carries out the step the plan decided, and returns the action as it
 // turned out: a step the cluster was not ready for becomes a wait.
-func (r *QueenClusterReconciler) act(ctx context.Context, qc *queenv1.QueenCluster, obs *observation, bc *broker.Client, a Action) (Action, error) {
+// act takes step `a` on the cluster `qc` describes. `owner` is the object
+// whose annotations a replacement clears: `qc` itself, or for a sub-cluster
+// the QueenCluster it is part of (`qc` is then its view, `subView`).
+func (r *QueenClusterReconciler) act(ctx context.Context, qc *queenv1.QueenCluster, obs *observation, bc *broker.Client, a Action, owner *queenv1.QueenCluster) (Action, error) {
 	logger := log.FromContext(ctx)
 	if a.Disruptive {
 		// Stopping a pod is safe only on a cluster that commits, and the
@@ -402,13 +405,14 @@ func (r *QueenClusterReconciler) act(ctx context.Context, qc *queenv1.QueenClust
 		}
 
 	case FinishReplace:
-		before := qc.DeepCopy()
-		delete(qc.Annotations, queenv1.ReplaceAnnotation)
-		status := qc.Status
-		if err := r.Patch(ctx, qc, client.MergeFrom(before)); err != nil {
+		before := owner.DeepCopy()
+		delete(owner.Annotations, queenv1.ReplaceAnnotation)
+		status := owner.Status
+		if err := r.Patch(ctx, owner, client.MergeFrom(before)); err != nil {
 			return a, err
 		}
-		qc.Status = status
+		owner.Status = status
+		delete(qc.Annotations, queenv1.ReplaceAnnotation)
 		qc.Status.Replace = nil
 
 	case ExpandClaim:
@@ -485,6 +489,12 @@ func (r *QueenClusterReconciler) probe(ctx context.Context, qc *queenv1.QueenClu
 
 // finish writes the status and says when to look again.
 func (r *QueenClusterReconciler) finish(ctx context.Context, qc *queenv1.QueenCluster, obs *observation, a Action) (ctrl.Result, error) {
+	r.fillStatus(ctx, qc, obs, a)
+	return r.writeStatus(ctx, qc, a)
+}
+
+// fillStatus sets the status from what was observed and the step taken.
+func (r *QueenClusterReconciler) fillStatus(ctx context.Context, qc *queenv1.QueenCluster, obs *observation, a Action) {
 	st := &qc.Status
 	st.ObservedGeneration = qc.Generation
 	st.Phase = a.Phase
@@ -536,7 +546,10 @@ func (r *QueenClusterReconciler) finish(ctx context.Context, qc *queenv1.QueenCl
 		ready.Message = "every voter is in place and the cluster commits"
 	}
 	meta.SetStatusCondition(&st.Conditions, ready)
+}
 
+// writeStatus writes the status and says when to look again.
+func (r *QueenClusterReconciler) writeStatus(ctx context.Context, qc *queenv1.QueenCluster, a Action) (ctrl.Result, error) {
 	if err := r.Status().Update(ctx, qc); err != nil {
 		if apierrors.IsConflict(err) {
 			return ctrl.Result{RequeueAfter: time.Second}, nil
