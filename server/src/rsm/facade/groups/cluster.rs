@@ -60,7 +60,7 @@ struct Prev {
     at: Instant,
     cpu_us: u64,
     net: Option<(u64, u64)>,
-    pushed: HashMap<(String, String), u64>,
+    pushed: HashMap<(String, String), (u64, u64, u64)>,
     pairs: HashMap<(String, String, String), u64>,
 }
 
@@ -230,13 +230,15 @@ impl GroupRouter {
             report.namespaces = loads
                 .iter()
                 .map(|l| {
-                    let was = p
+                    let (was, was_acked, was_consumed) = p
                         .pushed
                         .get(&(l.tenant.clone(), l.namespace.clone()))
                         .copied()
-                        .unwrap_or(l.messages);
+                        .unwrap_or((l.messages, l.acked, l.consumed));
                     let mut l = l.clone();
                     l.push_per_s = l.messages.saturating_sub(was) as f64 / dt;
+                    l.ack_per_s = l.acked.saturating_sub(was_acked) as f64 / dt;
+                    l.pop_per_s = l.consumed.saturating_sub(was_consumed) as f64 / dt;
                     l
                 })
                 .collect();
@@ -265,7 +267,12 @@ impl GroupRouter {
             net,
             pushed: loads
                 .iter()
-                .map(|l| ((l.tenant.clone(), l.namespace.clone()), l.messages))
+                .map(|l| {
+                    (
+                        (l.tenant.clone(), l.namespace.clone()),
+                        (l.messages, l.acked, l.consumed),
+                    )
+                })
                 .collect(),
             pairs: touched.into_iter().collect(),
         });

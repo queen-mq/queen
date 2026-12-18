@@ -101,6 +101,17 @@ pub fn overview(i: &OverviewIn<'_>) -> Value {
     let last: HashMap<u64, &NodeReport> = i.reports.iter().map(|r| (r.gid(), r)).collect();
     let fresh = |r: &NodeReport| i.now_us - r.at_us <= NOT_REPORTING_US;
     // Nodes.
+    let lead_applied: HashMap<usize, u64> = i
+        .reports
+        .iter()
+        .filter(|r| r.role == "leader" && fresh(r))
+        .map(|r| (r.sub_cluster, r.applied))
+        .collect();
+    let lag_of = |r: &NodeReport| {
+        lead_applied
+            .get(&r.sub_cluster)
+            .map(|l| l.saturating_sub(r.applied))
+    };
     let mut nodes = Vec::new();
     let mut up = 0;
     for n in copy.nodes.values() {
@@ -121,7 +132,7 @@ pub fn overview(i: &OverviewIn<'_>) -> Value {
             "state": state,
             "role": r.map(|r| r.role.clone()),
             "term": r.map(|r| r.term),
-            "lagEntries": Value::Null,
+            "lagEntries": r.and_then(lag_of),
             "lagMs": r.map(|r| r.lag_ms),
             "holdsCatalog": n.catalog_member,
             "version": r.map(|r| r.version.clone()),
@@ -169,7 +180,7 @@ pub fn overview(i: &OverviewIn<'_>) -> Value {
                 "tenant": n.tenant,
                 "name": n.namespace,
                 "subCluster": r.sub_cluster,
-                "placementVersion": Value::Null,
+                "placementVersion": n.version,
                 "state": if frozen { "frozen" } else { "active" },
                 "move": mv.map(|m| m.id.clone()),
                 "queues": n.queues,
@@ -177,8 +188,9 @@ pub fn overview(i: &OverviewIn<'_>) -> Value {
                 "storedBytes": n.bytes,
                 "stateRows": Value::Null,
                 "pushPerSecond": n.push_per_s,
-                "popPerSecond": Value::Null,
-                "ackPerSecond": Value::Null,
+                "popPerSecond": n.pop_per_s,
+                "ackPerSecond": n.ack_per_s,
+                "deadLetters": n.dead_letters,
                 "crossStepsPerSecond": crossing,
             }));
         }
@@ -187,12 +199,14 @@ pub fn overview(i: &OverviewIn<'_>) -> Value {
             sum.queues += x.queues;
             sum.bytes += x.bytes;
             sum.push_per_s += x.push_per_s;
+            sum.pop_per_s += x.pop_per_s;
+            sum.ack_per_s += x.ack_per_s;
             sum.messages += 1;
         }
     }
     let rest_json = rest.as_ref().map(|r| {
-        json!({"count": r.messages, "pushPerSecond": r.push_per_s, "popPerSecond": Value::Null,
-               "ackPerSecond": Value::Null, "storedBytes": r.bytes})
+        json!({"count": r.messages, "pushPerSecond": r.push_per_s, "popPerSecond": r.pop_per_s,
+               "ackPerSecond": r.ack_per_s, "storedBytes": r.bytes})
     });
     // Pairs: summed over the nodes that counted them.
     let mut pairs: BTreeMap<(String, String, String), f64> = BTreeMap::new();
@@ -243,7 +257,7 @@ pub fn overview(i: &OverviewIn<'_>) -> Value {
             "nodes": members.iter().map(|m| m.name.clone()).collect::<Vec<_>>(),
             "leader": leader.map(|l| name_of(copy, l.gid())),
             "term": leader.map(|l| l.term),
-            "lagEntriesMax": Value::Null,
+            "lagEntriesMax": reps.iter().filter_map(|r| lag_of(r)).max(),
             "clusterVersion": leader.and_then(|l| l.cluster_version),
             "tenantsAtHome": Value::Null,
             "namespaces": leader.map(|l| l.namespaces.len() + usize::from(l.rest.is_some())),
@@ -252,9 +266,10 @@ pub fn overview(i: &OverviewIn<'_>) -> Value {
             "storedBytes": leader.map(|_| ns.iter().map(|x| x.bytes).sum::<u64>()),
             "stateRows": Value::Null,
             "pushPerSecond": leader.map(|_| ns.iter().map(|x| x.push_per_s).sum::<f64>()),
-            "popPerSecond": Value::Null,
-            "ackPerSecond": Value::Null,
-            "pending": Value::Null, "processing": Value::Null, "deadLetters": Value::Null,
+            "popPerSecond": leader.map(|_| ns.iter().map(|x| x.pop_per_s).sum::<f64>()),
+            "ackPerSecond": leader.map(|_| ns.iter().map(|x| x.ack_per_s).sum::<f64>()),
+            "pending": Value::Null, "processing": Value::Null,
+            "deadLetters": leader.map(|_| ns.iter().map(|x| x.dead_letters).sum::<u64>()),
             "busiestNode": busiest.map(|b| json!({"name": name_of(copy, b.gid()),
                                                   "usedCores": b.cpu_cores, "cores": b.cpus})),
             "hot": false,
@@ -307,16 +322,19 @@ pub fn history(
         (m >= 0 && (m as usize) < n).then_some(m as usize)
     };
     let mut nodes = serde_json::Map::new();
-    let mut subs: BTreeMap<usize, (Vec<Value>, Vec<Value>)> = BTreeMap::new();
+    // Per sub-cluster: pushes, the busiest node's cores, pops, acks.
+    type Lines = (Vec<Value>, Vec<Value>, Vec<Value>, Vec<Value>);
+    let mut subs: BTreeMap<usize, Lines> = BTreeMap::new();
     for node in copy.nodes.values() {
         let mut cpu = vec![Value::Null; n];
         let mut mem = vec![Value::Null; n];
         let mut disk = vec![Value::Null; n];
         let mut sent = vec![Value::Null; n];
         let mut recv = vec![Value::Null; n];
-        let (push, busiest) = subs
-            .entry(node.sub_cluster)
-            .or_insert_with(|| (vec![Value::Null; n], vec![Value::Null; n]));
+        let (push, busiest, pops, acks) = subs.entry(node.sub_cluster).or_insert_with(|| {
+            let none = vec![Value::Null; n];
+            (none.clone(), none.clone(), none.clone(), none)
+        });
         for r in by_node.get(&node.gid()).into_iter().flatten() {
             let Some(k) = slot(r.at_us) else { continue };
             cpu[k] = json!(r.cpu_cores);
@@ -326,6 +344,8 @@ pub fn history(
             recv[k] = json!(r.net_in_per_s);
             if r.role == "leader" {
                 push[k] = json!(r.namespaces.iter().map(|x| x.push_per_s).sum::<f64>());
+                pops[k] = json!(r.namespaces.iter().map(|x| x.pop_per_s).sum::<f64>());
+                acks[k] = json!(r.namespaces.iter().map(|x| x.ack_per_s).sum::<f64>());
             }
             let b = busiest[k].as_f64().unwrap_or(f64::MIN);
             if let Some(c) = r.cpu_cores {
@@ -343,11 +363,11 @@ pub fn history(
     }
     let subs: serde_json::Map<String, Value> = subs
         .into_iter()
-        .map(|(k, (push, busiest))| {
+        .map(|(k, (push, busiest, pops, acks))| {
             (
                 k.to_string(),
-                json!({"pushPerSecond": push, "popPerSecond": vec![Value::Null; n],
-                       "ackPerSecond": vec![Value::Null; n], "pending": vec![Value::Null; n],
+                json!({"pushPerSecond": push, "popPerSecond": pops,
+                       "ackPerSecond": acks, "pending": vec![Value::Null; n],
                        "busiestNodeUsedCores": busiest}),
             )
         })
@@ -420,6 +440,10 @@ mod tests {
                 queues: 3,
                 bytes: 10,
                 push_per_s: 5.0,
+                pop_per_s: 4.0,
+                ack_per_s: 3.0,
+                dead_letters: 2,
+                version: Some(7),
                 ..NsLoad::default()
             },
             NsLoad {
@@ -443,7 +467,9 @@ mod tests {
             namespace: "billing".into(),
             ..NsLoad::default()
         }];
-        let f1 = rep(4, 1, "follower", 7.5);
+        l1.applied = 120;
+        let mut f1 = rep(4, 1, "follower", 7.5);
+        f1.applied = 100;
         let mut silent = rep(2, 0, "follower", 0.1);
         silent.at_us = now - NOT_REPORTING_US - 1;
         let o = overview(&OverviewIn {
@@ -485,5 +511,65 @@ mod tests {
             .find(|n| n["name"] == "orders")
             .unwrap();
         assert_eq!(orders["crossStepsPerSecond"], 4.0);
+        assert_eq!(orders["placementVersion"], 7);
+        assert_eq!(orders["popPerSecond"], 4.0);
+        assert_eq!(orders["ackPerSecond"], 3.0);
+        assert_eq!(orders["deadLetters"], 2);
+        let s0 = o["subClusters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == 0)
+            .unwrap();
+        assert_eq!(s0["ackPerSecond"], 3.0);
+        assert_eq!(s0["popPerSecond"], 4.0);
+        assert_eq!(s0["deadLetters"], 2);
+        // Lag in entries: the leader's applied index less the node's.
+        let node = |id: u64| {
+            o["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|n| n["id"] == id)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(node(4)["lagEntries"], 20);
+        assert_eq!(node(3)["lagEntries"], 0);
+        assert_eq!(
+            node(2)["lagEntries"],
+            Value::Null,
+            "a silent node has no lag"
+        );
+        assert_eq!(s1["lagEntriesMax"], 20);
+    }
+
+    #[test]
+    fn the_history_draws_each_sub_clusters_pops_and_acks() {
+        let mut copy = CatalogCopy::default();
+        copy.nodes
+            .insert(crate::rsm::catalog::gid(0, 1), node(1, 0));
+        let at = 600_000_000;
+        let r = NodeReport {
+            node: 1,
+            sub_cluster: 0,
+            at_us: at,
+            role: "leader".into(),
+            namespaces: vec![NsLoad {
+                namespace: "orders".into(),
+                push_per_s: 9.0,
+                pop_per_s: 8.0,
+                ack_per_s: 6.0,
+                ..NsLoad::default()
+            }],
+            ..NodeReport::default()
+        };
+        let by: HashMap<u64, Vec<NodeReport>> = [(crate::rsm::catalog::gid(0, 1), vec![r])]
+            .into_iter()
+            .collect();
+        let h = history(&copy, &by, at, at);
+        assert_eq!(h["subClusters"]["0"]["pushPerSecond"][0], 9.0);
+        assert_eq!(h["subClusters"]["0"]["popPerSecond"][0], 8.0);
+        assert_eq!(h["subClusters"]["0"]["ackPerSecond"][0], 6.0);
     }
 }

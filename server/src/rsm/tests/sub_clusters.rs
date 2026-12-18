@@ -945,3 +945,169 @@ async fn a_move_whose_driver_died_is_settled_by_the_catalog() {
     close(vec![n1, n2, n3, n4, n5, n6]).await;
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Seen on a local cluster: a namespace with queues at home, placed in
+/// another sub-cluster (`PUT /api/v1/namespaces/<ns>`, which moves it), then
+/// took no push from any node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_namespace_placed_away_from_home_takes_pushes_after_its_move() {
+    let root = scratch("placed-away");
+    let ports = free_ports(6);
+    let mut sub0 = open_nodes(&root, &ports, SUB0, 0, SUB0).await.into_iter();
+    let (n1, n2, n3) = (
+        sub0.next().unwrap(),
+        sub0.next().unwrap(),
+        sub0.next().unwrap(),
+    );
+    ready(&[&n1, &n2, &n3]).await;
+    let mut sub1 = open_nodes(&root, &ports, SUB1, 1, SUB1).await.into_iter();
+    let (n4, n5, n6) = (
+        sub1.next().unwrap(),
+        sub1.next().unwrap(),
+        sub1.next().unwrap(),
+    );
+    ready(&[&n4, &n5, &n6]).await;
+    let all = [&n1, &n2, &n3, &n4, &n5, &n6];
+    report_all(&all).await;
+    let (s, b) = api(
+        &*n1.router,
+        "POST",
+        "/api/v1/configure",
+        json!({"queue": "ledger.entries", "namespace": "ledger"}),
+    )
+    .await;
+    assert!(s < 300, "{s} {b}");
+    let push = |r: Arc<GroupRouter>, part: &'static str, n: u64| async move {
+        r.push(
+            ctx(),
+            PushReq {
+                raw: json!({"items": [{"queue": "ledger.entries", "partition": part,
+                                       "payload": {"n": n}, "transactionId": format!("l-{n}")}]})
+                .to_string()
+                .into_bytes(),
+            },
+        )
+        .await
+        .map(|o| o.body)
+        .unwrap_or_else(|e| format!("{e:?}"))
+    };
+    for n in 0..3 {
+        let out = push(n2.router.clone(), "l-0", n).await;
+        assert!(out.contains("queued"), "{out}");
+    }
+    let (s, b) = api(
+        &*n1.router,
+        "PUT",
+        "/api/v1/namespaces/ledger",
+        json!({"subCluster": 1}),
+    )
+    .await;
+    assert!(s < 300, "{s} {b}");
+    let id = b["move"].as_str().expect("a move").to_string();
+    let end = Instant::now() + Duration::from_secs(60);
+    loop {
+        report_all(&all).await;
+        let (s, m) = api(
+            &*n1.router,
+            "GET",
+            &format!("/api/v1/cluster/moves/{id}"),
+            Value::Null,
+        )
+        .await;
+        if s == 200 && !m["endedAt"].is_null() {
+            assert_eq!(m["step"], "keeping", "{m}");
+            break;
+        }
+        assert!(Instant::now() < end, "the move ends: {s} {m}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    report_all(&all).await;
+    // Every node serves it: an old partition and a new one.
+    for (k, n) in [&n2, &n4, &n5, &n6].into_iter().enumerate() {
+        let k = k as u64;
+        let out = push(n.router.clone(), "l-0", 10 + k).await;
+        assert!(
+            out.contains("queued"),
+            "old partition, via node {}: {out}",
+            n.id
+        );
+        let out = push(n.router.clone(), "l-new", 20 + k).await;
+        assert!(
+            out.contains("queued"),
+            "new partition, via node {}: {out}",
+            n.id
+        );
+    }
+    // And pops it, through a node of either sub-cluster.
+    for n in [&n3, &n6] {
+        let got = n
+            .router
+            .pop_wildcard(
+                ctx(),
+                crate::rsm::facade::PopReq {
+                    queue: "ledger.entries".into(),
+                    group: Some(format!("g-{}", n.id)),
+                    batch: 50,
+                    auto_ack: false,
+                    wait: false,
+                    timeout_ms: 1000,
+                    options: Default::default(),
+                },
+            )
+            .await;
+        match got {
+            Ok(out) => assert!(!out.empty, "a pop via node {} finds messages", n.id),
+            Err(e) => panic!("a pop via node {}: {e:?}", n.id),
+        }
+    }
+    close(vec![n1, n2, n3, n4, n5, n6]).await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Every sub-cluster numbers its nodes from 1 (the operator's pods): node 1 of
+/// sub-cluster 1 must not take itself for the catalog's node 1, or it opens a
+/// catalog group of its own and the real catalog never hears of it.
+#[test]
+fn only_the_catalogs_own_nodes_take_themselves_for_its_members() {
+    use crate::rsm::facade::real::{catalog_entry_is_me, default_node_name};
+    let host = |pod: &str, set: &str| format!("{pod}.{set}-headless.queen.svc.cluster.local:7400");
+    let catalog = cat::parse_members(
+        &(0..3)
+            .map(|i| {
+                let h = host(&format!("queen-{i}"), "queen");
+                format!("{}={h}/{}", i + 1, h.replace(":7400", ":6632"))
+            })
+            .collect::<Vec<_>>()
+            .join(","),
+    )
+    .expect("catalog peers");
+    let mine = |id: u64, raft: &str| {
+        catalog
+            .iter()
+            .filter(|e| catalog_entry_is_me(e, id, raft))
+            .count()
+    };
+    // The cluster's own pods are its members, each once.
+    for i in 0..3u64 {
+        assert_eq!(
+            mine(i + 1, &host(&format!("queen-{i}"), "queen")),
+            1,
+            "queen-{i}"
+        );
+    }
+    assert_eq!(
+        mine(1, &format!("  {}  ", host("QUEEN-0", "queen"))),
+        1,
+        "case and spaces"
+    );
+    // A sub-cluster's pods have the same ids and are none of them.
+    for i in 0..3u64 {
+        assert_eq!(
+            mine(i + 1, &host(&format!("queen-sc1-{i}"), "queen-sc1")),
+            0,
+            "queen-sc1-{i}"
+        );
+    }
+    // Their default names differ too.
+    assert_ne!(default_node_name(0, 1), default_node_name(1, 1));
+}

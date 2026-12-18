@@ -8788,6 +8788,29 @@ pub fn sub_cluster_from_env() -> Option<usize> {
     }
 }
 
+/// Whether `entry` of `QUEEN_CATALOG_PEERS` is this node: its id and the
+/// raft address of its own entry of `QUEEN_RAFT_PEERS`. Every sub-cluster
+/// numbers its nodes from 1, so an id alone names a node in each one: node 1
+/// of sub-cluster 1 is not the catalog's node 1.
+pub(crate) fn catalog_entry_is_me(
+    entry: &(u64, String, String),
+    me_id: u64,
+    me_raft: &str,
+) -> bool {
+    entry.0 == me_id && entry.1.trim().eq_ignore_ascii_case(me_raft.trim())
+}
+
+/// The name a node of sub-cluster `n` goes by when `QUEEN_NODE_NAME` is
+/// unset: `node-<id>` in sub-cluster 0, `sc<n>-node-<id>` in the others (each
+/// numbers its nodes from 1).
+pub(crate) fn default_node_name(n: usize, id: u64) -> String {
+    if n == 0 {
+        format!("node-{id}")
+    } else {
+        format!("sc{n}-node-{id}")
+    }
+}
+
 /// A node of sub-cluster `n`: its one data group with the peers of
 /// `QUEEN_RAFT_PEERS` (its sub-cluster's nodes), the catalog group when
 /// `QUEEN_CATALOG_PEERS` names it, every group on the node's one Raft port,
@@ -8844,7 +8867,12 @@ fn sub_cluster_builder(ctx: &RsmBuildCtx, n: usize) -> Arc<dyn Rsm> {
         Err(e) => crate::obs::fatal(e),
     };
     let member_ids: Vec<u64> = members.iter().map(|(id, _, _)| *id).collect();
-    let catalog: Option<Arc<RaftFacade>> = member_ids.contains(&me_id).then(|| {
+    // This node's address as the others reach it: its own entry of
+    // QUEEN_RAFT_PEERS (QUEEN_RAFT_LISTEN is where it binds, 0.0.0.0 by
+    // default).
+    let me_node = cluster.members.get(&me_id).cloned().unwrap_or_default();
+    let is_me = |e: &(u64, String, String)| catalog_entry_is_me(e, me_id, &me_node.raft);
+    let catalog: Option<Arc<RaftFacade>> = members.iter().any(is_me).then(|| {
         let peers = members
             .iter()
             .map(|(id, raft, http)| format!("{id}={raft}/{http}"))
@@ -8882,9 +8910,10 @@ fn sub_cluster_builder(ctx: &RsmBuildCtx, n: usize) -> Arc<dyn Rsm> {
     });
     let member_handles: Vec<Arc<dyn super::Rsm>> = members
         .iter()
-        .map(|(id, raft, _)| -> Arc<dyn super::Rsm> {
+        .map(|e| -> Arc<dyn super::Rsm> {
+            let raft = &e.1;
             match &catalog {
-                Some(c) if *id == me_id => c.clone(),
+                Some(c) if is_me(e) => c.clone(),
                 _ => Arc::new(super::groups::remote::RemoteGroup::new(
                     cat::GROUP,
                     crate::rsm::replicator::raft::cluster::group_raft_addr(raft, cat::GROUP)
@@ -8911,13 +8940,15 @@ fn sub_cluster_builder(ctx: &RsmBuildCtx, n: usize) -> Arc<dyn Rsm> {
             local.push(false);
         }
     }
-    let me_node = cluster.members.get(&me_id).cloned().unwrap_or_default();
     let me = cat::NodeRow {
         id: me_id,
-        name: std::env::var("QUEEN_NODE_NAME").unwrap_or_else(|_| format!("node-{me_id}")),
+        name: std::env::var("QUEEN_NODE_NAME")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| default_node_name(n, me_id)),
         sub_cluster: n,
-        raft: cluster.listen.clone(),
-        http: me_node.http,
+        raft: me_node.raft.clone(),
+        http: me_node.http.clone(),
         zone: std::env::var("QUEEN_ZONE").ok().filter(|z| !z.is_empty()),
         catalog_member: catalog.is_some(),
     };

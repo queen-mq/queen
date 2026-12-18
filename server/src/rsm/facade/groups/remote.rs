@@ -29,9 +29,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// A call for a group number no member of which is known here.
-pub const UNKNOWN_SUB_CLUSTER: &str = "unknown_sub_cluster";
-
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
@@ -979,8 +976,10 @@ pub struct RemoteGroup {
 }
 
 impl RemoteGroup {
-    /// With no member, a group number the cluster does not know (yet): every
-    /// call is refused with `unknown_sub_cluster`, and nothing is sent.
+    /// With no member, a group number whose nodes this node has not learned
+    /// (yet: its copy of the catalog loads at boot, a sub-cluster's nodes
+    /// appear with their first reports): every call answers retry, and
+    /// nothing is sent.
     pub fn new(group: usize, members: Vec<String>, token: Option<String>) -> RemoteGroup {
         RemoteGroup {
             group,
@@ -1007,13 +1006,8 @@ impl RemoteGroup {
         .map_err(RsmError::Internal)?;
         let frame = bytes::Bytes::from(frame);
         if self.members.is_empty() {
-            return Err(RsmError::Rejected {
-                code: UNKNOWN_SUB_CLUSTER.into(),
-                message: format!(
-                    "sub-cluster {} is not known to this node's copy of the catalog",
-                    self.group
-                ),
-            });
+            tracing::debug!(target: "rsm", sub_cluster = self.group, "groups: no node of this sub-cluster is known here yet: retry");
+            return Err(RsmError::Retry { leader_hint: None });
         }
         let first = self.next.load(Ordering::Relaxed);
         let mut last = String::new();
@@ -1616,6 +1610,24 @@ impl Rsm for RemoteGroup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// At boot a node's copy of the catalog is empty: a call for another
+    /// sub-cluster waits like a call with no leader, it is not a client error.
+    #[tokio::test]
+    async fn a_sub_cluster_not_learned_yet_answers_retry() {
+        let g = RemoteGroup::new(3, Vec::new(), None);
+        let ctx = ReqCtx::new("acme", Deadline::after(Duration::from_secs(3)));
+        let req = ApiReq {
+            method: "GET".into(),
+            path: "/api/v1/kv/acme/orders/k".into(),
+            query: None,
+            body: Vec::new(),
+        };
+        match g.api(ctx, req).await {
+            Err(RsmError::Retry { .. }) => {}
+            other => panic!("expected retry, got {other:?}"),
+        }
+    }
 
     #[test]
     fn a_call_and_its_answer_round_trip() {

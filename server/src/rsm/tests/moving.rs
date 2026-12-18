@@ -562,6 +562,115 @@ async fn a_frozen_namespace_takes_no_write_no_pop_and_fires_nothing() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Seen on a local cluster of sub-clusters: a push planned after the freeze
+/// reached apply, whose backstop stopped the group. Each kind of push of a
+/// frozen namespace is refused, and the group goes on serving the others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_frozen_namespace_takes_no_new_partition_by_any_kind_of_push() {
+    let dir = scratch("frozen-new-part");
+    let gs = open_groups(&dir, 50).await;
+    let g0: &dyn Rsm = &*gs[0];
+    billing_workload(g0).await;
+    let (st, _) = api(g0, "POST", "/api/v1/configure", json!({"queue": "other.q"})).await;
+    assert!(st < 300);
+    // A queue its first push made, its namespace from its name.
+    let made = push(g0, json!([item("billing.created", "c-0", 1)]))
+        .await
+        .expect("first push");
+    assert_eq!(made[0]["status"], "queued", "{made:?}");
+    let s = MoveSpec {
+        version: 2,
+        ..spec("m-np", "billing", 0, 1)
+    };
+    write(
+        g0,
+        MoveOp::Freeze {
+            spec: s.clone(),
+            max_ms: 60_000,
+        },
+    )
+    .await
+    .expect("freeze");
+    let refused = |p: &Result<Vec<Value>, RsmError>| {
+        p.is_err() || p.as_ref().is_ok_and(|v| v[0]["status"] != "queued")
+    };
+    let before = rows_of(&gs[0], "billing");
+    for (what, items) in [
+        (
+            "a new partition",
+            json!([item("billing.orders", "fresh-1", 1)]),
+        ),
+        (
+            "a new partition of a queue a push made",
+            json!([item("billing.created", "c-1", 2)]),
+        ),
+        (
+            "beside an item of another namespace",
+            json!([item("billing.created", "c-2", 3), item("other.q", "p0", 4)]),
+        ),
+    ] {
+        let p = push(g0, items).await;
+        assert!(refused(&p), "{what}: {p:?}");
+        // The group did not stop on it.
+        let ok = push(g0, json!([item("other.q", "after", 6)]))
+            .await
+            .unwrap_or_else(|e| panic!("after {what}, the group serves: {e:?}"));
+        assert_ne!(ok[0]["status"], "error", "after {what}: {ok:?}");
+    }
+    // A transaction whose pushes name many partitions (planned in shares, one
+    // per home of its partitions): refused while one of them is frozen.
+    let many: Vec<Value> = (0..16)
+        .map(|i| {
+            item(
+                if i % 2 == 0 {
+                    "billing.created"
+                } else {
+                    "other.q"
+                },
+                &format!("tx-{i}"),
+                9,
+            )
+        })
+        .collect();
+    let t = g0
+        .transaction(
+            ctx(),
+            crate::rsm::facade::TxnReq {
+                raw: json!({"operations": [{"type": "push", "items": many}]})
+                    .to_string()
+                    .into_bytes(),
+            },
+        )
+        .await;
+    assert!(
+        t.as_ref().map_or(true, |o| !o.committed),
+        "a transaction into a frozen namespace is refused: {t:?}"
+    );
+    let ok = push(g0, json!([item("other.q", "after-txn", 10)]))
+        .await
+        .expect("after the transaction, the group serves");
+    assert_ne!(ok[0]["status"], "error", "{ok:?}");
+    // A queue a first push would make: never in a namespace that is not
+    // active here (`first_contact_label`), so it is made outside it.
+    let _ = push(
+        g0,
+        json!([item("billing.new", "n-0", 5), item("other.q", "p1", 7)]),
+    )
+    .await;
+    let ok = push(g0, json!([item("other.q", "last", 8)]))
+        .await
+        .expect("the group serves");
+    assert_ne!(ok[0]["status"], "error", "{ok:?}");
+    assert_eq!(
+        before,
+        rows_of(&gs[0], "billing"),
+        "nothing wrote the frozen namespace"
+    );
+    write(g0, MoveOp::Thaw { spec: s }).await.expect("thaw");
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_move_past_its_freeze_deadline_is_called_off_and_changes_nothing() {
     let dir = scratch("off");

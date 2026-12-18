@@ -957,7 +957,11 @@ impl Command {
     /// The guard of [`Command::plan`]: every namespace the command writes is
     /// active here. A move's own commands, and the steps across namespaces
     /// (judged by their parts' guard when they finish), pass.
-    fn guard<R: Reads + ?Sized>(&self, p: &Planner<'_, R>, ov: &Overlay) -> Result<(), Refusal> {
+    pub(crate) fn guard<R: Reads + ?Sized>(
+        &self,
+        p: &Planner<'_, R>,
+        ov: &Overlay,
+    ) -> Result<(), Refusal> {
         match self {
             Command::Push(c) => p.guard_queue(ov, &c.tenant, &c.queue, Some(&c.create_cfg)),
             Command::MultiPush(m) => {

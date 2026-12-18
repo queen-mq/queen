@@ -323,6 +323,21 @@ pub struct NsLoad {
     pub bytes: u64,
     /// Messages pushed per second, over the last report interval.
     pub push_per_s: f64,
+    /// Messages acknowledged and delivered, ever (counters).
+    #[serde(default)]
+    pub acked: u64,
+    #[serde(default)]
+    pub consumed: u64,
+    #[serde(default)]
+    pub ack_per_s: f64,
+    #[serde(default)]
+    pub pop_per_s: f64,
+    /// Messages in the dead-letter queues.
+    #[serde(default)]
+    pub dead_letters: u64,
+    /// The placement's version, from the namespace's owner row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<u64>,
 }
 
 /// Two namespaces one transaction touched together.
@@ -426,6 +441,8 @@ impl NodeReport {
                 sum.messages += n.messages;
                 sum.bytes += n.bytes;
                 sum.push_per_s += n.push_per_s;
+                sum.ack_per_s += n.ack_per_s;
+                sum.pop_per_s += n.pop_per_s;
             }
         }
         if self.pairs.len() > top {

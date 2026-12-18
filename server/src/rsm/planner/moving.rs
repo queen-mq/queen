@@ -712,6 +712,20 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
     /// until the move ends one way or the other), `wrong_group` naming its
     /// owner once it moved or while it arrives here.
     pub(crate) fn guard_owner(&self, ov: &Overlay, tenant: &str, ns: &str) -> Result<(), Refusal> {
+        self.guard_owner_of(ov, tenant, ns, None)
+    }
+
+    /// [`Planner::guard_owner`] for a write to queue `queue`: a refusal that
+    /// sends it elsewhere names the queue, so a router learns which namespace
+    /// it is in (a queue made by a push, or configured while its namespace was
+    /// at home, has no row in the catalog that says so).
+    fn guard_owner_of(
+        &self,
+        ov: &Overlay,
+        tenant: &str,
+        ns: &str,
+        queue: Option<&str>,
+    ) -> Result<(), Refusal> {
         let k = NsKey::new(tenant, ns);
         if !self.cfg.owners.might(&k) {
             return Ok(());
@@ -730,7 +744,7 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
                 namespaces::WrongGroup {
                     group,
                     namespace: Some(ns.to_string()),
-                    queue: None,
+                    queue: queue.map(str::to_string),
                     placed: true,
                     version,
                 },
@@ -789,7 +803,7 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
                 .first_contact_label(ov, tenant, create.and_then(|c| c.namespace.as_deref()))?
                 .unwrap_or_default(),
         };
-        self.guard_owner(ov, tenant, &ns)
+        self.guard_owner_of(ov, tenant, &ns, Some(queue))
     }
 
     /// The guard for a KV op of KV namespace `kv_ns`.

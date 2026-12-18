@@ -339,6 +339,12 @@ impl RaftFacade {
                     &queue,
                     Counter::RetainedBytes,
                 ))?;
+                let acked =
+                    r.counter_at(&keys::counter_queue(&tenant, &queue, Counter::Completed))?;
+                let consumed =
+                    r.counter_at(&keys::counter_queue(&tenant, &queue, Counter::Consumed))?;
+                let dead =
+                    r.counter_at(&keys::counter_queue(&tenant, &queue, Counter::DlqCount))?;
                 let e = by
                     .entry((tenant.clone(), ns.clone()))
                     .or_insert_with(|| cat::NsLoad {
@@ -349,6 +355,23 @@ impl RaftFacade {
                 e.queues += 1;
                 e.messages += pushed.max(0) as u64;
                 e.bytes += bytes.max(0) as u64;
+                e.acked += acked.max(0) as u64;
+                e.consumed += consumed.max(0) as u64;
+                e.dead_letters += dead.max(0) as u64;
+            }
+            // The placement's version, from each namespace's owner row.
+            for l in by.values_mut() {
+                if l.namespace.is_empty() {
+                    continue;
+                }
+                l.version = r
+                    .kv(
+                        &l.tenant,
+                        crate::namespaces::CATALOG_KV_NS,
+                        &crate::namespaces::namespace_key(&l.namespace),
+                    )?
+                    .and_then(|row| serde_json::from_slice::<Value>(&row.value).ok())
+                    .map(|v| v.get("version").and_then(Value::as_u64).unwrap_or(1));
             }
             Ok(by.into_values().collect::<Vec<_>>())
         });

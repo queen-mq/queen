@@ -785,29 +785,33 @@ impl Engine {
             ));
         }
         use crate::rsm::store::{Store, TypedReads};
-        let queue_of = |tenant: &str, queue: &str| -> Option<crate::rsm::owner::NsKey> {
+        type Touched = (crate::rsm::owner::NsKey, Option<String>);
+        let queue_of = |tenant: &str, queue: &str| -> Option<Touched> {
             let label = self
                 .store
                 .read(|r| r.queue(tenant, queue))
                 .ok()
                 .flatten()
                 .and_then(|c| c.namespace);
-            Some(crate::rsm::owner::NsKey::new(
-                tenant,
-                label.as_deref().unwrap_or(crate::namespaces::DEFAULT),
+            Some((
+                crate::rsm::owner::NsKey::new(
+                    tenant,
+                    label.as_deref().unwrap_or(crate::namespaces::DEFAULT),
+                ),
+                Some(queue.to_string()),
             ))
         };
-        let pid_ns = |pid: u64| -> Option<crate::rsm::owner::NsKey> {
+        let pid_ns = |pid: u64| -> Option<Touched> {
             let p = self.store.read(|r| r.partition(pid)).ok().flatten()?;
             queue_of(&p.tenant, &p.queue)
         };
-        let mut touched: Vec<crate::rsm::owner::NsKey> = Vec::new();
+        let mut touched: Vec<Touched> = Vec::new();
         match cmd {
             Command::PopWildcard(c) | Command::PopPinned(c) => {
                 touched.extend(queue_of(&c.tenant, &c.queue));
             }
             Command::PopDiscover(c) => {
-                touched.push(crate::rsm::owner::NsKey::new(&c.tenant, &c.namespace));
+                touched.push((crate::rsm::owner::NsKey::new(&c.tenant, &c.namespace), None));
             }
             Command::Ack(c) => {
                 for t in &c.targets {
@@ -829,7 +833,7 @@ impl Engine {
             }
             _ => {}
         }
-        for k in touched {
+        for (k, queue) in touched {
             if !self.owners.might(&k) {
                 continue;
             }
@@ -844,6 +848,14 @@ impl Engine {
             }
             if let Some(state) = self.owners.applied_state(&k) {
                 use crate::rsm::moving::OwnerState;
+                // Moved away, or arriving: the owner row names the group that
+                // serves it, and the refusal sends the call there (with the
+                // queue, so a router learns which namespace it is in).
+                if matches!(state, OwnerState::Moved | OwnerState::Arriving) {
+                    if let Some(w) = self.elsewhere(&k, state, queue) {
+                        return Some(Refusal::client(crate::namespaces::WRONG_GROUP, w.message()));
+                    }
+                }
                 if state != OwnerState::Active {
                     return Some(Refusal::retry(
                         "unavailable",
@@ -856,6 +868,42 @@ impl Engine {
             }
         }
         None
+    }
+
+    /// Where namespace `k` is served while this group's row says `state`
+    /// (moved: the row's group; arriving: the group it comes from), read off
+    /// its owner row; `None` when the row cannot be read.
+    fn elsewhere(
+        &self,
+        k: &crate::rsm::owner::NsKey,
+        state: crate::rsm::moving::OwnerState,
+        queue: Option<String>,
+    ) -> Option<crate::namespaces::WrongGroup> {
+        use crate::rsm::moving::{OwnerRow, OwnerState};
+        use crate::rsm::store::{Store, TypedReads};
+        let row = self
+            .store
+            .read(|r| {
+                r.kv(
+                    &k.tenant,
+                    crate::namespaces::CATALOG_KV_NS,
+                    &crate::namespaces::namespace_key(&k.namespace),
+                )
+            })
+            .ok()
+            .flatten()?;
+        let row = OwnerRow::from_json(&serde_json::from_slice(&row.value).ok()?)?;
+        let group = match state {
+            OwnerState::Arriving => row.from.unwrap_or(row.group),
+            _ => row.group,
+        };
+        Some(crate::namespaces::WrongGroup {
+            group,
+            namespace: Some(k.namespace.clone()),
+            queue,
+            placed: true,
+            version: Some(row.version),
+        })
     }
 
     pub fn serve(&self, cmd: &Command, now_us: i64) -> Served {
