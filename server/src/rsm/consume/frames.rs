@@ -243,6 +243,63 @@ impl<'a, R: Reads + ?Sized> Frames<'a, R> {
     /// handle serves them without touching the queue log.
     pub fn preload(&self, pid: Pid, from: u64, budget: i64, want_hashes: bool) -> Result<()> {
         if self.mode == IndexMode::Segment {
+            self.cold.borrow_mut().ready.remove(&pid);
+            let Some(src) = self.seg else {
+                return Ok(());
+            };
+            let Some(q) = src.qlog.as_ref() else {
+                return Ok(());
+            };
+            let Some((log_start, end, qid)) = self.r.partition_with(pid, |p| {
+                (
+                    p.head.log_start,
+                    (p.head.last_offset + 1).max(0) as u64,
+                    QLogReader::queue_id_of(p.tenant, p.queue),
+                )
+            })?
+            else {
+                return Ok(());
+            };
+            let lo = from.max(log_start);
+            if lo >= end {
+                self.cold.borrow_mut().ready.insert(
+                    pid,
+                    ColdReady {
+                        from: lo,
+                        hashes: want_hashes,
+                        segs: Vec::new(),
+                    },
+                );
+                return Ok(());
+            }
+            let mut segs: Vec<ColdSeg> = Vec::new();
+            let mut avail: i64 = 0;
+            q.claim_frames(
+                qid,
+                pid,
+                lo,
+                end,
+                want_hashes,
+                &mut |base, end_incl, created_at_us, hashes| {
+                    avail += end_incl as i64 - base.max(lo) as i64 + 1;
+                    segs.push(ColdSeg {
+                        base,
+                        end: end_incl,
+                        created_at_us,
+                        hashes,
+                    });
+                    avail < budget.max(1)
+                },
+            )
+            .map_err(|e| StoreError::Io(format!("qlog claim walk: {e}")))?;
+            self.cold.borrow_mut().ready.insert(
+                pid,
+                ColdReady {
+                    from: lo,
+                    hashes: want_hashes,
+                    segs,
+                },
+            );
             return Ok(());
         }
         self.cold.borrow_mut().ready.remove(&pid);
@@ -315,7 +372,7 @@ impl<'a, R: Reads + ?Sized> Frames<'a, R> {
         cb: &mut WalkFn<'_>,
     ) -> Result<()> {
         if self.mode == IndexMode::Segment {
-            return self.walk_segments(pid, from, want_hashes, cb);
+            return self.walk_segments(pid, from, want_hashes, defer, cb);
         }
         let mut pos = from;
         let mut last_gap: Option<u64> = None;
@@ -522,13 +579,15 @@ impl<'a, R: Reads + ?Sized> Frames<'a, R> {
         pid: Pid,
         from: u64,
         want_hashes: bool,
+        defer: bool,
         cb: &mut WalkFn<'_>,
     ) -> Result<()> {
         let Some(src) = self.seg else {
             return Ok(());
         };
-        let Some((end, bucket, qid)) = self.r.partition_with(pid, |p| {
+        let Some((log_start, end, bucket, qid)) = self.r.partition_with(pid, |p| {
             (
+                p.head.log_start,
                 (p.head.last_offset + 1).max(0) as u64,
                 crate::rsm::planner::bucket_of(p.tenant, p.queue, p.partition),
                 QLogReader::queue_id_of(p.tenant, p.queue),
@@ -537,7 +596,37 @@ impl<'a, R: Reads + ?Sized> Frames<'a, R> {
         else {
             return Ok(());
         };
-        if end == 0 {
+        let lo = from.max(log_start);
+        if end == 0 || lo >= end {
+            return Ok(());
+        }
+        let mut next = lo;
+        {
+            let cold = self.cold.borrow();
+            if let Some(ready) = cold.ready.get(&pid) {
+                if ready.from <= lo && (!want_hashes || ready.hashes) {
+                    if ready.segs.is_empty() {
+                        return Ok(());
+                    }
+                    for s in &ready.segs {
+                        if s.end < next {
+                            continue;
+                        }
+                        let hashes = if want_hashes {
+                            s.hashes.as_deref()
+                        } else {
+                            None
+                        };
+                        next = s.end + 1;
+                        self.seg_len.set(None);
+                        if !cb(s.base, s.end, s.created_at_us, hashes) {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+        if next >= end {
             return Ok(());
         }
         let mut shim = |base: u64, end_incl: u64, created: i64, hashes: Option<Vec<u8>>| {
@@ -545,9 +634,15 @@ impl<'a, R: Reads + ?Sized> Frames<'a, R> {
             cb(base, end_incl, created, hashes.as_deref())
         };
         if let Some(q) = &src.qlog {
-            return q
-                .claim_frames(qid, pid, from, end, want_hashes, &mut shim)
-                .map_err(|e| StoreError::Io(format!("qlog claim walk: {e}")));
+            let miss = q
+                .claim_frames_with_defer(qid, pid, next, end, want_hashes, defer, &mut shim)
+                .map_err(|e| StoreError::Io(format!("qlog claim walk: {e}")))?;
+            if miss.is_some() {
+                // Record the full start `lo` so `preload` populates ColdReady
+                // covering the entire claim even if the hash cache is disabled.
+                self.cold.borrow_mut().need = Some(ColdNeed { pid, from: lo });
+            }
+            return Ok(());
         }
         let mut sealed: Vec<u32> = Vec::new();
         self.r.scan_partition_files(pid, usize::MAX, &mut |f| {
@@ -555,7 +650,7 @@ impl<'a, R: Reads + ?Sized> Frames<'a, R> {
             true
         })?;
         src.reader
-            .claim_frames(bucket, pid, from, end, &sealed, want_hashes, &mut shim)
+            .claim_frames(bucket, pid, next, end, &sealed, want_hashes, &mut shim)
             .map_err(|e| StoreError::Io(format!("segment claim walk: {e}")))
     }
 

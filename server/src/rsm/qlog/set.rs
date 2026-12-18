@@ -231,6 +231,11 @@ pub struct EntryScan {
 /// the pool's / the batcher's).
 type SharedLogs = Arc<RwLock<BTreeMap<u64, Arc<RwLock<QLog>>>>>;
 
+/// Per-log read-cache handles mirrored alongside [`SharedLogs`] so committed
+/// write-throughs and RAM-hit pops reach the global hash cache without
+/// acquiring a log's `RwLock` (zero contention with `QLog` writers).
+type SharedCaches = Arc<RwLock<BTreeMap<u64, Arc<super::ReadCache>>>>;
+
 #[derive(Default)]
 struct SharedTotals {
     files: AtomicU64,
@@ -272,6 +277,8 @@ pub struct QLogSet {
     opts: QLogOptions,
     /// One open log per queue id, shared with every [`QLogReader`].
     logs: SharedLogs,
+    /// Per-log [`super::ReadCache`] handles mirrored from [`Self::logs`].
+    caches: SharedCaches,
     /// Records buffered within ONE entry, per queue id. Drained (written to the
     /// file + index) at the end of that entry's apply by [`QLogSet::flush`], so a
     /// record is readable before the leader answers. Apply-thread only.
@@ -793,6 +800,7 @@ impl QLogSet {
             root,
             opts,
             logs: Arc::new(RwLock::new(BTreeMap::new())),
+            caches: Arc::new(RwLock::new(BTreeMap::new())),
             pending: BTreeMap::new(),
             dirty: std::collections::BTreeSet::new(),
             written_seq: 0,
@@ -1093,6 +1101,7 @@ impl QLogSet {
     pub fn reader(&self) -> QLogReader {
         QLogReader {
             logs: self.logs.clone(),
+            caches: self.caches.clone(),
             floor: self.floor.clone(),
             totals: self.totals.clone(),
             reclaim_queue_cursor: self.reclaim_queue_cursor.clone(),
@@ -1173,10 +1182,15 @@ impl QLogSet {
             log.set_recovery_floor(self.floor.clone());
             log.set_compact_min_dead_pct(self.compact_pct());
             tail = tail.max(rec.max_seq);
+            let cache = log.read_cache();
             self.logs
                 .write()
                 .expect("qlog set poisoned")
                 .insert(id, Arc::new(RwLock::new(log)));
+            self.caches
+                .write()
+                .expect("qlog caches poisoned")
+                .insert(id, cache);
         }
         // The reopened tail is on the platter (it was fsync'd at or before the
         // last commit), so the next commit's recorded durable index starts here,
@@ -1586,11 +1600,16 @@ impl QLogSet {
         let (mut log, _rec) = QLog::open(&self.root, qid, self.opts)?;
         log.set_recovery_floor(self.floor.clone());
         log.set_compact_min_dead_pct(self.compact_pct());
+        let cache = log.read_cache();
         let arc = Arc::new(RwLock::new(log));
         self.logs
             .write()
             .expect("qlog set poisoned")
             .insert(qid, arc.clone());
+        self.caches
+            .write()
+            .expect("qlog caches poisoned")
+            .insert(qid, cache);
         Ok(arc)
     }
 
@@ -1697,6 +1716,10 @@ impl QLogSet {
             if empty && per_queue && id != SYSTEM_QUEUE_ID {
                 let dir = log.read().expect("qlog poisoned").dir().to_path_buf();
                 let removed_log = self.logs.write().expect("qlog set poisoned").remove(&id);
+                self.caches
+                    .write()
+                    .expect("qlog caches poisoned")
+                    .remove(&id);
                 if let Some(l) = removed_log {
                     let g = l.read().expect("qlog poisoned");
                     replace_total(&self.totals.files, g.file_count() as u64, 0);
@@ -1846,6 +1869,7 @@ fn build_hashsides(
 #[derive(Clone)]
 pub struct QLogReader {
     logs: SharedLogs,
+    caches: SharedCaches,
     /// The set's recovery floor (Phase C), shared: see
     /// [`QLogReader::set_recovery_floor`].
     floor: Arc<AtomicU64>,
@@ -2800,6 +2824,16 @@ impl QLogReader {
         self.log(self.log_id_for(queue_id, pid))
     }
 
+    /// The `ReadCache` handle for `(queue_id, pid)` without locking `QLog`.
+    fn cache_for(&self, queue_id: u64, pid: u64) -> Option<Arc<super::ReadCache>> {
+        let id = self.log_id_for(queue_id, pid);
+        self.caches
+            .read()
+            .expect("qlog caches poisoned")
+            .get(&id)
+            .cloned()
+    }
+
     /// The record holding `(pid, offset)` in the log `log_id` exactly as it is
     /// stored (a zstd payload stays compressed): what a leader re-sends to a
     /// follower that is behind.
@@ -3007,18 +3041,26 @@ impl QLogReader {
             .record_before(pid, high, before_us)
     }
 
-    /// Cache a freshly committed append's hash block in the queue log's bounded
+    /// Cache a freshly committed append's frame in the process-wide bounded
     /// FIFO `ReadCache` (`DEDUP_INDEX=segment` write-through on the leader's
-    /// apply path so immediate pops hit RAM instead of `pread_hashes`).
-    pub fn cache_committed_hashes(&self, queue_id: u64, pid: u64, base_offset: u64, hashes: &[u8]) {
+    /// apply path so immediate pops hit RAM without taking `QLog`'s `RwLock`
+    /// or issuing `pread_hashes`).
+    pub fn cache_committed_hashes(
+        &self,
+        queue_id: u64,
+        pid: u64,
+        base_offset: u64,
+        end: u64,
+        created_at_us: i64,
+        hashes: &[u8],
+    ) {
         if hashes.is_empty() {
             return;
         }
-        let Some(l) = self.log_for(queue_id, pid) else {
+        let Some(cache) = self.cache_for(queue_id, pid) else {
             return;
         };
-        let cache = l.read().expect("qlog poisoned").read_cache();
-        cache.cache_committed_hash(pid, base_offset, hashes);
+        cache.cache_committed_frame(pid, base_offset, end, created_at_us, hashes);
     }
 
     /// The O(claimed) forward claim walk of `pid` from `from_offset`, bounded to
@@ -3035,27 +3077,82 @@ impl QLogReader {
         want_hashes: bool,
         cb: &mut dyn FnMut(u64, u64, i64, Option<Vec<u8>>) -> bool,
     ) -> io::Result<()> {
+        let _ = self.claim_frames_with_defer(
+            queue_id,
+            pid,
+            from_offset,
+            committed_end,
+            want_hashes,
+            false,
+            cb,
+        )?;
+        Ok(())
+    }
+
+    /// [`QLogReader::claim_frames`] with optional `defer` (never perform disk
+    /// `pread_hashes` under the caller's consume shard lock).
+    ///
+    /// Steady-state pops (`want_hashes == true`) hit the global FIFO frame
+    /// cache directly without acquiring `QLog`'s `RwLock`. On a cache miss:
+    /// - when `defer == true`, returns `Ok(Some(cur))` immediately with zero
+    ///   disk I/O so the caller releases its shard lock and preloads off-lock;
+    /// - when `defer == false`, drops `QLog`'s `RwLock`, prefetches all misses
+    ///   in the chunk with `fadvise_willneed`, reads them, and populates the
+    ///   global cache.
+    #[allow(clippy::too_many_arguments)]
+    pub fn claim_frames_with_defer(
+        &self,
+        queue_id: u64,
+        pid: u64,
+        from_offset: u64,
+        committed_end: u64,
+        want_hashes: bool,
+        defer: bool,
+        cb: &mut dyn FnMut(u64, u64, i64, Option<Vec<u8>>) -> bool,
+    ) -> io::Result<Option<u64>> {
         let Some(l) = self.log_for(queue_id, pid) else {
-            return Ok(());
+            return Ok(None);
         };
         if !want_hashes {
-            return l.read().expect("qlog poisoned").claim_walk_with(
+            l.read().expect("qlog poisoned").claim_walk_with(
                 pid,
                 from_offset,
                 committed_end,
                 false,
                 false,
                 cb,
-            );
+            )?;
+            return Ok(None);
         }
-        // Plan in small chunks under `l.read()`, resolving ReadCache hits in
-        // one shard lock, then drop `l.read()` before any `pread_hashes` disk
-        // I/O so cold pops never block QLog writers behind PD-SSD reads.
-        const CLAIM_WALK_CHUNK: usize = 16;
         let mut cur = from_offset;
+        // Zero-lock fast path: consecutive appends whose base_offset == cur are
+        // served directly from the global sharded ReadCache without touching
+        // QLog's RwLock or binary-searching `.qidx`.
+        if let Some(cache) = self.cache_for(queue_id, pid) {
+            while cur < committed_end {
+                let Some(fr) = cache.frame_get(pid, cur) else {
+                    break;
+                };
+                if fr.end > committed_end || fr.end <= cur {
+                    break;
+                }
+                let base = cur;
+                cur = fr.end;
+                if !cb(base, fr.end - 1, fr.created_at_us, Some(fr.hashes.to_vec())) {
+                    return Ok(None);
+                }
+            }
+            if cur >= committed_end {
+                return Ok(None);
+            }
+        }
+        // Fallback path (mid-append offset or cache miss): plan in small chunks
+        // under `l.read()`, drop `l.read()`, then either defer cold misses or
+        // prefetch + read them off-lock.
+        const CLAIM_WALK_CHUNK: usize = 16;
         let mut hint: Option<u64> = None;
         let mut scratch: Vec<u8> = Vec::new();
-        let mut fresh: Vec<(u64, u64, Arc<[u8]>)> = Vec::new();
+        let mut fresh: Vec<(u64, u64, super::CachedFrame)> = Vec::new();
         loop {
             let (cache, steps) = l.read().expect("qlog poisoned").claim_plan(
                 pid,
@@ -3063,14 +3160,17 @@ impl QLogReader {
                 committed_end,
                 &mut hint,
                 CLAIM_WALK_CHUNK,
+                !defer,
             )?;
             let planned = steps.len();
             if planned == 0 {
-                return Ok(());
+                return Ok(None);
             }
-            for step in &steps {
-                if let super::ClaimHashes::Miss(_, ref f) = step.hashes {
-                    super::fadvise_claim_step(f, &step.rec);
+            if !defer {
+                for step in &steps {
+                    if let super::ClaimHashes::Miss(_, Some(ref f)) = step.hashes {
+                        super::fadvise_claim_step(f, &step.rec);
+                    }
                 }
             }
             fresh.clear();
@@ -3079,21 +3179,33 @@ impl QLogReader {
                 let hashes = match step.hashes {
                     super::ClaimHashes::Empty => Vec::new(),
                     super::ClaimHashes::Hit(h) => h.to_vec(),
-                    super::ClaimHashes::Miss(file_id, f) => {
+                    super::ClaimHashes::Miss(file_id, fd) => {
+                        if defer {
+                            return Ok(Some(cur));
+                        }
+                        let f = fd.expect("non-deferred claim_plan resolves every miss fd");
                         let h = super::read_claim_miss(&cache, file_id, &f, &r, &mut scratch)?;
-                        fresh.push((r.pid, r.base_offset, h.clone()));
+                        fresh.push((
+                            r.pid,
+                            r.base_offset,
+                            super::CachedFrame {
+                                end: r.end,
+                                created_at_us: r.created_at_us,
+                                hashes: h.clone(),
+                            },
+                        ));
                         h.to_vec()
                     }
                 };
                 cur = r.end;
                 if !cb(r.base_offset, r.end - 1, r.created_at_us, Some(hashes)) {
                     cache.cache_evict_many(&fresh);
-                    return Ok(());
+                    return Ok(None);
                 }
             }
             cache.cache_evict_many(&fresh);
             if planned < CLAIM_WALK_CHUNK {
-                return Ok(());
+                return Ok(None);
             }
         }
     }

@@ -903,7 +903,15 @@ impl Shard {
         let (tenant, queue) = (p.tenant.as_str(), p.queue.as_str());
         if dedup::record_index_mode() == dedup::IndexMode::Segment && !hashes.is_empty() {
             if let Some(en) = cx.engine {
-                en.cache_committed_hashes(tenant, queue, pid, base_offset, hashes);
+                en.cache_committed_hashes(
+                    tenant,
+                    queue,
+                    pid,
+                    base_offset,
+                    base_offset + u64::from(count),
+                    created_at_us,
+                    hashes,
+                );
             }
         }
 

@@ -2442,8 +2442,18 @@ impl QLog {
         }
         let f = self.cache.file(file_id)?;
         let h = pread_hashes(&f, &self.dir, file_id, rec, &mut Vec::new())?;
-        self.cache
-            .hash_put_many(&[(rec.pid, rec.base_offset, h.clone())], CachePut::IfRoom);
+        self.cache.hash_put_many(
+            &[(
+                rec.pid,
+                rec.base_offset,
+                CachedFrame {
+                    end: rec.end,
+                    created_at_us: rec.created_at_us,
+                    hashes: h.clone(),
+                },
+            )],
+            CachePut::IfRoom,
+        );
         Ok(h.to_vec())
     }
 
@@ -2499,6 +2509,7 @@ impl QLog {
         committed_end: u64,
         hint: &mut Option<u64>,
         max: usize,
+        resolve_fds: bool,
     ) -> io::Result<(Arc<ReadCache>, Vec<ClaimStep>)> {
         let mut recs: Vec<(u64, index::Record)> = Vec::with_capacity(max.min(32));
         let mut cur = from;
@@ -2519,6 +2530,7 @@ impl QLog {
         let mut steps: Vec<ClaimStep> = Vec::with_capacity(recs.len());
         let mut misses: Vec<(usize, u64)> = Vec::new();
         {
+            let cid = self.cache.id;
             let hc = self.cache.hash_shard(pid).lock_unpoisoned();
             for (file_id, rec) in recs {
                 if rec.count == 0 {
@@ -2526,28 +2538,28 @@ impl QLog {
                         rec,
                         hashes: ClaimHashes::Empty,
                     });
-                } else if let Some(h) = hc.map.get(&(rec.pid, rec.base_offset)).cloned() {
+                } else if let Some(fr) = hc.map.get(&(cid, rec.pid, rec.base_offset)) {
                     steps.push(ClaimStep {
                         rec,
-                        hashes: ClaimHashes::Hit(h),
+                        hashes: ClaimHashes::Hit(fr.hashes.clone()),
                     });
                 } else {
                     misses.push((steps.len(), file_id));
                     steps.push(ClaimStep {
                         rec,
-                        hashes: ClaimHashes::Empty,
+                        hashes: ClaimHashes::Miss(file_id, None),
                     });
                 }
             }
         }
-        if !misses.is_empty() {
+        if resolve_fds && !misses.is_empty() {
             let mut fd: Option<(u64, Arc<File>)> = None;
             for (idx, file_id) in misses {
                 if fd.as_ref().is_none_or(|(id, _)| *id != file_id) {
                     fd = Some((file_id, self.cache.file(file_id)?));
                 }
                 let f = fd.as_ref().expect("just set").1.clone();
-                steps[idx].hashes = ClaimHashes::Miss(file_id, f);
+                steps[idx].hashes = ClaimHashes::Miss(file_id, Some(f));
             }
         }
         Ok((self.cache.clone(), steps))
@@ -2577,8 +2589,18 @@ impl QLog {
         let f = &fd.as_ref().expect("just set").1;
         let h = pread_hashes(f, &self.dir, file_id, rec, scratch)?;
         if cache {
-            self.cache
-                .hash_put_many(&[(rec.pid, rec.base_offset, h.clone())], CachePut::Evict);
+            self.cache.hash_put_many(
+                &[(
+                    rec.pid,
+                    rec.base_offset,
+                    CachedFrame {
+                        end: rec.end,
+                        created_at_us: rec.created_at_us,
+                        hashes: h.clone(),
+                    },
+                )],
+                CachePut::Evict,
+            );
         }
         Ok(h.to_vec())
     }
@@ -3033,14 +3055,17 @@ impl QLog {
         {
             // The candidates are one partition's: one shard, one lock (a stray
             // other pid is looked up in its own shard).
+            let cid = self.cache.id;
             let first = cand.first().map(|(_, r)| r.pid).unwrap_or(0);
-            let shard = |pid: u64| pid % HASH_SHARDS as u64;
+            let first_si = hash_shard_idx(cid, first);
             let hc = self.cache.hash_shard(first).lock_unpoisoned();
             for (file_id, r) in &cand {
                 // Same shard: the guard already held (a second lock of it would
                 // deadlock); another shard: its own short lock.
-                let hit = if shard(r.pid) == shard(first) {
-                    hc.map.get(&(r.pid, r.base_offset)).cloned()
+                let hit = if hash_shard_idx(cid, r.pid) == first_si {
+                    hc.map
+                        .get(&(cid, r.pid, r.base_offset))
+                        .map(|fr| fr.hashes.clone())
                 } else {
                     self.cache.hash_get(r.pid, r.base_offset)
                 };
@@ -4327,7 +4352,7 @@ pub(crate) struct WalkStep {
 pub(crate) enum ClaimHashes {
     Empty,
     Hit(Arc<[u8]>),
-    Miss(u64, Arc<File>),
+    Miss(u64, Option<Arc<File>>),
 }
 
 /// One record of a `claim_frames` walk planned under the log's read lock so
@@ -4650,8 +4675,9 @@ impl HashsidePlan {
 // ---------------------------------------------------------------------------
 
 /// Default process-wide cap on cached read fds (`QUEEN_RAFT_QLOG_FD_CACHE`; 0
-/// disables the fd cache).
-const FD_CACHE_DEFAULT: usize = 256;
+/// disables the fd cache). Global FIFO eviction across all queue logs ensures
+/// active queues are never starved by idle queues' sealed files.
+const FD_CACHE_DEFAULT: usize = 1024;
 
 /// Default process-wide budget for cached hash blocks, in MiB
 /// (`QUEEN_RAFT_QLOG_HASH_CACHE_MB`; 0 disables the hash cache).
@@ -4659,15 +4685,14 @@ const FD_CACHE_DEFAULT: usize = 256;
 /// committed hashes (~16 s at 1M msg/s), keeping steady-state pops off disk.
 const HASH_CACHE_DEFAULT_MB: usize = 256;
 
-/// What one cached hash block is charged beyond its bytes (key, fat pointer,
+/// What one cached hash block is charged beyond its bytes (key, metadata,
 /// table slot, `Arc` header) — rough, so the budget tracks RAM.
-const HASH_CACHE_ENTRY_OVERHEAD: usize = 64;
+const HASH_CACHE_ENTRY_OVERHEAD: usize = 80;
 
-/// Read fds cached across every queue log.
-static FDS_CACHED: AtomicUsize = AtomicUsize::new(0);
-
-/// Hash-block bytes (with overhead) cached across every queue log.
-static HASH_BYTES_CACHED: AtomicUsize = AtomicUsize::new(0);
+/// Unique id per [`ReadCache`] instance so multiple queue logs (and multiple
+/// test sets) share one truly global FIFO cache without key collisions and
+/// cleanly purge only their own entries on retention/drop.
+static NEXT_READ_CACHE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Read-side knobs: they bound fds and RAM, never a byte on disk (I2 is the
 /// writer's, and the writer still reads no environment). Read once.
@@ -4695,250 +4720,487 @@ fn hash_cache_cap() -> usize {
 /// How a read may spend the hash-cache budget (P3.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CachePut {
-    /// Insert; when the budget is full, clear THIS log's blocks first (crude
-    /// clear-when-full). The band read — the hot path the cache is for.
+    /// Insert, evicting oldest entries FIFO across ALL queue logs when full.
     Evict,
-    /// Insert only while there is room: the whole-window and claim reads, which
-    /// must not flush the band working set.
+    /// Insert only while there is room.
     IfRoom,
 }
 
-/// PLAN_RAFT_DRAIN_FIX P3.2/P3.3: the read-side state one queue log shares with
-/// its readers — open read fds by file id, and the hash blocks of COMMITTED
-/// records by `(pid, base_offset)`. A committed record is immutable (a crash
-/// replay re-appends identical bytes), so a cached block never goes stale.
-/// Behind an `Arc` so a read can finish its `pread`s after the queue's `RwLock`
-/// read guard is dropped. Both caches are bounded PROCESS-WIDE (fds by count,
-/// hash blocks by bytes), so N queues never multiply the budget; a log that
-/// finds the hash budget full clears its own blocks (crude: a cold log's residue
-/// is reclaimed only on its own next insert, a retention unlink, or its drop).
-/// Bounded process-wide read-side caches shared by one queue log and its readers:
-/// open read fds by file id, and the hash blocks of COMMITTED records by
-/// `(pid, base_offset)` in per-shard FIFO rings (evicting oldest entries when
-/// the global byte cap is reached instead of clearing whole shards).
-pub(crate) struct ReadCache {
-    dir: PathBuf,
-    fds: Mutex<HashMap<u64, Arc<File>>>,
-    /// Sharded by partition ([`HASH_SHARDS`]): the planner lanes of one queue
-    /// (lane = pid mod lanes) and its pop readers took ONE mutex per log — a
-    /// measured wait inside the lanes' critical path at 850k msg/s.
-    hashes: Vec<Mutex<HashCache>>,
-    /// Round-robin cursor when a shard needs to steal oldest entries from a
-    /// sibling shard of the same log to fit within the global byte budget.
-    victim: AtomicUsize,
+/// One committed append cached in the global hash cache: carries `end`
+/// (exclusive) and `created_at_us` alongside `hashes` so steady-state `segment`
+/// pops serve straight from RAM without acquiring the queue log's `RwLock`.
+#[derive(Clone)]
+pub(crate) struct CachedFrame {
+    pub(crate) end: u64,
+    pub(crate) created_at_us: i64,
+    pub(crate) hashes: Arc<[u8]>,
 }
 
-/// Hash-cache shards per log. A multiple of the usual lane counts, so the
-/// lanes of one queue never share a shard.
-const HASH_SHARDS: usize = 16;
+/// Global hash-cache shards across the whole process. 64 shards keep planner
+/// lanes, apply, and pop workers contention-free across multiple active queues
+/// while allowing any new queue to evict oldest blocks from idle queues.
+const HASH_SHARDS: usize = 64;
+
+/// Global read-fd shards across the whole process.
+const FD_SHARDS: usize = 16;
+
+#[inline]
+fn hash_shard_idx(cache_id: u64, pid: u64) -> usize {
+    let mix = pid ^ cache_id.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (mix % HASH_SHARDS as u64) as usize
+}
+
+#[inline]
+fn fd_shard_idx(cache_id: u64, file_id: u64) -> usize {
+    let mix = file_id ^ cache_id.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (mix % FD_SHARDS as u64) as usize
+}
 
 #[derive(Default)]
 struct HashCache {
-    map: HashMap<(u64, u64), Arc<[u8]>>,
-    /// Insertion order `(key, charged_bytes)` for O(1) oldest-first FIFO eviction.
-    order: std::collections::VecDeque<((u64, u64), usize)>,
+    map: HashMap<(u64, u64, u64), CachedFrame>,
+    /// Insertion order `(seq, key, charged_bytes)` for exact global oldest-first
+    /// FIFO eviction across all shards and all queues.
+    order: std::collections::VecDeque<(u64, (u64, u64, u64), usize)>,
     /// Charged bytes (blocks + per-entry overhead), mirrored in
-    /// [`HASH_BYTES_CACHED`].
+    /// [`GlobalHashCache::total_bytes`].
     bytes: usize,
+}
+
+struct GlobalHashCache {
+    shards: Vec<Mutex<HashCache>>,
+    /// Lock-free mirror of each shard's `order.front().seq` (`u64::MAX` when
+    /// empty) so eviction always picks the globally oldest entry across all
+    /// queues in ~40 ns without scanning locked shards blindly.
+    oldest: Vec<AtomicU64>,
+    total_bytes: AtomicUsize,
+    seq: AtomicU64,
+}
+
+impl GlobalHashCache {
+    fn new() -> GlobalHashCache {
+        GlobalHashCache {
+            shards: (0..HASH_SHARDS)
+                .map(|_| Mutex::new(HashCache::default()))
+                .collect(),
+            oldest: (0..HASH_SHARDS).map(|_| AtomicU64::new(u64::MAX)).collect(),
+            total_bytes: AtomicUsize::new(0),
+            seq: AtomicU64::new(1),
+        }
+    }
+
+    fn shard(&self, cache_id: u64, pid: u64) -> &Mutex<HashCache> {
+        &self.shards[hash_shard_idx(cache_id, pid)]
+    }
+
+    #[inline]
+    fn sync_oldest(&self, si: usize, hc: &HashCache) {
+        let head = hc.order.front().map_or(u64::MAX, |(s, _, _)| *s);
+        self.oldest[si].store(head, Ordering::Relaxed);
+    }
+
+    /// Evict globally oldest entries across ALL shards (and ALL queue logs)
+    /// until `add` fits under `cap`. Never holds two shard locks at once.
+    fn evict_globally(&self, cap: usize, add: usize, evicted: &mut Vec<Arc<[u8]>>) {
+        for _ in 0..(HASH_SHARDS * 4) {
+            if self.total_bytes.load(Ordering::Relaxed) + add <= cap {
+                return;
+            }
+            let mut best_idx = None;
+            let mut best_seq = u64::MAX;
+            for (idx, o) in self.oldest.iter().enumerate() {
+                let s = o.load(Ordering::Relaxed);
+                if s < best_seq {
+                    best_seq = s;
+                    best_idx = Some(idx);
+                }
+            }
+            let Some(idx) = best_idx else {
+                return;
+            };
+            let mut hc = self.shards[idx].lock_unpoisoned();
+            // Evict a small burst from the oldest shard (up to 4 entries or
+            // until we fit) to amortize lock acquisition while keeping global
+            // FIFO order tight.
+            let mut popped = 0usize;
+            while self.total_bytes.load(Ordering::Relaxed) + add > cap && popped < 4 {
+                let Some((_, old_k, old_sz)) = hc.order.pop_front() else {
+                    break;
+                };
+                if let Some(old_v) = hc.map.remove(&old_k) {
+                    hc.bytes = hc.bytes.saturating_sub(old_sz);
+                    self.total_bytes.fetch_sub(old_sz, Ordering::Relaxed);
+                    evicted.push(old_v.hashes);
+                    popped += 1;
+                }
+            }
+            self.sync_oldest(idx, &hc);
+        }
+    }
+
+    fn put_many(
+        &self,
+        cache_id: u64,
+        blocks: &[(u64, u64, CachedFrame)],
+        put: CachePut,
+        cap: usize,
+    ) {
+        if blocks.is_empty() || cap == 0 {
+            return;
+        }
+        let mut evicted: Vec<Arc<[u8]>> = Vec::new();
+        for (pid, base, fr) in blocks {
+            let add = fr.hashes.len() + HASH_CACHE_ENTRY_OVERHEAD;
+            if add > cap {
+                continue;
+            }
+            let key = (cache_id, *pid, *base);
+            let si = hash_shard_idx(cache_id, *pid);
+            let mut hc = self.shards[si].lock_unpoisoned();
+            if hc.map.contains_key(&key) {
+                continue;
+            }
+            let mut room = self.total_bytes.load(Ordering::Relaxed) + add <= cap;
+            if !room && put == CachePut::Evict {
+                // Drop lock and evict the globally oldest entries across ALL
+                // queues/shards so idle queues always yield before active ones.
+                drop(hc);
+                self.evict_globally(cap, add, &mut evicted);
+                hc = self.shards[si].lock_unpoisoned();
+                if hc.map.contains_key(&key) {
+                    continue;
+                }
+                room = self.total_bytes.load(Ordering::Relaxed) + add <= cap;
+            }
+            if !room {
+                continue;
+            }
+            let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+            hc.map.insert(key, fr.clone());
+            hc.order.push_back((seq, key, add));
+            hc.bytes += add;
+            self.sync_oldest(si, &hc);
+            self.total_bytes.fetch_add(add, Ordering::Relaxed);
+        }
+        drop(evicted);
+    }
+
+    /// Purge every cached entry belonging to `cache_id` (retention / drop).
+    fn purge_cache(&self, cache_id: u64) {
+        let mut evicted: Vec<Arc<[u8]>> = Vec::new();
+        for (si, shard) in self.shards.iter().enumerate() {
+            let mut hc = shard.lock_unpoisoned();
+            if hc.map.is_empty() {
+                continue;
+            }
+            let mut removed_bytes = 0usize;
+            let mut i = 0;
+            while i < hc.order.len() {
+                if hc.order[i].1 .0 == cache_id {
+                    let (_, k, sz) = hc.order.remove(i).expect("in bounds");
+                    if let Some(v) = hc.map.remove(&k) {
+                        removed_bytes += sz;
+                        evicted.push(v.hashes);
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            if removed_bytes > 0 {
+                hc.bytes = hc.bytes.saturating_sub(removed_bytes);
+                self.total_bytes.fetch_sub(removed_bytes, Ordering::Relaxed);
+                self.sync_oldest(si, &hc);
+            }
+        }
+        drop(evicted);
+    }
+
+    #[cfg(test)]
+    fn count_for(&self, cache_id: u64) -> usize {
+        self.shards
+            .iter()
+            .map(|s| {
+                s.lock_unpoisoned()
+                    .map
+                    .keys()
+                    .filter(|k| k.0 == cache_id)
+                    .count()
+            })
+            .sum()
+    }
+}
+
+fn global_hash_cache() -> &'static GlobalHashCache {
+    static G: OnceLock<GlobalHashCache> = OnceLock::new();
+    G.get_or_init(GlobalHashCache::new)
+}
+
+#[derive(Default)]
+struct FdShard {
+    map: HashMap<(u64, u64), Arc<File>>,
+    order: std::collections::VecDeque<(u64, (u64, u64))>,
+}
+
+struct GlobalFdCache {
+    shards: Vec<Mutex<FdShard>>,
+    oldest: Vec<AtomicU64>,
+    total_fds: AtomicUsize,
+    seq: AtomicU64,
+}
+
+impl GlobalFdCache {
+    fn new() -> GlobalFdCache {
+        GlobalFdCache {
+            shards: (0..FD_SHARDS)
+                .map(|_| Mutex::new(FdShard::default()))
+                .collect(),
+            oldest: (0..FD_SHARDS).map(|_| AtomicU64::new(u64::MAX)).collect(),
+            total_fds: AtomicUsize::new(0),
+            seq: AtomicU64::new(1),
+        }
+    }
+
+    fn shard(&self, cache_id: u64, file_id: u64) -> &Mutex<FdShard> {
+        &self.shards[fd_shard_idx(cache_id, file_id)]
+    }
+
+    #[inline]
+    fn sync_oldest(&self, si: usize, sh: &FdShard) {
+        let head = sh.order.front().map_or(u64::MAX, |(s, _)| *s);
+        self.oldest[si].store(head, Ordering::Relaxed);
+    }
+
+    fn evict_oldest(&self, cap: usize) -> Option<Arc<File>> {
+        for _ in 0..(FD_SHARDS * 2) {
+            if self.total_fds.load(Ordering::Relaxed) < cap {
+                return None;
+            }
+            let mut best_idx = None;
+            let mut best_seq = u64::MAX;
+            for (idx, o) in self.oldest.iter().enumerate() {
+                let s = o.load(Ordering::Relaxed);
+                if s < best_seq {
+                    best_seq = s;
+                    best_idx = Some(idx);
+                }
+            }
+            let idx = best_idx?;
+            let mut sh = self.shards[idx].lock_unpoisoned();
+            while let Some((_, old_k)) = sh.order.pop_front() {
+                if let Some(old_f) = sh.map.remove(&old_k) {
+                    self.total_fds.fetch_sub(1, Ordering::Relaxed);
+                    self.sync_oldest(idx, &sh);
+                    return Some(old_f);
+                }
+            }
+            self.sync_oldest(idx, &sh);
+        }
+        None
+    }
+
+    fn purge_cache(&self, cache_id: u64) {
+        let mut evicted: Vec<Arc<File>> = Vec::new();
+        for (si, shard) in self.shards.iter().enumerate() {
+            let mut sh = shard.lock_unpoisoned();
+            if sh.map.is_empty() {
+                continue;
+            }
+            let mut removed = 0usize;
+            let mut i = 0;
+            while i < sh.order.len() {
+                if sh.order[i].1 .0 == cache_id {
+                    let (_, k) = sh.order.remove(i).expect("in bounds");
+                    if let Some(f) = sh.map.remove(&k) {
+                        removed += 1;
+                        evicted.push(f);
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            if removed > 0 {
+                self.total_fds.fetch_sub(removed, Ordering::Relaxed);
+                self.sync_oldest(si, &sh);
+            }
+        }
+        drop(evicted);
+    }
+
+    #[cfg(test)]
+    fn count_for(&self, cache_id: u64) -> usize {
+        self.shards
+            .iter()
+            .map(|s| {
+                s.lock_unpoisoned()
+                    .map
+                    .keys()
+                    .filter(|k| k.0 == cache_id)
+                    .count()
+            })
+            .sum()
+    }
+}
+
+fn global_fd_cache() -> &'static GlobalFdCache {
+    static G: OnceLock<GlobalFdCache> = OnceLock::new();
+    G.get_or_init(GlobalFdCache::new)
+}
+
+/// Handle to the process-wide bounded FIFO read caches ([`GlobalFdCache`] and
+/// [`GlobalHashCache`]) scoped to one queue log (`id`). Shared via `Arc` with
+/// in-flight readers so reads finish after dropping `QLog`'s `RwLock`; dropping
+/// the last handle purges only this log's entries from the global caches.
+pub(crate) struct ReadCache {
+    id: u64,
+    dir: PathBuf,
 }
 
 impl ReadCache {
     fn new(dir: PathBuf) -> ReadCache {
         ReadCache {
+            id: NEXT_READ_CACHE_ID.fetch_add(1, Ordering::Relaxed),
             dir,
-            fds: Mutex::new(HashMap::new()),
-            hashes: (0..HASH_SHARDS)
-                .map(|_| Mutex::new(HashCache::default()))
-                .collect(),
-            victim: AtomicUsize::new(0),
         }
     }
 
-    /// A read fd for `file_id`: cached, or opened and cached while the
-    /// process-wide cap allows. At the cap, this log's oldest cached file yields
-    /// its slot to a newer one; otherwise the fd serves the caller alone. The
-    /// open runs outside the lock (a concurrent reader may win the insert).
+    /// A read fd for `file_id`: from the global sharded fd cache, or opened
+    /// outside all locks and inserted (evicting the globally oldest cached fd
+    /// across ALL queue logs when the global cap is full).
     fn file(&self, file_id: u64) -> io::Result<Arc<File>> {
-        if let Some(f) = self.fds.lock_unpoisoned().get(&file_id) {
-            return Ok(f.clone());
+        let cap = fd_cache_cap();
+        let key = (self.id, file_id);
+        let g = global_fd_cache();
+        let si = fd_shard_idx(self.id, file_id);
+        if cap > 0 {
+            if let Some(f) = g.shards[si].lock_unpoisoned().map.get(&key).cloned() {
+                return Ok(f);
+            }
         }
         let f = Arc::new(File::open(file_path(&self.dir, file_id))?);
-        let mut fds = self.fds.lock_unpoisoned();
-        if let Some(won) = fds.get(&file_id) {
-            return Ok(won.clone());
+        if cap == 0 {
+            return Ok(f);
         }
-        if FDS_CACHED.load(Ordering::Relaxed) >= fd_cache_cap() {
-            match fds.keys().min().copied() {
-                // The slot passes to `file_id`: the process-wide count is unchanged.
-                Some(oldest) if oldest < file_id => {
-                    fds.remove(&oldest);
-                }
-                _ => return Ok(f),
+        let mut evicted: Option<Arc<File>> = None;
+        {
+            if g.total_fds.load(Ordering::Relaxed) >= cap {
+                evicted = g.evict_oldest(cap);
             }
-        } else {
-            FDS_CACHED.fetch_add(1, Ordering::Relaxed);
+            let mut sh = g.shards[si].lock_unpoisoned();
+            if let Some(won) = sh.map.get(&key).cloned() {
+                drop(sh);
+                drop(evicted);
+                return Ok(won);
+            }
+            if g.total_fds.load(Ordering::Relaxed) < cap {
+                let seq = g.seq.fetch_add(1, Ordering::Relaxed);
+                sh.map.insert(key, f.clone());
+                sh.order.push_back((seq, key));
+                g.sync_oldest(si, &sh);
+                g.total_fds.fetch_add(1, Ordering::Relaxed);
+            }
         }
-        fds.insert(file_id, f.clone());
+        drop(evicted);
         Ok(f)
     }
 
     /// Forget the fd of a file retention unlinked.
     fn forget_file(&self, file_id: u64) {
-        if self.fds.lock_unpoisoned().remove(&file_id).is_some() {
-            FDS_CACHED.fetch_sub(1, Ordering::Relaxed);
+        let key = (self.id, file_id);
+        let g = global_fd_cache();
+        let si = fd_shard_idx(self.id, file_id);
+        let mut evicted = None;
+        {
+            let mut sh = g.shards[si].lock_unpoisoned();
+            if let Some(f) = sh.map.remove(&key) {
+                sh.order.retain(|(_, k)| *k != key);
+                g.total_fds.fetch_sub(1, Ordering::Relaxed);
+                g.sync_oldest(si, &sh);
+                evicted = Some(f);
+            }
         }
+        drop(evicted);
     }
 
-    /// The hash-cache shard holding `pid`'s blocks.
-    fn hash_shard(&self, pid: u64) -> &Mutex<HashCache> {
-        &self.hashes[(pid % HASH_SHARDS as u64) as usize]
+    /// The global hash-cache shard holding `(self.id, pid)`.
+    fn hash_shard(&self, pid: u64) -> &'static Mutex<HashCache> {
+        global_hash_cache().shard(self.id, pid)
     }
 
     fn hash_get(&self, pid: u64, base_offset: u64) -> Option<Arc<[u8]>> {
         self.hash_shard(pid)
             .lock_unpoisoned()
             .map
-            .get(&(pid, base_offset))
+            .get(&(self.id, pid, base_offset))
+            .map(|fr| fr.hashes.clone())
+    }
+
+    /// Look up a full cached committed frame `(end, created_at_us, hashes)` by
+    /// exact `(pid, base_offset)` without acquiring `QLog`'s `RwLock`.
+    pub(crate) fn frame_get(&self, pid: u64, base_offset: u64) -> Option<CachedFrame> {
+        self.hash_shard(pid)
+            .lock_unpoisoned()
+            .map
+            .get(&(self.id, pid, base_offset))
             .cloned()
     }
 
-    /// Cache freshly read or committed hash blocks `(pid, base_offset, block)`,
-    /// evicting oldest entries FIFO when `put == CachePut::Evict`.
-    fn hash_put_many(&self, blocks: &[(u64, u64, Arc<[u8]>)], put: CachePut) {
-        if blocks.is_empty() {
-            return;
-        }
-        let cap = hash_cache_cap();
-        if cap == 0 {
-            return;
-        }
-        // Freed after locks are released.
-        let mut evicted: Vec<Arc<[u8]>> = Vec::new();
-        for (pid, base, h) in blocks {
-            let add = h.len() + HASH_CACHE_ENTRY_OVERHEAD;
-            if add > cap {
-                continue;
-            }
-            let si = (*pid % HASH_SHARDS as u64) as usize;
-            let mut hc = self.hashes[si].lock_unpoisoned();
-            if hc.map.contains_key(&(*pid, *base)) {
-                continue;
-            }
-            let mut room = HASH_BYTES_CACHED.load(Ordering::Relaxed) + add <= cap;
-            if !room && put == CachePut::Evict {
-                while HASH_BYTES_CACHED.load(Ordering::Relaxed) + add > cap {
-                    let Some((old_k, old_sz)) = hc.order.pop_front() else {
-                        break;
-                    };
-                    if let Some(old_v) = hc.map.remove(&old_k) {
-                        hc.bytes = hc.bytes.saturating_sub(old_sz);
-                        HASH_BYTES_CACHED.fetch_sub(old_sz, Ordering::Relaxed);
-                        evicted.push(old_v);
-                    }
-                }
-                room = HASH_BYTES_CACHED.load(Ordering::Relaxed) + add <= cap;
-                if !room {
-                    // This shard is empty; steal oldest entries from sibling shards
-                    // without ever holding two shard mutexes at once.
-                    drop(hc);
-                    self.evict_other_shards(si, cap, add, &mut evicted);
-                    hc = self.hashes[si].lock_unpoisoned();
-                    if hc.map.contains_key(&(*pid, *base)) {
-                        continue;
-                    }
-                    room = HASH_BYTES_CACHED.load(Ordering::Relaxed) + add <= cap;
-                }
-            }
-            if !room {
-                continue;
-            }
-            hc.map.insert((*pid, *base), h.clone());
-            hc.order.push_back(((*pid, *base), add));
-            hc.bytes += add;
-            HASH_BYTES_CACHED.fetch_add(add, Ordering::Relaxed);
-        }
-        drop(evicted);
+    /// Cache freshly read or committed frames `(pid, base_offset, frame)`,
+    /// evicting globally oldest entries FIFO across ALL queue logs when
+    /// `put == CachePut::Evict`.
+    fn hash_put_many(&self, blocks: &[(u64, u64, CachedFrame)], put: CachePut) {
+        global_hash_cache().put_many(self.id, blocks, put, hash_cache_cap());
     }
 
-    /// Cache freshly read committed hash blocks with FIFO eviction.
-    pub(crate) fn cache_evict_many(&self, blocks: &[(u64, u64, Arc<[u8]>)]) {
+    /// Cache freshly read committed frames with global FIFO eviction.
+    pub(crate) fn cache_evict_many(&self, blocks: &[(u64, u64, CachedFrame)]) {
         if !blocks.is_empty() {
             self.hash_put_many(blocks, CachePut::Evict);
         }
     }
 
-    /// Cache one committed append's hash block (used by apply in `segment` mode
-    /// so immediate pops read from RAM without `pread_hashes`).
-    pub(crate) fn cache_committed_hash(&self, pid: u64, base_offset: u64, hashes: &[u8]) {
+    /// Cache one committed append's frame (used by apply in `segment` mode so
+    /// immediate pops read straight from RAM without `QLog` lock or `pread`).
+    pub(crate) fn cache_committed_frame(
+        &self,
+        pid: u64,
+        base_offset: u64,
+        end: u64,
+        created_at_us: i64,
+        hashes: &[u8],
+    ) {
         if hashes.is_empty() || hash_cache_cap() == 0 {
             return;
         }
-        let h: Arc<[u8]> = Arc::from(hashes);
-        self.hash_put_many(&[(pid, base_offset, h)], CachePut::Evict);
-    }
-
-    /// Evict oldest entries from sibling shards of this log until `add` fits
-    /// under `cap` (non-blocking `try_lock` so concurrent lanes never stall).
-    fn evict_other_shards(
-        &self,
-        skip: usize,
-        cap: usize,
-        add: usize,
-        evicted: &mut Vec<Arc<[u8]>>,
-    ) {
-        let start = self.victim.fetch_add(1, Ordering::Relaxed) % HASH_SHARDS;
-        for step in 0..HASH_SHARDS {
-            if HASH_BYTES_CACHED.load(Ordering::Relaxed) + add <= cap {
-                return;
-            }
-            let idx = (start + step) % HASH_SHARDS;
-            if idx == skip {
-                continue;
-            }
-            let Ok(mut hc) = self.hashes[idx].try_lock() else {
-                continue;
-            };
-            while HASH_BYTES_CACHED.load(Ordering::Relaxed) + add > cap {
-                let Some((old_k, old_sz)) = hc.order.pop_front() else {
-                    break;
-                };
-                if let Some(old_v) = hc.map.remove(&old_k) {
-                    hc.bytes = hc.bytes.saturating_sub(old_sz);
-                    HASH_BYTES_CACHED.fetch_sub(old_sz, Ordering::Relaxed);
-                    evicted.push(old_v);
-                }
-            }
-        }
+        let fr = CachedFrame {
+            end,
+            created_at_us,
+            hashes: Arc::from(hashes),
+        };
+        self.hash_put_many(&[(pid, base_offset, fr)], CachePut::Evict);
     }
 
     /// Free every cached hash block of this log (retention).
     fn clear_hashes(&self) {
-        for shard in &self.hashes {
-            let old = std::mem::take(&mut *shard.lock_unpoisoned());
-            HASH_BYTES_CACHED.fetch_sub(old.bytes, Ordering::Relaxed);
-        }
+        global_hash_cache().purge_cache(self.id);
     }
 
-    /// Hash blocks this log holds (tests).
+    /// Hash blocks this log holds in the global cache (tests).
     #[cfg(test)]
     fn cached_blocks(&self) -> usize {
-        self.hashes
-            .iter()
-            .map(|h| h.lock_unpoisoned().map.len())
-            .sum()
+        global_hash_cache().count_for(self.id)
+    }
+
+    /// Read fds this log holds in the global fd cache (tests).
+    #[cfg(test)]
+    fn cached_fds(&self) -> usize {
+        global_fd_cache().count_for(self.id)
     }
 }
 
 impl Drop for ReadCache {
     fn drop(&mut self) {
-        let fds = self.fds.get_mut().unwrap_or_else(|p| p.into_inner()).len();
-        FDS_CACHED.fetch_sub(fds, Ordering::Relaxed);
-        let bytes: usize = self
-            .hashes
-            .iter_mut()
-            .map(|h| h.get_mut().unwrap_or_else(|p| p.into_inner()).bytes)
-            .sum();
-        HASH_BYTES_CACHED.fetch_sub(bytes, Ordering::Relaxed);
+        global_fd_cache().purge_cache(self.id);
+        global_hash_cache().purge_cache(self.id);
     }
 }
 
@@ -4986,7 +5248,7 @@ impl HashPlan {
         }
         let empty: Arc<[u8]> = Arc::from(&[][..]);
         let mut scratch: Vec<u8> = Vec::new();
-        let mut fresh: Vec<(u64, u64, Arc<[u8]>)> = Vec::new();
+        let mut fresh: Vec<(u64, u64, CachedFrame)> = Vec::new();
         let mut out: Vec<BandFrame> = Vec::with_capacity(self.items.len());
         for (rec, slot) in self.items {
             let hashes = match slot {
@@ -4995,7 +5257,15 @@ impl HashPlan {
                 Slot::Miss(file_id, fd) => {
                     let f = fd.expect("hash_plan resolves every miss's fd");
                     let h = pread_hashes(&f, &self.cache.dir, file_id, &rec, &mut scratch)?;
-                    fresh.push((rec.pid, rec.base_offset, h.clone()));
+                    fresh.push((
+                        rec.pid,
+                        rec.base_offset,
+                        CachedFrame {
+                            end: rec.end,
+                            created_at_us: rec.created_at_us,
+                            hashes: h.clone(),
+                        },
+                    ));
                     h
                 }
             };

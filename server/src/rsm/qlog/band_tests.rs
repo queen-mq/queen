@@ -463,7 +463,7 @@ fn a_cache_hit_returns_identical_bytes() {
         "every miss was cached"
     );
     assert!(
-        !log.read().unwrap().cache.fds.lock().unwrap().is_empty(),
+        log.read().unwrap().cache.cached_fds() > 0,
         "the read fds were cached"
     );
     let r2 = reader
@@ -539,6 +539,118 @@ fn a_cache_hit_returns_identical_bytes() {
     for f in &r5 {
         assert_eq!(&f.hashes[..], &record_hashes(P, f.base_offset, PER)[..]);
     }
+}
+
+#[test]
+fn global_cache_evicts_idle_queue_for_new_queue() {
+    use super::{CachePut, CachedFrame, GlobalHashCache, HASH_CACHE_ENTRY_OVERHEAD};
+    // Regression test for cross-queue starvation: when queue 1 fills the
+    // process-wide hash budget, queue 2 MUST evict queue 1's oldest entries
+    // in global FIFO order rather than running with a 0-byte cache or evicting
+    // its own freshly inserted blocks.
+    let cache = GlobalHashCache::new();
+    let block: Arc<[u8]> = Arc::from(vec![0xABu8; 256]);
+    let entry_sz = block.len() + HASH_CACHE_ENTRY_OVERHEAD;
+    let cap = entry_sz * 10;
+
+    let q1_blocks: Vec<(u64, u64, CachedFrame)> = (0..12u64)
+        .map(|i| {
+            (
+                i + 1,
+                i * 10,
+                CachedFrame {
+                    end: (i + 1) * 10,
+                    created_at_us: 1000,
+                    hashes: block.clone(),
+                },
+            )
+        })
+        .collect();
+    cache.put_many(1, &q1_blocks, CachePut::Evict, cap);
+    assert_eq!(cache.count_for(1), 10, "queue 1 fills the 10-entry budget");
+
+    let q2_blocks: Vec<(u64, u64, CachedFrame)> = (0..8u64)
+        .map(|i| {
+            (
+                i + 100,
+                i * 10,
+                CachedFrame {
+                    end: (i + 1) * 10,
+                    created_at_us: 2000,
+                    hashes: block.clone(),
+                },
+            )
+        })
+        .collect();
+    cache.put_many(2, &q2_blocks, CachePut::Evict, cap);
+    assert_eq!(
+        cache.count_for(2),
+        8,
+        "queue 2 must keep all 8 fresh blocks by evicting idle queue 1"
+    );
+    assert_eq!(
+        cache.count_for(1),
+        2,
+        "queue 1 must retain only its 2 newest blocks"
+    );
+    cache.purge_cache(1);
+    assert_eq!(cache.count_for(1), 0);
+    assert_eq!(cache.count_for(2), 8);
+}
+
+#[test]
+fn claim_frames_with_defer_hits_ram_and_defers_misses() {
+    let td = TmpDir::new("defer");
+    let mut set = QLogSet::new(td.path().to_path_buf(), QLogOptions::testing(8 * 1024));
+    let qid = QLogSet::queue_id_of("t", "q-defer");
+    write_p(&mut set, qid, 0, 6);
+    let reader = set.reader();
+    let end = 6 * PER;
+
+    // Cold: defer=true must report a miss without reading from disk.
+    let mut seen = Vec::new();
+    let miss = reader
+        .claim_frames_with_defer(qid, P, 0, end, true, true, &mut |b, e, _, _| {
+            seen.push((b, e));
+            true
+        })
+        .unwrap();
+    assert_eq!(miss, Some(0), "cold deferred walk must stop at first miss");
+    assert!(seen.is_empty());
+
+    // Write-through committed hashes (leader apply path): defer=true must serve
+    // every frame straight from RAM via the zero-QLog-lock fast path.
+    for i in 0..6u64 {
+        let base = i * PER;
+        let h = record_hashes(P, base, PER);
+        reader.cache_committed_hashes(qid, P, base, base + PER, 10_000 + i as i64, &h);
+    }
+    let mut got = Vec::new();
+    let miss2 = reader
+        .claim_frames_with_defer(qid, P, 0, end, true, true, &mut |b, e, _, h| {
+            got.push((b, e, h.unwrap()));
+            true
+        })
+        .unwrap();
+    assert_eq!(miss2, None, "warm deferred walk must serve from RAM");
+    assert_eq!(got.len(), 6);
+    for (i, (b, e, h)) in got.iter().enumerate() {
+        let base = i as u64 * PER;
+        assert_eq!((*b, *e), (base, base + PER - 1));
+        assert_eq!(&h[..], &record_hashes(P, base, PER)[..]);
+    }
+
+    // Mid-append offset (not aligned to base_offset) falls back cleanly to
+    // claim_plan and still hits GlobalHashCache with defer=true.
+    let mut mid = Vec::new();
+    let miss3 = reader
+        .claim_frames_with_defer(qid, P, 2, end, true, true, &mut |b, e, _, _| {
+            mid.push((b, e));
+            true
+        })
+        .unwrap();
+    assert_eq!(miss3, None);
+    assert_eq!(mid.len(), 6);
 }
 
 // ---------------------------------------------------------------------------

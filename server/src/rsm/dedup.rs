@@ -1200,6 +1200,9 @@ struct FrontGen {
     nblocks: u64,
     len: usize,
     cap: usize,
+    /// Per-partition staggered roll threshold (`<= cap`) so wide queues sprayed
+    /// uniformly do not allocate large `Gen 4+` filters in lockstep.
+    roll_at: usize,
     max_created_us: i64,
     /// The earliest `created_us` inserted (i64::MAX while empty): the start of
     /// the time slice this generation covers.
@@ -1215,14 +1218,23 @@ struct FrontGen {
 }
 
 impl FrontGen {
-    fn new(cap: usize) -> FrontGen {
+    fn new(cap: usize, stagger: u16) -> FrontGen {
         let cap = cap.max(FRONT_GEN_CAP_FIRST); // at least two 512-bit blocks (128 B)
         let nblocks = gen_blocks(cap);
+        // Stagger large generations (`cap >= 4096`) across [75%..100%] of cap
+        // so 1,000 uniform partitions roll smoothly over several seconds
+        // instead of allocating 320+ KiB filters in lockstep inside one cycle.
+        let roll_at = if cap >= 4_096 {
+            cap - ((stagger as usize) % (cap / 4))
+        } else {
+            cap
+        };
         FrontGen {
             words: vec![0u64; nblocks * 8].into_boxed_slice(),
             nblocks: nblocks as u64,
             len: 0,
             cap,
+            roll_at,
             max_created_us: i64::MIN,
             min_created_us: i64::MAX,
             min_base: u64::MAX,
@@ -1352,10 +1364,13 @@ struct PartFront {
     /// the whole window" instead of "absent" (2.12; before, such a push was
     /// stored twice, in 2.11 too).
     aged_floor: i64,
+    /// Deterministic per-partition hash used to stagger large generation rolls.
+    stagger: u16,
 }
 
 impl PartFront {
-    fn seeded() -> PartFront {
+    fn seeded(pid: Pid) -> PartFront {
+        let stagger = (pid.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 48) as u16;
         PartFront {
             fallback: false,
             gens: VecDeque::new(),
@@ -1364,6 +1379,7 @@ impl PartFront {
             last_created_us: i64::MIN,
             window_us: i64::MAX,
             aged_floor: i64::MIN,
+            stagger,
         }
     }
 
@@ -1458,21 +1474,23 @@ impl PartFront {
     fn needs_new_gen(&self, created_us: i64, slice_us: i64) -> bool {
         match self.gens.back() {
             Some(g) => {
-                g.len >= g.cap
+                g.len >= g.roll_at
                     || (g.len > 0 && created_us.saturating_sub(g.min_created_us) >= slice_us)
             }
             None => true,
         }
     }
 
-    /// Capacity of the generation the next roll opens: tier up (×8) when the
-    /// current one filled by count; when it closed by time, fit the successor
-    /// to the rate it observed (×1.25, rounded up to a power of two) so slices
-    /// of a steady stream do not keep tiering up into the byte cap.
+    /// Capacity of the generation the next roll opens: tier up when the
+    /// current one filled by count (×8 up to 16,384, then ×4 to 65,536 /
+    /// 262,144 / 1,048,576 so hot-partition RAM and per-roll zeroing stay
+    /// bounded); when it closed by time, fit the successor to the rate it
+    /// observed (×1.25, rounded up to a power of two).
     fn next_gen_cap(&self) -> usize {
         match self.gens.back() {
-            Some(g) if g.len >= g.cap => {
-                (g.cap * FRONT_GEN_TIER).clamp(FRONT_GEN_CAP_MIN, FRONT_GEN_CAP_MAX)
+            Some(g) if g.len >= g.roll_at => {
+                let tier = if g.cap >= 16_384 { 4 } else { FRONT_GEN_TIER };
+                (g.cap * tier).clamp(FRONT_GEN_CAP_MIN, FRONT_GEN_CAP_MAX)
             }
             Some(g) => (g.len + g.len / 4)
                 .next_power_of_two()
@@ -1502,7 +1520,7 @@ impl PartFront {
         let mut added = 0;
         if self.needs_new_gen(created_us, slice_us) {
             let cap = self.next_gen_cap();
-            let g = FrontGen::new(cap);
+            let g = FrontGen::new(cap, self.stagger);
             // Remembered for a roll that finds no generation (all aged out).
             self.gen_next_cap = cap;
             // One slot for a partition's first generation: a deque allocates
@@ -2020,7 +2038,7 @@ impl DedupFront {
             return;
         }
         if let std::collections::hash_map::Entry::Vacant(v) = self.shard(pid).map.entry(pid) {
-            v.insert(PartFront::seeded());
+            v.insert(PartFront::seeded(pid));
             self.n_parts.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -2040,7 +2058,7 @@ impl DedupFront {
         }
         match seed {
             Seed::Overflow => {
-                let mut pf = PartFront::seeded();
+                let mut pf = PartFront::seeded(pid);
                 pf.fallback = true;
                 // What it holds is unknown: it never recovers by going quiet.
                 pf.last_created_us = i64::MAX;
@@ -2049,7 +2067,7 @@ impl DedupFront {
                 self.n_fallback.fetch_add(1, Ordering::Relaxed);
             }
             Seed::Complete(hashes) => {
-                let mut pf = PartFront::seeded();
+                let mut pf = PartFront::seeded(pid);
                 // The seed skips the hashes under its floor.
                 pf.aged_floor = floor_us;
                 let newest = hashes
