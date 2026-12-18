@@ -1833,7 +1833,7 @@ impl GroupRouter {
                 body: part.to_string().into_bytes(),
                 ..req.clone()
             };
-            let (group, ctx) = (self.groups[g].clone(), ctx.clone());
+            let (group, ctx) = (self.group(g), ctx.clone());
             async move { (g, idx, group.api(ctx, sub).await) }
         }))
         .await;
