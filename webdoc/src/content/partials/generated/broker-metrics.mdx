@@ -15,7 +15,7 @@ description: "Every Prometheus metric family the broker exposes, with its type a
       - server/src/rsm/facade/real/phase2/link.rs
 */}
 
-`GET /metrics/prometheus` exposes **179 families**. Every one describes the node that answered: `queen_process_*` counts what this node did since it started, and the `queen_raft_*` families describe its replicated log, its store and its pipeline. Scrape every node. The pipeline timing, admission and forwarding families are skipped when `QUEEN_RAFT_METRICS` is `0`, `false`, `off` or `no`; it is on by default. The per-queue families are written only for queues that have something to report. 27 families are declared but not written by this release; their Help says so.
+`GET /metrics/prometheus` exposes **181 families**. Every one describes the node that answered: `queen_process_*` counts what this node did since it started, and the `queen_raft_*` families describe its replicated log, its store and its pipeline. Scrape every node. The pipeline timing, admission and forwarding families are skipped when `QUEEN_RAFT_METRICS` is `0`, `false`, `off` or `no`; it is on by default. The per-queue families are written only for queues that have something to report. 27 families are declared but not written by this release; their Help says so.
 
 ### Process (this broker instance)
 
@@ -223,6 +223,7 @@ description: "Every Prometheus metric family the broker exposes, with its type a
 | `queen_consume_parts_total` | counter | Parts the engine loaded (first contacts and loads back) and unloaded (idle) |
 | `queen_consumer_group_lag_complete` | gauge | 1 when the last metrics bucket (METRICS_FLUSH_MS) read every consumer group's cursors; 0 when QUEEN_METRICS_GROUP_LAG_MAX_CURSORS stopped the read and the per-queue and per-group families are left out (exported by the raft leader only) |
 | `queen_consumer_group_lag_cursors` | gauge | Cursors (one per consumer group and partition) read for the per-group families at the last metrics bucket (exported by the raft leader only) |
+| `queen_consumer_group_lag_from_counters` | gauge | 1 when queen_consumer_group_lag_messages comes from each group's pending counter because the cursor walk stopped at its budget (no seconds or partition families then) |
 | `queen_consumer_group_lag_messages` | gauge | Messages a consumer group has not consumed on a queue, summed over the queue's partitions, at the last metrics bucket (exported by the raft leader only) |
 | `queen_consumer_group_lag_seconds` | gauge | Age of the oldest message a consumer group has not consumed on a queue, 0 when it is caught up, at the last metrics bucket (exported by the raft leader only) |
 | `queen_consumer_group_partitions` | gauge | Partitions of a queue where a consumer group has a cursor (its members in GET /api/v1/consumer-groups), at the last metrics bucket (exported by the raft leader only) |
@@ -230,6 +231,7 @@ description: "Every Prometheus metric family the broker exposes, with its type a
 | `queen_dedup_front_bytes` | gauge | Bytes the leader's dedup front holds (kind=used), and its cap QUEEN_RAFT_DEDUP_FRONT_MB (kind=cap) |
 | `queen_dedup_front_partitions` | gauge | Partitions the dedup front tracks (state=tracked), and of those the ones scanning their whole dedup window for every message (state=fallback) |
 | `queen_dedup_front_partitions_total` | counter | Partitions the dedup front forgot while quiet (kind=forgotten), evicted at its cap (kind=evicted), or sent to whole-window scans by its cap (kind=fallback) |
+| `queen_dedup_front_refused_total` | counter | Pushes refused (429) because the dedup front had no room for their message ids: it is at its cap QUEEN_RAFT_DEDUP_FRONT_MB, and room comes back as older messages leave the dedup window |
 | `queen_drain_body_budget` | gauge | Bodies of acks, renewals, deletes and read asks over QUEEN_BODY_FREE_KB being read and handled at once (QUEEN_DRAIN_BODY_BUDGET_MB): cap_bytes, held_bytes, waiting, refused_total (429 after the 5 s hold) |
 | `queen_holder_floor_age_seconds` | gauge | Per source queue, how old the oldest message its reading queues, filtered groups and link targets keep unconsumed is: how far back they hold its completed retention |
 | `queen_http_body_stall_cuts_total` | counter | Requests ended 408 and their connection closed because their body received no byte for QUEEN_HTTP_BODY_STALL_MS (off unless that is set) |
