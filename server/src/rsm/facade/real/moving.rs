@@ -14,7 +14,7 @@ use crate::rsm::moving::{
 use crate::rsm::owner::NsKey;
 use crate::rsm::planner::catalog::{CatalogCommand, CatalogOp};
 use crate::rsm::qlog::set::QLogReader;
-use crate::rsm::store::{Store, TypedReads};
+use crate::rsm::store::{Keyspace, Store, TypedReads};
 
 use super::{reply_error, wall_micros, RaftFacade};
 
@@ -36,6 +36,63 @@ impl RaftFacade {
         }
         match req {
             MoveReq::Write(op) => self.move_write(&ctx, op).await,
+            MoveReq::Follow {
+                tenant,
+                namespace,
+                move_id,
+            } => {
+                self.lead_for_move(&ctx).await?;
+                mv::follow(
+                    self.store.watches(),
+                    &move_id,
+                    NsKey::new(&tenant, &namespace),
+                );
+                Ok(MoveOut::Following)
+            }
+            MoveReq::Unfollow { move_id } => {
+                mv::unfollow(self.store.watches(), &move_id);
+                Ok(MoveOut::Following)
+            }
+            MoveReq::Changes {
+                tenant,
+                namespace,
+                move_id,
+                max_rows,
+                partitions,
+            } => {
+                self.lead_for_move(&ctx).await?;
+                let k = NsKey::new(&tenant, &namespace);
+                let watches = self.store.watches().clone();
+                let out = self
+                    .store
+                    .read(|r| {
+                        let Some((mut at, left)) =
+                            mv::take_changes(&watches, &move_id, max_rows.max(1))
+                        else {
+                            return Ok(None);
+                        };
+                        if partitions {
+                            for pid in mv::pids_of(r, &k)? {
+                                at.push((
+                                    Keyspace::Partitions.slot() as u8,
+                                    crate::rsm::store::keys::pid_key(pid).to_vec(),
+                                ));
+                            }
+                        }
+                        Ok(Some((mv::rows_at(r, at)?, left)))
+                    })
+                    .map_err(store_err)?;
+                match out {
+                    Some((rows, left)) => Ok(MoveOut::Changes { rows, left }),
+                    None => Err(RsmError::Rejected {
+                        code: mv::CHANGES_LOST.into(),
+                        message: format!(
+                            "this node does not follow the changes of move {move_id:?}: its rows \
+                             are copied again"
+                        ),
+                    }),
+                }
+            }
             MoveReq::Owner { tenant, namespace } => {
                 self.linearizable(&ctx).await?;
                 Ok(MoveOut::Owner(self.owner_row(&tenant, &namespace)?))
@@ -157,6 +214,19 @@ impl RaftFacade {
 
     /// Message records of partition `pid` of `tenant`/`queue` from `from` up
     /// to `upto`, whole records only, at most about `max_bytes` of them.
+    /// A move's reads that follow changes are this group's leader's: the
+    /// node that answers a follow keeps what it follows in memory, and a move
+    /// asks it, not another member.
+    async fn lead_for_move(&self, ctx: &ReqCtx) -> Result<(), RsmError> {
+        use crate::rsm::facade::Rsm;
+        if !self.leads(&ctx.tenant) {
+            return Err(RsmError::Retry {
+                leader_hint: self.leader_node(&ctx.tenant).map(|n| n.to_string()),
+            });
+        }
+        self.linearizable(ctx).await
+    }
+
     fn records(
         &self,
         tenant: &str,

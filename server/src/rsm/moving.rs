@@ -621,6 +621,25 @@ pub enum MoveReq {
     Owner { tenant: String, namespace: String },
     /// Either side: every namespace that is not active here, with its row.
     Listed,
+    /// Source, its leader: follow the namespace's changes from now on, for
+    /// this move (part 4b).
+    Follow {
+        tenant: String,
+        namespace: String,
+        move_id: String,
+    },
+    /// Source, the node that follows: up to `max_rows` rows changed since the
+    /// last call, as they are now. `partitions`: every partition row of the
+    /// namespace too (the last pass).
+    Changes {
+        tenant: String,
+        namespace: String,
+        move_id: String,
+        max_rows: usize,
+        partitions: bool,
+    },
+    /// Source: stop following.
+    Unfollow { move_id: String },
 }
 
 /// A namespace that is not active in a group, and its owner row there.
@@ -658,6 +677,13 @@ pub enum MoveOut {
         index: u64,
     },
     Owner(Option<OwnerRow>),
+    /// Rows changed for a move, and how many changed keys are left.
+    Changes {
+        rows: Vec<WireRow>,
+        left: usize,
+    },
+    /// A follow or an unfollow is done.
+    Following,
     /// `now_us`: the answering node's clock, which the deadlines of the rows
     /// were set by when it leads.
     Listed {
@@ -1105,4 +1131,191 @@ pub fn pid_of_effect(e: &crate::rsm::effect::Effect) -> Option<Pid> {
         | Effect::PartitionDelete { pid } => Some(*pid),
         _ => None,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Following a namespace's changes (part 4b)
+// ---------------------------------------------------------------------------
+
+/// What a source answers when it does not follow a move's changes (it never
+/// did, or it lost them: a restart, a new leader, a snapshot installed). The
+/// driver copies the rows again from the start.
+pub const CHANGES_LOST: &str = "changes_lost";
+
+type Labels = std::cell::RefCell<HashMap<(String, String), Option<Option<String>>>>;
+type Parts = std::cell::RefCell<HashMap<Pid, Option<(String, String)>>>;
+
+/// The rows of one namespace that changed since its move started following
+/// it, on the node that serves the move's reads ([`follow`]). Rows are judged
+/// by the one owner function ([`owner::row_owner`]), before and after the
+/// write: a queue relabelled away changed for the namespace it left.
+/// Partition rows are not noted: the last pass reads every one of them.
+pub struct MoveWatch {
+    move_id: String,
+    key: NsKey,
+    changed: HashSet<(u8, Vec<u8>)>,
+    /// The owner function's lookups, kept as the rows they read change.
+    labels: Labels,
+    parts: Parts,
+}
+
+/// [`owner::OwnerReads`] over a store, through a watch's lookups.
+struct CachedOwner<'a> {
+    r: &'a dyn Reads,
+    labels: &'a Labels,
+    parts: &'a Parts,
+}
+
+impl owner::OwnerReads for CachedOwner<'_> {
+    fn queue_label(&self, tenant: &str, queue: &str) -> Option<Option<String>> {
+        let k = (tenant.to_string(), queue.to_string());
+        if let Some(v) = self.labels.borrow().get(&k) {
+            return v.clone();
+        }
+        let v = owner::StoreOwner(self.r).queue_label(tenant, queue);
+        self.labels.borrow_mut().insert(k, v.clone());
+        v
+    }
+
+    fn partition_queue(&self, pid: Pid) -> Option<(String, String)> {
+        if let Some(v) = self.parts.borrow().get(&pid) {
+            return v.clone();
+        }
+        let v = owner::StoreOwner(self.r).partition_queue(pid);
+        self.parts.borrow_mut().insert(pid, v.clone());
+        v
+    }
+}
+
+impl MoveWatch {
+    fn new(move_id: &str, key: NsKey) -> MoveWatch {
+        MoveWatch {
+            move_id: move_id.to_string(),
+            key,
+            changed: HashSet::new(),
+            labels: Default::default(),
+            parts: Default::default(),
+        }
+    }
+}
+
+impl crate::rsm::store::watch::WriteWatch for MoveWatch {
+    fn id(&self) -> &str {
+        &self.move_id
+    }
+
+    fn as_any(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+
+    fn note(&mut self, r: &dyn Reads, ks: Keyspace, key: &[u8], new: Option<&[u8]>) {
+        if owner::keyspace_role(ks) != owner::KeyspaceRole::Row {
+            return;
+        }
+        // Rows whose owner their value says: judged as they were and as
+        // they will be.
+        let by_value = matches!(
+            ks,
+            Keyspace::Queues | Keyspace::Groups | Keyspace::Partitions | Keyspace::StreamsQueries
+        );
+        let old = if by_value {
+            r.get_raw(ks, key).ok().flatten().map(<[u8]>::to_vec)
+        } else {
+            None
+        };
+        let hit = {
+            let c = CachedOwner {
+                r,
+                labels: &self.labels,
+                parts: &self.parts,
+            };
+            let ours = |v: &[u8]| matches!(owner::row_owner(ks, key, v, &c), Some(owner::Owner::Namespace(ref k)) if *k == self.key);
+            if by_value {
+                old.as_deref().is_some_and(ours) || new.is_some_and(ours)
+            } else {
+                ours(new.unwrap_or(&[]))
+            }
+        };
+        match ks {
+            Keyspace::Queues => {
+                if let Some((t, at)) = keys::read_name(key, 0) {
+                    if let Some((q, _)) = keys::read_name(key, at) {
+                        let label = new
+                            .and_then(|v| rows::queue_decode(v).ok())
+                            .map(|c| c.namespace);
+                        self.labels.get_mut().insert((t, q), label);
+                    }
+                }
+            }
+            Keyspace::Partitions => {
+                if let Some(pid) = keys::pid_of(key) {
+                    let tq = new
+                        .and_then(|v| rows::partition_decode(v).ok())
+                        .map(|p| (p.tenant, p.queue));
+                    self.parts.get_mut().insert(pid, tq);
+                }
+            }
+            _ => {}
+        }
+        if hit && ks != Keyspace::Partitions {
+            self.changed.insert((ks.slot() as u8, key.to_vec()));
+        }
+    }
+}
+
+/// Start following the changes of namespace `k` for move `move_id` on this
+/// node (again from nothing, when it already did).
+pub fn follow(watches: &crate::rsm::store::watch::WriteWatches, move_id: &str, k: NsKey) {
+    watches.add(Box::new(MoveWatch::new(move_id, k)));
+}
+
+/// Stop following move `move_id`.
+pub fn unfollow(watches: &crate::rsm::store::watch::WriteWatches, move_id: &str) {
+    watches.remove(move_id);
+}
+
+/// Up to `max` keys of the rows that changed for move `move_id`, and how
+/// many are left; `None` when this node does not follow it.
+pub fn take_changes(
+    watches: &crate::rsm::store::watch::WriteWatches,
+    move_id: &str,
+    max: usize,
+) -> Option<(Vec<(u8, Vec<u8>)>, usize)> {
+    watches
+        .with(move_id, |any| {
+            let w = any.downcast_mut::<MoveWatch>()?;
+            let taken: Vec<(u8, Vec<u8>)> = w.changed.iter().take(max).cloned().collect();
+            for t in &taken {
+                w.changed.remove(t);
+            }
+            Some((taken, w.changed.len()))
+        })
+        .flatten()
+}
+
+/// Every partition id of namespace `k`, garbage included.
+pub fn pids_of<R: Reads + ?Sized>(r: &R, k: &NsKey) -> StoreResult<Vec<Pid>> {
+    let mut out = Vec::new();
+    for q in owner::queues_of(r, k)? {
+        r.scan_queue_partitions(&k.tenant, &q, None, usize::MAX, &mut |p| {
+            out.push(p);
+            true
+        })?;
+    }
+    Ok(out)
+}
+
+/// The rows at `keys` as they are now (`None`: no row).
+pub fn rows_at<R: Reads + ?Sized>(r: &R, at: Vec<(u8, Vec<u8>)>) -> StoreResult<Vec<WireRow>> {
+    let mut out = Vec::with_capacity(at.len());
+    for (ks, key) in at {
+        let Some(space) = Keyspace::ALL.get(ks as usize).copied() else {
+            continue;
+        };
+        let value = r
+            .get_raw(space, &key)?
+            .map(|v| serde_bytes::ByteBuf::from(v.to_vec()));
+        out.push(WireRow { ks, key, value });
+    }
+    Ok(out)
 }

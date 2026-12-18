@@ -1,0 +1,74 @@
+//! Writes followed for someone who asked (PLAN_GROUPS_AND_MOVES.md, part 4b:
+//! a move copies a namespace's rows while clients keep writing, then copies
+//! again only the rows that changed).
+//!
+//! Every write of the store's write handles asks [`WriteWatches::on`]: one
+//! atomic load while nothing is followed. While a watch is registered, each
+//! write is shown to it before it lands (a delete included), so the watch can
+//! read the row as it was; a read-modify-write is shown after.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+
+use super::{Keyspace, Reads};
+
+/// One follower of writes.
+pub trait WriteWatch: Send {
+    /// Who registered it: a second registration with the same id replaces it.
+    fn id(&self) -> &str;
+    /// A write of row `key` of `ks` is about to land: `new` is its value,
+    /// `None` for a delete. `r` reads the store as it is before this write
+    /// (after it, for a read-modify-write).
+    fn note(&mut self, r: &dyn Reads, ks: Keyspace, key: &[u8], new: Option<&[u8]>);
+    /// The watch itself, for its owner to read what it collected.
+    fn as_any(&mut self) -> &mut dyn std::any::Any;
+}
+
+/// The store's list of watches.
+#[derive(Default)]
+pub struct WriteWatches {
+    on: AtomicBool,
+    list: Mutex<Vec<Box<dyn WriteWatch>>>,
+}
+
+impl WriteWatches {
+    /// Whether any watch is registered: the whole cost of a write otherwise.
+    #[inline]
+    pub fn on(&self) -> bool {
+        self.on.load(Ordering::Acquire)
+    }
+
+    fn list(&self) -> std::sync::MutexGuard<'_, Vec<Box<dyn WriteWatch>>> {
+        self.list.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Show a write to every watch.
+    pub fn note(&self, r: &dyn Reads, ks: Keyspace, key: &[u8], new: Option<&[u8]>) {
+        for w in self.list().iter_mut() {
+            w.note(r, ks, key, new);
+        }
+    }
+
+    /// Register `w`, replacing a watch with the same id.
+    pub fn add(&self, w: Box<dyn WriteWatch>) {
+        let mut l = self.list();
+        l.retain(|x| x.id() != w.id());
+        l.push(w);
+        self.on.store(true, Ordering::Release);
+    }
+
+    /// Unregister watch `id`. Whether it was there.
+    pub fn remove(&self, id: &str) -> bool {
+        let mut l = self.list();
+        let before = l.len();
+        l.retain(|x| x.id() != id);
+        self.on.store(!l.is_empty(), Ordering::Release);
+        l.len() != before
+    }
+
+    /// Run `f` on watch `id`; `None` when no such watch is registered.
+    pub fn with<T>(&self, id: &str, f: impl FnOnce(&mut dyn std::any::Any) -> T) -> Option<T> {
+        let mut l = self.list();
+        l.iter_mut().find(|w| w.id() == id).map(|w| f(w.as_any()))
+    }
+}

@@ -569,9 +569,10 @@ async fn a_move_past_its_freeze_deadline_is_called_off_and_changes_nothing() {
     let g0: &dyn Rsm = &*gs[0];
     billing_workload(g0).await;
     let before = rows_of(&gs[0], "billing");
-    // A freeze of no time at all: the give-away always comes too late.
+    // A last pass slower than the freeze allows: the give-away comes too late.
     let opts = MoveOptions {
-        freeze_max_ms: 0,
+        freeze_max_ms: 300,
+        stall_after_freeze: Some(Duration::from_millis(500)),
         ..MoveOptions::default()
     };
     let e = mover::run(
@@ -583,6 +584,7 @@ async fn a_move_past_its_freeze_deadline_is_called_off_and_changes_nothing() {
     .await
     .expect_err("the move is called off");
     assert!(!e.given_away, "{} {}", e.code, e.message);
+    assert_eq!(e.code, "move_deadline", "{}", e.message);
     assert_eq!(
         rows_of(&gs[0], "billing"),
         before,
@@ -738,6 +740,140 @@ async fn a_driver_that_dies_after_the_freeze_leaves_the_source_to_thaw_and_the_t
     )
     .await
     .unwrap_or_else(|e| panic!("move again: {} {}", e.code, e.message));
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A writer of namespace `billing` in group `g` until `stop`: KV puts of
+/// `w-<i>`, every third one deleted again, and pushes. What it saw land:
+/// (key, value or `None` when deleted) and the pushes queued.
+async fn writer(
+    g: Arc<RaftFacade>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+) -> (HashMap<String, Option<u64>>, u64) {
+    let mut kvs: HashMap<String, Option<u64>> = HashMap::new();
+    let mut pushed = 0u64;
+    let mut i = 0u64;
+    while !stop.load(Ordering::Relaxed) {
+        i += 1;
+        let key = format!("w-{}", i % 40);
+        let put = kv(
+            &*g,
+            json!([{"op": "put", "ns": "billing", "key": key, "value": {"i": i}, "forever": true}]),
+        )
+        .await;
+        if put.is_ok() {
+            kvs.insert(key.clone(), Some(i));
+            if i % 3 == 0 {
+                let del = kv(&*g, json!([{"op": "delete", "ns": "billing", "key": key}])).await;
+                if del.is_ok() {
+                    kvs.insert(key, None);
+                }
+            }
+        }
+        if let Ok(out) = push(&*g, json!([item("billing.orders", "p9", 10_000 + i)])).await {
+            pushed += out.iter().filter(|a| a["status"] == "queued").count() as u64;
+        }
+        // Moved or frozen: the source refuses; a short wait, as a client's.
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    (kvs, pushed)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rows_written_during_the_copy_arrive_and_the_pause_is_the_last_pass() {
+    let dir = scratch("live");
+    let gs = open_groups(&dir, 50).await;
+    let g0: &dyn Rsm = &*gs[0];
+    billing_workload(g0).await;
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let w = tokio::spawn(writer(gs[0].clone(), stop.clone()));
+    // Let it write for a while first.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let moved = mover::run(
+        &groups_of(&gs, 0, 1),
+        spec("m-live", "billing", 0, 1),
+        MoveOptions::default(),
+        &|_p| {},
+    )
+    .await
+    .unwrap_or_else(|e| panic!("move: {} {}", e.code, e.message));
+    stop.store(true, Ordering::Relaxed);
+    let (kvs, pushed) = w.await.expect("writer");
+    assert!(moved.passes >= 2, "a whole copy, then changes: {moved:?}");
+    assert!(
+        moved.paused < Duration::from_secs(2),
+        "the pause is the last pass: {moved:?}"
+    );
+    assert!(
+        pushed > 0 && !kvs.is_empty(),
+        "the writer wrote: {pushed} {}",
+        kvs.len()
+    );
+    // Every write the source answered is in the target: the value it last
+    // took, or no key when it was deleted last.
+    for (key, want) in &kvs {
+        let got = kv(&*gs[1], json!([{"op": "get", "ns": "billing", "key": key}]))
+            .await
+            .unwrap_or_else(|e| panic!("get {key}: {e:?}"));
+        match want {
+            Some(i) => assert_eq!(got[0]["value"], json!({"i": i}), "{key}: {got:?}"),
+            None => assert!(
+                got[0]["value"].is_null() && got[0]["found"] != true,
+                "{key} was deleted last: {got:?}"
+            ),
+        }
+    }
+    // Every message pushed to p9 before the freeze is there: pop them all.
+    let mut seen = 0u64;
+    loop {
+        let p = pop(&*gs[1], "billing.orders", Some("count"), 1000)
+            .await
+            .expect("pop");
+        if p.is_null() {
+            break;
+        }
+        if p["partition"] == "p9" || p["partitionName"] == "p9" {
+            seen += p["messages"].as_array().map_or(0, |m| m.len() as u64);
+        } else {
+            seen += p["messages"].as_array().map_or(0, |m| {
+                m.iter()
+                    .filter(|x| {
+                        x["transactionId"]
+                            .as_str()
+                            .is_some_and(|t| t.contains("-p9-"))
+                    })
+                    .count() as u64
+            });
+        }
+        ack_all(&*gs[1], &p, "count", "completed").await;
+    }
+    assert_eq!(seen, pushed, "every message the source queued moved");
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn changes_the_source_lost_start_the_row_copy_again() {
+    let dir = scratch("lost");
+    let gs = open_groups(&dir, 50).await;
+    let g0: &dyn Rsm = &*gs[0];
+    billing_workload(g0).await;
+    let before = rows_of(&gs[0], "billing");
+    let opts = MoveOptions {
+        lose_changes_once: true,
+        ..MoveOptions::default()
+    };
+    let moved = mover::run(
+        &groups_of(&gs, 0, 1),
+        spec("m-lost", "billing", 0, 1),
+        opts,
+        &|_p| {},
+    )
+    .await
+    .unwrap_or_else(|e| panic!("move: {} {}", e.code, e.message));
+    assert_eq!(moved.restarts, 1, "{moved:?}");
+    assert_eq!(rows_of(&gs[1], "billing"), before, "every row arrived");
     close(gs).await;
     let _ = std::fs::remove_dir_all(&dir);
 }

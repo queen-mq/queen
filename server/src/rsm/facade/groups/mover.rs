@@ -59,6 +59,10 @@ pub struct Moved {
     pub paused: Duration,
     pub rows: u64,
     pub bytes: u64,
+    /// Passes over the rows: the whole copy, then each pass of changes.
+    pub passes: u64,
+    /// Whole copies started again because the source lost its changes.
+    pub restarts: u32,
 }
 
 /// Why a move did not happen; the move was called off unless `given_away`.
@@ -127,6 +131,13 @@ pub struct MoveOptions {
     /// died, calling nothing off (`"frozen"`, `"givenAway"`).
     #[doc(hidden)]
     pub die_after: Option<&'static str>,
+    /// Tests: the driver waits this long after the freeze (a slow last pass).
+    #[doc(hidden)]
+    pub stall_after_freeze: Option<Duration>,
+    /// Tests: the source forgets the changes it follows once, after the first
+    /// whole copy of the rows (a new leader, a restart).
+    #[doc(hidden)]
+    pub lose_changes_once: bool,
 }
 
 impl Default for MoveOptions {
@@ -140,9 +151,24 @@ impl Default for MoveOptions {
                 .and_then(|v| v.trim().parse().ok())
                 .unwrap_or(500),
             die_after: None,
+            stall_after_freeze: None,
+            lose_changes_once: false,
         }
     }
 }
+
+/// Rows a call for changes returns at most.
+const CHANGES_PAGE: usize = 2_000;
+
+/// A pass of changes this small (rows) is the last before the freeze.
+const SMALL_PASS: u64 = 2_000;
+
+/// Passes of changes before a move that does not converge is given up.
+const MAX_PASSES: u64 = 50;
+
+/// Times the source may lose the changes it follows (a new leader, a
+/// restart) before the move is given up.
+const MAX_RESTARTS: u32 = 3;
 
 /// What [`MoveOptions::die_after`] answers: nothing was called off.
 pub const DRIVER_DIED: &str = "driver_died";
@@ -366,7 +392,10 @@ impl Run<'_> {
     }
 
     /// Every row of the namespace, page by page.
-    async fn copy_rows(&mut self) -> Result<u64, MoveFailed> {
+    /// Every row of the namespace, page by page. `skip_partitions`: not the
+    /// partition rows, which the records keep while messages still flow (the
+    /// last pass copies them).
+    async fn copy_rows(&mut self, skip_partitions: bool) -> Result<u64, MoveFailed> {
         let mut cursor = RowCursor::default();
         let mut n = 0u64;
         loop {
@@ -382,9 +411,12 @@ impl Run<'_> {
                 },
             )
             .await?;
-            let MoveOut::Rows { rows, next, .. } = out else {
+            let MoveOut::Rows { mut rows, next, .. } = out else {
                 return Err(MoveFailed::of("internal", "rows answered something else"));
             };
+            if skip_partitions {
+                rows.retain(|r| r.ks != Keyspace::Partitions.slot() as u8);
+            }
             n += rows.len() as u64;
             if !rows.is_empty() {
                 write(
@@ -404,6 +436,125 @@ impl Run<'_> {
                 None => return Ok(n),
             }
         }
+    }
+
+    /// The source follows the namespace's changes from here (again from
+    /// nothing when it did).
+    async fn follow(&self) -> Result<(), MoveFailed> {
+        let out = call(
+            &*self.g.source,
+            &self.spec.tenant,
+            MoveReq::Follow {
+                tenant: self.spec.tenant.clone(),
+                namespace: self.spec.namespace.clone(),
+                move_id: self.spec.id.clone(),
+            },
+        )
+        .await?;
+        match out {
+            MoveOut::Following => Ok(()),
+            other => Err(MoveFailed::of(
+                "internal",
+                format!("a follow answered {other:?}"),
+            )),
+        }
+    }
+
+    /// The source stops following (best effort: a node that restarted
+    /// follows nothing anyway).
+    async fn unfollow(&self) {
+        let _ = call(
+            &*self.g.source,
+            &self.spec.tenant,
+            MoveReq::Unfollow {
+                move_id: self.spec.id.clone(),
+            },
+        )
+        .await;
+    }
+
+    /// The target keeps of the namespace only its partitions and their
+    /// records.
+    async fn clear(&self) -> Result<(), MoveFailed> {
+        loop {
+            let idx = write(
+                &*self.g.target,
+                &self.spec.tenant,
+                MoveOp::Clear {
+                    spec: self.spec.clone(),
+                    limit: self.opts.drop_limit,
+                },
+            )
+            .await?;
+            if idx == 0 {
+                return Ok(());
+            }
+        }
+    }
+
+    /// The rows that changed since the last call, as they are now; with
+    /// `partitions`, every partition row too. How many rows were imported.
+    async fn copy_changes(&mut self, partitions: bool) -> Result<u64, MoveFailed> {
+        let mut n = 0u64;
+        let mut first = true;
+        loop {
+            let out = call(
+                &*self.g.source,
+                &self.spec.tenant,
+                MoveReq::Changes {
+                    tenant: self.spec.tenant.clone(),
+                    namespace: self.spec.namespace.clone(),
+                    move_id: self.spec.id.clone(),
+                    max_rows: CHANGES_PAGE,
+                    partitions: partitions && first,
+                },
+            )
+            .await?;
+            first = false;
+            let MoveOut::Changes { rows, left } = out else {
+                return Err(MoveFailed::of(
+                    "internal",
+                    "changes answered something else",
+                ));
+            };
+            n += rows.len() as u64;
+            if !rows.is_empty() {
+                write(
+                    &*self.g.target,
+                    &self.spec.tenant,
+                    MoveOp::Import {
+                        spec: self.spec.clone(),
+                        rows,
+                        appends: Vec::new(),
+                    },
+                )
+                .await?;
+            }
+            if left == 0 {
+                return Ok(n);
+            }
+        }
+    }
+
+    /// The records written since the last copy, every partition of the
+    /// namespace as the source has it now (new ones too). The survey.
+    async fn catch_up(&mut self) -> Result<Survey, MoveFailed> {
+        let now = survey(&*self.g.source, &self.spec).await?;
+        for p in &now.partitions {
+            let i = self.part_index(p.pid, &p.queue);
+            self.copy_records(i, p.last_offset).await?;
+        }
+        Ok(now)
+    }
+
+    /// The whole copy of the rows: clear what the target holds of them,
+    /// follow the source's changes, every row but the partitions'.
+    async fn copy_all_rows(&mut self) -> Result<u64, MoveFailed> {
+        self.follow().await?;
+        self.clear().await?;
+        let n = self.copy_rows(true).await?;
+        self.progress.passes += 1;
+        Ok(n)
     }
 
     /// Partitions the target holds that the source does not any more: gone.
@@ -451,6 +602,7 @@ impl Run<'_> {
 
     /// Call the move off: the source thaws, the target drops what it copied.
     async fn call_off(&self) {
+        self.unfollow().await;
         let _ = write(
             &*self.g.source,
             &self.spec.tenant,
@@ -755,7 +907,58 @@ async fn run_copy(run: &mut Run<'_>, s: &Survey) -> Result<Moved, MoveFailed> {
         let i = run.part_index(p.pid, &p.queue);
         run.copy_records(i, p.last_offset).await?;
     }
-    // 4. Freeze.
+    // 4. Rows, while clients keep working: a whole copy, then passes of what
+    //    changed, until one is small (part 4b).
+    run.step("copyingRows");
+    let mut restarts = 0u32;
+    let mut rows = run.copy_all_rows().await?;
+    if run.opts.lose_changes_once {
+        run.unfollow().await;
+    }
+    run.step("following");
+    let last_pass = loop {
+        let started = Instant::now();
+        let pass = async {
+            run.catch_up().await?;
+            run.copy_changes(false).await
+        }
+        .await;
+        let n = match pass {
+            Ok(n) => n,
+            Err(e) if e.code == mv::CHANGES_LOST && restarts < MAX_RESTARTS => {
+                restarts += 1;
+                tracing::warn!(target: "rsm", move_id = %spec.id, restarts, "move: the source lost the changes it followed; the rows are copied again");
+                rows = run.copy_all_rows().await?;
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        rows += n;
+        run.progress.passes += 1;
+        run.progress.rows_copied = rows;
+        let took = started.elapsed();
+        // The pause is about the last pass again: what changed meanwhile.
+        run.progress.estimated_pause_ms = Some(took.as_millis() as u64);
+        let fits = (took.as_millis() as u64) * 2 <= run.opts.freeze_max_ms;
+        if (n <= SMALL_PASS && fits) || run.progress.passes >= MAX_PASSES {
+            break (n, took);
+        }
+    };
+    if (last_pass.1.as_millis() as u64) > run.opts.freeze_max_ms {
+        return Err(MoveFailed::of(
+            "pause_too_long",
+            format!(
+                "the namespace changes as fast as it copies: after {} passes, the last one \
+                 copied {} rows in {} ms, above the {} ms pause allowed \
+                 (QUEEN_MOVE_FREEZE_MAX_MS)",
+                run.progress.passes,
+                last_pass.0,
+                last_pass.1.as_millis(),
+                run.opts.freeze_max_ms
+            ),
+        ));
+    }
+    // 5. Freeze.
     write(
         &*run.g.source,
         &spec.tenant,
@@ -768,31 +971,27 @@ async fn run_copy(run: &mut Run<'_>, s: &Survey) -> Result<Moved, MoveFailed> {
     let frozen_at = Instant::now();
     run.step("frozen");
     run.dies("frozen")?;
-    // 5. The last records, then the rows.
-    let fin = survey(&*run.g.source, &spec).await?;
-    for p in &fin.partitions {
-        let i = run.part_index(p.pid, &p.queue);
-        run.copy_records(i, p.last_offset).await?;
+    if let Some(d) = run.opts.stall_after_freeze {
+        tokio::time::sleep(d).await;
     }
+    // 6. The last pass: the last records, the partitions gone, the rows
+    //    changed since the last pass and every partition row. The freeze is
+    //    applied on the node that follows: nothing of the namespace changes
+    //    after it.
+    let fin = run.catch_up().await?;
     run.drop_vanished(&fin).await?;
-    run.step("copyingRows");
-    loop {
-        let idx = write(
-            &*run.g.target,
-            &spec.tenant,
-            MoveOp::Clear {
-                spec: spec.clone(),
-                limit: run.opts.drop_limit,
-            },
-        )
-        .await?;
-        if idx == 0 {
-            break;
+    match run.copy_changes(true).await {
+        Ok(n) => rows += n,
+        Err(e) if e.code == mv::CHANGES_LOST => {
+            // Lost now: every row again, frozen (a longer pause, the same copy).
+            run.clear().await?;
+            rows = run.copy_rows(false).await?;
         }
+        Err(e) => return Err(e),
     }
-    let rows = run.copy_rows().await?;
-    run.progress.passes += 1;
-    // 6. Compare.
+    run.unfollow().await;
+    run.progress.rows_copied = rows;
+    // 7. Compare.
     let a = digest(&*run.g.source, &spec).await?;
     let b = digest(&*run.g.target, &spec).await?;
     if a != b {
@@ -801,7 +1000,7 @@ async fn run_copy(run: &mut Run<'_>, s: &Survey) -> Result<Moved, MoveFailed> {
             format!("the copy differs from the source: {a:?} against {b:?}"),
         ));
     }
-    // 7. The decision.
+    // 8. The decision.
     run.step("givenAway");
     write(
         &*run.g.source,
@@ -887,5 +1086,7 @@ async fn run_copy(run: &mut Run<'_>, s: &Survey) -> Result<Moved, MoveFailed> {
         paused,
         rows,
         bytes: run.progress.bytes_copied,
+        passes: run.progress.passes,
+        restarts,
     })
 }
