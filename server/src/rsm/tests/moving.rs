@@ -313,6 +313,52 @@ async fn billing_workload(g0: &dyn Rsm) -> u64 {
     version
 }
 
+/// Gemini's review (12-18), point 5: a give-away takes the indexes of the
+/// namespace's rows in one apply step, and walked every row of it to find
+/// them. The walk it uses visits exactly the rows that carry an index — the
+/// same ones the whole walk finds, none missed — and none of the others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_give_away_walks_only_the_rows_that_carry_an_index() {
+    let dir = scratch("indexed");
+    let gs = open_groups(&dir, 50).await;
+    billing_workload(&*gs[0]).await;
+    let k = NsKey::new(TENANT, "billing");
+    let (all, indexed) = gs[0].with_store_for_test(|r| {
+        let mut all: Vec<(String, Vec<u8>)> = Vec::new();
+        for_each_row(r, &k, &[], &mut |ks, key, _| {
+            all.push((format!("{ks:?}"), key.to_vec()));
+            true
+        })?;
+        let mut indexed: Vec<(String, Vec<u8>)> = Vec::new();
+        crate::rsm::owner::for_each_indexed_row(r, &k, &mut |ks, key, _| {
+            indexed.push((format!("{ks:?}"), key.to_vec()));
+            true
+        })?;
+        Ok((all, indexed))
+    });
+    let carry = ["Pending", "Timers", "Cursors", "Kv"];
+    let want: std::collections::HashSet<_> = all
+        .iter()
+        .filter(|(ks, _)| carry.contains(&ks.as_str()))
+        .cloned()
+        .collect();
+    let got: std::collections::HashSet<_> = indexed.iter().cloned().collect();
+    assert_eq!(got.len(), indexed.len(), "each row once");
+    assert_eq!(got, want, "every row that carries an index, and only those");
+    for ks in ["Timers", "Kv", "Cursors"] {
+        assert!(
+            indexed.iter().any(|(k, _)| k == ks),
+            "{ks} rows were walked"
+        );
+    }
+    assert!(
+        all.iter().any(|(ks, _)| ks == "Dedup"),
+        "the rows it skips are there to skip"
+    );
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_namespace_moves_with_everything_and_only_its_new_group_serves_it() {
     let dir = scratch("move");

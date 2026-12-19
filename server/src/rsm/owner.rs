@@ -670,6 +670,54 @@ pub fn for_each_row<R: Reads + ?Sized>(
 }
 
 /// `f` over every row of `ks` under `prefix`, while `go` holds.
+/// The rows of namespace `k` that carry an index of their own, and only
+/// those: its pending rows and timers (per queue), its cursors (per
+/// partition, a worker's lease), and its KV rows (an expiry). What a move's
+/// give-away takes the indexes of ([`crate::rsm::apply`] `move_unindex`),
+/// without walking the rows that carry none — dedup, transactions, counters,
+/// partitions — which are most of a busy namespace.
+pub fn for_each_indexed_row<R: Reads + ?Sized>(
+    r: &R,
+    k: &NsKey,
+    f: &mut dyn FnMut(Keyspace, &[u8], &[u8]) -> bool,
+) -> StoreResult<bool> {
+    let mut go = true;
+    for q in queues_of(r, k)? {
+        scan_into(
+            r,
+            Keyspace::Pending,
+            &keys::queues(&k.tenant, &q),
+            f,
+            &mut go,
+        )?;
+        scan_into(
+            r,
+            Keyspace::Timers,
+            &keys::timers_prefix(&k.tenant, &q),
+            f,
+            &mut go,
+        )?;
+        let mut pids = Vec::new();
+        r.scan_queue_partitions(&k.tenant, &q, None, usize::MAX, &mut |p| {
+            pids.push(p);
+            true
+        })?;
+        for pid in pids {
+            scan_into(r, Keyspace::Cursors, &keys::cursors_prefix(pid), f, &mut go)?;
+        }
+    }
+    for (kv_ns, prefix) in kv_scopes_of(r, k)? {
+        scan_into(
+            r,
+            Keyspace::Kv,
+            &keys::kv(&k.tenant, &kv_ns, &prefix),
+            f,
+            &mut go,
+        )?;
+    }
+    Ok(go)
+}
+
 fn scan_into<R: Reads + ?Sized>(
     r: &R,
     ks: Keyspace,

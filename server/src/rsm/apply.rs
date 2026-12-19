@@ -4164,7 +4164,10 @@ impl<'s, S: Store> Applier<'s, S> {
         let mut kvs: Vec<(Vec<u8>, i64, u64)> = Vec::new();
         let mut pending: Vec<Vec<u8>> = Vec::new();
         let mut leases: Vec<(String, u64, String)> = Vec::new();
-        crate::rsm::owner::for_each_row(&self.writes, k, &[], &mut |ks, key, v| {
+        // Only the rows that carry an index (Gemini's review, point 5): a
+        // busy namespace's dedup and transaction rows are most of it, and
+        // this runs in one apply step.
+        crate::rsm::owner::for_each_indexed_row(&self.writes, k, &mut |ks, key, v| {
             match ks {
                 Keyspace::Timers => {
                     if let (Some((t, q, tk)), Ok(row)) = (
