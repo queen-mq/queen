@@ -46,6 +46,9 @@ pub struct ClusterView {
     /// ([`super::mover::MoveOptions::die_after`]).
     #[doc(hidden)]
     pub test_die_after: Mutex<Option<&'static str>>,
+    /// Tests: told once a move started here died at `test_die_after`.
+    #[doc(hidden)]
+    pub test_driver_died: tokio::sync::Notify,
     /// A move whose row has not changed for this long has lost its driver
     /// (µs; 60 s).
     #[doc(hidden)]
@@ -96,6 +99,7 @@ impl ClusterView {
             reports_ok: Default::default(),
             reports_failed: Default::default(),
             test_die_after: Mutex::new(None),
+            test_driver_died: tokio::sync::Notify::new(),
             stale_move_us: std::sync::atomic::AtomicI64::new(STALE_MOVE_US),
         }
     }
@@ -1245,6 +1249,7 @@ impl GroupRouter {
             // Tests: a driver that "died" takes its whole task with it, as a
             // node that stops would: no last row; the catalog settles it.
             if matches!(&out, Err(e) if e.code == super::mover::DRIVER_DIED) {
+                view.test_driver_died.notify_one();
                 return;
             }
             row = writer_row.lock().unwrap_or_else(|e| e.into_inner()).clone();

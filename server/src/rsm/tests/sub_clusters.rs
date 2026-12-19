@@ -933,6 +933,20 @@ async fn a_move_whose_driver_died_is_settled_by_the_catalog() {
     .await;
     assert_eq!(s, 201, "{b}");
     let id = b["id"].as_str().expect("an id").to_string();
+    // Once the driver is dead: a catalog that looked earlier would settle a
+    // move whose driver still copies, and the driver's next page would find
+    // the target's copy gone and write its own end over the catalog's (seen
+    // on Linux, 12-19: "move_not_here" in place of "driver_stopped").
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        n5.router
+            .cluster_view()
+            .expect("a view")
+            .test_driver_died
+            .notified(),
+    )
+    .await
+    .expect("the driver dies after the copy of the rows");
     // The catalog sees the row stop and settles the move.
     for n in [&n1, &n2, &n3] {
         n.router
@@ -964,6 +978,19 @@ async fn a_move_whose_driver_died_is_settled_by_the_catalog() {
         tokio::time::sleep(Duration::from_millis(200)).await;
     };
     assert!(done["error"]["code"] == "driver_stopped", "{done}");
+    // And it stays settled: nothing of the dead driver writes after it.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (_, later) = api(
+        &*n4.router,
+        "GET",
+        &format!("/api/v1/cluster/moves/{id}"),
+        Value::Null,
+    )
+    .await;
+    assert!(
+        later["error"]["code"] == "driver_stopped",
+        "settled once: {later}"
+    );
     let held_by = |f: &RaftFacade| {
         f.with_store_for_test(|r| {
             use crate::rsm::store::TypedReads;
