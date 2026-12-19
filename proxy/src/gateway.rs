@@ -5279,8 +5279,8 @@ mod tests {
         std::sync::Arc<std::sync::Mutex<Vec<(String, String, String)>>>,
         String,
     ) {
-        let dir = std::env::temp_dir()
-            .join(format!("queen-proxy-subcluster-{}", uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("queen-proxy-subcluster-{}", uuid::Uuid::new_v4()));
         let dir = dir.to_str().expect("temp path").to_string();
         let seen: std::sync::Arc<std::sync::Mutex<Vec<(String, String, String)>>> =
             Default::default();
@@ -5391,7 +5391,11 @@ mod tests {
             (Method::POST, "/api/v1/cluster/advice/a-1/dismiss", ""),
             (Method::GET, "/api/v1/namespaces", ""),
             (Method::GET, "/api/v1/namespaces/billing", ""),
-            (Method::PUT, "/api/v1/namespaces/billing", r#"{"subCluster":1}"#),
+            (
+                Method::PUT,
+                "/api/v1/namespaces/billing",
+                r#"{"subCluster":1}"#,
+            ),
             (
                 Method::PUT,
                 "/api/v1/namespaces/billing/aliases",
@@ -5500,7 +5504,11 @@ mod tests {
         for (m, p, b) in &routes {
             for (label, hdr_name, hdr_val) in [
                 ("admin", header::COOKIE, cookie.clone()),
-                ("api_key", header::AUTHORIZATION, format!("Bearer {api_key}")),
+                (
+                    "api_key",
+                    header::AUTHORIZATION,
+                    format!("Bearer {api_key}"),
+                ),
             ] {
                 let req = Request::builder()
                     .method(m.clone())
