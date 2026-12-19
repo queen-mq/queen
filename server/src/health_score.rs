@@ -321,6 +321,9 @@ pub struct NodeFacts {
     pub dedup_fallback: Option<f64>,
     /// Whether the block carries the `health` object (2.12 and later).
     pub has_health: bool,
+    /// Its sub-cluster, in a cluster made of sub-clusters: node ids repeat
+    /// across them (each numbers its nodes from 1).
+    pub sub_cluster: Option<usize>,
 }
 
 fn f(v: &Value, ptr: &str) -> Option<f64> {
@@ -393,6 +396,7 @@ impl NodeFacts {
             dedup_cap_bytes: f(m, "/health/dedupFront/capBytes"),
             dedup_fallback: f(m, "/health/dedupFront/fallbackPartitions"),
             has_health: m.get("health").is_some_and(Value::is_object),
+            sub_cluster: None,
         }
     }
 
@@ -405,7 +409,11 @@ impl NodeFacts {
     }
 
     fn subject(&self) -> Value {
-        json!({"nodeId":self.node_id,"hostname":self.hostname})
+        let mut v = json!({"nodeId":self.node_id,"hostname":self.hostname});
+        if let Some(sc) = self.sub_cluster {
+            v["subCluster"] = json!(sc);
+        }
+        v
     }
 
     /// This node's memory against its limit, in percent, and whether that
@@ -454,6 +462,148 @@ pub struct Inputs {
     /// False when the queue walk stopped at its read budget (figures may be
     /// from its last full walk).
     pub queues_exact: bool,
+    /// A cluster made of sub-clusters: each one's Raft group, judged apart
+    /// (its leader, its majority). Empty: one group, `voters` and `leader`
+    /// over every node.
+    pub groups: Vec<GroupFacts>,
+}
+
+/// One sub-cluster's Raft group: its number, the voters its membership
+/// holds, the leader its members name. Its nodes are the [`NodeFacts`] whose
+/// `sub_cluster` is its number.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GroupFacts {
+    pub sub_cluster: usize,
+    pub voters: usize,
+    pub leader: Option<u64>,
+}
+
+/// One queue's counters over a window on one node (its dashboard rows).
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueSum {
+    pub queue: String,
+    pub pushed: i64,
+    pub popped: i64,
+    pub ack_ok: i64,
+    pub ack_failed: i64,
+}
+
+impl QueueSum {
+    fn add(&mut self, s: &QueueSum) {
+        self.pushed += s.pushed;
+        self.popped += s.popped;
+        self.ack_ok += s.ack_ok;
+        self.ack_failed += s.ack_failed;
+    }
+}
+
+/// One queue as the group that holds it says it, before every node's acks
+/// are added.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueStat {
+    pub name: String,
+    pub pending: f64,
+    pub lag_age_s: f64,
+    pub dead_letters: f64,
+    pub retention_s: Option<f64>,
+}
+
+/// One Raft group's part of a score, as its facade gathers it
+/// (`phase2/health.rs`): its `GET /api/v1/raft/members` answer, the asking
+/// tenant's queues it holds, every member's ack counts of the tenant's
+/// queues added up, the members whose counts did not come, whether the queue
+/// walk was whole, and the answering node's uptime. A cluster made of
+/// sub-clusters asks each one for its part (`?inputs=1`, [`asks_part`]) and
+/// scores them together ([`inputs_of`]).
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupPart {
+    pub members: Value,
+    pub queues: Vec<QueueStat>,
+    pub sums: Vec<QueueSum>,
+    pub ack_rows_missing: Vec<u64>,
+    pub queues_exact: bool,
+    pub uptime_s: Option<f64>,
+}
+
+/// Whether a query asks a group for its part of the score rather than the
+/// score: `inputs=1`.
+pub fn asks_part(query: Option<&str>) -> bool {
+    query.unwrap_or("").split('&').any(|kv| kv == "inputs=1")
+}
+
+/// The score's inputs from each group's part, `(its sub-cluster, its part)`;
+/// the sub-cluster is `None` for a cluster of one group. A queue counts once,
+/// in the part that `owns` says holds it: after a move its old copy stays a
+/// while where it was. Its acks are every node's, in whatever sub-cluster
+/// the client's node is. The window is the shortest the parts allow (a node
+/// that started since has fewer acks). Also the members whose ack counts did
+/// not come, with their sub-cluster.
+pub fn inputs_of(
+    parts: &[(Option<usize>, GroupPart)],
+    owns: &dyn Fn(Option<usize>, &str) -> bool,
+) -> (Inputs, Vec<(Option<usize>, u64)>) {
+    let mut inp = Inputs {
+        window_s: WINDOW.as_secs_f64(),
+        queues_exact: true,
+        ..Inputs::default()
+    };
+    let mut sums: std::collections::BTreeMap<String, QueueSum> = Default::default();
+    let mut missing = Vec::new();
+    for (sc, p) in parts {
+        let voters = p.members.get("voters").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let leader = p.members.get("leaderId").and_then(Value::as_u64);
+        match sc {
+            Some(n) => {
+                inp.groups.push(GroupFacts {
+                    sub_cluster: *n,
+                    voters,
+                    leader,
+                });
+                inp.voters += voters;
+            }
+            None => {
+                inp.voters = voters;
+                inp.leader = leader;
+            }
+        }
+        if let Some(a) = p.members.get("members").and_then(Value::as_array) {
+            inp.nodes.extend(a.iter().map(|m| NodeFacts {
+                sub_cluster: *sc,
+                ..NodeFacts::from_member(m)
+            }));
+        }
+        for s in &p.sums {
+            sums.entry(s.queue.clone())
+                .or_insert_with(|| QueueSum {
+                    queue: s.queue.clone(),
+                    ..QueueSum::default()
+                })
+                .add(s);
+        }
+        missing.extend(p.ack_rows_missing.iter().map(|id| (*sc, *id)));
+        inp.queues_exact &= p.queues_exact;
+        let up = p.uptime_s.unwrap_or(WINDOW.as_secs_f64());
+        inp.window_s = inp.window_s.min(up.max(60.0));
+    }
+    for (sc, p) in parts {
+        for q in p.queues.iter().filter(|q| owns(*sc, &q.name)) {
+            let sum = sums.get(&q.name);
+            inp.queues.push(QueueFacts {
+                name: q.name.clone(),
+                pending: q.pending,
+                lag_age_s: q.lag_age_s,
+                dead_letters: q.dead_letters,
+                retention_s: q.retention_s,
+                ack_ok: sum.map_or(0.0, |x| x.ack_ok as f64),
+                ack_failed: sum.map_or(0.0, |x| x.ack_failed as f64),
+                pushed: sum.map_or(0.0, |x| x.pushed as f64),
+            });
+        }
+    }
+    (inp, missing)
 }
 
 // ---------------------------------------------------------------------------
@@ -548,39 +698,95 @@ fn quorum(voters: usize) -> usize {
 
 fn cluster_checks(inp: &Inputs, out: &mut Vec<Check>, nm: &mut Vec<NotMeasured>) {
     use Part::Cluster as C;
-    let voters = inp.voters.max(inp.nodes.iter().filter(|n| n.voter).count());
-    let reachable: Vec<&NodeFacts> = inp
+    if inp.groups.is_empty() {
+        let nodes: Vec<&NodeFacts> = inp.nodes.iter().collect();
+        group_checks(None, inp.voters, inp.leader, &nodes, out, nm);
+    } else {
+        // A cluster made of sub-clusters: each one's group keeps its own
+        // log, so each has its own leader and majority.
+        for g in &inp.groups {
+            let nodes: Vec<&NodeFacts> = inp
+                .nodes
+                .iter()
+                .filter(|n| n.sub_cluster == Some(g.sub_cluster))
+                .collect();
+            group_checks(Some(g.sub_cluster), g.voters, g.leader, &nodes, out, nm);
+        }
+    }
+    let versions: std::collections::BTreeSet<&str> = inp
         .nodes
         .iter()
+        .filter_map(|n| n.version.as_deref())
+        .collect();
+    if versions.len() > 1 {
+        out.push(check(
+            C,
+            "setup",
+            Value::Null,
+            85.0,
+            json!(versions.iter().collect::<Vec<_>>()),
+            "",
+            json!({}),
+            format!(
+                "the nodes run {} releases ({}): finish the upgrade",
+                versions.len(),
+                versions.iter().copied().collect::<Vec<_>>().join(", ")
+            ),
+        ));
+    }
+}
+
+/// The checks of one Raft group over its `nodes`: its leader, its voters and
+/// their majority, each follower's replication, each node's room, refusals,
+/// restart and setup. `sc`: the group's sub-cluster in a cluster made of
+/// sub-clusters, named in the subject and the sentence of each check about
+/// the whole group; `None` for a cluster of one group.
+fn group_checks(
+    sc: Option<usize>,
+    voters: usize,
+    leader: Option<u64>,
+    nodes: &[&NodeFacts],
+    out: &mut Vec<Check>,
+    nm: &mut Vec<NotMeasured>,
+) {
+    use Part::Cluster as C;
+    let voters = voters.max(nodes.iter().filter(|n| n.voter).count());
+    let reachable: Vec<&NodeFacts> = nodes
+        .iter()
+        .copied()
         .filter(|n| n.voter && n.reachable)
         .collect();
     let q = quorum(voters.max(1));
+    // What a check about the whole group is about, and how it says so.
+    let whole = sc.map_or(Value::Null, |n| json!({ "subCluster": n }));
+    let of = |t: String| match sc {
+        Some(n) => format!("sub-cluster {n}: {t}"),
+        None => t,
+    };
 
     // A leader everyone can find: the answering node's view, else any
     // reachable node's.
-    let leader = inp
-        .leader
-        .or_else(|| reachable.iter().find_map(|n| n.leader_id));
+    let leader = leader.or_else(|| reachable.iter().find_map(|n| n.leader_id));
     out.push(match leader {
         Some(id) => check(
             C,
             "leader",
-            Value::Null,
+            whole.clone(),
             100.0,
             json!(id),
             "node",
             json!({}),
-            format!("node {id} leads"),
+            of(format!("node {id} leads")),
         ),
         None => check(
             C,
             "leader",
-            Value::Null,
+            whole.clone(),
             0.0,
             Value::Null,
             "node",
             json!({}),
-            "no leader is known: nothing new commits until one is elected".into(),
+            of("no leader is known: nothing new commits until one is elected".into()),
         ),
     });
 
@@ -609,18 +815,18 @@ fn cluster_checks(inp: &Inputs, out: &mut Vec<Check>, nm: &mut Vec<NotMeasured>)
     out.push(check(
         C,
         "voters",
-        Value::Null,
+        whole.clone(),
         lvl,
         json!({"answering":up,"voters":voters,"majority":q}),
         "voters",
         json!({}),
-        text,
+        of(text),
     ));
 
     // Replication, as the leader sees each follower.
-    for n in inp
-        .nodes
+    for n in nodes
         .iter()
+        .copied()
         .filter(|n| n.reachable && n.state != "leader")
     {
         if let Some(hb) = n.heartbeat_age_ms {
@@ -660,7 +866,7 @@ fn cluster_checks(inp: &Inputs, out: &mut Vec<Check>, nm: &mut Vec<NotMeasured>)
 
     // Room: memory, disk, store map, per node; and the majority rule.
     let mut past_refusal = 0usize;
-    for n in inp.nodes.iter().filter(|n| n.reachable) {
+    for n in nodes.iter().copied().filter(|n| n.reachable) {
         let mut refusing = false;
         match n.memory_pct() {
             Some((pct, guarded)) => {
@@ -848,14 +1054,14 @@ fn cluster_checks(inp: &Inputs, out: &mut Vec<Check>, nm: &mut Vec<NotMeasured>)
         out.push(check(
             C,
             "majority",
-            Value::Null,
+            whole.clone(),
             5.0,
             json!(past_refusal),
             "voters",
             json!({"majority":q}),
-            format!(
+            of(format!(
                 "{past_refusal} of {voters} voters are past the line where they refuse new data (memory past the hard level or disk critically full): nothing new commits"
-            ),
+            )),
         ));
     }
 
@@ -864,31 +1070,31 @@ fn cluster_checks(inp: &Inputs, out: &mut Vec<Check>, nm: &mut Vec<NotMeasured>)
         out.push(check(
             C,
             "setup",
-            Value::Null,
+            whole.clone(),
             80.0,
             json!(voters),
             "voters",
             json!({}),
-            format!(
+            of(format!(
                 "{voters} voter: one failure stops the cluster, and the data has no second copy"
-            ),
+            )),
         ));
     } else if voters % 2 == 0 {
         out.push(check(
             C,
             "setup",
-            Value::Null,
+            whole.clone(),
             85.0,
             json!(voters),
             "voters",
             json!({}),
-            format!(
+            of(format!(
                 "{voters} voters: an even number tolerates no more failures than {} would",
                 voters - 1
-            ),
+            )),
         ));
     }
-    for n in inp.nodes.iter().filter(|n| n.reachable) {
+    for n in nodes.iter().copied().filter(|n| n.reachable) {
         if n.guard_limit_bytes == Some(0.0) {
             out.push(check(
                 C,
@@ -905,28 +1111,11 @@ fn cluster_checks(inp: &Inputs, out: &mut Vec<Check>, nm: &mut Vec<NotMeasured>)
             ));
         }
     }
-    let versions: std::collections::BTreeSet<&str> = inp
-        .nodes
+    for n in nodes
         .iter()
-        .filter_map(|n| n.version.as_deref())
-        .collect();
-    if versions.len() > 1 {
-        out.push(check(
-            C,
-            "setup",
-            Value::Null,
-            85.0,
-            json!(versions.iter().collect::<Vec<_>>()),
-            "",
-            json!({}),
-            format!(
-                "the nodes run {} releases ({}): finish the upgrade",
-                versions.len(),
-                versions.iter().copied().collect::<Vec<_>>().join(", ")
-            ),
-        ));
-    }
-    for n in inp.nodes.iter().filter(|n| n.reachable && !n.has_health) {
+        .copied()
+        .filter(|n| n.reachable && !n.has_health)
+    {
         nm.push(NotMeasured {
             check: "health",
             subject: n.subject(),
@@ -1284,7 +1473,10 @@ fn for_tenant(c: &Check) -> Check {
         .to_string()
     };
     let text = match c.check {
-        "leader" if s >= 100.0 => "the cluster has a leader".to_string(),
+        "leader" if s >= 100.0 => match c.subject.get("subCluster").and_then(Value::as_u64) {
+            Some(n) => format!("sub-cluster {n} has a leader"),
+            None => "the cluster has a leader".to_string(),
+        },
         "voters" | "majority" | "leader" => c.text.clone(),
         "heartbeat" if s <= 60.0 => "a node has not answered the leader for 2 s or more".into(),
         "heartbeat" => "a node answers the leader late".into(),
@@ -1385,7 +1577,7 @@ pub fn report(inp: &Inputs, view: View, extra: Map<String, Value>) -> Value {
         .nodes
         .iter()
         .map(|n| {
-            json!({
+            let mut v = json!({
                 "nodeId":n.node_id,"hostname":n.hostname,"state":n.state,
                 "voter":n.voter,"reachable":n.reachable,"version":n.version,
                 "uptimeSeconds":n.uptime_s,
@@ -1393,7 +1585,11 @@ pub fn report(inp: &Inputs, view: View, extra: Map<String, Value>) -> Value {
                 "memoryPct":n.memory_pct().map(|m| r1(m.0)),
                 "diskPct":n.disk_used_pct.map(r1),
                 "storeMapPct":n.map_used_pct.map(r1),
-            })
+            });
+            if let Some(sc) = n.sub_cluster {
+                v["subCluster"] = json!(sc);
+            }
+            v
         })
         .collect();
     let mut v = json!({
@@ -1421,6 +1617,22 @@ pub fn report(inp: &Inputs, view: View, extra: Map<String, Value>) -> Value {
         if view == View::Operator {
             o.insert("nodes".into(), Value::Array(nodes));
             o.insert("leaderId".into(), json!(inp.leader));
+        }
+        if !inp.groups.is_empty() {
+            // Each sub-cluster's voters, for anyone; its leader, for the
+            // operator.
+            let subs: Vec<Value> = inp
+                .groups
+                .iter()
+                .map(|g| {
+                    let mut v = json!({"subCluster": g.sub_cluster, "voters": g.voters});
+                    if view == View::Operator {
+                        v["leaderId"] = json!(g.leader);
+                    }
+                    v
+                })
+                .collect();
+            o.insert("subClusters".into(), Value::Array(subs));
         }
         o.extend(extra);
     }
@@ -1473,6 +1685,7 @@ mod tests {
             dedup_cap_bytes: None,
             dedup_fallback: None,
             has_health: true,
+            sub_cluster: None,
         }
     }
 
@@ -1484,6 +1697,7 @@ mod tests {
             queues: vec![],
             window_s: 900.0,
             queues_exact: true,
+            groups: Vec::new(),
         }
     }
 
@@ -1908,5 +2122,220 @@ mod tests {
         // One sample is no window.
         let one: VecDeque<Sample> = ring.iter().take(1).copied().collect();
         assert!(cpu_10m_of(&one).is_none());
+    }
+
+    /// Six nodes in two sub-clusters of three: node ids repeat (each
+    /// sub-cluster numbers its nodes from 1).
+    fn two_sub_clusters() -> Inputs {
+        let of = |sc: usize, id: u64| NodeFacts {
+            sub_cluster: Some(sc),
+            hostname: Some(format!("sc{sc}-node-{id}")),
+            ..node(id)
+        };
+        Inputs {
+            nodes: (1..=3)
+                .map(|id| of(0, id))
+                .chain((1..=3).map(|id| of(1, id)))
+                .collect(),
+            voters: 6,
+            leader: None,
+            groups: vec![
+                GroupFacts {
+                    sub_cluster: 0,
+                    voters: 3,
+                    leader: Some(1),
+                },
+                GroupFacts {
+                    sub_cluster: 1,
+                    voters: 3,
+                    leader: Some(1),
+                },
+            ],
+            ..healthy()
+        }
+    }
+
+    /// Each sub-cluster keeps its own log: two of its three voters gone
+    /// stop its writes, whatever the other sub-cluster's voters do. Judged
+    /// as one group of six, four answering would read "2 more can fail".
+    #[test]
+    fn each_sub_cluster_is_judged_on_its_own_leader_and_majority() {
+        let mut i = two_sub_clusters();
+        assert_eq!(score(&i), 100.0, "{:?}", checks(&i).0);
+        let (all, _) = checks(&i);
+        let leaders: Vec<&Check> = all.iter().filter(|c| c.check == "leader").collect();
+        assert_eq!(leaders.len(), 2, "one leader per sub-cluster");
+        assert_eq!(leaders[1].subject, json!({"subCluster": 1}));
+        assert_eq!(leaders[1].text, "sub-cluster 1: node 1 leads");
+        // Sub-cluster 1 loses nodes 2 and 3, and with them its leader.
+        for n in i
+            .nodes
+            .iter_mut()
+            .filter(|n| n.sub_cluster == Some(1) && n.node_id > 1)
+        {
+            n.reachable = false;
+            n.state = "unreachable".into();
+        }
+        i.groups[1].leader = None;
+        for n in i.nodes.iter_mut().filter(|n| n.sub_cluster == Some(1)) {
+            n.leader_id = None;
+        }
+        let (all, _) = checks(&i);
+        let voters1 = all
+            .iter()
+            .find(|c| c.check == "voters" && c.subject == json!({"subCluster": 1}))
+            .expect("sub-cluster 1's voters");
+        assert_eq!(voters1.score, 0.0, "{}", voters1.text);
+        assert_eq!(
+            voters1.text,
+            "sub-cluster 1: 1 of 3 voters answer, a majority is 2: nothing new commits"
+        );
+        let voters0 = all
+            .iter()
+            .find(|c| c.check == "voters" && c.subject == json!({"subCluster": 0}))
+            .expect("sub-cluster 0's voters");
+        assert_eq!(voters0.score, 100.0);
+        assert_eq!(worst(&i, "leader"), 0.0, "sub-cluster 1 has no leader");
+        assert_eq!(score(&i), 0.0);
+    }
+
+    /// A check about one node names its sub-cluster: node 1 of sub-cluster
+    /// 1 is not node 1 of sub-cluster 0.
+    #[test]
+    fn a_node_check_names_the_nodes_sub_cluster() {
+        let mut i = two_sub_clusters();
+        i.nodes[4].disk_used_pct = Some(97.8);
+        let (all, _) = checks(&i);
+        let disk = all
+            .iter()
+            .filter(|c| c.check == "disk")
+            .min_by(|a, b| a.score.total_cmp(&b.score))
+            .unwrap();
+        assert_eq!(
+            disk.subject,
+            json!({"nodeId": 2, "hostname": "sc1-node-2", "subCluster": 1})
+        );
+        assert!(
+            disk.text.starts_with("node 2 (sc1-node-2) disk at 97.8%"),
+            "{}",
+            disk.text
+        );
+    }
+
+    /// The report lists each sub-cluster's voters, and its leader for the
+    /// operator only; a tenant reads which sub-cluster has a leader.
+    #[test]
+    fn the_report_lists_each_sub_cluster() {
+        let i = two_sub_clusters();
+        let op = report(&i, View::Operator, Map::new());
+        assert_eq!(
+            op["subClusters"],
+            json!([{"subCluster": 0, "voters": 3, "leaderId": 1},
+                   {"subCluster": 1, "voters": 3, "leaderId": 1}])
+        );
+        assert_eq!(op["nodes"][3]["subCluster"], 1);
+        assert_eq!(op["voters"], 6);
+        let t = report(&i, View::Tenant, Map::new());
+        assert_eq!(
+            t["subClusters"],
+            json!([{"subCluster": 0, "voters": 3}, {"subCluster": 1, "voters": 3}])
+        );
+        let texts: Vec<&str> = t["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["check"] == "leader")
+            .map(|c| c["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            texts,
+            ["sub-cluster 0 has a leader", "sub-cluster 1 has a leader"]
+        );
+    }
+
+    /// The parts of two sub-clusters: every node of each, with its
+    /// sub-cluster; a queue once, in the sub-cluster that owns it (the old
+    /// copy of a moved namespace stays a while where it was), with the acks
+    /// of every node; the shortest window.
+    #[test]
+    fn the_parts_of_two_sub_clusters_score_as_one() {
+        let members = |leader: u64, uptime: u64| {
+            json!({"voters": 3, "leaderId": leader, "members": (1..=3).map(|id| json!({
+                "nodeId": id, "hostname": format!("n{id}"), "role": "voter",
+                "state": if id == leader { "leader" } else { "follower" },
+                "reachable": true, "local": id == 1, "uptimeSeconds": uptime,
+            })).collect::<Vec<_>>()})
+        };
+        let stat = |pending: f64| QueueStat {
+            name: "channel.rates".into(),
+            pending,
+            ..QueueStat::default()
+        };
+        let sum = |ack_ok: i64| QueueSum {
+            queue: "channel.rates".into(),
+            ack_ok,
+            pushed: ack_ok,
+            ..QueueSum::default()
+        };
+        let parts = vec![
+            (
+                Some(0),
+                GroupPart {
+                    members: members(1, 86_400),
+                    // The copy channel left behind when it moved.
+                    queues: vec![stat(999.0)],
+                    sums: vec![sum(10)],
+                    queues_exact: true,
+                    uptime_s: Some(86_400.0),
+                    ..GroupPart::default()
+                },
+            ),
+            (
+                Some(1),
+                GroupPart {
+                    members: members(2, 120),
+                    queues: vec![stat(4.0)],
+                    sums: vec![sum(5)],
+                    ack_rows_missing: vec![3],
+                    queues_exact: true,
+                    uptime_s: Some(120.0),
+                },
+            ),
+        ];
+        let owns =
+            |sc: Option<usize>, q: &str| sc == Some(if q.starts_with("channel.") { 1 } else { 0 });
+        let (inp, missing) = inputs_of(&parts, &owns);
+        assert_eq!(inp.nodes.len(), 6);
+        assert_eq!(inp.nodes[3].sub_cluster, Some(1));
+        assert_eq!(inp.voters, 6);
+        assert_eq!(
+            inp.groups,
+            vec![
+                GroupFacts {
+                    sub_cluster: 0,
+                    voters: 3,
+                    leader: Some(1)
+                },
+                GroupFacts {
+                    sub_cluster: 1,
+                    voters: 3,
+                    leader: Some(2)
+                },
+            ]
+        );
+        assert_eq!(inp.queues.len(), 1, "a queue counts once");
+        assert_eq!(inp.queues[0].pending, 4.0, "as its owner says");
+        assert_eq!(inp.queues[0].ack_ok, 15.0, "with every node's acks");
+        assert_eq!(inp.window_s, 120.0, "the shortest window");
+        assert_eq!(missing, vec![(Some(1), 3)]);
+        // A cluster of one group scores as it always did: its voters and
+        // leader, no groups, every queue it holds.
+        let single = vec![(None, parts[0].1.clone())];
+        let (one, _) = inputs_of(&single, &|_, _| true);
+        assert_eq!((one.voters, one.leader), (3, Some(1)));
+        assert!(one.groups.is_empty());
+        assert_eq!(one.nodes[0].sub_cluster, None);
+        assert_eq!(one.queues[0].pending, 999.0);
+        assert_eq!(one.window_s, WINDOW.as_secs_f64());
     }
 }

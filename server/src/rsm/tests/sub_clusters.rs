@@ -1098,6 +1098,56 @@ async fn a_namespace_placed_away_from_home_takes_pushes_after_its_move() {
 /// Every sub-cluster numbers its nodes from 1 (the operator's pods): node 1 of
 /// sub-cluster 1 must not take itself for the catalog's node 1, or it opens a
 /// catalog group of its own and the real catalog never hears of it.
+/// What a person reads of every node is every sub-cluster's: the
+/// overview's node rows carry each node's log, store, traffic and work, and
+/// the health score names both sub-clusters' nodes and judges each one's
+/// group apart, asked of a node of either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn the_overview_and_the_health_score_cover_every_sub_cluster() {
+    let root = scratch("whole");
+    let ports = free_ports(6);
+    let sub0 = open_nodes(&root, &ports, SUB0, 0, SUB0).await;
+    ready(&sub0.iter().collect::<Vec<_>>()).await;
+    let sub1 = open_nodes(&root, &ports, SUB1, 1, SUB1).await;
+    let all: Vec<&Node> = sub0.iter().chain(sub1.iter()).collect();
+    ready(&all).await;
+    report_all(&all).await;
+    let (s, o) = api(&*sub0[0].router, "GET", "/api/v1/cluster", Value::Null).await;
+    assert_eq!(s, 200, "{o}");
+    let nodes = o["nodes"].as_array().expect("nodes");
+    assert_eq!(nodes.len(), 6, "{o}");
+    for n in nodes {
+        assert!(n["log"]["bytes"].is_u64(), "every node says its log: {n}");
+        assert!(n["log"]["files"].is_u64(), "{n}");
+        assert!(n["store"]["mapBytes"].is_u64(), "and its store: {n}");
+        assert!(n["store"]["usedBytes"].is_u64(), "{n}");
+        assert!(n["applied"].as_u64().unwrap_or(0) > 0, "{n}");
+    }
+    for r in [&sub0[0].router, &sub1[0].router] {
+        let (s, h) = api(&**r, "GET", "/api/v1/status/health", Value::Null).await;
+        assert_eq!(s, 200, "{h}");
+        let of = |sc: u64| {
+            h["nodes"]
+                .as_array()
+                .map_or(0, |a| a.iter().filter(|n| n["subCluster"] == sc).count())
+        };
+        assert_eq!((of(0), of(1)), (3, 3), "both sub-clusters' nodes: {h}");
+        let subs = h["subClusters"].as_array().expect("subClusters");
+        assert_eq!(subs.len(), 2, "{h}");
+        assert!(
+            subs.iter()
+                .all(|s| s["voters"] == 3 && s["leaderId"].is_u64()),
+            "each with its voters and leader: {h}"
+        );
+        let leader_checks = h["checks"]
+            .as_array()
+            .map_or(0, |a| a.iter().filter(|c| c["check"] == "leader").count());
+        assert_eq!(leader_checks, 2, "one leader per sub-cluster: {h}");
+    }
+    close(sub0.into_iter().chain(sub1).collect()).await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn only_the_catalogs_own_nodes_take_themselves_for_its_members() {
     use crate::rsm::facade::real::{catalog_entry_is_me, default_node_name};

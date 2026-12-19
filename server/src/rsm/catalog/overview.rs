@@ -95,6 +95,65 @@ pub fn move_json(m: &MoveRow, now_us: i64) -> Value {
     })
 }
 
+/// What a node's row says of its log, store, Raft traffic, work and disk
+/// gate, from its last report's [`NodeLive`](super::NodeLive), and when the
+/// leader last heard it (`heard`, ms; null on the leader's own row). Every
+/// value is null when the node did not say it: a node of an older release,
+/// or one that is not reporting.
+fn node_live(row: &mut Value, r: Option<&NodeReport>, heard: Option<u64>) {
+    let l = r.and_then(|r| r.live.as_ref());
+    let leads = r.is_some_and(|r| r.role == "leader");
+    let Some(o) = row.as_object_mut() else { return };
+    o.insert("applied".into(), json!(r.map(|r| r.applied)));
+    o.insert(
+        "heartbeatAgeMs".into(),
+        json!(if leads || r.is_none() { None } else { heard }),
+    );
+    o.insert(
+        "log".into(),
+        json!({"bytes": l.and_then(|l| l.log_bytes), "files": l.and_then(|l| l.log_files)}),
+    );
+    o.insert(
+        "store".into(),
+        json!({
+            "mapBytes": l.and_then(|l| l.map_bytes),
+            "usedBytes": l.and_then(|l| l.map_used_bytes),
+            "mapUsedPct": l.and_then(|l| l.map_used_pct),
+            "readers": l.and_then(|l| l.readers),
+            "maxReaders": l.and_then(|l| l.max_readers),
+        }),
+    );
+    o.insert(
+        "raft".into(),
+        json!({
+            "sentBytesPerSecond": l.and_then(|l| l.raft_sent_per_s),
+            "receivedBytesPerSecond": l.and_then(|l| l.raft_received_per_s),
+            "snapshotSentBytesPerSecond": l.and_then(|l| l.snapshot_sent_per_s),
+            "snapshotReceivedBytesPerSecond": l.and_then(|l| l.snapshot_received_per_s),
+            "windowSeconds": l.and_then(|l| l.traffic_window_s),
+        }),
+    );
+    o.insert(
+        "work".into(),
+        json!({
+            "commitsPerSecond": l.and_then(|l| l.commits_per_s),
+            "commandsPerSecond": l.and_then(|l| l.commands_per_s),
+            "transactionsPerSecond": l.and_then(|l| l.transactions_per_s),
+            "connections": l.and_then(|l| l.connections),
+            "windowSeconds": l.and_then(|l| l.work_window_s),
+        }),
+    );
+    if let Some(d) = o.get_mut("disk").and_then(Value::as_object_mut) {
+        d.insert("gate".into(), json!(l.and_then(|l| l.disk_gate)));
+        d.insert("lowPct".into(), json!(l.and_then(|l| l.disk_low_pct)));
+        d.insert("highPct".into(), json!(l.and_then(|l| l.disk_high_pct)));
+        d.insert(
+            "writesRefused".into(),
+            json!(l.and_then(|l| l.writes_refused)),
+        );
+    }
+}
+
 /// The whole overview.
 pub fn overview(i: &OverviewIn<'_>) -> Value {
     let copy = i.copy;
@@ -107,10 +166,37 @@ pub fn overview(i: &OverviewIn<'_>) -> Value {
         .filter(|r| r.role == "leader" && fresh(r))
         .map(|r| (r.sub_cluster, r.applied))
         .collect();
+    // Each follower as its sub-cluster's leader sees it, as
+    // `GET /api/v1/raft/members` says it: how long ago it last answered,
+    // and how many of the leader's log entries it lacks (the leader's last
+    // entry less the follower's match).
+    let seen: HashMap<(usize, u64), (Option<u64>, Option<u64>)> = i
+        .reports
+        .iter()
+        .filter(|r| r.role == "leader" && fresh(r))
+        .flat_map(|r| {
+            r.live.iter().flat_map(move |l| {
+                l.followers.iter().map(move |f| {
+                    let behind = l
+                        .last_log_index
+                        .zip(f.match_index)
+                        .map(|(last, m)| last.saturating_sub(m));
+                    ((r.sub_cluster, f.node), (f.heartbeat_age_ms, behind))
+                })
+            })
+        })
+        .collect();
+    // Lag in entries: the leader's view when it says it; else the leader's
+    // applied index less the node's, from reports up to an interval apart.
     let lag_of = |r: &NodeReport| {
-        lead_applied
-            .get(&r.sub_cluster)
-            .map(|l| l.saturating_sub(r.applied))
+        let by_leader = (r.role != "leader")
+            .then(|| seen.get(&(r.sub_cluster, r.node)).and_then(|s| s.1))
+            .flatten();
+        by_leader.or_else(|| {
+            lead_applied
+                .get(&r.sub_cluster)
+                .map(|l| l.saturating_sub(r.applied))
+        })
     };
     let mut nodes = Vec::new();
     let mut up = 0;
@@ -124,7 +210,7 @@ pub fn overview(i: &OverviewIn<'_>) -> Value {
         if state == "up" {
             up += 1;
         }
-        nodes.push(json!({
+        let mut row = json!({
             "name": n.name,
             "subCluster": n.sub_cluster,
             "id": n.id,
@@ -148,7 +234,13 @@ pub fn overview(i: &OverviewIn<'_>) -> Value {
                      "readBytesPerSecond": Value::Null, "writeBytesPerSecond": Value::Null},
             "network": {"receivedBytesPerSecond": r.and_then(|r| r.net_in_per_s),
                         "sentBytesPerSecond": r.and_then(|r| r.net_out_per_s)},
-        }));
+        });
+        node_live(
+            &mut row,
+            r,
+            seen.get(&(n.sub_cluster, n.id)).and_then(|s| s.0),
+        );
+        nodes.push(row);
     }
     // Moves, running first.
     let mut moves: Vec<&MoveRow> = copy
@@ -542,6 +634,116 @@ mod tests {
             "a silent node has no lag"
         );
         assert_eq!(s1["lagEntriesMax"], 20);
+    }
+
+    /// Every node's row says its log, store, Raft traffic, work and disk
+    /// gate, and how long ago its own sub-cluster's leader heard it: node
+    /// ids repeat across sub-clusters (each numbers its nodes from 1).
+    #[test]
+    fn every_nodes_row_says_its_log_store_traffic_and_when_its_leader_heard_it() {
+        use crate::rsm::catalog::{FollowerSeen, NodeLive};
+        let mut copy = CatalogCopy::default();
+        for (id, sub) in [(1, 0), (2, 0), (1, 1), (2, 1)] {
+            copy.nodes
+                .insert(crate::rsm::catalog::gid(sub, id), node(id, sub));
+        }
+        let now = 1_000_000_000_000;
+        let rep = |id: u64, sub: usize, role: &str, live: Option<NodeLive>| NodeReport {
+            node: id,
+            sub_cluster: sub,
+            at_us: now - 1_000_000,
+            role: role.into(),
+            applied: 85_428,
+            live,
+            ..NodeReport::default()
+        };
+        let lead = |hb: u64| NodeLive {
+            log_bytes: Some(25_165_824),
+            log_files: Some(8),
+            map_bytes: Some(2 << 30),
+            map_used_bytes: Some(6_710_886),
+            map_used_pct: Some(0.3),
+            readers: Some(1),
+            max_readers: Some(126),
+            raft_sent_per_s: Some(270_000.0),
+            raft_received_per_s: Some(1_200.0),
+            snapshot_sent_per_s: Some(0.0),
+            snapshot_received_per_s: Some(0.0),
+            traffic_window_s: Some(5),
+            commits_per_s: Some(79.0),
+            commands_per_s: Some(126.0),
+            transactions_per_s: Some(0.0),
+            work_window_s: Some(5),
+            connections: Some(31),
+            disk_gate: Some(true),
+            disk_low_pct: Some(98.5),
+            disk_high_pct: Some(99.0),
+            writes_refused: Some(false),
+            last_log_index: Some(85_431),
+            followers: vec![FollowerSeen {
+                node: 2,
+                heartbeat_age_ms: Some(hb),
+                match_index: Some(85_400),
+            }],
+        };
+        let o = overview(&OverviewIn {
+            copy: &copy,
+            reports: vec![
+                rep(1, 0, "leader", Some(lead(41))),
+                rep(2, 0, "follower", Some(NodeLive::default())),
+                rep(1, 1, "leader", Some(lead(900))),
+                // A node of an older release says none of it.
+                rep(2, 1, "follower", None),
+            ],
+            now_us: now,
+            catalog_leader: Some(1),
+            has_majority: true,
+            advice: Vec::new(),
+            single_node_cross_steps: false,
+        });
+        let node = |sub: usize, id: u64| {
+            o["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|n| n["subCluster"] == sub && n["id"] == id)
+                .unwrap()
+                .clone()
+        };
+        let l0 = node(0, 1);
+        assert_eq!(l0["applied"], 85_428);
+        assert_eq!(l0["log"]["bytes"], 25_165_824);
+        assert_eq!(l0["log"]["files"], 8);
+        assert_eq!(l0["store"]["mapBytes"], 2u64 << 30);
+        assert_eq!(l0["store"]["usedBytes"], 6_710_886);
+        assert_eq!(l0["store"]["readers"], 1);
+        assert_eq!(l0["store"]["maxReaders"], 126);
+        assert_eq!(l0["raft"]["sentBytesPerSecond"], 270_000.0);
+        assert_eq!(l0["work"]["commitsPerSecond"], 79.0);
+        assert_eq!(l0["work"]["connections"], 31);
+        assert_eq!(l0["disk"]["gate"], true);
+        assert_eq!(l0["disk"]["highPct"], 99.0);
+        assert_eq!(l0["disk"]["lowPct"], 98.5);
+        assert_eq!(
+            l0["heartbeatAgeMs"],
+            Value::Null,
+            "a leader is not heard by a leader"
+        );
+        assert_eq!(node(0, 2)["heartbeatAgeMs"], 41);
+        assert_eq!(
+            node(1, 2)["heartbeatAgeMs"],
+            900,
+            "node 2 of sub-cluster 1 is heard by its own leader"
+        );
+        // Behind, as the leader sees it: its last entry less the follower's
+        // match (the applied indexes, read at different instants, say 0).
+        assert_eq!(node(0, 2)["lagEntries"], 31);
+        assert_eq!(node(0, 1)["lagEntries"], 0);
+        let old = node(1, 2);
+        assert_eq!(old["lagEntries"], 31, "its leader says it");
+        assert_eq!(old["log"]["bytes"], Value::Null);
+        assert_eq!(old["work"]["commitsPerSecond"], Value::Null);
+        assert_eq!(old["disk"]["highPct"], Value::Null);
     }
 
     #[test]

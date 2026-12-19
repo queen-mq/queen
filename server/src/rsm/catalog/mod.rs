@@ -399,6 +399,144 @@ pub struct NodeReport {
     /// Pairs past the cap.
     #[serde(default)]
     pub pairs_rest: u64,
+    /// Its log, store, Raft traffic, work and disk gate ([`NodeLive`]); `None`
+    /// from a node of an older release. Kept in the last report only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live: Option<NodeLive>,
+}
+
+/// What a node says of itself beyond its machine, for the views of every
+/// node in `GET /api/v1/cluster` (the console's Nodes and Log and store
+/// tabs, its top bar): its data group's log and store, the Raft port's
+/// traffic, its work, its disk gate's lines and, on a leader, how it hears
+/// each follower. Each is read from the node's own block of
+/// `GET /api/v1/raft/status` (`phase2/admin.rs` `local_node_json`), the
+/// block `GET /api/v1/raft/members` lists, so the two never disagree.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeLive {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_files: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub map_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub map_used_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub map_used_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readers: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_readers: Option<u64>,
+    /// Bytes a second on the Raft port over the metrics collector's last
+    /// interval, and the part of them that is a snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raft_sent_per_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raft_received_per_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_sent_per_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_received_per_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traffic_window_s: Option<u64>,
+    /// Entries its log committed, commands it planned and transactions it
+    /// answered, a second over the same interval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commits_per_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commands_per_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transactions_per_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_window_s: Option<u64>,
+    /// Connections open now, every listener of the node together.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connections: Option<u64>,
+    /// The disk gate: whether it is on, its two lines, whether it refuses
+    /// writes now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_gate: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_low_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_high_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writes_refused: Option<bool>,
+    /// On a leader: its log's last entry, and when each follower last
+    /// answered it and which entry it holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_log_index: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub followers: Vec<FollowerSeen>,
+}
+
+/// A follower as its leader hears it.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FollowerSeen {
+    pub node: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heartbeat_age_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_index: Option<u64>,
+}
+
+impl NodeLive {
+    /// From a node's block of `GET /api/v1/raft/status`. What the block does
+    /// not say stays `None`.
+    pub fn from_block(b: &Value) -> NodeLive {
+        let u = |p: &str| b.pointer(p).and_then(Value::as_u64);
+        let f = |p: &str| b.pointer(p).and_then(Value::as_f64);
+        let connections = b
+            .pointer("/work/connections")
+            .and_then(Value::as_object)
+            .filter(|m| !m.is_empty())
+            .map(|m| m.values().filter_map(Value::as_u64).sum());
+        let followers = b
+            .get("replication")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| {
+                        Some(FollowerSeen {
+                            node: x.get("nodeId")?.as_u64()?,
+                            heartbeat_age_ms: x.get("heartbeatAgeMs").and_then(Value::as_u64),
+                            match_index: x.get("matchIndex").and_then(Value::as_u64),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        NodeLive {
+            log_bytes: u("/log/bytes"),
+            log_files: u("/log/files"),
+            map_bytes: u("/store/mapBytes"),
+            map_used_bytes: u("/store/usedBytes"),
+            map_used_pct: f("/store/mapUsedPct"),
+            readers: u("/store/readersInUse"),
+            max_readers: u("/store/maxReaders"),
+            raft_sent_per_s: f("/traffic/raft/sentBytesPerSec"),
+            raft_received_per_s: f("/traffic/raft/receivedBytesPerSec"),
+            snapshot_sent_per_s: f("/traffic/raft/snapshot/sentBytesPerSec"),
+            snapshot_received_per_s: f("/traffic/raft/snapshot/receivedBytesPerSec"),
+            traffic_window_s: u("/traffic/windowSeconds"),
+            commits_per_s: f("/work/commitsPerSec"),
+            commands_per_s: f("/work/commandsPerSec"),
+            transactions_per_s: f("/work/transactionsPerSec"),
+            work_window_s: u("/work/windowSeconds"),
+            connections,
+            disk_gate: b.pointer("/host/disk/gate").and_then(Value::as_bool),
+            disk_low_pct: f("/host/disk/lowPct"),
+            disk_high_pct: f("/host/disk/highPct"),
+            writes_refused: b
+                .pointer("/host/disk/writesRefused")
+                .and_then(Value::as_bool),
+            last_log_index: u("/lastLogIndex"),
+            followers,
+        }
+    }
 }
 
 impl NodeReport {
@@ -536,15 +674,21 @@ impl Reports {
 
     pub fn put(&self, r: NodeReport) {
         let minute = r.at_us.div_euclid(60_000_000);
+        // The history keeps what it draws; a node's log, store and traffic
+        // are for its last report only (a day of minutes per node).
+        let kept = NodeReport {
+            live: None,
+            ..r.clone()
+        };
         let mut all = self.lock();
         let e = all.entry(r.gid()).or_insert_with(|| NodeReports {
             last: r.clone(),
             minutes: VecDeque::new(),
         });
         match e.minutes.back_mut() {
-            Some((m, last)) if *m == minute => *last = r.clone(),
+            Some((m, last)) if *m == minute => *last = kept,
             _ => {
-                e.minutes.push_back((minute, r.clone()));
+                e.minutes.push_back((minute, kept));
                 while e.minutes.len() > HISTORY_MINUTES {
                     e.minutes.pop_front();
                 }
@@ -752,5 +896,89 @@ mod tests {
         let h = reports.history(gid(0, 7), 0);
         assert_eq!(h.len(), 3, "three minutes");
         assert_eq!(h[0].applied, 59, "the last of each minute");
+    }
+
+    /// A node's log, store, traffic, work and gate are read from its block
+    /// of `GET /api/v1/raft/status` as `local_node_json` writes it.
+    #[test]
+    fn a_report_takes_its_log_store_traffic_and_work_from_the_nodes_block() {
+        let block = serde_json::json!({
+            "nodeId": 1, "state": "leader", "appliedIndex": 85428, "lastLogIndex": 85431,
+            "log": {"files": 8, "bytes": 25165824},
+            "store": {"mapBytes": 2147483648u64, "usedBytes": 6710886, "mapUsedPct": 0.31,
+                      "readersInUse": 1, "maxReaders": 126},
+            "host": {"cpuPct": 6.0, "disk": {"totalBytes": 100, "usedBytes": 91, "usedPct": 91.0,
+                     "gate": true, "highPct": 99.0, "lowPct": 98.5, "writesRefused": false}},
+            "traffic": {"windowSeconds": 5, "raft": {
+                "sentBytesPerSec": 270000.0, "receivedBytesPerSec": 1200.0,
+                "snapshot": {"sentBytesPerSec": 0.0, "receivedBytesPerSec": 512.0}}},
+            "work": {"windowSeconds": 5, "commitsPerSec": 79.0, "commandsPerSec": 126.0,
+                     "transactionsPerSec": 0.0, "connections": {"broker": 30, "proxy": 1}},
+            "replication": [{"nodeId": 2, "matchIndex": 85420, "heartbeatAgeMs": 41},
+                            {"nodeId": 3, "matchIndex": null, "heartbeatAgeMs": null}],
+        });
+        let l = NodeLive::from_block(&block);
+        assert_eq!(l.log_bytes, Some(25_165_824));
+        assert_eq!(l.log_files, Some(8));
+        assert_eq!(l.map_bytes, Some(2_147_483_648));
+        assert_eq!(l.map_used_bytes, Some(6_710_886));
+        assert_eq!(l.map_used_pct, Some(0.31));
+        assert_eq!(l.readers, Some(1));
+        assert_eq!(l.max_readers, Some(126));
+        assert_eq!(l.raft_sent_per_s, Some(270_000.0));
+        assert_eq!(l.raft_received_per_s, Some(1_200.0));
+        assert_eq!(l.snapshot_received_per_s, Some(512.0));
+        assert_eq!(l.traffic_window_s, Some(5));
+        assert_eq!(l.commits_per_s, Some(79.0));
+        assert_eq!(l.commands_per_s, Some(126.0));
+        assert_eq!(l.connections, Some(31), "every listener's together");
+        assert_eq!(l.disk_gate, Some(true));
+        assert_eq!(l.disk_high_pct, Some(99.0));
+        assert_eq!(l.disk_low_pct, Some(98.5));
+        assert_eq!(l.writes_refused, Some(false));
+        assert_eq!(l.last_log_index, Some(85_431));
+        assert_eq!(
+            l.followers,
+            vec![
+                FollowerSeen {
+                    node: 2,
+                    heartbeat_age_ms: Some(41),
+                    match_index: Some(85_420),
+                },
+                FollowerSeen {
+                    node: 3,
+                    heartbeat_age_ms: None,
+                    match_index: None,
+                },
+            ]
+        );
+        // A block that says nothing (a follower before its first interval).
+        assert_eq!(
+            NodeLive::from_block(&serde_json::json!({"nodeId": 2})),
+            NodeLive::default()
+        );
+    }
+
+    /// The last report keeps a node's log, store and traffic; the minutes
+    /// of the history do not.
+    #[test]
+    fn the_history_keeps_no_nodes_live_numbers() {
+        let reports = Reports::default();
+        reports.put(NodeReport {
+            node: 7,
+            at_us: 1_000_000,
+            live: Some(NodeLive {
+                log_bytes: Some(1),
+                ..NodeLive::default()
+            }),
+            ..NodeReport::default()
+        });
+        assert_eq!(
+            reports.last()[0].live.as_ref().and_then(|l| l.log_bytes),
+            Some(1)
+        );
+        let h = reports.history(gid(0, 7), 0);
+        assert_eq!(h.len(), 1);
+        assert_eq!(h[0].live, None);
     }
 }

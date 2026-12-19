@@ -755,6 +755,22 @@ impl Rsm for GroupRouter {
         if let Some(out) = self.cluster_api(&ctx, &req).await {
             return out;
         }
+        // Its health score is every sub-cluster's (`cluster_health`); a
+        // group's own part of it (`inputs=1`) goes on as any call.
+        if self.cluster.is_some()
+            && req.method == "GET"
+            && req.path == "/api/v1/status/health"
+            && !crate::health_score::asks_part(req.query.as_deref())
+        {
+            return self.cluster_health(ctx, req.query.as_deref()).await;
+        }
+        // So are its nodes' samples (the Cluster page's charts).
+        if self.cluster.is_some()
+            && req.method == "GET"
+            && req.path == "/api/v1/analytics/system-metrics"
+        {
+            return self.cluster_system_metrics(ctx, req).await;
+        }
         // The routing call (`GET /api/v1/namespaces`) is the router's own,
         // with or without namespace groups: a client learns from it where a
         // tenant's groups and their leaders are.
