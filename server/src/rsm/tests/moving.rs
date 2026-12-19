@@ -740,6 +740,268 @@ async fn a_seek_below_a_skipping_copy_calls_the_move_off() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A part of step `step` sent straight to group `g`, as its router sends it:
+/// its vote, or the call's error.
+async fn prepare_part(
+    g: &dyn Rsm,
+    cx: ReqCtx,
+    step: &str,
+    body: &Value,
+) -> Result<Value, RsmError> {
+    let deadline_us = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_micros() as i64
+        + 20_000_000;
+    let out = g
+        .transaction(
+            ReqCtx {
+                cross: Some(crate::rsm::facade::CrossRole::Prepare {
+                    step: step.into(),
+                    deadline_us,
+                    groups: vec![0],
+                }),
+                ..cx
+            },
+            crate::rsm::facade::TxnReq {
+                raw: body.to_string().into_bytes(),
+            },
+        )
+        .await?;
+    Ok(parse(&out.body))
+}
+
+/// The finish of step `step` in group `g`, as decided.
+async fn finish_part(g: &dyn Rsm, step: &str, commit: bool, body: &Value) {
+    g.transaction(
+        ReqCtx {
+            cross: Some(crate::rsm::facade::CrossRole::Finish {
+                step: step.into(),
+                commit,
+            }),
+            ..ctx()
+        },
+        crate::rsm::facade::TxnReq {
+            raw: body.to_string().into_bytes(),
+        },
+    )
+    .await
+    .expect("finish");
+}
+
+fn short_ctx(ms: u64) -> ReqCtx {
+    ReqCtx::new(TENANT, Deadline::after(Duration::from_millis(ms)))
+}
+
+/// A step's part that writes KV key `key` of namespace `billing`.
+fn billing_part(key: &str) -> Value {
+    json!({"kv": [{"op": "put", "ns": "billing", "key": key, "value": 1, "forever": true}]})
+}
+
+fn not_a_yes(vote: &Result<Value, RsmError>) -> bool {
+    vote.as_ref().map_or(true, |v| v["vote"] != "yes")
+}
+
+/// Jepsen W32 of 12-19, the prepare's half: a part of a step across
+/// namespaces is judged by the namespace guard at its prepare. Frozen, it is
+/// not prepared: it waits until the move is done or called off. Before, it
+/// was, and its finish wrote into the frozen namespace: apply's backstop
+/// stopped every member of the sub-cluster on that entry, at every restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_step_is_not_prepared_into_a_frozen_namespace() {
+    let dir = scratch("step-frozen");
+    let gs = open_groups(&dir, 50).await;
+    let g0: &dyn Rsm = &*gs[0];
+    billing_workload(g0).await;
+    let s = MoveSpec {
+        version: 2,
+        ..spec("m-sf", "billing", 0, 1)
+    };
+    write(
+        g0,
+        MoveOp::Freeze {
+            spec: s,
+            max_ms: 60_000,
+        },
+    )
+    .await
+    .expect("freeze");
+    let vote = prepare_part(
+        g0,
+        short_ctx(600),
+        "0193b1c2-0000-7000-8000-00000000f001",
+        &billing_part("step-a"),
+    )
+    .await;
+    assert!(
+        not_a_yes(&vote),
+        "a frozen namespace prepares no part: {vote:?}"
+    );
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// After the move, a part sent to the group its namespace left is a NO
+/// naming the group it went to: the router makes the step again there. The
+/// prepare's dry run refused it before the guard did too; this keeps the NO
+/// naming the group.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_step_sent_where_its_namespace_was_is_told_where_it_went() {
+    let dir = scratch("step-moved");
+    let gs = open_groups(&dir, 50).await;
+    let g0: &dyn Rsm = &*gs[0];
+    billing_workload(g0).await;
+    mover::run(
+        &groups_of(&gs, 0, 1),
+        spec("m-sm", "billing", 0, 1),
+        MoveOptions::default(),
+        &|_p| {},
+    )
+    .await
+    .expect("move");
+    let vote = prepare_part(
+        g0,
+        ctx(),
+        "0193b1c2-0000-7000-8000-00000000f002",
+        &billing_part("step-a"),
+    )
+    .await
+    .expect("an answer");
+    assert_eq!(vote["vote"], "no", "{vote}");
+    let w = WrongGroup::parse(vote["error"].as_str().unwrap_or("")).expect("a wrong-group NO");
+    assert_eq!(w.group, 1, "{vote}");
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Jepsen W32 of 12-19, the freeze's half: a part prepared before the freeze
+/// finishes into the namespace, so the freeze waits for the parts open on
+/// it, and holds new ones back meanwhile. The part's write then moves with
+/// the namespace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_freeze_waits_for_the_steps_open_on_its_namespace() {
+    let dir = scratch("step-open");
+    let gs = open_groups(&dir, 50).await;
+    let g0: &dyn Rsm = &*gs[0];
+    billing_workload(g0).await;
+    let step = "0193b1c2-0000-7000-8000-00000000f003";
+    let body = billing_part("step-a");
+    let vote = prepare_part(g0, ctx(), step, &body).await.expect("prepare");
+    assert_eq!(vote["vote"], "yes", "{vote}");
+    let hook = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+    let opts = MoveOptions {
+        before_freeze: Some(hook.clone()),
+        ..MoveOptions::default()
+    };
+    let groups = groups_of(&gs, 0, 1);
+    let mv = tokio::spawn(async move {
+        mover::run(&groups, spec("m-so", "billing", 0, 1), opts, &|_p| {}).await
+    });
+    hook.0.notified().await;
+    hook.1.notify_one();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let ok = push(g0, json!([item("billing.orders", "p0", 900)]))
+        .await
+        .expect("push");
+    assert_eq!(
+        ok[0]["status"], "queued",
+        "not frozen while a step is open on it: {ok:?}"
+    );
+    let late = prepare_part(
+        g0,
+        short_ctx(500),
+        "0193b1c2-0000-7000-8000-00000000f004",
+        &billing_part("step-b"),
+    )
+    .await;
+    assert!(
+        not_a_yes(&late),
+        "no new part while the freeze waits: {late:?}"
+    );
+    finish_part(g0, step, true, &body).await;
+    let done = mv.await.expect("join");
+    assert!(
+        done.is_ok(),
+        "the move goes on once the step finished: {:?}",
+        done.err().map(|e| e.message)
+    );
+    let got = kv(
+        &*gs[1],
+        json!([{"op": "get", "ns": "billing", "key": "step-a"}]),
+    )
+    .await
+    .expect("get");
+    assert_eq!(got[0]["value"], json!(1), "the step's write moved: {got:?}");
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A step that does not finish does not hold the move for ever: past its
+/// wait the move is called off with nothing frozen, the step finishes where
+/// it was prepared, and once the move stops asking the namespace takes new
+/// steps again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_freeze_that_waits_too_long_for_steps_calls_the_move_off() {
+    let dir = scratch("step-wait");
+    let gs = open_groups(&dir, 50).await;
+    let g0: &dyn Rsm = &*gs[0];
+    billing_workload(g0).await;
+    let step = "0193b1c2-0000-7000-8000-00000000f005";
+    let body = billing_part("step-a");
+    let vote = prepare_part(g0, ctx(), step, &body).await.expect("prepare");
+    assert_eq!(vote["vote"], "yes", "{vote}");
+    let opts = MoveOptions {
+        steps_wait_ms: 300,
+        ..MoveOptions::default()
+    };
+    let groups = groups_of(&gs, 0, 1);
+    let run = mover::run(&groups, spec("m-sw", "billing", 0, 1), opts, &|_p| {});
+    let e = tokio::time::timeout(Duration::from_secs(20), run)
+        .await
+        .expect("the move stops waiting")
+        .expect_err("the move is called off");
+    drop(groups);
+    assert_eq!(
+        e.code,
+        crate::rsm::planner::moving::STEPS_OPEN,
+        "{}",
+        e.message
+    );
+    let ok = push(g0, json!([item("billing.orders", "p0", 901)]))
+        .await
+        .expect("push");
+    assert_eq!(ok[0]["status"], "queued", "never frozen: {ok:?}");
+    finish_part(g0, step, true, &body).await;
+    let got = kv(g0, json!([{"op": "get", "ns": "billing", "key": "step-a"}]))
+        .await
+        .expect("get");
+    assert_eq!(got[0]["value"], json!(1), "the step finished here: {got:?}");
+    tokio::time::sleep(Duration::from_micros(
+        crate::rsm::planner::moving::SEAL_US as u64 + 200_000,
+    ))
+    .await;
+    let again = prepare_part(
+        g0,
+        short_ctx(2_000),
+        "0193b1c2-0000-7000-8000-00000000f006",
+        &billing_part("step-c"),
+    )
+    .await;
+    assert!(
+        again.as_ref().is_ok_and(|v| v["vote"] == "yes"),
+        "new steps again once the move stopped asking: {again:?}"
+    );
+    finish_part(
+        g0,
+        "0193b1c2-0000-7000-8000-00000000f006",
+        false,
+        &billing_part("step-c"),
+    )
+    .await;
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Guard 5: the cut never passes a dead letter, which the target's
 /// retention would take with its message.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

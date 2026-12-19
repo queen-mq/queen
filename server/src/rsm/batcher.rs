@@ -955,8 +955,10 @@ impl Command {
     }
 
     /// The guard of [`Command::plan`]: every namespace the command writes is
-    /// active here. A move's own commands, and the steps across namespaces
-    /// (judged by their parts' guard when they finish), pass.
+    /// active here. A move's own commands pass, and so do the steps across
+    /// namespaces: a part is judged by this guard at its prepare, and a freeze
+    /// waits for the parts open on its namespace, so a finish only writes
+    /// into a namespace active here (`planner/cross.rs`).
     pub(crate) fn guard<R: Reads + ?Sized>(
         &self,
         p: &Planner<'_, R>,
@@ -970,24 +972,7 @@ impl Command {
                 }
                 Ok(())
             }
-            Command::Transaction(t) => {
-                for c in &t.pushes {
-                    p.guard_queue(ov, &c.tenant, &c.queue, Some(&c.create_cfg))?;
-                }
-                for a in &t.acks {
-                    p.guard_queue(ov, &a.tenant, &a.queue, None)?;
-                }
-                for a in &t.positional_acks {
-                    p.guard_queue(ov, &a.tenant, &a.queue, None)?;
-                }
-                for op in &t.kv {
-                    p.guard_kv(ov, &t.tenant, op.ns(), op.first_key())?;
-                }
-                for op in &t.timers {
-                    p.guard_queue(ov, &t.tenant, op.queue(), None)?;
-                }
-                p.guard_effects(ov, &t.extra_effects)
-            }
+            Command::Transaction(t) => p.guard_txn(ov, t),
             Command::Kv(c) => {
                 for op in &c.ops {
                     p.guard_kv(ov, &c.tenant, op.ns(), op.first_key())?;

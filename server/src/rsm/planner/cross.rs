@@ -48,9 +48,12 @@
 
 use base64::Engine as _;
 
-use crate::namespaces::{self, CROSS_INDEX_TENANT, CROSS_KV_NS};
+use std::collections::BTreeSet;
+
+use crate::namespaces::{self, CATALOG_KV_NS, CROSS_INDEX_TENANT, CROSS_KV_NS};
 use crate::rsm::effect::Effect;
 use crate::rsm::entry::{AckOutcome, Outcome};
+use crate::rsm::owner::{self, NsKey};
 use crate::rsm::store::{Reads, TypedReads};
 
 use super::kv::{KvExpiry, KvOp};
@@ -319,6 +322,18 @@ pub(crate) fn holds_under<R: Reads + ?Sized>(
     Ok(out)
 }
 
+/// The namespaces a prepared part is open on ([`Planner::part_namespaces`]).
+fn part_spaces(part: &serde_json::Value) -> Vec<String> {
+    part.get("namespaces")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|n| n.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn json_value(v: serde_json::Value) -> Vec<u8> {
     serde_json::to_vec(&v).unwrap_or_else(|_| b"null".to_vec())
 }
@@ -440,6 +455,47 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         Ok(plan.effects)
     }
 
+    /// The namespaces of its tenant a part writes (`""`: the default), the
+    /// guard's way: what its finish writes into. A part carries no acks of
+    /// its own nor positions ([`unsupported`]); its consumption rows ride in
+    /// its `extra_effects`.
+    fn part_namespaces(&self, ov: &Overlay, cmd: &TxnCommand) -> Result<BTreeSet<String>, Refusal> {
+        let mut out = BTreeSet::new();
+        for c in &cmd.pushes {
+            out.insert(self.queue_namespace(ov, &c.tenant, &c.queue, Some(&c.create_cfg))?);
+        }
+        for op in &cmd.kv {
+            if op.ns() != CATALOG_KV_NS && op.ns() != CROSS_KV_NS {
+                out.insert(self.kv_namespace_pub(ov, &cmd.tenant, op.ns(), op.first_key())?);
+            }
+        }
+        for op in &cmd.timers {
+            out.insert(self.queue_namespace(ov, &cmd.tenant, op.queue(), None)?);
+        }
+        let reads = owner::StoreOwner(self.reads());
+        let mut owners = Vec::new();
+        for e in &cmd.extra_effects {
+            owners.clear();
+            owner::effect_owners(e, &reads, &mut owners);
+            for o in &owners {
+                match o {
+                    owner::Owner::Namespace(k) if k.tenant == cmd.tenant => {
+                        out.insert(k.namespace.clone());
+                    }
+                    owner::Owner::Tenant(_) => {
+                        return Err(Refusal::client(
+                            UNSUPPORTED,
+                            "a step across raft groups cannot carry a write to every namespace \
+                             of its tenant yet",
+                        ))
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(out)
+    }
+
     fn cross_row(
         &self,
         ov: &Overlay,
@@ -499,6 +555,33 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                 UNSUPPORTED,
                 format!("a step across raft groups cannot carry {what} yet"),
             ));
+        }
+        // The guard, as a plain transaction's: every namespace the part
+        // writes is active here. Frozen, the prepare waits (`unavailable`,
+        // sent again until the move is done or called off); moved or
+        // arriving, the vote is NO with the group it lives in, and the
+        // router makes the step again there.
+        if let Err(r) = self.guard_txn(ov, &cmd) {
+            return Err(if r.retryable {
+                r
+            } else {
+                Refusal::client(VOTE_NO, format!("{}: {}", r.code, r.message))
+            });
+        }
+        // Open on its namespaces from its prepare to its finish: a freeze of
+        // one waits for it, and holds new parts back meanwhile
+        // (`planner/moving.rs`).
+        let spaces = self.part_namespaces(ov, &cmd)?;
+        for ns in &spaces {
+            if self.cfg.owners.sealed(&NsKey::new(tenant, ns), self.now_us) {
+                return Err(Refusal::retry(
+                    "unavailable",
+                    format!(
+                        "namespace {ns:?} is about to pause while it moves to another \
+                         sub-cluster: this step runs once the move is done or called off"
+                    ),
+                ));
+            }
         }
         let consumption = Consumption::of(&cmd);
         let rows = if consumption.is_empty() {
@@ -583,12 +666,22 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         if let Some(rows) = rows {
             part["consumption"] = serde_json::Value::String(rows);
         }
+        part["namespaces"] = serde_json::json!(spaces);
         let mut ops = vec![put(
             CROSS_KV_NS,
             namespaces::cross_prep_key(step),
             part,
             KvExpiry::Forever,
         )];
+        for ns in &spaces {
+            let open = self.open_parts(ov, tenant, ns)?;
+            ops.push(put(
+                CROSS_KV_NS,
+                namespaces::cross_open_key(ns),
+                serde_json::json!(open + 1),
+                KvExpiry::Forever,
+            ));
+        }
         for (ns, key) in &keys {
             ops.push(put(
                 CROSS_KV_NS,
@@ -780,6 +873,19 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                 KvExpiry::TtlSeconds(self.cfg.step_done_keep_s.max(1) as i64),
             ),
         ];
+        // No longer open on its namespaces.
+        for ns in part_spaces(&prep) {
+            let key = namespaces::cross_open_key(&ns);
+            match self.open_parts(ov, tenant, &ns)? {
+                0 | 1 => ops.push(delete(CROSS_KV_NS, key)),
+                n => ops.push(put(
+                    CROSS_KV_NS,
+                    key,
+                    serde_json::json!(n - 1),
+                    KvExpiry::Forever,
+                )),
+            }
+        }
         for (ns, key) in &held {
             let k = namespaces::cross_hold_key(ns, key);
             // Only its own: a hold row of another step is left alone.

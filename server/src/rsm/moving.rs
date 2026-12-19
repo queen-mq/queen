@@ -163,6 +163,18 @@ pub fn freeze_max_ms() -> u64 {
         .unwrap_or(10_000)
 }
 
+/// How long a move waits to freeze while steps across namespaces are open
+/// on its namespace (`QUEEN_MOVE_STEPS_WAIT_MS`, default 30 s): each part
+/// finishes in milliseconds unless its router died, when the resolver
+/// finishes it after its deadline. Past it the move is called off, nothing
+/// frozen.
+pub fn steps_wait_ms() -> u64 {
+    std::env::var("QUEEN_MOVE_STEPS_WAIT_MS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(30_000)
+}
+
 /// The most bytes of rows or records one copy page carries
 /// (`QUEEN_MOVE_PAGE_BYTES`, default 2 MiB): one import command each.
 pub fn page_bytes() -> usize {
@@ -305,6 +317,9 @@ struct Sets {
     planned: HashSet<NsKey>,
     /// What this node's consumption engine stopped serving ahead of a freeze.
     quiesced: HashSet<NsKey>,
+    /// The freezes this node's planner holds back for the steps across
+    /// namespaces still open on them: until when each refuses new parts.
+    sealed: HashMap<NsKey, i64>,
 }
 
 /// One group's namespaces that are not plainly active: the guard's list.
@@ -478,7 +493,25 @@ impl OwnerStates {
         let mut s = self.sets.write_unpoisoned();
         s.planned.clear();
         s.quiesced.clear();
+        s.sealed.clear();
         self.refresh_any(&s);
+    }
+
+    /// A freeze of `k` that waits for the steps across namespaces open on it
+    /// (`crate::rsm::planner::moving`): new parts of `k` are refused until
+    /// `until_us`, so the wait ends. Leader-only, like the planned list: a
+    /// new leader's first refused freeze seals again.
+    pub fn seal(&self, k: NsKey, until_us: i64) {
+        self.sets.write_unpoisoned().sealed.insert(k, until_us);
+    }
+
+    /// Whether a freeze of `k` waits at `now_us` ([`OwnerStates::seal`]).
+    pub fn sealed(&self, k: &NsKey, now_us: i64) -> bool {
+        self.sets
+            .read_unpoisoned()
+            .sealed
+            .get(k)
+            .is_some_and(|until| *until > now_us)
     }
 
     pub fn quiesce(&self, k: NsKey) {

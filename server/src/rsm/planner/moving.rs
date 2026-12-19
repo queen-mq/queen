@@ -44,6 +44,16 @@ fn refuse(code: &str, msg: impl Into<String>) -> Refusal {
 /// A cleanup that waits for the delete in chunks of its partitions.
 pub const CLEANUP_WAITS: &str = "move_cleanup_waits";
 
+/// A freeze refused while parts of steps across namespaces are open on the
+/// namespace: each finishes into it. The driver asks again; meanwhile the
+/// source refuses new parts of it ([`SEAL_US`]).
+pub const STEPS_OPEN: &str = "move_steps_open";
+
+/// How long a refused freeze holds new parts back: the driver asks again
+/// well within it, and once it stops asking (the move called off) the
+/// namespace takes steps again.
+pub const SEAL_US: i64 = 2_000_000;
+
 /// Not retryable on purpose: "retry" says nothing ran and sends a call to
 /// another member; this one ran, and its caller asks again later.
 fn cleanup_waits() -> Refusal {
@@ -524,6 +534,22 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
                 format!("a move takes the namespace at a version above {version}"),
             ));
         }
+        // A part of a step across namespaces finishes into its namespaces:
+        // frozen with one open, its finish would write into a namespace that
+        // no longer takes writes (apply's backstop stops every member on it).
+        // So the freeze waits for none, and new parts wait for the freeze.
+        let open = self.open_parts(ov, &spec.tenant, &spec.namespace)?;
+        if open > 0 {
+            self.cfg.owners.seal(k.clone(), self.now_us + SEAL_US);
+            return Err(refuse(
+                STEPS_OPEN,
+                format!(
+                    "{open} steps across namespaces are open on namespace {:?}: the freeze waits \
+                     for them to finish, and new ones wait for the freeze",
+                    spec.namespace
+                ),
+            ));
+        }
         let row = OwnerRow {
             state: Some(OwnerState::Frozen),
             move_id: Some(spec.id.clone()),
@@ -809,13 +835,68 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
         if !self.cfg.owners.might_tenant(tenant) {
             return Ok(());
         }
-        let ns = match self.queue_cfg(ov, tenant, queue)? {
+        let ns = self.queue_namespace(ov, tenant, queue, create)?;
+        self.guard_owner_of(ov, tenant, &ns, Some(queue))
+    }
+
+    /// The namespace a write to queue `queue` lands in (`""`: the tenant's
+    /// default); `create` is the configuration a first contact would make it
+    /// with.
+    pub(crate) fn queue_namespace(
+        &self,
+        ov: &Overlay,
+        tenant: &str,
+        queue: &str,
+        create: Option<&crate::rsm::effect::QueueConfig>,
+    ) -> Result<String, Refusal> {
+        Ok(match self.queue_cfg(ov, tenant, queue)? {
             Some(cfg) => owner::namespace_of_config(&cfg).to_string(),
             None => self
                 .first_contact_label(ov, tenant, create.and_then(|c| c.namespace.as_deref()))?
                 .unwrap_or_default(),
-        };
-        self.guard_owner_of(ov, tenant, &ns, Some(queue))
+        })
+    }
+
+    /// The guard of a transaction: every namespace it writes is active here.
+    /// A plain one's ([`crate::rsm::batcher::Command::guard`]) and a step's
+    /// part at its prepare (`planner/cross.rs`).
+    pub(crate) fn guard_txn(
+        &self,
+        ov: &Overlay,
+        t: &super::txn::TxnCommand,
+    ) -> Result<(), Refusal> {
+        for c in &t.pushes {
+            self.guard_queue(ov, &c.tenant, &c.queue, Some(&c.create_cfg))?;
+        }
+        for a in &t.acks {
+            self.guard_queue(ov, &a.tenant, &a.queue, None)?;
+        }
+        for a in &t.positional_acks {
+            self.guard_queue(ov, &a.tenant, &a.queue, None)?;
+        }
+        for op in &t.kv {
+            self.guard_kv(ov, &t.tenant, op.ns(), op.first_key())?;
+        }
+        for op in &t.timers {
+            self.guard_queue(ov, &t.tenant, op.queue(), None)?;
+        }
+        self.guard_effects(ov, &t.extra_effects)
+    }
+
+    /// The parts of steps across namespaces open on namespace `ns` of
+    /// `tenant` in this group ([`namespaces::cross_open_key`]).
+    pub(crate) fn open_parts(&self, ov: &Overlay, tenant: &str, ns: &str) -> Result<u64, Refusal> {
+        Ok(self
+            .kv_row(
+                ov,
+                tenant,
+                namespaces::CROSS_KV_NS,
+                &namespaces::cross_open_key(ns),
+            )?
+            .filter(|r| r.live(self.now_us))
+            .and_then(|r| serde_json::from_slice::<serde_json::Value>(&r.value).ok())
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0))
     }
 
     /// The guard for a KV op of KV namespace `kv_ns`.

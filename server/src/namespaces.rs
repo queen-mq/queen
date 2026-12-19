@@ -119,6 +119,14 @@ pub fn cross_pin_key(pid: u64, group: &str) -> String {
     format!("a/{pid}/{group}")
 }
 
+/// How many parts of steps across namespaces are open (prepared, not yet
+/// finished) on namespace `namespace` of the tenant, in this group: a part
+/// finishes into its namespaces, so a move's freeze waits for none
+/// (`crate::rsm::planner::cross`).
+pub fn cross_open_key(namespace: &str) -> String {
+    format!("o/{namespace}")
+}
+
 /// The pins' prefix ([`cross_pin_key`]).
 pub const CROSS_PIN_PREFIX: &str = "a/";
 

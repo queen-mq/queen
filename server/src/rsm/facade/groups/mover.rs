@@ -121,6 +121,9 @@ fn waits(e: &MoveFailed) -> bool {
 pub struct MoveOptions {
     pub page_bytes: usize,
     pub freeze_max_ms: u64,
+    /// How long the freeze waits for the steps across namespaces open on the
+    /// namespace (`mv::steps_wait_ms`).
+    pub steps_wait_ms: u64,
     /// Rows a drop deletes in one command.
     pub drop_limit: u32,
     /// The most two leaders' clocks may differ by
@@ -158,6 +161,7 @@ impl Default for MoveOptions {
         MoveOptions {
             page_bytes: mv::page_bytes(),
             freeze_max_ms: mv::freeze_max_ms(),
+            steps_wait_ms: mv::steps_wait_ms(),
             drop_limit: 2_000,
             max_skew_ms: std::env::var("QUEEN_RAFT_MAX_CLOCK_SKEW_MS")
                 .ok()
@@ -1275,15 +1279,36 @@ async fn run_copy(run: &mut Run<'_>, s: &Survey) -> Result<Moved, MoveFailed> {
         h.0.notify_one();
         h.1.notified().await;
     }
-    write(
-        &*run.g.source,
-        &spec.tenant,
-        MoveOp::Freeze {
-            spec: spec.clone(),
-            max_ms: run.opts.freeze_max_ms,
-        },
-    )
-    .await?;
+    // Once no step across namespaces is open on it: the source refuses the
+    // freeze until then, and new steps of it meanwhile.
+    let steps_end = Instant::now() + Duration::from_millis(run.opts.steps_wait_ms);
+    loop {
+        let frozen = write(
+            &*run.g.source,
+            &spec.tenant,
+            MoveOp::Freeze {
+                spec: spec.clone(),
+                max_ms: run.opts.freeze_max_ms,
+            },
+        )
+        .await;
+        match frozen {
+            Ok(_) => break,
+            Err(e) if e.code == crate::rsm::planner::moving::STEPS_OPEN => {
+                if Instant::now() >= steps_end {
+                    return Err(MoveFailed::of(
+                        &e.code,
+                        format!(
+                            "{} (still after {} ms, QUEEN_MOVE_STEPS_WAIT_MS)",
+                            e.message, run.opts.steps_wait_ms
+                        ),
+                    ));
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
     let frozen_at = Instant::now();
     run.step("frozen");
     run.dies("frozen")?;
