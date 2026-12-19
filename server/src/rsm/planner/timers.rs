@@ -917,7 +917,8 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         let mut cands: BTreeMap<(i64, String, String, String), TimerRow> = BTreeMap::new();
         let mut seen: HashSet<TimerKey> = HashSet::with_capacity(due_keys.len());
         // A timer of a namespace that is not active here does not fire: its
-        // queue moves (PLAN_GROUPS_AND_MOVES.md, the guard).
+        // queue moves (PLAN_GROUPS_AND_MOVES.md, the guard). The committed
+        // ones are judged here, the overlay's below.
         let movable = self.owners().any();
         due_keys.retain(|tk| !movable || self.guard_queue(ov, &tk.0, &tk.1, None).is_ok());
         for tk in due_keys {
@@ -944,7 +945,12 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
             };
             if let Some(row) = row {
                 let due = timer_due_us(&row);
-                if due <= now {
+                // The guard, as for the committed ones: a timer scheduled
+                // earlier in this cycle or in an entry still in flight, of a
+                // namespace a command froze or gave away since, fires where
+                // its namespace went (its row moves with it), never into
+                // this group's copy: apply's backstop would stop the group.
+                if due <= now && (!movable || self.guard_queue(ov, &tk.0, &tk.1, None).is_ok()) {
                     cands.insert((due, tk.0.clone(), tk.1.clone(), tk.2.clone()), row);
                 }
             }

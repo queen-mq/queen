@@ -2145,3 +2145,94 @@ async fn the_kept_copy_past_its_retention_takes_no_watermark_from_the_scan() {
 async fn the_kept_copy_past_its_retention_takes_no_watermark_from_the_walk() {
     kept_copy_past_its_retention("kept-walk", false).await;
 }
+
+/// The fire step takes its due timers from the store, where the guard judges
+/// each one, and from the cycle's overlay: a timer scheduled earlier in the
+/// same cycle, or in an entry still in flight. Those were not judged: a timer
+/// due at once (`delayMs: 0`), scheduled in the cycle that froze its
+/// namespace or just before it, fired into the frozen namespace, and apply's
+/// backstop would stop the whole group on that entry. Planned as the batcher
+/// plans a cycle (`plan_cycle_blocking`): its commands, then the fire step,
+/// over one overlay; a timer of another namespace fires as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_timer_due_in_the_cycle_that_freezes_its_namespace_does_not_fire() {
+    use crate::rsm::effect::Effect;
+    use crate::rsm::moving::OwnerStates;
+    use crate::rsm::planner::timers::{parse_timer_ops, TimerFireConfig, TimersCommand};
+    use crate::rsm::planner::{Overlay, PlanConfig, Planner};
+    use crate::rsm::state::Committed;
+    use crate::rsm::store::TypedReads;
+    let dir = scratch("fire-frozen");
+    let gs = open_groups(&dir, 50).await;
+    let g0: &dyn Rsm = &*gs[0];
+    configure_q(g0, "billing.orders", json!({})).await;
+    let (s, b) = api(g0, "POST", "/api/v1/configure", json!({"queue": "other.q"})).await;
+    assert!(s < 300, "configure other.q: {s} {b}");
+    let front = gs[0].dedup_front_for_test();
+    let pins = Arc::new(HashMap::new());
+    let fired = gs[0].with_store_for_test(|r| {
+        let cfg = PlanConfig {
+            place: group_place(0, TENANT_GROUPS, &pins),
+            owners: Arc::new(OwnerStates::new()),
+            ..PlanConfig::default()
+        };
+        let now = r.last_now_us()? + 1_000_000;
+        let planner = Planner::new(Committed::new(r), now, cfg, &front, None);
+        let mut ov = Overlay::new(r.next_pid()?, r.kv_version_next()?);
+        let ops = parse_timer_ops(
+            &[
+                json!({"op": "schedule", "queue": "billing.orders", "timerKey": "now",
+                       "delayMs": 0, "txn": "tm-billing", "payload": "aGk="}),
+                json!({"op": "schedule", "queue": "other.q", "timerKey": "now",
+                       "delayMs": 0, "txn": "tm-other", "payload": "aGk="}),
+            ],
+            None,
+        )
+        .expect("timer ops");
+        planner
+            .plan_timers(
+                &mut ov,
+                &TimersCommand {
+                    request_id: [7; 16],
+                    tenant: TENANT.into(),
+                    ops,
+                },
+            )
+            .expect("schedule");
+        let freeze = MoveOp::Freeze {
+            spec: MoveSpec {
+                version: 2,
+                ..spec("m-fire", "billing", 0, 1)
+            },
+            max_ms: 60_000,
+        };
+        planner
+            .plan_move(&mut ov, TENANT, &freeze)
+            .expect("the freeze");
+        let (effects, _) = planner
+            .plan_timer_fire(&mut ov, &TimerFireConfig::default())
+            .expect("the fire step");
+        Ok(effects)
+    });
+    let deleted: Vec<&str> = fired
+        .iter()
+        .filter_map(|e| match e {
+            Effect::TimerDelete { queue, .. } => Some(queue.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        deleted,
+        vec!["other.q"],
+        "only the active namespace's timer fires: {fired:?}"
+    );
+    assert!(
+        !fired.iter().any(
+            |e| matches!(e, Effect::PartitionCreate { queue, .. } if queue == "billing.orders")
+        ),
+        "nothing is pushed into the frozen namespace: {fired:?}"
+    );
+    drop(front);
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
