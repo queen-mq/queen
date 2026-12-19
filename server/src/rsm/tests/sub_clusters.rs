@@ -546,6 +546,15 @@ async fn a_sub_cluster_joins_by_reporting_and_every_router_reaches_it() {
         "rates lives with billing, in sub-cluster 1"
     );
     assert!(!kv_held(&n1.data, "rates", "eur"), "not at home");
+    // One namespace a move: a list of two is refused, not cut to its first.
+    let (s, b) = api(
+        &*n5.router,
+        "POST",
+        "/api/v1/cluster/moves",
+        json!({"tenant": TENANT, "namespaces": ["billing", "other"], "to": 0}),
+    )
+    .await;
+    assert!(s == 400 && b["code"] == "one_namespace_per_move", "{s} {b}");
     // A move through the API, from a node of the sub-cluster it leaves: the
     // driver's calls to the other sub-cluster go over the network.
     let (s, b) = api(

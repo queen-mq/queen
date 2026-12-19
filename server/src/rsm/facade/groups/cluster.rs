@@ -580,6 +580,23 @@ impl GroupRouter {
             ("POST", ["moves"]) => {
                 let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
                 let tenant = body["tenant"].as_str().unwrap_or(&ctx.tenant).to_string();
+                // One namespace a move: a set (both ends of a route together)
+                // is not built, and taking the first would move part of it.
+                if let Some(n) = body["namespaces"]
+                    .as_array()
+                    .map(Vec::len)
+                    .filter(|n| *n != 1)
+                {
+                    return Ok(refusal(
+                        400,
+                        "one_namespace_per_move",
+                        format!(
+                            "a move takes one namespace (moves of several at once are not \
+                             built yet): this call named {n}"
+                        ),
+                        Value::Null,
+                    ));
+                }
                 let ns = body["namespaces"]
                     .as_array()
                     .and_then(|a| a.first())
