@@ -484,6 +484,21 @@ pub const TENANT_VIEW_HEADER: &str = "x-queen-tenant-view";
 /// before relaying it, to the HTTP upstream and to the in-process router alike.
 pub const BROKER_INTERNAL_HEADERS: &[&str] =
     &[EPH_FWD_HEADER, RAFT_TOKEN_HEADER, RAFT_FORWARDED_HEADER];
+/// Broker response headers that describe the cell's internal sub-cluster
+/// layout (`rsm/facade/groups/served.rs`, PLAN_GROUPS_AND_MOVES_API.md):
+/// which sub-cluster served the call, which node leads it, the catalog
+/// version and the placement version. Meaningful only to an operator or a
+/// direct client that can reach broker pods; `gateway::finalize` strips them
+/// from every response to a non-operator principal so tenants on a shared
+/// cell never see internal sub-cluster numbers or node ids.
+pub const BROKER_TOPOLOGY_HEADERS: &[&str] = &[
+    "x-queen-group",
+    "x-queen-group-leader",
+    "x-queen-sub-cluster",
+    "x-queen-sub-cluster-leader",
+    "x-queen-catalog-version",
+    "x-queen-placement",
+];
 /// Fixed default tenant UUID — must match the broker's Track B constant.
 pub const DEFAULT_TENANT_UUID: &str = "00000000-0000-0000-0000-000000000001";
 

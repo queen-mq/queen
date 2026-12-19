@@ -369,11 +369,28 @@ pub async fn handle(State(st): State<St>, req: Request) -> Response {
         }
         return resp;
     }
+    let is_operator = matches!(
+        principal,
+        crate::state::Principal::User { operator: true, .. }
+    );
     if class == RouteClass::Operator {
         if let crate::state::Principal::User { user_id, .. } = &principal {
-            // Sampled: a dashboard polls these every few seconds, so one line
-            // per minute carrying the suppressed count, not one per request.
-            crate::acting::note_operator_access(*user_id, &ctx.slug, req.uri().path());
+            if matches!(*req.method(), Method::GET | Method::HEAD) {
+                // Sampled: a dashboard polls these every few seconds, so one line
+                // per minute carrying the suppressed count, not one per request.
+                crate::acting::note_operator_access(*user_id, &ctx.slug, req.uri().path());
+            } else {
+                // Operator writes (moves, retires, placements, aliases) change
+                // cell topology and are rare: log every one unsampled.
+                tracing::info!(
+                    target: "auth",
+                    user = %user_id,
+                    cluster = %ctx.slug,
+                    method = %req.method(),
+                    path = req.uri().path(),
+                    "operator called a cell-wide write route"
+                );
+            }
         }
     }
     // A scoped client (clients.rs): the exact routes that check names, past the
@@ -877,7 +894,7 @@ pub async fn handle(State(st): State<St>, req: Request) -> Response {
             op = op.as_str(), rid, "upstream 5xx (not billed)"
         );
         let (rparts, rbody) = resp.into_parts();
-        return finalize(rparts, Body::new(rbody), &rid);
+        return finalize(rparts, Body::new(rbody), &rid, is_operator);
     }
 
     let is_pop = is_pop_path(&path_only);
@@ -912,7 +929,7 @@ pub async fn handle(State(st): State<St>, req: Request) -> Response {
             bytes_in,
             bytes_out: buffered.len() as u64,
         });
-        return finalize(rparts, Body::from(buffered), &rid);
+        return finalize(rparts, Body::from(buffered), &rid, is_operator);
     }
 
     // Transaction: charge the ingress-counted push ops, but only for a
@@ -933,7 +950,7 @@ pub async fn handle(State(st): State<St>, req: Request) -> Response {
                 bytes_out: resp_cl,
             });
             let (rparts, rbody) = resp.into_parts();
-            return finalize(rparts, Body::new(rbody), &rid);
+            return finalize(rparts, Body::new(rbody), &rid, is_operator);
         }
         let (rparts, rbody) = resp.into_parts();
         let buffered = match axum::body::to_bytes(Body::new(rbody), RESP_BUFFER_CAP).await {
@@ -965,7 +982,7 @@ pub async fn handle(State(st): State<St>, req: Request) -> Response {
             bytes_in,
             bytes_out: buffered.len() as u64,
         });
-        return finalize(rparts, Body::from(buffered), &rid);
+        return finalize(rparts, Body::from(buffered), &rid, is_operator);
     }
 
     // Pop: 200 with body -> count deliveries + debit; 204 -> reqs only, no buffer.
@@ -992,7 +1009,7 @@ pub async fn handle(State(st): State<St>, req: Request) -> Response {
                 bytes_in: 0,
                 bytes_out: buffered.len() as u64,
             });
-            return finalize(rparts, Body::from(buffered), &rid);
+            return finalize(rparts, Body::from(buffered), &rid, is_operator);
         }
         // 204 (empty) or any other non-200: nothing to parse.
         st.meter.record(Sample {
@@ -1004,7 +1021,7 @@ pub async fn handle(State(st): State<St>, req: Request) -> Response {
             bytes_out: resp_cl,
         });
         let (rparts, rbody) = resp.into_parts();
-        return finalize(rparts, Body::new(rbody), &rid);
+        return finalize(rparts, Body::new(rbody), &rid, is_operator);
     }
 
     // Streams cycle: the request's sink items, billed only where the response
@@ -1061,7 +1078,7 @@ pub async fn handle(State(st): State<St>, req: Request) -> Response {
                 bytes_out: 0,
             });
         }
-        return finalize(rparts, Body::from(buffered), &rid);
+        return finalize(rparts, Body::from(buffered), &rid, is_operator);
     }
 
     // DLQ replay: one message, billed only where the answer confirms it was
@@ -1105,7 +1122,7 @@ pub async fn handle(State(st): State<St>, req: Request) -> Response {
         for s in replay_samples(ctx.cluster_id, op, bytes_in, buffered.len() as u64, stored) {
             st.meter.record(s);
         }
-        return finalize(rparts, Body::from(buffered), &rid);
+        return finalize(rparts, Body::from(buffered), &rid, is_operator);
     }
 
     // Configure / queue-admin, reads, acks/leases, gated: reqs-only, bytes_out
@@ -1119,7 +1136,7 @@ pub async fn handle(State(st): State<St>, req: Request) -> Response {
         bytes_out: resp_cl,
     });
     let (rparts, rbody) = resp.into_parts();
-    finalize(rparts, Body::new(rbody), &rid)
+    finalize(rparts, Body::new(rbody), &rid, is_operator)
 }
 
 /// STEP 4 for Produce routes: weigh the body, admit the queues and partitions
@@ -2407,20 +2424,27 @@ fn op_for(path: &str, class: RouteClass) -> OpClass {
         // whose sink MESSAGES are billed by the extra `Push` sample described
         // above the function. The cycle is no longer free; its class is.
         RouteClass::Gated(_, _) => OpClass::Read,
-        // Operator surfaces are reqs-only reads like any other GET. They still
-        // meter — against the cluster the operator is acting on — because the
-        // request really did cost the cell something; the volume is a
-        // dashboard's poll rate, not a tenant's workload.
+        // Operator surfaces (dashboard polls and cluster/namespace actions)
+        // are reqs-only and never billed as messages. They still meter —
+        // against the cluster the operator is acting on — because the request
+        // really did cost the cell something; the volume is an operator's
+        // console rate, not a tenant's workload.
         RouteClass::Operator => OpClass::Read,
         RouteClass::Blocked => OpClass::Read,
     }
 }
 
-/// Rebuild a client-facing response: strip hop-by-hop headers, stamp the request
-/// id. `Content-Length` is left intact — buffered bodies are byte-identical.
-fn finalize(mut parts: Parts, body: Body, rid: &str) -> Response {
+/// Rebuild a client-facing response: strip hop-by-hop headers, strip internal
+/// broker topology headers for non-operators, and stamp the request id.
+/// `Content-Length` is left intact — buffered bodies are byte-identical.
+fn finalize(mut parts: Parts, body: Body, rid: &str, operator: bool) -> Response {
     for h in HOP_BY_HOP {
         parts.headers.remove(*h);
+    }
+    if !operator {
+        for h in crate::config::BROKER_TOPOLOGY_HEADERS {
+            parts.headers.remove(*h);
+        }
     }
     if let Ok(v) = HeaderValue::from_str(rid) {
         parts.headers.insert(crate::config::REQUEST_ID_HEADER, v);
@@ -5240,5 +5264,289 @@ mod tests {
         assert_eq!(content_length(&h), 0);
         h.insert(header::CONTENT_LENGTH, HeaderValue::from_static("1234"));
         assert_eq!(content_length(&h), 1234);
+    }
+
+    /// Build a non-dev `St` backed by an in-process broker that echoes the
+    /// method, path and body and stamps every broker topology header on its
+    /// responses, returning `(st, api_key, admin_cookie, seen_calls, spool_dir)`.
+    async fn subcluster_proxy_st(
+        operator_enabled: bool,
+        user_is_operator: bool,
+    ) -> (
+        St,
+        String,
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<(String, String, String)>>>,
+        String,
+    ) {
+        let dir = std::env::temp_dir()
+            .join(format!("queen-proxy-subcluster-{}", uuid::Uuid::new_v4()));
+        let dir = dir.to_str().expect("temp path").to_string();
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<(String, String, String)>>> =
+            Default::default();
+        let seen_c = seen.clone();
+        let broker = axum::Router::new().fallback(axum::routing::any(move |req: Request| {
+            let seen = seen_c.clone();
+            async move {
+                let method = req.method().as_str().to_string();
+                let path = req.uri().path().to_string();
+                let body_bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap_or_default();
+                let body_text = String::from_utf8_lossy(&body_bytes).to_string();
+                seen.lock()
+                    .unwrap()
+                    .push((method.clone(), path.clone(), body_text.clone()));
+                let (status, resp_body) = if path == "/api/v1/push" {
+                    (
+                        StatusCode::CREATED,
+                        r#"[{"status":"queued","partitionId":"1"}]"#.to_string(),
+                    )
+                } else {
+                    (
+                        StatusCode::OK,
+                        serde_json::json!({
+                            "method": method,
+                            "path": path,
+                            "body": body_text,
+                        })
+                        .to_string(),
+                    )
+                };
+                let mut builder = axum::http::Response::builder()
+                    .status(status)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-custom-keep", "ok");
+                for h in crate::config::BROKER_TOPOLOGY_HEADERS {
+                    builder = builder.header(*h, "42");
+                }
+                builder.body(Body::from(resp_body)).expect("response")
+            }
+        }));
+
+        let mut cfg = crate::config::test_config(&[]);
+        cfg.dev_insecure = false;
+        cfg.enforce = false;
+        cfg.operator_enabled = operator_enabled;
+        cfg.jwt_hs_secret = Some("test-secret-for-subcluster-proxy".into());
+        cfg.spool_dir = dir.clone();
+        cfg.meter_flush_ms = 600_000;
+        let (store, cluster, api_key) =
+            crate::store::data::test_world("cell", "inprocess://self", "pro").await;
+        if user_is_operator {
+            crate::store::web::set_operator(&store, "admin@cell.test", true)
+                .await
+                .expect("set operator");
+        }
+        let admin = crate::store::web::find_user_by_email(&store, "admin@cell.test")
+            .await
+            .expect("find admin")
+            .expect("admin exists");
+        let cache = crate::cache::ClusterCache::new(&cfg, store.clone());
+        let limits = crate::limits::Limits::new(&cfg);
+        let meter = std::sync::Arc::new(crate::meter::Meter::new(&cfg));
+        let registry = crate::registry::Registry::new(crate::store::Store::None);
+        let keys = crate::auth::Keys::from_config(&cfg);
+        let jwt = keys
+            .mint_user_jwt(admin.user_id, "admin", Some(cluster), 3600)
+            .expect("mint jwt");
+        let cookie = format!("{}={jwt}", cfg.cookie_name);
+        let st = std::sync::Arc::new(crate::state::AppState {
+            cfg,
+            store,
+            upstream: crate::upstream::Upstream::InProcess(broker),
+            cache,
+            limits,
+            meter,
+            registry,
+            keys,
+            clients: Default::default(),
+            s3: None,
+        });
+        (st, api_key, cookie, seen, dir)
+    }
+
+    /// `/api/v1/cluster*` and `/api/v1/namespaces*` are strictly operator-only
+    /// through the proxy: flag-off cells, API keys and non-operator tenant
+    /// admins all receive 404 `route_blocked` without touching the broker,
+    /// while a live operator reaches every read and write with its body intact.
+    #[tokio::test]
+    async fn cluster_and_namespace_routes_require_live_operator() {
+        let calls = [
+            (Method::GET, "/api/v1/cluster", ""),
+            (Method::GET, "/api/v1/cluster/history", ""),
+            (Method::GET, "/api/v1/cluster/sub-clusters", ""),
+            (Method::POST, "/api/v1/cluster/sub-clusters/1/retire", ""),
+            (Method::GET, "/api/v1/cluster/moves", ""),
+            (
+                Method::POST,
+                "/api/v1/cluster/moves",
+                r#"{"tenant":"","namespaces":["billing"],"to":1}"#,
+            ),
+            (Method::POST, "/api/v1/cluster/moves/m-1/cancel", ""),
+            (Method::POST, "/api/v1/cluster/moves/m-1/undo", ""),
+            (Method::POST, "/api/v1/cluster/moves/m-1/release", ""),
+            (Method::GET, "/api/v1/cluster/advice", ""),
+            (Method::POST, "/api/v1/cluster/advice/a-1/start", ""),
+            (Method::POST, "/api/v1/cluster/advice/a-1/dismiss", ""),
+            (Method::GET, "/api/v1/namespaces", ""),
+            (Method::GET, "/api/v1/namespaces/billing", ""),
+            (Method::PUT, "/api/v1/namespaces/billing", r#"{"subCluster":1}"#),
+            (
+                Method::PUT,
+                "/api/v1/namespaces/billing/aliases",
+                r#"{"kv":["billing-state"],"locks":[]}"#,
+            ),
+        ];
+
+        // 1. Flag off: even an operator account gets 404 pre-auth, 0 broker hits.
+        let (st, api_key, cookie, seen, dir) = subcluster_proxy_st(false, true).await;
+        for (m, p, b) in &calls {
+            let req = Request::builder()
+                .method(m.clone())
+                .uri(*p)
+                .header(header::HOST, "cell.test")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(*b))
+                .expect("req");
+            let resp = handle(State(st.clone()), req).await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "flag-off {m} {p}");
+        }
+        assert!(seen.lock().unwrap().is_empty(), "broker must not be called");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = api_key;
+
+        // 2. Flag on, non-operator tenant admin & API key: both get 404, 0 hits.
+        let (st, api_key, cookie, seen, dir) = subcluster_proxy_st(true, false).await;
+        for (m, p, b) in &calls {
+            let req_admin = Request::builder()
+                .method(m.clone())
+                .uri(*p)
+                .header(header::HOST, "cell.test")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(*b))
+                .expect("req");
+            assert_eq!(
+                handle(State(st.clone()), req_admin).await.status(),
+                StatusCode::NOT_FOUND,
+                "tenant admin {m} {p}"
+            );
+            let req_key = Request::builder()
+                .method(m.clone())
+                .uri(*p)
+                .header(header::HOST, "cell.test")
+                .header(header::AUTHORIZATION, format!("Bearer {api_key}"))
+                .body(Body::from(*b))
+                .expect("req");
+            assert_eq!(
+                handle(State(st.clone()), req_key).await.status(),
+                StatusCode::NOT_FOUND,
+                "api key {m} {p}"
+            );
+        }
+        assert!(seen.lock().unwrap().is_empty(), "broker must not be called");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 3. Flag on, live operator: every route forwards cleanly with body intact.
+        let (st, _api_key, cookie, seen, dir) = subcluster_proxy_st(true, true).await;
+        for (m, p, b) in &calls {
+            let req = Request::builder()
+                .method(m.clone())
+                .uri(*p)
+                .header(header::HOST, "cell.test")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(*b))
+                .expect("req");
+            let resp = handle(State(st.clone()), req).await;
+            assert_eq!(resp.status(), StatusCode::OK, "operator {m} {p}");
+            // Operator keeps the broker's topology headers.
+            assert_eq!(
+                resp.headers()
+                    .get("x-queen-sub-cluster")
+                    .and_then(|v| v.to_str().ok()),
+                Some("42"),
+                "operator keeps topology headers on {m} {p}"
+            );
+        }
+        let recorded = seen.lock().unwrap().clone();
+        assert_eq!(recorded.len(), calls.len());
+        assert_eq!(
+            recorded[5],
+            (
+                "POST".to_string(),
+                "/api/v1/cluster/moves".to_string(),
+                r#"{"tenant":"","namespaces":["billing"],"to":1}"#.to_string(),
+            )
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Internal broker topology response headers (`BROKER_TOPOLOGY_HEADERS`)
+    /// are stripped for non-operators (both buffered push responses and
+    /// streamed reads) and preserved for a live operator.
+    #[tokio::test]
+    async fn topology_headers_are_stripped_for_non_operators_only() {
+        let routes = [
+            (Method::GET, "/api/v1/resources/queues", ""),
+            (
+                Method::POST,
+                "/api/v1/push",
+                r#"{"items":[{"queue":"orders","payload":{"n":1}}]}"#,
+            ),
+        ];
+
+        // Non-operator tenant admin and API key: every topology header stripped.
+        let (st, api_key, cookie, _seen, dir) = subcluster_proxy_st(true, false).await;
+        for (m, p, b) in &routes {
+            for (label, hdr_name, hdr_val) in [
+                ("admin", header::COOKIE, cookie.clone()),
+                ("api_key", header::AUTHORIZATION, format!("Bearer {api_key}")),
+            ] {
+                let req = Request::builder()
+                    .method(m.clone())
+                    .uri(*p)
+                    .header(header::HOST, "cell.test")
+                    .header(hdr_name, hdr_val)
+                    .body(Body::from(*b))
+                    .expect("req");
+                let resp = handle(State(st.clone()), req).await;
+                assert!(resp.status().is_success(), "{label} {m} {p}");
+                assert_eq!(
+                    resp.headers()
+                        .get("x-custom-keep")
+                        .and_then(|v| v.to_str().ok()),
+                    Some("ok")
+                );
+                for th in crate::config::BROKER_TOPOLOGY_HEADERS {
+                    assert!(
+                        resp.headers().get(*th).is_none(),
+                        "{label} {m} {p}: leaked topology header {th}"
+                    );
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Live operator: topology headers preserved.
+        let (st, _api_key, cookie, _seen, dir) = subcluster_proxy_st(true, true).await;
+        for (m, p, b) in &routes {
+            let req = Request::builder()
+                .method(m.clone())
+                .uri(*p)
+                .header(header::HOST, "cell.test")
+                .header(header::COOKIE, &cookie)
+                .body(Body::from(*b))
+                .expect("req");
+            let resp = handle(State(st.clone()), req).await;
+            assert!(resp.status().is_success(), "operator {m} {p}");
+            for th in crate::config::BROKER_TOPOLOGY_HEADERS {
+                assert_eq!(
+                    resp.headers().get(*th).and_then(|v| v.to_str().ok()),
+                    Some("42"),
+                    "operator {m} {p}: missing topology header {th}"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

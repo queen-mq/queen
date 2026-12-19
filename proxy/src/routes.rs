@@ -108,6 +108,67 @@ fn is_operator_route(p: &str) -> bool {
     )
 }
 
+/// The exact shapes the broker serves under `/api/v1/cluster`
+/// (PLAN_GROUPS_AND_MOVES_API.md, `rsm/facade/groups/cluster.rs`): the
+/// sub-cluster overview, history, sub-clusters list & retire, moves list /
+/// detail / start / cancel / undo / restore-release, and advice list / start /
+/// dismiss. Cell-wide by nature (every node, sub-cluster, tenant namespace and
+/// live move on this cell), so every verb is `RouteClass::Operator` and every
+/// other spelling under `/api/v1/cluster` fails closed.
+fn is_cluster_route(m: &axum::http::Method, p: &str) -> bool {
+    use axum::http::Method;
+    let read = *m == Method::GET || *m == Method::HEAD;
+    if p == "/api/v1/cluster" {
+        return read;
+    }
+    let Some(rest) = p.strip_prefix("/api/v1/cluster/") else {
+        return false;
+    };
+    let mut seg = rest.split('/');
+    match (seg.next(), seg.next(), seg.next(), seg.next()) {
+        (Some("history" | "sub-clusters" | "advice"), None, None, None) => read,
+        (Some("moves"), None, None, None) => read || *m == Method::POST,
+        (Some("moves"), Some(id), None, None) if !id.is_empty() => read,
+        (Some("sub-clusters"), Some(n), Some("retire"), None) if !n.is_empty() => {
+            *m == Method::POST
+        }
+        (Some("moves"), Some(id), Some("cancel" | "undo" | "release"), None) if !id.is_empty() => {
+            *m == Method::POST
+        }
+        (Some("advice"), Some(id), Some("start" | "dismiss"), None) if !id.is_empty() => {
+            *m == Method::POST
+        }
+        _ => false,
+    }
+}
+
+/// The exact shapes the broker serves under `/api/v1/namespaces`
+/// (PLAN_GROUPS_AND_MOVES_API.md, `rsm/facade/groups/nsroute.rs`): the routing
+/// map (`GET /api/v1/namespaces`, trailing slash allowed), one namespace's
+/// placement & aliases (`GET` / `PUT /api/v1/namespaces/:ns`), and alias
+/// binding (`PUT /api/v1/namespaces/:ns/aliases`).
+///
+/// `RouteClass::Operator` on every verb: `GET /api/v1/namespaces` names every
+/// sub-cluster's private broker addresses and leaders, and the `PUT`s trigger
+/// cross-sub-cluster moves or move-scoped aliases — cell-operator topology
+/// control, never a tenant's surface on a shared cloud cell.
+fn is_namespaces_route(m: &axum::http::Method, p: &str) -> bool {
+    use axum::http::Method;
+    let read = *m == Method::GET || *m == Method::HEAD;
+    if p == "/api/v1/namespaces" || p == "/api/v1/namespaces/" {
+        return read;
+    }
+    let Some(rest) = p.strip_prefix("/api/v1/namespaces/") else {
+        return false;
+    };
+    let mut seg = rest.split('/');
+    match (seg.next(), seg.next(), seg.next()) {
+        (Some(ns), None, None) if !ns.is_empty() => read || *m == Method::PUT,
+        (Some(ns), Some("aliases"), None) if !ns.is_empty() => *m == Method::PUT,
+        _ => false,
+    }
+}
+
 /// The exact shapes the broker serves under `/api/v1/connectors`: the
 /// collection (GET), one connector (GET, PUT, DELETE) and its resync (POST).
 /// A connector name is one non-empty segment.
@@ -142,6 +203,20 @@ pub fn classify(method: &axum::http::Method, path: &str) -> RouteClass {
     //     RouteClass::Operator); classification alone opens nothing.
     if is_operator_route(p) {
         return RouteClass::Operator;
+    }
+    if p == "/api/v1/cluster" || p.starts_with("/api/v1/cluster/") {
+        return if is_cluster_route(m, p) {
+            RouteClass::Operator
+        } else {
+            RouteClass::Blocked
+        };
+    }
+    if p == "/api/v1/namespaces" || p.starts_with("/api/v1/namespaces/") {
+        return if is_namespaces_route(m, p) {
+            RouteClass::Operator
+        } else {
+            RouteClass::Blocked
+        };
     }
 
     // --- operator-only, always blocked at the proxy (all cells) ---
@@ -1382,6 +1457,68 @@ mod tests {
                 RouteClass::Blocked,
                 "{m}"
             );
+        }
+    }
+
+    #[test]
+    fn cluster_and_namespace_routes_are_operator_and_method_exact() {
+        for (m, p) in [
+            (Method::GET, "/api/v1/cluster"),
+            (Method::HEAD, "/api/v1/cluster"),
+            (Method::GET, "/api/v1/cluster/history"),
+            (Method::GET, "/api/v1/cluster/sub-clusters"),
+            (Method::POST, "/api/v1/cluster/sub-clusters/1/retire"),
+            (Method::GET, "/api/v1/cluster/moves"),
+            (Method::POST, "/api/v1/cluster/moves"),
+            (Method::GET, "/api/v1/cluster/moves/m-01JFAB3K9Q"),
+            (Method::POST, "/api/v1/cluster/moves/m-01JFAB3K9Q/cancel"),
+            (Method::POST, "/api/v1/cluster/moves/m-01JFAB3K9Q/undo"),
+            (Method::POST, "/api/v1/cluster/moves/m-01JFAB3K9Q/release"),
+            (Method::GET, "/api/v1/cluster/advice"),
+            (Method::POST, "/api/v1/cluster/advice/a-01JFAB7ZX2/start"),
+            (Method::POST, "/api/v1/cluster/advice/a-01JFAB7ZX2/dismiss"),
+            (Method::GET, "/api/v1/namespaces"),
+            (Method::HEAD, "/api/v1/namespaces"),
+            (Method::GET, "/api/v1/namespaces/"),
+            (Method::GET, "/api/v1/namespaces/billing"),
+            (Method::HEAD, "/api/v1/namespaces/billing"),
+            (Method::PUT, "/api/v1/namespaces/billing"),
+            (Method::PUT, "/api/v1/namespaces/billing/aliases"),
+        ] {
+            assert_eq!(classify(&m, p), RouteClass::Operator, "{m} {p}");
+        }
+        // Every other verb or path shape fails closed as Blocked.
+        for (m, p) in [
+            (Method::POST, "/api/v1/cluster"),
+            (Method::DELETE, "/api/v1/cluster"),
+            (Method::GET, "/api/v1/cluster/"),
+            (Method::POST, "/api/v1/cluster/history"),
+            (Method::GET, "/api/v1/cluster/sub-clusters/1"),
+            (Method::GET, "/api/v1/cluster/sub-clusters/1/retire"),
+            (Method::POST, "/api/v1/cluster/sub-clusters//retire"),
+            (Method::POST, "/api/v1/cluster/sub-clusters/1/retire/extra"),
+            (Method::DELETE, "/api/v1/cluster/moves/m-1"),
+            (Method::POST, "/api/v1/cluster/moves/m-1"),
+            (Method::GET, "/api/v1/cluster/moves/m-1/cancel"),
+            (Method::POST, "/api/v1/cluster/moves/m-1/unknown"),
+            (Method::POST, "/api/v1/cluster/moves//cancel"),
+            (Method::POST, "/api/v1/cluster/advice"),
+            (Method::GET, "/api/v1/cluster/advice/a-1/start"),
+            (Method::POST, "/api/v1/cluster/advice/a-1/other"),
+            (Method::GET, "/api/v1/cluster/unknown"),
+            (Method::POST, "/api/v1/namespaces"),
+            (Method::PUT, "/api/v1/namespaces"),
+            (Method::PUT, "/api/v1/namespaces/"),
+            (Method::DELETE, "/api/v1/namespaces/billing"),
+            (Method::POST, "/api/v1/namespaces/billing"),
+            (Method::GET, "/api/v1/namespaces/billing/aliases"),
+            (Method::POST, "/api/v1/namespaces/billing/aliases"),
+            (Method::DELETE, "/api/v1/namespaces/billing/aliases"),
+            (Method::PUT, "/api/v1/namespaces//aliases"),
+            (Method::PUT, "/api/v1/namespaces/billing/aliases/extra"),
+            (Method::GET, "/api/v1/namespaces/billing/other"),
+        ] {
+            assert_eq!(classify(&m, p), RouteClass::Blocked, "{m} {p}");
         }
     }
 

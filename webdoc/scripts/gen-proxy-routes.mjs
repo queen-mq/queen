@@ -142,7 +142,13 @@ const PROXY_ROUTES = "proxy/src/routes.rs";
 // is an open read under `/api/v1/status`, and the broker leaves the nodes out
 // for every caller the gateway marks as not a live operator
 // (`stamp_tenant_view`, `TENANT_VIEW_HEADER`). `classify` is untouched.
-const CLASSIFY_FINGERPRINT = "3c3fba1fad341b81";
+// 2026-12-19: `classify` grew TWO operator arms right after `is_operator_route`,
+// for the sub-cluster catalog (`/api/v1/cluster*`) and namespace placement
+// (`/api/v1/namespaces*`) families (PLAN_GROUPS_AND_MOVES_API.md). Method- and
+// shape-exact (`is_cluster_route` and `is_namespaces_route`): every registered
+// read and write is `RouteClass::Operator`, and every other spelling under
+// either prefix fails closed as `Blocked`. `is_operator_route` is untouched.
+const CLASSIFY_FINGERPRINT = "6fe21ab31dc0e264";
 const OPERATOR_FINGERPRINT = "0eca43d77dc8c6f2";
 
 // --- mirror of `is_operator_route` -----------------------------------------
@@ -175,6 +181,44 @@ function segmentsBetween(p, prefix, suffix) {
 }
 
 /**
+ * The shapes the broker serves under `/api/v1/cluster`, as `is_cluster_route`
+ * in the Rust (PLAN_GROUPS_AND_MOVES_API.md). Cell-wide operator surface.
+ */
+function isClusterRoute(m, p) {
+  const read = m === "GET" || m === "HEAD";
+  if (p === "/api/v1/cluster") return read;
+  if (!p.startsWith("/api/v1/cluster/")) return false;
+  const seg = p.slice("/api/v1/cluster/".length).split("/");
+  if (seg.length === 1) {
+    if (seg[0] === "history" || seg[0] === "sub-clusters" || seg[0] === "advice") return read;
+    if (seg[0] === "moves") return read || m === "POST";
+    return false;
+  }
+  if (seg.length === 2 && seg[0] === "moves" && seg[1] !== "") return read;
+  if (seg.length === 3 && seg[1] !== "") {
+    if (seg[0] === "sub-clusters" && seg[2] === "retire") return m === "POST";
+    if (seg[0] === "moves" && ["cancel", "undo", "release"].includes(seg[2])) return m === "POST";
+    if (seg[0] === "advice" && ["start", "dismiss"].includes(seg[2])) return m === "POST";
+  }
+  return false;
+}
+
+/**
+ * The shapes the broker serves under `/api/v1/namespaces`, as
+ * `is_namespaces_route` in the Rust (PLAN_GROUPS_AND_MOVES_API.md). Cell-wide
+ * operator surface.
+ */
+function isNamespacesRoute(m, p) {
+  const read = m === "GET" || m === "HEAD";
+  if (p === "/api/v1/namespaces" || p === "/api/v1/namespaces/") return read;
+  if (!p.startsWith("/api/v1/namespaces/")) return false;
+  const seg = p.slice("/api/v1/namespaces/".length).split("/");
+  if (seg.length === 1 && seg[0] !== "") return read || m === "PUT";
+  if (seg.length === 2 && seg[0] !== "" && seg[1] === "aliases") return m === "PUT";
+  return false;
+}
+
+/**
  * The shapes the broker serves under `/api/v1/connectors`, as
  * `is_connectors_route` in the Rust: the collection (GET), one connector
  * (GET, PUT, DELETE) and its resync (POST). HEAD rides with GET.
@@ -191,6 +235,12 @@ function isConnectorsRoute(m, p) {
 
 function classify(m, p) {
   if (OPERATOR_ROUTES.has(p)) return "operator";
+  if (p === "/api/v1/cluster" || p.startsWith("/api/v1/cluster/")) {
+    return isClusterRoute(m, p) ? "operator" : "blocked";
+  }
+  if (p === "/api/v1/namespaces" || p.startsWith("/api/v1/namespaces/")) {
+    return isNamespacesRoute(m, p) ? "operator" : "blocked";
+  }
 
   if (
     p.startsWith("/api/v1/migration") ||
