@@ -3273,6 +3273,15 @@ impl<'s, S: Store> Applier<'s, S> {
                             en.forget_namespace(&k);
                         }
                     }
+                    // A move's step, applied on this member (QUEEN_TEST_FAULTS).
+                    use crate::rsm::moving::OwnerState as S;
+                    crate::rsm::faults::hit(match crate::rsm::moving::moving_flag_state(value) {
+                        Some(S::Arriving) => "move.apply_arriving",
+                        Some(S::Frozen) => "move.apply_frozen",
+                        Some(S::Moved) => "move.apply_moved",
+                        Some(S::Active) => "move.apply_active",
+                        None => "move.apply_cleared",
+                    });
                 }
                 Ok(())
             }
@@ -3280,6 +3289,7 @@ impl<'s, S: Store> Applier<'s, S> {
                 for row in rows {
                     self.import_row(row)?;
                 }
+                crate::rsm::faults::hit("move.apply_import");
                 Ok(())
             }
             Effect::CountersRaise { kv_version_next } => {
@@ -3287,16 +3297,22 @@ impl<'s, S: Store> Applier<'s, S> {
                 Ok(())
             }
             Effect::MoveUnindex { tenant, namespace } => {
-                self.move_unindex(&crate::rsm::owner::NsKey::new(tenant, namespace))
+                self.move_unindex(&crate::rsm::owner::NsKey::new(tenant, namespace))?;
+                crate::rsm::faults::hit("move.apply_unindex");
+                Ok(())
             }
             Effect::MoveDrop {
                 tenant,
                 namespace,
                 limit,
-            } => self.move_drop(
-                &crate::rsm::owner::NsKey::new(tenant, namespace),
-                *limit as usize,
-            ),
+            } => {
+                self.move_drop(
+                    &crate::rsm::owner::NsKey::new(tenant, namespace),
+                    *limit as usize,
+                )?;
+                crate::rsm::faults::hit("move.apply_drop");
+                Ok(())
+            }
             Effect::QuotaSet {
                 kind,
                 tenant,

@@ -72,6 +72,23 @@
 //! | `seg.rolled` | a bucket rolled to a fresh active file | I11 |
 //! | `seg.qidx_written` | the sealed file's `.qidx` is written | I11 |
 //!
+//! The steps of a move between sub-clusters (PLAN_GROUPS_AND_MOVES.md part 4),
+//! each where a member APPLIES the step's record, after its write and before
+//! the entry's commit: every member of the group hits it, so arming a point on
+//! one node kills that node at that step of every move it takes part in (a
+//! source's leader or follower, a target's, as the Jepsen move tests choose
+//! with `--crash-points`). Like the two segment points, they are not part of
+//! the §13.5 crash matrix, so `points.py` does not list them:
+//!
+//! | `move.apply_arriving` | the target marks the namespace arriving |
+//! | `move.apply_frozen` | the source froze it (cross steps resolved, engine quiet) |
+//! | `move.apply_moved` | the source gave it away: the move's decision |
+//! | `move.apply_active` | active again: the target took it, or the source thawed |
+//! | `move.apply_cleared` | the namespace's moving flag removed |
+//! | `move.apply_import` | rows of the namespace imported into the target |
+//! | `move.apply_unindex` | the source took the given-away rows out of its indexes |
+//! | `move.apply_drop` | a chunk of a kept copy deleted (cleanup) |
+//!
 //! [`batcher`]: crate::rsm::batcher
 //! [`replicator`]: crate::rsm::replicator
 //! [`apply`]: crate::rsm::apply
@@ -109,6 +126,15 @@ pub const POINTS: &[&str] = &[
     // segment-layer roll tests (R-107; not in the §13.5 HTTP matrix)
     "seg.rolled",
     "seg.qidx_written",
+    // moves between sub-clusters: a member applying a step of a move
+    "move.apply_arriving",
+    "move.apply_frozen",
+    "move.apply_moved",
+    "move.apply_active",
+    "move.apply_cleared",
+    "move.apply_import",
+    "move.apply_unindex",
+    "move.apply_drop",
 ];
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
