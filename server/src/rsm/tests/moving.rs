@@ -690,6 +690,84 @@ async fn a_frozen_namespace_takes_no_new_partition_by_any_kind_of_push() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Gemini's review (12-18), point 1: an arrive with aliases folded its owner
+/// row into the cycle's overlay but not its alias puts, so the next command
+/// of the cycle drew the KV versions those puts hold (I18: apply stops the
+/// group on a version handed out twice). Two arrives in one cycle: every KV
+/// version once.
+#[test]
+fn an_arrive_with_aliases_leaves_the_next_command_fresh_kv_versions() {
+    use crate::namespaces::GroupPlace;
+    use crate::rsm::dedup::DedupFront;
+    use crate::rsm::effect::Effect;
+    use crate::rsm::planner::catalog::{CatalogCommand, CatalogOp};
+    use crate::rsm::planner::{Overlay, Plan, PlanConfig, Planner};
+    use crate::rsm::state::Committed;
+    use crate::rsm::store::{Store, TypedReads};
+    use crate::rsm::tests::planner_harness as h;
+
+    let cell = h::Cell::new("arrive-aliases");
+    let versions: Vec<u64> = cell
+        .node
+        .store()
+        .read(|r| {
+            let committed = Committed::new(r);
+            let now = committed.plan_now(cell.now())?;
+            let mut ov = Overlay::new(r.next_pid()?, r.kv_version_next()?);
+            ov.mark_cycle_start();
+            let front = DedupFront::disabled();
+            let cfg = PlanConfig {
+                // Group 1 of a tenant whose home is group 0: a target.
+                place: GroupPlace {
+                    group: 1,
+                    tenant_groups: 1,
+                    pins: Default::default(),
+                },
+                cycle_cluster_version: Some(u32::from(crate::rsm::effect::VERSION_10)),
+                ..PlanConfig::default()
+            };
+            let p = Planner::new(committed, now, cfg, &front, None);
+            let mut versions = Vec::new();
+            for (n, (id, ns, alias)) in [("m-a", "billing", "rates"), ("m-b", "ledger", "fx")]
+                .into_iter()
+                .enumerate()
+            {
+                let c = CatalogCommand {
+                    request_id: h::rid(n as u64 + 1),
+                    tenant: TENANT.into(),
+                    op: CatalogOp::Move(MoveOp::Arrive {
+                        spec: spec(id, ns, 0, 1),
+                        aliases: vec![(crate::namespaces::ALIAS_KV.into(), alias.into())],
+                    }),
+                };
+                match p.plan_catalog(&mut ov, &c) {
+                    Ok(Plan::Logged { effects, .. }) => {
+                        versions.extend(effects.iter().filter_map(|e| match e {
+                            Effect::KvPut { version, .. } => Some(*version),
+                            _ => None,
+                        }))
+                    }
+                    other => panic!("arrive {id}: {other:?}"),
+                }
+            }
+            Ok(versions)
+        })
+        .expect("plan");
+    assert_eq!(
+        versions.len(),
+        4,
+        "an owner row and an alias each: {versions:?}"
+    );
+    let mut once = versions.clone();
+    once.sort_unstable();
+    once.dedup();
+    assert_eq!(
+        once.len(),
+        versions.len(),
+        "every KV version once: {versions:?}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_move_past_its_freeze_deadline_is_called_off_and_changes_nothing() {
     let dir = scratch("off");

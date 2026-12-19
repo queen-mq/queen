@@ -170,14 +170,22 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
     }
 
     fn logged(&self, ov: &mut Overlay, effects: Vec<Effect>) -> Planned {
-        self.check_effect_keys(ov, &effects)?;
-        ov.apply_effects(&effects);
+        self.fold(ov, &effects)?;
+        Ok(Plan::logged(effects, Outcome::Empty))
+    }
+
+    /// Fold `effects` into the cycle's overlay, as [`Planner::logged`] does
+    /// for a whole command: for a command planned in parts, each part before
+    /// the next draws from the overlay (a KV version, I18), and each once.
+    fn fold(&self, ov: &mut Overlay, effects: &[Effect]) -> Result<(), Refusal> {
+        self.check_effect_keys(ov, effects)?;
+        ov.apply_effects(effects);
         // The dedup front forgets the partitions a drop deletes, as for any
         // delete (B26), and those of a namespace that changes owner here: its
         // pushes went through another group's front meanwhile, and a front
         // that remembers an older window would answer "new" for a message
         // pushed there. An unknown partition is seeded afresh.
-        for e in &effects {
+        for e in effects {
             match e {
                 Effect::GarbageAdd { pids, .. } => self.front().forget(pids),
                 Effect::FlagSet { key, .. } => {
@@ -188,7 +196,7 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
                 _ => {}
             }
         }
-        Ok(Plan::logged(effects, Outcome::Empty))
+        Ok(())
     }
 
     /// Whether this group holds rows of namespace `k` (committed).
@@ -279,13 +287,17 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
                 if_absent: true,
             })
             .collect();
-        if !ops.is_empty() {
-            ov.apply_effects(&effects);
-            let plan = self.plan_kv_writes(ov, &spec.tenant, &ops)?;
-            effects.extend(plan.effects);
-            return Ok(Plan::logged(effects, Outcome::Empty));
+        if ops.is_empty() {
+            return self.logged(ov, effects);
         }
-        self.logged(ov, effects)
+        // The owner row first, then the alias puts on top of it: each part
+        // is folded before the next draws a KV version, and the last before a
+        // later command of the cycle does.
+        self.fold(ov, &effects)?;
+        let plan = self.plan_kv_writes(ov, &spec.tenant, &ops)?;
+        self.fold(ov, &plan.effects)?;
+        effects.extend(plan.effects);
+        Ok(Plan::logged(effects, Outcome::Empty))
     }
 
     /// The owner row of an arriving namespace, for move `spec`.
