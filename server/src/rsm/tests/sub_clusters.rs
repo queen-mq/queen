@@ -748,10 +748,22 @@ async fn a_retired_number_is_refused_and_a_node_keeps_its_sub_cluster() {
         zone: None,
         catalog_member: false,
     };
-    let out = catalog
-        .cluster(ctx(), report(stranger.clone()))
-        .await
-        .expect("report");
+    // A report the catalog answers, as a node sends it again after a
+    // transient error (a leader change, a call under load).
+    let ask = |req: ClusterReq| async move {
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            match catalog.cluster(ctx(), req.clone()).await {
+                Err(RsmError::Retry { .. } | RsmError::NoLeader | RsmError::Timeout)
+                    if Instant::now() < end =>
+                {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                other => break other.expect("report"),
+            }
+        }
+    };
+    let out = ask(report(stranger.clone())).await;
     let ClusterOut::Report(out) = out else {
         panic!("{out:?}")
     };
@@ -769,7 +781,7 @@ async fn a_retired_number_is_refused_and_a_node_keeps_its_sub_cluster() {
         sub_cluster: 1,
         ..n2.router.cluster_view().unwrap().me.clone()
     };
-    let out = catalog.cluster(ctx(), report(moved)).await.expect("report");
+    let out = ask(report(moved)).await;
     let ClusterOut::Report(out) = out else {
         panic!("{out:?}")
     };
