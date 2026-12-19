@@ -64,6 +64,15 @@ fn ctx() -> ReqCtx {
 }
 
 async fn open_groups(dir: &Path, timer_tick_ms: u64) -> Vec<Arc<RaftFacade>> {
+    open_groups_with(dir, timer_tick_ms, &|_| {}).await
+}
+
+/// [`open_groups`] with each group's batcher set by `set` first.
+async fn open_groups_with(
+    dir: &Path,
+    timer_tick_ms: u64,
+    set: &dyn Fn(&mut BatcherConfig),
+) -> Vec<Arc<RaftFacade>> {
     let pins = Arc::new(HashMap::new());
     let mut groups = Vec::new();
     for g in 0..TENANT_GROUPS + NS_GROUPS {
@@ -73,6 +82,7 @@ async fn open_groups(dir: &Path, timer_tick_ms: u64) -> Vec<Arc<RaftFacade>> {
         };
         batcher.timer_tick_ms = timer_tick_ms;
         batcher.kv_sweep_every_ms = 50;
+        set(&mut batcher);
         let f = RaftFacade::open_group_for_test(
             &build_ctx(dir),
             batcher,
@@ -432,6 +442,339 @@ async fn the_backstop_refuses_tenant_effects_and_deletes_of_a_frozen_namespace()
         }
         Ok(())
     });
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// A move that copies only what consumers still need (`skipConsumed`)
+// ---------------------------------------------------------------------------
+
+async fn configure_q(g: &dyn Rsm, queue: &str, options: Value) {
+    let (s, b) = api(
+        g,
+        "POST",
+        "/api/v1/configure",
+        json!({"queue": queue, "namespace": "billing", "options": options}),
+    )
+    .await;
+    assert!(s < 300, "configure {queue}: {s} {b}");
+}
+
+/// `n` messages pushed one at a time to partition `partition`: one frame
+/// each, so a cut can fall between any two.
+async fn push_frames(g: &dyn Rsm, queue: &str, partition: &str, n: u64) {
+    for i in 0..n {
+        let out = push(g, json!([item(queue, partition, i)]))
+            .await
+            .expect("push");
+        assert_eq!(out[0]["status"], "queued", "{out:?}");
+    }
+}
+
+/// Group `group` pops (from every message on) and handles up to `most`
+/// messages of `queue`: each at `failed_at` failed, the others completed.
+/// The offsets it handled.
+async fn handle(
+    g: &dyn Rsm,
+    queue: &str,
+    group: &str,
+    most: usize,
+    failed_at: Option<u64>,
+) -> Vec<u64> {
+    let mut seen = Vec::new();
+    while seen.len() < most {
+        let out = g
+            .pop_wildcard(
+                ctx(),
+                PopReq {
+                    queue: queue.into(),
+                    group: Some(group.into()),
+                    batch: (most - seen.len()) as u32,
+                    auto_ack: false,
+                    wait: false,
+                    timeout_ms: 1000,
+                    options: crate::rsm::facade::PopOptions {
+                        subscription_mode: "all".into(),
+                        ..Default::default()
+                    },
+                },
+            )
+            .await
+            .expect("pop");
+        if out.empty {
+            break;
+        }
+        let popped = parse(&out.body);
+        let mut items = Vec::new();
+        for m in popped["messages"].as_array().cloned().unwrap_or_default() {
+            let off = m["offset"].as_u64().expect("an offset");
+            let status = if Some(off) == failed_at {
+                "failed"
+            } else {
+                "completed"
+            };
+            items.push(
+                json!({"transactionId": m["transactionId"], "partitionId": popped["partitionId"],
+                              "leaseId": popped["leaseId"], "status": status, "error": "boom"}),
+            );
+            seen.push(off);
+        }
+        g.ack(
+            ctx(),
+            AckReq {
+                queue: None,
+                group: String::new(),
+                raw: json!({"consumerGroup": group, "acknowledgments": items})
+                    .to_string()
+                    .into_bytes(),
+            },
+        )
+        .await
+        .expect("ack");
+    }
+    seen
+}
+
+fn pid_of(f: &RaftFacade, queue: &str, partition: &str) -> u64 {
+    use crate::rsm::store::TypedReads;
+    f.with_store_for_test(|r| {
+        let mut found = None;
+        r.scan_queue_partitions(TENANT, queue, None, usize::MAX, &mut |pid| {
+            found = Some(pid);
+            true
+        })?;
+        let pid = found.expect("a partition");
+        assert_eq!(r.partition(pid)?.expect("row").partition, partition);
+        Ok(pid)
+    })
+}
+
+fn part_row(f: &RaftFacade, pid: u64) -> crate::rsm::store::rows::PartitionRow {
+    use crate::rsm::store::TypedReads;
+    f.with_store_for_test(|r| Ok(r.partition(pid)?.expect("a partition row")))
+}
+
+fn retained(f: &RaftFacade, pid: u64) -> i64 {
+    use crate::rsm::store::TypedReads;
+    f.with_store_for_test(|r| {
+        r.partition_counter(pid, crate::rsm::store::keys::Counter::RetainedBytes)
+    })
+}
+
+/// The per-message rows below `upto` left the dedup window.
+async fn rows_left(f: &RaftFacade, pid: u64, upto: u64) {
+    let end = Instant::now() + Duration::from_secs(15);
+    while part_row(f, pid).rows_start.max(part_row(f, pid).txns_start) < upto {
+        assert!(
+            Instant::now() < end,
+            "the rows below {upto} leave the window: {:?}",
+            part_row(f, pid)
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The rows window follows a queue's dedup window down to a second (the
+/// node's floor, 900 s by default, would keep every row of a test).
+fn short_rows(b: &mut BatcherConfig) {
+    b.maintenance.txn_window_min_s = 0;
+}
+
+fn skipping() -> MoveOptions {
+    MoveOptions {
+        skip_consumed: true,
+        ..MoveOptions::default()
+    }
+}
+
+/// Option B: the target starts a partition at its group's next message, as
+/// retention would leave it, and the group goes on there; the retained bytes
+/// leave out what stayed behind; the copy compares equal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_move_that_skips_consumed_history_starts_each_partition_at_its_floor() {
+    let dir = scratch("skip");
+    let gs = open_groups_with(&dir, 50, &short_rows).await;
+    let g0: &dyn Rsm = &*gs[0];
+    configure_q(g0, "billing.log", json!({"dedupWindowSeconds": 1})).await;
+    push_frames(g0, "billing.log", "p0", 30).await;
+    assert_eq!(handle(g0, "billing.log", "g", 20, None).await.len(), 20);
+    let pid = pid_of(&gs[0], "billing.log", "p0");
+    rows_left(&gs[0], pid, 20).await;
+    let (src, src_bytes) = (part_row(&gs[0], pid), retained(&gs[0], pid));
+    assert_eq!(src.log_start, 0);
+    mover::run(
+        &groups_of(&gs, 0, 1),
+        spec("m-skip", "billing", 0, 1),
+        skipping(),
+        &|_p| {},
+    )
+    .await
+    .unwrap_or_else(|e| panic!("move: {} {}", e.code, e.message));
+    let dst = part_row(&gs[1], pid);
+    assert_eq!(
+        dst.log_start, 20,
+        "the target starts at the group's next message: {dst:?}"
+    );
+    assert_eq!(dst.txns_start, 20, "{dst:?}");
+    assert_eq!(dst.last_offset, src.last_offset);
+    let dst_bytes = retained(&gs[1], pid);
+    assert!(
+        dst_bytes > 0 && dst_bytes < src_bytes,
+        "retained {dst_bytes} of {src_bytes}"
+    );
+    let rest = handle(&*gs[1], "billing.log", "g", 100, None).await;
+    assert_eq!(
+        rest,
+        (20..30).collect::<Vec<u64>>(),
+        "the group goes on where it was"
+    );
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Guard 1: the cut never passes the dedup window. Everything consumed but
+/// still in the window moves, and a retry of it after the move is a
+/// duplicate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_skipping_move_keeps_the_dedup_window() {
+    let dir = scratch("skip-window");
+    let gs = open_groups(&dir, 50).await;
+    let g0: &dyn Rsm = &*gs[0];
+    configure_q(g0, "billing.win", json!({"dedupWindowSeconds": 3600})).await;
+    push_frames(g0, "billing.win", "p0", 10).await;
+    assert_eq!(handle(g0, "billing.win", "g", 10, None).await.len(), 10);
+    let pid = pid_of(&gs[0], "billing.win", "p0");
+    mover::run(
+        &groups_of(&gs, 0, 1),
+        spec("m-win", "billing", 0, 1),
+        skipping(),
+        &|_p| {},
+    )
+    .await
+    .unwrap_or_else(|e| panic!("move: {} {}", e.code, e.message));
+    assert_eq!(
+        part_row(&gs[1], pid).log_start,
+        0,
+        "all of it is in the window"
+    );
+    let again = push(&*gs[1], json!([item("billing.win", "p0", 3)]))
+        .await
+        .expect("push");
+    assert_eq!(again[0]["status"], "duplicate", "{again:?}");
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Guard 2: a queue other queues hold addresses into (a reading queue
+/// reads it) is not cut, however far its own groups are.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_skipping_move_keeps_a_queue_that_others_read() {
+    let dir = scratch("skip-read");
+    let gs = open_groups_with(&dir, 50, &short_rows).await;
+    let g0: &dyn Rsm = &*gs[0];
+    configure_q(g0, "billing.src", json!({"dedupWindowSeconds": 1})).await;
+    configure_q(g0, "billing.view", json!({"from": "billing.src"})).await;
+    push_frames(g0, "billing.src", "p0", 30).await;
+    assert_eq!(handle(g0, "billing.src", "g", 20, None).await.len(), 20);
+    let pid = pid_of(&gs[0], "billing.src", "p0");
+    rows_left(&gs[0], pid, 20).await;
+    mover::run(
+        &groups_of(&gs, 0, 1),
+        spec("m-read", "billing", 0, 1),
+        skipping(),
+        &|_p| {},
+    )
+    .await
+    .unwrap_or_else(|e| panic!("move: {} {}", e.code, e.message));
+    assert_eq!(
+        part_row(&gs[1], pid).log_start,
+        0,
+        "a queue another reads keeps everything"
+    );
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Guard 3: a group sent back below the copy while it ran (a seek) calls
+/// the move off at the freeze, and the source goes on serving.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_seek_below_a_skipping_copy_calls_the_move_off() {
+    let dir = scratch("skip-seek");
+    let gs = open_groups_with(&dir, 50, &short_rows).await;
+    let g0: &dyn Rsm = &*gs[0];
+    configure_q(g0, "billing.rw", json!({"dedupWindowSeconds": 1})).await;
+    push_frames(g0, "billing.rw", "p0", 30).await;
+    assert_eq!(handle(g0, "billing.rw", "g", 20, None).await.len(), 20);
+    let pid = pid_of(&gs[0], "billing.rw", "p0");
+    rows_left(&gs[0], pid, 20).await;
+    let hook = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+    let opts = MoveOptions {
+        before_freeze: Some(hook.clone()),
+        ..skipping()
+    };
+    let groups = groups_of(&gs, 0, 1);
+    let mv = tokio::spawn(async move {
+        mover::run(&groups, spec("m-seek", "billing", 0, 1), opts, &|_p| {}).await
+    });
+    hook.0.notified().await;
+    let (s, b) = api(
+        g0,
+        "POST",
+        "/api/v1/consumer-groups/g/queues/billing.rw/seek",
+        json!({"timestamp": crate::rsm::planner::timers::iso_us(0)}),
+    )
+    .await;
+    assert!(s < 300, "seek: {s} {b}");
+    hook.1.notify_one();
+    let e = mv.await.expect("join").expect_err("the move is called off");
+    assert_eq!(e.code, "consumer_below_copy", "{}", e.message);
+    let ok = push(g0, json!([item("billing.rw", "p0", 99)]))
+        .await
+        .expect("push");
+    assert_eq!(
+        ok[0]["status"], "queued",
+        "the source serves it again: {ok:?}"
+    );
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Guard 5: the cut never passes a dead letter, which the target's
+/// retention would take with its message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_skipping_move_keeps_every_dead_letter() {
+    let dir = scratch("skip-dlq");
+    let gs = open_groups_with(&dir, 50, &short_rows).await;
+    let g0: &dyn Rsm = &*gs[0];
+    configure_q(
+        g0,
+        "billing.dl",
+        json!({"dedupWindowSeconds": 1, "retryLimit": 0, "dlqAfterMaxRetries": true}),
+    )
+    .await;
+    push_frames(g0, "billing.dl", "p0", 30).await;
+    assert_eq!(handle(g0, "billing.dl", "g", 20, Some(5)).await.len(), 20);
+    let pid = pid_of(&gs[0], "billing.dl", "p0");
+    rows_left(&gs[0], pid, 20).await;
+    mover::run(
+        &groups_of(&gs, 0, 1),
+        spec("m-dlq", "billing", 0, 1),
+        skipping(),
+        &|_p| {},
+    )
+    .await
+    .unwrap_or_else(|e| panic!("move: {} {}", e.code, e.message));
+    assert_eq!(
+        part_row(&gs[1], pid).log_start,
+        5,
+        "the cut stops at the dead letter"
+    );
+    let (s, dlq) = api(&*gs[1], "GET", "/api/v1/dlq?queue=billing.dl", Value::Null).await;
+    assert!(
+        s < 300 && dlq.to_string().contains("t-billing.dl-p0-5"),
+        "{s} {dlq}"
+    );
     close(gs).await;
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1415,6 +1758,7 @@ fn given_away(id: &str, from: usize, to: usize) -> crate::rsm::catalog::MoveRow 
         paused_ms: None,
         keep_until_us: None,
         undoes: None,
+        skip_consumed: false,
     }
 }
 

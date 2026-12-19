@@ -138,9 +138,19 @@ pub struct MoveOptions {
     /// whole copy of the rows (a new leader, a restart).
     #[doc(hidden)]
     pub lose_changes_once: bool,
+    /// Tests: right before the freeze the driver says so (`.0`) and waits to
+    /// be let go (`.1`): a test acts on the source while the copy is done.
+    #[doc(hidden)]
+    pub before_freeze: Option<Arc<(tokio::sync::Notify, tokio::sync::Notify)>>,
     /// Asked between steps until the give-away: `true` calls the move off
     /// (a person cancelled it).
     pub cancelled: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// Copy only what consumers still need (`mv::floors`): the messages every
+    /// consumer group has acked, outside the dedup window and with no dead
+    /// letter left, stay behind, and the target starts each partition at its
+    /// first message copied, as retention would leave it. Off: every message.
+    /// An undo is a move back, from what the target holds.
+    pub skip_consumed: bool,
 }
 
 impl Default for MoveOptions {
@@ -156,7 +166,9 @@ impl Default for MoveOptions {
             die_after: None,
             stall_after_freeze: None,
             lose_changes_once: false,
+            before_freeze: None,
             cancelled: None,
+            skip_consumed: false,
         }
     }
 }
@@ -246,7 +258,13 @@ async fn survey(g: &dyn Rsm, spec: &MoveSpec) -> Result<Survey, MoveFailed> {
     }
 }
 
-async fn digest(g: &dyn Rsm, spec: &MoveSpec) -> Result<mv::Digest, MoveFailed> {
+/// The digest of the namespace's rows at `g`, as the target holds them after
+/// `cut` (the target's own rows: no cut).
+async fn digest(
+    g: &dyn Rsm,
+    spec: &MoveSpec,
+    cut: &[(u64, u64)],
+) -> Result<mv::Digest, MoveFailed> {
     match call(
         g,
         &spec.tenant,
@@ -254,6 +272,7 @@ async fn digest(g: &dyn Rsm, spec: &MoveSpec) -> Result<mv::Digest, MoveFailed> 
             tenant: spec.tenant.clone(),
             namespace: spec.namespace.clone(),
             at_least: 0,
+            cut: cut.to_vec(),
         },
     )
     .await?
@@ -273,6 +292,32 @@ struct PartCopy {
     /// The first offset the target does not hold yet; `None` before its first
     /// records.
     next: Option<u64>,
+    /// `skip_consumed`: where its copy starts (`mv::floors`).
+    floor: Option<u64>,
+    /// The first offset the target holds of it, where that is above the
+    /// source's log start: the partition is cut there (the frame that holds
+    /// the floor, so the cut falls on a frame's start).
+    cut: Option<u64>,
+}
+
+/// Source: the floors of a move that copies only what consumers still need.
+async fn floors(g: &dyn Rsm, spec: &MoveSpec) -> Result<Vec<(u64, u64)>, MoveFailed> {
+    match call(
+        g,
+        &spec.tenant,
+        MoveReq::Floors {
+            tenant: spec.tenant.clone(),
+            namespace: spec.namespace.clone(),
+        },
+    )
+    .await?
+    {
+        MoveOut::Floors(f) => Ok(f),
+        other => Err(MoveFailed::of(
+            "internal",
+            format!("floors answered {other:?}"),
+        )),
+    }
 }
 
 /// The move's state the driver keeps.
@@ -320,7 +365,7 @@ impl Run<'_> {
         loop {
             let (pid, queue, from) = {
                 let p = &self.parts[i];
-                (p.pid, p.queue.clone(), p.next.unwrap_or(0))
+                (p.pid, p.queue.clone(), p.next.or(p.floor).unwrap_or(0))
             };
             if p_done(self.parts[i].next, upto) {
                 return Ok(());
@@ -372,6 +417,9 @@ impl Run<'_> {
                     .first()
                     .map(|a| a.base_offset)
                     .unwrap_or((p.last_offset + 1).max(0) as u64);
+                if self.parts[i].floor.is_some() && first > p.log_start {
+                    self.parts[i].cut = Some(first);
+                }
                 p.last_offset = first as i64 - 1;
                 p.log_start = p.log_start.min(first);
                 p.txns_start = p.txns_start.min(first);
@@ -421,6 +469,7 @@ impl Run<'_> {
                     cursor: cursor.clone(),
                     max_bytes: self.opts.page_bytes,
                     at_least: 0,
+                    cut: self.cut(),
                 },
             )
             .await?;
@@ -520,6 +569,7 @@ impl Run<'_> {
                     move_id: self.spec.id.clone(),
                     max_rows: CHANGES_PAGE,
                     partitions: partitions && first,
+                    cut: self.cut(),
                 },
             )
             .await?;
@@ -607,10 +657,54 @@ impl Run<'_> {
                     pid,
                     queue: queue.to_string(),
                     next: None,
+                    floor: None,
+                    cut: None,
                 });
                 self.parts.len() - 1
             }
         }
+    }
+
+    /// The partitions the target holds cut, each at its first offset held.
+    fn cut(&self) -> Vec<(u64, u64)> {
+        self.parts
+            .iter()
+            .filter_map(|p| p.cut.map(|c| (p.pid, c)))
+            .collect()
+    }
+
+    /// After the freeze nothing of the namespace moves: every cut partition
+    /// must still need nothing below its cut. A consumer group sent back
+    /// below it (a seek), or a group or a route that appeared since, calls
+    /// the move off rather than leave a consumer on missing messages.
+    async fn check_floors(&self) -> Result<(), MoveFailed> {
+        if self.parts.iter().all(|p| p.cut.is_none()) {
+            return Ok(());
+        }
+        let now: std::collections::HashMap<u64, u64> = floors(&*self.g.source, &self.spec)
+            .await?
+            .into_iter()
+            .collect();
+        for p in &self.parts {
+            let Some(cut) = p.cut else { continue };
+            match now.get(&p.pid) {
+                Some(f) if *f >= cut => {}
+                found => {
+                    return Err(MoveFailed::of(
+                        "consumer_below_copy",
+                        format!(
+                            "partition {} of queue {}: a consumer now needs {} while the copy \
+                             starts at {cut} (a seek back, or a group or a route added during \
+                             the copy); move it again",
+                            p.pid,
+                            p.queue,
+                            found.map_or("every message".to_string(), |f| format!("offset {f}"))
+                        ),
+                    ))
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Call the move off: the source thaws, the target drops what it copied.
@@ -1105,7 +1199,16 @@ pub async fn run(
 
 async fn run_copy(run: &mut Run<'_>, s: &Survey) -> Result<Moved, MoveFailed> {
     let spec = run.spec.clone();
-    // 3. Messages, while clients keep working.
+    // 3. Messages, while clients keep working: from each partition's floor
+    //    when only what consumers still need is copied.
+    if run.opts.skip_consumed {
+        let at: std::collections::HashMap<u64, u64> =
+            floors(&*run.g.source, &spec).await?.into_iter().collect();
+        for p in &s.partitions {
+            let i = run.part_index(p.pid, &p.queue);
+            run.parts[i].floor = at.get(&p.pid).copied();
+        }
+    }
     run.step("copyingMessages");
     for p in &s.partitions {
         let i = run.part_index(p.pid, &p.queue);
@@ -1168,6 +1271,10 @@ async fn run_copy(run: &mut Run<'_>, s: &Survey) -> Result<Moved, MoveFailed> {
         ));
     }
     // 5. Freeze.
+    if let Some(h) = &run.opts.before_freeze {
+        h.0.notify_one();
+        h.1.notified().await;
+    }
     write(
         &*run.g.source,
         &spec.tenant,
@@ -1180,6 +1287,7 @@ async fn run_copy(run: &mut Run<'_>, s: &Survey) -> Result<Moved, MoveFailed> {
     let frozen_at = Instant::now();
     run.step("frozen");
     run.dies("frozen")?;
+    run.check_floors().await?;
     if let Some(d) = run.opts.stall_after_freeze {
         tokio::time::sleep(d).await;
     }
@@ -1201,8 +1309,8 @@ async fn run_copy(run: &mut Run<'_>, s: &Survey) -> Result<Moved, MoveFailed> {
     run.unfollow().await;
     run.progress.rows_copied = rows;
     // 7. Compare.
-    let a = digest(&*run.g.source, &spec).await?;
-    let b = digest(&*run.g.target, &spec).await?;
+    let a = digest(&*run.g.source, &spec, &run.cut()).await?;
+    let b = digest(&*run.g.target, &spec, &[]).await?;
     if a != b {
         return Err(MoveFailed::of(
             "copy_differs",

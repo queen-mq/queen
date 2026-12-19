@@ -59,6 +59,7 @@ impl RaftFacade {
                 move_id,
                 max_rows,
                 partitions,
+                cut,
             } => {
                 self.lead_for_move(&ctx).await?;
                 let k = NsKey::new(&tenant, &namespace);
@@ -71,6 +72,8 @@ impl RaftFacade {
                         else {
                             return Ok(None);
                         };
+                        // As the target of a cut holds them (`mv::Cut`).
+                        let cut = mv::Cut::new(r, &cut)?;
                         if partitions {
                             for pid in mv::pids_of(r, &k)? {
                                 at.push((
@@ -78,8 +81,22 @@ impl RaftFacade {
                                     crate::rsm::store::keys::pid_key(pid).to_vec(),
                                 ));
                             }
+                            for key in cut.counter_keys() {
+                                at.push((Keyspace::Counters.slot() as u8, key.clone()));
+                            }
                         }
-                        Ok(Some((mv::rows_at(r, at)?, left)))
+                        let mut rows = mv::rows_at(r, at)?;
+                        if !cut.is_empty() {
+                            for row in &mut rows {
+                                let ks = Keyspace::ALL.get(row.ks as usize).copied();
+                                if let (Some(ks), Some(v)) = (ks, row.value.as_mut()) {
+                                    if let std::borrow::Cow::Owned(c) = cut.row(ks, &row.key, v) {
+                                        *v = serde_bytes::ByteBuf::from(c);
+                                    }
+                                }
+                            }
+                        }
+                        Ok(Some((rows, left)))
                     })
                     .map_err(store_err)?;
                 match out {
@@ -141,6 +158,7 @@ impl RaftFacade {
                 namespace,
                 cursor,
                 max_bytes,
+                cut,
                 ..
             } => {
                 self.lead_for_move(&ctx).await?;
@@ -148,7 +166,8 @@ impl RaftFacade {
                 let (rows, next, applied_index) = self
                     .store
                     .read(|r| {
-                        let (rows, next) = mv::page_rows(r, &k, &[], &cursor, max_bytes)?;
+                        let cut = mv::Cut::new(r, &cut)?;
+                        let (rows, next) = mv::page_rows(r, &k, &[], &cursor, max_bytes, &cut)?;
                         Ok((rows, next, r.applied_index()?))
                     })
                     .map_err(store_err)?;
@@ -171,15 +190,24 @@ impl RaftFacade {
                 self.records(&tenant, &queue, pid, from, upto, max_bytes)
             }
             MoveReq::Digest {
-                tenant, namespace, ..
+                tenant,
+                namespace,
+                cut,
+                ..
             } => {
                 self.lead_for_move(&ctx).await?;
                 let k = NsKey::new(&tenant, &namespace);
                 let d = self
                     .store
-                    .read(|r| mv::digest(r, &k, &[]))
+                    .read(|r| mv::digest(r, &k, &[], &mv::Cut::new(r, &cut)?))
                     .map_err(store_err)?;
                 Ok(MoveOut::Digest(d))
+            }
+            MoveReq::Floors { tenant, namespace } => {
+                self.lead_for_move(&ctx).await?;
+                let k = NsKey::new(&tenant, &namespace);
+                let floors = self.store.read(|r| mv::floors(r, &k)).map_err(store_err)?;
+                Ok(MoveOut::Floors(floors))
             }
         }
     }

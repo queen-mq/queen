@@ -640,13 +640,15 @@ pub enum MoveReq {
         namespace: String,
         at_least: u64,
     },
-    /// Source: rows from `cursor`, at most `max_bytes` of them.
+    /// Source: rows from `cursor`, at most `max_bytes` of them, as the
+    /// target holds them after `cut` ([`Cut`]).
     Rows {
         tenant: String,
         namespace: String,
         cursor: RowCursor,
         max_bytes: usize,
         at_least: u64,
+        cut: Vec<(Pid, u64)>,
     },
     /// Source: message records of one partition from `from`, up to
     /// `upto` (inclusive), at most `max_bytes` of them.
@@ -659,11 +661,13 @@ pub enum MoveReq {
         max_bytes: usize,
         at_least: u64,
     },
-    /// Either side: the digest of the namespace's rows.
+    /// Either side: the digest of the namespace's rows, as the target holds
+    /// them after `cut` (the target's own rows are already cut: none).
     Digest {
         tenant: String,
         namespace: String,
         at_least: u64,
+        cut: Vec<(Pid, u64)>,
     },
     /// A command of the move (`planner/moving.rs`).
     Write(MoveOp),
@@ -687,9 +691,13 @@ pub enum MoveReq {
         move_id: String,
         max_rows: usize,
         partitions: bool,
+        cut: Vec<(Pid, u64)>,
     },
     /// Source: stop following.
     Unfollow { move_id: String },
+    /// Source: for a move that copies only what consumers still need, the
+    /// first offset of each partition the target needs ([`floors`]).
+    Floors { tenant: String, namespace: String },
 }
 
 /// A namespace that is not active in a group, and its owner row there.
@@ -741,6 +749,8 @@ pub enum MoveOut {
         now_us: i64,
         rows: Vec<ListedOwner>,
     },
+    /// The partitions a move may cut, each with the first offset it copies.
+    Floors(Vec<(Pid, u64)>),
 }
 
 /// The commands of a move, planned by `planner/moving.rs` in the group they
@@ -1047,6 +1057,7 @@ pub fn page_rows<R: Reads + ?Sized>(
     extra_kv: &[String],
     cursor: &RowCursor,
     max_bytes: usize,
+    cut: &Cut,
 ) -> StoreResult<(Vec<WireRow>, Option<RowCursor>)> {
     let mut out: Vec<WireRow> = Vec::new();
     let mut bytes = 0usize;
@@ -1054,7 +1065,7 @@ pub fn page_rows<R: Reads + ?Sized>(
         out.push(WireRow {
             ks: ks.slot() as u8,
             key: key.to_vec(),
-            value: Some(serde_bytes::ByteBuf::from(v.to_vec())),
+            value: Some(serde_bytes::ByteBuf::from(cut.row(ks, key, v).into_owned())),
         });
         bytes += key.len() + v.len() + 8;
         bytes < max_bytes
@@ -1062,14 +1073,231 @@ pub fn page_rows<R: Reads + ?Sized>(
     Ok((out, next))
 }
 
+/// A move that copies only what consumers still need (`skipConsumed`): for
+/// each partition it may cut, the first offset the target needs (at least
+/// the partition's log start; a partition it may not cut is not listed). The
+/// cut never goes past
+///
+/// 1. any registered consumer group's next unacked message (a group with no
+///    cursor on the partition yet starts below it: no cut; a queue with no
+///    group at all: no cut). Stream queries read through a consumer group,
+///    so their cursor counts as one;
+/// 2. the first message that still has a per-message row (`rows_start`):
+///    the dedup window. Those rows hold its hashes, refilled from the
+///    message files after a restart, so their messages go too;
+/// 3. the oldest dead letter: the target's retention would trim it as soon
+///    as it ran, since dead letters follow their messages out of the log.
+///
+/// A queue that other queues hold addresses into (reading queues, links:
+/// `route.readers` and `route.holders`) is not cut: an address may still be
+/// unread elsewhere. With `DEDUP_INDEX=segment` (hashes live in the message
+/// files only) or lengths not carried on the rows, nothing is cut.
+pub fn floors<R: Reads + ?Sized>(r: &R, k: &NsKey) -> StoreResult<Vec<(Pid, u64)>> {
+    use crate::rsm::dedup;
+    if dedup::record_index_mode() == dedup::IndexMode::Segment || !dedup::txns_carry_len() {
+        return Ok(Vec::new());
+    }
+    // The namespace's discovery groups read every queue of it.
+    let mut discovery: Vec<String> = Vec::new();
+    r.scan_groups(&k.tenant, "", usize::MAX, &mut |name, g| {
+        if g.meta.namespace == k.namespace {
+            discovery.push(name.to_string());
+        }
+        true
+    })?;
+    let mut out = Vec::new();
+    for q in owner::queues_of(r, k)? {
+        let Some(cfg) = r.queue(&k.tenant, &q)? else {
+            continue;
+        };
+        if cfg
+            .route()
+            .is_some_and(|rt| !rt.readers.is_empty() || !rt.holders.is_empty())
+        {
+            continue;
+        }
+        let mut groups = discovery.clone();
+        r.scan_groups(&k.tenant, &q, usize::MAX, &mut |name, _| {
+            groups.push(name.to_string());
+            true
+        })?;
+        if groups.is_empty() {
+            continue;
+        }
+        let mut pids = Vec::new();
+        r.scan_queue_partitions(&k.tenant, &q, None, usize::MAX, &mut |p| {
+            pids.push(p);
+            true
+        })?;
+        'part: for pid in pids {
+            let Some(p) = r.partition(pid)? else {
+                continue;
+            };
+            let ls = p.log_start;
+            let end = (p.last_offset + 1).max(0) as u64;
+            let mut f = end.min(p.rows_start.max(p.txns_start));
+            for g in &groups {
+                match r.cursor(pid, g)? {
+                    Some(c) => f = f.min((c.committed + 1).max(0) as u64),
+                    None => continue 'part,
+                }
+            }
+            if let Some(d) = oldest_dead_letter(r, pid)? {
+                f = f.min(d);
+            }
+            out.push((pid, f.max(ls)));
+        }
+    }
+    Ok(out)
+}
+
+/// The offset of partition `pid`'s oldest dead letter, any group.
+fn oldest_dead_letter<R: Reads + ?Sized>(r: &R, pid: Pid) -> StoreResult<Option<u64>> {
+    let pid_prefix = crate::rsm::store::keys::dlq_by_pos_pid_prefix(pid);
+    let mut from = pid_prefix.clone();
+    let mut oldest: Option<u64> = None;
+    loop {
+        // The next group with dead letters here, at its lowest offset.
+        let mut first: Option<Vec<u8>> = None;
+        r.scan_raw(Keyspace::DlqByPos, &from, &pid_prefix, 1, &mut |k, _v| {
+            first = Some(k.to_vec());
+            false
+        })?;
+        let Some(first) = first else {
+            return Ok(oldest);
+        };
+        let Some(group_len) = first.len().checked_sub(8) else {
+            return Ok(oldest);
+        };
+        if let Some(off) = crate::rsm::store::keys::dlq_by_pos_offset_of(&first).filter(|o| *o >= 0)
+        {
+            oldest = Some(oldest.map_or(off as u64, |o| o.min(off as u64)));
+        }
+        from = first[..group_len].to_vec();
+        from.extend_from_slice(&[0xFF; 9]);
+    }
+}
+
+/// What a cut at offset `f` takes of partition row `p`: the retained bytes of
+/// the messages below `f`, and the partition's unrowed bytes after it. Below
+/// the per-message rows (the cut never passes them) messages have no row to
+/// carry their length: they share `unrowed_bytes`, as retention gives it
+/// back, in proportion to how many of them it crosses.
+fn cut_share(p: &crate::rsm::store::rows::PartitionRow, f: u64) -> (u64, u64) {
+    let ls = p.log_start;
+    let rs = p.rows_start.max(p.txns_start);
+    if f <= ls || rs <= ls {
+        return (0, p.unrowed_bytes);
+    }
+    let span = rs - ls;
+    let crossed = f.min(rs) - ls;
+    let freed = if crossed >= span {
+        p.unrowed_bytes
+    } else {
+        ((p.unrowed_bytes as u128 * crossed as u128) / span as u128) as u64
+    };
+    (freed, p.unrowed_bytes - freed)
+}
+
+/// The rows of a namespace as the target of a cut ([`floors`]) holds them:
+/// a cut partition's row starts at its floor (`log_start`, and `txns_start`
+/// with it), holds the unrowed bytes left above it, and has no stamp of its
+/// oldest message (retention reads it from the log); the retained-byte
+/// counters of the partition and of its queue leave out what lies below.
+/// Every other row is as the source holds it. Empty: every row as it is.
+#[derive(Default)]
+pub struct Cut {
+    parts: HashMap<Pid, u64>,
+    /// Counter key -> bytes to take off it.
+    counters: HashMap<Vec<u8>, u64>,
+}
+
+impl Cut {
+    /// The cut `floors` makes of the rows of `r` now.
+    pub fn new<R: Reads + ?Sized>(r: &R, floors: &[(Pid, u64)]) -> StoreResult<Cut> {
+        use crate::rsm::store::keys::{counter_partition, counter_queue, Counter};
+        let mut cut = Cut::default();
+        for &(pid, f) in floors {
+            let Some(p) = r.partition(pid)? else {
+                continue;
+            };
+            if f <= p.log_start {
+                continue;
+            }
+            let (skipped, _) = cut_share(&p, f);
+            cut.parts.insert(pid, f);
+            *cut.counters
+                .entry(counter_partition(pid, Counter::RetainedBytes))
+                .or_default() += skipped;
+            *cut.counters
+                .entry(counter_queue(&p.tenant, &p.queue, Counter::RetainedBytes))
+                .or_default() += skipped;
+        }
+        Ok(cut)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.parts.is_empty()
+    }
+
+    /// The counter rows a cut changes: the last pass sends them again, as it
+    /// sends every partition row. What a cut takes off them follows the
+    /// partition row (retention moves `rows_start` until the freeze) while
+    /// the counter row itself may not change, so no watch notes it.
+    pub fn counter_keys(&self) -> impl Iterator<Item = &Vec<u8>> {
+        self.counters.keys()
+    }
+
+    /// Row `key` of keyspace `ks` (value `v`) as the target holds it.
+    pub fn row<'v>(&self, ks: Keyspace, key: &[u8], v: &'v [u8]) -> std::borrow::Cow<'v, [u8]> {
+        use crate::rsm::store::rows;
+        use std::borrow::Cow;
+        if self.parts.is_empty() {
+            return Cow::Borrowed(v);
+        }
+        match ks {
+            Keyspace::Partitions => {
+                let Some(f) =
+                    crate::rsm::store::keys::pid_of(key).and_then(|pid| self.parts.get(&pid))
+                else {
+                    return Cow::Borrowed(v);
+                };
+                match rows::partition_decode(v) {
+                    Ok(mut p) if *f > p.log_start => {
+                        let (_, unrowed) = cut_share(&p, *f);
+                        p.log_start = *f;
+                        p.txns_start = p.txns_start.max(*f);
+                        p.unrowed_bytes = unrowed;
+                        p.oldest_live_at_us = None;
+                        Cow::Owned(rows::partition_encode(&p))
+                    }
+                    _ => Cow::Borrowed(v),
+                }
+            }
+            Keyspace::Counters => match (self.counters.get(key), rows::i64_decode(v)) {
+                (Some(n), Ok(have)) => Cow::Owned(rows::i64_encode(have - *n as i64).to_vec()),
+                _ => Cow::Borrowed(v),
+            },
+            _ => Cow::Borrowed(v),
+        }
+    }
+}
+
 /// The digest of namespace `k`'s rows: per keyspace, the count and a hash of
 /// every key and value in walk order. Two groups that hold the same rows of
 /// it answer the same digest.
-pub fn digest<R: Reads + ?Sized>(r: &R, k: &NsKey, extra_kv: &[String]) -> StoreResult<Digest> {
+pub fn digest<R: Reads + ?Sized>(
+    r: &R,
+    k: &NsKey,
+    extra_kv: &[String],
+    cut: &Cut,
+) -> StoreResult<Digest> {
     use std::collections::BTreeMap;
     use xxhash_rust::xxh3::xxh3_64;
     let mut per: BTreeMap<u8, (u64, u64)> = BTreeMap::new();
     owner::for_each_row(r, k, extra_kv, &mut |ks, key, v| {
+        let v = cut.row(ks, key, v);
+        let v: &[u8] = &v;
         let e = per.entry(ks.slot() as u8).or_insert((0, 0));
         e.0 += 1;
         let mut buf = Vec::with_capacity(16 + key.len() + v.len());

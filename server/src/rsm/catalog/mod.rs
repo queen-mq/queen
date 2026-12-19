@@ -139,6 +139,9 @@ pub struct MoveRow {
     /// The move this one undoes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub undoes: Option<String>,
+    /// The move copies only what consumers still need (`skipConsumed`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skip_consumed: bool,
 }
 
 impl MoveRow {

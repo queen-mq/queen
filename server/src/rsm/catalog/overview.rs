@@ -72,6 +72,7 @@ pub fn move_json(m: &MoveRow, now_us: i64) -> Value {
     let keep = m.keep_until_us.is_some_and(|k| now_us < k);
     json!({
         "id": m.id,
+        "skipConsumed": m.skip_consumed,
         "tenant": m.tenant,
         "namespaces": [m.namespace],
         "from": m.from,

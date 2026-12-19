@@ -605,7 +605,10 @@ impl GroupRouter {
                     .map(str::to_string);
                 let to = body["to"].as_u64().map(|t| t as usize);
                 match (ns, to) {
-                    (Some(ns), Some(to)) => self.start_move(&tenant, &ns, to, None).await,
+                    (Some(ns), Some(to)) => {
+                        let skip = body["skipConsumed"].as_bool().unwrap_or(false);
+                        self.start_move(&tenant, &ns, to, None, skip).await
+                    }
                     _ => Ok(refusal(
                         400,
                         "bad_request",
@@ -825,6 +828,7 @@ impl GroupRouter {
         ns: &str,
         to: usize,
         undoes: Option<MoveRow>,
+        skip_consumed: bool,
     ) -> Result<ApiOut, RsmError> {
         let view = self.cluster.clone().expect("checked");
         let rows = match self.ask_catalog(ClusterReq::Rows { since: 0 }).await? {
@@ -915,6 +919,7 @@ impl GroupRouter {
             paused_ms: None,
             keep_until_us: None,
             undoes: undoes.as_ref().map(|u| u.id.clone()),
+            skip_consumed,
         };
         let w = CatalogWrite {
             key: cat::move_key(&id),
@@ -944,6 +949,7 @@ impl GroupRouter {
                 .test_die_after
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()),
+            skip_consumed,
             ..super::mover::MoveOptions::default()
         };
         let spec = crate::rsm::moving::MoveSpec {
@@ -1146,7 +1152,8 @@ impl GroupRouter {
             ));
         }
         let (tenant, ns, to) = (m.tenant.clone(), m.namespace.clone(), m.from);
-        self.start_move(&tenant, &ns, to, Some(m)).await
+        // An undo moves back what the target holds, whole.
+        self.start_move(&tenant, &ns, to, Some(m), false).await
     }
 }
 
@@ -1205,7 +1212,9 @@ impl GroupRouter {
                     ));
                 };
                 let tenant = m["tenant"].as_str().unwrap_or("").to_string();
-                let out = self.start_move(&tenant, ns, to as usize, None).await?;
+                let out = self
+                    .start_move(&tenant, ns, to as usize, None, false)
+                    .await?;
                 if out.status != 201 {
                     return Ok(out);
                 }
@@ -1251,6 +1260,7 @@ impl GroupRouter {
         ctx: &ReqCtx,
         ns: &str,
         to: &Value,
+        skip_consumed: bool,
     ) -> Result<ApiOut, RsmError> {
         if self.cluster.is_none() {
             return Ok(refusal(
@@ -1289,7 +1299,9 @@ impl GroupRouter {
                 &json!({"namespace": ns, "subCluster": target, "group": target}).to_string(),
             ));
         }
-        let out = self.start_move(&ctx.tenant, ns, target, None).await?;
+        let out = self
+            .start_move(&ctx.tenant, ns, target, None, skip_consumed)
+            .await?;
         if out.status != 201 {
             return Ok(out);
         }

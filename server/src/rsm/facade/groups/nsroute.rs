@@ -2189,7 +2189,10 @@ impl GroupRouter {
                 // number, or "auto" for the one with the most room, picked
                 // once.
                 if body.get("subCluster").is_some() {
-                    return self.place_by_move(&ctx, &name, &body["subCluster"]).await;
+                    let skip = body["skipConsumed"].as_bool().unwrap_or(false);
+                    return self
+                        .place_by_move(&ctx, &name, &body["subCluster"], skip)
+                        .await;
                 }
                 let Some(group) = body
                     .get("group")
