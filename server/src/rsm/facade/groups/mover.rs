@@ -1208,6 +1208,19 @@ async fn run_copy(run: &mut Run<'_>, s: &Survey) -> Result<Moved, MoveFailed> {
     if run.opts.skip_consumed {
         let at: std::collections::HashMap<u64, u64> =
             floors(&*run.g.source, &spec).await?.into_iter().collect();
+        if at.is_empty()
+            && !s.partitions.is_empty()
+            && crate::rsm::dedup::record_index_mode() == crate::rsm::dedup::IndexMode::Segment
+        {
+            tracing::warn!(
+                target: "rsm",
+                move_id = %spec.id,
+                tenant = %spec.tenant,
+                namespace = %spec.namespace,
+                "move: skipConsumed requested under DEDUP_INDEX=segment; copying full history \
+                 because dedup hashes live in the message files"
+            );
+        }
         for p in &s.partitions {
             let i = run.part_index(p.pid, &p.queue);
             run.parts[i].floor = at.get(&p.pid).copied();

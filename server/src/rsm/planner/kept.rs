@@ -88,7 +88,8 @@ struct KeptEntry {
     parts: bool,
     /// `max(pid + 1)` over its `PartitionCreate`s (0: none).
     pid_hi: u64,
-    /// `max(version + 1)` over its `KvPut`s (0: none).
+    /// `max(version + 1)` over its `KvPut`s and `kv_version_next` over its
+    /// `CountersRaise`s (0: none).
     kv_hi: u64,
     /// `max(created_at)` over its `PartitionCreate`s and `Append`s (0: none).
     created_hi: i64,
@@ -107,6 +108,7 @@ impl KeptEntry {
                 }
                 Effect::Append { created_at_us, .. } => created_hi = created_hi.max(*created_at_us),
                 Effect::KvPut { version, .. } => kv_hi = kv_hi.max(version.saturating_add(1)),
+                Effect::CountersRaise { kv_version_next } => kv_hi = kv_hi.max(*kv_version_next),
                 _ => {}
             }
         }
@@ -977,5 +979,72 @@ impl Overlay {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rsm::entry::Outcome;
+
+    /// Regression for the Jepsen W32/W5/W18 I18 halt: `MoveOp::Take` raises
+    /// `kv_version_next` via `Effect::CountersRaise`. While that entry is still
+    /// in flight, both advancing a kept overlay (`KeptEntry::kv_hi`) and
+    /// rebuilding from scratch (`Overlay::fold_effect`) must preserve the
+    /// raised counter so the next entry stamps the right `kv_version_base`.
+    #[test]
+    fn counters_raise_in_flight_survives_kept_advance_and_rebuild() {
+        let mut take = Entry::new(100, 1, 10);
+        take.add_command(
+            [1; 16],
+            Outcome::Empty,
+            vec![
+                Effect::KvPut {
+                    tenant: "acme".into(),
+                    ns: crate::namespaces::CATALOG_KV_NS.into(),
+                    key: "ns/billing".into(),
+                    value: b"{}".to_vec(),
+                    version: 10,
+                    expires_at_us: None,
+                    created_at_us: 100,
+                    updated_at_us: 100,
+                },
+                Effect::CountersRaise {
+                    kv_version_next: 50_000,
+                },
+            ],
+        )
+        .expect("valid take entry");
+        let take = Arc::new(take);
+
+        let mut kept = KeptOverlay::rebuild(&[], 0, 1, 10);
+        let tag = kept.begin_cycle();
+        kept.overlay_mut().apply_effects(&take.effects);
+        assert_eq!(kept.overlay().next_kv_version, 50_000);
+        kept.push_entry(take.clone(), tag).expect("push take");
+
+        let folded = vec![(1u64, take.clone())];
+        let kept = kept
+            .advance(&folded, 0, 1, 10)
+            .expect("advance while take is in flight");
+        assert_eq!(
+            kept.overlay().next_kv_version,
+            50_000,
+            "KeptEntry::kv_hi must include CountersRaise while Take is in flight"
+        );
+
+        let rebuilt = KeptOverlay::rebuild(&folded, 0, 1, 10);
+        assert_eq!(
+            rebuilt.overlay().next_kv_version,
+            50_000,
+            "Overlay::fold_effect must include CountersRaise on rebuild"
+        );
+        assert_eq!(kept.diff(&rebuilt), None);
+
+        // Once Take lands in the store, meta::KV_VERSION_NEXT is 50_000.
+        let landed = kept
+            .advance(&folded, 1, 1, 50_000)
+            .expect("advance after take lands");
+        assert_eq!(landed.overlay().next_kv_version, 50_000);
     }
 }

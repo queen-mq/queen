@@ -529,9 +529,20 @@ pub struct GroupPart {
 }
 
 /// Whether a query asks a group for its part of the score rather than the
-/// score: `inputs=1`.
+/// score: `inputs=1` without `view=tenant` (a tenant-view caller always gets
+/// the whole cluster's scored view, never a group's raw inputs).
 pub fn asks_part(query: Option<&str>) -> bool {
-    query.unwrap_or("").split('&').any(|kv| kv == "inputs=1")
+    let q = query.unwrap_or("");
+    let mut part = false;
+    for kv in q.split('&') {
+        if kv == "view=tenant" {
+            return false;
+        }
+        if kv == "inputs=1" {
+            part = true;
+        }
+    }
+    part
 }
 
 /// The score's inputs from each group's part, `(its sub-cluster, its part)`;
@@ -2337,5 +2348,15 @@ mod tests {
         assert_eq!(one.nodes[0].sub_cluster, None);
         assert_eq!(one.queues[0].pending, 999.0);
         assert_eq!(one.window_s, WINDOW.as_secs_f64());
+    }
+
+    #[test]
+    fn asks_part_ignores_inputs_flag_under_tenant_view() {
+        assert!(!asks_part(None));
+        assert!(!asks_part(Some("")));
+        assert!(asks_part(Some("inputs=1")));
+        assert!(asks_part(Some("foo=bar&inputs=1")));
+        assert!(!asks_part(Some("inputs=1&view=tenant")));
+        assert!(!asks_part(Some("view=tenant&inputs=1")));
     }
 }

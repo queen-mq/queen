@@ -1284,7 +1284,7 @@ impl InFlightEntry {
 // ---------------------------------------------------------------------------
 
 /// The disposition of one drained command after planning.
-enum Slot {
+pub(crate) enum Slot {
     /// Answer at once: a committed request-id hit or a whole-command refusal.
     Immediate(Reply),
     /// Logged into the new entry under this id; answered when it applies.
@@ -1349,7 +1349,7 @@ pub(crate) struct PlanOutput {
     /// Shared with the kept overlay (KEEP_OVERLAY), which holds the entries it
     /// has folded until they land.
     pub(crate) entry: Option<Arc<Entry>>,
-    slots: Vec<Slot>,
+    pub(crate) slots: Vec<Slot>,
     /// The request-id expiry step (§10.1) was included in `entry`.
     expired: bool,
     /// ...and the committed store held a full step's worth past the cutoff:
@@ -2011,6 +2011,7 @@ fn plan_commands_serial<R: Reads + ?Sized>(
         // are off), so the ablation prices the whole per-command O18 leg —
         // the two clock reads and the record — not just the histogram write.
         let cmd_started = crate::rsm::timing::stamp();
+        let cuts = cmd.cuts_entry();
         let slot = match planner.lookup_request_id(ov, &id) {
             Err(refusal) => Slot::Immediate(Reply::Refused(refusal)),
             Ok(Lookup::Committed(outcome)) => Slot::Immediate(Reply::Done { outcome, at: None }),
@@ -2023,6 +2024,11 @@ fn plan_commands_serial<R: Reads + ?Sized>(
                     match entry.add_command(id, outcome, effects) {
                         Ok(()) => {
                             seen.insert(id, ());
+                            // A move's take ends its entry: the KV counter rises
+                            // for the entries after it (`planner/moving.rs`).
+                            if cuts {
+                                cut = true;
+                            }
                             Slot::Logged(id)
                         }
                         Err(e) => Slot::Immediate(Reply::Refused(Refusal::retry(
@@ -2045,7 +2051,7 @@ fn plan_commands_serial<R: Reads + ?Sized>(
         if let Some(cmd_started) = cmd_started {
             record_command(&cmd, cmd_started.elapsed(), cfg.slow_command_ms, batch_len);
         }
-        cut = start.elapsed() > budget;
+        cut = cut || start.elapsed() > budget;
     }
     slots
 }

@@ -472,7 +472,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         for op in &cmd.timers {
             out.insert(self.queue_namespace(ov, &cmd.tenant, op.queue(), None)?);
         }
-        let reads = owner::StoreOwner(self.reads());
+        let reads = self.owner_reads(ov);
         let mut owners = Vec::new();
         for e in &cmd.extra_effects {
             owners.clear();

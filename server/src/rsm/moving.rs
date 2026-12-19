@@ -1308,7 +1308,12 @@ impl Cut {
                 }
             }
             Keyspace::Counters => match (self.counters.get(key), rows::i64_decode(v)) {
-                (Some(n), Ok(have)) => Cow::Owned(rows::i64_encode(have - *n as i64).to_vec()),
+                (Some(n), Ok(have)) => {
+                    let left = have
+                        .saturating_sub(i64::try_from(*n).unwrap_or(i64::MAX))
+                        .max(0);
+                    Cow::Owned(rows::i64_encode(left).to_vec())
+                }
                 _ => Cow::Borrowed(v),
             },
             _ => Cow::Borrowed(v),

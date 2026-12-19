@@ -395,7 +395,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
 
     /// The namespace alias row `kind`/`name` names, with what this cycle
     /// wrote.
-    fn alias_row(
+    pub(crate) fn alias_row(
         &self,
         ov: &Overlay,
         tenant: &str,
@@ -461,8 +461,22 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                     ),
                 ));
             }
-            if !label.is_empty() && label != old_label {
-                self.namespace_here(ov, tenant, &label, Some(queue))?;
+            if label != old_label {
+                if !label.is_empty() {
+                    self.namespace_here(ov, tenant, &label, Some(queue))?;
+                }
+                // A prepared step across namespaces counted itself open on
+                // `old_label`, not `label`: moving the queue before it finishes
+                // would let `label` freeze while that finish still writes it.
+                if self.open_parts(ov, tenant, &old_label)? > 0 {
+                    return Err(Refusal::retry(
+                        "unavailable",
+                        format!(
+                            "steps across namespaces are open on namespace {old_label:?}: \
+                             queue {queue} cannot change namespace until they finish"
+                        ),
+                    ));
+                }
             }
             return Ok(QueueFence::default());
         }
@@ -655,6 +669,34 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                 ))
             }
             None => {}
+        }
+        if let CatalogOp::Alias {
+            kind,
+            name,
+            namespace,
+        } = &c.op
+        {
+            // A new alias moves rows from `old_ns` to `namespace`: neither may
+            // be mid-move, and no prepared cross-step may be open on `old_ns`
+            // (its finish would otherwise write into `namespace` after a
+            // freeze of `namespace` saw zero open parts).
+            let old_ns = match kind.as_str() {
+                namespaces::ALIAS_KV => namespaces::namespace_of_kv_ns(name),
+                _ => namespaces::DEFAULT,
+            };
+            if self.owners().any() {
+                self.guard_owner(ov, &c.tenant, old_ns)?;
+                self.guard_owner(ov, &c.tenant, namespace)?;
+            }
+            if self.open_parts(ov, &c.tenant, old_ns)? > 0 {
+                return Err(Refusal::retry(
+                    "unavailable",
+                    format!(
+                        "steps across namespaces are open on namespace {old_ns:?}: \
+                         alias {kind}/{name} -> {namespace:?} waits until they finish"
+                    ),
+                ));
+            }
         }
         let op = KvOp::Put {
             ns: CATALOG_KV_NS.to_string(),

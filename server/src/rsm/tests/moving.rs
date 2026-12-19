@@ -2546,3 +2546,460 @@ async fn a_timer_due_in_the_cycle_that_freezes_its_namespace_does_not_fire() {
     close(gs).await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Regression for the Jepsen W32/W5/W18 I18 halt + serial-planner `cuts_entry`
+/// + `skip_marker_of`:
+/// 1. With `threads == 1` (`plan_commands_serial`), a `MoveOp::Take` raising
+///    `kv_version_next` cuts the entry so a KV write in the same batch is
+///    deferred rather than stamped with a mismatched KV version.
+/// 2. Planning the deferred KV write in the very next cycle while `Take` is
+///    still in flight (both `KEEP_OVERLAY` advancing and `KEEP_OVERLAY` off /
+///    rebuilding) stamps `kv_version_base == raised`, and both entries apply
+///    without tripping `I18`.
+/// 3. `apply::skip_marker_of` on the `Take` entry advances `kv_version_base`
+///    to the raised counter.
+#[test]
+fn take_raising_kv_version_pipelined_and_serial_apply_without_i18() {
+    use crate::namespaces::GroupPlace;
+    use crate::rsm::apply::{skip_marker_of, Applier, Committed as ApplyCommitted, NoNotify};
+    use crate::rsm::batcher::{plan_cycle_blocking, Command, KeepCfg, PlannerState, Slot};
+    use crate::rsm::dedup::DedupFront;
+    use crate::rsm::planner::catalog::{CatalogCommand, CatalogOp};
+    use crate::rsm::planner::kv::{KvCommand, KvExpiry, KvOp};
+    use crate::rsm::planner::PlanConfig;
+    use crate::rsm::tests::apply::{cfg as apply_cfg, seg_opts};
+    use crate::rsm::tests::planner_harness as h;
+
+    const RAISED: u64 = 50_000;
+    let cell = h::Cell::new("take-i18");
+    {
+        use crate::rsm::store::{meta, Store, TypedWrites, Writes};
+        let mut w = cell.node.store().write().expect("write");
+        w.set_meta_u32(
+            meta::CLUSTER_VERSION,
+            u32::from(crate::rsm::effect::VERSION_10),
+        )
+        .expect("cluster version");
+        w.commit().expect("commit");
+    }
+    let apply_one = |index: u64, entry: Arc<crate::rsm::entry::Entry>| {
+        let (mut a, _) = Applier::open(
+            cell.node.store(),
+            &cell.node.seg_dir(),
+            seg_opts(),
+            apply_cfg(),
+            Arc::new(NoNotify),
+        )
+        .expect("open applier");
+        a.apply(&ApplyCommitted {
+            index,
+            term: 1,
+            entry,
+        })
+        .expect("apply entry");
+        a.durable_point().expect("durable point");
+    };
+    let front = Arc::new(DedupFront::disabled());
+    let cfg = PlanConfig {
+        place: GroupPlace {
+            group: 1,
+            tenant_groups: 1,
+            pins: Default::default(),
+        },
+        cycle_cluster_version: Some(u32::from(crate::rsm::effect::VERSION_10)),
+        ..PlanConfig::default()
+    };
+
+    // 1. Arrive so Take is accepted on group 1.
+    let arrive = Command::Catalog(CatalogCommand {
+        request_id: h::rid(1),
+        tenant: TENANT.into(),
+        op: CatalogOp::Move(MoveOp::Arrive {
+            spec: spec("m-i18", "billing", 0, 1),
+            aliases: Vec::new(),
+        }),
+    });
+    let mut state = PlannerState::default();
+    let keep = KeepCfg {
+        enabled: true,
+        epoch: 1,
+        verify: true,
+        reset_every: 0,
+    };
+    let out = plan_cycle_blocking(
+        cell.node.store_arc(),
+        &front,
+        &mut state,
+        keep,
+        1,
+        None,
+        None,
+        Vec::new(),
+        vec![arrive],
+        cfg.clone(),
+        cell.now(),
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .expect("plan arrive");
+    let arrive_entry = out.entry.expect("arrive entry");
+    apply_one(1, arrive_entry);
+
+    // 2. Same batch on 1 planner thread (`plan_commands_serial`): Take raising
+    //    KV version to RAISED, followed by a KV write. Take must cut the entry.
+    let take_cmd = Command::Catalog(CatalogCommand {
+        request_id: h::rid(2),
+        tenant: TENANT.into(),
+        op: CatalogOp::Move(MoveOp::Take {
+            spec: spec("m-i18", "billing", 0, 1),
+            kv_next: RAISED,
+        }),
+    });
+    let kv_cmd = Command::Kv(KvCommand {
+        request_id: h::rid(3),
+        tenant: TENANT.into(),
+        ops: vec![KvOp::Put {
+            ns: "billing".into(),
+            key: "k1".into(),
+            value: b"v1".to_vec(),
+            expiry: KvExpiry::Forever,
+            expect: None,
+            required: true,
+            if_absent: false,
+        }],
+    });
+    let out1 = plan_cycle_blocking(
+        cell.node.store_arc(),
+        &front,
+        &mut state,
+        keep,
+        1,
+        None,
+        None,
+        Vec::new(),
+        vec![take_cmd, kv_cmd],
+        cfg.clone(),
+        cell.now(),
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .expect("plan take + deferred kv");
+    let take_entry = out1.entry.expect("take entry");
+    take_entry.validate().expect("take entry validates");
+    assert_eq!(
+        skip_marker_of(&take_entry).kv_version_base,
+        RAISED,
+        "skip_marker_of must include CountersRaise"
+    );
+    let deferred = match out1.slots.into_iter().nth(1).expect("second slot") {
+        Slot::Deferred(cmd) => *cmd,
+        _ => panic!("KV put after Take must be deferred on 1-thread serial path"),
+    };
+
+    // 3. Plan the deferred KV put while Take is STILL IN FLIGHT (index 2 not
+    //    applied yet): `keep.verify = true` exercises BOTH `KeptOverlay::advance`
+    //    and `KeptOverlay::rebuild` and asserts they agree.
+    let out2 = plan_cycle_blocking(
+        cell.node.store_arc(),
+        &front,
+        &mut state,
+        keep,
+        1,
+        None,
+        None,
+        vec![(2, take_entry.clone())],
+        vec![deferred],
+        cfg,
+        cell.now(),
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .expect("plan pipelined kv");
+    assert!(
+        state.stats.mismatches.is_empty(),
+        "kept vs rebuild must match: {:?}",
+        state.stats.mismatches
+    );
+    let kv_entry = out2.entry.expect("kv entry");
+    assert_eq!(
+        kv_entry.kv_version_base, RAISED,
+        "pipelined entry after Take must start at raised kv_version_base"
+    );
+
+    // 4. Apply both entries in order: no I18 failure.
+    apply_one(2, take_entry);
+    apply_one(3, kv_entry);
+}
+
+/// A queue relabel or new alias moves rows from `old_ns` to `new_ns`. While a
+/// prepared cross-step is open on `old_ns`, both must wait (`unavailable`) so
+/// `new_ns` cannot freeze with zero open parts and take that step's finish into
+/// a frozen namespace. And a new alias cannot target a frozen namespace.
+#[test]
+fn relabel_and_alias_wait_for_open_cross_steps_and_respect_freeze() {
+    use crate::namespaces::{GroupPlace, ALIAS_KV, ALIAS_LOCK};
+    use crate::rsm::apply::{Applier, Committed as ApplyCommitted, NoNotify};
+    use crate::rsm::dedup::DedupFront;
+    use crate::rsm::effect::{Effect, QueueConfig};
+    use crate::rsm::moving::OwnerStates;
+    use crate::rsm::planner::catalog::{CatalogCommand, CatalogOp};
+    use crate::rsm::planner::kv::{KvExpiry, KvOp};
+    use crate::rsm::planner::{EffectsCommand, Overlay, Plan, PlanConfig, Planner};
+    use crate::rsm::state::Committed;
+    use crate::rsm::store::{Store, TypedReads};
+    use crate::rsm::tests::apply::{cfg as apply_cfg, seg_opts};
+    use crate::rsm::tests::planner_harness as h;
+
+    let cell = h::Cell::new("relabel-alias-open-step");
+    let owners = Arc::new(OwnerStates::new());
+    let cfg = PlanConfig {
+        place: GroupPlace {
+            group: 0,
+            tenant_groups: 1,
+            pins: Default::default(),
+        },
+        owners: owners.clone(),
+        cycle_cluster_version: Some(u32::from(crate::rsm::effect::VERSION_10)),
+        ..PlanConfig::default()
+    };
+    let front = DedupFront::disabled();
+
+    // Create queue `orders` in the default namespace `""`.
+    let q_cfg = QueueConfig {
+        namespace: None,
+        ..h::qcfg()
+    };
+    let make_q = EffectsCommand {
+        request_id: h::rid(1),
+        tenant: TENANT.into(),
+        effects: vec![Effect::QueueUpsert {
+            tenant: TENANT.into(),
+            queue: "orders".into(),
+            cfg: q_cfg.clone(),
+        }],
+    };
+    let e1 = cell
+        .node
+        .store()
+        .read(|r| {
+            let mut ov = Overlay::new(r.next_pid()?, r.kv_version_next()?);
+            ov.mark_cycle_start();
+            let p = Planner::new(Committed::new(r), cell.now(), cfg.clone(), &front, None);
+            let Plan::Logged { effects, outcome } =
+                p.plan_effects(&mut ov, &make_q).expect("make q")
+            else {
+                panic!("expected logged");
+            };
+            let mut e =
+                crate::rsm::entry::Entry::new(cell.now(), ov.cycle_pid_base(), ov.cycle_kv_base());
+            e.add_command(make_q.request_id, outcome, effects)
+                .expect("add");
+            Ok(e)
+        })
+        .expect("plan make_q");
+    {
+        let (mut a, _) = Applier::open(
+            cell.node.store(),
+            &cell.node.seg_dir(),
+            seg_opts(),
+            apply_cfg(),
+            Arc::new(NoNotify),
+        )
+        .expect("open applier");
+        a.apply(&ApplyCommitted {
+            index: 1,
+            term: 1,
+            entry: Arc::new(e1),
+        })
+        .expect("apply make_q");
+        a.durable_point().expect("durable point");
+    }
+
+    // Prepare a cross-step touching both default-namespace KV (`""`) and KV
+    // namespace `"legacy"`, so `o/""` and `o/"legacy"` are both open.
+    let mut part = h::txn(2);
+    part.tenant = TENANT.into();
+    part.kv = vec![
+        KvOp::Put {
+            ns: "".into(),
+            key: "d".into(),
+            value: b"0".to_vec(),
+            expiry: KvExpiry::Forever,
+            expect: None,
+            required: true,
+            if_absent: false,
+        },
+        KvOp::Put {
+            ns: "legacy".into(),
+            key: "k".into(),
+            value: b"1".to_vec(),
+            expiry: KvExpiry::Forever,
+            expect: None,
+            required: true,
+            if_absent: false,
+        },
+    ];
+    let cmd_bytes = postcard::to_allocvec(&part).expect("encode part");
+
+    cell.node
+        .store()
+        .read(|r| {
+            let now = cell.now();
+            let mut ov = Overlay::new(r.next_pid()?, r.kv_version_next()?);
+            ov.mark_cycle_start();
+            let p = Planner::new(Committed::new(r), now, cfg.clone(), &front, None);
+
+            // Prepare step `s1` on default namespace `""`.
+            let prep = CatalogCommand {
+                request_id: h::rid(3),
+                tenant: TENANT.into(),
+                op: CatalogOp::CrossPrepare {
+                    step: "s1".into(),
+                    body: "{}".into(),
+                    cmd: cmd_bytes.clone(),
+                    deadline_us: now + 30_000_000,
+                    groups: vec![0, 1],
+                },
+            };
+            assert!(
+                matches!(p.plan_catalog(&mut ov, &prep), Ok(Plan::Logged { .. })),
+                "prepare must succeed"
+            );
+
+            // Relabeling `orders` from `""` -> `"billing"` must wait.
+            let relabel = EffectsCommand {
+                request_id: h::rid(4),
+                tenant: TENANT.into(),
+                effects: vec![Effect::QueueUpsert {
+                    tenant: TENANT.into(),
+                    queue: "orders".into(),
+                    cfg: QueueConfig {
+                        namespace: Some("billing".into()),
+                        ..q_cfg.clone()
+                    },
+                }],
+            };
+            let err = p
+                .plan_effects(&mut ov, &relabel)
+                .expect_err("relabel must refuse while cross-step is open on old_ns");
+            assert_eq!(err.code, "unavailable");
+            assert!(err.retryable);
+
+            // Creating a KV alias `legacy -> billing` or lock alias `inv -> billing` must wait.
+            for (rid, kind, name) in [(5, ALIAS_KV, "legacy"), (6, ALIAS_LOCK, "inv")] {
+                let alias = CatalogCommand {
+                    request_id: h::rid(rid),
+                    tenant: TENANT.into(),
+                    op: CatalogOp::Alias {
+                        kind: kind.into(),
+                        name: name.into(),
+                        namespace: "billing".into(),
+                    },
+                };
+                let err = p
+                    .plan_catalog(&mut ov, &alias)
+                    .expect_err("alias must refuse while cross-step is open on old_ns");
+                assert_eq!(err.code, "unavailable");
+                assert!(err.retryable);
+            }
+
+            // Finish the cross-step (abort): open_parts drops back to 0.
+            let fin = CatalogCommand {
+                request_id: h::rid(7),
+                tenant: TENANT.into(),
+                op: CatalogOp::CrossFinish {
+                    step: "s1".into(),
+                    commit: false,
+                    cmd: Vec::new(),
+                },
+            };
+            assert!(
+                matches!(p.plan_catalog(&mut ov, &fin), Ok(Plan::Logged { .. })),
+                "finish must succeed"
+            );
+
+            // Now relabeling `orders` -> `"billing"` succeeds.
+            assert!(
+                matches!(p.plan_effects(&mut ov, &relabel), Ok(Plan::Logged { .. })),
+                "relabel succeeds once open_parts is 0"
+            );
+
+            // Freeze `"billing"`: adding an alias targeting `"billing"` must be refused.
+            let freeze = MoveOp::Freeze {
+                spec: MoveSpec {
+                    version: 2,
+                    ..spec("m-alias", "billing", 0, 1)
+                },
+                max_ms: 60_000,
+            };
+            p.plan_move(&mut ov, TENANT, &freeze).expect("freeze");
+            let alias_frozen = CatalogCommand {
+                request_id: h::rid(8),
+                tenant: TENANT.into(),
+                op: CatalogOp::Alias {
+                    kind: ALIAS_KV.into(),
+                    name: "legacy".into(),
+                    namespace: "billing".into(),
+                },
+            };
+            let err = p
+                .plan_catalog(&mut ov, &alias_frozen)
+                .expect_err("alias into frozen namespace must refuse");
+            assert_eq!(err.code, "unavailable");
+            assert!(err.retryable);
+            Ok(())
+        })
+        .expect("read");
+}
+
+#[test]
+fn cut_row_clamps_retained_bytes_counter_at_zero() {
+    use crate::rsm::moving::Cut;
+    use crate::rsm::store::{keys, rows, Keyspace, Store, TypedWrites, Writes};
+    use crate::rsm::tests::planner_harness as h;
+
+    let cell = h::Cell::new("cut-clamp");
+    let pid = 1u64;
+    let mut w = cell.node.store().write().expect("write");
+    w.create_partition(
+        pid,
+        &rows::PartitionRow {
+            tenant: TENANT.into(),
+            queue: "q".into(),
+            partition: "0".into(),
+            last_offset: 9,
+            log_start: 0,
+            txns_start: 10,
+            rows_start: 10,
+            unrowed_bytes: 1_000,
+            uuid: [0; 16],
+            created_at_us: 1,
+            last_created_at_us: 1,
+            last_write_at_us: 1,
+            oldest_live_at_us: None,
+        },
+    )
+    .expect("create partition");
+    w.commit().expect("commit");
+
+    let key = keys::counter_partition(pid, keys::Counter::RetainedBytes);
+    let cut = cell
+        .node
+        .store()
+        .read(|r| Cut::new(r, &[(pid, 10)]))
+        .expect("cut");
+    // Even if the stored counter drifted below `unrowed_bytes`, the cut clamps
+    // at 0 instead of writing a negative byte count.
+    let small = rows::i64_encode(400);
+    let out = cut.row(Keyspace::Counters, &key, &small);
+    assert_eq!(rows::i64_decode(&out).expect("decode"), 0);
+}

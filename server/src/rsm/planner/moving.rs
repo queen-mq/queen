@@ -933,13 +933,20 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
         }
     }
 
+    /// [`owner::OwnerReads`] over the planner's overlay first, then committed
+    /// state: an in-flight queue create/relabel, partition create, or alias is
+    /// seen by [`owner::effect_owners`] as the rest of the planner sees it.
+    pub(crate) fn owner_reads<'p>(&'p self, ov: &'p Overlay) -> PlannerOwner<'p, R> {
+        PlannerOwner { planner: self, ov }
+    }
+
     /// The guard for explicit effects (an `Effects` command: the consumption
     /// engine's checkpoints, a seek, the admin routes).
     pub(crate) fn guard_effects(&self, ov: &Overlay, effects: &[Effect]) -> Result<(), Refusal> {
         if !self.cfg.owners.any() {
             return Ok(());
         }
-        let reads = owner::StoreOwner(self.reads());
+        let reads = self.owner_reads(ov);
         let mut owners = Vec::new();
         for e in effects {
             owners.clear();
@@ -957,5 +964,52 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
             }
         }
         Ok(())
+    }
+}
+
+/// Overlay-aware [`owner::OwnerReads`] for the planner.
+pub(crate) struct PlannerOwner<'a, R: Reads + ?Sized> {
+    planner: &'a Planner<'a, R>,
+    ov: &'a Overlay,
+}
+
+impl<R: Reads + ?Sized> owner::OwnerReads for PlannerOwner<'_, R> {
+    fn queue_label(&self, tenant: &str, queue: &str) -> Option<Option<String>> {
+        self.planner
+            .queue_cfg(self.ov, tenant, queue)
+            .ok()
+            .flatten()
+            .map(|cfg| cfg.namespace)
+    }
+
+    fn partition_queue(&self, pid: crate::rsm::effect::Pid) -> Option<(String, String)> {
+        self.planner
+            .partition_key(self.ov, pid)
+            .ok()
+            .flatten()
+            .map(|(t, q, _)| (t, q))
+    }
+
+    fn kv_alias(&self, tenant: &str, kv_ns: &str) -> Option<String> {
+        self.planner
+            .alias_row(self.ov, tenant, crate::namespaces::ALIAS_KV, kv_ns)
+            .ok()
+            .flatten()
+    }
+
+    fn lock_alias(&self, tenant: &str, name: &str) -> Option<String> {
+        self.planner
+            .alias_row(self.ov, tenant, crate::namespaces::ALIAS_LOCK, name)
+            .ok()
+            .flatten()
+    }
+
+    fn row_value(&self, ks: crate::rsm::store::Keyspace, key: &[u8]) -> Option<Vec<u8>> {
+        self.planner
+            .reads()
+            .get_raw(ks, key)
+            .ok()
+            .flatten()
+            .map(|v| v.to_vec())
     }
 }

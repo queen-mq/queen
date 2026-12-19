@@ -627,18 +627,21 @@ pub fn is_skip_marker(e: &Entry) -> bool {
 /// the ids it reserved are burned, never reused, so every entry planned after
 /// it keeps its bases (I18) and applies.
 pub fn skip_marker_of(e: &Entry) -> Entry {
-    let (mut pids, mut kvs) = (0u64, 0u64);
+    let (mut pids, mut kvs, mut kv_raise) = (0u64, 0u64, 0u64);
     for eff in &e.effects {
         match eff.assigns() {
             Assigns::Pid(_) => pids += 1,
             Assigns::KvVersion(_) => kvs += 1,
             Assigns::Nothing => {}
         }
+        if let Effect::CountersRaise { kv_version_next } = eff {
+            kv_raise = kv_raise.max(*kv_version_next);
+        }
     }
     Entry::new(
         e.now_us.max(1),
         e.pid_base.saturating_add(pids),
-        e.kv_version_base.saturating_add(kvs),
+        e.kv_version_base.saturating_add(kvs).max(kv_raise),
     )
 }
 

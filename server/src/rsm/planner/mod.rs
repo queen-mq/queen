@@ -2095,6 +2095,9 @@ impl Overlay {
                     Tagged { v: None, tag },
                 );
             }
+            Effect::CountersRaise { kv_version_next } => {
+                self.next_kv_version = self.next_kv_version.max(*kv_version_next);
+            }
             // Timers (WP-2.3): the planner reads them through the overlay for
             // the schedule/cancel verdicts and the fire step's candidate set.
             Effect::TimerUpsert { .. }

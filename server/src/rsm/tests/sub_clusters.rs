@@ -307,6 +307,10 @@ fn ctx() -> ReqCtx {
 /// A call of the API, sent again on a 503 or a timeout as a client does
 /// (these tests run several clusters at once on one machine).
 async fn api(r: &dyn Rsm, method: &str, path: &str, body: Value) -> (u16, Value) {
+    let (path, query) = match path.split_once('?') {
+        Some((p, q)) => (p, Some(q.to_string())),
+        None => (path, None),
+    };
     let end = Instant::now() + Duration::from_secs(30);
     let out = loop {
         let out = r
@@ -315,7 +319,7 @@ async fn api(r: &dyn Rsm, method: &str, path: &str, body: Value) -> (u16, Value)
                 ApiReq {
                     method: method.into(),
                     path: path.into(),
-                    query: None,
+                    query: query.clone(),
                     body: if body.is_null() {
                         Vec::new()
                     } else {
@@ -1170,6 +1174,28 @@ async fn the_overview_and_the_health_score_cover_every_sub_cluster() {
             .as_array()
             .map_or(0, |a| a.iter().filter(|c| c["check"] == "leader").count());
         assert_eq!(leader_checks, 2, "one leader per sub-cluster: {h}");
+
+        // A tenant-view caller passing `?inputs=1` still gets the whole
+        // cluster's tenant score, not one sub-cluster's score or raw inputs.
+        let (s, th) = api(
+            &**r,
+            "GET",
+            "/api/v1/status/health?inputs=1&view=tenant",
+            Value::Null,
+        )
+        .await;
+        assert_eq!(s, 200, "{th}");
+        assert_eq!(th["view"], "tenant", "{th}");
+        assert_eq!(th["voters"], 6, "both sub-clusters scored together: {th}");
+        assert!(
+            th.get("nodes").is_none(),
+            "no node details in tenant view: {th}"
+        );
+        assert_eq!(
+            th["subClusters"].as_array().map(Vec::len),
+            Some(2),
+            "both sub-clusters listed: {th}"
+        );
     }
     close(sub0.into_iter().chain(sub1).collect()).await;
     let _ = std::fs::remove_dir_all(&root);

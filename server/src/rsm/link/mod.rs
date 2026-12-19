@@ -533,16 +533,24 @@ impl Cursor {
     /// Advance past the source entry at `index`/`term`, once it is planned.
     pub fn advance(&mut self, index: u64, term: u64, e: &super::entry::Entry) {
         use super::effect::Assigns;
+        let mut kv_raise = 0u64;
         for eff in &e.effects {
             match eff.assigns() {
                 Assigns::Pid(_) => self.next_pid += 1,
                 Assigns::KvVersion(_) => self.kv_version_next += 1,
                 Assigns::Nothing => {}
             }
-            if let Effect::ClusterVersionSet { version } = eff {
-                self.cluster_version = self.cluster_version.max(*version);
+            match eff {
+                Effect::ClusterVersionSet { version } => {
+                    self.cluster_version = self.cluster_version.max(*version);
+                }
+                Effect::CountersRaise { kv_version_next } => {
+                    kv_raise = kv_raise.max(*kv_version_next);
+                }
+                _ => {}
             }
         }
+        self.kv_version_next = self.kv_version_next.max(kv_raise);
         self.last_now_us = e.now_us;
         self.position = Position {
             index,
@@ -600,5 +608,65 @@ mod tests {
         assert_eq!(reader_name(Some("eu-west"), &id), "eu-west");
         // A role row without an id (none this build writes).
         assert_eq!(reader_name(None, ""), "standby");
+    }
+
+    #[test]
+    fn cursor_advance_honours_counters_raise() {
+        use crate::rsm::entry::{Entry, Outcome};
+
+        let mut cur = Cursor {
+            position: Position {
+                index: 1,
+                term: 1,
+                now_us: 100,
+            },
+            next_pid: 1,
+            kv_version_next: 10,
+            last_now_us: 100,
+            cluster_version: u32::from(super::super::effect::VERSION_10),
+        };
+        let mut take = Entry::new(101, 1, 10);
+        take.add_command(
+            [1; 16],
+            Outcome::Empty,
+            vec![
+                Effect::KvPut {
+                    tenant: "acme".into(),
+                    ns: crate::namespaces::CATALOG_KV_NS.into(),
+                    key: "ns/billing".into(),
+                    value: b"{}".to_vec(),
+                    version: 10,
+                    expires_at_us: None,
+                    created_at_us: 101,
+                    updated_at_us: 101,
+                },
+                Effect::CountersRaise {
+                    kv_version_next: 50_000,
+                },
+            ],
+        )
+        .expect("take entry");
+        cur.admit(1, 2, &take).expect("take matches base 10");
+        cur.advance(2, 1, &take);
+        assert_eq!(cur.kv_version_next, 50_000);
+
+        let mut next = Entry::new(102, 1, 50_000);
+        next.add_command(
+            [2; 16],
+            Outcome::Empty,
+            vec![Effect::KvPut {
+                tenant: "acme".into(),
+                ns: "billing".into(),
+                key: "k".into(),
+                value: b"v".to_vec(),
+                version: 50_000,
+                expires_at_us: None,
+                created_at_us: 102,
+                updated_at_us: 102,
+            }],
+        )
+        .expect("next entry");
+        cur.admit(2, 3, &next)
+            .expect("entry after Take uses raised kv_version_base");
     }
 }
