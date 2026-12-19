@@ -359,6 +359,83 @@ async fn the_give_away_walks_only_the_rows_that_carry_an_index() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Gemini's review (12-18), point 6: apply's backstop skipped the effects
+/// that write a whole tenant (a purge, a discovery group's delete), which the
+/// planner's guard refuses while a namespace of the tenant is not active, and
+/// judged an imported delete by nothing. With billing frozen: each is refused,
+/// and the same effects of another tenant or another namespace are not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_backstop_refuses_tenant_effects_and_deletes_of_a_frozen_namespace() {
+    use crate::rsm::apply::backstop_judge;
+    use crate::rsm::effect::{Effect, ImportedRow};
+    use crate::rsm::moving::{OwnerState, OwnerStates};
+    use crate::rsm::owner::StoreOwner;
+    use crate::rsm::store::{keys, Keyspace};
+    let dir = scratch("backstop");
+    let gs = open_groups(&dir, 50).await;
+    let g0: &dyn Rsm = &*gs[0];
+    billing_workload(g0).await;
+    kv(
+        g0,
+        json!([{"op": "put", "ns": "audit-kv", "key": "a", "value": 1, "forever": true}]),
+    )
+    .await
+    .expect("kv");
+    let owners = OwnerStates::new();
+    owners.set_applied(vec![(NsKey::new(TENANT, "billing"), OwnerState::Frozen)]);
+    let delete_of = |ns: &str, key: &str| Effect::ImportRows {
+        rows: vec![ImportedRow {
+            ks: Keyspace::Kv.slot() as u8,
+            key: keys::kv(TENANT, ns, key),
+            value: None,
+        }],
+    };
+    let cases: Vec<(&str, Effect, bool)> = vec![
+        (
+            "a purge of its tenant",
+            Effect::TenantPurge {
+                tenant: TENANT.into(),
+            },
+            true,
+        ),
+        (
+            "a purge of another tenant",
+            Effect::TenantPurge {
+                tenant: "someone-else".into(),
+            },
+            false,
+        ),
+        (
+            "a discovery group's delete",
+            Effect::GroupDelete {
+                tenant: TENANT.into(),
+                queue: String::new(),
+                group: "g".into(),
+            },
+            true,
+        ),
+        (
+            "an imported delete of its row",
+            delete_of("billing", "rate"),
+            true,
+        ),
+        (
+            "an imported delete of another's row",
+            delete_of("audit-kv", "a"),
+            false,
+        ),
+    ];
+    gs[0].with_store_for_test(|r| {
+        for (what, e, refused) in &cases {
+            let got = backstop_judge(&owners, &StoreOwner(r), e);
+            assert_eq!(got.is_some(), *refused, "{what}: {got:?}");
+        }
+        Ok(())
+    });
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_namespace_moves_with_everything_and_only_its_new_group_serves_it() {
     let dir = scratch("move");

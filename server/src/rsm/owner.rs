@@ -104,6 +104,11 @@ pub trait OwnerReads {
     fn lock_alias(&self, _tenant: &str, _name: &str) -> Option<String> {
         None
     }
+    /// The row at `key` of keyspace `ks`, when one is there: what an
+    /// imported delete removes, judged by its owner.
+    fn row_value(&self, _ks: crate::rsm::store::Keyspace, _key: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
 }
 
 /// The namespace a queue's configuration puts it in.
@@ -315,7 +320,13 @@ pub fn effect_owners(e: &Effect, r: &dyn OwnerReads, out: &mut Vec<Owner>) {
                 let Some(ks) = crate::rsm::store::Keyspace::ALL.get(row.ks as usize) else {
                     continue;
                 };
-                if let Some(v) = &row.value {
+                // A delete is judged by the row it removes (Gemini's review,
+                // point 6): that row's namespace is the one it writes.
+                let old = match &row.value {
+                    Some(_) => None,
+                    None => r.row_value(*ks, &row.key),
+                };
+                if let Some(v) = row.value.as_deref().or(old.as_deref()) {
                     if let Some(o) = row_owner(*ks, &row.key, v, r) {
                         if !out.contains(&o) {
                             out.push(o);
@@ -505,6 +516,10 @@ impl<R: Reads + ?Sized> OwnerReads for StoreOwner<'_, R> {
         alias_of(self.0, tenant, namespaces::ALIAS_LOCK, name)
             .ok()
             .flatten()
+    }
+
+    fn row_value(&self, ks: crate::rsm::store::Keyspace, key: &[u8]) -> Option<Vec<u8>> {
+        self.0.get_raw(ks, key).ok().flatten().map(|v| v.to_vec())
     }
 }
 

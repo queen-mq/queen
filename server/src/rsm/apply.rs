@@ -1059,6 +1059,67 @@ struct CounterCache {
     stamps: HashMap<Box<[u8]>, i64, crate::rsm::fasthash::FxBuild>,
 }
 
+/// Apply's backstop of the guard (PLAN_GROUPS_AND_MOVES.md, rule 2), as a
+/// judgement: why effect `e` may not apply given the applied owner flags,
+/// or `None`. An effect that writes a namespace the flags list is refused
+/// unless it is the move's own work in that state; one that writes a whole
+/// tenant (a purge, a discovery group's delete) is refused while any of its
+/// namespaces is not active here, as the planner's guard refuses it.
+pub(crate) fn backstop_judge(
+    owners: &crate::rsm::moving::OwnerStates,
+    r: &dyn crate::rsm::owner::OwnerReads,
+    e: &Effect,
+) -> Option<String> {
+    use crate::rsm::moving::OwnerState;
+    use crate::rsm::owner::Owner;
+    let mut found = Vec::new();
+    crate::rsm::owner::effect_owners(e, r, &mut found);
+    for o in found {
+        let listed: Vec<(crate::rsm::owner::NsKey, OwnerState)> = match o {
+            Owner::Namespace(k) => owners
+                .applied_state(&k)
+                .map(|s| (k, s))
+                .into_iter()
+                .collect(),
+            Owner::Tenant(t) => owners.applied_of_tenant(&t),
+            Owner::Group | Owner::Node => Vec::new(),
+        };
+        let whole_tenant = matches!(e, Effect::TenantPurge { .. })
+            || matches!(e, Effect::GroupDelete { queue, .. } if queue.is_empty());
+        for (k, state) in listed {
+            let allowed = match state {
+                OwnerState::Active => true,
+                _ if whole_tenant => false,
+                OwnerState::Arriving => matches!(
+                    e,
+                    Effect::Append { .. }
+                        | Effect::ImportRows { .. }
+                        | Effect::MoveDrop { .. }
+                        | Effect::GarbageAdd { .. }
+                        | Effect::DeleteChunk { .. }
+                ),
+                OwnerState::Frozen | OwnerState::Moved => matches!(
+                    e,
+                    Effect::MoveUnindex { .. }
+                        | Effect::MoveDrop { .. }
+                        | Effect::GarbageAdd { .. }
+                        | Effect::DeleteChunk { .. }
+                ),
+            };
+            if !allowed {
+                return Some(format!(
+                    "a {} effect writes namespace {:?} of tenant {:?}, which is {state:?} here: \
+                     a path that writes skipped the guard",
+                    e.kind().name(),
+                    k.namespace,
+                    k.tenant
+                ));
+            }
+        }
+    }
+    None
+}
+
 /// A counter key the store would refuse, refused when it is made (see
 /// [`CounterCache::add`]): the same `KeyTooLong` the store's own write returns.
 fn check_counter_key<W: Writes + ?Sized>(writes: &W, key: &[u8]) -> crate::rsm::store::Result<()> {
@@ -4283,7 +4344,6 @@ impl<'s, S: Store> Applier<'s, S> {
     /// state, so every member judges an entry the same; a hit stops this
     /// group, as every other refusal of apply does.
     fn backstop(&self, e: &Effect) -> Result<()> {
-        use crate::rsm::moving::OwnerState;
         let Some(en) = &self.engine else {
             return Ok(());
         };
@@ -4291,52 +4351,16 @@ impl<'s, S: Store> Applier<'s, S> {
         if !owners.any_applied() {
             return Ok(());
         }
-        let mut found = Vec::new();
-        crate::rsm::owner::effect_owners(
-            e,
-            &crate::rsm::owner::StoreOwner(&self.writes),
-            &mut found,
-        );
-        for o in found {
-            let crate::rsm::owner::Owner::Namespace(k) = o else {
-                continue;
-            };
-            let Some(state) = owners.applied_state(&k) else {
-                continue;
-            };
-            let allowed = match state {
-                OwnerState::Arriving => matches!(
-                    e,
-                    Effect::Append { .. }
-                        | Effect::ImportRows { .. }
-                        | Effect::MoveDrop { .. }
-                        | Effect::GarbageAdd { .. }
-                        | Effect::DeleteChunk { .. }
-                ),
-                OwnerState::Frozen | OwnerState::Moved => matches!(
-                    e,
-                    Effect::MoveUnindex { .. }
-                        | Effect::MoveDrop { .. }
-                        | Effect::GarbageAdd { .. }
-                        | Effect::DeleteChunk { .. }
-                ),
-                OwnerState::Active => true,
-            };
-            if !allowed {
+        match backstop_judge(owners, &crate::rsm::owner::StoreOwner(&self.writes), e) {
+            None => Ok(()),
+            Some(detail) => {
                 crate::rsm::moving::note_backstop_hit();
-                return Err(ApplyError::Inconsistent {
+                Err(ApplyError::Inconsistent {
                     what: "the namespace guard",
-                    detail: format!(
-                        "a {} effect writes namespace {:?} of tenant {:?}, which is {state:?} \
-                         here: a path that writes skipped the guard",
-                        e.kind().name(),
-                        k.namespace,
-                        k.tenant
-                    ),
-                });
+                    detail,
+                })
             }
         }
-        Ok(())
     }
 
     fn forget_counters(&mut self, prefix: &[u8]) {
