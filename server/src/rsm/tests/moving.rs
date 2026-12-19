@@ -740,6 +740,54 @@ async fn a_seek_below_a_skipping_copy_calls_the_move_off() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A transaction's position on a partition that does not exist yet makes the
+/// partition (the engine leaves it to the planner). In a frozen namespace it
+/// waits like a push; before, it passed the guard and apply's backstop
+/// stopped every member of the sub-cluster on its entry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_frozen_namespace_takes_no_position_that_makes_a_partition() {
+    let dir = scratch("frozen-pos");
+    let gs = open_groups(&dir, 50).await;
+    let g0: &dyn Rsm = &*gs[0];
+    billing_workload(g0).await;
+    let (s, _) = api(g0, "POST", "/api/v1/configure", json!({"queue": "other.q"})).await;
+    assert!(s < 300);
+    let frozen = MoveSpec {
+        version: 2,
+        ..spec("m-fp", "billing", 0, 1)
+    };
+    write(
+        g0,
+        MoveOp::Freeze {
+            spec: frozen,
+            max_ms: 60_000,
+        },
+    )
+    .await
+    .expect("freeze");
+    let body = json!({"positions": [{"queue": "billing.orders", "partition": "p-new",
+        "consumerGroup": "g-new", "offset": 0, "metadata": ""}]});
+    let out = g0
+        .transaction(
+            short_ctx(600),
+            crate::rsm::facade::TxnReq {
+                raw: body.to_string().into_bytes(),
+            },
+        )
+        .await;
+    assert!(
+        out.as_ref()
+            .map_or(true, |o| parse(&o.body)["success"] != true),
+        "a frozen namespace makes no partition for a position: {out:?}"
+    );
+    let ok = push(g0, json!([item("other.q", "p0", 1)]))
+        .await
+        .expect("the sub-cluster still serves");
+    assert_eq!(ok[0]["status"], "queued", "{ok:?}");
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A part of step `step` sent straight to group `g`, as its router sends it:
 /// its vote, or the call's error.
 async fn prepare_part(

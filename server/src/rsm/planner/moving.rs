@@ -880,6 +880,11 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
         for op in &t.timers {
             self.guard_queue(ov, &t.tenant, op.queue(), None)?;
         }
+        // The positions the engine left to the planner: on partitions that
+        // do not exist yet, which their write makes.
+        for p in &t.positions {
+            self.guard_queue(ov, &t.tenant, &p.queue, None)?;
+        }
         self.guard_effects(ov, &t.extra_effects)
     }
 
