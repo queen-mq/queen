@@ -1865,8 +1865,14 @@ pub(crate) fn plan_cycle_blocking<S: Store + 'static>(
         if let Some(scan) = scan.as_ref() {
             let proposals = scan.take(crate::rsm::retention_scan::TAKE_PER_CYCLE);
             if !proposals.is_empty() {
-                let (effects, _dropped) =
+                let (mut effects, _dropped) =
                     crate::rsm::retention_scan::judge(r, ov, now_us, scan, &proposals)?;
+                // Nothing of a namespace that is not active here, as for the
+                // walk's own above: a frozen or arriving namespace's
+                // watermark would stop this group at apply's backstop.
+                if planner.owners().any() {
+                    effects.retain(|e| planner.guard_effects(ov, std::slice::from_ref(e)).is_ok());
+                }
                 if !effects.is_empty() {
                     let id = crate::util::uuidv7_bytes();
                     if entry
