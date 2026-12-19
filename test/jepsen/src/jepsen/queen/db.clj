@@ -58,9 +58,14 @@
   (boolean (some #{node} (standby-nodes test))))
 
 (defn cluster-nodes
-  "The nodes of `node`'s own cluster."
+  "The nodes of `node`'s own cluster: its sub-cluster with --sub-clusters
+  (each is a raft cluster of its own, ids from 1), else the standby or the
+  source."
   [test node]
-  (if (standby? test node) (standby-nodes test) (source-nodes test)))
+  (cond
+    (nsm/sub-cluster-mode? test) (get (nsm/sub-clusters test) (nsm/sub-cluster-of test node))
+    (standby? test node)         (standby-nodes test)
+    :else                        (source-nodes test)))
 
 (defn node-id
   "Raft node ids are 1-based positions in the node's own cluster."
@@ -112,6 +117,16 @@
              {"QUEEN_RAFT_LOG_KEEP"      "16"
               "QUEEN_RAFT_PURGE_HOLD_S"  "5"}))))
 
+(defn crash-nodes
+  "--crash-points: the nodes that arm them, --crash-nodes or the second node
+  of each sub-cluster (one follower or leader in each), else the second
+  node."
+  [test]
+  (or (seq (:crash-nodes test))
+      (if-let [scs (nsm/sub-clusters test)]
+        (keep second scs)
+        [(second (:nodes test))])))
+
 (defn env
   "The node's environment: the benchmark harness's (qc.sh) plus test knobs."
   [test node]
@@ -143,8 +158,20 @@
         ((requiring-resolve 'jepsen.queen.workload.tenants/db-env) test))
       ; --namespace-groups: raft groups for namespaces, each on three nodes
       ; of the source (jepsen.queen.namespaces).
-      (when (nsm/on? test)
+      (when (pos? (long (:namespace-groups test 0)))
         (nsm/db-env test (count (source-nodes test))))
+      ; --sub-clusters: this node's sub-cluster, the catalog's members
+      ; (sub-cluster 0's nodes, as QUEEN_RAFT_PEERS names them there) and a
+      ; name for the overview. Every sub-cluster shares the raft token: the
+      ; catalog's calls carry it.
+      (when (nsm/sub-cluster-mode? test)
+        {"QUEEN_SUB_CLUSTER"   (str (nsm/sub-cluster-of test node))
+         "QUEEN_CATALOG_PEERS" (peers test (first (first (nsm/sub-clusters test))))
+         "QUEEN_NODE_NAME"     node
+         ; A moved namespace's kept copy goes after 20 s (default an
+         ; hour): a move back meanwhile is an undo, and later a fresh
+         ; move, so both run in one test (--env sets another).
+         "QUEEN_MOVE_KEEP_S"   "20"})
       ; --via-proxy: the embedded proxy on its own port; QUEEN_PROXY_ENFORCE
       ; off (the dev plans cap requests far below a test's rate).
       (when (:via-proxy test)
@@ -170,6 +197,10 @@
          "QUEEN_KAFKA_ADDR"            (str ip ":9092")
          "QUEEN_KAFKA_ADVERTISED_ADDR" (str ip ":9092")})
       (:extra-env test)
+      ; --crash-points on --crash-nodes: the broker kills itself there
+      ; (rsm/faults.rs), every time it reaches the point.
+      (when (and (:crash-points test) (some #{node} (crash-nodes test)))
+        {"QUEEN_TEST_FAULTS" (:crash-points test)})
       ; --slow-fsync-nodes: a slow disk on these nodes only (a test knob of
       ; the queue-log syncer), so they apply entries well before their fsync.
       (when (some #{node} (:slow-fsync-nodes test))
@@ -761,7 +792,7 @@
         nodes
         (let [nodes (if (nsm/on? test)
                       ; Every group's leader, from the routing map.
-                      (->> (nsm/leaders @shared-http (source-nodes test)
+                      (->> (nsm/leaders @shared-http (nsm/node-of test (source-nodes test))
                                         (source-nodes test) 500)
                            vals
                            distinct

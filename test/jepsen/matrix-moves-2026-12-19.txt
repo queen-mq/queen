@@ -1,0 +1,125 @@
+# Namespaces moved between sub-clusters (2026-12-19): six nodes, sub-cluster 0 = n1-n3 (and the
+# catalog), sub-cluster 1 = n4-n6; jns1 starts in sub-cluster 1, jns2 in 0; the test queues and
+# KV keys spread over jns1, jns2 and the default namespace (jepsen.queen.namespaces); kept copies
+# go after 20 s (QUEEN_MOVE_KEEP_S). Every test runs the owner check (jepsen.queen.moves): no op
+# answered by a sub-cluster that could not own its namespace then. Run with NODES=n1,...,n6.
+
+# Steps across namespaces and sub-clusters, while their namespaces move
+mv-txnelle-move                   --workload txnelle --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-txnelle-step                   --workload txnelle --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-txnelle-kill                   --workload txnelle --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-txnelle-pause                  --workload txnelle --nemesis move,pause --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-txnelle-part                   --workload txnelle --nemesis move,partition --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-txnelle-clock                  --workload txnelle --nemesis move,clock --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-txnelle-restart                --workload txnelle --nemesis move,restart --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-txnelle-packet                 --workload txnelle --nemesis move,packet --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-txnelle-lz-kill                --workload txnelle --lazyfs --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-txnelle-lz-step                --workload txnelle --lazyfs --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-pipe-move                      --workload pipeline --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-pipe-step                      --workload pipeline --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-pipe-kill                      --workload pipeline --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-pipe-pause                     --workload pipeline --nemesis move,pause --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-pipe-part                      --workload pipeline --nemesis move,partition --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-pipe-clock                     --workload pipeline --nemesis move,clock --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-pipe-restart                   --workload pipeline --nemesis move,restart --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-pipe-packet                    --workload pipeline --nemesis move,packet --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-pipe-lz-kill                   --workload pipeline --lazyfs --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-pipe-lz-step                   --workload pipeline --lazyfs --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-txnmix-move                    --workload txnmix --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-txnmix-step                    --workload txnmix --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-txnmix-kill                    --workload txnmix --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-txnmix-pause                   --workload txnmix --nemesis move,pause --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-txnmix-part                    --workload txnmix --nemesis move,partition --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-txnmix-clock                   --workload txnmix --nemesis move,clock --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-txnmix-restart                 --workload txnmix --nemesis move,restart --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-txnmix-packet                  --workload txnmix --nemesis move,packet --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-txnmix-lz-kill                 --workload txnmix --lazyfs --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-txnmix-lz-step                 --workload txnmix --lazyfs --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-bank-move                      --workload bank --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-bank-step                      --workload bank --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-bank-kill                      --workload bank --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-bank-pause                     --workload bank --nemesis move,pause --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-bank-part                      --workload bank --nemesis move,partition --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-bank-clock                     --workload bank --nemesis move,clock --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-bank-restart                   --workload bank --nemesis move,restart --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-bank-packet                    --workload bank --nemesis move,packet --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-bank-lz-kill                   --workload bank --lazyfs --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-bank-lz-step                   --workload bank --lazyfs --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-logtxn-move                    --workload log --txn --rate 200 --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-logtxn-step                    --workload log --txn --rate 200 --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-logtxn-kill                    --workload log --txn --rate 200 --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-logtxn-pause                   --workload log --txn --rate 200 --nemesis move,pause --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-logtxn-part                    --workload log --txn --rate 200 --nemesis move,partition --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-logtxn-clock                   --workload log --txn --rate 200 --nemesis move,clock --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-logtxn-restart                 --workload log --txn --rate 200 --nemesis move,restart --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-logtxn-packet                  --workload log --txn --rate 200 --nemesis move,packet --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-logtxn-lz-kill                 --workload log --txn --rate 200 --lazyfs --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-logtxn-lz-step                 --workload log --txn --rate 200 --lazyfs --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+
+# One namespace at a time, under every fault family that matters most
+mv-register-move                  --workload register --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-register-step                  --workload register --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-register-kill                  --workload register --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-register-part                  --workload register --nemesis move,partition --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-register-lz-kill               --workload register --lazyfs --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-counter-move                   --workload counter --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-counter-step                   --workload counter --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-counter-kill                   --workload counter --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-counter-part                   --workload counter --nemesis move,partition --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-counter-lz-kill                --workload counter --lazyfs --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-claim-move                     --workload claim --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-claim-step                     --workload claim --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-claim-kill                     --workload claim --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-claim-part                     --workload claim --nemesis move,partition --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-claim-lz-kill                  --workload claim --lazyfs --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-elle-move                      --workload elle --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-elle-step                      --workload elle --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-elle-kill                      --workload elle --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-elle-part                      --workload elle --nemesis move,partition --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-elle-lz-kill                   --workload elle --lazyfs --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-log-move                       --workload log --rate 200 --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-log-step                       --workload log --rate 200 --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-log-kill                       --workload log --rate 200 --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-log-part                       --workload log --rate 200 --nemesis move,partition --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-log-lz-kill                    --workload log --rate 200 --lazyfs --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-queue-move                     --workload queue --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-queue-step                     --workload queue --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-queue-kill                     --workload queue --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-queue-part                     --workload queue --nemesis move,partition --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-queue-lz-kill                  --workload queue --lazyfs --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-dedup-move                     --workload dedup --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-dedup-step                     --workload dedup --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-dedup-kill                     --workload dedup --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-dedup-part                     --workload dedup --nemesis move,partition --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-dedup-lz-kill                  --workload dedup --lazyfs --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-duppush-move                   --workload duppush --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-duppush-step                   --workload duppush --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-duppush-kill                   --workload duppush --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-duppush-part                   --workload duppush --nemesis move,partition --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-duppush-lz-kill                --workload duppush --lazyfs --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-locks-move                     --workload locks --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-locks-step                     --workload locks --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-locks-kill                     --workload locks --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-locks-part                     --workload locks --nemesis move,partition --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-locks-lz-kill                  --workload locks --lazyfs --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-sem-move                       --workload semaphore --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-sem-step                       --workload semaphore --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-sem-kill                       --workload semaphore --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-sem-part                       --workload semaphore --nemesis move,partition --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-sem-lz-kill                    --workload semaphore --lazyfs --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+
+# Variants: every row out of the cache at each durable point; segment dedup
+mv-register-cache1-step           --workload register --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --env QUEEN_STORE_CACHE_BYTES=1
+mv-register-cache1-kill           --workload register --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --env QUEEN_STORE_CACHE_BYTES=1
+mv-bank-cache1-step               --workload bank --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --env QUEEN_STORE_CACHE_BYTES=1
+mv-bank-cache1-kill               --workload bank --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --env QUEEN_STORE_CACHE_BYTES=1
+mv-pipe-cache1-step               --workload pipeline --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --env QUEEN_STORE_CACHE_BYTES=1
+mv-pipe-cache1-kill               --workload pipeline --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --env QUEEN_STORE_CACHE_BYTES=1
+mv-log-cache1-step                --workload log --rate 200 --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --env QUEEN_STORE_CACHE_BYTES=1
+mv-log-cache1-kill                --workload log --rate 200 --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --env QUEEN_STORE_CACHE_BYTES=1
+mv-pipe-segment-step              --workload pipeline --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --dedup-index segment
+mv-pipe-segment-kill              --workload pipeline --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --dedup-index segment
+mv-log-segment-step               --workload log --rate 200 --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --dedup-index segment
+mv-log-segment-kill               --workload log --rate 200 --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --dedup-index segment
+mv-dedup-segment-step             --workload dedup --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --dedup-index segment
+mv-dedup-segment-kill             --workload dedup --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --dedup-index segment

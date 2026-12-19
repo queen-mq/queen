@@ -2,7 +2,9 @@
   "A small JSON-over-HTTP/1.1 client for Queen, on java.net.http. One
   HttpClient per Jepsen client, so a crashed client drops its connections.
 
-  `request!` never retries. It returns {:status s, :body parsed-json}, or throws
+  `request!` never retries. It returns {:status s, :body parsed-json}, with
+  :served the raft group or sub-cluster that answered when the broker names
+  one (the x-queen-sub-cluster / x-queen-group headers), or throws
   ex-info whose :type says whether the request can have reached the server:
 
     ::refused  the TCP connection was never established (definite: not sent)
@@ -39,17 +41,31 @@
   client-headers
   (atom {}))
 
+(def node-ports
+  "QUEEN_JEPSEN_NODE_PORTS=n1=16651,n2=16652,...: for a smoke run of the
+  harness against several scratch brokers on one laptop, each node name is
+  127.0.0.1 and its own port. Unset on a rig."
+  (some->> (System/getenv "QUEEN_JEPSEN_NODE_PORTS")
+           (#(str/split % #","))
+           (remove str/blank?)
+           (map #(str/split % #"=" 2))
+           (into {} (map (fn [[n p]] [(str/trim n) (parse-long (str/trim p))])))))
+
 (defn base-url
   "The URL clients use on a node: http://<private ip>:<client port>. The
   bare broker unless --via-proxy, then the embedded proxy."
   [node]
-  (str "http://" (cn/ip node) ":" @client-port))
+  (if-let [p (get node-ports node)]
+    (str "http://127.0.0.1:" p)
+    (str "http://" (cn/ip node) ":" @client-port)))
 
 (defn broker-url
   "http://<private ip>:6632, the bare broker, whatever clients use: for
   health, membership, link and metrics calls the harness makes itself."
   [node]
-  (str "http://" (cn/ip node) ":" http-port))
+  (if-let [p (get node-ports node)]
+    (str "http://127.0.0.1:" p)
+    (str "http://" (cn/ip node) ":" http-port)))
 
 (defn client
   "A fresh HTTP/1.1 client with its own connection pool."
@@ -72,6 +88,17 @@
     (if-let [c (.getCause t)]
       (if (identical? c t) t (recur c))
       t)))
+
+(defn served
+  "The raft group that served an answer, as the broker names it: the
+  sub-cluster with sub-clusters (x-queen-sub-cluster), else the group
+  (x-queen-group); nil when no one group served it (none, or a call cut
+  over several)."
+  [^java.net.http.HttpResponse resp]
+  (let [h (.headers resp)
+        v (or (.orElse (.firstValue h "x-queen-sub-cluster") nil)
+              (.orElse (.firstValue h "x-queen-group") nil))]
+    (when v (parse-long (str/trim v)))))
 
 (defn request!
   "Sends one request (method :get, :post, :put or :delete; body a Clojure
@@ -100,8 +127,9 @@
         req (.build b)]
     (try
       (let [resp (.send c req (HttpResponse$BodyHandlers/ofString))]
-        {:status (.statusCode resp)
-         :body   (parse-body (.body resp))})
+        (cond-> {:status (.statusCode resp)
+                 :body   (parse-body (.body resp))}
+          (served resp) (assoc :served (served resp))))
       (catch HttpConnectTimeoutException e
         (throw (ex-info "connect timeout" {:type ::refused, :msg (str e)})))
       (catch HttpTimeoutException e

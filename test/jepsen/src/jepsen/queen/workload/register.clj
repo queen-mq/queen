@@ -35,7 +35,8 @@
 (defn- read-op
   "A GET; value nil when the key does not exist."
   [test client op k]
-  (let [r (kv/get! test client k)]
+  (let [r  (kv/get! test client k)
+        op (merge op (select-keys r [:ns :served]))]
     (if (:error r)
       (do (kv/forget-leader!)
           (assoc op :type :fail, :error (:error r)))
@@ -44,12 +45,13 @@
 (defn- write-result
   "A completion from a put!/batch! write answer."
   [op r ok-value]
-  (cond
-    (:error r)    (do (kv/forget-leader!)
-                      (assoc op :type (kv/write-failure (:error r)), :error (:error r)))
-    (:applied? r) (assoc op :type :ok, :value ok-value, :version (:version r))
-    :else         (assoc op :type :fail, :error [:not-applied (:reason r)]
-                         :current (:value r), :current-version (:version r))))
+  (let [op (merge op (select-keys r [:ns :served]))]
+    (cond
+      (:error r)    (do (kv/forget-leader!)
+                        (assoc op :type (kv/write-failure (:error r)), :error (:error r)))
+      (:applied? r) (assoc op :type :ok, :value ok-value, :version (:version r))
+      :else         (assoc op :type :fail, :error [:not-applied (:reason r)]
+                           :current (:value r), :current-version (:version r)))))
 
 (def absent
   "What W3 reads for a key that does not exist (Knossos takes a nil read as

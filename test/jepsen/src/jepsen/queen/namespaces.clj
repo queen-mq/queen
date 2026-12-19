@@ -1,9 +1,30 @@
 (ns jepsen.queen.namespaces
-  "--namespace-groups N: the cluster runs N raft groups for namespaces besides
-  its default group (QUEEN_NAMESPACE_GROUPS), each on three of the nodes
-  (QUEEN_GROUP_MEMBERS), and the test's data lives in all of them:
+  "Two ways to run a test over several raft groups, and the test's data in
+  all of them.
 
-    namespace jns<g>   placed in group g at setup (PUT /api/v1/namespaces/jns<g>)
+  --namespace-groups N: one cluster runs N raft groups for namespaces
+  besides its default group (QUEEN_NAMESPACE_GROUPS), each on three of the
+  nodes (QUEEN_GROUP_MEMBERS). Groups sit on the nodes as a ring by default:
+  group g on the three nodes from id 2g+1 on, wrapping (five nodes, three
+  groups: 0 = 1,2,3; 1 = 3,4,5; 2 = 5,1,2), so every node is in a group,
+  some in two, and one kill or pause often hits two groups at once.
+  --group-members gives the layout instead (QUEEN_GROUP_MEMBERS's own
+  syntax). --raft-one-port sets QUEEN_RAFT_GROUP_PORTS=0: every group on the
+  node's base raft port, in place of group g on the base port + g.
+
+  --sub-clusters 3,3: a cluster made of sub-clusters (PLAN_GROUPS_AND_MOVES.md,
+  parts 1 and 2): the nodes in order, cut into sub-clusters of these sizes.
+  Each is a raft cluster of its own (node ids from 1, its own
+  QUEEN_RAFT_PEERS), all on one raft token; sub-cluster 0's nodes also run
+  the catalog (QUEEN_CATALOG_PEERS names them on every node). Namespaces
+  move between sub-clusters (jepsen.queen.nemesis/move-package).
+
+  In both, the data:
+
+    namespace jns<g>   placed at setup: in group g (namespace groups), or
+                       in sub-cluster g mod S (sub-clusters; --move-namespaces
+                       of them, 2 by default, so with two sub-clusters jns1
+                       starts in sub-cluster 1 and jns2 in sub-cluster 0)
     test queue i       configured into namespace (i+1) mod (N+1), where 0 is
                        the default namespace in the default group 0: the
                        first test queue, the only one most workloads use,
@@ -16,26 +37,43 @@
   and queues live in several groups is a step across namespaces: prepare in
   each group, one decision, finish in each (PLAN_NAMESPACES.md, phase 3).
 
-  Groups sit on the nodes as a ring by default: group g on the three nodes
-  from id 2g+1 on, wrapping (five nodes, three groups: 0 = 1,2,3; 1 = 3,4,5;
-  2 = 5,1,2), so every node is in a group, some in two, and one kill or
-  pause often hits two groups at once. --group-members gives the layout
-  instead (QUEEN_GROUP_MEMBERS's own syntax). --raft-one-port sets
-  QUEEN_RAFT_GROUP_PORTS=0: every group on the node's base raft port, in
-  place of group g on the base port + g.
-
   The helpers here answer from the cluster's routing map (GET
   /api/v1/namespaces): each group's members and leader, for the faults that
-  aim at one group."
+  aim at one group, and drive moves (POST /api/v1/cluster/moves)."
   (:require [clojure.string :as str]
             [clojure.tools.logging :refer [info warn]]
             [jepsen [util :as util]]
             [jepsen.queen.http :as qh]))
 
-(defn on?
-  "Is the test in namespace mode?"
+;; ---------------------------------------------------------------------------
+;; Sub-clusters
+
+(defn sub-clusters
+  "The nodes of each sub-cluster, in order, or nil without --sub-clusters."
   [test]
-  (pos? (long (:namespace-groups test 0))))
+  (when-let [sizes (seq (:sub-clusters test))]
+    (loop [nodes (:nodes test), sizes sizes, out []]
+      (if-let [n (first sizes)]
+        (recur (drop n nodes) (rest sizes) (conj out (vec (take n nodes))))
+        out))))
+
+(defn sub-cluster-mode?
+  [test]
+  (boolean (seq (:sub-clusters test))))
+
+(defn sub-cluster-of
+  "The number of node's sub-cluster, or nil."
+  [test node]
+  (first (keep-indexed (fn [i ns] (when (some #{node} ns) i)) (sub-clusters test))))
+
+;; ---------------------------------------------------------------------------
+;; Groups and namespaces
+
+(defn on?
+  "Does the test spread its data over several groups (either mode)?"
+  [test]
+  (or (pos? (long (:namespace-groups test 0)))
+      (sub-cluster-mode? test)))
 
 (defn tenant-groups
   "The raft groups before the namespace groups (QUEEN_RAFT_GROUPS)."
@@ -44,23 +82,40 @@
 
 (defn total-groups
   "Every raft group of the cluster: the tenant groups, then the namespace
-  groups."
+  groups (namespace mode), or one per sub-cluster."
   [test]
-  (+ (tenant-groups test) (long (:namespace-groups test 0))))
+  (if (sub-cluster-mode? test)
+    (count (:sub-clusters test))
+    (+ (tenant-groups test) (long (:namespace-groups test 0)))))
 
 (defn namespace-group-ids
-  "The namespace groups' numbers."
+  "The numbers g of the test's namespaces jns<g>: the namespace groups, or
+  1..--move-namespaces with sub-clusters."
   [test]
-  (vec (range (tenant-groups test) (total-groups test))))
+  (if (sub-cluster-mode? test)
+    (vec (range 1 (inc (long (:move-namespaces test 2)))))
+    (vec (range (tenant-groups test) (total-groups test)))))
 
 (defn group-namespace
-  "The namespace placed in group g."
+  "The namespace numbered g."
   [g]
   (str "jns" g))
 
+(defn movable
+  "The namespaces a move takes (sub-clusters): every jns<g>."
+  [test]
+  (mapv group-namespace (namespace-group-ids test)))
+
+(defn home-of
+  "Where jns<g> is placed at setup: group g, or sub-cluster g mod S."
+  [test g]
+  (if (sub-cluster-mode? test)
+    (mod (long g) (count (:sub-clusters test)))
+    g))
+
 (defn names
   "Every namespace of the test, by its place in the spread: nil (the default
-  namespace, in the default group), then jns<g> for each namespace group."
+  namespace, in the default group), then jns<g>."
   [test]
   (into [nil] (map group-namespace) (namespace-group-ids test)))
 
@@ -102,19 +157,35 @@
            (mapv (comp parse-long str/trim) (remove str/blank? (str/split ids #",")))])))
 
 (defn db-env
-  "The nodes' environment in namespace mode."
+  "The nodes' environment in namespace mode (namespace groups only: a
+  sub-cluster's env is per node, jepsen.queen.db/env)."
   [test node-count]
   (cond-> {"QUEEN_NAMESPACE_GROUPS" (str (:namespace-groups test))
            "QUEEN_GROUP_MEMBERS"    (members-spec test node-count)}
     (:raft-one-port test) (assoc "QUEEN_RAFT_GROUP_PORTS" "0")))
 
 (defn group-nodes
-  "{group [node ...]}: the members of each group as Jepsen node names, by
-  their position in `nodes` (raft node ids are 1-based positions)."
+  "{group [node ...]}: the members of each group as Jepsen node names: by
+  their position in `nodes` (raft node ids are 1-based positions), or each
+  sub-cluster's own nodes."
   [test nodes]
-  (into (sorted-map)
-        (map (fn [[g ids]] [g (mapv #(nth nodes (dec (long %))) ids)]))
-        (parse-members (members-spec test (count nodes)))))
+  (if (sub-cluster-mode? test)
+    (into (sorted-map) (map-indexed vector (sub-clusters test)))
+    (into (sorted-map)
+          (map (fn [[g ids]] [g (mapv #(nth nodes (dec (long %))) ids)]))
+          (parse-members (members-spec test (count nodes))))))
+
+(defn node-of
+  "A fn of a group and a raft node id to the Jepsen node it names: ids are
+  positions in `nodes` with namespace groups, in the group's own
+  sub-cluster with sub-clusters (each numbers its nodes from 1). nil for an
+  id it does not know."
+  [test nodes]
+  (let [scs (sub-clusters test)]
+    (fn [g id]
+      (let [ns (if scs (get scs g) nodes)]
+        (when (and (integer? id) (<= 1 id (count ns)))
+          (nth ns (dec (long id))))))))
 
 (defn queue-namespace
   "The namespace test queue number i is configured into: (i+1) mod (N+1) in
@@ -148,24 +219,101 @@
   (if (on? test) (group-namespace (first (namespace-group-ids test))) own))
 
 ;; ---------------------------------------------------------------------------
+;; Moves (sub-clusters)
+
+(def move-ended-steps
+  "The steps after which a move does nothing more for clients: it gave the
+  namespace away and the target took it (keeping, cleaning, done), or it
+  was called off (calledOff, failed)."
+  #{"keeping" "cleaning" "done" "calledOff" "failed"})
+
+(def move-took-steps
+  "The ended steps of a move that took the namespace."
+  #{"keeping" "cleaning" "done"})
+
+(defn move!
+  "POST /api/v1/cluster/moves {namespaces [ns], to} via node: the answer."
+  [http node ns to timeout-ms]
+  (qh/request! http :post (str (qh/broker-url node) "/api/v1/cluster/moves")
+               {:namespaces [ns], :to to} timeout-ms))
+
+(defn move-status
+  "GET /api/v1/cluster/moves/<id> via node: the answer."
+  [http node id timeout-ms]
+  (qh/request! http :get (str (qh/broker-url node) "/api/v1/cluster/moves/" id)
+               nil timeout-ms))
+
+(defn namespace-group
+  "Where ns lives as node's router says (GET /api/v1/namespaces/<ns>), or nil."
+  [http node ns timeout-ms]
+  (try (let [r (qh/request! http :get (str (qh/broker-url node) "/api/v1/namespaces/" ns)
+                            nil timeout-ms)]
+         (when (= 200 (:status r))
+           (get-in r [:body :group])))
+       (catch clojure.lang.ExceptionInfo _ nil)))
+
+(defn await-move!
+  "Polls move id via any of `nodes` until it ends; the last answer's body.
+  Throws after timeout-ms."
+  [http nodes id timeout-ms]
+  (util/await-fn
+    (fn []
+      (let [b (some (fn [n]
+                      (try (let [r (move-status http n id 5000)]
+                             (when (= 200 (:status r)) (:body r)))
+                           (catch clojure.lang.ExceptionInfo _ nil)))
+                    nodes)]
+        (when-not (move-ended-steps (:step b))
+          (throw (ex-info "move still running" {:id id, :step (:step b)})))
+        b))
+    {:timeout timeout-ms, :retry-interval 500, :log-interval 10000
+     :log-message (str "waiting for move " id)}))
+
+;; ---------------------------------------------------------------------------
 ;; Setup and the routing map
 
+(defn- place-in-group!
+  "Namespace groups: PUT {group g}; 2xx or 409 (placed already)."
+  [http test node g]
+  (let [r (qh/request! http :put
+                       (str (qh/broker-url node) "/api/v1/namespaces/" (group-namespace g))
+                       {:group g} 10000)]
+    (when-not (or (<= 200 (:status r) 299) (= 409 (:status r)))
+      (throw (ex-info "place failed" r)))
+    r))
+
+(defn- place-in-sub-cluster!
+  "Sub-clusters: PUT {subCluster s}. 200 when it lives there already; 202
+  when the placement is a move (the namespace is new, so it is a move of
+  nothing), waited for until it took the namespace."
+  [http test node g]
+  (let [s (home-of test g)
+        r (qh/request! http :put
+                       (str (qh/broker-url node) "/api/v1/namespaces/" (group-namespace g))
+                       {:subCluster s} 10000)]
+    (case (long (:status r))
+      200 r
+      202 (let [b (await-move! http (:nodes test) (get-in r [:body :move]) 120000)]
+            (when-not (move-took-steps (:step b))
+              (throw (ex-info "the placing move did not take the namespace" b)))
+            (assoc r :move b))
+      (throw (ex-info "place failed" r)))))
+
 (defn place!
-  "PUT /api/v1/namespaces/jns<g> {group g} for every namespace group, via
-  `node`, each retried until it answers 2xx (or 409: placed already)."
+  "Places every jns<g> (in group g, or sub-cluster g mod S), via `node`,
+  each retried until the cluster takes it."
   [test node]
   (let [http (qh/client)]
     (doseq [g (namespace-group-ids test)]
       (util/await-fn
         (fn []
-          (let [r (qh/request! http :put
-                               (str (qh/broker-url node) "/api/v1/namespaces/" (group-namespace g))
-                               {:group g} 10000)]
-            (when-not (or (<= 200 (:status r) 299) (= 409 (:status r)))
-              (throw (ex-info "place failed" r)))
-            (info "placed" (group-namespace g) "in group" g (:status r) (:body r))
+          (let [r (if (sub-cluster-mode? test)
+                    (place-in-sub-cluster! http test node g)
+                    (place-in-group! http test node g))]
+            (info "placed" (group-namespace g) "in" (if (sub-cluster-mode? test) "sub-cluster" "group")
+                  (home-of test g) (:status r) (:body r))
             r))
-        {:timeout 60000, :retry-interval 1000, :log-interval 10000
+        {:timeout 180000, :retry-interval 1000, :log-interval 10000
          :log-message (str "placing " (group-namespace g))}))))
 
 (defn routing-map
@@ -180,13 +328,14 @@
 (defn leaders
   "{group node}: each group's leader as the routing map of the first node in
   `ask` that answers names it (all asked at once; a group with no known
-  leader is left out). `nodes` maps raft node ids to node names."
-  [http nodes ask timeout-ms]
+  leader is left out). `node-of` maps a group and a raft node id to a node
+  name (jepsen.queen.namespaces/node-of)."
+  [http node-of ask timeout-ms]
   (let [m (->> ask
                (util/real-pmap #(routing-map http % timeout-ms))
                (some identity))]
     (into (sorted-map)
           (for [r (:routes m)
-                :let [id (:leader r)]
-                :when (and (integer? id) (<= 1 id (count nodes)))]
-            [(:group r) (nth nodes (dec (long id)))]))))
+                :let [n (node-of (:group r) (:leader r))]
+                :when n]
+            [(:group r) n]))))

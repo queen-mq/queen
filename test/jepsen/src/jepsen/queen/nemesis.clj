@@ -959,7 +959,7 @@
                 g       (rand/nth (vec (keys groups)))
                 members (get groups g)
                 targets (case kind
-                          :leader (if-let [l (get (nsm/leaders @http nodes nodes 1000) g)]
+                          :leader (if-let [l (get (nsm/leaders @http (nsm/node-of test nodes) nodes 1000) g)]
                                     [l]
                                     [])
                           :quorum (vec (take (inc (quot (count members) 2))

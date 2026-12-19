@@ -1,0 +1,121 @@
+(ns jepsen.queen.moves-test
+  "Moves between sub-clusters: the owners a namespace can have over time,
+  and the owner check on crafted histories, a clean one, then one per
+  planted fault. No cluster."
+  (:require [clojure.test :refer :all]
+            [jepsen [history :as h]
+                    [util :as util]]
+            [jepsen.queen.moves :as m]
+            [jepsen.queen.namespaces :as nsm]))
+
+(def inf Long/MAX_VALUE)
+
+(def sc-test
+  "Two sub-clusters: jns1 starts in sub-cluster 1, jns2 in sub-cluster 0."
+  {:name "moves-synthetic", :start-time (util/local-time)
+   :nodes ["n1" "n2" "n3" "n4" "n5" "n6"], :sub-clusters [3 3], :move-namespaces 2})
+
+(deftest owners-over-time
+  (testing "a move that took the namespace: the source, then either, then the target"
+    (let [segs (m/segments 1 [{:from 1, :to 0, :start 10, :end 20, :took? true}])]
+      (is (= [[0 10 #{1}] [10 20 #{0 1}] [20 inf #{0}]] segs))
+      (is (= #{1} (m/possible-owners segs 0 5)))
+      (is (= #{0 1} (m/possible-owners segs 5 12)))
+      (is (= #{0} (m/possible-owners segs 25 30)))))
+  (testing "a move called off: the source before and after it"
+    (let [segs (m/segments 1 [{:from 1, :to 0, :start 10, :end 20, :took? false}])]
+      (is (= #{1} (m/possible-owners segs 25 30)))))
+  (testing "a move never seen ending: either from its start on"
+    (let [segs (m/segments 1 [{:from 1, :to 0, :start 10}])]
+      (is (= #{0 1} (m/possible-owners segs 50 60)))))
+  (testing "a move back: the owner follows both"
+    (let [segs (m/segments 1 [{:from 1, :to 0, :start 10, :end 20, :took? true}
+                              {:from 0, :to 1, :start 30, :end 40, :took? true}])]
+      (is (= #{0} (m/possible-owners segs 22 28)))
+      (is (= #{1} (m/possible-owners segs 45 50))))))
+
+(defn hist
+  "ops as [time op]: the history with those times."
+  [timed]
+  (h/history (map (fn [[t op]] (assoc op :time t)) timed)))
+
+(defn nem
+  "A nemesis op: its invocation at t (value nil), its value at t+1."
+  [t f v]
+  [[t {:process :nemesis, :type :info, :f f, :value nil}]
+   [(inc t) {:process :nemesis, :type :info, :f f, :value v}]])
+
+(defn put-op
+  "A client write of ns at [t0, t1], answered by sub-cluster `served`."
+  [p t0 t1 ns served]
+  [[t0 {:process p, :type :invoke, :f :write, :value [1 2]}]
+   [t1 {:process p, :type :ok, :f :write, :value [1 2], :ns ns, :served served}]])
+
+(defn a-move
+  "jns1 moved from sub-cluster 1 to 0: started at 10, polled at 14, seen
+  ended (`step`) at 30."
+  [step]
+  (concat (nem 10 :start-move {:id "m1", :ns "jns1", :from 1, :to 0})
+          (nem 14 :poll-move {:id "m1", :ns "jns1", :step "copyingMessages", :ended? false
+                              :from 1, :to 0})
+          (nem 30 :poll-move {:id "m1", :ns "jns1", :step step, :ended? true, :from 1, :to 0})))
+
+(defn owners
+  [timed]
+  (m/check-owners sc-test (hist (sort-by first timed))))
+
+(deftest owner-check
+  (testing "clean: the source before, either during, the target after"
+    (let [r (owners (concat (a-move "keeping")
+                            (put-op 0 5 6 "jns1" 1)
+                            (put-op 1 12 13 "jns1" 1)
+                            (put-op 2 16 17 "jns1" 0)
+                            (put-op 3 35 36 "jns1" 0)
+                            (put-op 4 40 41 "jns2" 0)
+                            (put-op 0 42 43 "jepsen" 0)))]
+      (is (true? (:valid? r)) (pr-str r))
+      (is (= 6 (:ops-checked r)))
+      (is (= [1 1 0 0] ((juxt :moves :moves-took :moves-called-off :moves-unended) r)))))
+  (testing "the old owner answers after the move was seen taking the namespace"
+    (let [r (owners (concat (a-move "keeping") (put-op 3 35 36 "jns1" 1)))]
+      (is (false? (:valid? r)))
+      (is (= [{:served 1, :could-be #{0}}]
+             (map #(select-keys % [:served :could-be]) (:wrong-owner r))))))
+  (testing "the target answers before the move started"
+    (is (false? (:valid? (owners (concat (a-move "keeping") (put-op 3 5 8 "jns1" 0)))))))
+  (testing "the target answers after a move that was called off"
+    (is (false? (:valid? (owners (concat (a-move "calledOff") (put-op 3 35 36 "jns1" 0)))))))
+  (testing "an op that spans the move may be answered by either"
+    (is (true? (:valid? (owners (concat (a-move "keeping") (put-op 3 5 35 "jns1" 0)))))))
+  (testing "a namespace that never moves keeps its owner: jns2 in sub-cluster 0, the default in 0"
+    (is (false? (:valid? (owners (put-op 3 5 6 "jns2" 1)))))
+    (is (false? (:valid? (owners (put-op 3 5 6 "jepsen" 1)))))))
+
+(deftest owner-check-without-moves
+  (testing "namespace groups: jns<g> answered by group g, the default namespace by group 0"
+    (let [t {:namespace-groups 2}]
+      (is (true? (:valid? (m/check-owners t (hist (concat (put-op 0 1 2 "jns1" 1)
+                                                         (put-op 1 3 4 "jns2" 2)
+                                                         (put-op 2 5 6 "jepsen" 0)))))))
+      (is (false? (:valid? (m/check-owners t (hist (put-op 0 1 2 "jns2" 1)))))))))
+
+(deftest steps
+  (testing "a step reached at or past it; an ended move past every step it passed"
+    (is (m/reached? "frozen" "frozen"))
+    (is (m/reached? "keeping" "frozen"))
+    (is (not (m/reached? "copyingRows" "frozen")))
+    (is (not (m/reached? "calledOff" "registered")))))
+
+(deftest sub-cluster-layout
+  (testing "3,3: n1-n3 are sub-cluster 0, n4-n6 sub-cluster 1"
+    (is (= [["n1" "n2" "n3"] ["n4" "n5" "n6"]] (nsm/sub-clusters sc-test)))
+    (is (= 1 (nsm/sub-cluster-of sc-test "n5")))
+    (is (= {0 ["n1" "n2" "n3"], 1 ["n4" "n5" "n6"]} (nsm/group-nodes sc-test (:nodes sc-test)))))
+  (testing "raft node ids count from 1 in each sub-cluster"
+    (let [node-of (nsm/node-of sc-test (:nodes sc-test))]
+      (is (= "n2" (node-of 0 2)))
+      (is (= "n5" (node-of 1 2)))
+      (is (nil? (node-of 1 4)))))
+  (testing "jns1 starts in sub-cluster 1, jns2 in 0; both move"
+    (is (= [1 0] (map #(nsm/home-of sc-test %) [1 2])))
+    (is (= ["jns1" "jns2"] (nsm/movable sc-test)))))

@@ -15,6 +15,8 @@
             [jepsen.tests.kafka :as kafka]
             [jepsen.queen [db :as db]
                           [http :as qh]
+                          [moves :as moves]
+                          [namespaces :as nsm]
                           [nemesis :as qn]]
             [jepsen.queen.workload [bank :as bank]
                                    [dedup :as dedup]
@@ -87,7 +89,7 @@
 (def all-faults
   #{:pause :kill :partition :clock :pause-kill :part-kill :bridge :leader-deaf
     :snap-kill :corrupt :restart :membership :packet :disk-full :upgrade
-    :runner :group-leader :group-quorum})
+    :runner :group-leader :group-quorum :move :move-step})
 
 (def packet-behaviors
   "What --nemesis packet draws from (tc netem on the nodes' interface, all
@@ -326,10 +328,11 @@
                                :when (map? st)]
                            [node st]))
             judged (filter (comp :initialized val) views)
-            ; With --standby-nodes there are two clusters, and each agrees
-            ; with itself.
+            ; With --standby-nodes there are two clusters, with --sub-clusters
+            ; one per sub-cluster, and each agrees with itself.
             sets   (->> judged
-                        (group-by (fn [[node _]] (db/standby? test node)))
+                        (group-by (fn [[node _]] [(db/standby? test node)
+                                                  (nsm/sub-cluster-of test node)]))
                         vals
                         (map (fn [views] (distinct (map (comp set :voters val) views)))))]
         {:valid?          (every? #(<= (count %) 1) sets)
@@ -384,6 +387,13 @@
        (when (:feed-relay opts) "_relay")
        (when (pos? (long (:tenants opts 0))) (str "_tenants=" (:tenants opts)))
        (when (< 1 (long (:raft-groups opts 1))) (str "_groups=" (:raft-groups opts)))
+       (when (:crash-points opts)
+         (str "_crash=" (str/replace (:crash-points opts) #"[,:]" ".")
+              (when (seq (:crash-nodes opts)) (str "@" (str/join "." (:crash-nodes opts))))))
+       (when (seq (:sub-clusters opts))
+         (str "_sc=" (str/join "." (:sub-clusters opts))
+              (when (not= 2 (long (:move-namespaces opts 2)))
+                (str "_movens=" (:move-namespaces opts)))))
        (when (pos? (long (:namespace-groups opts 0)))
          (str "_ns=" (:namespace-groups opts)
               (when (:group-members opts)
@@ -431,6 +441,13 @@
                    (throw (ex-info (str "--workload failover needs --standby-nodes between 1 and "
                                         (dec (count (:nodes opts))))
                                    {:standby-nodes standby, :nodes (:nodes opts)})))
+        _        (when (seq (:sub-clusters opts))
+                   (when (< (count (:nodes opts)) (reduce + (:sub-clusters opts)))
+                     (throw (ex-info (str "--sub-clusters " (str/join "," (:sub-clusters opts))
+                                          " needs " (reduce + (:sub-clusters opts)) " nodes")
+                                     {:nodes (:nodes opts)})))
+                   (when (or (pos? (long (:namespace-groups opts 0))) (pos? standby))
+                     (throw (ex-info "--sub-clusters excludes --namespace-groups and --standby-nodes" {}))))
         _        (when (pos? (long (:batch-sends opts 0)))
                    (when-not (#{:log :dedup} (:workload opts))
                      (throw (ex-info "--batch-sends is for the log and dedup workloads"
@@ -511,6 +528,9 @@
                      (some (:faults nopts) [:group-leader :group-quorum])
                      (conj (qn/group-package nopts))
 
+                     (some (:faults nopts) [:move :move-step])
+                     (conj (moves/move-package nopts))
+
                      ; A workload's own nemesis steps (W12: the failover).
                      (:nemesis-package workload)
                      (conj (:nemesis-package workload))))
@@ -570,6 +590,7 @@
                             :planner  (planner-checker)
                             :encryption (encryption-checker)
                             :faults   (qn/fault-summary-checker)
+                            :owner    (moves/owner-checker)
                             :workload (:checker workload)})
             :perf-opts   {:nemeses (:perf nemesis)}})))
 
@@ -675,7 +696,7 @@
     :default 256
     :parse-fn parse-long]
 
-   [nil "--nemesis FAULTS" "Comma-separated faults: pause,kill,partition,clock,pause-kill,part-kill,bridge,leader-deaf,snap-kill,corrupt,restart (graceful), membership (remove, wipe, rejoin through the admin API), runner (feedstream: kill or pause the active SDK runner), packet (tc netem: delay, loss, duplication, reordering, corruption, rate), disk-full (the data disk filled to the last block, then freed), upgrade (a rolling upgrade from --bin-old to --bin while the clients run), group-leader / group-quorum (--namespace-groups: one group's leader, or a majority of one group, paused or killed), or none/all."
+   [nil "--nemesis FAULTS" "Comma-separated faults: pause,kill,partition,clock,pause-kill,part-kill,bridge,leader-deaf,snap-kill,corrupt,restart (graceful), membership (remove, wipe, rejoin through the admin API), runner (feedstream: kill or pause the active SDK runner), packet (tc netem: delay, loss, duplication, reordering, corruption, rate), disk-full (the data disk filled to the last block, then freed), upgrade (a rolling upgrade from --bin-old to --bin while the clients run), group-leader / group-quorum (--namespace-groups: one group's leader, or a majority of one group, paused or killed), move (--sub-clusters: namespaces moved between sub-clusters, one at a time, some cancelled or undone), move-step (the same, and a kill or pause of the source's leader, the target's or a catalog node when a move reaches a step it picked), or none/all."
     :default #{}
     :parse-fn parse-nemesis-spec
     :validate [(partial every? all-faults)
@@ -739,6 +760,20 @@
 
    [nil "--raft-one-port" "--namespace-groups: QUEEN_RAFT_GROUP_PORTS=0, every group on the node's raft port (default: group g on the raft port + g)."
     :default false]
+
+   [nil "--sub-clusters SIZES" "A cluster made of sub-clusters: the nodes in order, cut into sub-clusters of these sizes (3,3: n1-n3 = sub-cluster 0, which runs the catalog, n4-n6 = sub-cluster 1). Namespace jns<g> starts in sub-cluster g mod S; --nemesis move moves them."
+    :parse-fn (fn [s] (mapv parse-long (remove str/blank? (str/split s #","))))
+    :validate [#(and (<= 2 (count %)) (every? pos? %)) "two or more sizes, each positive"]]
+
+   [nil "--crash-points SPEC" "QUEEN_TEST_FAULTS on --crash-nodes: crash points (point[:nth],...) where the broker kills itself, e.g. move.apply_frozen (rsm/faults.rs). Kept across restarts: the point fires again at its next hit."]
+
+   [nil "--crash-nodes NODES" "--crash-points: the nodes that arm them (default: the second node of each sub-cluster, else n2)."
+    :parse-fn #(vec (remove str/blank? (str/split % #",")))]
+
+   [nil "--move-namespaces N" "--sub-clusters: how many namespaces (jns1..jnsN) the test spreads its data over and moves."
+    :default 2
+    :parse-fn parse-long
+    :validate [#(<= 1 % 16) "1 to 16"]]
 
    [nil "--bank-accounts N" "bank workload: accounts (KV keys acct<i>, spread over the namespaces)."
     :default 8

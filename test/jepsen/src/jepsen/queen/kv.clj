@@ -76,17 +76,23 @@
 ;; Calls
 
 (defn get!
-  "GET one key: {:found? bool :value v :version n}, or throws via qh."
+  "GET one key: {:found? bool :value v :version n}, or throws via qh. Both
+  answers carry :ns (the key's KV namespace) and :served (the group or
+  sub-cluster that answered, when the broker names one)."
   [test client k]
-  (let [r (qh/request! (:http client) :get
-                       (str (base test client) "/api/v1/kv/" (ns-of test k) "/" (enc k))
-                       nil (:client-timeout-ms test))]
-    (if (= 200 (:status r))
-      (let [b (:body r)]
-        {:found?  (true? (:found b))
-         :value   (:value b)
-         :version (:version b)})
-      {:error [(:status r) (:body r)]})))
+  (let [ns (ns-of test k)
+        r  (qh/request! (:http client) :get
+                        (str (base test client) "/api/v1/kv/" ns "/" (enc k))
+                        nil (:client-timeout-ms test))]
+    (cond->
+      (if (= 200 (:status r))
+        (let [b (:body r)]
+          {:found?  (true? (:found b))
+           :value   (:value b)
+           :version (:version b)})
+        {:error [(:status r) (:body r)]})
+      true          (assoc :ns ns)
+      (:served r)   (assoc :served (:served r)))))
 
 (defn put!
   "PUT one key forever, with an optional expect version (0 = must not exist).
@@ -94,18 +100,22 @@
   ([test client k v]
    (put! test client k v nil))
   ([test client k v expect]
-   (let [body (cond-> {:value v, :forever true}
+   (let [ns   (ns-of test k)
+         body (cond-> {:value v, :forever true}
                 (some? expect) (assoc :expect expect))
          r    (qh/request! (:http client) :put
-                           (str (base test client) "/api/v1/kv/" (ns-of test k) "/" (enc k))
+                           (str (base test client) "/api/v1/kv/" ns "/" (enc k))
                            body (:client-timeout-ms test))]
-     (if (= 200 (:status r))
-       (let [b (:body r)]
-         {:applied? (true? (:applied b))
-          :reason   (:reason b)
-          :value    (:value b)
-          :version  (:version b)})
-       {:error [(:status r) (:body r)]}))))
+     (cond->
+       (if (= 200 (:status r))
+         (let [b (:body r)]
+           {:applied? (true? (:applied b))
+            :reason   (:reason b)
+            :value    (:value b)
+            :version  (:version b)})
+         {:error [(:status r) (:body r)]})
+       true        (assoc :ns ns)
+       (:served r) (assoc :served (:served r))))))
 
 (defn batch!
   "POST /api/v1/kv with these ops (an op without :ns gets batch-ns; one that
