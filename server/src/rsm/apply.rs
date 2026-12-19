@@ -3199,6 +3199,11 @@ impl<'s, S: Store> Applier<'s, S> {
                 self.writes.put_flag(key, value)?;
                 // The guard's list (`rsm/moving.rs`): one flag a namespace.
                 if let Some(k) = crate::rsm::moving::moving_flag_key(key) {
+                    // Rows are read live; counter deltas wait in the caches
+                    // until a commit. A move reads the namespace live from
+                    // its owner's change on (its last passes, its digest):
+                    // every delta of what came before goes into the rows now.
+                    self.flush_counters()?;
                     if let Some(en) = &self.engine {
                         let state = crate::rsm::moving::moving_flag_state(value);
                         en.owners().apply_flag(k.clone(), state);

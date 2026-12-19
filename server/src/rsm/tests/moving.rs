@@ -690,6 +690,70 @@ async fn a_frozen_namespace_takes_no_new_partition_by_any_kind_of_push() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Gemini's review (12-18), point 3: rows are read live, but counter deltas
+/// wait in apply's cache until a commit. A move's last passes and its digest
+/// read the namespace live after the freeze, so the pushes just before it
+/// could be missing from the counters copied (the digest then differs, or
+/// the target keeps them low). Setting a namespace's owner flag writes the
+/// caches: one entry, a push then the freeze, no commit after it.
+#[test]
+fn a_freeze_writes_the_counters_of_what_came_before_it() {
+    use crate::rsm::apply::{Applier, Committed as ApplyCommitted, NoNotify};
+    use crate::rsm::effect::Effect;
+    use crate::rsm::moving::{moving_flag, moving_flag_value, OwnerState};
+    use crate::rsm::store::keys::Counter;
+    use crate::rsm::store::{Store, TypedReads};
+    use crate::rsm::tests::apply::{cfg, seg_opts};
+    use crate::rsm::tests::planner_harness as h;
+
+    let cell = h::Cell::new("freeze-counters");
+    let mut qc = h::qcfg();
+    qc.namespace = Some("billing".into());
+    let k = NsKey::new(h::TENANT, "billing");
+    let entry = cell
+        .plan_entry(
+            &[
+                h::push_cfg(1, "billing.q", "p0", &["a", "b"], qc),
+                h::effects(
+                    2,
+                    vec![Effect::FlagSet {
+                        key: moving_flag(&k),
+                        value: moving_flag_value(Some(OwnerState::Frozen)),
+                    }],
+                ),
+            ],
+            None,
+        )
+        .expect("an entry");
+    let (mut a, _) = Applier::open(
+        cell.node.store(),
+        &cell.node.seg_dir(),
+        seg_opts(),
+        cfg(),
+        Arc::new(NoNotify),
+    )
+    .expect("open applier");
+    a.apply(&ApplyCommitted {
+        index: 1,
+        term: 1,
+        entry: entry.into(),
+    })
+    .expect("apply");
+    // No commit: what a reader sees now is what apply wrote so far.
+    let (queue, pushed) = cell
+        .node
+        .store()
+        .read(|r| {
+            Ok((
+                r.queue(h::TENANT, "billing.q")?.is_some(),
+                r.queue_counter(h::TENANT, "billing.q", Counter::Pushed)?,
+            ))
+        })
+        .expect("read");
+    assert!(queue, "rows are read live: the push's queue is there");
+    assert_eq!(pushed, 2, "and so are its counters, once the flag is set");
+}
+
 /// Gemini's review (12-18), point 1: an arrive with aliases folded its owner
 /// row into the cycle's overlay but not its alias puts, so the next command
 /// of the cycle drew the KV versions those puts hold (I18: apply stops the
