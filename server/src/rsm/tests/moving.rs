@@ -2321,3 +2321,228 @@ async fn aliased_kv_namespaces_and_locks_move_with_their_namespace() {
     close(gs).await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------------------
+// The kept copy and the retention of the source (12-19)
+// ---------------------------------------------------------------------------
+
+/// The seconds `billing.kept` keeps its messages and their rows: long enough
+/// for the move to end inside them, so they come due while the namespace is
+/// Moved at the source. The pushes and the move end in about a second on a
+/// Mac; 5 s leaves room for a loaded CI runner.
+const KEPT_WINDOW_S: u64 = 5;
+
+/// A move leaves the source its copy for the undo window (`keepUntil`, one
+/// hour), Moved. On 12-19 (a local demo, 6 nodes in 2 sub-clusters) the
+/// copy's messages reached their retention there an hour after the move: the
+/// background retention scan planned their watermark without the guard,
+/// apply's backstop refused it ("a watermark effect writes namespace
+/// \"channel\" ..., which is Moved here"), and every node of the source
+/// stopped on that entry, a restart included. Retention plans nothing for a
+/// namespace that is not active here: the copy keeps its rows until the
+/// move's cleanup drops them, and the source goes on applying.
+///
+/// `scan`: the background scanner (`QUEEN_RAFT_RETENTION_SCAN`, the default);
+/// otherwise the walk on the planner thread.
+async fn kept_copy_past_its_retention(tag: &str, scan: bool) {
+    use crate::rsm::moving::OwnerState;
+    use crate::rsm::replicator::Replicator;
+    let dir = scratch(tag);
+    let gs = open_groups_with(&dir, 50, &|b: &mut BatcherConfig| {
+        short_rows(b);
+        b.retention_scan = scan.then_some(crate::rsm::retention_scan::ScanConfig {
+            per_s: 50_000,
+            slice: 2_048,
+        });
+    })
+    .await;
+    let g0: &dyn Rsm = &*gs[0];
+    configure_q(
+        g0,
+        "billing.kept",
+        json!({"retentionEnabled": true, "retentionSeconds": KEPT_WINDOW_S,
+               "dedupWindowSeconds": KEPT_WINDOW_S}),
+    )
+    .await;
+    // A queue of another namespace, which stays at the source.
+    let (s, b) = api(g0, "POST", "/api/v1/configure", json!({"queue": "other.q"})).await;
+    assert!(s < 300, "configure other.q: {s} {b}");
+    let pushed = Instant::now();
+    push_frames(g0, "billing.kept", "p0", 10).await;
+    let pid = pid_of(&gs[0], "billing.kept", "p0");
+    mover::run(
+        &groups_of(&gs, 0, 1),
+        spec("m-kept", "billing", 0, 1),
+        MoveOptions::default(),
+        &|_p| {},
+    )
+    .await
+    .unwrap_or_else(|e| panic!("move: {} {}", e.code, e.message));
+    assert!(
+        pushed.elapsed() < Duration::from_secs(KEPT_WINDOW_S),
+        "the move ended {:?} after the pushes, past their retention: this test needs a longer \
+         KEPT_WINDOW_S",
+        pushed.elapsed()
+    );
+    let billing = NsKey::new(TENANT, "billing");
+    let moved_here = |f: &RaftFacade| {
+        let engine = f.engine_for_test();
+        let state = engine.owners().applied_state(&billing);
+        state
+    };
+    assert_eq!(
+        moved_here(&gs[0]),
+        Some(OwnerState::Moved),
+        "the source keeps a copy"
+    );
+    let marks =
+        |p: &crate::rsm::store::rows::PartitionRow| (p.log_start, p.txns_start, p.rows_start);
+    let kept = part_row(&gs[0], pid);
+    assert_eq!(
+        marks(&kept),
+        (0, 0, 0),
+        "the kept copy before its retention: {kept:?}"
+    );
+
+    // The target, where the namespace is active, retires the messages once
+    // they are due: their retention came while the source held its copy.
+    let end = Instant::now() + Duration::from_secs(KEPT_WINDOW_S + 15);
+    while part_row(&gs[1], pid).log_start == 0 {
+        assert!(
+            Instant::now() < end,
+            "the target's retention: {:?}",
+            part_row(&gs[1], pid)
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // Twenty maintenance intervals more: the source judged its copy past due
+    // many times over.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    let metrics = || gs[0].repl_for_test().metrics();
+    let m = metrics();
+    assert!(m.is_leader, "the source stopped applying: {m:?}");
+    let ok = push(g0, json!([item("other.q", "p0", 1)]))
+        .await
+        .expect("the source takes a push of what stayed");
+    assert_eq!(ok[0]["status"], "queued", "{ok:?}");
+    let after = metrics();
+    assert!(
+        after.is_leader && after.applied_index > m.last_log_index,
+        "the source goes on applying: {m:?}, then {after:?}"
+    );
+    let kept_now = part_row(&gs[0], pid);
+    assert_eq!(
+        marks(&kept_now),
+        marks(&kept),
+        "the kept copy took no watermark: {kept_now:?}"
+    );
+    assert_eq!(
+        moved_here(&gs[0]),
+        Some(OwnerState::Moved),
+        "still in its keep window"
+    );
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_kept_copy_past_its_retention_takes_no_watermark_from_the_scan() {
+    kept_copy_past_its_retention("kept-scan", true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_kept_copy_past_its_retention_takes_no_watermark_from_the_walk() {
+    kept_copy_past_its_retention("kept-walk", false).await;
+}
+
+/// The fire step takes its due timers from the store, where the guard judges
+/// each one, and from the cycle's overlay: a timer scheduled earlier in the
+/// same cycle, or in an entry still in flight. Those were not judged: a timer
+/// due at once (`delayMs: 0`), scheduled in the cycle that froze its
+/// namespace or just before it, fired into the frozen namespace, and apply's
+/// backstop would stop the whole group on that entry. Planned as the batcher
+/// plans a cycle (`plan_cycle_blocking`): its commands, then the fire step,
+/// over one overlay; a timer of another namespace fires as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_timer_due_in_the_cycle_that_freezes_its_namespace_does_not_fire() {
+    use crate::rsm::effect::Effect;
+    use crate::rsm::moving::OwnerStates;
+    use crate::rsm::planner::timers::{parse_timer_ops, TimerFireConfig, TimersCommand};
+    use crate::rsm::planner::{Overlay, PlanConfig, Planner};
+    use crate::rsm::state::Committed;
+    use crate::rsm::store::TypedReads;
+    let dir = scratch("fire-frozen");
+    let gs = open_groups(&dir, 50).await;
+    let g0: &dyn Rsm = &*gs[0];
+    configure_q(g0, "billing.orders", json!({})).await;
+    let (s, b) = api(g0, "POST", "/api/v1/configure", json!({"queue": "other.q"})).await;
+    assert!(s < 300, "configure other.q: {s} {b}");
+    let front = gs[0].dedup_front_for_test();
+    let pins = Arc::new(HashMap::new());
+    let fired = gs[0].with_store_for_test(|r| {
+        let cfg = PlanConfig {
+            place: group_place(0, TENANT_GROUPS, &pins),
+            owners: Arc::new(OwnerStates::new()),
+            ..PlanConfig::default()
+        };
+        let now = r.last_now_us()? + 1_000_000;
+        let planner = Planner::new(Committed::new(r), now, cfg, &front, None);
+        let mut ov = Overlay::new(r.next_pid()?, r.kv_version_next()?);
+        let ops = parse_timer_ops(
+            &[
+                json!({"op": "schedule", "queue": "billing.orders", "timerKey": "now",
+                       "delayMs": 0, "txn": "tm-billing", "payload": "aGk="}),
+                json!({"op": "schedule", "queue": "other.q", "timerKey": "now",
+                       "delayMs": 0, "txn": "tm-other", "payload": "aGk="}),
+            ],
+            None,
+        )
+        .expect("timer ops");
+        planner
+            .plan_timers(
+                &mut ov,
+                &TimersCommand {
+                    request_id: [7; 16],
+                    tenant: TENANT.into(),
+                    ops,
+                },
+            )
+            .expect("schedule");
+        let freeze = MoveOp::Freeze {
+            spec: MoveSpec {
+                version: 2,
+                ..spec("m-fire", "billing", 0, 1)
+            },
+            max_ms: 60_000,
+        };
+        planner
+            .plan_move(&mut ov, TENANT, &freeze)
+            .expect("the freeze");
+        let (effects, _) = planner
+            .plan_timer_fire(&mut ov, &TimerFireConfig::default())
+            .expect("the fire step");
+        Ok(effects)
+    });
+    let deleted: Vec<&str> = fired
+        .iter()
+        .filter_map(|e| match e {
+            Effect::TimerDelete { queue, .. } => Some(queue.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        deleted,
+        vec!["other.q"],
+        "only the active namespace's timer fires: {fired:?}"
+    );
+    assert!(
+        !fired.iter().any(
+            |e| matches!(e, Effect::PartitionCreate { queue, .. } if queue == "billing.orders")
+        ),
+        "nothing is pushed into the frozen namespace: {fired:?}"
+    );
+    drop(front);
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
