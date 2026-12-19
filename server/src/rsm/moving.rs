@@ -1211,6 +1211,8 @@ pub const CHANGES_LOST: &str = "changes_lost";
 
 type Labels = std::cell::RefCell<HashMap<(String, String), Option<Option<String>>>>;
 type Parts = std::cell::RefCell<HashMap<Pid, Option<(String, String)>>>;
+/// Alias lookups: (kind, tenant, name) -> the namespace an alias row gives.
+type Aliases = std::cell::RefCell<HashMap<(&'static str, String, String), Option<String>>>;
 
 /// The rows of one namespace that changed since its move started following
 /// it, on the node that serves the move's reads ([`follow`]). Rows are judged
@@ -1224,6 +1226,7 @@ pub struct MoveWatch {
     /// The owner function's lookups, kept as the rows they read change.
     labels: Labels,
     parts: Parts,
+    aliases: Aliases,
 }
 
 /// [`owner::OwnerReads`] over a store, through a watch's lookups.
@@ -1231,6 +1234,26 @@ struct CachedOwner<'a> {
     r: &'a dyn Reads,
     labels: &'a Labels,
     parts: &'a Parts,
+    aliases: &'a Aliases,
+}
+
+impl CachedOwner<'_> {
+    /// An alias lookup, through the watch's cache.
+    fn alias(
+        &self,
+        kind: &'static str,
+        tenant: &str,
+        name: &str,
+        read: impl FnOnce() -> Option<String>,
+    ) -> Option<String> {
+        let k = (kind, tenant.to_string(), name.to_string());
+        if let Some(v) = self.aliases.borrow().get(&k) {
+            return v.clone();
+        }
+        let v = read();
+        self.aliases.borrow_mut().insert(k, v.clone());
+        v
+    }
 }
 
 impl owner::OwnerReads for CachedOwner<'_> {
@@ -1252,6 +1275,20 @@ impl owner::OwnerReads for CachedOwner<'_> {
         self.parts.borrow_mut().insert(pid, v.clone());
         v
     }
+
+    // An aliased KV namespace or lock is the namespace's (part 5): its rows
+    // written during a move are the move's to copy again.
+    fn kv_alias(&self, tenant: &str, kv_ns: &str) -> Option<String> {
+        self.alias(crate::namespaces::ALIAS_KV, tenant, kv_ns, || {
+            owner::StoreOwner(self.r).kv_alias(tenant, kv_ns)
+        })
+    }
+
+    fn lock_alias(&self, tenant: &str, name: &str) -> Option<String> {
+        self.alias(crate::namespaces::ALIAS_LOCK, tenant, name, || {
+            owner::StoreOwner(self.r).lock_alias(tenant, name)
+        })
+    }
 }
 
 impl MoveWatch {
@@ -1262,6 +1299,7 @@ impl MoveWatch {
             changed: HashSet::new(),
             labels: Default::default(),
             parts: Default::default(),
+            aliases: Default::default(),
         }
     }
 }
@@ -1295,6 +1333,7 @@ impl crate::rsm::store::watch::WriteWatch for MoveWatch {
                 r,
                 labels: &self.labels,
                 parts: &self.parts,
+                aliases: &self.aliases,
             };
             let ours = |v: &[u8]| matches!(owner::row_owner(ks, key, v, &c), Some(owner::Owner::Namespace(ref k)) if *k == self.key);
             if by_value {
@@ -1320,6 +1359,14 @@ impl crate::rsm::store::watch::WriteWatch for MoveWatch {
                         .and_then(|v| rows::partition_decode(v).ok())
                         .map(|p| (p.tenant, p.queue));
                     self.parts.get_mut().insert(pid, tq);
+                }
+            }
+            // An alias row written or removed: the lookups start again.
+            Keyspace::Kv => {
+                if keys::kv_parts(key).is_some_and(|(_, ns, k)| {
+                    ns == crate::namespaces::CATALOG_KV_NS && k.starts_with("alias/")
+                }) {
+                    self.aliases.get_mut().clear();
                 }
             }
             _ => {}

@@ -1340,6 +1340,75 @@ async fn a_group_restored_from_before_a_move_serves_nothing_until_checked() {
     }
 }
 
+/// Gemini's review (12-18), point 2: the move's watch judged a written row
+/// without the aliases, so a write to an aliased KV namespace or lock during
+/// the copy was never copied again (the digest then calls the move off).
+/// Written all through the move, each arrives with the value it last took.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn aliased_rows_written_during_the_copy_arrive() {
+    use crate::rsm::planner::catalog::CatalogOp;
+    let dir = scratch("alias-live");
+    let gs = open_groups(&dir, 50).await;
+    let g0: &dyn Rsm = &*gs[0];
+    billing_workload(g0).await;
+    for (kind, name) in [("kv", "rates"), ("lock", "invoice-run")] {
+        g0.catalog_change(
+            ctx(),
+            CatalogOp::Alias {
+                kind: kind.into(),
+                name: name.into(),
+                namespace: "billing".into(),
+            },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("alias {kind}/{name}: {e}"));
+    }
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let w = {
+        let (g, stop) = (gs[0].clone(), stop.clone());
+        tokio::spawn(async move {
+            let mut last: HashMap<(&'static str, String), u64> = HashMap::new();
+            let mut i = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                i += 1;
+                let (ns, key) = if i % 2 == 0 {
+                    ("rates", format!("r-{}", i % 20))
+                } else {
+                    ("queen-locks", format!("invoice-run#{}", i % 5))
+                };
+                let put = json!([{"op": "put", "ns": ns, "key": key, "value": {"i": i}, "forever": true}]);
+                if kv(&*g, put).await.is_ok() {
+                    last.insert((ns, key), i);
+                }
+                // Frozen or moved: the source refuses; a client waits.
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            last
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let moved = mover::run(
+        &groups_of(&gs, 0, 1),
+        spec("m-alias-live", "billing", 0, 1),
+        MoveOptions::default(),
+        &|_p| {},
+    )
+    .await
+    .unwrap_or_else(|e| panic!("move: {} {}", e.code, e.message));
+    stop.store(true, Ordering::Relaxed);
+    let last = w.await.expect("writer");
+    assert!(moved.passes >= 2, "a whole copy, then changes: {moved:?}");
+    assert!(last.len() > 10, "the writer wrote: {}", last.len());
+    for ((ns, key), i) in &last {
+        let got = kv(&*gs[1], json!([{"op": "get", "ns": ns, "key": key}]))
+            .await
+            .unwrap_or_else(|e| panic!("get {ns}/{key}: {e:?}"));
+        assert_eq!(got[0]["value"], json!({"i": i}), "{ns}/{key}: {got:?}");
+    }
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn aliased_kv_namespaces_and_locks_move_with_their_namespace() {
     use crate::rsm::planner::catalog::CatalogOp;
