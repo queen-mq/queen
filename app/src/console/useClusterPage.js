@@ -3,7 +3,9 @@
 // can do to the cell today.
 //
 // Reads (every source is cell-level):
-//   GET /api/v1/raft/members              the frame's read (the sidebar's numbers come from it too)
+//   GET /api/v1/raft/members              the frame's read (the sidebar's numbers come from it too);
+//                                         in a cluster made of sub-clusters, the frame's
+//                                         GET /api/v1/cluster instead: every sub-cluster's nodes
 //   GET /api/v1/analytics/system-metrics  the window, a point a minute per node
 //   GET /api/v1/system/link               the standby link
 // on the app's 30 s ticker; the metrics again only when a minute has passed
@@ -15,6 +17,7 @@ import { useApi } from '@/composables/useApi'
 import { readSinceRefresh, useAutoRefresh } from '@/composables/useRefresh'
 import { brokerStatus, cellIssues } from '@/composables/useBrokerStatus'
 import { clusterView } from '@/composables/useRaftCluster'
+import { wholeStatus, wholeView } from './cluster/catalogNodes'
 import { currentEpoch, onClusterChange, useIdentity } from '@/stores/identity'
 import { isMissingRoute, routeSupport } from '@/stores/routeSupport'
 import { stamp } from './useWindow'
@@ -37,8 +40,11 @@ export function useClusterPage(frame, win) {
     : useApi(routeSupport.guard('raft-members', (config) => operator.getRaftMembers({ ...config, probe: true })), { immediate: false })
   const payload = computed(() => (shared ? cellOf().payload : own.data.value) || null)
   const membersError = computed(() => (shared ? cellOf().error : own.error.value) || null)
-  const status = computed(() => (shared ? cellOf().status : brokerStatus(payload.value)) || null)
-  const view = computed(() => clusterView(payload.value))
+  // A cluster made of sub-clusters: every node, sub-cluster after sub-cluster,
+  // from GET /api/v1/cluster (catalogNodes.js); the members name one's only.
+  const subs = computed(() => frame?.subs?.value || [])
+  const status = computed(() => (subs.value.length ? wholeStatus(subs.value) : shared ? cellOf().status : brokerStatus(payload.value)) || null)
+  const view = computed(() => (subs.value.length ? wholeView(subs.value) : clusterView(payload.value)))
   const issues = computed(() => cellIssues(status.value))
   const absent = computed(() => !payload.value && isMissingRoute(membersError.value))
 
@@ -121,7 +127,7 @@ export function useClusterPage(frame, win) {
   const detail = (name) => nodeDetail(status.value, view.value, name, { now: Date.now(), when: (t) => stamp(t, true) })
 
   return {
-    canOperate, shared, payload, status, view, issues, absent, membersError,
+    canOperate, shared, payload, subs, status, view, issues, absent, membersError,
     rows, store, versions, gate, columns, verdict, detail,
     metrics, metricsError, charts,
     link, linkRow,

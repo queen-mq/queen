@@ -13,25 +13,20 @@
 //! voter down for the score; one of an older release answers without the
 //! `health` object or the queue sums, and the checks that need them are
 //! listed under `notMeasured` and `ackRowsMissing`.
+//!
+//! These three are this group's part of the score
+//! ([`health_score::GroupPart`]). With `?inputs=1` an operator's call gets
+//! the part itself: a cluster made of sub-clusters asks each one's group for
+//! its part and scores them together (`groups/cluster.rs` `cluster_health`).
 
 use std::collections::BTreeMap;
 
 use serde_json::{json, Map, Value};
 
 use super::RaftFacade;
-use crate::health_score::{self, Inputs, NodeFacts, QueueFacts};
+pub(crate) use crate::health_score::QueueSum;
+use crate::health_score::{self, GroupPart, QueueStat};
 use crate::rsm::facade::{ApiOut, ReqCtx, RsmError};
-
-/// One queue's counters over a window on one node (its dashboard rows).
-#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct QueueSum {
-    pub queue: String,
-    pub pushed: i64,
-    pub popped: i64,
-    pub ack_ok: i64,
-    pub ack_failed: i64,
-}
 
 /// This node's dashboard rows of `tenant`'s queues stamped from `from_us`,
 /// summed per queue.
@@ -115,8 +110,51 @@ impl RaftFacade {
         (total, missing)
     }
 
+    /// This group's part of a score: its members' blocks, the asking
+    /// tenant's queues it holds, every member's ack counts of them over the
+    /// window, and this node's uptime.
+    pub(super) async fn health_part(&self, ctx: &ReqCtx) -> Result<GroupPart, RsmError> {
+        let now = super::super::wall_micros();
+        let from_us = now - health_score::WINDOW.as_micros() as i64;
+        let members = self.raft_members_json().await;
+        let stats = self.queue_stats(&ctx.tenant, true).await?;
+        let (sums, ack_rows_missing) = self.gather_queue_sums(&ctx.tenant, from_us).await;
+        // The acks cover the window, or less on a node that started since:
+        // a backlog judged at a 15-minute pace on 2 minutes of acks would
+        // read 7 times worse than it is.
+        let uptime_s = members
+            .get("members")
+            .and_then(Value::as_array)
+            .and_then(|a| {
+                a.iter()
+                    .find(|m| m.get("local").and_then(Value::as_bool) == Some(true))
+            })
+            .and_then(|m| m.get("uptimeSeconds"))
+            .and_then(Value::as_f64);
+        let queues = stats
+            .iter()
+            .map(|s| QueueStat {
+                name: s.name.clone(),
+                pending: s.fig.pending as f64,
+                lag_age_s: s.fig.lag_age_s as f64,
+                dead_letters: s.dead_letter as f64,
+                retention_s: (s.cfg.retention_enabled && s.cfg.retention_seconds > 0)
+                    .then_some(f64::from(s.cfg.retention_seconds)),
+            })
+            .collect();
+        Ok(GroupPart {
+            members,
+            queues,
+            sums: sums.into_values().collect(),
+            ack_rows_missing,
+            queues_exact: stats.iter().all(|s| s.exact),
+            uptime_s,
+        })
+    }
+
     /// `GET /api/v1/status/health`: the score of the cluster and of the
-    /// asking tenant's queues ([`health_score::report`]).
+    /// asking tenant's queues ([`health_score::report`]); with `inputs=1`,
+    /// an operator gets this group's part of it ([`Self::health_part`]).
     pub(super) async fn api_status_health(
         &self,
         ctx: ReqCtx,
@@ -130,72 +168,31 @@ impl RaftFacade {
         } else {
             health_score::View::Operator
         };
-        let now = super::super::wall_micros();
-        let window = health_score::WINDOW;
-        let from_us = now - window.as_micros() as i64;
-        let members = self.raft_members_json().await;
-        let stats = self.queue_stats(&ctx.tenant, true).await?;
-        let (sums, ack_rows_missing) = self.gather_queue_sums(&ctx.tenant, from_us).await;
-
-        let nodes: Vec<NodeFacts> = members
-            .get("members")
-            .and_then(Value::as_array)
-            .map(|a| a.iter().map(NodeFacts::from_member).collect())
-            .unwrap_or_default();
-        let queues: Vec<QueueFacts> = stats
-            .iter()
-            .map(|s| {
-                let sum = sums.get(&s.name);
-                QueueFacts {
-                    name: s.name.clone(),
-                    pending: s.fig.pending as f64,
-                    lag_age_s: s.fig.lag_age_s as f64,
-                    dead_letters: s.dead_letter as f64,
-                    retention_s: (s.cfg.retention_enabled && s.cfg.retention_seconds > 0)
-                        .then_some(f64::from(s.cfg.retention_seconds)),
-                    ack_ok: sum.map_or(0.0, |x| x.ack_ok as f64),
-                    ack_failed: sum.map_or(0.0, |x| x.ack_failed as f64),
-                    pushed: sum.map_or(0.0, |x| x.pushed as f64),
-                }
-            })
-            .collect();
-        // The acks cover the window, or less on a node that started since:
-        // a backlog judged at a 15-minute pace on 2 minutes of acks would
-        // read 7 times worse than it is.
-        let uptime_s = members
-            .get("members")
-            .and_then(Value::as_array)
-            .and_then(|a| {
-                a.iter()
-                    .find(|m| m.get("local").and_then(Value::as_bool) == Some(true))
-            })
-            .and_then(|m| m.get("uptimeSeconds"))
-            .and_then(Value::as_f64)
-            .unwrap_or(window.as_secs_f64());
-        let window_s = window.as_secs_f64().min(uptime_s.max(60.0));
-        let inputs = Inputs {
-            voters: members.get("voters").and_then(Value::as_u64).unwrap_or(0) as usize,
-            leader: members.get("leaderId").and_then(Value::as_u64),
-            nodes,
-            queues,
-            window_s,
-            queues_exact: stats.iter().all(|s| s.exact),
-        };
+        let part = self.health_part(&ctx).await?;
+        if view == health_score::View::Operator && health_score::asks_part(query) {
+            let body =
+                serde_json::to_string(&part).map_err(|e| RsmError::Internal(e.to_string()))?;
+            return Ok(ApiOut::json(200, body));
+        }
+        let answered_by = part.members.get("self").cloned().unwrap_or(Value::Null);
+        let (inputs, missing) = health_score::inputs_of(&[(None, part)], &|_, _| true);
         let mut extra = Map::new();
         extra.insert("tenant".into(), json!(ctx.tenant));
         extra.insert(
             "computedAt".into(),
-            json!(crate::rsm::planner::timers::iso_us(now)),
+            json!(crate::rsm::planner::timers::iso_us(
+                super::super::wall_micros()
+            )),
         );
         // Whether every node's acks are in the window; which nodes are
         // missing is the operator's to read.
-        extra.insert("acksComplete".into(), json!(ack_rows_missing.is_empty()));
+        extra.insert("acksComplete".into(), json!(missing.is_empty()));
         if view == health_score::View::Operator {
+            extra.insert("answeredBy".into(), answered_by);
             extra.insert(
-                "answeredBy".into(),
-                members.get("self").cloned().unwrap_or(Value::Null),
+                "ackRowsMissing".into(),
+                json!(missing.iter().map(|(_, id)| *id).collect::<Vec<_>>()),
             );
-            extra.insert("ackRowsMissing".into(), json!(ack_rows_missing));
         }
         Ok(ApiOut::json(
             200,

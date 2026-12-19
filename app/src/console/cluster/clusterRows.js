@@ -63,9 +63,10 @@ export function storeCells(status, view) {
 // ---- beside them: the whole cell ----------------------------------------------
 
 /**
- * The cell in numbers, all its nodes together: who leads, how far behind the
- * furthest follower is and which answered the longest ago, the network and
- * the connections. A value is null when no node says it.
+ * The cell in numbers, all its nodes together: who leads (each sub-cluster's
+ * leader, in a cluster made of sub-clusters), how far behind the furthest
+ * follower is and which answered the longest ago, the network and the
+ * connections. A value is null when no node says it.
  */
 export function cellNumbers(status, view) {
   if (!status) return null
@@ -73,8 +74,13 @@ export function cellNumbers(status, view) {
   const most = (of) => followers.reduce((m, n) => (num(of(n)) === null ? m : Math.max(m ?? 0, of(n))), null)
   const network = status.nodes.reduce((s, n) => (n.traffic?.network ? (s ?? 0) + (n.traffic.network.received || 0) + (n.traffic.network.sent || 0) : s), null)
   const at = status.nodes.findIndex((n) => n.isLeader)
+  // A cluster made of sub-clusters (catalogNodes.js wholeStatus): each
+  // sub-cluster's group has its leader.
+  const leaders = (status.raft?.leaders?.length || 0) > 1 ? status.raft.leaders : null
   return {
-    leader: at < 0 ? null : nameOf(status.nodes[at], view?.rows?.[at]),
+    leader: leaders ? leaders.map((l) => l.name || 'none').join(', ') : at < 0 ? null : nameOf(status.nodes[at], view?.rows?.[at]),
+    leaders,
+    leaderNeeds: !!leaders && leaders.some((l) => !l.name),
     followers: followers.length,
     behind: most((n) => n.lag),
     slowest: most((n) => n.heartbeatMs),

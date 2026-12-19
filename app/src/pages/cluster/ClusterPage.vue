@@ -8,8 +8,10 @@
 //
 // A cluster with a catalog (PLAN_GROUPS_AND_MOVES.md) has three tabs more:
 // Sub-clusters, Namespaces and Moves (SubClustersTab.vue, NamespacesTab.vue,
-// MovesTab.vue), and the Nodes tab says each node's sub-cluster. Without one
-// (GET /api/v1/cluster answers 404 no_catalog) the page is as it was.
+// MovesTab.vue). Its Nodes and Log and store tabs list every node from
+// GET /api/v1/cluster, under one line per sub-cluster (its leader, its voters,
+// the catalog): GET /api/v1/raft/members names one sub-cluster's nodes only.
+// Without a catalog (404 no_catalog) the page is as it was.
 import { computed, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { describeApiError } from '@/api/errors'
@@ -125,6 +127,38 @@ const reports = computed(() => new Map(rows.value.map((r) => [r.key, nodeReport(
 const reportOf = (r) => reports.value.get(r.key) || null
 // the nodes of the other sub-clusters: their tab lists them
 const others = computed(() => otherNodes(cat.value.data, rows.value.map((r) => r.name)))
+// Where the rows come from: every sub-cluster's nodes from GET /api/v1/cluster,
+// else the members of the one group the node asked runs.
+const nodesCall = computed(() => (c.subs.value.length ? 'GET /api/v1/cluster' : 'GET /api/v1/raft/members'))
+// A cluster made of sub-clusters: each sub-cluster's nodes under a line of its
+// own, which says what its nodes share: its leader, its voters, the catalog.
+function headOf(id) {
+  const r = c.subs.value.find((x) => x.id === id)?.status?.raft
+  const nodes = (cat.value.data?.nodes || []).filter((n) => n.subCluster === id)
+  const holders = nodes.filter((n) => n.holdsCatalog).length
+  const facts = [
+    r ? (r.leader ? `${r.leader} leads` : 'no leader') : '',
+    r?.voters ? (r.up === r.voters ? `all ${r.voters} voting` : `${r.up} of ${r.voters} voting`) : '',
+    holders ? (holders === nodes.length ? 'holds the catalog' : `${holders} of its nodes hold the catalog`) : '',
+  ].filter(Boolean).join(', ')
+  return { title: `Sub-cluster ${id}`, facts, allCatalog: holders > 0 && holders === nodes.length, needs: !!r && (!r.leader || r.up < r.voters) }
+}
+const groups = computed(() => {
+  const ids = c.view.value?.subClusters
+  if (!ids?.length) return [{ id: 'all', head: null, rows: rows.value }]
+  const of = c.view.value.rows.map((r) => r.subCluster)
+  return ids.map((id) => ({ id, head: headOf(id), rows: rows.value.filter((_, i) => of[i] === id) }))
+})
+// The words after a node's name: under a sub-cluster's line, only what the
+// line does not say (it holds the catalog when only some of its sub-cluster's
+// nodes do; its state); else its sub-cluster too.
+function tagOf(r) {
+  const rep = reportOf(r)
+  if (!rep) return ''
+  const g = groups.value.find((x) => x.rows.includes(r))
+  if (!g?.head) return rep.tag
+  return [rep.catalog && !g.head.allCatalog ? 'catalog' : '', rep.state].filter(Boolean).join(', ')
+}
 function small(r) {
   if (r.error) return { main: 'unreachable', sub: r.error, side: '' }
   const x = r.cells
@@ -158,8 +192,12 @@ const answer = computed(() => {
 })
 const facts = computed(() => {
   const v = versionFact(c.versions.value)
+  // each sub-cluster keeps its own log, with its own term
+  const subs = c.view.value?.subClusters?.length || 0
   return [
-    { value: loaded.value ? (c.view.value?.term == null ? '–' : whole(c.view.value.term)) : null, label: 'term', after: true },
+    subs > 1
+      ? { value: whole(subs), label: 'sub-clusters', after: true }
+      : { value: loaded.value ? (c.view.value?.term == null ? '–' : whole(c.view.value.term)) : null, label: 'term', after: true },
     ...(loaded.value && !v ? [] : [v || { value: null, label: 'on every node' }]),
   ]
 })
@@ -173,7 +211,9 @@ const numbers = computed(() => {
   const v = (value, text) => (!x ? null : value == null ? '–' : text(value))
   return [
     [
-      { label: 'Leader', value: x ? x.leader || 'none' : null, mono: !!x?.leader, needs: !!x && !x.leader, quiet: false, note: x?.leader ? termNote(c.view.value?.term ?? status.value?.raft?.term) : '' },
+      x?.leaders
+        ? { label: 'Leaders', value: x.leader, mono: true, needs: x.leaderNeeds, quiet: false, title: 'One for each sub-cluster' }
+        : { label: 'Leader', value: x ? x.leader || 'none' : null, mono: !!x?.leader, needs: !!x && !x.leader, quiet: false, note: x?.leader ? termNote(c.view.value?.term ?? status.value?.raft?.term) : '' },
       { label: 'Followers behind', value: alone ? '–' : v(x?.behind, whole), note: alone ? '' : 'entries', needs: x?.behindNeeds, title: 'The one furthest behind the leader' },
       { label: 'Slowest answer', value: alone ? '–' : v(x?.slowest, ms), needs: x?.slowNeeds, title: 'The follower the leader heard from the longest ago' },
     ],
@@ -195,7 +235,8 @@ const says = computed(() => {
   if (c.membersError.value && loaded.value) return { needs: true, text: `The last read of the nodes failed: ${describeApiError(c.membersError.value)}` }
   const gone = c.charts.value.missing
   if (gone.length && c.metrics.value) return { needs: true, text: `${gone.join(', ')} did not send ${gone.length === 1 ? 'its' : 'their'} samples, so ${gone.length === 1 ? 'its lines are' : 'their lines are'} missing.` }
-  return { text: status.value?.raft.single ? '' : 'The bright line is the leader’s.', title: 'A broker keeps 7 days of samples unless QUEEN_DASH_NODE_RETENTION_H says more' }
+  const text = status.value?.raft.single ? '' : cell.value?.leaders ? 'A line for each node.' : 'The bright line is the leader’s.'
+  return { text, title: 'A broker keeps 7 days of samples unless QUEEN_DASH_NODE_RETENTION_H says more' }
 })
 // What needs you takes its own lines over the rows.
 const issues = computed(() => c.issues.value.map((i) => ({ ...i, why: issueWhy(i, status.value) })))
@@ -235,32 +276,38 @@ const height = computed(() => {
         </ul>
         <div v-if="!loaded" class="list-s cn-list" aria-busy="true" :style="gridOf(columns)">
           <p v-if="!isPhone" class="lab top cols"><span v-for="(x, i) in columns" :key="x.key" :class="colClass(x, i)">{{ x.label }}</span></p>
-          <QSkelRows v-if="isPhone" :rows="3" line="small-row" :cols="['56%', { r: 54 }, '44%', { r: 44 }]" call="GET /api/v1/raft/members" />
-          <QSkelRows v-else :rows="3" line="cols" :cols="skelOf(columns)" call="GET /api/v1/raft/members" />
+          <QSkelRows v-if="isPhone" :rows="3" line="small-row" :cols="['56%', { r: 54 }, '44%', { r: 44 }]" :call="nodesCall" />
+          <QSkelRows v-else :rows="3" line="cols" :cols="skelOf(columns)" :call="nodesCall" />
         </div>
         <div v-else class="list-s scroll cn-list" :style="gridOf(columns)" :role="isPhone ? undefined : 'table'" aria-label="Nodes" tabindex="-1">
           <template v-if="isPhone">
-            <button v-for="r in rows" :key="r.key" class="line small-row" type="button" :data-key="`node:${r.key}`" :aria-current="open.is(`node:${r.key}`)" aria-haspopup="dialog" @click="open.toggle(`node:${r.key}`)">
-              <span class="cn-n"><QRing :grey="!r.needs && !reportOf(r)?.needs" /><QMid class="name" :text="r.name" /></span><span class="r ink2">{{ small(r).main }}</span>
-              <span class="small-sub ink3"><span class="ell">{{ [reportOf(r)?.tag, small(r).sub].filter(Boolean).join(', ') }}</span></span><span class="r ink2">{{ small(r).side }}</span>
-            </button>
+            <template v-for="g in groups" :key="g.id">
+              <p v-if="g.head" class="cn-sc"><QRing v-if="g.head.needs" /><b>{{ g.head.title }}</b><span class="ell">{{ g.head.facts }}</span></p>
+              <button v-for="r in g.rows" :key="r.key" class="line small-row" type="button" :data-key="`node:${r.key}`" :aria-current="open.is(`node:${r.key}`)" aria-haspopup="dialog" @click="open.toggle(`node:${r.key}`)">
+                <span class="cn-n"><QRing :grey="!r.needs && !reportOf(r)?.needs" /><QMid class="name" :text="r.name" /></span><span class="r ink2">{{ small(r).main }}</span>
+                <span class="small-sub ink3"><span class="ell">{{ [tagOf(r), small(r).sub].filter(Boolean).join(', ') }}</span></span><span class="r ink2">{{ small(r).side }}</span>
+              </button>
+            </template>
           </template>
           <template v-else>
             <div class="lab top cols" role="row"><span v-for="(x, i) in columns" :key="x.key" role="columnheader" :class="colClass(x, i)" :title="x.title || undefined">{{ x.label }}</span></div>
-            <div v-for="r in rows" :key="r.key" class="line click cols" role="row" :data-key="`node:${r.key}`" :aria-current="open.is(`node:${r.key}`)" @click="open.toggle(`node:${r.key}`)">
-              <span class="cn-n" role="rowheader">
-                <QRing :grey="!r.needs && !reportOf(r)?.needs" /><button class="open" type="button" :aria-expanded="open.is(`node:${r.key}`)"><QMid :text="r.name" /></button>
-                <span v-if="reportOf(r)?.tag" class="tag cn-tag" :title="[reportOf(r).tag, reportOf(r).zone && `in ${reportOf(r).zone}`].filter(Boolean).join(', ')">{{ reportOf(r).tag }}</span>
-              </span>
-              <span v-if="r.error" class="cn-gone ell" role="cell" :title="r.error"><span class="ink">{{ r.role }}</span> {{ r.error }}</span>
-              <template v-else><QCell v-for="x in columns.slice(1)" :key="x.key" :col="x" :cell="r.cells[x.key]" /></template>
-            </div>
+            <template v-for="g in groups" :key="g.id">
+              <div v-if="g.head" class="cn-sc" role="row"><span role="rowheader" class="cn-sc-t"><QRing v-if="g.head.needs" /><b>{{ g.head.title }}</b></span><span class="ell" role="cell" :title="g.head.facts">{{ g.head.facts }}</span></div>
+              <div v-for="r in g.rows" :key="r.key" class="line click cols" role="row" :data-key="`node:${r.key}`" :aria-current="open.is(`node:${r.key}`)" @click="open.toggle(`node:${r.key}`)">
+                <span class="cn-n" role="rowheader">
+                  <QRing :grey="!r.needs && !reportOf(r)?.needs" /><button class="open" type="button" :aria-expanded="open.is(`node:${r.key}`)"><QMid :text="r.name" /></button>
+                  <span v-if="tagOf(r)" class="tag cn-tag" :title="[tagOf(r), reportOf(r)?.zone && `in ${reportOf(r).zone}`].filter(Boolean).join(', ')">{{ tagOf(r) }}</span>
+                </span>
+                <span v-if="r.error" class="cn-gone ell" role="cell" :title="r.error"><span class="ink">{{ r.role }}</span> {{ r.error }}</span>
+                <template v-else><QCell v-for="x in columns.slice(1)" :key="x.key" :col="x" :cell="r.cells[x.key]" /></template>
+              </div>
+            </template>
           </template>
         </div>
         <div class="card-f">
           <span :class="{ ink2: says.needs, ell: !isPhone }" :title="says.title || says.text"><QRing v-if="says.needs" class="mark" />{{ says.text }}</span><span class="grow" />
           <RouterLink v-if="others.length" class="link cn-more" :to="tabTo('subclusters')" :title="`The nodes of the other sub-clusters: ${others.map((n) => n.name).join(', ')}`">{{ whole(others.length) }} more in other sub-clusters <QIcon name="right" sm /></RouterLink>
-          <QApi v-if="!isPhone" call="GET /api/v1/raft/members" />
+          <QApi v-if="!isPhone" :call="nodesCall" />
         </div>
       </template>
     </section>
@@ -309,6 +356,10 @@ const height = computed(() => {
 .cn-n > .cn-tag { flex: 0 10 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cn-n:has(> .cn-tag) > .open { width: auto; }
 .card-f > .cn-more { flex: none; }
+/* a cluster made of sub-clusters: one quiet line over each sub-cluster's nodes */
+.cn-sc { display: flex; align-items: baseline; gap: 12px; min-width: 0; margin: 0; padding: 12px var(--pad) 2px; font-size: var(--t-sec); line-height: 20px; color: var(--ink3); }
+.cn-sc-t { display: inline-flex; align-items: center; gap: 10px; flex: none; }
+.cn-sc b { font-weight: 500; color: var(--ink2); }
 .cn-pro { display: inline-flex; align-items: center; gap: 9px; }
 .cn-gone { grid-column: 2 / -1; color: var(--ink3); }
 .cn-extra { color: var(--ink3); }

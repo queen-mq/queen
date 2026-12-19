@@ -119,8 +119,86 @@ impl ClusterView {
     }
 }
 
+/// The answer of `GET /api/v1/analytics/system-metrics` in a cluster made of
+/// sub-clusters ([`GroupRouter::cluster_system_metrics`]) from each
+/// sub-cluster's own: its `replicas` put together, `nodesMissing` by name.
+fn merge_samples(answers: Vec<(usize, Option<ApiOut>)>, copy: &CatalogCopy) -> ApiOut {
+    let name = |n: usize, id: u64| {
+        copy.nodes
+            .get(&cat::gid(n, id))
+            .map_or_else(|| json!(format!("sc{n}-node-{id}")), |r| json!(r.name))
+    };
+    let mut merged: Option<Value> = None;
+    let mut missing: Vec<Value> = Vec::new();
+    for (n, out) in answers {
+        let v: Value = out
+            .as_ref()
+            .and_then(|o| serde_json::from_str(&o.body).ok())
+            .unwrap_or(Value::Null);
+        match out {
+            // A query every group refuses alike (a window it cannot read).
+            Some(out) if v.get("error").is_some() => return out,
+            Some(out) if out.status == 200 => {}
+            _ => {
+                missing.extend(
+                    copy.nodes
+                        .values()
+                        .filter(|r| r.sub_cluster == n)
+                        .map(|r| json!(r.name)),
+                );
+                continue;
+            }
+        }
+        if let Some(ids) = v.get("nodesMissing").and_then(Value::as_array) {
+            missing.extend(ids.iter().filter_map(Value::as_u64).map(|id| name(n, id)));
+        }
+        match merged.as_mut() {
+            None => merged = Some(v),
+            Some(m) => {
+                let more = v
+                    .get("replicas")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                if let Some(r) = m.get_mut("replicas").and_then(Value::as_array_mut) {
+                    r.extend(more);
+                }
+                for k in ["replicaCount", "pointCount"] {
+                    let sum = m.get(k).and_then(Value::as_u64).unwrap_or(0)
+                        + v.get(k).and_then(Value::as_u64).unwrap_or(0);
+                    m[k] = json!(sum);
+                }
+            }
+        }
+    }
+    let mut m =
+        merged.unwrap_or_else(|| json!({"replicas": [], "replicaCount": 0, "pointCount": 0}));
+    m["nodesMissing"] = Value::Array(missing);
+    ApiOut::json(200, m.to_string())
+}
+
 fn ctx() -> ReqCtx {
     ReqCtx::new(cat::TENANT, Deadline::after(Duration::from_secs(4)))
+}
+
+/// The part of a health score of a sub-cluster none of whose nodes answered:
+/// its nodes as the catalog names them, every one unreachable, no leader,
+/// and nothing known of its queues.
+fn unanswered_part(copy: &CatalogCopy, n: usize) -> crate::health_score::GroupPart {
+    let nodes: Vec<&NodeRow> = copy.nodes.values().filter(|r| r.sub_cluster == n).collect();
+    crate::health_score::GroupPart {
+        members: json!({
+            "voters": nodes.len(),
+            "leaderId": null,
+            "members": nodes.iter().map(|r| json!({
+                "nodeId": r.id, "hostname": r.name, "role": "voter",
+                "state": "unreachable", "reachable": false,
+            })).collect::<Vec<_>>(),
+        }),
+        ack_rows_missing: nodes.iter().map(|r| r.id).collect(),
+        queues_exact: false,
+        ..Default::default()
+    }
 }
 
 impl GroupRouter {
@@ -174,9 +252,10 @@ impl GroupRouter {
         }
     }
 
-    /// This node's report: its role in its sub-cluster, its machine, and
-    /// when it leads, its sub-cluster's namespaces and pairs.
-    fn build_report(&self, view: &ClusterView) -> NodeReport {
+    /// This node's report: its role in its sub-cluster, its machine, what
+    /// it says of its log, store and traffic (`live`), and when it leads, its
+    /// sub-cluster's namespaces and pairs.
+    fn build_report(&self, view: &ClusterView, live: Option<cat::NodeLive>) -> NodeReport {
         let me = self.local_sub_cluster();
         let group = self.group(me);
         let h = group.health();
@@ -211,6 +290,7 @@ impl GroupRouter {
             mem_limit_bytes: crate::syscollect::memory_limit_bytes(),
             disk_used_bytes: disk.map(|(total, avail)| total.saturating_sub(avail)),
             disk_total_bytes: disk.map(|(total, _)| total),
+            live,
             ..NodeReport::default()
         };
         let loads = if leads {
@@ -281,13 +361,36 @@ impl GroupRouter {
         report
     }
 
+    /// What this node says of its log, store, traffic and work: its data
+    /// group's block of `GET /api/v1/raft/status`, asked in process. `None`
+    /// when the group does not answer it.
+    async fn local_live(&self) -> Option<cat::NodeLive> {
+        let req = crate::rsm::facade::ApiReq {
+            method: "GET".into(),
+            path: "/api/v1/raft/status".into(),
+            query: None,
+            body: Vec::new(),
+        };
+        let out = self
+            .group(self.local_sub_cluster())
+            .api(ctx(), req)
+            .await
+            .ok()?;
+        if out.status != 200 {
+            return None;
+        }
+        let block: serde_json::Value = serde_json::from_str(&out.body).ok()?;
+        Some(cat::NodeLive::from_block(&block))
+    }
+
     /// Report to every catalog member at once and take the catalog's changes
     /// in. How many members answered.
     pub async fn report_once(&self) -> usize {
         let Some(view) = self.cluster.clone() else {
             return 0;
         };
-        let report = self.build_report(&view);
+        let live = self.local_live().await;
+        let report = self.build_report(&view, live);
         let have = view.copy.read().unwrap_or_else(|e| e.into_inner()).version;
         let calls = view.members.iter().map(|m| {
             let req = ClusterReq::Report(ReportIn {
@@ -489,6 +592,133 @@ impl GroupRouter {
             ClusterOut::Written(v) => Ok(v),
             other => Err(RsmError::Internal(format!("catalog write: {other:?}"))),
         }
+    }
+
+    /// `GET /api/v1/status/health` in a cluster made of sub-clusters: one
+    /// score over all of them. Each sub-cluster's group gives its part
+    /// (`?inputs=1`, asked of a node of it): its members, the tenant's
+    /// queues it holds, its members' ack counts. Each group's leader and
+    /// majority are judged apart, every node's room and every queue once, in
+    /// the sub-cluster that owns its namespace now. A sub-cluster none of
+    /// whose nodes answers is scored as down: its nodes, from the catalog,
+    /// unreachable.
+    pub(super) async fn cluster_health(
+        &self,
+        ctx: ReqCtx,
+        query: Option<&str>,
+    ) -> Result<ApiOut, RsmError> {
+        use crate::health_score::{self as hs, GroupPart};
+        let view = self.cluster.clone().expect("checked");
+        let tenant_view = query.unwrap_or("").split('&').any(|kv| kv == "view=tenant");
+        let copy = view.copy();
+        let me = self.local_sub_cluster();
+        let subs = self.sub_clusters_to_ask(&copy);
+        let asks = subs.iter().map(|&n| {
+            let group = self.group_opt(n);
+            let ctx = ctx.clone();
+            async move {
+                let req = crate::rsm::facade::ApiReq {
+                    method: "GET".into(),
+                    path: "/api/v1/status/health".into(),
+                    query: Some("inputs=1".into()),
+                    body: Vec::new(),
+                };
+                let part = match group {
+                    Some(g) => match g.api(ctx, req).await {
+                        Ok(o) if o.status == 200 => serde_json::from_str::<GroupPart>(&o.body).ok(),
+                        _ => None,
+                    },
+                    None => None,
+                };
+                (n, part)
+            }
+        });
+        let parts: Vec<(Option<usize>, GroupPart)> = futures_util::future::join_all(asks)
+            .await
+            .into_iter()
+            .map(|(n, part)| (Some(n), part.unwrap_or_else(|| unanswered_part(&copy, n))))
+            .collect();
+        let cat = self.catalog(&ctx).await;
+        let tenant = ctx.tenant.clone();
+        let owns = |sc: Option<usize>, q: &str| {
+            sc.is_none_or(|sc| self.group_of_queue(&cat, &tenant, q) == sc)
+        };
+        let (inputs, missing) = hs::inputs_of(&parts, &owns);
+        let mut extra = serde_json::Map::new();
+        extra.insert("tenant".into(), json!(ctx.tenant));
+        extra.insert(
+            "computedAt".into(),
+            json!(crate::rsm::planner::timers::iso_us(wall_us())),
+        );
+        extra.insert("acksComplete".into(), json!(missing.is_empty()));
+        let hview = if tenant_view {
+            hs::View::Tenant
+        } else {
+            extra.insert("answeredBy".into(), json!(view.me.name));
+            // Node ids repeat across sub-clusters: the missing are named.
+            let named: Vec<Value> = missing
+                .iter()
+                .map(|(sc, id)| {
+                    let sc = sc.unwrap_or(me);
+                    copy.nodes
+                        .get(&cat::gid(sc, *id))
+                        .map_or_else(|| json!(format!("sc{sc}-node-{id}")), |r| json!(r.name))
+                })
+                .collect();
+            extra.insert("ackRowsMissing".into(), Value::Array(named));
+            hs::View::Operator
+        };
+        Ok(ApiOut::json(
+            200,
+            hs::report(&inputs, hview, extra).to_string(),
+        ))
+    }
+
+    /// The sub-clusters a read of every node asks: each one the catalog
+    /// lists that is not retired, and this node's own.
+    fn sub_clusters_to_ask(&self, copy: &CatalogCopy) -> Vec<usize> {
+        let mut subs: Vec<usize> = copy
+            .subs
+            .iter()
+            .filter(|(n, s)| **n < cat::GROUP && s.state != SubState::Retired)
+            .map(|(n, _)| *n)
+            .collect();
+        let me = self.local_sub_cluster();
+        if !subs.contains(&me) {
+            subs.push(me);
+            subs.sort_unstable();
+        }
+        subs
+    }
+
+    /// `GET /api/v1/analytics/system-metrics` in a cluster made of
+    /// sub-clusters: every node's samples. Each sub-cluster's group gathers
+    /// its own members' (`phase2/dash.rs`), every group at once; their
+    /// `replicas` are put together (node names are unique in the cluster).
+    /// `nodesMissing` names the nodes that did not answer, every node of a
+    /// sub-cluster none of whose nodes did: node ids repeat across
+    /// sub-clusters.
+    pub(super) async fn cluster_system_metrics(
+        &self,
+        ctx: ReqCtx,
+        req: ApiReq,
+    ) -> Result<ApiOut, RsmError> {
+        let view = self.cluster.clone().expect("checked");
+        let copy = view.copy();
+        let subs = self.sub_clusters_to_ask(&copy);
+        let asks = subs.iter().map(|&n| {
+            let group = self.group_opt(n);
+            let (ctx, req) = (ctx.clone(), req.clone());
+            async move {
+                let out = match group {
+                    Some(g) => g.api(ctx, req).await.ok(),
+                    None => None,
+                };
+                (n, out)
+            }
+        });
+        let answers = futures_util::future::join_all(asks).await;
+        Ok(merge_samples(answers, &copy))
     }
 
     /// `/api/v1/cluster` and below; `None` for any other path.
@@ -1534,5 +1764,105 @@ impl GroupRouter {
             self.catalogs.forget(&m.tenant);
         }
         looked
+    }
+}
+
+#[cfg(test)]
+mod whole_cluster_tests {
+    use super::*;
+
+    fn two_sub_clusters() -> CatalogCopy {
+        let mut c = CatalogCopy::default();
+        for (sc, id) in [(0usize, 1u64), (0, 2), (1, 1), (1, 2)] {
+            c.nodes.insert(
+                cat::gid(sc, id),
+                NodeRow {
+                    id,
+                    name: format!("sc{sc}-node-{id}"),
+                    sub_cluster: sc,
+                    raft: format!("127.0.0.1:{}", 17_750 + 3 * sc as u64 + id),
+                    http: format!("127.0.0.1:{}", 17_650 + 3 * sc as u64 + id),
+                    zone: None,
+                    catalog_member: sc == 0,
+                },
+            );
+        }
+        c
+    }
+
+    fn samples(hosts: &[&str], missing: &[u64]) -> Option<ApiOut> {
+        Some(ApiOut::json(
+            200,
+            json!({
+                "timeRange": {"from": "a", "to": "b"}, "bucketMinutes": 1,
+                "replicas": hosts.iter().map(|h| json!({"hostname": h, "timeSeries": []})).collect::<Vec<_>>(),
+                "replicaCount": hosts.len(), "pointCount": hosts.len() * 10, "nodesMissing": missing,
+            })
+            .to_string(),
+        ))
+    }
+
+    /// Every sub-cluster's nodes' samples in one answer: the replicas put
+    /// together; a node that did not answer, and every node of a
+    /// sub-cluster that did not, by name (ids repeat across sub-clusters);
+    /// a query refused is refused.
+    #[test]
+    fn every_sub_clusters_samples_are_one_answer() {
+        let copy = two_sub_clusters();
+        let v = |out: ApiOut| serde_json::from_str::<Value>(&out.body).unwrap();
+        let o = v(merge_samples(
+            vec![
+                (0, samples(&["sc0-node-1"], &[2])),
+                (1, samples(&["sc1-node-1", "sc1-node-2"], &[])),
+            ],
+            &copy,
+        ));
+        let hosts: Vec<&str> = o["replicas"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["hostname"].as_str().unwrap())
+            .collect();
+        assert_eq!(hosts, ["sc0-node-1", "sc1-node-1", "sc1-node-2"]);
+        assert_eq!(o["replicaCount"], 3);
+        assert_eq!(o["pointCount"], 30);
+        assert_eq!(o["nodesMissing"], json!(["sc0-node-2"]));
+        let o = v(merge_samples(
+            vec![(0, samples(&["sc0-node-1", "sc0-node-2"], &[])), (1, None)],
+            &copy,
+        ));
+        assert_eq!(o["replicaCount"], 2);
+        assert_eq!(o["nodesMissing"], json!(["sc1-node-1", "sc1-node-2"]));
+        let refused = ApiOut::json(500, json!({"error": "from is after to"}).to_string());
+        let out = merge_samples(vec![(0, Some(refused)), (1, samples(&[], &[]))], &copy);
+        assert_eq!(out.status, 500);
+    }
+
+    /// A sub-cluster none of whose nodes answered is scored as down: its
+    /// nodes, unreachable, and no leader.
+    #[test]
+    fn a_silent_sub_cluster_is_scored_as_down() {
+        let p = unanswered_part(&two_sub_clusters(), 1);
+        assert_eq!(p.members["voters"], 2);
+        assert_eq!(p.members["leaderId"], Value::Null);
+        let names: Vec<&str> = p.members["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["hostname"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["sc1-node-1", "sc1-node-2"]);
+        assert!(p.members["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["reachable"] == false));
+        assert!(!p.queues_exact);
+        let (inp, _) = crate::health_score::inputs_of(&[(Some(1), p)], &|_, _| true);
+        let (checks, _) = crate::health_score::checks(&inp);
+        assert!(
+            checks.iter().any(|c| c.check == "voters" && c.score == 0.0),
+            "{checks:?}"
+        );
     }
 }

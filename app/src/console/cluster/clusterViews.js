@@ -183,6 +183,13 @@ function spareLine(q) {
   return `Writes go on with ${q.spare === 1 ? 'one node' : `${inWords(q.spare).toLowerCase()} nodes`} down.`
 }
 
+/** spareLine for a cluster made of sub-clusters: `q.spare` is the fewest any one of them can lose. */
+function spareInEach(q) {
+  if (!q?.hasQuorum) return ''
+  if (q.spare === 0) return 'One more node down in a sub-cluster stops its writes.'
+  return `Each sub-cluster’s writes go on with ${q.spare === 1 ? 'one node' : `${inWords(q.spare).toLowerCase()} nodes`} of it down.`
+}
+
 /** An issue's second sentence: its why, without saying its title twice. */
 export function issueWhy(issue, status) {
   if (issue.key === 'cell:quorum' && status?.raft?.alert) return capital(status.raft.alert.detail) + '.'
@@ -217,8 +224,12 @@ export function verdictOf({ status, view, issues = [], error = null, absent = fa
   const who = learners ? `All ${voters} voters are voting` : `All ${voters} nodes are voting`
   const term = num(view?.term) ?? num(status.raft.term)
   const inTerm = term != null ? ` in term ${count(term)}` : ''
-  const text = leader ? `${who}; \`${leader}\` leads${inTerm}.` : `${who}; no node leads${inTerm}.`
-  const sub = [spareLine(q), learners ? `${inWords(learners)} ${plural(learners, 'learner gets', 'learners get')} the log without voting.` : '']
+  // A cluster made of sub-clusters: each keeps its own log, with its leader and majority.
+  const several = (status.raft.leaders?.length || 0) > 1
+  const text = several
+    ? `${who}; each sub-cluster has its leader (${status.raft.leaders.map((l) => `\`${l.name}\``).join(', ')}).`
+    : leader ? `${who}; \`${leader}\` leads${inTerm}.` : `${who}; no node leads${inTerm}.`
+  const sub = [several ? spareInEach(q) : spareLine(q), learners ? `${inWords(learners)} ${plural(learners, 'learner gets', 'learners get')} the log without voting.` : '']
     .filter(Boolean).join(' ')
   return { tone: '', badge: 'Healthy', text, sub, list: [] }
 }
@@ -556,9 +567,10 @@ export function chartsOf(metrics, status, { from, to, view = null } = {}) {
   })
 
   const missingIds = Array.isArray(metrics?.nodesMissing) ? metrics.nodesMissing : []
+  // ids, or names in a cluster made of sub-clusters (node ids repeat there)
   const missing = missingIds.map((id) => {
-    const i = nodes.findIndex((n) => num(n.nodeId) === num(id))
-    return i < 0 ? `node ${id}` : nodeNames[i]
+    const i = nodes.findIndex((n, k) => (num(id) !== null && num(n.nodeId) === num(id)) || nodeNames[k] === id)
+    return i < 0 ? (num(id) === null ? String(id) : `node ${id}`) : nodeNames[i]
   })
   return { legend, charts, missing, bucketMinutes: bm, empty: !replicas.length }
 }
