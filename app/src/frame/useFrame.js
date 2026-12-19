@@ -10,10 +10,13 @@
 //   operators only:
 //   GET /api/v1/raft/members              the nodes
 //   GET /api/v1/cluster                   the sub-clusters, namespaces, moves and advice
-//                                         (a 404: no catalog, and none of it is shown)
+//                                         (a 404: no catalog, and none of it is shown);
+//                                         in a cluster made of sub-clusters, the nodes too:
+//                                         raft/members names one sub-cluster's
 import { computed, inject, provide, watch } from 'vue'
 import { cluster as clusterApi, operator, system as systemApi } from '@/api'
 import { clusterNeeds, isNoCatalog, readCluster } from '@/console/cluster/catalog'
+import { subClustersOf, wholeStatus } from '@/console/cluster/catalogNodes'
 import { useApi } from '@/composables/useApi'
 import { useAutoRefresh } from '@/composables/useRefresh'
 import { brokerStatus, cellIssues, workChip } from '@/composables/useBrokerStatus'
@@ -81,16 +84,24 @@ export function provideFrame() {
     routeSupport.guard('raft-members', (config) => operator.getRaftMembers({ ...config, probe: true })),
     { immediate: false },
   )
-  const status = computed(() => brokerStatus(members.data.value))
+  // A cluster made of sub-clusters: every node from GET /api/v1/cluster, each
+  // sub-cluster's group judged as one (catalogNodes.js). `subs` and `catalog`
+  // are below: these are read lazily, once the frame is made.
+  const status = computed(() => (subs.value.length ? wholeStatus(subs.value) : brokerStatus(members.data.value)))
   const cell = computed(() => {
     const st = status.value
-    const read = { payload: members.data.value, error: members.error.value, status: st }
+    const read = { payload: members.data.value, error: members.error.value, status: st, subs: subs.value }
     if (!st) return { issues: [], summary: canOperate.value ? '' : 'Its nodes are shown to operators.', ...read }
     const voters = st.raft.voters || st.nodes.length
     const up = st.raft.up ?? st.nodes.filter((n) => !n.unreachable).length
     const leader = st.raft.leader
+    const voting = up === voters ? `all ${voters} voting` : `${up} of ${voters} voting`
+    const several = (st.raft.leaders?.length || 0) > 1
+    const leads = several
+      ? st.raft.leaders.map((l) => (l.name ? `${l.name} leads sub-cluster ${l.subCluster}` : `sub-cluster ${l.subCluster} has no leader`)).join(', ')
+      : leader ? `${leader} leads` : 'no leader'
     return {
-      summary: st.raft.single ? 'one node' : `${leader ? `${leader} leads` : 'no leader'}, ${up === voters ? `all ${voters} voting` : `${up} of ${voters} voting`}`,
+      summary: st.raft.single ? 'one node' : `${leads}${several ? ';' : ','} ${voting}`,
       issues: cellIssues(st).map((i) => ({ tone: tone(i.sev), words: i.title, why: i.why, key: i.key, sev: i.sev })),
       ...read,
     }
@@ -127,6 +138,8 @@ export function provideFrame() {
   })
   // What of it needs a person: a sub-cluster without a leader, a node not reporting, a failed move.
   const catalogNeeds = computed(() => clusterNeeds(catalog.value.data))
+  // Its sub-clusters' nodes, each sub-cluster as a members answer of its own.
+  const subs = computed(() => (catalog.value.data ? subClustersOf(catalog.value.data) : []))
 
   // The six numbers. A share is the node that runs out first.
   const system = computed(() => {
@@ -251,6 +264,7 @@ export function provideFrame() {
     refreshCell,
     catalog,
     catalogNeeds,
+    subs,
     refreshCatalog,
     attention,
     canOperate,
