@@ -2011,3 +2011,137 @@ async fn aliased_kv_namespaces_and_locks_move_with_their_namespace() {
     close(gs).await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------------------
+// The kept copy and the retention of the source (12-19)
+// ---------------------------------------------------------------------------
+
+/// The seconds `billing.kept` keeps its messages and their rows: long enough
+/// for the move to end inside them, so they come due while the namespace is
+/// Moved at the source. The pushes and the move end in about a second on a
+/// Mac; 5 s leaves room for a loaded CI runner.
+const KEPT_WINDOW_S: u64 = 5;
+
+/// A move leaves the source its copy for the undo window (`keepUntil`, one
+/// hour), Moved. On 12-19 (a local demo, 6 nodes in 2 sub-clusters) the
+/// copy's messages reached their retention there an hour after the move: the
+/// background retention scan planned their watermark without the guard,
+/// apply's backstop refused it ("a watermark effect writes namespace
+/// \"channel\" ..., which is Moved here"), and every node of the source
+/// stopped on that entry, a restart included. Retention plans nothing for a
+/// namespace that is not active here: the copy keeps its rows until the
+/// move's cleanup drops them, and the source goes on applying.
+///
+/// `scan`: the background scanner (`QUEEN_RAFT_RETENTION_SCAN`, the default);
+/// otherwise the walk on the planner thread.
+async fn kept_copy_past_its_retention(tag: &str, scan: bool) {
+    use crate::rsm::moving::OwnerState;
+    use crate::rsm::replicator::Replicator;
+    let dir = scratch(tag);
+    let gs = open_groups_with(&dir, 50, &|b: &mut BatcherConfig| {
+        short_rows(b);
+        b.retention_scan = scan.then_some(crate::rsm::retention_scan::ScanConfig {
+            per_s: 50_000,
+            slice: 2_048,
+        });
+    })
+    .await;
+    let g0: &dyn Rsm = &*gs[0];
+    configure_q(
+        g0,
+        "billing.kept",
+        json!({"retentionEnabled": true, "retentionSeconds": KEPT_WINDOW_S,
+               "dedupWindowSeconds": KEPT_WINDOW_S}),
+    )
+    .await;
+    // A queue of another namespace, which stays at the source.
+    let (s, b) = api(g0, "POST", "/api/v1/configure", json!({"queue": "other.q"})).await;
+    assert!(s < 300, "configure other.q: {s} {b}");
+    let pushed = Instant::now();
+    push_frames(g0, "billing.kept", "p0", 10).await;
+    let pid = pid_of(&gs[0], "billing.kept", "p0");
+    mover::run(
+        &groups_of(&gs, 0, 1),
+        spec("m-kept", "billing", 0, 1),
+        MoveOptions::default(),
+        &|_p| {},
+    )
+    .await
+    .unwrap_or_else(|e| panic!("move: {} {}", e.code, e.message));
+    assert!(
+        pushed.elapsed() < Duration::from_secs(KEPT_WINDOW_S),
+        "the move ended {:?} after the pushes, past their retention: this test needs a longer \
+         KEPT_WINDOW_S",
+        pushed.elapsed()
+    );
+    let billing = NsKey::new(TENANT, "billing");
+    let moved_here = |f: &RaftFacade| {
+        let engine = f.engine_for_test();
+        let state = engine.owners().applied_state(&billing);
+        state
+    };
+    assert_eq!(
+        moved_here(&gs[0]),
+        Some(OwnerState::Moved),
+        "the source keeps a copy"
+    );
+    let marks =
+        |p: &crate::rsm::store::rows::PartitionRow| (p.log_start, p.txns_start, p.rows_start);
+    let kept = part_row(&gs[0], pid);
+    assert_eq!(
+        marks(&kept),
+        (0, 0, 0),
+        "the kept copy before its retention: {kept:?}"
+    );
+
+    // The target, where the namespace is active, retires the messages once
+    // they are due: their retention came while the source held its copy.
+    let end = Instant::now() + Duration::from_secs(KEPT_WINDOW_S + 15);
+    while part_row(&gs[1], pid).log_start == 0 {
+        assert!(
+            Instant::now() < end,
+            "the target's retention: {:?}",
+            part_row(&gs[1], pid)
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // Twenty maintenance intervals more: the source judged its copy past due
+    // many times over.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    let metrics = || gs[0].repl_for_test().metrics();
+    let m = metrics();
+    assert!(m.is_leader, "the source stopped applying: {m:?}");
+    let ok = push(g0, json!([item("other.q", "p0", 1)]))
+        .await
+        .expect("the source takes a push of what stayed");
+    assert_eq!(ok[0]["status"], "queued", "{ok:?}");
+    let after = metrics();
+    assert!(
+        after.is_leader && after.applied_index > m.last_log_index,
+        "the source goes on applying: {m:?}, then {after:?}"
+    );
+    let kept_now = part_row(&gs[0], pid);
+    assert_eq!(
+        marks(&kept_now),
+        marks(&kept),
+        "the kept copy took no watermark: {kept_now:?}"
+    );
+    assert_eq!(
+        moved_here(&gs[0]),
+        Some(OwnerState::Moved),
+        "still in its keep window"
+    );
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_kept_copy_past_its_retention_takes_no_watermark_from_the_scan() {
+    kept_copy_past_its_retention("kept-scan", true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_kept_copy_past_its_retention_takes_no_watermark_from_the_walk() {
+    kept_copy_past_its_retention("kept-walk", false).await;
+}
