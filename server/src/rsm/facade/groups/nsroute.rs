@@ -2045,38 +2045,48 @@ impl GroupRouter {
                 }
             }
         }
-        let cat = self.catalog(&ctx).await;
-        if let Some(home) = &label {
-            let g = self.group_of_ns(&cat, &tenant, home);
-            if g != d && cat.queues.get(&queue) != Some(home) {
-                let op = crate::rsm::planner::catalog::CatalogOp::AssignQueue {
-                    queue: queue.clone(),
-                    namespace: home.clone(),
-                };
-                if let Err(e) = self.group(d).catalog_change(next_ctx(&ctx), op).await {
-                    return Ok(catalog_refused(&e));
+        let mut cat = self.catalog(&ctx).await;
+        for _ in 0..REROUTES {
+            if let Some(home) = &label {
+                let g = self.group_of_ns(&cat, &tenant, home);
+                if g != d && cat.queues.get(&queue) != Some(home) {
+                    let op = crate::rsm::planner::catalog::CatalogOp::AssignQueue {
+                        queue: queue.clone(),
+                        namespace: home.clone(),
+                    };
+                    if let Err(e) = self.group(d).catalog_change(next_ctx(&ctx), op).await {
+                        return Ok(catalog_refused(&e));
+                    }
+                    cat = self.catalogs.learn(
+                        &tenant,
+                        &WrongGroup {
+                            group: g,
+                            namespace: Some(home.clone()),
+                            queue: Some(queue.clone()),
+                            placed: true,
+                            version: None,
+                        },
+                    );
                 }
-                self.catalogs.learn(
-                    &tenant,
-                    &WrongGroup {
-                        group: g,
-                        namespace: Some(home.clone()),
-                        queue: Some(queue.clone()),
-                        placed: true,
-                        version: None,
-                    },
-                );
+            }
+            let g = self
+                .configure_target(&cat, &tenant, &queue, label.as_deref())
+                .1;
+            match self.group(g).api(ctx.clone(), req.clone()).await {
+                Err(e) => match wrong_of_rsm(&e) {
+                    Some(w) => cat = self.learn(&ctx, &w).await,
+                    None => {
+                        self.note(g);
+                        return Err(e);
+                    }
+                },
+                ok => {
+                    self.note(g);
+                    return ok;
+                }
             }
         }
-        self.routed(
-            &ctx,
-            |r, cat| r.configure_target(cat, &tenant, &queue, label.as_deref()).1,
-            |g| {
-                let (ctx, req) = (ctx.clone(), req.clone());
-                async move { g.api(ctx, req).await }
-            },
-        )
-        .await
+        Err(lost_its_way())
     }
 
     /// A queue deleted in a namespace group: its catalog row on the default
@@ -3659,7 +3669,15 @@ impl GroupRouter {
             });
             let done = futures_util::future::join_all(finishes).await;
             // Finished in every group: its decision is no longer needed.
-            if done.iter().all(Result::is_ok) {
+            // A non-retryable refusal on finish comes back as
+            // `Ok(TxnOut { status: 400, committed: false, .. })`, not `Err`:
+            // only forget `d/<step>` once every part actually finished with
+            // the decided outcome, otherwise the resolver would see `p/<step>`
+            // without `d/<step>` and abort an acknowledged transaction.
+            if done.iter().all(|r| {
+                r.as_ref()
+                    .is_ok_and(|o| o.status == 200 && o.committed == commit)
+            }) {
                 self.forget_step(&ctx, decider, &step).await;
             }
             if !commit {
@@ -3978,11 +3996,15 @@ impl GroupRouter {
         // decided commit into an abort.
         let decider = self.decision_group(tenant, &step_groups);
         let commit = self.decide(&ctx, decider, step, false).await?;
-        let body = value
-            .get("body")
-            .and_then(Value::as_str)
-            .unwrap_or("{}")
-            .to_string();
+        let body = value.get("body").and_then(Value::as_str).unwrap_or("{}");
+        let raw = if let Some(b64) = body.strip_prefix("b64:") {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .map_err(|e| RsmError::Internal(format!("a step's binary body: {e}")))?
+        } else {
+            body.as_bytes().to_vec()
+        };
         let sub = ReqCtx {
             cross: Some(crate::rsm::facade::CrossRole::Finish {
                 step: step.to_string(),
@@ -3990,14 +4012,13 @@ impl GroupRouter {
             }),
             ..next_ctx(&ctx)
         };
-        self.group(g)
-            .transaction(
-                sub,
-                TxnReq {
-                    raw: body.into_bytes(),
-                },
-            )
-            .await?;
+        let out = self.group(g).transaction(sub, TxnReq { raw }).await?;
+        if out.status != 200 || out.committed != commit {
+            return Err(RsmError::Internal(format!(
+                "a step's finish was refused (status={}, committed={}, expected={commit}): {}",
+                out.status, out.committed, out.body
+            )));
+        }
         // The last part finished: the decision goes.
         if !step_groups.is_empty() && self.nothing_prepared(&ctx, step, &step_groups).await {
             let decider = self.decision_group(tenant, &step_groups);

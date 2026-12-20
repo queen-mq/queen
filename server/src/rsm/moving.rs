@@ -480,6 +480,27 @@ impl OwnerStates {
             .collect()
     }
 
+    /// Every namespace of `tenant` that may not be active here (applied flags,
+    /// planned changes still in flight, or quiesced namespaces).
+    pub fn might_keys_of_tenant(&self, tenant: &str) -> Vec<NsKey> {
+        if !self.any() {
+            return Vec::new();
+        }
+        let s = self.sets.read_unpoisoned();
+        let mut out: std::collections::BTreeSet<NsKey> = std::collections::BTreeSet::new();
+        for k in s
+            .applied
+            .keys()
+            .chain(s.planned.iter())
+            .chain(s.quiesced.iter())
+        {
+            if k.tenant == tenant {
+                out.insert(k.clone());
+            }
+        }
+        out.into_iter().collect()
+    }
+
     /// A change the planner just planned.
     pub fn add_planned(&self, k: NsKey) {
         let mut s = self.sets.write_unpoisoned();

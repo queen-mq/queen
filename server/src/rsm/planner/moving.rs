@@ -131,9 +131,86 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
         self.place().group
     }
 
-    fn is_home(&self, tenant: &str) -> bool {
+    pub(crate) fn is_home(&self, tenant: &str) -> bool {
         let p = self.place();
         p.default_group(tenant) == p.group
+    }
+
+    /// Every queue of namespace `k` in merged state (in-flight overlay over
+    /// committed store), sorted for deterministic effect order (I2).
+    fn queues_of_merged(&self, ov: &Overlay, k: &NsKey) -> Result<Vec<String>, Refusal> {
+        let mut flight: std::collections::HashMap<String, Option<crate::rsm::effect::QueueConfig>> =
+            std::collections::HashMap::new();
+        if ov.tenant_queues_in_flight(&k.tenant, &mut flight) {
+            return Err(Refusal::retry(
+                "unavailable",
+                "a purge of this tenant is in flight; retry",
+            ));
+        }
+        let mut out: Vec<String> = Vec::new();
+        for (q, cfg) in &flight {
+            if cfg
+                .as_ref()
+                .is_some_and(|c| owner::namespace_of_config(c) == k.namespace)
+            {
+                out.push(q.clone());
+            }
+        }
+        self.reads()
+            .scan_queues(&k.tenant, usize::MAX, &mut |q, cfg| {
+                if !flight.contains_key(q) && owner::namespace_of_config(&cfg) == k.namespace {
+                    out.push(q.to_string());
+                }
+                true
+            })
+            .map_err(store_err)?;
+        out.sort();
+        Ok(out)
+    }
+
+    /// On the tenant's home sub-cluster, ensure every queue of non-default
+    /// namespace `k` has a `q/<queue>` row in `queen-catalog` naming
+    /// `k.namespace`, folding the effects into `ov`.
+    ///
+    /// A queue configured or created by first contact while its namespace lived
+    /// at home had no `q/<queue>` row; once the namespace moves away and
+    /// `MoveOp::Cleanup` drops its kept `Keyspace::Queues` rows here, routers
+    /// and `admit_implicit_queue` would otherwise treat the queue as the
+    /// default namespace's and silently split-brain it into a duplicate queue
+    /// on home (Jepsen `txnelle`).
+    fn assign_home_queues(&self, ov: &mut Overlay, k: &NsKey) -> Result<Vec<Effect>, Refusal> {
+        if !self.is_home(&k.tenant) || k.namespace.is_empty() {
+            return Ok(Vec::new());
+        }
+        let queues = self.queues_of_merged(ov, k)?;
+        let mut ops: Vec<KvOp> = Vec::new();
+        for q in queues {
+            if self.queue_row(ov, &k.tenant, &q)?.0.as_deref() == Some(k.namespace.as_str()) {
+                continue;
+            }
+            let value = serde_json::to_vec(
+                &namespaces::QueueRow {
+                    namespace: k.namespace.clone(),
+                }
+                .to_json(),
+            )
+            .expect("json");
+            ops.push(KvOp::Put {
+                ns: CATALOG_KV_NS.to_string(),
+                key: namespaces::queue_key(&q),
+                value,
+                expiry: KvExpiry::Forever,
+                expect: None,
+                required: false,
+                if_absent: false,
+            });
+        }
+        if ops.is_empty() {
+            return Ok(Vec::new());
+        }
+        let plan = self.plan_kv_writes(ov, &k.tenant, &ops)?;
+        self.fold(ov, &plan.effects)?;
+        Ok(plan.effects)
     }
 
     /// The effects that write owner row `row` (`None`: remove it) and the
@@ -590,24 +667,42 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
                 "the freeze passed its deadline: the move is off",
             ));
         }
-        let row = OwnerRow {
-            group: spec.to,
-            version: spec.version,
-            state: Some(OwnerState::Moved),
-            move_id: Some(spec.id.clone()),
-            kv_next: Some(ov.next_kv_version),
-            keep_until_us: Some(
-                self.now_us
-                    .saturating_add((crate::rsm::moving::keep_seconds() as i64) * 1_000_000),
-            ),
-            ..OwnerRow::active(spec.to, spec.version)
-        };
-        let mut effects = self.owner_effects(ov, &k, Some(&row))?;
-        effects.push(Effect::MoveUnindex {
-            tenant: spec.tenant.clone(),
-            namespace: spec.namespace.clone(),
-        });
-        self.logged(ov, effects)
+        let saved = ov.save();
+        let res = (|| -> Planned {
+            let mut effects = self.assign_home_queues(ov, &k)?;
+            let row = OwnerRow {
+                group: spec.to,
+                version: spec.version,
+                state: Some(OwnerState::Moved),
+                move_id: Some(spec.id.clone()),
+                kv_next: Some(ov.next_kv_version),
+                keep_until_us: Some(
+                    self.now_us
+                        .saturating_add((crate::rsm::moving::keep_seconds() as i64) * 1_000_000),
+                ),
+                ..OwnerRow::active(spec.to, spec.version)
+            };
+            let owner = self.owner_effects(ov, &k, Some(&row))?;
+            self.fold(ov, &owner)?;
+            effects.extend(owner);
+            let unindex = Effect::MoveUnindex {
+                tenant: spec.tenant.clone(),
+                namespace: spec.namespace.clone(),
+            };
+            self.fold(ov, std::slice::from_ref(&unindex))?;
+            effects.push(unindex);
+            Ok(Plan::logged(effects, Outcome::Empty))
+        })();
+        match res {
+            Ok(plan) => {
+                ov.commit(saved);
+                Ok(plan)
+            }
+            Err(e) => {
+                ov.restore(saved);
+                Err(e)
+            }
+        }
     }
 
     /// Rule 4: this group was restored from before move `spec` gave the
@@ -621,18 +716,36 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
         }) {
             return Ok(Plan::Empty(Outcome::Empty));
         }
-        let moved = OwnerRow {
-            state: Some(OwnerState::Moved),
-            move_id: Some(spec.id.clone()),
-            keep_until_us: Some(self.now_us),
-            ..OwnerRow::active(spec.to, spec.version.max(1))
-        };
-        let mut effects = self.owner_effects(ov, &k, Some(&moved))?;
-        effects.push(Effect::MoveUnindex {
-            tenant: spec.tenant.clone(),
-            namespace: spec.namespace.clone(),
-        });
-        self.logged(ov, effects)
+        let saved = ov.save();
+        let res = (|| -> Planned {
+            let mut effects = self.assign_home_queues(ov, &k)?;
+            let moved = OwnerRow {
+                state: Some(OwnerState::Moved),
+                move_id: Some(spec.id.clone()),
+                keep_until_us: Some(self.now_us),
+                ..OwnerRow::active(spec.to, spec.version.max(1))
+            };
+            let owner = self.owner_effects(ov, &k, Some(&moved))?;
+            self.fold(ov, &owner)?;
+            effects.extend(owner);
+            let unindex = Effect::MoveUnindex {
+                tenant: spec.tenant.clone(),
+                namespace: spec.namespace.clone(),
+            };
+            self.fold(ov, std::slice::from_ref(&unindex))?;
+            effects.push(unindex);
+            Ok(Plan::logged(effects, Outcome::Empty))
+        })();
+        match res {
+            Ok(plan) => {
+                ov.commit(saved);
+                Ok(plan)
+            }
+            Err(e) => {
+                ov.restore(saved);
+                Err(e)
+            }
+        }
     }
 
     /// Rule 4: this group was restored from before move `spec` brought the
@@ -681,22 +794,51 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
         if !moved {
             return Ok(Plan::Empty(Outcome::Empty));
         }
-        match self.drop_next(&k, limit)? {
-            DropNext::Effects(effects) => self.logged(ov, effects),
-            DropNext::Wait => Err(cleanup_waits()),
-            DropNext::Done => {
-                // Nothing kept any more: the row stays as a placement that
-                // names the new owner (routers learn from it), the flag goes.
-                let r = row.expect("moved");
-                let mut kept = OwnerRow::active(r.group, r.version);
-                kept.move_id = r.move_id.clone();
-                if self.is_home(&spec.tenant) {
-                    let effects = self.owner_effects(ov, &k, Some(&kept))?;
-                    return self.logged(ov, effects);
+        let saved = ov.save();
+        let res = (|| -> Planned {
+            // Defense in depth for kept copies moved before `plan_give_away`
+            // wrote `q/<queue>` rows: record every queue before `MoveDrop`
+            // removes `Keyspace::Queues`.
+            let mut prefix = self.assign_home_queues(ov, &k)?;
+            match self.drop_next(&k, limit)? {
+                DropNext::Effects(effects) => {
+                    self.fold(ov, &effects)?;
+                    prefix.extend(effects);
+                    Ok(Plan::logged(prefix, Outcome::Empty))
                 }
-                // Not the tenant's default group: no placement to keep here.
-                let effects = self.owner_effects(ov, &k, None)?;
-                self.logged(ov, effects)
+                DropNext::Wait => {
+                    if !prefix.is_empty() {
+                        Ok(Plan::logged(prefix, Outcome::Empty))
+                    } else {
+                        Err(cleanup_waits())
+                    }
+                }
+                DropNext::Done => {
+                    // Nothing kept any more: the row stays as a placement that
+                    // names the new owner (routers learn from it), the flag goes.
+                    let r = row.expect("moved");
+                    let mut kept = OwnerRow::active(r.group, r.version);
+                    kept.move_id = r.move_id.clone();
+                    let effects = if self.is_home(&spec.tenant) {
+                        self.owner_effects(ov, &k, Some(&kept))?
+                    } else {
+                        // Not the tenant's default group: no placement to keep here.
+                        self.owner_effects(ov, &k, None)?
+                    };
+                    self.fold(ov, &effects)?;
+                    prefix.extend(effects);
+                    Ok(Plan::logged(prefix, Outcome::Empty))
+                }
+            }
+        })();
+        match res {
+            Ok(plan) => {
+                ov.commit(saved);
+                Ok(plan)
+            }
+            Err(e) => {
+                ov.restore(saved);
+                Err(e)
             }
         }
     }
@@ -841,7 +983,9 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
 
     /// The namespace a write to queue `queue` lands in (`""`: the tenant's
     /// default); `create` is the configuration a first contact would make it
-    /// with.
+    /// with. Falls back to the tenant's catalog row (`q/<queue>`) when the
+    /// queue's own row is absent (e.g. after `MoveOp::Cleanup` on home, or
+    /// before `MoveOp::Import` lands on a move back home).
     pub(crate) fn queue_namespace(
         &self,
         ov: &Overlay,
@@ -851,9 +995,12 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
     ) -> Result<String, Refusal> {
         Ok(match self.queue_cfg(ov, tenant, queue)? {
             Some(cfg) => owner::namespace_of_config(&cfg).to_string(),
-            None => self
-                .first_contact_label(ov, tenant, create.and_then(|c| c.namespace.as_deref()))?
-                .unwrap_or_default(),
+            None => match self.queue_row(ov, tenant, queue)?.0 {
+                Some(ns) => ns,
+                None => self
+                    .first_contact_label(ov, tenant, create.and_then(|c| c.namespace.as_deref()))?
+                    .unwrap_or_default(),
+            },
         })
     }
 
@@ -955,7 +1102,7 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
                 match o {
                     owner::Owner::Namespace(k) => self.guard_owner(ov, &k.tenant, &k.namespace)?,
                     owner::Owner::Tenant(t) => {
-                        for (k, _) in self.cfg.owners.applied_of_tenant(t) {
+                        for k in self.cfg.owners.might_keys_of_tenant(t) {
                             self.guard_owner(ov, &k.tenant, &k.namespace)?;
                         }
                     }
@@ -964,6 +1111,181 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
             }
         }
         Ok(())
+    }
+    /// Pre-propose backstop of the namespace guard (PLAN_GROUPS_AND_MOVES.md,
+    /// rule 2): judge every effect `effects` of a planned command against the
+    /// state right before it (`saved` layered over `ov.base()` and committed,
+    /// stepped forward effect by effect as apply will see it), using the same
+    /// rule as apply's backstop (`apply::backstop_judge_with`).
+    ///
+    /// Catches any guard gap BEFORE an entry enters the Raft log so a missed
+    /// path refuses the command instead of halting every member at apply.
+    pub(crate) fn pre_propose_backstop(
+        &self,
+        ov: &Overlay,
+        saved: &super::Saved,
+        effects: &[Effect],
+    ) -> Option<String> {
+        if !self.cfg.owners.any() || effects.is_empty() {
+            return None;
+        }
+        let kv_saved =
+            |tenant: &str, ns: &str, key: &str| -> Option<crate::rsm::store::rows::KvRow> {
+                match ov.kv_lookup_saved(saved, tenant, ns, key) {
+                    super::Layered::Found(v) => v.clone(),
+                    super::Layered::Masked => None,
+                    super::Layered::Absent => self.reads().kv(tenant, ns, key).ok().flatten(),
+                }
+            };
+        let state_of = |k: &NsKey| -> Option<OwnerState> {
+            if !self.cfg.owners.might(k) {
+                return None;
+            }
+            let row = kv_saved(
+                &k.tenant,
+                CATALOG_KV_NS,
+                &namespaces::namespace_key(&k.namespace),
+            )
+            .and_then(|r| serde_json::from_slice::<serde_json::Value>(&r.value).ok())
+            .and_then(|v| OwnerRow::from_json(&v));
+            row.and_then(|r| r.guarded().then_some(r.state).flatten())
+        };
+        let of_tenant = |tenant: &str| -> Vec<(NsKey, OwnerState)> {
+            self.cfg
+                .owners
+                .might_keys_of_tenant(tenant)
+                .into_iter()
+                .filter_map(|k| state_of(&k).map(|st| (k, st)))
+                .collect()
+        };
+        let mut step_queues: std::collections::HashMap<(String, String), Option<Option<String>>> =
+            std::collections::HashMap::new();
+        let mut step_parts: std::collections::HashMap<crate::rsm::effect::Pid, (String, String)> =
+            std::collections::HashMap::new();
+        for e in effects {
+            let reads = PreProposeOwner {
+                planner: self,
+                ov,
+                saved,
+                step_queues: &step_queues,
+                step_parts: &step_parts,
+            };
+            if let Some(detail) =
+                crate::rsm::apply::backstop_judge_with(&reads, e, &state_of, &of_tenant)
+            {
+                return Some(detail);
+            }
+            match e {
+                Effect::QueueUpsert { tenant, queue, cfg } => {
+                    step_queues
+                        .insert((tenant.clone(), queue.clone()), Some(cfg.namespace.clone()));
+                }
+                Effect::QueueDelete { tenant, queue } => {
+                    step_queues.insert((tenant.clone(), queue.clone()), None);
+                }
+                Effect::PartitionCreate {
+                    pid, tenant, queue, ..
+                } => {
+                    step_parts.insert(*pid, (tenant.clone(), queue.clone()));
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+}
+
+/// Pre-command [`owner::OwnerReads`] used by [`Planner::pre_propose_backstop`]:
+/// effects already checked in this command, then the savepoint `saved` over
+/// `ov.base()`, then committed state.
+struct PreProposeOwner<'a, R: Reads + ?Sized> {
+    planner: &'a Planner<'a, R>,
+    ov: &'a Overlay,
+    saved: &'a super::Saved,
+    step_queues: &'a std::collections::HashMap<(String, String), Option<Option<String>>>,
+    step_parts: &'a std::collections::HashMap<crate::rsm::effect::Pid, (String, String)>,
+}
+
+impl<R: Reads + ?Sized> PreProposeOwner<'_, R> {
+    fn kv_json(&self, tenant: &str, key: &str) -> Option<serde_json::Value> {
+        let row = match self
+            .ov
+            .kv_lookup_saved(self.saved, tenant, CATALOG_KV_NS, key)
+        {
+            super::Layered::Found(v) => v.clone(),
+            super::Layered::Masked => None,
+            super::Layered::Absent => self
+                .planner
+                .reads()
+                .kv(tenant, CATALOG_KV_NS, key)
+                .ok()
+                .flatten(),
+        };
+        row.and_then(|r| serde_json::from_slice::<serde_json::Value>(&r.value).ok())
+    }
+}
+
+impl<R: Reads + ?Sized> owner::OwnerReads for PreProposeOwner<'_, R> {
+    fn queue_label(&self, tenant: &str, queue: &str) -> Option<Option<String>> {
+        if let Some(v) = self
+            .step_queues
+            .get(&(tenant.to_string(), queue.to_string()))
+        {
+            return v.clone();
+        }
+        let cfg = match self.ov.queue_lookup_saved(self.saved, tenant, queue) {
+            super::Layered::Found(v) => v.clone(),
+            super::Layered::Masked => None,
+            super::Layered::Absent => self.planner.reads().queue(tenant, queue).ok().flatten(),
+        };
+        if let Some(c) = cfg {
+            return Some(c.namespace);
+        }
+        self.kv_json(tenant, &namespaces::queue_key(queue))
+            .as_ref()
+            .and_then(namespaces::QueueRow::from_json)
+            .map(|q| Some(q.namespace))
+    }
+
+    fn partition_queue(&self, pid: crate::rsm::effect::Pid) -> Option<(String, String)> {
+        if let Some(v) = self.step_parts.get(&pid) {
+            return Some(v.clone());
+        }
+        if let super::Layered::Found(v) = self.ov.imported_part_saved(self.saved, pid) {
+            return v.as_ref().map(|(t, q, _)| (t.clone(), q.clone()));
+        }
+        self.planner
+            .partition_key(self.ov, pid)
+            .ok()
+            .flatten()
+            .map(|(t, q, _)| (t, q))
+    }
+
+    fn kv_alias(&self, tenant: &str, kv_ns: &str) -> Option<String> {
+        self.kv_json(tenant, &namespaces::alias_key(namespaces::ALIAS_KV, kv_ns))
+            .and_then(|v| {
+                v.get("namespace")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+            })
+    }
+
+    fn lock_alias(&self, tenant: &str, name: &str) -> Option<String> {
+        self.kv_json(tenant, &namespaces::alias_key(namespaces::ALIAS_LOCK, name))
+            .and_then(|v| {
+                v.get("namespace")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+            })
+    }
+
+    fn row_value(&self, ks: crate::rsm::store::Keyspace, key: &[u8]) -> Option<Vec<u8>> {
+        self.planner
+            .reads()
+            .get_raw(ks, key)
+            .ok()
+            .flatten()
+            .map(|v| v.to_vec())
     }
 }
 
@@ -975,11 +1297,19 @@ pub(crate) struct PlannerOwner<'a, R: Reads + ?Sized> {
 
 impl<R: Reads + ?Sized> owner::OwnerReads for PlannerOwner<'_, R> {
     fn queue_label(&self, tenant: &str, queue: &str) -> Option<Option<String>> {
-        self.planner
+        if let Some(cfg) = self
+            .planner
             .queue_cfg(self.ov, tenant, queue)
             .ok()
             .flatten()
-            .map(|cfg| cfg.namespace)
+        {
+            return Some(cfg.namespace);
+        }
+        self.planner
+            .queue_row(self.ov, tenant, queue)
+            .ok()
+            .and_then(|(ns, _)| ns)
+            .map(Some)
     }
 
     fn partition_queue(&self, pid: crate::rsm::effect::Pid) -> Option<(String, String)> {

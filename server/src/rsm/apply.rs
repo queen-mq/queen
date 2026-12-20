@@ -1073,18 +1073,32 @@ pub(crate) fn backstop_judge(
     r: &dyn crate::rsm::owner::OwnerReads,
     e: &Effect,
 ) -> Option<String> {
+    backstop_judge_with(
+        r,
+        e,
+        |k| owners.applied_state(k),
+        |t| owners.applied_of_tenant(t),
+    )
+}
+
+/// Shared rule for both apply's backstop ([`backstop_judge`]) and the
+/// planner's pre-propose backstop (`planner/moving.rs`), parameterized by how
+/// non-active owner states are looked up (applied flags at apply time; merged
+/// in-flight + committed owner rows before propose).
+pub(crate) fn backstop_judge_with(
+    r: &dyn crate::rsm::owner::OwnerReads,
+    e: &Effect,
+    state_of: impl Fn(&crate::rsm::owner::NsKey) -> Option<crate::rsm::moving::OwnerState>,
+    of_tenant: impl Fn(&str) -> Vec<(crate::rsm::owner::NsKey, crate::rsm::moving::OwnerState)>,
+) -> Option<String> {
     use crate::rsm::moving::OwnerState;
     use crate::rsm::owner::Owner;
     let mut found = Vec::new();
     crate::rsm::owner::effect_owners(e, r, &mut found);
     for o in found {
         let listed: Vec<(crate::rsm::owner::NsKey, OwnerState)> = match o {
-            Owner::Namespace(k) => owners
-                .applied_state(&k)
-                .map(|s| (k, s))
-                .into_iter()
-                .collect(),
-            Owner::Tenant(t) => owners.applied_of_tenant(&t),
+            Owner::Namespace(k) => state_of(&k).map(|s| (k, s)).into_iter().collect(),
+            Owner::Tenant(t) => of_tenant(&t),
             Owner::Group | Owner::Node => Vec::new(),
         };
         let whole_tenant = matches!(e, Effect::TenantPurge { .. })

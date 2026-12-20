@@ -793,6 +793,11 @@ pub struct Overlay {
     /// `true`: a queue's or tenant's `GarbageAdd`, after which the name row
     /// stays until the pid's last chunk ([`Overlay::gone_keeps_name`]).
     gone: HashMap<Pid, Tagged<bool>, FxBuild>,
+    /// Partition rows imported by `Effect::ImportRows` still in flight:
+    /// `pid -> Some((tenant, queue, partition))` (or `None` when removed),
+    /// so `Planner::partition_key` and the namespace guard see arriving
+    /// partitions before `ImportRows` lands in the committed store.
+    imported_parts: HashMap<Pid, Tagged<Option<(String, String, String)>>, FxBuild>,
     /// `(tenant, queue)` of a `QueueDelete` in flight. Its partition names and
     /// its groups are swept when it applies, so the committed ones are dead
     /// already; only what the overlay writes after it counts (a push that
@@ -899,6 +904,7 @@ pub(crate) struct Saved {
     kv: HashMap<(String, String, String), Tagged<Option<crate::rsm::store::rows::KvRow>>, FxBuild>,
     timers: HashMap<(String, String, String), TimerSlot, FxBuild>,
     gone: HashMap<Pid, Tagged<bool>, FxBuild>,
+    imported_parts: HashMap<Pid, Tagged<Option<(String, String, String)>>, FxBuild>,
     dropped_queues: HashMap<(String, String), Tagged<()>, FxBuild>,
     purged_tenants: HashMap<String, Tagged<()>, FxBuild>,
 }
@@ -1195,6 +1201,7 @@ impl Overlay {
             kv: HashMap::default(),
             timers: HashMap::default(),
             gone: HashMap::default(),
+            imported_parts: HashMap::default(),
             dropped_queues: HashMap::default(),
             purged_tenants: HashMap::default(),
             partition_state: true,
@@ -1307,6 +1314,7 @@ impl Overlay {
         self.dropped_queues.is_empty()
             && self.purged_tenants.is_empty()
             && self.gone.is_empty()
+            && self.imported_parts.is_empty()
             && self.request_ids.is_empty()
     }
 
@@ -1482,6 +1490,7 @@ impl Overlay {
             kv: self.kv.clone(),
             timers: self.timers.clone(),
             gone: self.gone.clone(),
+            imported_parts: self.imported_parts.clone(),
             dropped_queues: self.dropped_queues.clone(),
             purged_tenants: self.purged_tenants.clone(),
         }
@@ -1508,6 +1517,7 @@ impl Overlay {
         self.kv = s.kv;
         self.timers = s.timers;
         self.gone = s.gone;
+        self.imported_parts = s.imported_parts;
         self.dropped_queues = s.dropped_queues;
         self.purged_tenants = s.purged_tenants;
     }
@@ -1719,6 +1729,83 @@ impl Overlay {
             }
         }
         purged
+    }
+
+    fn imported_part_lookup(&self, pid: Pid) -> Layered<&Option<(String, String, String)>> {
+        if !self.imported_parts.is_empty() {
+            if let Some(t) = self.imported_parts.get(&pid) {
+                return Layered::Found(&t.v);
+            }
+        }
+        match self.base() {
+            Some(b) => b.imported_part_lookup(pid),
+            None => Layered::Absent,
+        }
+    }
+
+    /// Look up queue `(tenant, queue)` as of savepoint `s` (before the current
+    /// command's folds), layered over `self.base()`.
+    fn queue_lookup_saved<'a>(
+        &'a self,
+        s: &'a Saved,
+        tenant: &str,
+        queue: &str,
+    ) -> Layered<&'a Option<QueueConfig>> {
+        if !s.queues.is_empty() {
+            if let Some(t) = s.queues.get(&(tenant.to_string(), queue.to_string())) {
+                return Layered::Found(&t.v);
+            }
+        }
+        if !s.purged_tenants.is_empty() && s.purged_tenants.contains_key(tenant) {
+            return Layered::Masked;
+        }
+        match self.base() {
+            Some(b) => b.queue_lookup(tenant, queue),
+            None => Layered::Absent,
+        }
+    }
+
+    /// Look up KV `(tenant, ns, key)` as of savepoint `s` (before the current
+    /// command's folds), layered over `self.base()`.
+    fn kv_lookup_saved<'a>(
+        &'a self,
+        s: &'a Saved,
+        tenant: &str,
+        ns: &str,
+        key: &str,
+    ) -> Layered<&'a Option<crate::rsm::store::rows::KvRow>> {
+        if !s.kv.is_empty() {
+            if let Some(t) =
+                s.kv.get(&(tenant.to_string(), ns.to_string(), key.to_string()))
+            {
+                return Layered::Found(&t.v);
+            }
+        }
+        if !s.purged_tenants.is_empty() && s.purged_tenants.contains_key(tenant) {
+            return Layered::Masked;
+        }
+        match self.base() {
+            Some(b) => b.kv_lookup(tenant, ns, key),
+            None => Layered::Absent,
+        }
+    }
+
+    /// Look up an imported partition's `(tenant, queue, partition)` as of
+    /// savepoint `s`, layered over `self.base()`.
+    fn imported_part_saved<'a>(
+        &'a self,
+        s: &'a Saved,
+        pid: Pid,
+    ) -> Layered<&'a Option<(String, String, String)>> {
+        if !s.imported_parts.is_empty() {
+            if let Some(t) = s.imported_parts.get(&pid) {
+                return Layered::Found(&t.v);
+            }
+        }
+        match self.base() {
+            Some(b) => b.imported_part_lookup(pid),
+            None => Layered::Absent,
+        }
     }
 
     fn kv_lookup(
@@ -2104,6 +2191,80 @@ impl Overlay {
             | Effect::TimerDelete { .. }
             | Effect::TimerBackoff { .. } => {
                 self.fold_timer(eff, tag);
+            }
+            // A move's imported rows (`MoveOp::Import`): fold the catalog and
+            // KV rows the planner and namespace guard read so a command in the
+            // same cycle or a later pipelined cycle sees arriving queues,
+            // partitions, groups and aliases before the import lands in the
+            // committed store (Jepsen `pipeline` apply backstop). Imported KV
+            // rows carry the source's versions — never bump `next_kv_version`
+            // here (`MoveOp::Take` lifts it via `Effect::CountersRaise`, I18).
+            Effect::ImportRows { rows } => {
+                use crate::rsm::store::{keys, rows as store_rows, Keyspace};
+                for row in rows {
+                    let Some(&ks) = Keyspace::ALL.get(row.ks as usize) else {
+                        continue;
+                    };
+                    let key = row.key.as_slice();
+                    match ks {
+                        Keyspace::Queues => {
+                            if let Some((t, at)) = keys::read_name(key, 0) {
+                                if let Some((q, _)) = keys::read_name(key, at) {
+                                    let v = row
+                                        .value
+                                        .as_deref()
+                                        .and_then(|b| store_rows::queue_decode(b).ok());
+                                    self.queues.insert((t, q), Tagged { v, tag });
+                                }
+                            }
+                        }
+                        Keyspace::Groups => {
+                            if let Some((t, at)) = keys::read_name(key, 0) {
+                                if let Some((q, at)) = keys::read_name(key, at) {
+                                    if let Some((g, _)) = keys::read_name(key, at) {
+                                        let v = row
+                                            .value
+                                            .as_deref()
+                                            .and_then(|b| store_rows::group_decode(b).ok());
+                                        self.groups.insert((t, q, g), Tagged { v, tag });
+                                    }
+                                }
+                            }
+                        }
+                        Keyspace::Partitions => {
+                            if let Some(pid) = keys::pid_of(key) {
+                                let v = row
+                                    .value
+                                    .as_deref()
+                                    .and_then(|b| store_rows::partition_decode(b).ok())
+                                    .map(|p| (p.tenant, p.queue, p.partition));
+                                match &v {
+                                    Some((t, q, p)) => {
+                                        self.note_home(pid, t, p);
+                                        self.pids_by_key.insert(
+                                            (t.clone(), q.clone(), p.clone()),
+                                            Tagged { v: pid, tag },
+                                        );
+                                    }
+                                    None => {
+                                        self.gone.insert(pid, Tagged { v: false, tag });
+                                    }
+                                }
+                                self.imported_parts.insert(pid, Tagged { v, tag });
+                            }
+                        }
+                        Keyspace::Kv => {
+                            if let Some((t, ns, k)) = keys::kv_parts(key) {
+                                let v = row
+                                    .value
+                                    .as_deref()
+                                    .and_then(|b| store_rows::kv_decode(b).ok());
+                                self.kv.insert((t, ns, k), Tagged { v, tag });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
             // Everything else the planner neither emits nor needs to see through
             // the overlay (a delete's chunks, cursors — the consumption
@@ -2547,13 +2708,17 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         out
     }
 
-    /// The tenant, queue and partition names of `pid`: the overlay's create in
-    /// flight, else the committed row. `None` when the partition is unknown.
+    /// The tenant, queue and partition names of `pid`: an imported partition
+    /// row or create in flight, else the committed row. `None` when the
+    /// partition is unknown.
     pub(crate) fn partition_key(
         &self,
         ov: &Overlay,
         pid: Pid,
     ) -> Result<Option<(String, String, String)>, Refusal> {
+        if let Layered::Found(v) = ov.imported_part_lookup(pid) {
+            return Ok(v.clone());
+        }
         if let Some(c) = ov.created_of(pid) {
             return Ok(Some((
                 c.tenant.clone(),
@@ -2605,20 +2770,103 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         let mut effects = c.effects.clone();
         // The namespace fence of a configure (`catalog.rs`): the queue lives
         // where the namespace its configure names lives; in a namespace group
-        // a configure that names none keeps the queue's namespace.
+        // a configure that names none keeps the queue's namespace. On the
+        // tenant's home sub-cluster, keep any existing `q/<queue>` catalog row
+        // in sync when a queue is relabeled or deleted so a later move never
+        // leaves a stale assignment behind.
+        let mut catalog_sync: std::collections::BTreeMap<String, Vec<kv::KvOp>> =
+            std::collections::BTreeMap::new();
         for e in effects.iter_mut() {
-            if let Effect::QueueUpsert { tenant, queue, cfg } = e {
-                let fence = self.check_queue_upsert(ov, tenant, queue, cfg)?;
-                if let Some(label) = fence.label {
-                    cfg.namespace = Some(label);
+            match e {
+                Effect::QueueUpsert { tenant, queue, cfg } => {
+                    let fence = self.check_queue_upsert(ov, tenant, queue, cfg)?;
+                    if let Some(label) = fence.label {
+                        cfg.namespace = Some(label);
+                    }
+                    if !self.place().is_namespace_group() && self.is_home(tenant) {
+                        if let Some(existing) = self.queue_row(ov, tenant, queue)?.0 {
+                            let label = cfg.namespace.as_deref().unwrap_or("");
+                            if existing != label {
+                                let key = crate::namespaces::queue_key(queue);
+                                let op = if label.is_empty() {
+                                    kv::KvOp::Delete {
+                                        ns: crate::namespaces::CATALOG_KV_NS.to_string(),
+                                        key,
+                                        expect: None,
+                                        required: false,
+                                    }
+                                } else {
+                                    let value = serde_json::to_vec(
+                                        &crate::namespaces::QueueRow {
+                                            namespace: label.to_string(),
+                                        }
+                                        .to_json(),
+                                    )
+                                    .expect("json");
+                                    kv::KvOp::Put {
+                                        ns: crate::namespaces::CATALOG_KV_NS.to_string(),
+                                        key,
+                                        value,
+                                        expiry: kv::KvExpiry::Forever,
+                                        expect: None,
+                                        required: false,
+                                        if_absent: false,
+                                    }
+                                };
+                                catalog_sync.entry(tenant.clone()).or_default().push(op);
+                            }
+                        }
+                    }
                 }
+                Effect::QueueDelete { tenant, queue } => {
+                    if !self.place().is_namespace_group()
+                        && self.is_home(tenant)
+                        && self.queue_row(ov, tenant, queue)?.0.is_some()
+                    {
+                        catalog_sync
+                            .entry(tenant.clone())
+                            .or_default()
+                            .push(kv::KvOp::Delete {
+                                ns: crate::namespaces::CATALOG_KV_NS.to_string(),
+                                key: crate::namespaces::queue_key(queue),
+                                expect: None,
+                                required: false,
+                            });
+                    }
+                }
+                _ => {}
             }
         }
         // A delete's page names no partition a delete is sweeping already.
         self.drop_pids_already_swept(ov, &mut effects)?;
         // Routing's other side of a catalog change (route.rs).
         self.complete_routes(ov, &mut effects)?;
-        ov.apply_effects(&effects);
+        if catalog_sync.is_empty() {
+            ov.apply_effects(&effects);
+        } else {
+            let saved = ov.save();
+            let sync = (|| -> Result<Vec<Effect>, Refusal> {
+                ov.apply_effects(&effects);
+                let mut extra = Vec::new();
+                for (tenant, ops) in catalog_sync {
+                    let plan = self.plan_kv_writes(ov, &tenant, &ops)?;
+                    self.check_effect_keys(ov, &plan.effects)?;
+                    ov.apply_effects(&plan.effects);
+                    extra.extend(plan.effects);
+                }
+                Ok(extra)
+            })();
+            match sync {
+                Ok(extra) => {
+                    effects.extend(extra);
+                    ov.commit(saved);
+                }
+                Err(e) => {
+                    ov.restore(saved);
+                    return Err(e);
+                }
+            }
+        }
         // B26: the dedup front forgets the partitions this deletes now, not a
         // dedup window later (sound either way: an unknown pid is re-seeded).
         for e in &effects {

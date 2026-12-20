@@ -3003,3 +3003,703 @@ fn cut_row_clamps_retained_bytes_counter_at_zero() {
     let out = cut.row(Keyspace::Counters, &key, &small);
     assert_eq!(rows::i64_decode(&out).expect("decode"), 0);
 }
+
+/// Regression for Jepsen `txnelle`: a queue configured into a namespace while
+/// that namespace lives at home (group 0) has no `q/<queue>` catalog row yet.
+/// When the namespace moves away from home and `MoveOp::Cleanup` deletes its
+/// kept `Keyspace::Queues` rows on home, `plan_give_away` must have persisted
+/// `q/<queue>` in `queen-catalog` so a freshly-loaded router keeps routing
+/// pushes, transactions, and fetches to the new owner instead of silently
+/// creating a duplicate queue in the default namespace on home.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_queue_configured_at_home_keeps_its_catalog_row_after_move_and_cleanup() {
+    use crate::rsm::facade::groups::GroupRouter;
+    use crate::rsm::facade::TxnReq;
+
+    let dir = scratch("home-queue-catalog");
+    let gs = open_groups(&dir, 50).await;
+    let make_router = |gs: &[Arc<RaftFacade>]| -> GroupRouter {
+        let handles: Vec<Arc<dyn Rsm>> = gs.iter().map(|g| g.clone() as Arc<dyn Rsm>).collect();
+        GroupRouter::with_namespaces(handles, TENANT_GROUPS, HashMap::new())
+    };
+
+    let r1 = make_router(&gs);
+    // Configure `orders` into `jns2` while `jns2` still lives on home (group 0).
+    let (s, b) = api(
+        &r1,
+        "POST",
+        "/api/v1/configure",
+        json!({"queue": "orders", "namespace": "jns2"}),
+    )
+    .await;
+    assert_eq!(s, 200, "configure at home: {s} {b}");
+    push(
+        &r1,
+        json!([item("orders", "m0", 1), item("orders", "m0", 2)]),
+    )
+    .await
+    .expect("push at home");
+
+    // Move `jns2` from home (0) -> 1.
+    let mg = MoveGroups {
+        source: gs[0].clone(),
+        target: gs[1].clone(),
+        home: gs[0].clone(),
+    };
+    let sp = spec("m-home-q", "jns2", 0, 1);
+    mover::run(&mg, sp.clone(), MoveOptions::default(), &|_| {})
+        .await
+        .expect("move jns2 0 -> 1");
+
+    // `q/orders` must now exist on home (group 0) naming `jns2`.
+    let q_row = kv(
+        &*gs[0],
+        json!([{"op": "get", "ns": crate::namespaces::CATALOG_KV_NS, "key": "q/orders"}]),
+    )
+    .await
+    .expect("read q/orders");
+    assert_eq!(q_row[0]["found"], true, "q/orders missing: {q_row:?}");
+    assert_eq!(q_row[0]["value"]["namespace"], "jns2", "{q_row:?}");
+
+    // Re-configuring `orders` while the kept copy still sits on home must not
+    // fail with `namespace_has_data`.
+    let (s, b) = api(
+        &r1,
+        "POST",
+        "/api/v1/configure",
+        json!({"queue": "orders", "namespace": "jns2"}),
+    )
+    .await;
+    assert_eq!(s, 200, "re-configure during keep: {s} {b}");
+
+    // Clean up the kept copy on home (deletes `Keyspace::Queues("orders")` on group 0).
+    let cleaned = mover::cleanup(&*gs[0], &sp, 1000)
+        .await
+        .expect("cleanup kept copy on home");
+    assert!(cleaned, "cleanup must finish");
+
+    // A brand-new router (simulating `CATALOG_TTL` refresh after cleanup) must
+    // still route pushes and transactions on `orders` to group 1, never making
+    // a duplicate `orders` in `""` on group 0.
+    let r2 = make_router(&gs);
+    push(&r2, json!([item("orders", "m0", 3)]))
+        .await
+        .expect("push after cleanup");
+    let txn = r2
+        .transaction(
+            ctx(),
+            TxnReq {
+                raw: json!({
+                    "operations": [{
+                        "type": "push",
+                        "items": [item("orders", "m0", 4)],
+                    }],
+                    "kv": [
+                        {"op": "put", "ns": "core", "key": "k0", "value": 42, "ttlSeconds": 600},
+                    ],
+                })
+                .to_string()
+                .into_bytes(),
+            },
+        )
+        .await
+        .expect("cross-txn after cleanup");
+    assert!(txn.committed, "txn must commit: {}", txn.body);
+
+    // Home (group 0) must still hold NO `orders` queue.
+    let home_has_orders = gs[0].with_store_for_test(|r| {
+        use crate::rsm::store::TypedReads;
+        Ok(r.queue(TENANT, "orders")?.is_some())
+    });
+    assert!(
+        !home_has_orders,
+        "home must not create a duplicate `orders` queue after cleanup"
+    );
+
+    // Fetching `orders/m0` through the fresh router returns all 4 records at offsets 0..=3.
+    let (s, fetched) = api(
+        &r2,
+        "POST",
+        "/api/v1/fetch",
+        json!({"entries": [{"queue": "orders", "partition": "m0", "offset": 0}]}),
+    )
+    .await;
+    assert_eq!(s, 200, "fetch: {s} {fetched}");
+    let recs = fetched["entries"][0]["records"]
+        .as_array()
+        .expect("records");
+    let ns: Vec<u64> = recs
+        .iter()
+        .map(|r| r["payload"]["n"].as_u64().unwrap())
+        .collect();
+    assert_eq!(
+        ns,
+        vec![1, 2, 3, 4],
+        "all 4 messages must survive: {recs:?}"
+    );
+
+    // Move `jns2` back home (1 -> 0) and relabel `orders` to the default
+    // namespace `""`: `q/orders` must be removed atomically so a later move of
+    // `jns2` does not misroute `orders`.
+    let mg_back = MoveGroups {
+        source: gs[1].clone(),
+        target: gs[0].clone(),
+        home: gs[0].clone(),
+    };
+    mover::run(
+        &mg_back,
+        spec("m-home-back", "jns2", 1, 0),
+        MoveOptions::default(),
+        &|_| {},
+    )
+    .await
+    .expect("move jns2 1 -> 0");
+    let (s, b) = api(
+        &r2,
+        "POST",
+        "/api/v1/configure",
+        json!({"queue": "orders", "namespace": ""}),
+    )
+    .await;
+    assert_eq!(s, 200, "relabel to default on home: {s} {b}");
+    let q_after = kv(
+        &*gs[0],
+        json!([{"op": "get", "ns": crate::namespaces::CATALOG_KV_NS, "key": "q/orders"}]),
+    )
+    .await
+    .expect("read q/orders after relabel");
+    assert_eq!(
+        q_after[0]["found"], false,
+        "relabeling to default namespace must remove stale q/orders: {q_after:?}"
+    );
+
+    drop((r1, r2, mg, mg_back));
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Regression for Jepsen `pipeline` (apply backstop halt on arriving copy):
+/// `Overlay::fold_effect` must fold `Effect::ImportRows` (queues, partitions,
+/// groups, KV) and `KeptOverlay::unfold_catalog` must take them back out on
+/// landing, so a push or admin `Effects` write planned in the same cycle or in
+/// a pipelined cycle while `MoveOp::Import` is in flight sees the arriving
+/// queue's namespace (`jns2`) and is refused by the guard instead of tripping
+/// apply's backstop.
+#[test]
+fn import_rows_in_flight_is_seen_by_the_guard_and_matches_kept_overlay_rebuild() {
+    use crate::namespaces::GroupPlace;
+    use crate::rsm::apply::{Applier, Committed as ApplyCommitted, NoNotify};
+    use crate::rsm::batcher::{plan_cycle_blocking, Command, KeepCfg, PlannerState, Slot};
+    use crate::rsm::dedup::DedupFront;
+    use crate::rsm::effect::{Effect, GroupMeta, QueueConfig, SubscriptionMode};
+    use crate::rsm::moving::{OwnerStates, WireRow};
+    use crate::rsm::planner::catalog::{CatalogCommand, CatalogOp};
+    use crate::rsm::planner::kept::KeptOverlay;
+    use crate::rsm::planner::{EffectsCommand, PlanConfig, PushCommand, PushItem};
+    use crate::rsm::store::{keys, meta, rows, Keyspace, Store, TypedWrites, Writes};
+    use crate::rsm::tests::apply::{cfg as apply_cfg, seg_opts};
+    use crate::rsm::tests::planner_harness as h;
+
+    let cell = h::Cell::new("import-overlay");
+    {
+        let mut w = cell.node.store().write().expect("write");
+        w.set_meta_u32(
+            meta::CLUSTER_VERSION,
+            u32::from(crate::rsm::effect::VERSION_10),
+        )
+        .expect("cluster version");
+        // Seed `ns/jns2 -> group 1 (v2)` on home (group 0) as left after an
+        // earlier move `0 -> 1` and cleanup, before `undo` (`1 -> 0`) arrives.
+        let owner_val = serde_json::to_vec(&crate::rsm::moving::OwnerRow::active(1, 2).to_json())
+            .expect("owner json");
+        w.put_kv(
+            TENANT,
+            crate::namespaces::CATALOG_KV_NS,
+            &crate::namespaces::namespace_key("jns2"),
+            &rows::KvRow {
+                value: owner_val,
+                version: 1,
+                expires_at_us: None,
+                created_at_us: 1,
+                updated_at_us: 1,
+            },
+        )
+        .expect("seed ns/jns2");
+        w.set_meta_u64(meta::KV_VERSION_NEXT, 2).expect("kv next");
+        w.commit().expect("commit");
+    }
+    let owners = Arc::new(OwnerStates::new());
+    let front = Arc::new(DedupFront::disabled());
+    let mut state = PlannerState::default();
+    let cfg = PlanConfig {
+        place: GroupPlace {
+            group: 0,
+            tenant_groups: 1,
+            pins: Arc::new(HashMap::new()),
+        },
+        owners: owners.clone(),
+        cycle_cluster_version: Some(u32::from(crate::rsm::effect::VERSION_10)),
+        ..PlanConfig::default()
+    };
+    let keep = KeepCfg {
+        enabled: true,
+        epoch: 1,
+        verify: true,
+        reset_every: 0,
+    };
+    let sp = MoveSpec {
+        id: "m-pipe".into(),
+        tenant: TENANT.into(),
+        namespace: "jns2".into(),
+        from: 1,
+        to: 0,
+        version: 3,
+    };
+    let qcfg = QueueConfig {
+        namespace: Some("jns2".into()),
+        ..h::qcfg()
+    };
+    let part = rows::PartitionRow {
+        tenant: TENANT.into(),
+        queue: "jepsen-1".into(),
+        partition: "o0".into(),
+        last_offset: -1,
+        log_start: 0,
+        txns_start: 0,
+        rows_start: 0,
+        unrowed_bytes: 0,
+        uuid: [3; 16],
+        created_at_us: 100,
+        last_created_at_us: 99,
+        last_write_at_us: 100,
+        oldest_live_at_us: None,
+    };
+    let imported_pid = (1u64 << 40) | 7;
+    let import_cmd = Command::Catalog(CatalogCommand {
+        request_id: h::rid(2),
+        tenant: TENANT.into(),
+        op: CatalogOp::Move(MoveOp::Import {
+            spec: sp.clone(),
+            rows: vec![
+                WireRow {
+                    ks: Keyspace::Queues.slot() as u8,
+                    key: keys::queues(TENANT, "jepsen-1"),
+                    value: Some(serde_bytes::ByteBuf::from(rows::queue_encode(&qcfg))),
+                },
+                WireRow {
+                    ks: Keyspace::Partitions.slot() as u8,
+                    key: keys::pid_key(imported_pid).to_vec(),
+                    value: Some(serde_bytes::ByteBuf::from(rows::partition_encode(&part))),
+                },
+            ],
+            appends: Vec::new(),
+        }),
+    });
+    let group_meta = || GroupMeta {
+        id: [0; 16],
+        partition_name: String::new(),
+        namespace: String::new(),
+        task: String::new(),
+        mode: SubscriptionMode::All,
+        subscription_timestamp_us: 0,
+        conflation: false,
+        seeded: false,
+        registered_at_us: 0,
+    };
+    let admin_group_upsert = |id: u8| {
+        Command::Effects(EffectsCommand {
+            request_id: h::rid(u64::from(id)),
+            tenant: TENANT.into(),
+            effects: vec![Effect::GroupUpsert {
+                tenant: TENANT.into(),
+                queue: "jepsen-1".into(),
+                group: "w5".into(),
+                meta: group_meta(),
+            }],
+        })
+    };
+    let implicit_push = |id: u8| {
+        Command::Push(PushCommand {
+            request_id: h::rid(u64::from(id)),
+            tenant: TENANT.into(),
+            queue: "jepsen-1".into(),
+            partition: "o0".into(),
+            items: vec![PushItem {
+                hash: [id; 16],
+                frame: bytes::Bytes::from_static(b"hello"),
+            }],
+            create_cfg: QueueConfig {
+                namespace: None,
+                ..h::qcfg()
+            },
+            links: Default::default(),
+        })
+    };
+
+    // Cycle 1: Arrive `jns2` + Import `Queues("jepsen-1", ns="jns2")` + same-cycle
+    // admin GroupUpsert + same-cycle Push to `jepsen-1`. Both client writes MUST
+    // be refused with WRONG_GROUP (never logged after ImportRows).
+    let arrive_cmd = Command::Catalog(CatalogCommand {
+        request_id: h::rid(1),
+        tenant: TENANT.into(),
+        op: CatalogOp::Move(MoveOp::Arrive {
+            spec: sp.clone(),
+            aliases: Vec::new(),
+        }),
+    });
+    let out1 = plan_cycle_blocking(
+        cell.node.store_arc(),
+        &front,
+        &mut state,
+        keep,
+        1,
+        None,
+        None,
+        Vec::new(),
+        vec![
+            arrive_cmd,
+            import_cmd,
+            admin_group_upsert(3),
+            implicit_push(4),
+        ],
+        cfg.clone(),
+        1_000_000,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .expect("cycle 1");
+    assert!(matches!(out1.slots[0], Slot::Logged(_)), "arrive logged");
+    assert!(matches!(out1.slots[1], Slot::Logged(_)), "import logged");
+    for (idx, name) in [(2, "same-cycle GroupUpsert"), (3, "same-cycle Push")] {
+        match &out1.slots[idx] {
+            Slot::Immediate(crate::rsm::batcher::Reply::Refused(r)) => {
+                assert!(
+                    r.code == WRONG_GROUP || r.code == "unavailable",
+                    "{name} expected wrong_group/unavailable: {r:?}"
+                );
+            }
+            _ => panic!("{name} must be refused"),
+        }
+    }
+    let e1 = out1.entry.expect("entry 1");
+
+    // Cycle 2: while entry 1 (carrying ImportRows) is STILL in flight (not yet
+    // applied), another admin write and push to `jepsen-1` must STILL be refused.
+    let out2 = plan_cycle_blocking(
+        cell.node.store_arc(),
+        &front,
+        &mut state,
+        keep,
+        1,
+        None,
+        None,
+        vec![(1, e1.clone())],
+        vec![admin_group_upsert(5), implicit_push(6)],
+        cfg.clone(),
+        1_100_000,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .expect("cycle 2");
+    assert!(
+        out2.entry.is_none(),
+        "no client write may log while arriving"
+    );
+    for (idx, name) in [(0, "pipelined GroupUpsert"), (1, "pipelined Push")] {
+        match &out2.slots[idx] {
+            Slot::Immediate(crate::rsm::batcher::Reply::Refused(r)) => {
+                assert!(
+                    r.code == WRONG_GROUP || r.code == "unavailable",
+                    "{name} expected wrong_group/unavailable: {r:?}"
+                );
+            }
+            _ => panic!("{name} must be refused"),
+        }
+    }
+    assert!(
+        state.stats.mismatches.is_empty(),
+        "kept overlay must match rebuild while ImportRows is in flight: {:?}",
+        state.stats.mismatches
+    );
+
+    // Apply entry 1 and verify KeptOverlay cleanly unfolds ImportRows on landing.
+    let before_hits = crate::rsm::moving::backstop_hits();
+    let (mut applier, _) = Applier::open(
+        cell.node.store(),
+        &cell.node.seg_dir(),
+        seg_opts(),
+        apply_cfg(),
+        Arc::new(NoNotify),
+    )
+    .expect("open applier");
+    applier
+        .apply(&ApplyCommitted {
+            index: 1,
+            term: 1,
+            entry: e1.clone(),
+        })
+        .expect("apply entry 1 cleanly");
+    applier.durable_point().expect("durable point");
+    assert_eq!(
+        crate::rsm::moving::backstop_hits(),
+        before_hits,
+        "apply backstop must not fire"
+    );
+
+    // Advance kept overlay past entry 1 and compare against a clean rebuild.
+    let (base_pid, base_kv) = cell
+        .node
+        .store()
+        .read(|r| {
+            use crate::rsm::store::TypedReads;
+            Ok((r.next_pid()?, r.kv_version_next()?))
+        })
+        .expect("bases");
+    let folded = vec![(1u64, e1)];
+    let mut kept = KeptOverlay::rebuild(&folded, 0, base_pid, base_kv);
+    kept = kept
+        .advance(&folded, 1, base_pid, base_kv)
+        .expect("unfold landed ImportRows");
+    let rebuilt = KeptOverlay::rebuild(&folded, 1, base_pid, base_kv);
+    assert_eq!(
+        kept.diff(&rebuilt),
+        None,
+        "unfold_catalog of ImportRows must match fresh rebuild"
+    );
+}
+
+/// Regression for Jepsen `pipeline` (pre-import guard via `q/<queue>` +
+/// pre-propose backstop):
+/// 1. When `q/jepsen-1 = "jns2"` exists on home and `jns2` is `Arriving`,
+///    even BEFORE `MoveOp::Import` writes `Keyspace::Queues("jepsen-1")`,
+///    `guard_queue`, `guard_effects`, and `plan_cross_prepare` all recognize
+///    `jepsen-1` as belonging to `jns2` and refuse writes.
+/// 2. `Planner::pre_propose_backstop` catches an unguarded `QueueUpsert` or
+///    `PartitionCreate` against an arriving namespace (both committed and
+///    in-flight), and allows writes once `MoveOp::Take` transitions it to
+///    `Active` in flight.
+#[test]
+fn guard_and_pre_propose_backstop_stop_writes_before_import_lands() {
+    use crate::namespaces::{GroupPlace, QueueRow, CATALOG_KV_NS};
+    use crate::rsm::dedup::DedupFront;
+    use crate::rsm::effect::{Effect, GroupMeta, QueueConfig, SubscriptionMode};
+    use crate::rsm::moving::OwnerStates;
+    use crate::rsm::planner::catalog::{CatalogCommand, CatalogOp};
+    use crate::rsm::planner::cross::VOTE_NO;
+    use crate::rsm::planner::txn::TxnCommand;
+    use crate::rsm::planner::{Overlay, PlanConfig, Planner, PushCommand, PushItem};
+    use crate::rsm::state::Committed;
+    use crate::rsm::store::{meta, rows, Store, TypedReads, TypedWrites, Writes};
+    use crate::rsm::tests::planner_harness as h;
+
+    let cell = h::Cell::new("pre-propose-backstop");
+    {
+        let mut w = cell.node.store().write().expect("write");
+        w.set_meta_u32(
+            meta::CLUSTER_VERSION,
+            u32::from(crate::rsm::effect::VERSION_10),
+        )
+        .expect("cluster version");
+        // Seed `ns/jns2 -> group 1 (v2)` and `q/jepsen-1 = {"namespace": "jns2"}`
+        // on home (group 0), exactly as `plan_give_away` + `MoveOp::Cleanup`
+        // leaves home before `undo` (`1 -> 0`) arrives.
+        let owner_val = serde_json::to_vec(&crate::rsm::moving::OwnerRow::active(1, 2).to_json())
+            .expect("owner json");
+        w.put_kv(
+            TENANT,
+            CATALOG_KV_NS,
+            &crate::namespaces::namespace_key("jns2"),
+            &rows::KvRow {
+                value: owner_val,
+                version: 1,
+                expires_at_us: None,
+                created_at_us: 1,
+                updated_at_us: 1,
+            },
+        )
+        .expect("seed ns/jns2");
+        let q_val = serde_json::to_vec(
+            &QueueRow {
+                namespace: "jns2".into(),
+            }
+            .to_json(),
+        )
+        .expect("q json");
+        w.put_kv(
+            TENANT,
+            CATALOG_KV_NS,
+            &crate::namespaces::queue_key("jepsen-1"),
+            &rows::KvRow {
+                value: q_val,
+                version: 2,
+                expires_at_us: None,
+                created_at_us: 1,
+                updated_at_us: 1,
+            },
+        )
+        .expect("seed q/jepsen-1");
+        w.set_meta_u64(meta::KV_VERSION_NEXT, 3).expect("kv next");
+        w.commit().expect("commit");
+    }
+    let owners = Arc::new(OwnerStates::new());
+    let front = DedupFront::disabled();
+    let cfg = PlanConfig {
+        place: GroupPlace {
+            group: 0,
+            tenant_groups: 1,
+            pins: Arc::new(HashMap::new()),
+        },
+        owners: owners.clone(),
+        cycle_cluster_version: Some(u32::from(crate::rsm::effect::VERSION_10)),
+        ..PlanConfig::default()
+    };
+    cell.node
+        .store()
+        .read(|r| {
+            let p = Planner::new(Committed::new(r), 1_000_000, cfg, &front, None);
+            let mut ov = Overlay::new(r.next_pid()?, r.kv_version_next()?);
+
+            // Mark `jns2` Arriving on home (undo 1 -> 0, before ImportRows arrives).
+            let sp = MoveSpec {
+                id: "m-undo".into(),
+                tenant: TENANT.into(),
+                namespace: "jns2".into(),
+                from: 1,
+                to: 0,
+                version: 3,
+            };
+            p.plan_move(
+                &mut ov,
+                TENANT,
+                &MoveOp::Arrive {
+                    spec: sp.clone(),
+                    aliases: Vec::new(),
+                },
+            )
+            .expect("arrive");
+
+            // 1. Before ImportRows runs: guard_queue, guard_effects, and
+            //    CrossPrepare must all refuse writes to `jepsen-1`.
+            let err = p
+                .guard_queue(&ov, TENANT, "jepsen-1", None)
+                .expect_err("guard_queue must see q/jepsen-1");
+            assert_eq!(err.code, "unavailable", "unsettled catalog row: {err:?}");
+
+            let grp_eff = Effect::GroupUpsert {
+                tenant: TENANT.into(),
+                queue: "jepsen-1".into(),
+                group: "w5".into(),
+                meta: GroupMeta {
+                    id: [0; 16],
+                    partition_name: String::new(),
+                    namespace: String::new(),
+                    task: String::new(),
+                    mode: SubscriptionMode::All,
+                    subscription_timestamp_us: 0,
+                    conflation: false,
+                    seeded: false,
+                    registered_at_us: 0,
+                },
+            };
+            let err = p
+                .guard_effects(&ov, std::slice::from_ref(&grp_eff))
+                .expect_err("guard_effects must see q/jepsen-1");
+            assert_eq!(err.code, "unavailable", "{err:?}");
+
+            let txn = TxnCommand {
+                request_id: h::rid(2),
+                tenant: TENANT.into(),
+                pushes: vec![PushCommand {
+                    request_id: h::rid(3),
+                    tenant: TENANT.into(),
+                    queue: "jepsen-1".into(),
+                    partition: "o0".into(),
+                    items: vec![PushItem {
+                        hash: [9; 16],
+                        frame: bytes::Bytes::from_static(b"x"),
+                    }],
+                    create_cfg: QueueConfig {
+                        namespace: None,
+                        ..h::qcfg()
+                    },
+                    links: Default::default(),
+                }],
+                acks: Vec::new(),
+                positional_acks: Vec::new(),
+                kv: Vec::new(),
+                timers: Vec::new(),
+                positions: Vec::new(),
+                extra_effects: Vec::new(),
+                engine_acks: Default::default(),
+                allow_duplicate: false,
+            };
+            let prep = CatalogCommand {
+                request_id: h::rid(4),
+                tenant: TENANT.into(),
+                op: CatalogOp::CrossPrepare {
+                    step: "step-undo".into(),
+                    body: "{}".into(),
+                    cmd: postcard::to_allocvec(&txn).unwrap(),
+                    deadline_us: 2_000_000,
+                    groups: vec![0, 1],
+                },
+            };
+            let err = p
+                .plan_catalog(&mut ov, &prep)
+                .expect_err("CrossPrepare must not prepare into arriving queue");
+            assert!(
+                err.code == "unavailable" || err.code == VOTE_NO,
+                "unexpected CrossPrepare refusal: {err:?}"
+            );
+
+            // 2. Pre-propose backstop catches raw unguarded effects while `jns2`
+            //    is Arriving in flight...
+            let saved = ov.save();
+            let raw_upsert = Effect::QueueUpsert {
+                tenant: TENANT.into(),
+                queue: "jepsen-1".into(),
+                cfg: QueueConfig {
+                    namespace: None,
+                    ..h::qcfg()
+                },
+            };
+            assert!(
+                p.pre_propose_backstop(&ov, &saved, std::slice::from_ref(&raw_upsert))
+                    .is_some(),
+                "pre_propose_backstop must catch QueueUpsert on arriving queue"
+            );
+            assert!(
+                p.pre_propose_backstop(&ov, &saved, std::slice::from_ref(&grp_eff))
+                    .is_some(),
+                "pre_propose_backstop must catch GroupUpsert on arriving queue"
+            );
+            ov.restore(saved);
+
+            // 3. ...and once `MoveOp::Take` transitions `jns2` to Active in flight,
+            //    the pre-propose backstop allows writes to `jns2` (no false hit).
+            p.plan_move(
+                &mut ov,
+                TENANT,
+                &MoveOp::Take {
+                    spec: sp,
+                    kv_next: 100,
+                },
+            )
+            .expect("take");
+            let saved2 = ov.save();
+            assert_eq!(
+                p.pre_propose_backstop(&ov, &saved2, std::slice::from_ref(&grp_eff)),
+                None,
+                "pre_propose_backstop must allow writes once Take is folded in flight"
+            );
+            ov.restore(saved2);
+            Ok(())
+        })
+        .expect("read");
+}

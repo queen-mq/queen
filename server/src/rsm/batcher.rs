@@ -1007,10 +1007,18 @@ impl Command {
         // The guard (PLAN_GROUPS_AND_MOVES.md, rule 2): nothing writes a
         // namespace that is not active in this group. One atomic load while
         // nothing moves.
-        if p.owners().any() {
+        let active_moves = p.owners().any();
+        if active_moves {
             self.guard(p, ov)?;
         }
-        match self {
+        let check_backstop = active_moves
+            && !matches!(
+                self,
+                Command::Catalog(c)
+                    if matches!(c.op, crate::rsm::planner::catalog::CatalogOp::Move(_))
+            );
+        let saved = check_backstop.then(|| ov.save());
+        let res = match self {
             Command::Push(c) => p.plan_push(ov, c),
             Command::PopPinned(_)
             | Command::PopWildcard(_)
@@ -1029,7 +1037,29 @@ impl Command {
             Command::Effects(c) => p.plan_effects(ov, c),
             Command::MultiPush(c) => c.plan(p, ov),
             Command::Catalog(c) => p.plan_catalog(ov, c),
+        };
+        if let Some(saved) = saved {
+            match &res {
+                Ok(Plan::Logged { effects, .. }) => {
+                    if let Some(detail) = p.pre_propose_backstop(ov, &saved, effects) {
+                        ov.restore(saved);
+                        crate::rsm::moving::note_backstop_hit();
+                        tracing::error!(
+                            target: "rsm",
+                            detail,
+                            "pre-propose namespace guard backstop refused a command"
+                        );
+                        return Err(Refusal::retry(
+                            "unavailable",
+                            format!("namespace guard backstop: {detail}"),
+                        ));
+                    }
+                    ov.commit(saved);
+                }
+                _ => ov.restore(saved),
+            }
         }
+        res
     }
 }
 

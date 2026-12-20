@@ -917,26 +917,57 @@ fn plan_group<R: Reads + ?Sized>(
                         refused: Some(r),
                         guarded: true,
                     },
-                    (Some(p), None) => match planner.plan_push(&mut ov, p) {
-                        Ok(Plan::Logged { effects, outcome }) => Out::Piece {
-                            items: push_items(outcome, p.items.len()),
-                            effects,
-                            refused: None,
-                            guarded: false,
-                        },
-                        Ok(Plan::Empty(o)) => Out::Piece {
-                            items: push_items(o, p.items.len()),
-                            effects: Vec::new(),
-                            refused: None,
-                            guarded: false,
-                        },
-                        Ok(Plan::Refused(r)) | Err(r) => Out::Piece {
-                            items: refused_items(&r, p.items.len()),
-                            effects: Vec::new(),
-                            refused: Some(r),
-                            guarded: false,
-                        },
-                    },
+                    (Some(p), None) => {
+                        let saved = planner.owners().any().then(|| ov.save());
+                        let planned = planner.plan_push(&mut ov, p);
+                        let planned = match (saved, planned) {
+                            (Some(saved), Ok(Plan::Logged { effects, outcome })) => {
+                                if let Some(detail) =
+                                    planner.pre_propose_backstop(&ov, &saved, &effects)
+                                {
+                                    ov.restore(saved);
+                                    crate::rsm::moving::note_backstop_hit();
+                                    tracing::error!(
+                                        target: "rsm",
+                                        detail,
+                                        "pre-propose namespace guard backstop refused a push piece"
+                                    );
+                                    Err(Refusal::retry(
+                                        "unavailable",
+                                        format!("namespace guard backstop: {detail}"),
+                                    ))
+                                } else {
+                                    ov.commit(saved);
+                                    Ok(Plan::Logged { effects, outcome })
+                                }
+                            }
+                            (Some(saved), other) => {
+                                ov.restore(saved);
+                                other
+                            }
+                            (None, other) => other,
+                        };
+                        match planned {
+                            Ok(Plan::Logged { effects, outcome }) => Out::Piece {
+                                items: push_items(outcome, p.items.len()),
+                                effects,
+                                refused: None,
+                                guarded: false,
+                            },
+                            Ok(Plan::Empty(o)) => Out::Piece {
+                                items: push_items(o, p.items.len()),
+                                effects: Vec::new(),
+                                refused: None,
+                                guarded: false,
+                            },
+                            Ok(Plan::Refused(r)) | Err(r) => Out::Piece {
+                                items: refused_items(&r, p.items.len()),
+                                effects: Vec::new(),
+                                refused: Some(r),
+                                guarded: false,
+                            },
+                        }
+                    }
                     // Unreachable: the router made the piece from the push.
                     (None, _) => {
                         Out::Refused(Refusal::retry("internal", "a piece without its push"))

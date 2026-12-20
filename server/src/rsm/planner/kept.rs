@@ -574,6 +574,15 @@ impl KeptOverlay {
             .or_else(|| diff_tagged("gone", &a.gone, &b.gone, &pa, &pb))
             .or_else(|| {
                 diff_tagged(
+                    "imported_parts",
+                    &a.imported_parts,
+                    &b.imported_parts,
+                    &pa,
+                    &pb,
+                )
+            })
+            .or_else(|| {
+                diff_tagged(
                     "dropped_queues",
                     &a.dropped_queues,
                     &b.dropped_queues,
@@ -797,6 +806,7 @@ impl Overlay {
         shrink(&mut self.kv);
         shrink(&mut self.timers);
         shrink(&mut self.gone);
+        shrink(&mut self.imported_parts);
     }
 
     /// Take out everything entry `e` put in when it was folded under `tag`, but
@@ -894,6 +904,60 @@ impl Overlay {
                             refold.insert(k);
                         }
                         _ => {}
+                    }
+                }
+                Effect::ImportRows { rows } => {
+                    use crate::rsm::store::{keys, rows as store_rows, Keyspace};
+                    for row in rows {
+                        let Some(&ks) = Keyspace::ALL.get(row.ks as usize) else {
+                            continue;
+                        };
+                        let key = row.key.as_slice();
+                        match ks {
+                            Keyspace::Queues => {
+                                if let Some((t, at)) = keys::read_name(key, 0) {
+                                    if let Some((q, _)) = keys::read_name(key, at) {
+                                        drop_if_tagged(&mut self.queues, &(t, q), tag)?;
+                                    }
+                                }
+                            }
+                            Keyspace::Groups => {
+                                if let Some((t, at)) = keys::read_name(key, 0) {
+                                    if let Some((q, at)) = keys::read_name(key, at) {
+                                        if let Some((g, _)) = keys::read_name(key, at) {
+                                            drop_if_tagged(&mut self.groups, &(t, q, g), tag)?;
+                                        }
+                                    }
+                                }
+                            }
+                            Keyspace::Partitions => {
+                                if let Some(pid) = keys::pid_of(key) {
+                                    match row
+                                        .value
+                                        .as_deref()
+                                        .and_then(|b| store_rows::partition_decode(b).ok())
+                                    {
+                                        Some(p) => {
+                                            drop_if_tagged(
+                                                &mut self.pids_by_key,
+                                                &(p.tenant, p.queue, p.partition),
+                                                tag,
+                                            )?;
+                                        }
+                                        None => {
+                                            drop_if_tagged(&mut self.gone, &pid, tag)?;
+                                        }
+                                    }
+                                    drop_if_tagged(&mut self.imported_parts, &pid, tag)?;
+                                }
+                            }
+                            Keyspace::Kv => {
+                                if let Some((t, ns, k)) = keys::kv_parts(key) {
+                                    drop_if_tagged(&mut self.kv, &(t, ns, k), tag)?;
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 // Not folded (see `fold_effect`): nothing to take out.

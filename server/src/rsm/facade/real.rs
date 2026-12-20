@@ -3465,17 +3465,35 @@ impl RaftFacade {
                         step,
                         deadline_us,
                         groups,
-                    } => (
-                        CatalogOp::CrossPrepare {
-                            step,
-                            body: String::from_utf8_lossy(&req.raw).into_owned(),
-                            cmd: bytes,
-                            deadline_us,
-                            groups,
-                        },
-                        true,
-                        false,
-                    ),
+                    } => {
+                        // Store JSON parts verbatim (wire-compatible with
+                        // older nodes) and non-UTF-8 / binary `QTB1` parts as
+                        // lossless `"b64:<standard-base64>"` so the resolver
+                        // can replay binary cross-steps without U+FFFD
+                        // corruption.
+                        let body = if req.raw.starts_with(TXN_BINARY_MAGIC)
+                            || std::str::from_utf8(&req.raw).is_err()
+                        {
+                            use base64::Engine as _;
+                            format!(
+                                "b64:{}",
+                                base64::engine::general_purpose::STANDARD.encode(&req.raw)
+                            )
+                        } else {
+                            String::from_utf8_lossy(&req.raw).into_owned()
+                        };
+                        (
+                            CatalogOp::CrossPrepare {
+                                step,
+                                body,
+                                cmd: bytes,
+                                deadline_us,
+                                groups,
+                            },
+                            true,
+                            false,
+                        )
+                    }
                     super::CrossRole::Finish { step, commit } => (
                         CatalogOp::CrossFinish {
                             step,

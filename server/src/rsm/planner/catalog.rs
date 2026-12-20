@@ -261,7 +261,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
 
     /// Queue `queue`'s catalog row in this group: the namespace it names,
     /// and whether the row is settled.
-    fn queue_row(
+    pub(crate) fn queue_row(
         &self,
         ov: &Overlay,
         tenant: &str,
@@ -587,6 +587,13 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                             ),
                         ))
                     }
+                }
+                // Idempotent before the data check: while a moved namespace's
+                // kept copy still holds the queue's row here, re-assigning it
+                // to the same namespace succeeds as a no-op instead of failing
+                // with `namespace_has_data`.
+                if self.queue_row(ov, &c.tenant, queue)?.0.as_deref() == Some(namespace.as_str()) {
+                    return Ok(Plan::Empty(Outcome::Empty));
                 }
                 self.check_not_deleting(&c.tenant, queue)?;
                 if self.queue_cfg(ov, &c.tenant, queue)?.is_some() {

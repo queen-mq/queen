@@ -2818,6 +2818,116 @@ async fn binary_transaction_qtb1_routes_single_and_cross_group() {
         empty.body
     );
 
+    // 5. Resolver recovery of a binary QTB1 cross-step whose router died after
+    //    `CrossDecide { commit: true }`: `CrossPrepare` must store the binary
+    //    body losslessly (`"b64:..."`), not corrupted via `from_utf8_lossy`, so
+    //    `resolve_cross_steps` finishes both groups intact and cleans up `p/`
+    //    and `d/`.
+    let step = "qtb1-resolve-1";
+    let short_deadline_us = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_micros() as i64
+        + 150_000;
+    for (g, q, t, k, ns, v) in [
+        (0usize, "core-out", "res-c", "res-k0", "core", 333),
+        (1usize, "bill-out", "res-b", "res-k1", "billing", 444),
+    ] {
+        let raw = qtb1(
+            0,
+            &json!({"kv": [{"op": "put", "ns": ns, "key": k, "value": v, "ttlSeconds": 3600}]}),
+            &[qtb1_group(q, "p-res", &[(t, json!({"n": v}))])],
+        );
+        // Confirm the zstd-compressed QTB1 payload actually contains non-UTF-8
+        // bytes (what `String::from_utf8_lossy` used to corrupt with U+FFFD).
+        assert!(
+            std::str::from_utf8(&raw).is_err(),
+            "QTB1 body for g{g} must contain non-UTF-8 bytes"
+        );
+        let prep_ctx = ReqCtx {
+            cross: Some(crate::rsm::facade::CrossRole::Prepare {
+                step: step.to_string(),
+                deadline_us: short_deadline_us,
+                groups: vec![0, 1],
+            }),
+            ..ctx()
+        };
+        let voted = groups[g]
+            .transaction(prep_ctx, TxnReq { raw })
+            .await
+            .expect("prepare binary part");
+        assert_eq!(parse(&voted.body)["vote"], "yes", "g{g}: {}", voted.body);
+    }
+    let stored = kv(
+        &*groups[0],
+        json!([{"op": "get", "ns": crate::namespaces::CROSS_KV_NS, "key": format!("p/{step}")}]),
+    )
+    .await
+    .expect("read p/step");
+    let stored_body = stored[0]["value"]["body"].as_str().expect("body str");
+    assert!(
+        stored_body.starts_with("b64:"),
+        "binary QTB1 body must be stored losslessly: {stored_body}"
+    );
+    groups[0]
+        .catalog_change(
+            ctx(),
+            crate::rsm::planner::catalog::CatalogOp::CrossDecide {
+                step: step.to_string(),
+                commit: true,
+            },
+        )
+        .await
+        .expect("decide commit");
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        r.resolve_cross_steps().await,
+        2,
+        "resolver must finish both binary QTB1 parts"
+    );
+    assert_eq!(
+        r.resolve_cross_steps().await,
+        0,
+        "no expired binary parts left"
+    );
+    let k0 = kv(&r, json!([{"op": "get", "ns": "core", "key": "res-k0"}]))
+        .await
+        .expect("k0");
+    let k1 = kv(&r, json!([{"op": "get", "ns": "billing", "key": "res-k1"}]))
+        .await
+        .expect("k1");
+    assert_eq!(k0[0]["value"], 333, "{k0:?}");
+    assert_eq!(k1[0]["value"], 444, "{k1:?}");
+    let (_, fetched0) = api(
+        &r,
+        "POST",
+        "/api/v1/fetch",
+        json!({"entries": [{"queue": "core-out", "partition": "p-res", "offset": 0}]}),
+    )
+    .await;
+    let (_, fetched1) = api(
+        &r,
+        "POST",
+        "/api/v1/fetch",
+        json!({"entries": [{"queue": "bill-out", "partition": "p-res", "offset": 0}]}),
+    )
+    .await;
+    assert_eq!(
+        fetched0["entries"][0]["records"][0]["transactionId"], "res-c",
+        "{fetched0}"
+    );
+    assert_eq!(
+        fetched1["entries"][0]["records"][0]["transactionId"], "res-b",
+        "{fetched1}"
+    );
+    let dec = kv(
+        &*groups[0],
+        json!([{"op": "get", "ns": crate::namespaces::CROSS_KV_NS, "key": format!("d/{step}")}]),
+    )
+    .await
+    .expect("d/step");
+    assert_eq!(dec[0]["found"], false, "d/step cleaned up: {dec:?}");
+
     drop(r);
     close(groups).await;
     let _ = std::fs::remove_dir_all(&dir);
