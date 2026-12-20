@@ -105,6 +105,7 @@
         subs (range (count (:sub-clusters test)))
         to   (when from (rand/nth (vec (remove #{from} subs))))
         prev (get last-took ns)
+        skip? (boolean (:skip-consumed test))
         via  (if (and prev (= to (:from prev)) (< (rand/double) 0.5))
                :undo
                (rand/nth [:post :put]))]
@@ -114,10 +115,12 @@
                         (fn [node]
                           (answer
                             #(case via
-                               :post (nsm/move! http node ns to 10000)
+                               :post (nsm/move! http node ns to 10000 skip?)
                                :put  (qh/request! http :put
                                                   (str (qh/broker-url node) "/api/v1/namespaces/" ns)
-                                                  {:subCluster to} 10000)
+                                                  (cond-> {:subCluster to}
+                                                    skip? (assoc :skipConsumed true))
+                                                  10000)
                                :undo (qh/request! http :post
                                                   (str (qh/broker-url node) "/api/v1/cluster/moves/"
                                                        (:id prev) "/undo")
@@ -126,6 +129,7 @@
                  (or (get-in r [:body :id]) (get-in r [:body :move])))]
         (if id
           (cond-> {:id id, :ns ns, :from from, :to to, :via via}
+            (and skip? (not= via :undo)) (assoc :skipConsumed true)
             (= via :undo) (assoc :undoes (:id prev)))
           {:refused [(:status r) (:body r)], :ns ns, :from from, :to to, :via via})))))
 

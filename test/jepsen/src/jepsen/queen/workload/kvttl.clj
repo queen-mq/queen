@@ -61,32 +61,40 @@
       (let [n   (:value op)
             ttl (+ 2 (rand/long 3))
             k   (str "t:" n)
-            r   (call this :put (str base "/api/v1/kv/" kv/ns-name* "/" (enc k))
+            ns  (kv/ns-of test k)
+            r   (call this :put (str base "/api/v1/kv/" ns "/" (enc k))
                       {:value n, :ttlSeconds ttl} (:client-timeout-ms test))
             t   (write-type r)]
         (when (#{:ok :info} t) (swap! written conj [k n ttl]))
-        (assoc op :type t, :key k, :ttl ttl
-               :error (when-not (= :ok t) [(:status r) (or (:body r) (:type (:exception r)))])))
+        (cond-> (assoc op :type t, :key k, :ttl ttl, :ns ns
+                       :error (when-not (= :ok t) [(:status r) (or (:body r) (:type (:exception r)))]))
+          (:served r) (assoc :served (:served r))))
 
       :read
       (if-let [[k n ttl] (when (seq @written) (rand/nth (vec @written)))]
-        (let [r (call this :get (str base "/api/v1/kv/" kv/ns-name* "/" (enc k)) nil (:client-timeout-ms test))]
+        (let [ns (kv/ns-of test k)
+              r  (call this :get (str base "/api/v1/kv/" ns "/" (enc k)) nil (:client-timeout-ms test))]
           (if (= 200 (:status r))
-            (assoc op :type :ok, :key k, :value {:found (true? (get-in r [:body :found]))
-                                                 :value (get-in r [:body :value])})
-            (assoc op :type :fail, :key k, :error [:read (or (:status r) (:type (:exception r)))])))
+            (cond-> (assoc op :type :ok, :key k, :ns ns
+                           :value {:found (true? (get-in r [:body :found]))
+                                   :value (get-in r [:body :value])})
+              (:served r) (assoc :served (:served r)))
+            (assoc op :type :fail, :key k, :ns ns, :error [:read (or (:status r) (:type (:exception r)))])))
         (assoc op :type :fail, :error :nothing-written))
 
       :claim
-      (let [k (str "claim:" (:key op))
-            r (call this :post (str base "/api/v1/kv")
-                    {:operations [{:op "putIfAbsent", :ns kv/ns-name*, :key k, :value (:value op)
-                                   :ttlSeconds claim-ttl}]}
-                    (:client-timeout-ms test))
+      (let [k  (str "claim:" (:key op))
+            ns (kv/ns-of test k)
+            r  (call this :post (str base "/api/v1/kv")
+                     {:operations [{:op "putIfAbsent", :ns ns, :key k, :value (:value op)
+                                    :ttlSeconds claim-ttl}]}
+                     (:client-timeout-ms test))
             res (when (= 200 (:status r)) (first (:results (:body r))))]
         (cond
-          res (assoc op :type :ok, :claim-key k, :won (true? (:applied res)), :holder (:value res))
-          :else (assoc op :type (write-type r), :claim-key k
+          res (cond-> (assoc op :type :ok, :claim-key k, :ns ns
+                             :won (true? (:applied res)), :holder (:value res))
+                (:served r) (assoc :served (:served r)))
+          :else (assoc op :type (write-type r), :claim-key k, :ns ns
                        :error [(:status r) (or (:body r) (:type (:exception r)))])))))
 
   (teardown! [this test])

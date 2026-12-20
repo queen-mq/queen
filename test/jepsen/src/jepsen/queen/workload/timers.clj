@@ -33,6 +33,7 @@
                     [util :as util]]
             [jepsen.queen.db :as db]
             [jepsen.queen.http :as qh]
+            [jepsen.queen.namespaces :as nsm]
             [jepsen.queen.workload.log :as log]
             [jepsen.queen.workload.queue :as queue])
   (:import (java.net URLEncoder)
@@ -68,14 +69,17 @@
 ;; Client
 
 (defn- configure!
-  [client]
-  (util/await-fn
-    (fn []
-      (let [r (qh/request! (:http client) :post (str (:base client) "/api/v1/configure")
-                           {:queue queue-name, :options db/queue-options} 10000)]
-        (when-not (= 200 (:status r)) (throw (ex-info "configure failed" r)))
-        r))
-    {:timeout 60000, :retry-interval 1000, :log-message (str "configuring " queue-name)}))
+  [client test]
+  (let [ns   (nsm/first-namespace test nil)
+        opts (cond-> (assoc db/queue-options :dedupWindowSeconds (:dedup-window test 86400))
+               ns (assoc :namespace ns))]
+    (util/await-fn
+      (fn []
+        (let [r (qh/request! (:http client) :post (str (:base client) "/api/v1/configure")
+                             {:queue queue-name, :options opts} 10000)]
+          (when-not (= 200 (:status r)) (throw (ex-info "configure failed" r)))
+          r))
+      {:timeout 60000, :retry-interval 1000, :log-message (str "configuring " queue-name)})))
 
 (defn- schedule!
   [client test op]
@@ -102,7 +106,9 @@
       (and (:timers-in-txn test) (= 200 (:status r)) (false? (:success (:body r))))
       (assoc op :type :fail, :error [:rolled-back (select-keys (:body r) [:reason :error])])
 
-      (and res (:ok res)) (assoc op :type :ok, :status (:status res))
+      (and res (:ok res)) (cond-> (assoc op :type :ok, :status (:status res)
+                                         :ns (nsm/first-namespace test ""))
+                            (:served r) (assoc :served (:served r)))
       res                 (assoc op :type :fail, :error [:verdict res])
       :else               (assoc op :type (failure test r)
                                  :error [:schedule (or (:type (:exception r)) (:status r)) (:body r)]))))
@@ -125,7 +131,9 @@
                                       "/" (enc (str "t" k)))
                   nil (:client-timeout-ms test)))]
     (if (= 200 (:status r))
-      (assoc op :type :ok, :status (:status (:body r)), :txn (:txn (:body r)))
+      (cond-> (assoc op :type :ok, :status (:status (:body r)), :txn (:txn (:body r))
+                     :ns (nsm/first-namespace test ""))
+        (:served r) (assoc :served (:served r)))
       (assoc op :type (failure test r)
              :error [:cancel (or (:type (:exception r)) (:status r)) (:body r)]))))
 
@@ -170,7 +178,7 @@
     (assoc this :node node, :base (qh/base-url node), :http (qh/client)))
 
   (setup! [this test]
-    (configure! this))
+    (configure! this test))
 
   (invoke! [this test op]
     (try

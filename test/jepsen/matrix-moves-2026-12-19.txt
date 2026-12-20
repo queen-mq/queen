@@ -123,3 +123,37 @@ mv-log-segment-step               --workload log --rate 200 --nemesis move-step 
 mv-log-segment-kill               --workload log --rate 200 --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --dedup-index segment
 mv-dedup-segment-step             --workload dedup --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --dedup-index segment
 mv-dedup-segment-kill             --workload dedup --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --dedup-index segment
+
+# Apply-site crash points (rsm/faults.rs move.apply_*): exact mid-apply boundaries a 50 ms poll misses
+mv-txnelle-crash-freeze           --workload txnelle --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300 --crash-points move.apply_frozen,move.apply_moved
+mv-txnelle-crash-take             --workload txnelle --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300 --crash-points move.apply_import,move.apply_active,move.apply_unindex
+mv-pipe-lz-crash-cutover          --workload pipeline --lazyfs --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --crash-points move.apply_frozen,move.apply_moved,move.apply_active
+mv-register-lz-crash-all          --workload register --lazyfs --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --crash-points move.apply_arriving,move.apply_import,move.apply_frozen,move.apply_moved,move.apply_active,move.apply_drop
+mv-bank-crash-cutover             --workload bank --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300 --crash-points move.apply_frozen,move.apply_moved,move.apply_active
+
+# Copy only what consumers still need (--skip-consumed, part 10 option B): short dedup window so rows_start advances during the run
+mv-queue-skip-move                --workload queue --nemesis move --skip-consumed --dedup-window 2 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000 --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-queue-skip-step                --workload queue --nemesis move-step --skip-consumed --dedup-window 2 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000 --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-pipe-skip-step                 --workload pipeline --nemesis move-step --skip-consumed --dedup-window 2 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000 --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-pipe-skip-kill                 --workload pipeline --nemesis move,kill --skip-consumed --dedup-window 2 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000 --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-dlq-skip-step                  --workload dlq --nemesis move-step --skip-consumed --dedup-window 2 --env QUEEN_RAFT_TXN_WINDOW_MIN_S=2,RETENTION_INTERVAL=1000 --sub-clusters 3,3 --queues 3 --time-limit 300
+
+# Move-sensitive leader-loop and index-rebuild workloads: timers (W10), DLQ (W7), seek (W26), KV TTL (W25)
+mv-timers-move                    --workload timers --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-timers-step                    --workload timers --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-timers-kill                    --workload timers --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-timers-lz-crash                --workload timers --lazyfs --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --crash-points move.apply_frozen,move.apply_moved,move.apply_active,move.apply_unindex
+mv-dlq-move                       --workload dlq --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-dlq-step                       --workload dlq --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-dlq-kill                       --workload dlq --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-seek-move                      --workload seek --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-seek-step                      --workload seek --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-seek-kill                      --workload seek --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-kvttl-move                     --workload kvttl --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-kvttl-step                     --workload kvttl --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-kvttl-kill                     --workload kvttl --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+
+# 1-thread serial planner (plan_commands_serial cuts_entry path)
+mv-txnelle-t1-step                --workload txnelle --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --env QUEEN_PLANNER_THREADS=1
+mv-txnmix-t1-step                 --workload txnmix --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --env QUEEN_PLANNER_THREADS=1
+mv-pipe-t1-step                   --workload pipeline --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --env QUEEN_PLANNER_THREADS=1

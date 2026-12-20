@@ -393,7 +393,8 @@
        (when (seq (:sub-clusters opts))
          (str "_sc=" (str/join "." (:sub-clusters opts))
               (when (not= 2 (long (:move-namespaces opts 2)))
-                (str "_movens=" (:move-namespaces opts)))))
+                (str "_movens=" (:move-namespaces opts)))
+              (when (:skip-consumed opts) "_skipconsumed")))
        (when (pos? (long (:namespace-groups opts 0)))
          (str "_ns=" (:namespace-groups opts)
               (when (:group-members opts)
@@ -765,7 +766,7 @@
     :parse-fn (fn [s] (mapv parse-long (remove str/blank? (str/split s #","))))
     :validate [#(and (<= 2 (count %)) (every? pos? %)) "two or more sizes, each positive"]]
 
-   [nil "--crash-points SPEC" "QUEEN_TEST_FAULTS on --crash-nodes: crash points (point[:nth],...) where the broker kills itself, e.g. move.apply_frozen (rsm/faults.rs). Kept across restarts: the point fires again at its next hit."]
+   [nil "--crash-points SPEC" "QUEEN_TEST_FAULTS on --crash-nodes: crash points (point[:nth],...) where the broker kills itself, e.g. move.apply_frozen (rsm/faults.rs). Once a point fires on a node, the wrapper restarts it without QUEEN_TEST_FAULTS so log replay completes cleanly."]
 
    [nil "--crash-nodes NODES" "--crash-points: the nodes that arm them (default: the second node of each sub-cluster, else n2)."
     :parse-fn #(vec (remove str/blank? (str/split % #",")))]
@@ -774,6 +775,9 @@
     :default 2
     :parse-fn parse-long
     :validate [#(<= 1 % 16) "1 to 16"]]
+
+   [nil "--skip-consumed" "--nemesis move / move-step: pass skipConsumed=true on every move (copy only what consumers still need, PLAN_GROUPS_AND_MOVES.md part 10 option B)."
+    :default false]
 
    [nil "--bank-accounts N" "bank workload: accounts (KV keys acct<i>, spread over the namespaces)."
     :default 8

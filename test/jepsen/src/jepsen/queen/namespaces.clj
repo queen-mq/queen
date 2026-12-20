@@ -232,10 +232,15 @@
   #{"keeping" "cleaning" "done"})
 
 (defn move!
-  "POST /api/v1/cluster/moves {namespaces [ns], to} via node: the answer."
-  [http node ns to timeout-ms]
-  (qh/request! http :post (str (qh/broker-url node) "/api/v1/cluster/moves")
-               {:namespaces [ns], :to to} timeout-ms))
+  "POST /api/v1/cluster/moves {namespaces [ns], to[, skipConsumed]} via node:
+  the answer."
+  ([http node ns to timeout-ms]
+   (move! http node ns to timeout-ms false))
+  ([http node ns to timeout-ms skip-consumed?]
+   (qh/request! http :post (str (qh/broker-url node) "/api/v1/cluster/moves")
+                (cond-> {:namespaces [ns], :to to}
+                  skip-consumed? (assoc :skipConsumed true))
+                timeout-ms)))
 
 (defn move-status
   "GET /api/v1/cluster/moves/<id> via node: the answer."

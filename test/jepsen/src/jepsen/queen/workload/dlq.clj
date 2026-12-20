@@ -44,6 +44,7 @@
                     [random :as rand]
                     [util :as util]]
             [jepsen.queen.http :as qh]
+            [jepsen.queen.namespaces :as nsm]
             [jepsen.queen.workload.log :as log]
             [jepsen.queen.workload.queue :as queue])
   (:import (java.net URLEncoder)))
@@ -115,7 +116,10 @@
     (if (= 201 (:status r))
       (let [item (first (:body r))]
         (case (:status item)
-          ("queued" "duplicate") (assoc op :type :ok, :partition p, :offset (:offset item))
+          ("queued" "duplicate")
+          (cond-> (assoc op :type :ok, :partition p, :offset (:offset item)
+                         :ns (nsm/first-namespace test ""))
+            (:served r) (assoc :served (:served r)))
           (assoc op :type :fail, :error [:item-error item])))
       (assoc op
              :type  (log/push-failure test (:status r) (:body r))
@@ -221,16 +225,19 @@
                    :entries entries)))))))
 
 (defn- configure!
-  [client]
-  (util/await-fn
-    (fn []
-      (let [r (qh/request! (:http client) :post (str (:base client) "/api/v1/configure")
-                           {:queue queue-name, :options queue-options} 10000)]
-        (when-not (= 200 (:status r))
-          (throw (ex-info "configure failed" r)))
-        r))
-    {:timeout 60000, :retry-interval 1000, :log-interval 10000,
-     :log-message (str "configuring " queue-name)}))
+  [client test]
+  (let [ns   (nsm/first-namespace test nil)
+        opts (cond-> (assoc queue-options :dedupWindowSeconds (:dedup-window test 86400))
+               ns (assoc :namespace ns))]
+    (util/await-fn
+      (fn []
+        (let [r (qh/request! (:http client) :post (str (:base client) "/api/v1/configure")
+                             {:queue queue-name, :options opts} 10000)]
+          (when-not (= 200 (:status r))
+            (throw (ex-info "configure failed" r)))
+          r))
+      {:timeout 60000, :retry-interval 1000, :log-interval 10000,
+       :log-message (str "configuring " queue-name)})))
 
 (defrecord Client [nacked node base http]
   client/Client
@@ -238,7 +245,7 @@
     (assoc this :node node, :base (qh/base-url node), :http (qh/client)))
 
   (setup! [this test]
-    (configure! this))
+    (configure! this test))
 
   (invoke! [this test op]
     (try

@@ -1137,3 +1137,34 @@
       (is (re-find #"started again, crash point: none" out) out)
       (is (.exists (java.io.File. ^String (p "data/s3-crash-fired")))))))
 
+(deftest a-fired-test-fault-restarts-the-node-once-without-it
+  ; --crash-points arms QUEEN_TEST_FAULTS (rsm/faults.rs), which self-SIGKILLs
+  ; (rc=137) before the entry commits. Without disarming on restart, log replay
+  ; would hit the same point again forever; external kill -9 still stays down.
+  (let [d    (str (java.nio.file.Files/createTempDirectory
+                    "queen-fault-wrapper" (make-array java.nio.file.attribute.FileAttribute 0)))
+        p    #(str d "/" %)
+        fake (p "fake-queen.sh")
+        log  (p "queen.log")
+        run  (p "run.sh")]
+    (spit fake (str "#!/usr/bin/env bash\n"
+                    "if [ ! -e " (p "ran") " ]; then\n"
+                    "  touch " (p "ran") "\n"
+                    "  echo \"fault: crash point move.apply_frozen fired — killing this process now (test only)\" >&2\n"
+                    "  kill -KILL $$\n"
+                    "fi\n"
+                    "echo \"started again, faults: ${QUEEN_TEST_FAULTS:-none}\"\n"))
+    (.setExecutable (java.io.File. ^String fake) true)
+    (spit run (str "#!/usr/bin/env bash\nexport QUEEN_TEST_FAULTS=move.apply_frozen\n"
+                   (qdb/wrapper-loop {:bin fake, :log log
+                                      :fired (p "data/s3-crash-fired")
+                                      :fault-fired (p "data/test-faults-fired")
+                                      :pid (p "queen.pid"), :wrapper-pid (p "wrapper.pid")})))
+    (let [r   (shell/sh "bash" "-c" (str "bash " run " >> " log " 2>&1"))
+          out (slurp log)]
+      (is (zero? (:exit r)) out)
+      (is (re-find #"queen exited rc=137" out) out)
+      (is (re-find #"QUEEN_TEST_FAULTS point fired; restarting without it" out) out)
+      (is (re-find #"started again, faults: none" out) out)
+      (is (.exists (java.io.File. ^String (p "data/test-faults-fired")))))))
+
