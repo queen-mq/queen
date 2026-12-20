@@ -299,8 +299,12 @@
          gate      (->> txns
                         (filter #(and (:loser? %) (or (= :ok (:type %)) (commit? %))))
                         (mapv #(select-keys % [:t :type])))
-         own-valid (boolean (and read (empty? differ) (empty? lost) (empty? phantom)
-                                 (empty? torn) (empty? gate) (empty? twice)))
+         ; Without a final read nothing was seen: no commit can be called
+         ; lost (every :ok one would be), only a loser answered :ok is known.
+         own-valid (cond (seq gate)  false
+                         (nil? read) :unknown
+                         :else       (boolean (and (empty? differ) (empty? lost) (empty? phantom)
+                                                   (empty? torn) (empty? twice))))
          kv-res    (rr/check (cond-> kv-opts kv-dir (assoc :directory kv-dir))
                              (kv-history hist))
          list-res  (la/check (cond-> list-opts list-dir (assoc :directory list-dir))
@@ -314,9 +318,9 @@
       :outcomes       (frequencies (map (juxt :type :loser?) txns))
       :rollback-reasons (->> txns (filter #(= :fail (:type %)))
                              (map #(second (:error %))) frequencies)
-      :lost           (take 16 lost)
-      :phantom        (take 16 phantom)
-      :torn           (take 16 torn)
+      :lost           (if read (take 16 lost) :no-final-read)
+      :phantom        (if read (take 16 phantom) :no-final-read)
+      :torn           (if read (take 16 torn) :no-final-read)
       :ids-twice      (take 16 twice)
       :loser-committed (take 16 gate)})))
 
@@ -346,5 +350,14 @@
      :generator       (gen/map (fn [op] (with-parts counter steps? true op)) (:generator w))
      :final-generator (gen/phases
                         (gen/map (fn [op] (with-parts counter steps? false op)) (:final-generator w))
-                        (gen/each-thread (gen/once {:f :final, :value nil})))
+                        ; Each thread reads, about a second apart, until a
+                        ; read answers (at most 60): a step that a fault left
+                        ; prepared holds the partitions it pushed to, and a
+                        ; fetch waits for it, until the resolver finishes it
+                        ; (campaign 12, 2026-12-20: one read a thread, all
+                        ; answered 503, every commit counted lost).
+                        (gen/each-thread
+                          (gen/until-ok
+                            (gen/limit 60
+                              (gen/stagger 1 (gen/repeat {:f :final, :value nil}))))))
      :wrap-generator  (:wrap-generator w)}))

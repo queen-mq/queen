@@ -187,6 +187,13 @@
 ;; ---------------------------------------------------------------------------
 ;; Checker
 
+(defn- fail-reason
+  "A failed read's reason: the server's (cross_vote_no, ...) or the client's
+  (:jepsen.queen.http/refused, ...)."
+  [e]
+  (let [[_ a b] (when (sequential? e) e)]
+    (or (when (map? b) (:reason b)) a)))
+
 (defn final-balances
   "The final check over a history (see the namespace doc)."
   [test history]
@@ -205,9 +212,12 @@
                           {} unknown)
         higher    (reduce (fn [m {{:keys [to amount]} :value}] (add m to amount))
                           {} unknown)
-        final     (->> hist
-                       (h/filter #(and (= :read (:f %)) (:final? %) (= :ok (:type %))))
-                       last)
+        finals    (->> hist (h/filter #(and (= :read (:f %)) (:final? %))) vec)
+        final     (->> finals (filter #(= :ok (:type %))) last)
+        ; How long the system took to answer a read after the faults: from
+        ; the first final read to the first that answered.
+        first-at  (some #(when (= :invoke (:type %)) (:time %)) finals)
+        first-ok  (some #(when (= :ok (:type %)) (:time %)) finals)
         bad       (when final
                     (vec (for [a accounts
                                :let [v    (get (:value final) a)
@@ -220,6 +230,12 @@
                            (seq bad)    false
                            :else        true)
      :final          (:value final)
+     :final-wait-s   (when (and first-at first-ok)
+                       (/ (Math/round (/ (- first-ok first-at) 1e8)) 10.0))
+     :final-fails    (->> finals
+                          (filter #(= :fail (:type %)))
+                          (map #(fail-reason (:error %)))
+                          frequencies)
      :ok-transfers   (count ok)
      :info-transfers (count unknown)
      :fail-reasons   (->> transfers
@@ -242,10 +258,17 @@
                         {:bank  (bank/checker {:negative-balances? false})
                          :final (final-checker)})
      :generator       (bank/generator)
-     ; Three reads a thread after the faults: the final check takes the last
-     ; that answered.
+     ; After the faults each thread reads, about a second apart, until a read
+     ; answers (at most 60). A step that a group's fault left prepared holds
+     ; its keys until the resolver finishes it, and reads sent at once by
+     ; every thread are steps that refuse each other's holds: three reads
+     ; back to back failed together (campaign 12, 2026-12-20). The final
+     ; check takes the last read that answered and reports the wait
+     ; (:final-wait-s) and the refusals before it (:final-fails).
      :final-generator (gen/each-thread
-                        (gen/limit 3 (gen/repeat {:f :read, :final? true})))
+                        (gen/until-ok
+                          (gen/limit 60
+                            (gen/stagger 1 (gen/repeat {:f :read, :final? true})))))
      :db-env          kv/db-env
      :test-opts       {:accounts     accounts
                        :total-amount (* opening (count accounts))

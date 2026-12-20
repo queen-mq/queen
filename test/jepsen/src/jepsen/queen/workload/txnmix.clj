@@ -235,9 +235,13 @@
                                      {:key (str "cas:" j), :value got
                                       :committed-writers (count writers)}))))
                          vec)]
-        {:valid?        (boolean (and read (empty? differ) (empty? lost) (empty? phantom) (empty? torn)
-                             (empty? twice) (empty? gate) (empty? counter) (empty? cas-dup)
-                             (empty? cas-val)))
+        ; Without a final read nothing was seen: no commit can be called
+        ; lost (every :ok one would be), only a loser answered :ok is known.
+        {:valid?        (cond (seq gate)  false
+                              (nil? read) :unknown
+                              :else       (boolean (and (empty? differ) (empty? lost) (empty? phantom)
+                                                        (empty? torn) (empty? twice) (empty? counter)
+                                                        (empty? cas-dup) (empty? cas-val))))
          :final-reads   (count reads)
          :nodes-differ  differ
          :committed     (count committed)
@@ -259,4 +263,10 @@
    :checker         (checker)
    :db-env          kv/db-env
    :generator       (map (fn [t] {:f :txn, :value t}) (range))
-   :final-generator (gen/each-thread (gen/once {:f :read, :value nil}))})
+   ; Each thread reads, about a second apart, until a read answers (at most
+   ; 60): a step a fault left prepared holds what it touched until the
+   ; resolver finishes it (txnelle's final read, campaign 12).
+   :final-generator (gen/each-thread
+                      (gen/until-ok
+                        (gen/limit 60
+                          (gen/stagger 1 (gen/repeat {:f :read, :value nil})))))})
