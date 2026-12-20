@@ -343,6 +343,9 @@ impl<'p, 'a, R: Reads + ?Sized> Router<'p, 'a, R> {
         if let Command::Transaction(c) = cmd {
             return self.txn_class(pos, c);
         }
+        if let Command::Catalog(c) = cmd {
+            return self.catalog_class(pos, c);
+        }
         let units: Vec<Unit> = match cmd {
             Command::MultiPush(m) => (0..m.pushes.len())
                 .map(|push| Unit::Piece { cmd: pos, push })
@@ -369,6 +372,33 @@ impl<'p, 'a, R: Reads + ?Sized> Router<'p, 'a, R> {
             }
         }
         Class::Homes(homes)
+    }
+
+    /// A catalog command plans on its own (S3), but for a step's across
+    /// namespaces. Its decision and its forget write one row, `d/<step>`: by
+    /// that row's home. Its prepare and its finish write their part's rows
+    /// across the shards, and read and write the count of parts open on each
+    /// of its namespaces (`open/<ns>`): after the homes of their run, on the
+    /// cycle thread, one at a time in batch order. Until 2026-12-20 each of
+    /// them planned on its own too: every step cut a cycle's runs into pieces
+    /// four times, and the pushes and transactions between them were routed
+    /// again and planned in many small rounds (300,000 msg/s with 3,000 steps
+    /// a second: plain pushes at p99 1.4 s).
+    fn catalog_class(
+        &mut self,
+        pos: usize,
+        c: &crate::rsm::planner::catalog::CatalogCommand,
+    ) -> Class {
+        use crate::rsm::planner::catalog::CatalogOp;
+        match &c.op {
+            CatalogOp::CrossDecide { step, .. } | CatalogOp::CrossForget { step } => {
+                let s =
+                    Homes::shard_of_key(&c.tenant, &crate::namespaces::cross_decision_key(step));
+                Class::Homes(vec![(Unit::Cmd(pos), home_of_shard(s, self.threads))])
+            }
+            CatalogOp::CrossPrepare { .. } | CatalogOp::CrossFinish { .. } => Class::Late,
+            _ => Class::Alone,
+        }
     }
 
     fn homes_of(&self, shards: ShardMask) -> HomeOf {
@@ -1615,6 +1645,7 @@ pub(super) fn plan_commands<S: Store + 'static, R: Reads + ?Sized>(
                 if !run.is_empty() {
                     segs.push(Seg::Run(std::mem::replace(&mut run, Run::new(threads))));
                 }
+                note_alone(cmd);
                 segs.push(Seg::Alone(i));
             }
         }
@@ -2213,6 +2244,7 @@ thread_local! {
     static TEST_FALL_BACK: std::cell::Cell<Forced> = const { std::cell::Cell::new(Forced::No) };
     static TEST_ORDER: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
     static TEST_SPREAD: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+    static TEST_STEPS_ALONE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// TEST ONLY: the commands the cycles on this thread planned by shares and
@@ -2221,6 +2253,33 @@ thread_local! {
 pub(crate) fn spread_planned() -> (u64, u64) {
     TEST_SPREAD.with(|c| c.get())
 }
+
+/// TEST ONLY: how many commands of steps across namespaces the cycles on this
+/// thread planned on their own, between runs.
+#[cfg(test)]
+pub(crate) fn steps_planned_alone() -> u64 {
+    TEST_STEPS_ALONE.with(|c| c.get())
+}
+
+/// A command planned on its own: counted, for the tests, when it is a step's.
+#[cfg(test)]
+fn note_alone(cmd: &Command) {
+    use crate::rsm::planner::catalog::CatalogOp;
+    if let Command::Catalog(c) = cmd {
+        if matches!(
+            c.op,
+            CatalogOp::CrossPrepare { .. }
+                | CatalogOp::CrossDecide { .. }
+                | CatalogOp::CrossFinish { .. }
+                | CatalogOp::CrossForget { .. }
+        ) {
+            TEST_STEPS_ALONE.with(|c| c.set(c.get() + 1));
+        }
+    }
+}
+
+#[cfg(not(test))]
+fn note_alone(_cmd: &Command) {}
 
 /// TEST ONLY: how many homes the parallel runs on this thread have planned.
 #[cfg(test)]

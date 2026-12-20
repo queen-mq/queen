@@ -3465,6 +3465,7 @@ impl RaftFacade {
                         step,
                         deadline_us,
                         groups,
+                        decider,
                     } => {
                         // Store JSON parts verbatim (wire-compatible with
                         // older nodes) and non-UTF-8 / binary `QTB1` parts as
@@ -3489,6 +3490,7 @@ impl RaftFacade {
                                 cmd: bytes,
                                 deadline_us,
                                 groups,
+                                decider,
                             },
                             true,
                             false,

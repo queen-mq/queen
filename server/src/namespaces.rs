@@ -101,7 +101,14 @@ pub fn cross_hold_key(kv_ns: &str, key: &str) -> String {
     format!("h/{kv_ns}/{key}")
 }
 
-/// A step's decision, in its decision group (the lowest of its groups).
+/// A step's hold on partition `partition` of queue `queue`: the partitions a
+/// part pushes to are held like the keys it writes, so two steps never append
+/// to the same two partitions of two groups in opposite orders.
+pub fn cross_part_hold_key(queue: &str, partition: &str) -> String {
+    format!("q/{queue}/{partition}")
+}
+
+/// A step's decision, in its decision group.
 pub fn cross_decision_key(step: &str) -> String {
     format!("d/{step}")
 }

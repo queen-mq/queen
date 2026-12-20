@@ -105,10 +105,22 @@ fn router(groups: &[Arc<RaftFacade>]) -> GroupRouter {
 
 async fn close(groups: Vec<Arc<RaftFacade>>) {
     for f in groups {
-        match Arc::try_unwrap(f) {
-            Ok(f) => f.shutdown().await,
-            Err(_) => panic!("a group is still shared"),
-        }
+        let mut f = f;
+        let end = Instant::now() + Duration::from_secs(10);
+        let f = loop {
+            match Arc::try_unwrap(f) {
+                Ok(f) => break f,
+                // A step's forget runs after its answer
+                // (`GroupRouter::forget_step_later`) and holds its group a
+                // moment longer.
+                Err(back) => {
+                    assert!(Instant::now() < end, "a group is still shared");
+                    f = back;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        };
+        f.shutdown().await;
     }
 }
 
@@ -1144,6 +1156,7 @@ async fn a_prepared_step_holds_its_keys_until_the_resolver_lets_it_go() {
                     step: step.clone(),
                     deadline_us: wall_us_plus(300),
                     groups: vec![1],
+                    decider: None,
                 }),
                 ..ctx()
             },
@@ -1222,6 +1235,7 @@ async fn the_resolver_reads_every_prepared_step_past_its_first_page() {
                         step: format!("0193b1c2-0000-7000-8000-00000000000{i}"),
                         deadline_us: wall_us_plus(300),
                         groups: vec![1],
+                        decider: None,
                     }),
                     ..ctx()
                 },
@@ -1397,12 +1411,21 @@ async fn a_steps_rows_go_once_it_finished_everywhere() {
         .as_str()
         .expect("the step's id")
         .to_string();
-    // (Decided in its decision group: group 1, the lower of 1 and 2.)
-    assert!(
-        step_row(&*groups[1], &namespaces::cross_decision_key(&step)).await["value"].is_null(),
-        "no decision left: {}",
-        out.body
-    );
+    // Decided in group 1 or 2 (`step_decider`), and forgotten after the
+    // answer (`forget_step_later`): soon, in both.
+    let end = Instant::now() + Duration::from_secs(10);
+    for g in [1, 2] {
+        while !step_row(&*groups[g], &namespaces::cross_decision_key(&step)).await["value"]
+            .is_null()
+        {
+            assert!(
+                Instant::now() < end,
+                "a decision left in group {g}: {}",
+                out.body
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
     for g in [1, 2] {
         let done = step_row(&*groups[g], &namespaces::cross_done_key(&step)).await;
         assert_eq!(done["value"]["commit"], true, "group {g}: {done}");
@@ -1425,6 +1448,7 @@ async fn a_steps_rows_go_once_it_finished_everywhere() {
                     step: "0193b1c2-0000-7000-8000-0000000000ff".into(),
                     deadline_us: 1,
                     groups: vec![1, 2],
+                    decider: None,
                 }),
                 ..ctx()
             },
@@ -1484,6 +1508,7 @@ async fn a_step_reads_keys_held_since_its_prepare() {
                     step: step.clone(),
                     deadline_us: wall_us_plus(300),
                     groups: vec![1, 2],
+                    decider: None,
                 }),
                 ..ctx()
             },
@@ -1603,6 +1628,7 @@ async fn the_step_metrics_name_pairs_and_waiting_steps() {
                     step: "0193b1c2-0000-7000-8000-0000000000bb".into(),
                     deadline_us: wall_us_plus(60_000),
                     groups: vec![1, 2],
+                    decider: None,
                 }),
                 ..ctx()
             },
@@ -1791,6 +1817,7 @@ async fn a_prepared_steps_ack_holds_its_partition_until_the_step_finishes() {
                     step: step.clone(),
                     deadline_us: wall_us_plus(2500),
                     groups: vec![1],
+                    decider: None,
                 }),
                 ..ctx()
             },
@@ -1947,6 +1974,7 @@ async fn prepare_in(g: &dyn Rsm, step: &str, groups: Vec<u32>, deadline_ms: i64,
                     step: step.to_string(),
                     deadline_us: wall_us_plus(deadline_ms),
                     groups,
+                    decider: None,
                 }),
                 ..ctx()
             },
@@ -2849,6 +2877,7 @@ async fn binary_transaction_qtb1_routes_single_and_cross_group() {
                 step: step.to_string(),
                 deadline_us: short_deadline_us,
                 groups: vec![0, 1],
+                decider: None,
             }),
             ..ctx()
         };

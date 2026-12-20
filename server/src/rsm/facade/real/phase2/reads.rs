@@ -428,6 +428,43 @@ impl RaftFacade {
         .await
     }
 
+    /// A fetch of a partition a step across namespaces holds is read once
+    /// that step finished here, as a read of a held KV key is
+    /// (`planner/cross.rs`, `read_hold`): a step's groups finish one after
+    /// the other, and a fetch between two finishes would see it half done (a
+    /// fractured read). The hold lasts a few commits; past the caller's
+    /// deadline the fetch is answered "send it again".
+    async fn wait_for_step_holds(
+        &self,
+        ctx: &ReqCtx,
+        asks: &[crate::rsm::facade::RecordFetch],
+    ) -> Result<(), RsmError> {
+        use crate::rsm::planner::cross::{any_part_hold, part_hold_in};
+        loop {
+            let held = self
+                .store
+                .read(|r| {
+                    if !any_part_hold(r, &ctx.tenant)? {
+                        return Ok(false);
+                    }
+                    for a in asks {
+                        if part_hold_in(r, &ctx.tenant, &a.queue, &a.partition)?.is_some() {
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false)
+                })
+                .map_err(read_error)?;
+            if !held {
+                return Ok(());
+            }
+            if ctx.deadline.remaining() < std::time::Duration::from_millis(5) {
+                return Err(RsmError::Retry { leader_hint: None });
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    }
+
     /// The long poll of a fetch: read, and while the answer carries fewer than
     /// `min_bytes` payload bytes and no entry errored, park on the partitions
     /// read until an append to one of them or `max_wait` (re-reading at least
@@ -457,6 +494,7 @@ impl RaftFacade {
         want_txn: bool,
         room: FetchRoom,
     ) -> Result<crate::rsm::facade::RecordsHeld, RsmError> {
+        self.wait_for_step_holds(ctx, asks).await?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(max_wait);
         // A long-poll watches exactly the partitions it reads, registered
         // BEFORE the first read: apply wakes it on an append to one of them,

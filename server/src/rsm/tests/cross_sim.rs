@@ -122,6 +122,8 @@ enum FaultAction {
 struct FaultStats {
     prepares: u64,
     decides: u64,
+    /// Decisions by the group they were sent to.
+    decides_in: std::collections::BTreeMap<usize, u64>,
     finishes: u64,
     forgets: u64,
     drops_before: u64,
@@ -212,6 +214,8 @@ struct FaultPlan {
     api_refusals: Mutex<u64>,
     /// `api` calls refused so far.
     api_refused: AtomicU64,
+    /// How long a `CrossForget` waits before it reaches its group.
+    forget_delay: Mutex<Option<Duration>>,
 }
 
 impl FaultPlan {
@@ -228,6 +232,7 @@ impl FaultPlan {
             after_prepare: Mutex::new(None),
             api_refusals: Mutex::new(0),
             api_refused: AtomicU64::new(0),
+            forget_delay: Mutex::new(None),
         })
     }
 
@@ -237,6 +242,10 @@ impl FaultPlan {
 
     fn set_enabled(&self, on: bool) {
         *self.enabled.lock().unwrap() = on;
+    }
+
+    fn set_forget_delay(&self, d: Option<Duration>) {
+        *self.forget_delay.lock().unwrap() = d;
     }
 
     fn set_finish_pause(&self, gate: Option<Arc<FinishPause>>) {
@@ -483,10 +492,17 @@ impl Rsm for FaultyRsm {
         {
             let mut st = self.plan.stats.lock().unwrap();
             match &op {
-                CatalogOp::CrossDecide { .. } => st.decides += 1,
+                CatalogOp::CrossDecide { .. } => {
+                    st.decides += 1;
+                    *st.decides_in.entry(self.group).or_default() += 1;
+                }
                 CatalogOp::CrossForget { .. } => st.forgets += 1,
                 _ => {}
             }
+        }
+        let delay = *self.plan.forget_delay.lock().unwrap();
+        if let (CatalogOp::CrossForget { .. }, Some(d)) = (&op, delay) {
+            tokio::time::sleep(d).await;
         }
         match self.plan.pick() {
             FaultAction::DropBefore => Err(RsmError::Retry { leader_hint: None }),
@@ -665,10 +681,22 @@ fn clean_router(groups: &[Arc<RaftFacade>]) -> GroupRouter {
 
 async fn close_groups(groups: Vec<Arc<RaftFacade>>) {
     for f in groups {
-        match Arc::try_unwrap(f) {
-            Ok(f) => f.shutdown().await,
-            Err(_) => panic!("a group facade is still shared"),
-        }
+        let mut f = f;
+        let end = Instant::now() + Duration::from_secs(10);
+        let f = loop {
+            match Arc::try_unwrap(f) {
+                Ok(f) => break f,
+                // A step's forget runs after its answer
+                // (`GroupRouter::forget_step_later`) and holds its group a
+                // moment longer.
+                Err(back) => {
+                    assert!(Instant::now() < end, "a group facade is still shared");
+                    f = back;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        };
+        f.shutdown().await;
     }
 }
 
@@ -1664,6 +1692,285 @@ async fn sim_phase5_cache_differential_across_namespaces() {
 /// through a node that had just lost leadership (right after the start) and
 /// the helper panicked on the first such answer (seen once in a whole Linux
 /// run, 2026-12-18).
+/// Two steps that push to the same partitions of two groups never land there
+/// in opposite orders: a step holds the partitions it pushes to until its
+/// finish in each group, so another step meanwhile votes no. Until 2026-12-20
+/// nothing held them: with the first step finished in group 1 and paused
+/// before its finish in group 2, a second step committed in both, and group 2
+/// holds the two in the other order (Jepsen mv-logtxn-step: G0, a write
+/// cycle).
+#[tokio::test]
+async fn a_step_holds_the_partitions_it_pushes_to_until_its_finish() {
+    let dir = scratch("part-holds");
+    let groups = open_groups(&dir, None).await;
+    let clean = clean_router(&groups);
+    place(&clean, "billing", 1).await;
+    place(&clean, "shipping", 2).await;
+    configure(&clean, "bills", "billing").await;
+    configure(&clean, "ships", "shipping").await;
+    let plan = FaultPlan::quiet(0x6070);
+    let gate = FinishPause::new(2);
+    plan.set_finish_pause(Some(gate.clone()));
+    let faulty = Arc::new(faulty_router(&groups, &plan));
+    let body = |tag: &str| {
+        json!({"operations": [{"type": "push", "items": [
+            {"queue": "bills", "partition": "p", "payload": {"t": tag}, "transactionId": format!("b-{tag}")},
+            {"queue": "ships", "partition": "p", "payload": {"t": tag}, "transactionId": format!("s-{tag}")},
+        ]}]})
+        .to_string()
+        .into_bytes()
+    };
+    let r = faulty.clone();
+    let raw = body("A");
+    let first = tokio::spawn(async move { r.transaction(ctx(), TxnReq { raw }).await });
+    // A finished in group 1, and waits before its finish in group 2.
+    gate.wait_arrived(Duration::from_secs(5)).await;
+    let second = clean
+        .transaction(ctx_ms(1500), TxnReq { raw: body("B") })
+        .await
+        .expect("the second step answers");
+    assert!(
+        !second.committed,
+        "a step on partitions another step holds votes no: {}",
+        second.body
+    );
+    gate.release();
+    let first = first.await.expect("joined").expect("the first step");
+    assert!(first.committed, "{}", first.body);
+    let again = clean
+        .transaction(ctx(), TxnReq { raw: body("B") })
+        .await
+        .expect("the second step again");
+    assert!(again.committed, "{}", again.body);
+    for q in ["bills", "ships"] {
+        let order: Vec<String> = pop_drain(&clean, q)
+            .await
+            .iter()
+            .map(|m| m["data"]["t"].as_str().unwrap_or("?").to_string())
+            .collect();
+        assert_eq!(order, ["A", "B"], "queue {q}");
+    }
+    drop(faulty);
+    drop(clean);
+    close_groups(groups).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A plain push to a partition a step holds waits for that step's finish
+/// there, as a write of a held key does. Until 2026-12-20 it landed between
+/// the step's finishes in its two groups: after the step showed committed in
+/// one, before it in the other (Jepsen mv-logtxn-step: G0-realtime).
+#[tokio::test]
+async fn a_plain_push_waits_for_the_step_that_holds_its_partition() {
+    let dir = scratch("push-waits");
+    let groups = open_groups(&dir, None).await;
+    let clean = Arc::new(clean_router(&groups));
+    place(&*clean, "billing", 1).await;
+    place(&*clean, "shipping", 2).await;
+    configure(&*clean, "bills", "billing").await;
+    configure(&*clean, "ships", "shipping").await;
+    let plan = FaultPlan::quiet(0x6071);
+    let gate = FinishPause::new(2);
+    plan.set_finish_pause(Some(gate.clone()));
+    let faulty = Arc::new(faulty_router(&groups, &plan));
+    let step = json!({"operations": [{"type": "push", "items": [
+        {"queue": "bills", "partition": "p", "payload": {"t": "A"}, "transactionId": "b-A"},
+        {"queue": "ships", "partition": "p", "payload": {"t": "A"}, "transactionId": "s-A"},
+    ]}]})
+    .to_string()
+    .into_bytes();
+    let r = faulty.clone();
+    let first = tokio::spawn(async move { r.transaction(ctx(), TxnReq { raw: step }).await });
+    // A finished in group 1, and waits before its finish in group 2.
+    gate.wait_arrived(Duration::from_secs(5)).await;
+    let push = |c: Arc<GroupRouter>, ms: u64| async move {
+        c.push(
+            ctx_ms(ms),
+            PushReq {
+                raw: json!({"items": [{"queue": "ships", "partition": "p",
+                                       "payload": {"t": "P"}, "transactionId": "s-P"}]})
+                .to_string()
+                .into_bytes(),
+            },
+        )
+        .await
+    };
+    // Held: it does not land (the caller is told to send it again).
+    let held = push(clean.clone(), 500).await;
+    assert!(
+        !matches!(&held, Ok(o) if o.body.contains("queued")),
+        "a push to a held partition lands before the step's finish: {held:?}"
+    );
+    gate.release();
+    let first = first.await.expect("joined").expect("the step");
+    assert!(first.committed, "{}", first.body);
+    let plain = push(clean.clone(), 10_000).await.expect("the push");
+    assert!(plain.body.contains("queued"), "{}", plain.body);
+    let order: Vec<String> = pop_drain(&*clean, "ships")
+        .await
+        .iter()
+        .map(|m| m["data"]["t"].as_str().unwrap_or("?").to_string())
+        .collect();
+    assert_eq!(order, ["A", "P"], "the push waited for the step's finish");
+    drop(faulty);
+    drop(clean);
+    close_groups(groups).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A fetch of a partition a step holds is read once that step finished there,
+/// as a read of a held key is: a step finishes in one group after the other,
+/// and a fetch between the two read it half done. Until 2026-12-20 the fetch
+/// answered at once, without the step's record, while the step's other group
+/// already showed it.
+#[tokio::test]
+async fn a_fetch_waits_for_the_step_that_holds_its_partition() {
+    let dir = scratch("fetch-waits");
+    let groups = open_groups(&dir, None).await;
+    let clean = Arc::new(clean_router(&groups));
+    place(&*clean, "billing", 1).await;
+    place(&*clean, "shipping", 2).await;
+    configure(&*clean, "bills", "billing").await;
+    configure(&*clean, "ships", "shipping").await;
+    let plan = FaultPlan::quiet(0x6072);
+    let gate = FinishPause::new(2);
+    plan.set_finish_pause(Some(gate.clone()));
+    let faulty = Arc::new(faulty_router(&groups, &plan));
+    let step = json!({"operations": [{"type": "push", "items": [
+        {"queue": "bills", "partition": "p", "payload": {"t": "A"}, "transactionId": "b-A"},
+        {"queue": "ships", "partition": "p", "payload": {"t": "A"}, "transactionId": "s-A"},
+    ]}]})
+    .to_string()
+    .into_bytes();
+    let r = faulty.clone();
+    let first = tokio::spawn(async move { r.transaction(ctx(), TxnReq { raw: step }).await });
+    gate.wait_arrived(Duration::from_secs(5)).await;
+    let fetch = |queue: &str, ms: u64| {
+        let c = clean.clone();
+        let entries = vec![RecordFetch {
+            queue: queue.into(),
+            partition: "p".into(),
+            offset: 0,
+            max_bytes: 1 << 20,
+        }];
+        async move { c.fetch_records(ctx_ms(ms), entries, 0, 1).await }
+    };
+    let records = |r: &Result<RecordsHeld, RsmError>| -> usize {
+        r.as_ref()
+            .map(|h| h.entries.iter().map(|e| e.records.len()).sum())
+            .unwrap_or(0)
+    };
+    // Finished in group 1: its record is read there.
+    assert_eq!(records(&fetch("bills", 2_000).await), 1);
+    // Not yet in group 2: the fetch there does not answer without it.
+    let half = fetch("ships", 500).await;
+    assert!(
+        half.is_err(),
+        "a fetch of a held partition answered before the step finished there: {} records",
+        records(&half)
+    );
+    gate.release();
+    let first = first.await.expect("joined").expect("the step");
+    assert!(first.committed, "{}", first.body);
+    assert_eq!(records(&fetch("ships", 2_000).await), 1);
+    drop(faulty);
+    drop(clean);
+    close_groups(groups).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The decisions of the steps between two groups land in both, by the step
+/// id: until 2026-12-20 the lowest group took every one, a raft commit each
+/// on the caller's path.
+#[tokio::test]
+async fn the_decisions_of_steps_between_two_groups_spread_over_both() {
+    let dir = scratch("deciders");
+    let groups = open_groups(&dir, None).await;
+    let clean = Arc::new(clean_router(&groups));
+    place(&*clean, "billing", 1).await;
+    let plan = FaultPlan::quiet(11);
+    let faulty = faulty_router(&groups, &plan);
+    for i in 0..40 {
+        let body = json!({"kv": [
+            {"op": "put", "ns": "core", "key": format!("a{i}"), "value": i, "forever": true},
+            {"op": "put", "ns": "billing", "key": format!("b{i}"), "value": i, "forever": true},
+        ]})
+        .to_string()
+        .into_bytes();
+        let out = faulty
+            .transaction(ctx(), TxnReq { raw: body })
+            .await
+            .expect("a step");
+        assert!(out.committed, "{}", out.body);
+    }
+    let st = plan.stats();
+    assert_eq!(st.decides, 40, "{st:?}");
+    // `core` lives in the tenant's group (0, one tenant group), `billing` in 1.
+    for g in [0usize, 1] {
+        let n = st.decides_in.get(&g).copied().unwrap_or(0);
+        assert!(
+            (8..=32).contains(&n),
+            "group {g} took {n} of 40 decisions: {st:?}"
+        );
+    }
+    drop(faulty);
+    drop(clean);
+    close_groups(groups).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A step answers once every part finished: forgetting its decision comes
+/// after the answer, not before it. Until 2026-12-20 the forget was the fourth
+/// commit in a row on the caller's path.
+#[tokio::test]
+async fn a_finished_step_answers_before_its_decision_is_forgotten() {
+    let dir = scratch("forget-later");
+    let groups = open_groups(&dir, None).await;
+    let clean = Arc::new(clean_router(&groups));
+    place(&*clean, "billing", 1).await;
+    kv_put(&*clean, "core", "a", json!(1)).await;
+    kv_put(&*clean, "billing", "b", json!(1)).await;
+    let plan = FaultPlan::quiet(7);
+    plan.set_forget_delay(Some(Duration::from_secs(3)));
+    let faulty = faulty_router(&groups, &plan);
+    let body = json!({"kv": [
+        {"op": "put", "ns": "core", "key": "a", "value": 2, "forever": true},
+        {"op": "put", "ns": "billing", "key": "b", "value": 2, "forever": true},
+    ]})
+    .to_string()
+    .into_bytes();
+    let t0 = Instant::now();
+    let out = faulty
+        .transaction(ctx(), TxnReq { raw: body })
+        .await
+        .expect("a step");
+    let took = t0.elapsed();
+    assert!(out.committed, "{}", out.body);
+    assert!(
+        took < Duration::from_secs(2),
+        "the step answered in {took:?}, its forget takes 3 s"
+    );
+    assert_eq!(kv_get(&*clean, "billing", "b").await["value"], 2);
+    // And the decision goes, after the answer.
+    let end = Instant::now() + Duration::from_secs(15);
+    loop {
+        let mut left = 0;
+        for g in &groups {
+            left += cross_keys(&**g, TENANT, "d/").await.len();
+        }
+        if left == 0 {
+            break;
+        }
+        assert!(Instant::now() < end, "{left} decisions never forgotten");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(plan.stats().forgets, 1);
+    drop(faulty);
+    drop(clean);
+    close_groups(groups).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn sim_api_helper_sends_again_after_not_the_leader() {
     let dir = scratch("api-not-leader");
@@ -2080,10 +2387,20 @@ async fn sim_4node_raft_cross_step_ack_with_forced_handoffs() {
     for n in nodes {
         drop(n.router);
         for f in n.local.into_iter().flatten() {
-            match Arc::try_unwrap(f) {
-                Ok(f) => f.shutdown().await,
-                Err(_) => panic!("raft facade still shared"),
-            }
+            let mut f = f;
+            let end = Instant::now() + Duration::from_secs(10);
+            let f = loop {
+                match Arc::try_unwrap(f) {
+                    Ok(f) => break f,
+                    // A step's forget may still hold it a moment.
+                    Err(back) => {
+                        assert!(Instant::now() < end, "raft facade still shared");
+                        f = back;
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }
+            };
+            f.shutdown().await;
         }
     }
     let _ = std::fs::remove_dir_all(&dir);

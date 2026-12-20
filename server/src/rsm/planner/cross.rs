@@ -14,12 +14,12 @@
 //!    key waits (refused `unavailable`, which the facade retries), so what
 //!    the dry run saw stays true. A key held by another step is a NO: steps
 //!    never wait on each other, so they cannot deadlock.
-//! 2. **Decide**, once, in the step's DECISION GROUP: the lowest of the
-//!    groups it prepares in, which every part records (`p/<step>`), so the
-//!    router and every resolver name the same one, and a step between
-//!    namespace groups never needs the tenant's default group
-//!    ([`Planner::plan_cross_decide`]; until 12-17 it was the default
-//!    group): `d/<step>` → commit when every group voted yes, abort
+//! 2. **Decide**, once, in the step's DECISION GROUP: one of the groups it
+//!    prepares in, picked by the router from the step id's hash
+//!    (`nsroute::step_decider`; the lowest until 12-20, and before 12-17 the
+//!    tenant's default group) and recorded by every part (`p/<step>`), so
+//!    the router and every resolver name the same one
+//!    ([`Planner::plan_cross_decide`]): `d/<step>` → commit when every group voted yes, abort
 //!    otherwise. The first decision written is the decision: the router's
 //!    commit and a resolver's abort after the step's deadline cannot both
 //!    win. This is the one place a step is decided, so no group decides
@@ -169,6 +169,18 @@ fn read_keys(ops: &[KvOp]) -> Vec<(String, String)> {
 /// planned as a transaction, apply renders its reads there), and no write of
 /// another command reaches a held key meanwhile: so it reads what it would
 /// have read at the prepare, in every group of the step at once.
+/// The partitions a part pushes to, `(queue, partition)`, each once.
+fn pushed_partitions(cmd: &TxnCommand) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = cmd
+        .pushes
+        .iter()
+        .map(|p| (p.queue.clone(), p.partition.clone()))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 fn held_keys(ops: &[KvOp]) -> Vec<(String, String)> {
     let mut out = written_keys(ops);
     for pair in read_keys(ops) {
@@ -290,6 +302,37 @@ pub(crate) fn hold_of<R: Reads + ?Sized>(
 
 /// The held keys of `kv_ns` under `prefix`, past `after` (exclusive), in
 /// key order, each with its step: what a read by prefix may reach.
+/// Whether `tenant` has any partition held by a step across namespaces in
+/// committed state `r` ([`namespaces::cross_part_hold_key`]): one look, so a
+/// tenant without steps pays nothing more.
+pub(crate) fn any_part_hold<R: Reads + ?Sized>(
+    r: &R,
+    tenant: &str,
+) -> crate::rsm::store::Result<bool> {
+    let mut any = false;
+    r.scan_kv(tenant, CROSS_KV_NS, "q/", None, 1, &mut |_, _| {
+        any = true;
+        false
+    })?;
+    Ok(any)
+}
+
+/// The step that holds partition `partition` of queue `queue` of `tenant` in
+/// committed state `r`, if any.
+pub(crate) fn part_hold_in<R: Reads + ?Sized>(
+    r: &R,
+    tenant: &str,
+    queue: &str,
+    partition: &str,
+) -> crate::rsm::store::Result<Option<String>> {
+    Ok(r.kv(
+        tenant,
+        CROSS_KV_NS,
+        &namespaces::cross_part_hold_key(queue, partition),
+    )?
+    .and_then(|row| holder(&row.value)))
+}
+
 pub(crate) fn holds_under<R: Reads + ?Sized>(
     r: &R,
     tenant: &str,
@@ -362,6 +405,24 @@ fn delete(ns: &str, key: String) -> KvOp {
 impl<'a, R: Reads + ?Sized> Planner<'a, R> {
     /// The step that holds KV key `key` of `kv_ns`, when it is not the one
     /// this planner is finishing: a write or a check of it waits.
+    /// The step that holds partition `partition` of queue `queue`, if any
+    /// ([`namespaces::cross_part_hold_key`]).
+    pub(crate) fn cross_part_hold(
+        &self,
+        ov: &Overlay,
+        tenant: &str,
+        queue: &str,
+        partition: &str,
+    ) -> Result<Option<String>, Refusal> {
+        Ok(self
+            .cross_row(
+                ov,
+                tenant,
+                &namespaces::cross_part_hold_key(queue, partition),
+            )?
+            .and_then(|v| v.get("step").and_then(|s| s.as_str()).map(str::to_string)))
+    }
+
     pub(crate) fn cross_hold(
         &self,
         ov: &Overlay,
@@ -521,6 +582,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         cmd: &[u8],
         deadline_us: i64,
         groups: &[u32],
+        decider: Option<u32>,
     ) -> Planned {
         let cmd: TxnCommand = postcard::from_bytes(cmd)
             .map_err(|e| Refusal::client("bad_request", format!("a step's part: {e}")))?;
@@ -630,6 +692,26 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                 ));
             }
         }
+        // The partitions it pushes to, held like its keys (strict two-phase
+        // locking): a step's appends land in each group at its finish there,
+        // so two steps that pushed to the same partitions of two groups could
+        // land in opposite orders in each, a write cycle (G0). Jepsen
+        // mv-logtxn-step, 2026-12-20: 27 such cycles over two partitions of
+        // two namespaces in two sub-clusters.
+        let parts_held = pushed_partitions(&cmd);
+        for (queue, partition) in &parts_held {
+            if let Some(other) = self.cross_part_hold(ov, tenant, queue, partition)? {
+                if other != step {
+                    return Err(Refusal::client(
+                        VOTE_NO,
+                        format!(
+                            "partition {partition} of queue {queue} is held by step {other} \
+                             across namespaces"
+                        ),
+                    ));
+                }
+            }
+        }
         // The dry run: the whole part as its finish would plan it now, then
         // taken back. A refusal that may pass later is the prepare's too.
         let saved = ov.save();
@@ -663,6 +745,12 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
             "groups": groups,
             "preparedUs": self.now_us,
         });
+        if let Some(d) = decider {
+            part["decider"] = serde_json::json!(d);
+        }
+        if !parts_held.is_empty() {
+            part["heldParts"] = serde_json::json!(parts_held);
+        }
         if let Some(rows) = rows {
             part["consumption"] = serde_json::Value::String(rows);
         }
@@ -690,6 +778,14 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                 KvExpiry::Forever,
             ));
         }
+        for (queue, partition) in &parts_held {
+            ops.push(put(
+                CROSS_KV_NS,
+                namespaces::cross_part_hold_key(queue, partition),
+                serde_json::json!({"step": step}),
+                KvExpiry::Forever,
+            ));
+        }
         let mut effects = self.cross_rows(ov, tenant, &ops)?;
         let mut index = vec![put(
             CROSS_KV_NS,
@@ -713,8 +809,8 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         Ok(Plan::logged(effects, Outcome::Empty))
     }
 
-    /// DECIDE: step `step`'s decision in this, its decision group (the
-    /// lowest of its groups, which the router names), unless one is written
+    /// DECIDE: step `step`'s decision in this, its decision group (the one
+    /// the router named in the step's prepare), unless one is written
     /// already: the first one stands.
     pub(crate) fn plan_cross_decide(
         &self,
@@ -886,8 +982,19 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                 )),
             }
         }
-        for (ns, key) in &held {
-            let k = namespaces::cross_hold_key(ns, key);
+        let held_parts = prep
+            .get("heldParts")
+            .and_then(|v| serde_json::from_value::<Vec<(String, String)>>(v.clone()).ok())
+            .unwrap_or_default();
+        let hold_rows = held
+            .iter()
+            .map(|(ns, key)| namespaces::cross_hold_key(ns, key))
+            .chain(
+                held_parts
+                    .iter()
+                    .map(|(q, p)| namespaces::cross_part_hold_key(q, p)),
+            );
+        for k in hold_rows {
             // Only its own: a hold row of another step is left alone.
             let mine = self
                 .cross_row(ov, tenant, &k)?

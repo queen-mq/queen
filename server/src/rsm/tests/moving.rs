@@ -104,10 +104,22 @@ async fn open_groups_with(
 
 async fn close(groups: Vec<Arc<RaftFacade>>) {
     for f in groups {
-        match Arc::try_unwrap(f) {
-            Ok(f) => f.shutdown().await,
-            Err(_) => panic!("a group is still shared"),
-        }
+        let mut f = f;
+        let end = Instant::now() + Duration::from_secs(10);
+        let f = loop {
+            match Arc::try_unwrap(f) {
+                Ok(f) => break f,
+                // A step's forget runs after its answer
+                // (`GroupRouter::forget_step_later`) and holds its group a
+                // moment longer.
+                Err(back) => {
+                    assert!(Instant::now() < end, "a group is still shared");
+                    f = back;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        };
+        f.shutdown().await;
     }
 }
 
@@ -808,6 +820,7 @@ async fn prepare_part(
                     step: step.into(),
                     deadline_us,
                     groups: vec![0],
+                    decider: None,
                 }),
                 ..cx
             },
@@ -1085,6 +1098,96 @@ async fn a_skipping_move_keeps_every_dead_letter() {
         s < 300 && dlq.to_string().contains("t-billing.dl-p0-5"),
         "{s} {dlq}"
     );
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A lease taken just before its namespace moved is acked after the move, in
+/// a transaction and alone: the group the namespace left answers where it
+/// went, and the router sends the ack there, where the move brought the
+/// cursor and its lease. Until 2026-12-20 the old group judged the ack on its
+/// kept copy: the transaction was rolled back (`wrong_group`, and a step was
+/// made again in the same place until the router gave up), the plain ack was
+/// refused, and the message came back once the lease ran out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lease_taken_before_a_move_is_acked_after_it() {
+    let dir = scratch("lease-move");
+    let gs = open_groups(&dir, 50).await;
+    let g0: &dyn Rsm = &*gs[0];
+    for q in ["billing.orders", "billing.out"] {
+        let (s, b) = api(
+            g0,
+            "POST",
+            "/api/v1/configure",
+            json!({"queue": q, "namespace": "billing"}),
+        )
+        .await;
+        assert!(s < 300, "configure {q}: {s} {b}");
+    }
+    push(
+        g0,
+        json!([
+            item("billing.orders", "p0", 1),
+            item("billing.orders", "p1", 2)
+        ]),
+    )
+    .await
+    .expect("push");
+    // One lease on each partition, taken in group 0.
+    let a = pop(g0, "billing.orders", Some("w"), 1).await.expect("pop");
+    let b = pop(g0, "billing.orders", Some("w"), 1).await.expect("pop");
+    assert_ne!(a["partitionId"], b["partitionId"], "{a} {b}");
+    mover::run(
+        &groups_of(&gs, 0, 1),
+        spec("m-lease", "billing", 0, 1),
+        MoveOptions::default(),
+        &|_p| {},
+    )
+    .await
+    .unwrap_or_else(|e| panic!("move: {} {}", e.code, e.message));
+    let router = crate::rsm::facade::groups::GroupRouter::with_namespaces(
+        gs.iter().map(|f| f.clone() as Arc<dyn Rsm>).collect(),
+        TENANT_GROUPS,
+        HashMap::new(),
+    );
+    let txn = json!({"operations": [
+        {"type": "ack", "transactionId": a["messages"][0]["transactionId"],
+         "partitionId": a["partitionId"], "leaseId": a["leaseId"], "consumerGroup": "w"},
+        {"type": "push", "items": [{"queue": "billing.out", "partition": "o", "payload": 1,
+                                    "transactionId": "out-1"}]},
+    ]});
+    let out = router
+        .transaction(
+            ctx(),
+            crate::rsm::facade::TxnReq {
+                raw: txn.to_string().into_bytes(),
+            },
+        )
+        .await
+        .expect("a transaction");
+    assert!(out.committed, "the transaction commits: {}", out.body);
+    let ack = json!({"transactionId": b["messages"][0]["transactionId"],
+                     "partitionId": b["partitionId"], "leaseId": b["leaseId"],
+                     "consumerGroup": "w", "status": "completed"});
+    let out = router
+        .ack(
+            ctx(),
+            AckReq {
+                queue: None,
+                group: "w".into(),
+                raw: ack.to_string().into_bytes(),
+            },
+        )
+        .await
+        .map(|o| o.body)
+        .unwrap_or_else(|e| format!("{e:?}"));
+    assert!(parse(&out)[0]["success"] == true, "the ack is taken: {out}");
+    // Both messages are done in group 1: nothing comes back there.
+    let again = pop(&*gs[1], "billing.orders", Some("w"), 10)
+        .await
+        .expect("pop");
+    assert!(again.is_null(), "nothing comes back: {again}");
+    drop(router);
     close(gs).await;
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2868,6 +2971,7 @@ fn relabel_and_alias_wait_for_open_cross_steps_and_respect_freeze() {
                     cmd: cmd_bytes.clone(),
                     deadline_us: now + 30_000_000,
                     groups: vec![0, 1],
+                    decider: None,
                 },
             };
             assert!(
@@ -3648,6 +3752,7 @@ fn guard_and_pre_propose_backstop_stop_writes_before_import_lands() {
                     cmd: postcard::to_allocvec(&txn).unwrap(),
                     deadline_us: 2_000_000,
                     groups: vec![0, 1],
+                    decider: None,
                 },
             };
             let err = p

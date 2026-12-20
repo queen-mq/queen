@@ -290,6 +290,12 @@ pub enum CrossRole {
         step: String,
         deadline_us: i64,
         groups: Vec<u32>,
+        /// The group that holds the step's decision, kept with the part so
+        /// every resolver asks the same one (`GroupRouter::step_decider`).
+        /// `None`: decided where a part without one was, the lowest of
+        /// `groups`.
+        #[serde(default)]
+        decider: Option<u32>,
     },
     /// Apply the part (`commit`) or let it go: answered as a transaction.
     Finish { step: String, commit: bool },

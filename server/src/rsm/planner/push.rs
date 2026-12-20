@@ -69,6 +69,29 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                 ),
             ));
         }
+        // A partition a step across namespaces holds (`cross.rs`: the
+        // partitions its part pushes to) takes no other append until that
+        // step finishes here, as a held key takes no write: the facade
+        // retries, the hold lasts a few commits. Unheld, an append landed
+        // between the step's finishes in its two groups, after a transaction
+        // its caller had seen answered: a write cycle in real time (Jepsen
+        // mv-logtxn-step, 2026-12-20, G0-realtime). A route's own append
+        // (`route == false`) follows the push it comes from; the step that
+        // finishes here appends to its own.
+        if route {
+            if let Some(step) = self.cross_part_hold(ov, &cmd.tenant, &cmd.queue, &cmd.partition)? {
+                if self.cross_owner.borrow().as_deref() != Some(step.as_str()) {
+                    return Err(super::Refusal::retry(
+                        "unavailable",
+                        format!(
+                            "partition {} of queue {} is held by step {step} across namespaces \
+                             until it finishes",
+                            cmd.partition, cmd.queue
+                        ),
+                    ));
+                }
+            }
+        }
 
         // D4: not into a queue this leader is deleting (`deleting.rs`).
         self.check_not_deleting(&cmd.tenant, &cmd.queue)?;

@@ -95,10 +95,22 @@ async fn open_two_groups(dir: &Path) -> Vec<Arc<RaftFacade>> {
 
 async fn close_groups(groups: Vec<Arc<RaftFacade>>) {
     for f in groups {
-        match Arc::try_unwrap(f) {
-            Ok(f) => f.shutdown().await,
-            Err(_) => panic!("facade still shared"),
-        }
+        let mut f = f;
+        let end = Instant::now() + Duration::from_secs(10);
+        let f = loop {
+            match Arc::try_unwrap(f) {
+                Ok(f) => break f,
+                // A step's forget runs after its answer
+                // (`GroupRouter::forget_step_later`) and holds its group a
+                // moment longer.
+                Err(back) => {
+                    assert!(Instant::now() < end, "facade still shared");
+                    f = back;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        };
+        f.shutdown().await;
     }
 }
 
@@ -232,6 +244,7 @@ async fn prepare_and_reopen_leader_on_g1(
             step: step.clone(),
             deadline_us: wall_us_plus(60_000),
             groups: vec![0, 1],
+            decider: None,
         }),
         ..ctx()
     };

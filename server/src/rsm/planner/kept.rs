@@ -818,6 +818,9 @@ impl Overlay {
         tag: u64,
         refold: &mut HashSet<TimerKey>,
     ) -> Result<(), &'static str> {
+        // Entries land between cycles: no savepoint is open, so the small
+        // maps change here without their log (`Overlay::maps_log`).
+        debug_assert_eq!(self.saves, 0, "an entry landed under an open savepoint");
         for eff in &e.effects {
             match eff {
                 Effect::QueueUpsert { tenant, queue, .. } => {
@@ -1023,6 +1026,7 @@ impl Overlay {
         keys: &HashSet<TimerKey>,
         remaining: impl Iterator<Item = (u64, &'e Entry)>,
     ) {
+        debug_assert_eq!(self.saves, 0, "timers re-folded under an open savepoint");
         for k in keys {
             self.timers.remove(k);
         }

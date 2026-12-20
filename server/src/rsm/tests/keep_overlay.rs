@@ -431,6 +431,47 @@ impl Workload {
         }))
     }
 
+    /// One command of a step across namespaces over a few step ids: its
+    /// prepare (a transaction as its part), its decision, its finish, its
+    /// forget, in any order and now and then twice, as routers and resolvers
+    /// send them.
+    fn step_cmd(&mut self) -> Command {
+        use crate::rsm::planner::catalog::{CatalogCommand, CatalogOp};
+        let step = format!("01a29300-0000-7000-8000-{:012}", self.rng.below(6));
+        let part = |w: &mut Workload| match w.transaction() {
+            Command::Transaction(t) => postcard::to_allocvec(&t).expect("a part"),
+            _ => unreachable!("a transaction"),
+        };
+        let op = match self.rng.below(4) {
+            0 => CatalogOp::CrossPrepare {
+                step,
+                body: "{}".into(),
+                cmd: part(self),
+                deadline_us: BASE_US + 3_600_000_000,
+                groups: vec![0, 1],
+                decider: Some(0),
+            },
+            1 => CatalogOp::CrossDecide {
+                step,
+                commit: self.rng.chance(70),
+            },
+            2 => {
+                let commit = self.rng.chance(70);
+                CatalogOp::CrossFinish {
+                    step,
+                    commit,
+                    cmd: if commit { part(self) } else { Vec::new() },
+                }
+            }
+            _ => CatalogOp::CrossForget { step },
+        };
+        Command::Catalog(CatalogCommand {
+            request_id: self.id(),
+            tenant: TENANT.to_string(),
+            op,
+        })
+    }
+
     fn transaction(&mut self) -> Command {
         // Now and then a transaction that only reads, of keys whose homes
         // differ: it logs one no-op as its position, by the single planner
@@ -803,6 +844,13 @@ impl Workload {
             let mut roll = self.rng.below(100);
             if self.wide && (83..=91).contains(&roll) && !self.rng.chance(10) {
                 roll = self.rng.below(83);
+            }
+            // With [`StepsAcross`]: a tenth of the commands are a step's
+            // across namespaces.
+            if RIG_STEPS.with(|c| c.get()) && self.rng.chance(10) {
+                let c = self.step_cmd();
+                out.push(c);
+                continue;
             }
             let c = match roll {
                 0..=34 => Some(self.push()),
@@ -1224,6 +1272,29 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+thread_local! {
+    /// Whether the rigs of this thread send steps across namespaces
+    /// ([`StepsAcross`]).
+    static RIG_STEPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While it lives, the rigs of this thread send the commands of steps across
+/// namespaces among the others, on a cluster at version 10.
+struct StepsAcross;
+
+impl StepsAcross {
+    fn on() -> StepsAcross {
+        RIG_STEPS.with(|c| c.set(true));
+        StepsAcross
+    }
+}
+
+impl Drop for StepsAcross {
+    fn drop(&mut self) {
+        RIG_STEPS.with(|c| c.set(false));
+    }
+}
+
 /// While it lives, the rigs of this thread plan with a guard's list that
 /// names one namespace no command of the workload writes, as moved: what a
 /// sub-cluster lists for the hour it keeps the copy of a namespace that moved
@@ -1319,6 +1390,20 @@ fn run_shaped(
     } else {
         Workload::new(seed)
     };
+    // Steps across namespaces need a cluster at version 9: raised first.
+    if RIG_STEPS.with(|c| c.get()) {
+        let up = Command::Effects(EffectsCommand {
+            request_id: w.id(),
+            tenant: TENANT.to_string(),
+            effects: vec![Effect::ClusterVersionSet {
+                version: u32::from(crate::rsm::effect::VERSION_10),
+            }],
+        });
+        let out = rig.cycle(vec![up], &steps(0));
+        assert!(out.entry.is_some(), "the cluster version is raised");
+        let all = rig.unapplied.len();
+        rig.apply(all);
+    }
     for c in 0..cycles {
         let batch = w.batch(rig.node.store());
         let out = rig.cycle(batch, &steps(c));
@@ -1708,6 +1793,42 @@ fn the_scheduler_oracle_holds_while_the_guard_lists_a_namespace() {
 /// front on and trust its "new" for the messages in flight; the reference
 /// plans with the front off and reads the appends in flight for every hash.
 /// The entries must be the same.
+/// The oracle with steps across namespaces among the commands: a step's
+/// decision and its forget plan in the home of their row, its prepare and its
+/// finish after the homes of their run, and none of them cuts a run. Until
+/// 2026-12-20 each planned on its own between runs.
+#[test]
+fn the_scheduler_oracle_holds_with_steps_across_namespaces() {
+    let _steps = StepsAcross::on();
+    let alone0 = crate::rsm::batcher::steps_planned_alone();
+    for seed in [5, 13] {
+        oracle(seed, true, 200, true);
+    }
+    oracle(42, false, 250, false);
+    assert_eq!(
+        crate::rsm::batcher::steps_planned_alone() - alone0,
+        0,
+        "a step's command cut a run"
+    );
+    // And they plan: their rows are logged.
+    let r = run_shaped(
+        "steps-logged",
+        5,
+        keep_verified(),
+        DedupFront::new(true, 16 << 20),
+        80,
+        4,
+        true,
+    );
+    let ns = crate::namespaces::CROSS_KV_NS.as_bytes();
+    let logged = r
+        .log
+        .iter()
+        .filter(|e| e.windows(ns.len()).any(|w| w == ns))
+        .count();
+    assert!(logged > 0, "no entry logged a step's row");
+}
+
 #[test]
 fn the_scheduler_oracle_holds_with_the_txns_dedup_index() {
     let _txns = TxnsIndex::on();

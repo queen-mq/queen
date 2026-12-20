@@ -833,6 +833,60 @@ impl Engine {
             }
             _ => {}
         }
+        self.judge_touched(touched)
+    }
+
+    /// [`Engine::owner_guard`] for a transaction's consumption half (its
+    /// acks, positional acks and positions): validated here only in a group
+    /// that serves their namespaces. Until 2026-12-20 a transaction sent to
+    /// the group its namespace had left was judged on that group's kept
+    /// copy, and its acks were refused as not leased (a final rollback)
+    /// rather than sent where the namespace went.
+    fn txn_owner_guard(&self, txn: &TxnCommand) -> Option<Refusal> {
+        if !self.owners.any() {
+            return None;
+        }
+        if self.owners.held() {
+            return Some(Refusal::retry(
+                "unavailable",
+                "this sub-cluster was restored or recovered: it serves no namespace until it has \
+                 checked the catalog's moves",
+            ));
+        }
+        use crate::rsm::store::{Store, TypedReads};
+        let queue_of = |tenant: &str, queue: &str| -> (crate::rsm::owner::NsKey, Option<String>) {
+            let label = self
+                .store
+                .read(|r| r.queue(tenant, queue))
+                .ok()
+                .flatten()
+                .and_then(|c| c.namespace);
+            (
+                crate::rsm::owner::NsKey::new(
+                    tenant,
+                    label.as_deref().unwrap_or(crate::namespaces::DEFAULT),
+                ),
+                Some(queue.to_string()),
+            )
+        };
+        let mut touched = Vec::new();
+        for t in &txn.acks {
+            touched.push(queue_of(&t.tenant, &t.queue));
+        }
+        for a in &txn.positional_acks {
+            touched.push(queue_of(&a.tenant, &a.queue));
+        }
+        for p in &txn.positions {
+            touched.push(queue_of(&txn.tenant, &p.queue));
+        }
+        self.judge_touched(touched)
+    }
+
+    /// The guard's verdict on the namespaces a command touches.
+    fn judge_touched(
+        &self,
+        touched: Vec<(crate::rsm::owner::NsKey, Option<String>)>,
+    ) -> Option<Refusal> {
         for (k, queue) in touched {
             if !self.owners.might(&k) {
                 continue;
@@ -993,6 +1047,9 @@ impl Engine {
         }
         if let Some(Reply::Retry { .. }) = self.gate() {
             return Err(Refusal::retry("not_leader", "this node does not lead"));
+        }
+        if let Some(refusal) = self.txn_owner_guard(txn) {
+            return Err(refusal);
         }
         self.prepare(txn, now_us).map(Some)
     }

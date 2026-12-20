@@ -113,7 +113,7 @@ use crate::rsm::store::{Reads, Store, TypedReads};
 mod scheduler;
 #[cfg(test)]
 pub(crate) use scheduler::{
-    bins_planned, fall_back_at, spread_planned, take_planned_order, Forced,
+    bins_planned, fall_back_at, spread_planned, steps_planned_alone, take_planned_order, Forced,
 };
 
 /// The driver while its cluster is a standby ([`crate::rsm::link`]).

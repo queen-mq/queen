@@ -846,6 +846,17 @@ pub struct Overlay {
     /// cycle in the shards it owns ([`Overlay::own`]). Empty when nothing may
     /// need undoing.
     frames: Vec<Undo>,
+    /// The small maps' entries as the open savepoints found them, in the
+    /// order they changed ([`Overlay::save`]): a restore puts them back,
+    /// newest first. A savepoint copies nothing, so a command costs what it
+    /// writes, not what the overlay holds: until 2026-12-20 each savepoint
+    /// copied the maps whole, once per transaction and once more per command
+    /// while a namespace was listed here (the pre-propose backstop), which
+    /// made a cycle quadratic in its writes and had the serial planner copy
+    /// every KV row and partition name in flight for every command.
+    maps_log: Vec<MapWas>,
+    /// How many savepoints are open.
+    saves: u32,
 }
 
 /// [`Overlay::strayed`], set through `&self`: the frozen overlay a group's
@@ -888,9 +899,10 @@ struct PartWas {
 }
 
 /// What a transaction may change in an overlay besides its partition state,
-/// kept by [`Overlay::save`]: the small maps and the counters. The partition
-/// state is not copied: the savepoint's undo frame records each partition as
-/// the transaction first finds it.
+/// kept by [`Overlay::save`]: the counters, and where the small maps' log
+/// stood. Nothing is copied: the log records each small-map entry as it was
+/// before a change, and the savepoint's undo frame each partition as the
+/// transaction first finds it.
 pub(crate) struct Saved {
     next_pid: u64,
     next_kv_version: u64,
@@ -898,15 +910,8 @@ pub(crate) struct Saved {
     max_created_at_us: i64,
     folds: u64,
     shards_written: u128,
-    queues: HashMap<(String, String), Tagged<Option<QueueConfig>>, FxBuild>,
-    groups: HashMap<(String, String, String), Tagged<Option<GroupRow>>, FxBuild>,
-    pids_by_key: HashMap<(String, String, String), Tagged<Pid>, FxBuild>,
-    kv: HashMap<(String, String, String), Tagged<Option<crate::rsm::store::rows::KvRow>>, FxBuild>,
-    timers: HashMap<(String, String, String), TimerSlot, FxBuild>,
-    gone: HashMap<Pid, Tagged<bool>, FxBuild>,
-    imported_parts: HashMap<Pid, Tagged<Option<(String, String, String)>>, FxBuild>,
-    dropped_queues: HashMap<(String, String), Tagged<()>, FxBuild>,
-    purged_tenants: HashMap<String, Tagged<()>, FxBuild>,
+    /// The length of [`Overlay::maps_log`] when it was taken.
+    log_len: usize,
 }
 
 /// A savepoint that was kept ([`Overlay::park`]), with what takes its folds
@@ -914,6 +919,83 @@ pub(crate) struct Saved {
 pub(crate) struct Parked {
     saved: Saved,
     frame: Undo,
+    /// The small maps' entries as the round found them.
+    log: Vec<MapWas>,
+}
+
+/// One small-map entry as it was before a change under an open savepoint
+/// (`None`: there was none) ([`Overlay::maps_log`]).
+#[derive(Clone, Debug)]
+enum MapWas {
+    Queue((String, String), Option<Tagged<Option<QueueConfig>>>),
+    Group((String, String, String), Option<Tagged<Option<GroupRow>>>),
+    Pid((String, String, String), Option<Tagged<Pid>>),
+    Kv(
+        (String, String, String),
+        Option<Tagged<Option<crate::rsm::store::rows::KvRow>>>,
+    ),
+    Timer((String, String, String), Option<TimerSlot>),
+    Gone(Pid, Option<Tagged<bool>>),
+    Imported(Pid, Option<Tagged<Option<(String, String, String)>>>),
+    Dropped((String, String), Option<Tagged<()>>),
+    Purged(String, Option<Tagged<()>>),
+}
+
+/// `map[k] = v`, with the entry it replaces logged while a savepoint is open
+/// ([`Overlay::maps_log`]).
+fn put_logged<K: Clone + Eq + std::hash::Hash, V>(
+    map: &mut HashMap<K, V, FxBuild>,
+    log: &mut Vec<MapWas>,
+    saves: u32,
+    k: K,
+    v: V,
+    was: fn(K, Option<V>) -> MapWas,
+) {
+    if saves == 0 {
+        map.insert(k, v);
+    } else {
+        let old = map.insert(k.clone(), v);
+        log.push(was(k, old));
+    }
+}
+
+/// `map.remove(k)`, logged while a savepoint is open.
+fn remove_logged<K: Clone + Eq + std::hash::Hash, V: Clone>(
+    map: &mut HashMap<K, V, FxBuild>,
+    log: &mut Vec<MapWas>,
+    saves: u32,
+    k: &K,
+    was: fn(K, Option<V>) -> MapWas,
+) -> Option<V> {
+    let old = map.remove(k);
+    if saves > 0 {
+        if let Some(v) = &old {
+            log.push(was(k.clone(), Some(v.clone())));
+        }
+    }
+    old
+}
+
+/// `map.retain(keep)`, every entry it takes out logged while a savepoint is
+/// open.
+fn retain_logged<K: Clone + Eq + std::hash::Hash, V: Clone>(
+    map: &mut HashMap<K, V, FxBuild>,
+    log: &mut Vec<MapWas>,
+    saves: u32,
+    mut keep: impl FnMut(&K) -> bool,
+    was: fn(K, Option<V>) -> MapWas,
+) {
+    if saves == 0 {
+        map.retain(|k, _| keep(k));
+    } else {
+        map.retain(|k, v| {
+            let stays = keep(k);
+            if !stays {
+                log.push(was(k.clone(), Some(v.clone())));
+            }
+            stays
+        });
+    }
 }
 
 /// The top bit of a placeholder: a partition id or a KV version a group
@@ -1214,6 +1296,8 @@ impl Overlay {
             strayed: Stray::default(),
             owner: false,
             frames: Vec::new(),
+            maps_log: Vec::new(),
+            saves: 0,
         }
     }
 
@@ -1345,20 +1429,61 @@ impl Overlay {
             })
         };
         g.base = None;
-        self.queues.extend(g.queues.drain());
-        self.groups.extend(g.groups.drain());
+        for (k, v) in g.queues.drain() {
+            put_logged(
+                &mut self.queues,
+                &mut self.maps_log,
+                self.saves,
+                k,
+                v,
+                MapWas::Queue,
+            );
+        }
+        for (k, v) in g.groups.drain() {
+            put_logged(
+                &mut self.groups,
+                &mut self.maps_log,
+                self.saves,
+                k,
+                v,
+                MapWas::Group,
+            );
+        }
         for (k, mut v) in g.pids_by_key.drain() {
             v.v = real(v.v, pid);
-            self.pids_by_key.insert(k, v);
+            put_logged(
+                &mut self.pids_by_key,
+                &mut self.maps_log,
+                self.saves,
+                k,
+                v,
+                MapWas::Pid,
+            );
         }
         for (k, mut v) in g.kv.drain() {
             if let Some(row) = &mut v.v {
                 row.version = real(row.version, kv);
                 self.next_kv_version = self.next_kv_version.max(row.version.saturating_add(1));
             }
-            self.kv.insert(k, v);
+            put_logged(
+                &mut self.kv,
+                &mut self.maps_log,
+                self.saves,
+                k,
+                v,
+                MapWas::Kv,
+            );
         }
-        self.timers.extend(g.timers.drain());
+        for (k, v) in g.timers.drain() {
+            put_logged(
+                &mut self.timers,
+                &mut self.maps_log,
+                self.saves,
+                k,
+                v,
+                MapWas::Timer,
+            );
+        }
         self.max_now_us = self.max_now_us.max(g.max_now_us);
         self.max_created_at_us = self.max_created_at_us.max(g.max_created_at_us);
         self.folds += g.folds;
@@ -1472,11 +1597,13 @@ impl Overlay {
         }
     }
 
-    /// A transaction's savepoint: its small maps and counters, copied, and an
-    /// undo frame for the partition state. [`Overlay::restore`] takes the
-    /// transaction back out; [`Overlay::commit`] keeps it.
+    /// A transaction's savepoint: its counters, where the small maps' log
+    /// stands, and an undo frame for the partition state. Nothing is copied.
+    /// [`Overlay::restore`] takes the transaction back out;
+    /// [`Overlay::commit`] keeps it.
     pub(crate) fn save(&mut self) -> Saved {
         self.frames.push(Undo::default());
+        self.saves += 1;
         Saved {
             next_pid: self.next_pid,
             next_kv_version: self.next_kv_version,
@@ -1484,15 +1611,7 @@ impl Overlay {
             max_created_at_us: self.max_created_at_us,
             folds: self.folds,
             shards_written: self.shards_written,
-            queues: self.queues.clone(),
-            groups: self.groups.clone(),
-            pids_by_key: self.pids_by_key.clone(),
-            kv: self.kv.clone(),
-            timers: self.timers.clone(),
-            gone: self.gone.clone(),
-            imported_parts: self.imported_parts.clone(),
-            dropped_queues: self.dropped_queues.clone(),
-            purged_tenants: self.purged_tenants.clone(),
+            log_len: self.maps_log.len(),
         }
     }
 
@@ -1500,10 +1619,13 @@ impl Overlay {
     pub(crate) fn restore(&mut self, s: Saved) {
         let frame = self.frames.pop().expect("a savepoint's frame");
         self.undo(&frame);
+        let tail = self.maps_log.split_off(s.log_len.min(self.maps_log.len()));
+        self.put_back(tail);
+        self.saves -= 1;
         self.reset_to(s);
     }
 
-    /// The small maps and the counters as `s` holds them.
+    /// The counters as `s` holds them.
     fn reset_to(&mut self, s: Saved) {
         self.next_pid = s.next_pid;
         self.next_kv_version = s.next_kv_version;
@@ -1511,20 +1633,61 @@ impl Overlay {
         self.max_created_at_us = s.max_created_at_us;
         self.folds = s.folds;
         self.shards_written = s.shards_written;
-        self.queues = s.queues;
-        self.groups = s.groups;
-        self.pids_by_key = s.pids_by_key;
-        self.kv = s.kv;
-        self.timers = s.timers;
-        self.gone = s.gone;
-        self.imported_parts = s.imported_parts;
-        self.dropped_queues = s.dropped_queues;
-        self.purged_tenants = s.purged_tenants;
+    }
+
+    /// Put the small-map entries of `log` back as they were, newest first.
+    fn put_back(&mut self, log: Vec<MapWas>) {
+        fn back<K: Eq + std::hash::Hash, V>(m: &mut HashMap<K, V, FxBuild>, k: K, old: Option<V>) {
+            match old {
+                Some(v) => {
+                    m.insert(k, v);
+                }
+                None => {
+                    m.remove(&k);
+                }
+            }
+        }
+        for was in log.into_iter().rev() {
+            match was {
+                MapWas::Queue(k, o) => back(&mut self.queues, k, o),
+                MapWas::Group(k, o) => back(&mut self.groups, k, o),
+                MapWas::Pid(k, o) => back(&mut self.pids_by_key, k, o),
+                MapWas::Kv(k, o) => back(&mut self.kv, k, o),
+                MapWas::Timer(k, o) => back(&mut self.timers, k, o),
+                MapWas::Gone(k, o) => back(&mut self.gone, k, o),
+                MapWas::Imported(k, o) => back(&mut self.imported_parts, k, o),
+                MapWas::Dropped(k, o) => back(&mut self.dropped_queues, k, o),
+                MapWas::Purged(k, o) => back(&mut self.purged_tenants, k, o),
+            }
+        }
+    }
+
+    /// What the small-map log holds for one entry as savepoint `s` found it:
+    /// `Some(was)` when the entry changed since `s`, `None` when it did not
+    /// (the map holds it as it was).
+    fn was_at<'a, T>(
+        &'a self,
+        s: &Saved,
+        pick: impl Fn(&'a MapWas) -> Option<&'a Option<T>>,
+    ) -> Option<&'a Option<T>> {
+        self.maps_log.get(s.log_len..)?.iter().find_map(pick)
+    }
+
+    /// Whether tenant `tenant` was purged in flight as of savepoint `s`.
+    fn purged_at(&self, s: &Saved, tenant: &str) -> bool {
+        match self.was_at(s, |w| match w {
+            MapWas::Purged(t, was) if t == tenant => Some(was),
+            _ => None,
+        }) {
+            Some(was) => was.is_some(),
+            None => !self.purged_tenants.is_empty() && self.purged_tenants.contains_key(tenant),
+        }
     }
 
     /// Keep what the transaction folded since `s`. The frame under it, if
     /// any, takes the partitions it had not seen yet, as the transaction found
-    /// them: that is how they were when it began.
+    /// them: that is how they were when it began. The small maps' log keeps
+    /// the entries for the savepoints still open, and is let go with the last.
     pub(crate) fn commit(&mut self, s: Saved) {
         drop(s);
         let frame = self.frames.pop().expect("a savepoint's frame");
@@ -1534,6 +1697,10 @@ impl Overlay {
                     under.parts.push(was);
                 }
             }
+        }
+        self.saves -= 1;
+        if self.saves == 0 {
+            self.maps_log.clear();
         }
     }
 
@@ -1552,7 +1719,20 @@ impl Overlay {
                 }
             }
         }
-        Parked { saved: s, frame }
+        self.saves -= 1;
+        let from = s.log_len.min(self.maps_log.len());
+        let log = if self.saves == 0 {
+            let log = self.maps_log.split_off(from);
+            self.maps_log.clear();
+            log
+        } else {
+            self.maps_log[from..].to_vec()
+        };
+        Parked {
+            saved: s,
+            frame,
+            log,
+        }
     }
 
     /// Back to where `p` was taken ([`Overlay::park`]): this overlay's own maps
@@ -1561,6 +1741,7 @@ impl Overlay {
     /// that holds the shards now ([`Overlay::undo`]).
     pub(crate) fn unpark(&mut self, p: Parked) -> Undo {
         self.undo(&p.frame);
+        self.put_back(p.log);
         self.reset_to(p.saved);
         p.frame
     }
@@ -1751,12 +1932,18 @@ impl Overlay {
         tenant: &str,
         queue: &str,
     ) -> Layered<&'a Option<QueueConfig>> {
-        if !s.queues.is_empty() {
-            if let Some(t) = s.queues.get(&(tenant.to_string(), queue.to_string())) {
-                return Layered::Found(&t.v);
-            }
+        let entry = match self.was_at(s, |w| match w {
+            MapWas::Queue((t, q), was) if t == tenant && q == queue => Some(was),
+            _ => None,
+        }) {
+            Some(was) => was.as_ref(),
+            None if self.queues.is_empty() => None,
+            None => self.queues.get(&(tenant.to_string(), queue.to_string())),
+        };
+        if let Some(t) = entry {
+            return Layered::Found(&t.v);
         }
-        if !s.purged_tenants.is_empty() && s.purged_tenants.contains_key(tenant) {
+        if self.purged_at(s, tenant) {
             return Layered::Masked;
         }
         match self.base() {
@@ -1774,14 +1961,20 @@ impl Overlay {
         ns: &str,
         key: &str,
     ) -> Layered<&'a Option<crate::rsm::store::rows::KvRow>> {
-        if !s.kv.is_empty() {
-            if let Some(t) =
-                s.kv.get(&(tenant.to_string(), ns.to_string(), key.to_string()))
-            {
-                return Layered::Found(&t.v);
-            }
+        let entry = match self.was_at(s, |w| match w {
+            MapWas::Kv((t, n, k), was) if t == tenant && n == ns && k == key => Some(was),
+            _ => None,
+        }) {
+            Some(was) => was.as_ref(),
+            None if self.kv.is_empty() => None,
+            None => self
+                .kv
+                .get(&(tenant.to_string(), ns.to_string(), key.to_string())),
+        };
+        if let Some(t) = entry {
+            return Layered::Found(&t.v);
         }
-        if !s.purged_tenants.is_empty() && s.purged_tenants.contains_key(tenant) {
+        if self.purged_at(s, tenant) {
             return Layered::Masked;
         }
         match self.base() {
@@ -1797,10 +1990,16 @@ impl Overlay {
         s: &'a Saved,
         pid: Pid,
     ) -> Layered<&'a Option<(String, String, String)>> {
-        if !s.imported_parts.is_empty() {
-            if let Some(t) = s.imported_parts.get(&pid) {
-                return Layered::Found(&t.v);
-            }
+        let entry = match self.was_at(s, |w| match w {
+            MapWas::Imported(p, was) if *p == pid => Some(was),
+            _ => None,
+        }) {
+            Some(was) => was.as_ref(),
+            None if self.imported_parts.is_empty() => None,
+            None => self.imported_parts.get(&pid),
+        };
+        if let Some(t) = entry {
+            return Layered::Found(&t.v);
         }
         match self.base() {
             Some(b) => b.imported_part_lookup(pid),
@@ -2010,28 +2209,68 @@ impl Overlay {
         let tag = self.tag;
         match eff {
             Effect::QueueUpsert { tenant, queue, cfg } => {
-                self.queues.insert(
+                put_logged(
+                    &mut self.queues,
+                    &mut self.maps_log,
+                    self.saves,
                     (tenant.clone(), queue.clone()),
                     Tagged {
                         v: Some(cfg.clone()),
                         tag,
                     },
+                    MapWas::Queue,
                 );
             }
             Effect::QueueDelete { tenant, queue } => {
-                self.queues
-                    .insert((tenant.clone(), queue.clone()), Tagged { v: None, tag });
+                put_logged(
+                    &mut self.queues,
+                    &mut self.maps_log,
+                    self.saves,
+                    (tenant.clone(), queue.clone()),
+                    Tagged { v: None, tag },
+                    MapWas::Queue,
+                );
                 self.drop_names(tenant, Some(queue));
-                self.dropped_queues
-                    .insert((tenant.clone(), queue.clone()), Tagged { v: (), tag });
+                put_logged(
+                    &mut self.dropped_queues,
+                    &mut self.maps_log,
+                    self.saves,
+                    (tenant.clone(), queue.clone()),
+                    Tagged { v: (), tag },
+                    MapWas::Dropped,
+                );
             }
             Effect::TenantPurge { tenant } => {
-                self.queues.retain(|(t, _), _| t != tenant);
+                retain_logged(
+                    &mut self.queues,
+                    &mut self.maps_log,
+                    self.saves,
+                    |(t, _)| t != tenant,
+                    MapWas::Queue,
+                );
                 self.drop_names(tenant, None);
-                self.kv.retain(|(t, _, _), _| t != tenant);
-                self.timers.retain(|(t, _, _), _| t != tenant);
-                self.purged_tenants
-                    .insert(tenant.clone(), Tagged { v: (), tag });
+                retain_logged(
+                    &mut self.kv,
+                    &mut self.maps_log,
+                    self.saves,
+                    |(t, _, _)| t != tenant,
+                    MapWas::Kv,
+                );
+                retain_logged(
+                    &mut self.timers,
+                    &mut self.maps_log,
+                    self.saves,
+                    |(t, _, _)| t != tenant,
+                    MapWas::Timer,
+                );
+                put_logged(
+                    &mut self.purged_tenants,
+                    &mut self.maps_log,
+                    self.saves,
+                    tenant.clone(),
+                    Tagged { v: (), tag },
+                    MapWas::Purged,
+                );
             }
             // A group delete keeps the partition: only its `(pid, group)` rows
             // go.
@@ -2039,12 +2278,26 @@ impl Overlay {
                 if !matches!(scope, crate::rsm::effect::GarbageScope::Group { .. }) =>
             {
                 for pid in pids {
-                    self.gone.insert(*pid, Tagged { v: true, tag });
+                    put_logged(
+                        &mut self.gone,
+                        &mut self.maps_log,
+                        self.saves,
+                        *pid,
+                        Tagged { v: true, tag },
+                        MapWas::Gone,
+                    );
                 }
             }
             // The partition row and its name go together, in this entry.
             Effect::PartitionDelete { pid } => {
-                self.gone.insert(*pid, Tagged { v: false, tag });
+                put_logged(
+                    &mut self.gone,
+                    &mut self.maps_log,
+                    self.saves,
+                    *pid,
+                    Tagged { v: false, tag },
+                    MapWas::Gone,
+                );
             }
             Effect::GroupUpsert {
                 tenant,
@@ -2052,7 +2305,10 @@ impl Overlay {
                 group,
                 meta,
             } => {
-                self.groups.insert(
+                put_logged(
+                    &mut self.groups,
+                    &mut self.maps_log,
+                    self.saves,
                     (tenant.clone(), queue.clone(), group.clone()),
                     Tagged {
                         v: Some(GroupRow {
@@ -2062,6 +2318,7 @@ impl Overlay {
                         }),
                         tag,
                     },
+                    MapWas::Group,
                 );
             }
             Effect::GroupDelete {
@@ -2069,9 +2326,13 @@ impl Overlay {
                 queue,
                 group,
             } => {
-                self.groups.insert(
+                put_logged(
+                    &mut self.groups,
+                    &mut self.maps_log,
+                    self.saves,
                     (tenant.clone(), queue.clone(), group.clone()),
                     Tagged { v: None, tag },
+                    MapWas::Group,
                 );
             }
             Effect::PartitionCreate {
@@ -2082,9 +2343,13 @@ impl Overlay {
                 partition,
                 created_at_us,
             } => {
-                self.pids_by_key.insert(
+                put_logged(
+                    &mut self.pids_by_key,
+                    &mut self.maps_log,
+                    self.saves,
                     (tenant.clone(), queue.clone(), partition.clone()),
                     Tagged { v: *pid, tag },
+                    MapWas::Pid,
                 );
                 // The partition's name gives its shard, before any row of it.
                 self.note_home(*pid, tenant, partition);
@@ -2162,7 +2427,10 @@ impl Overlay {
                 updated_at_us,
             } => {
                 self.next_kv_version = self.next_kv_version.max(version.saturating_add(1));
-                self.kv.insert(
+                put_logged(
+                    &mut self.kv,
+                    &mut self.maps_log,
+                    self.saves,
                     (tenant.clone(), ns.clone(), key.clone()),
                     Tagged {
                         v: Some(crate::rsm::store::rows::KvRow {
@@ -2174,12 +2442,17 @@ impl Overlay {
                         }),
                         tag,
                     },
+                    MapWas::Kv,
                 );
             }
             Effect::KvDelete { tenant, ns, key } => {
-                self.kv.insert(
+                put_logged(
+                    &mut self.kv,
+                    &mut self.maps_log,
+                    self.saves,
                     (tenant.clone(), ns.clone(), key.clone()),
                     Tagged { v: None, tag },
+                    MapWas::Kv,
                 );
             }
             Effect::CountersRaise { kv_version_next } => {
@@ -2214,7 +2487,14 @@ impl Overlay {
                                         .value
                                         .as_deref()
                                         .and_then(|b| store_rows::queue_decode(b).ok());
-                                    self.queues.insert((t, q), Tagged { v, tag });
+                                    put_logged(
+                                        &mut self.queues,
+                                        &mut self.maps_log,
+                                        self.saves,
+                                        (t, q),
+                                        Tagged { v, tag },
+                                        MapWas::Queue,
+                                    );
                                 }
                             }
                         }
@@ -2226,7 +2506,14 @@ impl Overlay {
                                             .value
                                             .as_deref()
                                             .and_then(|b| store_rows::group_decode(b).ok());
-                                        self.groups.insert((t, q, g), Tagged { v, tag });
+                                        put_logged(
+                                            &mut self.groups,
+                                            &mut self.maps_log,
+                                            self.saves,
+                                            (t, q, g),
+                                            Tagged { v, tag },
+                                            MapWas::Group,
+                                        );
                                     }
                                 }
                             }
@@ -2241,16 +2528,34 @@ impl Overlay {
                                 match &v {
                                     Some((t, q, p)) => {
                                         self.note_home(pid, t, p);
-                                        self.pids_by_key.insert(
+                                        put_logged(
+                                            &mut self.pids_by_key,
+                                            &mut self.maps_log,
+                                            self.saves,
                                             (t.clone(), q.clone(), p.clone()),
                                             Tagged { v: pid, tag },
+                                            MapWas::Pid,
                                         );
                                     }
                                     None => {
-                                        self.gone.insert(pid, Tagged { v: false, tag });
+                                        put_logged(
+                                            &mut self.gone,
+                                            &mut self.maps_log,
+                                            self.saves,
+                                            pid,
+                                            Tagged { v: false, tag },
+                                            MapWas::Gone,
+                                        );
                                     }
                                 }
-                                self.imported_parts.insert(pid, Tagged { v, tag });
+                                put_logged(
+                                    &mut self.imported_parts,
+                                    &mut self.maps_log,
+                                    self.saves,
+                                    pid,
+                                    Tagged { v, tag },
+                                    MapWas::Imported,
+                                );
                             }
                         }
                         Keyspace::Kv => {
@@ -2259,7 +2564,14 @@ impl Overlay {
                                     .value
                                     .as_deref()
                                     .and_then(|b| store_rows::kv_decode(b).ok());
-                                self.kv.insert((t, ns, k), Tagged { v, tag });
+                                put_logged(
+                                    &mut self.kv,
+                                    &mut self.maps_log,
+                                    self.saves,
+                                    (t, ns, k),
+                                    Tagged { v, tag },
+                                    MapWas::Kv,
+                                );
                             }
                         }
                         _ => {}
@@ -2280,8 +2592,20 @@ impl Overlay {
     /// tombstone the caller records hides those. A later fold writes them anew.
     fn drop_names(&mut self, tenant: &str, queue: Option<&str>) {
         let hit = |t: &str, q: &str| t == tenant && queue.is_none_or(|x| x == q);
-        self.pids_by_key.retain(|(t, q, _), _| !hit(t, q));
-        self.groups.retain(|(t, q, _), _| !hit(t, q));
+        retain_logged(
+            &mut self.pids_by_key,
+            &mut self.maps_log,
+            self.saves,
+            |(t, q, _)| !hit(t, q),
+            MapWas::Pid,
+        );
+        retain_logged(
+            &mut self.groups,
+            &mut self.maps_log,
+            self.saves,
+            |(t, q, _)| !hit(t, q),
+            MapWas::Group,
+        );
     }
 
     /// A pid a delete in flight takes away.
@@ -2358,23 +2682,31 @@ impl Overlay {
                 key,
                 row,
             } => {
-                self.timers.insert(
+                put_logged(
+                    &mut self.timers,
+                    &mut self.maps_log,
+                    self.saves,
                     (tenant.clone(), queue.clone(), key.clone()),
                     TimerSlot {
                         v: TimerOverlay::Row(row.clone()),
                         last: tag,
                         base: tag,
                     },
+                    MapWas::Timer,
                 );
             }
             Effect::TimerDelete { tenant, queue, key } => {
-                self.timers.insert(
+                put_logged(
+                    &mut self.timers,
+                    &mut self.maps_log,
+                    self.saves,
                     (tenant.clone(), queue.clone(), key.clone()),
                     TimerSlot {
                         v: TimerOverlay::Deleted,
                         last: tag,
                         base: tag,
                     },
+                    MapWas::Timer,
                 );
             }
             Effect::TimerBackoff {
@@ -2394,7 +2726,13 @@ impl Overlay {
                     updated_at_us: *updated_at_us,
                 };
                 // A group's overlay patches the base's slot as its own copy.
-                let prior = match self.timers.remove(&k) {
+                let prior = match remove_logged(
+                    &mut self.timers,
+                    &mut self.maps_log,
+                    self.saves,
+                    &k,
+                    MapWas::Timer,
+                ) {
                     Some(s) => Some(s),
                     None if !self.tenant_purged_here(tenant) => match self.base() {
                         Some(b) => match b.timer_lookup(&k) {
@@ -2444,7 +2782,14 @@ impl Overlay {
                         base: tag,
                     },
                 };
-                self.timers.insert(k, next);
+                put_logged(
+                    &mut self.timers,
+                    &mut self.maps_log,
+                    self.saves,
+                    k,
+                    next,
+                    MapWas::Timer,
+                );
             }
             _ => {}
         }
@@ -3817,5 +4162,133 @@ pub(crate) fn group_meta_for_registration(
         conflation,
         seeded: false,
         registered_at_us: now_us,
+    }
+}
+
+#[cfg(test)]
+mod savepoint_tests {
+    use super::*;
+
+    fn put(tenant: &str, key: &str, value: &[u8], version: u64) -> Effect {
+        Effect::KvPut {
+            tenant: tenant.into(),
+            ns: "n".into(),
+            key: key.into(),
+            value: value.to_vec(),
+            version,
+            expires_at_us: None,
+            created_at_us: 1,
+            updated_at_us: 1,
+        }
+    }
+
+    fn value(ov: &Overlay, tenant: &str, key: &str) -> Option<Vec<u8>> {
+        match ov.kv_lookup(tenant, "n", key) {
+            Layered::Found(Some(r)) => Some(r.value.clone()),
+            _ => None,
+        }
+    }
+
+    /// A savepoint copies nothing: a command that writes one row under it
+    /// takes the heap of that row, not of every row in flight. Until
+    /// 2026-12-20 each savepoint copied the small maps whole (a transaction
+    /// took one, the pre-propose backstop one more per command while a
+    /// namespace was listed), so a cycle was quadratic in its writes and the
+    /// serial planner copied everything in flight once per command.
+    #[test]
+    fn a_savepoint_costs_what_the_command_writes_not_what_the_overlay_holds() {
+        let mut ov = Overlay::new(1, 1);
+        let rows: Vec<Effect> = (0..20_000u64)
+            .map(|i| put("t", &format!("key-{i:06}"), &[7u8; 32], i + 1))
+            .collect();
+        ov.apply_effects(&rows);
+        let one = [put("t", "key-000001", b"new", 30_000)];
+        let ((), peak) = crate::test_alloc::peak_during(|| {
+            let s = ov.save();
+            ov.apply_effects(&one);
+            ov.commit(s);
+        });
+        assert_eq!(value(&ov, "t", "key-000001").as_deref(), Some(&b"new"[..]));
+        if let Some(peak) = peak {
+            assert!(
+                peak < 16 << 10,
+                "{peak} bytes at the peak of one savepoint over 20,000 rows in flight"
+            );
+        }
+    }
+
+    #[test]
+    fn a_savepoint_puts_back_what_it_found_nested_parked_or_purged() {
+        let mut ov = Overlay::new(1, 1);
+        ov.apply_effects(&[put("t", "a", b"a1", 1), put("u", "b", b"b1", 2)]);
+        // Nested: the inner one goes back, the outer one stays.
+        let outer = ov.save();
+        ov.apply_effects(&[put("t", "a", b"a2", 3), put("t", "c", b"c1", 4)]);
+        let inner = ov.save();
+        ov.apply_effects(&[
+            put("t", "a", b"a3", 5),
+            Effect::TenantPurge { tenant: "u".into() },
+        ]);
+        assert_eq!(value(&ov, "t", "a").as_deref(), Some(&b"a3"[..]));
+        assert_eq!(value(&ov, "u", "b"), None, "purged");
+        // As each savepoint found it.
+        let as_of =
+            |ov: &Overlay, s: &Saved, t: &str, k: &str| match ov.kv_lookup_saved(s, t, k_ns(), k) {
+                Layered::Found(Some(r)) => Some(r.value.clone()),
+                _ => None,
+            };
+        fn k_ns() -> &'static str {
+            "n"
+        }
+        assert_eq!(as_of(&ov, &inner, "t", "a").as_deref(), Some(&b"a2"[..]));
+        assert_eq!(as_of(&ov, &outer, "t", "a").as_deref(), Some(&b"a1"[..]));
+        assert_eq!(as_of(&ov, &outer, "t", "c"), None);
+        assert_eq!(as_of(&ov, &inner, "u", "b").as_deref(), Some(&b"b1"[..]));
+        assert!(!ov.purged_at(&inner, "u"));
+        ov.restore(inner);
+        assert_eq!(value(&ov, "t", "a").as_deref(), Some(&b"a2"[..]));
+        assert_eq!(
+            value(&ov, "u", "b").as_deref(),
+            Some(&b"b1"[..]),
+            "the purge went back"
+        );
+        assert!(ov.purged_tenants.is_empty());
+        ov.commit(outer);
+        assert_eq!(value(&ov, "t", "a").as_deref(), Some(&b"a2"[..]));
+        assert_eq!(value(&ov, "t", "c").as_deref(), Some(&b"c1"[..]));
+        assert!(ov.maps_log.is_empty() && ov.saves == 0);
+        // A whole restore.
+        let s = ov.save();
+        ov.apply_effects(&[
+            put("t", "a", b"a9", 9),
+            Effect::KvDelete {
+                tenant: "t".into(),
+                ns: "n".into(),
+                key: "c".into(),
+            },
+            Effect::TimerDelete {
+                tenant: "t".into(),
+                queue: "q".into(),
+                key: "x".into(),
+            },
+            Effect::QueueDelete {
+                tenant: "t".into(),
+                queue: "q".into(),
+            },
+        ]);
+        ov.restore(s);
+        assert_eq!(value(&ov, "t", "a").as_deref(), Some(&b"a2"[..]));
+        assert_eq!(value(&ov, "t", "c").as_deref(), Some(&b"c1"[..]));
+        assert!(ov.timers.is_empty() && ov.queues.is_empty() && ov.dropped_queues.is_empty());
+        assert!(ov.maps_log.is_empty() && ov.saves == 0);
+        // Parked: kept until taken back out.
+        let s = ov.save();
+        ov.apply_effects(&[put("t", "a", b"a7", 10), put("t", "d", b"d1", 11)]);
+        let parked = ov.park(s);
+        assert!(ov.maps_log.is_empty() && ov.saves == 0);
+        assert_eq!(value(&ov, "t", "a").as_deref(), Some(&b"a7"[..]));
+        let _frame = ov.unpark(parked);
+        assert_eq!(value(&ov, "t", "a").as_deref(), Some(&b"a2"[..]));
+        assert_eq!(value(&ov, "t", "d"), None);
     }
 }

@@ -96,9 +96,13 @@ pub enum CatalogOp {
         deadline_us: i64,
         /// Every group of the step ([`crate::rsm::facade::CrossRole::Prepare`]).
         groups: Vec<u32>,
+        /// The group that holds its decision, kept with the part (`None`: the
+        /// lowest of `groups`).
+        #[serde(default)]
+        decider: Option<u32>,
     },
-    /// Its decision, in its decision group (the lowest of its groups, which
-    /// the router names): the first one stands.
+    /// Its decision, in its decision group (the one the router named in its
+    /// prepare): the first one stands.
     CrossDecide { step: String, commit: bool },
     /// Its finish in this group, as decided: `cmd` the part again (for a
     /// commit).
@@ -509,6 +513,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                 cmd,
                 deadline_us,
                 groups,
+                decider,
             } => {
                 return self.plan_cross_prepare(
                     ov,
@@ -518,6 +523,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                     cmd,
                     *deadline_us,
                     groups,
+                    *decider,
                 )
             }
             CatalogOp::CrossForget { step } => return self.plan_cross_forget(ov, &c.tenant, step),

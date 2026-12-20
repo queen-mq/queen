@@ -57,21 +57,21 @@ mv-logtxn-lz-kill                 --workload log --txn --rate 200 --lazyfs --nem
 mv-logtxn-lz-step                 --workload log --txn --rate 200 --lazyfs --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
 
 # One namespace at a time, under every fault family that matters most
-mv-register-move                  --workload register --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300
-mv-register-step                  --workload register --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
-mv-register-kill                  --workload register --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
-mv-register-part                  --workload register --nemesis move,partition --sub-clusters 3,3 --queues 3 --time-limit 300
-mv-register-lz-kill               --workload register --lazyfs --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-register-move                  --workload register --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300 --concurrency 10
+mv-register-step                  --workload register --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --concurrency 10
+mv-register-kill                  --workload register --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --concurrency 10
+mv-register-part                  --workload register --nemesis move,partition --sub-clusters 3,3 --queues 3 --time-limit 300 --concurrency 10
+mv-register-lz-kill               --workload register --lazyfs --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --concurrency 10
 mv-counter-move                   --workload counter --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300
 mv-counter-step                   --workload counter --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
 mv-counter-kill                   --workload counter --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
 mv-counter-part                   --workload counter --nemesis move,partition --sub-clusters 3,3 --queues 3 --time-limit 300
 mv-counter-lz-kill                --workload counter --lazyfs --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
-mv-claim-move                     --workload claim --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300
-mv-claim-step                     --workload claim --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
-mv-claim-kill                     --workload claim --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
-mv-claim-part                     --workload claim --nemesis move,partition --sub-clusters 3,3 --queues 3 --time-limit 300
-mv-claim-lz-kill                  --workload claim --lazyfs --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
+mv-claim-move                     --workload claim --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300 --concurrency 10
+mv-claim-step                     --workload claim --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --concurrency 10
+mv-claim-kill                     --workload claim --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --concurrency 10
+mv-claim-part                     --workload claim --nemesis move,partition --sub-clusters 3,3 --queues 3 --time-limit 300 --concurrency 10
+mv-claim-lz-kill                  --workload claim --lazyfs --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --concurrency 10
 mv-elle-move                      --workload elle --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300
 mv-elle-step                      --workload elle --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
 mv-elle-kill                      --workload elle --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
@@ -109,8 +109,8 @@ mv-sem-part                       --workload semaphore --nemesis move,partition 
 mv-sem-lz-kill                    --workload semaphore --lazyfs --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
 
 # Variants: every row out of the cache at each durable point; segment dedup
-mv-register-cache1-step           --workload register --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --env QUEEN_STORE_CACHE_BYTES=1
-mv-register-cache1-kill           --workload register --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --env QUEEN_STORE_CACHE_BYTES=1
+mv-register-cache1-step           --workload register --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --env QUEEN_STORE_CACHE_BYTES=1 --concurrency 10
+mv-register-cache1-kill           --workload register --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --env QUEEN_STORE_CACHE_BYTES=1 --concurrency 10
 mv-bank-cache1-step               --workload bank --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --env QUEEN_STORE_CACHE_BYTES=1
 mv-bank-cache1-kill               --workload bank --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --env QUEEN_STORE_CACHE_BYTES=1
 mv-pipe-cache1-step               --workload pipeline --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --env QUEEN_STORE_CACHE_BYTES=1
@@ -128,7 +128,7 @@ mv-dedup-segment-kill             --workload dedup --nemesis move,kill --sub-clu
 mv-txnelle-crash-freeze           --workload txnelle --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300 --crash-points move.apply_frozen,move.apply_moved
 mv-txnelle-crash-take             --workload txnelle --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300 --crash-points move.apply_import,move.apply_active,move.apply_unindex
 mv-pipe-lz-crash-cutover          --workload pipeline --lazyfs --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --crash-points move.apply_frozen,move.apply_moved,move.apply_active
-mv-register-lz-crash-all          --workload register --lazyfs --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --crash-points move.apply_arriving,move.apply_import,move.apply_frozen,move.apply_moved,move.apply_active,move.apply_drop
+mv-register-lz-crash-all          --workload register --lazyfs --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300 --crash-points move.apply_arriving,move.apply_import,move.apply_frozen,move.apply_moved,move.apply_active,move.apply_drop --concurrency 10
 mv-bank-crash-cutover             --workload bank --nemesis move --sub-clusters 3,3 --queues 3 --time-limit 300 --crash-points move.apply_frozen,move.apply_moved,move.apply_active
 
 # Copy only what consumers still need (--skip-consumed, part 10 option B): short dedup window so rows_start advances during the run

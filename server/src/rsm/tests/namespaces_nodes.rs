@@ -599,6 +599,7 @@ async fn a_steps_ack_holds_across_a_change_of_leader_before_its_finish() {
                     step: step.clone(),
                     deadline_us,
                     groups: vec![1],
+                    decider: None,
                 }),
                 ..ctx()
             },
@@ -849,6 +850,7 @@ async fn prepare_part(
                     step: step.to_string(),
                     deadline_us,
                     groups,
+                    decider: None,
                 }),
                 ..ctx()
             },
