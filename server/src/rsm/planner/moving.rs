@@ -1254,11 +1254,7 @@ impl<R: Reads + ?Sized> owner::OwnerReads for PreProposeOwner<'_, R> {
         if let super::Layered::Found(v) = self.ov.imported_part_saved(self.saved, pid) {
             return v.as_ref().map(|(t, q, _)| (t.clone(), q.clone()));
         }
-        self.planner
-            .partition_key(self.ov, pid)
-            .ok()
-            .flatten()
-            .map(|(t, q, _)| (t, q))
+        self.planner.owner_partition_queue(self.ov, pid)
     }
 
     fn kv_alias(&self, tenant: &str, kv_ns: &str) -> Option<String> {
@@ -1313,11 +1309,7 @@ impl<R: Reads + ?Sized> owner::OwnerReads for PlannerOwner<'_, R> {
     }
 
     fn partition_queue(&self, pid: crate::rsm::effect::Pid) -> Option<(String, String)> {
-        self.planner
-            .partition_key(self.ov, pid)
-            .ok()
-            .flatten()
-            .map(|(t, q, _)| (t, q))
+        self.planner.owner_partition_queue(self.ov, pid)
     }
 
     fn kv_alias(&self, tenant: &str, kv_ns: &str) -> Option<String> {

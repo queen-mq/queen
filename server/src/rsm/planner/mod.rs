@@ -2708,6 +2708,39 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         out
     }
 
+    /// The tenant and queue of partition `pid`, for the owner of an effect
+    /// that names it (the guard's and the backstop's, `planner/moving.rs`).
+    /// A partition committed before the cycle began (below its base pid, so no
+    /// entry in flight creates it) is read off its committed row, not through
+    /// `ov`: the router plans a command that names one (a cursor or a dead
+    /// letter of the consumption engine) in any home, with no shard
+    /// (`Router::rows`, `batcher_scheduler.rs`), and a home that read a row of
+    /// another home's shard through its overlay strayed: the whole run was
+    /// planned again on one thread. While a sub-cluster lists a namespace (a
+    /// move, the hour its kept copy stays; a placement elsewhere is a move)
+    /// that was most cycles, and the dedup front then judged every message of
+    /// the run a second time as a probe: the planner stalled (VM run
+    /// 2026-12-20). A partition imported in flight is the overlay's first, as
+    /// in [`Planner::partition_key`].
+    pub(crate) fn owner_partition_queue(&self, ov: &Overlay, pid: Pid) -> Option<(String, String)> {
+        if let Layered::Found(v) = ov.imported_part_lookup(pid) {
+            return v.as_ref().map(|(t, q, _)| (t.clone(), q.clone()));
+        }
+        if self.base_pid.is_some_and(|base| pid < base) {
+            // No entry in flight creates it: its committed row, or none (a
+            // partition a committed delete took away).
+            return self
+                .reads()
+                .partition_with(pid, |p| (p.tenant.to_string(), p.queue.to_string()))
+                .ok()
+                .flatten();
+        }
+        self.partition_key(ov, pid)
+            .ok()
+            .flatten()
+            .map(|(t, q, _)| (t, q))
+    }
+
     /// The tenant, queue and partition names of `pid`: an imported partition
     /// row or create in flight, else the committed row. `None` when the
     /// partition is unknown.

@@ -1067,6 +1067,7 @@ impl Rig {
         PlanConfig {
             plan_budget_ms: 3_600_000,
             index_mode: RIG_INDEX.with(|c| c.get()),
+            owners: RIG_OWNERS.with(|c| c.borrow().clone()).unwrap_or_default(),
             ..PlanConfig::default()
         }
     }
@@ -1214,6 +1215,39 @@ thread_local! {
     /// writes the txns rows in both, so either planner finds what committed.
     static RIG_INDEX: std::cell::Cell<crate::rsm::dedup::IndexMode> =
         const { std::cell::Cell::new(crate::rsm::dedup::IndexMode::Rows) };
+}
+
+thread_local! {
+    /// The guard's list the rigs of this thread plan with ([`ListedElsewhere`]):
+    /// empty, the test default, unless a test lists a namespace.
+    static RIG_OWNERS: std::cell::RefCell<Option<Arc<crate::rsm::moving::OwnerStates>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// While it lives, the rigs of this thread plan with a guard's list that
+/// names one namespace no command of the workload writes, as moved: what a
+/// sub-cluster lists for the hour it keeps the copy of a namespace that moved
+/// away (a placement into another sub-cluster is such a move). The guard
+/// (`PLAN_GROUPS_AND_MOVES.md`, rule 2) then runs for every command.
+struct ListedElsewhere;
+
+impl ListedElsewhere {
+    fn on() -> ListedElsewhere {
+        let owners = crate::rsm::moving::OwnerStates::new();
+        owners.apply_flag(
+            crate::rsm::owner::NsKey::new(TENANT, "moved-away"),
+            Some(crate::rsm::moving::OwnerState::Moved),
+        );
+        assert!(owners.any(), "the list names the namespace");
+        RIG_OWNERS.with(|c| *c.borrow_mut() = Some(Arc::new(owners)));
+        ListedElsewhere
+    }
+}
+
+impl Drop for ListedElsewhere {
+    fn drop(&mut self) {
+        RIG_OWNERS.with(|c| *c.borrow_mut() = None);
+    }
 }
 
 /// While it lives, the rigs of this thread plan with the `txns` dedup index,
@@ -1648,6 +1682,26 @@ fn the_scheduler_oracle_holds_when_every_second_round_is_taken_back() {
         oracle_with(seed, true, 200, true, keep_verified(), Forced::Second);
     }
     oracle_with(42, false, 250, false, keep_verified(), Forced::Second);
+}
+
+/// The oracle while the guard lists a namespace the workload never writes:
+/// the guard runs for every command, and every unit still plans in its home
+/// (no run falls back). Until 2026-12-20 the guard read the partition a
+/// cursor or a dead letter names through the home's overlay: the router plans
+/// such a checkpoint of the consumption engine in any home (a committed
+/// partition needs no shard), the read of another home's shard made the home
+/// stray, and the whole run was planned again on one thread. On a sub-cluster
+/// that had placed a namespace elsewhere (a move: an hour of kept copy) that
+/// was most cycles: the dedup front then judged every message of each run a
+/// second time, as a probe, and the leader's planner stalled (VM run
+/// 2026-12-20, 50k msg/s of transactions in one sub-cluster).
+#[test]
+fn the_scheduler_oracle_holds_while_the_guard_lists_a_namespace() {
+    let _listed = ListedElsewhere::on();
+    for seed in [5, 13] {
+        oracle(seed, true, 200, true);
+    }
+    oracle(42, false, 250, false);
 }
 
 /// The oracle with the product's dedup index: the homes plan with the dedup
