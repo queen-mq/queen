@@ -49,10 +49,11 @@ use openraft::errors::{
 use openraft::network::v2::RaftNetworkV2;
 use openraft::network::{stream_append_sequential, RPCOption, RaftNetworkFactory};
 use openraft::raft::{
-    AppendEntriesRequest, AppendEntriesResponse, AppendResult, SnapshotResponse,
-    TransferLeaderRequest, TransferLeaderResponse, VoteRequest, VoteResponse,
+    AppendEntriesRequest, AppendResult, SnapshotResponse, TransferLeaderRequest,
+    TransferLeaderResponse, VoteRequest, VoteResponse,
 };
 use openraft::OptionalSend;
+use openraft_legacy::network_v1::AppendEntriesResponse;
 use serde::de::DeserializeOwned;
 
 use super::cluster::TOKEN_HEADER;
@@ -805,7 +806,8 @@ mod server {
     use axum::response::{IntoResponse, Response};
     use axum::routing::post;
     use openraft::errors::RaftError;
-    use openraft::raft::{AppendEntriesResponse, TransferLeaderRequest, VoteRequest};
+    use openraft::raft::{TransferLeaderRequest, VoteRequest};
+    use openraft_legacy::network_v1::AppendEntriesResponse;
 
     use super::super::cluster::TOKEN_HEADER;
     use super::super::snapshot::RecvCtx;

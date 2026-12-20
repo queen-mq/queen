@@ -845,6 +845,9 @@ fn matched_by(leader: &RaftReplicator<HeedStore>, member: u64) -> Option<u64> {
 /// above what it asked for: openraft sends them after the `prev_log_id` it
 /// chose, and its debug assertion stopped that member's replication for good
 /// (the member stayed at its snapshot: "nodes [(2, 402)] did not apply 602").
+/// Since openraft 0.10.2 the purge no longer passes a stream that may still
+/// read (it waits for the replaced stream to end), so the held read is let go
+/// before the purge: the stream must still send no hole.
 ///
 /// The snapshot openraft plans for the member can go out at any point from the
 /// forget on, before the purge below as well as after it (on Linux, mostly
@@ -946,7 +949,13 @@ async fn a_stream_the_purge_overtook_sends_no_hole() {
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    // ...and nothing holds the purge back any more.
+    // The held read goes on. Since openraft 0.10.2 a replication task that
+    // was replaced lingers until its requests end, and no log is purged while
+    // one of them may read (`lingering_replications`): the purge waits for
+    // the held read instead of overtaking it, so it is let go first. What the
+    // test guards stays the same: the stream sends no hole (`converge` below),
+    // and the purge passes once nothing reads below it.
+    gate.open();
     nodes[l]
         .as_ref()
         .unwrap()
@@ -960,8 +969,6 @@ async fn a_stream_the_purge_overtook_sends_no_hole() {
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    // The held read goes on.
-    gate.open();
 
     // The member gets the whole state, restarts on it, and is replicated to.
     let end = Instant::now() + Duration::from_secs(60);
@@ -993,7 +1000,10 @@ async fn a_stream_the_purge_overtook_sends_no_hole() {
 /// did not apply 602": CI, and on Linux one run in seven under load, where
 /// the stream's reopen pause let the old plan connect late). Here the
 /// leader's stream to the member is held before it connects, across exactly
-/// that.
+/// that. Since openraft 0.10.2 the leader starts no other stream to a member
+/// (the snapshot) before the replaced one ends, so the held stream is let go
+/// once the member is back, still empty: it must end, and the snapshot and
+/// the stream after it start.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stream_planned_before_the_member_was_wiped_ends_and_the_next_one_starts() {
     let _one = serial().await;
@@ -1079,6 +1089,13 @@ async fn a_stream_planned_before_the_member_was_wiped_ends_and_the_next_one_star
     // stream after it. The member restarts on that snapshot.
     let (d, p, o) = (dirs[f].clone(), ports.clone(), opts.clone());
     let back = tokio::task::block_in_place(move || open_node(&d, id, &p, o));
+    // The stream planned before connects now. Since openraft 0.10.2 a stream
+    // that was replaced lingers until its request ends, and the leader starts
+    // the next one to the same member only then: the snapshot waits for the
+    // late stream instead of overtaking it. Released here, it connects to the
+    // member while the member is empty, asks for what followed `had`, and
+    // must end so that the snapshot and the stream after it start.
+    gate.open();
     let end = Instant::now() + Duration::from_secs(60);
     while back.restart_requested().is_none() {
         assert!(
@@ -1114,9 +1131,6 @@ async fn a_stream_planned_before_the_member_was_wiped_ends_and_the_next_one_star
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
-    // The stream planned before connects to the member, back on its
-    // snapshot, and asks for what followed `had`.
-    gate.open();
     let more = propose_all(nodes[l].as_ref().unwrap(), &entries[2 * N as usize..]).await;
     tokio::task::block_in_place(|| wait_applied_restarting(&mut nodes, f, &reopen, more));
     tokio::task::block_in_place(|| converge(nodes, 3 * N, "stale-stream"));

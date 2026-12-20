@@ -172,10 +172,13 @@ heed = { version = "0.22", default-features = false }
 # (rsm/replicator/raft/log_store.rs): no raft-log, no second write-ahead log.
 # Pinned exactly, with its runtime crates: a consensus upgrade is a reviewed
 # change (wire frames, Jepsen), never a side effect of `cargo update`.
-openraft = { version = "=0.10.0", features = ["serde", "type-alias"] }
-openraft-macros = "=0.10.0"
-openraft-rt = "=0.10.0"
-openraft-rt-tokio = "=0.10.0"
+openraft = { version = "=0.10.2", features = ["serde", "type-alias"] }
+openraft-macros = "=0.10.2"
+openraft-rt = "=0.10.2"
+openraft-rt-tokio = "=0.10.2"
+# The v1 append answer, the form 2.9.0 nodes read (rsm/replicator/raft/network.rs):
+# moved out of openraft in 0.10.2, the same type and wire form.
+openraft-legacy = { version = "=0.10.2", features = ["serde"] }
 futures-util = "0.3"
 # The segment index of a SEALED segment file (§6.1 amendment, §11.2): one
 # immutable `.qidx` beside the file, binary-searched in place. mmap is what
