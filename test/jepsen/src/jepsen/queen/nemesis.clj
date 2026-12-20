@@ -306,7 +306,7 @@
   [lines]
   (try (c/su (c/exec :bash :-c
                      (str "tail -n +" (inc lines) " /opt/queen/queen.log"
-                          " | grep -E 'FATAL|poison|panicked|corruption|CORRUPT'"
+                          " | grep -E 'FATAL|poison|panicked|corruption|CORRUPT|apply refused|APPLY FAILED'"
                           " | tail -1 | cut -c1-400")))
        (catch Exception _ nil)))
 

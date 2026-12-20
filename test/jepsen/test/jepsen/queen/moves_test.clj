@@ -2,9 +2,14 @@
   "Moves between sub-clusters: the owners a namespace can have over time,
   and the owner check on crafted histories, a clean one, then one per
   planted fault. No cluster."
-  (:require [clojure.test :refer :all]
-            [jepsen [history :as h]
+  (:require [clojure.java.io :as io]
+            [clojure.string :as str]
+            [clojure.test :refer :all]
+            [jepsen [checker :as checker]
+                    [history :as h]
+                    [store :as store]
                     [util :as util]]
+            [jepsen.queen.core :as core]
             [jepsen.queen.moves :as m]
             [jepsen.queen.namespaces :as nsm]))
 
@@ -119,3 +124,39 @@
   (testing "jns1 starts in sub-cluster 1, jns2 in 0; both move"
     (is (= [1 0] (map #(nsm/home-of sc-test %) [1 2])))
     (is (= ["jns1" "jns2"] (nsm/movable sc-test)))))
+
+(deftest the-panic-checker-sees-a-node-the-apply-backstop-stopped
+  ; 2026-12-19, local moves rig: I18 stopped all three nodes of a
+  ; sub-cluster, and the register run that hit it came back valid. The
+  ; checker looked only for panics, poisoned locks and NA-QLOG-I1, and a
+  ; refused entry logs none of them. The lines are n1's, as logged.
+  (let [d      (str (java.nio.file.Files/createTempDirectory
+                      "queen-panic-checker" (make-array java.nio.file.attribute.FileAttribute 0)))
+        test   {:name "t", :start-time "s", :nodes ["n1" "n2" "n3"], :faults #{:kill}}
+        write! (fn [node & lines]
+                 (let [f (io/file d "t" "s" node "queen.log")]
+                   (io/make-parents f)
+                   (spit f (str (str/join "\n" lines) "\n"))))
+        check  #(with-redefs [store/base-dir d]
+                  (checker/check (core/panic-checker) test [] {}))
+        gate   (str "2026-12-19T12:35:24.910888Z ERROR rsm: apply refused at the gate: this node "
+                    "stops here (§12.1 Fatal) error=apply: I18: the entry's kv version base is 386, "
+                    "meta says 815 applied=373 durable=347")
+        failed (str "2026-12-19T12:35:24.914819Z ERROR rsm: APPLY FAILED at entry 374 (term 7), a "
+                    "DETERMINISTIC refusal: every node that applies this entry stops on it, and a "
+                    "restart replays it and stops again. To step over it without a code change, set "
+                    "QUEEN_RAFT_APPLY_SKIP=374:1335d737d02ac096")
+        local  (str "2026-12-19T12:35:24.914819Z ERROR rsm: APPLY FAILED at entry 374 (term 7), a "
+                    "NODE-LOCAL failure (I/O, space, or this node's own files): the other nodes "
+                    "apply this entry. Do NOT set QUEEN_RAFT_APPLY_SKIP for it")]
+    (write! "n1" "2026-12-19T12:35:20.000000Z  INFO rsm: leader elected")
+    (is (true? (:valid? (check))) "a clean log")
+    (write! "n2" gate)
+    (is (false? (:valid? (check))) "a gate refusal (I5, I16, I18) stops the node")
+    (write! "n2" failed)
+    (is (false? (:valid? (check))) "a deterministic refusal stops every node that applies it")
+    (write! "n2" gate failed)
+    (is (= 2 (:count (check))) "each line is listed")
+    (write! "n2" local)
+    (is (true? (:valid? (check)))
+        "a node-local failure (a full disk, I/O) is the fault's, judged as before")))

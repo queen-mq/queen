@@ -204,9 +204,22 @@
         {:valid?    (empty? left)
          :leftovers left}))))
 
+(def stop-line
+  "The lines of a queen.log that are a finding: a panic, a poisoned lock,
+  NA-QLOG-I1 (a committed queue-log record missing), and an entry apply
+  refused for a reason every member shares: a gate refusal (I5, I16, I18:
+  `apply refused at the gate`) or `APPLY FAILED ... a DETERMINISTIC
+  refusal`. Both stop every node that applies the entry, so a whole
+  (sub-)cluster stops, and none of them logs a panic: on 2026-12-19 a
+  register run under move-step came back valid with all three nodes of a
+  sub-cluster stopped on I18. `APPLY FAILED ... a NODE-LOCAL failure` (I/O,
+  a full disk) stays the fault's."
+  #"panicked at|NA-QLOG-I1|poison|apply refused at the gate|a DETERMINISTIC refusal")
+
 (defn panic-checker
-  "No node's queen.log has a panic, a poisoned lock or NA-QLOG-I1 (a committed
-  queue-log record missing). One exception: the corrupt nemesis truncates its
+  "No node's queen.log has a stop-line: a panic, a poisoned lock, NA-QLOG-I1
+  (a committed queue-log record missing) or an apply refusal every member
+  shares. One exception: the corrupt nemesis truncates its
   victim's queue logs on purpose, and NA-QLOG-I1 is how that node refuses to
   boot on them. A NA-QLOG-I1 line the nemesis recorded as the :why of a
   :refused trial on that node is listed under :excused and does not fail the
@@ -240,7 +253,7 @@
                            :let [f (store/path test node "queen.log")]
                            :when (.exists f)
                            line (with-open [r (io/reader f)]
-                                  (doall (filter #(re-find #"panicked at|NA-QLOG-I1|poison" %)
+                                  (doall (filter #(re-find stop-line %)
                                                  (line-seq r))))]
                        {:node node, :line line})
             excused? (fn [m] (or (refused? m)
