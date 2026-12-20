@@ -450,6 +450,92 @@ fn unlink_never_drops_a_file_above_the_recovery_floor() {
     );
 }
 
+/// A partition that moved away and came back holds the same offsets twice in
+/// its queue's log: the records written before it moved (dead once the move
+/// dropped its kept copy, but kept while the raft log above the recovery floor
+/// still names them) and the copy that arrived back, in newer files. A read of
+/// the partition takes the newest; an entry of the raft log written before the
+/// move is rebuilt from the record of its own seq. Until 2026-12-20 the
+/// rebuild took the newest record at the offset, its seq did not match, and
+/// the entry read as "the payload of pid .. offset .. is not in its queue log"
+/// although the record was there: a node of the sub-cluster could not boot,
+/// and a leader could not send its log to a follower that had fallen behind
+/// (Jepsen, move-step, an undo moving a namespace back; VMs).
+#[test]
+fn an_entry_from_before_a_move_back_finds_its_record_at_a_repeated_offset() {
+    // Small files: the two lives in different files. Large ones: both in the
+    // active file, whose index keeps one record a `(pid, base_offset)`.
+    for (tag, file_bytes) in [("repeat-files", 200), ("repeat-one-file", 1 << 20)] {
+        both_lives_of_a_moved_partition_rebuild(tag, file_bytes);
+    }
+}
+
+fn both_lives_of_a_moved_partition_rebuild(tag: &str, file_bytes: u64) {
+    let td = TmpDir::new(tag);
+    let root = td.path().join("qlog");
+    let opts = QLogOptions::testing(file_bytes);
+    let mut set = QLogSet::new(root, opts);
+    const PID: u64 = (1 << 40) + 3;
+    let hashes = [0u8; 16];
+    let before: Vec<Vec<u8>> = (0..4u8).map(|o| vec![0xA0 + o; 64]).collect();
+    let back: Vec<Vec<u8>> = (0..4u8).map(|o| vec![0xB0 + o; 64]).collect();
+    // Its first life here: offsets 0..=3 at seq 1..=4.
+    for o in 0..4u64 {
+        set.write_mixed_for_qid(Q1, &[msg(1 + o, PID, o, &hashes, &before[o as usize])])
+            .unwrap();
+        set.sync().unwrap();
+    }
+    // It moved away and came back: the same offsets again, at seq 10..=13.
+    for o in 0..4u64 {
+        set.write_mixed_for_qid(Q1, &[msg(10 + o, PID, o, &hashes, &back[o as usize])])
+            .unwrap();
+        set.sync().unwrap();
+    }
+    let sealed = set
+        .log(Q1)
+        .unwrap()
+        .read()
+        .unwrap()
+        .files()
+        .iter()
+        .filter(|m| m.sealed)
+        .count();
+    if file_bytes < 1024 {
+        assert!(
+            sealed >= 2,
+            "the two lives are in different files ({sealed} sealed)"
+        );
+    } else {
+        assert_eq!(sealed, 0, "both lives are in the active file");
+    }
+    let reader = set.reader();
+    // A read of the partition: its newest copy.
+    let newest = reader
+        .read_stored_in(Q1, PID, 2)
+        .unwrap()
+        .expect("a record");
+    assert_eq!(
+        (newest.seq, newest.payload.as_slice()),
+        (12, back[2].as_slice())
+    );
+    // The entries of both lives are rebuilt from their own records.
+    for o in 0..4u64 {
+        for (seq, body) in [(1 + o, &before[o as usize]), (10 + o, &back[o as usize])] {
+            let r = crate::rsm::replicator::raft::log_store::entry_payload_record(
+                &reader,
+                &[Q1],
+                seq,
+                PID,
+                o,
+                1,
+            )
+            .unwrap()
+            .unwrap_or_else(|| panic!("entry {seq}: its record at offset {o} is not found"));
+            assert_eq!((r.seq, r.payload.as_slice()), (seq, body.as_slice()));
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // End to end: a real LocalReplicator over the queue logs
 // ---------------------------------------------------------------------------

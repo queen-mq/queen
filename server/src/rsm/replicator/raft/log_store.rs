@@ -1010,6 +1010,44 @@ fn entry_mem(e: &REntry) -> usize {
     }
 }
 
+/// The message record that holds `Append { pid, base_offset, count }` of the
+/// entry at `seq`, in one of `logs` (the logs holding a copy of the entry), or
+/// `None` when none of them does. The `(pid, offset)` index first: it names
+/// the newest record at the offset, which is the entry's own while the
+/// partition stays in its log. One that moved away and came back holds the
+/// same offsets twice, and an entry from before the move is then read by its
+/// seq ([`QLogReader::stored_at_seq_in`]). Until 2026-12-20 only the index was
+/// asked, and such an entry read as not in its queue log: a node could not
+/// boot, a leader could not send its log to a follower that fell behind
+/// (Jepsen, move-step, a namespace moved back; VMs).
+pub(crate) fn entry_payload_record(
+    reader: &QLogReader,
+    logs: &[u64],
+    seq: u64,
+    pid: u64,
+    base_offset: u64,
+    count: u32,
+) -> io::Result<Option<crate::rsm::qlog::StoredRecord>> {
+    let own = |r: &crate::rsm::qlog::StoredRecord| {
+        r.seq == seq && r.base_offset == base_offset && r.count == count
+    };
+    for log in logs {
+        if let Some(r) = reader.read_stored_in(*log, pid, base_offset)? {
+            if own(&r) {
+                return Ok(Some(r));
+            }
+        }
+    }
+    for log in logs {
+        if let Some(r) = reader.stored_at_seq_in(*log, seq, pid, base_offset)? {
+            if own(&r) {
+                return Ok(Some(r));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// An entry read back from the queue logs, whole: its payload-free record plus
 /// every `Append` payload AS STORED (still compressed) from the message record
 /// that holds it — in one of the logs holding a copy of the entry (`logs`),
@@ -1033,15 +1071,7 @@ fn rehydrate(reader: &QLogReader, rec: &EntryRecord, logs: &[u64]) -> io::Result
         else {
             continue;
         };
-        let mut found = None;
-        for log in logs {
-            if let Some(r) = reader.read_stored_in(*log, *pid, *base_offset)? {
-                if r.seq == rec.seq && r.base_offset == *base_offset && r.count == *count {
-                    found = Some(r);
-                    break;
-                }
-            }
-        }
+        let found = entry_payload_record(reader, logs, rec.seq, *pid, *base_offset, *count)?;
         let r = found.ok_or_else(|| {
             io::Error::other(format!(
                 "entry {}: the payload of pid {pid} offset {base_offset} is not in its queue log",

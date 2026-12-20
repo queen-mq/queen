@@ -2872,6 +2872,25 @@ impl QLogReader {
         }
     }
 
+    /// [`QLog::stored_at_seq`] in log `log_id`: the message record of
+    /// `(pid, base_offset)` written at `seq`, read by seq, not through the
+    /// index. `None` when the log is not open or holds no such record.
+    pub fn stored_at_seq_in(
+        &self,
+        log_id: u64,
+        seq: u64,
+        pid: u64,
+        base_offset: u64,
+    ) -> io::Result<Option<crate::rsm::qlog::StoredRecord>> {
+        match self.log(log_id) {
+            Some(l) => l
+                .read()
+                .expect("qlog poisoned")
+                .stored_at_seq(seq, pid, base_offset),
+            None => Ok(None),
+        }
+    }
+
     /// The open log for `queue_id`, or `None` when the applier has never written
     /// (or has removed) that queue. Clones the inner `Arc` so the caller reads
     /// without holding the map lock across the read.

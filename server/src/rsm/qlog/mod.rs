@@ -2269,6 +2269,94 @@ impl QLog {
         }))
     }
 
+    /// The message record of `(pid, base_offset)` written at `seq`, found by
+    /// reading the log from that seq on (its seq point), not through the
+    /// `(pid, offset)` index: what an entry of the raft log is rebuilt from
+    /// when the index answers with another record. A partition's offsets grow
+    /// with the file id only while it stays in this log. One that moved away
+    /// and came back holds the same offsets twice (the records written before
+    /// it moved, which the raft log above the recovery floor may still name,
+    /// and the copy that arrived back); a file's index keeps one record a
+    /// `(pid, base_offset)` and [`QLog::locate`] answers with the newest, so an
+    /// older entry's own record is found only this way. `None`: no record of
+    /// that seq holds it.
+    pub fn stored_at_seq(
+        &self,
+        seq: u64,
+        pid: u64,
+        base_offset: u64,
+    ) -> io::Result<Option<StoredRecord>> {
+        for m in &self.files {
+            if m.max_seq < seq {
+                continue;
+            }
+            // Seqs never decrease in a queue log: a file created past `seq`
+            // holds nothing of it, and neither does any later one.
+            if m.first_seq > seq {
+                break;
+            }
+            let path = file_path(&self.dir, m.id);
+            let point = self
+                .seq_points
+                .lock_unpoisoned()
+                .start(m.id, seq)
+                .filter(|(_, off)| *off >= FILE_HEADER_LEN && *off < m.bytes);
+            let mut first = true;
+            let mut stale = false;
+            let mut found: Option<StoredRecord> = None;
+            let scan = scan_records_at(
+                &path,
+                point.map_or(FILE_HEADER_LEN, |(_, off)| off),
+                m.bytes,
+                |h, _pos, bytes| {
+                    if first {
+                        first = false;
+                        if point.is_some_and(|(s, _)| s != h.seq) {
+                            stale = true;
+                            return Ok(false);
+                        }
+                    }
+                    if h.seq > seq {
+                        return Ok(false);
+                    }
+                    if h.seq < seq
+                        || record::is_entry_kind(h.kind())
+                        || h.pid != pid
+                        || h.base_offset != base_offset
+                    {
+                        return Ok(true);
+                    }
+                    let rr = record::decode(bytes).map_err(io::Error::from)?;
+                    found = Some(StoredRecord {
+                        seq: rr.header.seq,
+                        pid: rr.header.pid,
+                        base_offset: rr.header.base_offset,
+                        count: rr.header.count,
+                        created_at_us: rr.header.created_at_us,
+                        zstd: rr.header.payload_zstd(),
+                        payload: rr.payload.to_vec(),
+                    });
+                    Ok(false)
+                },
+            );
+            let (_valid, torn) = scan?;
+            let torn_at_point = point.is_some()
+                && torn
+                    .as_ref()
+                    .is_some_and(|(at, _)| Some(*at) == point.map(|(_, off)| off));
+            if found.is_none() && (stale || torn_at_point) {
+                // A point that does not hold: forget the file's points and
+                // read it from its first byte.
+                self.seq_points.lock_unpoisoned().forget_file(m.id);
+                return self.stored_at_seq(seq, pid, base_offset);
+            }
+            if found.is_some() {
+                return Ok(found);
+            }
+        }
+        Ok(None)
+    }
+
     /// TEMPORARY diagnostic (render gaps, 2026-09-24): what this log's indexes
     /// hold for `pid` around `offset`.
     pub fn describe(&self, pid: u64, offset: u64) -> String {
