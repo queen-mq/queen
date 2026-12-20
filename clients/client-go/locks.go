@@ -59,10 +59,20 @@ import (
 // first attempt took. Two handles with one owner are one holder; pass your own
 // only if that is what you mean.
 
-// LockNamespace is the KV namespace the permits live in. An ordinary one: the
-// rows can be read and listed through the KV API, and a stuck lock an operator
-// wants gone is a KV delete.
+// LockNamespace is the default KV namespace the permits live in. An ordinary
+// one: the rows can be read and listed through the KV API, and a stuck lock an
+// operator wants gone is a KV delete. A lock scoped to a Queen namespace `ns`
+// lives in `queen-locks.<ns>` (LockKVNamespace).
 const LockNamespace = "queen-locks"
+
+// LockKVNamespace is the KV namespace holding permits for Queen namespace
+// `namespace`: "queen-locks" when empty, else "queen-locks.<namespace>".
+func LockKVNamespace(namespace string) string {
+	if namespace == "" {
+		return LockNamespace
+	}
+	return LockNamespace + "." + namespace
+}
 
 // Why a lock operation did not do what it asked. Closed taxonomy.
 const (
@@ -84,6 +94,7 @@ var ErrLockNotHeld = errors.New("queen: the lock is not held")
 type LockOp struct {
 	Op         string `json:"op"`
 	Name       string `json:"name"`
+	Namespace  string `json:"namespace,omitempty"`
 	TTLSeconds int64  `json:"ttlSeconds,omitempty"`
 	Owner      string `json:"owner,omitempty"`
 	Limit      int    `json:"limit,omitempty"`
@@ -151,6 +162,15 @@ func (o LockOp) WithLimit(limit int) LockOp {
 // slot a lock has, is the default and is not sent.
 func (o LockOp) WithSlot(slot int) LockOp {
 	o.Slot = slot
+	return o
+}
+
+// WithNamespace scopes the lock operation to Queen namespace `namespace`,
+// storing its permit in `queen-locks.<namespace>` so it commits in the same
+// sub-cluster as that namespace's queues and KV and moves with it. Empty
+// selects the default `queen-locks` namespace.
+func (o LockOp) WithNamespace(namespace string) LockOp {
+	o.Namespace = namespace
 	return o
 }
 
@@ -234,7 +254,7 @@ func (l *Locks) Batch(ctx context.Context, ops ...LockOp) ([]LockResult, error) 
 	// release, renew, and owner-less acquire are not safe to blindly resend on
 	// a dropped connection: if the first attempt committed before disconnecting,
 	// a retry observes `released:false`/`lost` (or takes another slot).
-	var reqOpts []RequestOption
+	reqOpts := []RequestOption{WithRoute(RouteHint{KVNamespace: LockKVNamespace(ops[0].Namespace)})}
 	for _, op := range ops {
 		if op.Op == "release" || op.Op == "renew" || (op.Op == "acquire" && op.Owner == "") {
 			reqOpts = append(reqOpts, WithoutFailoverRetry())
@@ -266,9 +286,16 @@ func (l *Locks) Send(ctx context.Context, op LockOp) (LockResult, error) {
 	return res[0], nil
 }
 
-// Get answers who holds the lock: Held, and the holders by slot.
+// Get answers who holds the lock in the default namespace: Held, and the
+// holders by slot.
 func (l *Locks) Get(ctx context.Context, name string) (LockResult, error) {
 	return l.Send(ctx, LockGetOp(name))
+}
+
+// GetIn answers who holds the lock in Queen namespace `namespace`
+// (`queen-locks.<namespace>`, or `queen-locks` when empty).
+func (l *Locks) GetIn(ctx context.Context, namespace, name string) (LockResult, error) {
+	return l.Send(ctx, LockGetOp(name).WithNamespace(namespace))
 }
 
 // ---------------------------------------------------------------------------
@@ -277,6 +304,10 @@ func (l *Locks) Get(ctx context.Context, name string) (LockResult, error) {
 
 // LockOptions tunes a Lock. The zero value is the default.
 type LockOptions struct {
+	// Namespace scopes the lock to a Queen namespace (`queen-locks.<Namespace>`),
+	// so its permits live in the same sub-cluster as that namespace's queues
+	// and KV and move with it. Empty uses the default `queen-locks` namespace.
+	Namespace string
 	// Owner is the holder's identity, instead of the one minted per handle.
 	// Two handles with one owner are one holder.
 	Owner string
@@ -388,6 +419,9 @@ func (q *Queen) Semaphore(name string, limit int, ttl time.Duration, opts ...Loc
 // Name is the lock's name.
 func (l *Lock) Name() string { return l.name }
 
+// Namespace is the Queen namespace the lock is scoped to ("" for default).
+func (l *Lock) Namespace() string { return l.opts.Namespace }
+
 // Owner is this handle's identity.
 func (l *Lock) Owner() string { return l.owner }
 
@@ -451,7 +485,7 @@ func (l *Lock) TryAcquire(ctx context.Context) (bool, error) {
 	if l.Held() {
 		return true, nil
 	}
-	op := LockAcquireOp(l.name, l.ttl).WithOwner(l.owner)
+	op := LockAcquireOp(l.name, l.ttl).WithOwner(l.owner).WithNamespace(l.opts.Namespace)
 	if l.limit > 1 {
 		op = op.WithLimit(l.limit)
 	}
@@ -512,7 +546,7 @@ func (l *Lock) Renew(ctx context.Context) (bool, error) {
 	l.mu.Unlock()
 
 	sent := time.Now()
-	r, err := l.locks.Send(ctx, LockRenewOp(l.name, held.token, l.ttl).WithSlot(held.slot).WithOwner(l.owner))
+	r, err := l.locks.Send(ctx, LockRenewOp(l.name, held.token, l.ttl).WithSlot(held.slot).WithOwner(l.owner).WithNamespace(l.opts.Namespace))
 	if err != nil {
 		return false, err
 	}
@@ -551,7 +585,7 @@ func (l *Lock) Release(ctx context.Context) (bool, error) {
 	if held == nil {
 		return false, nil
 	}
-	r, err := l.locks.Send(ctx, LockReleaseOp(l.name, held.token).WithSlot(held.slot))
+	r, err := l.locks.Send(ctx, LockReleaseOp(l.name, held.token).WithSlot(held.slot).WithNamespace(l.opts.Namespace))
 	if err != nil {
 		return false, err
 	}

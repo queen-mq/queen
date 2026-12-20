@@ -5,8 +5,9 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
 import {
-  FEED_NAMESPACE, behindCell, committedText, feedAfter, feedKeyOf, feedKeysToRead, feedListBody, feedLockName, feedNeedsText,
-  feedStreamRows, feedWhy, lockQueryOf, ownerParts, readsOf, runsOnText, scanFeedKeys, shardState, sinkOf, stateSavedText,
+  FEED_NAMESPACE, behindCell, committedText, discoverFeedScopes, feedAfter, feedAppNamespace, feedKeyOf,
+  feedKeysToRead, feedListBody, feedLockName, feedNeedsText, feedStreamRows, feedWhy, isFeedNamespace,
+  lockQueryOf, ownerParts, readsOf, runsOnText, scanFeedKeys, shardState, sinkOf, stateSavedText,
   stepWords, stoppedAt, whereText, readsQueue, withFeedReaders, feedQueueState,
 } from '../src/console/streams/feedStreams.js'
 
@@ -303,4 +304,48 @@ test('feedQueueState: what a queue read by feed streams says', () => {
   assert.equal(feedQueueState([{ name: 'a', status: 'gone' }, { name: 'b', status: 'running' }]).word, 'Feed stream', 'one running is enough')
   const empty = feedQueueState([{ name: 'a', status: 'gone' }], 0)
   assert.deepEqual([empty.kind, empty.word, empty.tone], ['feed', 'Feed down', ''], 'down with nothing held: a fact, not a need')
+})
+
+test('namespaced feed streams (`queen-feed.<ns>` and `queen-locks.<ns>`) are discovered and tagged', async () => {
+  assert.equal(isFeedNamespace('queen-feed'), true)
+  assert.equal(isFeedNamespace('queen-feed.billing'), true)
+  assert.equal(isFeedNamespace('queen-feed.'), false)
+  assert.equal(isFeedNamespace('billing'), false)
+  assert.equal(feedAppNamespace('queen-feed'), '')
+  assert.equal(feedAppNamespace('queen-feed.billing'), 'billing')
+
+  const scopes = discoverFeedScopes([
+    { namespace: 'orders', keys: 10 },
+    { namespace: 'queen-feed', keys: 3 },
+    { namespace: 'queen-feed.billing', keys: 2 },
+    { namespace: 'queen-feed.empty', keys: 0 },
+    { namespace: 'queen-locks', keys: 1 },
+    { namespace: 'queen-locks.billing', keys: 1 },
+    { namespace: 'queen-locks.analytics', keys: 2 },
+  ])
+  assert.deepEqual(scopes, [
+    { appNs: '', feedNs: 'queen-feed', lockNs: 'queen-locks', hasFeed: true, hasLocks: true },
+    { appNs: 'analytics', feedNs: 'queen-feed.analytics', lockNs: 'queen-locks.analytics', hasFeed: false, hasLocks: true },
+    { appNs: 'billing', feedNs: 'queen-feed.billing', lockNs: 'queen-locks.billing', hasFeed: true, hasLocks: true },
+  ])
+
+  const asked = []
+  const scanned = await scanFeedKeys(async (body) => {
+    asked.push(body)
+    return { rows: [{ key: 'invoices-it', version: 4 }], truncated: false }
+  }, { namespace: 'queen-feed.billing' })
+  assert.deepEqual(asked, [{ namespace: 'queen-feed.billing', keysOnly: true, limit: 1000 }])
+  assert.equal(scanned.keys.has('invoices-it'), true)
+
+  const [row] = feedStreamRows({
+    keys: scanned.keys,
+    values: new Map([['invoices-it', { position: 9, updatedAt: iso(1000), caughtUp: true }]]),
+    permits: [permit('queen-feed/invoices-it')],
+    now: NOW,
+    kvNamespace: 'queen-feed.billing',
+  })
+  assert.equal(row.namespace, 'billing')
+  assert.equal(row.kvNamespace, 'queen-feed.billing')
+  assert.equal(row.key, 'feed:billing:invoices-it')
+  assert.equal(row.status, 'running')
 })

@@ -17,8 +17,29 @@ import (
 	"github.com/smartpricing/queen/clients/client-go/v2/internal/jsv"
 )
 
-// PositionNamespace is the KV namespace of positions, layouts and snapshots.
+// PositionNamespace is the default KV namespace of positions, layouts and snapshots.
 const PositionNamespace = "queen-feed"
+
+// PositionNamespaceOf is "queen-feed" when namespace is empty, else
+// "queen-feed.<namespace>".
+func PositionNamespaceOf(namespace string) string {
+	if namespace == "" {
+		return PositionNamespace
+	}
+	return PositionNamespace + "." + namespace
+}
+
+var validNamespaceRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,51}$`)
+
+func requireNamespace(ns string) error {
+	if ns == "" {
+		return nil
+	}
+	if !validNamespaceRe.MatchString(ns) || strings.HasPrefix(ns, "queen-") {
+		return fmt.Errorf("Stream.fromFeed: namespace must match ^[a-z0-9][a-z0-9._-]{0,51}$ and not start with \"queen-\", got %s", jsv.MustMarshal(ns))
+	}
+	return nil
+}
 
 const (
 	positionCommitMillis = 5000
@@ -160,6 +181,11 @@ var errStopping = errors.New("stopping")
 // defaults. The pointers are for options whose zero is a value of its own.
 type RunOptions struct {
 	QueryID string
+	// Namespace scopes the stream's position/snapshots (`queen-feed.<Namespace>`),
+	// runner lock (`queen-locks.<Namespace>`), and feed reads to one Queen
+	// namespace so every commit stays in one sub-cluster and moves with it.
+	// May also be set on FeedSource.Namespace; if both are set they must match.
+	Namespace string
 	// From: where a NEW query starts ("now", "earliest" or a position); nil: the source's.
 	From       interface{}
 	WaitMillis *int // 5000
@@ -324,15 +350,17 @@ type counter struct{ n int }
 type Runner struct {
 	mu sync.Mutex
 
-	stream  *Compiled
-	broker  Broker
-	queryID string
-	id      string
-	shard   *ShardSpec
-	shardBy func(msg interface{}) (interface{}, error)
-	opts    resolved
-	nowFn   func() time.Time
-	poison  poisonTarget
+	stream    *Compiled
+	broker    Broker
+	queryID   string
+	namespace string
+	posNS     string
+	id        string
+	shard     *ShardSpec
+	shardBy   func(msg interface{}) (interface{}, error)
+	opts      resolved
+	nowFn     func() time.Time
+	poison    poisonTarget
 
 	reader   *feed.Reader
 	pipeline *Pipeline
@@ -451,6 +479,16 @@ func NewRunner(b Broker, stream *Compiled, o RunOptions) (*Runner, error) {
 	if err := requireQueryID(o.QueryID); err != nil {
 		return nil, err
 	}
+	ns := o.Namespace
+	if stream != nil && stream.Source.Namespace != "" {
+		if ns != "" && ns != stream.Source.Namespace {
+			return nil, fmt.Errorf("Stream.fromFeed: FeedSource.Namespace (%q) and FeedRunOptions.Namespace (%q) disagree", stream.Source.Namespace, ns)
+		}
+		ns = stream.Source.Namespace
+	}
+	if err := requireNamespace(ns); err != nil {
+		return nil, err
+	}
 	shard, err := requireShard(o.Shard)
 	if err != nil {
 		return nil, err
@@ -485,7 +523,7 @@ func NewRunner(b Broker, stream *Compiled, o RunOptions) (*Runner, error) {
 		pieceB = DefaultPieceBytes
 	}
 	r := &Runner{
-		stream: stream, broker: b, queryID: o.QueryID, shard: shard, id: ShardID(o.QueryID, shard),
+		stream: stream, broker: b, queryID: o.QueryID, namespace: ns, posNS: PositionNamespaceOf(ns), shard: shard, id: ShardID(o.QueryID, shard),
 		shardBy: o.ShardBy, poison: poisonTargetOf(o.OnPoison), nowFn: o.Now,
 		opts: resolved{
 			from: o.From, waitMillis: wait, maxRecords: o.MaxRecords, maxBytes: o.MaxBytes, reset: reset,
@@ -563,7 +601,16 @@ func (r *Runner) Start(ctx context.Context) error {
 		return err
 	}
 	if r.opts.exclusive {
-		r.lock = r.broker.Lock(lockName(r.queryID, r.shard), r.opts.lockTTL, 250*time.Millisecond, 2*time.Second)
+		lname := lockName(r.queryID, r.shard)
+		if r.namespace != "" {
+			nb, ok := r.broker.(NamespacedLockBroker)
+			if !ok {
+				return errors.New("Stream.fromFeed: broker does not support namespaced locks")
+			}
+			r.lock = nb.LockIn(r.namespace, lname, r.opts.lockTTL, 250*time.Millisecond, 2*time.Second)
+		} else {
+			r.lock = r.broker.Lock(lname, r.opts.lockTTL, 250*time.Millisecond, 2*time.Second)
+		}
 		r.lock.OnLost(func(why string) {
 			r.lockLost.Store(true)
 			r.mu.Lock()
@@ -940,14 +987,14 @@ func (r *Runner) makeReader(from interface{}, since interface{}, tablesOnly bool
 	if tablesOnly {
 		zero := 0
 		return r.broker.NewReader(feed.Options{
-			Queues: append([]string(nil), r.tableQueues...), FollowerURLs: src.FollowerURLs,
+			Queues: append([]string(nil), r.tableQueues...), Namespace: r.namespace, FollowerURLs: src.FollowerURLs,
 			Where: []feed.Condition{{Field: "transactionId", Op: "!prefix", Value: OutputPrefix(r.queryID)}},
 			From:  from, WaitMillis: &zero, MaxRecords: maxRecords, MaxBytes: maxBytes,
 		})
 	}
 	wait := r.opts.waitMillis
 	return r.broker.NewReader(feed.Options{
-		Queues: r.brokerQueues, Partitions: r.brokerPartitions, Kinds: src.Kinds, Since: since,
+		Queues: r.brokerQueues, Namespace: r.namespace, Partitions: r.brokerPartitions, Kinds: src.Kinds, Since: since,
 		FollowerURLs: src.FollowerURLs, Where: r.brokerWhere, Shard: r.brokerShard, From: from,
 		WaitMillis: &wait, MaxRecords: maxRecords, MaxBytes: maxBytes,
 	})
@@ -966,7 +1013,7 @@ func versionOf(res TxResult, key string) (int64, bool) {
 // kept in queen-feed / <queryId>#layout. Another one is refused: keys would
 // move between shards with their state. Every commit checks its version.
 func (r *Runner) checkLayout(ctx context.Context) error {
-	ns := PositionNamespace
+	ns := r.posNS
 	key := r.queryID + "#layout"
 	count := 1
 	if r.shard != nil {
@@ -1069,7 +1116,7 @@ func (r *Runner) checkLayout(ctx context.Context) error {
 
 // layoutMoved: the layout changed under this process; it stops.
 func (r *Runner) layoutMoved(ctx context.Context) error {
-	row, err := r.broker.KVGet(ctx, PositionNamespace, r.queryID+"#layout")
+	row, err := r.broker.KVGet(ctx, r.posNS, r.queryID+"#layout")
 	if err != nil {
 		return err
 	}
@@ -1263,7 +1310,7 @@ func (r *Runner) becomeActive(ctx context.Context, first bool) error {
 		if r.shard != nil {
 			idx = r.shard.Index
 		}
-		r.server = newStateServer(eph, QueryQueueName(r.queryID, idx), r.answer, r.opts.serveWaitMillis)
+		r.server = newStateServer(eph, QueryQueueNameIn(r.namespace, r.queryID, idx), r.answer, r.opts.serveWaitMillis)
 		r.server.start()
 	}
 	return nil
@@ -2431,7 +2478,7 @@ func (r *Runner) snapshotFor(ctx context.Context, next interface{}) (*snapResult
 		}
 		steps = append(steps, layerStep{kind: st.kind, entries: entries})
 	}
-	w, err := writeLayer(ctx, r.broker, PositionNamespace, r.id, sid, r.lock, steps, r.opts.snapshotChunkChars, r.opts.snapshotPieceBytes)
+	w, err := writeLayer(ctx, r.broker, r.posNS, r.id, sid, r.lock, steps, r.opts.snapshotChunkChars, r.opts.snapshotPieceBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -2615,16 +2662,16 @@ func (r *Runner) commitWith(ctx context.Context, next interface{}, stateful bool
 	// Every shard writes the same description, under the lock like the rest of the commit.
 	if r.aboutOwed {
 		if about := r.aboutValue(); about != nil {
-			tx.KVPut(PositionNamespace, AboutKey(r.queryID), about, nil, false, true)
+			tx.KVPut(r.posNS, AboutKey(r.queryID), about, nil, false, true)
 		}
 	}
 	// A layout another deploy wrote since this process started stops it here.
-	tx.KVCheck(PositionNamespace, r.queryID+"#layout", r.layoutVersion, true)
+	tx.KVCheck(r.posNS, r.queryID+"#layout", r.layoutVersion, true)
 	if r.version > 0 {
 		v := r.version
-		tx.KVPut(PositionNamespace, r.id, value, &v, true, true)
+		tx.KVPut(r.posNS, r.id, value, &v, true, true)
 	} else {
-		tx.KVPutIfAbsent(PositionNamespace, r.id, value, true, true)
+		tx.KVPutIfAbsent(r.posNS, r.id, value, true, true)
 	}
 	res, err := tx.Commit(ctx)
 	if err != nil {
@@ -2727,7 +2774,7 @@ func (r *Runner) commitWith(ctx context.Context, next interface{}, stateful bool
 		for _, l := range layersOf(snap.pointer) {
 			keep[layerSid(l)] = true
 		}
-		if keys, err := strayChunkKeys(ctx, r.broker, PositionNamespace, r.id, keep); err != nil {
+		if keys, err := strayChunkKeys(ctx, r.broker, r.posNS, r.id, keep); err != nil {
 			logWarn("FeedRunner.snapshotStray", map[string]interface{}{"queryId": r.id, "error": err.Error()})
 		} else {
 			r.oldKeys = append(r.oldKeys, keys...)
@@ -2743,13 +2790,13 @@ func (r *Runner) commitWith(ctx context.Context, next interface{}, stateful bool
 func (r *Runner) dropOldKeys(ctx context.Context) {
 	keys := r.oldKeys
 	r.oldKeys = nil
-	if err := deleteKeys(ctx, r.broker, PositionNamespace, keys, r.lock); err != nil {
+	if err := deleteKeys(ctx, r.broker, r.posNS, keys, r.lock); err != nil {
 		logWarn("FeedRunner.snapshotCleanup", map[string]interface{}{"queryId": r.id, "keys": len(keys), "error": err.Error()})
 	}
 }
 
 func (r *Runner) refreshVersion(ctx context.Context) {
-	got, err := r.broker.KVGet(ctx, PositionNamespace, r.id)
+	got, err := r.broker.KVGet(ctx, r.posNS, r.id)
 	if err == nil && got.Found && got.Version != 0 {
 		r.version = got.Version
 	}
@@ -2778,7 +2825,7 @@ func (r *Runner) load(ctx context.Context, first bool) error {
 	// Nothing of an earlier load or start carries over.
 	r.initialSnap = false
 	r.oldKeys = nil
-	row, err := r.broker.KVGet(ctx, PositionNamespace, qid)
+	row, err := r.broker.KVGet(ctx, r.posNS, qid)
 	if err != nil {
 		return err
 	}
@@ -2993,7 +3040,7 @@ func (r *Runner) loadState(ctx context.Context, stored map[string]interface{}) e
 		err := func() error {
 			if len(layers) > 0 && jsv.Get(layers[0], "v") == 1.0 {
 				// Format 1: one JSON of the whole state across the chunks of one id.
-				chunks, err := readChunks(ctx, r.broker, PositionNamespace, qid, layerSid(layers[0]), layerChunks(layers[0]))
+				chunks, err := readChunks(ctx, r.broker, r.posNS, qid, layerSid(layers[0]), layerChunks(layers[0]))
 				if err != nil {
 					return err
 				}
@@ -3007,7 +3054,7 @@ func (r *Runner) loadState(ctx context.Context, stored map[string]interface{}) e
 			// Format 2: every layer in order, piece by piece.
 			p.LoadBegin()
 			for _, l := range layers {
-				if err := readLayer(ctx, r.broker, PositionNamespace, qid, layerSid(l), layerChunks(l), func(pc piece) error {
+				if err := readLayer(ctx, r.broker, r.posNS, qid, layerSid(l), layerChunks(l), func(pc piece) error {
 					p.LoadPiece(pc.s, pc.k, pc.set, pc.del)
 					return nil
 				}); err != nil {
@@ -3019,7 +3066,7 @@ func (r *Runner) loadState(ctx context.Context, stored map[string]interface{}) e
 		}()
 		if err != nil {
 			// Another process replaced the snapshot while this one read it: load again.
-			now, gerr := r.broker.KVGet(ctx, PositionNamespace, qid)
+			now, gerr := r.broker.KVGet(ctx, r.posNS, qid)
 			sids := func(x interface{}) string {
 				var s []string
 				for _, l := range layersOf(x) {
@@ -3078,7 +3125,7 @@ func (r *Runner) loadState(ctx context.Context, stored map[string]interface{}) e
 		}
 		var entries []KV
 		if len(keys) > 0 {
-			many, err := r.broker.KVGetMany(ctx, PositionNamespace, keys)
+			many, err := r.broker.KVGetMany(ctx, r.posNS, keys)
 			if err != nil {
 				return err
 			}

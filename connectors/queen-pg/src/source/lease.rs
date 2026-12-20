@@ -49,6 +49,7 @@ pub enum Acquired {
 /// One source's lease, held by one incarnation of one node.
 pub struct Lease {
     api: Arc<dyn QueenApi>,
+    kv_ns: String,
     key: String,
     node: String,
     /// A restart of the same node is a NEW incarnation, so a row that outlives
@@ -64,8 +65,19 @@ pub struct Lease {
 
 impl Lease {
     pub fn new(api: Arc<dyn QueenApi>, key: String, node: &str, ttl_ms: u64) -> Lease {
+        Lease::new_in(api, crate::queen::KV_NAMESPACE, key, node, ttl_ms)
+    }
+
+    pub fn new_in(
+        api: Arc<dyn QueenApi>,
+        kv_ns: impl Into<String>,
+        key: String,
+        node: &str,
+        ttl_ms: u64,
+    ) -> Lease {
         Lease {
             api,
+            kv_ns: kv_ns.into(),
             key,
             node: node.to_string(),
             incarnation: mint_incarnation(),
@@ -123,11 +135,14 @@ impl Lease {
         let doc = self.doc_with(&since);
         let a = self
             .api
-            .kv(vec![KvOp::put_if_absent_ttl(
-                self.key.clone(),
-                doc.clone(),
-                self.ttl_seconds,
-            )])
+            .kv_in(
+                self.kv_ns.clone(),
+                vec![KvOp::put_if_absent_ttl(
+                    self.key.clone(),
+                    doc.clone(),
+                    self.ttl_seconds,
+                )],
+            )
             .await?;
         let r = result_at(&a.results, 0).ok_or_else(|| {
             Error::io(format!("the lease claim of {} answered nothing", self.key))
@@ -144,7 +159,7 @@ impl Lease {
             return Ok(Acquired::HeldBy(held_by));
         }
         let take_over = KvOp::fence_ttl(self.key.clone(), doc, r.version, self.ttl_seconds);
-        let a = self.api.kv(vec![take_over]).await?;
+        let a = self.api.kv_in(self.kv_ns.clone(), vec![take_over]).await?;
         match result_at(&a.results, 0) {
             Some(t) if a.ok && t.did_apply() && t.version != 0 => {
                 self.take(since, t.version);
@@ -173,7 +188,7 @@ impl Lease {
             self.version(),
             self.ttl_seconds,
         );
-        let a = self.api.kv(vec![op]).await?;
+        let a = self.api.kv_in(self.kv_ns.clone(), vec![op]).await?;
         match result_at(&a.results, 0) {
             Some(r) if a.ok && r.did_apply() && r.version != 0 => {
                 self.version.store(r.version, Ordering::SeqCst);
@@ -224,7 +239,10 @@ impl Lease {
     }
 
     async fn give_back(&self) -> Result<()> {
-        let a = self.api.kv(vec![KvOp::get(self.key.clone())]).await?;
+        let a = self
+            .api
+            .kv_in(self.kv_ns.clone(), vec![KvOp::get(self.key.clone())])
+            .await?;
         let Some(row) = result_at(&a.results, 0).filter(|r| r.found == Some(true)) else {
             return Ok(());
         };
@@ -234,7 +252,10 @@ impl Lease {
         // Not required: losing it means another writer took the row in
         // between — theirs now, nothing to retry.
         self.api
-            .kv(vec![KvOp::delete(self.key.clone(), Some(row.version))])
+            .kv_in(
+                self.kv_ns.clone(),
+                vec![KvOp::delete(self.key.clone(), Some(row.version))],
+            )
             .await?;
         Ok(())
     }
@@ -378,5 +399,26 @@ mod tests {
         earlier.release().await;
         assert!(q.kv_value("src:s:lease").is_some());
         assert!(now.refresh().await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn namespaced_lease_lives_in_queen_pg_dot_ns_isolated_from_default() {
+        let q = crate::fake::FakeQueen::new();
+        let def = Lease::new(q.clone(), "src:s:lease".into(), "node-a", 10_000);
+        let billing = Lease::new_in(
+            q.clone(),
+            "queen-pg.billing",
+            "src:s:lease".into(),
+            "node-b",
+            10_000,
+        );
+        assert_eq!(def.acquire().await.unwrap(), Acquired::Taken);
+        assert_eq!(billing.acquire().await.unwrap(), Acquired::Taken);
+        assert!(q.kv_value("src:s:lease").is_some());
+        assert!(q.kv_value_in("queen-pg.billing", "src:s:lease").is_some());
+        billing.refresh().await.unwrap();
+        billing.release().await;
+        assert!(q.kv_value_in("queen-pg.billing", "src:s:lease").is_none());
+        assert!(q.kv_value("src:s:lease").is_some());
     }
 }

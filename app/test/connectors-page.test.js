@@ -153,3 +153,9 @@ test('a MySQL source says how far behind it is in seconds and keeps its place in
   // A Postgres source still says its slot lag in bytes.
   assert.equal(rowOf(source(), NOW).behind, '952 B')
 })
+
+test('a connector detail lists its namespace only when configured', () => {
+  assert.equal(detailOf(source(), NOW).facts.find((f) => f.k === 'Namespace'), undefined)
+  const nsFact = detailOf(source({ namespace: 'billing' }), NOW).facts.find((f) => f.k === 'Namespace')
+  assert.deepEqual(nsFact, { k: 'Namespace', v: 'billing', mono: true })
+})

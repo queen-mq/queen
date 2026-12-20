@@ -310,3 +310,106 @@ func TestFeedMetricsAndDoneFromInsideAStreamFunction(t *testing.T) {
 		})
 	}
 }
+
+func TestFeedRunnerInNamedNamespaceUsesPrefixedKVAndLocks(t *testing.T) {
+	h := newHarness(t)
+	q := h.client("billing")
+
+	// Mismatched or invalid namespaces are refused up front.
+	bad := streams.FromFeed(q, streams.FeedSource{Queues: []string{"orders"}, Namespace: "billing"}).
+		To(q.Queue("orders-out"))
+	if _, err := bad.RunFeed(context.Background(), streams.FeedRunOptions{QueryID: "q-mismatch", Namespace: "other"}); err == nil {
+		t.Fatal("expected error when FeedSource.Namespace and FeedRunOptions.Namespace disagree")
+	}
+	badName := streams.FromFeed(q, streams.FeedSource{Queues: []string{"orders"}, Namespace: "queen-feed"}).
+		To(q.Queue("orders-out"))
+	if _, err := badName.RunFeed(context.Background(), streams.FeedRunOptions{QueryID: "q-bad"}); err == nil {
+		t.Fatal("expected error for reserved queen-* namespace")
+	}
+
+	// Valid namespaced stream: position, #about, #layout and locks all live under
+	// `queen-feed.billing` and `queen-locks.billing`, never the bare defaults.
+	s := streams.FromFeed(q, streams.FeedSource{Queues: []string{"orders"}, Namespace: "billing"}).
+		Map(func(msg interface{}, _ streams.EmitCtx) (interface{}, error) {
+			return get(msg, "data"), nil
+		}).
+		To(q.Queue("orders-out"))
+	r := h.run(s, fast(streams.FeedRunOptions{QueryID: "billing-stream", Now: h.now()}))
+	h.push("orders", "p1", m("v", 1.0))
+	h.push("orders", "p1", m("v", 2.0))
+	until(t, func() bool { return len(h.b.Messages("orders-out")) == 2 }, 5000, "two outputs pushed")
+
+	// Live view scoped to "billing" reads from the isolated query queue.
+	view, err := streams.View(q, "billing-stream", streams.ViewOptions{Namespace: "billing", TimeoutMillis: 2000})
+	if err != nil {
+		t.Fatalf("View: %v", err)
+	}
+	status, err := view.Status(context.Background())
+	if err != nil || len(status) != 1 {
+		t.Fatalf("View.Status: %+v err=%v", status, err)
+	}
+
+	// Active runner lock lives in queen-locks.billing, not bare queen-locks.
+	if h.b.LockIn("billing", "queen-feed/billing-stream") == nil {
+		t.Fatal("expected active runner lock in queen-locks.billing")
+	}
+	if h.b.LockIn("", "queen-feed/billing-stream") != nil {
+		t.Fatal("unexpected lock in bare queen-locks")
+	}
+
+	stop(t, r)
+
+	// Position and #about live in queen-feed.billing; bare queen-feed is untouched.
+	if _, _, ok := h.b.KVGet("queen-feed.billing", "billing-stream"); !ok {
+		t.Fatal("expected position record in queen-feed.billing")
+	}
+	about, _, ok := h.b.KVGet("queen-feed.billing", "billing-stream#about")
+	if !ok {
+		t.Fatal("expected #about record in queen-feed.billing")
+	}
+	if get(about, "namespace") != "billing" {
+		t.Fatalf("expected about.namespace == billing, got %#v", about)
+	}
+	if keys := h.b.KVKeys("queen-feed", ""); len(keys) != 0 {
+		t.Fatalf("bare queen-feed should stay empty, got keys %v", keys)
+	}
+
+	// Every transaction guard checked queen-locks.billing, every #layout check
+	// checked queen-feed.billing, and no KV op touched bare queen-feed / queen-locks.
+	sawGuard := false
+	sawLayout := false
+	for _, tx := range h.b.Txns() {
+		for _, op := range tx.KV {
+			ns, _ := op["ns"].(string)
+			if ns == "queen-feed" || ns == "queen-locks" {
+				t.Fatalf("unexpected bare KV namespace in tx op: %#v", op)
+			}
+			if op["op"] == "check" {
+				switch op["key"] {
+				case "queen-feed/billing-stream":
+					if ns != "queen-locks.billing" {
+						t.Fatalf("expected lock guard ns queen-locks.billing, got %v", ns)
+					}
+					sawGuard = true
+				case "billing-stream#layout":
+					if ns != "queen-feed.billing" {
+						t.Fatalf("expected layout check ns queen-feed.billing, got %v", ns)
+					}
+					sawLayout = true
+				}
+			}
+		}
+	}
+	if !sawGuard || !sawLayout {
+		t.Fatalf("expected lock guard (%v) and layout check (%v)", sawGuard, sawLayout)
+	}
+	reads := h.b.FeedReads()
+	if len(reads) == 0 {
+		t.Fatal("expected feed reads")
+	}
+	for i, rd := range reads {
+		if rd["namespace"] != "billing" {
+			t.Fatalf("feed read %d missing namespace:\"billing\": %#v", i, rd)
+		}
+	}
+}

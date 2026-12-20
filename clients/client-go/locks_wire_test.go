@@ -642,3 +642,58 @@ func TestLockReleaseAndRenewDoNotBlindRetryOn503(t *testing.T) {
 		})
 	}
 }
+
+func TestLockWithNamespaceSendsNamespaceAndGuardsInPrefixedKV(t *testing.T) {
+	nsGuard := func(token int64) string {
+		return fmt.Sprintf(`{"op":"check","ns":"queen-locks.billing","key":"invoice#0","expect":%d,"required":true}`, token)
+	}
+	cs := newCaptureServer(t,
+		okJSON(fmt.Sprintf(`{"results":[{"index":0,"op":"acquire","name":"invoice","acquired":true,"slot":0,"token":10,"owner":"w","guard":%s}]}`, nsGuard(10))),
+		okJSON(fmt.Sprintf(`{"results":[{"index":0,"op":"renew","name":"invoice","renewed":true,"slot":0,"token":11,"guard":%s}]}`, nsGuard(11))),
+		committedJSON(),
+		okJSON(`{"results":[{"index":0,"op":"get","name":"invoice","held":true,"holders":[{"slot":0,"owner":"w","token":11}]}]}`),
+		releasedJSON("invoice"),
+	)
+	client := newWireClient(t, cs.URL)
+	ctx := context.Background()
+	opts := manual()
+	opts.Namespace = "billing"
+	opts.Owner = "w"
+	lock := client.Lock("invoice", 30*time.Second, opts)
+	if lock.Namespace() != "billing" {
+		t.Fatalf("Namespace() = %q, want billing", lock.Namespace())
+	}
+	if ok, err := lock.TryAcquire(ctx); err != nil || !ok {
+		t.Fatalf("TryAcquire: %v %v", ok, err)
+	}
+	if ok, err := lock.Renew(ctx); err != nil || !ok {
+		t.Fatalf("Renew: %v %v", ok, err)
+	}
+	if resp, err := client.Transaction().Guard(lock).KV(KVPutOp("billing", "k", 1, Forever())).Commit(ctx); err != nil || !resp.Success {
+		t.Fatalf("Commit: %+v %v", resp, err)
+	}
+	if got, err := client.Locks().GetIn(ctx, "billing", "invoice"); err != nil || !got.Held {
+		t.Fatalf("GetIn: %+v %v", got, err)
+	}
+	if ok, err := lock.Release(ctx); err != nil || !ok {
+		t.Fatalf("Release: %v %v", ok, err)
+	}
+
+	reqs := cs.requests()
+	if len(reqs) != 5 {
+		t.Fatalf("got %d requests, want 5", len(reqs))
+	}
+	for i, idx := range []int{0, 1, 3, 4} {
+		op := opOf(t, reqs[idx])
+		if op["namespace"] != "billing" {
+			t.Fatalf("req[%d] (#%d) missing namespace:billing: %+v", idx, i, op)
+		}
+	}
+	var txBody struct {
+		KV []json.RawMessage `json:"kv"`
+	}
+	if err := json.Unmarshal(reqs[2].Body, &txBody); err != nil || len(txBody.KV) != 2 {
+		t.Fatalf("tx body: %s err=%v", reqs[2].Body, err)
+	}
+	assertJSONBody(t, txBody.KV[0], nsGuard(11))
+}

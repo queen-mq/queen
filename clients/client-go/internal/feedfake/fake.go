@@ -372,11 +372,38 @@ func (b *Broker) AddID(queue, partition, txID string) {
 	b.mu.Unlock()
 }
 
-// SetLock writes a lock row (somebody else holds it).
+func lockKVNamespace(ns string) string {
+	if ns == "" {
+		return "queen-locks"
+	}
+	return "queen-locks." + ns
+}
+
+func isLockKVNamespace(ns string) bool {
+	return ns == "queen-locks" || (strings.HasPrefix(ns, "queen-locks.") && len(ns) > len("queen-locks."))
+}
+
+// SetLock writes a lock row in the default `queen-locks` namespace (somebody else holds it).
 func (b *Broker) SetLock(name string, row LockRow) {
+	b.SetLockIn("", name, row)
+}
+
+// SetLockIn writes a lock row in Queen namespace `ns` (`queen-locks.<ns>`).
+func (b *Broker) SetLockIn(ns, name string, row LockRow) {
 	b.mu.Lock()
-	b.locks[name] = &row
+	b.locks[kvKey(lockKVNamespace(ns), name)] = &row
 	b.mu.Unlock()
+}
+
+// LockIn returns the live lock row in Queen namespace `ns` (nil when absent or expired).
+func (b *Broker) LockIn(ns, name string) *LockRow {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if r := b.lockRow(lockKVNamespace(ns), name); r != nil {
+		c := *r
+		return &c
+	}
+	return nil
 }
 
 // Txns is every applied transaction.
@@ -638,8 +665,8 @@ func (b *Broker) kvCall(ops []interface{}) map[string]interface{} {
 	return map[string]interface{}{"results": results}
 }
 
-func (b *Broker) lockRow(name string) *LockRow {
-	r := b.locks[name]
+func (b *Broker) lockRow(kvNs, name string) *LockRow {
+	r := b.locks[kvKey(kvNs, name)]
 	if r != nil && r.ExpiresAt.After(time.Now()) {
 		return r
 	}
@@ -651,11 +678,13 @@ func (b *Broker) locksCall(ops []interface{}) map[string]interface{} {
 	for _, raw := range ops {
 		op, _ := raw.(map[string]interface{})
 		name, _ := op["name"].(string)
+		appNs, _ := op["namespace"].(string)
+		kvNs := lockKVNamespace(appNs)
 		owner, _ := op["owner"].(string)
-		row := b.lockRow(name)
+		row := b.lockRow(kvNs, name)
 		ttl := time.Duration(numOr(op["ttlSeconds"], 0) * float64(time.Second))
 		guard := func(token int64) map[string]interface{} {
-			return map[string]interface{}{"op": "check", "ns": "queen-locks", "key": name, "expect": float64(token), "required": true}
+			return map[string]interface{}{"op": "check", "ns": kvNs, "key": name, "expect": float64(token), "required": true}
 		}
 		token := int64(numOr(op["token"], 0))
 		switch op["op"] {
@@ -667,7 +696,7 @@ func (b *Broker) locksCall(ops []interface{}) map[string]interface{} {
 			}
 			b.stamp()
 			b.tokens++
-			b.locks[name] = &LockRow{Owner: owner, Token: b.tokens, ExpiresAt: time.Now().Add(ttl)}
+			b.locks[kvKey(kvNs, name)] = &LockRow{Owner: owner, Token: b.tokens, ExpiresAt: time.Now().Add(ttl)}
 			results = append(results, map[string]interface{}{"acquired": true, "slot": 0.0, "token": float64(b.tokens), "owner": owner, "guard": guard(b.tokens)})
 		case "renew":
 			if row == nil || row.Token != token {
@@ -676,7 +705,7 @@ func (b *Broker) locksCall(ops []interface{}) map[string]interface{} {
 			}
 			b.stamp()
 			b.tokens++
-			b.locks[name] = &LockRow{Owner: row.Owner, Token: b.tokens, ExpiresAt: time.Now().Add(ttl)}
+			b.locks[kvKey(kvNs, name)] = &LockRow{Owner: row.Owner, Token: b.tokens, ExpiresAt: time.Now().Add(ttl)}
 			results = append(results, map[string]interface{}{"renewed": true, "slot": 0.0, "token": float64(b.tokens), "guard": guard(b.tokens)})
 		case "release":
 			if row == nil || row.Token != token {
@@ -684,7 +713,7 @@ func (b *Broker) locksCall(ops []interface{}) map[string]interface{} {
 				continue
 			}
 			b.stamp()
-			delete(b.locks, name)
+			delete(b.locks, kvKey(kvNs, name))
 			results = append(results, map[string]interface{}{"released": true})
 		case "get":
 			holders := []interface{}{}
@@ -812,8 +841,8 @@ func (b *Broker) transaction(body map[string]interface{}, rawKV []json.RawMessag
 		key, _ := op["key"].(string)
 		expect, hasExpect := op["expect"]
 		ev := int64(numOr(expect, 0))
-		if op["op"] == "check" && ns == "queen-locks" {
-			row := b.lockRow(key)
+		if op["op"] == "check" && isLockKVNamespace(ns) {
+			row := b.lockRow(ns, key)
 			if row == nil {
 				return fail("missing", nil, nil), nil, false
 			}

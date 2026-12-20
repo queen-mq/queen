@@ -29,9 +29,16 @@ func sha256Hex(s string) string {
 	return hex.EncodeToString(h[:])
 }
 
-// QueryQueueName is the ephemeral queue the runner of queryID (shard index) answers on.
+// QueryQueueName is the ephemeral queue the runner of queryID (shard index)
+// answers on in the default namespace.
 func QueryQueueName(queryID string, index int) string {
-	return "queen-feed-q." + sha256Hex("queen-feed\n" + queryID)[:16] + "." + strconv.Itoa(index)
+	return QueryQueueNameIn("", queryID, index)
+}
+
+// QueryQueueNameIn is the ephemeral queue the runner of queryID (shard index)
+// answers on in Queen namespace `namespace` ("" = default).
+func QueryQueueNameIn(namespace, queryID string, index int) string {
+	return "queen-feed-q." + sha256Hex(PositionNamespaceOf(namespace) + "\n" + queryID)[:16] + "." + strconv.Itoa(index)
 }
 
 // stateServer is the loop that answers questions for one active runner.
@@ -152,25 +159,42 @@ func (s *stateServer) safeAnswer(req map[string]interface{}) (reply map[string]i
 
 // FeedView asks the runners of a stream about their live state (Stream.view).
 type FeedView struct {
-	broker  Broker
-	queryID string
-	shards  int
-	timeout time.Duration
+	broker    Broker
+	queryID   string
+	namespace string
+	posNS     string
+	shards    int
+	timeout   time.Duration
 }
 
 // NewView is Stream.view(queen, queryId, { shards, timeoutMillis }): shards 0
 // reads the stream's layout from KV (else 1); timeoutMillis 0 is 5000.
 func NewView(b Broker, queryID string, shards int, timeoutMillis int) (*FeedView, error) {
+	return NewViewIn(b, queryID, "", shards, timeoutMillis)
+}
+
+// NewViewIn is NewView scoped to Queen namespace `namespace` (`queen-feed.<namespace>`).
+func NewViewIn(b Broker, queryID, namespace string, shards int, timeoutMillis int) (*FeedView, error) {
 	if b == nil || b.Ephemeral() == nil {
 		return nil, errors.New("Stream.view(queen, queryId): pass the Queen client (it asks over ephemeral queues)")
 	}
 	if queryID == "" {
 		return nil, errors.New("Stream.view: queryId is the stream's queryId")
 	}
+	if err := requireNamespace(namespace); err != nil {
+		return nil, err
+	}
 	if timeoutMillis <= 0 {
 		timeoutMillis = defaultViewTimeoutMillis
 	}
-	return &FeedView{broker: b, queryID: queryID, shards: shards, timeout: time.Duration(timeoutMillis) * time.Millisecond}, nil
+	return &FeedView{
+		broker:    b,
+		queryID:   queryID,
+		namespace: namespace,
+		posNS:     PositionNamespaceOf(namespace),
+		shards:    shards,
+		timeout:   time.Duration(timeoutMillis) * time.Millisecond,
+	}, nil
 }
 
 // ViewTimeoutError: no runner answered in time.
@@ -249,7 +273,7 @@ func (v *FeedView) shardCount(ctx context.Context) int {
 	if v.shards > 0 {
 		return v.shards
 	}
-	row, err := v.broker.KVGet(ctx, PositionNamespace, v.queryID+"#layout")
+	row, err := v.broker.KVGet(ctx, v.posNS, v.queryID+"#layout")
 	if err == nil && row.Found {
 		if n := jsv.Get(row.Value, "shards"); jsv.IsInteger(n) {
 			f, _ := jsv.Num(n)
@@ -282,7 +306,7 @@ func (v *FeedView) ask(ctx context.Context, question map[string]interface{}) ([]
 		wg.Add(1)
 		go func(i, idx int) {
 			defer wg.Done()
-			errs[i] = eph.Push(ctx, QueryQueueName(v.queryID, idx), []interface{}{q})
+			errs[i] = eph.Push(ctx, QueryQueueNameIn(v.namespace, v.queryID, idx), []interface{}{q})
 		}(i, idx)
 	}
 	wg.Wait()

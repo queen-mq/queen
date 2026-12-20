@@ -290,7 +290,7 @@ func (r *Runner) describe() interface{} {
 	if r.hash != "" {
 		hash = r.hash
 	}
-	return jsv.Ordered{
+	out := jsv.Ordered{
 		{K: "v", V: float64(aboutFormat)},
 		{K: "queryId", V: r.queryID},
 		{K: "hash", V: hash},
@@ -304,6 +304,10 @@ func (r *Runner) describe() interface{} {
 		{K: "lockTtl", V: clip(durationText(r.opts.lockTTL), 0)},
 		{K: "positionCommitMillis", V: r.opts.positionCommitMillis},
 	}
+	if r.namespace != "" {
+		out = append(out, jsv.Pair{K: "namespace", V: r.namespace})
+	}
+	return out
 }
 
 // aboutValue is the description, made once per process (nil when it cannot be made).

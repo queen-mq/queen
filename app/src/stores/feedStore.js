@@ -26,12 +26,13 @@ import { ref, shallowRef } from 'vue'
 
 import { kv as kvApi } from '@/api'
 import { describeApiError } from '@/api/errors'
-import { locksListBody, permitsOf } from '@/composables/useLocks'
+import { LOCKS_NAMESPACE, locksListBody, permitsOf } from '@/composables/useLocks'
+import { namespaceOptions } from '@/composables/useKvView'
 import { readSinceRefresh } from '@/composables/useRefresh'
 import { isMissingRoute } from '@/stores/routeSupport'
 import { currentEpoch, onClusterChange } from '@/stores/identity'
 import {
-  FEED_LOCK_PREFIX, FEED_NAMESPACE, feedKeysToRead, feedStreamRows, scanFeedKeys,
+  FEED_LOCK_PREFIX, FEED_NAMESPACE, discoverFeedScopes, feedKeysToRead, feedStreamRows, scanFeedKeys,
 } from '@/console/streams/feedStreams'
 
 const DEFAULT_TTL_MS = 30_000
@@ -59,25 +60,70 @@ async function inBatches(items, n, fn) {
 async function load(epoch) {
   const quiet = { quiet: true, probe: true }
   try {
-    const { keys, exact: scanned } = await scanFeedKeys(async (body) => (await kvApi.list(body, quiet)).data)
-    if (epoch !== currentEpoch()) return
-    // The descriptions and layouts move rarely, the records at every commit.
-    const stale = feedKeysToRead(keys).filter((k) => {
-      const v = keys.get(k)?.version
-      return v == null || values.get(k)?.version !== v
-    })
-    await inBatches(stale, READS_AT_ONCE, async (k) => {
-      const row = (await kvApi.get(FEED_NAMESPACE, k, quiet)).data
-      if (row && row.found) values.set(k, { version: row.version ?? keys.get(k)?.version ?? null, value: row.value })
-      else values.delete(k)
-    })
-    for (const k of [...values.keys()]) if (!keys.has(k)) values.delete(k)
-    // Always asked: a runner that has not committed yet has its lock and no key.
-    const permits = permitsOf((await kvApi.list(locksListBody({ prefix: FEED_LOCK_PREFIX, limit: 1000 }), quiet)).data?.rows)
-    if (epoch !== currentEpoch()) return
-    const vals = new Map([...values.entries()].map(([k, v]) => [k, v.value]))
-    rows.value = feedStreamRows({ keys, values: vals, permits, now: Date.now() })
-    exact.value = scanned
+    // Discover both default (`queen-feed` / `queen-locks`) and namespaced
+    // (`queen-feed.<ns>` / `queen-locks.<ns>`) feed scopes in one call.
+    let scopes
+    try {
+      const nsResp = await kvApi.namespaces(quiet)
+      if (epoch !== currentEpoch()) return
+      scopes = discoverFeedScopes(namespaceOptions(nsResp.data))
+    } catch (e) {
+      const status = e?.status ?? e?.response?.status
+      if (isMissingRoute(e) || status === 404 || status === 405) {
+        // An older broker without /resources/kv/namespaces: read the bare default namespaces.
+        scopes = [{ appNs: '', feedNs: FEED_NAMESPACE, lockNs: LOCKS_NAMESPACE, hasFeed: true, hasLocks: true }]
+      } else {
+        throw e
+      }
+    }
+
+    const liveCacheKeys = new Set()
+    const allRows = []
+    let allExact = true
+    const now = Date.now()
+
+    for (const scope of scopes) {
+      let keys = new Map()
+      if (scope.hasFeed) {
+        const scanned = await scanFeedKeys(
+          async (body) => (await kvApi.list(body, quiet)).data,
+          { namespace: scope.feedNs },
+        )
+        if (epoch !== currentEpoch()) return
+        keys = scanned.keys
+        if (!scanned.exact) allExact = false
+      }
+      // The descriptions and layouts move rarely, the records at every commit.
+      const stale = feedKeysToRead(keys).filter((k) => {
+        const ck = `${scope.feedNs}\u0000${k}`
+        liveCacheKeys.add(ck)
+        const v = keys.get(k)?.version
+        return v == null || values.get(ck)?.version !== v
+      })
+      for (const k of keys.keys()) liveCacheKeys.add(`${scope.feedNs}\u0000${k}`)
+      await inBatches(stale, READS_AT_ONCE, async (k) => {
+        const ck = `${scope.feedNs}\u0000${k}`
+        const row = (await kvApi.get(scope.feedNs, k, quiet)).data
+        if (row && row.found) values.set(ck, { version: row.version ?? keys.get(k)?.version ?? null, value: row.value })
+        else values.delete(ck)
+      })
+      // Always asked when locks exist: a runner that has not committed yet has its lock and no key.
+      const permits = scope.hasLocks
+        ? permitsOf((await kvApi.list(locksListBody({ namespace: scope.lockNs, prefix: FEED_LOCK_PREFIX, limit: 1000 }), quiet)).data?.rows, scope.lockNs)
+        : []
+      if (epoch !== currentEpoch()) return
+      const scopeVals = new Map()
+      for (const k of keys.keys()) {
+        const entry = values.get(`${scope.feedNs}\u0000${k}`)
+        if (entry) scopeVals.set(k, entry.value)
+      }
+      allRows.push(...feedStreamRows({ keys, values: scopeVals, permits, now, kvNamespace: scope.feedNs }))
+    }
+
+    for (const ck of [...values.keys()]) if (!liveCacheKeys.has(ck)) values.delete(ck)
+    allRows.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : a.namespace < b.namespace ? -1 : a.namespace > b.namespace ? 1 : 0))
+    rows.value = allRows
+    exact.value = allExact
     error.value = null
     lastFetched.value = Date.now()
   } catch (e) {

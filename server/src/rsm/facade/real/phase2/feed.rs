@@ -100,6 +100,10 @@ struct FeedBody {
     since: Option<String>,
     #[serde(default)]
     queues: Option<Vec<String>>,
+    /// Scope the feed to queues belonging to this Queen namespace (optional).
+    /// Omitted or empty reads every queue of the tenant on this sub-cluster.
+    #[serde(default)]
+    namespace: Option<String>,
     #[serde(default)]
     partitions: Option<Vec<String>>,
     #[serde(default)]
@@ -157,6 +161,7 @@ struct Shard {
 struct FeedAsk {
     start: Start,
     since_us: Option<i64>,
+    namespace: Option<String>,
     patterns: Option<Vec<String>>,
     partitions: Option<HashSet<String>>,
     conds: Vec<Cond>,
@@ -222,6 +227,18 @@ impl FeedAsk {
                 ));
             }
         }
+        let namespace = match b.namespace {
+            None => None,
+            Some(ns) if ns.is_empty() => None,
+            Some(ns) if crate::namespaces::valid_name(&ns) => Some(ns),
+            Some(ns) => {
+                return Err(format!(
+                    "namespace: {ns:?} does not match ^[a-z0-9][a-z0-9._-]*$, at most {} bytes, \
+                     and must not start with queen-",
+                    crate::namespaces::MAX_NAME_LEN
+                ))
+            }
+        };
         let patterns = match b.queues {
             None => None,
             Some(q) if q.is_empty() => None,
@@ -298,6 +315,7 @@ impl FeedAsk {
             FeedAsk {
                 start,
                 since_us,
+                namespace,
                 patterns,
                 partitions,
                 conds,
@@ -824,8 +842,13 @@ fn feed_read(
             let applied = r.applied_index()?;
             let safe = now.saturating_sub(1).max(0);
             let mut names: Vec<String> = Vec::new();
-            crate::rsm::moving::scan_awake_queues(r, tenant, usize::MAX, &mut |name, _cfg| {
-                if ask.selects_queue(name) {
+            crate::rsm::moving::scan_awake_queues(r, tenant, usize::MAX, &mut |name, cfg| {
+                if ask.selects_queue(name)
+                    && ask
+                        .namespace
+                        .as_deref()
+                        .is_none_or(|ns| crate::rsm::owner::namespace_of_config(&cfg) == ns)
+                {
                     names.push(name.to_string());
                 }
                 names.len() < MAX_QUEUES

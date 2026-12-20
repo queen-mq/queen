@@ -10,6 +10,19 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 
+/// `^[a-z0-9][a-z0-9._-]{0,51}$`, not starting with `queen-`: matches the
+/// broker's namespace rule (`server/src/namespaces.rs::valid_name`).
+pub fn valid_namespace(name: &str) -> bool {
+    let b = name.as_bytes();
+    !b.is_empty()
+        && b.len() <= 52
+        && !name.starts_with("queen-")
+        && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
+        && b.iter().all(|c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(*c, b'.' | b'_' | b'-')
+        })
+}
+
 /// `^[a-z0-9][a-z0-9_-]{0,47}$`.
 pub fn valid_connector_name(name: &str) -> bool {
     let b = name.as_bytes();
@@ -77,6 +90,14 @@ pub struct ConnectorDoc {
     pub kind: Kind,
     #[serde(default, skip_serializing_if = "Engine::is_postgres")]
     pub engine: Engine,
+    /// Optional Queen namespace this connector belongs to. When set, a
+    /// source's runtime pointer and lease live in `queen-pg.<namespace>` so
+    /// they commit in the same sub-cluster as that namespace's queues and
+    /// move with it; when absent, they live in `queen-pg` (the default
+    /// namespace). The connector document itself always stays in `queen-pg`
+    /// of the internal tenant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
     #[serde(default = "yes")]
     pub enabled: bool,
     pub connection: ConnectionSpec,
@@ -411,6 +432,12 @@ impl ConnectorDoc {
             .as_ref()
             .and_then(|s| s.publication.clone())
             .unwrap_or_else(|| format!("queen_{}", name.replace('-', "_")))
+    }
+
+    /// The KV namespace of this connector's runtime state (`queen-pg`, or
+    /// `queen-pg.<namespace>` when `namespace` is set).
+    pub fn kv_namespace(&self) -> String {
+        crate::queen::kv_namespace(self.namespace.as_deref())
     }
 
     /// The sink's consumer group (default `pg-<name>`).

@@ -1,7 +1,9 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
-import { LOCKS_NAMESPACE, locksListBody, permitOf, permitsOf, splitPermitKey } from '../src/composables/useLocks.js'
+import {
+  LOCKS_NAMESPACE, isLocksNamespace, lockAppNamespace, locksListBody, permitOf, permitsOf, splitPermitKey,
+} from '../src/composables/useLocks.js'
 
 // The Locks page's pure half. A permit is a KV row (server/src/locks.rs), so
 // everything here is how a row of the console's KV listing reads as one, and
@@ -117,4 +119,20 @@ test('a page tells a semaphore by what it can see of it', () => {
   ])
   assert.deepEqual(permitsOf(null), [])
   assert.deepEqual(permitsOf([null, {}, { key: 7 }]), [])
+})
+
+test('namespaced locks namespaces (`queen-locks.<ns>`) are recognized and tagged', () => {
+  assert.equal(isLocksNamespace('queen-locks'), true)
+  assert.equal(isLocksNamespace('queen-locks.billing'), true)
+  assert.equal(isLocksNamespace('queen-locks.'), false)
+  assert.equal(isLocksNamespace('billing'), false)
+  assert.equal(lockAppNamespace('queen-locks'), '')
+  assert.equal(lockAppNamespace('queen-locks.billing'), 'billing')
+  assert.deepEqual(locksListBody({ namespace: 'queen-locks.billing', limit: 50 }), {
+    namespace: 'queen-locks.billing', includeExpired: false, limit: 50,
+  })
+  const [p] = permitsOf([row({ key: 'invoice#0', value: { owner: 'w1' } })], 'queen-locks.billing')
+  assert.equal(p.namespace, 'billing')
+  assert.equal(p.kvNamespace, 'queen-locks.billing')
+  assert.equal(p.name, 'invoice')
 })

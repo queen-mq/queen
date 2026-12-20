@@ -130,6 +130,7 @@ pub struct MySource {
     status: StatusCell,
     metrics: Arc<ConnMetrics>,
     server_id: u32,
+    kv_ns: String,
     pointer_key: String,
     lease_key: String,
 }
@@ -152,7 +153,9 @@ impl MySource {
         let server_id = server_id(&ctx.tenant, &ctx.name, &spec);
         status.set("engine", json!("mysql"));
         status.set("serverId", json!(server_id));
+        let kv_ns = doc.kv_namespace();
         Ok(Arc::new(MySource {
+            kv_ns,
             pointer_key: shared::pointer_key(&ctx.name),
             lease_key: shared::lease_key(&ctx.name),
             ctx,
@@ -175,8 +178,9 @@ impl MySource {
             stop.wait().await;
             return Ok(RunEnd::Stopped);
         }
-        let lease = Arc::new(Lease::new(
+        let lease = Arc::new(Lease::new_in(
             self.ctx.api.clone(),
+            self.kv_ns.clone(),
             self.lease_key.clone(),
             &self.ctx.knobs.node,
             self.ctx.knobs.lease_ttl_ms,
@@ -288,7 +292,8 @@ impl MySource {
         self.metrics.owner.store(1, Ordering::Relaxed);
         self.status.set_phase("connecting");
         let api = self.ctx.api.clone();
-        let held = shared::read_doc::<MyPointer>(api.as_ref(), &self.pointer_key).await?;
+        let held =
+            shared::read_doc_in::<MyPointer>(api.as_ref(), &self.kv_ns, &self.pointer_key).await?;
         if self.doc.deleting.is_some() {
             // Nothing lives on the database for a MySQL source: the
             // pointer goes, whatever `dropSlot` said.
@@ -315,7 +320,8 @@ impl MySource {
             Some(h) => h,
             None => {
                 let doc = self.fresh_pointer(&info, status.executed.clone(), &tables, false);
-                let version = shared::create(api.as_ref(), &self.pointer_key, &doc).await?;
+                let version =
+                    shared::create_in(api.as_ref(), &self.kv_ns, &self.pointer_key, &doc).await?;
                 tracing::info!(
                     target: crate::LOG_TARGET,
                     connector = %self.ctx.name,
@@ -473,15 +479,27 @@ impl MySource {
         );
         let mut doc = self.fresh_pointer(info, executed.clone(), tables, true);
         doc.resynced_at = Some(at.to_string());
-        let version =
-            shared::replace(self.ctx.api.as_ref(), &self.pointer_key, &doc, held.version).await?;
+        let version = shared::replace_in(
+            self.ctx.api.as_ref(),
+            &self.kv_ns,
+            &self.pointer_key,
+            &doc,
+            held.version,
+        )
+        .await?;
         self.status.set("resyncedAt", json!(at));
         Ok(Held { doc, version })
     }
 
     async fn teardown(&self, held: Option<Held<MyPointer>>) -> Result<RunEnd> {
         if let Some(h) = held {
-            shared::delete(self.ctx.api.as_ref(), &self.pointer_key, h.version).await?;
+            shared::delete_in(
+                self.ctx.api.as_ref(),
+                &self.kv_ns,
+                &self.pointer_key,
+                h.version,
+            )
+            .await?;
         }
         tracing::info!(
             target: crate::LOG_TARGET,

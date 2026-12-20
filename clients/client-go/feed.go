@@ -38,7 +38,19 @@ func (q *Queen) Feed(opts FeedOptions) (*FeedReader, error) {
 	if len(urls) > 0 && strings.HasPrefix(urls[0], "https://") {
 		scheme = "https"
 	}
-	return feed.NewReader(&feedPoster{hc: q.httpClient}, q.nodePoster, scheme, opts)
+	return feed.NewReader(&feedPoster{hc: q.httpClient, route: feedRoute(opts)}, q.nodePoster, scheme, opts)
+}
+
+func feedRoute(opts FeedOptions) *RouteHint {
+	if opts.Namespace != "" {
+		return &RouteHint{Namespace: opts.Namespace}
+	}
+	for _, q := range opts.Queues {
+		if q != "" && !strings.ContainsAny(q, "*?") {
+			return &RouteHint{Queue: q}
+		}
+	}
+	return nil
 }
 
 // nodePoster is a client to one node, with this client's credentials and timeouts.
@@ -64,12 +76,13 @@ func (q *Queen) nodePoster(baseURL string) (feed.Poster, error) {
 }
 
 type feedPoster struct {
-	hc  *HttpClient
-	own bool
+	hc    *HttpClient
+	route *RouteHint
+	own   bool
 }
 
 func (p *feedPoster) PostFeed(ctx context.Context, body []byte, timeout time.Duration) ([]byte, error) {
-	raw, err := p.hc.PostRawTimeout(ctx, "/api/v1/feed", json.RawMessage(body), int(timeout/time.Millisecond))
+	raw, err := p.hc.PostRawTimeout(ctx, "/api/v1/feed", json.RawMessage(body), int(timeout/time.Millisecond), routed(p.route)...)
 	if err != nil {
 		return nil, feedStatusError(err)
 	}

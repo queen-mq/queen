@@ -626,7 +626,12 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
             } => {
                 let reserved = name == CATALOG_KV_NS
                     || name == namespaces::CROSS_KV_NS
-                    || name.starts_with(namespaces::LOCKS_KV_NS);
+                    || name == namespaces::LOCKS_KV_NS
+                    || name.starts_with(namespaces::LOCKS_KV_NS_PREFIX)
+                    || name == namespaces::PG_KV_NS
+                    || name.starts_with(namespaces::PG_KV_NS_PREFIX)
+                    || name == namespaces::FEED_KV_NS
+                    || name.starts_with(namespaces::FEED_KV_NS_PREFIX);
                 let ok = match kind.as_str() {
                     namespaces::ALIAS_KV => !reserved && name != namespace,
                     namespaces::ALIAS_LOCK => {
@@ -867,8 +872,9 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         if let Some(q) = found {
             return has_data(format!("queue {q}"));
         }
-        // KV rows: the namespace's own, and its locks'.
-        for kv_ns in [namespace.to_string(), namespaces::locks_kv_ns(namespace)] {
+        // KV rows: the namespace's own, its locks', its connectors' and its
+        // feed streams'.
+        for kv_ns in crate::rsm::owner::kv_namespaces_of(namespace) {
             let mut flight: HashMap<String, Option<KvRow>> = HashMap::new();
             if ov.tenant_kv_in_flight(tenant, &kv_ns, &mut flight) {
                 return busy();

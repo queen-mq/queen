@@ -86,6 +86,12 @@ fn lease_key(name: &str) -> String {
     format!("src:{name}:lease")
 }
 
+/// The KV namespace holding a connector document's runtime state (`queen-pg`,
+/// or `queen-pg.<namespace>` when the document sets `namespace`).
+fn doc_kv_namespace(value: &Value) -> String {
+    queen_pg::queen::kv_namespace(value["namespace"].as_str())
+}
+
 /// This cell's key, read once: `None` when the broker has none, and then no
 /// password is ever accepted.
 fn process_key() -> Option<&'static Encryption> {
@@ -242,46 +248,52 @@ async fn delete_doc(st: &AppState, tenant: &str, name: &str, expect: i64) -> Res
     .map(|_| ())
 }
 
-/// The runtime state of the sources `names` of `tenant`, by name:
-/// `{"pointer": …, "lease": …}`, `null` for what is not there (a lease is
-/// gone once its TTL has passed).
+/// The runtime state of the sources `sources` (`(name, kv_ns)`) of `tenant`,
+/// by name: `{"pointer": …, "lease": …}`, `null` for what is not there (a
+/// lease is gone once its TTL has passed). Sources are grouped by their
+/// runtime KV namespace so each `getMany` stays in one namespace's sub-cluster.
 async fn source_states(
     st: &AppState,
     tenant: &str,
-    names: &[String],
+    sources: &[(String, String)],
 ) -> Result<HashMap<String, Value>, Response> {
-    let keys: Vec<String> = names
-        .iter()
-        .flat_map(|n| [pointer_key(n), lease_key(n)])
-        .collect();
-    let mut rows: HashMap<String, Value> = HashMap::new();
-    for chunk in keys.chunks(STATE_KEYS_PER_CALL) {
-        let results = kv(
-            st,
-            tenant,
-            vec![serde_json::json!({"op": "getMany", "ns": KV_NAMESPACE, "keys": chunk})],
-        )
-        .await?;
-        for row in results[0]["rows"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
-        {
-            if let Some(key) = row["key"].as_str() {
-                rows.insert(key.to_string(), row["value"].clone());
+    let mut by_ns: std::collections::BTreeMap<&str, Vec<&str>> = std::collections::BTreeMap::new();
+    for (name, ns) in sources {
+        by_ns.entry(ns.as_str()).or_default().push(name.as_str());
+    }
+    let mut out: HashMap<String, Value> = HashMap::with_capacity(sources.len());
+    for (ns, names) in by_ns {
+        let keys: Vec<String> = names
+            .iter()
+            .flat_map(|n| [pointer_key(n), lease_key(n)])
+            .collect();
+        let mut rows: HashMap<String, Value> = HashMap::new();
+        for chunk in keys.chunks(STATE_KEYS_PER_CALL) {
+            let results = kv(
+                st,
+                tenant,
+                vec![serde_json::json!({"op": "getMany", "ns": ns, "keys": chunk})],
+            )
+            .await?;
+            for row in results[0]["rows"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+            {
+                if let Some(key) = row["key"].as_str() {
+                    rows.insert(key.to_string(), row["value"].clone());
+                }
             }
         }
-    }
-    Ok(names
-        .iter()
-        .map(|n| {
+        for n in names {
             let state = serde_json::json!({
                 "pointer": rows.get(&pointer_key(n)).cloned().unwrap_or(Value::Null),
                 "lease": rows.get(&lease_key(n)).cloned().unwrap_or(Value::Null),
             });
-            (n.clone(), state)
-        })
-        .collect())
+            out.insert(n.to_string(), state);
+        }
+    }
+    Ok(out)
 }
 
 fn is_source(value: &Value) -> bool {
@@ -452,10 +464,10 @@ pub(crate) async fn list(st: &AppState, tenant: &str) -> Response {
             _ => break,
         }
     }
-    let sources: Vec<String> = docs
+    let sources: Vec<(String, String)> = docs
         .iter()
         .filter(|(_, v)| is_source(v))
-        .map(|(n, _)| n.clone())
+        .map(|(n, v)| (n.clone(), doc_kv_namespace(v)))
         .collect();
     let mut states = match source_states(st, tenant, &sources).await {
         Ok(s) => s,
@@ -487,7 +499,8 @@ pub(crate) async fn get_one(st: &AppState, tenant: &str, name: &str) -> Response
         Err(resp) => return resp,
     };
     let state = if is_source(&stored.value) {
-        match source_states(st, tenant, &[name.to_string()]).await {
+        let ns = doc_kv_namespace(&stored.value);
+        match source_states(st, tenant, &[(name.to_string(), ns)]).await {
             Ok(mut s) => s.remove(name).unwrap_or(Value::Null),
             Err(resp) => return resp,
         }
@@ -600,6 +613,24 @@ pub(crate) async fn put(
                 doc.kind.as_str()
             ),
         );
+    }
+    if doc.kind == Kind::Source {
+        if let Some(s) = &stored {
+            let old_ns = s.value["namespace"].as_str().filter(|x| !x.is_empty());
+            let new_ns = doc.namespace.as_deref().filter(|x| !x.is_empty());
+            if old_ns != new_ns {
+                return refuse(
+                    StatusCode::CONFLICT,
+                    "namespace_change",
+                    format!(
+                        "source `{name}` keeps its pointer in {}, and a source never changes \
+                         namespace: delete it first, then create it in {}",
+                        queen_pg::queen::kv_namespace(old_ns),
+                        queen_pg::queen::kv_namespace(new_ns),
+                    ),
+                );
+            }
+        }
     }
     match doc.connection.password.take() {
         // Removing the stored password: no key needed for that.
@@ -746,9 +777,10 @@ pub(crate) async fn delete(
         if let Err(resp) = delete_doc(st, tenant, name, stored.version).await {
             return resp;
         }
+        let runtime_ns = doc.kv_namespace();
         let runtime = vec![
-            serde_json::json!({"op": "delete", "ns": KV_NAMESPACE, "key": pointer_key(name)}),
-            serde_json::json!({"op": "delete", "ns": KV_NAMESPACE, "key": lease_key(name)}),
+            serde_json::json!({"op": "delete", "ns": runtime_ns, "key": pointer_key(name)}),
+            serde_json::json!({"op": "delete", "ns": runtime_ns, "key": lease_key(name)}),
         ];
         if let Err(resp) = kv(st, tenant, runtime).await {
             return resp;
@@ -806,9 +838,10 @@ pub(crate) async fn delete(
     if let Err(resp) = delete_doc(st, tenant, name, stored.version).await {
         return resp;
     }
+    let runtime_ns = doc.kv_namespace();
     let runtime = vec![
-        serde_json::json!({"op": "delete", "ns": KV_NAMESPACE, "key": pointer_key(name)}),
-        serde_json::json!({"op": "delete", "ns": KV_NAMESPACE, "key": lease_key(name)}),
+        serde_json::json!({"op": "delete", "ns": runtime_ns, "key": pointer_key(name)}),
+        serde_json::json!({"op": "delete", "ns": runtime_ns, "key": lease_key(name)}),
     ];
     if let Err(resp) = kv(st, tenant, runtime).await {
         return resp;
@@ -1393,6 +1426,103 @@ mod tests {
 
         let (status, body) = answer(delete(&st, DEFAULT_TENANT, "cdc", Some("maybe")).await).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn namespaced_source_reads_and_deletes_state_in_queen_pg_dot_ns() {
+        let st = state("ns-source");
+        let enc = Encryption::for_test([9u8; 32]);
+
+        let mut billing_src = source_doc(None);
+        billing_src["namespace"] = json!("billing");
+        put_ok(&st, &enc, DEFAULT_TENANT, "bsrc", &billing_src).await;
+        put_ok(&st, &enc, DEFAULT_TENANT, "dsrc", &source_doc(None)).await;
+
+        // Changing a source's namespace is refused with 409 namespace_change.
+        let mut moved = billing_src.clone();
+        moved["namespace"] = json!("other");
+        let (status, body) = answer(
+            put(
+                &st,
+                Some(&enc),
+                DEFAULT_TENANT,
+                "bsrc",
+                moved.to_string().as_bytes(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"], "namespace_change", "{body}");
+
+        // Write runtime state for `bsrc` in `queen-pg.billing` and for `dsrc`
+        // in bare `queen-pg`.
+        kv_as(
+            &st,
+            DEFAULT_TENANT,
+            vec![
+                json!({"op": "put", "ns": "queen-pg.billing", "key": "src:bsrc:pointer",
+                       "value": {"lsn": "0/B1"}, "forever": true}),
+                json!({"op": "put", "ns": "queen-pg.billing", "key": "src:bsrc:lease",
+                       "value": {"node": "nb"}, "ttlSeconds": 60}),
+            ],
+        )
+        .await;
+        kv_as(
+            &st,
+            DEFAULT_TENANT,
+            vec![
+                json!({"op": "put", "ns": "queen-pg", "key": "src:dsrc:pointer",
+                       "value": {"lsn": "0/D1"}, "forever": true}),
+                json!({"op": "put", "ns": "queen-pg", "key": "src:bsrc:pointer",
+                       "value": {"lsn": "0/WRONG"}, "forever": true}),
+            ],
+        )
+        .await;
+
+        // GET one reads from queen-pg.billing, not bare queen-pg.
+        let (status, one) = answer(get_one(&st, DEFAULT_TENANT, "bsrc").await).await;
+        assert_eq!(status, StatusCode::OK, "{one}");
+        assert_eq!(one["namespace"], "billing", "{one}");
+        assert_eq!(one["state"]["pointer"]["lsn"], "0/B1", "{one}");
+        assert_eq!(one["state"]["lease"]["node"], "nb", "{one}");
+
+        // GET list fetches each source from its own runtime KV namespace.
+        let (status, all) = answer(list(&st, DEFAULT_TENANT).await).await;
+        assert_eq!(status, StatusCode::OK, "{all}");
+        let arr = all["connectors"].as_array().expect("connectors");
+        let b = arr.iter().find(|c| c["name"] == "bsrc").expect("bsrc");
+        let d = arr.iter().find(|c| c["name"] == "dsrc").expect("dsrc");
+        assert_eq!(b["state"]["pointer"]["lsn"], "0/B1", "{b}");
+        assert_eq!(d["state"]["pointer"]["lsn"], "0/D1", "{d}");
+
+        // DELETE ?dropSlot=false removes runtime state from queen-pg.billing
+        // and leaves bare queen-pg untouched.
+        let (status, del) = answer(delete(&st, DEFAULT_TENANT, "bsrc", Some("false")).await).await;
+        assert_eq!(status, StatusCode::OK, "{del}");
+        let left_billing = kv_as(
+            &st,
+            DEFAULT_TENANT,
+            vec![json!({"op": "getMany", "ns": "queen-pg.billing",
+                        "keys": ["src:bsrc:pointer", "src:bsrc:lease"]})],
+        )
+        .await;
+        assert!(
+            left_billing[0]["rows"]
+                .as_array()
+                .is_some_and(Vec::is_empty),
+            "billing runtime rows must be deleted: {left_billing:?}"
+        );
+        let left_bare = kv_as(
+            &st,
+            DEFAULT_TENANT,
+            vec![json!({"op": "get", "ns": "queen-pg", "key": "src:bsrc:pointer"})],
+        )
+        .await;
+        assert_eq!(
+            left_bare[0]["found"], true,
+            "bare queen-pg row must not be touched: {left_bare:?}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]

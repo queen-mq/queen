@@ -861,3 +861,56 @@ async fn a_file_without_a_usable_index_gives_the_same_answers() {
     f.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn feed_namespace_filters_to_queues_of_that_namespace() {
+    let dir = scratch("namespace-filter");
+    let f = RaftFacade::open(&build_ctx(&dir)).expect("open facade");
+
+    for (q, ns) in [
+        ("invoices", Some("billing")),
+        ("orders", None),
+        ("events", Some("analytics")),
+    ] {
+        let mut cfg = json!({ "queue": q });
+        if let Some(ns) = ns {
+            cfg["namespace"] = json!(ns);
+        }
+        let out = f
+            .api(
+                ctx(),
+                ApiReq {
+                    method: "POST".into(),
+                    path: "/api/v1/configure".into(),
+                    query: None,
+                    body: cfg.to_string().into_bytes(),
+                },
+            )
+            .await
+            .expect("configure");
+        assert_eq!(out.status, 200, "{}", out.body);
+    }
+    push(
+        &f,
+        json!([
+            {"queue":"invoices","partition":"p1","payload":{"n":1},"transactionId":"b1"},
+            {"queue":"orders","partition":"p1","payload":{"n":2},"transactionId":"d1"},
+            {"queue":"events","partition":"p1","payload":{"n":3},"transactionId":"a1"}
+        ]),
+    )
+    .await;
+
+    let (status, v) = feed(&f, json!({"from":"earliest","namespace":"billing"})).await;
+    assert_eq!(status, 200, "{v}");
+    let queues: Vec<&str> = entries(&v)
+        .iter()
+        .map(|e| e["queue"].as_str().unwrap())
+        .collect();
+    assert_eq!(queues, vec!["invoices"], "{v}");
+
+    let (status, v) = feed(&f, json!({"from":"earliest","namespace":"queen-bad"})).await;
+    assert_eq!(status, 400, "{v}");
+
+    f.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -240,8 +240,20 @@ func TestRouteMapMirrorsTheBrokersRules(t *testing.T) {
 		}
 	}
 	// KV namespaces (namespaces::namespace_of_kv_ns).
-	for kv, ns := range map[string]string{"billing": "billing", "queen-catalog": "",
-		"queen-locks": "", "queen-cross": "", "queen-locks.billing": "billing"} {
+	for kv, ns := range map[string]string{
+		"billing":             "billing",
+		"queen-catalog":       "",
+		"queen-locks":         "",
+		"queen-cross":         "",
+		"queen-pg":            "",
+		"queen-feed":          "",
+		"queen-locks.billing": "billing",
+		"queen-pg.billing":    "billing",
+		"queen-feed.billing":  "billing",
+		"queen-locks.":        "queen-locks.",
+		"queen-pg.":           "queen-pg.",
+		"queen-feed.":         "queen-feed.",
+	} {
 		if got := NamespaceOfKV(kv); got != ns {
 			t.Errorf("kv %s: %q, want %q", kv, got, ns)
 		}
@@ -251,7 +263,9 @@ func TestRouteMapMirrorsTheBrokersRules(t *testing.T) {
 		Queues: map[string]string{"invoices": "billing"}}
 	for h, g := range map[RouteHint]int{
 		{Queue: "invoices"}: 1, {Queue: "billing.x"}: 0, {Namespace: "billing"}: 1,
-		{Namespace: "shop"}: 0, {KVNamespace: "queen-locks.billing"}: 1, {}: 0,
+		{Namespace: "shop"}: 0, {KVNamespace: "queen-locks.billing"}: 1,
+		{KVNamespace: "queen-pg.billing"}: 1, {KVNamespace: "queen-feed.billing"}: 1,
+		{KVNamespace: "queen-pg"}: 0, {KVNamespace: "queen-feed"}: 0, {}: 0,
 		{PartitionID: fmt.Sprint(uint64(1) << 40), Queue: "orders"}: 1,
 		{LeaseID: "g1.x", Queue: "orders"}:                          1,
 	} {
@@ -305,6 +319,15 @@ func TestNamespaceStrategySendsEachRequestToItsGroupsLeader(t *testing.T) {
 		{"KV read of billing", func() { _, _ = q.KV().Get(ctx, "billing", "k") }, 4},
 		{"KV batch of billing's locks", func() {
 			_, _ = q.KV().Batch(ctx, KVGetOp("queen-locks.billing", "k"))
+		}, 4},
+		{"KV read of billing's pg state", func() { _, _ = q.KV().Get(ctx, "queen-pg.billing", "src:a:pointer") }, 4},
+		{"KV read of billing's feed state", func() { _, _ = q.KV().Get(ctx, "queen-feed.billing", "q1") }, 4},
+		{"locks get in billing", func() { _, _ = q.Locks().GetIn(ctx, "billing", "invoice-run") }, 4},
+		{"locks get in default", func() { _, _ = q.Locks().Get(ctx, "daily-report") }, 1},
+		{"feed probe in billing", func() {
+			r, _ := q.Feed(FeedOptions{Namespace: "billing"})
+			defer r.Close()
+			_, _ = r.Probe(ctx)
 		}, 4},
 		{"KV read of another namespace", func() { _, _ = q.KV().Get(ctx, "shop", "k") }, 1},
 		{"timers of the billing queue", func() { _, _ = q.Timers().Peek(ctx, "invoices", "t1") }, 4},

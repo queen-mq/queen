@@ -31,6 +31,7 @@ const shards = computed(() => (r.value.shardCount > 1 ? r.value.shards.map((s) =
   }
 }) : []))
 const facts = computed(() => [
+  ['Namespace', r.value.namespace, true],
   ['Runs on', runsOnText(r.value) ?? 'nothing'],
   ['Committed', committedText(r.value)],
   ['State', stateSavedText(r.value)],
@@ -88,7 +89,7 @@ const first = computed(() => (reads.value?.queues || []).find(plain) || '')
     </div>
     <template #foot>
       <RouterLink v-if="first" class="btn second" :to="queue(first)">Open its queue</RouterLink>
-      <RouterLink class="btn second" :to="{ path: '/state', query: { ns: 'queen-feed' } }">Its keys</RouterLink>
+      <RouterLink class="btn second" :to="{ path: '/state', query: { ns: r.kvNamespace || 'queen-feed' } }">Its keys</RouterLink>
       <RouterLink class="btn second" :to="{ path: '/state', query: { view: 'locks' } }">Its locks</RouterLink>
     </template>
   </QDetail>

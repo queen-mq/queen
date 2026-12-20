@@ -527,15 +527,19 @@ impl<R: Reads + ?Sized> OwnerReads for StoreOwner<'_, R> {
 // A namespace's rows
 // ---------------------------------------------------------------------------
 
-/// The KV namespaces of namespace `ns`: its own and its locks'. The default
-/// namespace has no KV namespace of its own name; its locks are in
-/// `queen-locks`.
+/// The KV namespaces of namespace `ns`: its own (when non-empty), its locks',
+/// its connectors' runtime state, and its feed streams'. The default namespace
+/// has no KV namespace of its own name; its broker-prefixed state lives in
+/// `queen-locks`, `queen-pg` and `queen-feed`.
 pub fn kv_namespaces_of(ns: &str) -> Vec<String> {
-    if ns.is_empty() {
-        vec![namespaces::locks_kv_ns(ns)]
-    } else {
-        vec![ns.to_string(), namespaces::locks_kv_ns(ns)]
+    let mut out = Vec::with_capacity(4);
+    if !ns.is_empty() {
+        out.push(ns.to_string());
     }
+    out.push(namespaces::locks_kv_ns(ns));
+    out.push(namespaces::pg_kv_ns(ns));
+    out.push(namespaces::feed_kv_ns(ns));
+    out
 }
 
 /// The queues of namespace `k`, read from `r`: every queue of the tenant whose

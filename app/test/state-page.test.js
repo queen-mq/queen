@@ -108,6 +108,28 @@ test('permits become one row per lock name; a semaphore has a holder per permit'
   assert.equal(rows[0].holders[0].lifetime, 1200)
 })
 
+test('lockRows keeps same-named locks in different namespaces distinct', () => {
+  const at = (s) => iso(T + s * 1000)
+  const permits = [
+    ...permitsOf([
+      { key: 'nightly#0', value: { owner: 'default-1' }, version: 1, expiresAt: at(60), updatedAt: at(-10) },
+    ], 'queen-locks'),
+    ...permitsOf([
+      { key: 'nightly#0', value: { owner: 'billing-1' }, version: 2, expiresAt: at(120), updatedAt: at(-5) },
+      { key: 'stray', value: 'x', version: 3, expiresAt: null, updatedAt: at(-1) },
+    ], 'queen-locks.billing'),
+  ]
+  const { rows, other, otherNamespaces } = lockRows(permits)
+  assert.equal(rows.length, 2)
+  assert.deepEqual(rows.map((r) => [r.name, r.namespace, r.kvNamespace, r.holders[0].owner]), [
+    ['nightly', '', 'queen-locks', 'default-1'],
+    ['nightly', 'billing', 'queen-locks.billing', 'billing-1'],
+  ])
+  assert.notEqual(rows[0].key, rows[1].key)
+  assert.equal(other, 1)
+  assert.deepEqual(otherNamespaces, ['queen-locks.billing'])
+})
+
 test('timers of every queue merge into one list, the next to fire first', () => {
   const t = (key, s) => ({ timerKey: key, partition: 'p', deliverAt: iso(T + s * 1000), attempts: 0, claimed: false })
   const r = timerRows([

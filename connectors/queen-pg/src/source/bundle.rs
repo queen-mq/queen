@@ -205,8 +205,15 @@ impl<P: Default> Bundler<P> {
 }
 
 /// The body of `POST /api/v1/transaction`: the pushes (when any) and the KV
-/// rider, as JSON text — payloads are spliced in untouched.
+/// rider in [`crate::queen::KV_NAMESPACE`], as JSON text.
 pub fn body(items: &[Item], kv: &KvOp) -> String {
+    body_in(items, kv, crate::queen::KV_NAMESPACE)
+}
+
+/// The body of `POST /api/v1/transaction`: the pushes (when any) and the KV
+/// rider in KV namespace `kv_ns`, as JSON text — payloads are spliced in
+/// untouched.
+pub fn body_in(items: &[Item], kv: &KvOp, kv_ns: &str) -> String {
     let cap = items.iter().map(Item::wire_len).sum::<usize>() + 512;
     let mut out = String::with_capacity(cap);
     if items.is_empty() {
@@ -221,7 +228,7 @@ pub fn body(items: &[Item], kv: &KvOp) -> String {
         }
         out.push_str("]}],\"kv\":[");
     }
-    out.push_str(&kv.to_json().to_string());
+    out.push_str(&kv.to_json_in(kv_ns).to_string());
     out.push_str("]}");
     out
 }
@@ -293,6 +300,7 @@ pub fn judge<D: Doc>(read: Option<&Held<D>>, cover: &D, held: i64) -> Verdict {
 /// One bundle's commit: send, and settle every answer.
 pub struct Commit<D = Pointer> {
     pub api: Arc<dyn QueenApi>,
+    pub kv_ns: String,
     pub key: String,
     pub body: String,
     /// The pointer this bundle writes.
@@ -302,7 +310,7 @@ pub struct Commit<D = Pointer> {
 }
 
 impl<D: Doc> Commit<D> {
-    /// Build the commit of `items` moving the pointer to `cover`.
+    /// Build the commit of `items` moving the pointer in `queen-pg` to `cover`.
     pub fn new(
         api: Arc<dyn QueenApi>,
         key: String,
@@ -310,10 +318,25 @@ impl<D: Doc> Commit<D> {
         cover: D,
         held: i64,
     ) -> Commit<D> {
+        Commit::new_in(api, crate::queen::KV_NAMESPACE, key, items, cover, held)
+    }
+
+    /// Build the commit of `items` moving the pointer in KV namespace `kv_ns`
+    /// to `cover`.
+    pub fn new_in(
+        api: Arc<dyn QueenApi>,
+        kv_ns: impl Into<String>,
+        key: String,
+        items: &[Item],
+        cover: D,
+        held: i64,
+    ) -> Commit<D> {
+        let kv_ns = kv_ns.into();
         let op = KvOp::fence(key.clone(), cover.to_value(), held);
         Commit {
             api,
-            body: body(items, &op),
+            body: body_in(items, &op, &kv_ns),
+            kv_ns,
             key,
             cover,
             held,
@@ -433,7 +456,7 @@ impl<D: Doc> Commit<D> {
     /// off; anything else ends the commit).
     async fn read(&self, backoff: &mut Backoff) -> Result<Option<Held<D>>> {
         loop {
-            match pointer::read_doc::<D>(self.api.as_ref(), &self.key).await {
+            match pointer::read_doc_in::<D>(self.api.as_ref(), &self.kv_ns, &self.key).await {
                 Ok(r) => return Ok(r),
                 Err(Error::Queen(e)) if e.is_retryable() => {
                     tokio::time::sleep(backoff.after(&e)).await;
@@ -771,5 +794,39 @@ mod tests {
         q.push_raw("q", "p", "null", Some("a"));
         let e = commit_of(&q, &["a"], 200, v0).run().await.unwrap_err();
         assert_eq!(e.code(), "duplicate");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn namespaced_commit_writes_and_recovers_in_queen_pg_dot_ns() {
+        let q = FakeQueen::new();
+        let ns = "queen-pg.billing";
+        let v0 = pointer::create_in(q.as_ref(), ns, "src:b:pointer", &base())
+            .await
+            .unwrap();
+        assert!(q.kv_value("src:b:pointer").is_none());
+        assert_eq!(q.kv_value_in(ns, "src:b:pointer").map(|r| r.1), Some(v0));
+
+        let mut cover = base();
+        cover.lsn = crate::repl::Lsn(300);
+        // Simulate a lost answer after commit: recovery must read `queen-pg.billing`.
+        q.inject(FakeCall::Transaction, Fault::LoseAnswer);
+        let commit = Commit::new_in(
+            q.clone(),
+            ns,
+            "src:b:pointer".into(),
+            &[item("invoices", "p", "t1")],
+            cover.clone(),
+            v0,
+        );
+        assert!(
+            commit.body.contains(r#""ns":"queen-pg.billing""#),
+            "{}",
+            commit.body
+        );
+        let v1 = commit.run().await.unwrap();
+        assert_ne!(v1, v0);
+        assert_eq!(q.messages("invoices").len(), 1);
+        assert_eq!(q.kv_value("src:b:pointer"), None);
+        assert_eq!(q.kv_value_in(ns, "src:b:pointer").map(|r| r.1), Some(v1));
     }
 }

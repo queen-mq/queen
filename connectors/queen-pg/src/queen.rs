@@ -32,9 +32,23 @@ use serde_json::Value;
 /// A boxed future, so [`QueenApi`] stays dyn-compatible.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// The KV namespace of every key the connectors write (the broker validates
-/// namespaces against `^[a-z0-9][a-z0-9._-]{0,63}$`).
+/// The KV namespace of connector configuration documents and default-namespace
+/// runtime state (the broker validates namespaces against
+/// `^[a-z0-9][a-z0-9._-]{0,63}$`).
 pub const KV_NAMESPACE: &str = "queen-pg";
+
+/// The prefix of a named namespace's connector runtime KV namespace
+/// (`queen-pg.<namespace>`).
+pub const KV_NAMESPACE_PREFIX: &str = "queen-pg.";
+
+/// The runtime KV namespace for a connector: `"queen-pg"` when `namespace` is
+/// `None` or empty, else `"queen-pg.<namespace>"`.
+pub fn kv_namespace(namespace: Option<&str>) -> String {
+    match namespace {
+        Some(ns) if !ns.is_empty() => format!("{KV_NAMESPACE_PREFIX}{ns}"),
+        _ => KV_NAMESPACE.to_string(),
+    }
+}
 
 /// Rows per `getPrefix` page: the broker clamps `limit` to `1..=1000`.
 pub const MAX_KV_PREFIX_LIMIT: i64 = 1_000;
@@ -208,10 +222,16 @@ impl KvOp {
     }
 
     /// The operation exactly as the KV route (and a transaction's `kv` rider)
-    /// takes it.
+    /// takes it, in [`KV_NAMESPACE`].
     pub fn to_json(&self) -> Value {
+        self.to_json_in(KV_NAMESPACE)
+    }
+
+    /// The operation as the KV route (and a transaction's `kv` rider) takes it,
+    /// in KV namespace `ns`.
+    pub fn to_json_in(&self, ns: &str) -> Value {
         let mut m = serde_json::Map::new();
-        m.insert("ns".into(), Value::String(KV_NAMESPACE.into()));
+        m.insert("ns".into(), Value::String(ns.into()));
         match self {
             KvOp::Get { key } => {
                 m.insert("op".into(), "get".into());
@@ -392,9 +412,14 @@ fn yes() -> bool {
     true
 }
 
-/// The body of `POST /api/v1/kv` for these operations.
+/// The body of `POST /api/v1/kv` for these operations in [`KV_NAMESPACE`].
 pub fn kv_body(ops: &[KvOp]) -> Value {
-    serde_json::json!({ "operations": ops.iter().map(KvOp::to_json).collect::<Vec<_>>() })
+    kv_body_in(KV_NAMESPACE, ops)
+}
+
+/// The body of `POST /api/v1/kv` for these operations in KV namespace `ns`.
+pub fn kv_body_in(ns: &str, ops: &[KvOp]) -> Value {
+    serde_json::json!({ "operations": ops.iter().map(|op| op.to_json_in(ns)).collect::<Vec<_>>() })
 }
 
 /// Parse the KV route's 200 body.
@@ -675,9 +700,14 @@ pub trait QueenApi: Send + Sync {
     /// is `Ok(TxnAnswer { success: false, .. })`, never `Err`.
     fn transaction(&self, body: String) -> BoxFuture<'_, Result<TxnAnswer, QueenError>>;
 
-    /// `POST /api/v1/kv`. A lost required precondition is
+    /// `POST /api/v1/kv` in [`KV_NAMESPACE`]. A lost required precondition is
     /// `Ok(KvAnswer { ok: false, .. })`.
-    fn kv(&self, ops: Vec<KvOp>) -> BoxFuture<'_, Result<KvAnswer, QueenError>>;
+    fn kv(&self, ops: Vec<KvOp>) -> BoxFuture<'_, Result<KvAnswer, QueenError>> {
+        self.kv_in(KV_NAMESPACE.to_string(), ops)
+    }
+
+    /// `POST /api/v1/kv` in KV namespace `ns` (`queen-pg` or `queen-pg.<ns>`).
+    fn kv_in(&self, ns: String, ops: Vec<KvOp>) -> BoxFuture<'_, Result<KvAnswer, QueenError>>;
 
     /// A wildcard pop for `req.group`, `autoAck=false`.
     fn pop(&self, req: PopRequest) -> BoxFuture<'_, Result<PopAnswer, QueenError>>;

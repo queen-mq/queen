@@ -340,9 +340,9 @@ impl QueenApi for LocalQueen {
         Box::pin(async move { parse_txn_answer(&answered.await?) })
     }
 
-    fn kv(&self, ops: Vec<KvOp>) -> BoxFuture<'_, Result<KvAnswer, QueenError>> {
+    fn kv_in(&self, ns: String, ops: Vec<KvOp>) -> BoxFuture<'_, Result<KvAnswer, QueenError>> {
         let tenant = self.tenant.clone();
-        let wire: Vec<Value> = ops.iter().map(KvOp::to_json).collect();
+        let wire: Vec<Value> = ops.iter().map(|op| op.to_json_in(&ns)).collect();
         let answered = self.on_broker("a KV call", move |rsm| async move {
             // The KV route's own answer, byte for byte: `{"results":[…]}`, the
             // 200 `{"ok":false,"reason":"kv_precondition",…}` of a lost

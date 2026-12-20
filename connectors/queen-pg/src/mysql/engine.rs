@@ -249,8 +249,9 @@ impl<'a> Engine<'a> {
             last_commit_us: b.last_commit_us,
         };
         let cover = self.held.doc.at(&b.cover);
-        let commit = Commit::new(
+        let commit = Commit::new_in(
             self.src.ctx.api.clone(),
+            self.src.kv_ns.clone(),
             self.src.pointer_key.clone(),
             &b.items,
             cover.clone(),

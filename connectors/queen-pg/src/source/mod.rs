@@ -68,6 +68,7 @@ pub struct Source {
     metrics: Arc<ConnMetrics>,
     slot: String,
     publication: String,
+    kv_ns: String,
     pointer_key: String,
     lease_key: String,
     app_name: String,
@@ -95,7 +96,9 @@ impl Source {
         // application_name is cut at 63 bytes by the server.
         let mut app_name = format!("{} {}", crate::application_name(), ctx.name);
         app_name.truncate(63);
+        let kv_ns = doc.kv_namespace();
         Ok(Arc::new(Source {
+            kv_ns,
             pointer_key: pointer::pointer_key(&ctx.name),
             lease_key: pointer::lease_key(&ctx.name),
             ctx,
@@ -119,8 +122,9 @@ impl Source {
             stop.wait().await;
             return Ok(RunEnd::Stopped);
         }
-        let lease = Arc::new(Lease::new(
+        let lease = Arc::new(Lease::new_in(
             self.ctx.api.clone(),
+            self.kv_ns.clone(),
             self.lease_key.clone(),
             &self.ctx.knobs.node,
             self.ctx.knobs.lease_ttl_ms,
@@ -240,7 +244,7 @@ impl Source {
         self.metrics.owner.store(1, Ordering::Relaxed);
         self.status.set_phase("connecting");
         let api = self.ctx.api.clone();
-        let held = pointer::read(api.as_ref(), &self.pointer_key).await?;
+        let held = pointer::read_in(api.as_ref(), &self.kv_ns, &self.pointer_key).await?;
         let policy = EgressPolicy {
             allow_private: self.ctx.knobs.allow_private_networks,
         };
@@ -444,7 +448,7 @@ impl Source {
             (None, None) => {
                 let lsn = slot::create_slot(pg, &self.slot).await?;
                 let doc = self.fresh_pointer(ident, lsn, tables, false);
-                let version = pointer::create(api, &self.pointer_key, &doc).await?;
+                let version = pointer::create_in(api, &self.kv_ns, &self.pointer_key, &doc).await?;
                 tracing::info!(
                     target: crate::LOG_TARGET,
                     connector = %self.ctx.name,
@@ -504,7 +508,8 @@ impl Source {
                             ));
                         };
                         let doc = self.fresh_pointer(ident, lsn, tables, false);
-                        let version = pointer::create(api, &self.pointer_key, &doc).await?;
+                        let version =
+                            pointer::create_in(api, &self.kv_ns, &self.pointer_key, &doc).await?;
                         tracing::info!(
                             target: crate::LOG_TARGET,
                             connector = %self.ctx.name,
@@ -528,7 +533,8 @@ impl Source {
                         if r.confirmed_flush.is_some_and(|c| c > h.doc.lsn) {
                             // A pointer read before another owner's last
                             // commit would look like this too: read again.
-                            let again = pointer::read(api, &self.pointer_key).await?;
+                            let again =
+                                pointer::read_in(api, &self.kv_ns, &self.pointer_key).await?;
                             if again.as_ref().map(|a| a.version) != Some(h.version) {
                                 return Err(Error::Fenced(
                                     "the pointer moved during the start".into(),
@@ -575,8 +581,14 @@ impl Source {
         let lsn = slot::create_slot(pg, &self.slot).await?;
         let mut doc = self.fresh_pointer(ident, lsn, tables, true);
         doc.resynced_at = Some(at.to_string());
-        let version =
-            pointer::replace(self.ctx.api.as_ref(), &self.pointer_key, &doc, held.version).await?;
+        let version = pointer::replace_in(
+            self.ctx.api.as_ref(),
+            &self.kv_ns,
+            &self.pointer_key,
+            &doc,
+            held.version,
+        )
+        .await?;
         self.status.set("resyncedAt", json!(at));
         Ok(Held { doc, version })
     }
@@ -591,7 +603,13 @@ impl Source {
             }
         }
         if let Some(h) = held {
-            pointer::delete(self.ctx.api.as_ref(), &self.pointer_key, h.version).await?;
+            pointer::delete_in(
+                self.ctx.api.as_ref(),
+                &self.kv_ns,
+                &self.pointer_key,
+                h.version,
+            )
+            .await?;
         }
         tracing::info!(
             target: crate::LOG_TARGET,

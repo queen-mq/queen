@@ -71,10 +71,29 @@ pub const LOCKS_KV_NS: &str = "queen-locks";
 
 /// The prefix of the KV namespaces that hold the permits of a declared
 /// namespace's locks: `queen-locks.<namespace>`.
-const LOCKS_KV_NS_PREFIX: &str = "queen-locks.";
+pub const LOCKS_KV_NS_PREFIX: &str = "queen-locks.";
+
+/// The KV namespace of the Postgres/MySQL connectors' configuration documents
+/// (`SYSTEM_TENANT`) and default-namespace runtime state (`pointer`, `lease`).
+pub const PG_KV_NS: &str = "queen-pg";
+
+/// The prefix of a declared namespace's connector runtime KV namespace:
+/// `queen-pg.<namespace>`. Shorter than [`LOCKS_KV_NS_PREFIX`], so every
+/// [`valid_name`] fits the 64-byte KV namespace ceiling.
+pub const PG_KV_NS_PREFIX: &str = "queen-pg.";
+
+/// The KV namespace of default-namespace feed stream state (positions,
+/// layouts, descriptions and snapshots).
+pub const FEED_KV_NS: &str = "queen-feed";
+
+/// The prefix of a declared namespace's feed stream KV namespace:
+/// `queen-feed.<namespace>`. Shorter than [`LOCKS_KV_NS_PREFIX`], so every
+/// [`valid_name`] fits the 64-byte KV namespace ceiling.
+pub const FEED_KV_NS_PREFIX: &str = "queen-feed.";
 
 /// The longest namespace name. A KV namespace is at most 64 bytes, and a
-/// namespace's locks live in `queen-locks.<namespace>`, 12 bytes more.
+/// namespace's locks live in `queen-locks.<namespace>`, 12 bytes more (the
+/// longest of the broker's `<prefix>.<namespace>` KV prefixes).
 pub const MAX_NAME_LEN: usize = 64 - LOCKS_KV_NS_PREFIX.len();
 
 /// The KV namespace of steps across namespaces (phase 3,
@@ -410,16 +429,27 @@ pub fn group_of_lease(lease: &str) -> Option<usize> {
 // ---------------------------------------------------------------------------
 
 /// The namespace a KV op of KV namespace `kv_ns` belongs to: `kv_ns` itself,
-/// except the broker's own. The catalog and the default namespace's locks are
-/// the default namespace's; `queen-locks.<namespace>` is `<namespace>`'s.
+/// except the broker's own. The catalog, cross-step state, and the default
+/// namespace's locks, connectors and feed streams are the default namespace's;
+/// `queen-locks.<namespace>`, `queen-pg.<namespace>` and
+/// `queen-feed.<namespace>` are `<namespace>`'s.
 pub fn namespace_of_kv_ns(kv_ns: &str) -> &str {
-    if kv_ns == CATALOG_KV_NS || kv_ns == LOCKS_KV_NS || kv_ns == CROSS_KV_NS {
+    if kv_ns == CATALOG_KV_NS
+        || kv_ns == LOCKS_KV_NS
+        || kv_ns == CROSS_KV_NS
+        || kv_ns == PG_KV_NS
+        || kv_ns == FEED_KV_NS
+    {
         return DEFAULT;
     }
-    match kv_ns.strip_prefix(LOCKS_KV_NS_PREFIX) {
-        Some(ns) if !ns.is_empty() => ns,
-        _ => kv_ns,
+    for prefix in [LOCKS_KV_NS_PREFIX, PG_KV_NS_PREFIX, FEED_KV_NS_PREFIX] {
+        if let Some(ns) = kv_ns.strip_prefix(prefix) {
+            if !ns.is_empty() {
+                return ns;
+            }
+        }
     }
+    kv_ns
 }
 
 /// An alias row (PLAN_GROUPS_AND_MOVES.md, part 5): a KV namespace (`kv`) or
@@ -445,6 +475,26 @@ pub fn locks_kv_ns(namespace: &str) -> String {
         LOCKS_KV_NS.to_string()
     } else {
         format!("{LOCKS_KV_NS_PREFIX}{namespace}")
+    }
+}
+
+/// The KV namespace that holds the runtime pointer and lease of `namespace`'s
+/// Postgres/MySQL connectors.
+pub fn pg_kv_ns(namespace: &str) -> String {
+    if namespace.is_empty() {
+        PG_KV_NS.to_string()
+    } else {
+        format!("{PG_KV_NS_PREFIX}{namespace}")
+    }
+}
+
+/// The KV namespace that holds the positions, layouts and snapshots of
+/// `namespace`'s feed streams.
+pub fn feed_kv_ns(namespace: &str) -> String {
+    if namespace.is_empty() {
+        FEED_KV_NS.to_string()
+    } else {
+        format!("{FEED_KV_NS_PREFIX}{namespace}")
     }
 }
 
@@ -557,6 +607,8 @@ mod tests {
         ] {
             assert!(valid_name(ok), "{ok}");
             assert!(locks_kv_ns(ok).len() <= 64, "{ok}");
+            assert!(pg_kv_ns(ok).len() <= 64, "{ok}");
+            assert!(feed_kv_ns(ok).len() <= 64, "{ok}");
         }
         for bad in [
             "",
@@ -579,11 +631,21 @@ mod tests {
         assert_eq!(namespace_of_kv_ns("sessions"), "sessions");
         assert_eq!(namespace_of_kv_ns(CATALOG_KV_NS), DEFAULT);
         assert_eq!(namespace_of_kv_ns(LOCKS_KV_NS), DEFAULT);
+        assert_eq!(namespace_of_kv_ns(PG_KV_NS), DEFAULT);
+        assert_eq!(namespace_of_kv_ns(FEED_KV_NS), DEFAULT);
         assert_eq!(namespace_of_kv_ns("queen-locks.billing"), "billing");
         assert_eq!(namespace_of_kv_ns(&locks_kv_ns("billing")), "billing");
         assert_eq!(locks_kv_ns(DEFAULT), LOCKS_KV_NS);
-        // `queen-locks.` with nothing after it is just a name.
+        assert_eq!(namespace_of_kv_ns("queen-pg.billing"), "billing");
+        assert_eq!(namespace_of_kv_ns(&pg_kv_ns("billing")), "billing");
+        assert_eq!(pg_kv_ns(DEFAULT), PG_KV_NS);
+        assert_eq!(namespace_of_kv_ns("queen-feed.billing"), "billing");
+        assert_eq!(namespace_of_kv_ns(&feed_kv_ns("billing")), "billing");
+        assert_eq!(feed_kv_ns(DEFAULT), FEED_KV_NS);
+        // Empty suffix after the dot is just a name.
         assert_eq!(namespace_of_kv_ns("queen-locks."), "queen-locks.");
+        assert_eq!(namespace_of_kv_ns("queen-pg."), "queen-pg.");
+        assert_eq!(namespace_of_kv_ns("queen-feed."), "queen-feed.");
     }
 
     #[test]

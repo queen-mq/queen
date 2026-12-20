@@ -23,8 +23,9 @@ package queen
 //     from g << 40), and so does a lease id (`g<g>.<lease>`); ids below the
 //     ranges, and untagged leases, are the default group's;
 //   - a KV namespace is the namespace of the same name, except the broker's
-//     own (`queen-catalog`, `queen-locks`, `queen-cross`: the default one;
-//     `queen-locks.<ns>`: <ns>).
+//     own (`queen-catalog`, `queen-locks`, `queen-cross`, `queen-pg`,
+//     `queen-feed`: the default one; `queen-locks.<ns>`, `queen-pg.<ns>`,
+//     `queen-feed.<ns>`: <ns>).
 //
 // The map only ever saves a hop. The broker still routes and fences every
 // call, so a stale map costs a hop and never an error, and any failure here
@@ -230,11 +231,13 @@ func GroupOfLease(lease string) (int, bool) {
 // NamespaceOfKV is the namespace a KV namespace belongs to.
 func NamespaceOfKV(kvNs string) string {
 	switch kvNs {
-	case "queen-catalog", "queen-locks", "queen-cross":
+	case "queen-catalog", "queen-locks", "queen-cross", "queen-pg", "queen-feed":
 		return ""
 	}
-	if ns, ok := strings.CutPrefix(kvNs, "queen-locks."); ok && ns != "" {
-		return ns
+	for _, prefix := range []string{"queen-locks.", "queen-pg.", "queen-feed."} {
+		if ns, ok := strings.CutPrefix(kvNs, prefix); ok && ns != "" {
+			return ns
+		}
 	}
 	return kvNs
 }

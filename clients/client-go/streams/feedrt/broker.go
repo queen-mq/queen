@@ -39,6 +39,12 @@ type Broker interface {
 	Ephemeral() Ephemeral
 }
 
+// NamespacedLockBroker is a Broker whose locks can be placed in a Queen
+// namespace (`queen-locks.<namespace>`). Implemented by *queen.Queen.FeedBroker().
+type NamespacedLockBroker interface {
+	LockIn(namespace, name string, ttl time.Duration, retryMin, retryMax time.Duration) Lock
+}
+
 // KVRow is one KV row: Value is decoded JSON (numbers float64).
 type KVRow struct {
 	Key     string

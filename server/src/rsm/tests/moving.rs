@@ -3808,3 +3808,195 @@ fn guard_and_pre_propose_backstop_stop_writes_before_import_lands() {
         })
         .expect("read");
 }
+
+/// `queen-pg.<ns>` and `queen-feed.<ns>` follow the same prefix rule as
+/// `queen-locks.<ns>`: they block `Place` while home holds rows, cannot be
+/// aliased away, commit in one sub-cluster with `<ns>`'s queues, move
+/// atomically with `<ns>` (and clean up on the old sub-cluster), and
+/// `POST /api/v1/feed` with `namespace: <ns>` routes straight to `<ns>`'s
+/// sub-cluster.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queen_pg_and_queen_feed_live_with_their_namespace_and_move_with_it() {
+    let dir = scratch("pg-feed-ns");
+    let gs = open_groups(&dir, 50).await;
+    let g0: &dyn Rsm = &*gs[0];
+
+    // 1. Live rows in `queen-pg.<ns>` or `queen-feed.<ns>` on home refuse `Place`
+    //    via `check_namespace_empty_here`.
+    for (ns, kv_ns) in [
+        ("pgonly", "queen-pg.pgonly"),
+        ("feedonly", "queen-feed.feedonly"),
+    ] {
+        kv(
+            g0,
+            json!([{"op": "put", "ns": kv_ns, "key": "k", "value": {"v": 1}, "forever": true}]),
+        )
+        .await
+        .expect("seed kv");
+        let err = gs[0]
+            .catalog_change(
+                ctx(),
+                crate::rsm::planner::catalog::CatalogOp::Place {
+                    namespace: ns.into(),
+                    group: 1,
+                },
+            )
+            .await
+            .unwrap_err();
+        match err {
+            RsmError::Rejected { code, .. } => {
+                assert_eq!(
+                    code,
+                    crate::rsm::planner::catalog::NAMESPACE_HAS_DATA,
+                    "{ns}"
+                )
+            }
+            other => panic!("expected namespace_has_data for {ns}, got {other:?}"),
+        }
+    }
+
+    // 2. `queen-pg`, `queen-pg.*`, `queen-feed`, `queen-feed.*` are reserved
+    //    against `ALIAS_KV`.
+    for reserved in [
+        "queen-pg",
+        "queen-pg.billing",
+        "queen-feed",
+        "queen-feed.billing",
+    ] {
+        let err = gs[0]
+            .catalog_change(
+                ctx(),
+                crate::rsm::planner::catalog::CatalogOp::Alias {
+                    kind: crate::namespaces::ALIAS_KV.into(),
+                    name: reserved.into(),
+                    namespace: "billing".into(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, RsmError::Rejected { .. }),
+            "alias on {reserved} must be refused, got {err:?}"
+        );
+    }
+
+    // 3. Configure queue `invoices` in `billing` and commit a single-group
+    //    transaction combining pushes with `queen-pg.billing`, `queen-feed.billing`
+    //    and `queen-locks.billing`.
+    let (s, b) = api(
+        g0,
+        "POST",
+        "/api/v1/configure",
+        json!({"queue": "invoices", "namespace": "billing"}),
+    )
+    .await;
+    assert!(s < 300, "configure: {s} {b}");
+    let txn = g0
+        .transaction(
+            ctx(),
+            crate::rsm::facade::TxnReq {
+                raw: json!({
+                    "operations": [{"type": "push", "items": [item("invoices", "p0", 1)]}],
+                    "kv": [
+                        {"op": "put", "ns": "queen-pg.billing", "key": "src:b:pointer",
+                         "value": {"lsn": "0/10"}, "forever": true},
+                        {"op": "put", "ns": "queen-pg.billing", "key": "src:b:lease",
+                         "value": {"node": "n1"}, "ttlSeconds": 3600},
+                        {"op": "put", "ns": "queen-feed.billing", "key": "q1",
+                         "value": {"position": 1}, "forever": true},
+                        {"op": "put", "ns": "queen-locks.billing", "key": "queen-feed/q1#0",
+                         "value": {"owner": "w1"}, "ttlSeconds": 3600},
+                    ]
+                })
+                .to_string()
+                .into_bytes(),
+            },
+        )
+        .await
+        .expect("txn");
+    let tv = parse(&txn.body);
+    assert_eq!(tv["success"], true, "{tv}");
+
+    // 4. Move `billing` from group 0 to group 1 and verify every prefixed KV
+    //    row moved, group 0 refuses with `wrong_group`, and `POST /api/v1/feed`
+    //    with `namespace: "billing"` routes through GroupRouter to group 1.
+    let sp = spec("m-pg-feed", "billing", 0, 1);
+    mover::run(
+        &groups_of(&gs, 0, 1),
+        sp.clone(),
+        MoveOptions::default(),
+        &|_p| {},
+    )
+    .await
+    .unwrap_or_else(|e| panic!("move: {} {}", e.code, e.message));
+
+    let router = crate::rsm::facade::groups::GroupRouter::with_namespaces(
+        gs.iter().map(|f| f.clone() as Arc<dyn Rsm>).collect(),
+        TENANT_GROUPS,
+        HashMap::new(),
+    );
+    for (kv_ns, key, field, want) in [
+        ("queen-pg.billing", "src:b:pointer", "lsn", json!("0/10")),
+        ("queen-pg.billing", "src:b:lease", "node", json!("n1")),
+        ("queen-feed.billing", "q1", "position", json!(1)),
+        (
+            "queen-locks.billing",
+            "queen-feed/q1#0",
+            "owner",
+            json!("w1"),
+        ),
+    ] {
+        // Group 0 refuses writes to the moved namespace's prefixed KV.
+        match kv(
+            g0,
+            json!([{"op": "put", "ns": kv_ns, "key": key, "value": {"x": 1}, "forever": true}]),
+        )
+        .await
+        {
+            Err(crate::rsm::facade::KvFailure::Invalid { reason, detail, .. }) => {
+                assert_eq!(reason, WRONG_GROUP, "{kv_ns}/{key}: {detail}");
+                assert_eq!(
+                    WrongGroup::parse(&detail)
+                        .expect("wrong_group detail")
+                        .group,
+                    1,
+                    "{kv_ns}/{key}: {detail}"
+                );
+            }
+            other => panic!("{kv_ns}/{key} should be wrong_group -> 1 on g0, got {other:?}"),
+        }
+        // Group 1 serves the moved row through the router.
+        let r = kv(&router, json!([{"op": "get", "ns": kv_ns, "key": key}]))
+            .await
+            .expect("get moved row");
+        assert_eq!(r[0]["found"], true, "{kv_ns}/{key}: {r:?}");
+        assert_eq!(r[0]["value"][field], want, "{kv_ns}/{key}: {r:?}");
+    }
+
+    // `POST /api/v1/feed` with `namespace: "billing"` routes through GroupRouter
+    // to group 1 and reads the moved `invoices` message.
+    let (fs, fb) = api(
+        &router,
+        "POST",
+        "/api/v1/feed",
+        json!({"from": "earliest", "namespace": "billing"}),
+    )
+    .await;
+    assert_eq!(fs, 200, "{fb}");
+    let entries = fb["entries"].as_array().expect("entries");
+    assert_eq!(entries.len(), 1, "{fb}");
+    assert_eq!(entries[0]["queue"], "invoices", "{fb}");
+
+    // 5. Cleanup on group 0 deletes every `queen-pg.billing` and
+    //    `queen-feed.billing` row from group 0.
+    mover::cleanup(&*gs[0], &sp, 1000).await.expect("cleanup");
+    assert!(
+        rows_of(&gs[0], "billing").is_empty(),
+        "g0 must hold no billing rows after cleanup: {:?}",
+        rows_of(&gs[0], "billing")
+    );
+
+    drop(router);
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

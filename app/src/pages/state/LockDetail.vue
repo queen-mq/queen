@@ -25,12 +25,16 @@ const left = (ms) => { const t = leaseLeft(ms, nowMs.value); return t === 'endin
         <div class="d-b">
           <p class="d-say"><span>{{ l.kind === 'lock' ? 'A lock: one holder at a time.' : `A semaphore, with ${plural(l.holders.length, 'holder')} now.` }}</span></p>
           <dl v-if="one" class="dl">
+            <template v-if="l.namespace"><dt>Namespace</dt><dd class="mono">{{ l.namespace }}</dd></template>
             <dt>Held by</dt><dd :class="one.owner ? 'mono' : 'ink3'">{{ one.owner || 'no owner given' }}</dd>
             <dt>Since</dt><dd>{{ fullTime(l.sinceMs) }}<span v-if="l.sinceMs" class="ink3"> for {{ span((nowMs - l.sinceMs) / 1000) }}</span></dd>
             <dt>Lease</dt><dd>{{ one.lifetime ? `${span(one.lifetime)} from each renewal` : '–' }}</dd>
             <dt>Renewed</dt><dd>{{ one.renewedMs ? ago(one.renewedMs) : '–' }}</dd>
             <dt>Ends</dt><dd>{{ leaseLeft(l.endsMs, nowMs) === 'ending' ? 'now, unless it is renewed' : `${inOrAgo(l.endsMs, nowMs)}, unless it is renewed` }}</dd>
             <dt>Token</dt><dd>{{ whole(one.token) }}</dd>
+          </dl>
+          <dl v-else-if="l.namespace" class="dl">
+            <dt>Namespace</dt><dd class="mono">{{ l.namespace }}</dd>
           </dl>
           <p class="d-why ld-note">{{ one ? 'A transaction guarded by this lock commits only while its holder still has it.' : 'Its limit is what its holders ask for: the broker does not keep it.' }} To free it, stop {{ one ? 'its holder' : 'a holder' }}.</p>
         </div>

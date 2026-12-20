@@ -75,7 +75,11 @@ func (b *feedBroker) KVGetPrefix(ctx context.Context, ns, prefix string, keysOnl
 func (b *feedBroker) Transaction() feedrt.Tx { return &feedTx{tb: b.q.Transaction()} }
 
 func (b *feedBroker) Lock(name string, ttl time.Duration, retryMin, retryMax time.Duration) feedrt.Lock {
-	return &feedLock{l: b.q.Lock(name, ttl, LockOptions{RetryMin: retryMin, RetryMax: retryMax})}
+	return b.LockIn("", name, ttl, retryMin, retryMax)
+}
+
+func (b *feedBroker) LockIn(namespace, name string, ttl time.Duration, retryMin, retryMax time.Duration) feedrt.Lock {
+	return &feedLock{l: b.q.Lock(name, ttl, LockOptions{Namespace: namespace, RetryMin: retryMin, RetryMax: retryMax})}
 }
 
 func (b *feedBroker) Ephemeral() feedrt.Ephemeral { return &feedEphemeral{e: b.q.Ephemeral()} }

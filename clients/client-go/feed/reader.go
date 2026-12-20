@@ -94,6 +94,9 @@ type Shard struct {
 type Options struct {
 	// Queues: names or patterns (`orders*`); nil: every queue.
 	Queues []string
+	// Namespace: optional Queen namespace to scope the feed to (routes to
+	// that namespace's sub-cluster and reads only queues in that namespace).
+	Namespace string
 	// Partitions: partition names; nil: every partition.
 	Partitions []string
 	// Where: conditions sent to the broker.
@@ -196,6 +199,7 @@ type Reader struct {
 	scheme    string
 
 	queues     []string
+	namespace  string
 	partitions []string
 	where      []Condition
 	whereExpr  string
@@ -289,6 +293,7 @@ func NewReader(http Poster, clientFor ClientFor, scheme string, o Options) (*Rea
 	if r.queues, err = names(o.Queues, "queues"); err != nil {
 		return nil, err
 	}
+	r.namespace = o.Namespace
 	if r.partitions, err = names(o.Partitions, "partitions"); err != nil {
 		return nil, err
 	}
@@ -460,6 +465,9 @@ func (r *Reader) fetch(ctx context.Context, from interface{}, wait int) (Page, e
 	if r.queues != nil {
 		body = append(body, jsv.Pair{K: "queues", V: r.queues})
 	}
+	if r.namespace != "" {
+		body = append(body, jsv.Pair{K: "namespace", V: r.namespace})
+	}
 	if r.partitions != nil {
 		body = append(body, jsv.Pair{K: "partitions", V: r.partitions})
 	}
@@ -507,7 +515,17 @@ func mustJSON(c Condition) []byte {
 // where it is. It fails as a read would, a broker without the feed included,
 // and answers the page (Next is the position a read from "now" starts at).
 func (r *Reader) Probe(ctx context.Context) (Page, error) {
-	raw, err := r.post(ctx, []byte(`{"from":"now","maxWaitMs":0,"maxRecords":1}`), 10*time.Second)
+	payload := []byte(`{"from":"now","maxWaitMs":0,"maxRecords":1}`)
+	if r.namespace != "" {
+		body := jsv.Ordered{
+			{K: "from", V: "now"},
+			{K: "maxWaitMs", V: 0.0},
+			{K: "maxRecords", V: 1.0},
+			{K: "namespace", V: r.namespace},
+		}
+		payload = jsv.MustMarshal(body)
+	}
+	raw, err := r.post(ctx, payload, 10*time.Second)
 	if err != nil {
 		return Page{}, err
 	}

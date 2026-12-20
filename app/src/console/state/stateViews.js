@@ -209,17 +209,26 @@ const byteOrder = (a, b) => (a < b ? -1 : a > b ? 1 : 0)
 const finiteMin = (xs) => { const f = xs.filter(Number.isFinite); return f.length ? Math.min(...f) : null }
 
 /**
- * Permits (useLocks.permitsOf) → one row per lock name, by name: a lock has one
- * holder, a semaphore one per permit held. Rows that are not permits (`foreign`)
- * are counted apart: they are in the namespace and are not locks.
+ * Permits (useLocks.permitsOf) → one row per (namespace, lock name), by name:
+ * a lock has one holder, a semaphore one per permit held. Rows that are not
+ * permits (`foreign`) are counted apart: they are in a locks KV namespace and
+ * are not locks.
  */
 export function lockRows(permits) {
   const by = new Map()
   let other = 0
+  const otherNs = new Set()
   for (const p of Array.isArray(permits) ? permits : []) {
-    if (!p || p.foreign) { other += 1; continue }
-    let g = by.get(p.name)
-    if (!g) { g = { name: p.name, permits: [] }; by.set(p.name, g) }
+    const kvNs = p?.kvNamespace || 'queen-locks'
+    const namespace = p?.namespace || ''
+    if (!p || p.foreign) {
+      other += 1
+      if (p) otherNs.add(kvNs)
+      continue
+    }
+    const id = `${kvNs}\u0000${p.name}`
+    let g = by.get(id)
+    if (!g) { g = { name: p.name, namespace, kvNamespace: kvNs, permits: [] }; by.set(id, g) }
     g.permits.push(p)
   }
   const rows = [...by.values()].map((g) => {
@@ -240,14 +249,17 @@ export function lockRows(permits) {
       .sort((a, b) => (a.slot ?? 0) - (b.slot ?? 0))
     const shared = g.permits.some((p) => p.shared)
     return {
+      key: g.namespace ? `${g.namespace}:${g.name}` : g.name,
       name: g.name,
+      namespace: g.namespace,
+      kvNamespace: g.kvNamespace,
       kind: shared ? 'semaphore' : 'lock',
       holders,
       sinceMs: finiteMin(holders.map((h) => h.sinceMs)),
       endsMs: finiteMin(holders.map((h) => h.endsMs)),
     }
-  }).sort((a, b) => byteOrder(a.name, b.name))
-  return { rows, other }
+  }).sort((a, b) => byteOrder(a.name, b.name) || byteOrder(a.namespace, b.namespace))
+  return { rows, other, otherNamespaces: [...otherNs].sort(byteOrder) }
 }
 
 /** The summary's lock part: `{locks, semaphores}`. */

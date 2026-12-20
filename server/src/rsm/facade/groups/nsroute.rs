@@ -1661,7 +1661,9 @@ enum Target {
     Default,
 }
 
-/// The queues a body names: `queue` at its top, or in its entries.
+/// The queues a body names: `queue` at its top, object entries with `queue`,
+/// or literal queue strings in `queues` (like `POST /api/v1/feed`, skipping
+/// glob patterns containing `*` or `?`).
 fn body_queues(body: &[u8]) -> Vec<String> {
     let Ok(v) = serde_json::from_slice::<Value>(body) else {
         return Vec::new();
@@ -1674,12 +1676,28 @@ fn body_queues(body: &[u8]) -> Vec<String> {
         for e in v.get(key).and_then(Value::as_array).into_iter().flatten() {
             if let Some(q) = e.get("queue").and_then(Value::as_str) {
                 out.push(q.to_string());
+            } else if key == "queues" {
+                if let Some(q) = e
+                    .as_str()
+                    .filter(|s| !s.is_empty() && !s.contains(['*', '?']))
+                {
+                    out.push(q.to_string());
+                }
             }
         }
     }
     out.sort();
     out.dedup();
     out
+}
+
+/// Top-level non-empty `namespace` string in a JSON body (`POST /api/v1/feed`).
+fn body_namespace(body: &[u8]) -> Option<String> {
+    let v: Value = serde_json::from_slice(body).ok()?;
+    v.get("namespace")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 fn target_of(req: &ApiReq) -> Target {
@@ -1703,10 +1721,21 @@ fn target_of(req: &ApiReq) -> Target {
                 None => Target::Read,
             }
         }
+        // A feed read: routed by its `namespace` when named, else by its queues.
+        ("POST", ["api", "v1", "feed"]) => {
+            if let Some(ns) = body_namespace(&req.body) {
+                Target::Namespace(ns)
+            } else {
+                let qs = body_queues(&req.body);
+                match qs.as_slice() {
+                    [q, ..] => Target::Queue(q.clone()),
+                    [] => Target::Default,
+                }
+            }
+        }
         // A queue in the body.
         ("POST", ["api", "v1", "fetch"])
         | ("POST", ["api", "v1", "fetch", "offsets"])
-        | ("POST", ["api", "v1", "feed"])
         | ("POST", ["api", "v1", "partitions", "changed"])
         | ("POST", ["api", "v1", "consumer-groups", "positions"])
         | ("POST", ["api", "v1", "traces"]) => {
@@ -1865,7 +1894,12 @@ impl GroupRouter {
             _ => return None,
         };
         let queues = body_queues(&req.body);
-        if queues.len() < 2 {
+        let feed_ns = if segs.as_slice() == ["api", "v1", "feed"] {
+            body_namespace(&req.body)
+        } else {
+            None
+        };
+        if queues.len() < 2 && (feed_ns.is_none() || queues.is_empty()) {
             return None;
         }
         let cat = self.catalog(ctx).await;
@@ -1873,6 +1907,9 @@ impl GroupRouter {
             .iter()
             .map(|q| self.group_of_queue(&cat, &ctx.tenant, q))
             .collect();
+        if let Some(ns) = &feed_ns {
+            groups.push(self.group_of_ns(&cat, &ctx.tenant, ns));
+        }
         groups.sort_unstable();
         groups.dedup();
         if groups.len() < 2 {

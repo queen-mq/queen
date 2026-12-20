@@ -37,6 +37,10 @@ type FeedClient interface {
 type FeedSource struct {
 	// Queues: names or patterns (`orders*`); nil: every queue.
 	Queues []string
+	// Namespace: optional Queen namespace. Scopes feed reads, position/snapshot
+	// KV (`queen-feed.<Namespace>`), and runner locks (`queen-locks.<Namespace>`)
+	// to this namespace so commits stay in one sub-cluster and move with it.
+	Namespace string
 	// Partitions: partition names; nil: every partition.
 	Partitions []string
 	// From: where a NEW query starts: "now" (default), "earliest", or a position.
@@ -422,8 +426,10 @@ func (s *Stream) RunFeed(ctx context.Context, opts FeedRunOptions) (FeedHandle, 
 	return r, nil
 }
 
-// ViewOptions are View's: Shards (0: read the stream's layout, else 1) and TimeoutMillis (0: 5000).
+// ViewOptions are View's: Namespace ("" = default `queen-feed`), Shards
+// (0: read the stream's layout, else 1) and TimeoutMillis (0: 5000).
 type ViewOptions struct {
+	Namespace     string
 	Shards        int
 	TimeoutMillis int
 }
@@ -433,7 +439,7 @@ func View(q FeedClient, queryID string, opts ViewOptions) (*FeedView, error) {
 	if q == nil {
 		return nil, errors.New("Stream.view(queen, queryId): pass the Queen client (it asks over ephemeral queues)")
 	}
-	return feedrt.NewView(q.FeedBroker(), queryID, opts.Shards, opts.TimeoutMillis)
+	return feedrt.NewViewIn(q.FeedBroker(), queryID, opts.Namespace, opts.Shards, opts.TimeoutMillis)
 }
 
 // ---- compile ---------------------------------------------------------------------
@@ -642,7 +648,7 @@ func (s *Stream) CompileFeed() (*feedrt.Compiled, error) {
 		plan[i] = st.step
 	}
 	out := &feedrt.Compiled{
-		Source: feedrt.Source{Queues: s.feed.opts.Queues, Partitions: s.feed.opts.Partitions, From: s.feed.opts.From,
+		Source: feedrt.Source{Queues: s.feed.opts.Queues, Namespace: s.feed.opts.Namespace, Partitions: s.feed.opts.Partitions, From: s.feed.opts.From,
 			Since: s.feed.opts.Since, FollowerURLs: s.feed.opts.FollowerURLs, Kinds: s.feed.opts.Kinds,
 			MaxRecords: s.feed.opts.MaxRecords, MaxBytes: s.feed.opts.MaxBytes},
 		Steps:     plan,

@@ -48,7 +48,7 @@ use serde_json::{json, Map, Value};
 use crate::queen::{
     parse_kv_answer, parse_txn_answer, AckAnswer, AckItemResult, AckRequest, AckStatus, BoxFuture,
     KvAnswer, KvOp, PopAnswer, PopRequest, Popped, QueenApi, QueenError, TxnAnswer, KV_NAMESPACE,
-    MAX_KV_PREFIX_LIMIT,
+    KV_NAMESPACE_PREFIX, MAX_KV_PREFIX_LIMIT,
 };
 
 /// KV ops in one transaction rider (the broker's `MAX_OPS_WIRE`).
@@ -118,7 +118,7 @@ struct State {
     next_version: i64,
     next_pid: i64,
     next_id: u64,
-    kv: BTreeMap<String, KvRowF>,
+    kv: BTreeMap<String, BTreeMap<String, KvRowF>>,
     queues: BTreeMap<String, QueueF>,
     /// partition id → (queue, partition name).
     pids: HashMap<i64, (String, String)>,
@@ -728,14 +728,25 @@ fn put(
     }
 }
 
-/// A rider element (the JSON [`KvOp::to_json`] writes) back into an op. The
-/// fake knows one namespace, the connectors' own.
-fn rider_op(i: usize, v: &Value) -> Result<KvOp, QueenError> {
+/// A rider element (the JSON [`KvOp::to_json_in`] writes) back into `(ns, op)`.
+/// The fake knows `queen-pg` and `queen-pg.<namespace>`.
+fn rider_op(i: usize, v: &Value) -> Result<(String, KvOp), QueenError> {
     let bad = |m: String| bad_request("kv_bad_request", format!("op at index {i}: {m}"));
     let o = v.as_object().ok_or_else(|| bad("not an object".into()))?;
-    if o.get("ns").and_then(Value::as_str) != Some(KV_NAMESPACE) {
-        return Err(bad(format!("the fake knows only namespace {KV_NAMESPACE}")));
-    }
+    let ns = match o.get("ns").and_then(Value::as_str) {
+        Some(n)
+            if n == KV_NAMESPACE
+                || n.strip_prefix(KV_NAMESPACE_PREFIX)
+                    .is_some_and(crate::config::valid_namespace) =>
+        {
+            n.to_string()
+        }
+        _ => {
+            return Err(bad(format!(
+                "the fake knows only namespace {KV_NAMESPACE} or {KV_NAMESPACE_PREFIX}<namespace>"
+            )))
+        }
+    };
     let key = || -> Result<String, QueenError> {
         o.get("key")
             .and_then(Value::as_str)
@@ -762,9 +773,9 @@ fn rider_op(i: usize, v: &Value) -> Result<KvOp, QueenError> {
             .cloned()
             .ok_or_else(|| bad("value is required".into()))
     };
-    match o.get("op").and_then(Value::as_str) {
-        Some("get") => Ok(KvOp::Get { key: key()? }),
-        Some("getMany") => Ok(KvOp::GetMany {
+    let op = match o.get("op").and_then(Value::as_str) {
+        Some("get") => KvOp::Get { key: key()? },
+        Some("getMany") => KvOp::GetMany {
             keys: o
                 .get("keys")
                 .and_then(Value::as_array)
@@ -775,34 +786,39 @@ fn rider_op(i: usize, v: &Value) -> Result<KvOp, QueenError> {
                         .collect()
                 })
                 .ok_or_else(|| bad("keys must be an array".into()))?,
-        }),
-        Some("getPrefix") => Err(bad_request(
-            "kv_get_prefix_not_allowed_in_transaction",
-            format!("op at index {i}: getPrefix is only available on POST /api/v1/kv"),
-        )),
-        Some("put") => Ok(KvOp::Put {
+        },
+        Some("getPrefix") => {
+            return Err(bad_request(
+                "kv_get_prefix_not_allowed_in_transaction",
+                format!("op at index {i}: getPrefix is only available on POST /api/v1/kv"),
+            ))
+        }
+        Some("put") => KvOp::Put {
             key: key()?,
             value: value()?,
             ttl_seconds: expiry()?,
             expect,
             required,
-        }),
-        Some("putIfAbsent") => Ok(KvOp::PutIfAbsent {
+        },
+        Some("putIfAbsent") => KvOp::PutIfAbsent {
             key: key()?,
             value: value()?,
             ttl_seconds: expiry()?,
             required,
-        }),
-        Some("delete") => Ok(KvOp::Delete {
+        },
+        Some("delete") => KvOp::Delete {
             key: key()?,
             expect,
             required,
-        }),
-        other => Err(bad_request(
-            "kv_unknown_op",
-            format!("op at index {i}: unknown operation {other:?}"),
-        )),
-    }
+        },
+        other => {
+            return Err(bad_request(
+                "kv_unknown_op",
+                format!("op at index {i}: unknown operation {other:?}"),
+            ))
+        }
+    };
+    Ok((ns, op))
 }
 
 // ---------------------------------------------------------------------------
@@ -909,11 +925,22 @@ impl State {
                 ),
             ));
         }
-        let kv_ops = rider
+        let kv_parsed = rider
             .iter()
             .enumerate()
             .map(|(i, v)| rider_op(i, v))
-            .collect::<Result<Vec<KvOp>, QueenError>>()?;
+            .collect::<Result<Vec<(String, KvOp)>, QueenError>>()?;
+        let rider_ns = kv_parsed
+            .first()
+            .map(|(ns, _)| ns.clone())
+            .unwrap_or_else(|| KV_NAMESPACE.to_string());
+        if kv_parsed.iter().any(|(ns, _)| ns != &rider_ns) {
+            return Err(bad_request(
+                "kv_bad_request",
+                "the fake expects every rider op in one namespace",
+            ));
+        }
+        let kv_ops: Vec<KvOp> = kv_parsed.into_iter().map(|(_, op)| op).collect();
         let ops = parsed.operations.unwrap_or_default();
         if ops.is_empty() && kv_ops.is_empty() {
             return Ok(fail(
@@ -1013,7 +1040,8 @@ impl State {
         let mut kv_results = Vec::new();
         if !kv_ops.is_empty() {
             let now = self.now_us;
-            match apply_kv(&mut self.kv, &kv_ops, now, &mut self.next_version)? {
+            let bucket = self.kv.entry(rider_ns).or_default();
+            match apply_kv(bucket, &kv_ops, now, &mut self.next_version)? {
                 KvOutcome::Applied(r) => kv_results = r,
                 KvOutcome::Failed {
                     index,
@@ -1075,30 +1103,29 @@ impl State {
     }
 
     /// The KV route: the answer body (HTTP 200) or the refusal.
-    fn kv_call(&mut self, ops: &[KvOp]) -> Result<String, QueenError> {
+    fn kv_call(&mut self, ns: &str, ops: &[KvOp]) -> Result<String, QueenError> {
         if ops.is_empty() {
             return Ok(json!({"results": []}).to_string());
         }
         let now = self.now_us;
-        Ok(
-            match apply_kv(&mut self.kv, ops, now, &mut self.next_version)? {
-                KvOutcome::Applied(results) => json!({ "results": results }).to_string(),
-                KvOutcome::Failed {
-                    index,
-                    reason,
-                    version,
-                    value,
-                } => json!({
-                    "ok": false,
-                    "reason": "kv_precondition",
-                    "failedIndex": index,
-                    "kvReason": reason,
-                    "version": version,
-                    "value": value,
-                })
-                .to_string(),
-            },
-        )
+        let bucket = self.kv.entry(ns.to_string()).or_default();
+        Ok(match apply_kv(bucket, ops, now, &mut self.next_version)? {
+            KvOutcome::Applied(results) => json!({ "results": results }).to_string(),
+            KvOutcome::Failed {
+                index,
+                reason,
+                version,
+                value,
+            } => json!({
+                "ok": false,
+                "reason": "kv_precondition",
+                "failedIndex": index,
+                "kvReason": reason,
+                "version": version,
+                "value": value,
+            })
+            .to_string(),
+        })
     }
 }
 
@@ -1389,8 +1416,14 @@ impl FakeQueen {
 
     /// The live row `key` of namespace `queen-pg`: (value, version).
     pub fn kv_value(&self, key: &str) -> Option<(Value, i64)> {
+        self.kv_value_in(KV_NAMESPACE, key)
+    }
+
+    /// The live row `key` of KV namespace `ns`: (value, version).
+    pub fn kv_value_in(&self, ns: &str, key: &str) -> Option<(Value, i64)> {
         let st = self.lock();
         st.kv
+            .get(ns)?
             .get(key)
             .filter(|r| r.live(st.now_us))
             .map(|r| (r.value.clone(), r.version))
@@ -1488,13 +1521,13 @@ impl QueenApi for FakeQueen {
         })
     }
 
-    fn kv(&self, ops: Vec<KvOp>) -> BoxFuture<'_, Result<KvAnswer, QueenError>> {
+    fn kv_in(&self, ns: String, ops: Vec<KvOp>) -> BoxFuture<'_, Result<KvAnswer, QueenError>> {
         Box::pin(async move {
             let (fault, out) = {
                 let mut st = self.lock();
                 match st.begin(FakeCall::Kv) {
                     Some(Fault::Fail(e)) => return Err(e),
-                    fault => (fault, st.kv_call(&ops)),
+                    fault => (fault, st.kv_call(&ns, &ops)),
                 }
             };
             if matches!(fault, Some(Fault::LoseAnswer)) {

@@ -229,14 +229,28 @@ pub fn result_at(results: &[KvResult], index: usize) -> Option<&KvResult> {
         .or_else(|| results.get(index))
 }
 
-/// One linearizable read of the pointer: `None` when absent.
+/// One linearizable read of the pointer in `queen-pg`: `None` when absent.
 pub async fn read(api: &dyn QueenApi, key: &str) -> Result<Option<Held>> {
-    read_doc(api, key).await
+    read_in(api, crate::queen::KV_NAMESPACE, key).await
 }
 
-/// [`read`] of any pointer document.
+/// One linearizable read of the pointer in KV namespace `ns`.
+pub async fn read_in(api: &dyn QueenApi, ns: &str, key: &str) -> Result<Option<Held>> {
+    read_doc_in(api, ns, key).await
+}
+
+/// [`read`] of any pointer document in `queen-pg`.
 pub async fn read_doc<D: Doc>(api: &dyn QueenApi, key: &str) -> Result<Option<Held<D>>> {
-    let a = api.kv(vec![KvOp::get(key)]).await?;
+    read_doc_in(api, crate::queen::KV_NAMESPACE, key).await
+}
+
+/// [`read_in`] of any pointer document in KV namespace `ns`.
+pub async fn read_doc_in<D: Doc>(
+    api: &dyn QueenApi,
+    ns: &str,
+    key: &str,
+) -> Result<Option<Held<D>>> {
+    let a = api.kv_in(ns.to_string(), vec![KvOp::get(key)]).await?;
     let Some(r) = result_at(&a.results, 0) else {
         return Err(Error::io(format!("the KV read of {key} answered nothing")));
     };
@@ -249,9 +263,15 @@ pub async fn read_doc<D: Doc>(api: &dyn QueenApi, key: &str) -> Result<Option<He
     }
 }
 
-/// The first write: the key must not exist (`expect: 0`, required). Losing it
-/// means another owner created the pointer in between: [`Error::Fenced`].
+/// The first write in `queen-pg`: the key must not exist (`expect: 0`, required).
 pub async fn create<D: Doc>(api: &dyn QueenApi, key: &str, doc: &D) -> Result<i64> {
+    create_in(api, crate::queen::KV_NAMESPACE, key, doc).await
+}
+
+/// The first write in KV namespace `ns`: the key must not exist (`expect: 0`,
+/// required). Losing it means another owner created the pointer in between:
+/// [`Error::Fenced`].
+pub async fn create_in<D: Doc>(api: &dyn QueenApi, ns: &str, key: &str, doc: &D) -> Result<i64> {
     let op = KvOp::Put {
         key: key.to_string(),
         value: doc.to_value(),
@@ -259,26 +279,49 @@ pub async fn create<D: Doc>(api: &dyn QueenApi, key: &str, doc: &D) -> Result<i6
         expect: Some(0),
         required: true,
     };
-    let a = api.kv(vec![op]).await?;
+    let a = api.kv_in(ns.to_string(), vec![op]).await?;
     written(&a, key, "created")
 }
 
-/// A fenced replacement outside a bundle (resync): `expect` the version held.
+/// A fenced replacement outside a bundle in `queen-pg`: `expect` the version held.
 pub async fn replace<D: Doc>(api: &dyn QueenApi, key: &str, doc: &D, expect: i64) -> Result<i64> {
+    replace_in(api, crate::queen::KV_NAMESPACE, key, doc, expect).await
+}
+
+/// A fenced replacement outside a bundle in KV namespace `ns` (resync):
+/// `expect` the version held.
+pub async fn replace_in<D: Doc>(
+    api: &dyn QueenApi,
+    ns: &str,
+    key: &str,
+    doc: &D,
+    expect: i64,
+) -> Result<i64> {
     let a = api
-        .kv(vec![KvOp::fence(key, doc.to_value(), expect)])
+        .kv_in(
+            ns.to_string(),
+            vec![KvOp::fence(key, doc.to_value(), expect)],
+        )
         .await?;
     written(&a, key, "replaced")
 }
 
-/// A fenced delete (teardown).
+/// A fenced delete in `queen-pg` (teardown).
 pub async fn delete(api: &dyn QueenApi, key: &str, expect: i64) -> Result<()> {
+    delete_in(api, crate::queen::KV_NAMESPACE, key, expect).await
+}
+
+/// A fenced delete in KV namespace `ns` (teardown).
+pub async fn delete_in(api: &dyn QueenApi, ns: &str, key: &str, expect: i64) -> Result<()> {
     let a = api
-        .kv(vec![KvOp::Delete {
-            key: key.to_string(),
-            expect: Some(expect),
-            required: true,
-        }])
+        .kv_in(
+            ns.to_string(),
+            vec![KvOp::Delete {
+                key: key.to_string(),
+                expect: Some(expect),
+                required: true,
+            }],
+        )
         .await?;
     if !a.ok {
         return Err(Error::Fenced(format!(

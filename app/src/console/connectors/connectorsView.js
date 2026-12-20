@@ -154,6 +154,7 @@ export function detailOf(c, now = Date.now()) {
     { k: 'Kind', v: r.kind === 'Sink' ? 'Sink: a queue into a table' : r.engine === 'MySQL' ? 'Source: a MySQL table’s changes into a queue, from the binlog' : 'Source: a table’s changes into a queue' },
     { k: 'State', v: r.word + (st.since ? `, for ${ago(at(st.since), now).replace(/ ago$/, '')}` : ''), tone: r.tone },
   ]
+  if (c.namespace) facts.push({ k: 'Namespace', v: c.namespace, mono: true })
   if (r.owner) facts.push({ k: 'Runs on', v: r.owner, mono: true })
   facts.push({ k: 'Database', v: r.database, mono: true })
   facts.push({ k: 'Login', v: `${k.user || '?'}${k.passwordSet ? ', password set' : ', no password'}`, mono: false })

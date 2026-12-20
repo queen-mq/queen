@@ -11,8 +11,9 @@ use std::collections::HashMap;
 use serde_json::Value;
 
 use crate::config::{
-    valid_connector_name, ConnectionSpec, ConnectorDoc, Engine, Kind, MetadataColumns, NodeKnobs,
-    PartitionBy, SinkMode, SinkSpec, SourceSpec, SslMode, TruncatePolicy,
+    valid_connector_name, valid_namespace, ConnectionSpec, ConnectorDoc, Engine, Kind,
+    MetadataColumns, NodeKnobs, PartitionBy, SinkMode, SinkSpec, SourceSpec, SslMode,
+    TruncatePolicy,
 };
 use crate::error::{Error, Result};
 use crate::mysql::catalog::MyTableName;
@@ -267,6 +268,17 @@ pub(crate) fn validate(doc: &ConnectorDoc, name: &str) -> Result<()> {
             "name",
             format!("{name:?} does not match ^[a-z0-9][a-z0-9_-]{{0,47}}$"),
         ));
+    }
+    if let Some(ns) = &doc.namespace {
+        if !valid_namespace(ns) {
+            return Err(err(
+                "namespace",
+                format!(
+                    "{ns:?} does not match ^[a-z0-9][a-z0-9._-]{{0,51}}$ (and must not start \
+                     with `queen-`)"
+                ),
+            ));
+        }
     }
     match (doc.kind, &doc.source, &doc.sink) {
         (Kind::Source, Some(_), None) | (Kind::Sink, None, Some(_)) => {}
@@ -1423,6 +1435,41 @@ mod tests {
         let back = ConnectorDoc::from_json(&d.redacted()).unwrap();
         assert_eq!(back.connection.password, None);
         assert_eq!(back.connection.password_sealed, None);
+    }
+
+    #[test]
+    fn connector_namespace_is_validated_and_sets_runtime_kv_namespace() {
+        let mut d = doc(source_doc());
+        assert_eq!(d.namespace, None);
+        assert_eq!(d.kv_namespace(), "queen-pg");
+        assert!(d.redacted().get("namespace").is_none());
+
+        for ok in ["billing", "a", "0", "shop.eu-1", "x_y", &"a".repeat(52)] {
+            d.namespace = Some(ok.into());
+            d.validate("orders-src")
+                .unwrap_or_else(|e| panic!("{ok}: {e}"));
+            assert_eq!(d.kv_namespace(), format!("queen-pg.{ok}"));
+            assert_eq!(d.redacted()["namespace"], ok);
+        }
+        for bad in [
+            "",
+            "Billing",
+            "-a",
+            ".a",
+            "_a",
+            "a b",
+            "a/b",
+            "queen-pg",
+            "queen-x",
+            &"a".repeat(53),
+        ] {
+            d.namespace = Some(bad.into());
+            let e = d.validate("orders-src").unwrap_err();
+            assert!(
+                e.to_string().contains("namespace:"),
+                "{bad:?} should fail on namespace, got: {e}"
+            );
+        }
     }
 
     #[test]

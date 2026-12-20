@@ -39,7 +39,62 @@ import { span } from '../words.js'
 import { bytes } from '../state/stateViews.js'
 
 export const FEED_NAMESPACE = 'queen-feed'
+export const FEED_NAMESPACE_PREFIX = 'queen-feed.'
 export const FEED_LOCK_PREFIX = 'queen-feed/'
+const LOCKS_NAMESPACE = 'queen-locks'
+const LOCKS_NAMESPACE_PREFIX = 'queen-locks.'
+
+/** Whether `ns` is `queen-feed` or `queen-feed.<namespace>`. */
+export function isFeedNamespace(ns) {
+  return ns === FEED_NAMESPACE
+    || (typeof ns === 'string' && ns.startsWith(FEED_NAMESPACE_PREFIX) && ns.length > FEED_NAMESPACE_PREFIX.length)
+}
+
+/** The Queen namespace a feed KV namespace belongs to (`''` for `queen-feed`). */
+export function feedAppNamespace(kvNs) {
+  if (typeof kvNs !== 'string' || kvNs === FEED_NAMESPACE) return ''
+  return kvNs.startsWith(FEED_NAMESPACE_PREFIX) ? kvNs.slice(FEED_NAMESPACE_PREFIX.length) : ''
+}
+
+/** The KV namespace of feed state for Queen namespace `appNs` (`''` → `queen-feed`). */
+export function feedKvNamespace(appNs = '') {
+  return appNs ? `${FEED_NAMESPACE_PREFIX}${appNs}` : FEED_NAMESPACE
+}
+
+/** The KV namespace of feed runner locks for Queen namespace `appNs` (`''` → `queen-locks`). */
+export function feedLockKvNamespace(appNs = '') {
+  return appNs ? `${LOCKS_NAMESPACE_PREFIX}${appNs}` : LOCKS_NAMESPACE
+}
+
+/**
+ * From the tenant's KV namespaces (`[{namespace, keys}]`), every Queen
+ * namespace that holds feed keys (`queen-feed` / `queen-feed.<ns>`) or locks
+ * (`queen-locks` / `queen-locks.<ns>` — a runner that has not committed yet
+ * holds a lock and no feed key). Sorted by Queen namespace.
+ */
+export function discoverFeedScopes(kvNamespaces) {
+  const scopes = new Map()
+  const ensure = (appNs) => {
+    let s = scopes.get(appNs)
+    if (!s) {
+      s = { appNs, feedNs: feedKvNamespace(appNs), lockNs: feedLockKvNamespace(appNs), hasFeed: false, hasLocks: false }
+      scopes.set(appNs, s)
+    }
+    return s
+  }
+  for (const o of Array.isArray(kvNamespaces) ? kvNamespaces : []) {
+    const ns = typeof o === 'string' ? o : o?.namespace
+    const keys = typeof o === 'string' ? null : o?.keys
+    if (!ns || (keys != null && keys <= 0)) continue
+    if (isFeedNamespace(ns)) {
+      ensure(feedAppNamespace(ns)).hasFeed = true
+    } else if (ns === LOCKS_NAMESPACE || (ns.startsWith(LOCKS_NAMESPACE_PREFIX) && ns.length > LOCKS_NAMESPACE_PREFIX.length)) {
+      const appNs = ns === LOCKS_NAMESPACE ? '' : ns.slice(LOCKS_NAMESPACE_PREFIX.length)
+      ensure(appNs).hasLocks = true
+    }
+  }
+  return [...scopes.values()].sort((a, b) => (a.appNs < b.appNs ? -1 : a.appNs > b.appNs ? 1 : 0))
+}
 const PAGE = 1000
 const MAX_PAGES = 20
 const STALE_MIN_MS = 60_000
@@ -84,8 +139,8 @@ export function feedKeyOf(key) {
 }
 
 /** The `POST /api/v1/resources/kv/list` body for one page of the namespace's keys. */
-export function feedListBody(after = null) {
-  const body = { namespace: FEED_NAMESPACE, keysOnly: true, limit: PAGE }
+export function feedListBody(after = null, namespace = FEED_NAMESPACE) {
+  const body = { namespace: namespace || FEED_NAMESPACE, keysOnly: true, limit: PAGE }
   if (typeof after === 'string' && after !== '') body.after = after
   return body
 }
@@ -107,11 +162,11 @@ export function feedAfter(rows, nextAfter) {
  * updatedAt}), exact}`. `listPage(body)` answers one page (`{rows, truncated,
  * nextAfter}`); `exact` is false when `maxPages` ran out first.
  */
-export async function scanFeedKeys(listPage, { maxPages = MAX_PAGES } = {}) {
+export async function scanFeedKeys(listPage, { maxPages = MAX_PAGES, namespace = FEED_NAMESPACE } = {}) {
   const keys = new Map()
   let after = null
   for (let n = 0; n < maxPages; n++) {
-    const page = await listPage(feedListBody(after))
+    const page = await listPage(feedListBody(after, namespace))
     const rows = Array.isArray(page?.rows) ? page.rows : []
     for (const r of rows) {
       const k = feedKeyOf(r?.key)
@@ -448,7 +503,7 @@ export function stoppedAt(s) {
  * table shares with a queue stream's row (useStreamsPage.streamRow) have the
  * same names.
  */
-export function feedStreamRow({ queryId, values, lockBy, now = Date.now(), shardCounts = [] }) {
+export function feedStreamRow({ queryId, values, lockBy, now = Date.now(), shardCounts = [], kvNamespace = FEED_NAMESPACE }) {
   const about = values.get(`${queryId}#about`) ?? null
   const layout = values.get(`${queryId}#layout`) ?? null
   const count = Number.isInteger(layout?.shards) && layout.shards > 1
@@ -489,11 +544,15 @@ export function feedStreamRow({ queryId, values, lockBy, now = Date.now(), shard
   const lastMs = Math.max(...shards.map((s) => s.updatedMs ?? -Infinity))
   const epochs = shards.map((s) => s.record?.epoch).filter(Number.isInteger)
   const failed = shards.filter((s) => s.state === 'failed')
+  const kvNs = kvNamespace || FEED_NAMESPACE
+  const namespace = feedAppNamespace(kvNs)
   return {
     kind: 'feed',
-    key: `feed:${queryId}`,
+    key: namespace ? `feed:${namespace}:${queryId}` : `feed:${queryId}`,
     name: queryId,
     queryId,
+    namespace,
+    kvNamespace: kvNs,
     about,
     layout,
     shardCount: count,
@@ -533,7 +592,7 @@ export function feedStreamRow({ queryId, values, lockBy, now = Date.now(), shard
  * key → value of feedKeysToRead), `permits` (useLocks.permitsOf of the
  * `queen-feed/` locks). Sorted by name.
  */
-export function feedStreamRows({ keys, values, permits = [], now = Date.now() }) {
+export function feedStreamRows({ keys, values, permits = [], now = Date.now(), kvNamespace = FEED_NAMESPACE }) {
   const ids = new Map()
   for (const key of keys.keys()) {
     const k = feedKeyOf(key)
@@ -552,7 +611,7 @@ export function feedStreamRows({ keys, values, permits = [], now = Date.now() })
     if (k.shard) ids.get(k.queryId).push(k.shard.count)
   }
   return [...ids.entries()]
-    .map(([queryId, shardCounts]) => feedStreamRow({ queryId, values, lockBy, now, shardCounts }))
+    .map(([queryId, shardCounts]) => feedStreamRow({ queryId, values, lockBy, now, shardCounts, kvNamespace }))
     .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
 }
 

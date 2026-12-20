@@ -28,7 +28,7 @@ import { useAutoRefresh } from '@/composables/useRefresh'
 import { gatedVerdict } from '@/composables/useGatedVerdict'
 import { kvListBody, namespaceOptions, kvRefusalText, sweeperUsageIsMeasured } from '@/composables/useKvView'
 import { namespaceTotal } from '@/composables/useKvSide'
-import { LOCKS_NAMESPACE, locksListBody, permitsOf } from '@/composables/useLocks'
+import { isLocksNamespace, locksListBody, permitsOf } from '@/composables/useLocks'
 import { timerListParams } from '@/composables/useTimers'
 import { currentEpoch, useIdentity } from '@/stores/identity'
 import { useQueuesStore } from '@/stores/queuesStore'
@@ -138,16 +138,26 @@ export function useStatePage({ view, nsAsked }) {
     // The namespaces say whether there are any: if they were not read, neither were the locks.
     if (!nsData.value) { locksError.value = nsError.value; return }
     const at = currentEpoch()
-    // No row in queen-locks: nothing is held, and there is nothing to ask.
-    if (!nsData.value.some((o) => o.namespace === LOCKS_NAMESPACE && (o.keys == null || o.keys > 0))) {
+    // No row in queen-locks or queen-locks.*: nothing is held, and there is nothing to ask.
+    const lockNamespaces = nsData.value
+      .filter((o) => isLocksNamespace(o.namespace) && (o.keys == null || o.keys > 0))
+      .map((o) => o.namespace)
+    if (!lockNamespaces.length) {
       locks.value = { permits: [], truncated: false, absent: true }
       locksError.value = null
       return
     }
     try {
-      const r = await listKv(locksListBody({ limit: 1000 }))
+      const pages = await Promise.all(
+        lockNamespaces.map(async (lockNs) => ({
+          lockNs,
+          data: (await listKv(locksListBody({ namespace: lockNs, limit: 1000 }))).data,
+        })),
+      )
       if (at !== currentEpoch()) return
-      locks.value = { permits: permitsOf(r.data?.rows), truncated: r.data?.truncated === true, absent: false }
+      const permits = pages.flatMap(({ lockNs, data }) => permitsOf(data?.rows, lockNs))
+      const truncated = pages.some(({ data }) => data?.truncated === true)
+      locks.value = { permits, truncated, absent: false }
       locksError.value = null
     } catch (e) {
       if (at !== currentEpoch()) return

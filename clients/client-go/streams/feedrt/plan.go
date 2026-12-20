@@ -19,6 +19,7 @@ type Compiled struct {
 // Source is Stream.fromFeed's options.
 type Source struct {
 	Queues       []string
+	Namespace    string
 	Partitions   []string
 	From         interface{}
 	Since        interface{}
