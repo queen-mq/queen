@@ -246,6 +246,12 @@ fn ctx() -> ReqCtx {
     ReqCtx::new(cat::TENANT, Deadline::after(Duration::from_secs(4)))
 }
 
+/// How long a read of the catalog waits for one member before it asks the
+/// next as well ([`GroupRouter::ask_catalog`]): a member that answers at all
+/// answers a read in milliseconds (a read index through the catalog's leader
+/// and a scan of its rows), and a slow one is still heard.
+const CATALOG_READ_TRY: Duration = Duration::from_secs(1);
+
 /// The part of a health score of a sub-cluster none of whose nodes answered:
 /// its nodes as the catalog names them, every one unreachable, no leader,
 /// and nothing known of its queues.
@@ -819,8 +825,17 @@ impl GroupRouter {
         Ok((view.local_catalog().cloned(), view.members().to_vec()))
     }
 
-    /// A call to the catalog: its members in turn until one answers.
+    /// A call to the catalog: its members in turn until one answers. A read
+    /// asks the next member as well once one has not answered for
+    /// [`CATALOG_READ_TRY`], and takes the first answer: a member that takes
+    /// the call and never answers (its node stopped) held a read for its
+    /// whole deadline and the wait for the answer beyond it, 6 s, before the
+    /// next was asked. Every node asks in the same order, so with the
+    /// catalog's first member paused no node answered a move's status
+    /// within a client's 3 s (Jepsen mv-eph-step, 2026-12-21: 180 s). A
+    /// write is sent to one member at a time: sent twice, it may land twice.
     async fn ask_catalog(&self, req: ClusterReq) -> Result<ClusterOut, RsmError> {
+        use futures_util::StreamExt;
         let Some(view) = &self.cluster else {
             return Err(RsmError::Rejected {
                 code: "no_catalog".into(),
@@ -828,13 +843,41 @@ impl GroupRouter {
             });
         };
         let mut last = RsmError::NoLeader;
-        for m in view.members() {
-            match m.cluster(ctx(), req.clone()).await {
-                Ok(out) => return Ok(out),
-                Err(e) => last = e,
+        let read = matches!(
+            req,
+            ClusterReq::Overview | ClusterReq::History { .. } | ClusterReq::Rows { .. }
+        );
+        if !read {
+            for m in view.members() {
+                match m.cluster(ctx(), req.clone()).await {
+                    Ok(out) => return Ok(out),
+                    Err(e) => last = e,
+                }
+            }
+            return Err(last);
+        }
+        let mut rest = view.members().iter();
+        let mut asked = futures_util::stream::FuturesUnordered::new();
+        loop {
+            // One member more: the first, the next after a refusal, or the
+            // next beside one that has not answered yet.
+            if let Some(m) = rest.next() {
+                asked.push(m.cluster(ctx(), req.clone()));
+            }
+            let answer = if rest.len() > 0 {
+                match tokio::time::timeout(CATALOG_READ_TRY, asked.next()).await {
+                    Ok(answer) => answer,
+                    Err(_) => continue,
+                }
+            } else {
+                asked.next().await
+            };
+            match answer {
+                Some(Ok(out)) => return Ok(out),
+                Some(Err(e)) => last = e,
+                None => return Err(last),
             }
         }
-        Err(last)
     }
 
     async fn overview_json(&self) -> Result<Value, RsmError> {

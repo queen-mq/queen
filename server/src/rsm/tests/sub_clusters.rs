@@ -1263,6 +1263,82 @@ async fn an_ephemeral_queue_is_served_only_where_its_namespace_lives_after_a_mov
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A read of the catalog (the overview, a move's row) is answered while the
+/// first catalog member a node asks takes the call and never answers, as a
+/// node stopped with SIGSTOP does. Until 2026-12-21 a node asked the members
+/// in their one order, the first for its whole 4 s and 2 s more to wait for
+/// the answer: with the catalog's leader paused, no node answered a move's
+/// status within a client's 3 s for 180 s, although the other two members had
+/// elected a leader within 4 s (Jepsen mv-eph-step).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_catalog_read_is_answered_while_the_first_member_is_silent() {
+    let root = scratch("silent-member");
+    let ports = free_ports(6);
+    let sub0 = open_nodes(&root, &ports, SUB0, 0, SUB0).await;
+    let all: Vec<&Node> = sub0.iter().collect();
+    ready(&all).await;
+    report_all(&all).await;
+    // A member that takes the connection and says nothing: a listener that
+    // never accepts. (Its address is its own: the port below it, which a
+    // group address names as its node's base port, answers nothing.)
+    let silent = loop {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = l.local_addr().expect("addr").port();
+        let base_free = port
+            .checked_sub(cat::GROUP as u16)
+            .is_none_or(|b| std::net::TcpListener::bind(("127.0.0.1", b)).is_ok());
+        if base_free {
+            break l;
+        }
+    };
+    let mut members: Vec<Arc<dyn Rsm>> = vec![Arc::new(RemoteGroup::new(
+        cat::GROUP,
+        vec![silent.local_addr().expect("addr").to_string()],
+        Some(TOKEN.into()),
+    ))];
+    for id in [2u64, 3] {
+        members.push(Arc::new(RemoteGroup::new(
+            cat::GROUP,
+            vec![group_raft_addr(&raft_addr(&ports, id), cat::GROUP).expect("addr")],
+            Some(TOKEN.into()),
+        )));
+    }
+    let n1 = &sub0[0];
+    let me = NodeRow {
+        id: n1.id,
+        name: "asker".into(),
+        sub_cluster: 0,
+        raft: raft_addr(&ports, n1.id),
+        http: format!("127.0.0.1:{}", 18000 + n1.id),
+        kafka: None,
+        zone: None,
+        catalog_member: false,
+    };
+    let dir = root.join("asker");
+    std::fs::create_dir_all(&dir).expect("dir");
+    let asker = GroupRouter::with_remote(
+        vec![n1.data.clone() as Arc<dyn Rsm>],
+        vec![true],
+        1,
+        HashMap::new(),
+    )
+    .with_cluster(ClusterView::new(me, members, None, dir, Some(TOKEN.into())));
+    for path in ["/api/v1/cluster", "/api/v1/cluster/moves"] {
+        let t0 = Instant::now();
+        let (s, b) = api(&asker, "GET", path, Value::Null).await;
+        let took = t0.elapsed();
+        assert_eq!(s, 200, "{path}: {b}");
+        assert!(
+            took < Duration::from_secs(3),
+            "{path}: answered after {took:?}, past a client's 3 s"
+        );
+    }
+    drop(asker);
+    drop(silent);
+    close(sub0).await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Every sub-cluster numbers its nodes from 1 (the operator's pods): node 1 of
 /// sub-cluster 1 must not take itself for the catalog's node 1, or it opens a
 /// catalog group of its own and the real catalog never hears of it.
