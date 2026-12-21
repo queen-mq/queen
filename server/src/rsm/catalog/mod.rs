@@ -146,6 +146,10 @@ pub struct MoveRow {
     /// The move copies only what consumers still need (`skipConsumed`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub skip_consumed: bool,
+    /// Whether this move transfers the tenant's home sub-cluster (default
+    /// namespace, unplaced namespaces/KV, and tenant catalog directory).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub home: bool,
 }
 
 impl MoveRow {
@@ -187,6 +191,79 @@ pub fn flag_key(key: &str) -> String {
 /// same ephemeral allowance.
 pub fn quota_key(surface: &str, tenant: &str) -> String {
     format!("quota/{surface}/{tenant}")
+}
+
+/// A tenant's home sub-cluster row in the cluster catalog (`home/<tenant>`).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HomeRow {
+    pub tenant: String,
+    pub sub_cluster: usize,
+    pub version: u64,
+    pub updated_us: i64,
+}
+
+/// Catalog key for `tenant`'s home sub-cluster placement (`home/<tenant>`).
+pub fn home_key(tenant: &str) -> String {
+    format!("home/{tenant}")
+}
+
+/// Catalog key for the cluster's default home sub-cluster for tenants without
+/// an explicit `home/<tenant>` row (`default-home`, defaults to sub-cluster 0).
+pub const DEFAULT_HOME_KEY: &str = "default-home";
+
+/// Catalog key written on a standby cluster once `POST /api/v1/system/link/promote`
+/// promotes it: stops logical source-catalog mirroring permanently.
+pub const LINK_PROMOTED_KEY: &str = "link/promoted";
+
+/// Whether a catalog row key holds logical, topology-independent state that a
+/// standby cluster's catalog mirrors from its source cluster (`home/*`,
+/// `default-home`, `flag/*`, `quota/*`). Physical cluster topology (`node/*`,
+/// `sub/*`), operational state (`move/*`, `cancel/*`, `advice/*`), and link
+/// markers (`link/*`) are never mirrored.
+pub fn is_mirrored_key(key: &str) -> bool {
+    key == DEFAULT_HOME_KEY
+        || key.starts_with("home/")
+        || key.starts_with("flag/")
+        || key.starts_with("quota/")
+}
+
+/// Read logical catalog rows above `since` directly from a store (used by the
+/// source's `/link/v1/catalog` handler).
+pub fn logical_rows_since<R: crate::rsm::store::TypedReads + ?Sized>(
+    r: &R,
+    since: u64,
+) -> crate::rsm::store::Result<(u64, Vec<CatalogRow>)> {
+    let mut rows = Vec::new();
+    let mut top = since;
+    let mut bad: Option<String> = None;
+    r.scan_kv(TENANT, KV_NS, "", None, usize::MAX, &mut |key, row| {
+        if !is_mirrored_key(key) {
+            return true;
+        }
+        top = top.max(row.version);
+        if row.version > since {
+            match serde_json::from_slice::<Value>(&row.value) {
+                Ok(value) => rows.push(CatalogRow {
+                    key: key.to_string(),
+                    value,
+                    version: row.version,
+                }),
+                Err(e) => {
+                    bad = Some(format!("catalog row {key}: {e}"));
+                    return false;
+                }
+            }
+        }
+        true
+    })?;
+    if let Some(b) = bad {
+        return Err(crate::rsm::store::StoreError::corrupt(
+            crate::rsm::store::Keyspace::Kv,
+            b,
+        ));
+    }
+    Ok((top, rows))
 }
 
 /// A node's key in the cluster: its id is unique only inside its
@@ -252,6 +329,19 @@ pub struct CatalogCopy {
     /// catalog (tenant → grant).
     #[serde(default)]
     pub ephemeral_grants: BTreeMap<String, crate::rsm::effect::QuotaGrant>,
+    /// Per-tenant home sub-cluster overrides (`home/<tenant>`).
+    #[serde(default)]
+    pub homes: BTreeMap<String, HomeRow>,
+    /// Default home sub-cluster for tenants without an explicit `home/<tenant>`
+    /// row (`default-home`, defaults to `0`).
+    #[serde(default)]
+    pub default_home: usize,
+    /// Whether `default-home` has been explicitly written to the catalog.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_default_home: bool,
+    /// Whether this cluster's standby link has been promoted (`link/promoted`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub link_promoted: bool,
 }
 
 impl CatalogCopy {
@@ -293,6 +383,23 @@ impl CatalogCopy {
                 {
                     self.ephemeral_grants.insert(tenant.to_string(), grant);
                 }
+            } else if let Some(tenant) = r.key.strip_prefix("home/") {
+                if let Ok(row) = serde_json::from_value::<HomeRow>(r.value.clone()) {
+                    let keep = self
+                        .homes
+                        .get(tenant)
+                        .is_none_or(|have| row.version >= have.version);
+                    if keep {
+                        self.homes.insert(tenant.to_string(), row);
+                    }
+                }
+            } else if r.key == DEFAULT_HOME_KEY {
+                if let Some(sc) = r.value.get("subCluster").and_then(Value::as_u64) {
+                    self.default_home = sc as usize;
+                    self.has_default_home = true;
+                }
+            } else if r.key == LINK_PROMOTED_KEY {
+                self.link_promoted = true;
             }
         }
         if let Some(v) = rows.iter().map(|r| r.version).max() {
@@ -328,7 +435,24 @@ impl CatalogCopy {
         if let Some(t) = key.strip_prefix("quota/ephemeral/") {
             return self.ephemeral_grants.contains_key(t);
         }
+        if let Some(t) = key.strip_prefix("home/") {
+            return self.homes.contains_key(t);
+        }
+        if key == DEFAULT_HOME_KEY {
+            return self.has_default_home;
+        }
+        if key == LINK_PROMOTED_KEY {
+            return self.link_promoted;
+        }
         false
+    }
+
+    /// The home sub-cluster of `tenant`: its explicit `home/<tenant>` row if
+    /// present, otherwise `default_home` (which defaults to `0`).
+    pub fn home_of(&self, tenant: &str) -> usize {
+        self.homes
+            .get(tenant)
+            .map_or(self.default_home, |h| h.sub_cluster)
     }
 
     /// The base Raft addresses of the nodes of sub-cluster `n`, in node order.

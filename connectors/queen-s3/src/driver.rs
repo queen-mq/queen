@@ -1377,7 +1377,9 @@ impl QueueDriver {
     /// A KV batch, retried in place. The only two ways out are an answer and a
     /// [`Stop`].
     async fn kv_batch(&self, what: &'static str, ops: Vec<KvOp>) -> Result<Vec<KvResult>, Stop> {
-        self.kv_retry(what, || self.rt.queen.kv(ops.clone())).await
+        let ns = self.lease.kv_ns().to_string();
+        self.kv_retry(what, || self.rt.queen.kv_in(ns.clone(), ops.clone()))
+            .await
     }
 
     /// A KV batch behind the lease's fence: [`Lease::fenced`] puts the lease

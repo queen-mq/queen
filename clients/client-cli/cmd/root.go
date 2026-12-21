@@ -31,6 +31,7 @@ type globalFlags struct {
 	contextName string
 	server      string
 	token       string
+	tenant      string
 	output      string
 	noColor     bool
 	color       bool
@@ -75,6 +76,7 @@ func init() {
 	pf.StringVar(&gf.contextName, "context", "", "named context from ~/.queen/config.yaml (overrides current-context)")
 	pf.StringVar(&gf.server, "server", "", "broker URL (overrides context; same as $QUEEN_SERVER)")
 	pf.StringVar(&gf.token, "token", "", "bearer token (overrides context; same as $QUEEN_TOKEN)")
+	pf.StringVar(&gf.tenant, "tenant", "", "tenant id sent via x-queen-tenant (overrides context; same as $QUEEN_TENANT)")
 	pf.StringVarP(&gf.output, "output", "o", "", "output format: table|json|ndjson|yaml|wide|jsonpath=<expr>")
 	pf.BoolVar(&gf.noColor, "no-color", false, "disable ANSI color")
 	pf.BoolVar(&gf.color, "color", false, "force ANSI color")
@@ -99,6 +101,7 @@ func resolved() (*config.Resolved, error) {
 		Context:  gf.contextName,
 		Server:   gf.server,
 		Token:    gf.token,
+		Tenant:   gf.tenant,
 		Insecure: insec,
 	})
 	if err != nil {

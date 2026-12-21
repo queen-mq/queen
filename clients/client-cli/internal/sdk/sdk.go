@@ -4,18 +4,26 @@ package sdk
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
+	"net/http"
+	"time"
 
 	"github.com/smartpricing/queen/clients/client-cli/v2/internal/config"
 	queen "github.com/smartpricing/queen/clients/client-go/v2"
 )
 
-// Client is a typed handle bundling the *queen.Queen plus its Admin facet.
+// Client is a typed handle bundling the *queen.Queen plus its Admin facet and
+// an authenticated HTTP client for broker routes not yet wrapped by client-go.
 type Client struct {
-	Q       *queen.Queen
-	A       *queen.Admin
-	Server  string
-	Context string
+	Q          *queen.Queen
+	A          *queen.Admin
+	Server     string
+	Context    string
+	Token      string
+	Tenant     string
+	Insecure   bool
+	httpClient *http.Client
 }
 
 // New builds a client from a resolved CLI context.
@@ -31,11 +39,21 @@ func New(r *config.Resolved) (*Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("connect to %s: %w", r.Server, err)
 	}
+	hc := &http.Client{Timeout: 30 * time.Second}
+	if r.Insecure {
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} // --insecure
+		hc.Transport = tr
+	}
 	return &Client{
-		Q:       q,
-		A:       q.Admin(),
-		Server:  r.Server,
-		Context: r.Name,
+		Q:          q,
+		A:          q.Admin(),
+		Server:     r.Server,
+		Context:    r.Name,
+		Token:      r.Token,
+		Tenant:     r.Tenant,
+		Insecure:   r.Insecure,
+		httpClient: hc,
 	}, nil
 }
 

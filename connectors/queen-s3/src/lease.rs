@@ -145,6 +145,7 @@ pub enum Acquired {
 /// which is also exactly how the store reports a key that is absent or expired.
 pub struct Lease {
     queen: Arc<dyn QueenApi>,
+    kv_ns: String,
     key: String,
     queue: String,
     instance: String,
@@ -162,7 +163,8 @@ pub struct Lease {
 }
 
 impl Lease {
-    /// A lease handle for `queue`. Nothing is claimed until [`Lease::acquire`].
+    /// A lease handle for `queue` in the default [`crate::queen::KV_NAMESPACE`].
+    /// Nothing is claimed until [`Lease::acquire`].
     pub fn new(
         queen: Arc<dyn QueenApi>,
         sink: &str,
@@ -170,8 +172,29 @@ impl Lease {
         instance: &str,
         ttl_ms: u64,
     ) -> Lease {
+        Lease::new_in(
+            queen,
+            crate::queen::KV_NAMESPACE,
+            sink,
+            queue,
+            instance,
+            ttl_ms,
+        )
+    }
+
+    /// A lease handle for `queue` in a specific KV namespace (`queen-s3` or
+    /// `queen-s3.<ns>`).
+    pub fn new_in(
+        queen: Arc<dyn QueenApi>,
+        kv_ns: &str,
+        sink: &str,
+        queue: &str,
+        instance: &str,
+        ttl_ms: u64,
+    ) -> Lease {
         Lease {
             queen,
+            kv_ns: kv_ns.to_string(),
             key: lease_key(sink, queue),
             queue: queue.to_string(),
             instance: instance.to_string(),
@@ -186,6 +209,10 @@ impl Lease {
             lost: AtomicBool::new(false),
             writing: tokio::sync::Mutex::new(()),
         }
+    }
+
+    pub fn kv_ns(&self) -> &str {
+        &self.kv_ns
     }
 
     pub fn key(&self) -> &str {
@@ -233,7 +260,10 @@ impl Lease {
     /// Who holds the queue now: one read of the row, no write. A row this node
     /// cannot parse is somebody else's.
     pub async fn holder(&self) -> Result<Holder> {
-        let results = self.queen.kv(vec![KvOp::get(self.key.clone())]).await?;
+        let results = self
+            .queen
+            .kv_in(self.kv_ns.clone(), vec![KvOp::get(self.key.clone())])
+            .await?;
         let Some(r) = result_at(&results, 0).filter(|r| r.found == Some(true)) else {
             return Ok(Holder::Free);
         };
@@ -262,11 +292,14 @@ impl Lease {
         let doc = self.doc_at(since_ms);
         let results = self
             .queen
-            .kv(vec![KvOp::put_if_absent_ttl(
-                self.key.clone(),
-                doc.clone(),
-                self.ttl_seconds,
-            )])
+            .kv_in(
+                self.kv_ns.clone(),
+                vec![KvOp::put_if_absent_ttl(
+                    self.key.clone(),
+                    doc.clone(),
+                    self.ttl_seconds,
+                )],
+            )
             .await?;
         let r = result_at(&results, 0).ok_or_else(|| {
             SinkError::Body(format!(
@@ -287,7 +320,7 @@ impl Lease {
             return Ok(Acquired::HeldBy(holder_of(&r.value)));
         }
         let take_over = KvOp::fence_ttl(self.key.clone(), doc, r.version, self.ttl_seconds);
-        match self.queen.kv(vec![take_over]).await {
+        match self.queen.kv_in(self.kv_ns.clone(), vec![take_over]).await {
             Ok(results) => match result_at(&results, 0) {
                 Some(t) if t.did_apply() && t.version != 0 => {
                     self.since_ms.store(since_ms, Ordering::SeqCst);
@@ -318,7 +351,7 @@ impl Lease {
         let mut batch = Vec::with_capacity(ops.len() + 1);
         batch.push(self.fence_op());
         batch.extend(ops);
-        match self.queen.kv(batch).await {
+        match self.queen.kv_in(self.kv_ns.clone(), batch).await {
             Ok(results) => {
                 self.note(&results);
                 Ok(results)
@@ -373,7 +406,11 @@ impl Lease {
     /// somebody else's now and this instance must stop reading it.
     pub async fn refresh(&self) -> Result<()> {
         let _writing = self.writing.lock().await;
-        let results = match self.queen.kv(vec![self.fence_op()]).await {
+        let results = match self
+            .queen
+            .kv_in(self.kv_ns.clone(), vec![self.fence_op()])
+            .await
+        {
             Ok(results) => results,
             Err(e) => {
                 if matches!(e, SinkError::Precondition { .. }) {
@@ -423,7 +460,14 @@ impl Lease {
             return;
         }
         self.version.store(0, Ordering::SeqCst);
-        delete_row_if_ours(&self.queen, &self.key, &self.incarnation, "lease").await;
+        delete_row_if_ours(
+            &self.queen,
+            &self.kv_ns,
+            &self.key,
+            &self.incarnation,
+            "lease",
+        )
+        .await;
     }
 
     /// Declare this handle finished. Idempotent.
@@ -535,6 +579,7 @@ fn holder_of(value: &Value) -> String {
 /// else's. `what` names the row in the one line that reports giving up.
 pub(crate) async fn delete_row_if_ours(
     queen: &Arc<dyn QueenApi>,
+    kv_ns: &str,
     key: &str,
     incarnation: &str,
     what: &str,
@@ -542,7 +587,7 @@ pub(crate) async fn delete_row_if_ours(
     let deadline = tokio::time::Instant::now() + RELEASE_BUDGET;
     let mut wait = RELEASE_RETRY_MIN;
     loop {
-        match delete_once(queen, key, incarnation).await {
+        match delete_once(queen, kv_ns, key, incarnation).await {
             Ok(()) => return,
             Err(e) if e.is_retriable() && tokio::time::Instant::now() + wait <= deadline => {
                 tracing::debug!(
@@ -570,8 +615,15 @@ pub(crate) async fn delete_row_if_ours(
 
 /// One attempt of [`delete_row_if_ours`]: `Ok` once the row is not ours any
 /// more — deleted now, already gone, or somebody else's.
-async fn delete_once(queen: &Arc<dyn QueenApi>, key: &str, incarnation: &str) -> Result<()> {
-    let results = queen.kv(vec![KvOp::get(key.to_string())]).await?;
+async fn delete_once(
+    queen: &Arc<dyn QueenApi>,
+    kv_ns: &str,
+    key: &str,
+    incarnation: &str,
+) -> Result<()> {
+    let results = queen
+        .kv_in(kv_ns.to_string(), vec![KvOp::get(key.to_string())])
+        .await?;
     let Some(row) = result_at(&results, 0).filter(|r| r.found == Some(true)) else {
         return Ok(());
     };
@@ -584,7 +636,10 @@ async fn delete_once(queen: &Arc<dyn QueenApi>, key: &str, incarnation: &str) ->
     // applied", which means another writer took the row in between — theirs
     // now, and nothing to retry.
     queen
-        .kv(vec![KvOp::delete(key.to_string(), Some(row.version))])
+        .kv_in(
+            kv_ns.to_string(),
+            vec![KvOp::delete(key.to_string(), Some(row.version))],
+        )
         .await
         .map(|_| ())
 }

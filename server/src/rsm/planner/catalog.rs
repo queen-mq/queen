@@ -184,10 +184,117 @@ fn catalog_changing() -> Refusal {
     )
 }
 
+/// Where `tenant`'s home sub-cluster stands from this group's own `ns/` row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum HomeHere {
+    /// This group IS `tenant`'s active home (either no `ns/` row and
+    /// `place.default_group(tenant) == place.group`, or an active `ns/` row
+    /// naming this group).
+    Active,
+    /// `tenant`'s home is frozen here while moving away.
+    Frozen,
+    /// `tenant`'s home lives in (or is arriving from) `group`.
+    Elsewhere {
+        group: usize,
+        placed: bool,
+        version: Option<u64>,
+    },
+}
+
 impl<'a, R: Reads + ?Sized> Planner<'a, R> {
     /// This raft group's place among the node's groups.
     pub(crate) fn place(&self) -> &GroupPlace {
         &self.cfg.place
+    }
+
+    /// Whether this group holds `tenant`'s home (reading the authoritative
+    /// `ns/` owner row when present, else `place.default_group(tenant)`).
+    pub(crate) fn home_here(
+        &self,
+        ov: &Overlay,
+        tenant: &str,
+    ) -> Result<(HomeHere, bool), Refusal> {
+        let (v, settled) = self.catalog_row(ov, tenant, &namespaces::namespace_key(""))?;
+        let me = self.place().group;
+        if let Some(r) = v.as_ref().and_then(crate::rsm::moving::OwnerRow::from_json) {
+            let state = match r.here(me) {
+                crate::rsm::moving::Here::Active => HomeHere::Active,
+                crate::rsm::moving::Here::Frozen { .. } => HomeHere::Frozen,
+                crate::rsm::moving::Here::Moved { to } => HomeHere::Elsewhere {
+                    group: to,
+                    placed: true,
+                    version: Some(r.version),
+                },
+                crate::rsm::moving::Here::Arriving { from } => HomeHere::Elsewhere {
+                    group: from,
+                    placed: true,
+                    version: Some(r.version),
+                },
+                crate::rsm::moving::Here::Elsewhere { group } => HomeHere::Elsewhere {
+                    group,
+                    placed: true,
+                    version: Some(r.version),
+                },
+            };
+            return Ok((state, settled));
+        }
+        let d = self.place().default_group(tenant);
+        if d == me {
+            Ok((HomeHere::Active, settled))
+        } else {
+            Ok((
+                HomeHere::Elsewhere {
+                    group: d,
+                    placed: false,
+                    version: None,
+                },
+                settled,
+            ))
+        }
+    }
+
+    /// Whether this group is `tenant`'s active home in merged state.
+    pub(crate) fn is_home_here(&self, ov: &Overlay, tenant: &str) -> Result<bool, Refusal> {
+        Ok(matches!(self.home_here(ov, tenant)?.0, HomeHere::Active))
+    }
+
+    /// Require `tenant`'s home to be active here, refusing frozen with
+    /// retryable `unavailable` and moved/elsewhere with `wrong_group` when an
+    /// explicit `ns/` row names the new home.
+    fn require_home_or_check(
+        &self,
+        ov: &Overlay,
+        tenant: &str,
+        queue: Option<&str>,
+    ) -> Result<bool, Refusal> {
+        match self.home_here(ov, tenant)? {
+            (HomeHere::Active, _) => Ok(true),
+            (HomeHere::Frozen, _) => Err(Refusal::retry(
+                "unavailable",
+                format!(
+                    "tenant {tenant:?}'s home is pausing while it moves to another sub-cluster; \
+                     retry once the move is done or called off"
+                ),
+            )),
+            (
+                HomeHere::Elsewhere {
+                    group,
+                    placed: true,
+                    version,
+                },
+                settled,
+            ) => Err(self.refuse_wrong_group(
+                WrongGroup {
+                    group,
+                    namespace: Some(String::new()),
+                    queue: queue.map(str::to_string),
+                    placed: true,
+                    version,
+                },
+                settled,
+            )),
+            (HomeHere::Elsewhere { placed: false, .. }, _) => Ok(false),
+        }
     }
 
     /// Catalog row `key` of `tenant`, merged (an entry in flight first),
@@ -237,7 +344,8 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
 
     /// Namespace `ns` of `tenant` lives in this group: `Ok`. Else the
     /// [`WRONG_GROUP`] refusal (`queue`: the queue it is about, for the
-    /// router). The default namespace is never declared, so it needs no read.
+    /// router). Unplaced namespaces (no `ns/<ns>` row) and `""` follow the
+    /// tenant's home owner row `ns/`.
     pub(crate) fn namespace_here(
         &self,
         ov: &Overlay,
@@ -245,26 +353,55 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         ns: &str,
         queue: Option<&str>,
     ) -> Result<(), Refusal> {
-        let (row_group, settled) = if ns.is_empty() {
-            (None, true)
-        } else {
+        if !ns.is_empty() {
             let (v, settled) = self.catalog_row(ov, tenant, &namespaces::namespace_key(ns))?;
+            if let Some(p) = v.as_ref().and_then(PlacementRow::from_json) {
+                let version = v
+                    .as_ref()
+                    .and_then(crate::rsm::moving::OwnerRow::from_json)
+                    .map(|o| o.version);
+                return match self.place().judge(tenant, Some(p.group)) {
+                    Placed::Here => Ok(()),
+                    Placed::Elsewhere(to) => Err(self.refuse_wrong_group(
+                        WrongGroup {
+                            group: to,
+                            namespace: Some(ns.to_string()),
+                            queue: queue.map(str::to_string),
+                            placed: true,
+                            version,
+                        },
+                        settled,
+                    )),
+                };
+            }
+        }
+        match self.home_here(ov, tenant)? {
+            (HomeHere::Active, _) => Ok(()),
+            (HomeHere::Frozen, _) => Err(Refusal::retry(
+                "unavailable",
+                format!(
+                    "tenant {tenant:?}'s home is pausing while it moves to another sub-cluster; \
+                     retry once the move is done or called off"
+                ),
+            )),
             (
-                v.as_ref()
-                    .and_then(PlacementRow::from_json)
-                    .map(|p| p.group),
+                HomeHere::Elsewhere {
+                    group,
+                    placed,
+                    version,
+                },
                 settled,
-            )
-        };
-        match self.place().judge(tenant, row_group) {
-            Placed::Here => Ok(()),
-            Placed::Elsewhere(to) => Err(self.refuse_wrong_group(
+            ) => Err(self.refuse_wrong_group(
                 WrongGroup {
-                    group: to,
-                    namespace: (!ns.is_empty()).then(|| ns.to_string()),
+                    group,
+                    namespace: if placed {
+                        Some(String::new())
+                    } else {
+                        (!ns.is_empty()).then(|| ns.to_string())
+                    },
                     queue: queue.map(str::to_string),
-                    placed: row_group.is_some(),
-                    version: None,
+                    placed,
+                    version,
                 },
                 settled,
             )),
@@ -335,8 +472,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         tenant: &str,
         queue: &str,
     ) -> Result<(), Refusal> {
-        let place = self.place();
-        if place.group != place.default_group(tenant) {
+        if !self.require_home_or_check(ov, tenant, Some(queue))? {
             return Err(queue_not_configured(queue));
         }
         let (row, settled) = self.queue_row(ov, tenant, queue)?;
@@ -489,7 +625,8 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
             // configure that names none leaves it; another one would be a
             // move); in the default group a label is free within the group.
             let old_label = old.namespace.unwrap_or_default();
-            if self.place().is_namespace_group() {
+            let home_here = self.is_home_here(ov, tenant)?;
+            if !home_here {
                 if label.is_empty() || label == old_label {
                     return Ok(QueueFence {
                         label: label.is_empty().then_some(old_label),
@@ -574,7 +711,12 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                 return self.plan_cross_finish(ov, &c.tenant, step, *commit, cmd);
             }
             CatalogOp::UnassignQueue { queue, namespace } => {
-                return self.plan_unassign_key(ov, &c.tenant, namespaces::queue_key(queue), namespace)
+                return self.plan_unassign_key(
+                    ov,
+                    &c.tenant,
+                    namespaces::queue_key(queue),
+                    namespace,
+                )
             }
             CatalogOp::UnassignEphQueue { queue, namespace } => {
                 return self.plan_unassign_key(
@@ -587,7 +729,54 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
             _ => {}
         }
         let place = self.place().clone();
-        let home = place.default_group(&c.tenant) == place.group;
+        let home = match self.home_here(ov, &c.tenant)? {
+            (HomeHere::Active, _) => true,
+            (HomeHere::Frozen, _) => {
+                // While `tenant`'s home is frozen here, freeze directory writes
+                // so no catalog row changes between the last copy pass and give-away.
+                return Err(Refusal::retry(
+                    "unavailable",
+                    format!(
+                        "tenant {:?}'s home is pausing while it moves to another sub-cluster; \
+                         retry once the move is done or called off",
+                        c.tenant
+                    ),
+                ));
+            }
+            (
+                HomeHere::Elsewhere {
+                    group,
+                    placed: true,
+                    version,
+                },
+                settled,
+            ) => {
+                // Ops that only run on the tenant's home redirect straight to
+                // the new home; `Place`/`Alias` targeting this group's own
+                // placed namespace may still run here.
+                let needs_home = matches!(
+                    &c.op,
+                    CatalogOp::AssignQueue { .. } | CatalogOp::AssignEphQueue { .. }
+                ) || matches!(
+                    &c.op,
+                    CatalogOp::Place { group: g, .. } if *g as usize != place.group
+                );
+                if needs_home {
+                    return Err(self.refuse_wrong_group(
+                        WrongGroup {
+                            group,
+                            namespace: Some(String::new()),
+                            queue: None,
+                            placed: true,
+                            version,
+                        },
+                        settled,
+                    ));
+                }
+                false
+            }
+            (HomeHere::Elsewhere { placed: false, .. }, _) => false,
+        };
         let (key, value) = match &c.op {
             CatalogOp::Place { namespace, group } => {
                 let group = *group as usize;
@@ -734,7 +923,9 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                     || name == namespaces::FEED_KV_NS
                     || name.starts_with(namespaces::FEED_KV_NS_PREFIX)
                     || name == namespaces::KAFKA_KV_NS
-                    || name.starts_with(namespaces::KAFKA_KV_NS_PREFIX);
+                    || name.starts_with(namespaces::KAFKA_KV_NS_PREFIX)
+                    || name == namespaces::S3_KV_NS
+                    || name.starts_with(namespaces::S3_KV_NS_PREFIX);
                 let ok = match kind.as_str() {
                     namespaces::ALIAS_KV => !reserved && name != namespace,
                     namespaces::ALIAS_LOCK => {
@@ -851,6 +1042,9 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         key: String,
         namespace: &str,
     ) -> Planned {
+        if !self.require_home_or_check(ov, tenant, None)? {
+            return Ok(Plan::Empty(Outcome::Empty));
+        }
         let (row, _) = self.catalog_row(ov, tenant, &key)?;
         let names_it = row
             .as_ref()
@@ -1041,21 +1235,58 @@ pub(crate) fn namespace_here_committed<R: Reads + ?Sized>(
     ns: &str,
     queue: Option<&str>,
 ) -> crate::rsm::store::Result<Result<(), Refusal>> {
-    let row = if ns.is_empty() {
-        None
-    } else {
-        committed_row(r, tenant, &namespaces::namespace_key(ns))?
-    };
-    let row_group = row
-        .as_ref()
-        .and_then(PlacementRow::from_json)
-        .map(|p| p.group);
-    // The placement's version (an owner row's; a row without one is 1).
-    let version = row
+    if !ns.is_empty() {
+        let row = committed_row(r, tenant, &namespaces::namespace_key(ns))?;
+        if let Some(p) = row.as_ref().and_then(PlacementRow::from_json) {
+            let version = row
+                .as_ref()
+                .and_then(crate::rsm::moving::OwnerRow::from_json)
+                .map(|o| o.version);
+            return Ok(match place.judge(tenant, Some(p.group)) {
+                Placed::Here => Ok(()),
+                Placed::Elsewhere(to) => Err(Refusal::client(
+                    WRONG_GROUP,
+                    WrongGroup {
+                        group: to,
+                        namespace: Some(ns.to_string()),
+                        queue: queue.map(str::to_string),
+                        placed: true,
+                        version,
+                    }
+                    .message(),
+                )),
+            });
+        }
+    }
+    let home_row = committed_row(r, tenant, &namespaces::namespace_key(""))?;
+    if let Some(o) = home_row
         .as_ref()
         .and_then(crate::rsm::moving::OwnerRow::from_json)
-        .map(|o| o.version);
-    Ok(match place.judge(tenant, row_group) {
+    {
+        return Ok(match o.here(place.group) {
+            crate::rsm::moving::Here::Active => Ok(()),
+            crate::rsm::moving::Here::Frozen { .. } => Err(Refusal::retry(
+                "unavailable",
+                format!(
+                    "tenant {tenant:?}'s home is pausing while it moves to another sub-cluster"
+                ),
+            )),
+            crate::rsm::moving::Here::Moved { to }
+            | crate::rsm::moving::Here::Arriving { from: to }
+            | crate::rsm::moving::Here::Elsewhere { group: to } => Err(Refusal::client(
+                WRONG_GROUP,
+                WrongGroup {
+                    group: to,
+                    namespace: Some(String::new()),
+                    queue: queue.map(str::to_string),
+                    placed: true,
+                    version: Some(o.version),
+                }
+                .message(),
+            )),
+        });
+    }
+    Ok(match place.judge(tenant, None) {
         Placed::Here => Ok(()),
         Placed::Elsewhere(to) => Err(Refusal::client(
             WRONG_GROUP,
@@ -1063,8 +1294,8 @@ pub(crate) fn namespace_here_committed<R: Reads + ?Sized>(
                 group: to,
                 namespace: (!ns.is_empty()).then(|| ns.to_string()),
                 queue: queue.map(str::to_string),
-                placed: row_group.is_some(),
-                version,
+                placed: false,
+                version: None,
             }
             .message(),
         )),
@@ -1080,10 +1311,38 @@ pub(crate) fn absent_queue_here_committed<R: Reads + ?Sized>(
     tenant: &str,
     queue: &str,
 ) -> crate::rsm::store::Result<Result<bool, Refusal>> {
-    // A namespace group holds only the queues configured into it: a missing
-    // one is answered empty there and never made (a router sends a call here
-    // only for a queue the catalog gives to this group's namespace).
-    if place.group != place.default_group(tenant) {
+    let home_row = committed_row(r, tenant, &namespaces::namespace_key(""))?;
+    if let Some(o) = home_row
+        .as_ref()
+        .and_then(crate::rsm::moving::OwnerRow::from_json)
+    {
+        match o.here(place.group) {
+            crate::rsm::moving::Here::Active => {}
+            crate::rsm::moving::Here::Frozen { .. } => {
+                return Ok(Err(Refusal::retry(
+                    "unavailable",
+                    format!(
+                        "tenant {tenant:?}'s home is pausing while it moves to another sub-cluster"
+                    ),
+                )));
+            }
+            crate::rsm::moving::Here::Moved { to }
+            | crate::rsm::moving::Here::Arriving { from: to }
+            | crate::rsm::moving::Here::Elsewhere { group: to } => {
+                return Ok(Err(Refusal::client(
+                    WRONG_GROUP,
+                    WrongGroup {
+                        group: to,
+                        namespace: Some(String::new()),
+                        queue: Some(queue.to_string()),
+                        placed: true,
+                        version: Some(o.version),
+                    }
+                    .message(),
+                )));
+            }
+        }
+    } else if place.group != place.default_group(tenant) {
         return Ok(Ok(false));
     }
     let home = committed_row(r, tenant, &namespaces::queue_key(queue))?

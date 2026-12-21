@@ -72,6 +72,7 @@ pub fn move_json(m: &MoveRow, now_us: i64) -> Value {
     let keep = m.keep_until_us.is_some_and(|k| now_us < k);
     json!({
         "id": m.id,
+        "home": m.home,
         "skipConsumed": m.skip_consumed,
         "tenant": m.tenant,
         "namespaces": [m.namespace],
@@ -344,6 +345,10 @@ pub fn overview(i: &OverviewIn<'_>) -> Value {
         let ns: Vec<&super::NsLoad> = leader
             .map(|l| l.namespaces.iter().collect())
             .unwrap_or_default();
+        let explicit_homes = copy.homes.values().filter(|h| h.sub_cluster == *n).count();
+        let implicit_default = usize::from(
+            copy.default_home == *n && !copy.homes.contains_key(crate::config::DEFAULT_TENANT),
+        );
         subs.push(json!({
             "id": n,
             "state": match s.state { SubState::Joining => "joining", SubState::Active => "active", SubState::Retired => "retired" },
@@ -352,7 +357,7 @@ pub fn overview(i: &OverviewIn<'_>) -> Value {
             "term": leader.map(|l| l.term),
             "lagEntriesMax": reps.iter().filter_map(|r| lag_of(r)).max(),
             "clusterVersion": leader.and_then(|l| l.cluster_version),
-            "tenantsAtHome": Value::Null,
+            "tenantsAtHome": explicit_homes + implicit_default,
             "namespaces": leader.map(|l| l.namespaces.len() + usize::from(l.rest.is_some())),
             "queues": leader.map(|_| ns.iter().map(|x| x.queues).sum::<u64>()),
             "partitions": Value::Null,
@@ -380,6 +385,7 @@ pub fn overview(i: &OverviewIn<'_>) -> Value {
         .collect();
     json!({
         "catalogVersion": copy.version,
+        "defaultHome": copy.default_home,
         "at": iso(i.now_us),
         "catalog": {"members": members,
                     "leader": i.catalog_leader.and_then(|l| copy.nodes.values().find(|n| n.catalog_member && n.id == l)).map(|n| n.name.clone()),

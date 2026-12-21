@@ -254,12 +254,7 @@ pub(in crate::rsm::facade::real::phase2) struct TopicMeta {
     pub(in crate::rsm::facade::real::phase2) partitions: Option<i32>,
 }
 
-fn ingest_topic_record(
-    out: &mut HashMap<String, TopicMeta>,
-    key: &str,
-    row: &KvRow,
-    now_us: i64,
-) {
+fn ingest_topic_record(out: &mut HashMap<String, TopicMeta>, key: &str, row: &KvRow, now_us: i64) {
     if !row.live(now_us) {
         return;
     }
@@ -314,8 +309,7 @@ pub(in crate::rsm::facade::real::phase2) fn kafka_topics<R: Reads + ?Sized>(
         let Some((_t, ns, key)) = keys::kv_parts(k) else {
             return true;
         };
-        if !ns.starts_with(crate::namespaces::KAFKA_KV_NS_PREFIX)
-            || !key.starts_with(TOPIC_PREFIX)
+        if !ns.starts_with(crate::namespaces::KAFKA_KV_NS_PREFIX) || !key.starts_with(TOPIC_PREFIX)
         {
             return true;
         }

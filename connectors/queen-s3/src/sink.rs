@@ -483,7 +483,8 @@ async fn supervise(rt: Runtime, cfg: Arc<Config>, claims: Claims) {
     ));
     let mut tasks: JoinSet<()> = JoinSet::new();
     let mut names: HashMap<tokio::task::Id, String> = HashMap::new();
-    let mut started: BTreeSet<String> = BTreeSet::new();
+    let mut active_stops: HashMap<String, Shutdown> = HashMap::new();
+    let mut running_tasks: BTreeSet<String> = BTreeSet::new();
     let relist = Duration::from_millis(cfg.discovery_interval_ms.saturating_mul(10).max(1_000));
     let mut listing_due = true;
 
@@ -503,22 +504,46 @@ async fn supervise(rt: Runtime, cfg: Arc<Config>, claims: Claims) {
                     }
                 },
             };
-            for queue in queues {
-                if started.insert(queue.clone()) {
-                    claims.placement.set_queues(started.len());
-                    tracing::info!(target: "queen-s3", queue = %queue, "starting a queue task");
-                    let handle = tasks.spawn(
-                        own_and_run(rt.clone(), cfg.clone(), queue.clone(), claims.clone())
-                            .instrument(queue_span(&queue)),
-                    );
-                    names.insert(handle.id(), queue);
+            // Retire any running queue whose namespace moved to another
+            // sub-cluster so this node drains cleanly and releases its lease.
+            let currently_active: Vec<String> = active_stops.keys().cloned().collect();
+            for queue in currently_active {
+                if !rt.queen.owns_queue(&queue).await {
+                    if let Some(stop) = active_stops.remove(&queue) {
+                        tracing::info!(
+                            target: "queen-s3",
+                            queue = %queue,
+                            "queue moved to another sub-cluster; retiring its sink task here"
+                        );
+                        stop.trigger();
+                        claims.placement.set_queues(active_stops.len());
+                    }
                 }
             }
+            for queue in queues {
+                if active_stops.contains_key(&queue) || running_tasks.contains(&queue) {
+                    continue;
+                }
+                if !rt.queen.owns_queue(&queue).await {
+                    continue;
+                }
+                let q_stop = Shutdown::new();
+                let mut rt_q = rt.clone();
+                rt_q.shutdown = q_stop.clone();
+                active_stops.insert(queue.clone(), q_stop);
+                running_tasks.insert(queue.clone());
+                claims.placement.set_queues(active_stops.len());
+                tracing::info!(target: "queen-s3", queue = %queue, "starting a queue task");
+                let handle = tasks.spawn(
+                    own_and_run(rt_q, cfg.clone(), queue.clone(), claims.clone())
+                        .instrument(queue_span(&queue)),
+                );
+                names.insert(handle.id(), queue);
+            }
         }
-        let relisting = cfg.queues.is_all();
         tokio::select! {
             _ = rt.shutdown.wait() => break,
-            _ = tokio::time::sleep(relist), if relisting => listing_due = true,
+            _ = tokio::time::sleep(relist) => listing_due = true,
             Some(joined) = tasks.join_next_with_id() => {
                 let (id, panicked) = match joined {
                     Ok((id, ())) => (id, None),
@@ -536,21 +561,36 @@ async fn supervise(rt: Runtime, cfg: Arc<Config>, claims: Claims) {
                     rt.status.error(&queue, format!("queue task panicked: {why}"));
                     rt.health.forget_queue(&queue);
                     stop_exporting(&rt, &queue);
-                    let (rt2, cfg2, q2, c2) =
-                        (rt.clone(), cfg.clone(), queue.clone(), claims.clone());
-                    let span = queue_span(&q2);
-                    let handle = tasks.spawn(
-                        async move {
-                            if !sleep_or_stop(&rt2.shutdown, TERMINAL_RETRY).await {
-                                own_and_run(rt2, cfg2, q2, c2).await;
+                    if let Some(q_stop) = active_stops.get(&queue).cloned() {
+                        let mut rt2 = rt.clone();
+                        rt2.shutdown = q_stop;
+                        let (cfg2, q2, c2) = (cfg.clone(), queue.clone(), claims.clone());
+                        let span = queue_span(&q2);
+                        let handle = tasks.spawn(
+                            async move {
+                                if !sleep_or_stop(&rt2.shutdown, TERMINAL_RETRY).await {
+                                    own_and_run(rt2, cfg2, q2, c2).await;
+                                }
                             }
-                        }
-                        .instrument(span),
-                    );
-                    names.insert(handle.id(), queue);
+                            .instrument(span),
+                        );
+                        names.insert(handle.id(), queue);
+                    } else {
+                        running_tasks.remove(&queue);
+                        rt.status.forget_queue(&queue);
+                    }
+                } else {
+                    running_tasks.remove(&queue);
+                    if !active_stops.contains_key(&queue) {
+                        rt.status.forget_queue(&queue);
+                    }
                 }
             }
         }
+    }
+
+    for stop in active_stops.values() {
+        stop.trigger();
     }
 
     while let Some(joined) = tasks.join_next_with_id().await {
@@ -675,8 +715,19 @@ async fn own_and_run(rt: Runtime, cfg: Arc<Config>, queue: String, claims: Claim
     let ttl = Duration::from_millis(cfg.lease_ttl_ms);
     while !rt.shutdown.is_set() {
         rt.status.claiming(&queue);
-        let lease = Arc::new(Lease::new(
+        let kv_ns = match rt.queen.queue_kv_namespace(&queue).await {
+            Ok(ns) => ns,
+            Err(e) => {
+                failures = failures.saturating_add(1);
+                claim_failed(&rt, &queue, &e);
+                let wait = claim_retry_delay(failures, &e, ttl, (claims.jitter)(&queue));
+                sleep_or_stop(&rt.shutdown, wait).await;
+                continue;
+            }
+        };
+        let lease = Arc::new(Lease::new_in(
             rt.queen.clone(),
+            &kv_ns,
             &cfg.sink,
             &queue,
             &cfg.instance,

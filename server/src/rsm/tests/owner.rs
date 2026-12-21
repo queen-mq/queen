@@ -402,6 +402,8 @@ fn an_effect_names_its_owners() {
     assert_eq!(owners(&kv("queen-locks")), vec![ns("")]);
     assert_eq!(owners(&kv("queen-kafka.billing")), vec![ns("billing")]);
     assert_eq!(owners(&kv("queen-kafka")), vec![ns("")]);
+    assert_eq!(owners(&kv("queen-s3.billing")), vec![ns("billing")]);
+    assert_eq!(owners(&kv("queen-s3")), vec![ns("")]);
     assert_eq!(owners(&kv(namespaces::CATALOG_KV_NS)), vec![Owner::Group]);
     assert_eq!(owners(&kv(namespaces::CROSS_KV_NS)), vec![Owner::Group]);
     // Ephemeral config rows belong to the namespace named in their options.

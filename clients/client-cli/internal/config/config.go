@@ -20,6 +20,7 @@ const (
 	envServer  = "QUEEN_SERVER"
 	envToken   = "QUEEN_TOKEN"
 	envContext = "QUEEN_CONTEXT"
+	envTenant  = "QUEEN_TENANT"
 )
 
 // Context describes a single Queen endpoint plus optional credential pointer.
@@ -36,6 +37,8 @@ type Context struct {
 	TokenRef string `yaml:"token-ref,omitempty"`
 	// Insecure disables TLS verification (test/dev only).
 	Insecure bool `yaml:"insecure,omitempty"`
+	// Tenant sets the optional x-queen-tenant header for direct broker calls.
+	Tenant string `yaml:"tenant,omitempty"`
 }
 
 // File is the on-disk shape of ~/.queen/config.yaml.
@@ -50,6 +53,7 @@ type Resolved struct {
 	Name     string
 	Server   string
 	Token    string
+	Tenant   string
 	Insecure bool
 }
 
@@ -155,6 +159,7 @@ type Overrides struct {
 	Context  string
 	Server   string
 	Token    string
+	Tenant   string
 	Insecure *bool
 }
 
@@ -178,6 +183,7 @@ func Resolve(f *File, o Overrides) (*Resolved, error) {
 
 	if c := f.FindContext(r.Name); c != nil {
 		r.Server = c.Server
+		r.Tenant = c.Tenant
 		r.Insecure = c.Insecure
 		t, err := readToken(c.TokenRef, c.Name)
 		if err != nil {
@@ -198,6 +204,12 @@ func Resolve(f *File, o Overrides) (*Resolved, error) {
 	}
 	if o.Token != "" {
 		r.Token = o.Token
+	}
+	if v := os.Getenv(envTenant); v != "" {
+		r.Tenant = v
+	}
+	if o.Tenant != "" {
+		r.Tenant = o.Tenant
 	}
 	if o.Insecure != nil {
 		r.Insecure = *o.Insecure

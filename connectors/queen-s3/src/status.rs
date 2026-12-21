@@ -215,6 +215,12 @@ impl StatusBoard {
         lock(&self.bucket).reachable
     }
 
+    /// Remove a queue this node no longer tracks (e.g. its namespace moved to
+    /// another sub-cluster).
+    pub fn forget_queue(&self, queue: &str) {
+        lock(&self.queues).remove(queue);
+    }
+
     /// One queue's row, for tests and for the broker's own use.
     pub fn queue(&self, queue: &str) -> Option<QueueStatus> {
         lock(&self.queues).get(queue).cloned()

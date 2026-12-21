@@ -52,6 +52,22 @@ func TestResolvePrecedence(t *testing.T) {
 	if r.Server != "http://flag" {
 		t.Errorf("flag should beat env: %s", r.Server)
 	}
+
+	// Tenant precedence: file < QUEEN_TENANT < flag override.
+	f.Contexts[0].Tenant = "file-tenant"
+	r, _ = Resolve(f, Overrides{})
+	if r.Tenant != "file-tenant" {
+		t.Errorf("file tenant failed: %q", r.Tenant)
+	}
+	t.Setenv("QUEEN_TENANT", "env-tenant")
+	r, _ = Resolve(f, Overrides{})
+	if r.Tenant != "env-tenant" {
+		t.Errorf("env tenant should beat file: %q", r.Tenant)
+	}
+	r, _ = Resolve(f, Overrides{Tenant: "flag-tenant"})
+	if r.Tenant != "flag-tenant" {
+		t.Errorf("flag tenant should beat env: %q", r.Tenant)
+	}
 }
 
 func TestResolveMissingServer(t *testing.T) {

@@ -182,7 +182,7 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
     /// default namespace's and silently split-brain it into a duplicate queue
     /// on home (Jepsen `txnelle`).
     fn assign_home_queues(&self, ov: &mut Overlay, k: &NsKey) -> Result<Vec<Effect>, Refusal> {
-        if !self.is_home(&k.tenant) || k.namespace.is_empty() {
+        if !self.is_home_here(ov, &k.tenant)? || k.namespace.is_empty() {
             return Ok(Vec::new());
         }
         let queues = self.queues_of_merged(ov, k)?;
@@ -311,10 +311,146 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
         Ok(())
     }
 
-    /// Whether this group holds rows of namespace `k` (committed).
+    /// For a tenant home move (`namespace == ""`), ensure every queue of every
+    /// namespace explicitly pinned to THIS sub-cluster (`ns/<x>.group == me`)
+    /// has a `q/<queue>` / `eph/<queue>` row in `queen-catalog`, so the new
+    /// home receives them and keeps routing those pinned queues back here.
+    fn assign_pinned_queues(&self, ov: &mut Overlay, tenant: &str) -> Result<Vec<Effect>, Refusal> {
+        let me = self.me();
+        let placed = owner::placed_namespaces(self.reads(), tenant).map_err(store_err)?;
+        let mut pinned = Vec::new();
+        for ns in placed {
+            if let Some(r) = self.owner_row(ov, tenant, &ns)?.0 {
+                if r.here(me) == crate::rsm::moving::Here::Active {
+                    pinned.push(ns);
+                }
+            }
+        }
+        pinned.sort();
+        let mut ops: Vec<KvOp> = Vec::new();
+        for ns in pinned {
+            let nk = NsKey::new(tenant, &ns);
+            for q in self.queues_of_merged(ov, &nk)? {
+                if self.queue_row(ov, tenant, &q)?.0.as_deref() == Some(ns.as_str()) {
+                    continue;
+                }
+                let value = serde_json::to_vec(
+                    &namespaces::QueueRow {
+                        namespace: ns.clone(),
+                    }
+                    .to_json(),
+                )
+                .expect("json");
+                ops.push(KvOp::Put {
+                    ns: CATALOG_KV_NS.to_string(),
+                    key: namespaces::queue_key(&q),
+                    value,
+                    expiry: KvExpiry::Forever,
+                    expect: None,
+                    required: false,
+                    if_absent: false,
+                });
+            }
+            for q in owner::eph_queues_of(self.reads(), &nk).map_err(store_err)? {
+                if self.eph_queue_row(ov, tenant, &q)?.0.as_deref() == Some(ns.as_str()) {
+                    continue;
+                }
+                let value = serde_json::to_vec(
+                    &namespaces::QueueRow {
+                        namespace: ns.clone(),
+                    }
+                    .to_json(),
+                )
+                .expect("json");
+                ops.push(KvOp::Put {
+                    ns: CATALOG_KV_NS.to_string(),
+                    key: namespaces::eph_queue_key(&q),
+                    value,
+                    expiry: KvExpiry::Forever,
+                    expect: None,
+                    required: false,
+                    if_absent: false,
+                });
+            }
+        }
+        if ops.is_empty() {
+            return Ok(Vec::new());
+        }
+        let plan = self.plan_kv_writes(ov, tenant, &ops)?;
+        self.fold(ov, &plan.effects)?;
+        Ok(plan.effects)
+    }
+
+    /// Delete stale `queen-catalog` directory rows after a home move is
+    /// cleaned up (source) or dropped (called-off target), keeping `ns/<x>`
+    /// and `alias/*` rows that belong to namespaces actively placed on `me`.
+    fn delete_foreign_home_catalog(
+        &self,
+        ov: &mut Overlay,
+        tenant: &str,
+    ) -> Result<Vec<Effect>, Refusal> {
+        let me = self.me();
+        let mut local_placed: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut all_keys: Vec<(String, serde_json::Value)> = Vec::new();
+        self.reads()
+            .scan_kv(
+                tenant,
+                CATALOG_KV_NS,
+                "",
+                None,
+                usize::MAX,
+                &mut |k, row| {
+                    if owner::is_home_catalog_key(k) {
+                        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&row.value) {
+                            if let Some(ns) = k.strip_prefix("ns/") {
+                                if OwnerRow::from_json(&v)
+                                    .is_some_and(|o| o.here(me) == crate::rsm::moving::Here::Active)
+                                {
+                                    local_placed.insert(ns.to_string());
+                                }
+                            }
+                            all_keys.push((k.to_string(), v));
+                        }
+                    }
+                    true
+                },
+            )
+            .map_err(store_err)?;
+        let mut ops: Vec<KvOp> = Vec::new();
+        for (k, v) in all_keys {
+            let keep = if let Some(ns) = k.strip_prefix("ns/") {
+                local_placed.contains(ns)
+            } else if k.starts_with("alias/") {
+                v.get("namespace")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|ns| local_placed.contains(ns))
+            } else {
+                false
+            };
+            if !keep {
+                ops.push(KvOp::Delete {
+                    ns: CATALOG_KV_NS.to_string(),
+                    key: k,
+                    expect: None,
+                    required: false,
+                });
+            }
+        }
+        if ops.is_empty() {
+            return Ok(Vec::new());
+        }
+        let plan = self.plan_kv_writes(ov, tenant, &ops)?;
+        self.fold(ov, &plan.effects)?;
+        Ok(plan.effects)
+    }
+
+    /// Whether this group holds data rows of namespace `k` (committed). For a
+    /// tenant home move (`k.namespace.is_empty()`), checks only data rows
+    /// (`include_catalog = false`) so `ns/<x>` rows of namespaces already
+    /// placed on the target sub-cluster do not block arrival.
     fn holds_rows(&self, k: &NsKey) -> Result<bool, Refusal> {
         let mut any = false;
-        owner::for_each_row(self.reads(), k, &[], &mut |_ks, _k, _v| {
+        owner::move_for_each_row(self.reads(), k, &[], false, &mut |_ks, _k, _v| {
             any = true;
             false
         })
@@ -360,12 +496,26 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
             }
             Some((crate::rsm::moving::Here::Elsewhere { .. }, _)) => {}
             None => {
-                if self.is_home(&spec.tenant) {
+                if self.is_home_here(ov, &spec.tenant)? {
                     return Err(refuse(
                         SAME_SUB_CLUSTER,
                         "the namespace lives here: this is its tenant's default group",
                     ));
                 }
+            }
+        }
+        if spec.namespace.is_empty() {
+            // Do not arrive a tenant home while any other namespace of this
+            // tenant is mid-move or keeping a copy on this sub-cluster.
+            let others = crate::rsm::moving::listed_in(self.reads()).map_err(store_err)?;
+            if others
+                .iter()
+                .any(|(ok, _)| ok.tenant == spec.tenant && !ok.namespace.is_empty())
+            {
+                return Err(refuse(
+                    MOVE_RUNNING,
+                    "another namespace of this tenant is mid-move or keeping a copy here",
+                ));
             }
         }
         if self.holds_rows(&k)? {
@@ -554,7 +704,7 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
         // Anything left but the partitions and the queues (which the import
         // of the rows writes again)? Nothing: done.
         let mut left = false;
-        owner::for_each_row(self.reads(), &spec.key(), &[], &mut |ks, _k, _v| {
+        owner::move_for_each_row(self.reads(), &spec.key(), &[], false, &mut |ks, _k, _v| {
             if !matches!(ks, Keyspace::Partitions | Keyspace::Queues) {
                 left = true;
                 return false;
@@ -598,7 +748,7 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
     fn pids_of(&self, k: &NsKey) -> Result<Vec<u64>, Refusal> {
         let r = self.reads();
         let mut out = Vec::new();
-        for q in owner::queues_of(r, k).map_err(store_err)? {
+        for q in owner::move_queues_of(r, k).map_err(store_err)? {
             r.scan_queue_partitions(&k.tenant, &q, None, usize::MAX, &mut |p| {
                 out.push(p);
                 true
@@ -630,7 +780,7 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
             });
         }
         let (mut named, mut parts, mut queues) = (false, false, false);
-        owner::for_each_row(r, k, &[], &mut |ks, key, _v| {
+        owner::move_for_each_row(r, k, &[], false, &mut |ks, key, _v| {
             match ks {
                 Keyspace::Queues => queues = true,
                 Keyspace::Partitions => parts = true,
@@ -678,11 +828,35 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
                 // Nothing left of it here: the row goes back to what it was
                 // before the move. In the tenant's default group that is the
                 // placement naming the source; anywhere else, no row.
-                let back = self
-                    .is_home(&spec.tenant)
-                    .then(|| OwnerRow::active(spec.from, spec.version.saturating_sub(1)));
-                let effects = self.owner_effects(ov, &k, back.as_ref())?;
-                self.logged(ov, effects)
+                let saved = ov.save();
+                let res = (|| -> Planned {
+                    let mut effects = if spec.namespace.is_empty() {
+                        self.delete_foreign_home_catalog(ov, &spec.tenant)?
+                    } else {
+                        Vec::new()
+                    };
+                    let keep_back = if spec.namespace.is_empty() {
+                        self.is_home(&spec.tenant)
+                    } else {
+                        self.is_home_here(ov, &spec.tenant)?
+                    };
+                    let back = keep_back
+                        .then(|| OwnerRow::active(spec.from, spec.version.saturating_sub(1)));
+                    let owner = self.owner_effects(ov, &k, back.as_ref())?;
+                    self.fold(ov, &owner)?;
+                    effects.extend(owner);
+                    Ok(Plan::logged(effects, Outcome::Empty))
+                })();
+                match res {
+                    Ok(plan) => {
+                        ov.commit(saved);
+                        Ok(plan)
+                    }
+                    Err(e) => {
+                        ov.restore(saved);
+                        Err(e)
+                    }
+                }
             }
         }
     }
@@ -704,7 +878,7 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
                 return Err(refuse(MOVE_RUNNING, "another move holds this namespace"));
             }
             Some((crate::rsm::moving::Here::Active, r)) => r.version,
-            None if self.is_home(&spec.tenant) => 1,
+            None if self.is_home_here(ov, &spec.tenant)? => 1,
             _ => {
                 return Err(refuse(
                     MOVE_NOT_HERE,
@@ -718,11 +892,27 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
                 format!("a move takes the namespace at a version above {version}"),
             ));
         }
+        if spec.namespace.is_empty() {
+            let others = crate::rsm::moving::listed_in(self.reads()).map_err(store_err)?;
+            if others
+                .iter()
+                .any(|(ok, _)| ok.tenant == spec.tenant && !ok.namespace.is_empty())
+            {
+                return Err(refuse(
+                    MOVE_RUNNING,
+                    "another namespace of this tenant is mid-move or keeping a copy here",
+                ));
+            }
+        }
         // A part of a step across namespaces finishes into its namespaces:
         // frozen with one open, its finish would write into a namespace that
         // no longer takes writes (apply's backstop stops every member on it).
         // So the freeze waits for none, and new parts wait for the freeze.
-        let open = self.open_parts(ov, &spec.tenant, &spec.namespace)?;
+        let open = if spec.namespace.is_empty() {
+            self.open_home_parts(ov, &spec.tenant)?
+        } else {
+            self.open_parts(ov, &spec.tenant, &spec.namespace)?
+        };
         if open > 0 {
             self.cfg.owners.seal(k.clone(), self.now_us + SEAL_US);
             return Err(refuse(
@@ -734,15 +924,35 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
                 ),
             ));
         }
-        let row = OwnerRow {
-            state: Some(OwnerState::Frozen),
-            move_id: Some(spec.id.clone()),
-            to: Some(spec.to),
-            deadline_us: Some(deadline_us),
-            ..OwnerRow::active(me, version)
-        };
-        let effects = self.owner_effects(ov, &k, Some(&row))?;
-        self.logged(ov, effects)
+        let saved = ov.save();
+        let res = (|| -> Planned {
+            let mut effects = if spec.namespace.is_empty() {
+                self.assign_pinned_queues(ov, &spec.tenant)?
+            } else {
+                Vec::new()
+            };
+            let row = OwnerRow {
+                state: Some(OwnerState::Frozen),
+                move_id: Some(spec.id.clone()),
+                to: Some(spec.to),
+                deadline_us: Some(deadline_us),
+                ..OwnerRow::active(me, version)
+            };
+            let owner = self.owner_effects(ov, &k, Some(&row))?;
+            self.fold(ov, &owner)?;
+            effects.extend(owner);
+            Ok(Plan::logged(effects, Outcome::Empty))
+        })();
+        match res {
+            Ok(plan) => {
+                ov.commit(saved);
+                Ok(plan)
+            }
+            Err(e) => {
+                ov.restore(saved);
+                Err(e)
+            }
+        }
     }
 
     /// The owner row of a frozen namespace, for move `spec`.
@@ -923,10 +1133,16 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
                 DropNext::Done => {
                     // Nothing kept any more: the row stays as a placement that
                     // names the new owner (routers learn from it), the flag goes.
+                    if spec.namespace.is_empty() {
+                        let cat_del = self.delete_foreign_home_catalog(ov, &spec.tenant)?;
+                        prefix.extend(cat_del);
+                    }
                     let r = row.expect("moved");
                     let mut kept = OwnerRow::active(r.group, r.version);
                     kept.move_id = r.move_id.clone();
-                    let effects = if self.is_home(&spec.tenant) {
+                    let keep_row =
+                        spec.namespace.is_empty() || self.is_home_here(ov, &spec.tenant)?;
+                    let effects = if keep_row {
                         self.owner_effects(ov, &k, Some(&kept))?
                     } else {
                         // Not the tenant's default group: no placement to keep here.
@@ -960,7 +1176,7 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
         group: usize,
         version: u64,
     ) -> Planned {
-        if !self.is_home(tenant) {
+        if !self.is_home_here(ov, tenant)? {
             return Err(refuse(
                 "bad_request",
                 "the placement is recorded in the tenant's default group",
@@ -1014,7 +1230,10 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
         queue: Option<&str>,
     ) -> Result<(), Refusal> {
         let k = NsKey::new(tenant, ns);
-        if !self.cfg.owners.might(&k) {
+        let home_k = NsKey::new(tenant, "");
+        let check_self = self.cfg.owners.might(&k);
+        let check_home = !ns.is_empty() && self.cfg.owners.might(&home_k);
+        if !check_self && !check_home {
             return Ok(());
         }
         if self.cfg.owners.held() {
@@ -1024,32 +1243,70 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
                  has checked the catalog's moves",
             ));
         }
-        let (row, settled) = self.owner_row(ov, tenant, ns)?;
-        let version = row.as_ref().map(|r| r.version);
-        let wrong = |group: usize| {
-            self.refuse_wrong_group_pub(
-                namespaces::WrongGroup {
-                    group,
-                    namespace: Some(ns.to_string()),
-                    queue: queue.map(str::to_string),
-                    placed: true,
-                    version,
-                },
-                settled,
-            )
-        };
-        match row.map(|r| r.here(self.me())) {
-            Some(crate::rsm::moving::Here::Frozen { .. }) => Err(Refusal::retry(
-                "unavailable",
-                format!(
-                    "namespace {ns:?} is pausing while it moves to another sub-cluster; this \
-                     call runs once the move is done or called off"
-                ),
-            )),
-            Some(crate::rsm::moving::Here::Moved { to }) => Err(wrong(to)),
-            Some(crate::rsm::moving::Here::Arriving { from }) => Err(wrong(from)),
-            _ => Ok(()),
+        if check_self {
+            let (row, settled) = self.owner_row(ov, tenant, ns)?;
+            let version = row.as_ref().map(|r| r.version);
+            let wrong = |group: usize| {
+                self.refuse_wrong_group_pub(
+                    namespaces::WrongGroup {
+                        group,
+                        namespace: Some(ns.to_string()),
+                        queue: queue.map(str::to_string),
+                        placed: true,
+                        version,
+                    },
+                    settled,
+                )
+            };
+            match row.map(|r| r.here(self.me())) {
+                Some(crate::rsm::moving::Here::Frozen { .. }) => {
+                    return Err(Refusal::retry(
+                        "unavailable",
+                        format!(
+                            "namespace {ns:?} is pausing while it moves to another sub-cluster; \
+                             this call runs once the move is done or called off"
+                        ),
+                    ));
+                }
+                Some(crate::rsm::moving::Here::Moved { to }) => return Err(wrong(to)),
+                Some(crate::rsm::moving::Here::Arriving { from }) => return Err(wrong(from)),
+                _ => {}
+            }
         }
+        if check_home {
+            let (ns_row, _) = self.owner_row(ov, tenant, ns)?;
+            if ns_row.is_none() {
+                let (hrow, hsettled) = self.owner_row(ov, tenant, "")?;
+                let version = hrow.as_ref().map(|r| r.version);
+                let wrong = |group: usize| {
+                    self.refuse_wrong_group_pub(
+                        namespaces::WrongGroup {
+                            group,
+                            namespace: Some(String::new()),
+                            queue: queue.map(str::to_string),
+                            placed: true,
+                            version,
+                        },
+                        hsettled,
+                    )
+                };
+                match hrow.map(|r| r.here(self.me())) {
+                    Some(crate::rsm::moving::Here::Frozen { .. }) => {
+                        return Err(Refusal::retry(
+                            "unavailable",
+                            format!(
+                                "tenant {tenant:?}'s home is pausing while it moves to another \
+                                 sub-cluster; this call runs once the move is done or called off"
+                            ),
+                        ));
+                    }
+                    Some(crate::rsm::moving::Here::Moved { to }) => return Err(wrong(to)),
+                    Some(crate::rsm::moving::Here::Arriving { from }) => return Err(wrong(from)),
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The label a first contact may stamp on a queue it makes: its name's,
@@ -1140,6 +1397,51 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
             self.guard_queue(ov, &t.tenant, &p.queue, None)?;
         }
         self.guard_effects(ov, &t.extra_effects)
+    }
+
+    /// Sum of open cross-step parts across `""` and all unplaced namespaces of
+    /// `tenant` (used when freezing a tenant home move).
+    fn open_home_parts(&self, ov: &Overlay, tenant: &str) -> Result<u64, Refusal> {
+        let placed = owner::placed_namespaces(self.reads(), tenant).map_err(store_err)?;
+        let mut names: std::collections::HashSet<String> = std::collections::HashSet::new();
+        names.insert(String::new());
+        let mut flight: std::collections::HashMap<String, Option<crate::rsm::store::rows::KvRow>> =
+            std::collections::HashMap::new();
+        if ov.tenant_kv_in_flight(tenant, namespaces::CROSS_KV_NS, &mut flight) {
+            return Err(Refusal::retry(
+                "unavailable",
+                "a purge of this tenant is in flight; retry",
+            ));
+        }
+        for k in flight.keys() {
+            if let Some(ns) = k.strip_prefix("o/") {
+                if owner::is_unplaced(&placed, ns) {
+                    names.insert(ns.to_string());
+                }
+            }
+        }
+        self.reads()
+            .scan_kv(
+                tenant,
+                namespaces::CROSS_KV_NS,
+                "o/",
+                None,
+                usize::MAX,
+                &mut |k, _| {
+                    if let Some(ns) = k.strip_prefix("o/") {
+                        if owner::is_unplaced(&placed, ns) {
+                            names.insert(ns.to_string());
+                        }
+                    }
+                    true
+                },
+            )
+            .map_err(store_err)?;
+        let mut total = 0u64;
+        for ns in names {
+            total = total.saturating_add(self.open_parts(ov, tenant, &ns)?);
+        }
+        Ok(total)
     }
 
     /// The parts of steps across namespaces open on namespace `ns` of
@@ -1400,6 +1702,13 @@ impl<R: Reads + ?Sized> owner::OwnerReads for PreProposeOwner<'_, R> {
             })
     }
 
+    fn has_placement(&self, tenant: &str, ns: &str) -> bool {
+        !ns.is_empty()
+            && self
+                .kv_json(tenant, &namespaces::namespace_key(ns))
+                .is_some()
+    }
+
     fn row_value(&self, ks: crate::rsm::store::Keyspace, key: &[u8]) -> Option<Vec<u8>> {
         self.planner
             .reads()
@@ -1410,10 +1719,7 @@ impl<R: Reads + ?Sized> owner::OwnerReads for PreProposeOwner<'_, R> {
     }
 
     fn eph_namespace(&self, tenant: &str, queue: &str) -> Option<String> {
-        if let Some(v) = self
-            .step_ephs
-            .get(&(tenant.to_string(), queue.to_string()))
-        {
+        if let Some(v) = self.step_ephs.get(&(tenant.to_string(), queue.to_string())) {
             return v.clone();
         }
         let raw = self.row_value(

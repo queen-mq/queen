@@ -143,10 +143,15 @@ impl Presence {
             since_ms: now_epoch_ms(),
         })
         .unwrap_or(Value::Null);
+        let prefix = match queen.presence_scope() {
+            Some(scope) if !scope.is_empty() => format!("s3:{sink}:node={}:", escape(&scope)),
+            _ => node_prefix(sink),
+        };
+        let key = format!("{prefix}{}", escape(instance));
         Presence {
             queen,
-            key: node_key(sink, instance),
-            prefix: node_prefix(sink),
+            key,
+            prefix,
             incarnation,
             doc,
             ttl_seconds: (ttl_ms / 1_000).max(1),
@@ -191,7 +196,14 @@ impl Presence {
     /// Delete this node's row on a clean stop, so the others count one node
     /// fewer at once rather than a TTL later.
     pub(crate) async fn leave(&self) {
-        delete_row_if_ours(&self.queen, &self.key, &self.incarnation, "presence row").await;
+        delete_row_if_ours(
+            &self.queen,
+            crate::queen::KV_NAMESPACE,
+            &self.key,
+            &self.incarnation,
+            "presence row",
+        )
+        .await;
     }
 }
 
@@ -310,8 +322,14 @@ impl Placement {
             let Some(released) = s.released_at else {
                 return; // still draining
             };
-            let lease = Lease::new(
+            let kv_ns = rt
+                .queen
+                .queue_kv_namespace(&s.queue)
+                .await
+                .unwrap_or_else(|_| crate::queen::KV_NAMESPACE.to_string());
+            let lease = Lease::new_in(
                 rt.queen.clone(),
+                &kv_ns,
                 &cfg.sink,
                 &s.queue,
                 &cfg.instance,

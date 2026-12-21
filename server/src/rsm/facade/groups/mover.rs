@@ -946,7 +946,9 @@ pub async fn settle(g: &MoveGroups, spec: &MoveSpec, limit: u32) -> Result<Settl
         .as_ref()
         .filter(|o| ours(o) && o.here(spec.to) == mv::Here::Active)
     {
-        let _ = write(&*g.home, &spec.tenant, record(d.version)).await;
+        if !spec.namespace.is_empty() {
+            let _ = write(&*g.home, &spec.tenant, record(d.version)).await;
+        }
         return Ok(Settled::Moved);
     }
     let src = owner_in(&*g.source, spec).await?;
@@ -967,7 +969,9 @@ pub async fn settle(g: &MoveGroups, spec: &MoveSpec, limit: u32) -> Result<Settl
             },
         )
         .await?;
-        let _ = write(&*g.home, &spec.tenant, record(s.version)).await;
+        if !spec.namespace.is_empty() {
+            let _ = write(&*g.home, &spec.tenant, record(s.version)).await;
+        }
         return Ok(Settled::Moved);
     }
     if src
@@ -1426,18 +1430,21 @@ async fn run_copy(run: &mut Run<'_>, s: &Survey) -> Result<Moved, MoveFailed> {
     run.progress.paused_ms = Some(paused.as_millis() as u64);
     run.step("taken");
     run.dies("taken")?;
-    // The tenant's default group names the new owner (a no-op where it takes
-    // part in the move itself).
-    let _ = write(
-        &*run.g.home,
-        &spec.tenant,
-        MoveOp::Record {
-            namespace: spec.namespace.clone(),
-            group: spec.to,
-            version: spec.version,
-        },
-    )
-    .await;
+    // The tenant's default group names the new owner (not needed for a home
+    // move: the source and target wrote `ns/` themselves, and the cluster
+    // catalog records `home/<tenant>`).
+    if !spec.namespace.is_empty() {
+        let _ = write(
+            &*run.g.home,
+            &spec.tenant,
+            MoveOp::Record {
+                namespace: spec.namespace.clone(),
+                group: spec.to,
+                version: spec.version,
+            },
+        )
+        .await;
+    }
     run.step("keeping");
     Ok(Moved {
         paused,

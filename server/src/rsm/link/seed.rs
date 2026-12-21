@@ -164,6 +164,18 @@ pub async fn http_snapshot(
     reader: &str,
     placement: &Placement,
 ) -> Result<SnapshotStream, String> {
+    http_snapshot_with_shared(addr, token, reader, placement, false).await
+}
+
+/// [`http_snapshot`], calling the source's base Raft port at `/g/<group>/...`
+/// directly when `shared_port_only` is true (`QUEEN_SUB_CLUSTER`).
+pub async fn http_snapshot_with_shared(
+    addr: &str,
+    token: Option<&str>,
+    reader: &str,
+    placement: &Placement,
+    shared_port_only: bool,
+) -> Result<SnapshotStream, String> {
     use axum::body::Body;
     use axum::http::{header, Method, StatusCode};
     use http_body_util::BodyExt;
@@ -182,7 +194,14 @@ pub async fn http_snapshot(
     let sent = body.len();
     // The group's own port on the source, or the source's base port when it
     // runs its groups there (`link_urls`).
-    let urls = shared_port::link_urls(addr, placement.group, SNAPSHOT_PATH);
+    let urls = if shared_port_only {
+        vec![(
+            shared_port::link_base_url(addr, placement.group, SNAPSHOT_PATH),
+            true,
+        )]
+    } else {
+        shared_port::link_urls(addr, placement.group, SNAPSHOT_PATH)
+    };
     let mut reached = None;
     for (k, (url, on_base)) in urls.iter().enumerate() {
         let mut req = axum::http::Request::builder()
@@ -334,7 +353,14 @@ pub async fn take(
             reader = %reader,
             "rsm link: seeding this node from its source's snapshot",
         );
-        let stream = match http_snapshot(addr, cfg.token.as_deref(), &reader, &cfg.placement).await
+        let stream = match http_snapshot_with_shared(
+            addr,
+            cfg.token.as_deref(),
+            &reader,
+            &cfg.placement,
+            cfg.shared_port,
+        )
+        .await
         {
             Ok(s) => s,
             Err(e) => {

@@ -411,9 +411,36 @@ impl GroupRouter {
         t.groups[g].clone()
     }
 
-    /// The group number of `tenant`'s default namespace.
+    /// The group number of `tenant`'s default namespace (its home sub-cluster):
+    /// honours the highest-versioned home known from either a `WrongGroup`
+    /// redirect (`Catalogs`) or the cluster catalog (`CatalogCopy.homes` /
+    /// `default_home`), falling back to static tenant hashing / pins.
     fn default_group(&self, tenant: &str) -> usize {
-        group_of(tenant, self.tenant_groups, &self.overrides)
+        let n = self.group_count();
+        let learned = self.catalogs.home_of(tenant).filter(|(g, _)| *g < n);
+        let from_cluster = self
+            .cluster
+            .as_ref()
+            .and_then(|v| {
+                let copy = v.copy();
+                copy.homes
+                    .get(tenant)
+                    .map(|h| (h.sub_cluster, h.version))
+                    .or(Some((copy.default_home, 0)))
+            })
+            .filter(|(g, _)| *g < n);
+        match (learned, from_cluster) {
+            (Some((lg, lv)), Some((cg, cv))) => {
+                if lv >= cv {
+                    lg
+                } else {
+                    cg
+                }
+            }
+            (Some((lg, _)), None) => lg,
+            (None, Some((cg, _))) => cg,
+            (None, None) => group_of(tenant, self.tenant_groups, &self.overrides),
+        }
     }
 
     fn pick(&self, tenant: &str) -> Arc<dyn Rsm> {
@@ -441,41 +468,74 @@ impl GroupRouter {
         self.serving(self.default_group(tenant))
     }
 
-    /// One of the link's two routes, asked of every group at once. 200 when
-    /// every group answered 200, else the first other status; the body lists
-    /// every group's answer either way.
+    /// One of the link's two routes, asked of every active group / sub-cluster
+    /// at once. 200 when every target answered 200, else the first other
+    /// status; the body lists every target's answer either way.
     async fn link_route(&self, ctx: ReqCtx, req: ApiReq) -> Result<ApiOut, RsmError> {
+        let targets: Vec<(usize, Arc<dyn Rsm>)> = if let Some(view) = &self.cluster {
+            let copy = view.copy();
+            self.sub_clusters_to_ask(&copy)
+                .into_iter()
+                .filter_map(|n| self.group_opt(n).map(|g| (n, g)))
+                .collect()
+        } else {
+            self.table().groups.iter().cloned().enumerate().collect()
+        };
         let answers = futures_util::future::join_all(
-            self.table()
-                .groups
-                .iter()
-                .map(|g| g.api(ctx.clone(), req.clone())),
+            targets.iter().map(|(_, g)| g.api(ctx.clone(), req.clone())),
         )
         .await;
         let mut status = 200u16;
         let mut parts = Vec::with_capacity(answers.len());
-        for (g, out) in answers.into_iter().enumerate() {
-            let (s, part) = link_part(g, out);
+        let is_cluster = self.cluster.is_some();
+        for ((g, _), out) in targets.into_iter().zip(answers) {
+            let (s, mut part) = link_part(g, out);
+            if is_cluster {
+                part["subCluster"] = serde_json::json!(g);
+            }
             if s != 200 && status == 200 {
                 status = s;
             }
             parts.push(part);
         }
-        Ok(ApiOut::json(status, link_of(parts).to_string()))
+        let mut body = link_of(parts);
+        if let Some(view) = &self.cluster {
+            let promoted = view.copy().link_promoted;
+            if promoted {
+                body["catalogPromoted"] = serde_json::json!(true);
+            }
+        }
+        Ok(ApiOut::json(status, body.to_string()))
     }
 
-    /// `POST /api/v1/system/link/promote` on a node of several groups: every
-    /// group is promoted, each by its own leader, at the point its own replay
-    /// had reached.
+    /// `POST /api/v1/system/link/promote` on a node of several groups /
+    /// sub-clusters: every active group is promoted, each by its own leader,
+    /// at the point its own replay had reached.
     ///
-    /// The groups are asked together and each answers for itself, so one that
-    /// cannot be promoted now (no leader, a promotion already in flight)
-    /// keeps none of the others waiting: the answer names it, the standby is
-    /// `mixed` meanwhile — the promoted groups serve their tenants, the
-    /// others still refuse theirs as a standby does — and the call is
-    /// repeated. Promoting a promoted group again changes nothing.
+    /// On a sub-cluster deployment with a catalog, promotion also records
+    /// `link/promoted` in the catalog so logical source-catalog mirroring stops
+    /// permanently.
     async fn link_promote(&self, ctx: ReqCtx, req: ApiReq) -> Result<ApiOut, RsmError> {
-        let out = self.link_route(ctx, req).await?;
+        let mut out = self.link_route(ctx, req).await?;
+        if self.cluster.is_some() {
+            let any_promoted = out.status == 200
+                || serde_json::from_str::<serde_json::Value>(&out.body)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("groups").and_then(|g| g.as_array()).map(|arr| {
+                            arr.iter()
+                                .any(|p| p.get("role").and_then(|r| r.as_str()) == Some("promoted"))
+                        })
+                    })
+                    .unwrap_or(false);
+            if any_promoted {
+                let marked = self.mark_catalog_link_promoted().await;
+                if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&out.body) {
+                    v["catalogPromoted"] = serde_json::json!(marked);
+                    out.body = v.to_string();
+                }
+            }
+        }
         if out.status != 200 {
             tracing::error!(
                 target: "rsm",
@@ -826,11 +886,8 @@ impl Rsm for GroupRouter {
                         .ok()
                         .and_then(|v| v.get("enabled").and_then(serde_json::Value::as_bool))
                     {
-                        self.mirror_catalog_flag(
-                            crate::switches::Switches::KEY_EPHEMERAL,
-                            enabled,
-                        )
-                        .await;
+                        self.mirror_catalog_flag(crate::switches::Switches::KEY_EPHEMERAL, enabled)
+                            .await;
                     }
                 }
                 ("POST", "/api/v1/resources/quota")
@@ -838,16 +895,19 @@ impl Rsm for GroupRouter {
                 | ("POST", "/api/v1/system/quotas") => {
                     if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&req_body) {
                         if v.get("kind").and_then(serde_json::Value::as_str) == Some("ephemeral") {
-                            if let Some(target) = serde_json::from_str::<serde_json::Value>(&out.body)
-                                .ok()
-                                .and_then(|a| {
-                                    a.get("tenant")
-                                        .and_then(serde_json::Value::as_str)
-                                        .map(str::to_string)
-                                })
+                            if let Some(target) =
+                                serde_json::from_str::<serde_json::Value>(&out.body)
+                                    .ok()
+                                    .and_then(|a| {
+                                        a.get("tenant")
+                                            .and_then(serde_json::Value::as_str)
+                                            .map(str::to_string)
+                                    })
                             {
                                 let i64_f = |c: &str, s: &str| {
-                                    v.get(c).or_else(|| v.get(s)).and_then(serde_json::Value::as_i64)
+                                    v.get(c)
+                                        .or_else(|| v.get(s))
+                                        .and_then(serde_json::Value::as_i64)
                                 };
                                 let grant = crate::rsm::effect::QuotaGrant {
                                     enabled: v
@@ -861,11 +921,8 @@ impl Rsm for GroupRouter {
                                         "maxTimerHorizonS",
                                         "max_timer_horizon_s",
                                     ),
-                                    max_reads_per_sec: i64_f(
-                                        "maxReadsPerSec",
-                                        "max_reads_per_sec",
-                                    )
-                                    .and_then(|n| i32::try_from(n).ok()),
+                                    max_reads_per_sec: i64_f("maxReadsPerSec", "max_reads_per_sec")
+                                        .and_then(|n| i32::try_from(n).ok()),
                                     max_writes_per_sec: i64_f(
                                         "maxWritesPerSec",
                                         "max_writes_per_sec",
@@ -1107,6 +1164,45 @@ impl Rsm for GroupRouter {
         self.is_local(self.default_group(tenant))
     }
 
+    async fn queue_namespace(&self, tenant: &str, queue: &str) -> String {
+        if self.namespaces_on() {
+            let ctx = ReqCtx::new(tenant, Deadline::after(std::time::Duration::from_secs(5)));
+            let cat = self.catalog(&ctx).await;
+            let assigned = cat.home(queue);
+            if !assigned.is_empty() {
+                return assigned.to_string();
+            }
+            let g = self.group_of_queue(&cat, tenant, queue);
+            if self.is_local(g) {
+                return self.group(g).queue_namespace(tenant, queue).await;
+            }
+            return String::new();
+        }
+        self.pick(tenant).queue_namespace(tenant, queue).await
+    }
+
+    fn sub_cluster_id(&self) -> Option<usize> {
+        if let Some(c) = &self.cluster {
+            return Some(c.me.sub_cluster);
+        }
+        let t = self.table();
+        if t.groups.len() > 1 {
+            let mut local_ids = t
+                .local
+                .iter()
+                .enumerate()
+                .filter_map(|(g, &is_local)| is_local.then_some(g));
+            if let (Some(g), None) = (local_ids.next(), local_ids.next()) {
+                return Some(g);
+            }
+        }
+        None
+    }
+
+    fn is_standby(&self) -> bool {
+        self.first_local().is_standby()
+    }
+
     fn health(&self) -> RaftHealth {
         // The groups this node runs, by number: a remote group's health is
         // its members' to say.
@@ -1291,10 +1387,7 @@ impl Rsm for GroupRouter {
             sub_clusters.push(super::KafkaSubCluster {
                 id: sc,
                 leader_node,
-                nodes: by_id
-                    .into_iter()
-                    .map(|(id, (h, p))| (id, h, p))
-                    .collect(),
+                nodes: by_id.into_iter().map(|(id, (h, p))| (id, h, p)).collect(),
             });
         }
         Some(super::KafkaTopology {

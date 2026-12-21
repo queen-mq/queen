@@ -37,7 +37,7 @@
 //! retried blindly: for the sink it means another node owns the queue, or the
 //! pointer moved under this one.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Mutex;
@@ -59,13 +59,25 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 pub type Result<T> = std::result::Result<T, SinkError>;
 
-/// The KV namespace, for every key this connector writes. A constant and not a
-/// field: the broker validates namespaces against `^[a-z0-9][a-z0-9._-]{0,63}$`,
-/// it is never a place to put anything a client chose, and one sink writing two
-/// namespaces would be two commit stores for one sink. The broker's retention
-/// hold reads the commit pointer in this namespace by name
+/// The KV namespace of default-namespace S3 sink state and node presence rows.
+/// Queues in a declared namespace `<ns>` keep their lease, intent and commit
+/// pointer in `queen-s3.<ns>` ([`kv_namespace`]). The broker's retention hold
+/// reads the commit pointer in the same namespace
 /// (server/src/rsm/maintenance.rs `sink_floor`).
 pub const KV_NAMESPACE: &str = "queen-s3";
+
+/// The prefix of per-namespace KV namespaces: `queen-s3.<namespace>`.
+pub const KV_NAMESPACE_PREFIX: &str = "queen-s3.";
+
+/// The KV namespace that holds the lease, intent and commit pointer of a queue
+/// in `namespace` (`""` = the default namespace -> [`KV_NAMESPACE`]).
+pub fn kv_namespace(namespace: &str) -> String {
+    if namespace.is_empty() {
+        KV_NAMESPACE.to_string()
+    } else {
+        format!("{KV_NAMESPACE_PREFIX}{namespace}")
+    }
+}
 
 /// Entries per fetch. The broker refuses more than 1024 in one call, so the
 /// ceiling is checked by the caller rather than discovered as a refusal.
@@ -276,8 +288,14 @@ impl KvOp {
     /// visible in one place instead of spread over six `skip_serializing_if`
     /// attributes.
     pub fn to_json(&self) -> Value {
+        self.to_json_in(KV_NAMESPACE)
+    }
+
+    /// [`KvOp::to_json`] targeting a specific KV namespace (`queen-s3` or
+    /// `queen-s3.<ns>`).
+    pub fn to_json_in(&self, ns: &str) -> Value {
         let mut m = serde_json::Map::new();
-        m.insert("ns".into(), Value::String(KV_NAMESPACE.into()));
+        m.insert("ns".into(), Value::String(ns.into()));
         match self {
             KvOp::Get { key } => {
                 m.insert("op".into(), "get".into());
@@ -496,6 +514,31 @@ pub trait QueenApi: Send + Sync {
     /// for an adapter that answers with the route's body).
     fn kv(&self, ops: Vec<KvOp>) -> BoxFuture<'_, Result<Vec<KvResult>>>;
 
+    /// [`QueenApi::kv`] against a named KV namespace (`queen-s3` or
+    /// `queen-s3.<ns>`). The default delegates to [`QueenApi::kv`].
+    fn kv_in(&self, _ns: String, ops: Vec<KvOp>) -> BoxFuture<'_, Result<Vec<KvResult>>> {
+        self.kv(ops)
+    }
+
+    /// The KV namespace (`queen-s3` or `queen-s3.<ns>`) that holds the lease,
+    /// intent and commit pointer of `queue`.
+    fn queue_kv_namespace(&self, _queue: &str) -> BoxFuture<'_, Result<String>> {
+        Box::pin(async { Ok(KV_NAMESPACE.to_string()) })
+    }
+
+    /// Whether THIS broker node's sub-cluster owns `queue`. In single-group
+    /// mode always `true`; in multi-sub-cluster mode only the sub-cluster
+    /// owning `queue` runs its sink so `fetch` and `safeTime` stay local.
+    fn owns_queue(&self, _queue: &str) -> BoxFuture<'_, bool> {
+        Box::pin(async { true })
+    }
+
+    /// Optional sub-cluster scope for presence rows so each sub-cluster
+    /// computes fair share against its own nodes only.
+    fn presence_scope(&self) -> Option<String> {
+        None
+    }
+
     /// The tenant's queue NAMES, in the listing's own order — what
     /// `QUEEN_S3_QUEUES=*` resolves through.
     fn list_queues(&self) -> BoxFuture<'_, Result<Vec<String>>>;
@@ -684,14 +727,20 @@ pub fn changed_body(entries: &[ChangedRequestEntry]) -> Value {
     )
 }
 
-/// The body of `POST /api/v1/kv`. `{"operations":[…]}` and not the bare array
-/// the route also accepts: it is the shape the transaction wire uses, so one
-/// shape is learned once.
+/// The body of `POST /api/v1/kv` in [`KV_NAMESPACE`]. `{"operations":[…]}`
+/// and not the bare array the route also accepts: it is the shape the
+/// transaction wire uses, so one shape is learned once.
 pub fn kv_body(ops: &[KvOp]) -> Value {
+    kv_body_in(KV_NAMESPACE, ops)
+}
+
+/// [`kv_body`] targeting a specific KV namespace (`queen-s3` or
+/// `queen-s3.<ns>`).
+pub fn kv_body_in(ns: &str, ops: &[KvOp]) -> Value {
     Value::Object(
         [(
             "operations".to_string(),
-            Value::Array(ops.iter().map(|o| o.to_json()).collect()),
+            Value::Array(ops.iter().map(|o| o.to_json_in(ns)).collect()),
         )]
         .into_iter()
         .collect(),
@@ -933,7 +982,14 @@ struct FakeState {
     /// nobody has pushed to, which is a real and distinct state.
     queues: BTreeMap<String, BTreeMap<String, Lane>>,
     next_seq: u64,
-    kv: BTreeMap<String, KvEntry>,
+    /// KV namespace -> key -> entry.
+    kv: BTreeMap<String, BTreeMap<String, KvEntry>>,
+    /// Optional queue -> Queen namespace mapping (`""` = default).
+    queue_namespaces: BTreeMap<String, String>,
+    /// Optional set of queues owned by this node (`None` = owns all queues).
+    owned_queues: Option<BTreeSet<String>>,
+    /// Optional sub-cluster scope for presence rows.
+    presence_scope: Option<String>,
     /// Opaque and from a counter, never `version + 1` and never re-issued —
     /// the broker's rule.
     next_version: i64,
@@ -1220,33 +1276,75 @@ impl FakeQueen {
         self.lock().kv_batches.clone()
     }
 
-    /// One live key's value, or `None` when it is absent or expired.
+    /// Place `queue` in declared Queen namespace `namespace` (`""` = default).
+    pub fn set_queue_namespace(&self, queue: &str, namespace: &str) {
+        let mut st = self.lock();
+        if namespace.is_empty() {
+            st.queue_namespaces.remove(queue);
+        } else {
+            st.queue_namespaces
+                .insert(queue.to_string(), namespace.to_string());
+        }
+    }
+
+    /// Restrict the queues this node considers locally owned. Pass `None` to
+    /// own every queue again.
+    pub fn set_owned_queues<I, S>(&self, queues: Option<I>)
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.lock().owned_queues = queues.map(|it| it.into_iter().map(Into::into).collect());
+    }
+
+    /// Set the sub-cluster presence scope (`None` = default single-group).
+    pub fn set_presence_scope(&self, scope: Option<&str>) {
+        self.lock().presence_scope = scope.map(str::to_string);
+    }
+
+    /// One live key's value in [`KV_NAMESPACE`], or `None` when absent or expired.
     pub fn kv_get(&self, key: &str) -> Option<Value> {
+        self.kv_get_in(KV_NAMESPACE, key)
+    }
+
+    /// One live key's value in `ns`, or `None` when absent or expired.
+    pub fn kv_get_in(&self, ns: &str, key: &str) -> Option<Value> {
         let st = self.lock();
         let now = st.now_ms();
         st.kv
-            .get(key)
+            .get(ns)
+            .and_then(|m| m.get(key))
             .filter(|e| e.expires_at_ms.is_none_or(|exp| exp > now))
             .map(|e| e.value.clone())
     }
 
-    /// One live key's version; `0` for absent or expired, exactly as the store
-    /// reports it.
+    /// One live key's version in [`KV_NAMESPACE`]; `0` for absent or expired.
     pub fn kv_version(&self, key: &str) -> i64 {
+        self.kv_version_in(KV_NAMESPACE, key)
+    }
+
+    /// One live key's version in `ns`; `0` for absent or expired.
+    pub fn kv_version_in(&self, ns: &str, key: &str) -> i64 {
         let st = self.lock();
         let now = st.now_ms();
         st.kv
-            .get(key)
+            .get(ns)
+            .and_then(|m| m.get(key))
             .filter(|e| e.expires_at_ms.is_none_or(|exp| exp > now))
             .map(|e| e.version)
             .unwrap_or(0)
     }
 
-    /// Seed a key directly, without going through the wire.
+    /// Seed a key directly in [`KV_NAMESPACE`], without going through the wire.
     pub fn kv_seed(&self, key: &str, value: Value) {
+        self.kv_seed_in(KV_NAMESPACE, key, value);
+    }
+
+    /// Seed a key directly in `ns`, without going through the wire.
+    pub fn kv_seed_in(&self, ns: &str, key: &str, value: Value) {
         let mut st = self.lock();
         let version = st.bump_version();
-        st.kv.insert(
+        st.kv.entry(ns.to_string()).or_default().insert(
             key.to_string(),
             KvEntry {
                 value,
@@ -1256,15 +1354,24 @@ impl FakeQueen {
         );
     }
 
-    /// Every live key, sorted — the shape a `getPrefix` walks.
+    /// Every live key in [`KV_NAMESPACE`], sorted.
     pub fn kv_keys(&self) -> Vec<String> {
+        self.kv_keys_in(KV_NAMESPACE)
+    }
+
+    /// Every live key in `ns`, sorted.
+    pub fn kv_keys_in(&self, ns: &str) -> Vec<String> {
         let st = self.lock();
         let now = st.now_ms();
         st.kv
-            .iter()
-            .filter(|(_, e)| e.expires_at_ms.is_none_or(|exp| exp > now))
-            .map(|(k, _)| k.clone())
-            .collect()
+            .get(ns)
+            .map(|m| {
+                m.iter()
+                    .filter(|(_, e)| e.expires_at_ms.is_none_or(|exp| exp > now))
+                    .map(|(k, _)| k.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// The bounds a fetch would report for one lane, without making a call.
@@ -1319,9 +1426,10 @@ impl FakeState {
         self.next_version
     }
 
-    fn live(&self, key: &str, now: i64) -> Option<&KvEntry> {
+    fn live(&self, ns: &str, key: &str, now: i64) -> Option<&KvEntry> {
         self.kv
-            .get(key)
+            .get(ns)
+            .and_then(|m| m.get(key))
             .filter(|e| e.expires_at_ms.is_none_or(|exp| exp > now))
     }
 
@@ -1488,9 +1596,9 @@ impl FakeState {
     /// batch that puts a key and then reads it back by prefix therefore sees
     /// the write — which is worth reproducing, because a caller that relies on
     /// it against the real broker would be right.
-    fn apply_kv(&mut self, ops: &[KvOp]) -> Result<Vec<KvResult>> {
+    fn apply_kv(&mut self, ns: &str, ops: &[KvOp]) -> Result<Vec<KvResult>> {
         let now = self.now_ms();
-        let snapshot = self.kv.clone();
+        let snapshot = self.kv.get(ns).cloned();
         let mut out: Vec<KvResult> = (0..ops.len()).map(|_| KvResult::default()).collect();
         let mut order: Vec<usize> = (0..ops.len()).collect();
         order.sort_by_key(|i| {
@@ -1500,6 +1608,18 @@ impl FakeState {
             };
             (phase, *i)
         });
+
+        let restore = |kv: &mut BTreeMap<String, BTreeMap<String, KvEntry>>,
+                       snap: Option<BTreeMap<String, KvEntry>>| {
+            match snap {
+                Some(m) => {
+                    kv.insert(ns.to_string(), m);
+                }
+                None => {
+                    kv.remove(ns);
+                }
+            }
+        };
 
         for i in order {
             let op = &ops[i];
@@ -1530,7 +1650,7 @@ impl FakeState {
             if let Some((key, value, ttl_seconds, expect, required, label)) = as_put {
                 res.op = label.into();
                 res.key = Some(key.clone());
-                let current = self.live(key, now).cloned();
+                let current = self.live(ns, key, now).cloned();
                 let (applied, reason) = match (expect, &current) {
                     (None, _) => (true, None),
                     (Some(0), None) => (true, None),
@@ -1542,7 +1662,7 @@ impl FakeState {
                 if applied {
                     let version = self.bump_version();
                     let expires_at_ms = ttl_seconds.map(|s| now + (s as i64).saturating_mul(1_000));
-                    self.kv.insert(
+                    self.kv.entry(ns.to_string()).or_default().insert(
                         key.clone(),
                         KvEntry {
                             value: value.clone(),
@@ -1561,7 +1681,7 @@ impl FakeState {
                     res.version = current.as_ref().map(|e| e.version).unwrap_or(0);
                     res.value = current.map(|e| e.value).unwrap_or(Value::Null);
                     if required {
-                        self.kv = snapshot;
+                        restore(&mut self.kv, snapshot);
                         return Err(SinkError::Precondition {
                             failed_index: i,
                             reason: res.reason.unwrap_or_default(),
@@ -1577,7 +1697,7 @@ impl FakeState {
                 KvOp::Get { key } => {
                     res.op = "get".into();
                     res.key = Some(key.clone());
-                    match self.live(key, now) {
+                    match self.live(ns, key, now) {
                         Some(e) => {
                             res.found = Some(true);
                             res.value = e.value.clone();
@@ -1589,7 +1709,7 @@ impl FakeState {
                 KvOp::GetMany { keys } => {
                     res.op = "getMany".into();
                     for k in keys {
-                        match self.live(k, now) {
+                        match self.live(ns, k, now) {
                             Some(e) => res.rows.push(KvRow {
                                 key: k.clone(),
                                 value: e.value.clone(),
@@ -1608,7 +1728,9 @@ impl FakeState {
                     let limit = (*limit).clamp(1, MAX_KV_PREFIX_LIMIT) as usize;
                     let mut matched: Vec<KvRow> = self
                         .kv
-                        .iter()
+                        .get(ns)
+                        .into_iter()
+                        .flat_map(|m| m.iter())
                         .filter(|(k, e)| {
                             k.starts_with(prefix.as_str())
                                 && e.expires_at_ms.is_none_or(|exp| exp > now)
@@ -1639,7 +1761,7 @@ impl FakeState {
                 } => {
                     res.op = "delete".into();
                     res.key = Some(key.clone());
-                    let current = self.live(key, now).cloned();
+                    let current = self.live(ns, key, now).cloned();
                     let (applied, reason) = match (expect, &current) {
                         (None, _) => (true, None),
                         (Some(0), None) => (true, None),
@@ -1649,7 +1771,9 @@ impl FakeState {
                         (Some(_), Some(_)) => (false, Some("version".to_string())),
                     };
                     if applied {
-                        self.kv.remove(key);
+                        if let Some(m) = self.kv.get_mut(ns) {
+                            m.remove(key);
+                        }
                         res.applied = Some(true);
                         res.version = 0;
                     } else {
@@ -1658,7 +1782,7 @@ impl FakeState {
                         res.version = current.as_ref().map(|e| e.version).unwrap_or(0);
                         res.value = current.map(|e| e.value).unwrap_or(Value::Null);
                         if *required {
-                            self.kv = snapshot;
+                            restore(&mut self.kv, snapshot);
                             return Err(SinkError::Precondition {
                                 failed_index: i,
                                 reason: res.reason.unwrap_or_default(),
@@ -1747,6 +1871,10 @@ impl QueenApi for FakeQueen {
     }
 
     fn kv(&self, ops: Vec<KvOp>) -> BoxFuture<'_, Result<Vec<KvResult>>> {
+        self.kv_in(KV_NAMESPACE.to_string(), ops)
+    }
+
+    fn kv_in(&self, ns: String, ops: Vec<KvOp>) -> BoxFuture<'_, Result<Vec<KvResult>>> {
         Box::pin(async move {
             let latency = self.lock().kv_latency;
             if !latency.is_zero() {
@@ -1759,8 +1887,31 @@ impl QueenApi for FakeQueen {
                 st.fail_kv_next -= 1;
                 return Err(SinkError::Transport("injected kv failure".into()));
             }
-            st.apply_kv(&ops)
+            st.apply_kv(&ns, &ops)
         })
+    }
+
+    fn queue_kv_namespace(&self, queue: &str) -> BoxFuture<'_, Result<String>> {
+        let ns = self
+            .lock()
+            .queue_namespaces
+            .get(queue)
+            .cloned()
+            .unwrap_or_default();
+        Box::pin(async move { Ok(kv_namespace(&ns)) })
+    }
+
+    fn owns_queue(&self, queue: &str) -> BoxFuture<'_, bool> {
+        let owned = self
+            .lock()
+            .owned_queues
+            .as_ref()
+            .is_none_or(|set| set.contains(queue));
+        Box::pin(async move { owned })
+    }
+
+    fn presence_scope(&self) -> Option<String> {
+        self.lock().presence_scope.clone()
     }
 
     fn list_queues(&self) -> BoxFuture<'_, Result<Vec<String>>> {

@@ -3161,7 +3161,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                     if let Some(label) = fence.label {
                         cfg.namespace = Some(label);
                     }
-                    if !self.place().is_namespace_group() && self.is_home(tenant) {
+                    if self.is_home_here(ov, tenant)? {
                         if let Some(existing) = self.queue_row(ov, tenant, queue)?.0 {
                             let label = cfg.namespace.as_deref().unwrap_or("");
                             if existing != label {
@@ -3197,8 +3197,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                     }
                 }
                 Effect::QueueDelete { tenant, queue } => {
-                    if !self.place().is_namespace_group()
-                        && self.is_home(tenant)
+                    if self.is_home_here(ov, tenant)?
                         && self.queue_row(ov, tenant, queue)?.0.is_some()
                     {
                         catalog_sync
@@ -3230,7 +3229,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                             ));
                         }
                     }
-                    if !self.place().is_namespace_group() && self.is_home(tenant) {
+                    if self.is_home_here(ov, tenant)? {
                         if let Some(existing) = self.eph_queue_row(ov, tenant, queue)?.0 {
                             if existing != ns {
                                 let key = crate::namespaces::eph_queue_key(queue);
@@ -3265,8 +3264,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                     }
                 }
                 Effect::EphemeralConfigDelete { tenant, queue } => {
-                    if !self.place().is_namespace_group()
-                        && self.is_home(tenant)
+                    if self.is_home_here(ov, tenant)?
                         && self.eph_queue_row(ov, tenant, queue)?.0.is_some()
                     {
                         catalog_sync

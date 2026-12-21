@@ -1715,6 +1715,27 @@ pub trait Rsm: Send + Sync {
         true
     }
 
+    /// The declared namespace of `queue` for `tenant` (`""` = the default
+    /// namespace). Reads the queue's committed config when the queue exists on
+    /// its owning group (and falls back to the tenant catalog when absent).
+    async fn queue_namespace(&self, _tenant: &str, _queue: &str) -> String {
+        String::new()
+    }
+
+    /// This node's sub-cluster number when running as part of a multi-group /
+    /// multi-sub-cluster deployment with a single local group, `None` in
+    /// single-group mode.
+    fn sub_cluster_id(&self) -> Option<usize> {
+        None
+    }
+
+    /// Whether this node's local data group is currently an unpromoted DR
+    /// standby (`Role::Standby`). Used to skip write-side background loops
+    /// while replaying a source cluster.
+    fn is_standby(&self) -> bool {
+        false
+    }
+
     /// Snapshot of every sub-cluster's Kafka brokers and Raft leaders
     /// (`GroupRouter` in sub-cluster mode only; `None` in single-group mode).
     fn kafka_topology(&self, _tenant: &str) -> Option<KafkaTopology> {

@@ -106,6 +106,7 @@ pub(crate) fn channel_of(path_or_url: &str) -> Channel {
         Channel::Snapshot
     } else if path == crate::rsm::link::wire::READ_PATH
         || path == crate::rsm::link::wire::SNAPSHOT_PATH
+        || path == crate::rsm::link::wire::CATALOG_PATH
     {
         Channel::Link
     } else {

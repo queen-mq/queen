@@ -118,6 +118,13 @@ pub trait OwnerReads {
         let row = rows::eph_config_decode(&raw).ok()?;
         Some(namespace_of_eph_options(&row.options))
     }
+    /// Whether declared namespace `ns` (non-empty) has an explicit `ns/<ns>`
+    /// placement row in `tenant`'s `queen-catalog`. Used when a tenant's home
+    /// (`""`) is mid-move to determine whether an unplaced namespace belongs
+    /// to the home move.
+    fn has_placement(&self, _tenant: &str, _ns: &str) -> bool {
+        false
+    }
 }
 
 /// The namespace an ephemeral queue's stored options JSON names (`""` when
@@ -563,6 +570,17 @@ impl<R: Reads + ?Sized> OwnerReads for StoreOwner<'_, R> {
     fn row_value(&self, ks: crate::rsm::store::Keyspace, key: &[u8]) -> Option<Vec<u8>> {
         self.0.get_raw(ks, key).ok().flatten().map(|v| v.to_vec())
     }
+
+    fn has_placement(&self, tenant: &str, ns: &str) -> bool {
+        if ns.is_empty() {
+            return false;
+        }
+        self.0
+            .kv(tenant, CATALOG_KV_NS, &namespaces::namespace_key(ns))
+            .ok()
+            .flatten()
+            .is_some()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -570,12 +588,12 @@ impl<R: Reads + ?Sized> OwnerReads for StoreOwner<'_, R> {
 // ---------------------------------------------------------------------------
 
 /// The KV namespaces of namespace `ns`: its own (when non-empty), its locks',
-/// its connectors' runtime state, its feed streams', and its Kafka topic
-/// records'. The default namespace has no KV namespace of its own name; its
-/// broker-prefixed state lives in `queen-locks`, `queen-pg`, `queen-feed` and
-/// `queen-kafka`.
+/// its connectors' runtime state, its feed streams', its Kafka topic records',
+/// and its S3 sink state. The default namespace has no KV namespace of its own
+/// name; its broker-prefixed state lives in `queen-locks`, `queen-pg`,
+/// `queen-feed`, `queen-kafka` and `queen-s3`.
 pub fn kv_namespaces_of(ns: &str) -> Vec<String> {
-    let mut out = Vec::with_capacity(5);
+    let mut out = Vec::with_capacity(6);
     if !ns.is_empty() {
         out.push(ns.to_string());
     }
@@ -583,6 +601,7 @@ pub fn kv_namespaces_of(ns: &str) -> Vec<String> {
     out.push(namespaces::pg_kv_ns(ns));
     out.push(namespaces::feed_kv_ns(ns));
     out.push(namespaces::kafka_kv_ns(ns));
+    out.push(namespaces::s3_kv_ns(ns));
     out
 }
 
@@ -622,6 +641,412 @@ pub fn queues_of<R: Reads + ?Sized>(r: &R, k: &NsKey) -> StoreResult<Vec<String>
         true
     })?;
     Ok(out)
+}
+
+/// Every declared namespace of `tenant` that has an explicit `ns/<ns>`
+/// placement row in `queen-catalog` (never `""`, which is the home row `ns/`).
+pub fn placed_namespaces<R: Reads + ?Sized>(
+    r: &R,
+    tenant: &str,
+) -> StoreResult<std::collections::HashSet<String>> {
+    let mut out = std::collections::HashSet::new();
+    r.scan_kv(
+        tenant,
+        CATALOG_KV_NS,
+        "ns/",
+        None,
+        usize::MAX,
+        &mut |key, _| {
+            if let Some(ns) = key.strip_prefix("ns/") {
+                if !ns.is_empty() {
+                    out.insert(ns.to_string());
+                }
+            }
+            true
+        },
+    )?;
+    Ok(out)
+}
+
+/// Whether `key` inside `queen-catalog` is a tenant directory row that travels
+/// with a tenant home move (`ns/<x>` for `x != ""`, `q/*`, `eph/*`, `alias/*`),
+/// never `"ns/"` itself (which is the home move's own Rule 1 owner row).
+pub fn is_home_catalog_key(key: &str) -> bool {
+    (key.starts_with("ns/") && key.len() > 3)
+        || key.starts_with("q/")
+        || key.starts_with("eph/")
+        || key.starts_with("alias/")
+}
+
+/// Whether `ns` is governed by `tenant`'s home (empty or has no `ns/<ns>` row).
+pub fn is_unplaced(placed: &std::collections::HashSet<String>, ns: &str) -> bool {
+    ns.is_empty() || !placed.contains(ns)
+}
+
+/// All queues of `tenant` that belong to its home move: default-namespace
+/// queues plus any queue whose label has no explicit `ns/<label>` placement.
+pub fn home_queues_of<R: Reads + ?Sized>(r: &R, tenant: &str) -> StoreResult<Vec<String>> {
+    let placed = placed_namespaces(r, tenant)?;
+    let mut out = Vec::new();
+    r.scan_queues(tenant, usize::MAX, &mut |q, cfg| {
+        if is_unplaced(&placed, namespace_of_config(&cfg)) {
+            out.push(q.to_string());
+        }
+        true
+    })?;
+    Ok(out)
+}
+
+/// Every lock name of `tenant` aliased to a placed namespace (`alias/lock/*`).
+pub fn placed_lock_aliases<R: Reads + ?Sized>(
+    r: &R,
+    tenant: &str,
+    placed: &std::collections::HashSet<String>,
+) -> StoreResult<std::collections::HashSet<String>> {
+    let mut out = std::collections::HashSet::new();
+    let prefix = format!("alias/{}/", namespaces::ALIAS_LOCK);
+    r.scan_kv(
+        tenant,
+        CATALOG_KV_NS,
+        &prefix,
+        None,
+        usize::MAX,
+        &mut |key, row| {
+            if let Some(name) = key.strip_prefix(&prefix) {
+                let target = serde_json::from_slice::<serde_json::Value>(&row.value)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("namespace")
+                            .and_then(|n| n.as_str())
+                            .map(str::to_string)
+                    });
+                if target.as_deref().is_some_and(|ns| placed.contains(ns)) {
+                    out.insert(name.to_string());
+                }
+            }
+            true
+        },
+    )?;
+    Ok(out)
+}
+
+/// Every KV namespace of `tenant` belonging to its home move: all broker
+/// default-namespace KV namespaces plus every unplaced user KV namespace
+/// present in `Keyspace::Kv` for `tenant` (excluding `queen-catalog`,
+/// `queen-cross`, placed namespaces and their broker-prefixed siblings, and KV
+/// namespaces aliased to placed namespaces).
+pub fn home_kv_scopes_of<R: Reads + ?Sized>(
+    r: &R,
+    tenant: &str,
+) -> StoreResult<Vec<(String, String)>> {
+    let placed = placed_namespaces(r, tenant)?;
+    let mut ns_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for kv_ns in kv_namespaces_of(namespaces::DEFAULT) {
+        match alias_of(r, tenant, namespaces::ALIAS_KV, &kv_ns)? {
+            Some(other) if placed.contains(&other) => {}
+            _ => {
+                ns_set.insert(kv_ns);
+            }
+        }
+    }
+    let prefix = keys::kv_tenant_prefix(tenant);
+    let mut seen_kv_ns: std::collections::HashSet<String> = std::collections::HashSet::new();
+    r.scan_raw(Keyspace::Kv, &[], &prefix, usize::MAX, &mut |key, _| {
+        if let Some((_, kv_ns, _)) = keys::kv_parts(key) {
+            seen_kv_ns.insert(kv_ns);
+        }
+        true
+    })?;
+    for kv_ns in seen_kv_ns {
+        if kv_ns == CATALOG_KV_NS || kv_ns == namespaces::CROSS_KV_NS {
+            continue;
+        }
+        let owner_ns = match alias_of(r, tenant, namespaces::ALIAS_KV, &kv_ns)? {
+            Some(aliased) => aliased,
+            None => namespaces::namespace_of_kv_ns(&kv_ns).to_string(),
+        };
+        if is_unplaced(&placed, &owner_ns) {
+            ns_set.insert(kv_ns);
+        }
+    }
+    Ok(ns_set.into_iter().map(|ns| (ns, String::new())).collect())
+}
+
+/// Queues included in a move of `k`: `home_queues_of` for a tenant home move
+/// (`k.namespace.is_empty()`), else `queues_of`.
+pub fn move_queues_of<R: Reads + ?Sized>(r: &R, k: &NsKey) -> StoreResult<Vec<String>> {
+    if k.namespace.is_empty() {
+        home_queues_of(r, &k.tenant)
+    } else {
+        queues_of(r, k)
+    }
+}
+
+/// Every [`KeyspaceRole::Row`] row of a move of `k`: for a declared namespace
+/// (`!k.namespace.is_empty()`), delegates to [`for_each_row`]; for a tenant
+/// home move (`k.namespace.is_empty()`), walks all unplaced queues, unplaced KV
+/// namespaces, unplaced discovery groups, unplaced ephemeral queue configs, and
+/// (when `include_catalog` is true) `queen-catalog` directory rows.
+pub fn move_for_each_row<R: Reads + ?Sized>(
+    r: &R,
+    k: &NsKey,
+    extra_kv: &[String],
+    include_catalog: bool,
+    f: &mut dyn FnMut(Keyspace, &[u8], &[u8]) -> bool,
+) -> StoreResult<bool> {
+    if !k.namespace.is_empty() {
+        return for_each_row(r, k, extra_kv, f);
+    }
+    let placed = placed_namespaces(r, &k.tenant)?;
+    let placed_locks = placed_lock_aliases(r, &k.tenant, &placed)?;
+    let mut go = true;
+    let queues = home_queues_of(r, &k.tenant)?;
+    let mut query_ids: Vec<[u8; 16]> = Vec::new();
+    r.scan_streams_queries(&k.tenant, usize::MAX, &mut |id, row| {
+        if queues.iter().any(|q| *q == row.source_queue) {
+            query_ids.push(id);
+        }
+        true
+    })?;
+    for q in &queues {
+        let qk = keys::queues(&k.tenant, q);
+        one(r, Keyspace::Queues, &qk, f, &mut go)?;
+        scan_into(
+            r,
+            Keyspace::Groups,
+            &keys::groups_prefix(&k.tenant, q),
+            f,
+            &mut go,
+        )?;
+        scan_into(
+            r,
+            Keyspace::Pending,
+            &keys::queues(&k.tenant, q),
+            f,
+            &mut go,
+        )?;
+        scan_into(
+            r,
+            Keyspace::Dlq,
+            &keys::dlq_prefix(&k.tenant, q),
+            f,
+            &mut go,
+        )?;
+        scan_into(
+            r,
+            Keyspace::Timers,
+            &keys::timers_prefix(&k.tenant, q),
+            f,
+            &mut go,
+        )?;
+        let mut qc = vec![CounterScope::Queue as u8];
+        keys::push_name(&mut qc, &k.tenant);
+        keys::push_name(&mut qc, q);
+        scan_into(r, Keyspace::Counters, &qc, f, &mut go)?;
+        let mut gc = vec![CounterScope::Group as u8];
+        keys::push_name(&mut gc, &k.tenant);
+        keys::push_name(&mut gc, q);
+        scan_into(r, Keyspace::Counters, &gc, f, &mut go)?;
+        let mut pids = Vec::new();
+        r.scan_queue_partitions(&k.tenant, q, None, usize::MAX, &mut |p| {
+            pids.push(p);
+            true
+        })?;
+        for pid in pids {
+            one(r, Keyspace::Partitions, &keys::pid_key(pid), f, &mut go)?;
+            scan_into(r, Keyspace::Cursors, &keys::cursors_prefix(pid), f, &mut go)?;
+            scan_into(r, Keyspace::Dedup, &keys::dedup_prefix(pid), f, &mut go)?;
+            scan_into(r, Keyspace::Txns, &keys::txns_prefix(pid), f, &mut go)?;
+            scan_into(
+                r,
+                Keyspace::Counters,
+                &keys::counter_partition_prefix(pid),
+                f,
+                &mut go,
+            )?;
+            for id in &query_ids {
+                scan_into(
+                    r,
+                    Keyspace::StreamsState,
+                    &keys::streams_state_prefix(id, pid),
+                    f,
+                    &mut go,
+                )?;
+            }
+        }
+    }
+    for id in &query_ids {
+        one(
+            r,
+            Keyspace::StreamsQueries,
+            &keys::streams_query(&k.tenant, id),
+            f,
+            &mut go,
+        )?;
+    }
+    let mut scopes = home_kv_scopes_of(r, &k.tenant)?;
+    scopes.extend(extra_kv.iter().map(|ns| (ns.clone(), String::new())));
+    for (kv_ns, prefix) in scopes {
+        if !go {
+            break;
+        }
+        if kv_ns == namespaces::LOCKS_KV_NS && !placed_locks.is_empty() {
+            r.scan_raw(
+                Keyspace::Kv,
+                &[],
+                &keys::kv(&k.tenant, &kv_ns, &prefix),
+                usize::MAX,
+                &mut |key, v| {
+                    let skip = keys::kv_parts(key)
+                        .and_then(|(_, _, kk)| {
+                            namespaces::lock_name_of_key(&kk).map(|n| placed_locks.contains(n))
+                        })
+                        .unwrap_or(false);
+                    if !skip {
+                        go = f(Keyspace::Kv, key, v);
+                    }
+                    go
+                },
+            )?;
+        } else {
+            scan_into(
+                r,
+                Keyspace::Kv,
+                &keys::kv(&k.tenant, &kv_ns, &prefix),
+                f,
+                &mut go,
+            )?;
+        }
+    }
+    if include_catalog && go {
+        r.scan_raw(
+            Keyspace::Kv,
+            &[],
+            &keys::kv(&k.tenant, CATALOG_KV_NS, ""),
+            usize::MAX,
+            &mut |key, v| {
+                let ours = keys::kv_parts(key).is_some_and(|(_, _, kk)| is_home_catalog_key(&kk));
+                if ours {
+                    go = f(Keyspace::Kv, key, v);
+                }
+                go
+            },
+        )?;
+    }
+    let mut disc = Vec::new();
+    r.scan_raw(
+        Keyspace::Groups,
+        &[],
+        &keys::groups_prefix(&k.tenant, ""),
+        usize::MAX,
+        &mut |key, v| {
+            if let Ok(g) = rows::group_decode(v) {
+                if is_unplaced(&placed, &g.meta.namespace) {
+                    disc.push((key.to_vec(), v.to_vec()));
+                }
+            }
+            true
+        },
+    )?;
+    for (key, v) in disc {
+        if go {
+            go = f(Keyspace::Groups, &key, &v);
+        }
+    }
+    let mut ephs = Vec::new();
+    r.scan_raw(
+        Keyspace::EphConfig,
+        &[],
+        &keys::eph_config_prefix(&k.tenant),
+        usize::MAX,
+        &mut |key, v| {
+            if let Ok(row) = rows::eph_config_decode(v) {
+                if is_unplaced(&placed, &namespace_of_eph_options(&row.options)) {
+                    ephs.push((key.to_vec(), v.to_vec()));
+                }
+            }
+            true
+        },
+    )?;
+    for (key, v) in ephs {
+        if go {
+            go = f(Keyspace::EphConfig, &key, &v);
+        }
+    }
+    Ok(go)
+}
+
+/// Indexed rows of a move of `k` (`MoveUnindex`): for a tenant home move
+/// (`k.namespace.is_empty()`), unindexes all unplaced queues and unplaced KV
+/// namespaces; otherwise delegates to [`for_each_indexed_row`].
+pub fn move_for_each_indexed_row<R: Reads + ?Sized>(
+    r: &R,
+    k: &NsKey,
+    f: &mut dyn FnMut(Keyspace, &[u8], &[u8]) -> bool,
+) -> StoreResult<bool> {
+    if !k.namespace.is_empty() {
+        return for_each_indexed_row(r, k, f);
+    }
+    let placed = placed_namespaces(r, &k.tenant)?;
+    let placed_locks = placed_lock_aliases(r, &k.tenant, &placed)?;
+    let mut go = true;
+    for q in home_queues_of(r, &k.tenant)? {
+        scan_into(
+            r,
+            Keyspace::Pending,
+            &keys::queues(&k.tenant, &q),
+            f,
+            &mut go,
+        )?;
+        scan_into(
+            r,
+            Keyspace::Timers,
+            &keys::timers_prefix(&k.tenant, &q),
+            f,
+            &mut go,
+        )?;
+        let mut pids = Vec::new();
+        r.scan_queue_partitions(&k.tenant, &q, None, usize::MAX, &mut |p| {
+            pids.push(p);
+            true
+        })?;
+        for pid in pids {
+            scan_into(r, Keyspace::Cursors, &keys::cursors_prefix(pid), f, &mut go)?;
+        }
+    }
+    for (kv_ns, prefix) in home_kv_scopes_of(r, &k.tenant)? {
+        if !go {
+            break;
+        }
+        if kv_ns == namespaces::LOCKS_KV_NS && !placed_locks.is_empty() {
+            r.scan_raw(
+                Keyspace::Kv,
+                &[],
+                &keys::kv(&k.tenant, &kv_ns, &prefix),
+                usize::MAX,
+                &mut |key, v| {
+                    let skip = keys::kv_parts(key)
+                        .and_then(|(_, _, kk)| {
+                            namespaces::lock_name_of_key(&kk).map(|n| placed_locks.contains(n))
+                        })
+                        .unwrap_or(false);
+                    if !skip {
+                        go = f(Keyspace::Kv, key, v);
+                    }
+                    go
+                },
+            )?;
+        } else {
+            scan_into(
+                r,
+                Keyspace::Kv,
+                &keys::kv(&k.tenant, &kv_ns, &prefix),
+                f,
+                &mut go,
+            )?;
+        }
+    }
+    Ok(go)
 }
 
 /// Every [`KeyspaceRole::Row`] row of namespace `k`, in a fixed order —

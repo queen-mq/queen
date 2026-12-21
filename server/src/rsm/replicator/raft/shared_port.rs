@@ -318,6 +318,18 @@ async fn ask(base: String, token: Option<String>) {
 static LINKS: LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
     LazyLock::new(Default::default);
 
+/// Direct base-port URL for `path` of group `group` on a source node whose
+/// base Raft address is `base` (`QUEEN_SUB_CLUSTER` / `group_ports = false`,
+/// where every group ≥ 1 lives behind `/g/<group>` on the base port).
+pub(crate) fn link_base_url(base: &str, group: usize, path: &str) -> String {
+    let base = base.trim();
+    if group == 0 {
+        format!("http://{base}{path}")
+    } else {
+        format!("http://{base}{}{path}", group_prefix(group))
+    }
+}
+
 /// The URLs a standby tries, in order, for `path` of a source's group `group`
 /// whose address for it is `addr` (its own port): where it was reached last
 /// first, then the other. Each says whether it is the base port.

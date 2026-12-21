@@ -97,6 +97,10 @@ pub struct LinkConfig {
     /// answers only the standby group that is its counterpart
     /// ([`Placement`]).
     pub placement: Placement,
+    /// When true (`QUEEN_SUB_CLUSTER` / `group_ports = false`), `sources` are
+    /// each source node's base Raft address and group ≥ 1 is called directly
+    /// at `http://<base>/g/<group>/link/v1/...` without shifting ports by `+g`.
+    pub shared_port: bool,
 }
 
 impl LinkConfig {
@@ -121,6 +125,7 @@ impl LinkConfig {
             token,
             name,
             placement: Placement::single(),
+            shared_port: false,
         }))
     }
 
@@ -130,19 +135,23 @@ impl LinkConfig {
     /// node's Raft port plus that number. The configured addresses are group
     /// 0's, as the source's own `QUEEN_RAFT_PEERS` are.
     pub fn for_group(&self, placement: &Placement) -> Result<LinkConfig, String> {
-        let sources = self
-            .sources
-            .iter()
-            .map(|addr| {
-                crate::rsm::replicator::raft::cluster::group_raft_addr(addr, placement.group)
-                    .map_err(|e| format!("QUEEN_LINK_SOURCE: {e}"))
-            })
-            .collect::<Result<Vec<String>, String>>()?;
+        let sources = if self.shared_port {
+            self.sources.clone()
+        } else {
+            self.sources
+                .iter()
+                .map(|addr| {
+                    crate::rsm::replicator::raft::cluster::group_raft_addr(addr, placement.group)
+                        .map_err(|e| format!("QUEEN_LINK_SOURCE: {e}"))
+                })
+                .collect::<Result<Vec<String>, String>>()?
+        };
         Ok(LinkConfig {
             sources,
             token: self.token.clone(),
             name: self.name.clone(),
             placement: placement.clone(),
+            shared_port: self.shared_port,
         })
     }
 
@@ -267,6 +276,16 @@ fn chain(e: &(dyn std::error::Error + 'static)) -> String {
 /// reads only the source group that answers as its counterpart
 /// ([`Placement::check_answer`]).
 pub fn http_fetch(token: Option<String>, placement: Placement) -> Fetch {
+    http_fetch_with_shared(token, placement, false)
+}
+
+/// [`http_fetch`], calling the source's base Raft port at `/g/<group>/...`
+/// directly when `shared_port` is true (`QUEEN_SUB_CLUSTER`).
+pub fn http_fetch_with_shared(
+    token: Option<String>,
+    placement: Placement,
+    shared_port_only: bool,
+) -> Fetch {
     use axum::body::Body;
     use axum::http::{header, Method, StatusCode};
     use http_body_util::BodyExt;
@@ -293,7 +312,14 @@ pub fn http_fetch(token: Option<String>, placement: Placement) -> Fetch {
             let sent = body.len();
             // The group's own port on the source, or the source's base port
             // when it runs its groups there: where it answered last first.
-            let urls = shared_port::link_urls(&addr, placement.group, READ_PATH);
+            let urls = if shared_port_only {
+                vec![(
+                    shared_port::link_base_url(&addr, placement.group, READ_PATH),
+                    true,
+                )]
+            } else {
+                shared_port::link_urls(&addr, placement.group, READ_PATH)
+            };
             let mut reached = None;
             for (k, (url, on_base)) in urls.iter().enumerate() {
                 let mut http = axum::http::Request::builder()
@@ -366,6 +392,69 @@ pub fn http_fetch(token: Option<String>, placement: Placement) -> Fetch {
             }
         })
     })
+}
+
+/// Pull logical catalog rows (`home/*`, `default-home`, `flag/*`, `quota/*`)
+/// above `since` from a source catalog member's base Raft port
+/// (`POST http://<base>/g/4095/link/v1/catalog`).
+pub async fn http_catalog(
+    base_addr: &str,
+    token: Option<&str>,
+    since: u64,
+) -> Result<super::wire::CatalogAnswer, String> {
+    use axum::body::Body;
+    use axum::http::{header, Method, StatusCode};
+    use http_body_util::BodyExt;
+
+    let url = shared_port::link_base_url(
+        base_addr,
+        crate::rsm::catalog::GROUP,
+        super::wire::CATALOG_PATH,
+    );
+    let body =
+        serde_json::to_vec(&super::wire::CatalogRequest { since }).map_err(|e| e.to_string())?;
+    let mut connector = hyper_util::client::legacy::connect::HttpConnector::new();
+    connector.set_nodelay(true);
+    connector.set_connect_timeout(Some(Duration::from_secs(2)));
+    let client = hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+        .build::<_, Body>(connector);
+    let mut req = axum::http::Request::builder()
+        .method(Method::POST)
+        .uri(&url)
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(t) = token {
+        req = req.header(TOKEN_HEADER, t);
+    }
+    let req = req
+        .body(Body::from(body))
+        .map_err(|e| format!("{url}: {e}"))?;
+    let ttl = Duration::from_secs(5);
+    let resp = match tokio::time::timeout(ttl, client.request(req)).await {
+        Err(_) => return Err(format!("{url}: no answer within {ttl:?}")),
+        Ok(Err(e)) => return Err(format!("{url}: {}", chain(&e))),
+        Ok(Ok(r)) => r,
+    };
+    let status = resp.status();
+    let bytes = match tokio::time::timeout(ttl, resp.into_body().collect()).await {
+        Err(_) => return Err(format!("{url}: the answer stalled")),
+        Ok(Err(e)) => return Err(format!("{url}: {e}")),
+        Ok(Ok(b)) => b.to_bytes(),
+    };
+    match status {
+        StatusCode::OK => {
+            serde_json::from_slice(&bytes).map_err(|e| format!("{url}: decode catalog answer: {e}"))
+        }
+        StatusCode::UNAUTHORIZED => Err(format!(
+            "{url}: the source refused this standby's QUEEN_LINK_SOURCE_TOKEN"
+        )),
+        StatusCode::NOT_FOUND => Err(format!(
+            "{url}: the source catalog serves no link (QUEEN_LINK_TOKEN is not set on it)"
+        )),
+        other => Err(format!(
+            "{url}: {other}: {}",
+            String::from_utf8_lossy(&bytes[..bytes.len().min(256)])
+        )),
+    }
 }
 
 /// What the follower is doing.
@@ -922,6 +1011,7 @@ mod tests {
             token: Some("t".into()),
             name: Some("eu-west".into()),
             placement: Placement::single(),
+            shared_port: false,
         };
         // One group: what was configured.
         assert_eq!(

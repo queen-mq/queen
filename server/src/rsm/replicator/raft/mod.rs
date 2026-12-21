@@ -2016,6 +2016,8 @@ impl<S: Store + 'static> RaftReplicator<S> {
         };
         #[cfg(feature = "server")]
         let port_hold_ref = port_hold.as_mut();
+        #[cfg(feature = "server")]
+        let store_rpc = store.clone();
         let built: io::Result<RaftHandle<S>> = std::thread::scope(|s| {
             s.spawn(move || {
                 handle.block_on(async move {
@@ -2044,6 +2046,7 @@ impl<S: Store + 'static> RaftReplicator<S> {
                         let has_token = token.is_some();
                         let router = network::router(network::RpcState {
                             raft: raft.clone(),
+                            store: store_rpc,
                             token,
                             snap,
                             remote,

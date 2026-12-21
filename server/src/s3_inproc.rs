@@ -385,6 +385,14 @@ impl QueenApi for LocalQueen {
     }
 
     fn kv(&self, ops: Vec<KvOp>) -> BoxFuture<'_, queen_s3::queen::Result<Vec<KvResult>>> {
+        self.kv_in(queen_s3::queen::KV_NAMESPACE.to_string(), ops)
+    }
+
+    fn kv_in(
+        &self,
+        ns: String,
+        ops: Vec<KvOp>,
+    ) -> BoxFuture<'_, queen_s3::queen::Result<Vec<KvResult>>> {
         let count = ops.len();
         if count == 0 {
             return Box::pin(async { Ok(Vec::new()) });
@@ -392,7 +400,7 @@ impl QueenApi for LocalQueen {
         let rsm = Arc::clone(&self.rsm);
         let router = self.router.clone();
         let tenant = self.tenant.clone();
-        let body = queen_s3::queen::kv_body(&ops);
+        let body = queen_s3::queen::kv_body_in(&ns, &ops);
         let task = self.broker.spawn(async move {
             // Only where the state machine takes writes; a follower that does
             // not hands the batch to the router, which forwards it — for the
@@ -445,6 +453,37 @@ impl QueenApi for LocalQueen {
                 SinkError::Transport(format!("the broker task serving a KV batch ended: {e}"))
             })?
         })
+    }
+
+    fn queue_kv_namespace(&self, queue: &str) -> BoxFuture<'_, queen_s3::queen::Result<String>> {
+        let rsm = Arc::clone(&self.rsm);
+        let tenant = self.tenant.clone();
+        let queue = queue.to_string();
+        let task = self
+            .broker
+            .spawn(async move { rsm.queue_namespace(&tenant, &queue).await });
+        Box::pin(async move {
+            let ns = task.await.map_err(|e| {
+                SinkError::Transport(format!(
+                    "the broker task resolving a queue namespace ended: {e}"
+                ))
+            })?;
+            Ok(queen_s3::queen::kv_namespace(&ns))
+        })
+    }
+
+    fn owns_queue(&self, queue: &str) -> BoxFuture<'_, bool> {
+        let rsm = Arc::clone(&self.rsm);
+        let tenant = self.tenant.clone();
+        let queue = queue.to_string();
+        let task = self
+            .broker
+            .spawn(async move { rsm.owns_queue(&tenant, &queue).await });
+        Box::pin(async move { task.await.unwrap_or(false) })
+    }
+
+    fn presence_scope(&self) -> Option<String> {
+        self.rsm.sub_cluster_id().map(|g| format!("g{g}"))
     }
 
     fn list_queues(&self) -> BoxFuture<'_, queen_s3::queen::Result<Vec<String>>> {

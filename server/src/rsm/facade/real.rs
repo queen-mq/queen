@@ -836,6 +836,20 @@ impl RaftFacade {
         place: crate::namespaces::GroupPlace,
         cluster: crate::rsm::replicator::raft::ClusterConfig,
     ) -> Result<RaftFacade, String> {
+        RaftFacade::open_group_on_with_link(ctx, placement, place, cluster, None)
+    }
+
+    /// [`RaftFacade::open_group_on`] with an explicit [`LinkSetup`] instead of
+    /// reading `QUEEN_LINK_*` from the environment (used by `sub_cluster_builder`
+    /// so the standby's data sub-cluster runs over shared ports while the
+    /// catalog group stays a writable primary).
+    pub fn open_group_on_with_link(
+        ctx: &RsmBuildCtx,
+        placement: Placement,
+        place: crate::namespaces::GroupPlace,
+        cluster: crate::rsm::replicator::raft::ClusterConfig,
+        link: Option<crate::rsm::link::driver::LinkSetup>,
+    ) -> Result<RaftFacade, String> {
         let opts =
             crate::rsm::replicator::raft::RaftOpts::from_env(true).map_err(|e| e.to_string())?;
         RaftFacade::open_inner(
@@ -845,7 +859,7 @@ impl RaftFacade {
             placement,
             place,
             Some((cluster, opts)),
-            None,
+            link,
         )
     }
 
@@ -1409,7 +1423,11 @@ impl RaftFacade {
         // store: the facade's shutdown takes it back by value.
         let link_follower = link.source.clone().map(|cfg| {
             let fetch = link.fetch.clone().unwrap_or_else(|| {
-                crate::rsm::link::driver::http_fetch(cfg.token.clone(), cfg.placement.clone())
+                crate::rsm::link::driver::http_fetch_with_shared(
+                    cfg.token.clone(),
+                    cfg.placement.clone(),
+                    cfg.shared_port,
+                )
             });
             crate::rsm::link::driver::spawn(
                 cfg,
@@ -8617,6 +8635,45 @@ impl Rsm for RaftFacade {
         }
     }
 
+    fn is_standby(&self) -> bool {
+        self.store
+            .read(|r| crate::rsm::link::read_role(r))
+            .is_ok_and(|role| role.is_standby())
+    }
+
+    async fn queue_namespace(&self, tenant: &str, queue: &str) -> String {
+        let Some(cfg) = self.queue_config_of(tenant, queue).await.ok().flatten() else {
+            return String::new();
+        };
+        let label = cfg.namespace.unwrap_or_default();
+        if label.is_empty() || !crate::namespaces::valid_name(&label) {
+            return String::new();
+        }
+        if self.place.is_namespace_group() {
+            return label;
+        }
+        // On a tenant's home group, only queues whose namespace is explicitly
+        // declared in `queen-catalog` (`ns/<label>`) scope their S3 KV to
+        // `queen-s3.<label>`; legacy implicit labels (e.g. `orders` stamped by
+        // first contact) stay in bare `queen-s3`.
+        let store = self.store.clone();
+        let tenant = tenant.to_string();
+        let key = crate::namespaces::namespace_key(&label);
+        let declared = tokio::task::spawn_blocking(move || {
+            store.read(|r| r.kv(&tenant, crate::namespaces::CATALOG_KV_NS, &key))
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten()
+        .is_some();
+        if declared {
+            label
+        } else {
+            String::new()
+        }
+    }
+
     fn health(&self) -> RaftHealth {
         let m = self.repl.metrics();
         let role = self.repl.role();
@@ -8957,14 +9014,38 @@ fn sub_cluster_builder(ctx: &RsmBuildCtx, n: usize) -> Arc<dyn Rsm> {
         Err(e) => crate::obs::fatal(e),
     };
     let rt = tokio::runtime::Handle::try_current().ok();
+    // Standby link configuration for this sub-cluster's data group: sub-cluster
+    // nodes serve every group on their single base Raft port (`group_ports = false`),
+    // so link calls go directly to `http://<base>/g/<n>/link/v1/...`.
+    let mut data_link = match crate::rsm::link::driver::LinkSetup::from_env() {
+        Ok(l) => l,
+        Err(e) => crate::obs::fatal(e),
+    };
+    if let Some(src) = &mut data_link.source {
+        src.shared_port = true;
+    }
+    let cat_link_sources = match std::env::var("QUEEN_CATALOG_LINK_SOURCE") {
+        Ok(raw) if !raw.trim().is_empty() => match crate::rsm::link::driver::parse_sources(&raw) {
+            Ok(s) => s,
+            Err(e) => crate::obs::fatal(format!("QUEEN_CATALOG_LINK_SOURCE: {e}")),
+        },
+        _ if n == 0 && (data_link.standby || data_link.seed.is_some()) => data_link
+            .source
+            .as_ref()
+            .map(|s| s.sources.clone())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    let cat_link_token = data_link.source.as_ref().and_then(|s| s.token.clone());
     // The link's placement: group `n` after the one tenant group; for
     // sub-cluster 0 it is a single-group cluster's, so a cluster switched to
     // sub-clusters keeps its group 0 (and its data directory) as it was.
-    let data = match RaftFacade::open_group_on(
+    let data = match RaftFacade::open_group_on_with_link(
         ctx,
         super::groups::placement_with(n, 1, n, &overrides),
         super::groups::group_place(n, 1, &pins),
         data_cluster,
+        Some(data_link),
     ) {
         Ok(f) => Arc::new(f),
         Err(e) => crate::obs::fatal(format!("sub-cluster {n}'s raft group failed to open: {e}")),
@@ -9003,15 +9084,23 @@ fn sub_cluster_builder(ctx: &RsmBuildCtx, n: usize) -> Arc<dyn Rsm> {
             Err(e) => crate::obs::fatal(format!("QUEEN_CATALOG_PEERS: {e}")),
         };
         cc.group_ports = false;
+        // Carry the source's link token onto the catalog group so a standby
+        // cluster's catalog leader can pull logical rows from `/g/4095/link/v1/catalog`.
+        cc.link_token = cluster.link_token.clone();
         let cc = match cc.for_group_members(cat::GROUP, &member_ids) {
             Ok(c) => c,
             Err(e) => crate::obs::fatal(e),
         };
-        match RaftFacade::open_group_on(
+        // The catalog group is NEVER a Raft-log standby: each cluster keeps
+        // its own physical topology (`node/*`, `sub/*`), and a standby's
+        // catalog leader mirrors only logical rows (`home/*`, `default-home`,
+        // `flag/*`, `quota/*`) from the source catalog until promotion.
+        match RaftFacade::open_group_on_with_link(
             ctx,
             super::groups::placement_with(cat::GROUP, 1, cat::GROUP, &overrides),
             cat::place(),
             cc,
+            Some(crate::rsm::link::driver::LinkSetup::default()),
         ) {
             Ok(f) => {
                 let f = Arc::new(f);
@@ -9093,6 +9182,9 @@ fn sub_cluster_builder(ctx: &RsmBuildCtx, n: usize) -> Arc<dyn Rsm> {
         router.spawn_cross_resolver();
         router.spawn_move_watcher();
         router.spawn_reporter();
+        if catalog.is_some() && !cat_link_sources.is_empty() {
+            router.spawn_catalog_link_sync(cat_link_sources, cat_link_token);
+        }
     }
     // The catalog facade lives as long as the process: its handle is held
     // by the view (this node's member handle) and by the call server.

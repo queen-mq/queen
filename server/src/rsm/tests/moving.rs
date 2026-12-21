@@ -2267,6 +2267,7 @@ fn given_away(id: &str, from: usize, to: usize) -> crate::rsm::catalog::MoveRow 
         keep_until_us: None,
         undoes: None,
         skip_consumed: false,
+        home: false,
     }
 }
 
@@ -4451,9 +4452,12 @@ async fn ephemeral_config_and_kafka_topic_records_move_with_their_namespace() {
     .expect("seed kafka kv");
 
     // Push a message on both queues first, then commit positions for `cg-billing`.
-    push(g0, json!([item("k-billing", "0", 1), item("k-default", "0", 2)]))
-        .await
-        .expect("seed push");
+    push(
+        g0,
+        json!([item("k-billing", "0", 1), item("k-default", "0", 2)]),
+    )
+    .await
+    .expect("seed push");
     let txn = g0
         .transaction(
             ctx(),

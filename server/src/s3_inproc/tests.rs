@@ -1144,3 +1144,228 @@ fn the_default_instance_names_the_node_and_the_host() {
     assert!(instance.starts_with("node-"), "{instance}");
     assert!(instance.contains('@'), "{instance}");
 }
+
+/// Across two sub-clusters, a queue in a placed namespace (`billing` on
+/// sub-cluster 1) is owned ONLY by sub-cluster 1's `LocalQueen`, stores its
+/// lease and commit pointer in `queen-s3.billing` on sub-cluster 1, and holds
+/// retention on sub-cluster 1 through `sink_floor`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_namespaced_queue_runs_only_on_its_sub_cluster_and_holds_retention() {
+    use crate::namespaces::GroupPlace;
+    use crate::rsm::facade::groups::GroupRouter;
+
+    let open_group = |tag: &str, group: usize| -> Arc<RaftFacade> {
+        let dir = std::env::temp_dir().join(format!(
+            "queen-s3-ns-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let place = GroupPlace {
+            group,
+            tenant_groups: 1,
+            pins: Arc::new(HashMap::new()),
+        };
+        Arc::new(
+            RaftFacade::open_group(
+                &RsmBuildCtx {
+                    data_dir: dir.display().to_string(),
+                    notifier: crate::notify::Notifier::new(false),
+                    disk_high_pct: 99.5,
+                    disk_low_pct: 99.0,
+                },
+                crate::rsm::link::wire::Placement {
+                    group,
+                    groups: 1,
+                    nsgroups: 1,
+                    pins: String::new(),
+                },
+                place,
+            )
+            .expect("open group"),
+        )
+    };
+
+    let g0 = open_group("g0", 0);
+    let g1 = open_group("g1", 1);
+    let end = Instant::now() + Duration::from_secs(20);
+    for g in [&g0, &g1] {
+        while !g.cluster_allows(crate::rsm::effect::VERSION_9) {
+            assert!(Instant::now() < end, "group never reached version 9");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    let g0_rsm: Arc<dyn Rsm> = g0.clone();
+    let g1_rsm: Arc<dyn Rsm> = g1.clone();
+
+    let node0: Arc<dyn Rsm> = Arc::new(GroupRouter::with_remote(
+        vec![g0_rsm.clone(), g1_rsm.clone()],
+        vec![true, false],
+        1,
+        HashMap::new(),
+    ));
+    let node1: Arc<dyn Rsm> = Arc::new(GroupRouter::with_remote(
+        vec![g0_rsm.clone(), g1_rsm.clone()],
+        vec![false, true],
+        1,
+        HashMap::new(),
+    ));
+
+    // Place namespace `billing` on sub-cluster 1 and configure `invoices` with
+    // a retention sink hold.
+    let place_out = node0
+        .api(
+            ctx(),
+            ApiReq {
+                method: "PUT".into(),
+                path: "/api/v1/namespaces/billing".into(),
+                query: None,
+                body: json!({"group": 1}).to_string().into_bytes(),
+            },
+        )
+        .await
+        .expect("place billing");
+    assert!(
+        (200..300).contains(&place_out.status),
+        "place billing: {} {}",
+        place_out.status,
+        place_out.body
+    );
+
+    let cfg_out = node0
+        .api(
+            ctx(),
+            ApiReq {
+                method: "POST".into(),
+                path: "/api/v1/configure".into(),
+                query: None,
+                body: json!({
+                    "queue": "invoices",
+                    "namespace": "billing",
+                    "options": {
+                        "retentionEnabled": true,
+                        "retentionSeconds": 60,
+                        "retentionSinkHold": "default",
+                        "retentionSinkHoldMaxSeconds": 86400
+                    }
+                })
+                .to_string()
+                .into_bytes(),
+            },
+        )
+        .await
+        .expect("configure invoices");
+    assert!(
+        (200..300).contains(&cfg_out.status),
+        "configure invoices: {} {}",
+        cfg_out.status,
+        cfg_out.body
+    );
+
+    let push_out = node1
+        .push(
+            ctx(),
+            PushReq {
+                raw: format!(
+                    "{{\"items\":[{}]}}",
+                    records("invoices", 2, 20, "b").join(",")
+                )
+                .into_bytes(),
+            },
+        )
+        .await
+        .expect("push invoices");
+    assert!(push_out.body.contains("queued"), "{}", push_out.body);
+
+    let cfg = crate::config::load();
+    let mk_router = |rsm: Arc<dyn Rsm>| {
+        let st = crate::handlers::raft::build_raft_state_with(&cfg, Some(rsm)).expect("state");
+        crate::handlers::raft::build_raft_router(st, auth_off(), false)
+    };
+    let q0 = Arc::new(LocalQueen::new(
+        node0.clone(),
+        mk_router(node0.clone()),
+        tokio::runtime::Handle::current(),
+    ));
+    let q1 = Arc::new(LocalQueen::new(
+        node1.clone(),
+        mk_router(node1.clone()),
+        tokio::runtime::Handle::current(),
+    ));
+
+    assert!(
+        !q0.owns_queue("invoices").await,
+        "sub-cluster 0 does not own billing/invoices"
+    );
+    assert!(
+        q1.owns_queue("invoices").await,
+        "sub-cluster 1 owns billing/invoices"
+    );
+    assert_eq!(q0.presence_scope().as_deref(), Some("g0"));
+    assert_eq!(q1.presence_scope().as_deref(), Some("g1"));
+    assert_eq!(
+        q1.queue_kv_namespace("invoices").await.expect("kv ns"),
+        "queen-s3.billing"
+    );
+
+    // Run sub-cluster 1's sink and verify the commit pointer lands in
+    // `queen-s3.billing` on sub-cluster 1 and drives `sink_floor`.
+    let store = Arc::new(MemoryStore::new());
+    let sink1 = Arc::new(
+        Sink::new(config("invoices", "node-1@sc1"), q1, Some(store)).expect("sink1 builds"),
+    );
+    let (tx, handle) = run(&sink1);
+    until(
+        "invoices committed on sub-cluster 1",
+        || sink1.status(),
+        |st| row(st, "invoices")["records"] == 20,
+    )
+    .await;
+    stop(tx, handle).await;
+
+    // Commit pointer exists on group 1 under `queen-s3.billing`, absent on group 0.
+    let g1_ptr = g1
+        .kv(
+            ctx(),
+            crate::rsm::facade::KvReq {
+                ops: vec![json!({"op":"get","ns":"queen-s3.billing","key":"s3:default:invoices:committed"})],
+            },
+        )
+        .await
+        .expect("read g1 commit pointer");
+    assert_eq!(g1_ptr.results[0]["found"], true, "{:?}", g1_ptr.results);
+    let t_end = g1_ptr.results[0]["value"]["tEnd"]
+        .as_str()
+        .expect("tEnd string")
+        .to_string();
+    let t_end_ms = crate::util::parse_iso_ms(&t_end).expect("parse tEnd");
+
+    let g0_ptr = g0
+        .kv(
+            ctx(),
+            crate::rsm::facade::KvReq {
+                ops: vec![
+                    json!({"op":"get","ns":"queen-s3","key":"s3:default:invoices:committed"}),
+                ],
+            },
+        )
+        .await
+        .expect("read g0 bare queen-s3");
+    assert_eq!(
+        g0_ptr.results[0]["found"], false,
+        "group 0 must not hold billing's commit pointer"
+    );
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("after 1970")
+        .as_micros() as i64;
+    let held = g1
+        .retention_cutoffs_for_test(crate::config::DEFAULT_TENANT, "invoices", now)
+        .expect("invoices exists on group 1");
+    let floor = t_end_ms * 1_000 - 60_000_000;
+    assert!(
+        format!("{held:?}").contains(&format!("all: Some({floor})")),
+        "group 1 retention hold must read queen-s3.billing ({floor}): {held:?}"
+    );
+}

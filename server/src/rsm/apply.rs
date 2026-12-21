@@ -1097,7 +1097,19 @@ pub(crate) fn backstop_judge_with(
     crate::rsm::owner::effect_owners(e, r, &mut found);
     for o in found {
         let listed: Vec<(crate::rsm::owner::NsKey, OwnerState)> = match o {
-            Owner::Namespace(k) => state_of(&k).map(|s| (k, s)).into_iter().collect(),
+            Owner::Namespace(k) => {
+                if let Some(s) = state_of(&k) {
+                    vec![(k, s)]
+                } else if !k.namespace.is_empty() {
+                    let home = crate::rsm::owner::NsKey::new(&k.tenant, "");
+                    match state_of(&home) {
+                        Some(s) if !r.has_placement(&k.tenant, &k.namespace) => vec![(home, s)],
+                        _ => Vec::new(),
+                    }
+                } else {
+                    Vec::new()
+                }
+            }
             Owner::Tenant(t) => of_tenant(&t),
             Owner::Group | Owner::Node => Vec::new(),
         };
@@ -4262,7 +4274,7 @@ impl<'s, S: Store> Applier<'s, S> {
         // Only the rows that carry an index (Gemini's review, point 5): a
         // busy namespace's dedup and transaction rows are most of it, and
         // this runs in one apply step.
-        crate::rsm::owner::for_each_indexed_row(&self.writes, k, &mut |ks, key, v| {
+        crate::rsm::owner::move_for_each_indexed_row(&self.writes, k, &mut |ks, key, v| {
             match ks {
                 Keyspace::Timers => {
                     if let (Some((t, q, tk)), Ok(row)) = (
@@ -4321,7 +4333,10 @@ impl<'s, S: Store> Applier<'s, S> {
         let mut queue_rows: Vec<Vec<u8>> = Vec::new();
         let mut live_parts = false;
         let writes = &self.writes;
-        crate::rsm::owner::for_each_row(writes, k, &[], &mut |ks, key, _v| {
+        // Data rows only (`include_catalog = false`): for a home move, the
+        // planner deletes copied/stale `queen-catalog` directory rows in its
+        // final step while preserving `ns/<x>` rows of namespaces placed here.
+        crate::rsm::owner::move_for_each_row(writes, k, &[], false, &mut |ks, key, _v| {
             let pid_of = |ks: Keyspace| match ks {
                 Keyspace::Cursors | Keyspace::Dedup | Keyspace::Txns | Keyspace::Partitions => {
                     keys::read_u64(key, 0)

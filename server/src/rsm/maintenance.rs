@@ -1906,11 +1906,20 @@ fn sink_floor<R: Reads + ?Sized>(
         now_us.saturating_sub(i64::from(cfg.retention_sink_hold_max_seconds.max(60)) * 1_000_000);
     let escaped = percent_escape(queue);
     let key = format!("s3:{}:{}:committed", cfg.retention_sink_hold, escaped);
-    let committed = r
-        .kv(tenant, "queen-s3", &key)
-        .ok()
-        .flatten()
-        .filter(|row| row.live(now_us))
+    let ns = crate::rsm::owner::namespace_of_config(cfg);
+    let read_live = |kv_ns: &str| {
+        r.kv(tenant, kv_ns, &key)
+            .ok()
+            .flatten()
+            .filter(|row| row.live(now_us))
+    };
+    let row = if !ns.is_empty() && crate::namespaces::valid_name(ns) {
+        read_live(&crate::namespaces::s3_kv_ns(ns))
+            .or_else(|| read_live(crate::namespaces::S3_KV_NS))
+    } else {
+        read_live(crate::namespaces::S3_KV_NS)
+    };
+    let committed = row
         .and_then(|row| serde_json::from_slice::<serde_json::Value>(&row.value).ok())
         .and_then(|v| v.get("tEnd").and_then(|x| x.as_str()).map(str::to_string))
         .and_then(|s| crate::util::parse_iso_ms(&s))

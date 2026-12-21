@@ -877,3 +877,140 @@ fn the_sink_can_be_shared_and_run_from_any_runtime_thread() {
     let run = sink.run(std::future::pending());
     send(&run);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_namespaced_queue_keeps_its_lease_and_pointers_in_its_own_kv_namespace() {
+    let queen = Arc::new(FakeQueen::new());
+    queen.set_queue_namespace("invoices", "billing");
+    seed_two_hours(&queen, "invoices", &["a"]);
+    let store = Arc::new(MemoryStore::new());
+    let sink = Arc::new(
+        Sink::new(
+            config(&[("QUEEN_S3_QUEUES", "invoices")]),
+            queen.clone(),
+            Some(store.clone()),
+        )
+        .unwrap(),
+    );
+    let (tx, handle) = start(&sink);
+    until("two committed windows in billing", || {
+        row(&sink.status(), "invoices")["k"] == 2
+    })
+    .await;
+    assert!(
+        queen
+            .kv_get_in("queen-s3.billing", "s3:default:invoices:committed")
+            .is_some(),
+        "commit pointer must live in queen-s3.billing"
+    );
+    assert!(
+        queen
+            .kv_get_in("queen-s3.billing", "s3:default:invoices:lease")
+            .is_some(),
+        "lease must live in queen-s3.billing"
+    );
+    assert_eq!(
+        queen.kv_get("s3:default:invoices:committed"),
+        None,
+        "default queen-s3 must not hold a declared namespace's commit pointer"
+    );
+    assert_eq!(
+        queen.kv_get("s3:default:invoices:lease"),
+        None,
+        "default queen-s3 must not hold a declared namespace's lease"
+    );
+    stop(tx, handle).await;
+    assert_eq!(
+        queen.kv_get_in("queen-s3.billing", "s3:default:invoices:lease"),
+        None,
+        "lease released from queen-s3.billing on stop"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_queue_moved_off_this_sub_cluster_drains_releases_its_lease_and_can_return() {
+    let queen = Arc::new(FakeQueen::new());
+    queen.set_queue_namespace("invoices", "billing");
+    queen.set_owned_queues(Some(["orders", "invoices"]));
+    seed_two_hours(&queen, "orders", &["a"]);
+    seed_two_hours(&queen, "invoices", &["a"]);
+    let store = Arc::new(MemoryStore::new());
+    let sink = Arc::new(
+        Sink::new(
+            config(&[
+                ("QUEEN_S3_QUEUES", "orders,invoices"),
+                ("QUEEN_S3_DISCOVERY_INTERVAL_MS", "100"),
+            ]),
+            queen.clone(),
+            Some(store.clone()),
+        )
+        .unwrap(),
+    );
+    let (tx, handle) = start(&sink);
+    until("both queues committed", || {
+        row(&sink.status(), "orders")["k"] == 2 && row(&sink.status(), "invoices")["k"] == 2
+    })
+    .await;
+    assert!(queen
+        .kv_get_in("queen-s3.billing", "s3:default:invoices:lease")
+        .is_some());
+
+    // Simulate `billing` moving to another sub-cluster: only `orders` remains local.
+    queen.set_owned_queues(Some(["orders"]));
+    until("invoices retired and lease released", || {
+        row(&sink.status(), "invoices").is_null()
+            && queen
+                .kv_get_in("queen-s3.billing", "s3:default:invoices:lease")
+                .is_none()
+    })
+    .await;
+    assert!(
+        queen.kv_get("s3:default:orders:lease").is_some(),
+        "local queue keeps running"
+    );
+
+    // Move `billing` back: the node picks `invoices` up again without losing k.
+    queen.set_owned_queues(Some(["orders", "invoices"]));
+    until("invoices resumes from committed k=2", || {
+        row(&sink.status(), "invoices")["ownedHere"] == true
+            && row(&sink.status(), "invoices")["k"] == 2
+    })
+    .await;
+
+    stop(tx, handle).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn presence_rows_stay_isolated_per_sub_cluster_scope() {
+    let queen0 = Arc::new(FakeQueen::new());
+    queen0.set_presence_scope(Some("g0"));
+    queen0.create_queue("orders");
+    // Seed a presence row from another sub-cluster (`g1`) in the shared KV store.
+    queen0.kv_seed(
+        "s3:default:node=g1:node-b",
+        serde_json::json!({"instance":"node-b","incarnation":"abc","sinceMs":1}),
+    );
+    let store = Arc::new(MemoryStore::new());
+    let sink = Arc::new(
+        Sink::new(
+            config(&[("QUEEN_S3_QUEUES", "orders")]),
+            queen0.clone(),
+            Some(store),
+        )
+        .unwrap(),
+    );
+    let (tx, handle) = start(&sink);
+    until("presence beat recorded for g0 only", || {
+        queen0
+            .kv_keys()
+            .iter()
+            .any(|k| k.starts_with("s3:default:node=g0:"))
+    })
+    .await;
+    assert_eq!(
+        sink.status()["placement"]["nodes"],
+        1,
+        "g0 must not count g1's presence rows"
+    );
+    stop(tx, handle).await;
+}

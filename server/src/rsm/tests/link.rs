@@ -1836,6 +1836,7 @@ async fn the_follower_follows_its_source_and_says_why_when_it_cannot() {
             token: None,
             name: Some("the-standby".into()),
             placement: Default::default(),
+            shared_port: false,
         },
         Arc::downgrade(&b.store),
         b.repl.watch_role(),

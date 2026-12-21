@@ -817,6 +817,7 @@ mod server {
 
     pub(crate) struct RpcState<S: Store + 'static> {
         pub(crate) raft: RaftHandle<S>,
+        pub(crate) store: Arc<S>,
         pub(crate) token: Option<Arc<str>>,
         pub(crate) snap: Arc<RecvCtx>,
         /// Plans a follower's prepared command here, on the leader: set by the
@@ -850,16 +851,14 @@ mod server {
     }
 
     impl LinkRpc {
-        /// The link's own checks: 404 on a node that serves no link, 401 for
-        /// any other token than the link's, and 409 for a standby that is
-        /// not this group's counterpart — another group, or a cluster that
-        /// places its tenants another way.
+        /// Check the link token only (404 when no link is served, 401 for a
+        /// bad token): used by `link_catalog` and as the first step of `admit`.
         #[allow(clippy::result_large_err)]
-        fn admit<'a>(
+        fn admit_token<'a>(
             link: &'a Option<LinkRpc>,
             headers: &HeaderMap,
         ) -> Result<&'a LinkRpc, Response> {
-            use crate::rsm::link::wire::{Placement, PLACEMENT_HEADER, TOKEN_HEADER};
+            use crate::rsm::link::wire::TOKEN_HEADER;
             let Some(link) = link else {
                 return Err((
                     StatusCode::NOT_FOUND,
@@ -871,6 +870,20 @@ mod server {
             if !presented.is_some_and(|g| token_eq(g, link.token.as_bytes())) {
                 return Err((StatusCode::UNAUTHORIZED, "bad link token").into_response());
             }
+            Ok(link)
+        }
+
+        /// The link's own checks: 404 on a node that serves no link, 401 for
+        /// any other token than the link's, and 409 for a standby that is
+        /// not this group's counterpart — another group, or a cluster that
+        /// places its tenants another way.
+        #[allow(clippy::result_large_err)]
+        fn admit<'a>(
+            link: &'a Option<LinkRpc>,
+            headers: &HeaderMap,
+        ) -> Result<&'a LinkRpc, Response> {
+            use crate::rsm::link::wire::{Placement, PLACEMENT_HEADER};
+            let link = Self::admit_token(link, headers)?;
             let stated = match headers.get(PLACEMENT_HEADER) {
                 None => None,
                 Some(v) => match v.to_str() {
@@ -1402,6 +1415,40 @@ mod server {
         }
     }
 
+    /// Logical catalog rows (`home/*`, `default-home`, `flag/*`, `quota/*`)
+    /// served to a standby cluster's catalog leader over the link token.
+    /// Physical cluster topology (`node/*`, `sub/*`) is never returned.
+    async fn link_catalog<S: Store + 'static>(
+        State(st): State<Arc<RpcState<S>>>,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> Response {
+        let _link = match LinkRpc::admit_token(&st.link, &headers) {
+            Ok(link) => link,
+            Err(refused) => return refused,
+        };
+        let req: crate::rsm::link::wire::CatalogRequest = if body.is_empty() {
+            Default::default()
+        } else {
+            match serde_json::from_slice(&body) {
+                Ok(r) => r,
+                Err(e) => return bad_request(e),
+            }
+        };
+        let store = st.store.clone();
+        let read = crate::obs::panic_policy::non_core(tokio::task::spawn_blocking(move || {
+            store.read(|r| crate::rsm::catalog::logical_rows_since(r, req.since))
+        }))
+        .await;
+        match read {
+            Ok(Ok((version, rows))) => {
+                json_answer(&crate::rsm::link::wire::CatalogAnswer { version, rows })
+            }
+            Ok(Err(e)) => (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response(),
+            Err(e) => (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response(),
+        }
+    }
+
     /// Reserve the Raft RPC port. Blocking, at boot: a taken port fails the
     /// open instead of a background task. Bound, not listening: until
     /// [`serve`] listens, once openraft exists, a peer that connects is
@@ -1498,6 +1545,10 @@ mod server {
                     .route(
                         crate::rsm::link::wire::SNAPSHOT_PATH,
                         post(link_snapshot::<S>),
+                    )
+                    .route(
+                        crate::rsm::link::wire::CATALOG_PATH,
+                        post(link_catalog::<S>),
                     )
                     .layer(DefaultBodyLimit::max(CONTROL_BODY_CAP)),
             )

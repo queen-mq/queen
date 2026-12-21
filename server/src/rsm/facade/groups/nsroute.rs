@@ -297,7 +297,7 @@ impl Catalog {
     /// The namespace of `queue`: the one its configure named, when that
     /// namespace lives in another group than the default (its row); else the
     /// default namespace. A queue's name says nothing about it.
-    fn home<'a>(&'a self, queue: &'a str) -> &'a str {
+    pub(super) fn home<'a>(&'a self, queue: &'a str) -> &'a str {
         self.queues
             .get(queue)
             .map(String::as_str)
@@ -386,6 +386,16 @@ impl Catalogs {
         }
     }
 
+    /// The tenant's learned home sub-cluster and version from its `ns/` row
+    /// (or a `WrongGroup` home redirect), when known.
+    pub(super) fn home_of(&self, tenant: &str) -> Option<(usize, u64)> {
+        let map = self.by_tenant.read().unwrap_or_else(|p| p.into_inner());
+        let cat = &map.get(tenant)?.catalog;
+        let g = *cat.namespaces.get("")?;
+        let v = cat.versions.get("").copied().unwrap_or(1);
+        Some((g, v))
+    }
+
     /// What a refusal that named the namespace's own group teaches: the
     /// placement, and the queue's row when its home is not its name's.
     fn learn(&self, tenant: &str, w: &WrongGroup) -> Arc<Catalog> {
@@ -397,7 +407,7 @@ impl Catalogs {
             used: std::sync::atomic::AtomicU64::new(now_ms()),
         });
         let mut cat = (*cached.catalog).clone();
-        if let Some(ns) = w.namespace.as_ref().filter(|ns| !ns.is_empty()) {
+        if let Some(ns) = w.namespace.as_ref() {
             // Rule 4: an older placement never replaces a newer one.
             if let (Some(v), Some(have)) = (w.version, cat.versions.get(ns)) {
                 if v < *have {
@@ -408,8 +418,10 @@ impl Catalogs {
                 cat.versions.insert(ns.clone(), v);
             }
             cat.namespaces.insert(ns.clone(), w.group);
-            if let Some(q) = &w.queue {
-                cat.queues.insert(q.clone(), ns.clone());
+            if !ns.is_empty() {
+                if let Some(q) = &w.queue {
+                    cat.queues.insert(q.clone(), ns.clone());
+                }
             }
         }
         cached.catalog = Arc::new(cat);
@@ -526,25 +538,41 @@ impl GroupRouter {
         self.reload_catalog(ctx).await
     }
 
-    /// Read `ctx.tenant`'s catalog now. A read that fails leaves what was
+    /// Read `ctx.tenant`'s catalog now, following any `ns/` home redirect to
+    /// the tenant's active home sub-cluster. A read that fails leaves what was
     /// cached (or nothing: every call then goes to the default group, which
     /// refuses with the right group what it does not hold).
     pub(super) async fn reload_catalog(&self, ctx: &ReqCtx) -> Arc<Catalog> {
-        let d = self.default_group(&ctx.tenant);
-        match read_catalog(&*self.group(d), ctx).await {
-            Ok(cat) => {
-                let cat = Arc::new(cat);
-                self.catalogs.put(&ctx.tenant, cat.clone());
-                cat
-            }
-            Err(e) => {
-                tracing::debug!(target: "rsm", tenant = %ctx.tenant, error = %e, "namespaces: the catalog could not be read");
-                self.catalogs
-                    .get(&ctx.tenant)
-                    .map(|(c, _)| c)
-                    .unwrap_or_default()
+        let mut d = self.default_group(&ctx.tenant);
+        for _ in 0..4 {
+            match read_catalog(&*self.group(d), ctx).await {
+                Ok(cat) => {
+                    if let Some(&next) = cat
+                        .namespaces
+                        .get("")
+                        .filter(|&&g| g != d && g < self.group_count())
+                    {
+                        d = next;
+                        continue;
+                    }
+                    let cat = Arc::new(cat);
+                    self.catalogs.put(&ctx.tenant, cat.clone());
+                    return cat;
+                }
+                Err(e) => {
+                    tracing::debug!(target: "rsm", tenant = %ctx.tenant, error = %e, "namespaces: the catalog could not be read");
+                    return self
+                        .catalogs
+                        .get(&ctx.tenant)
+                        .map(|(c, _)| c)
+                        .unwrap_or_default();
+                }
             }
         }
+        self.catalogs
+            .get(&ctx.tenant)
+            .map(|(c, _)| c)
+            .unwrap_or_default()
     }
 
     /// What a [`WrongGroup`] refusal teaches, and the catalog to route with
@@ -561,7 +589,10 @@ impl GroupRouter {
     pub(super) fn group_of_ns(&self, cat: &Catalog, tenant: &str, ns: &str) -> usize {
         match cat.namespaces.get(ns) {
             Some(g) if *g < self.group_count() => *g,
-            _ => self.default_group(tenant),
+            _ => match cat.namespaces.get("") {
+                Some(g) if *g < self.group_count() => *g,
+                _ => self.default_group(tenant),
+            },
         }
     }
 
@@ -2106,11 +2137,7 @@ impl GroupRouter {
     /// `POST /api/v1/ephemeral/configure`: route to the namespace's sub-cluster
     /// (writing `eph/<queue>` in the tenant's catalog on the default group
     /// first when the namespace lives elsewhere), mirroring [`Self::ns_configure`].
-    async fn ns_ephemeral_configure(
-        &self,
-        ctx: ReqCtx,
-        req: ApiReq,
-    ) -> Result<ApiOut, RsmError> {
+    async fn ns_ephemeral_configure(&self, ctx: ReqCtx, req: ApiReq) -> Result<ApiOut, RsmError> {
         let tenant = ctx.tenant.clone();
         let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
             return self.serve(&tenant).api(ctx, req).await;
@@ -2202,7 +2229,12 @@ impl GroupRouter {
                     queue: queue.to_string(),
                     namespace: home,
                 };
-                if self.group(d).catalog_change(next_ctx(&ctx), op).await.is_ok() {
+                if self
+                    .group(d)
+                    .catalog_change(next_ctx(&ctx), op)
+                    .await
+                    .is_ok()
+                {
                     self.catalogs.forget(&tenant);
                 }
             }
@@ -2557,25 +2589,26 @@ impl GroupRouter {
             return;
         }
         let now = crate::util::now_epoch_ms().saturating_mul(1_000);
-        let apply_readers = |o: &mut Map<String, Value>, k: &kafka_groups::KafkaGroup, queue: &str| {
-            let live = k.on(queue, now);
-            o.insert("kind".into(), json!("kafka"));
-            o.insert(
-                "liveMembers".into(),
-                live.map_or(Value::Null, |l| json!(l.live_members)),
-            );
-            o.insert(
-                "lastSeenAt".into(),
-                live.and_then(|l| l.last_seen_us)
-                    .map_or(Value::Null, |us| json!(iso_ms(us))),
-            );
-            o.insert(
-                "inactiveSeconds".into(),
-                live.and_then(|l| l.inactive_seconds(now))
-                    .map_or(Value::Null, |s| json!(s)),
-            );
-            live
-        };
+        let apply_readers =
+            |o: &mut Map<String, Value>, k: &kafka_groups::KafkaGroup, queue: &str| {
+                let live = k.on(queue, now);
+                o.insert("kind".into(), json!("kafka"));
+                o.insert(
+                    "liveMembers".into(),
+                    live.map_or(Value::Null, |l| json!(l.live_members)),
+                );
+                o.insert(
+                    "lastSeenAt".into(),
+                    live.and_then(|l| l.last_seen_us)
+                        .map_or(Value::Null, |us| json!(iso_ms(us))),
+                );
+                o.insert(
+                    "inactiveSeconds".into(),
+                    live.and_then(|l| l.inactive_seconds(now))
+                        .map_or(Value::Null, |s| json!(s)),
+                );
+                live
+            };
         match (shape, merged) {
             (Shape::List, Value::Array(rows)) => {
                 for r in rows {
@@ -2599,8 +2632,7 @@ impl GroupRouter {
                         .to_string();
                     let live = apply_readers(o, k, &queue);
                     if let Some(l) = live {
-                        let max_time_lag =
-                            o.get("maxTimeLag").and_then(Value::as_i64).unwrap_or(0);
+                        let max_time_lag = o.get("maxTimeLag").and_then(Value::as_i64).unwrap_or(0);
                         let state = if !l.live {
                             "Empty"
                         } else if max_time_lag > 300 {
@@ -3287,7 +3319,14 @@ impl GroupRouter {
                     return Ok(first);
                 }
                 return self
-                    .ns_fetch_records_race(&ctx, &entries, first, first_bytes, max_wait_ms, min_bytes)
+                    .ns_fetch_records_race(
+                        &ctx,
+                        &entries,
+                        first,
+                        first_bytes,
+                        max_wait_ms,
+                        min_bytes,
+                    )
                     .await;
             }
         }
@@ -3332,7 +3371,12 @@ impl GroupRouter {
                 min_bytes.saturating_sub(first_bytes).max(1)
             };
             let (group, sub) = (self.group(g), ctx.clone());
-            futs.push(async move { (idx, group.fetch_records(sub, part, max_wait_ms, g_min).await) });
+            futs.push(async move {
+                (
+                    idx,
+                    group.fetch_records(sub, part, max_wait_ms, g_min).await,
+                )
+            });
         }
         let mut out: Vec<Option<RecordsFetched>> = (0..entries.len()).map(|_| None).collect();
         let mut held: Option<crate::membudget::Permit> = None;
@@ -3375,9 +3419,7 @@ impl GroupRouter {
                 if !rest_idx.is_empty() {
                     let rest_entries: Vec<RecordFetch> =
                         rest_idx.iter().map(|&i| entries[i].clone()).collect();
-                    let swept = self
-                        .ns_fetch_records_pass(ctx, &rest_entries, 0, 0)
-                        .await?;
+                    let swept = self.ns_fetch_records_pass(ctx, &rest_entries, 0, 0).await?;
                     for (k, e) in swept.entries.into_iter().enumerate() {
                         if let Some(&i) = rest_idx.get(k) {
                             out[i] = Some(e);
@@ -3471,14 +3513,14 @@ impl GroupRouter {
     }
 
     /// Total payload bytes across a slice of fetched entries.
-fn fetched_payload_bytes(entries: &[RecordsFetched]) -> usize {
-    entries
-        .iter()
-        .map(|e| e.records.iter().map(|r| r.payload.len()).sum::<usize>())
-        .sum()
-}
+    fn fetched_payload_bytes(entries: &[RecordsFetched]) -> usize {
+        entries
+            .iter()
+            .map(|e| e.records.iter().map(|r| r.payload.len()).sum::<usize>())
+            .sum()
+    }
 
-/// [`GroupRouter::ns_fetch_records`] for the log's records.
+    /// [`GroupRouter::ns_fetch_records`] for the log's records.
     pub(super) async fn ns_fetch_log(
         &self,
         ctx: ReqCtx,
@@ -4871,7 +4913,7 @@ impl GroupRouter {
         let now = wall_us();
         let (mut waiting, mut oldest_us) = (0u64, 0i64);
         for (g, group) in self.table().groups.iter().enumerate() {
-            if !self.is_local(g) || group.health().role != "leader" {
+            if !self.is_local(g) || group.health().role != "leader" || group.is_standby() {
                 continue;
             }
             let mut after: Option<String> = None;
@@ -5113,7 +5155,7 @@ impl GroupRouter {
         let table = self.table();
         let group = move |g: usize| table.groups.get(g).cloned();
         for (g, h) in self.table().groups.iter().enumerate() {
-            if !self.is_local(g) || !h.leads("") {
+            if !self.is_local(g) || !h.leads("") || h.is_standby() {
                 continue;
             }
             match super::mover::watch(g, &**h, &group, 2_000).await {

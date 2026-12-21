@@ -145,8 +145,9 @@ var queueDescribeCmd = &cobra.Command{
 }
 
 var queueConfigureCmd = &cobra.Command{
-	Use:   "configure <queue>",
-	Short: "Create or reconfigure a queue (POST /api/v1/configure)",
+	Use:     "configure <queue>",
+	Aliases: []string{"create"},
+	Short:   "Create or reconfigure a queue (POST /api/v1/configure)",
 	Long: `Idempotent, and a MERGE: only the flags you actually type are sent, and
 every other option keeps the value the queue already has. Use 'queenctl apply -f'
 when the whole configuration should come from a document instead — a manifest

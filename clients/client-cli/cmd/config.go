@@ -76,6 +76,7 @@ var configGetContextsCmd = &cobra.Command{
 				{Header: "NAME"},
 				{Header: "SERVER"},
 				{Header: "AUTH", Path: "auth"},
+				{Header: "TENANT", Wide: true},
 				{Header: "INSECURE", Wide: true},
 			},
 			RowsFrom: func(_ any) []any {
@@ -86,6 +87,7 @@ var configGetContextsCmd = &cobra.Command{
 						"name":     c.Name,
 						"server":   c.Server,
 						"auth":     authLabel(c.TokenRef),
+						"tenant":   c.Tenant,
 						"insecure": c.Insecure,
 					}
 					rows = append(rows, row)
@@ -119,11 +121,12 @@ func authLabel(ref string) string {
 }
 
 var (
-	setCtxServer      string
-	setCtxToken       string
-	setCtxTokenRef    string
-	setCtxInsecure    bool
-	setCtxNoKeychain  bool
+	setCtxServer     string
+	setCtxToken      string
+	setCtxTokenRef   string
+	setCtxTenant     string
+	setCtxInsecure   bool
+	setCtxNoKeychain bool
 )
 
 var configSetContextCmd = &cobra.Command{
@@ -150,6 +153,9 @@ reference (env, file:///abs/path, keychain://other).`,
 		}
 		if cmd.Flags().Changed("insecure") {
 			c.Insecure = setCtxInsecure
+		}
+		if cmd.Flags().Changed("tenant") {
+			c.Tenant = setCtxTenant
 		}
 		if cmd.Flags().Changed("token-ref") {
 			c.TokenRef = setCtxTokenRef
@@ -237,6 +243,7 @@ func init() {
 	configSetContextCmd.Flags().StringVar(&setCtxServer, "server", "", "broker URL")
 	configSetContextCmd.Flags().StringVar(&setCtxToken, "token", "", "bearer token (stored in keychain by default)")
 	configSetContextCmd.Flags().StringVar(&setCtxTokenRef, "token-ref", "", "token reference: env | keychain://id | file:///abs | literal:value")
+	configSetContextCmd.Flags().StringVar(&setCtxTenant, "tenant", "", "default tenant id (x-queen-tenant)")
 	configSetContextCmd.Flags().BoolVar(&setCtxInsecure, "insecure", false, "skip TLS verification")
 	configSetContextCmd.Flags().BoolVar(&setCtxNoKeychain, "no-keychain", false, "store --token literally in the config file (less secure)")
 

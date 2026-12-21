@@ -1040,16 +1040,56 @@ async fn connectors_run_only_on_the_sub_cluster_owning_their_namespace_or_queue(
     use crate::rsm::facade::groups::GroupRouter;
     use crate::rsm::facade::ApiReq;
 
-    let g0 = Broker::open("locality-g0");
-    let g1 = Broker::open("locality-g1");
+    let open_group = |tag: &str, group: usize| -> Arc<RaftFacade> {
+        let dir = std::env::temp_dir().join(format!(
+            "queen-pg-locality-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let place = crate::namespaces::GroupPlace {
+            group,
+            tenant_groups: 1,
+            pins: Arc::new(HashMap::new()),
+        };
+        Arc::new(
+            RaftFacade::open_group(
+                &RsmBuildCtx {
+                    data_dir: dir.display().to_string(),
+                    notifier: crate::notify::Notifier::new(false),
+                    disk_high_pct: 99.5,
+                    disk_low_pct: 99.0,
+                },
+                crate::rsm::link::wire::Placement {
+                    group,
+                    groups: 1,
+                    nsgroups: 1,
+                    pins: String::new(),
+                },
+                place,
+            )
+            .expect("open group"),
+        )
+    };
+    let g0 = open_group("g0", 0);
+    let g1 = open_group("g1", 1);
+    let end = Instant::now() + Duration::from_secs(20);
+    for g in [&g0, &g1] {
+        while !g.cluster_allows(crate::rsm::effect::VERSION_9) {
+            assert!(Instant::now() < end, "group never reached version 9");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    let g0_rsm: Arc<dyn Rsm> = g0.clone();
+    let g1_rsm: Arc<dyn Rsm> = g1.clone();
     let rsm0: Arc<dyn Rsm> = Arc::new(GroupRouter::with_remote(
-        vec![Arc::clone(&g0.rsm), Arc::clone(&g1.rsm)],
+        vec![Arc::clone(&g0_rsm), Arc::clone(&g1_rsm)],
         vec![true, false],
         1,
         HashMap::new(),
     ));
     let rsm1: Arc<dyn Rsm> = Arc::new(GroupRouter::with_remote(
-        vec![Arc::clone(&g0.rsm), Arc::clone(&g1.rsm)],
+        vec![Arc::clone(&g0_rsm), Arc::clone(&g1_rsm)],
         vec![false, true],
         1,
         HashMap::new(),

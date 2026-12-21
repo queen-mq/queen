@@ -77,6 +77,11 @@ pub const READ_PATH: &str = "/link/v1/read";
 /// The route that streams a source node's snapshot to a standby's seed
 /// ([`super::seed`]).
 pub const SNAPSHOT_PATH: &str = "/link/v1/snapshot";
+/// The route a standby cluster's catalog leader polls on the source's catalog
+/// group (`/g/4095/link/v1/catalog`) to mirror logical catalog rows (`home/*`,
+/// `default-home`, `flag/*`, `quota/*`) without copying physical cluster
+/// topology (`node/*`, `sub/*`).
+pub const CATALOG_PATH: &str = "/link/v1/catalog";
 /// The header that carries the link's token: the source's `QUEEN_LINK_TOKEN`,
 /// which a standby holds as `QUEEN_LINK_SOURCE_TOKEN`. Not the source's
 /// cluster token: it lets a standby read, and nothing else.
@@ -318,6 +323,22 @@ pub struct SeedRequest {
     /// all): nobody reads after this snapshot, and nothing is held.
     #[serde(default)]
     pub reader: String,
+}
+
+/// A standby catalog leader's call ([`CATALOG_PATH`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CatalogRequest {
+    /// Return logical catalog rows with version strictly above `since`.
+    #[serde(default)]
+    pub since: u64,
+}
+
+/// The source catalog member's answer to [`CatalogRequest`].
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CatalogAnswer {
+    pub version: u64,
+    #[serde(default)]
+    pub rows: Vec<crate::rsm::catalog::CatalogRow>,
 }
 
 /// One application entry of the source's log.

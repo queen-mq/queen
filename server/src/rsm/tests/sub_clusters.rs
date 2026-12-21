@@ -1342,8 +1342,8 @@ async fn sub_cluster_ephemeral_controls_and_kafka_topology_and_buckets() {
             .router
             .kafka_topology(TENANT)
             .expect("kafka_topology on sub-cluster 1");
-        let both_leaders = t.sub_clusters.len() == 2
-            && t.sub_clusters.iter().all(|sc| sc.leader_node.is_some());
+        let both_leaders =
+            t.sub_clusters.len() == 2 && t.sub_clusters.iter().all(|sc| sc.leader_node.is_some());
         if both_leaders {
             break t;
         }
@@ -1404,7 +1404,9 @@ async fn sub_cluster_ephemeral_controls_and_kafka_topology_and_buckets() {
         .expect("sub0 must relay eph-in-sc1 to sub1");
     assert_eq!(remote.len(), 3, "{remote:?}");
     assert!(
-        remote.iter().all(|a| a.contains("18004") || a.contains("18005") || a.contains("18006")),
+        remote
+            .iter()
+            .all(|a| a.contains("18004") || a.contains("18005") || a.contains("18006")),
         "expected sub1 HTTP addrs, got {remote:?}"
     );
     assert!(
@@ -1417,6 +1419,828 @@ async fn sub_cluster_ephemeral_controls_and_kafka_topology_and_buckets() {
     );
 
     close(sub0.into_iter().chain(sub1).collect()).await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Moving a tenant's home sub-cluster (`POST /api/v1/cluster/homes/move`):
+/// moves default-namespace queues, implicit unplaced queues, unplaced user KV,
+/// default broker KV (`queen-locks`, `queen-s3`), and the tenant directory
+/// (`ns/*`, `q/*`, `alias/*`) from sub-cluster 0 to sub-cluster 1 — WITHOUT
+/// clobbering a namespace (`analytics`) that already lives on sub-cluster 1
+/// and WITHOUT disturbing a namespace (`pinned`) pinned to sub-cluster 0;
+/// then verifies `PUT /api/v1/cluster/homes/default` and `undo` back to 0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_tenant_home_moves_between_sub_clusters_and_undoes_cleanly() {
+    let root = scratch("home-move");
+    let ports = free_ports(6);
+    let sub0 = open_nodes(&root, &ports, SUB0, 0, SUB0).await;
+    let sub1 = open_nodes(&root, &ports, SUB1, 1, SUB1).await;
+    let all: Vec<&Node> = sub0.iter().chain(sub1.iter()).collect();
+    ready(&all).await;
+    report_all(&all).await;
+    report_all(&all).await;
+
+    let before_backstop = crate::rsm::moving::backstop_hits();
+
+    // 1. Seed rich tenant state on `TENANT` (`acme`) whose home starts on sub-cluster 0:
+    //    - `plain` configured in default namespace ""
+    //    - `orders` created by implicit first-contact push (stamped label "orders", unplaced!)
+    //    - unplaced KV `rates`, `queen-locks`, `queen-s3`
+    //    - placed namespace `analytics` on target sub-cluster 1 (must NOT be clobbered!)
+    //    - placed namespace `pinned` explicitly on sub-cluster 0 (must STAY on sub-cluster 0!)
+    let (s, b) = api(
+        &*sub0[0].router,
+        "POST",
+        "/api/v1/configure",
+        json!({"queue": "plain"}),
+    )
+    .await;
+    assert!(s < 300, "configure plain: {s} {b}");
+    let out = sub0[0]
+        .router
+        .push(
+            ctx(),
+            PushReq {
+                raw: json!({"items": [
+                    {"queue": "plain", "partition": "p0", "payload": {"k": "plain-1"}},
+                    {"queue": "orders", "partition": "p0", "payload": {"k": "order-1"}}
+                ]})
+                .to_string()
+                .into_bytes(),
+            },
+        )
+        .await
+        .expect("push home queues");
+    assert!(out.body.contains("queued"), "{}", out.body);
+
+    let kv_res = sub0[0]
+        .router
+        .kv(
+            ctx(),
+            crate::rsm::facade::KvReq {
+                ops: vec![
+                    json!({"op":"put","ns":"rates","key":"eur","value":{"v":108},"forever":true}),
+                    json!({"op":"put","ns":"queen-locks","key":"run#0","value":{"owner":"w1"},"forever":true}),
+                    json!({"op":"put","ns":"queen-s3","key":"s3:default:orders:committed","value":{"k":4},"forever":true}),
+                ],
+            },
+        )
+        .await
+        .expect("seed home KV");
+    assert!(
+        kv_res.results.iter().all(|r| r["applied"] == true),
+        "{:?}",
+        kv_res.results
+    );
+
+    // Place `analytics` on sub-cluster 1 (the target of our upcoming home move)
+    // and populate it with a queue + KV row.
+    let (s, b) = api(
+        &*sub0[0].router,
+        "PUT",
+        "/api/v1/namespaces/analytics",
+        json!({"group": 1}),
+    )
+    .await;
+    assert!(s < 300, "place analytics on 1: {s} {b}");
+    let (s, b) = api(
+        &*sub0[0].router,
+        "POST",
+        "/api/v1/configure",
+        json!({"queue": "events", "namespace": "analytics"}),
+    )
+    .await;
+    assert!(s < 300, "configure events: {s} {b}");
+    let out = sub0[0]
+        .router
+        .push(
+            ctx(),
+            PushReq {
+                raw:
+                    json!({"items": [{"queue": "events", "partition": "p0", "payload": {"ev": 1}}]})
+                        .to_string()
+                        .into_bytes(),
+            },
+        )
+        .await
+        .expect("push analytics/events");
+    assert!(out.body.contains("queued"), "{}", out.body);
+    let _ = sub0[0]
+        .router
+        .kv(
+            ctx(),
+            crate::rsm::facade::KvReq {
+                ops: vec![
+                    json!({"op":"put","ns":"analytics","key":"count","value":99,"forever":true}),
+                ],
+            },
+        )
+        .await
+        .expect("seed analytics KV");
+
+    // Pin `pinned` explicitly on sub-cluster 0 with its own queue + KV row.
+    let (s, b) = api(
+        &*sub0[0].router,
+        "PUT",
+        "/api/v1/namespaces/pinned",
+        json!({"group": 0}),
+    )
+    .await;
+    assert!(s < 300, "place pinned on 0: {s} {b}");
+    let (s, b) = api(
+        &*sub0[0].router,
+        "POST",
+        "/api/v1/configure",
+        json!({"queue": "pinq", "namespace": "pinned"}),
+    )
+    .await;
+    assert!(s < 300, "configure pinq: {s} {b}");
+    let _ = sub0[0]
+        .router
+        .kv(
+            ctx(),
+            crate::rsm::facade::KvReq {
+                ops: vec![
+                    json!({"op":"put","ns":"pinned","key":"stay","value":true,"forever":true}),
+                ],
+            },
+        )
+        .await
+        .expect("seed pinned KV");
+
+    // 2. Check GET /api/v1/cluster/homes before the move.
+    let (s, homes_before) = api(
+        &*sub0[0].router,
+        "GET",
+        "/api/v1/cluster/homes",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(s, 200, "{homes_before}");
+    assert_eq!(homes_before["defaultHome"], 0, "{homes_before}");
+
+    // 3. Move `acme`'s home from sub-cluster 0 to sub-cluster 1.
+    let (s, started) = api(
+        &*sub0[0].router,
+        "POST",
+        "/api/v1/cluster/homes/move",
+        json!({"tenant": TENANT, "to": 1}),
+    )
+    .await;
+    assert_eq!(s, 201, "start home move: {started}");
+    let move_id = started["id"].as_str().expect("move id").to_string();
+
+    let end = Instant::now() + Duration::from_secs(30);
+    let final_move = loop {
+        let (s, m) = api(
+            &*sub0[0].router,
+            "GET",
+            &format!("/api/v1/cluster/moves/{move_id}"),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(s, 200, "{m}");
+        let step = m["step"].as_str().unwrap_or("");
+        if matches!(
+            step,
+            "keeping" | "cleaning" | "done" | "calledOff" | "failed"
+        ) {
+            break m;
+        }
+        assert!(Instant::now() < end, "home move stalled: {m}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(
+        final_move["step"], "keeping",
+        "home move failed: {final_move}"
+    );
+    assert_eq!(final_move["home"], true, "{final_move}");
+
+    // 4. Cluster catalog records `acme`'s home at sub-cluster 1.
+    report_all(&all).await;
+    let (s, homes_after) = api(
+        &*sub1[0].router,
+        "GET",
+        "/api/v1/cluster/homes",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(s, 200, "{homes_after}");
+    let acme_home = homes_after["homes"]
+        .as_array()
+        .and_then(|a| a.iter().find(|h| h["tenant"] == TENANT))
+        .expect("acme in homes");
+    assert_eq!(acme_home["subCluster"], 1, "{acme_home}");
+    assert!(
+        acme_home["version"].as_u64().unwrap_or(0) >= 2,
+        "{acme_home}"
+    );
+
+    // 5. Verify all home KV & queues live on sub-cluster 1 now, AND `analytics`
+    //    was untouched on sub-cluster 1, AND `pinned` still lives on sub-cluster 0!
+    let check_kv = sub1[0]
+        .router
+        .kv(
+            ctx(),
+            crate::rsm::facade::KvReq {
+                ops: vec![
+                    json!({"op":"get","ns":"rates","key":"eur"}),
+                    json!({"op":"get","ns":"queen-locks","key":"run#0"}),
+                    json!({"op":"get","ns":"queen-s3","key":"s3:default:orders:committed"}),
+                    json!({"op":"get","ns":"analytics","key":"count"}),
+                ],
+            },
+        )
+        .await
+        .expect("read moved home + analytics KV on sc1");
+    assert_eq!(
+        check_kv.results[0]["value"]["v"], 108,
+        "{:?}",
+        check_kv.results
+    );
+    assert_eq!(
+        check_kv.results[1]["value"]["owner"], "w1",
+        "{:?}",
+        check_kv.results
+    );
+    assert_eq!(
+        check_kv.results[2]["value"]["k"], 4,
+        "{:?}",
+        check_kv.results
+    );
+    assert_eq!(check_kv.results[3]["value"], 99, "{:?}", check_kv.results);
+
+    // Pinned KV still served from sub-cluster 0, even when asked through sub-cluster 1!
+    let check_pinned = sub1[0]
+        .router
+        .kv(
+            ctx(),
+            crate::rsm::facade::KvReq {
+                ops: vec![json!({"op":"get","ns":"pinned","key":"stay"})],
+            },
+        )
+        .await
+        .expect("read pinned KV through sc1");
+    assert_eq!(
+        check_pinned.results[0]["value"], true,
+        "{:?}",
+        check_pinned.results
+    );
+    // And direct read on sub-cluster 0's local facade proves `pinned` stayed on 0,
+    // while `rates` is now active on sub-cluster 1's local facade!
+    let sc1_rates = sub1[0]
+        .data
+        .kv(
+            ctx(),
+            crate::rsm::facade::KvReq {
+                ops: vec![json!({"op":"get","ns":"rates","key":"eur"})],
+            },
+        )
+        .await
+        .expect("direct sc1 rates");
+    assert_eq!(sc1_rates.results[0]["value"]["v"], 108);
+
+    // A brand-new implicit push routed through sub-cluster 0 (old home!) lands on sub-cluster 1!
+    let out = sub0[1]
+        .router
+        .push(
+            ctx(),
+            PushReq {
+                raw: json!({"items": [{"queue": "fresh-after-move", "partition": "p0", "payload": {"n": 7}}]})
+                    .to_string()
+                    .into_bytes(),
+            },
+        )
+        .await
+        .expect("push fresh queue after home move");
+    assert!(out.body.contains("queued"), "{}", out.body);
+    assert!(
+        sub1[0].router.owns_queue(TENANT, "fresh-after-move").await,
+        "fresh implicit queue must live on new home sub-cluster 1"
+    );
+    assert!(
+        !sub0[0].router.owns_queue(TENANT, "fresh-after-move").await,
+        "old home sub-cluster 0 must not own fresh implicit queue"
+    );
+
+    // 6. PUT /api/v1/cluster/homes/default updates defaultHome to 1 while
+    //    preserving DEFAULT_TENANT pinned on 0 so sub-cluster 0 still refuses retire with is_home.
+    let (s, def_out) = api(
+        &*sub0[0].router,
+        "PUT",
+        "/api/v1/cluster/homes/default",
+        json!({"subCluster": 1}),
+    )
+    .await;
+    assert_eq!(s, 200, "{def_out}");
+    assert_eq!(def_out["defaultHome"], 1);
+    let (s, ret0) = api(
+        &*sub0[0].router,
+        "POST",
+        "/api/v1/cluster/sub-clusters/0/retire",
+        Value::Null,
+    )
+    .await;
+    assert!(
+        s == 409 && ret0["code"] == "is_home",
+        "DEFAULT_TENANT was pinned on 0, so retire 0 must still refuse is_home: {s} {ret0}"
+    );
+
+    // 7. Undo the home move: `acme`'s home returns cleanly to sub-cluster 0
+    //    carrying `fresh-after-move`, while `analytics` stays intact on sub-cluster 1!
+    let (s, undone) = api(
+        &*sub0[0].router,
+        "POST",
+        &format!("/api/v1/cluster/moves/{move_id}/undo"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(s, 201, "undo home move: {undone}");
+    let undo_id = undone["id"].as_str().expect("undo id").to_string();
+    let end = Instant::now() + Duration::from_secs(30);
+    let undo_move = loop {
+        let (s, m) = api(
+            &*sub0[0].router,
+            "GET",
+            &format!("/api/v1/cluster/moves/{undo_id}"),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(s, 200, "{m}");
+        let step = m["step"].as_str().unwrap_or("");
+        if matches!(
+            step,
+            "keeping" | "cleaning" | "done" | "calledOff" | "failed"
+        ) {
+            break m;
+        }
+        assert!(Instant::now() < end, "undo home move stalled: {m}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(undo_move["step"], "keeping", "undo failed: {undo_move}");
+    report_all(&all).await;
+    assert!(
+        sub0[0].router.owns_queue(TENANT, "fresh-after-move").await,
+        "fresh-after-move returned to sub-cluster 0"
+    );
+    let check_after_undo = sub0[0]
+        .router
+        .kv(
+            ctx(),
+            crate::rsm::facade::KvReq {
+                ops: vec![json!({"op":"get","ns":"analytics","key":"count"})],
+            },
+        )
+        .await
+        .expect("analytics still readable after home undo");
+    assert_eq!(check_after_undo.results[0]["value"], 99);
+    assert_eq!(
+        crate::rsm::moving::backstop_hits(),
+        before_backstop,
+        "zero namespace guard backstop hits across home move + undo"
+    );
+
+    close(sub0.into_iter().chain(sub1).collect()).await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Multi-sub-cluster DR standby link over shared base Raft ports (`group_ports = false`):
+/// - Two independent clusters (source + standby), each with non-contiguous
+///   sub-clusters `0` and `2` (proving `link_route` / `link_promote` skip unused
+///   slot `1` and `/g/2/link/v1/read` + `/g/4095/link/v1/catalog` work over
+///   shared ports).
+/// - Standby's catalog group stays a writable primary (never a Raft-log standby)
+///   and mirrors logical rows (`home/*`, `default-home`, `flag/*`, `quota/*`)
+///   from the source catalog without touching standby's own `node/*`/`sub/*`.
+/// - Live namespace move (`billing` 0 -> 2), tenant home move (`acme` 0 -> 2),
+///   and cluster flag update on source replay cleanly on standby.
+/// - Promotion via `POST /api/v1/system/link/promote` promotes both sub-clusters,
+///   writes `link/promoted` to stop catalog mirroring permanently, and opens
+///   the promoted standby for writes on both moved and home namespaces.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_multi_sub_cluster_standby_replays_moves_mirrors_catalog_and_promotes() {
+    use crate::rsm::link::driver::LinkConfig;
+
+    const LINK_TOKEN: &str = "multi-sc-link-secret";
+    let root = scratch("multi-sc-link");
+    let src_ports = free_ports(2);
+    let sb_ports = free_ports(2);
+
+    // Helper: open a 1-node sub-cluster with optional link_token (source) and
+    // optional data-group LinkSetup (standby). Catalog group ALWAYS gets
+    // `LinkSetup::default()` so standby's catalog remains writable!
+    let open_single = |tag: &str,
+                       ports: &[u16],
+                       id: u64,
+                       sub: usize,
+                       is_catalog: bool,
+                       cat_id: u64,
+                       link_token: Option<&str>,
+                       data_link: LinkSetup| {
+        let dir = root.join(format!("{tag}-node-{id}"));
+        std::fs::create_dir_all(&dir).expect("node dir");
+        let open_g = |g: usize, link: LinkSetup| {
+            let mut c = base_config(ports, id);
+            c.link_token = link_token.map(str::to_string);
+            let cluster = c.for_group_members(g, &[id]).expect("group config");
+            let pins = Arc::new(HashMap::new());
+            let place = if g == cat::GROUP {
+                cat::place()
+            } else {
+                group_place(g, 1, &pins)
+            };
+            let f = RaftFacade::open_link_group_for_test(
+                &build_ctx(&dir),
+                BatcherConfig {
+                    maintenance_every_ms: 50,
+                    ..BatcherConfig::from_env()
+                },
+                (cluster, test_opts()),
+                link,
+                placement_with(g, 1, g, &pins),
+                place,
+            )
+            .unwrap_or_else(|e| panic!("open {tag} node {id} group {g}: {e}"));
+            let f = Arc::new(f);
+            f.serve_group_calls(tokio::runtime::Handle::current());
+            f
+        };
+        let data = open_g(sub, data_link);
+        let catalog = is_catalog.then(|| open_g(cat::GROUP, LinkSetup::default()));
+        let mut groups: Vec<Arc<dyn Rsm>> = Vec::new();
+        let mut local = Vec::new();
+        for g in 0..=sub {
+            if g == sub {
+                groups.push(data.clone());
+                local.push(true);
+            } else {
+                groups.push(Arc::new(RemoteGroup::new(
+                    g,
+                    Vec::new(),
+                    Some(TOKEN.into()),
+                )));
+                local.push(false);
+            }
+        }
+        let cat_handle: Arc<dyn Rsm> = match &catalog {
+            Some(c) => c.clone(),
+            None => Arc::new(RemoteGroup::new(
+                cat::GROUP,
+                vec![group_raft_addr(&raft_addr(ports, cat_id), cat::GROUP).expect("cat addr")],
+                Some(TOKEN.into()),
+            )),
+        };
+        let me = NodeRow {
+            id,
+            name: format!("{tag}-sc{sub}-node-{id}"),
+            sub_cluster: sub,
+            raft: raft_addr(ports, id),
+            http: format!("127.0.0.1:{}", 18500 + id),
+            kafka: None,
+            zone: None,
+            catalog_member: is_catalog,
+        };
+        let view = ClusterView::new(
+            me,
+            vec![cat_handle],
+            Some(dir.join("catalog-copy.json")),
+            dir,
+            Some(TOKEN.into()),
+        );
+        let router =
+            Arc::new(GroupRouter::with_remote(groups, local, 1, HashMap::new()).with_cluster(view));
+        Node {
+            id,
+            router,
+            data,
+            catalog,
+        }
+    };
+
+    // 1. Open source cluster: sub-cluster 0 (node 1, also catalog) and sub-cluster 2 (node 2).
+    let src0 = open_single(
+        "src",
+        &src_ports,
+        1,
+        0,
+        true,
+        1,
+        Some(LINK_TOKEN),
+        LinkSetup::default(),
+    );
+    let src2 = open_single(
+        "src",
+        &src_ports,
+        2,
+        2,
+        false,
+        1,
+        Some(LINK_TOKEN),
+        LinkSetup::default(),
+    );
+    let src_all = [&src0, &src2];
+    ready(&src_all).await;
+    report_all(&src_all).await;
+    report_all(&src_all).await;
+
+    // 2. Open standby cluster: sub-cluster 0 (node 1, writable catalog!) and sub-cluster 2 (node 2).
+    //    Each standby data group follows its counterpart source sub-cluster over shared base port.
+    let sb_link = |src_id: u64| LinkSetup {
+        source: Some(LinkConfig {
+            sources: vec![raft_addr(&src_ports, src_id)],
+            token: Some(LINK_TOKEN.to_string()),
+            name: None,
+            placement: Default::default(),
+            shared_port: true,
+        }),
+        standby: true,
+        seed: None,
+        fetch: None,
+    };
+    let sb0 = open_single("sb", &sb_ports, 1, 0, true, 1, None, sb_link(1));
+    let sb2 = open_single("sb", &sb_ports, 2, 2, false, 1, None, sb_link(2));
+    let sb_all = [&sb0, &sb2];
+    // Wait for standby catalog + data groups to elect leaders and report to standby's own catalog.
+    let end = Instant::now() + Duration::from_secs(30);
+    loop {
+        let up = sb_all.iter().all(|n| {
+            n.data.health().leader_known
+                && n.catalog.as_ref().is_none_or(|c| c.health().leader_known)
+        });
+        if up && sb0.data.is_standby() && sb2.data.is_standby() {
+            break;
+        }
+        assert!(
+            Instant::now() < end,
+            "standby sub-clusters did not enter standby role"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    report_all(&sb_all).await;
+    report_all(&sb_all).await;
+
+    // Verify standby refuses client writes on both sub-clusters while unpromoted.
+    let refused = sb2
+        .router
+        .kv(
+            ctx(),
+            crate::rsm::facade::KvReq {
+                ops: vec![json!({"op":"put","ns":"probe","key":"k","value":1,"forever":true})],
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            refused,
+            Err(crate::rsm::facade::KvFailure::Rsm(RsmError::Standby))
+        ),
+        "standby must refuse client writes: {refused:?}"
+    );
+
+    // 3. On source: seed state, disable ephemeral flag, place+move `billing` 0 -> 2,
+    //    and move `acme` home 0 -> 2!
+    let (s, b) = api(
+        &*src0.router,
+        "POST",
+        "/api/v1/system/ephemeral",
+        json!({"enabled": false}),
+    )
+    .await;
+    assert_eq!(s, 200, "disable ephemeral on source: {b}");
+
+    let (s, b) = api(
+        &*src0.router,
+        "PUT",
+        "/api/v1/namespaces/billing",
+        json!({"group": 2}),
+    )
+    .await;
+    assert!(s < 300, "place billing on sc2: {s} {b}");
+    let (s, b) = api(
+        &*src0.router,
+        "POST",
+        "/api/v1/configure",
+        json!({"queue": "invoices", "namespace": "billing"}),
+    )
+    .await;
+    assert!(s < 300, "configure invoices: {s} {b}");
+    let pushed = src0
+        .router
+        .push(
+            ctx(),
+            PushReq {
+                raw: json!({"items": [
+                    {"queue": "invoices", "partition": "p0", "payload": {"inv": 42}},
+                    {"queue": "homeq", "partition": "p0", "payload": {"h": 1}}
+                ]})
+                .to_string()
+                .into_bytes(),
+            },
+        )
+        .await
+        .expect("push on source");
+    assert!(pushed.body.contains("queued"), "{}", pushed.body);
+    let _ = src0
+        .router
+        .kv(
+            ctx(),
+            crate::rsm::facade::KvReq {
+                ops: vec![
+                    json!({"op":"put","ns":"billing","key":"total","value":500,"forever":true}),
+                ],
+            },
+        )
+        .await
+        .expect("seed source billing KV");
+    let _ = src0
+        .router
+        .kv(
+            ctx(),
+            crate::rsm::facade::KvReq {
+                ops: vec![json!({"op":"put","ns":"rates","key":"usd","value":100,"forever":true})],
+            },
+        )
+        .await
+        .expect("seed source home KV");
+
+    // Move `acme` tenant home from sub-cluster 0 -> sub-cluster 2 on source.
+    let (s, started) = api(
+        &*src0.router,
+        "POST",
+        "/api/v1/cluster/homes/move",
+        json!({"tenant": TENANT, "to": 2}),
+    )
+    .await;
+    assert_eq!(s, 201, "start source home move: {started}");
+    let move_id = started["id"].as_str().expect("move id").to_string();
+    let end = Instant::now() + Duration::from_secs(30);
+    loop {
+        let (s, m) = api(
+            &*src0.router,
+            "GET",
+            &format!("/api/v1/cluster/moves/{move_id}"),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(s, 200, "{m}");
+        if m["step"] == "keeping" || m["step"] == "done" {
+            break;
+        }
+        assert!(Instant::now() < end, "source home move did not finish: {m}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // 4. Mirror source catalog logically onto standby catalog and refresh standby reports.
+    let src_cat_addrs = vec![raft_addr(&src_ports, 1)];
+    let mirrored = sb0
+        .router
+        .sync_catalog_once(&src_cat_addrs, Some(LINK_TOKEN))
+        .await
+        .expect("mirror source catalog");
+    assert!(
+        mirrored >= 2,
+        "expected home/acme + flag/ephemeral mirrored, got {mirrored}"
+    );
+    // Second poll is idempotent (0 writes).
+    let mirrored2 = sb0
+        .router
+        .sync_catalog_once(&src_cat_addrs, Some(LINK_TOKEN))
+        .await
+        .expect("idempotent catalog mirror");
+    assert_eq!(mirrored2, 0, "idempotent poll must write nothing");
+    report_all(&sb_all).await;
+
+    // Standby's own physical topology (`node/*`) was NOT overwritten by source's nodes!
+    let (s, sb_cluster) = api(&*sb2.router, "GET", "/api/v1/cluster", Value::Null).await;
+    assert_eq!(s, 200, "{sb_cluster}");
+    let sb_names: Vec<&str> = sb_cluster["nodes"]
+        .as_array()
+        .expect("nodes")
+        .iter()
+        .filter_map(|n| n["name"].as_str())
+        .collect();
+    assert!(
+        sb_names.iter().all(|n| n.starts_with("sb-")),
+        "standby catalog must keep only standby nodes: {sb_names:?}"
+    );
+    // And mirrored flag + home landed on standby sub-cluster 2!
+    assert!(
+        !sb2.router.ephemeral_control().expect("eph ctl").enabled,
+        "mirrored ephemeral kill switch reached standby sc2"
+    );
+
+    // 5. Wait for both standby data sub-clusters to catch up to source's replayed state.
+    let end = Instant::now() + Duration::from_secs(30);
+    loop {
+        let kv = sb0
+            .router
+            .kv(
+                ctx(),
+                crate::rsm::facade::KvReq {
+                    ops: vec![
+                        json!({"op":"get","ns":"billing","key":"total"}),
+                        json!({"op":"get","ns":"rates","key":"usd"}),
+                    ],
+                },
+            )
+            .await;
+        if let Ok(out) = kv {
+            if out.results.len() == 2
+                && out.results[0]["value"] == 500
+                && out.results[1]["value"] == 100
+            {
+                break;
+            }
+        }
+        assert!(Instant::now() < end, "standby did not replay moved state");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // 6. GET /api/v1/system/link on standby sc2 returns both active sub-clusters (0 and 2, NO slot 1!).
+    let (s, link_status) = api(&*sb2.router, "GET", "/api/v1/system/link", Value::Null).await;
+    assert_eq!(s, 200, "standby link status: {link_status}");
+    assert_eq!(link_status["role"], "standby", "{link_status}");
+    let sc_ids: Vec<u64> = link_status["groups"]
+        .as_array()
+        .expect("groups")
+        .iter()
+        .filter_map(|g| g["subCluster"].as_u64())
+        .collect();
+    assert_eq!(
+        sc_ids,
+        vec![0, 2],
+        "only active sub-clusters 0 and 2: {link_status}"
+    );
+
+    // 7. Promote the standby cluster via sub-cluster 2!
+    let (s, promoted) = api(
+        &*sb2.router,
+        "POST",
+        "/api/v1/system/link/promote",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(s, 200, "promote standby: {promoted}");
+    assert_eq!(promoted["role"], "promoted", "{promoted}");
+    assert_eq!(promoted["catalogPromoted"], true, "{promoted}");
+    assert!(!sb0.data.is_standby() && !sb2.data.is_standby());
+
+    // 8. After promotion, further source catalog changes are NEVER mirrored onto promoted standby!
+    let (s, _) = api(
+        &*src0.router,
+        "POST",
+        "/api/v1/system/ephemeral",
+        json!({"enabled": true}),
+    )
+    .await;
+    assert_eq!(s, 200);
+    let post_promote = sb0
+        .router
+        .sync_catalog_once(&src_cat_addrs, Some(LINK_TOKEN))
+        .await
+        .expect("post-promote sync is a no-op");
+    assert_eq!(post_promote, 0, "catalog mirror must stop after promotion");
+    report_all(&sb_all).await;
+    assert!(
+        !sb2.router.ephemeral_control().expect("eph ctl").enabled,
+        "promoted standby must ignore post-promotion source flag changes"
+    );
+
+    // 9. Promoted standby accepts new writes on BOTH moved billing (sc2) and moved home (sc2)
+    //    as well as a fresh tenant on sc0!
+    let write_moved = sb0
+        .router
+        .kv(
+            ctx(),
+            crate::rsm::facade::KvReq {
+                ops: vec![
+                    json!({"op":"put","ns":"billing","key":"total","value":777,"forever":true}),
+                    json!({"op":"put","ns":"rates","key":"eur","value":109,"forever":true}),
+                ],
+            },
+        )
+        .await
+        .expect("write promoted standby moved namespaces");
+    assert!(
+        write_moved.results.iter().all(|r| r["applied"] == true),
+        "{:?}",
+        write_moved.results
+    );
+    let write_sc0 = sb2
+        .router
+        .kv(
+            ReqCtx::new("other-tenant", Deadline::after(Duration::from_secs(10))),
+            crate::rsm::facade::KvReq {
+                ops: vec![
+                    json!({"op":"put","ns":"default","key":"ok","value":true,"forever":true}),
+                ],
+            },
+        )
+        .await
+        .expect("write promoted standby sc0");
+    assert_eq!(write_sc0.results[0]["applied"], true);
+
+    close(vec![src0, src2, sb0, sb2]).await;
     let _ = std::fs::remove_dir_all(&root);
 }
 

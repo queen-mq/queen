@@ -100,6 +100,15 @@ pub const KAFKA_KV_NS: &str = "queen-kafka";
 /// so every [`valid_name`] fits the 64-byte KV namespace ceiling.
 pub const KAFKA_KV_NS_PREFIX: &str = "queen-kafka.";
 
+/// The KV namespace of default-namespace S3 data-lake sink state (leases,
+/// intents, commit pointers) and node presence rows.
+pub const S3_KV_NS: &str = "queen-s3";
+
+/// The prefix of a declared namespace's S3 sink KV namespace:
+/// `queen-s3.<namespace>`. Shorter than [`LOCKS_KV_NS_PREFIX`], so every
+/// [`valid_name`] fits the 64-byte KV namespace ceiling.
+pub const S3_KV_NS_PREFIX: &str = "queen-s3.";
+
 /// The longest namespace name. A KV namespace is at most 64 bytes, and a
 /// namespace's locks live in `queen-locks.<namespace>`, 12 bytes more (the
 /// longest of the broker's `<prefix>.<namespace>` KV prefixes).
@@ -462,6 +471,7 @@ pub fn namespace_of_kv_ns(kv_ns: &str) -> &str {
         || kv_ns == PG_KV_NS
         || kv_ns == FEED_KV_NS
         || kv_ns == KAFKA_KV_NS
+        || kv_ns == S3_KV_NS
     {
         return DEFAULT;
     }
@@ -470,6 +480,7 @@ pub fn namespace_of_kv_ns(kv_ns: &str) -> &str {
         PG_KV_NS_PREFIX,
         FEED_KV_NS_PREFIX,
         KAFKA_KV_NS_PREFIX,
+        S3_KV_NS_PREFIX,
     ] {
         if let Some(ns) = kv_ns.strip_prefix(prefix) {
             if !ns.is_empty() {
@@ -533,6 +544,17 @@ pub fn kafka_kv_ns(namespace: &str) -> String {
         KAFKA_KV_NS.to_string()
     } else {
         format!("{KAFKA_KV_NS_PREFIX}{namespace}")
+    }
+}
+
+/// The KV namespace that holds the S3 data-lake sink leases, intents and
+/// commit pointers (`s3:<sink>:<esc queue>:{lease,intent,committed}`) of
+/// `namespace`'s queues.
+pub fn s3_kv_ns(namespace: &str) -> String {
+    if namespace.is_empty() {
+        S3_KV_NS.to_string()
+    } else {
+        format!("{S3_KV_NS_PREFIX}{namespace}")
     }
 }
 
@@ -655,6 +677,7 @@ mod tests {
             assert!(pg_kv_ns(ok).len() <= 64, "{ok}");
             assert!(feed_kv_ns(ok).len() <= 64, "{ok}");
             assert!(kafka_kv_ns(ok).len() <= 64, "{ok}");
+            assert!(s3_kv_ns(ok).len() <= 64, "{ok}");
         }
         for bad in [
             "",
@@ -680,6 +703,7 @@ mod tests {
         assert_eq!(namespace_of_kv_ns(PG_KV_NS), DEFAULT);
         assert_eq!(namespace_of_kv_ns(FEED_KV_NS), DEFAULT);
         assert_eq!(namespace_of_kv_ns(KAFKA_KV_NS), DEFAULT);
+        assert_eq!(namespace_of_kv_ns(S3_KV_NS), DEFAULT);
         assert_eq!(namespace_of_kv_ns("queen-locks.billing"), "billing");
         assert_eq!(namespace_of_kv_ns(&locks_kv_ns("billing")), "billing");
         assert_eq!(locks_kv_ns(DEFAULT), LOCKS_KV_NS);
@@ -692,11 +716,15 @@ mod tests {
         assert_eq!(namespace_of_kv_ns("queen-kafka.billing"), "billing");
         assert_eq!(namespace_of_kv_ns(&kafka_kv_ns("billing")), "billing");
         assert_eq!(kafka_kv_ns(DEFAULT), KAFKA_KV_NS);
+        assert_eq!(namespace_of_kv_ns("queen-s3.billing"), "billing");
+        assert_eq!(namespace_of_kv_ns(&s3_kv_ns("billing")), "billing");
+        assert_eq!(s3_kv_ns(DEFAULT), S3_KV_NS);
         // Empty suffix after the dot is just a name.
         assert_eq!(namespace_of_kv_ns("queen-locks."), "queen-locks.");
         assert_eq!(namespace_of_kv_ns("queen-pg."), "queen-pg.");
         assert_eq!(namespace_of_kv_ns("queen-feed."), "queen-feed.");
         assert_eq!(namespace_of_kv_ns("queen-kafka."), "queen-kafka.");
+        assert_eq!(namespace_of_kv_ns("queen-s3."), "queen-s3.");
     }
 
     #[test]

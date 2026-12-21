@@ -122,8 +122,17 @@ pub fn scan_awake_queues<R: Reads + ?Sized>(
     if asleep.iter().all(|k| k.tenant != tenant) {
         return r.scan_queues(tenant, limit, cb);
     }
+    let home_asleep = asleep.contains(&NsKey::new(tenant, ""));
+    let placed = if home_asleep {
+        owner::placed_namespaces(r, tenant)?
+    } else {
+        HashSet::new()
+    };
     r.scan_queues(tenant, limit, &mut |q, cfg| {
-        if asleep.contains(&NsKey::new(tenant, owner::namespace_of_config(&cfg))) {
+        let ns = owner::namespace_of_config(&cfg);
+        if asleep.contains(&NsKey::new(tenant, ns))
+            || (home_asleep && owner::is_unplaced(&placed, ns))
+        {
             return true;
         }
         cb(q, cfg)
@@ -141,8 +150,18 @@ pub fn queue_sleeps<R: Reads + ?Sized>(
     if asleep.iter().all(|k| k.tenant != tenant) {
         return Ok(false);
     }
-    Ok(r.queue(tenant, queue)?
-        .is_some_and(|cfg| asleep.contains(&NsKey::new(tenant, owner::namespace_of_config(&cfg)))))
+    let Some(cfg) = r.queue(tenant, queue)? else {
+        return Ok(false);
+    };
+    let ns = owner::namespace_of_config(&cfg);
+    if asleep.contains(&NsKey::new(tenant, ns)) {
+        return Ok(true);
+    }
+    if asleep.contains(&NsKey::new(tenant, "")) {
+        let placed = owner::placed_namespaces(r, tenant)?;
+        return Ok(owner::is_unplaced(&placed, ns));
+    }
+    Ok(false)
 }
 
 /// How long a sub-cluster keeps the rows of a namespace it gave away, so an
@@ -889,6 +908,11 @@ impl MoveOp {
 enum Job {
     One(Keyspace, Vec<u8>),
     Scan(Keyspace, Vec<u8>),
+    /// `queen-locks` during a home move: skips permits aliased to placed namespaces.
+    HomeLocks(Vec<u8>),
+    /// Tenant directory rows in `queen-catalog` during a home move (`ns/<x>`,
+    /// `q/*`, `eph/*`, `alias/*` — never `ns/`).
+    HomeCatalog(Vec<u8>),
     /// The tenant's discovery groups, those of the namespace only.
     Discovery(Vec<u8>),
     /// The tenant's ephemeral queue declarations, those of the namespace only.
@@ -942,7 +966,8 @@ fn queue_jobs<R: Reads + ?Sized>(
 }
 
 /// The jobs after the queues: stream queries, KV rows (by
-/// [`owner::kv_scopes_of`]), discovery groups.
+/// [`owner::kv_scopes_of`] or [`owner::home_kv_scopes_of`]), catalog directory
+/// (for a home move), discovery groups, ephemeral configs.
 fn rest_jobs(k: &NsKey, query_ids: &[[u8; 16]], kv_scopes: &[(String, String)]) -> Vec<Job> {
     let mut jobs = Vec::new();
     for id in query_ids {
@@ -952,7 +977,18 @@ fn rest_jobs(k: &NsKey, query_ids: &[[u8; 16]], kv_scopes: &[(String, String)]) 
         ));
     }
     for (ns, prefix) in kv_scopes {
-        jobs.push(Job::Scan(Keyspace::Kv, keys::kv(&k.tenant, ns, prefix)));
+        if k.namespace.is_empty() && ns == crate::namespaces::LOCKS_KV_NS {
+            jobs.push(Job::HomeLocks(keys::kv(&k.tenant, ns, prefix)));
+        } else {
+            jobs.push(Job::Scan(Keyspace::Kv, keys::kv(&k.tenant, ns, prefix)));
+        }
+    }
+    if k.namespace.is_empty() {
+        jobs.push(Job::HomeCatalog(keys::kv(
+            &k.tenant,
+            crate::namespaces::CATALOG_KV_NS,
+            "",
+        )));
     }
     jobs.push(Job::Discovery(keys::groups_prefix(&k.tenant, "")));
     jobs.push(Job::EphConfig(keys::eph_config_prefix(&k.tenant)));
@@ -980,10 +1016,19 @@ fn query_ids_of<R: Reads + ?Sized>(
 fn run_job<R: Reads + ?Sized>(
     r: &R,
     k: &NsKey,
+    placed: &HashSet<String>,
+    placed_locks: &HashSet<String>,
     job: &Job,
     after: &[u8],
     f: &mut dyn FnMut(Keyspace, &[u8], &[u8]) -> bool,
 ) -> StoreResult<Option<Vec<u8>>> {
+    let matches_ns = |ns: &str| {
+        if k.namespace.is_empty() {
+            owner::is_unplaced(placed, ns)
+        } else {
+            ns == k.namespace
+        }
+    };
     match job {
         Job::One(ks, key) => {
             if !after.is_empty() {
@@ -1011,6 +1056,45 @@ fn run_job<R: Reads + ?Sized>(
             })?;
             Ok(stopped)
         }
+        Job::HomeLocks(prefix) => {
+            let mut stopped: Option<Vec<u8>> = None;
+            r.scan_raw(Keyspace::Kv, after, prefix, usize::MAX, &mut |key, v| {
+                if !after.is_empty() && key <= after {
+                    return true;
+                }
+                let skip = !placed_locks.is_empty()
+                    && keys::kv_parts(key)
+                        .and_then(|(_, _, kk)| {
+                            crate::namespaces::lock_name_of_key(&kk)
+                                .map(|n| placed_locks.contains(n))
+                        })
+                        .unwrap_or(false);
+                if skip || f(Keyspace::Kv, key, v) {
+                    true
+                } else {
+                    stopped = Some(key.to_vec());
+                    false
+                }
+            })?;
+            Ok(stopped)
+        }
+        Job::HomeCatalog(prefix) => {
+            let mut stopped: Option<Vec<u8>> = None;
+            r.scan_raw(Keyspace::Kv, after, prefix, usize::MAX, &mut |key, v| {
+                if !after.is_empty() && key <= after {
+                    return true;
+                }
+                let ours =
+                    keys::kv_parts(key).is_some_and(|(_, _, kk)| owner::is_home_catalog_key(&kk));
+                if !ours || f(Keyspace::Kv, key, v) {
+                    true
+                } else {
+                    stopped = Some(key.to_vec());
+                    false
+                }
+            })?;
+            Ok(stopped)
+        }
         Job::Discovery(prefix) => {
             let mut stopped: Option<Vec<u8>> = None;
             r.scan_raw(
@@ -1022,7 +1106,7 @@ fn run_job<R: Reads + ?Sized>(
                     if !after.is_empty() && key <= after {
                         return true;
                     }
-                    let ours = rows::group_decode(v).is_ok_and(|g| g.meta.namespace == k.namespace);
+                    let ours = rows::group_decode(v).is_ok_and(|g| matches_ns(&g.meta.namespace));
                     if !ours || f(Keyspace::Groups, key, v) {
                         true
                     } else {
@@ -1044,8 +1128,9 @@ fn run_job<R: Reads + ?Sized>(
                     if !after.is_empty() && key <= after {
                         return true;
                     }
-                    let ours = rows::eph_config_decode(v)
-                        .is_ok_and(|row| owner::namespace_of_eph_options(&row.options) == k.namespace);
+                    let ours = rows::eph_config_decode(v).is_ok_and(|row| {
+                        matches_ns(&owner::namespace_of_eph_options(&row.options))
+                    });
                     if !ours || f(Keyspace::EphConfig, key, v) {
                         true
                     } else {
@@ -1074,7 +1159,17 @@ pub fn walk_rows<R: Reads + ?Sized>(
     cursor: &RowCursor,
     f: &mut dyn FnMut(Keyspace, &[u8], &[u8]) -> bool,
 ) -> StoreResult<Option<RowCursor>> {
-    let queues = owner::queues_of(r, k)?;
+    let placed = if k.namespace.is_empty() {
+        owner::placed_namespaces(r, &k.tenant)?
+    } else {
+        HashSet::new()
+    };
+    let placed_locks = if k.namespace.is_empty() {
+        owner::placed_lock_aliases(r, &k.tenant, &placed)?
+    } else {
+        HashSet::new()
+    };
+    let queues = owner::move_queues_of(r, k)?;
     let query_ids = query_ids_of(r, k, &queues)?;
     if cursor.phase == 0 {
         for q in queues
@@ -1090,7 +1185,7 @@ pub fn walk_rows<R: Reads + ?Sized>(
                 } else {
                     &[]
                 };
-                if let Some(last) = run_job(r, k, job, after, f)? {
+                if let Some(last) = run_job(r, k, &placed, &placed_locks, job, after, f)? {
                     return Ok(Some(RowCursor {
                         phase: 0,
                         queue: q.clone(),
@@ -1102,7 +1197,11 @@ pub fn walk_rows<R: Reads + ?Sized>(
         }
     }
     if cursor.phase <= 1 {
-        let mut scopes = owner::kv_scopes_of(r, k)?;
+        let mut scopes = if k.namespace.is_empty() {
+            owner::home_kv_scopes_of(r, &k.tenant)?
+        } else {
+            owner::kv_scopes_of(r, k)?
+        };
         scopes.extend(extra_kv.iter().map(|ns| (ns.clone(), String::new())));
         let jobs = rest_jobs(k, &query_ids, &scopes);
         let first = if cursor.phase == 1 {
@@ -1116,7 +1215,7 @@ pub fn walk_rows<R: Reads + ?Sized>(
             } else {
                 &[]
             };
-            if let Some(last) = run_job(r, k, job, after, f)? {
+            if let Some(last) = run_job(r, k, &placed, &placed_locks, job, after, f)? {
                 return Ok(Some(RowCursor {
                     phase: 1,
                     queue: String::new(),
@@ -1178,15 +1277,25 @@ pub fn floors<R: Reads + ?Sized>(r: &R, k: &NsKey) -> StoreResult<Vec<(Pid, u64)
         return Ok(Vec::new());
     }
     // The namespace's discovery groups read every queue of it.
+    let placed = if k.namespace.is_empty() {
+        owner::placed_namespaces(r, &k.tenant)?
+    } else {
+        HashSet::new()
+    };
     let mut discovery: Vec<String> = Vec::new();
     r.scan_groups(&k.tenant, "", usize::MAX, &mut |name, g| {
-        if g.meta.namespace == k.namespace {
+        let ours = if k.namespace.is_empty() {
+            owner::is_unplaced(&placed, &g.meta.namespace)
+        } else {
+            g.meta.namespace == k.namespace
+        };
+        if ours {
             discovery.push(name.to_string());
         }
         true
     })?;
     let mut out = Vec::new();
-    for q in owner::queues_of(r, k)? {
+    for q in owner::move_queues_of(r, k)? {
         let Some(cfg) = r.queue(&k.tenant, &q)? else {
             continue;
         };
@@ -1380,7 +1489,7 @@ pub fn digest<R: Reads + ?Sized>(
     use std::collections::BTreeMap;
     use xxhash_rust::xxh3::xxh3_64;
     let mut per: BTreeMap<u8, (u64, u64)> = BTreeMap::new();
-    owner::for_each_row(r, k, extra_kv, &mut |ks, key, v| {
+    owner::move_for_each_row(r, k, extra_kv, true, &mut |ks, key, v| {
         let v = cut.row(ks, key, v);
         let v: &[u8] = &v;
         let e = per.entry(ks.slot() as u8).or_insert((0, 0));
@@ -1413,7 +1522,7 @@ fn canonical(ks: Keyspace, v: &[u8]) -> Vec<u8> {
 /// What a source says of namespace `k` before a move ([`Survey`]), its
 /// owner row and clock filled in by the caller.
 pub fn survey<R: Reads + ?Sized>(r: &R, k: &NsKey, extra_kv: &[String]) -> StoreResult<Survey> {
-    let queues = owner::queues_of(r, k)?;
+    let queues = owner::move_queues_of(r, k)?;
     let mut partitions = Vec::new();
     let mut deleting = false;
     for q in &queues {
@@ -1467,11 +1576,16 @@ pub fn survey<R: Reads + ?Sized>(r: &R, k: &NsKey, extra_kv: &[String]) -> Store
         }
     }
     let (mut rows_n, mut bytes) = (0u64, 0u64);
-    owner::for_each_row(r, k, extra_kv, &mut |_ks, key, v| {
+    owner::move_for_each_row(r, k, extra_kv, true, &mut |_ks, key, v| {
         rows_n += 1;
         bytes += (key.len() + v.len()) as u64;
         true
     })?;
+    let aliases = if k.namespace.is_empty() {
+        Vec::new()
+    } else {
+        owner::aliases_to(r, &k.tenant, &k.namespace)?
+    };
     Ok(Survey {
         queues,
         partitions,
@@ -1483,7 +1597,7 @@ pub fn survey<R: Reads + ?Sized>(r: &R, k: &NsKey, extra_kv: &[String]) -> Store
         deleting,
         owner: None,
         applied_index: r.applied_index()?,
-        aliases: owner::aliases_to(r, &k.tenant, &k.namespace)?,
+        aliases,
     })
 }
 
@@ -1606,6 +1720,10 @@ impl owner::OwnerReads for CachedOwner<'_> {
     fn row_value(&self, ks: Keyspace, key: &[u8]) -> Option<Vec<u8>> {
         owner::StoreOwner(self.r).row_value(ks, key)
     }
+
+    fn has_placement(&self, tenant: &str, ns: &str) -> bool {
+        owner::StoreOwner(self.r).has_placement(tenant, ns)
+    }
 }
 
 impl MoveWatch {
@@ -1656,12 +1774,30 @@ impl crate::rsm::store::watch::WriteWatch for MoveWatch {
                 parts: &self.parts,
                 aliases: &self.aliases,
             };
-            let ours = |v: &[u8]| matches!(owner::row_owner(ks, key, v, &c), Some(owner::Owner::Namespace(ref k)) if *k == self.key);
-            if by_value {
-                old.as_deref().is_some_and(ours) || new.is_some_and(ours)
-            } else {
-                ours(new.unwrap_or(&[]))
-            }
+            let is_home_cat = self.key.namespace.is_empty()
+                && ks == Keyspace::Kv
+                && keys::kv_parts(key).is_some_and(|(t, ns, kk)| {
+                    t == self.key.tenant
+                        && ns == crate::namespaces::CATALOG_KV_NS
+                        && owner::is_home_catalog_key(&kk)
+                });
+            let ours = |v: &[u8]| match owner::row_owner(ks, key, v, &c) {
+                Some(owner::Owner::Namespace(ref k)) if *k == self.key => true,
+                Some(owner::Owner::Namespace(ref k))
+                    if self.key.namespace.is_empty()
+                        && k.tenant == self.key.tenant
+                        && !owner::OwnerReads::has_placement(&c, &k.tenant, &k.namespace) =>
+                {
+                    true
+                }
+                _ => false,
+            };
+            is_home_cat
+                || if by_value {
+                    old.as_deref().is_some_and(ours) || new.is_some_and(ours)
+                } else {
+                    ours(new.unwrap_or(&[]))
+                }
         };
         match ks {
             Keyspace::Queues => {
@@ -1731,7 +1867,7 @@ pub fn take_changes(
 /// Every partition id of namespace `k`, garbage included.
 pub fn pids_of<R: Reads + ?Sized>(r: &R, k: &NsKey) -> StoreResult<Vec<Pid>> {
     let mut out = Vec::new();
-    for q in owner::queues_of(r, k)? {
+    for q in owner::move_queues_of(r, k)? {
         r.scan_queue_partitions(&k.tenant, &q, None, usize::MAX, &mut |p| {
             out.push(p);
             true
