@@ -1006,18 +1006,35 @@ async fn membership_change(
     }
     let ctx = ReqCtx::new(tenant.as_str(), membership_deadline(q));
     // `?group=g`: one raft group's membership (groups on their own nodes,
-    // `QUEEN_GROUP_MEMBERS`).
-    let out = match q.get("group") {
-        Some(g) => match g.trim().parse::<usize>() {
-            Ok(g) => st.rsm.raft_change_group_membership(ctx, g, change).await,
-            Err(_) => return membership_bad_request(format!("group `{g}` is not a group number")),
-        },
-        None => st.rsm.raft_change_membership(ctx, change).await,
+    // `QUEEN_GROUP_MEMBERS`; a sub-cluster's; `catalog`, the catalog's).
+    let out = match membership_group(q) {
+        Ok(Some(g)) => st.rsm.raft_change_group_membership(ctx, g, change).await,
+        Ok(None) => st.rsm.raft_change_membership(ctx, change).await,
+        Err(r) => return r,
     };
     match out {
         Ok(out) => api_out(out),
         Err(e) => err_response(e),
     }
+}
+
+/// `?group=`: a raft group's number, or `catalog` for the catalog's own
+/// group ([`crate::namespaces::CATALOG_GROUP`]); `None` without it.
+#[cfg(feature = "server")]
+#[allow(clippy::result_large_err)]
+fn membership_group(
+    q: &std::collections::HashMap<String, String>,
+) -> Result<Option<usize>, Response> {
+    let Some(g) = q.get("group") else {
+        return Ok(None);
+    };
+    let g = g.trim();
+    if g.eq_ignore_ascii_case("catalog") {
+        return Ok(Some(crate::namespaces::CATALOG_GROUP));
+    }
+    g.parse::<usize>().map(Some).map_err(|_| {
+        membership_bad_request(format!("group `{g}` is not a group number or `catalog`"))
+    })
 }
 
 /// The JSON body of a membership change (an empty body is `{}`).
@@ -1061,7 +1078,40 @@ pub(crate) async fn handle_membership_get(
         return r;
     }
     let ctx = ReqCtx::new(tenant.as_str(), membership_deadline(&q));
-    match st.rsm.raft_membership(ctx).await {
+    // `?group=g`: that group's membership alone, as a node of one group
+    // answers it; no other group is asked.
+    let out = match membership_group(&q) {
+        Ok(Some(g)) => st.rsm.raft_group_membership(ctx, g).await,
+        Ok(None) => st.rsm.raft_membership(ctx).await,
+        Err(r) => return r,
+    };
+    match out {
+        Ok(out) => api_out(out),
+        Err(e) => err_response(e),
+    }
+}
+
+/// `PUT /api/v1/system/raft/probe[?group=g]`: one write committed through
+/// raft group `g` of this node (its first without `?group=`), in a tenant of
+/// its own: `{"applied": true}`, or 503 when it did not commit, 409 when this
+/// node does not run `g`. The operator's proof that a group commits before
+/// it stops one of the group's pods: a KV write of an ordinary namespace goes
+/// wherever the catalog places that namespace, not to the group asked about.
+#[cfg(feature = "server")]
+pub(crate) async fn handle_raft_probe(
+    axum::extract::State(st): axum::extract::State<Arc<AppState>>,
+    axum::extract::Extension(tenant): axum::extract::Extension<crate::tenant::Tenant>,
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    if let Some(r) = membership_operator_only(&tenant) {
+        return r;
+    }
+    let ctx = ReqCtx::new(tenant.as_str(), membership_deadline(&q));
+    let group = match membership_group(&q) {
+        Ok(g) => g,
+        Err(r) => return r,
+    };
+    match st.rsm.raft_probe(ctx, group).await {
         Ok(out) => api_out(out),
         Err(e) => err_response(e),
     }
@@ -1367,6 +1417,10 @@ pub(crate) fn build_raft_router(
         .route(
             "/api/v1/system/raft/membership/members/:id",
             axum::routing::delete(handle_membership_remove),
+        )
+        .route(
+            "/api/v1/system/raft/probe",
+            axum::routing::put(handle_raft_probe),
         )
         // --------------------------------------------------- broker identity
         .route("/auth/me", get(super::handle_auth_me))

@@ -2080,10 +2080,29 @@ impl<S: Store + 'static> RaftReplicator<S> {
                         // data. `QUEEN_RAFT_JOIN` says so; without it, a peer
                         // that already holds cluster state says so.
                         let found = match (&probe, join_flag) {
-                            (Some(c), false) => peer_with_state(c).await,
-                            _ => None,
+                            (Some(c), false) => {
+                                // The catalog's group joins after a bounded
+                                // wait (`catalog_found_wait`); every other
+                                // group waits for every peer.
+                                let join_after = (c.group == crate::namespaces::CATALOG_GROUP)
+                                    .then(catalog_found_wait);
+                                founding_peer(c, join_after).await
+                            }
+                            _ => Found::Nobody,
                         };
-                        if join_flag || found.is_some() {
+                        if let Found::Unanswered(silent) = &found {
+                            tracing::warn!(
+                                target: "rsm",
+                                node = node_id,
+                                silent = ?silent,
+                                "raft: the catalog's peers did not answer: this node joins the \
+                                 catalog without founding it, and waits for the one that holds it \
+                                 or founds it (sub-cluster 0's nodes start the catalog one at a \
+                                 time when a cluster becomes one of sub-clusters: the last to \
+                                 start it finds every peer answering, and founds it for all)",
+                            );
+                        }
+                        if join_flag || !matches!(found, Found::Nobody) {
                             *joining_out = true;
                             // A member that comes back EMPTY (its disk
                             // replaced or wiped): the leader must let its log
@@ -3226,6 +3245,54 @@ async fn tell_peers_this_node_is_empty(c: ClusterConfig) {
 /// seconds, while a peer that stays silent keeps this node waiting (said every
 /// 10 s) instead of letting it found a cluster without that peer.
 async fn peer_with_state(c: &ClusterConfig) -> Option<NodeId> {
+    match founding_peer(c, None).await {
+        Found::Peer(id) => Some(id),
+        Found::Nobody | Found::Unanswered(_) => None,
+    }
+}
+
+/// What a fresh node of a cluster learns from its peers before it opens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Found {
+    /// This peer holds cluster state: the node joins.
+    Peer(NodeId),
+    /// Every peer answered that it holds none: the node founds the cluster
+    /// with its peers.
+    Nobody,
+    /// These peers still did not answer once `join_after` passed: the node
+    /// joins without founding. Only the catalog's group does this.
+    Unanswered(Vec<NodeId>),
+}
+
+/// `QUEEN_CATALOG_FOUND_WAIT_S` (default 30): how long a fresh member of the
+/// catalog's group waits for every peer before it joins without founding.
+/// A cluster that becomes one of sub-clusters starts the catalog on sub-cluster
+/// 0's nodes one restart at a time: a node waiting for peers that do not run
+/// it yet would never finish its boot, and the next restart never comes.
+/// Joining is safe whatever the peers hold: a joiner never initializes, it
+/// only takes a log from a leader.
+pub(crate) fn catalog_found_wait() -> Duration {
+    std::env::var("QUEEN_CATALOG_FOUND_WAIT_S")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(Duration::from_secs(30), Duration::from_secs)
+}
+
+/// The verdict on peers that have not all answered, after `waited`: wait
+/// more, or with `join_after` passed, join without founding.
+pub(crate) fn after_silence(
+    silent: Vec<NodeId>,
+    waited: Duration,
+    join_after: Option<Duration>,
+) -> Option<Found> {
+    match join_after {
+        Some(limit) if waited >= limit => Some(Found::Unanswered(silent)),
+        _ => None,
+    }
+}
+
+/// [`peer_with_state`] with the catalog's bounded wait: see [`Found`].
+async fn founding_peer(c: &ClusterConfig, join_after: Option<Duration>) -> Found {
     let client = network::http_client();
     let started = Instant::now();
     let mut said = started;
@@ -3248,7 +3315,7 @@ async fn peer_with_state(c: &ClusterConfig) -> Option<NodeId> {
             .await
             {
                 Ok(b) => match serde_json::from_slice::<NodeState>(&b) {
-                    Ok(st) if st.initialized => return Some(*id),
+                    Ok(st) if st.initialized => return Found::Peer(*id),
                     Ok(_) => PeerAnswer::Empty,
                     Err(_) => PeerAnswer::Silent,
                 },
@@ -3257,9 +3324,12 @@ async fn peer_with_state(c: &ClusterConfig) -> Option<NodeId> {
             answers.push((*id, answer));
         }
         match bootstrap_verdict(&answers) {
-            Bootstrap::Join(id) => return Some(id),
-            Bootstrap::Initialize => return None,
+            Bootstrap::Join(id) => return Found::Peer(id),
+            Bootstrap::Initialize => return Found::Nobody,
             Bootstrap::Wait(silent) => {
+                if let Some(found) = after_silence(silent.clone(), started.elapsed(), join_after) {
+                    return found;
+                }
                 if said.elapsed() >= Duration::from_secs(10) {
                     said = Instant::now();
                     tracing::warn!(
@@ -3584,6 +3654,29 @@ mod bootstrap_tests {
         assert_eq!(
             bootstrap_verdict(&[(2, Silent), (3, HoldsState)]),
             Bootstrap::Join(3)
+        );
+    }
+
+    /// The catalog's group, and only it, stops waiting for silent peers: it
+    /// joins without founding once its wait passed, so a node of sub-cluster
+    /// 0 restarted into the catalog finishes its boot while the others do
+    /// not run it yet. Every other group waits as long as a peer is silent.
+    #[test]
+    fn only_the_catalog_joins_without_founding_after_its_wait() {
+        use super::{after_silence, Found};
+        use std::time::Duration;
+        let wait = Some(Duration::from_secs(30));
+        assert_eq!(
+            after_silence(vec![1, 2], Duration::from_secs(29), wait),
+            None
+        );
+        assert_eq!(
+            after_silence(vec![1, 2], Duration::from_secs(30), wait),
+            Some(Found::Unanswered(vec![1, 2]))
+        );
+        assert_eq!(
+            after_silence(vec![1, 2], Duration::from_secs(3600), None),
+            None
         );
     }
 }

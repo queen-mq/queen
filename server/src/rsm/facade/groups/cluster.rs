@@ -165,6 +165,11 @@ impl ClusterView {
     pub fn members(&self) -> &[Arc<dyn Rsm>] {
         &self.members
     }
+
+    /// This node's own catalog group, when it is a member.
+    pub fn local_catalog(&self) -> Option<&Arc<dyn Rsm>> {
+        self.local_catalog.as_ref()
+    }
 }
 
 /// The answer of `GET /api/v1/analytics/system-metrics` in a cluster made of
@@ -615,6 +620,20 @@ fn query<'a>(q: Option<&'a str>, key: &str) -> Option<&'a str> {
 }
 
 impl GroupRouter {
+    /// The catalog's handles, for its membership: this node's own member
+    /// when it is one, and every member (this node's own among them).
+    pub(super) fn catalog_handles(
+        &self,
+    ) -> Result<(Option<Arc<dyn Rsm>>, Vec<Arc<dyn Rsm>>), RsmError> {
+        let Some(view) = &self.cluster else {
+            return Err(RsmError::Rejected {
+                code: "no_catalog".into(),
+                message: "this node is not one of sub-clusters: it has no catalog".into(),
+            });
+        };
+        Ok((view.local_catalog().cloned(), view.members().to_vec()))
+    }
+
     /// A call to the catalog: its members in turn until one answers.
     async fn ask_catalog(&self, req: ClusterReq) -> Result<ClusterOut, RsmError> {
         let Some(view) = &self.cluster else {
@@ -957,7 +976,7 @@ impl GroupRouter {
         if let Some(m) = copy
             .moves
             .values()
-            .find(|m| (m.from == n || m.to == n) && (!m.ended() || m.step == "keeping"))
+            .find(|m| (m.from == n || m.to == n) && (!m.ended() || m.keeps_copy(wall_us())))
         {
             return Ok(refusal(
                 409,

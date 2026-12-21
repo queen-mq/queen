@@ -488,6 +488,23 @@ impl GroupRouter {
     }
 }
 
+/// A group's membership answer with the group it is of: `"group": g`, and
+/// `"catalog": true` for the catalog's own, so a reader that asked for the
+/// catalog can tell the answer of a node that knows no catalog (an older
+/// release answers with its one group's) from the catalog's.
+fn tag_group(out: ApiOut, group: usize) -> ApiOut {
+    let Ok(serde_json::Value::Object(mut body)) =
+        serde_json::from_str::<serde_json::Value>(&out.body)
+    else {
+        return out;
+    };
+    body.insert("group".into(), serde_json::json!(group));
+    if group == crate::namespaces::CATALOG_GROUP {
+        body.insert("catalog".into(), serde_json::Value::Bool(true));
+    }
+    ApiOut::json(out.status, serde_json::Value::Object(body).to_string())
+}
+
 /// Add `group="g"` to every sample line of a Prometheus exposition, so the
 /// groups' identical metric names stay distinct series.
 fn label_group(text: &str, g: usize, keep_meta: bool) -> String {
@@ -906,12 +923,6 @@ impl Rsm for GroupRouter {
         change: crate::rsm::replicator::MembershipChange,
     ) -> Result<ApiOut, RsmError> {
         use crate::rsm::replicator::MembershipChange;
-        let Some(r) = self.group_opt(group) else {
-            return Err(RsmError::Rejected {
-                code: "bad_request".into(),
-                message: format!("this cluster runs {} raft groups", self.group_count()),
-            });
-        };
         let change = match change {
             MembershipChange::AddLearner { node, raft, http } => MembershipChange::AddLearner {
                 node,
@@ -924,7 +935,81 @@ impl Rsm for GroupRouter {
             },
             other => other,
         };
+        if group == crate::namespaces::CATALOG_GROUP {
+            // The catalog's own Raft group: changed on its leader, which is
+            // this node's own member when the operator sends the change
+            // through the pod whose catalog leads; else each member in turn,
+            // a follower answering with a retry.
+            let (own, members) = self.catalog_handles()?;
+            if let Some(own) = own {
+                return own.raft_change_membership(ctx, change).await;
+            }
+            let mut last = RsmError::NoLeader;
+            for m in members {
+                match m.raft_change_membership(ctx.clone(), change.clone()).await {
+                    Ok(out) => return Ok(out),
+                    Err(e) => last = e,
+                }
+            }
+            return Err(last);
+        }
+        let Some(r) = self.group_opt(group) else {
+            return Err(RsmError::Rejected {
+                code: "bad_request".into(),
+                message: format!("this cluster runs {} raft groups", self.group_count()),
+            });
+        };
         r.raft_change_membership(ctx, change).await
+    }
+
+    /// One group's membership alone, in the shape of a node of one group: a
+    /// data group's from its own handle (a member answers for a group this
+    /// node does not run, and no other group is asked: one sub-cluster that
+    /// is down hides nothing of the others), the catalog's from this node's
+    /// own member, else from the first member that answers.
+    async fn raft_group_membership(&self, ctx: ReqCtx, group: usize) -> Result<ApiOut, RsmError> {
+        if group == crate::namespaces::CATALOG_GROUP {
+            let (own, members) = self.catalog_handles()?;
+            if let Some(own) = own {
+                return Ok(tag_group(own.raft_membership(ctx).await?, group));
+            }
+            let mut last = RsmError::NoLeader;
+            for m in members {
+                match m.raft_membership(ctx.clone()).await {
+                    Ok(out) => return Ok(tag_group(out, group)),
+                    Err(e) => last = e,
+                }
+            }
+            return Err(last);
+        }
+        let Some(r) = self.group_opt(group) else {
+            return Ok(crate::rsm::facade::no_such_group(group));
+        };
+        Ok(tag_group(r.raft_membership(ctx).await?, group))
+    }
+
+    /// One write committed through group `group`, which this node must run
+    /// (`None`: the first it runs). A group of another node is refused, not
+    /// forwarded: the probe says that the group of the pod it is sent to
+    /// commits, through that pod.
+    async fn raft_probe(&self, ctx: ReqCtx, group: Option<usize>) -> Result<ApiOut, RsmError> {
+        let t = self.table();
+        let g = match group {
+            Some(g) => g,
+            None => t.local.iter().position(|l| *l).unwrap_or(0),
+        };
+        if !t.local.get(g).copied().unwrap_or(false) {
+            return Ok(ApiOut::json(
+                409,
+                serde_json::json!({
+                    "applied": false,
+                    "code": "not_local",
+                    "error": format!("this node does not run raft group {g}: send the probe to a node of it"),
+                })
+                .to_string(),
+            ));
+        }
+        t.groups[g].raft_probe(ctx, None).await
     }
 
     async fn raft_change_membership(

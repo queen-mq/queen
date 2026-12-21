@@ -113,6 +113,19 @@ pub const MAX_NAME_LEN: usize = 64 - LOCKS_KV_NS_PREFIX.len();
 /// by the cross-step commands.
 pub const CROSS_KV_NS: &str = "queen-cross";
 
+/// The KV namespace of the operator's write probe
+/// ([`crate::rsm::facade::Rsm::raft_probe`]), in its own tenant
+/// ([`crate::config::PROBE_TENANT`]) only: like the steps' rows, each raft
+/// group's own, so the probe commits in the group it is sent to. A client's
+/// write to it is refused.
+pub const PROBE_KV_NS: &str = "queen-probe";
+
+/// Whether a KV op of `tenant` on `kv_ns` is the operator's probe: a row of
+/// the group it is written in, of no namespace.
+pub fn is_probe_kv(tenant: &str, kv_ns: &str) -> bool {
+    kv_ns == PROBE_KV_NS && tenant == crate::config::PROBE_TENANT
+}
+
 /// The tenant whose `queen-cross` rows list every group's prepared steps
 /// (`p/<step>` → `{"tenant", "deadlineUs"}`), so the group router finds the
 /// ones whose router went away without a tenant to look under. No client

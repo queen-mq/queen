@@ -1419,3 +1419,264 @@ async fn sub_cluster_ephemeral_controls_and_kafka_topology_and_buckets() {
     close(sub0.into_iter().chain(sub1).collect()).await;
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// What the operator reads and changes of a cluster made of sub-clusters
+/// (`deploy/operator`): each group's membership alone (`?group=g`), the
+/// catalog's (`?group=catalog`), a change of the catalog's members, and a
+/// write probe that commits in the group asked about, not in the home of a
+/// namespace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn the_operator_reads_changes_and_probes_each_group_alone() {
+    use crate::namespaces::CATALOG_GROUP;
+    use crate::rsm::facade::KvReq;
+    use crate::rsm::replicator::MembershipChange;
+    let root = scratch("operator");
+    let ports = free_ports(6);
+    let sub0 = open_nodes(&root, &ports, SUB0, 0, SUB0).await;
+    ready(&sub0.iter().collect::<Vec<_>>()).await;
+    let sub1 = open_nodes(&root, &ports, SUB1, 1, SUB1).await;
+    let all: Vec<&Node> = sub0.iter().chain(sub1.iter()).collect();
+    ready(&all).await;
+    report_all(&all).await;
+    let body = |out: crate::rsm::facade::ApiOut| -> (u16, Value) {
+        (
+            out.status,
+            serde_json::from_str(&out.body).unwrap_or(Value::Null),
+        )
+    };
+    let voters = |v: &Value| -> Vec<u64> {
+        let mut ids: Vec<u64> = v["membership"]["voters"]
+            .as_array()
+            .map(|a| a.iter().filter_map(Value::as_u64).collect())
+            .unwrap_or_default();
+        ids.sort_unstable();
+        ids
+    };
+
+    // One group's membership alone, from a node of it and from a node of
+    // another sub-cluster, in the shape of a node of one group.
+    for r in [&sub1[0].router, &sub0[0].router] {
+        let (s, m) = body(r.raft_group_membership(ctx(), 1).await.expect("group 1"));
+        assert_eq!(s, 200, "{m}");
+        assert_eq!(voters(&m), SUB1.to_vec(), "sub-cluster 1's own voters: {m}");
+        assert_eq!(m["group"], 1, "{m}");
+        assert!(m.get("groups").is_none(), "not every group's list: {m}");
+        assert!(m.get("catalog").is_none(), "{m}");
+    }
+    let (s, m) = body(
+        sub0[1]
+            .router
+            .raft_group_membership(ctx(), 0)
+            .await
+            .expect("group 0"),
+    );
+    assert_eq!((s, voters(&m)), (200, SUB0.to_vec()), "{m}");
+    // The catalog's, marked as the catalog's: from one of its members, and
+    // from a node of another sub-cluster through a member.
+    for r in [&sub0[2].router, &sub1[1].router] {
+        let (s, m) = body(
+            r.raft_group_membership(ctx(), CATALOG_GROUP)
+                .await
+                .expect("the catalog"),
+        );
+        assert_eq!(s, 200, "{m}");
+        assert_eq!(m["catalog"], true, "{m}");
+        assert_eq!(voters(&m), CATALOG.to_vec(), "{m}");
+    }
+    // A node of one group has no other: a catalog asked of it is not its
+    // own group's membership.
+    let (s, m) = body(
+        sub0[0]
+            .data
+            .raft_group_membership(ctx(), CATALOG_GROUP)
+            .await
+            .expect("one group"),
+    );
+    assert_eq!((s, m["code"].as_str()), (404, Some("no_such_group")), "{m}");
+    let (s, m) = body(
+        sub0[0]
+            .data
+            .raft_group_membership(ctx(), 0)
+            .await
+            .expect("its own"),
+    );
+    assert_eq!((s, voters(&m)), (200, SUB0.to_vec()), "{m}");
+
+    // The probe commits in the group asked about, through a node of it, in
+    // the probe's own tenant: the row is in sub-cluster 1's group, and not
+    // in sub-cluster 0's, the home of every namespace.
+    let (s, p) = body(
+        sub1[0]
+            .router
+            .raft_probe(ctx(), Some(1))
+            .await
+            .expect("probe 1"),
+    );
+    assert_eq!((s, &p["applied"]), (200, &json!(true)), "{p}");
+    let (s, p) = body(
+        sub1[0]
+            .router
+            .raft_probe(ctx(), Some(0))
+            .await
+            .expect("probe 0 on 1"),
+    );
+    assert_eq!((s, p["code"].as_str()), (409, Some("not_local")), "{p}");
+    // Read as a client reads: again on an answer of a group whose leader
+    // just moved (each group hands its leadership to its preferred node
+    // shortly after it starts).
+    let probe_row = |f: &Arc<RaftFacade>| {
+        let f = f.clone();
+        async move {
+            let end = Instant::now() + Duration::from_secs(30);
+            loop {
+                match f
+                    .kv(
+                        ReqCtx::new(
+                            crate::config::PROBE_TENANT,
+                            Deadline::after(Duration::from_secs(15)),
+                        ),
+                        KvReq {
+                            ops: vec![json!({"op": "get", "ns": "queen-probe", "key": "probe"})],
+                        },
+                    )
+                    .await
+                {
+                    Ok(out) => break out.results[0].clone(),
+                    Err(e) => {
+                        assert!(Instant::now() < end, "probe row: {e:?}");
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                }
+            }
+        }
+    };
+    let in1 = probe_row(&sub1[0].data).await;
+    assert!(
+        in1["found"] == true || in1["value"].is_u64(),
+        "the probe's row is in group 1: {in1}"
+    );
+    let in0 = probe_row(&sub0[0].data).await;
+    assert!(
+        in0["found"] != true && in0["value"].is_null(),
+        "and not in group 0: {in0}"
+    );
+    let (s, p) = body(
+        sub0[0]
+            .router
+            .raft_probe(ctx(), None)
+            .await
+            .expect("probe 0"),
+    );
+    assert_eq!((s, &p["applied"]), (200, &json!(true)), "{p}");
+    // A client's write to the probe's KV namespace is refused: its rows
+    // would belong to no namespace and never move.
+    let refused = sub1[0]
+        .router
+        .kv(
+            ctx(),
+            KvReq {
+                ops: vec![json!({"op": "put", "ns": "queen-probe", "key": "k", "value": 1, "ttlSeconds": 60})],
+            },
+        )
+        .await;
+    let text = format!("{refused:?}");
+    assert!(
+        refused.is_err() && text.contains("write probe"),
+        "a client writes the probe's namespace: {text}"
+    );
+    let (s, p) = body(
+        sub0[0]
+            .data
+            .raft_probe(ctx(), Some(3))
+            .await
+            .expect("one group"),
+    );
+    assert_eq!((s, p["code"].as_str()), (404, Some("no_such_group")), "{p}");
+
+    // The catalog's members change through its leader, found as the
+    // operator finds it (the pod whose view is the leader's; a view gone
+    // stale is looked for again): a member leaves and comes back as a
+    // learner, then a voter. Every change is idempotent.
+    let change = |c: MembershipChange| {
+        let routers: Vec<(u64, Arc<GroupRouter>)> =
+            sub0.iter().map(|n| (n.id, n.router.clone())).collect();
+        async move {
+            let end = Instant::now() + Duration::from_secs(30);
+            loop {
+                for (id, r) in &routers {
+                    let (_, m) = body(
+                        r.raft_group_membership(ctx(), CATALOG_GROUP)
+                            .await
+                            .expect("the catalog"),
+                    );
+                    if m["membership"]["source"] != "leader" {
+                        continue;
+                    }
+                    match r
+                        .raft_change_group_membership(ctx(), CATALOG_GROUP, c.clone())
+                        .await
+                    {
+                        Ok(out) => {
+                            let (s, m) = body(out);
+                            if s == 200 {
+                                return m;
+                            }
+                            eprintln!("node {id}: catalog change answered {s}: {m}");
+                        }
+                        Err(e) => eprintln!("node {id}: catalog change: {e:?}"),
+                    }
+                }
+                assert!(Instant::now() < end, "the catalog takes the change {c:?}");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    };
+    let (_, m) = body(
+        sub0[0]
+            .router
+            .raft_group_membership(ctx(), CATALOG_GROUP)
+            .await
+            .expect("the catalog"),
+    );
+    let leader = m["membership"]["leader"]
+        .as_u64()
+        .expect("a catalog leader");
+    let leaving = *CATALOG
+        .iter()
+        .find(|id| **id != leader)
+        .expect("a follower");
+    let m = change(MembershipChange::Remove { node: leaving }).await;
+    assert!(!voters(&m).contains(&leaving), "{m}");
+    let (s, m0) = body(
+        sub0[0]
+            .router
+            .raft_group_membership(ctx(), 0)
+            .await
+            .expect("group 0"),
+    );
+    assert_eq!(
+        (s, voters(&m0)),
+        (200, SUB0.to_vec()),
+        "the cluster's own group is untouched: {m0}"
+    );
+    let m = change(MembershipChange::AddLearner {
+        node: leaving,
+        raft: raft_addr(&ports, leaving),
+        http: format!("127.0.0.1:{}", 18000 + leaving),
+    })
+    .await;
+    assert!(
+        m["membership"]["learners"]
+            .as_array()
+            .is_some_and(|l| l.contains(&json!(leaving))),
+        "{m}"
+    );
+    let m = change(MembershipChange::Promote {
+        nodes: vec![leaving],
+        force: false,
+    })
+    .await;
+    assert_eq!(voters(&m), CATALOG.to_vec(), "{m}");
+    close(sub0.into_iter().chain(sub1).collect()).await;
+    let _ = std::fs::remove_dir_all(&root);
+}

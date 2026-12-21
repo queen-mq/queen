@@ -379,6 +379,19 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         let mut judged: Vec<String> = Vec::new();
         for op in ops {
             let kv_ns = op.ns();
+            if namespaces::is_probe_kv(tenant, kv_ns) {
+                // The operator's probe: a row of this group, of no namespace.
+                continue;
+            }
+            if op.is_write() && kv_ns == namespaces::PROBE_KV_NS {
+                return Err(Refusal::client(
+                    RESERVED_NAMESPACE,
+                    format!(
+                        "{} is the operator's write probe: no client writes it",
+                        namespaces::PROBE_KV_NS
+                    ),
+                ));
+            }
             if op.is_write() && (kv_ns == CATALOG_KV_NS || kv_ns == namespaces::CROSS_KV_NS) {
                 return Err(Refusal::client(
                     RESERVED_NAMESPACE,

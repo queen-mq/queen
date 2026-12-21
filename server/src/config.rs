@@ -43,7 +43,14 @@ pub fn is_reserved_tenant(tenant: &str) -> bool {
     t.eq_ignore_ascii_case(PROXY_SYSTEM_TENANT)
         || t.eq_ignore_ascii_case(SYSTEM_TENANT)
         || t.eq_ignore_ascii_case(crate::namespaces::CROSS_INDEX_TENANT)
+        || t.eq_ignore_ascii_case(PROBE_TENANT)
 }
+
+/// The tenant of the operator's write probe (`PUT /api/v1/system/raft/probe`,
+/// [`crate::rsm::facade::Rsm::raft_probe`]): one KV row per raft group. It has
+/// no namespace, so the write commits in the group it is sent to, wherever the
+/// catalog places anything else; no client addresses it.
+pub const PROBE_TENANT: &str = "00000000-0000-0000-0000-00000000fffb";
 
 /// The `JWT_ALGORITHM` values the broker accepts, in the order the boot error
 /// lists them. This is the ONE spelling of the set: `AuthConfig::validate` is
@@ -891,6 +898,7 @@ mod tests {
             PROXY_SYSTEM_TENANT,
             SYSTEM_TENANT,
             crate::namespaces::CROSS_INDEX_TENANT,
+            PROBE_TENANT,
         ] {
             assert!(is_reserved_tenant(reserved), "{reserved}");
             assert!(
@@ -906,9 +914,9 @@ mod tests {
         assert!(!is_reserved_tenant(DEFAULT_TENANT));
         assert!(!is_reserved_tenant(""));
         assert!(!is_reserved_tenant("aabbccdd-1122-3344-5566-778899aabbcc"));
-        // The index of steps across namespaces took `…fffc`; its neighbour
-        // below is nobody's.
-        assert!(!is_reserved_tenant("00000000-0000-0000-0000-00000000fffb"));
+        // The index of steps across namespaces took `…fffc`, the operator's
+        // probe `…fffb`; the neighbour below is nobody's.
+        assert!(!is_reserved_tenant("00000000-0000-0000-0000-00000000fffa"));
     }
 }
 

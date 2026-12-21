@@ -157,6 +157,15 @@ impl MoveRow {
             "keeping" | "cleaning" | "done" | "calledOff" | "failed"
         )
     }
+
+    /// Whether the move still keeps its source's copy at `now_us`: from
+    /// `keeping` until its keep time, while an undo can bring the namespace
+    /// back. A move's row stays at `keeping` once that time passed (its
+    /// source's copy is dropped by the source's watcher, and nothing writes
+    /// the row again): past it, the move holds nothing in either sub-cluster.
+    pub fn keeps_copy(&self, now_us: i64) -> bool {
+        self.step == "keeping" && self.keep_until_us.is_none_or(|k| now_us < k)
+    }
 }
 
 pub fn cancel_key(id: &str) -> String {
@@ -843,6 +852,24 @@ pub fn parse_members(v: &str) -> Result<Vec<(u64, String, String)>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A move keeps its source's copy only until its keep time: a
+    /// sub-cluster a move ever touched can be retired once that passed (its
+    /// row stays at `keeping`; nothing writes it again).
+    #[test]
+    fn a_move_keeps_its_copy_only_until_its_keep_time() {
+        let mut m: MoveRow = serde_json::from_value(serde_json::json!({
+            "id": "m-1", "tenant": "t", "namespace": "billing", "from": 0, "to": 1,
+            "step": "keeping", "startedUs": 1, "updatedUs": 2, "keepUntilUs": 1_000,
+        }))
+        .expect("a move row");
+        assert!(m.keeps_copy(999));
+        assert!(!m.keeps_copy(1_000), "past its keep time it keeps nothing");
+        m.keep_until_us = None;
+        assert!(m.keeps_copy(i64::MAX), "a keep without a time is kept");
+        m.step = "done".into();
+        assert!(!m.keeps_copy(0));
+    }
 
     fn row(key: &str, value: Value, version: u64) -> CatalogRow {
         CatalogRow {

@@ -1138,6 +1138,69 @@ pub enum KvFailure {
     Rsm(RsmError),
 }
 
+/// A node of one raft group asked about another: 404 `no_such_group`.
+pub(crate) fn no_such_group(group: usize) -> ApiOut {
+    ApiOut::json(
+        404,
+        serde_json::json!({
+            "ok": false,
+            "code": "no_such_group",
+            "error": format!("this node runs one raft group: it has no group {group}"),
+        })
+        .to_string(),
+    )
+}
+
+/// The write behind [`Rsm::raft_probe`]: one KV row of the probe's own
+/// tenant, through `r`, kept ten minutes. `{"applied": true}` once it
+/// committed; a refusal or a write that did not apply answers 503.
+pub(crate) async fn probe_through<R: Rsm + ?Sized>(r: &R, ctx: ReqCtx) -> Result<ApiOut, RsmError> {
+    let ctx = ReqCtx::new(crate::config::PROBE_TENANT, ctx.deadline);
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let op = serde_json::json!({
+        "op": "put",
+        "ns": crate::namespaces::PROBE_KV_NS,
+        "key": "probe",
+        "value": at,
+        "ttlSeconds": 600,
+    });
+    let refused = |code: &str, error: String| {
+        ApiOut::json(
+            503,
+            serde_json::json!({"applied": false, "code": code, "error": error}).to_string(),
+        )
+    };
+    match r.kv(ctx, KvReq { ops: vec![op] }).await {
+        Ok(out) => {
+            let applied = out
+                .results
+                .first()
+                .and_then(|v| v.get("applied"))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            if applied {
+                Ok(ApiOut::json(200, r#"{"applied":true}"#))
+            } else {
+                Ok(refused(
+                    "not_applied",
+                    "the probe's write did not apply".into(),
+                ))
+            }
+        }
+        Err(KvFailure::Rsm(e)) => Err(e),
+        Err(KvFailure::Invalid { reason, detail, .. }) => {
+            Ok(refused("invalid", format!("{reason}: {detail}")))
+        }
+        Err(KvFailure::Precondition { detail }) => Ok(refused("precondition", detail)),
+        Err(KvFailure::NotYet { reason, detail }) => {
+            Ok(refused("not_yet", format!("{reason}: {detail}")))
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Health (§14.1).
 // ---------------------------------------------------------------------------
@@ -1396,6 +1459,32 @@ pub trait Rsm: Send + Sync {
         change: crate::rsm::replicator::MembershipChange,
     ) -> Result<ApiOut, RsmError> {
         self.raft_change_membership(ctx, change).await
+    }
+
+    /// The membership of raft group `group` alone (`GET
+    /// /api/v1/system/raft/membership?group=g`), in the shape of a node of
+    /// one group: what the operator reads of a sub-cluster, or of the
+    /// catalog ([`crate::namespaces::CATALOG_GROUP`]). The default, a node
+    /// of one group, answers for group 0 and has no other: a catalog asked
+    /// of it must not be taken for its own group.
+    async fn raft_group_membership(&self, ctx: ReqCtx, group: usize) -> Result<ApiOut, RsmError> {
+        if group != 0 {
+            return Ok(no_such_group(group));
+        }
+        self.raft_membership(ctx).await
+    }
+
+    /// One write committed through raft group `group` (`PUT
+    /// /api/v1/system/raft/probe?group=g`; `None`: the node's own): what
+    /// proves a group commits before the operator stops one of its pods. The
+    /// default writes through this facade, in the probe's own tenant
+    /// ([`crate::config::PROBE_TENANT`]), which no namespace and no client
+    /// has, so the write lands where it is sent.
+    async fn raft_probe(&self, ctx: ReqCtx, group: Option<usize>) -> Result<ApiOut, RsmError> {
+        if let Some(g) = group.filter(|g| *g != 0) {
+            return Ok(no_such_group(g));
+        }
+        probe_through(self, ctx).await
     }
 
     /// Write one row of the tenant's namespace catalog on this raft group

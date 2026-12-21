@@ -161,7 +161,7 @@ pub fn pid_owner(r: &dyn OwnerReads, pid: Pid) -> Owner {
 /// the namespace an alias gives the KV namespace, or the locks of the key's
 /// name in the default namespace's locks; else the KV namespace's own.
 pub fn kv_owner(r: &dyn OwnerReads, tenant: &str, kv_ns: &str, key: Option<&str>) -> Owner {
-    if kv_ns == CATALOG_KV_NS || kv_ns == CROSS_KV_NS {
+    if kv_ns == CATALOG_KV_NS || kv_ns == CROSS_KV_NS || namespaces::is_probe_kv(tenant, kv_ns) {
         return Owner::Group;
     }
     if let Some(ns) = r.kv_alias(tenant, kv_ns) {
