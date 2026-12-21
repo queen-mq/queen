@@ -8,29 +8,29 @@ sidebar:
   order: 2
 ---
 
-The world is full of message brokers, and some of them are really powerful, with tons of useful features. So why build another one?
+The world is already full of message brokers, and many of them are battle-tested and packed with features. So why build another one?
 
-Back in 2025, while we were developing a product called Smartchat, we suffered heavily from head-of-line blocking in Kafka. The product was made of several services that talked through Kafka, and some of them processed messages with LLMs. Processing a message with an LLM can be slow, and how slow depends on the size and type of the message (plain text, XML...), so in production we saw messages wait seconds, sometimes minutes, behind heavier ones. This was expected when we chose Kafka for Smartchat, but there was no easy alternative (also because we used Kafka in every other product), so we stuck with it.
+Back in 2025, while we were building a product called Smartchat, we ran hard into head-of-line blocking in Kafka. Smartchat consisted of several services talking over Kafka, and some of them processed messages with LLMs. LLM calls can be slow, and how slow depends heavily on the size and format of each message (plain text, XML, and so on). In production, lightweight messages routinely sat waiting seconds, sometimes minutes, behind heavier ones on the same partition. We knew this tradeoff when we picked Kafka, but we already used Kafka across every other product and didn't see an easy alternative, so we lived with it.
 
-To solve the issue, we started with a hack. For the heavy topics, we consumed the messages and wrote them into a Postgres table with a `chat_id` column (one conversation between A and B, for example). Then a custom poller read that table, processed the messages of each chat in order, and pushed them again to another Kafka topic.
+To work around the problem, we started with a hack. For the heavy topics, we consumed messages from Kafka and wrote them into a Postgres table keyed by `chat_id` (one conversation between A and B, for example). A custom poller read from that table, processed each conversation's messages in order without blocking other chats, and published the results back to another Kafka topic.
 
-It was easy, and it worked very well. So in our minds a new model took shape, one that SQL represents very well, with these entities:
+It was simple, and it worked surprisingly well. From that hack, a clean data model took shape, one that maps naturally to four SQL tables:
 
-- the queue table
-- the partition table
-- the partition consumer table
-- the message table
+- queues
+- partitions
+- partition consumers
+- messages
 
 Like this:
 
-<Fig id="sql-schema" caption="The model as the broker's first schema wrote it (October 2025): four tables." />
+<Fig id="sql-schema" caption="The broker's first schema (October 2025): four tables." />
 
-Because we had to solve the same problem in another part of the application, we started to think about a generic solution. The idea was simple: an HTTP API on a Node.js server, which writes to and reads from Postgres tables. After the first MVP, we started to think that something good could come out of it. So we rewrote the MVP in C++, to get a statically typed language with stronger correctness guarantees, and replaced the SQL queries with stored procedures in Postgres. One month after the first idea, that custom broker was running in production, first for the heavy LLM queue, and one week later for all the other original Kafka topics too.
+When the same problem showed up in another part of the platform, we decided to turn the hack into a generic service. The first MVP was straightforward: an HTTP API on Node.js reading and writing those Postgres tables. Once we saw how well it worked, we realized we were onto something real. We rewrote it in C++ for static typing and tighter correctness guarantees, and moved the hot SQL paths into Postgres stored procedures. One month after the initial idea, that custom broker was running in production: first for the heavy LLM queue, and a week later for all of our original Kafka topics as well.
 
-Then, in July 2026, we redesigned the way data was saved in Postgres: no more a row for each message, but segments with offsets. To make it fast, we put a lot of in-memory data structures in the broker to speed up consuming. The new storage was so fast that our C++ design became the bottleneck. After some thought, we decided to rewrite it in Rust, because fast async I/O is much easier to write there than in C++ (no more custom libuv loops: we relied on the Tokio async runtime).
+In July 2026, we redesigned the Postgres storage layout. Instead of storing one row per message, we switched to segments with offsets and added in-memory data structures to speed up consumption. That made storage so fast that our C++ networking layer became the bottleneck. After some debate, we rewrote the broker in Rust, where high-throughput async I/O on Tokio is much easier to write and maintain than custom `libuv` event loops in C++.
 
-This version was faster than anything we ever needed, but it had one structural issue: the more data you store in the broker, the slower the system becomes. Postgres is fast and configurable, but it is a system you cannot fully tune from the outside: you have to follow its rules.
+That Rust + Postgres version was already faster than anything we needed, but it still had one structural flaw: the more data you kept in the broker, the slower the system got. Postgres is fast and flexible, but it's still an external system with its own rules that you can only tune so far from the outside.
 
-So we started to think about a new class of queue, stored on disk next to the ones in the database. The idea was sound, and after some tests we decided to remove the Postgres queue engine completely, write the storage on disk ourselves, and replicate it with Raft.
+So we started experimenting with a new queue engine backed by local disk logs alongside the database queues. The results were strong enough that we decided to drop the Postgres storage engine altogether, write our own on-disk log storage, and replicate it with Raft.
 
-The result of this rewrite is QueenMQ today: more than another broker, a kernel for distributed systems, replicated with Raft, with a single leader per tenant, able to sustain millions of messages per second at low latency, with a virtually unlimited number of partitions.
+That rewrite is QueenMQ today: more than another message broker, it's a kernel for distributed systems, replicated with Raft with one leader per tenant, sustaining millions of messages per second at low latency across virtually unlimited partitions.

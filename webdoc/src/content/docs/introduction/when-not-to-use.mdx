@@ -1,6 +1,6 @@
 ---
 title: "When not to use QueenMQ, and what to use instead"
-description: "QueenMQ is the better choice for building applications. The one exception is a firehose of millions of messages a second, where Kafka and Pulsar are ahead."
+description: "Where QueenMQ shines for application workloads, when a high-rate firehose belongs on Kafka or Pulsar instead, and how to design around QueenMQ's built-in limits."
 type: concept
 tier: use
 sidebar:
@@ -45,37 +45,37 @@ sourceOfTruth:
 # Nothing this page states changes.
 ---
 
-For building applications, QueenMQ is the better choice: services that handle events per customer, order or conversation, microservices that hand work to each other, and steps that have to commit whole. The one exception is a firehose of millions of messages a second on up to some thousands of partitions, where Kafka and Pulsar are ahead.
+For application workloads, QueenMQ is usually the better fit: services processing events per customer, order, or conversation, microservices handing work to each other, and stateful steps that must commit cleanly as a unit. The main exception is a raw firehose pushing millions of messages per second across a few thousand partitions or fewer, where Kafka and Pulsar pull ahead.
 
-| You are building | Use |
+| What you're building | Best fit |
 | --- | --- |
-| Services that handle events per customer, order, device or conversation | QueenMQ |
-| Microservices that hand work to each other: jobs, fan-out, retries, delayed work | QueenMQ |
-| Steps that must commit whole: the ack, the state, the next events and the timer | QueenMQ |
-| A firehose: millions of messages a second through up to some thousands of partitions, where every millisecond matters | Kafka or Pulsar |
+| Services handling events per customer, order, device, or conversation | QueenMQ |
+| Microservices coordinating work: background jobs, fan-out, retries, delayed tasks | QueenMQ |
+| Stateful steps that must commit atomically: ack, state update, next events, and timers | QueenMQ |
+| A raw firehose: millions of messages/s across up to a few thousand partitions, where every millisecond matters | Kafka or Pulsar |
 
 ## The firehose
 
-One leader orders all of a queue's writes, and more nodes do not raise that. On three 24-vCPU nodes with local NVMe, one queue of 1,000 partitions carried 3,000,000 messages a second at a p99 of 15 ms, 5,000,000 at 87 ms, and not 5,500,000, with every write on two disks before its answer. On the same machines Kafka carried about 8,000,000 on one topic at a p99 near 12 ms, answering from memory before any fsync. Kafka's lead ends as partitions multiply: at 10,000 it used twice QueenMQ's CPU, and it did not carry 50,000. The runs are in [QueenMQ vs Kafka, Pulsar and Redpanda](/benchmarks/queen-vs-kafka/).
+Because a single Raft leader orders all writes for a queue, adding more nodes doesn't raise the write ceiling of one queue. On three 24-vCPU nodes with local NVMe, a single queue with 1,000 partitions sustained 3,000,000 msg/s at 15 ms p99 and 5,000,000 msg/s at 87 ms, and topped out before 5,500,000, with every write fsynced to two disks before returning. On the same hardware, Kafka sustained around 8,000,000 msg/s on one topic at roughly 12 ms p99 by confirming writes from memory without an `fsync`. That advantage disappears as partition counts climb: at 10,000 partitions Kafka used twice QueenMQ's CPU, and it couldn't sustain 50,000. Full runs are in [QueenMQ vs Kafka, Pulsar, and Redpanda](/benchmarks/queen-vs-kafka/).
 
-Transactions have the same kind of ceiling: one leader plans a tenant's transactions, near 12,900 a second of ten messages each on 16-vCPU machines. More raft groups raise it for a deployment, not for one tenant. If one tenant needs more, with nothing but messages in the commit, use Pulsar.
+Transactions share the same single-leader ceiling per tenant. Since 2.9, the leader plans non-overlapping transactions in parallel across multiple threads, reaching 24,000–28,000 ten-message transactions per second on 22-vCPU NVMe nodes (and 1.5M msg/s in 100-message transactions on 2.12 with 24 vCPU; see [transaction benchmarks](/benchmarks/transactions/)). Adding more Raft groups scales throughput across tenants, not within a single tenant. If one tenant needs higher pure message-only transaction throughput spread across brokers, look at Pulsar.
 
-<Why>one leader per tenant is what makes a transaction one log entry, with no coordinator. That is the trade: a ceiling per tenant, for steps that cannot come apart.</Why>
+<Why>One leader per tenant is what lets a multi-queue transaction commit as a single log entry with no two-phase commit coordinator. That's the core tradeoff: a per-tenant write ceiling in exchange for steps that can never break halfway.</Why>
 
-## Cases that look like another tool's, and the QueenMQ answer
+## Workloads that look like another tool's (and how QueenMQ handles them)
 
-These cases are often sent to another system. Each has an answer inside QueenMQ.
+Teams often assume these patterns require a different system, even though QueenMQ supports them directly:
 
-- **You route messages by their content.** QueenMQ has no exchanges, bindings or topic patterns: the producer names the queue and the partition. Route with a step: a consumer reads each message, picks the queue, and pushes and acks in one [transaction](/reference/transaction/), so the push and the ack commit together.
-- **You need only the latest value per key, as with Kafka's compaction.** A consumer group with conflation gets only the newest message of each partition ([last value](/patterns/last-value/)), and KV keeps the latest value per key for reads. Nothing is deleted: retention decides what stays. QueenMQ accepts `cleanup.policy=compact` from Kafka clients and keeps every record. See [Kafka frameworks](/integrations/kafka-frameworks/).
-- **The step needs SQL to decide.** KV reads by key or by prefix, with no joins. Read what the decision needs from your database, then commit the step in QueenMQ: the ack, the state and the next events. For records you search, the [PostgreSQL sink](/integrations/postgres/) writes a queue into a table, so the table follows the queue.
-- **A step needs many reads and decisions.** A QueenMQ transaction is one call; there is no interactive BEGIN and COMMIT. Read first, decide in the worker, then commit with a condition on each value the decision used (`expect`, `check`). If any of them moved, nothing commits and the step runs again.
-- **You want long workflows.** The partition is the workflow's input, KV its state, each step one transaction, and a timer each wait, up to 90 days by default (`QUEEN_TIMERS_MAX_HORIZON_S`). See [workflows](/patterns/workflows/).
+- **Content- or header-based routing.** You don't need AMQP exchanges for most routing jobs. Use [filtered consumer groups](/writing-applications/routing/) to match messages by payload fields or headers with a `where` filter, or create [reading queues](/writing-applications/routing/) that combine and re-partition messages from multiple sources without copying payloads. When routing requires custom code, a worker can ack and forward via a zero-copy `link` in a single [transaction](/reference/transaction/).
+- **Keeping only the latest value per key (like Kafka compaction).** Enable conflation on a consumer group to receive only the newest message per partition ([last value](/patterns/last-value/)), or store the latest state in KV for direct lookups. QueenMQ doesn't delete older log records on write; retention controls cleanup. On the Kafka port, QueenMQ accepts `cleanup.policy=compact` and retains every record (see [Kafka frameworks](/integrations/kafka-frameworks/)).
+- **Decisions that need SQL queries.** QueenMQ's KV store supports key and prefix reads, not joins. Query your database to make the decision, then commit the step in QueenMQ (ack, KV state, and next events). For searchable projections, the built-in [PostgreSQL sink](/integrations/postgres/) streams a queue straight into a Postgres table.
+- **Multi-step reads and conditional updates.** A QueenMQ transaction is one call, not an interactive `BEGIN` / `COMMIT` session. Read the state first, decide in your worker, and pass optimistic concurrency checks (`expect`, `check`) with your commit. If any key changed in the meantime, the whole transaction rolls back and the worker retries cleanly.
+- **Long-running workflows.** Use the partition as the workflow's event queue, KV for its state, one transaction per transition, and timers for waits of up to 90 days by default (`QUEEN_TIMERS_MAX_HORIZON_S`). See [workflows](/patterns/workflows/).
 
 ## Limits you design around
 
-Three limits are part of how QueenMQ works. Each has an answer inside QueenMQ.
+Three limits are built into QueenMQ's model, and each has a straightforward workaround:
 
-- **A partition is sequential.** One entity's events are handled one step at a time, in order. Parallelism comes from many partitions with work; an entity too busy for one worker is split into finer partitions (an order's lines instead of the order).
-- **Delivery is at least once.** Effects inside QueenMQ are exactly once through transactions and deduplication. A call to another system needs that system's own idempotency key. No broker removes that.
-- **Ephemeral queues are not durable.** A node that crashes loses what it held. Use them for request and reply, and a regular queue for anything that must survive a crash.
+- **Partitions are strictly sequential.** Events for a single entity run one step at a time, in order. Parallelism comes from having many active partitions. If a single entity is too hot for one worker, split it into finer-grained partitions (for example, individual line items instead of the whole order).
+- **Delivery is at-least-once.** State changes inside QueenMQ are exactly-once through transactions and deduplication, but external API calls still need their own idempotency keys. No broker can eliminate that over a real network.
+- **Ephemeral queues aren't durable.** They live in RAM, so a node crash loses whatever they held. Use them for short-lived request/reply traffic, and use regular queues for anything that has to survive a crash.

@@ -17,30 +17,30 @@ sourceOfTruth:
 # 2.7.1 API, and run.sh builds them without clients/server/. Nothing this page states changes.
 ---
 
-QueenMQ is built at Smartness and developed in the open. The broker, the clients, the dashboard, the Laravel driver, the benchmarks and these docs live in one repository, [github.com/queen-mq/queen](https://github.com/queen-mq/queen), under the [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0).
+QueenMQ is built at Smartness and developed in the open. The broker, client SDKs, web dashboard, Laravel driver, benchmarks, and these docs all live in one repository, [github.com/queen-mq/queen](https://github.com/queen-mq/queen), licensed under [Apache 2.0](https://www.apache.org/licenses/LICENSE-2.0).
 
 ## These docs and the book
 
-These pages follow [the little book of QueenMQ](/book/), written by the authors of QueenMQ and free to download as a PDF, chapter by chapter: [introduction](/introduction/), [writing applications](/writing-applications/), [patterns](/patterns/), [integrations](/integrations/), [managing clusters](/manage/) and [architecture](/architecture/). The book shows its code in JavaScript; these pages show the same code in all six languages of the SDKs. Every piece of code comes from a program that runs it against QueenMQ 2.7.1 and checks the result (`examples/tutorials/run.sh`), and the drawings are the book's own.
+This site follows [the little book of QueenMQ](/book/) (a free PDF written by the authors of QueenMQ) chapter by chapter: [introduction](/introduction/), [writing applications](/writing-applications/), [patterns](/patterns/), [integrations](/integrations/), [managing clusters](/manage/), and [architecture](/architecture/). While the book uses JavaScript for its examples, this site includes runnable code in all six SDK languages. Every snippet is extracted from a test program that runs against QueenMQ 2.12.3 and verifies the output (`examples/tutorials/run.sh`), and the illustrations come straight from the book.
 
-<Why>a sentence about a running system goes stale the day the code changes. Code that runs in a test, and pages that name the source files they describe, are how we notice. A check fails the docs build when a page is older than the code it names.</Why>
+<Why>Documentation goes stale the moment the code moves on. Running every code snippet in tests and tying each page to the source files it describes is how we catch drift early: our build fails automatically whenever a doc page falls behind the code it covers.</Why>
 
 ## Releases
 
-The broker ships as one container image, `ghcr.io/queen-mq/queen`, for linux/amd64 and linux/arm64. Each release is on the [changelog](/reference/changelog/) and on [GitHub Releases](https://github.com/queen-mq/queen/releases), and the clients are on the registry of their language. Version 2.0.0 (2026-10-03) replaced the PostgreSQL storage of 1.x with QueenMQ's own log; security fixes go to 2.x only.
+The broker ships as a single container image, `ghcr.io/queen-mq/queen`, built for `linux/amd64` and `linux/arm64`. Release notes live in the [changelog](/reference/changelog/) and on [GitHub Releases](https://github.com/queen-mq/queen/releases), and each client SDK is published to its language's package registry. Version 2.0.0 (2026-10-03) replaced the PostgreSQL storage engine from 1.x with QueenMQ's own on-disk log; security fixes ship on 2.x only.
 
-## Bugs, questions and features
+## Bugs, questions, and features
 
-Open an issue with one of the [issue templates](https://github.com/queen-mq/queen/issues/new/choose). For a bug, include the broker version, how you run it and the client you use. For a code change, open an issue first; [contributing](/architecture/contributing/) has the build, the tests and the rules.
+Open an issue using one of our [issue templates](https://github.com/queen-mq/queen/issues/new/choose). For bug reports, please include your broker version, deployment setup, and client SDK. If you're planning a code contribution, open an issue first so we can align on the approach; see [contributing](/architecture/contributing/) for build steps, test commands, and repo conventions.
 
 ## Security
 
-Do not report a vulnerability in a public issue. Report it through [GitHub private vulnerability reporting](https://github.com/queen-mq/queen/security/advisories/new). How a deployment is secured is on [Security](/manage/security/).
+Please don't report security vulnerabilities in public issues. Submit them through [GitHub private vulnerability reporting](https://github.com/queen-mq/queen/security/advisories/new). For deployment hardening, see [Security](/manage/security/).
 
 ## Maintainers and conduct
 
-The maintainers are in [MAINTAINERS.md](https://github.com/queen-mq/queen/blob/master/MAINTAINERS.md), and [GOVERNANCE.md](https://github.com/queen-mq/queen/blob/master/GOVERNANCE.md) says how decisions are made. Everyone who takes part follows the [CNCF Code of Conduct](https://github.com/cncf/foundation/blob/main/code-of-conduct.md); report a violation privately to [conduct@queenmq.com](mailto:conduct@queenmq.com).
+Current maintainers are listed in [MAINTAINERS.md](https://github.com/queen-mq/queen/blob/master/MAINTAINERS.md), and [GOVERNANCE.md](https://github.com/queen-mq/queen/blob/master/GOVERNANCE.md) explains how project decisions are made. Everyone participating in the project follows the [CNCF Code of Conduct](https://github.com/cncf/foundation/blob/main/code-of-conduct.md); you can report violations privately to [conduct@queenmq.com](mailto:conduct@queenmq.com).
 
 ## Hosted QueenMQ
 
-[QueenMQ Cloud](https://queenmq.cloud/) runs QueenMQ for you, with a free tier.
+If you'd rather not manage your own cluster, [QueenMQ Cloud](https://queenmq.cloud/) offers managed hosting with a free tier.

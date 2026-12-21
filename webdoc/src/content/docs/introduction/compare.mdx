@@ -1,6 +1,6 @@
 ---
-title: "QueenMQ vs Kafka, RabbitMQ, SQS and Temporal"
-description: "Where QueenMQ stands next to Kafka, RabbitMQ, SQS FIFO, Pulsar and Temporal: what each one is built for, and which features QueenMQ has that they do not, and the reverse."
+title: "QueenMQ vs Kafka, RabbitMQ, SQS, and Temporal"
+description: "How QueenMQ compares with Kafka, RabbitMQ, SQS FIFO, Pulsar, and Temporal: what each system is built for, where QueenMQ wins, and where another tool fits better."
 type: concept
 tier: use
 sidebar:
@@ -33,65 +33,65 @@ sourceOfTruth:
 # partition under a name still being swept. Nothing this page states changes.
 ---
 
-Two questions separate these systems more than any feature list: how you keep order per entity when there are millions of entities, and what one commit covers when a service handles an event. QueenMQ's answers are a partition per entity, created by its first message, and one transaction that writes the ack, the state, the next events and the timers as one entry. Every system below answers differently, and each one is better than QueenMQ at something. Laravel teams on Horizon have their own comparison: [QueenMQ or Horizon](/integrations/laravel/queen-vs-horizon/).
+Two questions separate these systems more than any feature matrix: how you preserve per-entity ordering when you have millions of entities, and what a single commit actually covers when a service handles an event. QueenMQ's answers are one partition per entity (created automatically by its first message) and a single transaction that commits the ack, key-value state, follow-up events, and timers as one log entry. Every system below makes different tradeoffs, and every one of them beats QueenMQ at something. If you're a Laravel team currently on Horizon, see [QueenMQ or Horizon](/integrations/laravel/queen-vs-horizon/) instead.
 
-| | Order per entity from | Partition count to choose | One commit covers | You run |
+| | Per-entity ordering | Partition count to plan | One commit covers | What you operate |
 | --- | --- | --- | --- | --- |
-| **QueenMQ** | a partition per entity, created by its first message | none | the ack, KV state, pushes and timers, as one entry | one binary: one node, or a cluster of three or five |
-| **Kafka** | the key, hashed onto a partition | per topic, up front; it can only grow | records across partitions, and consumer offsets | Kafka brokers |
-| **Pulsar** | the key, with Key_Shared | per topic, up front | publishes and acks across topics | brokers, bookies and a metadata store |
-| **RabbitMQ** | a queue per entity, or a hash onto a fixed set of queues | the queues you declare | no atomic transaction | RabbitMQ nodes |
-| **SQS FIFO** | the message group ID | none | no transactions | nothing: a managed service |
-| **Temporal, Restate** | one workflow or object per entity key | none | a step of your code | their server, or their cloud |
-| **PostgreSQL and an outbox** | a sequence per entity, kept by the relay | none | the state and the outbox row; publish and ack commit apart | the database, a relay and a broker |
+| **QueenMQ** | One partition per entity, created on first push | None | Ack, KV state, pushes, and timers as one log entry | One binary (single node, or a 3- or 5-node cluster) |
+| **Kafka** | Key hashed onto a fixed partition | Per topic, up front (can only grow) | Records across partitions and consumer offsets | Kafka brokers |
+| **Pulsar** | Key with `Key_Shared` subscriptions | Per topic, up front | Publishes and acks across topics | Brokers, BookKeeper bookies, and a metadata store |
+| **RabbitMQ** | One queue per entity, or hashing onto a fixed set of queues | The queues you declare | No atomic cross-operation transaction | RabbitMQ nodes |
+| **SQS FIFO** | Message group ID | None | No transactions | Nothing (managed service) |
+| **Temporal, Restate** | One workflow or virtual object per entity key | None | One step of your workflow code | Their server or managed cloud |
+| **PostgreSQL + outbox** | Sequence per entity maintained by a relay | None | App state and outbox row (publish and ack commit separately) | Database, outbox relay, and message broker |
 
 ## Kafka
 
-A topic has a number of partitions chosen when you create it. Each key is hashed onto one, so an entity shares its partition with every other entity that hashes there, and a slow one delays the rest: the head-of-line blocking that started QueenMQ. A Kafka transaction makes writes to several partitions and the consumer's offsets atomic; state in your database stays outside it, and there is no delayed delivery.
+In Kafka, you pick a topic's partition count when you create it. Keys hash onto that fixed set, so an entity shares a partition with every other key that hashes to the same bucket. One slow message stalls all of them: the exact head-of-line blocking that led us to build QueenMQ. Kafka transactions make multi-partition writes and consumer offset commits atomic, but application state stays outside them and there's no built-in delayed delivery.
 
-**Better at:** latency and throughput up to about a thousand partitions, and the ecosystem (Connect, Streams, schema registries, log compaction). In our runs its p99 was 7.5 to 11 ms up to 1,000 partitions, against QueenMQ's 16.5 to 24, and one topic carried about 8,000,000 messages a second where one QueenMQ queue carried 5,000,000. Kafka answers once its replicas hold a write in memory, not on disk, which is most of that difference. QueenMQ's [Kafka port](/integrations/kafka/) lets existing Kafka clients connect.
+**Where Kafka wins:** raw latency and throughput up to roughly a thousand partitions, plus its mature ecosystem (Kafka Connect, Kafka Streams, schema registries, and log compaction). In our benchmarks, Kafka hit 7.5–11 ms p99 up to 1,000 partitions compared to QueenMQ's 16.5–24 ms, and pushed around 8M msg/s on one topic where a single QueenMQ queue topped out at 5M msg/s. Most of that gap comes from durability: Kafka confirms writes once replicas hold them in memory rather than after `fsync`. Existing Kafka clients can also talk to QueenMQ through its [built-in Kafka port](/integrations/kafka/).
 
 ## Pulsar
 
-Key_Shared keeps per-key order without a partition per key, transactions cover publishes and acks across topics, and shared subscriptions can delay delivery. It answers after an fsync on two of three bookies, the same durability as QueenMQ, which made it the fairest comparison in our runs.
+Pulsar's `Key_Shared` mode preserves per-key ordering without allocating a partition per key, its transactions cover publishes and acks across topics, and shared subscriptions support delayed delivery. Like QueenMQ, Pulsar confirms writes after an `fsync` on two of three bookies, making it our closest apples-to-apples benchmark comparison.
 
-**Better at:** latency and CPU at a few hundred and at ten thousand partitions, and transaction throughput: 14,400 transactions a second against QueenMQ's best of 8,900, in one raft group. Its transactions cover messages and acks, so your state still lives elsewhere, and at 50,000 partitions it could not keep up with the load QueenMQ carried.
+**Where Pulsar wins:** lower latency and CPU usage from a few hundred up to 10,000 partitions. In our head-to-head transaction benchmark against QueenMQ 2.0, Pulsar also led on transaction throughput (14,400 txn/s vs. 8,900 in a single Raft group), though QueenMQ's 2.9 footprint scheduler has since lifted single-group throughput to 24,000–28,000 txn/s on 22-vCPU NVMe nodes ([transaction benchmarks](/benchmarks/transactions/)). Pulsar transactions still cover only messages and acks (leaving application state elsewhere), and Pulsar couldn't hold the 3M msg/s rate at 100,000 partitions.
 
 ## RabbitMQ
 
-Producers publish to exchanges, and bindings route messages into queues. Competing consumers on one queue do not process in order, so order per entity needs a queue per entity, or a hash exchange over a fixed set of single-consumer queues. Channel transactions are not atomic, and AMQP 1.0 has none.
+Producers publish to exchanges, and bindings route messages into queues. Competing consumers on a single queue don't preserve order, so per-entity ordering requires either a queue per entity or a hash exchange feeding a fixed set of single-consumer queues. Channel transactions aren't atomic, and AMQP 1.0 has no transactions.
 
-**Better at:** routing. Exchanges, bindings, topic patterns and header matching have no QueenMQ equivalent: the producer names the queue and the partition. And more protocols: AMQP, MQTT, STOMP.
+**Where RabbitMQ wins:** AMQP-style routing and protocol support. Exchanges, wildcard topic bindings, and native AMQP, MQTT, and STOMP go beyond QueenMQ's [zero-copy routing](/writing-applications/routing/) (which covers payload and header filtering with `where`, reading queues, and transactional `link` forwarding, without AMQP exchanges).
 
 ## Amazon SQS
 
-FIFO queues keep order inside a message group, and a group needs no declaration: the closest idea to a QueenMQ partition. There is no transaction: deleting the input, sending the output and writing state are separate calls. Fan-out needs SNS, a deleted message cannot be read again, and a delay is at most 15 minutes, set on the queue.
+SQS FIFO queues preserve ordering per message group ID without requiring pre-declared partitions, making them the closest conceptual match to QueenMQ partitions. However, SQS has no transactions (deleting an input, publishing outputs, and updating state are separate calls), fan-out requires SNS, deleted messages can't be replayed, and per-queue delays max out at 15 minutes.
 
-**Better at:** nothing to operate. No server to run, patch or back up, and you pay per request.
+**Where SQS wins:** zero operational overhead. There's no cluster to run, patch, or back up, and you pay per request.
 
 ## Temporal and Restate
 
-Durable execution engines: you write the workflow as code, they record each step and replay your code on recovery. Restate journals an object's state, calls and timers with each step, the idea closest to QueenMQ's. QueenMQ keeps the state machine as data instead: the partition is its input, KV its state, one transaction one transition. Any language that speaks HTTP can be the worker, nothing replays your code, and it is also a broker, with consumer groups, fan-out and replay.
+Temporal and Restate are durable execution engines: you write workflows as ordinary code, and the runtime journals each step and replays your code on recovery. Restate's virtual objects (journaling an entity's state, calls, and timers per step) are especially close in spirit to QueenMQ. QueenMQ models the state machine as data instead: the partition is the input stream, KV holds the state, and each transaction is one transition. Any language with an HTTP client can run workers, nothing replays your code, and you get a full message broker with consumer groups, fan-out, and history replay in the same binary.
 
-**Better at:** long workflows written as code, where loops, waits of days and compensations read as one function.
+**Where Temporal and Restate win:** long-running, code-first workflows where loops, multi-day waits, and compensation logic are much easier to read as a single function.
 
 ## PostgreSQL and an outbox
 
-The stack most teams build: state and an outbox row in one database transaction, a relay that publishes the rows, an idempotency table on the consumer, and a jobs table for time. The database covers the state and the outbox row; the publish, the ack and the consumer's state are separate commits, and the idempotency table and the repair code stitch them together. QueenMQ 1.x itself ran on PostgreSQL.
+This is the architecture most teams piece together: write domain state and an outbox row in one database transaction, run a relay to publish rows to a broker, add an idempotency table on consumers, and keep a jobs table for delayed tasks. Postgres keeps the state and outbox row atomic, but publishing, acking, and consumer state still happen in separate commits, leaving the idempotency table and recovery code to hold it together. (QueenMQ 1.x itself ran on PostgreSQL.)
 
-**Better at:** relational state. SQL, joins, constraints and ad hoc queries. QueenMQ's KV reads by key or by prefix.
+**Where PostgreSQL wins:** relational data. SQL, joins, foreign-key constraints, and ad hoc queries belong in a real database; QueenMQ's KV store only supports point lookups and prefix scans.
 
 ## Measured side by side
 
-We ran QueenMQ, Kafka, Pulsar and Redpanda on the same three machines with the same loaders, from 10 to 10,000,000 partitions. QueenMQ's cost stays flat as partitions grow, because a partition is a few rows of state: a p99 of 15 to 25 ms on 21 to 28 cores, from 10 partitions to ten million. Kafka pays per partition and did not carry 50,000; Redpanda read 782 ms at 10,000; Pulsar held 20 to 25 ms up to 50,000 and did not carry 100,000. The tables and every condition are in [QueenMQ vs Kafka, Pulsar and Redpanda](/benchmarks/queen-vs-kafka/).
+We benchmarked QueenMQ, Kafka, Pulsar, and Redpanda on the exact same three NVMe machines with identical load generators from 10 up to 10,000,000 partitions. Because a QueenMQ partition is just a tiny amount of metadata, its cost stays flat: 15–25 ms p99 on 21–28 cores all the way from 10 partitions to 10 million. Kafka pays per partition and couldn't sustain 50,000; Redpanda spiked to 782 ms p99 at 10,000; Pulsar held 20–25 ms up to 50,000 and couldn't sustain 100,000. Full tables and test conditions are in [QueenMQ vs Kafka, Pulsar, and Redpanda](/benchmarks/queen-vs-kafka/).
 
-<Fig id="kafka-vs-queen" caption="Hashed partitions share one queue per partition; QueenMQ gives every entity its own." />
+<Fig id="kafka-vs-queen" caption="Hashed partitions force many keys to share one queue; QueenMQ gives every entity its own." />
 
 ## QueenMQ's limits
 
-- No routing: no exchanges, bindings or topic patterns.
-- Delivery is at least once. Effects inside QueenMQ are exactly once through transactions; a call to another system is outside any commit.
-- A transaction is one call, inside one tenant: there is no interactive BEGIN and COMMIT.
-- One leader orders every write of a raft group, which bounds one tenant's write rate. A hot partition is sequential by design.
+- **No AMQP exchanges or wildcard topic patterns.** QueenMQ provides built-in [zero-copy routing](/writing-applications/routing/) (filtered consumer groups, reading queues, and transactional links), but not AMQP exchanges, MQTT, or STOMP.
+- **At-least-once delivery.** State changes inside QueenMQ are exactly-once through transactions, but calls to external systems sit outside the commit.
+- **Single-call transactions per tenant.** A transaction is one atomic HTTP call scoped to one tenant, not an interactive `BEGIN` / `COMMIT` session.
+- **Single-leader write ceiling per Raft group.** One leader orders all writes for a tenant's Raft group, which bounds a single tenant's write rate. A hot partition is also strictly sequential by design.
 
-[When not to use it](/introduction/when-not-to-use/) names the one case where another system fits better, the firehose, and the QueenMQ answer to the others.
+See [When not to use it](/introduction/when-not-to-use/) for the one workload where another broker is clearly better (high-rate firehoses) and how QueenMQ handles the rest.

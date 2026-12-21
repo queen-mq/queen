@@ -59,16 +59,16 @@ timers, locks), QueenMQ gives a distributed system. **And they commit together.*
 
 Every queue splits into **FIFO subqueues, one per entity**, each with its own state.
 
-Take a message, update the state, send the next ones: **one transaction**.
+Pop a message, update state, publish the next events: **all in one transaction**.
 
-All in **one log**. So it's also **the broker**: any number of readers, replay from any point.
+All in **one log**. So it's also **a full broker**: multiple consumer groups and replay from any point.
 
-**One Rust binary, replicated with Raft**, Apache-2.0. Nothing else to run.
+**One Rust binary, replicated with Raft**, Apache-2.0. Nothing else to deploy.
 
-**Proof:** [568 Jepsen tests passed](https://queenmq.com/benchmarks/jepsen/) · [3M msg/s](https://queenmq.com/benchmarks/queen-vs-kafka/#3000000-msgs-of-256-byte-messages) on three nodes and ten million queues, with every write synced to disk on two. In production at [Smartness](https://www.smartness.com/en).
+**Proof:** [568 Jepsen tests passed](https://queenmq.com/benchmarks/jepsen/) (our own suite built with the Jepsen library) · [3M msg/s](https://queenmq.com/benchmarks/queen-vs-kafka/#3000000-msgs-of-256-byte-messages) on three nodes across 10 million partitions, with every write fsynced to disk on two. Running in production at [Smartness](https://www.smartness.com/en).
 
-Why it exists: head-of-line blocking in Kafka led to a Postgres poller, then a broker in C++, then
-this Rust broker, which writes its own log on disk. [The story](https://queenmq.com/introduction/why/).
+Why we built it: head-of-line blocking in Kafka led to a Postgres poller, then a broker in C++, and
+finally this Rust broker with its own on-disk log. [Read the story](https://queenmq.com/introduction/why/).
 
 <div align="center">
 
@@ -80,29 +80,29 @@ this Rust broker, which writes its own log on disk. [The story](https://queenmq.
 
 ## Features
 
-- **A FIFO queue per entity**: a customer, an order, a conversation. The push that names a partition creates it, order holds inside it, and one queue has held **ten million partitions**
-- **One transaction per step**: the ack, the new state, the next messages and a timer commit as **one log entry**, or none of them does
-- **Consumer groups** for fan-out, each with its own cursor, or **queue mode** without a group: each message goes to one worker
-- **Leases** instead of static assignment: a worker holds a partition's batch for `leaseTime`, renews it for long work, and a message whose lease runs out comes back (**at-least-once**)
-- **Replay from any point**: consuming does not delete. A new group starts from a point in time, a seek moves a group, and `fetch` reads a partition by offset with no group at all
-- **Deduplication** by `transactionId`: a repeat inside the window (an hour by default) writes nothing and answers `duplicate`
-- **Retries and dead letters**: a failed message comes back after a delay, a few times, then goes to the dead-letter queue, and its partition moves on
-- **State per entity** in a key-value store, with TTLs and conditional writes, inside your transactions
-- **Timers** that fire as real messages, keyed, and replaced by scheduling again
-- **Locks and semaphores**, with a guard on the transaction that only the holder can commit
-- **Streams with windows**: tumbling, sliding and session windows over any queue, in JavaScript, Python, Go and Rust
-- **Conflation**: a conflating group gets only the newest message of each partition
-- **Ephemeral queues** in memory, outside the log, for request/reply
-- **A Kafka port**: unchanged Kafka producers and consumers work against QueenMQ
-- **Connectors run by the broker**: PostgreSQL in and out, MySQL in, S3 out, with no other process
-- **Tenants, API keys and quotas** behind the built-in proxy, and **client tokens** scoped to the names they may touch
-- **Encryption** of payloads on disk, with `QUEEN_ENCRYPTION_KEY`
-- **Replicated with Raft**: a write is answered when a majority of the nodes (two of three) has it on disk
-- **A standby cluster** in another site, which takes over with one call
-- **A plain HTTP and JSON interface** on port 6632, and SDKs for JavaScript, Python, Go, Rust, PHP and C++
-- **The console** in the same process, **Prometheus metrics** at `/metrics/prometheus` and a **health score** from 0 to 100
-- **Backups** of a running node's data directory
-- **One binary, no external database**: one image for linux/amd64 and linux/arm64
+- **A FIFO queue per entity**: one partition per customer, order, or conversation. Created automatically on first push, strictly ordered inside, and benchmarked up to **10 million partitions** in one queue
+- **One transaction per step**: ack inputs, update state, publish follow-up messages, and schedule timers as **one atomic log entry**, all or nothing
+- **Consumer groups** for fan-out with independent cursors, or **queue mode** without a group so each message goes to a single worker
+- **Leases** instead of static partition assignment: workers lease a batch for `leaseTime`, renew for long jobs, and expired leases automatically redeliver (**at-least-once**)
+- **Replay from any point**: consuming doesn't delete messages. Start a new group from any timestamp, seek an existing group, or read by offset with `fetch` without a group
+- **Deduplication** by `transactionId`: retries within the dedup window (1 hour by default) skip the write and return `duplicate`
+- **Retries and dead letters**: failed messages retry with backoff, then move to the dead-letter queue so the rest of the partition keeps moving
+- **State per entity** in a built-in key-value store with TTLs and conditional writes inside your transactions
+- **Timers** that fire as real messages, keyed so rescheduling replaces the previous timer cleanly
+- **Locks and semaphores** with fencing tokens that guard transactions so only the active holder can commit
+- **Streams with windows**: tumbling, sliding, and session windows over any queue in JavaScript, Python, Go, and Rust
+- **Conflation**: deliver only the latest message per partition for a consumer group
+- **Ephemeral queues** kept strictly in RAM outside the log for low-latency request/reply
+- **A Kafka port**: point existing Kafka producers and consumers straight at QueenMQ with no client changes
+- **Connectors run by the broker**: PostgreSQL in and out, MySQL in, and S3 out with no separate connector cluster to manage
+- **Tenants, API keys and quotas** behind the built-in proxy, plus **client tokens** scoped to specific queues and keys
+- **Encryption** at rest for queue payloads using `QUEEN_ENCRYPTION_KEY`
+- **Replicated with Raft**: writes aren't confirmed until a majority of nodes (two of three) fsync them to disk
+- **A standby cluster** in another region or site that promotes to primary with one API call
+- **A plain HTTP and JSON interface** on port 6632, backed by thin SDKs for JavaScript, Python, Go, Rust, PHP, and C++
+- **The console** served from the same binary, alongside **Prometheus metrics** at `/metrics/prometheus` and a 0–100 **health score**
+- **Backups** taken directly from a running node's data directory
+- **One binary, no external database**: a single container image for `linux/amd64` and `linux/arm64`
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/readme/kafka-vs-queen.dark.svg">
@@ -208,10 +208,10 @@ Any other language speaks JSON over HTTP: every call is in the
 
 ## Console
 
-The console is served by the broker itself, at http://localhost:6632: the cluster and its health
-score, every queue and partition, messages, dead letters, state, timers, streams and connectors.
-Behind the built-in proxy, people sign in to it, and each tenant sees its own queues. Its Overview
-is the picture [above](#what-is-queenmq).
+The web console ships inside the broker binary at http://localhost:6632, showing cluster health,
+every queue and partition, messages, dead letters, KV state, timers, streams, and connectors. Behind
+the built-in proxy, users sign in and each tenant sees only its own queues. Its Overview screen is
+shown [above](#what-is-queenmq).
 
 ---
 
@@ -405,10 +405,11 @@ await queen.queue('orders')
 
 ### 3. Push to a partition
 
-**Partitions are for ordering. Not for scaling.** In Kafka you choose a number of partitions and
-hash keys onto them, so a slow customer holds up every customer that shares its partition. Here a
-partition is one entity's own queue: a customer, an order, a conversation. The push that names it
-creates it, order holds inside it, and one queue has held ten million.
+**Partitions are for ordering. Not for scaling.** In Kafka, you pick a fixed partition count and
+hash keys onto them, so one slow customer stalls every other customer sharing that partition. In
+QueenMQ, each entity gets its own partition: a customer, an order, or a conversation. The first push
+creates it automatically, order holds inside it, and we've benchmarked ten million partitions in a
+single queue.
 
 <!-- guide: push -->
 ```js
@@ -437,8 +438,9 @@ await queen.queue('orders')
 
 ### 5. One step, one commit
 
-The ack, the order's new state, the next event and tomorrow's reminder commit as one log entry, or
-none of them does. That one call replaces the outbox table, the idempotency table and the cron job.
+Acknowledge the input, update the order's state, publish the next event, and schedule tomorrow's
+reminder as a single log entry, all or nothing. That one call replaces your outbox table,
+idempotency table, and cron job.
 
 <!-- guide: transaction -->
 ```js
@@ -505,15 +507,15 @@ them, and the tests run them.
 
 ## Benchmarks
 
-Three GCP nodes, 24 vCPU each, local NVMe. A write is confirmed only after two nodes have written
-it to disk (fsync). Kafka, Pulsar and Redpanda ran on the same machines.
+Measured on three 24-vCPU GCP nodes with local NVMe. Writes aren't confirmed until two nodes fsync
+them to disk. Kafka, Pulsar, and Redpanda ran on the same hardware.
 
-- [**3M msg/s**](https://queenmq.com/benchmarks/queen-vs-kafka/#3000000-msgs-of-256-byte-messages) in and out of one queue, from 10 to 10M partitions, p99 15-25 ms. Kafka and Redpanda could not keep up at 50,000 partitions, Pulsar at 100,000.
-- [**1M msg/s**](https://queenmq.com/benchmarks/queen-vs-kafka/#1000000-msgs-of-1-kb-messages) of 1 KB messages (about 1 GB/s), p99 16-22 ms.
-- [**5M msg/s**](https://queenmq.com/benchmarks/queen-vs-kafka/#the-ceiling-at-1000-partitions) on one queue at most.
-- **100 GB of lag drained in 32 seconds** (3.4 GB/s).
-- [**28 s**](https://queenmq.com/manage/recovery/) for a node away five minutes to rejoin a cluster holding 521 GB a node: it gets only what it missed, a 1.1 GB delta, and a restart reads hash sidecars instead of its logs (20 s where it took 171 to 201 s).
-- [**4 ms**](https://queenmq.com/benchmarks/transactions/) p99 for a 10-message transaction, at 6,000 transactions per second.
+- [**3M msg/s**](https://queenmq.com/benchmarks/queen-vs-kafka/#3000000-msgs-of-256-byte-messages) in and out of one queue, flat from 10 to 10M partitions at 15-25 ms p99. Kafka and Redpanda couldn't hold this rate at 50,000 partitions; Pulsar dropped off at 100,000.
+- [**1M msg/s**](https://queenmq.com/benchmarks/queen-vs-kafka/#1000000-msgs-of-1-kb-messages) with 1 KB messages (about 1 GB/s), 16-22 ms p99.
+- [**5M msg/s**](https://queenmq.com/benchmarks/queen-vs-kafka/#the-ceiling-at-1000-partitions) peak throughput on a single queue (1,000 partitions).
+- **100 GB of backlog drained in 32 seconds** (3.4 GB/s sustained).
+- [**28 s**](https://queenmq.com/manage/recovery/) for a node offline for five minutes to rejoin a cluster storing 521 GB per node: it streams only the 1.1 GB delta it missed, and restarts read hash sidecars instead of scanning full logs (20 s vs. 171-201 s before).
+- [**4 ms**](https://queenmq.com/benchmarks/transactions/) p99 commit latency for a 10-message transaction at 6,000 transactions/s.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/bench-queen-e2e-dark.svg">
@@ -530,9 +532,9 @@ Full details: [queenmq.com/benchmarks](https://queenmq.com/benchmarks/)
 
 ## Proven
 
-- In production at [Smartness](https://www.smartness.com/en).
-- [568 Jepsen tests](https://queenmq.com/benchmarks/jepsen/) on 2.9, all passed. No acknowledged message lost, no lease held twice.
-- Written in Rust. Apache-2.0.
+- Running in production at [Smartness](https://www.smartness.com/en).
+- [568 Jepsen tests](https://queenmq.com/benchmarks/jepsen/) (our own suite built with the Jepsen library) all passed on 2.12: no acknowledged message lost, no overlapping leases.
+- Written in Rust, open source under Apache-2.0.
 
 ---
 

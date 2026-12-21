@@ -29,14 +29,13 @@ export const HOME_TITLE = "A kernel for distributed systems, and a message broke
 
 /** One line describing the page, for the index and corpus rows that list it. */
 export const HOME_SUMMARY =
-  "The landing page: a kernel for distributed systems (a FIFO queue and state per entity, one " +
-  "transaction per step, all in one log, and so also the broker), that step in code (JavaScript), " +
-  "why a kernel in five lines, what " +
-  "it replaces and what you keep, why trust it (568 tests of our own written with the Jepsen " +
-  "library, 3M msg/s on three nodes, in production, and the limit), the console on a cluster of " +
-  "ten million partitions, every feature with its docs page, why partitions are for ordering and " +
-  "one step is one commit, the measured numbers with their conditions, how to run a node and add " +
-  "a client in JavaScript, Python, Go, Rust, PHP or C++, and where to go next.";
+  "The landing page: QueenMQ as a kernel for distributed systems (one FIFO partition and state per " +
+  "entity, one atomic transaction per step, all in one log, so it's also the message broker), a " +
+  "JavaScript transaction example, what it replaces and what you keep, proof (568 tests of our own " +
+  "built with the Jepsen library, 3M msg/s across three nodes and 10M partitions, running in " +
+  "production, plus the main limit), the console on a cluster of 10 million partitions, every " +
+  "feature linked to its docs, why partitions are for ordering and one step is one commit, " +
+  "benchmark numbers with conditions, quick-start commands for six languages, and where to go next.";
 
 /** The release line, "2.12" from the image's tag, so the two move together. */
 export const LINE = IMAGE.slice(IMAGE.lastIndexOf(":") + 1).split(".").slice(0, 2).join(".");
@@ -85,22 +84,22 @@ export const why = {
   title: "Why a kernel",
   lines: [
     "Every queue splits into FIFO subqueues, one per entity, each with its own state.",
-    "Take a message, update the state, send the next ones: one transaction.",
+    "Pop a message, update state, publish the next events: all in one transaction.",
     "All in one log.",
-    "So it's also the broker: any number of readers, replay from any point.",
-    "One Rust binary, replicated with Raft, Apache-2.0. Nothing else to run.",
+    "So it's a full broker too: multiple consumer groups and replay from any point.",
+    "One Rust binary, replicated with Raft, Apache-2.0. Nothing else to deploy.",
   ],
   replaces: {
     label: "It replaces",
     text:
-      "the broker (Kafka, RabbitMQ, SQS) and the glue around it: the Redis lock, the cron job, the retry " +
-      "table, the idempotency table. With the PostgreSQL connector, Debezium too.",
+      "the message broker (Kafka, RabbitMQ, SQS) and the glue around it: Redis locks, cron jobs, retry " +
+      "tables, and idempotency tables. With the PostgreSQL connector, Debezium too.",
   },
   keeps: {
     label: "You keep",
     text:
-      "your database. QueenMQ's state has no queries, so the records you search stay in PostgreSQL, or " +
-      "wherever they live today.",
+      "your database. QueenMQ's key-value store doesn't run SQL queries, so searchable records stay in " +
+      "PostgreSQL or wherever they live today.",
   },
 };
 
@@ -116,18 +115,18 @@ export const trust: { title: string; rows: { title: string; body: string; href: 
   rows: [
     {
       title: "568 tests",
-      body: "Our own, written with the Jepsen library. All valid on 2.12: no acknowledged message lost, no lease held twice.",
+      body: "Our own suite, built with the Jepsen library. All 568 passed on 2.12: no acknowledged message lost, no overlapping leases.",
       href: "/benchmarks/jepsen/",
     },
     {
       title: "3M msg/s",
-      body: "On three nodes and ten million queues, with every write synced to disk on two.",
+      body: "On three nodes across 10 million partitions, with every write fsynced to disk on two.",
       href: "/benchmarks/queen-vs-kafka/#3000000-msgs-of-256-byte-messages",
     },
-    { title: "In production", body: "At Smartness, where QueenMQ is built.", href: "/introduction/about/" },
+    { title: "In production", body: "Running in production at Smartness, where QueenMQ is built.", href: "/introduction/about/" },
     {
       title: "The limit",
-      body: "A transaction is one call, not a SQL session. Your own database is outside it.",
+      body: "Transactions are single-call commits, not interactive SQL sessions, and your own database sits outside them.",
       href: "/writing-applications/transactions/",
     },
   ],
@@ -156,18 +155,18 @@ export const nextSection = {
 export const book = {
   title: "The little book of QueenMQ",
   body:
-    "The whole story in one free PDF, written by the authors of QueenMQ: what it is and why we " +
-    "built it, how to build with it, how to run it, and how it works inside.",
+    "The full story in one free PDF, written by the authors of QueenMQ: why we built it, " +
+    "how to build with it, how to run it in production, and how it works under the hood.",
   href: "/book/",
 };
 
 export const start: { title: string; body: string; href: string }[] = [
-  { title: "Write applications", body: "Every feature of the client, one page each, in six languages.", href: "/writing-applications/" },
-  { title: "Pick a client", body: "Six SDKs, curl, queenctl and the broker embedded in Rust.", href: "/writing-applications/clients/" },
-  { title: "The model", body: "Partitions, leases, transactions and a plain HTTP interface.", href: "/introduction/model/" },
-  { title: "Patterns", body: "Work queue, pub/sub, request/reply, workflows, rate limits and more.", href: "/patterns/" },
-  { title: "Kafka, PostgreSQL, S3", body: "Kafka protocol, PostgreSQL in and out, S3 export, all inside the broker.", href: "/integrations/" },
-  { title: "Compare", body: "Against Kafka, RabbitMQ, SQS and Temporal, and when to pick them.", href: "/introduction/compare/" },
+  { title: "Write applications", body: "Every client feature, one page each, with runnable code in six languages.", href: "/writing-applications/" },
+  { title: "Pick a client", body: "Six SDKs, plain HTTP/curl, queenctl, or an embedded Rust broker.", href: "/writing-applications/clients/" },
+  { title: "The model", body: "Entity partitions, leases, atomic transactions, and a plain HTTP API.", href: "/introduction/model/" },
+  { title: "Patterns", body: "Work queues, pub/sub, request/reply, workflows, rate limits, and more.", href: "/patterns/" },
+  { title: "Kafka, PostgreSQL, S3", body: "Built-in Kafka protocol port, PostgreSQL connectors, and S3 export.", href: "/integrations/" },
+  { title: "Compare", body: "Side by side against Kafka, RabbitMQ, SQS, Pulsar, and Temporal, and when to pick them.", href: "/introduction/compare/" },
 ];
 
 /** The last line of the markdown twin, as of the README. */
