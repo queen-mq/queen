@@ -332,9 +332,21 @@ fn now_ms() -> u64 {
 #[derive(Default)]
 pub(super) struct Catalogs {
     by_tenant: RwLock<HashMap<String, Cached>>,
+    /// How many tenants' cached catalogs name a home (`namespaces[""]`),
+    /// stored after each write that changes a catalog: while it is zero,
+    /// [`Catalogs::home_of`] (asked for nearly every request) takes no lock.
+    homes_n: std::sync::atomic::AtomicUsize,
 }
 
 impl Catalogs {
+    fn recount(&self, map: &HashMap<String, Cached>) {
+        let n = map
+            .values()
+            .filter(|c| c.catalog.namespaces.contains_key(""))
+            .count();
+        self.homes_n.store(n, std::sync::atomic::Ordering::Release);
+    }
+
     fn get(&self, tenant: &str) -> Option<(Arc<Catalog>, Instant)> {
         let map = self.by_tenant.read().unwrap_or_else(|p| p.into_inner());
         map.get(tenant).map(|c| {
@@ -351,6 +363,7 @@ impl Catalogs {
         let mut map = self.by_tenant.write().unwrap_or_else(|p| p.into_inner());
         let before = map.len();
         map.retain(|_, c| c.used.load(std::sync::atomic::Ordering::Relaxed) >= cut);
+        self.recount(&map);
         before - map.len()
     }
 
@@ -365,6 +378,7 @@ impl Catalogs {
                 used: std::sync::atomic::AtomicU64::new(now_ms()),
             },
         );
+        self.recount(&map);
     }
 
     /// Mark `tenant`'s copy as being read again: `false` when it already is.
@@ -389,6 +403,9 @@ impl Catalogs {
     /// The tenant's learned home sub-cluster and version from its `ns/` row
     /// (or a `WrongGroup` home redirect), when known.
     pub(super) fn home_of(&self, tenant: &str) -> Option<(usize, u64)> {
+        if self.homes_n.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            return None;
+        }
         let map = self.by_tenant.read().unwrap_or_else(|p| p.into_inner());
         let cat = &map.get(tenant)?.catalog;
         let g = *cat.namespaces.get("")?;
@@ -425,7 +442,9 @@ impl Catalogs {
             }
         }
         cached.catalog = Arc::new(cat);
-        cached.catalog.clone()
+        let out = cached.catalog.clone();
+        self.recount(&map);
+        out
     }
 }
 
@@ -5205,5 +5224,46 @@ impl GroupRouter {
                 r.catalogs.drop_idle(CATALOG_IDLE);
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod home_cache_tests {
+    use super::*;
+
+    /// [`Catalogs::home_of`] answers off a count while no cached catalog
+    /// names a home: each write of the cache (a read, a learned refusal, an
+    /// idle tenant dropped) must keep it, or a learned home goes unseen.
+    #[test]
+    fn the_learned_homes_count_follows_every_write_of_the_cache() {
+        let homes = |c: &Catalogs| c.homes_n.load(std::sync::atomic::Ordering::Acquire);
+        let cats = Catalogs::default();
+        assert_eq!(cats.home_of("acme"), None);
+        cats.learn(
+            "beta",
+            &WrongGroup {
+                group: 1,
+                namespace: Some(String::new()),
+                queue: None,
+                placed: true,
+                version: Some(2),
+            },
+        );
+        assert_eq!(homes(&cats), 1, "a learned home is counted");
+        assert_eq!(cats.home_of("beta"), Some((1, 2)));
+        let mut cat = Catalog::default();
+        cat.namespaces.insert("billing".into(), 1);
+        cats.put("acme", Arc::new(cat.clone()));
+        assert_eq!(homes(&cats), 1, "a namespace row is no home");
+        assert_eq!(cats.home_of("acme"), None);
+        cat.namespaces.insert(String::new(), 1);
+        cat.versions.insert(String::new(), 4);
+        cats.put("acme", Arc::new(cat));
+        assert_eq!(homes(&cats), 2, "a catalog read with a home is counted");
+        assert_eq!(cats.home_of("acme"), Some((1, 4)));
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(cats.drop_idle(Duration::from_millis(1)), 2);
+        assert_eq!(homes(&cats), 0, "idle tenants dropped take their homes");
+        assert_eq!(cats.home_of("acme"), None);
     }
 }

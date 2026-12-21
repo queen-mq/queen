@@ -246,6 +246,10 @@ pub struct GroupRouter {
     /// swapped whole when a sub-cluster joins (part 2 of
     /// PLAN_GROUPS_AND_MOVES.md).
     table: std::sync::RwLock<Arc<Table>>,
+    /// The table's group count, kept beside it (stored under its write lock;
+    /// the table only grows): [`GroupRouter::default_group`], asked for
+    /// nearly every request, reads it without taking the table's lock.
+    groups_n: std::sync::atomic::AtomicUsize,
     /// How many of the groups, from the first, place tenants
     /// (`QUEEN_RAFT_GROUPS`); the rest are namespace groups.
     tenant_groups: usize,
@@ -345,8 +349,10 @@ impl GroupRouter {
         assert!(local.iter().any(|l| *l), "a node runs a group");
         let first = local.iter().position(|l| *l).unwrap_or(0);
         let notifier = groups[first].notifier().cloned();
+        let groups_n = std::sync::atomic::AtomicUsize::new(groups.len());
         GroupRouter {
             table: std::sync::RwLock::new(Arc::new(Table { groups, local })),
+            groups_n,
             tenant_groups,
             notifier,
             overrides,
@@ -401,6 +407,8 @@ impl GroupRouter {
             groups,
             local: flags,
         });
+        self.groups_n
+            .store(t.groups.len(), std::sync::atomic::Ordering::Release);
     }
 
     /// The first group this node runs: the one that answers for the node
@@ -416,18 +424,15 @@ impl GroupRouter {
     /// redirect (`Catalogs`) or the cluster catalog (`CatalogCopy.homes` /
     /// `default_home`), falling back to static tenant hashing / pins.
     fn default_group(&self, tenant: &str) -> usize {
-        let n = self.group_count();
+        // Nearly every request asks this, on every core: no lock is taken
+        // unless some tenant has a home row (the group count, the learned
+        // homes and the catalog's homes each have an atomic beside their lock).
+        let n = self.groups_n.load(std::sync::atomic::Ordering::Acquire);
         let learned = self.catalogs.home_of(tenant).filter(|(g, _)| *g < n);
         let from_cluster = self
             .cluster
             .as_ref()
-            .and_then(|v| {
-                let copy = v.copy();
-                copy.homes
-                    .get(tenant)
-                    .map(|h| (h.sub_cluster, h.version))
-                    .or(Some((copy.default_home, 0)))
-            })
+            .map(|v| v.home_of(tenant))
             .filter(|(g, _)| *g < n);
         match (learned, from_cluster) {
             (Some((lg, lv)), Some((cg, cv))) => {

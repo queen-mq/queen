@@ -28,7 +28,7 @@ pub struct ClusterView {
     /// One handle per catalog member: this node's own catalog group when it
     /// is one, a remote handle with that member's address otherwise.
     members: Vec<Arc<dyn Rsm>>,
-    copy: RwLock<CatalogCopy>,
+    copy: CopyCell,
     /// Each sub-cluster's latest leader node id as learned from catalog
     /// reports (`sub_cluster → node_id`).
     leaders: RwLock<std::collections::BTreeMap<usize, u64>>,
@@ -91,7 +91,7 @@ impl ClusterView {
         ClusterView {
             me,
             members,
-            copy: RwLock::new(copy),
+            copy: CopyCell::new(copy),
             leaders: RwLock::new(Default::default()),
             path,
             data_dir,
@@ -111,6 +111,22 @@ impl ClusterView {
     /// The catalog as this node holds it.
     pub fn copy(&self) -> CatalogCopy {
         self.copy.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// `tenant`'s home as this node's catalog copy records it (its `homes`
+    /// row, else `default_home` at version 0). The router asks it for nearly
+    /// every request: with no `homes` row at all (the common case) it reads
+    /// two atomics and takes no lock; otherwise it reads under the lock and
+    /// clones nothing.
+    pub fn home_of(&self, tenant: &str) -> (usize, u64) {
+        use std::sync::atomic::Ordering;
+        if !self.copy.any_home.load(Ordering::Acquire) {
+            return (self.copy.default_home.load(Ordering::Acquire), 0);
+        }
+        let copy = self.copy.read().unwrap_or_else(|e| e.into_inner());
+        copy.homes
+            .get(tenant)
+            .map_or((copy.default_home, 0), |h| (h.sub_cluster, h.version))
     }
 
     /// Each sub-cluster's latest leader node id as learned from catalog
@@ -2346,6 +2362,39 @@ impl GroupRouter {
 mod whole_cluster_tests {
     use super::*;
 
+    /// The router reads a tenant's home off two atomics while no tenant has a
+    /// `homes` row: each write of the copy must store them, or the router
+    /// routes by a home the catalog no longer gives (or misses a new one).
+    #[test]
+    fn the_home_flags_follow_every_write_of_the_copy() {
+        use std::sync::atomic::Ordering;
+        let cell = CopyCell::new(two_sub_clusters());
+        assert!(!cell.any_home.load(Ordering::Acquire));
+        assert_eq!(cell.default_home.load(Ordering::Acquire), 0);
+        cell.write().unwrap_or_else(|e| e.into_inner()).default_home = 1;
+        assert_eq!(cell.default_home.load(Ordering::Acquire), 1);
+        assert!(!cell.any_home.load(Ordering::Acquire));
+        cell.write()
+            .unwrap_or_else(|e| e.into_inner())
+            .homes
+            .insert(
+                "acme".into(),
+                cat::HomeRow {
+                    tenant: "acme".into(),
+                    sub_cluster: 1,
+                    version: 3,
+                    updated_us: 0,
+                },
+            );
+        assert!(cell.any_home.load(Ordering::Acquire));
+        cell.write()
+            .unwrap_or_else(|e| e.into_inner())
+            .homes
+            .clear();
+        assert!(!cell.any_home.load(Ordering::Acquire));
+        assert_eq!(cell.default_home.load(Ordering::Acquire), 1);
+    }
+
     fn two_sub_clusters() -> CatalogCopy {
         let mut c = CatalogCopy::default();
         for (sc, id) in [(0usize, 1u64), (0, 2), (1, 1), (1, 2)] {
@@ -2440,5 +2489,73 @@ mod whole_cluster_tests {
             checks.iter().any(|c| c.check == "voters" && c.score == 0.0),
             "{checks:?}"
         );
+    }
+}
+
+/// The catalog copy behind its lock, with what the router reads on nearly
+/// every request kept beside it in atomics: whether any tenant has a `homes`
+/// row, and the default home. Every write goes through [`CopyCell::write`],
+/// whose guard stores both before it lets the lock go.
+struct CopyCell {
+    lock: RwLock<CatalogCopy>,
+    any_home: std::sync::atomic::AtomicBool,
+    default_home: std::sync::atomic::AtomicUsize,
+}
+
+impl CopyCell {
+    fn new(copy: CatalogCopy) -> CopyCell {
+        CopyCell {
+            any_home: std::sync::atomic::AtomicBool::new(!copy.homes.is_empty()),
+            default_home: std::sync::atomic::AtomicUsize::new(copy.default_home),
+            lock: RwLock::new(copy),
+        }
+    }
+
+    fn read(&self) -> std::sync::LockResult<std::sync::RwLockReadGuard<'_, CatalogCopy>> {
+        self.lock.read()
+    }
+
+    fn write(&self) -> std::sync::LockResult<CopyWrite<'_>> {
+        match self.lock.write() {
+            Ok(guard) => Ok(CopyWrite { guard, cell: self }),
+            Err(e) => Err(std::sync::PoisonError::new(CopyWrite {
+                guard: e.into_inner(),
+                cell: self,
+            })),
+        }
+    }
+}
+
+/// A write to the catalog copy: on drop it stores the copy's default home and
+/// whether it has a `homes` row in [`CopyCell`]'s atomics, still under the
+/// lock (the default home first, so a reader that sees no `homes` row reads
+/// the default home that came with it).
+struct CopyWrite<'a> {
+    guard: std::sync::RwLockWriteGuard<'a, CatalogCopy>,
+    cell: &'a CopyCell,
+}
+
+impl std::ops::Deref for CopyWrite<'_> {
+    type Target = CatalogCopy;
+    fn deref(&self) -> &CatalogCopy {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for CopyWrite<'_> {
+    fn deref_mut(&mut self) -> &mut CatalogCopy {
+        &mut self.guard
+    }
+}
+
+impl Drop for CopyWrite<'_> {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        self.cell
+            .default_home
+            .store(self.guard.default_home, Ordering::Release);
+        self.cell
+            .any_home
+            .store(!self.guard.homes.is_empty(), Ordering::Release);
     }
 }
