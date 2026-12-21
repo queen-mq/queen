@@ -1698,6 +1698,23 @@ pub trait Rsm: Send + Sync {
         None
     }
 
+    /// Whether THIS node's sub-cluster serves ephemeral queue `queue` (or
+    /// explicit `namespace`) of `tenant` now, by its own owner rows: what a
+    /// request meets that a router sent here on a catalog copy older than a
+    /// move (copies are read again every 10 s). Its rings are node memory
+    /// outside the log, so nothing else stops them taking a push the
+    /// namespace's new home never sees. [`EphHome::Here`] when nothing of the
+    /// tenant moves here (or without sub-clusters).
+    fn ephemeral_home(&self, _tenant: &str, _queue: &str, _namespace: Option<&str>) -> EphHome {
+        EphHome::Here
+    }
+
+    /// What a refusal named of a namespace's home ([`EphHome::Elsewhere`]):
+    /// this node's catalog copy takes it, so its next ephemeral request goes
+    /// there (an older placement never replaces a newer one). Nothing to
+    /// learn without sub-clusters.
+    fn learn_placement(&self, _tenant: &str, _at: &crate::namespaces::WrongGroup) {}
+
     /// Whether THIS node runs the sub-cluster / raft group that owns
     /// `namespace` of `tenant` (`""` = the tenant's default namespace).
     /// Single-group facades always answer `true`; `GroupRouter` answers
@@ -1783,6 +1800,24 @@ pub struct KafkaTopology {
     pub local_node_id: u64,
     pub leads_local: bool,
     pub sub_clusters: Vec<KafkaSubCluster>,
+}
+
+/// [`Rsm::ephemeral_home`]'s answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EphHome {
+    /// Active here, or nothing of the tenant moves here: served here.
+    Here,
+    /// Frozen here: a move is about to give the namespace away. A pop or an
+    /// ack is served (the rings drain); a push is refused, to be sent again,
+    /// as a write of the namespace waits on the raft path.
+    Pausing,
+    /// Given away, or not taken yet (a move brings it here): `at` names the
+    /// sub-cluster that holds it and the placement's version; `addrs` are the
+    /// HTTP base URLs of its nodes (empty when this node knows none).
+    Elsewhere {
+        at: crate::namespaces::WrongGroup,
+        addrs: Vec<String>,
+    },
 }
 
 /// [`Rsm::ephemeral_control`]'s answer.

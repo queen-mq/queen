@@ -1128,6 +1128,141 @@ async fn a_namespace_placed_away_from_home_takes_pushes_after_its_move() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// An ephemeral queue's namespace that moved away is served by its new home
+/// only: every node of the sub-cluster it left says where it went, from that
+/// sub-cluster's own owner rows (`Rsm::ephemeral_home`), whatever the node's
+/// catalog copy still says, and what it says teaches the copy. Until
+/// 2026-12-21 a node routed by its copy alone, read again every 10 s: after
+/// each move both sub-clusters took pushes for the namespace, and the pushes
+/// the old home took stayed in rings nobody read (Jepsen mv-eph-step: 16
+/// acknowledged pushes lost, 11 sent after the move had ended).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_ephemeral_queue_is_served_only_where_its_namespace_lives_after_a_move() {
+    use crate::rsm::facade::EphHome;
+    let root = scratch("eph-moved");
+    let ports = free_ports(6);
+    let sub0 = open_nodes(&root, &ports, SUB0, 0, SUB0).await;
+    let sub1 = open_nodes(&root, &ports, SUB1, 1, SUB1).await;
+    let all: Vec<&Node> = sub0.iter().chain(sub1.iter()).collect();
+    ready(&all).await;
+    report_all(&all).await;
+    // `ledger` lives in sub-cluster 1, and its ephemeral queue `inbox` with it.
+    let (s, b) = api(
+        &*sub0[0].router,
+        "PUT",
+        "/api/v1/namespaces/ledger",
+        json!({"group": 1}),
+    )
+    .await;
+    assert!(s < 300, "{s} {b}");
+    let (s, b) = api(
+        &*sub0[0].router,
+        "POST",
+        "/api/v1/ephemeral/configure",
+        json!({"queue": "inbox", "namespace": "ledger"}),
+    )
+    .await;
+    assert!(s < 300, "{s} {b}");
+    // Every node's copy has it so.
+    let in_sub = |addrs: &[String], ids: &[u64]| {
+        !addrs.is_empty()
+            && addrs
+                .iter()
+                .all(|a| ids.iter().any(|id| a.contains(&format!("{}", 18000 + id))))
+    };
+    for n in &sub0 {
+        let to = n
+            .router
+            .ephemeral_sub_cluster_addrs(TENANT, "inbox", None)
+            .await
+            .unwrap_or_default();
+        assert!(in_sub(&to, SUB1), "node {}: {to:?}", n.id);
+    }
+    for n in &sub1 {
+        let to = n
+            .router
+            .ephemeral_sub_cluster_addrs(TENANT, "inbox", None)
+            .await;
+        assert_eq!(to, None, "node {} serves it", n.id);
+        assert_eq!(
+            n.router.ephemeral_home(TENANT, "inbox", None),
+            EphHome::Here,
+            "node {}",
+            n.id
+        );
+    }
+    // The move home.
+    let (s, b) = api(
+        &*sub0[0].router,
+        "PUT",
+        "/api/v1/namespaces/ledger",
+        json!({"subCluster": 0}),
+    )
+    .await;
+    assert!(s < 300, "{s} {b}");
+    let id = b["move"].as_str().expect("a move").to_string();
+    let end = Instant::now() + Duration::from_secs(60);
+    loop {
+        let (s, m) = api(
+            &*sub0[0].router,
+            "GET",
+            &format!("/api/v1/cluster/moves/{id}"),
+            Value::Null,
+        )
+        .await;
+        if s == 200 && !m["endedAt"].is_null() {
+            assert_eq!(m["step"], "keeping", "{m}");
+            break;
+        }
+        assert!(Instant::now() < end, "the move ends: {s} {m}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // The sub-cluster it left says where it went, on each of its nodes, by
+    // name and by the queue's declaration alike.
+    for n in &sub1 {
+        for named in [None, Some("ledger")] {
+            match n.router.ephemeral_home(TENANT, "inbox", named) {
+                EphHome::Elsewhere { at, addrs } => {
+                    assert_eq!(at.group, 0, "node {}: {at:?}", n.id);
+                    assert_eq!(at.namespace.as_deref(), Some("ledger"));
+                    assert!(at.placed && at.version.is_some(), "{at:?}");
+                    assert_eq!(addrs.len(), 3, "{addrs:?}");
+                    assert!(in_sub(&addrs, SUB0), "sub-cluster 0's nodes: {addrs:?}");
+                    // What it says teaches the copy: the node's own requests
+                    // go to sub-cluster 0 from here on.
+                    n.router.learn_placement(TENANT, &at);
+                    let to = n
+                        .router
+                        .ephemeral_sub_cluster_addrs(TENANT, "inbox", None)
+                        .await
+                        .unwrap_or_default();
+                    assert!(
+                        in_sub(&to, SUB0),
+                        "node {} routes to sub-cluster 0: {to:?}",
+                        n.id
+                    );
+                }
+                other => panic!("node {} still serves `inbox`: {other:?}", n.id),
+            }
+        }
+        // A queue of a namespace that did not move: served where it is.
+        assert_eq!(
+            n.router.ephemeral_home(TENANT, "loose", None),
+            EphHome::Here
+        );
+    }
+    for n in &sub0 {
+        assert_eq!(
+            n.router.ephemeral_home(TENANT, "inbox", None),
+            EphHome::Here,
+            "node {}",
+            n.id
+        );
+    }
+    close(sub0.into_iter().chain(sub1).collect()).await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Every sub-cluster numbers its nodes from 1 (the operator's pods): node 1 of
 /// sub-cluster 1 must not take itself for the catalog's node 1, or it opens a
 /// catalog group of its own and the real catalog never hears of it.

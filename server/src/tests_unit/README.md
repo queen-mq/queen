@@ -12,6 +12,7 @@ wires it in with a `#[path]` attribute, so the test reaches the owner's private 
 | `ephemeral_engine.rs` | `src/ephemeral.rs` | `#[cfg(test)]`<br>`#[path = "tests_unit/ephemeral_engine.rs"]`<br>`mod ephemeral_engine_tests;` |
 | `ephemeral_handover.rs` | `src/handlers/ephemeral.rs` | `#[cfg(all(test, feature = "server"))]`<br>`#[path = "../tests_unit/ephemeral_handover.rs"]`<br>`mod ephemeral_handover_tests;` |
 | `ephemeral_wake.rs` | `src/handlers/ephemeral.rs` | `#[cfg(all(test, feature = "server"))]`<br>`#[path = "../tests_unit/ephemeral_wake.rs"]`<br>`mod ephemeral_wake_tests;` |
+| `ephemeral_moved.rs` | `src/handlers/ephemeral.rs` | `#[cfg(all(test, feature = "server"))]`<br>`#[path = "../tests_unit/ephemeral_moved.rs"]`<br>`mod ephemeral_moved_tests;` |
 | `pop_commit_on_delivery.rs` | `src/handlers/data.rs` | `#[cfg(test)]`<br>`#[path = "../tests_unit/pop_commit_on_delivery.rs"]`<br>`mod pop_commit_on_delivery_tests;` |
 
 `quota_overshoot.rs` is the one to read first if you are new to the quota: it runs the real gate

@@ -8009,6 +8009,67 @@ impl Rsm for RaftFacade {
             .ok()
     }
 
+    fn ephemeral_home(&self, tenant: &str, queue: &str, namespace: Option<&str>) -> super::EphHome {
+        use crate::rsm::moving::Here;
+        use crate::rsm::owner::NsKey;
+        let owners = self.engine.owners();
+        // Nothing of the tenant is listed here (no move under way, none
+        // given away and kept): one atomic load.
+        if !owners.might_tenant(tenant) {
+            return super::EphHome::Here;
+        }
+        // The queue's namespace as this group declared it (its `EphConfig`
+        // row, kept while the namespace's rows sleep here); a queue never
+        // declared is the default namespace's.
+        let ns = match namespace {
+            Some(ns) => ns.to_string(),
+            None => self
+                .store
+                .read(|r| r.eph_config(tenant, queue))
+                .ok()
+                .flatten()
+                .map(|row| crate::rsm::owner::namespace_of_eph_options(&row.options))
+                .unwrap_or_default(),
+        };
+        // As the raft path's guard judges a write (`Planner::guard_owner`):
+        // the namespace's own row, and for a namespace with none here, the
+        // tenant's home's.
+        let check_self = owners.might(&NsKey::new(tenant, &ns));
+        let check_home = !ns.is_empty() && owners.might(&NsKey::new(tenant, ""));
+        if !check_self && !check_home {
+            return super::EphHome::Here;
+        }
+        let row = match self.owner_row(tenant, &ns).ok().flatten() {
+            Some(r) if check_self => Some((ns, r)),
+            Some(_) => None,
+            None if check_home => self
+                .owner_row(tenant, "")
+                .ok()
+                .flatten()
+                .map(|r| (String::new(), r)),
+            None => None,
+        };
+        let Some((at_ns, row)) = row else {
+            return super::EphHome::Here;
+        };
+        let elsewhere = |group: usize| super::EphHome::Elsewhere {
+            at: crate::namespaces::WrongGroup {
+                group,
+                namespace: Some(at_ns.clone()),
+                queue: None,
+                placed: true,
+                version: Some(row.version),
+            },
+            addrs: Vec::new(),
+        };
+        match row.here(self.place.group) {
+            Here::Frozen { .. } => super::EphHome::Pausing,
+            Here::Moved { to } => elsewhere(to),
+            Here::Arriving { from } => elsewhere(from),
+            Here::Active | Here::Elsewhere { .. } => super::EphHome::Here,
+        }
+    }
+
     fn bootstrap(&self) -> super::RsmBootstrap {
         match self.store.read(|r| {
             let flag = |key: &str, default: bool| -> crate::rsm::store::Result<bool> {

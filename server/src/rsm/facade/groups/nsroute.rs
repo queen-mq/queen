@@ -2384,6 +2384,50 @@ impl GroupRouter {
         (!addrs.is_empty()).then_some(addrs)
     }
 
+    /// What this node's own sub-cluster's rows say of ephemeral queue
+    /// `queue`'s namespace ([`crate::rsm::facade::Rsm::ephemeral_home`]),
+    /// with the HTTP addresses of the sub-cluster that holds it when that is
+    /// another one. Without sub-clusters, served here.
+    pub(super) fn ephemeral_home_impl(
+        &self,
+        tenant: &str,
+        queue: &str,
+        namespace: Option<&str>,
+    ) -> crate::rsm::facade::EphHome {
+        use crate::rsm::facade::EphHome;
+        let Some(view) = self.cluster.as_ref() else {
+            return EphHome::Here;
+        };
+        if !self.namespaces_on() {
+            return EphHome::Here;
+        }
+        match self
+            .group(view.me.sub_cluster)
+            .ephemeral_home(tenant, queue, namespace)
+        {
+            EphHome::Elsewhere { at, .. } => {
+                let addrs = view.copy().http_addrs_of(at.group);
+                EphHome::Elsewhere { at, addrs }
+            }
+            other => other,
+        }
+    }
+
+    /// A namespace's home as a refusal named it, into `tenant`'s cached
+    /// catalog ([`crate::rsm::facade::Rsm::learn_placement`]). With nothing
+    /// cached there is nothing to correct: the next call reads the catalog
+    /// whole (a copy made of the one row would hide every other row).
+    pub(super) fn learn_placement_impl(&self, tenant: &str, at: &WrongGroup) {
+        if self.catalogs.get(tenant).is_none() {
+            return;
+        }
+        if at.placed {
+            self.catalogs.learn(tenant, at);
+        } else {
+            self.catalogs.forget(tenant);
+        }
+    }
+
     /// Ensure the fixed Kafka hash-bucket namespace `kafka-<bucket>` is placed
     /// ONCE in `tenant`'s catalog across active sub-clusters. Once recorded,
     /// adding or retiring sub-clusters never rehashes existing topics, and an

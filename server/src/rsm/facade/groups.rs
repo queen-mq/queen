@@ -1352,6 +1352,14 @@ impl Rsm for GroupRouter {
             .await
     }
 
+    fn ephemeral_home(&self, tenant: &str, queue: &str, namespace: Option<&str>) -> EphHome {
+        self.ephemeral_home_impl(tenant, queue, namespace)
+    }
+
+    fn learn_placement(&self, tenant: &str, at: &crate::namespaces::WrongGroup) {
+        self.learn_placement_impl(tenant, at);
+    }
+
     fn kafka_topology(&self, tenant: &str) -> Option<super::KafkaTopology> {
         let view = self.cluster.as_ref()?;
         let copy = view.copy();

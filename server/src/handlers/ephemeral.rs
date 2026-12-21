@@ -34,6 +34,8 @@ use serde_json::value::RawValue;
 
 use super::{json, qbool, qbool_or_alias, qint, AppState};
 use crate::ephemeral::{self, AckOutcome, AckStatus, Refusal, Route};
+use crate::namespaces::WrongGroup;
+use crate::rsm::facade::EphHome;
 use crate::switches::{decide_ephemeral, Origin, Surface};
 use crate::tenant::Tenant;
 
@@ -335,6 +337,36 @@ async fn relay_sub_cluster(
     body: Bytes,
     deadline_ms: u64,
 ) -> Response {
+    match relay_sub_cluster_raw(
+        st,
+        tenant,
+        inbound,
+        method,
+        addrs,
+        path_and_query,
+        body,
+        deadline_ms,
+    )
+    .await
+    {
+        Ok(r) => peer_response(r),
+        Err(e) => forward_failed(&e),
+    }
+}
+
+/// [`relay_sub_cluster`]'s answer as the peer gave it, so the caller can
+/// read a refusal before passing it on.
+#[allow(clippy::too_many_arguments)]
+async fn relay_sub_cluster_raw(
+    st: &AppState,
+    tenant: &str,
+    inbound: &HeaderMap,
+    method: Method,
+    addrs: &[String],
+    path_and_query: &str,
+    body: Bytes,
+    deadline_ms: u64,
+) -> Result<crate::peerclient::PeerResponse, String> {
     let headers = relay_sc_headers(tenant, inbound);
     let mut last_err = String::from("no addresses for target sub-cluster");
     for addr in addrs {
@@ -353,11 +385,172 @@ async fn relay_sub_cluster(
             )
             .await
         {
-            Ok(r) => return peer_response(r),
+            Ok(r) => return Ok(r),
             Err(e) => last_err = e,
         }
     }
-    forward_failed(&last_err)
+    Err(last_err)
+}
+
+/// The answer of a sub-cluster to a request for a namespace it does not hold
+/// (given away, or not taken yet): its own owner row says so, and names where
+/// the namespace is (`at`), in [`WrongGroup::message`]'s words so the broker
+/// that relayed it reads them back. 503 and not a redirect, as
+/// [`owner_moved`]: the relaying broker sends it on, once; a client that got
+/// it sends it again, and it is then routed by a newer catalog. The request
+/// was not served: nothing was taken into a ring nobody reads any more.
+fn wrong_sub_cluster(at: &WrongGroup) -> Response {
+    err(
+        StatusCode::SERVICE_UNAVAILABLE,
+        crate::namespaces::WRONG_GROUP,
+        &format!(
+            "this ephemeral queue's namespace lives in sub-cluster {}, not here; the request was \
+             not served: {}",
+            at.group,
+            at.message()
+        ),
+    )
+}
+
+/// The answer to a push while the queue's namespace is frozen here (a move
+/// is about to give it away): not taken, as a write of the namespace waits
+/// on the raft path, so no message lands in a ring the move leaves behind.
+fn namespace_pausing() -> Response {
+    with_retry_after(
+        err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "this ephemeral queue's namespace is pausing while it moves to another sub-cluster; \
+             the push was not taken: send it again",
+        ),
+        1,
+    )
+}
+
+/// Where a peer's [`wrong_sub_cluster`] answer says the namespace lives.
+fn wrong_sub_cluster_of(r: &crate::peerclient::PeerResponse) -> Option<WrongGroup> {
+    if r.status != StatusCode::SERVICE_UNAVAILABLE {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_slice(&r.body).ok()?;
+    if v.get("code").and_then(|c| c.as_str()) != Some(crate::namespaces::WRONG_GROUP) {
+        return None;
+    }
+    WrongGroup::parse(v.get("error")?.as_str()?)
+}
+
+/// A request from this node's own client, to the sub-cluster that owns the
+/// queue's namespace as this node's catalog copy says; `None` when that is
+/// this node's own sub-cluster (the caller serves it, after
+/// [`not_served_here`]). A copy is read again every 10 s, so after a move it
+/// can name the sub-cluster the namespace left: that one answers
+/// [`wrong_sub_cluster`], the copy learns where it went, and the request goes
+/// there, once.
+#[allow(clippy::too_many_arguments)]
+async fn relay_to_namespace(
+    st: &AppState,
+    tenant: &str,
+    inbound: &HeaderMap,
+    method: Method,
+    queue: &str,
+    namespace: Option<&str>,
+    path_and_query: &str,
+    body: Bytes,
+    deadline_ms: u64,
+) -> Option<Response> {
+    let addrs = st
+        .rsm
+        .ephemeral_sub_cluster_addrs(tenant, queue, namespace)
+        .await?;
+    let first = relay_sub_cluster_raw(
+        st,
+        tenant,
+        inbound,
+        method.clone(),
+        &addrs,
+        path_and_query,
+        body.clone(),
+        deadline_ms,
+    )
+    .await;
+    let at = match first {
+        Ok(r) => match wrong_sub_cluster_of(&r) {
+            Some(at) => at,
+            None => return Some(peer_response(r)),
+        },
+        Err(e) => return Some(forward_failed(&e)),
+    };
+    st.rsm.learn_placement(tenant, &at);
+    let again = st
+        .rsm
+        .ephemeral_sub_cluster_addrs(tenant, queue, namespace)
+        .await?;
+    Some(
+        relay_sub_cluster(
+            st,
+            tenant,
+            inbound,
+            method,
+            &again,
+            path_and_query,
+            body,
+            deadline_ms,
+        )
+        .await,
+    )
+}
+
+/// What this node's own sub-cluster's owner rows say before a request is
+/// served from this node's rings: `None` serves it. Routing is by a catalog
+/// copy (read again every 10 s), and the rings are outside the log, so this
+/// is the one check that keeps a sub-cluster a namespace left from taking a
+/// push its new home's consumers never see (Jepsen mv-eph-step, 2026-12-21:
+/// both sub-clusters served the moved namespace for up to 10 s after each
+/// move, and 16 acknowledged pushes were lost, 11 sent after the move ended).
+///
+/// - Frozen here (a move gives it away): a push is refused, to be sent
+///   again ([`namespace_pausing`]); a pop or an ack is served (`push`).
+/// - Given away, or not taken yet: a relayed request is refused with where
+///   the namespace is ([`wrong_sub_cluster`]), never relayed again (two
+///   sub-clusters that disagree for a moment would bounce it); this node's
+///   own client's request goes there, and the copy learns it.
+#[allow(clippy::too_many_arguments)]
+async fn not_served_here(
+    st: &AppState,
+    tenant: &str,
+    queue: &str,
+    namespace: Option<&str>,
+    relayed: bool,
+    push: bool,
+    inbound: &HeaderMap,
+    method: Method,
+    path_and_query: &str,
+    body: Bytes,
+    deadline_ms: u64,
+) -> Option<Response> {
+    match st.rsm.ephemeral_home(tenant, queue, namespace) {
+        EphHome::Here => None,
+        EphHome::Pausing => push.then(namespace_pausing),
+        EphHome::Elsewhere { at, addrs } => {
+            if relayed || addrs.is_empty() {
+                return Some(wrong_sub_cluster(&at));
+            }
+            st.rsm.learn_placement(tenant, &at);
+            Some(
+                relay_sub_cluster(
+                    st,
+                    tenant,
+                    inbound,
+                    method,
+                    &addrs,
+                    path_and_query,
+                    body,
+                    deadline_ms,
+                )
+                .await,
+            )
+        }
+    }
 }
 
 #[allow(clippy::result_large_err)]
@@ -612,23 +805,38 @@ pub async fn handle_ephemeral_push(
     // Namespace sub-cluster routing: relay to the sub-cluster that owns this
     // queue's namespace before local HRW placement.
     if !forwarded && !sc_forwarded {
-        if let Some(addrs) = st
-            .rsm
-            .ephemeral_sub_cluster_addrs(tenant.as_str(), &parsed.queue, ns)
-            .await
+        if let Some(r) = relay_to_namespace(
+            &st,
+            tenant.as_str(),
+            &headers,
+            Method::POST,
+            &parsed.queue,
+            ns,
+            "/api/v1/ephemeral/push",
+            body.clone(),
+            FORWARD_DEADLINE_MS,
+        )
+        .await
         {
-            return relay_sub_cluster(
-                &st,
-                tenant.as_str(),
-                &headers,
-                Method::POST,
-                &addrs,
-                "/api/v1/ephemeral/push",
-                body,
-                FORWARD_DEADLINE_MS,
-            )
-            .await;
+            return r;
         }
+    }
+    if let Some(r) = not_served_here(
+        &st,
+        tenant.as_str(),
+        &parsed.queue,
+        ns,
+        forwarded || sc_forwarded,
+        true,
+        &headers,
+        Method::POST,
+        "/api/v1/ephemeral/push",
+        body.clone(),
+        FORWARD_DEADLINE_MS,
+    )
+    .await
+    {
+        return r;
     }
 
     // §3.7 — placement, before any state is touched. A `Remote` verdict also
@@ -771,32 +979,50 @@ pub async fn handle_ephemeral_pop(
         Err(r) => return r,
     };
 
-    if !is_forwarded(&headers) && !crate::peerclient::sub_cluster_forwarded(&headers) {
-        if let Some(addrs) = st
-            .rsm
-            .ephemeral_sub_cluster_addrs(tenant.as_str(), queue, ns)
-            .await
-        {
-            let deadline_ms = if wait {
-                (timeout_ms.max(0) as u64).saturating_add(FORWARD_SLACK_MS)
-            } else {
-                FORWARD_DEADLINE_MS
-            };
-            let pq = match uri.query() {
-                Some(qs) => format!("/api/v1/ephemeral/pop?{qs}"),
-                None => "/api/v1/ephemeral/pop".to_string(),
-            };
-            return relay_sub_cluster(
+    let relayed = is_forwarded(&headers) || crate::peerclient::sub_cluster_forwarded(&headers);
+    {
+        let deadline_ms = if wait {
+            (timeout_ms.max(0) as u64).saturating_add(FORWARD_SLACK_MS)
+        } else {
+            FORWARD_DEADLINE_MS
+        };
+        let pq = match uri.query() {
+            Some(qs) => format!("/api/v1/ephemeral/pop?{qs}"),
+            None => "/api/v1/ephemeral/pop".to_string(),
+        };
+        if !relayed {
+            if let Some(r) = relay_to_namespace(
                 &st,
                 tenant.as_str(),
                 &headers,
                 Method::GET,
-                &addrs,
+                queue,
+                ns,
                 &pq,
                 Bytes::new(),
                 deadline_ms,
             )
-            .await;
+            .await
+            {
+                return r;
+            }
+        }
+        if let Some(r) = not_served_here(
+            &st,
+            tenant.as_str(),
+            queue,
+            ns,
+            relayed,
+            false,
+            &headers,
+            Method::GET,
+            &pq,
+            Bytes::new(),
+            deadline_ms,
+        )
+        .await
+        {
+            return r;
         }
     }
 
@@ -1086,24 +1312,40 @@ pub async fn handle_ephemeral_ack(
         Ok(ns) => ns,
         Err(r) => return r,
     };
-    if !is_forwarded(&headers) && !crate::peerclient::sub_cluster_forwarded(&headers) {
-        if let Some(addrs) = st
-            .rsm
-            .ephemeral_sub_cluster_addrs(tenant.as_str(), &parsed.queue, ns)
-            .await
+    let relayed = is_forwarded(&headers) || crate::peerclient::sub_cluster_forwarded(&headers);
+    if !relayed {
+        if let Some(r) = relay_to_namespace(
+            &st,
+            tenant.as_str(),
+            &headers,
+            Method::POST,
+            &parsed.queue,
+            ns,
+            "/api/v1/ephemeral/ack",
+            body.clone(),
+            FORWARD_DEADLINE_MS,
+        )
+        .await
         {
-            return relay_sub_cluster(
-                &st,
-                tenant.as_str(),
-                &headers,
-                Method::POST,
-                &addrs,
-                "/api/v1/ephemeral/ack",
-                body,
-                FORWARD_DEADLINE_MS,
-            )
-            .await;
+            return r;
         }
+    }
+    if let Some(r) = not_served_here(
+        &st,
+        tenant.as_str(),
+        &parsed.queue,
+        ns,
+        relayed,
+        false,
+        &headers,
+        Method::POST,
+        "/api/v1/ephemeral/ack",
+        body.clone(),
+        FORWARD_DEADLINE_MS,
+    )
+    .await
+    {
+        return r;
     }
 
     // §3.7 — an ack must reach the ring that holds the LEASE, which is the
@@ -2772,3 +3014,9 @@ mod ephemeral_handover_tests;
 #[cfg(all(test, feature = "server"))]
 #[path = "../tests_unit/ephemeral_wake.rs"]
 mod ephemeral_wake_tests;
+
+// A queue whose namespace moved to another sub-cluster: served by its new
+// home only (`src/tests_unit/README.md`).
+#[cfg(all(test, feature = "server"))]
+#[path = "../tests_unit/ephemeral_moved.rs"]
+mod ephemeral_moved_tests;

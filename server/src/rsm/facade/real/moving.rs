@@ -213,7 +213,11 @@ impl RaftFacade {
     }
 
     /// The owner row of `namespace` of `tenant` here, committed.
-    fn owner_row(&self, tenant: &str, namespace: &str) -> Result<Option<OwnerRow>, RsmError> {
+    pub(super) fn owner_row(
+        &self,
+        tenant: &str,
+        namespace: &str,
+    ) -> Result<Option<OwnerRow>, RsmError> {
         let key = crate::namespaces::namespace_key(namespace);
         let row = self
             .store
