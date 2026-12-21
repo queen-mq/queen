@@ -1781,6 +1781,87 @@ async fn a_step_holds_the_partitions_it_pushes_to_until_its_finish() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A step whose part sets a consumer group's cursor that another step holds
+/// votes no within a moment, and does not wait out its deadline: another
+/// step's hold ends only when that step finishes, which can itself wait for
+/// a cursor this step holds in another group. Until 2026-12-21 the part
+/// waited for the cursor until its deadline (Jepsen mv-k-sub-txn-move: twelve
+/// Kafka commits of one group's offsets over two sub-clusters, each holding
+/// what another needed, answered after 30 s with `retry`, "no quorum-ack
+/// lease; retry", although no fault was active).
+#[tokio::test]
+async fn a_step_does_not_wait_out_its_deadline_on_a_cursor_another_step_holds() {
+    let dir = scratch("cursor-holds");
+    let groups = open_groups(&dir, None).await;
+    let clean = clean_router(&groups);
+    place(&clean, "billing", 1).await;
+    place(&clean, "shipping", 2).await;
+    configure(&clean, "bills", "billing").await;
+    configure(&clean, "ships", "shipping").await;
+    push(
+        &clean,
+        json!([item("bills", 1, "b-1"), item("ships", 1, "s-1")]),
+    )
+    .await;
+    let plan = FaultPlan::quiet(0x6073);
+    let gate = FinishPause::new(2);
+    plan.set_finish_pause(Some(gate.clone()));
+    let faulty = Arc::new(faulty_router(&groups, &plan));
+    // Group `g`'s cursors on both queues, as a Kafka commit of its offsets
+    // sets them.
+    let body = |offset: u64| {
+        json!({"positions": [
+            {"queue": "bills", "partition": "p0", "consumerGroup": "g", "offset": offset, "metadata": ""},
+            {"queue": "ships", "partition": "p0", "consumerGroup": "g", "offset": offset, "metadata": ""},
+        ]})
+        .to_string()
+        .into_bytes()
+    };
+    let r = faulty.clone();
+    let raw = body(1);
+    let first = tokio::spawn(async move { r.transaction(ctx(), TxnReq { raw }).await });
+    // A finished in group 1, and holds its cursor in group 2 until its
+    // finish there.
+    gate.wait_arrived(Duration::from_secs(5)).await;
+    let t0 = Instant::now();
+    let second = clean
+        .transaction(ctx_ms(3_000), TxnReq { raw: body(1) })
+        .await;
+    let took = t0.elapsed();
+    let second = second.unwrap_or_else(|e| {
+        panic!("the second step is not answered within its deadline ({took:?}): {e:?}")
+    });
+    let answer = parse(&second.body);
+    assert!(!second.committed, "{answer}");
+    assert_eq!(
+        answer["reason"], "cross_vote_no",
+        "a definite no, not a wait: {answer}"
+    );
+    assert!(
+        answer["error"]
+            .as_str()
+            .is_some_and(|e| e.contains(" is held by ")),
+        "{answer}"
+    );
+    assert!(
+        took < Duration::from_millis(1_500),
+        "answered after {took:?} of its 3 s deadline"
+    );
+    gate.release();
+    let first = first.await.expect("joined").expect("the first step");
+    assert!(first.committed, "{}", first.body);
+    let again = clean
+        .transaction(ctx(), TxnReq { raw: body(1) })
+        .await
+        .expect("the second step again");
+    assert!(again.committed, "{}", again.body);
+    settle_all_steps(&groups, &clean, Duration::from_secs(10), false).await;
+    drop(faulty);
+    drop(clean);
+    close_groups(groups).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A plain push to a partition a step holds waits for that step's finish
 /// there, as a write of a held key does. Until 2026-12-20 it landed between
 /// the step's finishes in its two groups: after the step showed committed in

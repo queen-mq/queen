@@ -125,7 +125,7 @@ pub(super) async fn submit_here(
             }
         }
         Command::Transaction(t) if has_consumption_half(&t) => {
-            match prepare(engine, t, deadline).await {
+            match prepare(engine, t, deadline, false).await {
                 Ok(c) => c,
                 // This node stopped leading: the caller takes the transaction to
                 // whoever leads now, as it does a batcher's `Retry`.
@@ -208,7 +208,7 @@ async fn prepare_step(
     let own_id = t.request_id;
     let mut t = t;
     t.request_id = step_id;
-    let Command::Transaction(mut t) = prepare(engine, t, deadline).await? else {
+    let Command::Transaction(mut t) = prepare(engine, t, deadline, true).await? else {
         unreachable!("prepare answers a transaction");
     };
     t.request_id = own_id;
@@ -247,17 +247,32 @@ async fn prepare_step(
 /// offsets on the same partitions; the facade turned the refusal into a fatal
 /// `INVALID_TXN_STATE`, and a JS worker's handler throws it and nacks its
 /// message).
+///
+/// A step's part (`step`) waits [`STEP_RESERVED_WAIT`] at most, then votes no.
 async fn prepare(
     engine: &Engine,
     mut t: TxnCommand,
     deadline: Instant,
+    step: bool,
 ) -> Result<Command, Refusal> {
     let mut wait = RESERVED_FIRST_WAIT;
     let mut round = 0usize;
+    let began = Instant::now();
     let part = loop {
         match engine.txn_prepare(&t, engine.now_us()) {
             Err(r) if r.retryable && r.code == RESERVED => {
                 let nap = jittered(wait, &t.request_id, round);
+                if step && began.elapsed() + nap > STEP_RESERVED_WAIT {
+                    return Err(Refusal::client(
+                        crate::rsm::planner::cross::VOTE_NO,
+                        format!(
+                            "a cursor this part sets or acks is held by another step or \
+                             transaction for longer than a step's part waits ({} ms): the step \
+                             is let go, send it again",
+                            STEP_RESERVED_WAIT.as_millis()
+                        ),
+                    ));
+                }
                 if Instant::now() + nap + RESERVED_ANSWER_MARGIN >= deadline {
                     return Err(r);
                 }
@@ -294,6 +309,17 @@ const RESERVED_LONGEST_WAIT: Duration = Duration::from_millis(50);
 /// follower that forwarded it waits on the same budget, before they give up
 /// on it and call the outcome unknown.
 const RESERVED_ANSWER_MARGIN: Duration = Duration::from_millis(100);
+
+/// The longest a step's part waits for a cursor somebody else holds before
+/// its prepare votes no ([`prepare`]). A transaction's or a checkpoint's
+/// hold ends within a commit, but another step's ends only when that step
+/// finishes, and that step can be waiting, in another group, for a cursor
+/// this one holds: steps that wait on each other wait for ever, as the
+/// planner's NO on a key or partition another step holds never waits. Until
+/// 2026-12-21 a part waited until its deadline (Jepsen mv-k-sub-txn-move:
+/// twelve Kafka commits of one group's offsets over two sub-clusters held
+/// each other 30 s, then were refused `retry` with no fault active).
+const STEP_RESERVED_WAIT: Duration = Duration::from_millis(200);
 
 /// `wait` less up to half of it, by one of the request id's random bytes
 /// (a uuidv7's last eight): transactions that met one held cursor at the
