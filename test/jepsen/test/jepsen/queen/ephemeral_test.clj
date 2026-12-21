@@ -75,3 +75,71 @@
             res (checker/check (w/checker) (test-map #{:restart}) (h/history ops) {})]
         (is (not (:valid? res)) (pr-str res))
         (is (seq (:out-of-order res)))))))
+
+(deftest reordered-across-a-move-step-fault-or-an-undo
+  ; Campaign 12, mv-eph-step (2026-12-21): a :poll-move paused n5 (its
+  ; value's :fired), the next poll saw the move end and started its undo
+  ; (:undo), the undo ran 33 s, then :heal-move resumed n5, which handed
+  ; its rings over: a pair pushed 54 s in came out of order (pop 20249,
+  ; e5). No window covered it: handover-windows skipped the moves
+  ; nemesis's ops, and move-windows took moves from :start-move only.
+  (let [at   (fn [t op] (assoc op :time (long (* t 1e9))))
+        nem  (fn [t f v] [(at t {:process :nemesis, :type :info, :f f, :value nil})
+                          (at (+ t 0.01) {:process :nemesis, :type :info, :f f, :value v})])
+        ; b acknowledged at t+0.1, a sent at t+0.2, one answer gives a first.
+        swap (fn [t a b]
+               (map at [t (+ t 0.1) (+ t 0.2) (+ t 0.3) (+ t 0.5) (+ t 0.6)]
+                    (concat (push b "e0") (push a "e0") (pop-op "gl" "e0" [a b]))))
+        mv   (fn [id step ended? & {:as more}]
+               (merge {:id id, :ns "jns1", :step step, :ended? ended?, :from 1, :to 0} more))
+        judge (fn [ops]
+                (let [res (checker/check (w/checker) (test-map #{:move-step})
+                                         (h/history (sort-by :time ops)) {})]
+                  [(map (juxt :first :then) (:out-of-order res))
+                   (get-in res [:reordered-at-handover :count])]))]
+    (testing "a kill or pause a poll fired: excused from that poll to its heal and 10 s
+              after, though the move ended long before; outside, still judged"
+      ; The move's own window: 0 to its end (1 s) + 10 s. The pause's: the
+      ; firing poll (0.1 s) to the heal's completion (40 s) + 10 s.
+      (is (= [[[61 60]] 1]
+             (judge (concat (nem 0 :start-move {:id "m1", :ns "jns1", :from 1, :to 0, :via :post
+                                                :plan {:fault {:step "registered", :role :source
+                                                               :how :pause}}})
+                            (nem 0.1 :poll-move (mv "m1" "registered" false
+                                                    :fired {:step "registered", :role :source
+                                                            :how :pause, :node "n5"
+                                                            :seen "registered", :late false}))
+                            (nem 1 :poll-move (mv "m1" "keeping" true))
+                            (nem 40 :heal-move :healed)
+                            (swap 30 31 30)
+                            (swap 60 61 60))))))
+    (testing "an undo a poll started: a move, from that poll until a poll sees it end, and
+              10 s after; outside, still judged"
+      ; m1's window: 0 to 1 s + 10 s. Its undo m2's: the poll at 1 s to the
+      ; poll that sees it end (30 s) + 10 s.
+      (is (= [[[61 60]] 1]
+             (judge (concat (nem 0 :start-move {:id "m1", :ns "jns1", :from 1, :to 0, :via :post
+                                                :plan {:undo? true}})
+                            (nem 1 :poll-move (mv "m1" "keeping" true
+                                                  :undo {:status 201, :id "m2", :ns "jns1"
+                                                         :from 0, :to 1}))
+                            (nem 2 :poll-move (mv "m2" "copyingMessages" false :from 0 :to 1))
+                            (nem 30 :poll-move (mv "m2" "keeping" true :from 0 :to 1))
+                            (nem 30.1 :heal-move :healed)
+                            (swap 20 21 20)
+                            (swap 60 61 60))))))
+    (testing "an undo the broker refused (no id) opens nothing"
+      (is (= [[[21 20]] 0]
+             (judge (concat (nem 0 :start-move {:id "m1", :ns "jns1", :from 1, :to 0, :via :post
+                                                :plan {:undo? true}})
+                            (nem 1 :poll-move (mv "m1" "keeping" true
+                                                  :undo {:status 409, :id nil, :ns "jns1"
+                                                         :from 0, :to 1}))
+                            (nem 1.1 :heal-move :healed)
+                            (swap 20 21 20))))))
+    (testing "a fault with no heal in the history lasts to its end"
+      (is (= [[] 1]
+             (judge (concat (nem 0 :start-move {:id "m1", :ns "jns1", :from 1, :to 0, :via :post})
+                            (nem 0.1 :poll-move (mv "m1" "keeping" true
+                                                    :fired {:how :kill, :node "n4", :late true}))
+                            (swap 300 301 300))))))))

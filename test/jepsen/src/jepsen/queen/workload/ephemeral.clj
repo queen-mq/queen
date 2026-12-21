@@ -33,8 +33,11 @@
   another sub-cluster is relayed to jns1's (handlers/ephemeral.rs). A move
   of jns1 takes the queue's home, not its rings: what the old home's rings
   held is lost there, by design, as at a crash (a move is a fault, so
-  losses are counted, not judged), and a pair pushed across the move is
-  judged as across a hand-over (`move-windows`)."
+  losses are counted, not judged), and a pair pushed across the move, or
+  across the undo a poll started, is judged as across a hand-over
+  (`move-windows`). Under --nemesis move-step the kill or pause rides in a
+  :poll-move's value (:fired) and lasts until the next :heal-move: a fault
+  like any other (`handover-windows`)."
   (:require [clojure.tools.logging :refer [info warn]]
             [jepsen [checker :as checker]
                     [client :as client]
@@ -200,47 +203,84 @@
 (def ^:private fault-ends #{:start :resume :stop-partition :heal})
 
 (def ^:private move-fs
-  "The moves nemesis's ops (jepsen.queen.moves): their windows are the
-  moves', not open-ended faults."
+  "The moves nemesis's ops (jepsen.queen.moves): not open-ended faults.
+  Their windows are the moves' (`move-windows`) and those of the step
+  faults their values carry (`handover-windows`)."
   #{:start-move :poll-move :heal-move :end-moves})
+
+(defn- nemesis-ops
+  [history]
+  (->> history (filter #(= :nemesis (:process %))) (sort-by :time) vec))
+
+(defn- invoked
+  "[invocation completion] of each nemesis op that completed: the nemesis
+  records an op :info twice, its invocation (value nil), then the same :f
+  with the op's value."
+  [ns]
+  (->> ns
+       (partition 2 1)
+       (filter (fn [[a b]] (and (= (:f a) (:f b)) (nil? (:value a)) (some? (:value b)))))))
 
 (defn move-windows
   "`[from to]` times when a move could take jep-eph's namespace elsewhere:
   from each move's start to the first poll that saw it end (or the next
   :heal-move / :end-moves), and `settle-ns` after; a move with no end lasts
-  to the end of the history."
+  to the end of the history. A move starts at a :start-move, or inside the
+  :poll-move that undid the move before it (its value's :undo, then polled
+  like any move): from that poll's invocation."
   [history settle-ns]
-  (let [ns (->> history (filter #(= :nemesis (:process %))) (sort-by :time) vec)
-        id-of (fn [op] (let [v (:value op)] (when (map? v) (:id v))))]
-    (->> ns
-         (filter #(and (= :start-move (:f %)) (= :info (:type %)) (id-of %)))
-         (mapv (fn [s]
-                 (let [id  (id-of s)
-                       end (some #(when (and (<= (:time s) (:time %))
+  (let [ns     (nemesis-ops history)
+        id-of  (fn [op] (let [v (:value op)] (when (map? v) (:id v))))
+        starts (concat (for [s ns
+                             :when (and (= :start-move (:f s)) (= :info (:type s)) (id-of s))]
+                         [(id-of s) (:time s)])
+                       (for [[inv op] (invoked ns)
+                             :let  [id (get-in op [:value :undo :id])]
+                             :when (and (= :poll-move (:f op)) id)]
+                         [id (:time inv)]))]
+    (->> starts
+         (sort-by second)
+         (mapv (fn [[id t]]
+                 (let [end (some #(when (and (<= t (:time %))
                                              (or (and (= :poll-move (:f %)) (= id (id-of %))
                                                       (:ended? (:value %)))
                                                  (#{:heal-move :end-moves} (:f %))))
                                     (:time %))
                                  ns)]
-                   [(:time s) (if end (+ end settle-ns) Long/MAX_VALUE)]))))))
+                   [t (if end (+ end settle-ns) Long/MAX_VALUE)]))))))
 
 (defn handover-windows
   "`[from to]` times when a partition can change its owner: from each fault
   (a restart, a kill, a pause, a partition) to its end, the next op that
   ends one (a start, a resume, a heal), and `settle-ns` after; a fault with
-  no end lasts to the end of the history."
+  no end lasts to the end of the history.
+
+  The moves nemesis's ops are no faults themselves (`move-windows`), but
+  with move-step a fault rides in one's value: a :poll-move's :fired, the
+  kill or pause of a node, fired inside that poll and healed by the next
+  :heal-move or :end-moves (every node resumed and started). Its window
+  runs from that poll's invocation to the heal's completion, and
+  `settle-ns` after."
   ([history] (handover-windows history handover-settle-ns))
   ([history settle-ns]
-   (let [ns (->> history (filter #(= :nemesis (:process %))) (sort-by :time) vec)]
-     (->> ns
-          (remove #(or (fault-ends (:f %)) (move-fs (:f %))))
-          (mapv (fn [s]
-                  (let [end (if (= :restart (:f s))
-                              (:time s)
-                              (some #(when (and (fault-ends (:f %)) (<= (:time s) (:time %)))
-                                       (:time %))
-                                    ns))]
-                    [(:time s) (if end (+ end settle-ns) Long/MAX_VALUE)])))))))
+   (let [ns     (nemesis-ops history)
+         healed (fn [t] (some #(when (and (#{:heal-move :end-moves} (:f %)) (some? (:value %))
+                                          (<= t (:time %)))
+                                 (:time %))
+                              ns))]
+     (into (->> ns
+                (remove #(or (fault-ends (:f %)) (move-fs (:f %))))
+                (mapv (fn [s]
+                        (let [end (if (= :restart (:f s))
+                                    (:time s)
+                                    (some #(when (and (fault-ends (:f %)) (<= (:time s) (:time %)))
+                                             (:time %))
+                                          ns))]
+                          [(:time s) (if end (+ end settle-ns) Long/MAX_VALUE)]))))
+           (for [[inv op] (invoked ns)
+                 :when (and (= :poll-move (:f op)) (map? (get-in op [:value :fired])))]
+             (let [end (healed (:time op))]
+               [(:time inv) (if end (+ end settle-ns) Long/MAX_VALUE)]))))))
 
 (defn checker
   ([] (checker handover-settle-ns))
