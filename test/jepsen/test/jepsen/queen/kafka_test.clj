@@ -2,13 +2,18 @@
   "W14 (the Kafka facade): the outcome table of the client and the verdict on
   crafted histories, through jepsen.tests.kafka's own analysis. No cluster."
   (:require [clojure.test :refer :all]
-            [jepsen [generator :as gen]
+            [jepsen [client :as client]
+                    [generator :as gen]
                     [history :as h]]
             [jepsen.generator.context :as gctx]
             [jepsen.tests.kafka :as kafka]
             [jepsen.queen.workload.kafka :as w])
-  (:import (java.util.concurrent ExecutionException)
+  (:import (java.time Duration)
+           (java.util Properties)
+           (java.util.concurrent ExecutionException)
+           (org.apache.kafka.clients.consumer KafkaConsumer)
            (org.apache.kafka.common KafkaException)
+           (org.apache.kafka.common.serialization StringDeserializer)
            (org.apache.kafka.common.errors NotLeaderOrFollowerException
                                            ProducerFencedException
                                            RecordTooLargeException
@@ -228,3 +233,108 @@
       (gen/update tc {} ctx {:type :info, :f :send, :process 0 :value [[:send 6 9]]})
       (gen/update tc {} ctx {:type :fail, :f :send, :process 0 :value [[:send 7 9]]})
       (is (= {4 -1, 5 -1, 6 -1} @a)))))
+
+;; ---------------------------------------------------------------------------
+;; A consumer with nothing assigned (campaign 12, mv-k-sub-txn-move)
+
+(defn- idle-consumer
+  "A real consumer that connects nowhere: its bootstrap is port 1 of this
+  host, and nothing below makes it fetch. Nothing assigned or subscribed."
+  ^KafkaConsumer []
+  (KafkaConsumer. (doto (Properties.)
+                    (.put "bootstrap.servers" "127.0.0.1:1")
+                    (.put "key.deserializer" (.getName StringDeserializer))
+                    (.put "value.deserializer" (.getName StringDeserializer)))))
+
+(defn- idle-client
+  "A client around consumer c. Its producer and admin are stand-ins: a path
+  that used either would throw."
+  [c]
+  (w/->Client "n1" 0 (atom {:consumer c, :producer ::producer, :admin ::admin, :rebalances []})))
+
+(deftest txn-poll-on-an-unassigned-consumer
+  ; A fresh client has no partitions until an :assign or :subscribe reaches
+  ; its process (1 op in 64), and KafkaConsumer.poll refuses it with an
+  ; IllegalStateException. Taken for a producer error, such an op was :info
+  ; and its client replaced, by another unassigned one: 2811 times.
+  (let [c      (idle-consumer)
+        client (idle-client c)
+        txn    (fn [mops] (w/txn-op! client {:txn? true}
+                                     {:process 0, :type :invoke, :f :txn, :value mops}))]
+    (try
+      (testing "a transaction that polls fails before it begins: nothing sent, the
+                client and its producer kept"
+        (doseq [mops [[[:poll]] [[:send 1 7] [:poll]]]]
+          (let [res (txn mops)]
+            (is (= [:fail [:poll :not-assigned]] [(:type res) (:error res)]) (pr-str res))
+            (is (= ::producer (:producer @(:state client)))))))
+      (testing "a transaction that only sends needs no consumer: not refused"
+        (is (not= [:poll :not-assigned] (:error (txn [[:send 1 7]])))))
+      (finally (.close c (Duration/ofSeconds 1))))))
+
+;; ---------------------------------------------------------------------------
+;; The final reads
+
+(defn- run-one-thread
+  "The ops gen hands one client thread over `secs` seconds of a fake clock,
+  as jepsen.generator.interpreter would: each answered at once by (answer
+  op); a crashed (:info) op gives the thread a new process."
+  [gen answer secs]
+  (let [test {:concurrency 1, :nodes ["n1"]}
+        end  (long (* secs 1e9))]
+    (loop [ctx (gen/context test), g gen, out []]
+      (let [[op g'] (gen/op g test ctx)]
+        (if (or (nil? op) (= :pending op) (< end (:time op)))
+          out
+          (let [t      (:time op)
+                thread (gen/process->thread ctx (:process op))
+                ctx    (gctx/busy-thread (assoc ctx :time t) t thread)
+                g'     (gen/update g' test ctx op)
+                done   (assoc (answer op) :time t)
+                ctx    (gctx/free-thread ctx t thread)
+                g'     (gen/update g' test ctx done)
+                ctx    (cond-> ctx (= :info (:type done)) (gctx/with-next-process thread))]
+            (recur ctx g' (conj out op))))))))
+
+(defn- final-ops
+  "35 s of one thread's final reads, for a key never read to its target:
+  every poll answers nothing."
+  []
+  (gen/init!)
+  (run-one-thread (gen/clients (gen/each-thread (w/final-polls (atom {0 3}))))
+                  (fn [op] (case (:f op)
+                             :crash (assoc op :type :info)
+                             :poll  (assoc op :type :ok, :value [[:poll {}]])
+                             (assoc op :type :ok)))
+                  35))
+
+(deftest final-reads-start-over-every-10-s
+  ; gen/time-limit takes seconds: with 10000 (as jepsen.tests.kafka's own
+  ; final-polls) a thread whose client was reopened, or whose :assign
+  ; failed, was never assigned again; campaign 12's final reads stopped
+  ; after 3 polls per thread.
+  (let [ops     (final-ops)
+        crashes (->> ops (filter #(= :crash (:f %))) (map #(/ (:time %) 1e9)))]
+    (testing "a fresh client, assigned from the start, every 10 s"
+      (is (<= 3 (count crashes)) (pr-str crashes))
+      (is (every? #(<= 9 % 11) (map - (rest crashes) crashes)) (pr-str crashes))
+      (is (= (count crashes) (count (filter #(= :assign (:f %)) ops)))))
+    (testing "every final read is marked as one"
+      (is (seq (filter #(= :poll (:f %)) ops)))
+      (is (every? :final? (filter #(= :poll (:f %)) ops))))))
+
+(deftest final-reads-are-plain-polls
+  ; Under --txn a final read was a transaction: 12 threads committed one
+  ; group's offsets on ~190 partitions at once, and the commits hung 30 s.
+  ; A final read commits nothing.
+  (let [c      (idle-consumer)
+        client (idle-client c)
+        op     (-> (filter #(= :poll (:f %)) (final-ops)) first (assoc :process 0))]
+    (try
+      (testing "under --txn a final read is a plain poll, outside any transaction"
+        ; KafkaConsumer.poll itself refused the unassigned consumer: the
+        ; plain path (the transaction path refuses first, :not-assigned).
+        (let [res (client/invoke! client {:txn? true} op)]
+          (is (= [:fail [:poll "IllegalStateException"]] [(:type res) (:error res)]) (pr-str res))
+          (is (= ::producer (:producer @(:state client))))))
+      (finally (.close c (Duration/ofSeconds 1))))))

@@ -31,7 +31,8 @@
                           one consumer.poll; completes as [:poll {k [[o v]]}].
                           Subscribed (not assigned), a poll commits its
                           offsets with commitSync before it completes.
-                          With --txn every op is one producer transaction:
+                          With --txn every op but the final reads (plain
+                          polls, :final?) is one producer transaction:
                           its polls' offsets go in with
                           sendOffsetsToTransaction, then commitTransaction. A
                           send inside a transaction answers offset -1 on the
@@ -65,6 +66,8 @@
                                           :info
     a poll-only op that failed            :fail  (reads change nothing; the
                                                   positions roll back)
+    an op that polls a consumer with nothing assigned or subscribed (a
+    fresh client before its :assign)      :fail  nothing was sent
 
   The checker is jepsen.tests.kafka's analysis judged STRICTER than Kafka's
   own model: a facade commit is one raft entry holding every record and
@@ -431,7 +434,9 @@
             (assoc op :type :ok))
 
           (:send :poll :txn)
-          (if (:txn? test)
+          ; A final read (final-polls) commits nothing: a plain poll, even
+          ; under --txn.
+          (if (and (:txn? test) (not (:final? op)))
             (txn-op! this test op)
             (plain-op! this test op)))
         (catch clojure.lang.ExceptionInfo e
@@ -566,62 +571,76 @@
                   (assoc op :type (if sent? :info :fail) :error (:error res))))))
         (complete client op done (when (:hwm? op) {:hwm (hwm c)}))))))
 
+(defn- unassigned?
+  "Would KafkaConsumer.poll refuse this consumer (IllegalStateException):
+  no partition assigned, no topic subscribed?"
+  [^KafkaConsumer c]
+  (and (empty? (.assignment c)) (empty? (.subscription c))))
+
 (defn txn-op!
   "An op as ONE producer transaction: begin, the micro-ops in order (sends
   return futures, polls read), the polls' next offsets with
   sendOffsetsToTransaction, commit. Any failure tries an abort: an abort the
   facade answered makes the op :fail (it is definite: nothing of the
   transaction is visible), anything else :info. A fatal producer error drops
-  the producer; the next op makes a new one, which fences the old epoch."
+  the producer; the next op makes a new one, which fences the old epoch.
+
+  An op that polls a consumer with nothing assigned or subscribed (a fresh
+  client, until an :assign or :subscribe reaches its process) fails before
+  the transaction begins: :fail, nothing sent, the client kept. Its poll
+  would throw an IllegalStateException, which is the consumer's refusal,
+  not a producer error."
   [client test op]
   (let [^KafkaConsumer c (consumer! client test)
         pos              (positions c)
         ks               (keep (fn [[f k]] (when (= :send f) k)) (:value op))]
-    (try
-      (ensure-topics! (admin! client) test ks)
-      (let [^KafkaProducer p (producer! client test (:process op))]
-        (.beginTransaction p)
-        (let [[done futs polls]
-              (reduce (fn [[done futs polls] [f k v :as mop]]
-                        (case f
-                          :send (let [fut (.send p (ProducerRecord. (topic-of k)
-                                                                    (int (mod k partitions-per-topic))
-                                                                    nil
-                                                                    (str v)))]
-                                  [(conj done mop) (assoc futs (count done) fut) polls])
-                          :poll (let [reads (poll-once c (:poll-ms op 100))]
-                                  [(conj done [:poll reads]) futs (conj polls reads)])))
-                      [[] {} []]
-                      (:value op))
-              offsets (next-offsets polls)]
-          (when (seq offsets)
-            (.sendOffsetsToTransaction p ^java.util.Map offsets (.groupMetadata c)))
-          (.commitTransaction p)
-          (let [done (vec (map-indexed
-                            (fn [i [f k v :as mop]]
-                              (if-let [^Future fut (get futs i)]
-                                (let [^RecordMetadata md (.get fut 1 TimeUnit/SECONDS)
-                                      o (.offset md)]
-                                  [:send k [(when (<= 0 o) o) v]])
-                                mop))
-                            done))]
-            (complete client op done (when (:hwm? op) {:hwm (hwm c)})))))
-      (catch clojure.lang.ExceptionInfo e
-        (rollback! c pos)
-        (if (#{::no-topic ::init-failed} (:type (ex-data e)))
-          (assoc op :type :fail, :error [(:type (ex-data e)) (:error (ex-data e) (:topic (ex-data e)))])
-          (throw e)))
-      (catch Exception e
-        (rollback! c pos)
-        (let [why      (error-name e)
-              fatal?   (producer-fatal-errors why)
-              aborted? (when-not fatal?
-                         (let [^KafkaProducer p (:producer @(:state client))]
-                           (try (when p (.abortTransaction p) true)
-                                (catch Exception _ false))))
-              out      (txn-outcome why aborted?)]
-          (when-not aborted? (drop-producer! client))
-          (merge op out))))))
+    (if (and (some (fn [[f]] (= :poll f)) (:value op)) (unassigned? c))
+      (assoc op :type :fail, :error [:poll :not-assigned])
+      (try
+        (ensure-topics! (admin! client) test ks)
+        (let [^KafkaProducer p (producer! client test (:process op))]
+          (.beginTransaction p)
+          (let [[done futs polls]
+                (reduce (fn [[done futs polls] [f k v :as mop]]
+                          (case f
+                            :send (let [fut (.send p (ProducerRecord. (topic-of k)
+                                                                      (int (mod k partitions-per-topic))
+                                                                      nil
+                                                                      (str v)))]
+                                    [(conj done mop) (assoc futs (count done) fut) polls])
+                            :poll (let [reads (poll-once c (:poll-ms op 100))]
+                                    [(conj done [:poll reads]) futs (conj polls reads)])))
+                        [[] {} []]
+                        (:value op))
+                offsets (next-offsets polls)]
+            (when (seq offsets)
+              (.sendOffsetsToTransaction p ^java.util.Map offsets (.groupMetadata c)))
+            (.commitTransaction p)
+            (let [done (vec (map-indexed
+                              (fn [i [f k v :as mop]]
+                                (if-let [^Future fut (get futs i)]
+                                  (let [^RecordMetadata md (.get fut 1 TimeUnit/SECONDS)
+                                        o (.offset md)]
+                                    [:send k [(when (<= 0 o) o) v]])
+                                  mop))
+                              done))]
+              (complete client op done (when (:hwm? op) {:hwm (hwm c)})))))
+        (catch clojure.lang.ExceptionInfo e
+          (rollback! c pos)
+          (if (#{::no-topic ::init-failed} (:type (ex-data e)))
+            (assoc op :type :fail, :error [(:type (ex-data e)) (:error (ex-data e) (:topic (ex-data e)))])
+            (throw e)))
+        (catch Exception e
+          (rollback! c pos)
+          (let [why      (error-name e)
+                fatal?   (producer-fatal-errors why)
+                aborted? (when-not fatal?
+                           (let [^KafkaProducer p (:producer @(:state client))]
+                             (try (when p (.abortTransaction p) true)
+                                  (catch Exception _ false))))
+                out      (txn-outcome why aborted?)]
+            (when-not aborted? (drop-producer! client))
+            (merge op out)))))))
 
 (defn client
   []
@@ -693,7 +712,10 @@
 (defn final-polls
   "Every thread, from its own node: a fresh client, the facade's view of the
   partitions, every tracked key assigned from its start, and polls (with the
-  high watermarks) until it has read up to every target."
+  high watermarks) until it has read up to every target. The cycle starts
+  over every 10 s, so a client that was reopened, or whose :assign failed,
+  is assigned again. A final read (:final?) is a plain poll, also under
+  --txn: it commits nothing."
   [offsets]
   (delay
     (let [offsets @offsets]
@@ -701,10 +723,11 @@
       (->> [{:f :crash}
             {:f :debug-topic-partitions, :value (keys offsets)}
             {:f :assign, :value (keys offsets), :seek-to-beginning? true}
-            (->> {:f :poll, :value [[:poll]], :poll-ms 1000, :hwm? true}
+            (->> {:f :poll, :value [[:poll]], :poll-ms 1000, :hwm? true, :final? true}
                  repeat
                  (gen/stagger 1/5))]
-           (gen/time-limit 10000)
+           ; Seconds (jepsen.tests.kafka's own final-polls passes 10000).
+           (gen/time-limit 10)
            repeat
            (->FinalPolls offsets)))))
 
