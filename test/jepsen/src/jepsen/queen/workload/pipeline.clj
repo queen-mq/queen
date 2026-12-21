@@ -332,7 +332,7 @@
 ;; ---------------------------------------------------------------------------
 ;; Generators
 
-(defrecord ProcessUntilEmpty [need quiet-ns empties since read?]
+(defrecord ProcessUntilEmpty [need quiet-ns empties since read? tries]
   ; One thread's drain: :process until `need` pops in a row found nothing AND
   ; none found a message, or failed, for `quiet-ns`, then one :final-read.
   ; The quiet time is longer than a lease: a pop whose answer was lost (a 503
@@ -357,19 +357,29 @@
           (if (= :pending op) [:pending this] [op this])))))
 
   (update [this test ctx event]
-    (if (and (= :process (:f event)) (:drain? event) (not= :invoke (:type event))
+    (cond
+      ; A final read that failed is sent again (at most 60 times): a step a
+      ; fault left prepared holds the partitions it pushed to until the
+      ; resolver finishes it, and a fetch of one waits, then answers 503
+      ; (campaign 12, 2026-12-20: ns-pipe-pause, every final read 503).
+      (and (= :final-read (:f event)) (= :fail (:type event)) read?
+           (< (or tries 0) 60))
+      (assoc this :read? false, :tries (inc (or tries 0)))
+
+      (and (= :process (:f event)) (:drain? event) (not= :invoke (:type event))
              (not read?))
       (if (and (= :ok (:type event)) (nil? (:value event)))
         (assoc this :empties (inc empties))
         (assoc this :empties 0, :since (:time event)))
-      this)))
+
+      :else this)))
 
 (defn drain
   "The final phase: every thread drains (ProcessUntilEmpty) for at least the
   lease (--w2-lease) and 2 s more of quiet."
   [opts]
   (gen/each-thread
-    (->ProcessUntilEmpty 8 (long (* 1e9 (+ 2 (:w2-lease opts 3)))) 0 nil false)))
+    (->ProcessUntilEmpty 8 (long (* 1e9 (+ 2 (:w2-lease opts 3)))) 0 nil false 0)))
 
 (defn workload
   [opts]

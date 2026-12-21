@@ -34,6 +34,9 @@ pub const MOVE_NOT_HERE: &str = "move_not_here";
 pub const KEPT_COPY: &str = "kept_copy";
 /// The namespace is already active here.
 pub const SAME_SUB_CLUSTER: &str = "same_sub_cluster";
+/// An import's records do not follow what their partition holds here (no
+/// row, or a gap): the move cannot go on from this copy.
+pub const MOVE_IMPORT_GAP: &str = "move_import_gap";
 /// This group holds data of the namespace while not its owner.
 pub const NAMESPACE_HAS_DATA: &str = "namespace_has_data";
 
@@ -198,6 +201,28 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
             ops.push(KvOp::Put {
                 ns: CATALOG_KV_NS.to_string(),
                 key: namespaces::queue_key(&q),
+                value,
+                expiry: KvExpiry::Forever,
+                expect: None,
+                required: false,
+                if_absent: false,
+            });
+        }
+        let eph_queues = owner::eph_queues_of(self.reads(), k).map_err(store_err)?;
+        for q in eph_queues {
+            if self.eph_queue_row(ov, &k.tenant, &q)?.0.as_deref() == Some(k.namespace.as_str()) {
+                continue;
+            }
+            let value = serde_json::to_vec(
+                &namespaces::QueueRow {
+                    namespace: k.namespace.clone(),
+                }
+                .to_json(),
+            )
+            .expect("json");
+            ops.push(KvOp::Put {
+                ns: CATALOG_KV_NS.to_string(),
+                key: namespaces::eph_queue_key(&q),
                 value,
                 expiry: KvExpiry::Forever,
                 expect: None,
@@ -413,6 +438,10 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
     ) -> Planned {
         self.arriving(ov, spec)?;
         let mut effects = Vec::new();
+        // Where each partition whose row this import carries stands once the
+        // row lands (`None`: the row goes).
+        let mut next: std::collections::HashMap<u64, Option<u64>> =
+            std::collections::HashMap::new();
         if !rows.is_empty() {
             let rows: Vec<ImportedRow> = rows.iter().cloned().map(Into::into).collect();
             for r in &rows {
@@ -421,10 +450,63 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
                 if !ok {
                     return Err(refuse("bad_request", "a move imports rows only"));
                 }
+                if ks == Some(&crate::rsm::store::Keyspace::Partitions) {
+                    if let Some(pid) = crate::rsm::store::keys::pid_of(&r.key) {
+                        let at = r
+                            .value
+                            .as_deref()
+                            .and_then(|b| crate::rsm::store::rows::partition_decode(b).ok())
+                            .map(|p| (p.last_offset + 1).max(0) as u64);
+                        next.insert(pid, at);
+                    }
+                }
             }
             effects.push(Effect::ImportRows { rows });
         }
+        // The records follow what their partition holds here: its row from
+        // this import, else its row and the appends in flight. An import sent
+        // again finds its records there and adds nothing; one whose partition
+        // has no row here, or whose records leave a gap, is refused before it
+        // writes. Apply takes an append only on a row whose last offset it
+        // follows: planned unchecked, it stopped every node of the group on
+        // it (Jepsen mv-locks-part, 2026-12-20: entry 1589, "Append: no
+        // partition row", sub-cluster 0 down until a person skipped it).
+        let mut kept = Vec::with_capacity(appends.len());
         for a in appends {
+            if a.count == 0 {
+                continue;
+            }
+            let at = match next.get(&a.pid) {
+                Some(Some(at)) => *at,
+                Some(None) => {
+                    return Err(refuse(
+                        MOVE_IMPORT_GAP,
+                        format!(
+                            "partition {} has records in an import that removes its row",
+                            a.pid
+                        ),
+                    ))
+                }
+                None => self.import_next(ov, a.pid)?,
+            };
+            let end = a.base_offset.saturating_add(u64::from(a.count) - 1);
+            if end < at {
+                continue;
+            }
+            if a.base_offset != at {
+                return Err(refuse(
+                    MOVE_IMPORT_GAP,
+                    format!(
+                        "partition {}'s imported records start at offset {}, not at {at} where it \
+                         stands here",
+                        a.pid, a.base_offset
+                    ),
+                ));
+            }
+            next.insert(a.pid, Some(end + 1));
+            kept.push(a);
+        }
+        for a in kept {
             effects.push(Effect::Append {
                 pid: a.pid,
                 bucket: a.bucket,
@@ -439,6 +521,31 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
             return Ok(Plan::Empty(Outcome::Empty));
         }
         self.logged(ov, effects)
+    }
+
+    /// The offset partition `pid`'s next imported record takes here: after its
+    /// committed row and the appends in flight, or after the appends in
+    /// flight of a row an import in flight brings. Refused when the
+    /// partition has no row here.
+    fn import_next(&self, ov: &Overlay, pid: u64) -> Result<u64, Refusal> {
+        if let Some(view) = self.partition(ov, pid)? {
+            return Ok((view.last_offset + 1).max(0) as u64);
+        }
+        if let super::Layered::Found(Some(_)) = ov.imported_part_lookup(pid) {
+            if let Some(a) = ov.last_append(pid) {
+                return Ok(a.end + 1);
+            }
+            // The row is in flight without records: where it stands is known
+            // once it lands. The driver sends the call again.
+            return Err(Refusal::retry(
+                "unavailable",
+                format!("partition {pid}'s row is still arriving here; retry"),
+            ));
+        }
+        Err(refuse(
+            MOVE_IMPORT_GAP,
+            format!("partition {pid} has no row here: the import's rows did not arrive"),
+        ))
     }
 
     fn plan_clear(&self, ov: &mut Overlay, spec: &MoveSpec, limit: u32) -> Planned {
@@ -1162,6 +1269,8 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
             std::collections::HashMap::new();
         let mut step_parts: std::collections::HashMap<crate::rsm::effect::Pid, (String, String)> =
             std::collections::HashMap::new();
+        let mut step_ephs: std::collections::HashMap<(String, String), Option<String>> =
+            std::collections::HashMap::new();
         for e in effects {
             let reads = PreProposeOwner {
                 planner: self,
@@ -1169,6 +1278,7 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
                 saved,
                 step_queues: &step_queues,
                 step_parts: &step_parts,
+                step_ephs: &step_ephs,
             };
             if let Some(detail) =
                 crate::rsm::apply::backstop_judge_with(&reads, e, &state_of, &of_tenant)
@@ -1188,6 +1298,20 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
                 } => {
                     step_parts.insert(*pid, (tenant.clone(), queue.clone()));
                 }
+                Effect::EphemeralConfigSet {
+                    tenant,
+                    queue,
+                    options,
+                    ..
+                } => {
+                    step_ephs.insert(
+                        (tenant.clone(), queue.clone()),
+                        Some(owner::namespace_of_eph_options(options)),
+                    );
+                }
+                Effect::EphemeralConfigDelete { tenant, queue } => {
+                    step_ephs.insert((tenant.clone(), queue.clone()), None);
+                }
                 _ => {}
             }
         }
@@ -1204,6 +1328,7 @@ struct PreProposeOwner<'a, R: Reads + ?Sized> {
     saved: &'a super::Saved,
     step_queues: &'a std::collections::HashMap<(String, String), Option<Option<String>>>,
     step_parts: &'a std::collections::HashMap<crate::rsm::effect::Pid, (String, String)>,
+    step_ephs: &'a std::collections::HashMap<(String, String), Option<String>>,
 }
 
 impl<R: Reads + ?Sized> PreProposeOwner<'_, R> {
@@ -1283,6 +1408,21 @@ impl<R: Reads + ?Sized> owner::OwnerReads for PreProposeOwner<'_, R> {
             .flatten()
             .map(|v| v.to_vec())
     }
+
+    fn eph_namespace(&self, tenant: &str, queue: &str) -> Option<String> {
+        if let Some(v) = self
+            .step_ephs
+            .get(&(tenant.to_string(), queue.to_string()))
+        {
+            return v.clone();
+        }
+        let raw = self.row_value(
+            crate::rsm::store::Keyspace::EphConfig,
+            &crate::rsm::store::keys::eph_config(tenant, queue),
+        )?;
+        let row = crate::rsm::store::rows::eph_config_decode(&raw).ok()?;
+        Some(owner::namespace_of_eph_options(&row.options))
+    }
 }
 
 /// Overlay-aware [`owner::OwnerReads`] for the planner.
@@ -1333,5 +1473,20 @@ impl<R: Reads + ?Sized> owner::OwnerReads for PlannerOwner<'_, R> {
             .ok()
             .flatten()
             .map(|v| v.to_vec())
+    }
+
+    fn eph_namespace(&self, tenant: &str, queue: &str) -> Option<String> {
+        if let Some(v) = self
+            .step_ephs
+            .get(&(tenant.to_string(), queue.to_string()))
+        {
+            return v.clone();
+        }
+        let raw = self.row_value(
+            crate::rsm::store::Keyspace::EphConfig,
+            &crate::rsm::store::keys::eph_config(tenant, queue),
+        )?;
+        let row = crate::rsm::store::rows::eph_config_decode(&raw).ok()?;
+        Some(owner::namespace_of_eph_options(&row.options))
     }
 }

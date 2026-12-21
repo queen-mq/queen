@@ -13,6 +13,7 @@ import httpx
 
 from .supervision import Supervision
 from ..errors import ConflationUnsupportedError, FilterUnsupportedError
+from ..http.namespace_router import RouteHint, pop_route
 from ..utils import logger
 from ..utils.autopilot import (
     empty_poll_delay_seconds,
@@ -189,6 +190,7 @@ class ConsumerManager:
             "signal": signal,
             "group": group,
             "affinity_key": affinity_key,
+            "route": pop_route(queue, namespace),
             "conflation": conflation,
             "conflation_scope": conflation_scope(queue, namespace, task),
             "filtered": where is not None,
@@ -241,6 +243,7 @@ class ConsumerManager:
         signal = options["signal"]
         group = options["group"]
         affinity_key = options["affinity_key"]
+        route = options.get("route")
         conflation = options.get("conflation", False)
         conflation_scope_name = options.get("conflation_scope")
         filtered = options.get("filtered", False)
@@ -307,6 +310,7 @@ class ConsumerManager:
                 result = await self._http_client.get(
                     f"{path}?{base_params}", client_timeout, affinity_key,
                     retry_kind="pop" if wait else None,
+                    route=route,
                 )
 
                 if transient_failures > 0:
@@ -682,16 +686,18 @@ class ConsumerManager:
                         elif isinstance(trace_name, str):
                             trace_names = [trace_name]
 
+                    part_id = message.get("partitionId")
                     response = await http_client.post(
                         "/api/v1/traces",
                         {
                             "transactionId": message.get("transactionId"),
-                            "partitionId": message.get("partitionId"),
+                            "partitionId": part_id,
                             "consumerGroup": consumer_group,
                             "traceNames": trace_names,
                             "eventType": trace_config.get("eventType", "info"),
                             "data": trace_config["data"],
                         },
+                        route=RouteHint(partition_id=part_id) if part_id else None,
                     )
 
                     logger.log(

@@ -49,7 +49,7 @@ class FakeSink:
 
     # ----- the one method BufferManager uses -----
 
-    async def post(self, path: str, body: Dict[str, Any]) -> Any:
+    async def post(self, path: str, body: Dict[str, Any], *, route: Any = None) -> Any:
         items = list(body["items"])
         self.attempts.append(items)
         self.paths.append(path)

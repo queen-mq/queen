@@ -28,14 +28,27 @@ import {
   EPHEMERAL_UNSUPPORTED,
   expiresAtMs,
   FILTERED_GROUPS_UNSUPPORTED,
+  LOCK_NAMESPACE,
   LOCK_NOT_HELD,
   type Lock,
+  lockKVNamespace,
+  MAX_GROUPS,
+  NamespaceRouter,
+  namespaceOfKV,
+  parseRouteMap,
+  PID_GROUP_SHIFT,
+  POSITION_NAMESPACE,
+  positionNamespaceOf,
   QUEUE_DEFAULTS,
   Queen,
   READING_QUEUES_UNSUPPORTED,
+  RouteMap,
+  ROUTES_PATH,
   sinceToIso,
   TokenSource,
-  whereCondition
+  whereCondition,
+  groupOfLease,
+  groupOfPartitionId
 } from '../client-v2/index.js'
 
 interface OrderData {
@@ -58,13 +71,20 @@ export async function construction(): Promise<void> {
     retry429: { maxAttempts: 3 },
     logger: console
   })
+  const d = new Queen({
+    url: 'http://localhost:6632',
+    loadBalancingStrategy: 'namespace',
+    namespaceRouting: { refreshMillis: 5000, members: true, followers: true, sticky: true, seed: 0, leaderOnly: false },
+    handleSignals: false
+  })
+  void d.namespaceRouter?.map?.groupOf({ leaseId: 'g1.x' })
   // @ts-expect-error not a strategy
   void new Queen({ url: 'http://x', loadBalancingStrategy: 'random' })
   // the README's TypeScript example
   const queen: Queen = new Queen('http://localhost:6632')
   const messages: Message<OrderData>[] = await queen.queue('orders').pop()
   void messages
-  await Promise.all([a.close(), b.close(), c.close()])
+  await Promise.all([a.close(), b.close(), c.close(), d.close()])
 }
 
 export async function queues(client: Queen): Promise<void> {
@@ -304,12 +324,13 @@ export async function kvLocksTimers(client: Queen): Promise<void> {
   const checked = await client.kv.check('orders', '9137', { expect: 3 })
   void checked.applied
 
-  const lock = client.lock('daily-report', { ttl: '30s' })
+  const lock = client.lock('daily-report', { ttl: '30s', namespace: 'billing' })
+  void lock.namespace
   if (await lock.acquire({ wait: '10s' })) {
     void [lock.token, lock.held, lock.signal.aborted]
     await lock.release()
   }
-  const gpu = client.semaphore('gpu', 4, { ttl: '2m' })
+  const gpu = client.semaphore('gpu', 4, { ttl: '2m', namespace: 'billing' })
   const ran = await gpu.run(async () => 42, { wait: '30s' })
   if (ran.acquired) {
     const value: number = ran.value
@@ -317,7 +338,8 @@ export async function kvLocksTimers(client: Queen): Promise<void> {
   }
   lock.onLost((reason) => void reason)
   const holders = await client.locks.get('daily-report')
-  void holders.holders.map((h) => h.owner)
+  const scopedHolders = await client.locks.getIn('billing', 'daily-report')
+  void [holders.holders.map((h) => h.owner), scopedHolders.held]
   // @ts-expect-error a lock has one permit
   void client.lock('l', { ttl: '30s', limit: 2 })
   // @ts-expect-error a lock needs a lifetime
@@ -363,6 +385,7 @@ export async function feedReadsAndMore(client: Queen): Promise<void> {
   }
   const reader = client.feed({
     queues: ['orders'],
+    namespace: 'billing',
     where: [['data.country', '=', 'IT']],
     from: 'earliest'
   })
@@ -401,7 +424,13 @@ export async function feedReadsAndMore(client: Queen): Promise<void> {
   const overview = await client.admin.getOverview()
   // @ts-expect-error undocumented admin answers are unknown: narrow them first
   void overview.queues
-  void (client.admin instanceof Admin)
+  await client.admin.placeNamespace('billing', 1)
+  await client.admin.placeNamespace('billing', 'auto')
+  await client.admin.placeNamespace('billing', { subCluster: 2, skipConsumed: true })
+  const nsInfo = await client.admin.getNamespace('billing')
+  const routeMap: RouteMap = await client.admin.routes()
+  await client.admin.setNamespaceAliases('billing', { kv: ['sessions'], locks: ['job'] })
+  void [nsInfo.declared, routeMap.version, client.admin instanceof Admin]
 
   const { token } = await client.tokens.mint({
     sub: 'dev-8f3a',
@@ -421,7 +450,24 @@ export function constants(): void {
     CLIENT_TOKEN_PREFIX
   ]
   assertType<Equal<typeof LOCK_NOT_HELD, 'LOCK_NOT_HELD'>>()
-  void [codes, CLIENT_DEFAULTS.timeoutMillis, QUEUE_DEFAULTS.leaseTime, expiresAtMs('qt_x')]
+  void [
+    codes,
+    CLIENT_DEFAULTS.timeoutMillis,
+    QUEUE_DEFAULTS.leaseTime,
+    expiresAtMs('qt_x'),
+    LOCK_NAMESPACE,
+    lockKVNamespace('billing'),
+    POSITION_NAMESPACE,
+    positionNamespaceOf('billing'),
+    ROUTES_PATH,
+    PID_GROUP_SHIFT,
+    MAX_GROUPS,
+    groupOfLease('g1.x'),
+    groupOfPartitionId('1'),
+    namespaceOfKV('queen-locks.billing'),
+    parseRouteMap,
+    NamespaceRouter
+  ]
   void new TokenSource('key').configured
   void whereCondition('data.total', '>', 100)
   void sinceToIso('15m')

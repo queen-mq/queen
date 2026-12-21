@@ -1031,3 +1031,125 @@ async fn a_pop_its_caller_dropped_leaves_no_lease_behind() {
         next.messages
     );
 }
+
+/// In a multi-sub-cluster deployment, each node's connector manager runs only
+/// the connectors whose target sub-cluster is local to that node: sources
+/// follow their `namespace`, sinks follow their `sink.queue`'s namespace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn connectors_run_only_on_the_sub_cluster_owning_their_namespace_or_queue() {
+    use crate::rsm::facade::groups::GroupRouter;
+    use crate::rsm::facade::ApiReq;
+
+    let g0 = Broker::open("locality-g0");
+    let g1 = Broker::open("locality-g1");
+    let rsm0: Arc<dyn Rsm> = Arc::new(GroupRouter::with_remote(
+        vec![Arc::clone(&g0.rsm), Arc::clone(&g1.rsm)],
+        vec![true, false],
+        1,
+        HashMap::new(),
+    ));
+    let rsm1: Arc<dyn Rsm> = Arc::new(GroupRouter::with_remote(
+        vec![Arc::clone(&g0.rsm), Arc::clone(&g1.rsm)],
+        vec![false, true],
+        1,
+        HashMap::new(),
+    ));
+
+    // Place `billing` in sub-cluster 1 and configure queue `invoices` into it.
+    let place = rsm0
+        .api(
+            ReqCtx::new(DEFAULT_TENANT, Deadline::after(Duration::from_secs(10))),
+            ApiReq {
+                method: "PUT".into(),
+                path: "/api/v1/namespaces/billing".into(),
+                query: None,
+                body: br#"{"group":1}"#.to_vec(),
+            },
+        )
+        .await
+        .expect("place billing");
+    assert!(place.status < 300, "place: {} {}", place.status, place.body);
+    let cfg = rsm0
+        .api(
+            ReqCtx::new(DEFAULT_TENANT, Deadline::after(Duration::from_secs(10))),
+            ApiReq {
+                method: "POST".into(),
+                path: "/api/v1/configure".into(),
+                query: None,
+                body: br#"{"queue":"invoices","namespace":"billing"}"#.to_vec(),
+            },
+        )
+        .await
+        .expect("configure invoices");
+    assert!(cfg.status < 300, "configure: {} {}", cfg.status, cfg.body);
+
+    // Direct Rsm ownership checks on both nodes.
+    assert!(rsm0.owns_namespace(DEFAULT_TENANT, "").await);
+    assert!(!rsm0.owns_namespace(DEFAULT_TENANT, "billing").await);
+    assert!(!rsm1.owns_namespace(DEFAULT_TENANT, "").await);
+    assert!(rsm1.owns_namespace(DEFAULT_TENANT, "billing").await);
+    assert!(rsm0.owns_queue(DEFAULT_TENANT, "orders").await);
+    assert!(!rsm0.owns_queue(DEFAULT_TENANT, "invoices").await);
+    assert!(!rsm1.owns_queue(DEFAULT_TENANT, "orders").await);
+    assert!(rsm1.owns_queue(DEFAULT_TENANT, "invoices").await);
+
+    // Store four disabled connectors in SYSTEM_TENANT (home sub-cluster 0).
+    let put = |name: &str, doc: Value| {
+        let rsm = Arc::clone(&rsm0);
+        let key = doc_key(DEFAULT_TENANT, name);
+        async move {
+            rsm.kv(
+                ReqCtx::new(SYSTEM_TENANT, Deadline::after(Duration::from_secs(10))),
+                crate::rsm::facade::KvReq {
+                    ops: vec![json!({
+                        "op": "put", "ns": "queen-pg", "key": key,
+                        "value": doc, "forever": true
+                    })],
+                },
+            )
+            .await
+            .expect("put connector doc");
+        }
+    };
+    put("src-home", source_doc(false, "2026-12-21T08:00:00.000001Z")).await;
+    let mut src_bill = source_doc(false, "2026-12-21T08:00:00.000001Z");
+    src_bill["namespace"] = json!("billing");
+    put("src-bill", src_bill).await;
+    let mut sink_home = sink_doc(false, "2026-12-21T08:00:00.000001Z");
+    sink_home["sink"]["queue"] = json!("orders");
+    put("sink-home", sink_home).await;
+    let mut sink_bill = sink_doc(false, "2026-12-21T08:00:00.000001Z");
+    sink_bill["sink"]["queue"] = json!("invoices");
+    put("sink-bill", sink_bill).await;
+
+    let make_mgr = |name: &str, rsm: Arc<dyn Rsm>| {
+        let knobs = Arc::new(NodeKnobs::defaults(name));
+        let metrics = Metrics::new();
+        let status = Arc::new(Status::new(1, 5_000, Arc::clone(&metrics)));
+        let mgr = Manager::new(
+            knobs,
+            rsm,
+            tokio::runtime::Handle::current(),
+            Encryption::for_test([7u8; 32]),
+            metrics,
+            Arc::clone(&status),
+        );
+        (mgr, status)
+    };
+    let (mut m0, st0) = make_mgr("node-0", rsm0);
+    let (mut m1, st1) = make_mgr("node-1", rsm1);
+
+    m0.reconcile().await;
+    m1.reconcile().await;
+
+    let mut names0: Vec<String> = m0.units.keys().map(|(_, n)| n.clone()).collect();
+    names0.sort();
+    assert_eq!(names0, vec!["sink-home", "src-home"], "{:?}", st0.render());
+
+    let mut names1: Vec<String> = m1.units.keys().map(|(_, n)| n.clone()).collect();
+    names1.sort();
+    assert_eq!(names1, vec!["sink-bill", "src-bill"], "{:?}", st1.render());
+
+    m0.stop_everything().await;
+    m1.stop_everything().await;
+}

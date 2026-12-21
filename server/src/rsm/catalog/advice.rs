@@ -272,6 +272,7 @@ mod tests {
                     sub_cluster: sub,
                     raft: String::new(),
                     http: String::new(),
+                    kafka: None,
                     zone: None,
                     catalog_member: sub == 0,
                 },

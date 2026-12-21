@@ -1,6 +1,6 @@
 /**
  * Load balancer for distributing requests across multiple servers
- * Supports round-robin, session, and affinity-based routing with virtual nodes
+ * Supports round-robin, session, affinity (virtual nodes), and namespace routing
  */
 
 export class LoadBalancer {
@@ -13,6 +13,7 @@ export class LoadBalancer {
   #virtualNodes = null
   #affinityHashRing
   #healthRetryAfterMillis
+  #namespaceRouter = null
 
   constructor(urls, strategy = 'round-robin', options = {}) {
     this.#urls = urls.map(url => url.replace(/\/$/, '')) // Remove trailing slashes
@@ -261,6 +262,39 @@ export class LoadBalancer {
    */
   getVirtualNodeCount() {
     return this.#virtualNodes ? this.#virtualNodes.length : 0
+  }
+
+  /** Attach the NamespaceRouter used when strategy === 'namespace'. */
+  setNamespaceRouter(router) {
+    this.#namespaceRouter = router || null
+  }
+
+  /** Return the attached NamespaceRouter, or null. */
+  getNamespaceRouter() {
+    return this.#namespaceRouter
+  }
+
+  /** Resolve `{ url, group }` for `hint` via NamespaceRouter, or null to fall back. */
+  routeUrl(hint) {
+    if (!this.#namespaceRouter || !hint) return null
+    return this.#namespaceRouter.route(hint)
+  }
+
+  /** Observe routing headers on a routed response. */
+  observeRoute(baseUrl, group, headers) {
+    if (this.#namespaceRouter) {
+      this.#namespaceRouter.observe(baseUrl, group, headers)
+    }
+  }
+
+  /** Record a failure on a routed request (wrong_group refusal or 5xx/transport error). */
+  routeFailed(baseUrl, wrongGroup = false) {
+    if (!this.#namespaceRouter) return
+    if (wrongGroup) {
+      this.#namespaceRouter.wrongGroup()
+    } else {
+      this.#namespaceRouter.failed(baseUrl)
+    }
   }
 
   reset() {

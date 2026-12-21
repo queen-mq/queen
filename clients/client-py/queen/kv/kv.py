@@ -35,10 +35,25 @@ from typing import Any, Dict, Iterable, List, Optional
 import httpx
 
 from ..errors import KvError, wrap_http_error
+from ..http.namespace_router import RouteHint
 from ..utils import logger
 from . import ops as _ops
 
 _PATH = "/api/v1/kv"
+
+
+def _kv_ops_non_idempotent(ops: List[Dict[str, Any]]) -> bool:
+    """Whether a KV batch carries any write whose blind resend after a
+    commit-then-disconnect would either double-apply (``incr``) or turn a
+    committed write into a false ``applied: false`` (``putIfAbsent``, CAS
+    ``put``, ``delete``)."""
+    for op in ops:
+        kind = op.get("op")
+        if kind in ("putIfAbsent", "incr", "delete"):
+            return True
+        if kind == "put" and "expect" in op and op["expect"] is not None:
+            return True
+    return False
 
 
 class KvResult(dict):
@@ -92,8 +107,15 @@ class KV:
         if not op_list:
             return []
         logger.log("KV.batch", {"count": len(op_list), "ops": [o.get("op") for o in op_list]})
+        route = RouteHint(kv_namespace=op_list[0].get("ns") or "")
+        no_failover_retry = _kv_ops_non_idempotent(op_list)
         try:
-            response = await self._http_client.post(_PATH, {"operations": op_list})
+            response = await self._http_client.post(
+                _PATH,
+                {"operations": op_list},
+                route=route,
+                no_failover_retry=no_failover_retry,
+            )
         except Exception as error:  # noqa: BLE001 - re-raised, possibly re-typed
             raise wrap_http_error(error, KvError) from None
         results = (response or {}).get("results") or []

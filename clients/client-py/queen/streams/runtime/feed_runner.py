@@ -86,7 +86,13 @@ from ..util.js import (
 from .feed.pipeline import Pipeline
 from .feed.patterns import snapshot_of
 from .feed.about import about_key, clip, clip_text, describe_feed_stream
-from .feed.query import StateServer, query_queue_name
+from .feed.query import (
+    POSITION_NAMESPACE,
+    StateServer,
+    position_namespace_of,
+    query_queue_name,
+    require_namespace,
+)
 from .feed.snapshot import (
     DEFAULT_CHUNK_CHARS,
     DEFAULT_PIECE_BYTES,
@@ -104,7 +110,6 @@ from .feed.snapshot import (
 )
 from .feed.state import shard_of
 
-POSITION_NAMESPACE = "queen-feed"
 POSITION_COMMIT_MILLIS = 5000
 # The error a `stopped` record keeps, at most.
 STOP_ERROR_MAX_CHARS = 500
@@ -368,6 +373,7 @@ class FeedRunner:
         *,
         stream: Any,
         query_id: str,
+        namespace: Any = None,
         from_: Any = UNDEFINED,
         wait_millis: Any = 5000,
         max_records: Any = UNDEFINED,
@@ -399,6 +405,15 @@ class FeedRunner:
         self._stream = stream
         self._queen = stream.source.queen
         self._query_id = _require_query_id(query_id)
+        src_opts = getattr(getattr(stream, "source", None), "options", None) or {}
+        src_ns = require_namespace(src_opts.get("namespace"))
+        run_ns = require_namespace(namespace)
+        if src_ns and run_ns and src_ns != run_ns:
+            raise ValueError(
+                f"Stream.fromFeed: source namespace ({src_ns!r}) and run namespace ({run_ns!r}) disagree"
+            )
+        self._namespace = run_ns or src_ns
+        self._pos_ns = position_namespace_of(self._namespace)
         self._shard = _require_shard(shard)
         self._id = shard_id(self._query_id, self._shard)
         if shard_by != "partition" and not callable(shard_by):
@@ -576,6 +591,7 @@ class FeedRunner:
             self._lock = self._queen.lock(
                 lock_name(self._query_id, self._shard),
                 ttl_seconds=lock_ttl_seconds_of(self._opts["lockTtl"]),
+                namespace=self._namespace,
                 retry_min=0.25,
                 retry_max=2.0,
             )
@@ -640,6 +656,11 @@ class FeedRunner:
     @property
     def shard(self) -> Optional[Dict[str, int]]:
         return self._shard
+
+    @property
+    def namespace(self) -> str:
+        """The Queen namespace this runner is scoped to (``""`` for default)."""
+        return self._namespace
 
     def metrics(self) -> Dict[str, Any]:
         m = dict(self._metrics)
@@ -753,12 +774,14 @@ class FeedRunner:
         o: Dict[str, Any] = {}
         if tables_only:
             o["queues"] = list(self._table_queues)
+            o["namespace"] = self._namespace or UNDEFINED
             o["followerUrls"] = source.get("followerUrls", UNDEFINED)
             o["where"] = [{"field": "transactionId", "op": "!prefix", "value": output_prefix(self._query_id)}]
             o["from"] = start
             o["waitMillis"] = 0
         else:
             o["queues"] = self._broker_queues if self._broker_queues is not None else UNDEFINED
+            o["namespace"] = self._namespace or UNDEFINED
             o["partitions"] = self._broker_partitions if self._broker_partitions is not None else UNDEFINED
             o["kinds"] = source.get("kinds", UNDEFINED)
             o["since"] = since
@@ -775,7 +798,7 @@ class FeedRunner:
         """The shard count (and how shards split) is part of the stream, kept in
         ``queen-feed`` / ``<queryId>#layout``. Another one is refused; every
         commit checks the layout's version."""
-        ns = POSITION_NAMESPACE
+        ns = self._pos_ns
         key = f"{self._query_id}#layout"
         count = self._shard["count"] if self._shard else 1
         by = "function" if callable(self._shard_by) else "partition"
@@ -834,7 +857,7 @@ class FeedRunner:
 
     async def _layout_moved(self) -> bool:
         """The layout changed under this process: it stops (a newer deploy runs the stream)."""
-        row = await self._queen.kv.get(POSITION_NAMESPACE, f"{self._query_id}#layout")
+        row = await self._queen.kv.get(self._pos_ns, f"{self._query_id}#layout")
         found = isinstance(row, dict) and bool(row.get("found"))
         v = (row.get("version") or 0) if found else 0
         if v == self._layout_version:
@@ -960,7 +983,7 @@ class FeedRunner:
             wait = self._opts["serveWaitMillis"]
             self._server = StateServer(
                 self._queen,
-                query_queue_name(self._query_id, self._shard["index"] if self._shard else 0),
+                query_queue_name(self._query_id, self._shard["index"] if self._shard else 0, self._namespace),
                 self._answer,
                 wait_millis=wait if wait else None,
             )
@@ -992,6 +1015,7 @@ class FeedRunner:
                     exclusive=self._opts["exclusive"],
                     lock_ttl=self._opts["lockTtl"],
                     position_commit_millis=self._opts["positionCommitMillis"],
+                    namespace=self._namespace,
                 ))
             except Exception as err:  # noqa: BLE001
                 logger.warn("FeedRunner.about", {"queryId": self._id, "error": str(err)})
@@ -1804,7 +1828,7 @@ class FeedRunner:
         sid = new_snapshot_id()
         w = await write_layer(
             queen=self._queen,
-            ns=POSITION_NAMESPACE,
+            ns=self._pos_ns,
             id=self._id,
             sid=sid,
             lock=self._lock,
@@ -1933,14 +1957,14 @@ class FeedRunner:
         # Every shard writes the same description, under the lock like the rest of the commit.
         about = self._about_value() if self._about_owed else None
         if about:
-            tx.kv.put(POSITION_NAMESPACE, about_key(self._query_id), about, forever=True)
+            tx.kv.put(self._pos_ns, about_key(self._query_id), about, forever=True)
         # A layout another deploy wrote since this process started stops it here.
-        tx.kv.check(POSITION_NAMESPACE, f"{self._query_id}#layout", expect=self._layout_version, required=True)
+        tx.kv.check(self._pos_ns, f"{self._query_id}#layout", expect=self._layout_version, required=True)
         wire = js_normalize(value)
         if self._version > 0:
-            tx.kv.put(POSITION_NAMESPACE, self._id, wire, expect=self._version, required=True, forever=True)
+            tx.kv.put(self._pos_ns, self._id, wire, expect=self._version, required=True, forever=True)
         else:
-            tx.kv.put_if_absent(POSITION_NAMESPACE, self._id, wire, required=True, forever=True)
+            tx.kv.put_if_absent(self._pos_ns, self._id, wire, required=True, forever=True)
         try:
             res = await tx.commit()
         except Exception as err:
@@ -2025,7 +2049,7 @@ class FeedRunner:
             self._had_stray = False
             try:
                 keep = {layer["sid"] for layer in layers_of(snap["pointer"])}  # type: ignore[index]
-                self._old_keys.extend(await stray_chunk_keys(queen=self._queen, ns=POSITION_NAMESPACE, id=self._id, keep=keep))
+                self._old_keys.extend(await stray_chunk_keys(queen=self._queen, ns=self._pos_ns, id=self._id, keep=keep))
             except Exception as err:  # noqa: BLE001
                 logger.warn("FeedRunner.snapshotStray", {"queryId": self._id, "error": str(err)})
         if self._old_keys:
@@ -2037,12 +2061,12 @@ class FeedRunner:
         keys = self._old_keys
         self._old_keys = []
         try:
-            await delete_keys(queen=self._queen, ns=POSITION_NAMESPACE, keys=keys, lock=self._lock)
+            await delete_keys(queen=self._queen, ns=self._pos_ns, keys=keys, lock=self._lock)
         except Exception as err:  # noqa: BLE001
             logger.warn("FeedRunner.snapshotCleanup", {"queryId": self._id, "keys": len(keys), "error": str(err)})
 
     async def _refresh_version(self) -> None:
-        got = await self._queen.kv.get(POSITION_NAMESPACE, self._id)
+        got = await self._queen.kv.get(self._pos_ns, self._id)
         if isinstance(got, dict) and got.get("found"):
             self._version = got.get("version") or self._version
 
@@ -2067,7 +2091,7 @@ class FeedRunner:
         # Nothing of an earlier load or start carries over.
         self._initial_snap = False
         self._old_keys = []
-        row = await self._queen.kv.get(POSITION_NAMESPACE, qid)
+        row = await self._queen.kv.get(self._pos_ns, qid)
         found = isinstance(row, dict) and bool(row.get("found"))
         meta = row.get("value") if found and isinstance(row.get("value"), dict) else None
         stored = meta if meta is not None and js_is_integer(meta.get("position")) else None
@@ -2170,7 +2194,7 @@ class FeedRunner:
             try:
                 if layers and layers[0].get("v") == 1:
                     # Format 1: one JSON of the whole state across the chunks of one id.
-                    chunks = await read_chunks(queen=self._queen, ns=POSITION_NAMESPACE, id=qid, sid=layers[0]["sid"], count=layers[0]["chunks"])
+                    chunks = await read_chunks(queen=self._queen, ns=self._pos_ns, id=qid, sid=layers[0]["sid"], count=layers[0]["chunks"])
                     p.load(decode_snapshot(chunks), snap.get("metas"))
                 else:
                     # Format 2: every layer in order, piece by piece.
@@ -2178,7 +2202,7 @@ class FeedRunner:
                     for layer in layers:
                         await read_layer(
                             queen=self._queen,
-                            ns=POSITION_NAMESPACE,
+                            ns=self._pos_ns,
                             id=qid,
                             sid=layer["sid"],
                             count=layer["chunks"],
@@ -2188,7 +2212,7 @@ class FeedRunner:
             except Exception as err:
                 # Another process replaced the snapshot while this one read it
                 # (exclusive: false): load again, from the record as it is now.
-                now = await self._queen.kv.get(POSITION_NAMESPACE, qid)
+                now = await self._queen.kv.get(self._pos_ns, qid)
 
                 def sids(x: Any) -> str:
                     return ",".join(js_str(layer.get("sid")) for layer in layers_of(x))
@@ -2219,7 +2243,7 @@ class FeedRunner:
             # A record of the bucket format (before snapshots): the buckets are
             # the state at the position. Loaded once; the next commit writes a snapshot.
             keys = [f"{qid}#{b}" for b in range(int(stored["buckets"]))]
-            r = await self._queen.kv.get_many(POSITION_NAMESPACE, keys) if keys else {"rows": []}
+            r = await self._queen.kv.get_many(self._pos_ns, keys) if keys else {"rows": []}
             entries = []
             for row in (r.get("rows") if isinstance(r, dict) else None) or []:
                 v = row.get("value")

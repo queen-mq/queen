@@ -18,25 +18,50 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import re
 import secrets
 from typing import Any, Callable, Dict, List, Optional
 
 from ....errors import QueenError
 from ....utils import logger
-from ...util.js import js_is_integer, js_normalize, js_str, now_ms
+from ...util.js import UNDEFINED, js_is_integer, js_json_dumps, js_normalize, js_str, now_ms
 from ...util.tasks import spawn
 
+POSITION_NAMESPACE = "queen-feed"
 DEFAULT_TIMEOUT_MILLIS = 5000
 SERVE_WAIT_MILLIS = 10000
+
+_VALID_NAMESPACE_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,51}\Z")
+
+
+def position_namespace_of(namespace: Optional[str] = "") -> str:
+    """``"queen-feed"`` when ``namespace`` is empty, else ``"queen-feed.<namespace>"``."""
+    if not namespace:
+        return POSITION_NAMESPACE
+    return f"{POSITION_NAMESPACE}.{namespace}"
+
+
+def require_namespace(ns: Any) -> str:
+    """Validate an optional Queen namespace name for feed streams and views."""
+    if ns is None or ns is UNDEFINED or ns == "":
+        return ""
+    if not isinstance(ns, str) or not _VALID_NAMESPACE_RE.match(ns) or ns.startswith("queen-"):
+        shown = js_json_dumps(ns) if isinstance(ns, (str, int, float, type(None))) else repr(ns)
+        raise ValueError(
+            'Stream.fromFeed: namespace must match ^[a-z0-9][a-z0-9._-]{0,51}$ and not start with "queen-", '
+            f"got {shown}"
+        )
+    return ns
 
 
 def _sha(s: str) -> str:
     return hashlib.sha256(s.encode("utf-8", "surrogatepass")).hexdigest()
 
 
-def query_queue_name(query_id: str, index: int = 0) -> str:
-    """The ephemeral queue the runner of ``query_id`` (shard ``index``) answers on."""
-    return f"queen-feed-q.{_sha('queen-feed' + chr(10) + query_id)[:16]}.{index}"
+def query_queue_name(query_id: str, index: int = 0, namespace: str = "") -> str:
+    """The ephemeral queue the runner of ``query_id`` (shard ``index``) answers on
+    in Queen namespace ``namespace`` (``""`` = default)."""
+    return f"queen-feed-q.{_sha(position_namespace_of(namespace) + chr(10) + query_id)[:16]}.{index}"
 
 
 class FeedViewError(QueenError):
@@ -121,15 +146,30 @@ class StateServer:
 class FeedView:
     """Ask the runners of a stream about their live state."""
 
-    def __init__(self, queen: Any, query_id: str, *, shards: Optional[int] = None, timeout_millis: Optional[int] = None) -> None:
+    def __init__(
+        self,
+        queen: Any,
+        query_id: str,
+        *,
+        shards: Optional[int] = None,
+        timeout_millis: Optional[int] = None,
+        namespace: Optional[str] = "",
+    ) -> None:
         if queen is None or getattr(queen, "ephemeral", None) is None:
             raise ValueError("Stream.view(queen, query_id): pass the Queen client (it asks over ephemeral queues)")
         if not isinstance(query_id, str) or len(query_id) == 0:
             raise ValueError("Stream.view: query_id is the stream's queryId")
+        self._namespace = require_namespace(namespace)
+        self._pos_ns = position_namespace_of(self._namespace)
         self._queen = queen
         self._query_id = query_id
         self._shards = shards
         self._timeout = DEFAULT_TIMEOUT_MILLIS if timeout_millis is None else timeout_millis
+
+    @property
+    def namespace(self) -> str:
+        """The Queen namespace this view is scoped to (``""`` for default)."""
+        return self._namespace
 
     async def get(self, step: str, key: Any) -> Dict[str, Any]:
         """The value of one key in one step: ``{found, value?, shard?, position?}``."""
@@ -162,7 +202,7 @@ class FeedView:
         if js_is_integer(self._shards) and self._shards > 0:  # type: ignore[operator]
             return int(self._shards)  # type: ignore[arg-type]
         try:
-            row = await self._queen.kv.get("queen-feed", f"{self._query_id}#layout")
+            row = await self._queen.kv.get(self._pos_ns, f"{self._query_id}#layout")
             value = row.get("value") if isinstance(row, dict) and row.get("found") else None
             if isinstance(value, dict) and js_is_integer(value.get("shards")):
                 return int(value["shards"])
@@ -176,7 +216,10 @@ class FeedView:
         qid = secrets.token_hex(6)
         eph = self._queen.ephemeral
         await asyncio.gather(*[
-            eph.push(query_queue_name(self._query_id, i if count > 1 else 0), [{"payload": {**question, "id": qid, "replyTo": inbox}}])
+            eph.push(
+                query_queue_name(self._query_id, i if count > 1 else 0, self._namespace),
+                [{"payload": {**question, "id": qid, "replyTo": inbox}}],
+            )
             for i in range(count)
         ])
         answers: List[Dict[str, Any]] = []

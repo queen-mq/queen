@@ -19,14 +19,15 @@
  */
 import crypto from 'node:crypto'
 import * as logger from '../../../utils/logger.js'
+import { positionNamespaceOf, requireNamespace } from './namespace.js'
 
 const sha = (s) => crypto.createHash('sha256').update(s).digest('hex')
 const DEFAULT_TIMEOUT_MILLIS = 5000
 const SERVE_WAIT_MILLIS = 10000
 
-/** The ephemeral queue the runner of `queryId` (shard `index`) answers on. */
-export function queryQueueName(queryId, index = 0) {
-  return `queen-feed-q.${sha(`queen-feed\n${queryId}`).slice(0, 16)}.${index}`
+/** The ephemeral queue the runner of `queryId` (shard `index`) answers on in `namespace` (`''` = default). */
+export function queryQueueName(queryId, index = 0, namespace = '') {
+  return `queen-feed-q.${sha(`${positionNamespaceOf(namespace)}\n${queryId}`).slice(0, 16)}.${index}`
 }
 
 /** The loop that answers questions for one active runner. */
@@ -111,6 +112,8 @@ export class StateServer {
 export class FeedView {
   #queen
   #queryId
+  #namespace
+  #posNS
   #shards
   #timeout
 
@@ -118,14 +121,17 @@ export class FeedView {
    * @param {object} queen
    * @param {string} queryId
    * @param {object} [opts]
+   * @param {string} [opts.namespace] - Queen namespace the stream is scoped to (`''` = default `queen-feed`)
    * @param {number} [opts.shards] - how many shards it runs in; default: read from its layout in KV, else 1
    * @param {number} [opts.timeoutMillis=5000] - how long to wait for the answers
    */
-  constructor(queen, queryId, { shards, timeoutMillis = DEFAULT_TIMEOUT_MILLIS } = {}) {
+  constructor(queen, queryId, { namespace = '', shards, timeoutMillis = DEFAULT_TIMEOUT_MILLIS } = {}) {
     if (!queen || !queen.ephemeral) throw new Error('Stream.view(queen, queryId): pass the Queen client (it asks over ephemeral queues)')
     if (typeof queryId !== 'string' || queryId.length === 0) throw new Error('Stream.view: queryId is the stream\'s queryId')
     this.#queen = queen
     this.#queryId = queryId
+    this.#namespace = requireNamespace(namespace)
+    this.#posNS = positionNamespaceOf(this.#namespace)
     this.#shards = shards
     this.#timeout = timeoutMillis
   }
@@ -161,7 +167,7 @@ export class FeedView {
   async #shardCount() {
     if (Number.isInteger(this.#shards) && this.#shards > 0) return this.#shards
     try {
-      const row = await this.#queen.kv.get('queen-feed', `${this.#queryId}#layout`)
+      const row = await this.#queen.kv.get(this.#posNS, `${this.#queryId}#layout`)
       if (row && row.found && Number.isInteger(row.value?.shards)) return row.value.shards
     } catch (_) { /* no layout: one shard */ }
     return 1
@@ -173,7 +179,7 @@ export class FeedView {
     const id = crypto.randomBytes(6).toString('hex')
     const eph = this.#queen.ephemeral
     await Promise.all(Array.from({ length: count }, (_, i) =>
-      eph.push(queryQueueName(this.#queryId, count > 1 ? i : 0), [{ payload: { ...question, id, replyTo: inbox } }])))
+      eph.push(queryQueueName(this.#queryId, count > 1 ? i : 0, this.#namespace), [{ payload: { ...question, id, replyTo: inbox } }])))
     const answers = []
     const deadline = Date.now() + this.#timeout
     while (answers.length < count) {

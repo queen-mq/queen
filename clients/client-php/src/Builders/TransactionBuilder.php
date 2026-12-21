@@ -3,6 +3,7 @@
 namespace Queen\Builders;
 
 use Queen\Http\HttpClient;
+use Queen\Http\RouteHint;
 use Queen\Lock;
 use Queen\Support\Headers;
 use Queen\Support\KvOp;
@@ -388,7 +389,13 @@ class TransactionBuilder
             $body['timers'] = array_values($this->timerOperations);
         }
 
-        $result = $this->httpClient->post('/api/v1/transaction', $body);
+        $route = RouteHint::forTransaction(
+            $this->operations,
+            $body['requiredLeases'],
+            $kv,
+            $this->timerOperations,
+        );
+        $result = $this->httpClient->post('/api/v1/transaction', $body, route: $route);
 
         if (!($result['success'] ?? false)) {
             if (($result['reason'] ?? null) === 'kv_precondition') {

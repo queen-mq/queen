@@ -3212,6 +3212,74 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                             });
                     }
                 }
+                Effect::EphemeralConfigSet {
+                    tenant,
+                    queue,
+                    options,
+                    ..
+                } => {
+                    let ns = crate::rsm::owner::namespace_of_eph_options(options);
+                    self.namespace_here(ov, tenant, &ns, Some(queue))?;
+                    let (row, settled) = self.eph_queue_row(ov, tenant, queue)?;
+                    if let Some(home) = row.filter(|h| *h != ns) {
+                        self.namespace_here(ov, tenant, &home, Some(queue))?;
+                        if !settled {
+                            return Err(Refusal::retry(
+                                "unavailable",
+                                "the namespace catalog is changing under this command; retry",
+                            ));
+                        }
+                    }
+                    if !self.place().is_namespace_group() && self.is_home(tenant) {
+                        if let Some(existing) = self.eph_queue_row(ov, tenant, queue)?.0 {
+                            if existing != ns {
+                                let key = crate::namespaces::eph_queue_key(queue);
+                                let op = if ns.is_empty() {
+                                    kv::KvOp::Delete {
+                                        ns: crate::namespaces::CATALOG_KV_NS.to_string(),
+                                        key,
+                                        expect: None,
+                                        required: false,
+                                    }
+                                } else {
+                                    let value = serde_json::to_vec(
+                                        &crate::namespaces::QueueRow {
+                                            namespace: ns.clone(),
+                                        }
+                                        .to_json(),
+                                    )
+                                    .expect("json");
+                                    kv::KvOp::Put {
+                                        ns: crate::namespaces::CATALOG_KV_NS.to_string(),
+                                        key,
+                                        value,
+                                        expiry: kv::KvExpiry::Forever,
+                                        expect: None,
+                                        required: false,
+                                        if_absent: false,
+                                    }
+                                };
+                                catalog_sync.entry(tenant.clone()).or_default().push(op);
+                            }
+                        }
+                    }
+                }
+                Effect::EphemeralConfigDelete { tenant, queue } => {
+                    if !self.place().is_namespace_group()
+                        && self.is_home(tenant)
+                        && self.eph_queue_row(ov, tenant, queue)?.0.is_some()
+                    {
+                        catalog_sync
+                            .entry(tenant.clone())
+                            .or_default()
+                            .push(kv::KvOp::Delete {
+                                ns: crate::namespaces::CATALOG_KV_NS.to_string(),
+                                key: crate::namespaces::eph_queue_key(queue),
+                                expect: None,
+                                required: false,
+                            });
+                    }
+                }
                 _ => {}
             }
         }

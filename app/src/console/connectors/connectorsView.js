@@ -58,6 +58,7 @@ export const PHASES = {
   disabled: { word: 'Off', tone: '', title: 'Its document says enabled: false.' },
   stopped: { word: 'Stopped', tone: '', title: '' },
   torn_down: { word: 'Deleted', tone: '', title: 'Its slot and publication are gone; the document goes next.' },
+  remote: { word: 'Other sub-cluster', tone: '', title: 'This connector runs on the sub-cluster that owns its namespace or queue.' },
   unknown: { word: 'Not running here', tone: 'amber', title: 'The node that answered does not run the connectors, so it cannot say how this one is.' },
 }
 export const phaseOf = (p) => PHASES[p] || { word: p ? String(p).replace(/_/g, ' ').replace(/^./, (c) => c.toUpperCase()) : 'Unknown', tone: '', title: '' }
@@ -96,7 +97,7 @@ export function rowOf(c, now = Date.now()) {
   const owner = c?.state?.lease?.node || st.owner || null
   const source = c?.kind !== 'sink'
   const mysql = engineOf(c) === 'mysql'
-  const elsewhere = phaseKey === 'standby'
+  const elsewhere = phaseKey === 'standby' || phaseKey === 'remote'
   const moved = source ? num(st.messages) : num(st.applied)
   const last = at(source ? st.lastCommitAt : st.lastAppliedAt)
   const err = st.error && typeof st.error === 'object' ? st.error : null

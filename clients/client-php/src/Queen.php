@@ -5,7 +5,9 @@ namespace Queen;
 use GuzzleHttp\Promise\PromiseInterface;
 use Queen\Http\HttpClient;
 use Queen\Http\LoadBalancer;
+use Queen\Http\NamespaceRouter;
 use Queen\Http\Retry429Policy;
+use Queen\Http\RouteHint;
 use Queen\Http\TokenSource;
 use Queen\Buffer\BufferManager;
 use Queen\Builders\QueueBuilder;
@@ -50,6 +52,21 @@ class Queen
     public function autopilotOff(): bool
     {
         return $this->autopilotOff;
+    }
+
+    /**
+     * The namespace router when loadBalancingStrategy is 'namespace', or null
+     * under the other strategies.
+     */
+    public function namespaceRouter(): ?NamespaceRouter
+    {
+        return $this->httpClient->getLoadBalancer()?->getNamespaceRouter();
+    }
+
+    /** @internal */
+    public function getHttpClient(): HttpClient
+    {
+        return $this->httpClient;
     }
 
     // ===========================
@@ -160,7 +177,7 @@ class Queen
      * Lock class once, including the part about keepAlive() — nothing renews a
      * lock in the background in PHP.
      *
-     * @param array $opts ttlSeconds (required), owner, retryMinMs, retryMaxMs.
+     * @param array $opts ttlSeconds (required), namespace, owner, retryMinMs, retryMaxMs.
      */
     public function lock(string $name, array $opts = []): Lock
     {
@@ -286,10 +303,16 @@ class Queen
                     return $this->buildAck($msg, $status, $context, $hasIndividualStatus);
                 }, $message);
 
+                $first = $acknowledgments[0] ?? [];
+                $route = RouteHint::forLease(
+                    is_string($first['leaseId'] ?? null) ? $first['leaseId'] : null,
+                    isset($first['partitionId']) ? (string) $first['partitionId'] : null,
+                );
+
                 $result = $this->httpClient->post('/api/v1/ack/batch', [
                     'acknowledgments' => $acknowledgments,
                     'consumerGroup' => $context['group'] ?? null,
-                ], affinityKey: $affinityKey);
+                ], affinityKey: $affinityKey, route: $route);
 
                 if (is_array($result) && isset($result['error'])) {
                     return ['success' => false, 'error' => $result['error']];
@@ -309,7 +332,11 @@ class Queen
         }
 
         try {
-            return self::ackResult($this->httpClient->post('/api/v1/ack', $body, affinityKey: $affinityKey));
+            $route = RouteHint::forLease(
+                is_string($body['leaseId'] ?? null) ? $body['leaseId'] : null,
+                isset($body['partitionId']) ? (string) $body['partitionId'] : null,
+            );
+            return self::ackResult($this->httpClient->post('/api/v1/ack', $body, affinityKey: $affinityKey, route: $route));
         } catch (\Throwable $error) {
             return ['success' => false, 'error' => $error->getMessage()];
         }
@@ -325,11 +352,17 @@ class Queen
     public function ackDetached(array $message, bool|string $status = true, array $context = []): PromiseInterface
     {
         $affinityKey = self::affinityKeyOf($context);
+        $body = $this->singleAckBody($message, $status, $context);
+        $route = RouteHint::forLease(
+            is_string($body['leaseId'] ?? null) ? $body['leaseId'] : null,
+            isset($body['partitionId']) ? (string) $body['partitionId'] : null,
+        );
 
         return $this->httpClient->postDetached(
             '/api/v1/ack',
-            $this->singleAckBody($message, $status, $context),
+            $body,
             $affinityKey,
+            $route,
         );
     }
 
@@ -436,6 +469,7 @@ class Queen
                 $result = $this->httpClient->post(
                     '/api/v1/lease/' . rawurlencode((string) $leaseId) . '/extend',
                     $seconds === null ? [] : ['seconds' => $seconds],
+                    route: RouteHint::forLease((string) $leaseId),
                 );
                 $renewed = is_array($result) ? ($result['renewed'] ?? null) : null;
                 $expires = is_array($result)
@@ -609,8 +643,8 @@ class Queen
             $config[$name] = $this->normalizeInteger($config[$name] ?? null, $name, $minimum);
         }
 
-        if (!in_array($config['loadBalancingStrategy'], ['affinity', 'round-robin', 'session'], true)) {
-            throw new \InvalidArgumentException('loadBalancingStrategy must be affinity, round-robin, or session');
+        if (!in_array($config['loadBalancingStrategy'], ['affinity', 'round-robin', 'session', 'namespace'], true)) {
+            throw new \InvalidArgumentException('loadBalancingStrategy must be affinity, round-robin, session, or namespace');
         }
         if (!is_bool($config['enableFailover'])) {
             throw new \InvalidArgumentException('enableFailover must be a boolean');
@@ -671,6 +705,51 @@ class Queen
             );
         }
 
+        $namespaceRouting = $config['namespaceRouting'] ?? [];
+        if ($namespaceRouting === null) {
+            $namespaceRouting = [];
+        }
+        if (!is_array($namespaceRouting)) {
+            throw new \InvalidArgumentException('namespaceRouting must be an array');
+        }
+        $allowedNamespaceKeys = [
+            'refreshMillis',
+            'minRefreshGapMillis',
+            'suspectMillis',
+            'members',
+            'followers',
+            'sticky',
+            'seed',
+            'knownUrlsOnly',
+            'leaderOnly',
+        ];
+        $unknownNamespaceKeys = array_diff(array_keys($namespaceRouting), $allowedNamespaceKeys);
+        if ($unknownNamespaceKeys !== []) {
+            throw new \InvalidArgumentException(
+                'namespaceRouting contains unknown option [' . reset($unknownNamespaceKeys) . ']',
+            );
+        }
+        foreach (['refreshMillis' => 1, 'minRefreshGapMillis' => 0, 'suspectMillis' => 0] as $name => $minimum) {
+            if (array_key_exists($name, $namespaceRouting) && $namespaceRouting[$name] !== null) {
+                $namespaceRouting[$name] = $this->normalizeInteger($namespaceRouting[$name], "namespaceRouting.{$name}", $minimum);
+            } else {
+                unset($namespaceRouting[$name]);
+            }
+        }
+        if (array_key_exists('seed', $namespaceRouting)) {
+            if ($namespaceRouting['seed'] !== null) {
+                $namespaceRouting['seed'] = $this->normalizeInteger($namespaceRouting['seed'], 'namespaceRouting.seed', PHP_INT_MIN);
+            }
+        }
+        foreach (['members', 'followers', 'sticky', 'knownUrlsOnly', 'leaderOnly'] as $name) {
+            if (array_key_exists($name, $namespaceRouting)) {
+                if (!is_bool($namespaceRouting[$name])) {
+                    throw new \InvalidArgumentException("namespaceRouting.{$name} must be a boolean");
+                }
+            }
+        }
+        $config['namespaceRouting'] = $namespaceRouting;
+
         return $config;
     }
 
@@ -715,7 +794,7 @@ class Queen
             'framedPop' => $this->config['framedPop'],
         ];
 
-        if (count($urls) === 1) {
+        if (count($urls) === 1 && $this->config['loadBalancingStrategy'] !== 'namespace') {
             return new HttpClient([
                 'baseUrl' => $urls[0],
                 'timeoutMillis' => $timeoutMillis,
@@ -739,6 +818,8 @@ class Queen
             'retryAttempts' => $retryAttempts,
             'retryDelayMillis' => $retryDelayMillis,
             'enableFailover' => $this->config['enableFailover'],
+            'healthRetryAfterMillis' => $this->config['healthRetryAfterMillis'],
+            'namespaceRouting' => $this->config['namespaceRouting'],
             'bearerToken' => $bearerToken,
             'headers' => $headers,
             'retry429' => $retry429,

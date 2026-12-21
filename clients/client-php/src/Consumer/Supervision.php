@@ -3,6 +3,7 @@
 namespace Queen\Consumer;
 
 use Queen\Http\HttpClient;
+use Queen\Http\RouteHint;
 
 /** Cooperative observations for one fluent consume invocation, off by default. */
 final class Supervision
@@ -109,7 +110,12 @@ final class Supervision
                     'value' => ['write' => $write, 'index' => 0, 'data' => base64_encode($bytes)]],
             ];
             // postAsync is one attempt, without the synchronous API's 429 retry.
-            $response = $this->http->postAsync('/api/v1/kv', ['operations' => $operations], 2000)->wait();
+            $response = $this->http->postAsync(
+                '/api/v1/kv',
+                ['operations' => $operations],
+                2000,
+                route: RouteHint::forKVNamespace('queen-supervisor'),
+            )->wait();
             $results = $response['results'] ?? null;
             if (!is_array($results) || count($results) !== 2 || array_filter($results, fn($row) => ($row['applied'] ?? null) !== true)) {
                 throw new \RuntimeException('consumer status publication was not applied');

@@ -3,6 +3,7 @@
 namespace Queen\Reads;
 
 use Queen\Http\HttpClient;
+use Queen\Http\RouteHint;
 
 /**
  * Reads by offset and partition discovery, as two queue methods:
@@ -118,7 +119,13 @@ final class OffsetReads
                         'maxBytes' => $maxBytes,
                     ];
                 }
-                $answer = $http->post('/api/v1/fetch', ['entries' => $entries, 'maxBytes' => $maxBytes], null, self::affinity($queue));
+                $answer = $http->post(
+                    '/api/v1/fetch',
+                    ['entries' => $entries, 'maxBytes' => $maxBytes],
+                    null,
+                    self::affinity($queue),
+                    route: RouteHint::forQueue($queue),
+                );
                 $results = is_array($answer) ? ($answer['entries'] ?? null) : null;
                 if (!is_array($results) || count($results) !== count($chunk)) {
                     $got = is_array($results) ? count($results) : 'no';
@@ -239,7 +246,13 @@ final class OffsetReads
             if ($after !== null) {
                 $entry['after'] = $after;
             }
-            $answer = $http->post('/api/v1/partitions/changed', ['entries' => [$entry]], null, self::affinity($queue));
+            $answer = $http->post(
+                '/api/v1/partitions/changed',
+                ['entries' => [$entry]],
+                null,
+                self::affinity($queue),
+                route: RouteHint::forQueue($queue),
+            );
             $answer = is_array($answer) ? $answer : [];
             // Pages served by different nodes: the smallest is the one that
             // holds for all of them. The broker spells every one the same way,

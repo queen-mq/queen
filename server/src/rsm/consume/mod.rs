@@ -740,8 +740,13 @@ impl Engine {
     /// Forget every group this engine holds of namespace `k`, which is not
     /// active here any more (apply, when its flag lists it): its parts, its
     /// waiters (answered empty), what it holds. What it changed and did not
-    /// checkpoint goes with it, unanswered, as on a change of leader; its
-    /// committed rows are what the move copies.
+    /// checkpoint goes with it, unanswered, as on a change of leader: the
+    /// answers waiting on it say retry, or in doubt once a checkpoint carrying
+    /// it was sent. Its committed rows are what the move copies. Until
+    /// 2026-12-21 those answers were released: a claim and an ack whose
+    /// checkpoint the freeze refused were answered done, so an acked message
+    /// came back from the sub-cluster the namespace went to, and two workers
+    /// held one message (Jepsen mv-queue-step, mv-queue-move, 2026-12-20).
     pub fn forget_namespace(&self, k: &crate::rsm::owner::NsKey) -> usize {
         let groups: Vec<Arc<state::Group>> = read(&self.reg)
             .by_id
@@ -762,7 +767,7 @@ impl Engine {
             .cloned()
             .collect();
         for g in &groups {
-            self.drop_group(g);
+            self.drop_group_with(g, hooks::Waiting::Abandon);
         }
         groups.len()
     }
@@ -834,6 +839,65 @@ impl Engine {
             _ => {}
         }
         self.judge_touched(touched)
+    }
+
+    /// The guard of a read of `tenant`'s queues (a fetch), on any node: a
+    /// namespace that moved away, or is still arriving, is not read here,
+    /// and the refusal names the group that serves it. A frozen one is read:
+    /// its rows are whole and stay as they are until it moves. Until
+    /// 2026-12-21 a fetch read whatever this group held: a router whose
+    /// catalog was behind a move read the copy the namespace left, or
+    /// nothing where its partitions were gone already, and answered it
+    /// (Jepsen mv-dedup-part, 2026-12-20: the final reads through one node
+    /// missed three of four partitions).
+    pub fn read_guard<'q>(
+        &self,
+        tenant: &str,
+        queues: impl Iterator<Item = &'q str>,
+    ) -> Option<Refusal> {
+        if !self.owners.any() {
+            return None;
+        }
+        if self.owners.held() {
+            return Some(Refusal::retry(
+                "unavailable",
+                "this sub-cluster was restored or recovered: it serves no namespace until it has \
+                 checked the catalog's moves",
+            ));
+        }
+        use crate::rsm::moving::OwnerState;
+        use crate::rsm::store::{Store, TypedReads};
+        for queue in queues {
+            let label = self
+                .store
+                .read(|r| r.queue(tenant, queue))
+                .ok()
+                .flatten()
+                .and_then(|c| c.namespace);
+            let k = crate::rsm::owner::NsKey::new(
+                tenant,
+                label.as_deref().unwrap_or(crate::namespaces::DEFAULT),
+            );
+            if !self.owners.might(&k) {
+                continue;
+            }
+            let Some(state) = self.owners.applied_state(&k) else {
+                continue;
+            };
+            if matches!(state, OwnerState::Moved | OwnerState::Arriving) {
+                return Some(match self.elsewhere(&k, state, Some(queue.to_string())) {
+                    Some(w) => Refusal::client(crate::namespaces::WRONG_GROUP, w.message()),
+                    None => Refusal::retry(
+                        "unavailable",
+                        format!(
+                            "namespace {:?} is not served by this sub-cluster now ({state:?})",
+                            k.namespace
+                        ),
+                    ),
+                });
+            }
+        }
+        None
     }
 
     /// [`Engine::owner_guard`] for a transaction's consumption half (its

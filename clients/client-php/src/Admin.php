@@ -4,6 +4,8 @@ namespace Queen;
 
 use GuzzleHttp\Promise\PromiseInterface;
 use Queen\Http\HttpClient;
+use Queen\Http\RouteHint;
+use Queen\Http\RouteMap;
 use Queen\Support\Where;
 
 class Admin
@@ -29,6 +31,50 @@ class Admin
         return $this->httpClient->get('/api/v1/resources/namespaces');
     }
 
+    // ===========================
+    // Namespaces in Raft Groups
+    // ===========================
+
+    /**
+     * Place namespace $ns in raft group $group (PUT /api/v1/namespaces/<ns>,
+     * {"group": g}).
+     */
+    public function placeNamespace(string $ns, int $group): mixed
+    {
+        return $this->httpClient->put('/api/v1/namespaces/' . rawurlencode($ns), ['group' => $group]);
+    }
+
+    /**
+     * Read one namespace's placement (GET /api/v1/namespaces/<ns>).
+     */
+    public function getNamespace(string $ns): mixed
+    {
+        return $this->httpClient->get('/api/v1/namespaces/' . rawurlencode($ns));
+    }
+
+    /**
+     * Read the broker's namespace routing map (GET /api/v1/namespaces).
+     */
+    public function routes(): RouteMap
+    {
+        return RouteMap::parse($this->httpClient->getRaw(RouteMap::ROUTES_PATH));
+    }
+
+    /**
+     * Associate KV namespaces and lock names with namespace $ns
+     * (PUT /api/v1/namespaces/<ns>/aliases, {"kv": [...], "locks": [...]}).
+     *
+     * @param list<string> $kv
+     * @param list<string> $locks
+     */
+    public function setNamespaceAliases(string $ns, array $kv = [], array $locks = []): mixed
+    {
+        return $this->httpClient->put(
+            '/api/v1/namespaces/' . rawurlencode($ns) . '/aliases',
+            ['kv' => array_values($kv), 'locks' => array_values($locks)],
+        );
+    }
+
     public function getTasks(): mixed
     {
         return $this->httpClient->get('/api/v1/resources/tasks');
@@ -49,7 +95,11 @@ class Admin
      */
     public function listKv(string $namespace, array $options = []): mixed
     {
-        return $this->httpClient->post('/api/v1/resources/kv/list', ['namespace' => $namespace] + $options);
+        return $this->httpClient->post(
+            '/api/v1/resources/kv/list',
+            ['namespace' => $namespace] + $options,
+            route: RouteHint::forKVNamespace($namespace),
+        );
     }
 
     // ===========================

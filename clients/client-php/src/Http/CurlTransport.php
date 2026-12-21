@@ -82,15 +82,16 @@ final class CurlTransport
 
     /**
      * @param array<string, string|list<string>> $headers
-     * @return array{status: int, body: string, retryAfter: string}
+     * @return array{status: int, body: string, retryAfter: string, headers: array<string, string>}
      * @throws TransportException when no HTTP answer arrived
      */
     public function request(string $method, string $url, array $headers, ?string $body, int $timeoutMillis): array
     {
         $handle = $this->handle();
         $retryAfter = [];
+        $routingHeaders = [];
         curl_reset($handle);
-        curl_setopt_array($handle, $this->options($method, $url, $headers, $body, $timeoutMillis, self::CONNECT_TIMEOUT_MILLIS, $retryAfter));
+        curl_setopt_array($handle, $this->options($method, $url, $headers, $body, $timeoutMillis, self::CONNECT_TIMEOUT_MILLIS, $retryAfter, $routingHeaders));
         $responseBody = curl_exec($handle);
         if (!is_string($responseBody)) {
             throw TransportException::fromCurl(curl_errno($handle), curl_error($handle), $url);
@@ -100,6 +101,7 @@ final class CurlTransport
             'status' => (int) curl_getinfo($handle, CURLINFO_RESPONSE_CODE),
             'body' => $responseBody,
             'retryAfter' => implode(', ', $retryAfter),
+            'headers' => $routingHeaders,
         ];
     }
 
@@ -118,12 +120,19 @@ final class CurlTransport
      * @param array<string, string|list<string>> $headers
      * @throws TransportException when the request could not be written in time
      */
-    public function start(string $method, string $url, array $headers, ?string $body): DetachedRequest
+    public function start(
+        string $method,
+        string $url,
+        array $headers,
+        ?string $body,
+        ?string $routedBaseUrl = null,
+        ?int $routedGroup = null,
+    ): DetachedRequest
     {
         $multi = $this->multi();
         $easy = curl_init();
-        $request = new DetachedRequest($easy, $url, fn () => $this->release($easy));
-        curl_setopt_array($easy, $this->options($method, $url, $headers, $body, 0, 0, $request->retryAfter));
+        $request = new DetachedRequest($easy, $url, fn () => $this->release($easy), $routedBaseUrl, $routedGroup);
+        curl_setopt_array($easy, $this->options($method, $url, $headers, $body, 0, 0, $request->retryAfter, $request->headers));
         // The synchronous handle resolved the host first (a worker pops before
         // anything else): never resolve it again here. Its next new
         // connection refreshes the entry.
@@ -157,7 +166,7 @@ final class CurlTransport
     /**
      * The answer to a started request, waiting at most $timeoutMillis.
      *
-     * @return array{status: int, body: string, retryAfter: string}
+     * @return array{status: int, body: string, retryAfter: string, headers: array<string, string>}
      * @throws TransportException when no HTTP answer arrived in time
      */
     public function settle(DetachedRequest $request, int $timeoutMillis): array
@@ -181,6 +190,7 @@ final class CurlTransport
             'status' => (int) curl_getinfo($request->handle, CURLINFO_RESPONSE_CODE),
             'body' => (string) curl_multi_getcontent($request->handle),
             'retryAfter' => implode(', ', $request->retryAfter),
+            'headers' => $request->headers,
         ];
         $error = curl_error($request->handle);
         $request->release();
@@ -194,6 +204,7 @@ final class CurlTransport
     /**
      * @param array<string, string|list<string>> $headers
      * @param list<string> $retryAfter receives every Retry-After value
+     * @param array<string, string> $routingHeaders receives namespace routing headers
      */
     private function options(
         string $method,
@@ -203,6 +214,7 @@ final class CurlTransport
         int $timeoutMillis,
         int $connectTimeoutMillis,
         array &$retryAfter,
+        array &$routingHeaders = [],
     ): array {
         // No Expect: 100-continue round trip, and no Accept-Encoding sent
         // although compressed answers are decoded, both as Guzzle does.
@@ -232,9 +244,18 @@ final class CurlTransport
             CURLOPT_TCP_KEEPALIVE => 1,
             CURLOPT_TCP_KEEPIDLE => self::KEEPALIVE_IDLE_SECONDS,
             CURLOPT_TCP_KEEPINTVL => self::KEEPALIVE_INTERVAL_SECONDS,
-            CURLOPT_HEADERFUNCTION => static function ($handle, string $line) use (&$retryAfter): int {
-                if (strncasecmp($line, 'Retry-After:', 12) === 0) {
-                    $retryAfter[] = trim(substr($line, 12));
+            CURLOPT_HEADERFUNCTION => static function ($handle, string $line) use (&$retryAfter, &$routingHeaders): int {
+                $colon = strpos($line, ':');
+                if ($colon !== false) {
+                    $name = strtolower(trim(substr($line, 0, $colon)));
+                    if ($name === 'retry-after') {
+                        $retryAfter[] = trim(substr($line, $colon + 1));
+                    } elseif ($name === RouteMap::GROUP_HEADER
+                        || $name === RouteMap::GROUP_LEADER_HEADER
+                        || $name === RouteMap::SUB_CLUSTER_HEADER
+                        || $name === RouteMap::SUB_CLUSTER_LEADER_HEADER) {
+                        $routingHeaders[$name] = trim(substr($line, $colon + 1));
+                    }
                 }
 
                 return strlen($line);

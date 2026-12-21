@@ -60,10 +60,10 @@ pub use ops::{
     IntoFeedList, IntoFeedValue,
 };
 pub use patterns::{Join, Pattern};
-pub use query::{query_queue_name, FeedView, ViewOptions};
+pub use query::{query_queue_name, query_queue_name_in, FeedView, ViewOptions};
 pub use runner::{
-    feed_output_id, output_prefix, shard_id, FeedErrorInfo, FeedHandle, FeedRunOptions, FeedRunner,
-    FeedStateView, Poison, Reset, ShardBy, POSITION_NAMESPACE,
+    feed_output_id, output_prefix, position_namespace_of, shard_id, FeedErrorInfo, FeedHandle,
+    FeedRunOptions, FeedRunner, FeedStateView, Poison, Reset, ShardBy, POSITION_NAMESPACE,
 };
 pub use shards::FeedShardGroup;
 pub use state::{fnv1a32, shard_of};
@@ -108,6 +108,9 @@ pub fn parse_duration_ms(text: &str) -> std::result::Result<f64, String> {
 #[derive(Debug, Clone, Default)]
 pub struct FeedSource {
     pub queues: Option<Vec<String>>,
+    /// Optional Queen namespace scoping the stream's position/snapshots
+    /// (`queen-feed.<ns>`), runner lock (`queen-locks.<ns>`), and feed reads.
+    pub namespace: Option<String>,
     pub partitions: Option<Vec<String>>,
     /// Where a NEW query starts (default `now`; `earliest` with `since`).
     pub from: Option<FeedFrom>,
@@ -131,6 +134,13 @@ impl FeedSource {
         S: Into<String>,
     {
         self.queues = Some(queues.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Scope this feed stream to Queen namespace `namespace`.
+    pub fn namespace(mut self, namespace: impl Into<String>) -> Self {
+        let ns = namespace.into();
+        self.namespace = (!ns.is_empty()).then_some(ns);
         self
     }
 

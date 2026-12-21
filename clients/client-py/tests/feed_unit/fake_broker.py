@@ -37,7 +37,7 @@ from queen.builders.transaction_builder import TransactionBuilder
 from queen.ephemeral.ephemeral import Ephemeral
 from queen.feed.feed import FeedReader, condition_holds
 from queen.kv.kv import KV
-from queen.locks.locks import Lock, Locks
+from queen.locks.locks import Lock, Locks, lock_kv_namespace
 from queen.streams.runtime.feed.state import shard_of
 from queen.streams.util.js import js_date_parse, js_iso
 
@@ -304,14 +304,23 @@ class FakeBroker:
 
     # ---- locks ----------------------------------------------------------------
 
-    def _lock_row(self, name: str) -> Optional[Dict[str, Any]]:
-        row = self.locks.get(name)
+    @staticmethod
+    def _lock_key(kv_ns: str, name: str) -> str:
+        return f"{kv_ns}\u0000{name}"
+
+    def _lock_row(self, name: str, kv_ns: str = "queen-locks") -> Optional[Dict[str, Any]]:
+        row = self.locks.get(self._lock_key(kv_ns, name))
         return row if row and row["expiresAt"] > time.monotonic() else None
+
+    def lock_in(self, namespace: str, name: str) -> Optional[Dict[str, Any]]:
+        return self._lock_row(name, lock_kv_namespace(namespace))
 
     def locks_call(self, operations: List[Dict[str, Any]]) -> Dict[str, Any]:
         results = []
         for op in operations:
-            row = self._lock_row(op["name"])
+            kv_ns = lock_kv_namespace(op.get("namespace") or "")
+            lkey = self._lock_key(kv_ns, op["name"])
+            row = self._lock_row(op["name"], kv_ns)
             if op["op"] == "acquire":
                 if row and row["owner"] != op.get("owner"):
                     results.append({"acquired": False, "reason": "held", "holders": [{"owner": row["owner"], "token": row["token"]}]})
@@ -319,9 +328,9 @@ class FakeBroker:
                 self._stamp()
                 self.tokens += 1
                 token = self.tokens
-                self.locks[op["name"]] = {"owner": op.get("owner"), "token": token, "expiresAt": time.monotonic() + op["ttlSeconds"]}
+                self.locks[lkey] = {"owner": op.get("owner"), "token": token, "expiresAt": time.monotonic() + op["ttlSeconds"]}
                 results.append({"acquired": True, "slot": 0, "token": token, "owner": op.get("owner"),
-                                "guard": {"op": "check", "ns": "queen-locks", "key": op["name"], "expect": token, "required": True}})
+                                "guard": {"op": "check", "ns": kv_ns, "key": op["name"], "expect": token, "required": True}})
             elif op["op"] == "renew":
                 if not row or row["token"] != op["token"]:
                     results.append({"renewed": False, "reason": "lost", "holders": []})
@@ -329,15 +338,15 @@ class FakeBroker:
                 self._stamp()
                 self.tokens += 1
                 token = self.tokens
-                self.locks[op["name"]] = {"owner": row["owner"], "token": token, "expiresAt": time.monotonic() + op["ttlSeconds"]}
+                self.locks[lkey] = {"owner": row["owner"], "token": token, "expiresAt": time.monotonic() + op["ttlSeconds"]}
                 results.append({"renewed": True, "slot": 0, "token": token,
-                                "guard": {"op": "check", "ns": "queen-locks", "key": op["name"], "expect": token, "required": True}})
+                                "guard": {"op": "check", "ns": kv_ns, "key": op["name"], "expect": token, "required": True}})
             elif op["op"] == "release":
                 if not row or row["token"] != op["token"]:
                     results.append({"released": False, "reason": "lost"})
                     continue
                 self._stamp()
-                del self.locks[op["name"]]
+                del self.locks[lkey]
                 results.append({"released": True})
             elif op["op"] == "get":
                 results.append({"held": bool(row), "holders": [{"owner": row["owner"], "token": row["token"]}] if row else []})
@@ -345,8 +354,9 @@ class FakeBroker:
                 raise RuntimeError(f"fake broker: lock op {op['op']} not served")
         return {"results": results}
 
-    def steal_lock(self, name: str, owner: str = "someone-else", token: int = 9999, seconds: float = 60.0) -> None:
-        self.locks[name] = {"owner": owner, "token": token, "expiresAt": time.monotonic() + seconds}
+    def steal_lock(self, name: str, owner: str = "someone-else", token: int = 9999, seconds: float = 60.0, *, namespace: str = "") -> None:
+        kv_ns = lock_kv_namespace(namespace)
+        self.locks[self._lock_key(kv_ns, name)] = {"owner": owner, "token": token, "expiresAt": time.monotonic() + seconds}
 
     # ---- transactions -----------------------------------------------------------
 
@@ -420,8 +430,8 @@ class FakeBroker:
                     "version": row["version"] if row else None, "value": row["value"] if row else None,
                     "error": "QKV a required KV precondition failed; the transaction rolled back", "results": [],
                 }
-            if op["op"] == "check" and op["ns"] == "queen-locks":
-                lrow = self._lock_row(op["key"])
+            if op["op"] == "check" and (op["ns"] == "queen-locks" or op["ns"].startswith("queen-locks.")):
+                lrow = self._lock_row(op["key"], op["ns"])
                 if not lrow:
                     return fail("missing", None)
                 if lrow["token"] != op.get("expect"):
@@ -545,7 +555,7 @@ class FakeHttp:
         if self.cut:
             raise httpx.ConnectError("connect ECONNREFUSED")
 
-    async def post(self, path: str, body: Any = None, request_timeout_millis: Any = None, affinity_key: Any = None, *, retry_kind: Any = None) -> Any:
+    async def post(self, path: str, body: Any = None, request_timeout_millis: Any = None, affinity_key: Any = None, *, retry_kind: Any = None, route: Any = None, no_failover_retry: bool = False) -> Any:
         if self.post_hook is not None:
             await self.post_hook(path, body)
         self._refuse()
@@ -564,7 +574,7 @@ class FakeHttp:
             return b.ephemeral_push(copy)
         raise RuntimeError(f"fake broker: no {path}")
 
-    async def get(self, path: str, request_timeout_millis: Any = None, affinity_key: Any = None, *, retry_kind: Any = None) -> Any:
+    async def get(self, path: str, request_timeout_millis: Any = None, affinity_key: Any = None, *, retry_kind: Any = None, route: Any = None, no_failover_retry: bool = False) -> Any:
         self._refuse()
         await asyncio.sleep(0)
         route, _, query = path.partition("?")
@@ -572,7 +582,7 @@ class FakeHttp:
             return await self.broker.ephemeral_pop(parse_qs(query))
         raise RuntimeError(f"fake broker: no GET {route}")
 
-    async def delete(self, path: str, request_timeout_millis: Any = None, affinity_key: Any = None, *, retry_kind: Any = None) -> Any:
+    async def delete(self, path: str, request_timeout_millis: Any = None, affinity_key: Any = None, *, retry_kind: Any = None, route: Any = None, no_failover_retry: bool = False) -> Any:
         m = re.match(r"^/api/v1/ephemeral/queue/(.+)$", path)
         if m:
             self.broker.ephemeral.pop(unquote(m.group(1)), None)

@@ -18,16 +18,24 @@ use crate::streams::hash::sha256_hex;
 use crate::Queen;
 use queen_protocol::kv::KvOperation;
 
-use super::runner::{Shared, POSITION_NAMESPACE};
+use super::runner::{position_namespace_of, require_namespace, Shared};
 
 const DEFAULT_TIMEOUT_MILLIS: u64 = 5000;
 const SERVE_WAIT_MILLIS: u64 = 10_000;
 
-/// The ephemeral queue the runner of `query_id` (shard `index`) answers on.
+/// The ephemeral queue the runner of `query_id` (shard `index`) answers on in
+/// the default namespace.
 pub fn query_queue_name(query_id: &str, index: u32) -> String {
+    query_queue_name_in(None, query_id, index)
+}
+
+/// The ephemeral queue the runner of `query_id` (shard `index`) answers on in
+/// Queen namespace `namespace` (`None` or empty = default).
+pub fn query_queue_name_in(namespace: Option<&str>, query_id: &str, index: u32) -> String {
+    let pos_ns = position_namespace_of(namespace);
     format!(
         "queen-feed-q.{}.{index}",
-        &sha256_hex(&format!("queen-feed\n{query_id}"))[..16]
+        &sha256_hex(&format!("{pos_ns}\n{query_id}"))[..16]
     )
 }
 
@@ -134,6 +142,8 @@ pub struct ViewOptions {
     pub shards: Option<u32>,
     /// How long to wait for the answers.
     pub timeout_millis: u64,
+    /// Queen namespace the stream runs in (`None` = default `queen-feed`).
+    pub namespace: Option<String>,
 }
 
 impl Default for ViewOptions {
@@ -141,7 +151,30 @@ impl Default for ViewOptions {
         Self {
             shards: None,
             timeout_millis: DEFAULT_TIMEOUT_MILLIS,
+            namespace: None,
         }
+    }
+}
+
+impl ViewOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn shards(mut self, shards: u32) -> Self {
+        self.shards = Some(shards);
+        self
+    }
+
+    pub fn timeout_millis(mut self, ms: u64) -> Self {
+        self.timeout_millis = ms;
+        self
+    }
+
+    pub fn namespace(mut self, namespace: impl Into<String>) -> Self {
+        let ns = namespace.into();
+        self.namespace = (!ns.is_empty()).then_some(ns);
+        self
     }
 }
 
@@ -150,6 +183,8 @@ impl Default for ViewOptions {
 pub struct FeedView {
     queen: Queen,
     query_id: String,
+    namespace: Option<String>,
+    pos_ns: String,
     shards: Option<u32>,
     timeout: u64,
 }
@@ -161,9 +196,14 @@ impl FeedView {
                 "Stream.view: queryId is the stream's queryId".into(),
             ));
         }
+        let namespace = opts.namespace.filter(|s| !s.is_empty());
+        require_namespace(namespace.as_deref()).map_err(|e| Error::Invalid(e.message))?;
+        let pos_ns = position_namespace_of(namespace.as_deref());
         Ok(Self {
             queen: queen.clone(),
             query_id: query_id.to_string(),
+            namespace,
+            pos_ns,
             shards: opts.shards,
             timeout: opts.timeout_millis,
         })
@@ -233,7 +273,7 @@ impl FeedView {
         if let Ok(out) = self
             .queen
             .kv()
-            .batch(vec![KvOperation::get(POSITION_NAMESPACE, key)])
+            .batch(vec![KvOperation::get(&self.pos_ns, key)])
             .await
         {
             if let Some(r) = out.results().first() {
@@ -258,7 +298,11 @@ impl FeedView {
         let payload = Value::Object(q);
         let mut sends = Vec::new();
         for i in 0..count {
-            let queue = query_queue_name(&self.query_id, if count > 1 { i } else { 0 });
+            let queue = query_queue_name_in(
+                self.namespace.as_deref(),
+                &self.query_id,
+                if count > 1 { i } else { 0 },
+            );
             let eph = eph.clone();
             let payload = payload.clone();
             sends.push(tokio::spawn(async move {

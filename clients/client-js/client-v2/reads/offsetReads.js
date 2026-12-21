@@ -132,7 +132,7 @@ export async function fetchPartitions(httpClient, queue, partitions, options = {
         })),
         maxBytes
       }
-      const answer = await httpClient.post('/api/v1/fetch', body, null, readAffinity(queue))
+      const answer = await httpClient.post('/api/v1/fetch', body, null, readAffinity(queue), null, null, { route: { queue } })
       const entries = answer?.entries
       if (!Array.isArray(entries) || entries.length !== chunk.length) {
         throw new Error(`fetch ${queue}: the broker answered ${Array.isArray(entries) ? entries.length : 'no'} entries for ${chunk.length} asked`)
@@ -228,7 +228,7 @@ export async function partitionsChangedSince(httpClient, queue, since) {
     const entry = { queue, limit: CHANGED_PAGE }
     if (from !== null) entry.since = from
     if (after !== null) entry.after = after
-    const answer = await httpClient.post('/api/v1/partitions/changed', { entries: [entry] }, null, readAffinity(queue))
+    const answer = await httpClient.post('/api/v1/partitions/changed', { entries: [entry] }, null, readAffinity(queue), null, null, { route: { queue } })
     // Pages served by different nodes: the smallest is the one that holds for
     // all of them. The broker spells every one the same way, so the strings
     // compare in time order.

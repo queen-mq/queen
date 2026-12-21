@@ -3,6 +3,7 @@
 namespace Queen\Builders;
 
 use Queen\Http\HttpClient;
+use Queen\Http\RouteHint;
 use Queen\Buffer\BufferManager;
 
 class PushBuilder
@@ -89,7 +90,11 @@ class PushBuilder
 
         // Immediate push
         try {
-            $results = $this->httpClient->post('/api/v1/push', ['items' => $this->formattedItems]);
+            $results = $this->httpClient->post(
+                '/api/v1/push',
+                ['items' => $this->formattedItems],
+                route: RouteHint::forPush($this->formattedItems),
+            );
 
             if (is_array($results) && !isset($results[0]) && isset($results['error'])) {
                 // Non-array error response

@@ -5,6 +5,7 @@ namespace Queen;
 use Queen\Exceptions\ErrorCode;
 use Queen\Exceptions\HttpException;
 use Queen\Http\HttpClient;
+use Queen\Http\RouteHint;
 use Queen\Support\TimerOp;
 
 /**
@@ -96,7 +97,7 @@ class Timers
             $path .= '?' . http_build_query(['txn' => $txn]);
         }
 
-        $result = $this->httpClient->delete($path);
+        $result = $this->httpClient->delete($path, route: RouteHint::forQueue($queue));
 
         return is_array($result) ? $result : [];
     }
@@ -111,7 +112,7 @@ class Timers
     public function peek(string $queue, string $timerKey): array
     {
         $path = '/api/v1/timers/' . rawurlencode($queue) . '/' . rawurlencode($timerKey);
-        $result = $this->httpClient->get($path);
+        $result = $this->httpClient->get($path, route: RouteHint::forQueue($queue));
 
         return is_array($result) ? $result : [];
     }
@@ -138,7 +139,7 @@ class Timers
             $path .= '?' . http_build_query($query);
         }
 
-        $result = $this->httpClient->get($path);
+        $result = $this->httpClient->get($path, route: RouteHint::forQueue($queue));
 
         return is_array($result) ? $result : [];
     }
@@ -179,7 +180,7 @@ class Timers
             'prefix' => $prefix,
         ]);
         try {
-            $result = $this->httpClient->get($path);
+            $result = $this->httpClient->get($path, route: RouteHint::forQueue($queue));
         } catch (HttpException $exception) {
             if (!$this->isCountUnsupported($exception)) {
                 throw $exception;
@@ -322,7 +323,12 @@ class Timers
      */
     public function batch(array $ops): array
     {
-        $result = $this->httpClient->post('/api/v1/timers', ['operations' => array_values($ops)]);
+        $ops = array_values($ops);
+        $firstQueue = $ops[0]['queue'] ?? null;
+        $route = is_string($firstQueue) && $firstQueue !== ''
+            ? RouteHint::forQueue($firstQueue)
+            : null;
+        $result = $this->httpClient->post('/api/v1/timers', ['operations' => $ops], route: $route);
 
         return is_array($result) ? $result : [];
     }

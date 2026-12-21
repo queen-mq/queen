@@ -234,6 +234,14 @@ function assertSafeNumber(value, what) {
   return value
 }
 
+function kvOpsNonIdempotent(ops) {
+  for (const op of ops) {
+    if (op.op === 'putIfAbsent' || op.op === 'incr' || op.op === 'delete') return true
+    if (op.op === 'put' && op.expect !== undefined) return true
+  }
+  return false
+}
+
 export class Kv {
   #httpClient
 
@@ -252,7 +260,11 @@ export class Kv {
 
     let body
     try {
-      body = await this.#httpClient.post('/api/v1/kv', { operations })
+      const reqOpts = {
+        route: operations.length > 0 && operations[0].ns ? { kvNamespace: operations[0].ns } : null,
+        noFailoverRetry: kvOpsNonIdempotent(operations)
+      }
+      body = await this.#httpClient.post('/api/v1/kv', { operations }, null, null, null, null, reqOpts)
     } catch (error) {
       logger.error('Kv.apply', { error: error.message, status: error.status, code: error.code })
       throw decorate(error)

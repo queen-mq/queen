@@ -5,6 +5,7 @@
 import * as logger from '../utils/logger.js'
 import { binaryPushBody, transactionFrames, restoreResultOrder, PUSH_BINARY_CONTENT_TYPE } from './pushBinary.js'
 import { decodePopFrames, isPopFrames } from './popFrames.js'
+import { WRONG_GROUP_CODE } from './NamespaceRouter.js'
 import { TokenSource } from '../utils/tokenSource.js'
 
 /**
@@ -302,7 +303,7 @@ export class HttpClient {
    * only status this layer treats as retryable; 5xx/network retry and
    * cross-backend failover are handled by the caller.
    */
-  async #executeWithRetry429(url, method, body, requestTimeoutMillis, retryKind, signal = null) {
+  async #executeWithRetry429(url, method, body, requestTimeoutMillis, retryKind, signal = null, observe = null) {
     const { maxAttempts, baseMs, capMs } = this.#retry429PolicyFor(retryKind)
     let tries = 0
     let refreshed = false
@@ -312,7 +313,7 @@ export class HttpClient {
       tries++
       const token = await this.#tokens.get()
       try {
-        return await this.#executeRequest(url, method, body, requestTimeoutMillis, signal, token)
+        return await this.#executeRequest(url, method, body, requestTimeoutMillis, signal, token, observe)
       } catch (error) {
         // A token the broker no longer takes (expired, or its key changed):
         // with a token function, one new token and the request once more. It
@@ -423,7 +424,7 @@ export class HttpClient {
     }
   }
 
-  async #executeRequest(url, method, body = null, requestTimeoutMillis = null, signal = null, token = null) {
+  async #executeRequest(url, method, body = null, requestTimeoutMillis = null, signal = null, token = null, observe = null) {
     if (signal?.aborted) throw callerAborted(method, url)
     const effectiveTimeout = requestTimeoutMillis || this.#timeoutMillis
     logger.log('HttpClient.request', { method, url, hasBody: !!body, timeout: effectiveTimeout, host: this.#hostOverride ? this.#hostOverride.authority : undefined })
@@ -478,6 +479,10 @@ export class HttpClient {
       // undici (see loadUndici); without one (a browser), the global fetch.
       const undici = options.dispatcher ? await loadUndici() : null
       let response = await (undici ? undici.fetch : fetch)(requestUrl, options)
+
+      if (observe) {
+        observe(response.headers)
+      }
 
       // The broker granted the leases of a pop when it sent these headers. From
       // here the caller's abort no longer cuts the read: the body says which
@@ -592,13 +597,29 @@ export class HttpClient {
     }
   }
 
-  async #requestWithRetry(method, path, body = null, requestTimeoutMillis = null, retryKind = null, signal = null) {
+  async #requestWithRetry(method, path, body = null, requestTimeoutMillis = null, affinityKey = null, retryKind = null, signal = null, reqOpts = null) {
     let lastError = null
+    const maxAttempts = reqOpts?.noFailoverRetry ? 1 : Math.max(1, this.#retryAttempts)
 
-    for (let attempt = 0; attempt < this.#retryAttempts; attempt++) {
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      let baseUrl = null
+      let group = 0
+      let isRouted = false
+      if (attempt === 0 && reqOpts?.route && this.#loadBalancer) {
+        const routed = this.#loadBalancer.routeUrl(reqOpts.route)
+        if (routed) {
+          baseUrl = routed.url
+          group = routed.group
+          isRouted = true
+        }
+      }
+      if (!baseUrl) {
+        baseUrl = this.#getUrl(affinityKey)
+      }
+      const observe = isRouted ? (headers) => this.#loadBalancer.observeRoute(baseUrl, group, headers) : null
+
       try {
-        const url = this.#getUrl() + path
-        return await this.#executeWithRetry429(url, method, body, requestTimeoutMillis, retryKind, signal)
+        return await this.#executeWithRetry429(baseUrl + path, method, body, requestTimeoutMillis, retryKind, signal, observe)
       } catch (error) {
         // Stopped by its caller, or never sent because the token function
         // failed: another attempt would not do better.
@@ -607,11 +628,18 @@ export class HttpClient {
 
         // Don't retry on client errors (4xx)
         if (error.status && error.status >= 400 && error.status < 500) {
+          if (isRouted && error.code === WRONG_GROUP_CODE) {
+            this.#loadBalancer.routeFailed(baseUrl, true)
+          }
           throw error
         }
 
+        if (isRouted) {
+          this.#loadBalancer.routeFailed(baseUrl, false)
+        }
+
         // Wait before retry (except on last attempt)
-        if (attempt < this.#retryAttempts - 1) {
+        if (attempt < maxAttempts - 1) {
           const delay = this.#retryDelayMillis * Math.pow(2, attempt)
           logger.warn('HttpClient.retry', { method, path, attempt: attempt + 1, delay, error: error.message })
           await waitBeforeRetry(delay, signal, method, path)
@@ -619,13 +647,51 @@ export class HttpClient {
       }
     }
 
-    logger.error('HttpClient.retry', { method, path, error: 'Max retries exceeded', attempts: this.#retryAttempts })
+    logger.error('HttpClient.retry', { method, path, error: 'Max retries exceeded', attempts: maxAttempts })
     throw lastError
   }
 
-  async #requestWithFailover(method, path, body = null, requestTimeoutMillis = null, affinityKey = null, retryKind = null, signal = null) {
+  async #requestWithFailover(method, path, body = null, requestTimeoutMillis = null, affinityKey = null, retryKind = null, signal = null, reqOpts = null) {
     if (!this.#loadBalancer || !this.#enableFailover) {
-      return this.#requestWithRetry(method, path, body, requestTimeoutMillis, retryKind, signal)
+      return this.#requestWithRetry(method, path, body, requestTimeoutMillis, affinityKey, retryKind, signal, reqOpts)
+    }
+
+    // Non-idempotent requests (e.g. KV incr/CAS/delete, lock renew/release):
+    // exactly one attempt against one backend, no failover retry.
+    if (reqOpts?.noFailoverRetry) {
+      let baseUrl = null
+      let group = 0
+      let isRouted = false
+      if (reqOpts?.route) {
+        const routed = this.#loadBalancer.routeUrl(reqOpts.route)
+        if (routed) {
+          baseUrl = routed.url
+          group = routed.group
+          isRouted = true
+        }
+      }
+      if (!baseUrl) {
+        baseUrl = this.#loadBalancer.getNextUrl(affinityKey)
+      }
+      const observe = isRouted ? (headers) => this.#loadBalancer.observeRoute(baseUrl, group, headers) : null
+      try {
+        const result = await this.#executeWithRetry429(baseUrl + path, method, body, requestTimeoutMillis, retryKind, signal, observe)
+        this.#loadBalancer.markHealthy(baseUrl)
+        return result
+      } catch (error) {
+        if (error.aborted || error.tokenSource) throw error
+        if (error.status && error.status >= 400 && error.status < 500) {
+          if (isRouted && error.code === WRONG_GROUP_CODE) {
+            this.#loadBalancer.routeFailed(baseUrl, true)
+          }
+          throw error
+        }
+        if (isRouted) {
+          this.#loadBalancer.routeFailed(baseUrl, false)
+        }
+        this.#loadBalancer.markUnhealthy(baseUrl)
+        throw error
+      }
     }
 
     const urls = this.#loadBalancer.getAllUrls()
@@ -633,6 +699,33 @@ export class HttpClient {
     let lastError = null
 
     logger.log('HttpClient.failover', { method, path, totalServers: urls.length, affinityKey })
+
+    // Attempt 0: namespace-routed target when available. Retries fall back to
+    // configured URLs via getNextUrl below.
+    if (reqOpts?.route) {
+      const routed = this.#loadBalancer.routeUrl(reqOpts.route)
+      if (routed) {
+        attemptedUrls.add(routed.url)
+        const observe = (headers) => this.#loadBalancer.observeRoute(routed.url, routed.group, headers)
+        try {
+          const result = await this.#executeWithRetry429(routed.url + path, method, body, requestTimeoutMillis, retryKind, signal, observe)
+          this.#loadBalancer.markHealthy(routed.url)
+          return result
+        } catch (error) {
+          if (error.aborted || error.tokenSource) throw error
+          lastError = error
+          if (error.status && error.status >= 400 && error.status < 500) {
+            if (error.code === WRONG_GROUP_CODE) {
+              this.#loadBalancer.routeFailed(routed.url, true)
+            }
+            throw error
+          }
+          this.#loadBalancer.routeFailed(routed.url, false)
+          this.#loadBalancer.markUnhealthy(routed.url)
+          logger.warn('HttpClient.failover', { url: routed.url, method, path, error: error.message, code: error.code })
+        }
+      }
+    }
 
     for (let i = 0; i < urls.length; i++) {
       // Pass affinity key to load balancer for consistent routing
@@ -682,9 +775,9 @@ export class HttpClient {
     throw lastError || new Error('All servers failed')
   }
 
-  #getUrl() {
+  #getUrl(affinityKey = null) {
     if (this.#loadBalancer) {
-      return this.#loadBalancer.getNextUrl()
+      return this.#loadBalancer.getNextUrl(affinityKey)
     }
     return this.#baseUrl
   }
@@ -694,14 +787,15 @@ export class HttpClient {
   // calls, non-waiting pop), which get the bounded default (10 attempts).
   // `signal`: aborting it closes the request, which then rejects with an
   // error carrying `aborted: true` -- never retried and never failed over.
-  async get(path, requestTimeoutMillis = null, affinityKey = null, retryKind = null, signal = null) {
+  // `reqOpts`: optional `{ route, noFailoverRetry }`.
+  async get(path, requestTimeoutMillis = null, affinityKey = null, retryKind = null, signal = null, reqOpts = null) {
     if (this.#framedPop && path.startsWith('/api/v1/pop')) {
       path += `${path.includes('?') ? '&' : '?'}frames=true`
     }
-    return this.#requestWithFailover('GET', path, null, requestTimeoutMillis, affinityKey, retryKind, signal)
+    return this.#requestWithFailover('GET', path, null, requestTimeoutMillis, affinityKey, retryKind, signal, reqOpts)
   }
 
-  async post(path, body = null, requestTimeoutMillis = null, affinityKey = null, retryKind = null, signal = null) {
+  async post(path, body = null, requestTimeoutMillis = null, affinityKey = null, retryKind = null, signal = null, reqOpts = null) {
     if (this.#binaryPush && path === '/api/v1/push' && body && Array.isArray(body.items)) {
       // Encoded once, before any retry: every attempt sends the same bytes
       // (with pushCompression, the same message ids). null = an item the
@@ -714,22 +808,22 @@ export class HttpClient {
       // binary body does not carry: the bundle stays JSON.
       const framed = await transactionFrames(body)
       if (framed) {
-        const answer = await this.#requestWithFailover('POST', path, framed.body, requestTimeoutMillis, affinityKey, retryKind, signal)
+        const answer = await this.#requestWithFailover('POST', path, framed.body, requestTimeoutMillis, affinityKey, retryKind, signal, reqOpts)
         // The broker answers the head's operations before the pushes: the
         // caller gets the results in the order of its own operations.
         restoreResultOrder(answer, framed.order)
         return answer
       }
     }
-    return this.#requestWithFailover('POST', path, body, requestTimeoutMillis, affinityKey, retryKind, signal)
+    return this.#requestWithFailover('POST', path, body, requestTimeoutMillis, affinityKey, retryKind, signal, reqOpts)
   }
 
-  async put(path, body = null, requestTimeoutMillis = null, affinityKey = null, retryKind = null) {
-    return this.#requestWithFailover('PUT', path, body, requestTimeoutMillis, affinityKey, retryKind)
+  async put(path, body = null, requestTimeoutMillis = null, affinityKey = null, retryKind = null, reqOpts = null) {
+    return this.#requestWithFailover('PUT', path, body, requestTimeoutMillis, affinityKey, retryKind, null, reqOpts)
   }
 
-  async delete(path, requestTimeoutMillis = null, affinityKey = null, retryKind = null) {
-    return this.#requestWithFailover('DELETE', path, null, requestTimeoutMillis, affinityKey, retryKind)
+  async delete(path, requestTimeoutMillis = null, affinityKey = null, retryKind = null, reqOpts = null) {
+    return this.#requestWithFailover('DELETE', path, null, requestTimeoutMillis, affinityKey, retryKind, null, reqOpts)
   }
 
   getLoadBalancer() {
@@ -744,6 +838,7 @@ export class HttpClient {
   async destroy() {
     if (this.#destroyed) return
     this.#destroyed = true
+    this.#loadBalancer?.getNamespaceRouter()?.close()
     const dispatcher = this.#dispatcher
     // Subsequent (stray) requests use global fetch instead of a dead agent.
     // With a hostHeader configured there is no such fallback (global fetch

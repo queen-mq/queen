@@ -17,7 +17,7 @@
 import { conditionHolds } from '../../client-v2/feed/Feed.js'
 import { TransactionBuilder } from '../../client-v2/builders/TransactionBuilder.js'
 import { Kv } from '../../client-v2/kv/Kv.js'
-import { Locks, Lock } from '../../client-v2/locks/Locks.js'
+import { Locks, Lock, lockKVNamespace } from '../../client-v2/locks/Locks.js'
 import { FeedReader } from '../../client-v2/feed/Feed.js'
 import { Ephemeral } from '../../client-v2/ephemeral/Ephemeral.js'
 import { shardOf } from '../../client-v2/streams/runtime/feed/state.js'
@@ -44,6 +44,8 @@ export function fakeBroker({ start = Date.parse('2026-11-06T09:00:00.000Z') } = 
     tokens: 0,
     waiters: [],
     txns: [],
+    kvCalls: [],
+    lockCalls: [],
     feedReads: [],
     injected: [],
     clients: [],
@@ -188,6 +190,7 @@ export function fakeBroker({ start = Date.parse('2026-11-06T09:00:00.000Z') } = 
   }
 
   b.kvCall = (operations) => {
+    b.kvCalls.push(JSON.parse(JSON.stringify(operations)))
     const results = operations.map((op, index) => {
       if (op.op === 'get') {
         const row = b.kv.get(kvKey(op.ns, op.key))
@@ -219,32 +222,40 @@ export function fakeBroker({ start = Date.parse('2026-11-06T09:00:00.000Z') } = 
     return { results }
   }
 
-  function lockRow(name) {
-    const row = b.locks.get(name)
+  function lockKey(ns, name) {
+    return ns ? kvKey(lockKVNamespace(ns), name) : name
+  }
+
+  function lockRow(name, ns = '') {
+    const row = b.locks.get(lockKey(ns, name))
     return row && row.expiresAt > Date.now() ? row : null
   }
 
   b.locksCall = (operations) => {
+    b.lockCalls.push(JSON.parse(JSON.stringify(operations)))
     const results = operations.map((op) => {
-      const row = lockRow(op.name)
+      const ns = op.namespace || ''
+      const lockNs = lockKVNamespace(ns)
+      const lk = lockKey(ns, op.name)
+      const row = lockRow(op.name, ns)
       if (op.op === 'acquire') {
         if (row && row.owner !== op.owner) return { acquired: false, reason: 'held', holders: [{ owner: row.owner, token: row.token }] }
         stamp()
         const token = ++b.tokens
-        b.locks.set(op.name, { owner: op.owner, token, expiresAt: Date.now() + op.ttlSeconds * 1000 })
-        return { acquired: true, slot: 0, token, owner: op.owner, guard: { op: 'check', ns: 'queen-locks', key: op.name, expect: token, required: true } }
+        b.locks.set(lk, { owner: op.owner, token, expiresAt: Date.now() + op.ttlSeconds * 1000 })
+        return { acquired: true, slot: 0, token, owner: op.owner, guard: { op: 'check', ns: lockNs, key: op.name, expect: token, required: true } }
       }
       if (op.op === 'renew') {
         if (!row || row.token !== op.token) return { renewed: false, reason: 'lost', holders: [] }
         stamp()
         const token = ++b.tokens
-        b.locks.set(op.name, { owner: row.owner, token, expiresAt: Date.now() + op.ttlSeconds * 1000 })
-        return { renewed: true, slot: 0, token, guard: { op: 'check', ns: 'queen-locks', key: op.name, expect: token, required: true } }
+        b.locks.set(lk, { owner: row.owner, token, expiresAt: Date.now() + op.ttlSeconds * 1000 })
+        return { renewed: true, slot: 0, token, guard: { op: 'check', ns: lockNs, key: op.name, expect: token, required: true } }
       }
       if (op.op === 'release') {
         if (!row || row.token !== op.token) return { released: false, reason: 'lost' }
         stamp()
-        b.locks.delete(op.name)
+        b.locks.delete(lk)
         return { released: true }
       }
       if (op.op === 'get') return { held: !!row, holders: row ? [{ owner: row.owner, token: row.token }] : [] }
@@ -298,8 +309,9 @@ export function fakeBroker({ start = Date.parse('2026-11-06T09:00:00.000Z') } = 
         version: row ? row.version : null, value: row ? row.value : null,
         error: 'QKV a required KV precondition failed; the transaction rolled back', results: []
       })
-      if (op.op === 'check' && op.ns === 'queen-locks') {
-        const row = lockRow(op.key)
+      if (op.op === 'check' && (op.ns === 'queen-locks' || op.ns.startsWith('queen-locks.'))) {
+        const lockNs = op.ns === 'queen-locks' ? '' : op.ns.slice('queen-locks.'.length)
+        const row = lockRow(op.key, lockNs)
         if (!row) return fail('missing', null)
         if (row.token !== op.expect) return fail('version', { version: row.token, value: { owner: row.owner } })
         continue

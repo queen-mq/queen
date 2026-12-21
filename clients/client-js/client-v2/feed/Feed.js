@@ -20,6 +20,8 @@
  * answers). A single broker serves it itself.
  */
 
+import { feedRoute } from '../http/NamespaceRouter.js'
+
 const FEED_ON_LEADER = 'feed_on_leader'
 const OPS = new Set(['=', '==', '!=', '<', '<=', '>', '>=', 'in', 'exists', 'prefix', '!prefix'])
 const DEFAULT_WAIT_MILLIS = 5000
@@ -235,6 +237,7 @@ export class FeedReader {
   #clientFor
   #scheme
   #opts
+  #route
   #position
   #stopped = false
   // The nodes a leader named, as clients, tried in order before the configured URL.
@@ -248,6 +251,7 @@ export class FeedReader {
    * @param {string} scheme - 'http' or 'https', from the configured URL
    * @param {object} [options]
    * @param {string|string[]} [options.queues] - names or patterns (`orders*`); default every queue
+   * @param {string} [options.namespace] - optional Queen namespace to scope the feed to
    * @param {string|string[]} [options.partitions] - partition names
    * @param {Array} [options.where] - conditions sent to the broker ([field, op, value] or {field, op, value})
    * @param {number|'now'|'earliest'} [options.from] - first position; default 'now' ('earliest' with since)
@@ -266,8 +270,12 @@ export class FeedReader {
     this.#http = httpClient
     this.#clientFor = clientFor
     this.#scheme = scheme || 'http'
+    if (o.namespace !== undefined && o.namespace !== null && typeof o.namespace !== 'string') {
+      throw new Error(`feed: namespace must be a string, got ${JSON.stringify(o.namespace)}`)
+    }
     this.#opts = {
       queues: list(o.queues ?? o.queue, 'queues'),
+      namespace: o.namespace || '',
       partitions: list(o.partitions ?? o.partition, 'partitions'),
       where: normalizeWhere(o.where),
       kinds: o.kinds,
@@ -278,6 +286,7 @@ export class FeedReader {
       maxBytes: o.maxBytes,
       shard: shardOption(o.shard)
     }
+    this.#route = feedRoute(this.#opts)
     for (const url of o.followerUrls || []) this.#followers.push({ url, client: clientFor(url) })
     this.#position = o.from ?? (o.since !== undefined ? 'earliest' : 'now')
     if (!(this.#position === 'now' || this.#position === 'earliest' || (Number.isInteger(this.#position) && this.#position >= 0))) {
@@ -304,6 +313,7 @@ export class FeedReader {
     const wait = Math.min(Math.max(waitMillis ?? this.#opts.waitMillis, 0), MAX_WAIT_MILLIS)
     const body = { from: this.#position, maxWaitMs: wait }
     if (this.#opts.queues) body.queues = this.#opts.queues
+    if (this.#opts.namespace) body.namespace = this.#opts.namespace
     if (this.#opts.partitions) body.partitions = this.#opts.partitions
     if (this.#opts.where.length) body.where = this.#opts.where
     if (this.#opts.kinds) body.kinds = this.#opts.kinds
@@ -327,7 +337,9 @@ export class FeedReader {
    * is: it throws what a read would, a broker without the feed included.
    */
   async probe() {
-    return this.#post({ from: 'now', maxWaitMs: 0, maxRecords: 1 }, 10000)
+    const body = { from: 'now', maxWaitMs: 0, maxRecords: 1 }
+    if (this.#opts.namespace) body.namespace = this.#opts.namespace
+    return this.#post(body, 10000)
   }
 
   /** Every entry, in log order. Stops once caught up when `follow` is false, or at stop(). */
@@ -374,8 +386,9 @@ export class FeedReader {
       const useFollower = this.#followers.length > 0 && Date.now() >= this.#fallbackUntil
       const target = useFollower ? this.#followers[this.#followerAt % this.#followers.length] : null
       const client = target ? target.client : this.#http
+      const reqOpts = !target && this.#route ? { route: this.#route } : null
       try {
-        return await client.post('/api/v1/feed', body, timeoutMillis, null, null, signal)
+        return await client.post('/api/v1/feed', body, timeoutMillis, null, null, signal, reqOpts)
       } catch (err) {
         if (err && err.aborted) throw err
         lastError = err

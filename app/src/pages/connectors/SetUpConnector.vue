@@ -86,6 +86,9 @@ async function make() {
       </QFormRow>
 
       <template v-if="source">
+        <QFormRow v-slot="{ id, noteId, bad: wrong }" label="Namespace" wide :error="error('namespace')" note="Optional. Keeps this source’s pointer and lease in that namespace’s sub-cluster (queen-pg.<ns>). Can’t change later.">
+          <span class="field" :class="{ bad: wrong }"><input :id="id" v-model="form.namespace" class="mono" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="default" :aria-describedby="noteId" :aria-invalid="wrong" @blur="touched.namespace = !!form.namespace || touched.namespace" /></span>
+        </QFormRow>
         <template v-for="(t, i) in form.tables" :key="i">
           <QFormRow v-slot="{ id, noteId, bad: wrong }" :label="i ? `Table ${i + 1}` : 'Table'" :error="error(`table${i}`)">
             <span class="field" :class="{ bad: wrong }"><input :id="id" v-model="t.table" class="mono" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" :placeholder="k.table" :aria-describedby="noteId" @blur="touched[`table${i}`] = true" /></span>

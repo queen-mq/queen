@@ -133,6 +133,23 @@ class HttpClient
         $this->guzzle = new Client($handler !== null ? ['handler' => $handler] : []);
         $this->transport = $handler === null && self::curlTransportAllowed() ? new CurlTransport() : null;
         $this->detached = new \WeakMap();
+
+        if ($this->loadBalancer !== null
+            && $this->loadBalancer->getStrategy() === 'namespace'
+            && $this->loadBalancer->getNamespaceRouter() === null) {
+            $nrConfig = is_array($options['namespaceRouting'] ?? null) ? $options['namespaceRouting'] : [];
+            if (!array_key_exists('suspectMillis', $nrConfig)
+                && isset($options['healthRetryAfterMillis'])
+                && (int) $options['healthRetryAfterMillis'] > 0) {
+                $nrConfig['suspectMillis'] = (int) $options['healthRetryAfterMillis'];
+            }
+            $router = new NamespaceRouter(
+                $this->loadBalancer->getAllUrls(),
+                fn (): string => $this->getRaw(RouteMap::ROUTES_PATH),
+                $nrConfig,
+            );
+            $this->loadBalancer->setNamespaceRouter($router);
+        }
     }
 
     /**
@@ -164,13 +181,43 @@ class HttpClient
      * for long-poll (wait=true) pop requests to get the unbounded policy,
      * null/anything else for the bounded one.
      */
-    public function get(string $path, ?int $requestTimeoutMillis = null, ?string $affinityKey = null, ?string $retryKind = null): mixed
-    {
-        return $this->requestWithFailover('GET', $this->popPath($path), null, $requestTimeoutMillis, $affinityKey, $retryKind);
+    public function get(
+        string $path,
+        ?int $requestTimeoutMillis = null,
+        ?string $affinityKey = null,
+        ?string $retryKind = null,
+        ?RouteHint $route = null,
+        bool $noFailoverRetry = false,
+    ): mixed {
+        return $this->requestWithFailover('GET', $this->popPath($path), null, $requestTimeoutMillis, $affinityKey, $retryKind, null, $route, $noFailoverRetry);
     }
 
-    public function post(string $path, ?array $body = null, ?int $requestTimeoutMillis = null, ?string $affinityKey = null, ?string $retryKind = null): mixed
-    {
+    /**
+     * GET returning the raw, undecoded response body string (used by the
+     * namespace routing map call GET /api/v1/namespaces).
+     */
+    public function getRaw(
+        string $path,
+        ?int $requestTimeoutMillis = null,
+        ?string $affinityKey = null,
+        ?string $retryKind = null,
+        ?RouteHint $route = null,
+        bool $noFailoverRetry = false,
+    ): string {
+        $result = $this->requestWithFailover('GET', $path, null, $requestTimeoutMillis, $affinityKey, $retryKind, null, $route, $noFailoverRetry, true);
+
+        return is_string($result) ? $result : '';
+    }
+
+    public function post(
+        string $path,
+        ?array $body = null,
+        ?int $requestTimeoutMillis = null,
+        ?string $affinityKey = null,
+        ?string $retryKind = null,
+        ?RouteHint $route = null,
+        bool $noFailoverRetry = false,
+    ): mixed {
         if ($this->binaryPush && $this->pushCompression && $path === '/api/v1/transaction' && $body !== null) {
             // The pushes of a bundle as frames built and compressed here, the
             // rest of it as the JSON head in front of them. Null = no push,
@@ -181,23 +228,36 @@ class HttpClient
                 // the caller gets the results in the order of its own
                 // operations.
                 return PushBinary::restoreResultOrder(
-                    $this->requestWithFailover('POST', $path, $framed[0], $requestTimeoutMillis, $affinityKey, $retryKind, $body),
+                    $this->requestWithFailover('POST', $path, $framed[0], $requestTimeoutMillis, $affinityKey, $retryKind, $body, $route, $noFailoverRetry),
                     $framed[1],
                 );
             }
         }
 
-        return $this->requestWithFailover('POST', $path, $this->wireBody($path, $body), $requestTimeoutMillis, $affinityKey, $retryKind, $body);
+        return $this->requestWithFailover('POST', $path, $this->wireBody($path, $body), $requestTimeoutMillis, $affinityKey, $retryKind, $body, $route, $noFailoverRetry);
     }
 
-    public function put(string $path, ?array $body = null, ?int $requestTimeoutMillis = null, ?string $affinityKey = null, ?string $retryKind = null): mixed
-    {
-        return $this->requestWithFailover('PUT', $path, $body, $requestTimeoutMillis, $affinityKey, $retryKind);
+    public function put(
+        string $path,
+        ?array $body = null,
+        ?int $requestTimeoutMillis = null,
+        ?string $affinityKey = null,
+        ?string $retryKind = null,
+        ?RouteHint $route = null,
+        bool $noFailoverRetry = false,
+    ): mixed {
+        return $this->requestWithFailover('PUT', $path, $body, $requestTimeoutMillis, $affinityKey, $retryKind, null, $route, $noFailoverRetry);
     }
 
-    public function delete(string $path, ?int $requestTimeoutMillis = null, ?string $affinityKey = null, ?string $retryKind = null): mixed
-    {
-        return $this->requestWithFailover('DELETE', $path, null, $requestTimeoutMillis, $affinityKey, $retryKind);
+    public function delete(
+        string $path,
+        ?int $requestTimeoutMillis = null,
+        ?string $affinityKey = null,
+        ?string $retryKind = null,
+        ?RouteHint $route = null,
+        bool $noFailoverRetry = false,
+    ): mixed {
+        return $this->requestWithFailover('DELETE', $path, null, $requestTimeoutMillis, $affinityKey, $retryKind, null, $route, $noFailoverRetry);
     }
 
     // ===========================
@@ -211,9 +271,9 @@ class HttpClient
     // themselves between rounds (see ConsumerManager::concurrentWorkers) using
     // the policy from getRetry429Policy().
 
-    public function getAsync(string $path, ?int $requestTimeoutMillis = null, ?string $affinityKey = null): PromiseInterface
+    public function getAsync(string $path, ?int $requestTimeoutMillis = null, ?string $affinityKey = null, ?RouteHint $route = null): PromiseInterface
     {
-        return $this->requestAsyncReportingHealth('GET', $this->popPath($path), null, $requestTimeoutMillis, $affinityKey);
+        return $this->requestAsyncReportingHealth('GET', $this->popPath($path), null, $requestTimeoutMillis, $affinityKey, $route);
     }
 
     /**
@@ -221,14 +281,16 @@ class HttpClient
      * as get(). HTTP 4xx responses, including 429, are terminal here: unlike
      * the synchronous API an async batch must not sleep the shared event loop.
      */
-    public function getAsyncWithFailover(string $path, ?int $requestTimeoutMillis = null, ?string $affinityKey = null): PromiseInterface
+    public function getAsyncWithFailover(string $path, ?int $requestTimeoutMillis = null, ?string $affinityKey = null, ?RouteHint $route = null): PromiseInterface
     {
         $path = $this->popPath($path);
         if ($this->loadBalancer === null || !$this->enableFailover) {
-            return $this->requestAsyncWithRetry('GET', $path, null, $requestTimeoutMillis, $affinityKey);
+            return $this->requestAsyncWithRetry('GET', $path, null, $requestTimeoutMillis, $affinityKey, 0, $route);
         }
 
-        $firstUrl = $this->loadBalancer->getNextUrl($affinityKey);
+        $routed = $route !== null ? $this->loadBalancer->routeUrl($route) : null;
+        $firstUrl = $routed !== null ? $routed['url'] : $this->loadBalancer->getNextUrl($affinityKey);
+        $routedGroup = $routed !== null ? $routed['group'] : null;
         $urls = [$firstUrl];
         foreach ($this->loadBalancer->getAllUrls() as $url) {
             if ($url !== $firstUrl) {
@@ -236,22 +298,22 @@ class HttpClient
             }
         }
 
-        return $this->requestAsyncAcrossUrls($urls, 0, 'GET', $path, null, $requestTimeoutMillis);
+        return $this->requestAsyncAcrossUrls($urls, 0, 'GET', $path, null, $requestTimeoutMillis, $routedGroup);
     }
 
-    public function postAsync(string $path, ?array $body = null, ?int $requestTimeoutMillis = null, ?string $affinityKey = null): PromiseInterface
+    public function postAsync(string $path, ?array $body = null, ?int $requestTimeoutMillis = null, ?string $affinityKey = null, ?RouteHint $route = null): PromiseInterface
     {
-        return $this->requestAsyncReportingHealth('POST', $path, $this->wireBody($path, $body), $requestTimeoutMillis, $affinityKey);
+        return $this->requestAsyncReportingHealth('POST', $path, $this->wireBody($path, $body), $requestTimeoutMillis, $affinityKey, $route);
     }
 
-    public function putAsync(string $path, ?array $body = null, ?int $requestTimeoutMillis = null, ?string $affinityKey = null): PromiseInterface
+    public function putAsync(string $path, ?array $body = null, ?int $requestTimeoutMillis = null, ?string $affinityKey = null, ?RouteHint $route = null): PromiseInterface
     {
-        return $this->requestAsyncReportingHealth('PUT', $path, $body, $requestTimeoutMillis, $affinityKey);
+        return $this->requestAsyncReportingHealth('PUT', $path, $body, $requestTimeoutMillis, $affinityKey, $route);
     }
 
-    public function deleteAsync(string $path, ?int $requestTimeoutMillis = null, ?string $affinityKey = null): PromiseInterface
+    public function deleteAsync(string $path, ?int $requestTimeoutMillis = null, ?string $affinityKey = null, ?RouteHint $route = null): PromiseInterface
     {
-        return $this->requestAsyncReportingHealth('DELETE', $path, null, $requestTimeoutMillis, $affinityKey);
+        return $this->requestAsyncReportingHealth('DELETE', $path, null, $requestTimeoutMillis, $affinityKey, $route);
     }
 
     /**
@@ -267,10 +329,15 @@ class HttpClient
         array|string|null $body,
         ?int $requestTimeoutMillis,
         ?string $affinityKey,
+        ?RouteHint $route = null,
     ): PromiseInterface {
-        $url = $this->resolveUrl($affinityKey);
-        $promise = $this->executeRequestAsync($url . $path, $method, $body, $requestTimeoutMillis);
         $loadBalancer = $this->loadBalancer;
+        $routed = $route !== null ? $loadBalancer?->routeUrl($route) : null;
+        $url = $routed !== null ? $routed['url'] : $this->resolveUrl($affinityKey);
+        $observe = $routed !== null && $loadBalancer !== null
+            ? static fn (array $headers): mixed => $loadBalancer->observeRoute($url, $routed['group'], $headers)
+            : null;
+        $promise = $this->executeRequestAsync($url . $path, $method, $body, $requestTimeoutMillis, 0, false, $observe);
         if ($loadBalancer === null) {
             return $promise;
         }
@@ -280,7 +347,10 @@ class HttpClient
                 $loadBalancer->markHealthy($url);
                 return $result;
             },
-            function (mixed $reason) use ($loadBalancer, $url): PromiseInterface {
+            function (mixed $reason) use ($loadBalancer, $url, $routed): PromiseInterface {
+                if ($routed !== null && $reason instanceof \Throwable) {
+                    $this->reportRouteFailure($url, $reason);
+                }
                 $statusCode = $reason instanceof \Throwable ? $this->getStatusCode($reason) : 0;
                 // A token source that gave no token sent nothing.
                 if (($statusCode === 0 || $statusCode >= 500) && !$reason instanceof TokenSourceException) {
@@ -302,28 +372,50 @@ class HttpClient
     // retries a rejection synchronously. A request that cannot be written
     // within the connect timeout throws at once: nothing reached the server.
 
-    public function postDetached(string $path, array $body, ?string $affinityKey = null): PromiseInterface
+    public function postDetached(string $path, array $body, ?string $affinityKey = null, ?RouteHint $route = null): PromiseInterface
     {
-        return $this->sendDetached('POST', $path, $this->wireBody($path, $body), $affinityKey);
+        return $this->sendDetached('POST', $path, $this->wireBody($path, $body), $affinityKey, $route);
     }
 
-    public function getDetached(string $path, ?string $affinityKey = null): PromiseInterface
+    public function getDetached(string $path, ?string $affinityKey = null, ?RouteHint $route = null): PromiseInterface
     {
-        return $this->sendDetached('GET', $this->popPath($path), null, $affinityKey);
+        return $this->sendDetached('GET', $this->popPath($path), null, $affinityKey, $route);
     }
 
-    private function sendDetached(string $method, string $path, array|string|null $body, ?string $affinityKey): PromiseInterface
-    {
+    private function sendDetached(
+        string $method,
+        string $path,
+        array|string|null $body,
+        ?string $affinityKey,
+        ?RouteHint $route = null,
+    ): PromiseInterface {
         // One attempt here too, so a 401 reaches the caller; the synchronous
         // request it retries with gets the new token, as any does.
         $token = $this->tokens->get();
+        $routed = $route !== null ? $this->loadBalancer?->routeUrl($route) : null;
+        $baseUrl = $routed !== null ? $routed['url'] : $this->resolveUrl($affinityKey);
+        $routedBase = $routed !== null ? $baseUrl : null;
+        $routedGroup = $routed !== null ? $routed['group'] : null;
+
         if ($this->transport !== null) {
-            $request = $this->transport->start(
-                $method,
-                $this->resolveUrl($affinityKey) . $path,
-                $this->requestHeaders($body, $token),
-                $this->encodeBody($body),
-            );
+            try {
+                $request = $this->transport->start(
+                    $method,
+                    $baseUrl . $path,
+                    $this->requestHeaders($body, $token),
+                    $this->encodeBody($body),
+                    $routedBase,
+                    $routedGroup,
+                );
+            } catch (\Throwable $failure) {
+                if ($routedBase !== null) {
+                    $this->reportRouteFailure($routedBase, $failure);
+                }
+                if (!$failure instanceof \JsonException && !$failure instanceof TokenSourceException) {
+                    $this->loadBalancer?->markUnhealthy($baseUrl);
+                }
+                throw $failure;
+            }
             // wait() settles like settleDetached(). The promise reaches itself
             // weakly, so dropping it still frees the request.
             $self = new \stdClass();
@@ -359,9 +451,25 @@ class HttpClient
             };
         }
 
-        $url = $this->resolveUrl($affinityKey) . $path;
+        $url = $baseUrl . $path;
         $promise = $this->detachedClient()->requestAsync($method, $url, $options)
-            ->then(fn (ResponseInterface $response) => $this->parseResponse($response, $url));
+            ->then(function (ResponseInterface $response) use ($url, $routedBase, $routedGroup): mixed {
+                if ($routedBase !== null && $routedGroup !== null) {
+                    $this->loadBalancer?->observeRoute($routedBase, $routedGroup, $response->getHeaders());
+                }
+                return $this->parseResponse($response, $url);
+            });
+        if ($routedBase !== null) {
+            $promise = $promise->then(
+                null,
+                function (mixed $reason) use ($routedBase): PromiseInterface {
+                    if ($reason instanceof \Throwable) {
+                        $this->reportRouteFailure($routedBase, $reason);
+                    }
+                    return new RejectedPromise($reason);
+                },
+            );
+        }
         if ($this->detachedHandler === null) {
             return $promise;
         }
@@ -405,8 +513,14 @@ class HttpClient
             unset($this->detached[$promise]);
             try {
                 $answer = $this->transport->settle($request, $timeoutMillis);
+                if ($request->routedBaseUrl !== null && $request->routedGroup !== null) {
+                    $this->loadBalancer?->observeRoute($request->routedBaseUrl, $request->routedGroup, $answer['headers']);
+                }
                 $result = $this->parseAnswer($answer['status'], $answer['body'], $answer['retryAfter'], $request->url);
             } catch (\Throwable $failure) {
+                if ($request->routedBaseUrl !== null) {
+                    $this->reportRouteFailure($request->routedBaseUrl, $failure);
+                }
                 $promise->reject($failure);
                 throw $failure;
             }
@@ -590,13 +704,14 @@ class HttpClient
         return $options;
     }
 
-    private function parseResponse(ResponseInterface $response, string $url): mixed
+    private function parseResponse(ResponseInterface $response, string $url, bool $raw = false): mixed
     {
         return $this->parseAnswer(
             $response->getStatusCode(),
             (string) $response->getBody(),
             $response->getHeaderLine('Retry-After'),
             $url,
+            $raw,
         );
     }
 
@@ -626,9 +741,9 @@ class HttpClient
         return $statusCode >= 300 && $statusCode < 500;
     }
 
-    private function parseAnswer(int $statusCode, string $responseBody, string $retryAfter, string $url = ''): mixed
+    private function parseAnswer(int $statusCode, string $responseBody, string $retryAfter, string $url = '', bool $raw = false): mixed
     {
-        if ($statusCode === 204 && !self::answersWithJson($url, $statusCode)) {
+        if ($statusCode === 204 && !$raw && !self::answersWithJson($url, $statusCode)) {
             return null;
         }
 
@@ -700,6 +815,10 @@ class HttpClient
             );
         }
 
+        if ($raw) {
+            return $responseBody;
+        }
+
         if (empty($responseBody)) {
             if (self::answersWithJson($url, $statusCode)) {
                 // Like a malformed body: a transport failure, so the normal
@@ -753,8 +872,16 @@ class HttpClient
      * binary body and not JSON, so that it is announced as one. $token is the
      * source's token for this attempt.
      */
-    private function executeRequest(string $url, string $method, ?string $payload = null, ?int $requestTimeoutMillis = null, bool $binary = false, ?string $token = null): mixed
-    {
+    private function executeRequest(
+        string $url,
+        string $method,
+        ?string $payload = null,
+        ?int $requestTimeoutMillis = null,
+        bool $binary = false,
+        ?string $token = null,
+        ?\Closure $observe = null,
+        bool $raw = false,
+    ): mixed {
         if ($this->transport !== null) {
             $answer = $this->transport->request(
                 $method,
@@ -763,8 +890,11 @@ class HttpClient
                 $payload,
                 $requestTimeoutMillis ?? $this->timeoutMillis,
             );
+            if ($observe !== null) {
+                $observe($answer['headers']);
+            }
 
-            return $this->parseAnswer($answer['status'], $answer['body'], $answer['retryAfter'], $url);
+            return $this->parseAnswer($answer['status'], $answer['body'], $answer['retryAfter'], $url, $raw);
         }
 
         $options = $this->buildRequestOptions($method, $binary ? $payload : null, $requestTimeoutMillis, $token);
@@ -774,7 +904,10 @@ class HttpClient
             $options['body'] = $payload;
         }
         $response = $this->guzzle->request($method, $url, $options);
-        return $this->parseResponse($response, $url);
+        if ($observe !== null) {
+            $observe($response->getHeaders());
+        }
+        return $this->parseResponse($response, $url, $raw);
     }
 
     /**
@@ -785,8 +918,16 @@ class HttpClient
      * error, other 4xx, 5xx — passes straight through: 5xx/network retry plus
      * cross-backend failover stay with the callers below.
      */
-    private function executeRequestWithRetry429(string $url, string $method, ?string $payload, ?int $requestTimeoutMillis, ?string $retryKind, bool $binary = false): mixed
-    {
+    private function executeRequestWithRetry429(
+        string $url,
+        string $method,
+        ?string $payload,
+        ?int $requestTimeoutMillis,
+        ?string $retryKind,
+        bool $binary = false,
+        ?\Closure $observe = null,
+        bool $raw = false,
+    ): mixed {
         $policy = Retry429Policy::forKind($this->retry429, $retryKind);
         $tries = 0;
         $refreshed = false;
@@ -798,7 +939,7 @@ class HttpClient
             $token = $this->tokens->get();
 
             try {
-                return $this->executeRequest($url, $method, $payload, $requestTimeoutMillis, $binary, $token);
+                return $this->executeRequest($url, $method, $payload, $requestTimeoutMillis, $binary, $token, $observe, $raw);
             } catch (HttpException $error) {
                 // A token the broker no longer takes (expired, or its key
                 // changed): one new token and the request once more. A 401
@@ -826,6 +967,7 @@ class HttpClient
         ?int $requestTimeoutMillis = null,
         int $delayMillis = 0,
         bool $refreshed = false,
+        ?\Closure $observe = null,
     ): PromiseInterface
     {
         // A promise, as every async request answers: the callers settle it
@@ -843,7 +985,12 @@ class HttpClient
         }
 
         $promise = $this->guzzle->requestAsync($method, $url, $options)->then(
-            fn(ResponseInterface $response) => $this->parseResponse($response, $url)
+            function (ResponseInterface $response) use ($url, $observe): mixed {
+                if ($observe !== null) {
+                    $observe($response->getHeaders());
+                }
+                return $this->parseResponse($response, $url);
+            }
         );
         if ($refreshed || !$this->tokens->refreshable()) {
             return $promise;
@@ -854,13 +1001,13 @@ class HttpClient
         // The callable runs inline, blocking like the first fetch did.
         return $promise->then(
             null,
-            function (mixed $reason) use ($url, $method, $body, $requestTimeoutMillis, $token): PromiseInterface {
+            function (mixed $reason) use ($url, $method, $body, $requestTimeoutMillis, $token, $observe): PromiseInterface {
                 if (!$reason instanceof HttpException || $reason->statusCode !== 401) {
                     return new RejectedPromise($reason);
                 }
                 $this->tokens->get($token);
 
-                return $this->executeRequestAsync($url, $method, $body, $requestTimeoutMillis, 0, true);
+                return $this->executeRequestAsync($url, $method, $body, $requestTimeoutMillis, 0, true, $observe);
             },
         );
     }
@@ -872,17 +1019,25 @@ class HttpClient
         ?int $requestTimeoutMillis,
         ?string $affinityKey,
         int $attempt = 0,
+        ?RouteHint $route = null,
     ): PromiseInterface
     {
-        $url = $this->resolveUrl($affinityKey);
+        $routed = $attempt === 0 && $route !== null ? $this->loadBalancer?->routeUrl($route) : null;
+        $url = $routed !== null ? $routed['url'] : $this->resolveUrl($affinityKey);
+        $observe = $routed !== null && $this->loadBalancer !== null
+            ? fn (array $headers): mixed => $this->loadBalancer->observeRoute($url, $routed['group'], $headers)
+            : null;
         $delayMillis = $attempt === 0 ? 0 : $this->retryDelayMillis * (2 ** ($attempt - 1));
 
-        return $this->executeRequestAsync($url . $path, $method, $body, $requestTimeoutMillis, $delayMillis)->then(
+        return $this->executeRequestAsync($url . $path, $method, $body, $requestTimeoutMillis, $delayMillis, false, $observe)->then(
             null,
-            function (mixed $reason) use ($method, $path, $body, $requestTimeoutMillis, $affinityKey, $attempt): PromiseInterface {
+            function (mixed $reason) use ($method, $path, $body, $requestTimeoutMillis, $affinityKey, $attempt, $routed, $url): PromiseInterface {
                 $error = $reason instanceof \Throwable
                     ? $reason
                     : new \RuntimeException('Queen async request failed with a non-exception rejection.');
+                if ($routed !== null) {
+                    $this->reportRouteFailure($url, $error);
+                }
                 $statusCode = $this->getStatusCode($error);
                 $nextAttempt = $attempt + 1;
                 // A token source that gave no token sent nothing, and would
@@ -900,6 +1055,7 @@ class HttpClient
                     $requestTimeoutMillis,
                     $affinityKey,
                     $nextAttempt,
+                    null,
                 );
             },
         );
@@ -913,16 +1069,21 @@ class HttpClient
         string $path,
         array|string|null $body,
         ?int $requestTimeoutMillis,
+        ?int $routedGroup = null,
     ): PromiseInterface
     {
         $url = $urls[$index];
+        $isRouted = $index === 0 && $routedGroup !== null;
+        $observe = $isRouted && $this->loadBalancer !== null
+            ? fn (array $headers): mixed => $this->loadBalancer->observeRoute($url, $routedGroup, $headers)
+            : null;
 
-        return $this->executeRequestAsync($url . $path, $method, $body, $requestTimeoutMillis)->then(
+        return $this->executeRequestAsync($url . $path, $method, $body, $requestTimeoutMillis, 0, false, $observe)->then(
             function (mixed $result) use ($url): mixed {
                 $this->loadBalancer?->markHealthy($url);
                 return $result;
             },
-            function (mixed $reason) use ($urls, $index, $method, $path, $body, $requestTimeoutMillis, $url): PromiseInterface {
+            function (mixed $reason) use ($urls, $index, $method, $path, $body, $requestTimeoutMillis, $url, $isRouted): PromiseInterface {
                 $error = $reason instanceof \Throwable
                     ? $reason
                     : new \RuntimeException('Queen async request failed with a non-exception rejection.');
@@ -930,6 +1091,9 @@ class HttpClient
                 // would ask the same source.
                 if ($error instanceof TokenSourceException) {
                     throw $error;
+                }
+                if ($isRouted) {
+                    $this->reportRouteFailure($url, $error);
                 }
                 $statusCode = $this->getStatusCode($error);
                 if ($statusCode === 0 || $statusCode >= 500) {
@@ -946,6 +1110,7 @@ class HttpClient
                     $path,
                     $body,
                     $requestTimeoutMillis,
+                    null,
                 );
             },
         );
@@ -954,6 +1119,31 @@ class HttpClient
     private function getStatusCode(\Throwable $error): int
     {
         return ($error instanceof HttpException) ? $error->statusCode : 0;
+    }
+
+    private static function isWrongGroupError(\Throwable $error): bool
+    {
+        return $error instanceof HttpException
+            && ($error->errorCode === RouteMap::WRONG_GROUP_CODE
+                || $error->reason === RouteMap::WRONG_GROUP_CODE
+                || $error->serverError === RouteMap::WRONG_GROUP_CODE);
+    }
+
+    private function reportRouteFailure(string $baseUrl, \Throwable $error): void
+    {
+        if ($this->loadBalancer === null || $error instanceof TokenSourceException) {
+            return;
+        }
+        $statusCode = $this->getStatusCode($error);
+        if ($statusCode >= 400 && $statusCode < 500) {
+            if (self::isWrongGroupError($error)) {
+                $this->loadBalancer->routeFailed($baseUrl, true);
+            }
+            return;
+        }
+        if ($statusCode === 0 || $statusCode >= 500) {
+            $this->loadBalancer->routeFailed($baseUrl, false);
+        }
     }
 
 
@@ -1060,14 +1250,64 @@ class HttpClient
     }
 
     /**
+     * Single-attempt request without failover or 5xx/transport retry, used for
+     * non-idempotent KV and lock writes (429 backoff and 401 refresh still run
+     * in place because the broker did not execute the request).
+     */
+    private function requestOnce(
+        string $method,
+        string $path,
+        array|string|null $body = null,
+        ?int $requestTimeoutMillis = null,
+        ?string $affinityKey = null,
+        ?string $retryKind = null,
+        ?RouteHint $route = null,
+        bool $raw = false,
+    ): mixed {
+        $payload = $this->encodeBody($body);
+        $binary = is_string($body);
+        $routed = $route !== null ? $this->loadBalancer?->routeUrl($route) : null;
+        $baseUrl = $routed !== null ? $routed['url'] : $this->resolveUrl($affinityKey);
+        $observe = $routed !== null && $this->loadBalancer !== null
+            ? fn (array $headers): mixed => $this->loadBalancer->observeRoute($baseUrl, $routed['group'], $headers)
+            : null;
+
+        try {
+            $result = $this->executeRequestWithRetry429($baseUrl . $path, $method, $payload, $requestTimeoutMillis, $retryKind, $binary, $observe, $raw);
+            $this->loadBalancer?->markHealthy($baseUrl);
+            return $result;
+        } catch (TokenSourceException $error) {
+            throw $error;
+        } catch (\Throwable $error) {
+            if ($routed !== null) {
+                $this->reportRouteFailure($baseUrl, $error);
+            }
+            $statusCode = $this->getStatusCode($error);
+            if ($statusCode === 0 || $statusCode >= 500) {
+                $this->loadBalancer?->markUnhealthy($baseUrl);
+            }
+            throw $error;
+        }
+    }
+
+    /**
      * $body: an array goes out as JSON, a string as it is (a binary push or
      * transaction body). $asked is the array a binary body was built from,
      * read for one thing: whether the request may be sent again while the
      * cluster elects a leader. The same bytes go out at every attempt, so a
      * binary push is deduplicated as its JSON form would be.
      */
-    private function requestWithRetry(string $method, string $path, array|string|null $body = null, ?int $requestTimeoutMillis = null, ?string $affinityKey = null, ?string $retryKind = null, ?array $asked = null): mixed
-    {
+    private function requestWithRetry(
+        string $method,
+        string $path,
+        array|string|null $body = null,
+        ?int $requestTimeoutMillis = null,
+        ?string $affinityKey = null,
+        ?string $retryKind = null,
+        ?array $asked = null,
+        ?RouteHint $route = null,
+        bool $raw = false,
+    ): mixed {
         $payload = $this->encodeBody($body);
         $binary = is_string($body);
         $resendableCodes = self::resendableCodes($method, $path, is_array($body) ? $body : $asked);
@@ -1075,15 +1315,28 @@ class HttpClient
         $attempt = 0;
 
         while (true) {
+            $routed = $attempt === 0 && $route !== null ? $this->loadBalancer?->routeUrl($route) : null;
+            $baseUrl = $routed !== null ? $routed['url'] : $this->resolveUrl($affinityKey);
+            $observe = $routed !== null && $this->loadBalancer !== null
+                ? fn (array $headers): mixed => $this->loadBalancer->observeRoute($baseUrl, $routed['group'], $headers)
+                : null;
+
             try {
-                $url = $this->resolveUrl($affinityKey) . $path;
-                return $this->executeRequestWithRetry429($url, $method, $payload, $requestTimeoutMillis, $retryKind, $binary);
+                $result = $this->executeRequestWithRetry429($baseUrl . $path, $method, $payload, $requestTimeoutMillis, $retryKind, $binary, $observe, $raw);
+                $this->loadBalancer?->markHealthy($baseUrl);
+                return $result;
             } catch (TokenSourceException $error) {
                 // Nothing was sent, and another attempt would ask the same
                 // source.
                 throw $error;
             } catch (\Throwable $error) {
+                if ($routed !== null) {
+                    $this->reportRouteFailure($baseUrl, $error);
+                }
                 $statusCode = $this->getStatusCode($error);
+                if ($statusCode === 0 || $statusCode >= 500) {
+                    $this->loadBalancer?->markUnhealthy($baseUrl);
+                }
                 if (self::isTerminalStatus($statusCode) || self::isUnknownPopOutcome($path, $error)) {
                     throw $error;
                 }
@@ -1110,10 +1363,24 @@ class HttpClient
     }
 
     /** $body and $asked: as in requestWithRetry(). */
-    private function requestWithFailover(string $method, string $path, array|string|null $body = null, ?int $requestTimeoutMillis = null, ?string $affinityKey = null, ?string $retryKind = null, ?array $asked = null): mixed
-    {
+    private function requestWithFailover(
+        string $method,
+        string $path,
+        array|string|null $body = null,
+        ?int $requestTimeoutMillis = null,
+        ?string $affinityKey = null,
+        ?string $retryKind = null,
+        ?array $asked = null,
+        ?RouteHint $route = null,
+        bool $noFailoverRetry = false,
+        bool $raw = false,
+    ): mixed {
+        if ($noFailoverRetry) {
+            return $this->requestOnce($method, $path, $body, $requestTimeoutMillis, $affinityKey, $retryKind, $route, $raw);
+        }
+
         if ($this->loadBalancer === null || !$this->enableFailover) {
-            return $this->requestWithRetry($method, $path, $body, $requestTimeoutMillis, $affinityKey, $retryKind, $asked);
+            return $this->requestWithRetry($method, $path, $body, $requestTimeoutMillis, $affinityKey, $retryKind, $asked, $route, $raw);
         }
 
         $payload = $this->encodeBody($body);
@@ -1128,22 +1395,39 @@ class HttpClient
 
         while (true) {
             $attemptedUrls = [];
+            $routedAttempted = false;
             $lastError = null;
             $electionAnswer = null;
             $harmless = true;
 
-            while (count($attemptedUrls) < count($urls)) {
-                $url = $this->loadBalancer->getNextUrl($affinityKey);
+            while (true) {
+                $routed = null;
+                if (!$routedAttempted && $route !== null) {
+                    $routedAttempted = true;
+                    $routed = $this->loadBalancer->routeUrl($route);
+                }
 
-                if (in_array($url, $attemptedUrls, true)) {
-                    // The balancer offers a backend this call already tried, as it
-                    // does when every backend is marked unhealthy (a leader
-                    // election marks them all): go on with the ones not tried yet,
-                    // in order, rather than give up with them untried.
-                    $url = array_values(array_diff($urls, $attemptedUrls))[0];
+                if ($routed !== null) {
+                    $url = $routed['url'];
+                } else {
+                    $remaining = array_values(array_diff($urls, $attemptedUrls));
+                    if ($remaining === []) {
+                        break;
+                    }
+                    $url = $this->loadBalancer->getNextUrl($affinityKey);
+                    if (in_array($url, $attemptedUrls, true)) {
+                        // The balancer offers a backend this call already tried, as it
+                        // does when every backend is marked unhealthy (a leader
+                        // election marks them all): go on with the ones not tried yet,
+                        // in order, rather than give up with them untried.
+                        $url = $remaining[0];
+                    }
                 }
 
                 $attemptedUrls[] = $url;
+                $observe = $routed !== null
+                    ? fn (array $headers): mixed => $this->loadBalancer->observeRoute($url, $routed['group'], $headers)
+                    : null;
 
                 try {
                     // 429s are retried in place against this same backend inside
@@ -1153,7 +1437,7 @@ class HttpClient
                     // would answer the same, and spraying the fleet only makes the
                     // limiter angrier). An exhausted 429 is a 4xx and therefore
                     // leaves the loop below without a second server being tried.
-                    $result = $this->executeRequestWithRetry429($url . $path, $method, $payload, $requestTimeoutMillis, $retryKind, $binary);
+                    $result = $this->executeRequestWithRetry429($url . $path, $method, $payload, $requestTimeoutMillis, $retryKind, $binary, $observe, $raw);
                     $this->loadBalancer->markHealthy($url);
                     return $result;
                 } catch (TokenSourceException $error) {
@@ -1162,6 +1446,10 @@ class HttpClient
                     throw $error;
                 } catch (\Throwable $error) {
                     $lastError = $error;
+
+                    if ($routed !== null) {
+                        $this->reportRouteFailure($url, $error);
+                    }
 
                     $statusCode = $this->getStatusCode($error);
                     if ($statusCode === 0 || $statusCode >= 500) {

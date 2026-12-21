@@ -31,6 +31,7 @@ import { isValidUUID, checkHeaders } from '../utils/validation.js'
 import { kvOp, materializeKvOp } from '../kv/Kv.js'
 import { TimerBuilder } from './TimerBuilder.js'
 import { consumerGroupOf } from '../utils/consumerGroup.js'
+import { transactionRoute } from '../http/NamespaceRouter.js'
 
 /**
  * Where a `link` finds its message (`from`, PLAN_ROUTING.md §7): as a pop
@@ -461,7 +462,9 @@ export class TransactionBuilder {
       let result
       for (let attempt = 0; ; attempt++) {
         await Promise.all(this.#guards.map(lock => lock._settled()))
-        result = await this.#httpClient.post('/api/v1/transaction', this.#body())
+        const body = this.#body()
+        const route = transactionRoute(body.operations, body.requiredLeases, body.kv, body.timers)
+        result = await this.#httpClient.post('/api/v1/transaction', body, null, null, null, null, route ? { route } : null)
         if (result.success || result.reason !== 'kv_precondition') break
         const lock = this.#failedGuard(result)
         if (!lock) break

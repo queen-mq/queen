@@ -18,6 +18,15 @@ are exactly-once even across retries.
 
 from .stream import Stream
 from .helpers.rate_limiter import token_bucket_gate, sliding_window_gate
+from .runtime.feed.query import POSITION_NAMESPACE, position_namespace_of, query_queue_name
 from .util.js import UNDEFINED
 
-__all__ = ["Stream", "token_bucket_gate", "sliding_window_gate", "UNDEFINED"]
+__all__ = [
+    "Stream",
+    "token_bucket_gate",
+    "sliding_window_gate",
+    "POSITION_NAMESPACE",
+    "position_namespace_of",
+    "query_queue_name",
+    "UNDEFINED",
+]

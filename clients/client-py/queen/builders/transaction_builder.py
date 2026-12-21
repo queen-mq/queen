@@ -5,6 +5,7 @@ Transaction builder for atomic operations
 from typing import Any, Dict, List, Optional, Union
 
 from ..errors import TransactionError
+from ..http.namespace_router import transaction_route
 from ..kv import ops as kv_ops
 from ..timers import ops as timer_ops
 from ..utils import logger
@@ -321,7 +322,14 @@ class TransactionBuilder:
             while True:
                 for lock in self._guards:
                     await lock._settled()
-                result = await self._http_client.post("/api/v1/transaction", build())
+                body = build()
+                route = transaction_route(
+                    body["operations"],
+                    body.get("requiredLeases") or (),
+                    body.get("kv") or (),
+                    body.get("timers") or (),
+                )
+                result = await self._http_client.post("/api/v1/transaction", body, route=route)
                 if result.get("success") or result.get("reason") != "kv_precondition":
                     break
                 lock = self._failed_guard(result)

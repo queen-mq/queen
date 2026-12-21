@@ -112,3 +112,24 @@ test('a refusal is said in the broker’s own words, when it has some', () => {
   assert.ok(saidOf(refused({ error: 'invalid', detail: '  ' })).length > 0)
   assert.ok(saidOf(new Error('no network')).includes('no network'))
 })
+
+test('source setup accepts and validates an optional namespace', () => {
+  const bare = draftOf(filled(), 'source')
+  assert.equal('namespace' in bare.body, false)
+
+  const scoped = draftOf(filled({ namespace: ' billing ' }), 'source')
+  assert.equal(scoped.ok, true)
+  assert.equal(scoped.body.namespace, 'billing')
+  assert.equal(scoped.shown.namespace, 'billing')
+
+  for (const bad of ['Billing', '-a', 'a b', 'queen-pg', 'queen-x', 'a'.repeat(53)]) {
+    const r = draftOf(filled({ namespace: bad }), 'source')
+    assert.equal(r.ok, false, bad)
+    assert.ok(r.errors.namespace, bad)
+  }
+
+  // Sinks inherit their queue's namespace and omit the source namespace field.
+  const sink = draftOf(filled({ namespace: 'billing' }), 'sink')
+  assert.equal(sink.ok, true)
+  assert.equal('namespace' in sink.body, false)
+})

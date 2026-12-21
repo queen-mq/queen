@@ -421,12 +421,10 @@ impl Drop for AbortOnDrop {
 /// broker says the lease is gone: every later extend would fail the same way.
 async fn renew(inner: Arc<crate::inner::Inner>, lease: String, interval: Duration) {
     let path = format!("/api/v1/lease/{}/extend", crate::queue::urlencode(&lease));
+    let opts = crate::http::Opts::route(crate::namespace_router::RouteHint::lease_id(&lease));
     loop {
         tokio::time::sleep(interval).await;
-        let out: Result<Option<serde_json::Value>> = inner
-            .http
-            .post_empty(&path, &crate::http::Opts::default())
-            .await;
+        let out: Result<Option<serde_json::Value>> = inner.http.post_empty(&path, &opts).await;
         match out {
             Ok(Some(answer)) if lease_gone(&answer) => {
                 tracing::warn!(

@@ -35,6 +35,7 @@ use serde_json::{json, Map, Value};
 use crate::error::{Error, Result};
 use crate::http::{HttpClient, Opts};
 use crate::js;
+use crate::namespace_router::{feed_route, RouteHint};
 use crate::routing::Headers;
 
 const FEED_ON_LEADER: &str = "feed_on_leader";
@@ -369,6 +370,9 @@ pub struct FeedShard {
 #[derive(Debug, Clone)]
 pub struct FeedOptions {
     pub queues: Option<Vec<String>>,
+    /// Optional Queen namespace to scope the feed to (routes to that
+    /// namespace's sub-cluster and reads only queues in that namespace).
+    pub namespace: Option<String>,
     pub partitions: Option<Vec<String>>,
     pub conditions: Vec<WhereCondition>,
     pub kinds: Option<Vec<String>>,
@@ -392,6 +396,7 @@ impl Default for FeedOptions {
     fn default() -> Self {
         Self {
             queues: None,
+            namespace: None,
             partitions: None,
             conditions: Vec::new(),
             kinds: None,
@@ -420,6 +425,13 @@ impl FeedOptions {
         S: Into<String>,
     {
         self.queues = Some(queues.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Scope this feed reader to Queen namespace `namespace`.
+    pub fn namespace(mut self, namespace: impl Into<String>) -> Self {
+        let ns = namespace.into();
+        self.namespace = (!ns.is_empty()).then_some(ns);
         self
     }
 
@@ -653,6 +665,8 @@ struct Follower {
 pub struct FeedReader {
     http: Arc<HttpClient>,
     queues: Option<Vec<String>>,
+    namespace: Option<String>,
+    route: Option<RouteHint>,
     partitions: Option<Vec<String>>,
     conditions: Vec<WhereCondition>,
     kinds: Option<Vec<String>>,
@@ -724,7 +738,7 @@ impl FeedReader {
         for url in &options.follower_urls {
             followers.push(Follower {
                 url: url.clone(),
-                client: Arc::new(http.for_node(url)?),
+                client: http.for_node(url)?,
             });
         }
         let position = options.from.unwrap_or(if options.since.is_some() {
@@ -732,9 +746,14 @@ impl FeedReader {
         } else {
             FeedFrom::Now
         });
+        let queues = checked_list(options.queues, "queues")?;
+        let namespace = options.namespace.filter(|s| !s.is_empty());
+        let route = feed_route(namespace.as_deref(), queues.as_deref());
         Ok(Self {
             http,
-            queues: checked_list(options.queues, "queues")?,
+            queues,
+            namespace,
+            route,
             partitions: checked_list(options.partitions, "partitions")?,
             conditions: options.conditions,
             kinds: options.kinds,
@@ -816,7 +835,10 @@ impl FeedReader {
         };
         let body = self.body(Value::from(page.next), 0);
         let shape_only = self.shape_only;
-        let opts = Opts::default().timeout(Duration::from_millis(10_000));
+        let mut opts = Opts::default().timeout(Duration::from_millis(10_000));
+        if self.last_target.is_none() {
+            opts = opts.with_route(self.route.clone());
+        }
         let task = tokio::spawn(async move {
             let bytes = client
                 .post_bytes("/api/v1/feed", &body, &opts)
@@ -842,6 +864,9 @@ impl FeedReader {
         body.insert("maxWaitMs".into(), Value::from(wait));
         if let Some(q) = &self.queues {
             body.insert("queues".into(), json!(q));
+        }
+        if let Some(ns) = &self.namespace {
+            body.insert("namespace".into(), Value::String(ns.clone()));
         }
         if let Some(p) = &self.partitions {
             body.insert("partitions".into(), json!(p));
@@ -880,11 +905,15 @@ impl FeedReader {
     /// it is: it fails as a read would, a broker without the feed included.
     /// The broker's answer (its `next` is where `now` is).
     pub async fn probe(&mut self) -> Result<Value> {
+        let mut payload = Map::new();
+        payload.insert("from".into(), Value::String("now".into()));
+        payload.insert("maxWaitMs".into(), Value::from(0));
+        payload.insert("maxRecords".into(), Value::from(1));
+        if let Some(ns) = &self.namespace {
+            payload.insert("namespace".into(), Value::String(ns.clone()));
+        }
         let body = self
-            .post(
-                &json!({ "from": "now", "maxWaitMs": 0, "maxRecords": 1 }),
-                Duration::from_secs(10),
-            )
+            .post(&Value::Object(payload), Duration::from_secs(10))
             .await?;
         serde_json::from_slice(&body)
             .map_err(|e| Error::Decode(format!("feed: the answer is not JSON: {e}")))
@@ -954,17 +983,15 @@ impl FeedReader {
                 continue;
             }
             if let Ok(client) = self.http.for_node(&url) {
-                self.followers.push(Follower {
-                    url,
-                    client: Arc::new(client),
-                });
+                self.followers.push(Follower { url, client });
             }
         }
     }
 
     /// The answer's bytes: a page is decoded from them in one pass ([`parse_page`]).
     async fn post(&mut self, body: &Value, timeout: Duration) -> Result<Vec<u8>> {
-        let opts = Opts::default().timeout(timeout);
+        let base_opts = Opts::default().timeout(timeout);
+        let routed_opts = base_opts.clone().with_route(self.route.clone());
         let mut last: Option<Error> = None;
         let mut attempt = 0;
         // Each follower once, then the configured URL; a leader's 421 adds followers.
@@ -973,12 +1000,12 @@ impl FeedReader {
             let use_follower = !self.followers.is_empty()
                 && self.fallback_until.is_none_or(|t| Instant::now() >= t);
             let target = use_follower.then(|| self.follower_at % self.followers.len());
-            let client: &HttpClient = match target {
-                Some(i) => &self.followers[i].client,
-                None => &self.http,
+            let (client, opts): (&HttpClient, &Opts) = match target {
+                Some(i) => (&self.followers[i].client, &base_opts),
+                None => (&self.http, &routed_opts),
             };
             let answer: Result<Option<Vec<u8>>> =
-                client.post_bytes("/api/v1/feed", body, &opts).await;
+                client.post_bytes("/api/v1/feed", body, opts).await;
             match answer {
                 Ok(v) => {
                     self.last_target = target;
@@ -1464,5 +1491,45 @@ mod tests {
             .is_empty());
         // Cut short: refused whichever way it is decoded.
         assert!(parse_page(&body[..body.len() - 40]).is_err());
+    }
+
+    #[tokio::test]
+    async fn feed_reader_sends_namespace_on_read_and_probe_only_when_non_empty() {
+        use crate::namespace_router::mock_http::{MockAction, MockServer};
+        use crate::Queen;
+
+        let srv = MockServer::start(|_| {
+            MockAction::ok(r#"{"entries":[],"next":7,"caughtUp":true}"#)
+        })
+        .await;
+        let q = Queen::connect_to(srv.url()).unwrap();
+
+        let mut scoped = q
+            .feed(
+                FeedOptions::new()
+                    .namespace("billing")
+                    .queues(["invoices"])
+                    .follow(false),
+            )
+            .unwrap();
+        scoped.probe().await.unwrap();
+        scoped.read(Some(0)).await.unwrap();
+        scoped.close();
+
+        let mut plain = q.feed(FeedOptions::new().namespace("")).unwrap();
+        plain.probe().await.unwrap();
+        plain.read(Some(0)).await.unwrap();
+        plain.close();
+
+        let hits = srv.hits();
+        assert_eq!(hits.len(), 4);
+        assert_eq!(
+            hits[0].json(),
+            json!({"from": "now", "maxWaitMs": 0, "maxRecords": 1, "namespace": "billing"})
+        );
+        assert_eq!(hits[1].json()["namespace"], "billing");
+        assert_eq!(hits[1].json()["queues"], json!(["invoices"]));
+        assert!(hits[2].json().get("namespace").is_none());
+        assert!(hits[3].json().get("namespace").is_none());
     }
 }

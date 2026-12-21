@@ -522,7 +522,24 @@ fn label_group(text: &str, g: usize, keep_meta: bool) -> String {
 #[async_trait]
 impl Rsm for GroupRouter {
     fn bootstrap(&self) -> RsmBootstrap {
-        self.first_local().bootstrap()
+        let mut b = self.first_local().bootstrap();
+        if let Some(view) = &self.cluster {
+            let copy = view.copy();
+            if let Some(&enabled) = copy.flags.get(crate::switches::Switches::KEY_EPHEMERAL) {
+                b.ephemeral_enabled = enabled;
+            }
+            if !copy.ephemeral_grants.is_empty() {
+                let mut by_tenant: std::collections::BTreeMap<
+                    String,
+                    crate::rsm::effect::QuotaGrant,
+                > = b.ephemeral_grants.into_iter().collect();
+                for (t, g) in copy.ephemeral_grants {
+                    by_tenant.insert(t, g);
+                }
+                b.ephemeral_grants = by_tenant.into_iter().collect();
+            }
+        }
+        b
     }
 
     fn route(&self) -> Route {
@@ -774,10 +791,75 @@ impl Rsm for GroupRouter {
         // The routing call (`GET /api/v1/namespaces`) is the router's own,
         // with or without namespace groups: a client learns from it where a
         // tenant's groups and their leaders are.
-        if self.namespaces_on() || nsroute::is_routing_call(&req) {
-            return self.ns_api(ctx, req).await;
+        let method = req.method.clone();
+        let path = req.path.clone();
+        let req_body = req.body.clone();
+        let out = if self.namespaces_on() || nsroute::is_routing_call(&req) {
+            self.ns_api(ctx, req).await?
+        } else {
+            self.serve(&ctx.tenant).api(ctx, req).await?
+        };
+        // Mirror cluster-wide ephemeral controls (kill switch and tenant
+        // grants) into the catalog group so every sub-cluster converges on its
+        // next report.
+        if self.cluster.is_some() && (200..300).contains(&out.status) {
+            match (method.as_str(), path.as_str()) {
+                ("POST", "/api/v1/system/ephemeral") => {
+                    if let Some(enabled) = serde_json::from_slice::<serde_json::Value>(&req_body)
+                        .ok()
+                        .and_then(|v| v.get("enabled").and_then(serde_json::Value::as_bool))
+                    {
+                        self.mirror_catalog_flag(
+                            crate::switches::Switches::KEY_EPHEMERAL,
+                            enabled,
+                        )
+                        .await;
+                    }
+                }
+                ("POST", "/api/v1/resources/quota")
+                | ("POST", "/api/v1/system/quota")
+                | ("POST", "/api/v1/system/quotas") => {
+                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&req_body) {
+                        if v.get("kind").and_then(serde_json::Value::as_str) == Some("ephemeral") {
+                            if let Some(target) = serde_json::from_str::<serde_json::Value>(&out.body)
+                                .ok()
+                                .and_then(|a| {
+                                    a.get("tenant")
+                                        .and_then(serde_json::Value::as_str)
+                                        .map(str::to_string)
+                                })
+                            {
+                                let i64_f = |c: &str, s: &str| {
+                                    v.get(c).or_else(|| v.get(s)).and_then(serde_json::Value::as_i64)
+                                };
+                                let grant = crate::rsm::effect::QuotaGrant {
+                                    enabled: v
+                                        .get("enabled")
+                                        .and_then(serde_json::Value::as_bool)
+                                        .unwrap_or(true),
+                                    max_rows: i64_f("maxRows", "max_rows"),
+                                    max_bytes: i64_f("maxBytes", "max_bytes"),
+                                    max_ops_per_sec: i64_f("maxOpsPerSec", "max_ops_per_sec")
+                                        .and_then(|n| i32::try_from(n).ok()),
+                                    max_timers: i64_f("maxTimers", "max_timers")
+                                        .and_then(|n| i32::try_from(n).ok()),
+                                    max_queues: i64_f("maxQueues", "max_queues")
+                                        .and_then(|n| i32::try_from(n).ok()),
+                                    max_msgs_per_sec: i64_f("maxMsgsPerSec", "max_msgs_per_sec")
+                                        .and_then(|n| i32::try_from(n).ok()),
+                                    max_queries: i64_f("maxQueries", "max_queries")
+                                        .and_then(|n| i32::try_from(n).ok()),
+                                    max_state_bytes: i64_f("maxStateBytes", "max_state_bytes"),
+                                };
+                                self.mirror_catalog_ephemeral_grant(&target, grant).await;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
-        self.serve(&ctx.tenant).api(ctx, req).await
+        Ok(out)
     }
 
     /// Every group's membership: each group is a Raft cluster of its own.
@@ -911,6 +993,24 @@ impl Rsm for GroupRouter {
         self.pick(tenant).leader_node(tenant)
     }
 
+    async fn owns_namespace(&self, tenant: &str, namespace: &str) -> bool {
+        if self.namespaces_on() {
+            let ctx = ReqCtx::new(tenant, Deadline::after(std::time::Duration::from_secs(5)));
+            let g = self.namespace_group(&ctx, namespace).await;
+            return self.is_local(g);
+        }
+        self.is_local(self.default_group(tenant))
+    }
+
+    async fn owns_queue(&self, tenant: &str, queue: &str) -> bool {
+        if self.namespaces_on() {
+            let ctx = ReqCtx::new(tenant, Deadline::after(std::time::Duration::from_secs(5)));
+            let g = self.queue_group(&ctx, queue).await;
+            return self.is_local(g);
+        }
+        self.is_local(self.default_group(tenant))
+    }
+
     fn health(&self) -> RaftHealth {
         // The groups this node runs, by number: a remote group's health is
         // its members' to say.
@@ -1014,6 +1114,41 @@ impl Rsm for GroupRouter {
                 .map(|g| g.hand_off_leadership(wait)),
         )
         .await;
+    }
+
+    fn members(&self) -> Option<crate::rsm::replicator::ClusterMembers> {
+        self.first_local().members()
+    }
+
+    fn ephemeral_control(&self) -> Option<EphControl> {
+        let mut ctl = self.first_local().ephemeral_control()?;
+        if let Some(view) = &self.cluster {
+            let copy = view.copy();
+            if let Some(&enabled) = copy.flags.get(crate::switches::Switches::KEY_EPHEMERAL) {
+                ctl.enabled = enabled;
+            }
+            if !copy.ephemeral_grants.is_empty() {
+                let mut by_tenant: std::collections::BTreeMap<
+                    String,
+                    crate::rsm::effect::QuotaGrant,
+                > = ctl.grants.into_iter().collect();
+                for (t, g) in copy.ephemeral_grants {
+                    by_tenant.insert(t, g);
+                }
+                ctl.grants = by_tenant.into_iter().collect();
+            }
+        }
+        Some(ctl)
+    }
+
+    async fn ephemeral_sub_cluster_addrs(
+        &self,
+        tenant: &str,
+        queue: &str,
+        namespace: Option<&str>,
+    ) -> Option<Vec<String>> {
+        self.ephemeral_sub_cluster_addrs_impl(tenant, queue, namespace)
+            .await
     }
 }
 

@@ -18,6 +18,7 @@ from .ephemeral.ephemeral import Ephemeral
 from .feed.feed import FeedReader
 from .http.http_client import HttpClient
 from .http.load_balancer import LoadBalancer
+from .http.namespace_router import NamespaceRoutingConfig, RouteHint
 from .kv.kv import KV
 from .locks.locks import Lock, Locks
 from .timers.timers import TimerBuilder, Timers
@@ -98,6 +99,7 @@ class Queen:
         affinity_hash_ring: Optional[int] = None,
         enable_failover: Optional[bool] = None,
         health_retry_after_millis: Optional[int] = None,
+        namespace_routing: Optional[Union[NamespaceRoutingConfig, Dict[str, Any]]] = None,
         bearer_token: Optional[BearerToken] = None,
         headers: Optional[Dict[str, str]] = None,
         retry_429: Optional[Dict[str, Any]] = None,
@@ -177,6 +179,7 @@ class Queen:
             affinity_hash_ring=affinity_hash_ring,
             enable_failover=enable_failover,
             health_retry_after_millis=health_retry_after_millis,
+            namespace_routing=namespace_routing,
             bearer_token=bearer_token,
             retry_429=retry_429,
             transport=transport,
@@ -246,6 +249,9 @@ class Queen:
             if value is not None:
                 normalized[key] = value
 
+        if normalized.get("namespace_routing") is None and "namespaceRouting" in normalized:
+            normalized["namespace_routing"] = normalized["namespaceRouting"]
+
         # Ensure URLs are validated
         if "urls" in normalized:
             normalized["urls"] = validate_urls(normalized["urls"])
@@ -276,7 +282,7 @@ class Queen:
             "framed_pop": bool(self._config.get("framed_pop")),
         }
 
-        if len(urls) == 1:
+        if len(urls) == 1 and load_balancing_strategy != "namespace":
             # Single server
             return HttpClient(
                 base_url=urls[0],
@@ -290,7 +296,8 @@ class Queen:
                 **wire_forms,
             )
 
-        # Multiple servers with load balancing
+        # Multiple servers with load balancing, or namespace routing (which
+        # discovers cluster nodes from GET /api/v1/namespaces even from one seed URL)
         load_balancer = LoadBalancer(
             urls,
             load_balancing_strategy,
@@ -307,6 +314,8 @@ class Queen:
             headers=custom_headers,
             retry_429=retry_429,
             transport=transport,
+            namespace_routing=self._config.get("namespace_routing"),
+            health_retry_after_millis=health_retry_after_millis,
             **wire_forms,
         )
 
@@ -688,9 +697,15 @@ class Queen:
 
             # Call batch ack endpoint
             try:
+                first_ack = acknowledgments[0]
+                ack_route = RouteHint(
+                    lease_id=first_ack.get("leaseId") or "",
+                    partition_id=first_ack.get("partitionId") or "",
+                )
                 result = await self._http_client.post(
                     "/api/v1/ack/batch",
                     {"acknowledgments": acknowledgments, "consumerGroup": ctx.get("group")},
+                    route=ack_route,
                 )
 
                 # Server returns an array of results for batch ack
@@ -769,7 +784,11 @@ class Queen:
             body["leaseId"] = lease_id
 
         try:
-            result = await self._http_client.post("/api/v1/ack", body)
+            ack_route = RouteHint(
+                lease_id=lease_id or "",
+                partition_id=partition_id or "",
+            )
+            result = await self._http_client.post("/api/v1/ack", body, route=ack_route)
 
             # Server returns an array with single element for single ACK
             if isinstance(result, list):
@@ -841,7 +860,11 @@ class Queen:
         results = []
         for lease_id in lease_ids:
             try:
-                result = await self._http_client.post(f"/api/v1/lease/{lease_id}/extend", {})
+                result = await self._http_client.post(
+                    f"/api/v1/lease/{lease_id}/extend",
+                    {},
+                    route=RouteHint(lease_id=lease_id),
+                )
                 outcome = _parse_renew_result(result, lease_id)
                 results.append(outcome)
                 if outcome["success"]:

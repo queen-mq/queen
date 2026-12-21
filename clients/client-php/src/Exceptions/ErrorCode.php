@@ -28,6 +28,8 @@ class ErrorCode
     public const NO_SUCH_ROUTE = 'no_such_route';
     /** The route exists, but this operation/mode is not implemented. */
     public const UNSUPPORTED = 'unsupported';
+    /** The request reached a raft group / sub-cluster its objects do not live in. */
+    public const WRONG_GROUP = 'wrong_group';
 
     /**
      * Not a server code: the SDK's own verdict for a 404 on the

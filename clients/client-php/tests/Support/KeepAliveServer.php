@@ -59,6 +59,8 @@ $answer = static function (string $method, string $target, array $headers, strin
         $payload = '{"messages": [';
     } elseif ($path === '/received') {
         $payload = json_encode($received);
+    } elseif ($path === '/routed') {
+        $extra = "X-Queen-Sub-Cluster: 1\r\nX-Queen-Sub-Cluster-Leader: 3\r\nX-Queen-Group: 1\r\nX-Queen-Group-Leader: 3\r\n";
     }
 
     return "HTTP/1.1 {$status} X\r\n{$extra}Content-Type: application/json\r\nContent-Length: "

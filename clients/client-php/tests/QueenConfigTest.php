@@ -113,6 +113,50 @@ class QueenConfigTest extends TestCase
         $this->assertInstanceOf(\Queen\Builders\QueueBuilder::class, $queen->queue('test'));
     }
 
+    public function testNamespaceStrategyAndNamespaceRoutingConfigValidation(): void
+    {
+        $queen = new Queen([
+            'url' => 'http://queen.test:6632',
+            'loadBalancingStrategy' => 'namespace',
+            'namespaceRouting' => [
+                'refreshMillis' => '5000',
+                'minRefreshGapMillis' => '500',
+                'suspectMillis' => '2500',
+                'members' => true,
+                'followers' => true,
+                'sticky' => true,
+                'seed' => 0,
+                'knownUrlsOnly' => false,
+                'leaderOnly' => false,
+            ],
+        ]);
+        $this->assertNotNull($queen->namespaceRouter());
+
+        $defaultNamespaceQueen = new Queen([
+            'url' => 'http://queen.test:6632',
+            'loadBalancingStrategy' => 'namespace',
+        ]);
+        $this->assertNotNull($defaultNamespaceQueen->namespaceRouter());
+
+        foreach ([
+            ['url' => 'http://queen.test:6632', 'namespaceRouting' => 'bad'],
+            ['url' => 'http://queen.test:6632', 'namespaceRouting' => ['unknownOption' => true]],
+            ['url' => 'http://queen.test:6632', 'namespaceRouting' => ['refreshMillis' => 0]],
+            ['url' => 'http://queen.test:6632', 'namespaceRouting' => ['minRefreshGapMillis' => -1]],
+            ['url' => 'http://queen.test:6632', 'namespaceRouting' => ['suspectMillis' => -1]],
+            ['url' => 'http://queen.test:6632', 'namespaceRouting' => ['members' => 'yes']],
+            ['url' => 'http://queen.test:6632', 'namespaceRouting' => ['leaderOnly' => 1]],
+            ['url' => 'http://queen.test:6632', 'namespaceRouting' => ['seed' => 'not-an-int']],
+        ] as $invalid) {
+            try {
+                new Queen($invalid);
+                $this->fail('Invalid namespaceRouting configuration was accepted.');
+            } catch (\InvalidArgumentException) {
+                $this->addToAssertionCount(1);
+            }
+        }
+    }
+
     public function testAdminIsSingleton(): void
     {
         $queen = new Queen('http://localhost:6632');

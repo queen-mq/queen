@@ -1084,6 +1084,7 @@ async fn main() {
             timeout_millis: arg("timeout-ms")
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(3000),
+            ..Default::default()
         };
         let view = match Stream::view(&queen, &arg("query-id").unwrap_or_default(), opts) {
             Ok(v) => v,

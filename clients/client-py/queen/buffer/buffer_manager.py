@@ -15,6 +15,7 @@ import asyncio
 from typing import Any, Dict, List, Optional, Set
 
 from ..errors import QueenError
+from ..http.namespace_router import push_route
 from ..utils import logger
 from .message_buffer import MessageBuffer
 from .sinks import Destination
@@ -163,8 +164,11 @@ class BufferManager:
                     return
 
                 try:
+                    route = push_route(batch) if sink.path == "/api/v1/push" else None
                     await self._http_client.post(
-                        sink.path, sink.format(dest_queue, dest_partition, batch)
+                        sink.path,
+                        sink.format(dest_queue, dest_partition, batch),
+                        route=route,
                     )
                 except asyncio.CancelledError:
                     # Cancellation is not delivery. Put the batch back before

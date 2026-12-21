@@ -59,8 +59,10 @@ export interface Retry429Options {
   capMs?: number | undefined
 }
 
+import type { NamespaceRoutingOptions } from './http/NamespaceRouter.js'
+
 /** How a multi-server client spreads requests. */
-export type LoadBalancingStrategy = 'affinity' | 'round-robin' | 'session'
+export type LoadBalancingStrategy = 'affinity' | 'round-robin' | 'session' | 'namespace'
 
 /**
  * The options of `new Queen(config)`. Exactly one of `url` and `urls` is
@@ -79,6 +81,8 @@ export interface QueenConfig {
   retryAttempts?: number
   retryDelayMillis?: number
   loadBalancingStrategy?: LoadBalancingStrategy
+  /** Options for `loadBalancingStrategy: 'namespace'` (default: sticky followers). */
+  namespaceRouting?: NamespaceRoutingOptions | undefined
   /** Virtual nodes per server for the affinity strategy. */
   affinityHashRing?: number
   enableFailover?: boolean

@@ -160,6 +160,22 @@ impl Engine {
         }
     }
 
+    /// End an answer whose change will not become durable here, as a change
+    /// of leader does (`Engine::reset`): retry, or in doubt once a checkpoint
+    /// carrying its change was sent (that change may be in the log). Never the
+    /// answer it prepared.
+    pub(crate) fn abandon(&self, id: u64) {
+        let Some(p) = lock(&self.answers).map.remove(&id) else {
+            return;
+        };
+        let r = if p.exact && p.sent {
+            Reply::Refused(super::in_doubt())
+        } else {
+            Reply::Retry { hint: None }
+        };
+        let _ = p.sink.send(r);
+    }
+
     /// Nobody receives a claim answer: release its leases at once (the nack
     /// the caller can no longer send).
     pub(crate) fn release_claims(&self, claims: &[(Pid, Gid, Arc<str>, u64)], reply: &Reply) {

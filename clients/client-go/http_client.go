@@ -101,23 +101,30 @@ func NewHttpClient(config ClientConfig) (*HttpClient, error) {
 	}
 	if lb.strategy == StrategyNamespace {
 		// The broker's routing map, read from any node (namespace_router.go).
+		// Default (nil config): sticky followers (PLAN_GROUPS_AND_MOVES.md).
 		nr := config.NamespaceRouting
 		if nr == nil {
-			nr = &NamespaceRoutingConfig{}
+			nr = &NamespaceRoutingConfig{
+				Members:   true,
+				Followers: true,
+				Sticky:    true,
+			}
 		}
 		suspect := nr.SuspectMillis
 		if suspect <= 0 {
 			suspect = config.HealthRetryAfterMillis
 		}
+		members := nr.Members && !nr.LeaderOnly
 		router := NewNamespaceRouter(NamespaceRouterOptions{
 			URLs:          validatedURLs,
 			Fetch:         hc.fetchRoutes,
 			Refresh:       time.Duration(nr.RefreshMillis) * time.Millisecond,
 			MinGap:        time.Duration(nr.MinRefreshGapMillis) * time.Millisecond,
 			SuspectFor:    time.Duration(suspect) * time.Millisecond,
-			Members:       nr.Members,
+			Members:       members,
 			Followers:     nr.Followers,
 			Sticky:        nr.Sticky,
+			Seed:          nr.Seed,
 			KnownURLsOnly: nr.KnownURLsOnly,
 		})
 		lb.SetNamespaceRouter(router)

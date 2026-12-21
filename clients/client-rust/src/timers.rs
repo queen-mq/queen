@@ -62,6 +62,7 @@ use serde::Serialize;
 use crate::error::{Error, Result};
 use crate::http::Opts;
 use crate::inner::Inner;
+use crate::namespace_router::RouteHint;
 use crate::queue::urlencode;
 use crate::uuid;
 
@@ -139,7 +140,11 @@ impl Timers {
         if let Some(t) = txn.filter(|t| !t.is_empty()) {
             path.push_str(&format!("?txn={}", urlencode(t)));
         }
-        let out: Option<TimerResult> = self.inner.http.delete_json(&path, &Opts::default()).await?;
+        let out: Option<TimerResult> = self
+            .inner
+            .http
+            .delete_json(&path, &Opts::route(RouteHint::queue(queue)))
+            .await?;
         out.ok_or_else(|| Error::Decode("timer cancel returned an empty body".into()))
     }
 
@@ -154,7 +159,11 @@ impl Timers {
             urlencode(queue),
             urlencode(timer_key)
         );
-        let out: Option<TimerPeek> = self.inner.http.get_json(&path, &Opts::default()).await?;
+        let out: Option<TimerPeek> = self
+            .inner
+            .http
+            .get_json(&path, &Opts::route(RouteHint::queue(queue)))
+            .await?;
         out.ok_or_else(|| Error::Decode("timer peek returned an empty body".into()))
     }
 
@@ -182,7 +191,11 @@ impl Timers {
             urlencode(queue),
             urlencode(prefix),
         );
-        let answer: Option<Count> = self.inner.http.get_json(&path, &Opts::default()).await?;
+        let answer: Option<Count> = self
+            .inner
+            .http
+            .get_json(&path, &Opts::route(RouteHint::queue(queue)))
+            .await?;
         answer
             .map(|r| r.count)
             .ok_or_else(|| Error::Decode("timer count returned an empty body".into()))
@@ -200,11 +213,12 @@ impl Timers {
             return Ok(Vec::new());
         }
         let expected = ops.len();
+        let opts = Opts::route(RouteHint::queue(&ops[0].queue));
         let req = TimerRequest::new(ops);
         let resp: Option<TimerResponse> = self
             .inner
             .http
-            .post_json("/api/v1/timers", &req, &Opts::default())
+            .post_json("/api/v1/timers", &req, &opts)
             .await?;
         let resp =
             resp.ok_or_else(|| Error::Decode("timer batch returned an empty body".into()))?;
@@ -358,7 +372,7 @@ impl ListQuery {
             .timers
             .inner
             .http
-            .get_json(&path, &Opts::default())
+            .get_json(&path, &Opts::route(RouteHint::queue(&self.queue)))
             .await?;
         Ok(out.unwrap_or_default())
     }

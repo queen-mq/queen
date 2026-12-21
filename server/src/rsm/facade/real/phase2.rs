@@ -24,6 +24,7 @@ mod json_out;
 mod link;
 mod offsets;
 mod positions;
+pub(in crate::rsm::facade) use reads::{iso_ms, kafka_groups};
 mod reads;
 mod stats;
 mod streams;
@@ -703,13 +704,19 @@ impl RaftFacade {
         let store = self.store.clone();
         let tenant = ctx.tenant.clone();
         let known = stats::stats_for(&self.store);
+        let sub_cluster = self.place.group;
+        let now = super::wall_micros();
         let rows = tokio::task::spawn_blocking(move || {
             let mut short = false;
             let rows = store.read(|r| {
+                let asleep = crate::rsm::moving::sleeping(r)?;
+                let kafka_topics = reads::kafka_topics(r, &tenant, now)?;
                 // A filtered group's hidden queue is no topic of its own.
                 let mut queues = Vec::new();
                 crate::rsm::route::scan_visible(r, &tenant, &mut |name, cfg| {
-                    queues.push((name.to_string(), cfg));
+                    if !asleep.contains(&(tenant.clone(), cfg.namespace.clone())) {
+                        queues.push((name.to_string(), cfg));
+                    }
                     true
                 })?;
                 let mut left = stats::exact_budget().saturating_mul(100);
@@ -734,13 +741,21 @@ impl RaftFacade {
                     } else {
                         left -= lanes as u64;
                     }
-                    out.push(json!({
-                        "id": uuid_bytes_to_string(&cfg.id),
+                    let id = uuid_bytes_to_string(&cfg.id);
+                    let kafka_width = reads::kafka_topic_width(&kafka_topics, &name, &id);
+                    let mut row = json!({
+                        "id": id,
                         "name": name,
                         "queue": name,
                         "partitions": lanes,
+                        "namespace": cfg.namespace,
+                        "subCluster": sub_cluster,
                         "createdAt": crate::rsm::planner::timers::iso_us(cfg.created_at_us),
-                    }));
+                    });
+                    if let Some(w) = kafka_width {
+                        row["kafkaWidth"] = json!(w);
+                    }
+                    out.push(row);
                 }
                 Ok(out)
             });

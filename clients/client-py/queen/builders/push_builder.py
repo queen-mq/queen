@@ -4,6 +4,7 @@ Push builder for chaining callbacks
 
 from typing import Any, Callable, Dict, List, Optional
 
+from ..http.namespace_router import push_route
 from ..utils import logger
 
 
@@ -117,7 +118,11 @@ class PushBuilder:
 
         # Immediate push
         try:
-            results = await self._http_client.post("/api/v1/push", {"items": self._formatted_items})
+            results = await self._http_client.post(
+                "/api/v1/push",
+                {"items": self._formatted_items},
+                route=push_route(self._formatted_items),
+            )
 
             # Server returns an array of results with status for each item
             if isinstance(results, list):

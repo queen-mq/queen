@@ -5,7 +5,7 @@ HTTP client with retry, load balancing, and failover support
 import asyncio
 import math
 import random
-from typing import Any, Dict, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Mapping, Optional, Tuple, Union
 import httpx
 
 from ..errors import TokenSourceError
@@ -13,6 +13,13 @@ from ..utils import logger
 from ..utils.token_source import BearerToken, as_token_source
 from . import zstd
 from .load_balancer import LoadBalancer
+from .namespace_router import (
+    ROUTES_PATH,
+    WRONG_GROUP_CODE,
+    NamespaceRouter,
+    NamespaceRoutingConfig,
+    RouteHint,
+)
 from .pop_frames import decode_pop_frames, is_pop_frames
 from .push_binary import (
     PUSH_BINARY_CONTENT_TYPE,
@@ -44,6 +51,8 @@ class HttpClient:
         binary_push: bool = False,
         push_compression: bool = False,
         framed_pop: bool = False,
+        namespace_routing: Optional[Union[NamespaceRoutingConfig, Mapping[str, Any]]] = None,
+        health_retry_after_millis: int = 5000,
     ):
         """
         Initialize HTTP client
@@ -119,6 +128,27 @@ class HttpClient:
             transport=transport,
         )
 
+        # Wire NamespaceRouter when load balancing strategy is "namespace"
+        if (
+            self._load_balancer is not None
+            and self._load_balancer.get_strategy() == "namespace"
+            and self._load_balancer.namespace_router is None
+        ):
+            nr_cfg = NamespaceRoutingConfig.from_value(namespace_routing)
+            suspect_ms = (
+                nr_cfg.suspect_millis
+                if (nr_cfg.suspect_millis is not None and nr_cfg.suspect_millis > 0)
+                else health_retry_after_millis
+            )
+            router = NamespaceRouter(
+                urls=self._load_balancer.get_all_urls(),
+                fetch=self._fetch_routes,
+                config=nr_cfg,
+                suspect_millis=suspect_ms,
+            )
+            self._load_balancer.set_namespace_router(router)
+            router.start()
+
         logger.log(
             "HttpClient.constructor",
             {
@@ -132,6 +162,10 @@ class HttpClient:
                 "retry_429": self._retry_429,
             },
         )
+
+    async def _fetch_routes(self) -> Any:
+        """Read the broker's routing map from any configured node (no route hint)."""
+        return await self._request_with_failover("GET", ROUTES_PATH, None, None, None, None)
 
     def _retry429_policy_for(self, retry_kind: Optional[str]) -> Tuple[Optional[int], int, int]:
         """Resolve the effective 429 retry policy for a request kind.
@@ -184,6 +218,7 @@ class HttpClient:
         body: _Body,
         request_timeout_millis: Optional[int],
         retry_kind: Optional[str],
+        observe: Optional[Callable[[Mapping[str, str]], None]] = None,
     ) -> Any:
         """Run a single logical request against one URL, transparently
         retrying HTTP 429 responses with backoff until the policy for
@@ -200,7 +235,9 @@ class HttpClient:
             tries += 1
             token = await self._token_source.get()
             try:
-                return await self._execute_request(url, method, body, request_timeout_millis, token)
+                return await self._execute_request(
+                    url, method, body, request_timeout_millis, token, observe
+                )
             except httpx.HTTPStatusError as error:
                 # A token the broker no longer takes (expired, or its key
                 # changed): with a token function, one new token and the
@@ -259,6 +296,8 @@ class HttpClient:
         affinity_key: Optional[str] = None,
         *,
         retry_kind: Optional[str] = None,
+        route: Optional[RouteHint] = None,
+        no_failover_retry: bool = False,
     ) -> Any:
         """GET request.
 
@@ -270,7 +309,14 @@ class HttpClient:
         if self._framed_pop and path.startswith("/api/v1/pop"):
             path += ("&" if "?" in path else "?") + "frames=true"
         return await self._request_with_failover(
-            "GET", path, None, request_timeout_millis, affinity_key, retry_kind
+            "GET",
+            path,
+            None,
+            request_timeout_millis,
+            affinity_key,
+            retry_kind,
+            route=route,
+            no_failover_retry=no_failover_retry,
         )
 
     async def post(
@@ -281,6 +327,8 @@ class HttpClient:
         affinity_key: Optional[str] = None,
         *,
         retry_kind: Optional[str] = None,
+        route: Optional[RouteHint] = None,
+        no_failover_retry: bool = False,
     ) -> Any:
         """POST request"""
         wire: _Body = body
@@ -299,7 +347,14 @@ class HttpClient:
             framed = transaction_frames(body)
             if framed is not None:
                 answer = await self._request_with_failover(
-                    "POST", path, framed[0], request_timeout_millis, affinity_key, retry_kind
+                    "POST",
+                    path,
+                    framed[0],
+                    request_timeout_millis,
+                    affinity_key,
+                    retry_kind,
+                    route=route,
+                    no_failover_retry=no_failover_retry,
                 )
                 # The broker answers the head's operations before the pushes:
                 # the caller gets the results in the order of its own
@@ -307,7 +362,14 @@ class HttpClient:
                 restore_result_order(answer, framed[1])
                 return answer
         return await self._request_with_failover(
-            "POST", path, wire, request_timeout_millis, affinity_key, retry_kind
+            "POST",
+            path,
+            wire,
+            request_timeout_millis,
+            affinity_key,
+            retry_kind,
+            route=route,
+            no_failover_retry=no_failover_retry,
         )
 
     async def put(
@@ -318,10 +380,19 @@ class HttpClient:
         affinity_key: Optional[str] = None,
         *,
         retry_kind: Optional[str] = None,
+        route: Optional[RouteHint] = None,
+        no_failover_retry: bool = False,
     ) -> Any:
         """PUT request"""
         return await self._request_with_failover(
-            "PUT", path, body, request_timeout_millis, affinity_key, retry_kind
+            "PUT",
+            path,
+            body,
+            request_timeout_millis,
+            affinity_key,
+            retry_kind,
+            route=route,
+            no_failover_retry=no_failover_retry,
         )
 
     async def delete(
@@ -331,10 +402,19 @@ class HttpClient:
         affinity_key: Optional[str] = None,
         *,
         retry_kind: Optional[str] = None,
+        route: Optional[RouteHint] = None,
+        no_failover_retry: bool = False,
     ) -> Any:
         """DELETE request"""
         return await self._request_with_failover(
-            "DELETE", path, None, request_timeout_millis, affinity_key, retry_kind
+            "DELETE",
+            path,
+            None,
+            request_timeout_millis,
+            affinity_key,
+            retry_kind,
+            route=route,
+            no_failover_retry=no_failover_retry,
         )
 
     async def _execute_request(
@@ -344,6 +424,7 @@ class HttpClient:
         body: _Body,
         request_timeout_millis: Optional[int],
         token: Optional[str] = None,
+        observe: Optional[Callable[[Mapping[str, str]], None]] = None,
     ) -> Any:
         """Execute single HTTP request, with `token` as its bearer credential"""
         effective_timeout = request_timeout_millis or self._timeout_millis
@@ -376,6 +457,8 @@ class HttpClient:
                 kwargs["headers"] = request_headers
 
             response = await self._client.request(**kwargs)
+            if observe is not None:
+                observe(response.headers)
 
             logger.log("HttpClient.response", {"method": method, "url": url, "status": response.status_code})
 
@@ -469,6 +552,64 @@ class HttpClient:
             logger.error("HttpClient.request", {"method": method, "url": url, "error": str(e)})
             raise
 
+    def _handle_routed_error(self, base_url: str, error: Exception) -> None:
+        if self._load_balancer is None:
+            return
+        if isinstance(error, httpx.HTTPStatusError):
+            status = error.response.status_code
+            if 400 <= status < 500:
+                if getattr(error, "code", None) == WRONG_GROUP_CODE:
+                    self._load_balancer.route_failed(base_url, wrong_group=True)
+            else:
+                self._load_balancer.route_failed(base_url, wrong_group=False)
+        else:
+            self._load_balancer.route_failed(base_url, wrong_group=False)
+
+    async def _request_once(
+        self,
+        method: str,
+        path: str,
+        body: _Body,
+        request_timeout_millis: Optional[int],
+        affinity_key: Optional[str],
+        retry_kind: Optional[str] = None,
+        route: Optional[RouteHint] = None,
+    ) -> Any:
+        """Execute a non-idempotent request exactly once against one backend
+        (no outer 5xx/network retry or cross-backend failover)."""
+        base_url = ""
+        is_routed = False
+        observe: Optional[Callable[[Mapping[str, str]], None]] = None
+        if self._load_balancer is not None and route is not None:
+            self._load_balancer.ensure_router_started()
+            routed = self._load_balancer.route_url(route)
+            if routed is not None:
+                base_url, group = routed
+                is_routed = True
+                lb = self._load_balancer
+                observe = lambda hdrs, b=base_url, g=group: lb.observe_route(b, g, hdrs)
+        if not is_routed:
+            base_url = self._get_url(affinity_key)
+        try:
+            result = await self._execute_with_retry429(
+                base_url + path, method, body, request_timeout_millis, retry_kind, observe
+            )
+            if self._load_balancer is not None:
+                self._load_balancer.mark_healthy(base_url)
+            return result
+        except TokenSourceError:
+            raise
+        except Exception as error:
+            if is_routed:
+                self._handle_routed_error(base_url, error)
+            if self._load_balancer is not None:
+                if isinstance(error, httpx.HTTPStatusError):
+                    if error.response.status_code >= 500:
+                        self._load_balancer.mark_unhealthy(base_url)
+                elif isinstance(error, (httpx.NetworkError, httpx.TimeoutException)):
+                    self._load_balancer.mark_unhealthy(base_url)
+            raise
+
     async def _request_with_retry(
         self,
         method: str,
@@ -476,20 +617,40 @@ class HttpClient:
         body: _Body,
         request_timeout_millis: Optional[int],
         retry_kind: Optional[str] = None,
+        *,
+        affinity_key: Optional[str] = None,
+        route: Optional[RouteHint] = None,
     ) -> Any:
         """Execute request with retry logic"""
         last_error: Optional[Exception] = None
 
         for attempt in range(self._retry_attempts):
+            base_url = ""
+            is_routed = False
+            observe: Optional[Callable[[Mapping[str, str]], None]] = None
+            if attempt == 0 and self._load_balancer is not None and route is not None:
+                self._load_balancer.ensure_router_started()
+                routed = self._load_balancer.route_url(route)
+                if routed is not None:
+                    base_url, group = routed
+                    is_routed = True
+                    lb = self._load_balancer
+                    observe = lambda hdrs, b=base_url, g=group: lb.observe_route(b, g, hdrs)
+            if not is_routed:
+                base_url = self._get_url(affinity_key)
+
             try:
-                url = self._get_url() + path
-                return await self._execute_with_retry429(url, method, body, request_timeout_millis, retry_kind)
+                return await self._execute_with_retry429(
+                    base_url + path, method, body, request_timeout_millis, retry_kind, observe
+                )
             except TokenSourceError:
                 # The token function failed and nothing was sent: another
                 # attempt would only call it again.
                 raise
             except Exception as error:
                 last_error = error
+                if is_routed:
+                    self._handle_routed_error(base_url, error)
 
                 # Don't retry on client errors (4xx)
                 if isinstance(error, httpx.HTTPStatusError):
@@ -528,10 +689,26 @@ class HttpClient:
         request_timeout_millis: Optional[int],
         affinity_key: Optional[str],
         retry_kind: Optional[str] = None,
+        *,
+        route: Optional[RouteHint] = None,
+        no_failover_retry: bool = False,
     ) -> Any:
         """Execute request with failover logic"""
+        if no_failover_retry:
+            return await self._request_once(
+                method, path, body, request_timeout_millis, affinity_key, retry_kind, route
+            )
+
         if not self._load_balancer or not self._enable_failover:
-            return await self._request_with_retry(method, path, body, request_timeout_millis, retry_kind)
+            return await self._request_with_retry(
+                method,
+                path,
+                body,
+                request_timeout_millis,
+                retry_kind,
+                affinity_key=affinity_key,
+                route=route,
+            )
 
         urls = self._load_balancer.get_all_urls()
         attempted_urls = set()
@@ -541,6 +718,50 @@ class HttpClient:
             "HttpClient.failover",
             {"method": method, "path": path, "total_servers": len(urls), "affinity_key": affinity_key},
         )
+
+        # Under strategy="namespace", the first attempt of a routed request
+        # goes to the node chosen by NamespaceRouter. Retries (if it fails
+        # with 5xx or a transport error) fall through to configured URLs.
+        if route is not None:
+            self._load_balancer.ensure_router_started()
+            routed = self._load_balancer.route_url(route)
+            if routed is not None:
+                base_url, group = routed
+                attempted_urls.add(base_url)
+                lb = self._load_balancer
+                try:
+                    result = await self._execute_with_retry429(
+                        base_url + path,
+                        method,
+                        body,
+                        request_timeout_millis,
+                        retry_kind,
+                        observe=lambda hdrs, b=base_url, g=group: lb.observe_route(b, g, hdrs),
+                    )
+                    self._load_balancer.mark_healthy(base_url)
+                    return result
+                except TokenSourceError:
+                    raise
+                except Exception as error:
+                    last_error = error
+                    self._handle_routed_error(base_url, error)
+                    if isinstance(error, httpx.HTTPStatusError):
+                        status = error.response.status_code
+                        if status >= 500:
+                            self._load_balancer.mark_unhealthy(base_url)
+                    elif isinstance(error, (httpx.NetworkError, httpx.TimeoutException)):
+                        self._load_balancer.mark_unhealthy(base_url)
+
+                    logger.warn(
+                        "HttpClient.failover",
+                        {"url": base_url, "method": method, "path": path, "error": str(error)},
+                    )
+                    print(f"Request failed for {base_url}: {method} {path} - {error}")
+
+                    if isinstance(error, httpx.HTTPStatusError):
+                        status = error.response.status_code
+                        if 400 <= status < 500:
+                            raise error
 
         for _ in range(len(urls)):
             # Pass affinity key to load balancer for consistent routing
@@ -599,10 +820,10 @@ class HttpClient:
             raise last_error
         raise Exception("All servers failed")
 
-    def _get_url(self) -> str:
+    def _get_url(self, affinity_key: Optional[str] = None) -> str:
         """Get URL from load balancer or base URL"""
         if self._load_balancer:
-            return self._load_balancer.get_next_url()
+            return self._load_balancer.get_next_url(affinity_key)
         return self._base_url or ""
 
     def get_load_balancer(self) -> Optional[LoadBalancer]:
@@ -611,5 +832,9 @@ class HttpClient:
 
     async def close(self) -> None:
         """Close HTTP client and connection pool"""
+        if self._load_balancer is not None:
+            router = self._load_balancer.namespace_router
+            if router is not None:
+                await router.close()
         await self._client.aclose()
 

@@ -131,6 +131,8 @@ class Stream:
         stops or dies.
 
         Options: ``queues`` (names or patterns; default every queue),
+        ``namespace`` (optional Queen namespace: scopes feed reads, KV state in
+        ``queen-feed.<ns>``, and runner locks in ``queen-locks.<ns>``),
         ``partitions``, ``from_`` ('now' by default, 'earliest', or a position:
         where a NEW query starts), ``since`` (a new query starts at messages
         created since: '1d', ISO, datetime, epoch ms), ``follower_urls``.
@@ -149,7 +151,14 @@ class Stream:
     fromFeed = from_feed
 
     @staticmethod
-    def view(queen: Any, query_id: str, *, shards: Optional[int] = None, timeout_millis: Optional[int] = None) -> Any:
+    def view(
+        queen: Any,
+        query_id: str,
+        *,
+        shards: Optional[int] = None,
+        timeout_millis: Optional[int] = None,
+        namespace: Optional[str] = None,
+    ) -> Any:
         """
         Ask a running feed stream about its live state, from any process::
 
@@ -158,12 +167,20 @@ class Stream:
             await view.list("perTenant", limit=50)
             await view.status()
 
-        Each active runner answers on an ephemeral queue of its own (see
-        runtime/feed/query.py). Steps are named with .name(), else step1, step2...
+        Pass ``namespace="..."`` for a stream running in a declared Queen
+        namespace (``queen-feed.<namespace>``). Each active runner answers on
+        an ephemeral queue of its own (see runtime/feed/query.py). Steps are
+        named with .name(), else step1, step2...
         """
         from .runtime.feed.query import FeedView
 
-        return FeedView(queen, query_id, shards=shards, timeout_millis=timeout_millis)
+        return FeedView(
+            queen,
+            query_id,
+            shards=shards,
+            timeout_millis=timeout_millis,
+            namespace=namespace,
+        )
 
     def __init__(self, source: Any, operators: List[Any], source_options: Optional[dict] = None):
         self._source = source

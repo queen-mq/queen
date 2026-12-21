@@ -8,8 +8,13 @@
 //! key pins each (queue, partition, group) to one replica for as long as that
 //! replica is healthy.
 
-use std::sync::Mutex;
+use std::fmt;
+use std::str::FromStr;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
+
+use crate::error::Error;
+use crate::namespace_router::{NamespaceRouter, RouteHint};
 
 /// How a request picks its backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -22,6 +27,48 @@ pub enum Strategy {
     /// only one that keeps a consumer group off its own toes.
     #[default]
     Affinity,
+    /// Route each request directly to the raft group that holds its namespace,
+    /// driven by `GET /api/v1/namespaces` ([`NamespaceRouter`]). Falls back to
+    /// round-robin across configured nodes when no map is loaded or a target is
+    /// unavailable.
+    Namespace,
+}
+
+/// Alias for [`Strategy`], matching the Go/JS SDK naming.
+pub type LoadBalancingStrategy = Strategy;
+
+impl Strategy {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::RoundRobin => "round-robin",
+            Self::Session => "session",
+            Self::Affinity => "affinity",
+            Self::Namespace => "namespace",
+        }
+    }
+}
+
+impl fmt::Display for Strategy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Strategy {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "round-robin" => Ok(Self::RoundRobin),
+            "session" => Ok(Self::Session),
+            "affinity" => Ok(Self::Affinity),
+            "namespace" => Ok(Self::Namespace),
+            other => Err(Error::Config(format!(
+                "unknown load balancing strategy '{other}' (expected round-robin, session, \
+                 affinity, or namespace)"
+            ))),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -53,6 +100,7 @@ pub struct LoadBalancer {
     replicas: usize,
     retry_after: Duration,
     state: Mutex<State>,
+    router: RwLock<Option<Arc<NamespaceRouter>>>,
 }
 
 impl LoadBalancer {
@@ -88,6 +136,7 @@ impl LoadBalancer {
                 next: 0,
                 session: None,
             }),
+            router: RwLock::new(None),
         };
         let all: Vec<usize> = (0..lb.urls.len()).collect();
         let ring = lb.build_ring(&all);
@@ -191,7 +240,7 @@ impl LoadBalancer {
                 st.session = Some(i);
                 i
             }
-            Strategy::RoundRobin => {
+            Strategy::RoundRobin | Strategy::Namespace => {
                 let i = live[st.next % live.len()];
                 st.next = st.next.wrapping_add(1);
                 i
@@ -233,6 +282,51 @@ impl LoadBalancer {
             .filter(|&i| st.health[i].healthy)
             .collect();
         st.ring = self.build_ring(&live);
+    }
+
+    /// Attach a [`NamespaceRouter`] to this load balancer.
+    pub fn set_namespace_router(&self, router: Arc<NamespaceRouter>) {
+        *self.router.write().unwrap_or_else(|e| e.into_inner()) = Some(router);
+    }
+
+    /// The attached [`NamespaceRouter`], when [`Strategy::Namespace`] is in use.
+    pub fn namespace_router(&self) -> Option<Arc<NamespaceRouter>> {
+        self.router
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Ask the attached [`NamespaceRouter`] for `(base_url, group)` for `hint`.
+    pub fn route_url(&self, hint: &RouteHint) -> Option<(String, usize)> {
+        let router = self.namespace_router()?;
+        router.ensure_started();
+        router.route(hint)
+    }
+
+    /// Pass response headers from a routed attempt to the [`NamespaceRouter`].
+    pub fn observe_route(&self, base: &str, group: usize, headers: &reqwest::header::HeaderMap) {
+        if let Some(router) = self.namespace_router() {
+            router.observe(base, group, headers);
+        }
+    }
+
+    /// Report a routed request failure to the [`NamespaceRouter`].
+    pub fn route_failed(&self, base: &str, wrong_group: bool) {
+        if let Some(router) = self.namespace_router() {
+            if wrong_group {
+                router.wrong_group();
+            } else {
+                router.failed(base);
+            }
+        }
+    }
+
+    /// Stop the attached [`NamespaceRouter`]'s background refresh task.
+    pub fn close_namespace_router(&self) {
+        if let Some(router) = self.namespace_router() {
+            router.close();
+        }
     }
 
     #[cfg(test)]
@@ -394,5 +488,25 @@ mod tests {
         assert_eq!(fnv1a(""), 2_166_136_261);
         assert_eq!(fnv1a("a"), 0xe40c_292c);
         assert_eq!(fnv1a("foobar"), 0xbf9c_f968);
+    }
+
+    #[test]
+    fn strategy_parses_and_formats_all_variants() {
+        for (s, v) in [
+            ("round-robin", LoadBalancingStrategy::RoundRobin),
+            ("session", LoadBalancingStrategy::Session),
+            ("affinity", LoadBalancingStrategy::Affinity),
+            ("namespace", LoadBalancingStrategy::Namespace),
+        ] {
+            assert_eq!(s.parse::<Strategy>().unwrap(), v);
+            assert_eq!(v.as_str(), s);
+            assert_eq!(v.to_string(), s);
+        }
+        assert!("bogus".parse::<Strategy>().is_err());
+
+        // Namespace strategy falls back to round-robin on pick().
+        let lb = lb(3, Strategy::Namespace);
+        let picks: Vec<usize> = (0..6).map(|_| lb.pick(Some("k"))).collect();
+        assert_eq!(picks, vec![0, 1, 2, 0, 1, 2]);
     }
 }

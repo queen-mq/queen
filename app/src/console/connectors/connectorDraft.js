@@ -49,11 +49,12 @@ export const MODES = [
 ]
 
 export const blankDraft = () => ({
-  name: '', host: '', port: '', database: '', user: '', password: '', sslMode: 'prefer',
+  name: '', namespace: '', host: '', port: '', database: '', user: '', password: '', sslMode: 'prefer',
   tables: [{ table: '', queue: '' }], queue: '', table: '', mode: 'upsert',
 })
 
 const NAME = /^[a-z0-9][a-z0-9_-]{0,47}$/
+const NAMESPACE = /^[a-z0-9][a-z0-9._-]{0,51}$/
 const trim = (v) => String(v ?? '').trim()
 
 /**
@@ -75,6 +76,11 @@ export function draftOf(form, id, taken = []) {
   const port = trim(form.port) ? Number(trim(form.port)) : kind.port
   if (!Number.isInteger(port) || port < 1 || port > 65535) errors.port = 'A port is from 1 to 65535.'
 
+  const namespace = kind.kind === 'source' ? trim(form.namespace) : ''
+  if (namespace && (!NAMESPACE.test(namespace) || namespace.startsWith('queen-'))) {
+    errors.namespace = 'Lowercase letters, digits, ., _ and -, 52 at most, not starting with queen-.'
+  }
+
   const tables = (form.tables || []).map((t) => ({ table: trim(t.table), queue: trim(t.queue) }))
   if (kind.kind === 'source') {
     tables.forEach((t, i) => {
@@ -95,6 +101,7 @@ export function draftOf(form, id, taken = []) {
   const body = {
     kind: kind.kind,
     ...(kind.engine === 'mysql' ? { engine: 'mysql' } : {}),
+    ...(namespace ? { namespace } : {}),
     connection,
     ...(kind.kind === 'source' ? { source: { tables } } : { sink: { queue: trim(form.queue), table: trim(form.table), mode: form.mode } }),
   }

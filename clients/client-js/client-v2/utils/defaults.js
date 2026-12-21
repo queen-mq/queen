@@ -10,7 +10,8 @@ export const CLIENT_DEFAULTS = {
   timeoutMillis: 30000,                // 30 seconds
   retryAttempts: 3,                    // 3 retry attempts
   retryDelayMillis: 1000,              // 1 second initial delay (exponential backoff)
-  loadBalancingStrategy: 'affinity',   // 'round-robin', 'session', or 'affinity'
+  loadBalancingStrategy: 'affinity',   // 'round-robin', 'session', 'affinity', or 'namespace'
+  namespaceRouting: undefined,         // Options for loadBalancingStrategy: 'namespace' (default: sticky followers)
   affinityHashRing: 128,               // Number of virtual nodes per server for affinity strategy
   enableFailover: true,                // Auto-failover to other servers
   healthRetryAfterMillis: 5000,        // Retry unhealthy backends after 5 seconds

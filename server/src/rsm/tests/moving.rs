@@ -1102,6 +1102,101 @@ async fn a_skipping_move_keeps_every_dead_letter() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A fetch reads a namespace where it lives: the group it left refuses the
+/// fetch with the group it went to, and a router whose catalog is from
+/// before the move follows the refusal there. Until 2026-12-21 the group the
+/// namespace left answered from the copy the move kept, and the router went
+/// nowhere else (Jepsen mv-dedup-part, 2026-12-20: the final reads through
+/// one node missed three of four partitions).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fetch_after_a_move_reads_where_the_namespace_went() {
+    use crate::rsm::facade::RecordFetch;
+    let dir = scratch("fetch-move");
+    let gs = open_groups(&dir, 50).await;
+    let g0: &dyn Rsm = &*gs[0];
+    let (s, b) = api(
+        g0,
+        "POST",
+        "/api/v1/configure",
+        json!({"queue": "billing.orders", "namespace": "billing"}),
+    )
+    .await;
+    assert!(s < 300, "configure: {s} {b}");
+    push(
+        g0,
+        json!([
+            item("billing.orders", "p0", 1),
+            item("billing.orders", "p0", 2)
+        ]),
+    )
+    .await
+    .expect("push");
+    let entries = || {
+        vec![RecordFetch {
+            queue: "billing.orders".into(),
+            partition: "p0".into(),
+            offset: 0,
+            max_bytes: 1 << 20,
+        }]
+    };
+    let router = crate::rsm::facade::groups::GroupRouter::with_namespaces(
+        gs.iter().map(|f| f.clone() as Arc<dyn Rsm>).collect(),
+        TENANT_GROUPS,
+        HashMap::new(),
+    );
+    // The router reads once before the move: its catalog places the
+    // namespace in group 0 (and keeps that copy for CATALOG_TTL).
+    let before = router
+        .fetch_records(ctx(), entries(), 0, 0)
+        .await
+        .expect("a fetch before the move");
+    assert_eq!(before.entries[0].records.len(), 2, "both records");
+    mover::run(
+        &groups_of(&gs, 0, 1),
+        spec("m-fetch", "billing", 0, 1),
+        MoveOptions::default(),
+        &|_p| {},
+    )
+    .await
+    .unwrap_or_else(|e| panic!("move: {} {}", e.code, e.message));
+    push(&*gs[1], json!([item("billing.orders", "p0", 3)]))
+        .await
+        .expect("a push where the namespace went");
+    // The group it left refuses, naming where it went.
+    let refused = g0
+        .fetch_records(ctx(), entries(), 0, 0)
+        .await
+        .map(|r| r.entries[0].records.len());
+    match &refused {
+        Err(e) => {
+            let w = match e {
+                RsmError::Rejected { code, message } if code == WRONG_GROUP => {
+                    WrongGroup::parse(message)
+                }
+                _ => None,
+            }
+            .unwrap_or_else(|| panic!("a wrong-group refusal: {e:?}"));
+            assert_eq!(w.group, 1, "{w:?}");
+        }
+        Ok(n) => panic!("the group the namespace left answered {n} records from its copy"),
+    }
+    // The router follows the refusal and reads all three records.
+    let after = router
+        .fetch_records(ctx(), entries(), 0, 0)
+        .await
+        .expect("a fetch after the move");
+    assert_eq!(
+        after.entries[0].records.len(),
+        3,
+        "the records where the namespace lives"
+    );
+    let log = router
+        .fetch_log(ctx(), entries(), 0, 0)
+        .await
+        .expect("a log fetch after the move");
+    assert_eq!(log[0].records.len(), 3);
+}
+
 /// A lease taken just before its namespace moved is acked after the move, in
 /// a transaction and alone: the group the namespace left answers where it
 /// went, and the router sends the ack there, where the move brought the
@@ -3576,6 +3671,280 @@ fn import_rows_in_flight_is_seen_by_the_guard_and_matches_kept_overlay_rebuild()
         None,
         "unfold_catalog of ImportRows must match fresh rebuild"
     );
+}
+
+/// A move's import whose records do not follow what their partition holds in
+/// the target is refused before it writes, and the group applies on. Until
+/// 2026-12-21 the planner put an import's appends in the entry unchecked:
+/// one whose partition row had not arrived stopped every node of the target
+/// group on apply (Jepsen mv-locks-part, 2026-12-20: entry 1589, "Append: no
+/// partition row for pid 1099511627777", sub-cluster 0 down until a person
+/// skipped it). An import sent again adds nothing; one with a gap is refused.
+#[test]
+fn an_import_out_of_order_is_refused_and_the_group_applies_on() {
+    use crate::namespaces::GroupPlace;
+    use crate::rsm::apply::{Applier, Committed as ApplyCommitted, NoNotify};
+    use crate::rsm::batcher::{plan_cycle_blocking, Command, KeepCfg, PlannerState, Reply, Slot};
+    use crate::rsm::dedup::DedupFront;
+    use crate::rsm::effect::{Effect, QueueConfig};
+    use crate::rsm::moving::{ImportAppend, OwnerStates, WireRow};
+    use crate::rsm::planner::catalog::{CatalogCommand, CatalogOp};
+    use crate::rsm::planner::moving::MOVE_IMPORT_GAP;
+    use crate::rsm::planner::PlanConfig;
+    use crate::rsm::store::{keys, meta, rows, Keyspace, Store, TypedReads, TypedWrites, Writes};
+    use crate::rsm::tests::apply::{cfg as apply_cfg, seg_opts};
+    use crate::rsm::tests::planner_harness as h;
+
+    // Two records the way a source holds them: a push's append.
+    let src = h::Cell::new("import-gap-src");
+    let pushed = src
+        .plan_entry(&[h::push(1, "jepsen-1", "o0", &["m1", "m2"])], None)
+        .expect("the source's push");
+    let (count, created_at_us, hashes, blob) = pushed
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::Append {
+                count,
+                created_at_us,
+                hashes,
+                blob,
+                ..
+            } => Some((*count, *created_at_us, hashes.clone(), blob.clone())),
+            _ => None,
+        })
+        .expect("an append");
+    assert_eq!(count, 2);
+
+    let cell = h::Cell::new("import-gap");
+    {
+        let mut w = cell.node.store().write().expect("write");
+        w.set_meta_u32(
+            meta::CLUSTER_VERSION,
+            u32::from(crate::rsm::effect::VERSION_10),
+        )
+        .expect("cluster version");
+        let owner_val = serde_json::to_vec(&crate::rsm::moving::OwnerRow::active(1, 2).to_json())
+            .expect("owner json");
+        w.put_kv(
+            TENANT,
+            crate::namespaces::CATALOG_KV_NS,
+            &crate::namespaces::namespace_key("jns2"),
+            &rows::KvRow {
+                value: owner_val,
+                version: 1,
+                expires_at_us: None,
+                created_at_us: 1,
+                updated_at_us: 1,
+            },
+        )
+        .expect("seed ns/jns2");
+        w.set_meta_u64(meta::KV_VERSION_NEXT, 2).expect("kv next");
+        w.commit().expect("commit");
+    }
+    let front = Arc::new(DedupFront::disabled());
+    let mut state = PlannerState::default();
+    let cfg = PlanConfig {
+        place: GroupPlace {
+            group: 0,
+            tenant_groups: 1,
+            pins: Arc::new(HashMap::new()),
+        },
+        owners: Arc::new(OwnerStates::new()),
+        cycle_cluster_version: Some(u32::from(crate::rsm::effect::VERSION_10)),
+        ..PlanConfig::default()
+    };
+    let keep = KeepCfg {
+        enabled: true,
+        epoch: 1,
+        verify: true,
+        reset_every: 0,
+    };
+    let sp = MoveSpec {
+        id: "m-gap".into(),
+        tenant: TENANT.into(),
+        namespace: "jns2".into(),
+        from: 1,
+        to: 0,
+        version: 3,
+    };
+    let pid = (1u64 << 40) | 7;
+    let records = |base: u64| ImportAppend {
+        pid,
+        bucket: crate::rsm::planner::bucket_of(TENANT, "jepsen-1", "o0"),
+        base_offset: base,
+        count,
+        created_at_us,
+        hashes: hashes.clone(),
+        blob: blob.clone(),
+    };
+    let import = |id: u64, rows: Vec<WireRow>, appends: Vec<ImportAppend>| {
+        Command::Catalog(CatalogCommand {
+            request_id: h::rid(id),
+            tenant: TENANT.into(),
+            op: CatalogOp::Move(MoveOp::Import {
+                spec: sp.clone(),
+                rows,
+                appends,
+            }),
+        })
+    };
+    let qcfg = QueueConfig {
+        namespace: Some("jns2".into()),
+        ..h::qcfg()
+    };
+    let part = rows::PartitionRow {
+        tenant: TENANT.into(),
+        queue: "jepsen-1".into(),
+        partition: "o0".into(),
+        last_offset: -1,
+        log_start: 0,
+        txns_start: 0,
+        rows_start: 0,
+        unrowed_bytes: 0,
+        uuid: [3; 16],
+        created_at_us: 100,
+        last_created_at_us: 99,
+        last_write_at_us: 100,
+        oldest_live_at_us: None,
+    };
+    let first_rows = vec![
+        WireRow {
+            ks: Keyspace::Queues.slot() as u8,
+            key: keys::queues(TENANT, "jepsen-1"),
+            value: Some(serde_bytes::ByteBuf::from(rows::queue_encode(&qcfg))),
+        },
+        WireRow {
+            ks: Keyspace::Partitions.slot() as u8,
+            key: keys::pid_key(pid).to_vec(),
+            value: Some(serde_bytes::ByteBuf::from(rows::partition_encode(&part))),
+        },
+    ];
+
+    // One cycle, planned over committed state and applied (as a node does
+    // once it commits): its slots, and whether it logged an entry.
+    let mut index = 0u64;
+    let mut wall = 1_000_000i64;
+    let mut cycle = |state: &mut PlannerState, cmds: Vec<Command>| -> (Vec<Slot>, bool) {
+        wall += 100_000;
+        let out = plan_cycle_blocking(
+            cell.node.store_arc(),
+            &front,
+            state,
+            keep,
+            1,
+            None,
+            None,
+            Vec::new(),
+            cmds,
+            cfg.clone(),
+            wall,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("cycle");
+        let logged = out.entry.is_some();
+        if let Some(entry) = out.entry {
+            index += 1;
+            let (mut a, _) = Applier::open(
+                cell.node.store(),
+                &cell.node.seg_dir(),
+                seg_opts(),
+                apply_cfg(),
+                Arc::new(NoNotify),
+            )
+            .expect("open applier");
+            a.apply(&ApplyCommitted {
+                index,
+                term: 1,
+                entry,
+            })
+            .expect("every logged entry applies");
+            a.durable_point().expect("durable point");
+        }
+        (out.slots, logged)
+    };
+    let refused = |slot: &Slot| match slot {
+        Slot::Immediate(Reply::Refused(r)) => Some(r.code.clone()),
+        _ => None,
+    };
+
+    // The namespace arrives; an import of records whose partition row never
+    // came is refused, and nothing of it is written.
+    let arrive = Command::Catalog(CatalogCommand {
+        request_id: h::rid(1),
+        tenant: TENANT.into(),
+        op: CatalogOp::Move(MoveOp::Arrive {
+            spec: sp.clone(),
+            aliases: Vec::new(),
+        }),
+    });
+    let (slots, logged) = cycle(
+        &mut state,
+        vec![arrive, import(2, Vec::new(), vec![records(0)])],
+    );
+    assert!(logged, "the arrival is logged");
+    assert!(matches!(slots[0], Slot::Logged(_)), "arrive logged");
+    assert_eq!(
+        refused(&slots[1]).as_deref(),
+        Some(MOVE_IMPORT_GAP),
+        "records without their partition row are refused"
+    );
+    let has_row = |pid: u64| {
+        cell.node
+            .store()
+            .read(|r| r.partition(pid))
+            .expect("read")
+            .map(|p| p.last_offset)
+    };
+    assert_eq!(
+        has_row(pid),
+        None,
+        "nothing of the refused import was written"
+    );
+
+    // The partition's first records with its row: imported.
+    let (slots, logged) = cycle(
+        &mut state,
+        vec![import(3, first_rows.clone(), vec![records(0)])],
+    );
+    assert!(
+        logged && matches!(slots[0], Slot::Logged(_)),
+        "the first chunk is imported"
+    );
+    assert_eq!(has_row(pid), Some(1));
+
+    // The same records sent again (a driver's call answered too late): they
+    // are there already, so the import adds nothing.
+    let (slots, logged) = cycle(&mut state, vec![import(4, Vec::new(), vec![records(0)])]);
+    assert!(
+        !logged,
+        "an import sent again writes nothing: {:?}",
+        refused(&slots[0])
+    );
+    assert_eq!(refused(&slots[0]), None, "and is not refused");
+    assert_eq!(has_row(pid), Some(1));
+
+    // Records past a gap: refused.
+    let (slots, logged) = cycle(&mut state, vec![import(5, Vec::new(), vec![records(5)])]);
+    assert!(!logged);
+    assert_eq!(
+        refused(&slots[0]).as_deref(),
+        Some(MOVE_IMPORT_GAP),
+        "a gap is refused"
+    );
+    assert_eq!(has_row(pid), Some(1));
+
+    // The next records, where the partition stands: imported.
+    let (slots, logged) = cycle(&mut state, vec![import(6, Vec::new(), vec![records(2)])]);
+    assert!(
+        logged && matches!(slots[0], Slot::Logged(_)),
+        "the next chunk is imported"
+    );
+    assert_eq!(has_row(pid), Some(3));
 }
 
 /// Regression for Jepsen `pipeline` (pre-import guard via `q/<queue>` +

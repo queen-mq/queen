@@ -68,12 +68,169 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use queen_protocol::kv::KvOperation;
-use queen_protocol::locks::{LockOperation, LockRequest, LockResponse, LockResult};
+use queen_protocol::locks::{LockOpKind, LockOperation, LockResponse, LockResult};
+use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use crate::error::{Error, Result};
 use crate::http::Opts;
 use crate::inner::Inner;
+use crate::namespace_router::RouteHint;
+
+/// The default KV namespace lock permits live in (`"queen-locks"`). A lock
+/// scoped to a Queen namespace `ns` lives in `queen-locks.<ns>`
+/// ([`lock_kv_namespace`]).
+pub const LOCK_NAMESPACE: &str = queen_protocol::locks::LOCK_NAMESPACE;
+
+/// The KV namespace holding permits for Queen namespace `namespace`:
+/// `"queen-locks"` when empty, else `"queen-locks.<namespace>"`.
+pub fn lock_kv_namespace(namespace: &str) -> String {
+    if namespace.is_empty() {
+        LOCK_NAMESPACE.to_string()
+    } else {
+        format!("{LOCK_NAMESPACE}.{namespace}")
+    }
+}
+
+fn is_none_or_empty(v: &Option<String>) -> bool {
+    v.as_deref().is_none_or(str::is_empty)
+}
+
+/// One operation of a `POST /api/v1/locks` call, with optional Queen
+/// `namespace` scoping (`queen-locks.<namespace>`).
+///
+/// [`LockOperation`] converts into `LockOp` via [`From`], so existing callers
+/// passing [`LockOperation`] to [`Locks::batch`] or [`Locks::send`] keep
+/// working unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockOp {
+    pub op: LockOpKind,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "is_none_or_empty")]
+    pub namespace: Option<String>,
+    #[serde(
+        rename = "ttlSeconds",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ttl_seconds: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<u64>,
+}
+
+impl LockOp {
+    fn bare(op: LockOpKind, name: impl Into<String>) -> Self {
+        Self {
+            op,
+            name: name.into(),
+            namespace: None,
+            ttl_seconds: None,
+            owner: None,
+            limit: None,
+            slot: None,
+            token: None,
+        }
+    }
+
+    /// Take a permit for `ttl_seconds`. A lock, unless [`Self::limit`] makes
+    /// it a semaphore.
+    pub fn acquire(name: impl Into<String>, ttl_seconds: i64) -> Self {
+        Self {
+            ttl_seconds: Some(ttl_seconds),
+            ..Self::bare(LockOpKind::Acquire, name)
+        }
+    }
+
+    /// Extend the permit `token` names for `ttl_seconds` more.
+    pub fn renew(name: impl Into<String>, token: u64, ttl_seconds: i64) -> Self {
+        Self {
+            token: Some(token),
+            ttl_seconds: Some(ttl_seconds),
+            ..Self::bare(LockOpKind::Renew, name)
+        }
+    }
+
+    /// Give the permit `token` names back.
+    pub fn release(name: impl Into<String>, token: u64) -> Self {
+        Self {
+            token: Some(token),
+            ..Self::bare(LockOpKind::Release, name)
+        }
+    }
+
+    /// Who holds it.
+    pub fn get(name: impl Into<String>) -> Self {
+        Self::bare(LockOpKind::Get, name)
+    }
+
+    /// Scope this lock operation to Queen namespace `namespace`, storing its
+    /// permit in `queen-locks.<namespace>` so it commits in the same
+    /// sub-cluster as that namespace's queues and KV and moves with it. Empty
+    /// selects the default `queen-locks` namespace.
+    pub fn with_namespace(mut self, namespace: impl Into<String>) -> Self {
+        let ns = namespace.into();
+        self.namespace = (!ns.is_empty()).then_some(ns);
+        self
+    }
+
+    pub fn owner(mut self, owner: impl Into<String>) -> Self {
+        self.owner = Some(owner.into());
+        self
+    }
+
+    pub fn with_owner(self, owner: impl Into<String>) -> Self {
+        self.owner(owner)
+    }
+
+    /// Make an acquire a semaphore's, of `limit` permits.
+    pub fn limit(mut self, limit: u32) -> Self {
+        self.limit = Some(limit);
+        self
+    }
+
+    pub fn with_limit(self, limit: u32) -> Self {
+        self.limit(limit)
+    }
+
+    pub fn slot(mut self, slot: u32) -> Self {
+        self.slot = Some(slot);
+        self
+    }
+
+    pub fn with_slot(self, slot: u32) -> Self {
+        self.slot(slot)
+    }
+}
+
+impl From<LockOperation> for LockOp {
+    fn from(op: LockOperation) -> Self {
+        Self {
+            op: op.op,
+            name: op.name,
+            namespace: None,
+            ttl_seconds: op.ttl_seconds,
+            owner: op.owner,
+            limit: op.limit,
+            slot: op.slot,
+            token: op.token,
+        }
+    }
+}
+
+/// Whether a lock batch contains an operation that is unsafe to blindly resend
+/// on a dropped connection or 5xx: `release`, `renew`, and ownerless `acquire`.
+fn lock_ops_non_idempotent(ops: &[LockOp]) -> bool {
+    ops.iter().any(|op| {
+        matches!(op.op, LockOpKind::Release | LockOpKind::Renew)
+            || (op.op == LockOpKind::Acquire && op.owner.as_deref().is_none_or(str::is_empty))
+    })
+}
 
 /// The four lock operations as the broker speaks them, with no state kept:
 /// the caller carries the token. [`crate::Queen::lock`] is what most code
@@ -94,15 +251,30 @@ impl Locks {
     /// Several operations in one call, each on a different lock: one result
     /// per operation, in order. They are independent; nothing here is
     /// all-or-nothing.
-    pub async fn batch(&self, ops: Vec<LockOperation>) -> Result<Vec<LockResult>> {
+    pub async fn batch<I, O>(&self, ops: I) -> Result<Vec<LockResult>>
+    where
+        I: IntoIterator<Item = O>,
+        O: Into<LockOp>,
+    {
+        let ops: Vec<LockOp> = ops.into_iter().map(Into::into).collect();
         if ops.is_empty() {
             return Ok(Vec::new());
         }
         let expected = ops.len();
+        let mut req_opts = Opts::route(RouteHint::kv_namespace(lock_kv_namespace(
+            ops[0].namespace.as_deref().unwrap_or(""),
+        )));
+        if lock_ops_non_idempotent(&ops) {
+            req_opts = req_opts.no_failover_retry();
+        }
+        #[derive(Serialize)]
+        struct Body<'a> {
+            operations: &'a [LockOp],
+        }
         let resp: Option<LockResponse> = self
             .inner
             .http
-            .post_json("/api/v1/locks", &LockRequest::new(ops), &Opts::default())
+            .post_json("/api/v1/locks", &Body { operations: &ops }, &req_opts)
             .await?;
         let resp = resp.ok_or_else(|| Error::Decode("locks returned an empty body".into()))?;
         if resp.results.len() != expected {
@@ -114,14 +286,21 @@ impl Locks {
         Ok(resp.results)
     }
 
-    /// One operation, built with [`LockOperation`].
-    pub async fn send(&self, op: LockOperation) -> Result<LockResult> {
-        Ok(self.batch(vec![op]).await?.remove(0))
+    /// One operation, built with [`LockOp`] or [`LockOperation`].
+    pub async fn send(&self, op: impl Into<LockOp>) -> Result<LockResult> {
+        Ok(self.batch([op.into()]).await?.remove(0))
     }
 
-    /// Who holds it: `held()`, and the holders by slot.
+    /// Who holds it in the default `queen-locks` namespace: `held()`, and the
+    /// holders by slot.
     pub async fn get(&self, name: &str) -> Result<LockResult> {
-        self.send(LockOperation::get(name)).await
+        self.send(LockOp::get(name)).await
+    }
+
+    /// Who holds it in Queen namespace `namespace` (`queen-locks.<namespace>`,
+    /// or `queen-locks` when `namespace` is empty).
+    pub async fn get_in(&self, namespace: &str, name: &str) -> Result<LockResult> {
+        self.send(LockOp::get(name).with_namespace(namespace)).await
     }
 }
 
@@ -131,6 +310,7 @@ impl Locks {
 #[derive(Debug, Clone)]
 pub struct LockOptions {
     ttl: Duration,
+    namespace: Option<String>,
     owner: Option<String>,
     limit: u32,
     auto_renew: bool,
@@ -145,6 +325,7 @@ impl LockOptions {
     pub fn new(ttl: Duration) -> Self {
         Self {
             ttl,
+            namespace: None,
             owner: None,
             limit: 1,
             auto_renew: true,
@@ -152,6 +333,16 @@ impl LockOptions {
             retry_min: Duration::from_millis(100),
             retry_max: Duration::from_secs(1),
         }
+    }
+
+    /// Scope this lock to Queen namespace `namespace`, storing its permits in
+    /// `queen-locks.<namespace>` so they live in the same sub-cluster as that
+    /// namespace's queues and KV and move with it. Empty selects the default
+    /// `queen-locks` namespace.
+    pub fn namespace(mut self, namespace: impl Into<String>) -> Self {
+        let ns = namespace.into();
+        self.namespace = (!ns.is_empty()).then_some(ns);
+        self
     }
 
     /// The holder's identity, instead of the one minted per handle. Two
@@ -282,6 +473,12 @@ impl Lock {
         &self.shared.owner
     }
 
+    /// The Queen namespace this lock is scoped to, or `None` when using the
+    /// default `queen-locks` namespace.
+    pub fn namespace(&self) -> Option<&str> {
+        self.shared.options.namespace.as_deref()
+    }
+
     fn held_now(&self) -> Option<Held> {
         let st = self.shared.state.lock().expect("lock state");
         st.held.clone().filter(|h| Instant::now() < h.valid_until)
@@ -328,7 +525,10 @@ impl Lock {
         let mut pause = self.shared.options.retry_min;
         loop {
             let sent = Instant::now();
-            let mut op = LockOperation::acquire(&self.shared.name, ttl).owner(&self.shared.owner);
+            let mut op = LockOp::acquire(&self.shared.name, ttl).owner(&self.shared.owner);
+            if let Some(ns) = self.namespace() {
+                op = op.with_namespace(ns);
+            }
             if self.shared.options.limit > 1 {
                 op = op.limit(self.shared.options.limit);
             }
@@ -363,15 +563,13 @@ impl Lock {
         };
         let ttl = self.shared.options.ttl_seconds()?;
         let sent = Instant::now();
-        let r = self
-            .shared
-            .locks
-            .send(
-                LockOperation::renew(&self.shared.name, held.token, ttl)
-                    .slot(held.slot)
-                    .owner(&self.shared.owner),
-            )
-            .await?;
+        let mut op = LockOp::renew(&self.shared.name, held.token, ttl)
+            .slot(held.slot)
+            .owner(&self.shared.owner);
+        if let Some(ns) = self.namespace() {
+            op = op.with_namespace(ns);
+        }
+        let r = self.shared.locks.send(op).await?;
         let mut st = self.shared.state.lock().expect("lock state");
         // Released, or lost, while the renew was in flight: its answer is
         // about a permit this handle no longer has.
@@ -403,11 +601,11 @@ impl Lock {
         let Some(held) = held else {
             return Ok(false);
         };
-        let r = self
-            .shared
-            .locks
-            .send(LockOperation::release(&self.shared.name, held.token).slot(held.slot))
-            .await?;
+        let mut op = LockOp::release(&self.shared.name, held.token).slot(held.slot);
+        if let Some(ns) = self.namespace() {
+            op = op.with_namespace(ns);
+        }
+        let r = self.shared.locks.send(op).await?;
         Ok(r.released())
     }
 
@@ -553,5 +751,126 @@ mod tests {
         let (a, b) = (mint_owner(), mint_owner());
         assert_ne!(a, b);
         assert!(a.len() <= 256 && a.split(':').count() >= 3, "{a}");
+    }
+
+    #[test]
+    fn lock_kv_namespace_and_op_serialization_follow_scoping_rules() {
+        assert_eq!(LOCK_NAMESPACE, "queen-locks");
+        assert_eq!(lock_kv_namespace(""), "queen-locks");
+        assert_eq!(lock_kv_namespace("billing"), "queen-locks.billing");
+
+        // No namespace / empty namespace -> key omitted on the wire.
+        let bare = serde_json::to_value(LockOp::get("job")).unwrap();
+        assert_eq!(bare, serde_json::json!({"op": "get", "name": "job"}));
+        let empty = serde_json::to_value(LockOp::get("job").with_namespace("")).unwrap();
+        assert_eq!(empty, serde_json::json!({"op": "get", "name": "job"}));
+
+        // Non-empty namespace -> serialized as "namespace".
+        let scoped = serde_json::to_value(
+            LockOp::acquire("job", 30)
+                .with_namespace("billing")
+                .owner("w1")
+                .limit(2),
+        )
+        .unwrap();
+        assert_eq!(
+            scoped,
+            serde_json::json!({
+                "op": "acquire",
+                "name": "job",
+                "namespace": "billing",
+                "ttlSeconds": 30,
+                "owner": "w1",
+                "limit": 2
+            })
+        );
+
+        // From<LockOperation> keeps every field and omits namespace.
+        let converted: LockOp = LockOperation::renew("job", 7, 60).slot(1).owner("w1").into();
+        assert_eq!(converted.namespace, None);
+        assert_eq!(converted.token, Some(7));
+        assert_eq!(converted.slot, Some(1));
+        assert_eq!(converted.ttl_seconds, Some(60));
+        assert_eq!(converted.owner.as_deref(), Some("w1"));
+    }
+
+    #[tokio::test]
+    async fn namespaced_lock_handle_and_get_in_send_namespace_on_wire() {
+        use crate::namespace_router::mock_http::{MockAction, MockServer};
+        use crate::Queen;
+        use serde_json::{json, Value};
+
+        let srv = MockServer::start(|hit| {
+            if hit.route() == "/api/v1/transaction" {
+                return MockAction::ok(r#"{"transactionId":"tx","success":true,"results":[]}"#);
+            }
+            let ops = hit.json()["operations"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            let results: Vec<Value> = ops
+                .iter()
+                .enumerate()
+                .map(|(i, op)| {
+                    let kind = op["op"].as_str().unwrap_or("get");
+                    let name = op["name"].as_str().unwrap_or("job");
+                    let kv_ns = lock_kv_namespace(op["namespace"].as_str().unwrap_or(""));
+                    match kind {
+                        "acquire" => json!({
+                            "index": i, "op": "acquire", "name": name, "acquired": true,
+                            "slot": 0, "token": 41, "owner": op["owner"],
+                            "guard": {"op":"check","ns":kv_ns,"key":format!("{name}#0"),"expect":41,"required":true}
+                        }),
+                        "renew" => json!({
+                            "index": i, "op": "renew", "name": name, "renewed": true,
+                            "slot": 0, "token": 42,
+                            "guard": {"op":"check","ns":kv_ns,"key":format!("{name}#0"),"expect":42,"required":true}
+                        }),
+                        "release" => json!({"index": i, "op": "release", "name": name, "released": true, "slot": 0}),
+                        _ => json!({"index": i, "op": "get", "name": name, "held": false, "holders": []}),
+                    }
+                })
+                .collect();
+            MockAction::ok(json!({"results": results}).to_string())
+        })
+        .await;
+
+        let q = Queen::connect_to(srv.url()).unwrap();
+        let default_lock = q.lock("job", Duration::from_secs(30));
+        assert_eq!(default_lock.namespace(), None);
+
+        let lock = q.lock_with(
+            "invoice-run",
+            LockOptions::new(Duration::from_secs(30))
+                .namespace("billing")
+                .manual_renew(),
+        );
+        assert_eq!(lock.namespace(), Some("billing"));
+        assert!(lock.acquire().await.unwrap());
+        assert_eq!(lock.guard().unwrap().ns, "queen-locks.billing");
+
+        // Transaction guard carries the broker-returned queen-locks.billing check verbatim.
+        q.transaction().guard(&lock).commit().await.unwrap();
+
+        assert!(lock.renew().await.unwrap());
+        assert_eq!(lock.token(), Some(42));
+        assert!(lock.release().await.unwrap());
+
+        q.locks().get_in("billing", "invoice-run").await.unwrap();
+        q.locks().get("daily-report").await.unwrap();
+        q.locks().get_in("", "daily-report").await.unwrap();
+
+        let hits = srv.hits();
+        assert_eq!(hits[0].json()["operations"][0]["namespace"], "billing");
+        assert_eq!(hits[1].route(), "/api/v1/transaction");
+        assert_eq!(hits[1].json()["kv"][0]["ns"], "queen-locks.billing");
+        assert_eq!(hits[2].json()["operations"][0]["op"], "renew");
+        assert_eq!(hits[2].json()["operations"][0]["namespace"], "billing");
+        assert_eq!(hits[3].json()["operations"][0]["op"], "release");
+        assert_eq!(hits[3].json()["operations"][0]["namespace"], "billing");
+        assert_eq!(hits[4].json()["operations"][0]["op"], "get");
+        assert_eq!(hits[4].json()["operations"][0]["namespace"], "billing");
+        assert!(hits[5].json()["operations"][0].get("namespace").is_none());
+        assert!(hits[6].json()["operations"][0].get("namespace").is_none());
     }
 }

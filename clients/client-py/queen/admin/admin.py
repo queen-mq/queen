@@ -3,10 +3,11 @@ Admin API for Queen - Administrative and observability endpoints
 These APIs are typically used by dashboards and admin tools, not regular applications
 """
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional
 from urllib.parse import quote, urlencode
 
 from ..feed.feed import where_value
+from ..http.namespace_router import ROUTES_PATH, RouteMap, parse_route_map
 from ..utils import logger
 
 
@@ -39,6 +40,50 @@ class Admin:
         """
         logger.log("Admin.get_namespaces", {})
         return await self._http_client.get("/api/v1/resources/namespaces")
+
+    # ===========================
+    # Namespace Placement & Routing API (PLAN_NAMESPACES.md)
+    # ===========================
+
+    async def place_namespace(self, ns: str, group: int) -> Dict[str, Any]:
+        """Place namespace ``ns`` in raft group / sub-cluster ``group``
+        (``PUT /api/v1/namespaces/<ns>``, ``{"group": group}``)."""
+        logger.log("Admin.place_namespace", {"ns": ns, "group": group})
+        path = f"/api/v1/namespaces/{quote(ns, safe='')}"
+        return await self._http_client.put(path, {"group": group})
+
+    async def get_namespace(self, ns: str) -> Dict[str, Any]:
+        """Read one namespace's placement (``GET /api/v1/namespaces/<ns>``)."""
+        logger.log("Admin.get_namespace", {"ns": ns})
+        path = f"/api/v1/namespaces/{quote(ns, safe='')}"
+        return await self._http_client.get(path)
+
+    async def routes(self) -> RouteMap:
+        """Read the broker's routing map (``GET /api/v1/namespaces``) as a
+        :class:`RouteMap`. Raises ``ValueError`` against an older broker
+        without ``version`` and ``routes``."""
+        logger.log("Admin.routes", {})
+        raw = await self._http_client.get(ROUTES_PATH)
+        return parse_route_map(raw)
+
+    async def set_namespace_aliases(
+        self,
+        ns: str,
+        kv: Optional[Iterable[str]] = None,
+        locks: Optional[Iterable[str]] = None,
+    ) -> Dict[str, Any]:
+        """Declare KV namespaces and/or lock names aliased to namespace ``ns``
+        (``PUT /api/v1/namespaces/<ns>/aliases``)."""
+        body: Dict[str, Any] = {}
+        if kv is not None:
+            body["kv"] = list(kv)
+        if locks is not None:
+            body["locks"] = list(locks)
+        if not body:
+            body = {"kv": [], "locks": []}
+        logger.log("Admin.set_namespace_aliases", {"ns": ns, "body": body})
+        path = f"/api/v1/namespaces/{quote(ns, safe='')}/aliases"
+        return await self._http_client.put(path, body)
 
     async def get_tasks(self) -> Dict[str, Any]:
         """

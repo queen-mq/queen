@@ -77,6 +77,7 @@ mod js;
 pub mod kv;
 pub mod lb;
 pub mod locks;
+pub mod namespace_router;
 pub mod pop_frames;
 pub mod push_binary;
 pub mod queue;
@@ -101,8 +102,11 @@ pub use ephemeral::{Ephemeral, EphemeralBatch, EphemeralPushed};
 pub use error::{Error, Result};
 pub use job_progress::{JobProgress, ProgressStatus};
 pub use kv::{Kv, KvOutcome};
-pub use lb::Strategy;
-pub use locks::{Lock, LockOptions, Locks};
+pub use lb::{LoadBalancingStrategy, Strategy};
+pub use locks::{lock_kv_namespace, Lock, LockOp, LockOptions, Locks, LOCK_NAMESPACE};
+pub use namespace_router::{
+    GroupRoute, NamespaceRouter, NamespaceRoutingConfig, RouteHint, RouteMap, RouteNode,
+};
 pub use queue::{PopOutcome, QueueBuilder};
 pub use reads::{
     ChangedPartitions, FetchOptions, FetchedPartition, Since, DEFAULT_FETCH_MAX_BYTES,
@@ -151,7 +155,7 @@ impl Queen {
     /// Build a client. Validates the configuration and the TLS setup, but opens
     /// no connection — the first request does that.
     pub fn connect(config: Config) -> Result<Self> {
-        let http = Arc::new(HttpClient::new(config)?);
+        let http = HttpClient::new(config)?;
         let buffers = BufferManager::new(Arc::clone(&http));
         // Pop autopilot: on unless the environment rolls it back. Read ONCE
         // here rather than on every pop — it is a deployment-level rollback, and
@@ -191,6 +195,11 @@ impl Queen {
     /// Administrative and observability endpoints.
     pub fn admin(&self) -> Admin {
         Admin::new(Arc::clone(&self.inner))
+    }
+
+    /// The client's namespace router, when connected with [`Strategy::Namespace`].
+    pub fn namespace_router(&self) -> Option<Arc<NamespaceRouter>> {
+        self.inner.http.namespace_router()
     }
 
     /// Client tokens: a credential for one entity, minted from a scoped key
@@ -373,6 +382,7 @@ impl Queen {
         // Dropping the flush future above is cancel-safe: an in-flight batch
         // goes back into its buffer, so `stop`'s count is the true tally.
         let unsent = self.inner.buffers.stop();
+        self.inner.http.close();
 
         match flushed {
             Ok(Ok(_)) => Ok(()),

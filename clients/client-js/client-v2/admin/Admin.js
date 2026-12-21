@@ -5,6 +5,7 @@
 
 import * as logger from '../utils/logger.js'
 import { whereValue } from '../feed/Feed.js'
+import { ROUTES_PATH, parseRouteMap } from '../http/NamespaceRouter.js'
 
 export class Admin {
   #httpClient
@@ -33,6 +34,74 @@ export class Admin {
   async getNamespaces() {
     logger.log('Admin.getNamespaces', {})
     return this.#httpClient.get('/api/v1/resources/namespaces')
+  }
+
+  /**
+   * Place a namespace in a raft group or sub-cluster (`PUT /api/v1/namespaces/<ns>`).
+   *
+   * Pass a group number (`1`), `'auto'` (sub-cluster with the most room), or an
+   * options object (`{ group: 1 }` or `{ subCluster: 1 | 'auto', skipConsumed?: boolean }`).
+   * @param {string} ns - Namespace name
+   * @param {number|'auto'|{group?: number, subCluster?: number|'auto', skipConsumed?: boolean}} groupOrOpts
+   * @returns {Promise<object>}
+   */
+  async placeNamespace(ns, groupOrOpts) {
+    if (typeof ns !== 'string' || ns.length === 0) {
+      throw new Error('placeNamespace: namespace must be a non-empty string')
+    }
+    let body
+    if (typeof groupOrOpts === 'number') {
+      body = { group: groupOrOpts }
+    } else if (groupOrOpts === 'auto') {
+      body = { subCluster: 'auto' }
+    } else if (groupOrOpts && typeof groupOrOpts === 'object') {
+      body = { ...groupOrOpts }
+    } else {
+      throw new Error("placeNamespace: pass a group number, 'auto', or { group } / { subCluster, skipConsumed? }")
+    }
+    logger.log('Admin.placeNamespace', { namespace: ns, ...body })
+    return this.#httpClient.put(`/api/v1/namespaces/${encodeURIComponent(ns)}`, body)
+  }
+
+  /**
+   * Read one namespace's placement (`GET /api/v1/namespaces/<ns>`).
+   * @param {string} ns - Namespace name
+   * @returns {Promise<object>}
+   */
+  async getNamespace(ns) {
+    if (typeof ns !== 'string' || ns.length === 0) {
+      throw new Error('getNamespace: namespace must be a non-empty string')
+    }
+    logger.log('Admin.getNamespace', { namespace: ns })
+    return this.#httpClient.get(`/api/v1/namespaces/${encodeURIComponent(ns)}`)
+  }
+
+  /**
+   * Read the broker's namespace routing map (`GET /api/v1/namespaces`).
+   * @returns {Promise<import('../http/NamespaceRouter.js').RouteMap>}
+   */
+  async routes() {
+    logger.log('Admin.routes', {})
+    const body = await this.#httpClient.get(ROUTES_PATH)
+    return parseRouteMap(body)
+  }
+
+  /**
+   * Declare KV namespace and lock aliases that belong to namespace `ns`
+   * (`PUT /api/v1/namespaces/<ns>/aliases`).
+   * @param {string} ns - Namespace name
+   * @param {{ kv?: string[], locks?: string[] }} aliases
+   * @returns {Promise<object>}
+   */
+  async setNamespaceAliases(ns, aliases = {}) {
+    if (typeof ns !== 'string' || ns.length === 0) {
+      throw new Error('setNamespaceAliases: namespace must be a non-empty string')
+    }
+    const body = {}
+    if (Array.isArray(aliases?.kv)) body.kv = aliases.kv
+    if (Array.isArray(aliases?.locks)) body.locks = aliases.locks
+    logger.log('Admin.setNamespaceAliases', { namespace: ns, kv: body.kv?.length || 0, locks: body.locks?.length || 0 })
+    return this.#httpClient.put(`/api/v1/namespaces/${encodeURIComponent(ns)}/aliases`, body)
   }
 
   /**

@@ -17,6 +17,7 @@ use crate::config::RetryKind;
 use crate::error::{Error, Result};
 use crate::http::Opts;
 use crate::inner::Inner;
+use crate::namespace_router::{pop_route, push_route, RouteHint};
 use crate::routing::{self, Headers, Where};
 use crate::uuid;
 
@@ -475,10 +476,8 @@ impl QueueBuilder {
             return Ok(Vec::new());
         }
 
-        self.inner
-            .http
-            .push(&items, &Opts::affinity(self.affinity_key()))
-            .await
+        let opts = Opts::affinity(self.affinity_key()).with_route(push_route(&items));
+        self.inner.http.push(&items, &opts).await
     }
 
     /// Send anything this queue and partition have buffered.
@@ -775,7 +774,8 @@ impl QueueBuilder {
             encode_pairs(&self.pop_pairs(commit_on_delivery)?)
         );
 
-        let mut opts = Opts::affinity(self.affinity_key());
+        let mut opts = Opts::affinity(self.affinity_key())
+            .with_route(Some(pop_route(self.queue.as_deref(), self.namespace.as_deref())));
         if self.wait {
             // Five seconds of slack so the broker's long-poll timer fires
             // before the client's, and a quiet queue reads as an empty poll
@@ -890,7 +890,11 @@ impl QueueBuilder {
             offset,
         };
         let path = format!("/api/v1/dlq?{}", encode_pairs(&params.to_pairs()));
-        let out: Option<DlqResponse> = self.inner.http.get_json(&path, &Opts::default()).await?;
+        let out: Option<DlqResponse> = self
+            .inner
+            .http
+            .get_json(&path, &Opts::route(RouteHint::queue(queue)))
+            .await?;
         Ok(out.unwrap_or_default())
     }
 }

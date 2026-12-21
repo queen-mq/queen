@@ -29,6 +29,7 @@ from urllib.parse import quote, urlencode
 import httpx
 
 from ..errors import TimerError, wrap_http_error
+from ..http.namespace_router import RouteHint
 from ..utils import logger
 from . import ops as _ops
 
@@ -81,8 +82,9 @@ class Timers:
         for op in op_list:
             _ops.check_not_server_owned(op)
         logger.log("Timers.batch", {"count": len(op_list), "ops": [o.get("op") for o in op_list]})
+        route = RouteHint(queue=op_list[0].get("queue") or "")
         try:
-            response = await self._http_client.post(_PATH, {"operations": op_list})
+            response = await self._http_client.post(_PATH, {"operations": op_list}, route=route)
         except Exception as error:  # noqa: BLE001 - re-raised, possibly re-typed
             raise wrap_http_error(error, TimerError) from None
         results = (response or {}).get("results") or []
@@ -177,7 +179,7 @@ class Timers:
             path = f"{path}?{urlencode({'txn': txn})}"
         logger.log("Timers.cancel", {"queue": queue, "timer_key": timer_key})
         try:
-            response = await self._http_client.delete(path)
+            response = await self._http_client.delete(path, route=RouteHint(queue=queue))
         except Exception as error:  # noqa: BLE001
             raise wrap_http_error(error, TimerError) from None
         return TimerResult(response or {})
@@ -195,7 +197,7 @@ class Timers:
         """
         path = f"{_PATH}/{quote(queue, safe='')}/{quote(timer_key, safe='/')}"
         try:
-            response = await self._http_client.get(path)
+            response = await self._http_client.get(path, route=RouteHint(queue=queue))
         except Exception as error:  # noqa: BLE001
             raise wrap_http_error(error, TimerError) from None
         return TimerResult(response or {})
@@ -227,7 +229,7 @@ class Timers:
         if params:
             path = f"{path}?{urlencode(params)}"
         try:
-            return await self._http_client.get(path) or {}
+            return await self._http_client.get(path, route=RouteHint(queue=queue)) or {}
         except Exception as error:  # noqa: BLE001
             raise wrap_http_error(error, TimerError) from None
 

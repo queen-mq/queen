@@ -1595,6 +1595,36 @@ pub trait Rsm: Send + Sync {
     fn ephemeral_control(&self) -> Option<EphControl> {
         None
     }
+
+    /// When ephemeral queue `queue` (or explicit `namespace`) of `tenant`
+    /// lives in a different sub-cluster than this node's own, the HTTP base
+    /// URLs of that sub-cluster's nodes to relay to; `None` when this node's
+    /// sub-cluster owns it (or single-group mode).
+    async fn ephemeral_sub_cluster_addrs(
+        &self,
+        _tenant: &str,
+        _queue: &str,
+        _namespace: Option<&str>,
+    ) -> Option<Vec<String>> {
+        None
+    }
+
+    /// Whether THIS node runs the sub-cluster / raft group that owns
+    /// `namespace` of `tenant` (`""` = the tenant's default namespace).
+    /// Single-group facades always answer `true`; `GroupRouter` answers
+    /// whether the owning group is local to this node, so in-process
+    /// connectors (`pg_inproc`) run only on the sub-cluster whose data they
+    /// touch.
+    async fn owns_namespace(&self, _tenant: &str, _namespace: &str) -> bool {
+        true
+    }
+
+    /// Whether THIS node runs the sub-cluster / raft group that owns `queue`
+    /// of `tenant`. Single-group facades always answer `true`; `GroupRouter`
+    /// checks whether `queue`'s owning group is local to this node.
+    async fn owns_queue(&self, _tenant: &str, _queue: &str) -> bool {
+        true
+    }
 }
 
 /// [`Rsm::ephemeral_control`]'s answer.

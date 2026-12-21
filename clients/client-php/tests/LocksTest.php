@@ -461,6 +461,115 @@ class LocksTest extends TestCase
     }
 
     // ===========================
+    // Namespace scoping (queen-locks.<ns>)
+    // ===========================
+
+    public function testKvNamespaceAndWithNamespaceHelpers(): void
+    {
+        $this->assertSame('queen-locks', Locks::kvNamespace());
+        $this->assertSame('queen-locks', Locks::kvNamespace(''));
+        $this->assertSame('queen-locks.billing', Locks::kvNamespace('billing'));
+
+        $base = Locks::acquireOp('invoice', ['ttlSeconds' => 30, 'owner' => 'w']);
+        $this->assertArrayNotHasKey('namespace', $base);
+
+        $scoped = Locks::withNamespace($base, 'billing');
+        $this->assertSame('billing', $scoped['namespace']);
+        $this->assertArrayNotHasKey('namespace', Locks::withNamespace($scoped, ''));
+    }
+
+    public function testOperationShapesIncludeNamespaceOnlyWhenNonEmpty(): void
+    {
+        $this->assertSame(
+            '{"op":"acquire","name":"inv","ttlSeconds":30,"namespace":"billing","owner":"w"}',
+            json_encode(Locks::acquireOp('inv', ['ttlSeconds' => 30, 'owner' => 'w', 'namespace' => 'billing']))
+        );
+        $this->assertSame(
+            '{"op":"acquire","name":"inv","ttlSeconds":30}',
+            json_encode(Locks::acquireOp('inv', ['ttlSeconds' => 30, 'namespace' => '']))
+        );
+        $this->assertSame(
+            '{"op":"renew","name":"inv","token":10,"ttlSeconds":30,"namespace":"billing","slot":2,"owner":"w"}',
+            json_encode(Locks::renewOp('inv', 10, ['ttlSeconds' => 30, 'slot' => 2, 'owner' => 'w', 'namespace' => 'billing']))
+        );
+        $this->assertSame(
+            '{"op":"release","name":"inv","token":10,"namespace":"billing","slot":2}',
+            json_encode(Locks::releaseOp('inv', 10, 2, 'billing'))
+        );
+        $this->assertSame(
+            '{"op":"release","name":"inv","token":10}',
+            json_encode(Locks::releaseOp('inv', 10, 0, ''))
+        );
+        $this->assertSame(
+            '{"op":"get","name":"inv","namespace":"billing"}',
+            json_encode(Locks::getOp('inv', 'billing'))
+        );
+        $this->assertSame(
+            '{"op":"get","name":"inv"}',
+            json_encode(Locks::getOp('inv', ''))
+        );
+    }
+
+    public function testLockWithNamespaceSendsNamespaceAndGuardsInPrefixedKv(): void
+    {
+        $nsGuard = static fn (int $token): array => [
+            'op' => 'check',
+            'ns' => 'queen-locks.billing',
+            'key' => 'invoice#0',
+            'expect' => $token,
+            'required' => true,
+        ];
+        $handler = new PlanHandler([
+            ['status' => 200, 'json' => ['results' => [[
+                'index' => 0, 'op' => 'acquire', 'name' => 'invoice', 'acquired' => true,
+                'slot' => 0, 'token' => 10, 'owner' => 'w', 'guard' => $nsGuard(10),
+            ]]]],
+            ['status' => 200, 'json' => ['results' => [[
+                'index' => 0, 'op' => 'renew', 'name' => 'invoice', 'renewed' => true,
+                'slot' => 0, 'token' => 11, 'guard' => $nsGuard(11),
+            ]]]],
+            ['status' => 200, 'json' => ['transactionId' => 't', 'success' => true, 'results' => []]],
+            ['status' => 200, 'json' => ['results' => [[
+                'index' => 0, 'op' => 'get', 'name' => 'invoice', 'held' => true,
+                'holders' => [['slot' => 0, 'owner' => 'w', 'token' => 11]],
+            ]]]],
+            self::released('invoice'),
+        ]);
+
+        $queen = $this->queenFor($handler);
+        $defaultLock = $queen->lock('plain', ['ttlSeconds' => 30]);
+        $this->assertSame('', $defaultLock->namespace());
+
+        $lock = $queen->lock('invoice', ['ttlSeconds' => 30, 'namespace' => 'billing', 'owner' => 'w']);
+        $this->assertSame('billing', $lock->namespace());
+
+        $sem = $queen->semaphore('gpu', 4, ['ttlSeconds' => 30, 'namespace' => 'billing']);
+        $this->assertSame('billing', $sem->namespace());
+
+        $this->assertTrue($lock->acquire());
+        $this->assertTrue($lock->renew());
+
+        $tx = $queen->transaction()
+            ->guard($lock)
+            ->kv('billing')->put('k', 1, ['forever' => true])
+            ->commit();
+        $this->assertTrue($tx['success']);
+
+        $got = $queen->locks()->getIn('billing', 'invoice');
+        $this->assertTrue($got['held']);
+
+        $this->assertTrue($lock->release());
+
+        $this->assertSame(5, $handler->count());
+        foreach ([0, 1, 3, 4] as $reqIdx) {
+            $op = self::op($handler, $reqIdx);
+            $this->assertSame('billing', $op['namespace'] ?? null, "request {$reqIdx} missing namespace=billing");
+        }
+        $txBody = json_decode((string) $handler->requests[2]->getBody(), true);
+        $this->assertSame($nsGuard(11), $txBody['kv'][0]);
+    }
+
+    // ===========================
     // Helpers
     // ===========================
 

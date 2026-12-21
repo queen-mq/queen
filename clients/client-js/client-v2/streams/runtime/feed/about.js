@@ -108,7 +108,7 @@ function sinkOf(sink) {
  * @param {string|number} p.lockTtl
  * @param {number} p.positionCommitMillis - how often a running stream writes its position at least, while the log moves
  */
-export function describeFeedStream({ stream, pipeline, queryId, shard, shardBy, poison, exclusive, lockTtl, positionCommitMillis }) {
+export function describeFeedStream({ stream, pipeline, queryId, namespace = '', shard, shardBy, poison, exclusive, lockTtl, positionCommitMillis }) {
   const source = stream.source.options || {}
   const reads = {
     queues: clip(asList(source.queues ?? source.queue)),
@@ -119,7 +119,7 @@ export function describeFeedStream({ stream, pipeline, queryId, shard, shardBy, 
   if (source.since !== undefined) reads.since = clip(source.since)
   const tables = [...new Set(pipeline.tables.flatMap((t) => t.queues || []))]
   if (tables.length) reads.tables = clip(tables)
-  return {
+  const out = {
     v: FORMAT,
     queryId,
     hash: stream.chainHash || null,
@@ -133,4 +133,6 @@ export function describeFeedStream({ stream, pipeline, queryId, shard, shardBy, 
     lockTtl: clip(lockTtl),
     positionCommitMillis: Number.isFinite(positionCommitMillis) ? positionCommitMillis : null
   }
+  if (namespace) out.namespace = namespace
+  return out
 }

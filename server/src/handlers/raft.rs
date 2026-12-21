@@ -2156,7 +2156,7 @@ pub(crate) async fn dispatch_api(
                 StatusCode::from_u16(out.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
             if status.is_success() {
                 #[cfg(feature = "server")]
-                apply_local_control(st, method, path, tenant, &body, &out.body);
+                apply_local_control(st, method, path, tenant, &body, &out.body).await;
             }
             api_body(status, out)
         }
@@ -2179,7 +2179,7 @@ pub(crate) fn query_string(params: &std::collections::HashMap<String, String>) -
 /// tenant it acted on there, and the mirror touches exactly that tenant — never
 /// one it re-reads out of the request by rules of its own.
 #[cfg(feature = "server")]
-fn apply_local_control(
+async fn apply_local_control(
     st: &AppState,
     method: &str,
     path: &str,
@@ -2210,16 +2210,26 @@ fn apply_local_control(
         ("POST", "/api/v1/ephemeral/configure") => {
             if let Some(v) = parsed() {
                 if let Some(queue) = v.get("queue").and_then(|x| x.as_str()) {
-                    let options = v
-                        .get("options")
-                        .cloned()
-                        .unwrap_or_else(|| serde_json::json!({}));
-                    st.ephemeral.set_config(
-                        tenant,
-                        queue,
-                        crate::ephemeral::parse_stored_options(&options),
-                        true,
-                    );
+                    let ns = serde_json::from_str::<serde_json::Value>(answer)
+                        .ok()
+                        .and_then(|a| {
+                            a.get("namespace")
+                                .and_then(|x| x.as_str())
+                                .map(str::to_string)
+                        })
+                        .unwrap_or_default();
+                    if st.rsm.owns_namespace(tenant, &ns).await {
+                        let options = v
+                            .get("options")
+                            .cloned()
+                            .unwrap_or_else(|| serde_json::json!({}));
+                        st.ephemeral.set_config(
+                            tenant,
+                            queue,
+                            crate::ephemeral::parse_stored_options(&options),
+                            true,
+                        );
+                    }
                 }
             }
         }

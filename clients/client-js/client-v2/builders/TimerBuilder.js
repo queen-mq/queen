@@ -227,7 +227,7 @@ export class TimerBuilder {
   async #scheduleRemote() {
     const op = this.#scheduleOp()
     logger.log('TimerBuilder.schedule', { queue: this.#queue, timerKey: op.timerKey, delayMs: op.delayMs })
-    const body = await this.#httpClient.post('/api/v1/timers', { operations: [op] })
+    const body = await this.#httpClient.post('/api/v1/timers', { operations: [op] }, null, null, null, null, { route: { queue: this.#queue } })
     return this.#single(body, 'schedule')
   }
 
@@ -247,7 +247,7 @@ export class TimerBuilder {
     const op = this.#cancelOp()
     logger.log('TimerBuilder.cancel', { queue: this.#queue, timerKey: op.timerKey })
     const query = op.txn ? `?txn=${encodeURIComponent(op.txn)}` : ''
-    return this.#httpClient.delete(`${this.#keyPath()}${query}`)
+    return this.#httpClient.delete(`${this.#keyPath()}${query}`, null, null, null, { route: { queue: this.#queue } })
   }
 
   /** Read one pending timer, payload included. A miss is `{found:false}` with HTTP 200, never a 404. */
@@ -255,7 +255,7 @@ export class TimerBuilder {
     if (this.#sink) throw new Error('timer: peek is a read, not a transaction operation — use queen.timer(...).peek()')
     if (!this.#timerKey) throw new Error('timer: key(...) is required to peek')
     logger.log('TimerBuilder.peek', { queue: this.#queue, timerKey: this.#timerKey })
-    return this.#httpClient.get(this.#keyPath())
+    return this.#httpClient.get(this.#keyPath(), null, null, null, null, { route: { queue: this.#queue } })
   }
 
   /**
@@ -272,6 +272,6 @@ export class TimerBuilder {
     if (opts.limit !== undefined && opts.limit !== null) params.append('limit', String(opts.limit))
     const query = params.toString()
     logger.log('TimerBuilder.list', { queue: this.#queue, after: opts.after, limit: opts.limit })
-    return this.#httpClient.get(this.#path(query ? `?${query}` : ''))
+    return this.#httpClient.get(this.#path(query ? `?${query}` : ''), null, null, null, null, { route: { queue: this.#queue } })
   }
 }

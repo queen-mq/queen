@@ -2,6 +2,8 @@
 from datetime import datetime, timezone
 from uuid import UUID
 
+from .http.namespace_router import RouteHint
+
 
 def key(job_id):
     if not isinstance(job_id, str) or str(UUID(job_id)) != job_id.lower():
@@ -15,7 +17,11 @@ def count(n):
 
 async def get_progress(http, job_id, namespace):
     prefix = key(job_id)
-    page = await http.post("/api/v1/resources/kv/list", {"namespace": namespace, "prefix": prefix, "limit": 1})
+    page = await http.post(
+        "/api/v1/resources/kv/list",
+        {"namespace": namespace, "prefix": prefix, "limit": 1},
+        route=RouteHint(kv_namespace=namespace),
+    )
     rows = page["rows"]
     if not isinstance(rows, list):
         raise ValueError("Invalid KV list response")

@@ -55,6 +55,7 @@ impl RaftFacade {
                     version,
                     rows,
                     refused: None,
+                    leaders: self.reports.leaders(),
                 }))
             }
             ClusterReq::Write(w) => Ok(ClusterOut::Written(self.catalog_write(&ctx, &w).await?)),
@@ -296,6 +297,7 @@ impl RaftFacade {
             version,
             rows,
             refused,
+            leaders: self.reports.leaders(),
         })
     }
 }

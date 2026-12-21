@@ -10,7 +10,7 @@ function key(id) {
 
 export async function getProgress(http, id, namespace) {
   const prefix = key(id)
-  const { rows } = await http.post('/api/v1/resources/kv/list', { namespace, prefix, limit: 1 })
+  const { rows } = await http.post('/api/v1/resources/kv/list', { namespace, prefix, limit: 1 }, null, null, null, null, { route: { kvNamespace: namespace } })
   if (!Array.isArray(rows)) throw new Error('Invalid KV list response')
   return rows[0]?.key === prefix ? rows[0].value : null
 }

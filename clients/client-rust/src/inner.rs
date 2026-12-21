@@ -8,6 +8,7 @@ use queen_protocol::{AckBatchItem, AckBatchRequest, AckRequest, AckResult, AckSt
 use crate::buffer::BufferManager;
 use crate::error::{Error, Result};
 use crate::http::{HttpClient, Opts};
+use crate::namespace_router::RouteHint;
 
 pub(crate) struct Inner {
     pub http: Arc<HttpClient>,
@@ -47,10 +48,9 @@ impl Inner {
             error,
         };
 
-        let results: Option<Vec<AckResult>> = self
-            .http
-            .post_json("/api/v1/ack", &req, &Opts::default())
-            .await?;
+        let opts = Opts::route(RouteHint::ack(&message.partition_id, &message.lease_id));
+        let results: Option<Vec<AckResult>> =
+            self.http.post_json("/api/v1/ack", &req, &opts).await?;
         let mut results = parse_ack_results(results, 1)?;
         Ok(results.remove(0))
     }
@@ -99,9 +99,13 @@ impl Inner {
             consumer_group: non_empty(&group),
         };
 
+        let opts = Opts::route(RouteHint::ack(
+            &messages[0].partition_id,
+            &messages[0].lease_id,
+        ));
         let results: Option<Vec<AckResult>> = self
             .http
-            .post_json("/api/v1/ack/batch", &req, &Opts::default())
+            .post_json("/api/v1/ack/batch", &req, &opts)
             .await?;
         parse_ack_results(results, messages.len())
     }

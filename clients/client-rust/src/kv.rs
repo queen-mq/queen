@@ -61,6 +61,7 @@ use serde_json::Value;
 use crate::error::{Error, Result};
 use crate::http::Opts;
 use crate::inner::Inner;
+use crate::namespace_router::RouteHint;
 use crate::queue::urlencode;
 
 /// What a call to the KV surface produced.
@@ -118,7 +119,11 @@ impl Kv {
     /// `found` is separate from `value` because `null` is a legal value.
     pub async fn get(&self, ns: &str, key: &str) -> Result<KvResult> {
         let path = format!("/api/v1/kv/{}/{}", urlencode(ns), urlencode(key));
-        let elem: Option<KvResult> = self.inner.http.get_json(&path, &Opts::default()).await?;
+        let elem: Option<KvResult> = self
+            .inner
+            .http
+            .get_json(&path, &Opts::route(RouteHint::kv_namespace(ns)))
+            .await?;
         elem.ok_or_else(|| Error::Decode("kv get returned an empty body".into()))
     }
 
@@ -239,12 +244,12 @@ impl Kv {
             return Ok(KvOutcome::Results(Vec::new()));
         }
         let expected = ops.len();
+        let mut opts = Opts::route(RouteHint::kv_namespace(&ops[0].ns));
+        if kv_ops_non_idempotent(&ops) {
+            opts = opts.no_failover_retry();
+        }
         let req = KvRequest::new(ops);
-        let raw: Option<Value> = self
-            .inner
-            .http
-            .post_json("/api/v1/kv", &req, &Opts::default())
-            .await?;
+        let raw: Option<Value> = self.inner.http.post_json("/api/v1/kv", &req, &opts).await?;
         let raw = raw.ok_or_else(|| Error::Decode("kv batch returned an empty body".into()))?;
 
         // A rolled-back `required` operation answers 200 with the verdict
@@ -277,6 +282,18 @@ impl Kv {
             KvOutcome::Precondition(p) => Ok(synth(kind, key, p)),
         }
     }
+}
+
+/// Whether a KV batch carries any write whose blind resend after a
+/// commit-then-disconnect would either double-apply (`incr`) or turn a
+/// committed write into a false `applied: false` (`putIfAbsent`, CAS `put`,
+/// `delete`).
+fn kv_ops_non_idempotent(ops: &[KvOperation]) -> bool {
+    ops.iter().any(|op| match op.op {
+        KvOpKind::PutIfAbsent | KvOpKind::Incr | KvOpKind::Delete => true,
+        KvOpKind::Put => op.expect.is_some(),
+        _ => false,
+    })
 }
 
 /// Turn a single-operation precondition verdict into the result that operation
@@ -426,19 +443,18 @@ impl WriteBuilder {
                         expect: op.expect,
                         required: op.required,
                     };
-                    kv.inner
-                        .http
-                        .put_json(&path, &body, &Opts::default())
-                        .await?
+                    let mut opts = Opts::route(RouteHint::kv_namespace(&ns));
+                    if op.expect.is_some() {
+                        opts = opts.no_failover_retry();
+                    }
+                    kv.inner.http.put_json(&path, &body, &opts).await?
                 } else {
                     let body = KvDeleteBody {
                         expect: op.expect,
                         required: op.required,
                     };
-                    kv.inner
-                        .http
-                        .delete_json_body(&path, &body, &Opts::default())
-                        .await?
+                    let opts = Opts::route(RouteHint::kv_namespace(&ns)).no_failover_retry();
+                    kv.inner.http.delete_json_body(&path, &body, &opts).await?
                 };
                 let raw =
                     raw.ok_or_else(|| Error::Decode("kv write returned an empty body".into()))?;

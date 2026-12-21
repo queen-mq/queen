@@ -6,6 +6,7 @@
  * - Properties without suffix (time-related) → seconds
  */
 
+import type { NamespaceRoutingOptions } from '../http/NamespaceRouter.js'
 import type { LoadBalancingStrategy, QueenLogger, Retry429Options } from '../types.js'
 
 export declare const CLIENT_DEFAULTS: {
@@ -13,6 +14,7 @@ export declare const CLIENT_DEFAULTS: {
   retryAttempts: number
   retryDelayMillis: number
   loadBalancingStrategy: LoadBalancingStrategy
+  namespaceRouting: NamespaceRoutingOptions | undefined
   affinityHashRing: number
   enableFailover: boolean
   healthRetryAfterMillis: number

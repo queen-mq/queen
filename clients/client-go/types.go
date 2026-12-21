@@ -62,10 +62,10 @@ type TraceFunc func(ctx context.Context, config TraceConfig) (*TraceResponse, er
 
 // TraceConfig contains configuration for a trace operation.
 type TraceConfig struct {
-	TraceName string                 `json:"traceName,omitempty"`
-	TraceNames []string              `json:"traceNames,omitempty"`
-	EventType string                 `json:"eventType,omitempty"`
-	Data      map[string]interface{} `json:"data"`
+	TraceName  string                 `json:"traceName,omitempty"`
+	TraceNames []string               `json:"traceNames,omitempty"`
+	EventType  string                 `json:"eventType,omitempty"`
+	Data       map[string]interface{} `json:"data"`
 }
 
 // TraceResponse is the response from a trace operation.
@@ -152,7 +152,11 @@ type ClientConfig struct {
 }
 
 // NamespaceRoutingConfig tunes the "namespace" load-balancing strategy
-// (namespace_router.go). Zero values keep the defaults.
+// (namespace_router.go). When ClientConfig.NamespaceRouting is nil, the
+// client defaults to sticky follower routing (Members: true, Followers: true,
+// Sticky: true), which uses every node of a sub-cluster and keeps each client
+// on one follower. Pass a non-nil struct to select explicit options (e.g.
+// LeaderOnly: true or Members: false for leader-only routing).
 type NamespaceRoutingConfig struct {
 	// RefreshMillis: the routing map is read again at least this often
 	// (default 5000), besides whenever an answer's headers say it went stale.
@@ -172,6 +176,10 @@ type NamespaceRoutingConfig struct {
 	// Sticky, with Members: one node of each group for the client's life, not
 	// the next one each request, so a consumer's pops and acks keep to one node.
 	Sticky bool
+	// LeaderOnly forces leader-only routing (overrides Members/Followers).
+	LeaderOnly bool
+	// Seed picks a sticky router's node in each group (0 picks at random).
+	Seed uint64
 	// KnownURLsOnly routes only to nodes whose address is the host of one of
 	// the configured URLs.
 	KnownURLsOnly bool
@@ -311,28 +319,28 @@ type BufferConfig struct {
 // ConsumeOptions contains options for consuming messages.
 type ConsumeOptions struct {
 	Supervision *SupervisionConfig
-	Queue                   string
-	Partition               string
-	Namespace               string
-	Task                    string
-	Group                   string
-	Concurrency             int
+	Queue       string
+	Partition   string
+	Namespace   string
+	Task        string
+	Group       string
+	Concurrency int
 	// Batch is the message budget for one pop. 0 = UNSET, which now means the
 	// broker sizes it (see Autopilot); it used to mean the client-side default
 	// of 1. Any non-zero value is a pin: it is sent on the wire as before and
 	// the broker never overrides it.
-	Batch                   int
-	Limit                   int
-	IdleMillis              int
+	Batch      int
+	Limit      int
+	IdleMillis int
 	// AutoAck acks a message after the handler returns nil.
-	AutoAck                 bool
-	Wait                    bool
-	TimeoutMillis           int
-	RenewLease              bool
+	AutoAck                  bool
+	Wait                     bool
+	TimeoutMillis            int
+	RenewLease               bool
 	RenewLeaseIntervalMillis int
-	SubscriptionMode        string
-	SubscriptionFrom        string
-	Each                    bool
+	SubscriptionMode         string
+	SubscriptionFrom         string
+	Each                     bool
 	// MaxPartitions is the v4 multi-partition pop cap: claim up to N
 	// partitions in a single call. The Batch field becomes a global cap on
 	// total messages returned across all claimed partitions.
@@ -340,7 +348,7 @@ type ConsumeOptions struct {
 	// 0 = UNSET, which now means the broker chooses the sweep width (see
 	// Autopilot); it used to mean the client-side default of 1. Any non-zero
 	// value is a pin, 1 included.
-	MaxPartitions           int
+	MaxPartitions int
 	// Autopilot controls broker-side pop sizing. nil (the default) takes the
 	// client-wide setting, which is ON unless QUEEN_SDK_POP_AUTOPILOT=off was
 	// set in the environment (see EnvPopAutopilot).
@@ -360,7 +368,7 @@ type ConsumeOptions struct {
 	// omitted knobs fall back to its own server-side defaults (batch 200,
 	// partitions 1) rather than to the client-side ones: a sizing difference,
 	// silent by design, with nothing lost or reordered.
-	Autopilot               *bool
+	Autopilot *bool
 	// Conflation requests last-value delivery for this consumer group: a pop
 	// of a partition returns only its NEWEST visible message and commits
 	// everything below it, so a backlogged partition costs one handler
@@ -378,12 +386,12 @@ type ConsumeOptions struct {
 	// Requires broker >= 1.1.0. An older broker ignores the flag and returns
 	// the full backlog; the client detects that and fails loudly rather than
 	// silently draining it.
-	Conflation              bool
+	Conflation bool
 	// Where is the consumer group's where, as every pop sends it: the
 	// one-string form, or the conditions as their JSON list (QueueBuilder.Where
 	// and WhereExpr build it). "" = an unfiltered group. It needs Group and
 	// Queue: see QueueBuilder.Where.
-	Where                   string
+	Where string
 }
 
 // PopOptions contains options for popping messages.
@@ -398,9 +406,9 @@ type PopOptions struct {
 	// broker sizes it; it used to mean the client-side default of 1 (still the
 	// value in PopDefaults, still what applies with autopilot off). Any
 	// non-zero value is a pin and travels on the wire as before.
-	Batch            int
-	Wait             bool
-	TimeoutMillis    int
+	Batch         int
+	Wait          bool
+	TimeoutMillis int
 	// CommitOnDelivery commits the group's cursor as the messages are handed
 	// out: no lease, nothing to ack, at-most-once. See
 	// QueueBuilder.CommitOnDelivery.
@@ -419,7 +427,7 @@ type PopOptions struct {
 	// Requires broker >= 1.2 for the unset case; an older broker ignores the
 	// autopilot parameter and applies its own defaults (batch 200,
 	// partitions 1) to whatever the client omitted.
-	MaxPartitions    int
+	MaxPartitions int
 	// Conflation requests last-value delivery for the consumer group. See
 	// ConsumeOptions.Conflation: it is the same group-level policy, and a pop
 	// declares it the same way a consume does.
@@ -429,10 +437,10 @@ type PopOptions struct {
 	// returns at most one message whatever Batch says. Leave MaxPartitions
 	// unset to let the broker size the claim from Batch (capped at 64, the
 	// measured checkout width), or set it explicitly.
-	Conflation       bool
+	Conflation bool
 	// Where is the consumer group's where (a filtered group). See
 	// ConsumeOptions.Where and QueueBuilder.Where.
-	Where            string
+	Where string
 }
 
 // AckOptions contains options for acknowledging messages.
@@ -517,11 +525,11 @@ func (r *TransactionResponse) IsKVPrecondition() bool {
 // payload, it is one message with its own TransactionID, TraceID, Partition
 // and Headers.
 type PushItem struct {
-	Queue         string                 `json:"queue"`
-	Partition     string                 `json:"partition,omitempty"`
-	Payload       interface{}            `json:"payload"`
-	TransactionID string                 `json:"transactionId,omitempty"`
-	TraceID       string                 `json:"traceId,omitempty"`
+	Queue         string      `json:"queue"`
+	Partition     string      `json:"partition,omitempty"`
+	Payload       interface{} `json:"payload"`
+	TransactionID string      `json:"transactionId,omitempty"`
+	TraceID       string      `json:"traceId,omitempty"`
 	// Headers are the message's headers (a cluster at catalogue version 8): a
 	// map of strings, names of 1-64 bytes of a-z 0-9 . _ - (names starting
 	// with "queen-" are the broker's). Never encrypted and never part of
@@ -545,16 +553,16 @@ type BatchMessageHandler func(ctx context.Context, msgs []*Message) error
 
 // Operation represents an operation in a transaction.
 type Operation struct {
-	Type          string      `json:"type"` // "ack", "push" or "link"
-	TransactionID string      `json:"transactionId,omitempty"`
-	PartitionID   string      `json:"partitionId,omitempty"`
+	Type          string `json:"type"` // "ack", "push" or "link"
+	TransactionID string `json:"transactionId,omitempty"`
+	PartitionID   string `json:"partitionId,omitempty"`
 	// LeaseID is the lease an ack operation is fenced with: the one its message
 	// was delivered under. Omitted on a push, and on an ack of a lease-less
 	// message.
-	LeaseID       string      `json:"leaseId,omitempty"`
-	Status        string      `json:"status,omitempty"`
-	ConsumerGroup string      `json:"consumerGroup,omitempty"`
-	Items         []PushItem  `json:"items,omitempty"`
+	LeaseID       string     `json:"leaseId,omitempty"`
+	Status        string     `json:"status,omitempty"`
+	ConsumerGroup string     `json:"consumerGroup,omitempty"`
+	Items         []PushItem `json:"items,omitempty"`
 	// Queue, Partition, From and Headers are a link operation's: the queue and
 	// partition the message goes to, the message as a read returned it, and
 	// the link's own headers. Omitted on a push and an ack.

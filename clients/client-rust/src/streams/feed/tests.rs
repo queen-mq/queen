@@ -1853,3 +1853,462 @@ fn a_held_message_whose_unit_failed_leaves_nothing_behind_that_releases_the_next
     assert_eq!(errors, 1);
     assert_eq!(bad, want);
 }
+
+// ------------------------------------------------ namespace scoping tests
+
+#[test]
+fn position_namespace_and_query_queue_name_in_and_validation() {
+    assert_eq!(position_namespace_of(None), "queen-feed");
+    assert_eq!(position_namespace_of(Some("")), "queen-feed");
+    assert_eq!(position_namespace_of(Some("billing")), "queen-feed.billing");
+
+    // query_queue_name_in matches the exact sha256("{pos_ns}\n{query_id}")[:16] formula.
+    assert_eq!(query_queue_name_in(None, "q1", 0), query_queue_name("q1", 0));
+    assert_eq!(
+        query_queue_name_in(Some(""), "q1", 2),
+        query_queue_name("q1", 2)
+    );
+    let expected = format!(
+        "queen-feed-q.{}.1",
+        &crate::streams::hash::sha256_hex("queen-feed.billing\nq1")[..16]
+    );
+    assert_eq!(query_queue_name_in(Some("billing"), "q1", 1), expected);
+    assert_ne!(
+        query_queue_name_in(Some("billing"), "q1", 0),
+        query_queue_name("q1", 0)
+    );
+
+    // Valid namespaces: ^[a-z0-9][a-z0-9._-]{0,51}$ and not starting with "queen-".
+    let max_len = "a".repeat(52);
+    for ok in [None, Some(""), Some("a"), Some("billing"), Some("a.b_c-1"), Some(max_len.as_str())] {
+        assert!(
+            super::runner::require_namespace(ok).is_ok(),
+            "should accept {ok:?}"
+        );
+    }
+    let too_long = "a".repeat(53);
+    for bad in [
+        "Billing",
+        "-billing",
+        ".billing",
+        "_billing",
+        "queen-",
+        "queen-feed",
+        "queen-locks",
+        "a/b",
+        "a b",
+        too_long.as_str(),
+    ] {
+        assert!(
+            super::runner::require_namespace(Some(bad)).is_err(),
+            "should reject {bad:?}"
+        );
+        assert!(
+            Stream::view(&queen(), "q1", ViewOptions::new().namespace(bad)).is_err(),
+            "Stream::view must reject {bad:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn feed_source_and_run_options_namespace_mismatch_is_rejected() {
+    let err = Stream::from_feed(
+        &queen(),
+        FeedSource::new().queues(["invoices"]).namespace("billing"),
+    )
+    .to("out")
+    .run(FeedRunOptions::new("q1").namespace("shop"))
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("disagree"),
+        "expected mismatch error, got: {err}"
+    );
+}
+
+#[test]
+fn about_description_includes_namespace_only_when_set() {
+    let compiled = Stream::from_feed(&queen(), FeedSource::new().queues(["invoices"]).namespace("billing"))
+        .to("out")
+        .compile()
+        .unwrap();
+    let pipeline = Pipeline::new(&compiled.steps).unwrap();
+    let lock_ttl = FeedDuration::Text("15s".into());
+    let poison = Poison::Stop;
+
+    let without = super::about::describe_feed_stream(&super::about::AboutInput {
+        steps: &compiled.steps,
+        pipeline: &pipeline,
+        source: &compiled.source,
+        pushdown: &compiled.pushdown,
+        hash: &compiled.chain_hash,
+        terminal: compiled.terminal.as_ref(),
+        query_id: "q1",
+        namespace: None,
+        shard: None,
+        shard_by_fn: false,
+        poison: &poison,
+        exclusive: true,
+        lock_ttl: &lock_ttl,
+        position_commit_millis: 5000.0,
+    });
+    assert!(without.get("namespace").is_none());
+
+    let with = super::about::describe_feed_stream(&super::about::AboutInput {
+        steps: &compiled.steps,
+        pipeline: &pipeline,
+        source: &compiled.source,
+        pushdown: &compiled.pushdown,
+        hash: &compiled.chain_hash,
+        terminal: compiled.terminal.as_ref(),
+        query_id: "q1",
+        namespace: Some("billing"),
+        shard: None,
+        shard_by_fn: false,
+        poison: &poison,
+        exclusive: true,
+        lock_ttl: &lock_ttl,
+        position_commit_millis: 5000.0,
+    });
+    assert_eq!(with["namespace"], "billing");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn namespaced_feed_runner_and_view_scope_kv_locks_feed_and_query_queue() {
+    use std::collections::{HashMap, VecDeque};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    use crate::feed::FeedFrom;
+    use crate::namespace_router::mock_http::{MockAction, MockServer};
+
+    #[derive(Default)]
+    struct BrokerState {
+        kv: HashMap<(String, String), (Value, i64)>,
+        next_ver: i64,
+        ephemeral: HashMap<String, VecDeque<Value>>,
+        kv_namespaces: Vec<String>,
+        lock_namespaces: Vec<Option<String>>,
+        feed_namespaces: Vec<Option<String>>,
+        eph_queues: Vec<String>,
+    }
+
+    let state = Arc::new(Mutex::new(BrokerState {
+        next_ver: 1,
+        ..Default::default()
+    }));
+    let st = Arc::clone(&state);
+
+    let srv = MockServer::start(move |hit| {
+        let mut s = st.lock().unwrap();
+        let route = hit.route();
+        if route == "/api/v1/feed" {
+            let body = hit.json();
+            s.feed_namespaces
+                .push(body.get("namespace").and_then(|v| v.as_str()).map(str::to_string));
+            let from = &body["from"];
+            if from == "now" {
+                return MockAction::ok(
+                    r#"{"entries":[],"next":2,"caughtUp":true,"resolvedTs":"2026-12-21T00:01:00.000Z"}"#,
+                );
+            }
+            let pos = if from == "earliest" {
+                0
+            } else {
+                from.as_u64().unwrap_or(2)
+            };
+            if pos < 1 {
+                return MockAction::ok(
+                    json!({
+                        "entries": [{
+                            "position": 1,
+                            "kind": "push",
+                            "queue": "invoices",
+                            "partition": "cust-1",
+                            "partitionId": "100",
+                            "offset": 0,
+                            "id": "m1",
+                            "transactionId": "txn-1",
+                            "payload": {"total": 42},
+                            "ts": "2026-12-21T00:00:10.000Z"
+                        }],
+                        "next": 2,
+                        "caughtUp": true,
+                        "resolvedTs": "2026-12-21T00:00:20.000Z"
+                    })
+                    .to_string(),
+                );
+            }
+            return MockAction::ok(
+                r#"{"entries":[],"next":2,"caughtUp":true,"resolvedTs":"2026-12-21T00:00:20.000Z"}"#,
+            );
+        }
+
+        if route == "/api/v1/locks" {
+            let ops = hit.json()["operations"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            let mut results = Vec::new();
+            for (i, op) in ops.iter().enumerate() {
+                let kind = op["op"].as_str().unwrap_or("get");
+                let name = op["name"].as_str().unwrap_or("");
+                let ns = op.get("namespace").and_then(|v| v.as_str()).map(str::to_string);
+                s.lock_namespaces.push(ns.clone());
+                let kv_ns = crate::locks::lock_kv_namespace(ns.as_deref().unwrap_or(""));
+                let key = format!("{name}#0");
+                match kind {
+                    "acquire" => {
+                        let tok = s.next_ver as u64;
+                        s.next_ver += 1;
+                        s.kv.insert(
+                            (kv_ns.clone(), key.clone()),
+                            (json!({"owner": op["owner"]}), tok as i64),
+                        );
+                        results.push(json!({
+                            "index": i, "op": "acquire", "name": name, "acquired": true,
+                            "slot": 0, "token": tok, "owner": op["owner"],
+                            "guard": {"op":"check","ns":kv_ns,"key":key,"expect":tok,"required":true}
+                        }));
+                    }
+                    "renew" => {
+                        let tok = s.next_ver as u64;
+                        s.next_ver += 1;
+                        s.kv.insert(
+                            (kv_ns.clone(), key.clone()),
+                            (json!({"owner": op["owner"]}), tok as i64),
+                        );
+                        results.push(json!({
+                            "index": i, "op": "renew", "name": name, "renewed": true,
+                            "slot": 0, "token": tok,
+                            "guard": {"op":"check","ns":kv_ns,"key":key,"expect":tok,"required":true}
+                        }));
+                    }
+                    "release" => {
+                        s.kv.remove(&(kv_ns, key));
+                        results.push(json!({"index": i, "op": "release", "name": name, "released": true, "slot": 0}));
+                    }
+                    _ => {
+                        results.push(json!({"index": i, "op": "get", "name": name, "held": false, "holders": []}));
+                    }
+                }
+            }
+            return MockAction::ok(json!({"results": results}).to_string());
+        }
+
+        if route == "/api/v1/kv" {
+            let ops = hit.json()["operations"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            let mut results = Vec::new();
+            for (i, op) in ops.iter().enumerate() {
+                let kind = op["op"].as_str().unwrap_or("");
+                let ns = op["ns"].as_str().unwrap_or("").to_string();
+                s.kv_namespaces.push(ns.clone());
+                let key = op["key"].as_str().unwrap_or("").to_string();
+                match kind {
+                    "get" => {
+                        if let Some((val, ver)) = s.kv.get(&(ns, key.clone())) {
+                            results.push(json!({"index": i, "op": "get", "found": true, "key": key, "value": val, "version": ver}));
+                        } else {
+                            results.push(json!({"index": i, "op": "get", "found": false, "key": key}));
+                        }
+                    }
+                    "getPrefix" => {
+                        results.push(json!({"index": i, "op": "getPrefix", "rows": [], "truncated": false}));
+                    }
+                    _ => {
+                        let ver = s.next_ver;
+                        s.next_ver += 1;
+                        s.kv.insert((ns, key.clone()), (op["value"].clone(), ver));
+                        results.push(json!({"index": i, "op": kind, "applied": true, "key": key, "version": ver}));
+                    }
+                }
+            }
+            return MockAction::ok(json!({"results": results}).to_string());
+        }
+
+        if route == "/api/v1/transaction" {
+            let body = hit.json();
+            let ops_len = body["operations"]
+                .as_array()
+                .map_or(0, |a| {
+                    a.iter()
+                        .map(|o| {
+                            o.get("items")
+                                .and_then(|x| x.as_array())
+                                .map_or(1, |items| items.len())
+                        })
+                        .sum()
+                });
+            let mut results: Vec<Value> = (0..ops_len)
+                .map(|i| json!({"index": i, "type": "push", "status": "queued"}))
+                .collect();
+            if let Some(kvs) = body["kv"].as_array() {
+                for (j, op) in kvs.iter().enumerate() {
+                    let kind = op["op"].as_str().unwrap_or("");
+                    let ns = op["ns"].as_str().unwrap_or("").to_string();
+                    s.kv_namespaces.push(ns.clone());
+                    let key = op["key"].as_str().unwrap_or("").to_string();
+                    let idx = ops_len + j;
+                    match kind {
+                        "check" => {
+                            let ver = s.kv.get(&(ns, key.clone())).map_or(0, |(_, v)| *v);
+                            results.push(json!({"index": idx, "type": "kv", "opIndex": j, "op": "check", "applied": true, "key": key, "version": ver}));
+                        }
+                        "delete" => {
+                            s.kv.remove(&(ns, key.clone()));
+                            results.push(json!({"index": idx, "type": "kv", "opIndex": j, "op": "delete", "applied": true, "key": key}));
+                        }
+                        _ => {
+                            let ver = s.next_ver;
+                            s.next_ver += 1;
+                            s.kv.insert((ns, key.clone()), (op["value"].clone(), ver));
+                            results.push(json!({"index": idx, "type": "kv", "opIndex": j, "op": kind, "applied": true, "key": key, "version": ver}));
+                        }
+                    }
+                }
+            }
+            return MockAction::ok(
+                json!({"transactionId": "tx1", "success": true, "results": results}).to_string(),
+            );
+        }
+
+        if route == "/api/v1/ephemeral/push" {
+            let body = hit.json();
+            let qname = body["queue"].as_str().unwrap_or("").to_string();
+            s.eph_queues.push(qname.clone());
+            let msgs = body["messages"].as_array().cloned().unwrap_or_default();
+            let entry = s.ephemeral.entry(qname).or_default();
+            for m in &msgs {
+                entry.push_back(m["payload"].clone());
+            }
+            return MockAction::ok(json!({"pushed": msgs.len()}).to_string());
+        }
+
+        if route == "/api/v1/ephemeral/pop" {
+            let qname = hit
+                .path
+                .split_once('?')
+                .and_then(|(_, q)| {
+                    q.split('&')
+                        .find_map(|p| p.split_once('=').filter(|(k, _)| *k == "queue").map(|(_, v)| v))
+                })
+                .unwrap_or("")
+                .to_string();
+            s.eph_queues.push(qname.clone());
+            let mut out = Vec::new();
+            if let Some(q) = s.ephemeral.get_mut(&qname) {
+                while let Some(payload) = q.pop_front() {
+                    out.push(json!({"id": "e1", "partition": "Default", "payload": payload, "attempts": 1}));
+                }
+            }
+            return MockAction::ok(json!({"queue": qname, "messages": out}).to_string());
+        }
+
+        if hit.method == "DELETE" && route.starts_with("/api/v1/ephemeral/") {
+            return MockAction::ok(r#"{"deleted":true}"#);
+        }
+
+        MockAction::ok("{}")
+    })
+    .await;
+
+    let q = Queen::connect_to(srv.url()).unwrap();
+    let handle = Stream::from_feed(
+        &q,
+        FeedSource::new()
+            .queues(["invoices"])
+            .namespace("billing")
+            .from(FeedFrom::Earliest),
+    )
+    .window_tumbling(60.0)
+    .aggregate(
+        FeedAggregate::new()
+            .count("count")
+            .field("sum", |m| m["data"]["total"].clone()),
+    )
+    .name("totals")
+    .to("invoice-totals")
+    .run(
+        FeedRunOptions::new("inv-agg")
+            .commit_every_millis(20.0)
+            .position_commit_millis(20.0)
+            .wait_millis(20)
+            .serve_wait_millis(30),
+    )
+    .await
+    .unwrap();
+
+    // Wait until the runner has committed position >= 2.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let commits = handle.metrics()["commits"].as_u64().unwrap_or(0);
+        if commits >= 1 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for commit");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // Query live state via FeedView scoped to "billing"!
+    let view = Stream::view(
+        &q,
+        "inv-agg",
+        ViewOptions::new()
+            .namespace("billing")
+            .timeout_millis(2000),
+    )
+    .unwrap();
+    let got = view.get("totals", "cust-1").await.unwrap();
+    assert_eq!(got["found"], true);
+    assert_eq!(got["value"]["windows"][0]["value"]["count"], 1);
+    let status = view.status().await.unwrap();
+    assert_eq!(status[0]["role"], "active");
+
+    handle.stop().await;
+
+    // Verify complete namespace isolation across KV, Locks, Feed, #about, and query queue!
+    let s = state.lock().unwrap();
+    assert!(!s.feed_namespaces.is_empty());
+    assert!(
+        s.feed_namespaces
+            .iter()
+            .all(|ns| ns.as_deref() == Some("billing")),
+        "every feed call must carry namespace=billing: {:?}",
+        s.feed_namespaces
+    );
+    assert!(!s.lock_namespaces.is_empty());
+    assert!(
+        s.lock_namespaces
+            .iter()
+            .all(|ns| ns.as_deref() == Some("billing")),
+        "every lock call must carry namespace=billing: {:?}",
+        s.lock_namespaces
+    );
+    assert!(!s.kv_namespaces.is_empty());
+    assert!(
+        s.kv_namespaces
+            .iter()
+            .all(|ns| ns == "queen-feed.billing" || ns == "queen-locks.billing"),
+        "every KV op must use queen-feed.billing or queen-locks.billing (never bare queen-feed/queen-locks): {:?}",
+        s.kv_namespaces
+    );
+    let about = &s.kv[&("queen-feed.billing".to_string(), "inv-agg#about".to_string())].0;
+    assert_eq!(about["namespace"], "billing");
+    assert!(
+        s.kv.contains_key(&("queen-feed.billing".to_string(), "inv-agg".to_string())),
+        "position stored in queen-feed.billing"
+    );
+    let expected_q = query_queue_name_in(Some("billing"), "inv-agg", 0);
+    assert!(
+        s.eph_queues.contains(&expected_q),
+        "runner and view must use namespaced query queue {expected_q}: {:?}",
+        s.eph_queues
+    );
+    assert!(
+        !s.eph_queues.contains(&query_queue_name("inv-agg", 0)),
+        "must not touch default-namespace query queue"
+    );
+}

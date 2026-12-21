@@ -229,6 +229,12 @@ export interface QueueStreamRunOptions {
 /** Options of `run()` on a feed source. */
 export interface FeedStreamRunOptions {
   queryId: string
+  /**
+   * Optional Queen namespace scoping position/snapshots (`queen-feed.<namespace>`),
+   * runner lock (`queen-locks.<namespace>`), and feed reads. If also set on
+   * `Stream.fromFeed()`, both values must match.
+   */
+  namespace?: string | undefined
   /** Where a NEW query starts. */
   from?: number | 'now' | 'earliest' | undefined
   waitMillis?: number | undefined
@@ -337,6 +343,8 @@ export interface FromFeedOptions {
   /** Names or patterns; default every queue. */
   queues?: string | string[] | undefined
   queue?: string | string[] | undefined
+  /** Optional Queen namespace scoping feed reads, KV (`queen-feed.<ns>`), and locks (`queen-locks.<ns>`). */
+  namespace?: string | undefined
   partitions?: string | string[] | undefined
   partition?: string | string[] | undefined
   /** Where a NEW query starts (default 'now'). */
@@ -366,7 +374,7 @@ export declare class Stream<M = any, V = any, S extends StreamSourceKind = Strea
   static view(
     queen: unknown,
     queryId: string,
-    opts?: { shards?: number | undefined; timeoutMillis?: number | undefined }
+    opts?: { namespace?: string | undefined; shards?: number | undefined; timeoutMillis?: number | undefined }
   ): FeedView
 
   constructor(args: {

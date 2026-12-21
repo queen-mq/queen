@@ -285,6 +285,92 @@ fn relay_headers(tenant: &str, inbound: &HeaderMap) -> Vec<(HeaderName, HeaderVa
     out
 }
 
+/// Headers for a cross-sub-cluster ephemeral relay: carries `SC_FWD_HEADER`
+/// (not `FWD_HEADER`) so the receiving sub-cluster can still perform its single
+/// rendezvous hop to the local HRW owner while never re-relaying across
+/// sub-clusters.
+fn relay_sc_headers(tenant: &str, inbound: &HeaderMap) -> Vec<(HeaderName, HeaderValue)> {
+    let mut out: Vec<(HeaderName, HeaderValue)> = crate::peerclient::sub_cluster_headers();
+    if let (Ok(k), Ok(v)) = (
+        HeaderName::from_bytes(crate::config::TENANT_HEADER.as_bytes()),
+        HeaderValue::from_str(tenant),
+    ) {
+        out.push((k, v));
+    }
+    if let Some(a) = inbound.get(axum::http::header::AUTHORIZATION) {
+        out.push((axum::http::header::AUTHORIZATION, a.clone()));
+    }
+    out
+}
+
+/// Render a `PeerResponse` verbatim, carrying `Retry-After` back to the caller.
+fn peer_response(r: crate::peerclient::PeerResponse) -> Response {
+    let mut resp = if r.status == StatusCode::NO_CONTENT {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        (
+            r.status,
+            [(axum::http::header::CONTENT_TYPE, "application/json")],
+            r.body,
+        )
+            .into_response()
+    };
+    if let Some(ra) = r.retry_after {
+        resp.headers_mut()
+            .insert(axum::http::header::RETRY_AFTER, ra);
+    }
+    resp
+}
+
+/// Relay an ephemeral request to the sub-cluster that owns its namespace.
+/// Tries each known HTTP address of that sub-cluster until one responds.
+#[allow(clippy::too_many_arguments)]
+async fn relay_sub_cluster(
+    st: &AppState,
+    tenant: &str,
+    inbound: &HeaderMap,
+    method: Method,
+    addrs: &[String],
+    path_and_query: &str,
+    body: Bytes,
+    deadline_ms: u64,
+) -> Response {
+    let headers = relay_sc_headers(tenant, inbound);
+    let mut last_err = String::from("no addresses for target sub-cluster");
+    for addr in addrs {
+        let url = format!("{}{}", addr.trim_end_matches('/'), path_and_query);
+        st.metrics
+            .eph_forwarded
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        match st
+            .peers
+            .call(
+                method.clone(),
+                &url,
+                &headers,
+                body.clone(),
+                std::time::Duration::from_millis(deadline_ms),
+            )
+            .await
+        {
+            Ok(r) => return peer_response(r),
+            Err(e) => last_err = e,
+        }
+    }
+    forward_failed(&last_err)
+}
+
+#[allow(clippy::result_large_err)]
+fn check_namespace(v: Option<&str>) -> Result<Option<&str>, Response> {
+    let Some(ns) = v.filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if !crate::namespaces::valid_name(ns) {
+        return Err(bad_request("invalid namespace name"));
+    }
+    Ok(Some(ns))
+}
+
 /// One relay attempt. `Ok(None)` means the peer answered `owner_moved` — a
 /// placement disagreement, which is the caller's business, not a failure.
 #[allow(clippy::too_many_arguments)]
@@ -319,24 +405,7 @@ async fn relay_once(
     }
     // The owner's answer relayed VERBATIM: the bytes as read, with no UTF-8
     // pass and no second copy (a 16 MiB pop answer was copied once more here).
-    let mut resp = if r.status == StatusCode::NO_CONTENT {
-        StatusCode::NO_CONTENT.into_response()
-    } else {
-        (
-            r.status,
-            [(axum::http::header::CONTENT_TYPE, "application/json")],
-            r.body,
-        )
-            .into_response()
-    };
-    // The one header worth carrying back: a 429 from the owner's rate bucket
-    // without its `Retry-After` would be a refusal the client cannot pace
-    // against, which is the exact thing `quota.rs` renders it for.
-    if let Some(ra) = r.retry_after {
-        resp.headers_mut()
-            .insert(axum::http::header::RETRY_AFTER, ra);
-    }
-    Ok(Some(resp))
+    Ok(Some(peer_response(r)))
 }
 
 /// Read the `code` out of an `{error, code}` envelope. Branching on the CODE and
@@ -469,6 +538,8 @@ struct PushMsg<'a> {
 struct PushBody<'a> {
     queue: String,
     partition: Option<String>,
+    #[serde(default)]
+    namespace: Option<String>,
     #[serde(borrow)]
     messages: Vec<PushMsg<'a>>,
 }
@@ -508,6 +579,10 @@ pub async fn handle_ephemeral_push(
     if let Err(r) = check_name("partition", partition) {
         return r;
     }
+    let ns = match check_namespace(parsed.namespace.as_deref()) {
+        Ok(ns) => ns,
+        Err(r) => return r,
+    };
     if parsed.messages.is_empty() {
         return json(StatusCode::CREATED, "{\"pushed\":0}".to_string());
     }
@@ -515,6 +590,7 @@ pub async fn handle_ephemeral_push(
         return bad_request(&format!("at most {MAX_ITEMS_PER_CALL} messages per push"));
     }
     let forwarded = is_forwarded(&headers);
+    let sc_forwarded = crate::peerclient::sub_cluster_forwarded(&headers);
     // RUNG 3 IS CHARGED ONCE PER REQUEST, AT THE BROKER THE CLIENT REACHED.
     //
     // A relayed push passes 0 messages here, which by `gate_push`'s own rule
@@ -524,13 +600,35 @@ pub async fn handle_ephemeral_push(
     // effective ceiling depend on how its queue names happened to hash. Rung 1
     // (this broker's kill switch) and rung 2 (is this tenant granted here at all)
     // are properties of the RECEIVING broker and still apply to every hop.
-    let charge = if forwarded {
+    let charge = if forwarded || sc_forwarded {
         0
     } else {
         parsed.messages.len() as i64
     };
     if let Some(r) = gated(&st, tenant.as_str(), Surface::EphPush, charge) {
         return r;
+    }
+
+    // Namespace sub-cluster routing: relay to the sub-cluster that owns this
+    // queue's namespace before local HRW placement.
+    if !forwarded && !sc_forwarded {
+        if let Some(addrs) = st
+            .rsm
+            .ephemeral_sub_cluster_addrs(tenant.as_str(), &parsed.queue, ns)
+            .await
+        {
+            return relay_sub_cluster(
+                &st,
+                tenant.as_str(),
+                &headers,
+                Method::POST,
+                &addrs,
+                "/api/v1/ephemeral/push",
+                body,
+                FORWARD_DEADLINE_MS,
+            )
+            .await;
+        }
     }
 
     // §3.7 — placement, before any state is touched. A `Remote` verdict also
@@ -668,6 +766,39 @@ pub async fn handle_ephemeral_pop(
         .and_then(|v| v.parse::<i64>().ok())
         .unwrap_or(st.pop_default_timeout_ms as i64)
         .clamp(0, MAX_TIMEOUT_MS);
+    let ns = match check_namespace(q.get("namespace").map(String::as_str)) {
+        Ok(ns) => ns,
+        Err(r) => return r,
+    };
+
+    if !is_forwarded(&headers) && !crate::peerclient::sub_cluster_forwarded(&headers) {
+        if let Some(addrs) = st
+            .rsm
+            .ephemeral_sub_cluster_addrs(tenant.as_str(), queue, ns)
+            .await
+        {
+            let deadline_ms = if wait {
+                (timeout_ms.max(0) as u64).saturating_add(FORWARD_SLACK_MS)
+            } else {
+                FORWARD_DEADLINE_MS
+            };
+            let pq = match uri.query() {
+                Some(qs) => format!("/api/v1/ephemeral/pop?{qs}"),
+                None => "/api/v1/ephemeral/pop".to_string(),
+            };
+            return relay_sub_cluster(
+                &st,
+                tenant.as_str(),
+                &headers,
+                Method::GET,
+                &addrs,
+                &pq,
+                Bytes::new(),
+                deadline_ms,
+            )
+            .await;
+        }
+    }
 
     // §3.7 — placement. A NAMED partition routes exactly; a partition-less pop
     // takes the v1 rule of `route_queue` (serve this broker's share of the queue
@@ -874,6 +1005,8 @@ struct AckOne {
 struct AckBody {
     queue: String,
     group: Option<String>,
+    #[serde(default)]
+    namespace: Option<String>,
     #[serde(deserialize_with = "bounded_acks")]
     acks: Vec<AckOne>,
 }
@@ -948,6 +1081,29 @@ pub async fn handle_ephemeral_ack(
     }
     if parsed.acks.len() > MAX_ITEMS_PER_CALL {
         return bad_request(&format!("at most {MAX_ITEMS_PER_CALL} acks per call"));
+    }
+    let ns = match check_namespace(parsed.namespace.as_deref()) {
+        Ok(ns) => ns,
+        Err(r) => return r,
+    };
+    if !is_forwarded(&headers) && !crate::peerclient::sub_cluster_forwarded(&headers) {
+        if let Some(addrs) = st
+            .rsm
+            .ephemeral_sub_cluster_addrs(tenant.as_str(), &parsed.queue, ns)
+            .await
+        {
+            return relay_sub_cluster(
+                &st,
+                tenant.as_str(),
+                &headers,
+                Method::POST,
+                &addrs,
+                "/api/v1/ephemeral/ack",
+                body,
+                FORWARD_DEADLINE_MS,
+            )
+            .await;
+        }
     }
 
     // §3.7 — an ack must reach the ring that holds the LEASE, which is the
@@ -1113,6 +1269,8 @@ pub async fn handle_ephemeral_configure(
 #[derive(Deserialize)]
 struct QueueOnlyBody {
     queue: String,
+    #[serde(default)]
+    namespace: Option<String>,
 }
 
 /// `POST /api/v1/ephemeral/reset` — 200 `{queue, dropped}`.
@@ -1139,6 +1297,29 @@ pub async fn handle_ephemeral_reset(
     };
     if let Err(r) = check_name("queue", &parsed.queue) {
         return r;
+    }
+    let ns = match check_namespace(parsed.namespace.as_deref()) {
+        Ok(ns) => ns,
+        Err(r) => return r,
+    };
+    if !is_forwarded(&headers) && !crate::peerclient::sub_cluster_forwarded(&headers) {
+        if let Some(addrs) = st
+            .rsm
+            .ephemeral_sub_cluster_addrs(tenant.as_str(), &parsed.queue, ns)
+            .await
+        {
+            return relay_sub_cluster(
+                &st,
+                tenant.as_str(),
+                &headers,
+                Method::POST,
+                &addrs,
+                "/api/v1/ephemeral/reset",
+                body,
+                FORWARD_DEADLINE_MS,
+            )
+            .await;
+        }
     }
     let dropped = st
         .ephemeral
@@ -1183,6 +1364,7 @@ pub async fn handle_ephemeral_delete_queue(
     Extension(tenant): Extension<Tenant>,
     headers: HeaderMap,
     Path(queue): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     if let Some(r) = gated(&st, tenant.as_str(), Surface::EphAdmin, 0) {
         return r;
@@ -1190,6 +1372,10 @@ pub async fn handle_ephemeral_delete_queue(
     if let Err(r) = check_name("queue", &queue) {
         return r;
     }
+    let ns = match check_namespace(q.get("namespace").map(String::as_str)) {
+        Ok(ns) => ns,
+        Err(r) => return r,
+    };
     // A peer relaying its delete: drop this node's rings, nothing else (the
     // declaration is one replicated row, removed once by the node served).
     if is_forwarded(&headers) {
@@ -1202,6 +1388,32 @@ pub async fn handle_ephemeral_delete_queue(
         out.push('}');
         return json(StatusCode::OK, out);
     }
+    // A delete relayed from another sub-cluster after the declaration was
+    // removed: drop this node's rings AND fan out to this sub-cluster's peers.
+    if crate::peerclient::sub_cluster_forwarded(&headers) {
+        let deleted = st.ephemeral.remove(tenant.as_str(), &queue);
+        fan_out(
+            &st,
+            tenant.as_str(),
+            &headers,
+            Method::DELETE,
+            format!("/api/v1/ephemeral/queue/{}", percent_path(&queue)),
+            Bytes::new(),
+        );
+        let mut out = String::with_capacity(48 + queue.len());
+        out.push_str("{\"queue\":\"");
+        crate::util::json_escape_into(&mut out, &queue);
+        out.push_str("\",\"deleted\":");
+        out.push_str(if deleted { "true" } else { "false" });
+        out.push('}');
+        return json(StatusCode::OK, out);
+    }
+    // Look up the owning sub-cluster BEFORE `dispatch_api` removes the catalog
+    // row `eph/<queue>`.
+    let remote_addrs = st
+        .rsm
+        .ephemeral_sub_cluster_addrs(tenant.as_str(), &queue, ns)
+        .await;
     let resp = crate::handlers::raft::dispatch_api(
         &st,
         tenant.as_str(),
@@ -1212,14 +1424,29 @@ pub async fn handle_ephemeral_delete_queue(
     )
     .await;
     if resp.status().is_success() {
-        fan_out(
-            &st,
-            tenant.as_str(),
-            &headers,
-            Method::DELETE,
-            format!("/api/v1/ephemeral/queue/{}", percent_path(&queue)),
-            Bytes::new(),
-        );
+        let path = format!("/api/v1/ephemeral/queue/{}", percent_path(&queue));
+        if let Some(addrs) = remote_addrs {
+            let _ = relay_sub_cluster(
+                &st,
+                tenant.as_str(),
+                &headers,
+                Method::DELETE,
+                &addrs,
+                &path,
+                Bytes::new(),
+                FORWARD_DEADLINE_MS,
+            )
+            .await;
+        } else {
+            fan_out(
+                &st,
+                tenant.as_str(),
+                &headers,
+                Method::DELETE,
+                path,
+                Bytes::new(),
+            );
+        }
     }
     resp
 }
@@ -1233,9 +1460,39 @@ pub async fn handle_ephemeral_queues(
     State(st): State<Arc<AppState>>,
     Extension(_authed): Extension<crate::auth::AuthedSub>,
     Extension(tenant): Extension<Tenant>,
+    headers: HeaderMap,
+    uri: Uri,
+    Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     if let Some(r) = gated(&st, tenant.as_str(), Surface::EphAdmin, 0) {
         return r;
+    }
+    let ns = match check_namespace(q.get("namespace").map(String::as_str)) {
+        Ok(ns) => ns,
+        Err(r) => return r,
+    };
+    if ns.is_some() && !crate::peerclient::sub_cluster_forwarded(&headers) {
+        if let Some(addrs) = st
+            .rsm
+            .ephemeral_sub_cluster_addrs(tenant.as_str(), "", ns)
+            .await
+        {
+            let pq = match uri.query() {
+                Some(qs) => format!("/api/v1/ephemeral/queues?{qs}"),
+                None => "/api/v1/ephemeral/queues".to_string(),
+            };
+            return relay_sub_cluster(
+                &st,
+                tenant.as_str(),
+                &headers,
+                Method::GET,
+                &addrs,
+                &pq,
+                Bytes::new(),
+                FORWARD_DEADLINE_MS,
+            )
+            .await;
+        }
     }
     let rows = st.ephemeral.list(tenant.as_str());
     let mut out = String::with_capacity(128 + rows.len() * 256);
@@ -1318,6 +1575,8 @@ pub async fn handle_ephemeral_depth(
     State(st): State<Arc<AppState>>,
     Extension(_authed): Extension<crate::auth::AuthedSub>,
     Extension(tenant): Extension<Tenant>,
+    headers: HeaderMap,
+    uri: Uri,
     Path(queue): Path<String>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
@@ -1331,6 +1590,33 @@ pub async fn handle_ephemeral_depth(
     if let Some(g) = group {
         if let Err(r) = check_name("group", g) {
             return r;
+        }
+    }
+    let ns = match check_namespace(q.get("namespace").map(String::as_str)) {
+        Ok(ns) => ns,
+        Err(r) => return r,
+    };
+    if !is_forwarded(&headers) && !crate::peerclient::sub_cluster_forwarded(&headers) {
+        if let Some(addrs) = st
+            .rsm
+            .ephemeral_sub_cluster_addrs(tenant.as_str(), &queue, ns)
+            .await
+        {
+            let pq = match uri.query() {
+                Some(qs) => format!("/api/v1/ephemeral/queues/{}/depth?{qs}", percent_path(&queue)),
+                None => format!("/api/v1/ephemeral/queues/{}/depth", percent_path(&queue)),
+            };
+            return relay_sub_cluster(
+                &st,
+                tenant.as_str(),
+                &headers,
+                Method::GET,
+                &addrs,
+                &pq,
+                Bytes::new(),
+                FORWARD_DEADLINE_MS,
+            )
+            .await;
         }
     }
     let Some(d) = st.ephemeral.depth_detail(tenant.as_str(), &queue, group) else {

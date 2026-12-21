@@ -14,6 +14,7 @@
 //! A 4xx other than 429 never triggers any of them: it is the caller's
 //! mistake, and repeating it just delays the error.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use rand::Rng;
@@ -26,7 +27,10 @@ use queen_protocol::{
 
 use crate::config::{Config, RetryKind};
 use crate::error::{Error, Result};
-use crate::lb::LoadBalancer;
+use crate::lb::{LoadBalancer, Strategy};
+use crate::namespace_router::{
+    FetchFn, NamespaceRouter, RouteHint, ROUTES_PATH, WRONG_GROUP_CODE,
+};
 use crate::{pop_frames, push_binary};
 
 /// Per-request knobs.
@@ -40,6 +44,13 @@ pub(crate) struct Opts {
     pub retry_kind: RetryKindOpt,
     /// The body's `Content-Type`, when it is not the client's JSON.
     pub content_type: Option<&'static str>,
+    /// Where [`Strategy::Namespace`] should route this request's first attempt.
+    pub route: Option<RouteHint>,
+    /// Disable the outer 5xx/network retry and failover loop (one attempt, one
+    /// backend) for non-idempotent writes (KV `put_if_absent`/`incr`/`delete`/
+    /// conditional `put`, lock `release`/`renew`/ownerless `acquire`).
+    /// Does not disable 429 in-place retry.
+    pub no_failover_retry: bool,
 }
 
 pub(crate) type RetryKindOpt = Option<RetryKind>;
@@ -52,6 +63,23 @@ impl Opts {
         }
     }
 
+    pub fn route(hint: RouteHint) -> Self {
+        Self {
+            route: Some(hint),
+            ..Default::default()
+        }
+    }
+
+    pub fn with_route(mut self, hint: Option<RouteHint>) -> Self {
+        self.route = hint;
+        self
+    }
+
+    pub fn no_failover_retry(mut self) -> Self {
+        self.no_failover_retry = true;
+        self
+    }
+
     pub fn kind(mut self, kind: RetryKind) -> Self {
         self.retry_kind = Some(kind);
         self
@@ -61,6 +89,16 @@ impl Opts {
         self.timeout = Some(t);
         self
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Target<'a> {
+    Backend(usize),
+    Routed {
+        base_url: &'a str,
+        group: usize,
+        seed_idx: Option<usize>,
+    },
 }
 
 pub(crate) struct HttpClient {
@@ -81,7 +119,7 @@ fn bearer(token: &str) -> Result<reqwest::header::HeaderValue> {
 }
 
 impl HttpClient {
-    pub fn new(config: Config) -> Result<Self> {
+    pub fn new(config: Config) -> Result<Arc<Self>> {
         config.validate()?;
 
         let lb = LoadBalancer::new(
@@ -126,19 +164,52 @@ impl HttpClient {
             }
         };
 
-        Ok(Self {
+        let http = Arc::new(Self {
             clients,
             lb,
             config,
-        })
+        });
+
+        if http.config.strategy == Strategy::Namespace {
+            let weak = Arc::downgrade(&http);
+            let fetch: FetchFn = Arc::new(move || {
+                let weak = weak.clone();
+                Box::pin(async move {
+                    let Some(client) = weak.upgrade() else {
+                        return Err(Error::Invalid("client closed".into()));
+                    };
+                    client.get_bytes(ROUTES_PATH, &Opts::default()).await
+                })
+            });
+            let nr_cfg = http.config.namespace_routing.clone().unwrap_or_default();
+            let fallback_suspect_ms = http.config.health_retry_after.as_millis() as u64;
+            let router =
+                NamespaceRouter::new(http.lb.urls(), nr_cfg, fallback_suspect_ms, Some(fetch));
+            http.lb.set_namespace_router(Arc::clone(&router));
+            router.start();
+        }
+
+        Ok(http)
+    }
+
+    /// Stop background tasks held by the transport (e.g. the namespace router).
+    pub fn close(&self) {
+        self.lb.close_namespace_router();
+    }
+
+    /// The attached [`NamespaceRouter`], when [`Strategy::Namespace`] is active.
+    pub fn namespace_router(&self) -> Option<Arc<NamespaceRouter>> {
+        self.lb.namespace_router()
     }
 
     /// A client to one node, with this client's credentials, timeouts and
     /// retry policy (the JS client's `#nodeClient`): no Host override and the
     /// plain JSON wire, so it speaks to that node exactly as configured.
-    pub fn for_node(&self, base_url: &str) -> Result<HttpClient> {
+    pub fn for_node(&self, base_url: &str) -> Result<Arc<HttpClient>> {
         let mut config = self.config.clone();
         config.urls = vec![base_url.to_string()];
+        config.strategy = Strategy::RoundRobin;
+        config.namespace_routing = None;
         config.host_header = None;
         config.binary_push = false;
         config.push_compression = false;
@@ -180,7 +251,37 @@ impl HttpClient {
         self.clients.get(backend).unwrap_or(&self.clients[0])
     }
 
-    /// Full send: failover across backends, retry within one, 429 in place.
+    fn request_url_for(&self, target: &Target<'_>, path: &str) -> String {
+        match *target {
+            Target::Backend(backend) => self.request_url(backend, path),
+            Target::Routed {
+                base_url,
+                seed_idx: Some(idx),
+                ..
+            } => {
+                if self.config.host_header.is_some() {
+                    self.request_url(idx, path)
+                } else {
+                    format!("{base_url}{path}")
+                }
+            }
+            Target::Routed { base_url, .. } => format!("{base_url}{path}"),
+        }
+    }
+
+    fn client_for_target(&self, target: &Target<'_>) -> &reqwest::Client {
+        match *target {
+            Target::Backend(backend) => self.client_for(backend),
+            Target::Routed {
+                seed_idx: Some(idx),
+                ..
+            } => self.client_for(idx),
+            Target::Routed { seed_idx: None, .. } => &self.clients[0],
+        }
+    }
+
+    /// Full send: optional namespace-routed first attempt, failover across
+    /// backends, retry within one, 429 in place.
     async fn send(
         &self,
         method: reqwest::Method,
@@ -189,11 +290,165 @@ impl HttpClient {
         opts: &Opts,
     ) -> Result<Option<Vec<u8>>> {
         let n = self.lb.urls().len();
+        let mut attempted: Vec<usize> = Vec::with_capacity(n);
+        let mut total_attempted: usize = 0;
+        let mut last: Option<Error> = None;
+
+        // Under Strategy::Namespace, the first attempt of a request that names
+        // its route goes directly to its namespace's group; whatever the router
+        // cannot place, and every retry/failover, falls back to any configured node.
+        let routed_target = opts
+            .route
+            .as_ref()
+            .and_then(|h| self.lb.route_url(h))
+            .and_then(|(base_url, group)| {
+                let seed_idx = self.lb.urls().iter().position(|u| u == &base_url);
+                if self.config.host_header.is_some() && seed_idx.is_none() {
+                    None
+                } else {
+                    Some((base_url, group, seed_idx))
+                }
+            });
+
+        if let Some((base_url, group, seed_idx)) = routed_target {
+            let target = Target::Routed {
+                base_url: &base_url,
+                group,
+                seed_idx,
+            };
+            total_attempted += 1;
+            if let Some(idx) = seed_idx {
+                attempted.push(idx);
+            }
+
+            match self
+                .attempt_with_429(method.clone(), &target, path, body.clone(), opts)
+                .await
+            {
+                Ok(v) => {
+                    if let Some(idx) = seed_idx {
+                        self.lb.mark_healthy(idx);
+                    }
+                    return Ok(v);
+                }
+                Err(e) => {
+                    if matches!(e, Error::Token(_)) {
+                        return Err(e);
+                    }
+                    let status = e.status();
+                    let is_client_error = matches!(status, Some(s) if (400..500).contains(&s));
+                    if is_client_error {
+                        if is_wrong_group(&e) {
+                            self.lb.route_failed(&base_url, true);
+                        }
+                        return Err(e);
+                    }
+                    self.lb.route_failed(&base_url, false);
+                    if let Some(idx) = seed_idx {
+                        self.lb.mark_unhealthy(idx);
+                    }
+                    if opts.no_failover_retry {
+                        return Err(e);
+                    }
+                    last = Some(e);
+                }
+            }
+
+            // Routed first attempt failed with a 5xx or transport fault: fall
+            // back to configured backends (any broker node can forward).
+            let has_other_seed =
+                self.config.failover && (n > 1 || (n == 1 && seed_idx.is_none()));
+            if has_other_seed {
+                for _ in 0..n {
+                    let backend = self.lb.pick(opts.affinity_key.as_deref());
+                    if attempted.contains(&backend) {
+                        continue;
+                    }
+                    attempted.push(backend);
+                    total_attempted += 1;
+                    let target = Target::Backend(backend);
+
+                    match self
+                        .attempt_with_429(method.clone(), &target, path, body.clone(), opts)
+                        .await
+                    {
+                        Ok(v) => {
+                            self.lb.mark_healthy(backend);
+                            return Ok(v);
+                        }
+                        Err(e) => {
+                            if matches!(e, Error::Token(_)) {
+                                return Err(e);
+                            }
+                            let is_client_error =
+                                matches!(e.status(), Some(s) if (400..500).contains(&s));
+                            if !is_client_error {
+                                self.lb.mark_unhealthy(backend);
+                            }
+                            if is_client_error {
+                                return Err(e);
+                            }
+                            last = Some(e);
+                        }
+                    }
+                }
+            } else if self.config.retry_attempts > 1 {
+                let backend = self.lb.pick(opts.affinity_key.as_deref());
+                let target = Target::Backend(backend);
+                match self
+                    .attempt_with_retry_from(method, &target, path, body, opts, 1, last.take())
+                    .await
+                {
+                    Ok(v) => {
+                        self.lb.mark_healthy(backend);
+                        return Ok(v);
+                    }
+                    Err(e) => {
+                        let is_client_error =
+                            matches!(e.status(), Some(s) if (400..500).contains(&s));
+                        if !is_client_error && !matches!(e, Error::Token(_)) {
+                            self.lb.mark_unhealthy(backend);
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+
+            return Err(match last {
+                Some(e) if total_attempted > 1 => Error::AllBackendsFailed {
+                    attempted: total_attempted,
+                    last: Box::new(e),
+                },
+                Some(e) => e,
+                None => Error::Network("no backend available".into()),
+            });
+        }
+
+        // Non-routed path.
+        if opts.no_failover_retry {
+            let backend = self.lb.pick(opts.affinity_key.as_deref());
+            let target = Target::Backend(backend);
+            return match self
+                .attempt_with_429(method, &target, path, body, opts)
+                .await
+            {
+                Ok(v) => {
+                    self.lb.mark_healthy(backend);
+                    Ok(v)
+                }
+                Err(e) => {
+                    let is_client_error =
+                        matches!(e.status(), Some(s) if (400..500).contains(&s));
+                    if !is_client_error && !matches!(e, Error::Token(_)) {
+                        self.lb.mark_unhealthy(backend);
+                    }
+                    Err(e)
+                }
+            };
+        }
+
         let use_failover = self.config.failover && n > 1;
         let rounds = if use_failover { n } else { 1 };
-
-        let mut attempted: Vec<usize> = Vec::with_capacity(rounds);
-        let mut last: Option<Error> = None;
 
         for _ in 0..rounds {
             let backend = self.lb.pick(opts.affinity_key.as_deref());
@@ -201,15 +456,24 @@ impl HttpClient {
                 continue;
             }
             attempted.push(backend);
+            let target = Target::Backend(backend);
 
             let result = if use_failover {
                 // Failover already provides the "try elsewhere" behaviour, so
                 // one attempt per backend.
-                self.attempt_with_429(method.clone(), backend, path, body.clone(), opts)
+                self.attempt_with_429(method.clone(), &target, path, body.clone(), opts)
                     .await
             } else {
-                self.attempt_with_retry(method.clone(), backend, path, body.clone(), opts)
-                    .await
+                self.attempt_with_retry_from(
+                    method.clone(),
+                    &target,
+                    path,
+                    body.clone(),
+                    opts,
+                    0,
+                    None,
+                )
+                .await
             };
 
             match result {
@@ -218,6 +482,9 @@ impl HttpClient {
                     return Ok(v);
                 }
                 Err(e) => {
+                    if matches!(e, Error::Token(_)) {
+                        return Err(e);
+                    }
                     // 429 is not a health signal — the backend answered. Nor is
                     // any other 4xx, which is the caller's fault.
                     let status = e.status();
@@ -244,18 +511,36 @@ impl HttpClient {
     }
 
     /// Single backend, `retry_attempts` tries with exponential backoff.
-    async fn attempt_with_retry(
+    #[allow(clippy::too_many_arguments)]
+    async fn attempt_with_retry_from(
         &self,
         method: reqwest::Method,
-        backend: usize,
+        target: &Target<'_>,
         path: &str,
         body: Option<Vec<u8>>,
         opts: &Opts,
+        start_attempt: u32,
+        mut last: Option<Error>,
     ) -> Result<Option<Vec<u8>>> {
-        let mut last: Option<Error> = None;
-        for attempt in 0..self.config.retry_attempts {
+        if start_attempt > 0 {
+            if let Some(ref e) = last {
+                if !e.is_retryable() {
+                    return Err(last.unwrap());
+                }
+                let delay = self.config.retry_delay * 2u32.pow(start_attempt - 1);
+                tracing::warn!(
+                    path,
+                    attempt = start_attempt,
+                    delay_ms = delay.as_millis() as u64,
+                    error = %e,
+                    "retrying request"
+                );
+                tokio::time::sleep(delay).await;
+            }
+        }
+        for attempt in start_attempt..self.config.retry_attempts {
             match self
-                .attempt_with_429(method.clone(), backend, path, body.clone(), opts)
+                .attempt_with_429(method.clone(), target, path, body.clone(), opts)
                 .await
             {
                 Ok(v) => return Ok(v),
@@ -285,7 +570,7 @@ impl HttpClient {
     async fn attempt_with_429(
         &self,
         method: reqwest::Method,
-        backend: usize,
+        target: &Target<'_>,
         path: &str,
         body: Option<Vec<u8>>,
         opts: &Opts,
@@ -313,7 +598,7 @@ impl HttpClient {
             match self
                 .attempt_once(
                     method.clone(),
-                    backend,
+                    target,
                     path,
                     body.clone(),
                     opts,
@@ -373,17 +658,17 @@ impl HttpClient {
     async fn attempt_once(
         &self,
         method: reqwest::Method,
-        backend: usize,
+        target: &Target<'_>,
         path: &str,
         body: Option<Vec<u8>>,
         opts: &Opts,
         token: Option<&str>,
     ) -> Result<Option<Vec<u8>>> {
-        let url = self.request_url(backend, path);
+        let url = self.request_url_for(target, path);
         let timeout = opts.timeout.unwrap_or(self.config.timeout);
 
         let mut req = self
-            .client_for(backend)
+            .client_for_target(target)
             .request(method, &url)
             .timeout(timeout);
         if let Some(t) = token {
@@ -400,6 +685,12 @@ impl HttpClient {
             .send()
             .await
             .map_err(|e| map_reqwest_error(e, timeout))?;
+        if let Target::Routed {
+            base_url, group, ..
+        } = *target
+        {
+            self.lb.observe_route(base_url, group, resp.headers());
+        }
         let status = resp.status();
 
         if status == reqwest::StatusCode::NO_CONTENT {
@@ -637,6 +928,12 @@ impl HttpClient {
         decode(out)
     }
 
+    /// For endpoints that answer with raw bytes (e.g. `GET /api/v1/namespaces`).
+    pub async fn get_bytes(&self, path: &str, opts: &Opts) -> Result<Vec<u8>> {
+        let out = self.send(reqwest::Method::GET, path, None, opts).await?;
+        Ok(out.unwrap_or_default())
+    }
+
     /// For endpoints that answer with something other than JSON (Prometheus
     /// metrics, notably).
     pub async fn get_text(&self, path: &str, opts: &Opts) -> Result<String> {
@@ -645,6 +942,15 @@ impl HttpClient {
             .map(|b| String::from_utf8_lossy(&b).into_owned())
             .unwrap_or_default())
     }
+}
+
+fn is_wrong_group(e: &Error) -> bool {
+    e.code().is_some_and(|c| c.as_str() == WRONG_GROUP_CODE)
+        || matches!(
+            e,
+            Error::Http { message, .. }
+                if message == WRONG_GROUP_CODE || message.starts_with("wrong_group:")
+        )
 }
 
 fn decode<T: DeserializeOwned>(body: Option<Vec<u8>>) -> Result<Option<T>> {
@@ -763,7 +1069,7 @@ mod tests {
     use super::*;
     use crate::config::Retry429;
 
-    fn client(cfg: Config) -> HttpClient {
+    fn client(cfg: Config) -> Arc<HttpClient> {
         HttpClient::new(cfg).unwrap()
     }
 

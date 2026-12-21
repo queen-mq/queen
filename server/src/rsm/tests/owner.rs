@@ -400,8 +400,29 @@ fn an_effect_names_its_owners() {
     assert_eq!(owners(&kv("billing")), vec![ns("billing")]);
     assert_eq!(owners(&kv("queen-locks.billing")), vec![ns("billing")]);
     assert_eq!(owners(&kv("queen-locks")), vec![ns("")]);
+    assert_eq!(owners(&kv("queen-kafka.billing")), vec![ns("billing")]);
+    assert_eq!(owners(&kv("queen-kafka")), vec![ns("")]);
     assert_eq!(owners(&kv(namespaces::CATALOG_KV_NS)), vec![Owner::Group]);
     assert_eq!(owners(&kv(namespaces::CROSS_KV_NS)), vec![Owner::Group]);
+    // Ephemeral config rows belong to the namespace named in their options.
+    assert_eq!(
+        owners(&Effect::EphemeralConfigSet {
+            tenant: TENANT.into(),
+            queue: "inbox".into(),
+            options: br#"{"namespace":"billing","maxBytes":1024}"#.to_vec(),
+            updated_at_us: 1,
+        }),
+        vec![ns("billing")]
+    );
+    assert_eq!(
+        owners(&Effect::EphemeralConfigSet {
+            tenant: TENANT.into(),
+            queue: "plain-eph".into(),
+            options: br#"{"maxBytes":1024}"#.to_vec(),
+            updated_at_us: 1,
+        }),
+        vec![ns("")]
+    );
     // A discovery group is the namespace it discovers.
     let meta = GroupMeta {
         id: [0; 16],

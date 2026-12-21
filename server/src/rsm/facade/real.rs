@@ -99,6 +99,7 @@ pub use cluster::{NODE_CHANGED_SUB_CLUSTER, SUB_CLUSTER_RETIRED};
 mod kv;
 /// A namespace move's calls to this group (`crate::rsm::moving`).
 mod moving;
+pub(in crate::rsm::facade) use phase2::{iso_ms, kafka_groups};
 mod phase2;
 #[cfg(test)]
 mod pop_pieces_tests;
@@ -7950,8 +7951,13 @@ impl Rsm for RaftFacade {
                     .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
                     .and_then(|v| v.get("enabled").and_then(serde_json::Value::as_bool))
                     .unwrap_or(true);
+                let asleep = crate::rsm::moving::sleeping(r)?;
                 let mut configs = Vec::new();
                 r.scan_eph_configs(usize::MAX, &mut |tenant, queue, row| {
+                    let ns = crate::rsm::owner::namespace_of_eph_options(&row.options);
+                    if asleep.contains(&crate::rsm::owner::NsKey::new(tenant, &ns)) {
+                        return true;
+                    }
                     if let Ok(options) = serde_json::from_slice(&row.options) {
                         configs.push((tenant.to_string(), queue.to_string(), options));
                     }
@@ -7993,8 +7999,13 @@ impl Rsm for RaftFacade {
                     .and_then(|v| v.get("enabled").and_then(serde_json::Value::as_bool))
                     .unwrap_or(default))
             };
+            let asleep = crate::rsm::moving::sleeping(r)?;
             let mut ephemeral_configs = Vec::new();
             r.scan_eph_configs(usize::MAX, &mut |tenant, queue, row| {
+                let ns = crate::rsm::owner::namespace_of_eph_options(&row.options);
+                if asleep.contains(&crate::rsm::owner::NsKey::new(tenant, &ns)) {
+                    return true;
+                }
                 if let Ok(options) = serde_json::from_slice(&row.options) {
                     ephemeral_configs.push((tenant.to_string(), queue.to_string(), options));
                 }
@@ -9044,6 +9055,15 @@ fn sub_cluster_builder(ctx: &RsmBuildCtx, n: usize) -> Arc<dyn Rsm> {
             local.push(false);
         }
     }
+    let kafka = crate::config::KafkaFacadeConfig::from_env()
+        .enabled
+        .then(|| {
+            std::env::var("QUEEN_KAFKA_ADVERTISED_ADDR")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        })
+        .flatten();
     let me = cat::NodeRow {
         id: me_id,
         name: std::env::var("QUEEN_NODE_NAME")
@@ -9053,6 +9073,7 @@ fn sub_cluster_builder(ctx: &RsmBuildCtx, n: usize) -> Arc<dyn Rsm> {
         sub_cluster: n,
         raft: me_node.raft.clone(),
         http: me_node.http.clone(),
+        kafka,
         zone: std::env::var("QUEEN_ZONE").ok().filter(|z| !z.is_empty()),
         catalog_member: catalog.is_some(),
     };

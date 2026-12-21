@@ -91,6 +91,15 @@ pub const FEED_KV_NS: &str = "queen-feed";
 /// [`valid_name`] fits the 64-byte KV namespace ceiling.
 pub const FEED_KV_NS_PREFIX: &str = "queen-feed.";
 
+/// The KV namespace of the Kafka facade's coordinator state (consumer group
+/// index, live presence, transactions) and default-namespace topic records.
+pub const KAFKA_KV_NS: &str = "queen-kafka";
+
+/// The prefix of a declared namespace's Kafka topic records KV namespace:
+/// `queen-kafka.<namespace>`. Same 12-byte length as [`LOCKS_KV_NS_PREFIX`],
+/// so every [`valid_name`] fits the 64-byte KV namespace ceiling.
+pub const KAFKA_KV_NS_PREFIX: &str = "queen-kafka.";
+
 /// The longest namespace name. A KV namespace is at most 64 bytes, and a
 /// namespace's locks live in `queen-locks.<namespace>`, 12 bytes more (the
 /// longest of the broker's `<prefix>.<namespace>` KV prefixes).
@@ -430,19 +439,25 @@ pub fn group_of_lease(lease: &str) -> Option<usize> {
 
 /// The namespace a KV op of KV namespace `kv_ns` belongs to: `kv_ns` itself,
 /// except the broker's own. The catalog, cross-step state, and the default
-/// namespace's locks, connectors and feed streams are the default namespace's;
-/// `queen-locks.<namespace>`, `queen-pg.<namespace>` and
-/// `queen-feed.<namespace>` are `<namespace>`'s.
+/// namespace's locks, connectors, feed streams and Kafka state are the default
+/// namespace's; `queen-locks.<namespace>`, `queen-pg.<namespace>`,
+/// `queen-feed.<namespace>` and `queen-kafka.<namespace>` are `<namespace>`'s.
 pub fn namespace_of_kv_ns(kv_ns: &str) -> &str {
     if kv_ns == CATALOG_KV_NS
         || kv_ns == LOCKS_KV_NS
         || kv_ns == CROSS_KV_NS
         || kv_ns == PG_KV_NS
         || kv_ns == FEED_KV_NS
+        || kv_ns == KAFKA_KV_NS
     {
         return DEFAULT;
     }
-    for prefix in [LOCKS_KV_NS_PREFIX, PG_KV_NS_PREFIX, FEED_KV_NS_PREFIX] {
+    for prefix in [
+        LOCKS_KV_NS_PREFIX,
+        PG_KV_NS_PREFIX,
+        FEED_KV_NS_PREFIX,
+        KAFKA_KV_NS_PREFIX,
+    ] {
         if let Some(ns) = kv_ns.strip_prefix(prefix) {
             if !ns.is_empty() {
                 return ns;
@@ -498,6 +513,16 @@ pub fn feed_kv_ns(namespace: &str) -> String {
     }
 }
 
+/// The KV namespace that holds the Kafka topic records (`qk:topiccfg:<topic>`)
+/// of `namespace`'s topics.
+pub fn kafka_kv_ns(namespace: &str) -> String {
+    if namespace.is_empty() {
+        KAFKA_KV_NS.to_string()
+    } else {
+        format!("{KAFKA_KV_NS_PREFIX}{namespace}")
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The catalog
 // ---------------------------------------------------------------------------
@@ -510,6 +535,13 @@ pub fn namespace_key(namespace: &str) -> String {
 /// The catalog key of queue `queue`.
 pub fn queue_key(queue: &str) -> String {
     format!("q/{queue}")
+}
+
+/// The catalog key of declared ephemeral queue `queue`. Separate from
+/// [`queue_key`] because an ephemeral queue and a durable queue may share the
+/// same name.
+pub fn eph_queue_key(queue: &str) -> String {
+    format!("eph/{queue}")
 }
 
 /// A declared namespace's catalog row: the group it lives in.
@@ -609,6 +641,7 @@ mod tests {
             assert!(locks_kv_ns(ok).len() <= 64, "{ok}");
             assert!(pg_kv_ns(ok).len() <= 64, "{ok}");
             assert!(feed_kv_ns(ok).len() <= 64, "{ok}");
+            assert!(kafka_kv_ns(ok).len() <= 64, "{ok}");
         }
         for bad in [
             "",
@@ -633,6 +666,7 @@ mod tests {
         assert_eq!(namespace_of_kv_ns(LOCKS_KV_NS), DEFAULT);
         assert_eq!(namespace_of_kv_ns(PG_KV_NS), DEFAULT);
         assert_eq!(namespace_of_kv_ns(FEED_KV_NS), DEFAULT);
+        assert_eq!(namespace_of_kv_ns(KAFKA_KV_NS), DEFAULT);
         assert_eq!(namespace_of_kv_ns("queen-locks.billing"), "billing");
         assert_eq!(namespace_of_kv_ns(&locks_kv_ns("billing")), "billing");
         assert_eq!(locks_kv_ns(DEFAULT), LOCKS_KV_NS);
@@ -642,10 +676,14 @@ mod tests {
         assert_eq!(namespace_of_kv_ns("queen-feed.billing"), "billing");
         assert_eq!(namespace_of_kv_ns(&feed_kv_ns("billing")), "billing");
         assert_eq!(feed_kv_ns(DEFAULT), FEED_KV_NS);
+        assert_eq!(namespace_of_kv_ns("queen-kafka.billing"), "billing");
+        assert_eq!(namespace_of_kv_ns(&kafka_kv_ns("billing")), "billing");
+        assert_eq!(kafka_kv_ns(DEFAULT), KAFKA_KV_NS);
         // Empty suffix after the dot is just a name.
         assert_eq!(namespace_of_kv_ns("queen-locks."), "queen-locks.");
         assert_eq!(namespace_of_kv_ns("queen-pg."), "queen-pg.");
         assert_eq!(namespace_of_kv_ns("queen-feed."), "queen-feed.");
+        assert_eq!(namespace_of_kv_ns("queen-kafka."), "queen-kafka.");
     }
 
     #[test]

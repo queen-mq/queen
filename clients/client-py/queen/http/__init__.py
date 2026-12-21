@@ -2,6 +2,55 @@
 
 from .http_client import HttpClient
 from .load_balancer import LoadBalancer
+from .namespace_router import (
+    GROUP_HEADER,
+    GROUP_LEADER_HEADER,
+    MAX_GROUPS,
+    PID_GROUP_SHIFT,
+    ROUTES_PATH,
+    SUB_CLUSTER_HEADER,
+    SUB_CLUSTER_LEADER_HEADER,
+    WRONG_GROUP_CODE,
+    GroupRoute,
+    NamespaceRouter,
+    NamespaceRoutingConfig,
+    RouteHint,
+    RouteMap,
+    RouteNode,
+    feed_route,
+    group_of_lease,
+    group_of_partition_id,
+    namespace_of_kv,
+    parse_route_map,
+    pop_route,
+    push_route,
+    transaction_route,
+)
 
-__all__ = ["HttpClient", "LoadBalancer"]
+__all__ = [
+    "HttpClient",
+    "LoadBalancer",
+    "NamespaceRouter",
+    "NamespaceRoutingConfig",
+    "RouteHint",
+    "RouteMap",
+    "RouteNode",
+    "GroupRoute",
+    "parse_route_map",
+    "group_of_lease",
+    "group_of_partition_id",
+    "namespace_of_kv",
+    "push_route",
+    "pop_route",
+    "transaction_route",
+    "feed_route",
+    "ROUTES_PATH",
+    "GROUP_HEADER",
+    "GROUP_LEADER_HEADER",
+    "SUB_CLUSTER_HEADER",
+    "SUB_CLUSTER_LEADER_HEADER",
+    "WRONG_GROUP_CODE",
+    "PID_GROUP_SHIFT",
+    "MAX_GROUPS",
+]
 

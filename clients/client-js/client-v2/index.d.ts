@@ -16,12 +16,29 @@ export {
   Ephemeral
 } from './ephemeral/Ephemeral.js'
 export { FeedReader, sinceToIso, whereCondition } from './feed/Feed.js'
-export { LOCK_NOT_HELD, Lock, Locks } from './locks/Locks.js'
+export {
+  GROUP_HEADER,
+  GROUP_LEADER_HEADER,
+  groupOfLease,
+  groupOfPartitionId,
+  MAX_GROUPS,
+  NamespaceRouter,
+  namespaceOfKV,
+  parseRouteMap,
+  PID_GROUP_SHIFT,
+  RouteMap,
+  ROUTES_PATH,
+  SUB_CLUSTER_HEADER,
+  SUB_CLUSTER_LEADER_HEADER,
+  WRONG_GROUP_CODE
+} from './http/NamespaceRouter.js'
+export { LOCK_NAMESPACE, LOCK_NOT_HELD, Lock, lockKVNamespace, Locks } from './locks/Locks.js'
 export { Queen } from './Queen.js'
 export {
   slidingWindowGate,
   tokenBucketGate
 } from './streams/helpers/rateLimiter.js'
+export { POSITION_NAMESPACE, positionNamespaceOf } from './streams/runtime/feed/namespace.js'
 export { Stream } from './streams/Stream.js'
 export { Tokens } from './tokens/Tokens.js'
 export { CONFLATION_UNSUPPORTED } from './utils/conflation.js'
@@ -48,6 +65,9 @@ export {
 
 export type {
   AdminQueryParams,
+  NamespaceAliases,
+  NamespaceInfo,
+  NamespacePlacementOptions,
   QueueDepth,
   SeekOptions
 } from './admin/Admin.js'
@@ -87,6 +107,13 @@ export type {
   FeedPage,
   FeedShardOption
 } from './feed/Feed.js'
+export type {
+  GroupRoute,
+  NamespaceRouterOptions,
+  NamespaceRoutingOptions,
+  RouteHint,
+  RouteNode
+} from './http/NamespaceRouter.js'
 export type {
   Kv,
   KvCheckOptions,

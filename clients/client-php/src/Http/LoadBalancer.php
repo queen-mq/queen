@@ -13,6 +13,7 @@ class LoadBalancer
     private ?array $virtualNodes = null;
     private int $affinityHashRing;
     private int $healthRetryAfterMillis;
+    private ?NamespaceRouter $namespaceRouter = null;
 
     public function __construct(array $urls, string $strategy = 'round-robin', array $options = [])
     {
@@ -213,5 +214,51 @@ class LoadBalancer
     public function getStrategy(): string
     {
         return $this->strategy;
+    }
+
+    public function setNamespaceRouter(?NamespaceRouter $router): void
+    {
+        $this->namespaceRouter = $router;
+    }
+
+    public function getNamespaceRouter(): ?NamespaceRouter
+    {
+        return $this->namespaceRouter;
+    }
+
+    /**
+     * Route a request by namespace hint under the 'namespace' strategy.
+     *
+     * @return array{url: string, group: int}|null
+     */
+    public function routeUrl(RouteHint $hint): ?array
+    {
+        return $this->namespaceRouter?->route($hint);
+    }
+
+    /**
+     * Observe the routing headers of a response to a routed request.
+     *
+     * @param array<string, string|list<string>> $headers
+     */
+    public function observeRoute(string $baseUrl, int $group, array $headers): void
+    {
+        $this->namespaceRouter?->observe($baseUrl, $group, $headers);
+    }
+
+    /**
+     * Report a routed request failure: either a `wrong_group` refusal (refresh
+     * the map) or a transport/5xx failure (suspect the node and refresh).
+     */
+    public function routeFailed(string $baseUrl, bool $wrongGroup): void
+    {
+        if ($this->namespaceRouter === null) {
+            return;
+        }
+        if ($wrongGroup) {
+            $this->namespaceRouter->wrongGroup();
+            return;
+        }
+        $this->namespaceRouter->failed($baseUrl);
     }
 }

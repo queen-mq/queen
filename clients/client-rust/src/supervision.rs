@@ -131,7 +131,10 @@ impl ConsumerSupervision {
             {"op":"put","ns":"queen-supervisor","key":format!("{slot}/chunk/0000"),"ttlSeconds":60,
                 "value":{"write":write,"index":0,"data":queen_protocol::timers::base64_encode(&bytes)}}
         ]});
-        let opts = Opts::default().timeout(Duration::from_secs(2));
+        let opts = Opts::route(crate::namespace_router::RouteHint::kv_namespace(
+            "queen-supervisor",
+        ))
+        .timeout(Duration::from_secs(2));
         let response: Option<Value> = tokio::time::timeout(
             Duration::from_secs(2),
             self.inner.http.post_json("/api/v1/kv", &body, &opts),

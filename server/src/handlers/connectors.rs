@@ -320,9 +320,27 @@ fn redacted(value: &Value) -> Value {
     }
 }
 
+/// Whether THIS node runs the sub-cluster that owns the connector described
+/// by `value`: sources follow their `namespace`, sinks follow `sink.queue`.
+async fn doc_owned_here(st: &AppState, tenant: &str, value: &Value) -> bool {
+    if is_source(value) {
+        let ns = value.get("namespace").and_then(Value::as_str).unwrap_or("");
+        st.rsm.owns_namespace(tenant, ns).await
+    } else if let Some(q) = value
+        .get("sink")
+        .and_then(|s| s.get("queue"))
+        .and_then(Value::as_str)
+        .filter(|q| !q.is_empty())
+    {
+        st.rsm.owns_queue(tenant, q).await
+    } else {
+        st.rsm.owns_namespace(tenant, "").await
+    }
+}
+
 /// One connector of a read: its name, the redacted document, this node's
 /// status of it, and a source's runtime state (`null` for a sink).
-fn entry(tenant: &str, name: &str, value: &Value, state: Value) -> Value {
+fn entry(tenant: &str, name: &str, value: &Value, state: Value, owned_here: bool) -> Value {
     let mut out = match redacted(value) {
         Value::Object(m) => m,
         _ => Map::new(),
@@ -330,8 +348,13 @@ fn entry(tenant: &str, name: &str, value: &Value, state: Value) -> Value {
     out.insert("name".into(), Value::String(name.to_string()));
     out.insert(
         "status".into(),
-        crate::pg_inproc::status_of(tenant, name)
-            .unwrap_or_else(|| serde_json::json!({"phase": "unknown"})),
+        crate::pg_inproc::status_of(tenant, name).unwrap_or_else(|| {
+            if owned_here {
+                serde_json::json!({"phase": "unknown"})
+            } else {
+                serde_json::json!({"phase": "remote"})
+            }
+        }),
     );
     out.insert("state".into(), state);
     Value::Object(out)
@@ -473,13 +496,12 @@ pub(crate) async fn list(st: &AppState, tenant: &str) -> Response {
         Ok(s) => s,
         Err(resp) => return resp,
     };
-    let connectors: Vec<Value> = docs
-        .iter()
-        .map(|(name, value)| {
-            let state = states.remove(name).unwrap_or(Value::Null);
-            entry(tenant, name, value, state)
-        })
-        .collect();
+    let mut connectors: Vec<Value> = Vec::with_capacity(docs.len());
+    for (name, value) in &docs {
+        let state = states.remove(name).unwrap_or(Value::Null);
+        let owned = doc_owned_here(st, tenant, value).await;
+        connectors.push(entry(tenant, name, value, state, owned));
+    }
     json(
         StatusCode::OK,
         serde_json::json!({ "connectors": connectors }).to_string(),
@@ -507,9 +529,10 @@ pub(crate) async fn get_one(st: &AppState, tenant: &str, name: &str) -> Response
     } else {
         Value::Null
     };
+    let owned = doc_owned_here(st, tenant, &stored.value).await;
     json(
         StatusCode::OK,
-        entry(tenant, name, &stored.value, state).to_string(),
+        entry(tenant, name, &stored.value, state, owned).to_string(),
     )
 }
 

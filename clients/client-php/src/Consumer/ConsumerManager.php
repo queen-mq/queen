@@ -7,6 +7,7 @@ use Queen\Exceptions\HttpException;
 use Queen\Exceptions\RoutingUnsupportedException;
 use Queen\Http\HttpClient;
 use Queen\Http\Retry429Policy;
+use Queen\Http\RouteHint;
 use Queen\Queen;
 use Queen\Support\ConflationGuard;
 use Queen\Support\Defaults;
@@ -84,6 +85,7 @@ class ConsumerManager
             $where,
         );
         $affinityKey = $this->getAffinityKey($queue, $partition, $namespace, $task, $group);
+        $route = RouteHint::forPop($queue, $namespace);
         // The identity the conflation checks report against: what was asked for,
         // and which (queue, group) pair a declaration conflict belongs to.
         $conflationScope = [$conflation, $queue, $group, $namespace, $task];
@@ -112,13 +114,13 @@ class ConsumerManager
                 $this->worker(
                     $handler, $path, $baseParams, $batch, $limit, $idleMillis,
                     $autoAck, $wait, $timeoutMillis, $renewLease, $renewLeaseIntervalMillis,
-                    $each, $group, $affinityKey, $running, $conflationScope, $filtered
+                    $each, $group, $affinityKey, $running, $conflationScope, $filtered, $route
                 );
             } else {
                 $this->concurrentWorkers(
                     $concurrency, $handler, $path, $baseParams, $batch, $limit, $idleMillis,
                     $autoAck, $wait, $timeoutMillis, $renewLease, $renewLeaseIntervalMillis,
-                    $each, $group, $affinityKey, $running, $conflationScope, $filtered
+                    $each, $group, $affinityKey, $running, $conflationScope, $filtered, $route
                 );
             }
         } finally {
@@ -161,6 +163,7 @@ class ConsumerManager
         bool &$running,
         array $conflationScope = [false, null, null, null, null],
         bool $filtered = false,
+        ?RouteHint $route = null,
     ): void {
         // Per-worker state
         $workerProcessed = array_fill(0, $concurrency, 0);
@@ -203,7 +206,7 @@ class ConsumerManager
             // Fire N concurrent long-poll requests
             $promises = [];
             foreach ($activeWorkers as $w) {
-                $promises[$w] = $this->httpClient->getAsync($url, $clientTimeout, $affinityKey);
+                $promises[$w] = $this->httpClient->getAsync($url, $clientTimeout, $affinityKey, $route);
             }
 
             // Settle all — don't throw on individual failures
@@ -352,6 +355,7 @@ class ConsumerManager
         bool &$running,
         array $conflationScope = [false, null, null, null, null],
         bool $filtered = false,
+        ?RouteHint $route = null,
     ): void {
         $processedCount = 0;
         $lastMessageTime = $idleMillis !== null ? $this->nowMillis() : null;
@@ -384,7 +388,7 @@ class ConsumerManager
                 $clientTimeout = $wait ? $timeoutMillis + 5000 : $timeoutMillis;
                 // wait=true is a long-poll: mark it so a 429 backs off and keeps
                 // waiting instead of giving up after the bounded push-like budget.
-                $result = $this->httpClient->get("{$path}?{$baseParams}", $clientTimeout, $affinityKey, $retryKind);
+                $result = $this->httpClient->get("{$path}?{$baseParams}", $clientTimeout, $affinityKey, $retryKind, $route);
                 $consecutiveBackoffs = 0;
 
                 // Ahead of the empty-response shortcut: an old broker answers an
@@ -631,6 +635,7 @@ class ConsumerManager
                         '/api/v1/lease/' . rawurlencode((string) $leaseId) . '/extend',
                         [],
                         max(1_000, $intervalMillis),
+                        route: RouteHint::forLease((string) $leaseId),
                     );
                 }
                 foreach ($promises === [] ? [] : HttpClient::settleAll($promises) as $leaseId => $outcome) {
@@ -683,7 +688,7 @@ class ConsumerManager
                         'traceNames' => $traceNames,
                         'eventType' => $traceConfig['eventType'] ?? 'info',
                         'data' => $traceConfig['data'],
-                    ]);
+                    ], route: isset($message['partitionId']) ? RouteHint::forPartition((string) $message['partitionId']) : null);
 
                     return array_merge(['success' => true], $response ?? []);
                 } catch (\Throwable $error) {

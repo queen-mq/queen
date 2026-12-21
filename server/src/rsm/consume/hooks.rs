@@ -23,6 +23,18 @@ use crate::rsm::effect::{Effect, GarbageScope, Pid};
 use super::state::{lock, read, shard_of, write, Gid, Group, GroupCfg, Load};
 use super::Engine;
 
+/// What [`Engine::drop_group_with`] does with the answers waiting on the
+/// group's checkpoints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Waiting {
+    /// Released: the group is gone (a delete), nothing of it is left to make
+    /// durable.
+    Settle,
+    /// Ended unanswered, as on a change of leader: its namespace left this
+    /// group, and a change no checkpoint committed here never will be.
+    Abandon,
+}
+
 /// Apply's time in the leader engine's hooks (diagnostics): calls, time in
 /// them, the longest, time waking groups and appends queued for the serve
 /// thread (their shard was busy), logged every 10 s from the apply thread.
@@ -563,8 +575,16 @@ impl Engine {
         }
     }
 
-    /// Forget a group: its parts, its waiters (answered empty), what it holds.
+    /// Forget a group that is gone (deleted): its parts, its waiters
+    /// (answered empty), what it holds; the answers waiting on its
+    /// checkpoints are released.
     pub(crate) fn drop_group(&self, g: &Arc<Group>) {
+        self.drop_group_with(g, Waiting::Settle);
+    }
+
+    /// Forget a group, ending the answers waiting on its checkpoints as
+    /// `waiting` says.
+    pub(crate) fn drop_group_with(&self, g: &Arc<Group>, waiting: Waiting) {
         g.dead.store(true, Ordering::Release);
         write(&self.reg).remove(g.id);
         let (waiters, held, cat_waiters) = {
@@ -608,8 +628,19 @@ impl Engine {
                 }
             }
         }
-        for a in settled {
-            self.settle(a, 1);
+        match waiting {
+            Waiting::Settle => {
+                for a in settled {
+                    self.settle(a, 1);
+                }
+            }
+            Waiting::Abandon => {
+                settled.sort_unstable();
+                settled.dedup();
+                for a in settled {
+                    self.abandon(a);
+                }
+            }
         }
         // Its due entries find no group and go.
     }

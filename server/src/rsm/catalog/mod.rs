@@ -69,6 +69,10 @@ pub struct NodeRow {
     pub raft: String,
     /// The node's client address.
     pub http: String,
+    /// The node's advertised Kafka listener (`host:port`), when it runs the
+    /// in-process Kafka facade (`QUEEN_KAFKA_EMBEDDED=true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kafka: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zone: Option<String>,
     #[serde(default)]
@@ -163,6 +167,19 @@ pub fn advice_key(id: &str) -> String {
     format!("advice/{id}")
 }
 
+/// Cluster-wide feature kill-switch key in the catalog (e.g.
+/// `flag/ephemeral_enabled`), mirrored so every sub-cluster converges.
+pub fn flag_key(key: &str) -> String {
+    format!("flag/{key}")
+}
+
+/// Cluster-wide tenant quota grant key in the catalog (e.g.
+/// `quota/ephemeral/<tenant>`), mirrored so every sub-cluster enforces the
+/// same ephemeral allowance.
+pub fn quota_key(surface: &str, tenant: &str) -> String {
+    format!("quota/{surface}/{tenant}")
+}
+
 /// A node's key in the cluster: its id is unique only inside its
 /// sub-cluster (the operator numbers each sub-cluster's pods from 1).
 pub fn gid(sub_cluster: usize, id: u64) -> u64 {
@@ -219,6 +236,13 @@ pub struct CatalogCopy {
     /// The pieces of advice (part 6), as written.
     #[serde(default)]
     pub advice: BTreeMap<String, Value>,
+    /// Cluster-wide runtime flags mirrored into the catalog (key → enabled).
+    #[serde(default)]
+    pub flags: BTreeMap<String, bool>,
+    /// Cluster-wide per-tenant ephemeral quota grants mirrored into the
+    /// catalog (tenant → grant).
+    #[serde(default)]
+    pub ephemeral_grants: BTreeMap<String, crate::rsm::effect::QuotaGrant>,
 }
 
 impl CatalogCopy {
@@ -250,6 +274,16 @@ impl CatalogCopy {
                 self.cancels.insert(id.to_string());
             } else if let Some(id) = r.key.strip_prefix("advice/") {
                 self.advice.insert(id.to_string(), r.value.clone());
+            } else if let Some(key) = r.key.strip_prefix("flag/") {
+                if let Some(enabled) = r.value.get("enabled").and_then(Value::as_bool) {
+                    self.flags.insert(key.to_string(), enabled);
+                }
+            } else if let Some(tenant) = r.key.strip_prefix("quota/ephemeral/") {
+                if let Ok(grant) =
+                    serde_json::from_value::<crate::rsm::effect::QuotaGrant>(r.value.clone())
+                {
+                    self.ephemeral_grants.insert(tenant.to_string(), grant);
+                }
             }
         }
         if let Some(v) = rows.iter().map(|r| r.version).max() {
@@ -279,6 +313,12 @@ impl CatalogCopy {
         if let Some(id) = key.strip_prefix("advice/") {
             return self.advice.contains_key(id);
         }
+        if let Some(k) = key.strip_prefix("flag/") {
+            return self.flags.contains_key(k);
+        }
+        if let Some(t) = key.strip_prefix("quota/ephemeral/") {
+            return self.ephemeral_grants.contains_key(t);
+        }
         false
     }
 
@@ -289,6 +329,34 @@ impl CatalogCopy {
             .filter(|node| node.sub_cluster == n)
             .map(|node| node.raft.clone())
             .collect()
+    }
+
+    /// The client HTTP base URLs (`http://<http>`) of the nodes of
+    /// sub-cluster `n`, in node order.
+    pub fn http_addrs_of(&self, n: usize) -> Vec<String> {
+        self.nodes
+            .values()
+            .filter(|node| node.sub_cluster == n && !node.http.is_empty())
+            .map(|node| {
+                if node.http.starts_with("http://") || node.http.starts_with("https://") {
+                    node.http.clone()
+                } else {
+                    format!("http://{}", node.http)
+                }
+            })
+            .collect()
+    }
+
+    /// Sorted ids of every active sub-cluster listed in this copy.
+    pub fn active_subs(&self) -> Vec<usize> {
+        let mut ids: Vec<usize> = self
+            .subs
+            .values()
+            .filter(|s| s.state == SubState::Active)
+            .map(|s| s.id)
+            .collect();
+        ids.sort_unstable();
+        ids
     }
 
     /// How many nodes sub-cluster `n` has.
@@ -610,6 +678,10 @@ pub struct ReportOut {
     pub rows: Vec<CatalogRow>,
     #[serde(default)]
     pub refused: Option<String>,
+    /// Each sub-cluster's latest Raft leader node id as observed from recent
+    /// node reports (`sub_cluster → node_id`).
+    #[serde(default)]
+    pub leaders: BTreeMap<usize, u64>,
 }
 
 /// A conditional write of one catalog row.
@@ -707,6 +779,26 @@ impl Reports {
         v
     }
 
+    /// Each sub-cluster's latest known Raft leader (`sub_cluster → node_id`),
+    /// choosing the highest `(term, at_us)` among nodes reporting `role == "leader"`.
+    pub fn leaders(&self) -> BTreeMap<usize, u64> {
+        let mut best: BTreeMap<usize, (u64, i64, u64)> = BTreeMap::new();
+        for n in self.lock().values() {
+            let r = &n.last;
+            if r.role != "leader" {
+                continue;
+            }
+            let cand = (r.term, r.at_us, r.node);
+            match best.get(&r.sub_cluster) {
+                Some(&(t, at, _)) if (t, at) >= (r.term, r.at_us) => {}
+                _ => {
+                    best.insert(r.sub_cluster, cand);
+                }
+            }
+        }
+        best.into_iter().map(|(sc, (_, _, id))| (sc, id)).collect()
+    }
+
     /// Node `node`'s reports by minute since `since_us`.
     pub fn history(&self, node: u64, since_us: i64) -> Vec<NodeReport> {
         self.lock()
@@ -769,6 +861,7 @@ mod tests {
             sub_cluster: 0,
             raft: "10.0.0.1:6633".into(),
             http: "10.0.0.1:6632".into(),
+            kafka: None,
             zone: None,
             catalog_member: true,
         })
@@ -779,6 +872,7 @@ mod tests {
             sub_cluster: 1,
             raft: "10.0.0.4:6633".into(),
             http: "10.0.0.4:6632".into(),
+            kafka: Some("10.0.0.4:9092".into()),
             zone: None,
             catalog_member: false,
         })
@@ -815,6 +909,7 @@ mod tests {
             sub_cluster: sub,
             raft: format!("queen-{sub}-0:7400"),
             http: format!("queen-{sub}-0:6632"),
+            kafka: None,
             zone: None,
             catalog_member: sub == 0,
         };

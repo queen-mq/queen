@@ -16,6 +16,22 @@
 
 export { Queen } from './Queen.js'
 export { Admin } from './admin/Admin.js'
+export {
+  NamespaceRouter,
+  RouteMap,
+  parseRouteMap,
+  groupOfLease,
+  groupOfPartitionId,
+  namespaceOfKV,
+  ROUTES_PATH,
+  GROUP_HEADER,
+  GROUP_LEADER_HEADER,
+  SUB_CLUSTER_HEADER,
+  SUB_CLUSTER_LEADER_HEADER,
+  WRONG_GROUP_CODE,
+  PID_GROUP_SHIFT,
+  MAX_GROUPS
+} from './http/NamespaceRouter.js'
 // Client tokens: `queen.tokens.mint()` on the backend that holds a scoped key;
 // `bearerToken` may be a function (TokenSource) on the device that uses one.
 export { Tokens } from './tokens/Tokens.js'
@@ -24,7 +40,7 @@ export { TokenSource, expiresAtMs, CLIENT_TOKEN_PREFIX } from './utils/tokenSour
 // `queen.locks`; the classes are exported for typing. `LOCK_NOT_HELD` is the
 // `.code` of the error a guard throws for a handle that holds nothing, and of
 // the reason `lock.signal` aborts with.
-export { Lock, Locks, LOCK_NOT_HELD } from './locks/Locks.js'
+export { Lock, Locks, LOCK_NOT_HELD, LOCK_NAMESPACE, lockKVNamespace } from './locks/Locks.js'
 // RAM-class queues (EPHEMERAL_QUEUES.md §4). Reached as `queen.ephemeral`; the
 // class is exported for typing and for embedding it on a client of your own.
 // The two `.code`s the family's 404s carry, which are NOT the same fact:
@@ -48,4 +64,5 @@ export { FeedReader, whereCondition, sinceToIso } from './feed/Feed.js'
 
 // Streaming SDK — full source under ./streams/.
 export { Stream } from './streams/Stream.js'
+export { POSITION_NAMESPACE, positionNamespaceOf } from './streams/runtime/feed/namespace.js'
 export { tokenBucketGate, slidingWindowGate } from './streams/helpers/rateLimiter.js'

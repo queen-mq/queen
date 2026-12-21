@@ -92,6 +92,7 @@ pub(crate) struct AboutInput<'a> {
     pub hash: &'a str,
     pub terminal: Option<&'a Terminal>,
     pub query_id: &'a str,
+    pub namespace: Option<&'a str>,
     pub shard: Option<(u32, u32)>,
     pub shard_by_fn: bool,
     pub poison: &'a Poison,
@@ -164,20 +165,40 @@ pub(crate) fn describe_feed_stream(a: &AboutInput<'_>) -> Value {
         FeedDuration::Text(t) => clip(&json!(t), 0),
         FeedDuration::Seconds(s) => js::num(*s),
     };
-    json!({
-        "v": FORMAT,
-        "queryId": a.query_id,
-        "hash": if a.hash.is_empty() { Value::Null } else { json!(a.hash) },
-        "client": format!("client-rust {}", env!("CARGO_PKG_VERSION")),
-        "reads": Value::Object(reads),
-        "steps": steps,
-        "sink": sink,
-        "onPoison": on_poison,
-        "shards": shards,
-        "exclusive": a.exclusive,
-        "lockTtl": lock_ttl,
-        "positionCommitMillis": if a.position_commit_millis.is_finite() { js::num(a.position_commit_millis) } else { Value::Null },
-    })
+    let mut out = Map::new();
+    out.insert("v".into(), json!(FORMAT));
+    out.insert("queryId".into(), json!(a.query_id));
+    out.insert(
+        "hash".into(),
+        if a.hash.is_empty() {
+            Value::Null
+        } else {
+            json!(a.hash)
+        },
+    );
+    out.insert(
+        "client".into(),
+        json!(format!("client-rust {}", env!("CARGO_PKG_VERSION"))),
+    );
+    out.insert("reads".into(), Value::Object(reads));
+    out.insert("steps".into(), Value::Array(steps));
+    out.insert("sink".into(), sink);
+    out.insert("onPoison".into(), on_poison);
+    out.insert("shards".into(), shards);
+    out.insert("exclusive".into(), json!(a.exclusive));
+    out.insert("lockTtl".into(), lock_ttl);
+    out.insert(
+        "positionCommitMillis".into(),
+        if a.position_commit_millis.is_finite() {
+            js::num(a.position_commit_millis)
+        } else {
+            Value::Null
+        },
+    );
+    if let Some(ns) = a.namespace.filter(|s| !s.is_empty()) {
+        out.insert("namespace".into(), json!(ns));
+    }
+    Value::Object(out)
 }
 
 /// One compiled step as the description says it; `clock` is the one it runs on.

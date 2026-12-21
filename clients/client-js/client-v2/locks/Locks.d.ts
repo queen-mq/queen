@@ -23,6 +23,12 @@ import type { Duration, JsonObject, QueenHttpClient } from '../types.js'
 /** `.code` of the error a guard throws for a handle that holds nothing, and of the reason `lock.signal` aborts with. */
 export declare const LOCK_NOT_HELD: 'LOCK_NOT_HELD'
 
+/** Default KV namespace holding lock permits; a scoped lock lives in `queen-locks.<namespace>`. */
+export declare const LOCK_NAMESPACE: 'queen-locks'
+
+/** KV namespace holding permits for Queen namespace `namespace` (`'queen-locks'` when empty, else `'queen-locks.' + namespace`). */
+export declare function lockKVNamespace(namespace?: string | null): string
+
 /**
  * A lock's lifetime, MANDATORY: exactly one of `ttl: '30s'` (a duration,
  * rounded up to seconds) and `ttlSeconds: 30` (a whole number above zero).
@@ -34,6 +40,8 @@ export type LockLifetime =
 
 /** The options of a lock handle, besides its lifetime and permits. */
 export interface LockHandleOptions {
+  /** Scope the lock to a Queen namespace (`queen-locks.<namespace>`). Empty/absent uses default `queen-locks`. */
+  namespace?: string | null | undefined
   /** The holder's identity; minted per handle when absent. Two handles with one owner are one holder. */
   owner?: string | null | undefined
   /** Renew in the background, every third of the lifetime (default true). */
@@ -115,6 +123,7 @@ export interface LockGetResult {
 export interface LockOperation {
   op: 'acquire' | 'renew' | 'release' | 'get'
   name: string
+  namespace?: string | undefined
   ttlSeconds?: number
   owner?: string
   limit?: number
@@ -136,16 +145,33 @@ export declare class Locks {
   /** Several operations in one call, each on a different lock: one result per operation, in order. */
   batch(operations: LockOperation[]): Promise<JsonObject[]>
   /** Take a permit. `limit` above 1 makes it a semaphore of that many permits. */
-  acquire(name: string, opts: LockLifetime & { owner?: string | null | undefined; limit?: number | undefined }): Promise<LockAcquireResult>
+  acquire(
+    name: string,
+    opts: LockLifetime & {
+      namespace?: string | null | undefined
+      owner?: string | null | undefined
+      limit?: number | undefined
+    }
+  ): Promise<LockAcquireResult>
   /** Extend a permit: a NEW token, or `renewed: false` with `reason: 'lost'`. */
   renew(
     name: string,
-    opts: LockLifetime & { token: number; slot?: number | undefined; owner?: string | null | undefined }
+    opts: LockLifetime & {
+      token: number
+      namespace?: string | null | undefined
+      slot?: number | undefined
+      owner?: string | null | undefined
+    }
   ): Promise<LockRenewResult>
   /** Give a permit back. */
-  release(name: string, opts: { token: number; slot?: number | null | undefined }): Promise<LockReleaseResult>
+  release(
+    name: string,
+    opts: { token: number; namespace?: string | null | undefined; slot?: number | null | undefined }
+  ): Promise<LockReleaseResult>
   /** Who holds it. */
-  get(name: string): Promise<LockGetResult>
+  get(name: string, opts?: { namespace?: string | null | undefined }): Promise<LockGetResult>
+  /** Who holds the lock in Queen namespace `namespace` (`queen-locks.<namespace>`, or `queen-locks` when empty). */
+  getIn(namespace: string, name: string): Promise<LockGetResult>
   /**
    * Give back every permit this client's handles hold, best effort. Called by
    * `queen.close()`.
@@ -162,6 +188,8 @@ export declare class Locks {
 export declare class Lock {
   constructor(locks: Locks, name: string, opts: LockOptions)
   get name(): string
+  /** The Queen namespace this lock is scoped to (`''` for default `queen-locks`). */
+  get namespace(): string
   get owner(): string
   get limit(): number
   get ttlSeconds(): number

@@ -16,6 +16,7 @@ use queen_protocol::{
 use crate::error::Result;
 use crate::http::Opts;
 use crate::inner::Inner;
+use crate::namespace_router::{parse_route_map, RouteHint, RouteMap, ROUTES_PATH};
 use crate::queue::{encode_pairs, urlencode};
 
 /// Administrative API. Obtained from [`crate::Queen::admin`].
@@ -43,6 +44,15 @@ impl Admin {
         Ok(out.unwrap_or(serde_json::Value::Null))
     }
 
+    async fn put<B: serde::Serialize>(&self, path: &str, body: &B) -> Result<serde_json::Value> {
+        let out: Option<serde_json::Value> = self
+            .inner
+            .http
+            .put_json(path, body, &Opts::default())
+            .await?;
+        Ok(out.unwrap_or(serde_json::Value::Null))
+    }
+
     async fn delete(&self, path: &str) -> Result<serde_json::Value> {
         let out: Option<serde_json::Value> =
             self.inner.http.delete_json(path, &Opts::default()).await?;
@@ -57,6 +67,43 @@ impl Admin {
 
     pub async fn namespaces(&self) -> Result<serde_json::Value> {
         self.get("/api/v1/resources/namespaces").await
+    }
+
+    // --------------------------------------------------- namespace routing
+
+    /// Place namespace `ns` in raft group `group`
+    /// (`PUT /api/v1/namespaces/<ns>` with `{"group": group}`).
+    pub async fn place_namespace(&self, ns: &str, group: usize) -> Result<serde_json::Value> {
+        let path = format!("{ROUTES_PATH}/{}", urlencode(ns));
+        self.put(&path, &serde_json::json!({ "group": group }))
+            .await
+    }
+
+    /// Read one namespace's placement (`GET /api/v1/namespaces/<ns>`).
+    pub async fn get_namespace(&self, ns: &str) -> Result<serde_json::Value> {
+        let path = format!("{ROUTES_PATH}/{}", urlencode(ns));
+        self.get(&path).await
+    }
+
+    /// Read the broker's routing map (`GET /api/v1/namespaces`).
+    ///
+    /// Returns an error against an older broker without the routing endpoint.
+    pub async fn routes(&self) -> Result<RouteMap> {
+        let raw = self.inner.http.get_bytes(ROUTES_PATH, &Opts::default()).await?;
+        parse_route_map(&raw)
+    }
+
+    /// Attach existing KV namespaces and lock names to Queen namespace `ns`
+    /// (`PUT /api/v1/namespaces/<ns>/aliases`).
+    pub async fn set_namespace_aliases(
+        &self,
+        ns: &str,
+        kv: &[&str],
+        locks: &[&str],
+    ) -> Result<serde_json::Value> {
+        let path = format!("{ROUTES_PATH}/{}/aliases", urlencode(ns));
+        self.put(&path, &serde_json::json!({ "kv": kv, "locks": locks }))
+            .await
     }
 
     pub async fn tasks(&self) -> Result<serde_json::Value> {
@@ -185,8 +232,8 @@ impl Admin {
             urlencode(partition_id),
             urlencode(transaction_id)
         );
-        let out: Option<serde_json::Value> =
-            self.inner.http.post_empty(&path, &Opts::default()).await?;
+        let opts = Opts::route(RouteHint::partition_id(partition_id)).no_failover_retry();
+        let out: Option<serde_json::Value> = self.inner.http.post_empty(&path, &opts).await?;
         Ok(out.unwrap_or(serde_json::Value::Null))
     }
 
@@ -201,7 +248,8 @@ impl Admin {
     /// JS SDK sends them.
     pub async fn dlq(&self, params: DlqParams) -> Result<DlqResponse> {
         let path = format!("/api/v1/dlq?{}", encode_pairs(&params.to_pairs()));
-        let out: Option<DlqResponse> = self.inner.http.get_json(&path, &Opts::default()).await?;
+        let opts = Opts::default().with_route(params.queue.as_deref().map(RouteHint::queue));
+        let out: Option<DlqResponse> = self.inner.http.get_json(&path, &opts).await?;
         Ok(out.unwrap_or_default())
     }
 
@@ -386,10 +434,11 @@ impl Admin {
         seconds: Option<i32>,
     ) -> Result<RenewLeaseResponse> {
         let path = format!("/api/v1/lease/{}/extend", urlencode(lease_id));
+        let opts = Opts::route(RouteHint::lease_id(lease_id));
         let out: Option<RenewLeaseResponse> = self
             .inner
             .http
-            .post_json(&path, &RenewLeaseRequest { seconds }, &Opts::default())
+            .post_json(&path, &RenewLeaseRequest { seconds }, &opts)
             .await?;
         out.ok_or_else(|| crate::Error::Decode("lease extension returned an empty body".into()))
     }

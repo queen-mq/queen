@@ -8,6 +8,7 @@ import { checkConflationResponse, CONFLATION_UNSUPPORTED } from '../utils/confla
 import { checkFilteredResponse, FILTERED_GROUPS_UNSUPPORTED } from '../utils/routing.js'
 import { popSizing, parseAutopilotDecision, emptyPollDelayMillis } from '../utils/autopilot.js'
 import { CONSUME_DEFAULTS } from '../utils/defaults.js'
+import { popRoute } from '../http/NamespaceRouter.js'
 
 /** Wait `ms`, or less if the consumer is stopped meanwhile: the loop checks the signal next. */
 function pause(ms, signal) {
@@ -150,6 +151,7 @@ export class ConsumerManager {
     
     // Generate affinity key for consistent routing to same backend
     const affinityKey = this.#getAffinityKey(queue, partition, namespace, task, group)
+    const route = popRoute(queue, namespace)
 
     const supervision = options.supervision ? new Supervision(this.#httpClient, options.supervision, options) : null
     if (supervision) handler = supervision.wrap(handler)
@@ -171,6 +173,7 @@ export class ConsumerManager {
         signal,
         group,  // Pass consumer group to workers
         affinityKey,  // Pass affinity key to workers
+        route,
         // Conflation was REQUESTED by this consumer: the worker has to check
         // every response for the broker's echo (PLAN_CONFLATION §4) and needs
         // the pop target to key the once-per-(queue,group) conflict warning.
@@ -206,6 +209,7 @@ export class ConsumerManager {
       signal,
       group,
       affinityKey,
+      route,
       conflation,
       conflationCtx,
       filtered
@@ -249,7 +253,7 @@ export class ConsumerManager {
         // The signal closes the poll as well: a broker hands nothing to a poll
         // whose caller is gone, so a stopped consumer is never given a message
         // it would only sit on until the lease expires.
-        const result = await this.#httpClient.get(`${path}?${baseParams}`, clientTimeout, affinityKey, wait ? 'pop' : null, signal)
+        const result = await this.#httpClient.get(`${path}?${baseParams}`, clientTimeout, affinityKey, wait ? 'pop' : null, signal, route ? { route } : null)
 
         if (transientFailures > 0) {
           logger.warn('ConsumerManager.worker', { workerId, status: 'pop-recovered', failedPops: transientFailures, failingMillis: Date.now() - failingSince })

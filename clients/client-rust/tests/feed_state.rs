@@ -1333,6 +1333,7 @@ async fn live_reads_in_the_process_and_from_outside_on_one_runner_and_on_shards(
         ViewOptions {
             shards: None,
             timeout_millis: 2000,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1376,6 +1377,7 @@ async fn live_reads_in_the_process_and_from_outside_on_one_runner_and_on_shards(
         ViewOptions {
             shards: None,
             timeout_millis: 2000,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1402,6 +1404,7 @@ async fn live_reads_in_the_process_and_from_outside_on_one_runner_and_on_shards(
         ViewOptions {
             shards: None,
             timeout_millis: 150,
+            ..Default::default()
         },
     )
     .unwrap();

@@ -34,8 +34,23 @@ from .errors import (
     TransactionError,
 )
 from .feed import FeedReader
+from .http import (
+    GroupRoute,
+    MAX_GROUPS,
+    NamespaceRouter,
+    NamespaceRoutingConfig,
+    PID_GROUP_SHIFT,
+    ROUTES_PATH,
+    RouteHint,
+    RouteMap,
+    RouteNode,
+    group_of_lease,
+    group_of_partition_id,
+    namespace_of_kv,
+    parse_route_map,
+)
 from .kv import KV, KvResult
-from .locks import Lock, LockResult, Locks
+from .locks import LOCK_NAMESPACE, Lock, LockOp, LockResult, Locks, lock_kv_namespace
 from .reads import ChangedPartition, ChangedPartitions, FetchedPartition, FetchedRecord
 from .streams.stream import Stream
 from .streams.helpers.rate_limiter import token_bucket_gate, sliding_window_gate
@@ -57,9 +72,25 @@ __all__ = [
     "Admin",
     "KV",
     "KvResult",
+    "LOCK_NAMESPACE",
     "Lock",
+    "LockOp",
     "Locks",
     "LockResult",
+    "lock_kv_namespace",
+    "NamespaceRouter",
+    "NamespaceRoutingConfig",
+    "RouteHint",
+    "RouteMap",
+    "RouteNode",
+    "GroupRoute",
+    "parse_route_map",
+    "group_of_lease",
+    "group_of_partition_id",
+    "namespace_of_kv",
+    "ROUTES_PATH",
+    "PID_GROUP_SHIFT",
+    "MAX_GROUPS",
     "Ephemeral",
     "EPHEMERAL_UNSUPPORTED",
     "EPHEMERAL_UNSUPPORTED_MESSAGE",

@@ -805,6 +805,9 @@ impl Manager {
         };
         let mut seen: Vec<UnitKey> = Vec::with_capacity(wanted.len());
         for w in wanted {
+            if !self.owns_connector(&w).await {
+                continue;
+            }
             let key = (w.tenant.clone(), w.name.clone());
             seen.push(key.clone());
             if self
@@ -836,6 +839,36 @@ impl Manager {
         for key in gone {
             self.retire(key);
         }
+    }
+
+    /// Whether THIS node runs the sub-cluster that owns `w`: sources follow
+    /// their configured `namespace` (or default `""`), sinks follow their
+    /// `sink.queue`'s namespace, and unparseable documents report their status
+    /// on the tenant's home sub-cluster. Keeps every CDC commit and sink pop
+    /// local to the owning sub-cluster and hands a connector over cleanly when
+    /// its namespace moves.
+    async fn owns_connector(&self, w: &Wanted) -> bool {
+        let rsm = Arc::clone(&self.rsm);
+        let tenant = w.tenant.clone();
+        enum Target {
+            Namespace(String),
+            Queue(String),
+        }
+        let target = match &w.doc {
+            Ok(doc) if doc.kind == queen_pg::config::Kind::Sink => match doc.sink.as_ref() {
+                Some(sink) if !sink.queue.is_empty() => Target::Queue(sink.queue.clone()),
+                _ => Target::Namespace(String::new()),
+            },
+            Ok(doc) => Target::Namespace(doc.namespace.clone().unwrap_or_default()),
+            Err(_) => Target::Namespace(String::new()),
+        };
+        let task = self.broker.spawn(async move {
+            match target {
+                Target::Namespace(ns) => rsm.owns_namespace(&tenant, &ns).await,
+                Target::Queue(q) => rsm.owns_queue(&tenant, &q).await,
+            }
+        });
+        task.await.unwrap_or(true)
     }
 
     /// Stop `key`'s unit; it is forgotten once it has stopped ([`Manager::reap`]).

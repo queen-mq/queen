@@ -341,6 +341,35 @@ void test_lock_op_shapes() {
     check_json(wire::lock_release_op("gpu", 9, 3),
                R"({"op":"release","name":"gpu","token":9,"slot":3})", "a semaphore's release");
     check_json(wire::lock_get_op("daily-report"), R"({"op":"get","name":"daily-report"})", "a get");
+
+    // Lock namespace scoping: LockOp and wire::lock_*_op omit "namespace" when empty,
+    // and serialize it when non-empty.
+    check(lock_kv_namespace("") == "queen-locks", "default lock KV namespace");
+    check(lock_kv_namespace("billing") == "queen-locks.billing", "scoped lock KV namespace");
+    check_json(LockOp::acquire("daily-report", 30).with_owner("o").to_json(),
+               R"({"op":"acquire","name":"daily-report","ttlSeconds":30,"owner":"o"})",
+               "LockOp acquire without namespace omits it");
+    check_json(LockOp::acquire("invoice", 30).with_owner("w").with_namespace("billing").to_json(),
+               R"({"op":"acquire","name":"invoice","namespace":"billing","ttlSeconds":30,"owner":"w"})",
+               "LockOp acquire with namespace");
+    check_json(LockOp::acquire("gpu", 60).with_limit(4).with_namespace("billing").to_json(),
+               R"({"op":"acquire","name":"gpu","namespace":"billing","ttlSeconds":60,"limit":4})",
+               "LockOp semaphore acquire with namespace");
+    check_json(LockOp::renew("invoice", 10, 30).with_slot(2).with_owner("w").with_namespace("billing").to_json(),
+               R"({"op":"renew","name":"invoice","namespace":"billing","token":10,"ttlSeconds":30,"slot":2,"owner":"w"})",
+               "LockOp renew with namespace");
+    check_json(LockOp::release("invoice", 11).with_slot(2).with_namespace("billing").to_json(),
+               R"({"op":"release","name":"invoice","namespace":"billing","token":11,"slot":2})",
+               "LockOp release with namespace");
+    check_json(LockOp::get("invoice").to_json(),
+               R"({"op":"get","name":"invoice"})",
+               "LockOp get without namespace omits it");
+    check_json(LockOp::get("invoice").with_namespace("billing").to_json(),
+               R"({"op":"get","name":"invoice","namespace":"billing"})",
+               "LockOp get with namespace");
+    check(wire::lock_acquire_op("invoice", 30, "w", 1, "billing") ==
+              LockOp::acquire("invoice", 30).with_owner("w").with_namespace("billing").to_json(),
+          "wire::lock_acquire_op matches LockOp");
 }
 
 void test_what_the_broker_would_refuse_is_refused_before_the_request() {
@@ -1007,6 +1036,98 @@ void live_a_semaphore_never_grants_more_than_its_limit() {
     permits[holders[2]].release();
 }
 
+void test_lock_with_namespace_sends_namespace_and_guards_in_prefixed_kv() {
+    auto ns_guard = [](long long token) -> json {
+        return {{"op", "check"}, {"ns", "queen-locks.billing"}, {"key", "invoice#0"},
+                {"expect", token}, {"required", true}};
+    };
+    PlanServer server({
+        results({{"index", 0}, {"op", "acquire"}, {"name", "invoice"}, {"acquired", true},
+                 {"slot", 0}, {"token", 10}, {"owner", "w"}, {"guard", ns_guard(10)}}),
+        results({{"index", 0}, {"op", "renew"}, {"name", "invoice"}, {"renewed", true},
+                 {"slot", 0}, {"token", 11}, {"guard", ns_guard(11)}}),
+        committed(),
+        results({{"index", 0}, {"op", "get"}, {"name", "invoice"}, {"held", true},
+                 {"holders", json::array({{{"slot", 0}, {"owner", "w"}, {"token", 11}}})}}),
+        released("invoice"),
+        results({{"index", 0}, {"op", "get"}, {"name", "invoice"}, {"held", false},
+                 {"holders", json::array()}})
+    });
+    QueenClient client(server.url());
+    LockOptions opts = manual_renew();
+    opts.ns = "billing";
+    opts.owner = "w";
+
+    Lock lock = client.lock("invoice", 30, opts);
+    check(lock.ns() == "billing", "Lock::ns() returns billing");
+    check(lock.namespace_name() == "billing", "Lock::namespace_name() returns billing");
+    check(lock.acquire(), "namespaced acquire");
+    check(lock.renew(), "namespaced renew");
+    TransactionResult step = client.transaction()
+        .guard(lock)
+        .kv("billing").put("k", 1, KvTtl::forever())
+        .commit();
+    check(step.success, "namespaced guarded transaction committed");
+    json info = client.locks().get_in("billing", "invoice");
+    check(info["held"] == true, "Locks::get_in returns held");
+    check(lock.release(), "namespaced release");
+    json via_send = client.locks().send(LockOp::get("invoice").with_namespace("billing"));
+    check(via_send["held"] == false, "Locks::send(LockOp) works");
+
+    auto calls = server.calls();
+    check(calls.size() == 6, "expected 6 calls, got " + std::to_string(calls.size()));
+    for (size_t idx : {size_t(0), size_t(1), size_t(3), size_t(4), size_t(5)}) {
+        check(server.op(idx).value("namespace", std::string()) == "billing",
+              "call " + std::to_string(idx) + " missing namespace:billing: " + server.op(idx).dump());
+    }
+    json tx = json::parse(calls[2].body);
+    check(tx["kv"].size() == 2 && tx["kv"][0] == ns_guard(11),
+          "guarded tx sends broker's queen-locks.billing guard: " + tx["kv"].dump());
+}
+
+void test_lock_non_idempotent_ops_do_not_blind_retry_on_503() {
+    auto run_503 = [](const LockOp& op, int want_calls, const std::string& label) {
+        httplib::Server srv;
+        std::atomic<int> hits{0};
+        srv.Post("/api/v1/locks", [&](const httplib::Request&, httplib::Response& res) {
+            hits.fetch_add(1);
+            res.status = 503;
+            res.set_content(R"({"error":"unavailable","reason":"leader_changing"})",
+                            "application/json");
+        });
+        int port = srv.bind_to_any_port("127.0.0.1");
+        std::thread th([&]() { srv.listen_after_bind(); });
+        srv.wait_until_ready();
+
+        ClientConfig cfg;
+        cfg.retry_attempts = 3;
+        cfg.retry_delay_millis = 1;
+        cfg.timeout_millis = 2000;
+        QueenClient client("http://127.0.0.1:" + std::to_string(port), cfg);
+
+        bool got_503 = false;
+        try {
+            client.locks().send(op);
+        } catch (const HttpError& e) {
+            got_503 = (e.status_code() == 503);
+        }
+        check(got_503, label + ": expected 503 HttpError");
+        check(hits.load() == want_calls,
+              label + ": got " + std::to_string(hits.load()) + " attempts, want " +
+                  std::to_string(want_calls));
+
+        client.close();
+        srv.stop();
+        if (th.joinable()) th.join();
+    };
+
+    run_503(LockOp::release("job", 42), 1, "release");
+    run_503(LockOp::renew("job", 42, 30).with_owner("w1"), 1, "renew");
+    run_503(LockOp::acquire("job", 30), 1, "acquire-no-owner");
+    run_503(LockOp::acquire("job", 30).with_owner("w1"), 3, "acquire-with-owner");
+    run_503(LockOp::get("job"), 3, "get");
+}
+
 // ============================================================================
 
 int main(int argc, char** argv) {
@@ -1050,6 +1171,10 @@ int main(int argc, char** argv) {
              test_a_guard_is_sent_again_at_most_three_times);
     run_test("a step that asked for a guard never goes out without one",
              test_a_step_that_asked_for_a_guard_never_goes_out_without_one);
+    run_test("lock with namespace sends namespace and guards in queen-locks.<ns>",
+             test_lock_with_namespace_sends_namespace_and_guards_in_prefixed_kv);
+    run_test("lock release, renew and ownerless acquire do not blind-retry on 503",
+             test_lock_non_idempotent_ops_do_not_blind_retry_on_503);
 
     if (argc > 1) {
         live_url = argv[1];

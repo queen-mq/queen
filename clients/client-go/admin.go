@@ -69,6 +69,25 @@ func (a *Admin) Routes(ctx context.Context) (*RouteMap, error) {
 	return ParseRouteMap(raw)
 }
 
+// SetNamespaceAliases attaches existing KV namespaces and lock names to Queen
+// namespace ns (PUT /api/v1/namespaces/<ns>/aliases) so moves carry them with
+// ns. Refused (409 alias_elsewhere) if any named KV namespace holds data in
+// another sub-cluster than ns's.
+func (a *Admin) SetNamespaceAliases(ctx context.Context, ns string, kv, locks []string) (map[string]interface{}, error) {
+	if kv == nil {
+		kv = []string{}
+	}
+	if locks == nil {
+		locks = []string{}
+	}
+	path := "/api/v1/namespaces/" + url.PathEscape(ns) + "/aliases"
+	raw, err := a.httpClient.PutRaw(ctx, path, map[string]interface{}{"kv": kv, "locks": locks})
+	if err != nil {
+		return nil, err
+	}
+	return parseBody(raw)
+}
+
 // GetTasks returns all tasks.
 func (a *Admin) GetTasks(ctx context.Context) (map[string]interface{}, error) {
 	return a.httpClient.Get(ctx, "/api/v1/resources/tasks", 0, "")

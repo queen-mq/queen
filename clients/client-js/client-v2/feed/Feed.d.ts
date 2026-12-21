@@ -66,6 +66,8 @@ export interface FeedOptions {
   /** Names or patterns (`orders*`); default every queue. */
   queues?: string | string[] | undefined
   queue?: string | string[] | undefined
+  /** Optional Queen namespace to scope the feed to (routes to that namespace's sub-cluster). */
+  namespace?: string | undefined
   /** Partition names. */
   partitions?: string | string[] | undefined
   partition?: string | string[] | undefined

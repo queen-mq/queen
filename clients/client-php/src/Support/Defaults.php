@@ -19,6 +19,11 @@ class Defaults
         // HTTP 429 backoff: ['maxAttempts' => int, 'baseMs' => int,
         // 'capMs' => int]. Empty = per-request-kind defaults (Retry429Policy).
         'retry429' => [],
+        // Namespace routing options when loadBalancingStrategy === 'namespace':
+        // ['refreshMillis', 'minRefreshGapMillis', 'suspectMillis', 'members',
+        // 'followers', 'sticky', 'seed', 'knownUrlsOnly', 'leaderOnly'].
+        // Empty = sticky followers (members: true, followers: true, sticky: true).
+        'namespaceRouting' => [],
         // The three below need a broker that has the binary push body and the
         // framed pop answer. Off, the client sends and reads the JSON every
         // broker knows.

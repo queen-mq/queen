@@ -4,6 +4,7 @@ DLQ (Dead Letter Queue) builder for querying failed messages
 
 from typing import Any, Dict, Optional
 
+from ..http.namespace_router import RouteHint
 from ..utils import logger
 
 
@@ -127,7 +128,10 @@ class DLQBuilder:
 
         try:
             query_string = urlencode(params)
-            result = await self._http_client.get(f"/api/v1/dlq?{query_string}")
+            result = await self._http_client.get(
+                f"/api/v1/dlq?{query_string}",
+                route=RouteHint(queue=self._queue_name),
+            )
             logger.log(
                 "DLQBuilder.get",
                 {

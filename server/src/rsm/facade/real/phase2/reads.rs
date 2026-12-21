@@ -18,10 +18,10 @@ use crate::rsm::store::keys;
 use crate::rsm::store::rows::{self, DlqRow, PartitionRow};
 use crate::rsm::store::{Keyspace, Reads, Store, TypedReads};
 
-mod kafka_groups;
+pub(in crate::rsm::facade) mod kafka_groups;
 mod messages;
 
-pub(super) use kafka_groups::{is_kafka_topic, kafka_topics};
+pub(super) use kafka_groups::{is_kafka_topic, kafka_topic_width, kafka_topics};
 
 #[derive(Clone)]
 pub(super) struct Part {
@@ -415,6 +415,21 @@ impl RaftFacade {
             return Err(RsmError::Rejected {
                 code: "bad_body".into(),
                 message: "too many entries".into(),
+            });
+        }
+        // A namespace this group does not serve is not read from what it
+        // holds of it (the copy a move left, or nothing).
+        if let Some(r) = self
+            .engine
+            .read_guard(&ctx.tenant, entries.iter().map(|e| e.queue.as_str()))
+        {
+            return Err(if r.retryable {
+                RsmError::Retry { leader_hint: None }
+            } else {
+                RsmError::Rejected {
+                    code: r.code,
+                    message: r.message,
+                }
             });
         }
         self.fetch_wait(
@@ -3367,7 +3382,7 @@ fn lagging_partitions<R: Reads + ?Sized>(
 }
 
 /// `to_char(ts AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`.
-pub(super) fn iso_ms(us: i64) -> String {
+pub(in crate::rsm::facade) fn iso_ms(us: i64) -> String {
     let s = crate::rsm::planner::timers::iso_us(us.div_euclid(1000) * 1000);
     // iso_us renders six fractional digits: keep three.
     format!("{}Z", &s[..s.len() - 4])

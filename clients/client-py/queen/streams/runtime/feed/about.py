@@ -155,6 +155,7 @@ def describe_feed_stream(
     exclusive: Any,
     lock_ttl: Any,
     position_commit_millis: Any,
+    namespace: str = "",
 ) -> Dict[str, Any]:
     """The description of one stream (the same, in meaning, as the JS SDK's)."""
     source = stream.source.options or {}
@@ -180,7 +181,7 @@ def describe_feed_stream(
                 tables.append(q)
     if tables:
         reads["tables"] = clip(tables)
-    return {
+    out: Dict[str, Any] = {
         "v": FORMAT,
         "queryId": query_id,
         "hash": stream.chain_hash or None,
@@ -194,3 +195,6 @@ def describe_feed_stream(
         "lockTtl": clip(lock_ttl),
         "positionCommitMillis": position_commit_millis if js_is_finite(position_commit_millis) else None,
     }
+    if namespace:
+        out["namespace"] = namespace
+    return out

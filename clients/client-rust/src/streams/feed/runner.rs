@@ -43,7 +43,7 @@ use super::batch::BatchItem;
 use super::env::{snapshot_of, Env, EnvValue};
 use super::ops::{Fn1, FnResult};
 use super::pipeline::{Emit, Pipeline, PipelineCp, Release};
-use super::query::{query_queue_name, StateServer};
+use super::query::{query_queue_name_in, StateServer};
 use super::shards::FeedShardGroup;
 use super::snapshot::{
     decode_snapshot, delete_keys, layer_keys, layers_of, new_snapshot_id, pointer_of, read_chunks,
@@ -53,8 +53,38 @@ use super::snapshot::{
 use super::state::{shard_of, CLOSE_BATCH};
 use super::{CompiledFeed, FeedSink, FeedSource, SinkPartition, Terminal};
 
-/// The KV namespace of the position records (and snapshots, and layouts).
+/// The default KV namespace of the position records (and snapshots, and layouts).
 pub const POSITION_NAMESPACE: &str = "queen-feed";
+
+/// `"queen-feed"` when `namespace` is `None` or empty, else
+/// `"queen-feed.<namespace>"`.
+pub fn position_namespace_of(namespace: Option<&str>) -> String {
+    match namespace.filter(|s| !s.is_empty()) {
+        None => POSITION_NAMESPACE.to_string(),
+        Some(ns) => format!("{POSITION_NAMESPACE}.{ns}"),
+    }
+}
+
+pub(crate) fn require_namespace(ns: Option<&str>) -> std::result::Result<(), FeedErr> {
+    let Some(ns) = ns.filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let bytes = ns.as_bytes();
+    let valid = !bytes.is_empty()
+        && bytes.len() <= 52
+        && matches!(bytes[0], b'a'..=b'z' | b'0'..=b'9')
+        && bytes[1..]
+            .iter()
+            .all(|&b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
+        && !ns.starts_with("queen-");
+    if !valid {
+        return Err(FeedErr::msg(format!(
+            "Stream.fromFeed: namespace must match ^[a-z0-9][a-z0-9._-]{{0,51}}$ and not start with \"queen-\", got {}",
+            js::string_json(ns)
+        )));
+    }
+    Ok(())
+}
 const POSITION_COMMIT_MILLIS: f64 = 5000.0;
 const COMMIT_EVERY_MILLIS: f64 = 1000.0;
 const MAX_PENDING_OUTPUTS: usize = 5000;
@@ -171,6 +201,11 @@ pub(crate) type NowFn = Arc<dyn Fn() -> f64 + Send + Sync>;
 #[derive(Clone)]
 pub struct FeedRunOptions {
     pub query_id: String,
+    /// Optional Queen namespace scoping the stream's position/snapshots
+    /// (`queen-feed.<ns>`), runner lock (`queen-locks.<ns>`), and feed reads.
+    /// May also be set on [`FeedSource::namespace`]; if both are set they must
+    /// match.
+    pub namespace: Option<String>,
     /// Where a NEW query starts (over the source's).
     pub from: Option<FeedFrom>,
     pub wait_millis: u64,
@@ -206,6 +241,7 @@ impl FeedRunOptions {
     pub fn new(query_id: impl Into<String>) -> Self {
         Self {
             query_id: query_id.into(),
+            namespace: None,
             from: None,
             wait_millis: 5000,
             max_records: None,
@@ -233,6 +269,11 @@ impl FeedRunOptions {
         }
     }
 
+    pub fn namespace(mut self, namespace: impl Into<String>) -> Self {
+        let ns = namespace.into();
+        self.namespace = (!ns.is_empty()).then_some(ns);
+        self
+    }
     pub fn from(mut self, from: FeedFrom) -> Self {
         self.from = Some(from);
         self
@@ -1062,6 +1103,8 @@ struct Core {
     sh: Arc<Shared>,
     queen: Queen,
     o: FeedRunOptions,
+    namespace: Option<String>,
+    pos_ns: String,
     terminal: Option<Terminal>,
     hash: String,
     source: FeedSource,
@@ -1165,6 +1208,22 @@ fn require_query_id(q: &str) -> std::result::Result<(), FeedErr> {
 impl Core {
     fn new(compiled: CompiledFeed, o: FeedRunOptions) -> std::result::Result<Core, FeedErr> {
         require_query_id(&o.query_id)?;
+        let src_ns = compiled.source.namespace.as_deref().filter(|s| !s.is_empty());
+        let opt_ns = o.namespace.as_deref().filter(|s| !s.is_empty());
+        let namespace: Option<String> = match (src_ns, opt_ns) {
+            (Some(s), Some(r)) if s != r => {
+                return Err(FeedErr::msg(format!(
+                    "Stream.fromFeed: FeedSource.namespace ({}) and FeedRunOptions.namespace ({}) disagree",
+                    js::string_json(s),
+                    js::string_json(r)
+                )));
+            }
+            (Some(s), _) => Some(s.to_string()),
+            (None, Some(r)) => Some(r.to_string()),
+            (None, None) => None,
+        };
+        require_namespace(namespace.as_deref())?;
+        let pos_ns = position_namespace_of(namespace.as_deref());
         let shard = match o.shard {
             None => None,
             Some((index, count)) => {
@@ -1219,6 +1278,8 @@ impl Core {
         Ok(Core {
             sh,
             queen: compiled.queen,
+            namespace,
+            pos_ns,
             terminal: compiled.terminal,
             hash: compiled.chain_hash,
             source: compiled.source,
@@ -1364,11 +1425,14 @@ impl Core {
                 super::FeedDuration::Text(t) => js::parse_duration_ms(t).map_err(FeedErr::msg)?,
             };
             let ttl = Duration::from_millis(ttl_ms.max(1.0) as u64);
-            let lock = self.queen.lock_with(
-                lock_name(&self.sh.query_id, self.sh.shard),
-                LockOptions::new(ttl)
-                    .retry(Duration::from_millis(250), Duration::from_millis(2000)),
-            );
+            let mut lock_opts = LockOptions::new(ttl)
+                .retry(Duration::from_millis(250), Duration::from_millis(2000));
+            if let Some(ns) = &self.namespace {
+                lock_opts = lock_opts.namespace(ns.clone());
+            }
+            let lock = self
+                .queen
+                .lock_with(lock_name(&self.sh.query_id, self.sh.shard), lock_opts);
             self.watch_lock(lock.clone());
             self.lock = Some(lock);
         }
@@ -1509,6 +1573,7 @@ impl Core {
         let max_records = self.o.max_records.or(s.max_records);
         let max_bytes = self.o.max_bytes.or(s.max_bytes);
         let mut o = FeedOptions::new();
+        o.namespace = self.namespace.clone();
         o.follower_urls = s.follower_urls.clone();
         o.from = Some(from);
         o.max_records = max_records;
@@ -1596,7 +1661,7 @@ impl Core {
         let out = self
             .queen
             .kv()
-            .batch(vec![KvOperation::get(POSITION_NAMESPACE, key)])
+            .batch(vec![KvOperation::get(&self.pos_ns, key)])
             .await
             .map_err(FeedErr::from)?;
         Ok(out.results().first().cloned().unwrap_or_default())
@@ -1687,14 +1752,14 @@ impl Core {
             }
             let value = Value::Object(value);
             let op = if count == 1 {
-                KvOperation::delete(POSITION_NAMESPACE, key.clone())
+                KvOperation::delete(&self.pos_ns, key.clone())
             } else if found {
-                KvOperation::put(POSITION_NAMESPACE, key.clone(), value, Expiry::Forever)
+                KvOperation::put(&self.pos_ns, key.clone(), value, Expiry::Forever)
                     .map_err(FeedErr::msg)?
                     .expect(row.version.unwrap_or(0))
                     .required()
             } else {
-                KvOperation::put_if_absent(POSITION_NAMESPACE, key.clone(), value, Expiry::Forever)
+                KvOperation::put_if_absent(&self.pos_ns, key.clone(), value, Expiry::Forever)
                     .map_err(FeedErr::msg)?
                     .required()
             };
@@ -1915,7 +1980,11 @@ impl Core {
         self.sh.set_role("active");
         if self.o.serve_state {
             self.sh.stop_server();
-            let queue = query_queue_name(&self.sh.query_id, self.sh.shard.map_or(0, |s| s.0));
+            let queue = query_queue_name_in(
+                self.namespace.as_deref(),
+                &self.sh.query_id,
+                self.sh.shard.map_or(0, |s| s.0),
+            );
             let server = StateServer::start(
                 self.queen.clone(),
                 queue,
@@ -3125,6 +3194,7 @@ impl Core {
                     hash: &self.hash,
                     terminal: self.terminal.as_ref(),
                     query_id: &self.sh.query_id,
+                    namespace: self.namespace.as_deref(),
                     shard: self.sh.shard,
                     shard_by_fn: matches!(self.o.shard_by, ShardBy::Key(_)),
                     poison: &self.o.on_poison,
@@ -3253,7 +3323,7 @@ impl Core {
         let id = self.sh.id.clone();
         let mut w = LayerWriter::new(
             &self.queen,
-            POSITION_NAMESPACE,
+            &self.pos_ns,
             &id,
             sid,
             self.lock.as_ref(),
@@ -3466,7 +3536,7 @@ impl Core {
             if let Some(about) = self.about_value() {
                 kv.push(
                     KvOperation::put(
-                        POSITION_NAMESPACE,
+                        &self.pos_ns,
                         super::about::about_key(&self.sh.query_id),
                         about,
                         Expiry::Forever,
@@ -3478,7 +3548,7 @@ impl Core {
         // A layout another deploy wrote since this process started stops it here.
         kv.push(
             KvOperation::check(
-                POSITION_NAMESPACE,
+                &self.pos_ns,
                 format!("{}#layout", self.sh.query_id),
                 self.layout_version,
             )
@@ -3486,24 +3556,14 @@ impl Core {
         );
         let value = Value::Object(value);
         let put = if self.version > 0 {
-            KvOperation::put(
-                POSITION_NAMESPACE,
-                self.sh.id.clone(),
-                value,
-                Expiry::Forever,
-            )
-            .map_err(FeedErr::msg)?
-            .expect(self.version)
-            .required()
+            KvOperation::put(&self.pos_ns, self.sh.id.clone(), value, Expiry::Forever)
+                .map_err(FeedErr::msg)?
+                .expect(self.version)
+                .required()
         } else {
-            KvOperation::put_if_absent(
-                POSITION_NAMESPACE,
-                self.sh.id.clone(),
-                value,
-                Expiry::Forever,
-            )
-            .map_err(FeedErr::msg)?
-            .required()
+            KvOperation::put_if_absent(&self.pos_ns, self.sh.id.clone(), value, Expiry::Forever)
+                .map_err(FeedErr::msg)?
+                .required()
         };
         kv.push(put);
         let mut links = !self.links_off;
@@ -3628,7 +3688,7 @@ impl Core {
                     .into_iter()
                     .map(|l| l.sid)
                     .collect();
-                match stray_chunk_keys(&self.queen, POSITION_NAMESPACE, &self.sh.id, &keep).await {
+                match stray_chunk_keys(&self.queen, &self.pos_ns, &self.sh.id, &keep).await {
                     Ok(k) => self.old_keys.extend(k),
                     Err(e) => {
                         tracing::warn!(query_id = %self.sh.id, error = %e.message, "FeedRunner.snapshotStray")
@@ -3646,9 +3706,7 @@ impl Core {
     /// Delete what no record names any more (best effort).
     async fn drop_old_keys(&mut self) {
         let keys = std::mem::take(&mut self.old_keys);
-        if let Err(e) =
-            delete_keys(&self.queen, POSITION_NAMESPACE, &keys, self.lock.as_ref()).await
-        {
+        if let Err(e) = delete_keys(&self.queen, &self.pos_ns, &keys, self.lock.as_ref()).await {
             tracing::warn!(query_id = %self.sh.id, keys = keys.len(), error = %e.message, "FeedRunner.snapshotCleanup");
         }
     }
@@ -3863,7 +3921,7 @@ impl Core {
                     // Format 1: one JSON of the whole state across the chunks of one id.
                     let chunks = read_chunks(
                         &self.queen,
-                        POSITION_NAMESPACE,
+                        &self.pos_ns,
                         &qid,
                         &layers[0].sid,
                         layers[0].chunks,
@@ -3881,7 +3939,7 @@ impl Core {
                         };
                         read_layer(
                             &self.queen,
-                            POSITION_NAMESPACE,
+                            &self.pos_ns,
                             &qid,
                             &l.sid,
                             l.chunks,
@@ -3949,7 +4007,7 @@ impl Core {
             } else {
                 self.queen
                     .kv()
-                    .get_many(POSITION_NAMESPACE, keys.clone())
+                    .get_many(&self.pos_ns, keys.clone())
                     .await
                     .map_err(FeedErr::from)?
                     .rows()

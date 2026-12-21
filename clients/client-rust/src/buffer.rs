@@ -204,7 +204,10 @@ impl Sink {
                 // The items are borrowed: the drain keeps ownership of the
                 // chunk so it can put it back when the request fails — or when
                 // the flush future is dropped mid-request.
-                Destination::Durable => http.push(items, &Opts::default()).await,
+                Destination::Durable => {
+                    let opts = Opts::default().with_route(crate::namespace_router::push_route(items));
+                    http.push(items, &opts).await
+                }
                 Destination::Ephemeral { queue, partition } => {
                     let body = EphemeralBatch {
                         queue,
@@ -808,7 +811,7 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     fn manager() -> Arc<BufferManager> {
-        let http = Arc::new(HttpClient::new(Config::new("http://127.0.0.1:1")).unwrap());
+        let http = HttpClient::new(Config::new("http://127.0.0.1:1")).unwrap();
         BufferManager::new(http)
     }
 
@@ -817,8 +820,7 @@ mod tests {
     /// seconds of wall clock, and these tests drive a lot of failing flushes.
     fn impatient_manager() -> Arc<BufferManager> {
         let config = Config::new("http://127.0.0.1:1").retry_attempts(1);
-        let http =
-            Arc::new(HttpClient::new(config).expect("one http:// URL is a valid configuration"));
+        let http = HttpClient::new(config).expect("one http:// URL is a valid configuration");
         BufferManager::new(http)
     }
 

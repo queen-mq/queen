@@ -145,6 +145,18 @@ pub(crate) fn single_node_refusal(
 /// How many prepared steps the resolver reads at a time ([`GroupRouter::resolve_cross_steps`]).
 const RESOLVE_PAGE: usize = 1000;
 
+/// How often the resolver looks for prepared steps past their deadline.
+const RESOLVE_EVERY: Duration = Duration::from_secs(1);
+
+/// How many prepared steps the resolver settles at once: a step whose
+/// decision group does not answer holds up only itself.
+const RESOLVE_AT_ONCE: usize = 32;
+
+/// The deadline of one step's settling (its reads, decision and finish): a
+/// call to a group that does not answer gives up soon, and the next look
+/// tries again with what the router learned meanwhile.
+const RESOLVE_BUDGET: Duration = Duration::from_secs(3);
+
 /// A tenant's cached catalog no call used for this long is dropped.
 pub(super) const CATALOG_IDLE: Duration = Duration::from_secs(600);
 
@@ -222,6 +234,8 @@ pub(super) struct Catalog {
     versions: HashMap<String, u64>,
     /// Queue with a row → its home namespace.
     queues: HashMap<String, String>,
+    /// Declared ephemeral queue with an `eph/<queue>` row → its home namespace.
+    eph_queues: HashMap<String, String>,
 }
 
 impl Catalog {
@@ -254,6 +268,10 @@ impl Catalog {
                 if let Some(r) = QueueRow::from_json(value) {
                     self.queues.insert(q.to_string(), r.namespace);
                 }
+            } else if let Some(q) = key.strip_prefix("eph/") {
+                if let Some(r) = QueueRow::from_json(value) {
+                    self.eph_queues.insert(q.to_string(), r.namespace);
+                }
             }
         }
     }
@@ -281,6 +299,14 @@ impl Catalog {
     /// default namespace. A queue's name says nothing about it.
     fn home<'a>(&'a self, queue: &'a str) -> &'a str {
         self.queues
+            .get(queue)
+            .map(String::as_str)
+            .unwrap_or(namespaces::DEFAULT)
+    }
+
+    /// The namespace of declared ephemeral queue `queue`, or default.
+    fn eph_home<'a>(&'a self, queue: &'a str) -> &'a str {
+        self.eph_queues
             .get(queue)
             .map(String::as_str)
             .unwrap_or(namespaces::DEFAULT)
@@ -541,6 +567,10 @@ impl GroupRouter {
 
     pub(super) fn group_of_queue(&self, cat: &Catalog, tenant: &str, queue: &str) -> usize {
         self.group_of_ns(cat, tenant, cat.home(queue))
+    }
+
+    pub(super) fn group_of_eph_queue(&self, cat: &Catalog, tenant: &str, queue: &str) -> usize {
+        self.group_of_ns(cat, tenant, cat.eph_home(queue))
     }
 
     fn group_of_kv_ns(&self, cat: &Catalog, tenant: &str, kv_ns: &str, key: Option<&str>) -> usize {
@@ -1371,12 +1401,25 @@ impl GroupRouter {
                     .or_default()
                     .push(i);
             }
-            if by_group.len() > 1 && ctx.ordered.is_some() {
-                return Err(cross_namespace("this ordered push"));
+            let multi = by_group.len() > 1;
+            if multi {
+                // Multi-sub-cluster Kafka produce cannot pipeline via a single
+                // local Raft log's `OrderedPush`: settle `in_log = false` so
+                // the connection waits for every sub-cluster's push to finish
+                // before reading the next request, preserving order without
+                // refusing cross-sub-cluster batches.
+                if let Some(o) = &ctx.ordered {
+                    o.settle(false);
+                }
             }
             let sends = by_group.into_iter().map(|(g, idx)| {
                 let part: Vec<RecordPush> = idx.iter().map(|&i| items[i].clone()).collect();
-                let (group, sub) = (self.group(g), ctx.clone());
+                let mut sub = ctx.clone();
+                if multi {
+                    sub.ordered = None;
+                    sub.ordered_group = None;
+                }
+                let group = self.group(g);
                 async move { (idx, group.push_records(sub, part).await) }
             });
             let answers = futures_util::future::join_all(sends).await;
@@ -1733,11 +1776,20 @@ fn target_of(req: &ApiReq) -> Target {
                 }
             }
         }
+        // Consumer-group positions: by queue when `entries` names queues;
+        // across every sub-cluster when `entries` is absent (Kafka OffsetFetch
+        // with topics = null).
+        ("POST", ["api", "v1", "consumer-groups", "positions"]) => {
+            let qs = body_queues(&req.body);
+            match qs.as_slice() {
+                [q, ..] => Target::Queue(q.clone()),
+                [] => Target::Read,
+            }
+        }
         // A queue in the body.
         ("POST", ["api", "v1", "fetch"])
         | ("POST", ["api", "v1", "fetch", "offsets"])
         | ("POST", ["api", "v1", "partitions", "changed"])
-        | ("POST", ["api", "v1", "consumer-groups", "positions"])
         | ("POST", ["api", "v1", "traces"]) => {
             let qs = body_queues(&req.body);
             match qs.as_slice() {
@@ -1832,6 +1884,19 @@ impl GroupRouter {
         if req.method == "POST" && req.path.trim_matches('/') == "api/v1/configure" {
             return self.ns_configure(ctx, req).await;
         }
+        if req.method == "POST" && req.path.trim_matches('/') == "api/v1/ephemeral/configure" {
+            return self.ns_ephemeral_configure(ctx, req).await;
+        }
+        if req.method == "DELETE" {
+            if let Some(q) = req
+                .path
+                .trim_matches('/')
+                .strip_prefix("api/v1/ephemeral/queue/")
+                .filter(|q| !q.is_empty() && !q.contains('/'))
+            {
+                return self.ns_ephemeral_delete(ctx, req, &percent_decode(q)).await;
+            }
+        }
         if let Some(out) = self.body_queues_across_groups(&ctx, &req).await {
             return out;
         }
@@ -1886,10 +1951,11 @@ impl GroupRouter {
     ) -> Option<Result<ApiOut, RsmError>> {
         let segs: Vec<&str> = req.path.trim_matches('/').split('/').collect();
         let by_entry = match (req.method.as_str(), segs.as_slice()) {
-            ("POST", ["api", "v1", "fetch"]) | ("POST", ["api", "v1", "fetch", "offsets"]) => true,
+            ("POST", ["api", "v1", "fetch"])
+            | ("POST", ["api", "v1", "fetch", "offsets"])
+            | ("POST", ["api", "v1", "consumer-groups", "positions"]) => true,
             ("POST", ["api", "v1", "feed"])
             | ("POST", ["api", "v1", "partitions", "changed"])
-            | ("POST", ["api", "v1", "consumer-groups", "positions"])
             | ("POST", ["api", "v1", "traces"]) => false,
             _ => return None,
         };
@@ -2036,6 +2102,140 @@ impl GroupRouter {
         self.serving(now).api(ctx, req).await
     }
 
+    /// `POST /api/v1/ephemeral/configure`: route to the namespace's sub-cluster
+    /// (writing `eph/<queue>` in the tenant's catalog on the default group
+    /// first when the namespace lives elsewhere), mirroring [`Self::ns_configure`].
+    async fn ns_ephemeral_configure(
+        &self,
+        ctx: ReqCtx,
+        req: ApiReq,
+    ) -> Result<ApiOut, RsmError> {
+        let tenant = ctx.tenant.clone();
+        let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
+            return self.serve(&tenant).api(ctx, req).await;
+        };
+        let Some(queue) = body
+            .get("queue")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        else {
+            return self.serve(&tenant).api(ctx, req).await;
+        };
+        let label = body
+            .get("namespace")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                body.get("options")
+                    .and_then(|o| o.get("namespace"))
+                    .and_then(Value::as_str)
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let d = self.default_group(&tenant);
+        let mut cat = self.catalog(&ctx).await;
+        for _ in 0..REROUTES {
+            if let Some(home) = &label {
+                let g = self.group_of_ns(&cat, &tenant, home);
+                if g != d && cat.eph_queues.get(&queue) != Some(home) {
+                    let op = crate::rsm::planner::catalog::CatalogOp::AssignEphQueue {
+                        queue: queue.clone(),
+                        namespace: home.clone(),
+                    };
+                    if let Err(e) = self.group(d).catalog_change(next_ctx(&ctx), op).await {
+                        return Ok(catalog_refused(&e));
+                    }
+                    cat = self.reload_catalog(&ctx).await;
+                }
+            }
+            let target_ns = cat
+                .eph_queues
+                .get(&queue)
+                .map(String::as_str)
+                .or(label.as_deref())
+                .unwrap_or(namespaces::DEFAULT);
+            let g = self.group_of_ns(&cat, &tenant, target_ns);
+            match self.group(g).api(ctx.clone(), req.clone()).await {
+                Err(e) => match wrong_of_rsm(&e) {
+                    Some(w) => cat = self.learn(&ctx, &w).await,
+                    None => {
+                        self.note(g);
+                        return Err(e);
+                    }
+                },
+                ok => {
+                    self.note(g);
+                    return ok;
+                }
+            }
+        }
+        Err(lost_its_way())
+    }
+
+    /// `DELETE /api/v1/ephemeral/queue/:queue`: route to the ephemeral queue's
+    /// sub-cluster and remove its `eph/<queue>` catalog row from the default
+    /// group once deleted.
+    async fn ns_ephemeral_delete(
+        &self,
+        ctx: ReqCtx,
+        req: ApiReq,
+        queue: &str,
+    ) -> Result<ApiOut, RsmError> {
+        let tenant = ctx.tenant.clone();
+        let out = self
+            .routed(
+                &ctx,
+                |r, cat| r.group_of_eph_queue(cat, &tenant, queue),
+                |g| {
+                    let (ctx, req) = (ctx.clone(), req.clone());
+                    async move { g.api(ctx, req).await }
+                },
+            )
+            .await?;
+        if is_ok(out.status) {
+            let cat = self.catalog(&ctx).await;
+            if let Some(home) = cat.eph_queues.get(queue).cloned() {
+                let d = self.default_group(&tenant);
+                let op = crate::rsm::planner::catalog::CatalogOp::UnassignEphQueue {
+                    queue: queue.to_string(),
+                    namespace: home,
+                };
+                if self.group(d).catalog_change(next_ctx(&ctx), op).await.is_ok() {
+                    self.catalogs.forget(&tenant);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// HTTP base URLs of the sub-cluster that owns ephemeral queue `queue`
+    /// (or explicit `namespace`) of `tenant`, when it is not THIS node's
+    /// sub-cluster; `None` when this node's sub-cluster owns it.
+    pub(super) async fn ephemeral_sub_cluster_addrs_impl(
+        &self,
+        tenant: &str,
+        queue: &str,
+        namespace: Option<&str>,
+    ) -> Option<Vec<String>> {
+        let view = self.cluster.as_ref()?;
+        if !self.namespaces_on() {
+            return None;
+        }
+        let ctx = ReqCtx::new(tenant, crate::rsm::facade::Deadline::after(Duration::from_secs(3)));
+        let cat = self.catalog(&ctx).await;
+        let g = match namespace.filter(|s| !s.is_empty()) {
+            Some(ns) => self.group_of_ns(&cat, tenant, ns),
+            None if !queue.is_empty() => self.group_of_eph_queue(&cat, tenant, queue),
+            None => self.default_group(tenant),
+        };
+        if self.is_local(g) {
+            return None;
+        }
+        let addrs = view.copy().http_addrs_of(g);
+        (!addrs.is_empty()).then_some(addrs)
+    }
+
     /// A route asked of every group, the answers joined: `200` when one
     /// group answered with success, its body merged with every other
     /// successful one ([`merge_json`]). `write`: every group must succeed,
@@ -2090,12 +2290,219 @@ impl GroupRouter {
             }
         }
         match (status, merged) {
-            (Some(s), Some(v)) => Ok(joined(s, v)),
+            (Some(s), Some(mut v)) => {
+                if !write {
+                    self.enrich_kafka_groups(&ctx, &req, &mut v).await;
+                }
+                Ok(joined(s, v))
+            }
             _ => match (raw_first, first_error) {
                 (Some(out), _) => Ok(out),
                 (None, Some(e)) => Err(e),
                 (None, None) => Ok(ApiOut::json(200, "{}")),
             },
+        }
+    }
+
+    /// Enrich merged consumer-group console reads with Kafka group index and
+    /// presence rows stored in `queen-kafka` on the tenant's default group
+    /// (sub-cluster 0), so Kafka groups whose topics live on sub-clusters
+    /// `1..N` report `kind: "kafka"` and live presence/state instead of `Dead`.
+    async fn enrich_kafka_groups(&self, ctx: &ReqCtx, req: &ApiReq, merged: &mut Value) {
+        if self.group_count() <= 1 || req.method != "GET" {
+            return;
+        }
+        let segs: Vec<&str> = req.path.trim_matches('/').split('/').collect();
+        enum Shape {
+            List,
+            Lagging,
+            Detail(String),
+        }
+        let shape = match segs.as_slice() {
+            ["api", "v1", "consumer-groups"] => Shape::List,
+            ["api", "v1", "consumer-groups", "lagging"] => Shape::Lagging,
+            ["api", "v1", "consumer-groups", g] => Shape::Detail(percent_decode(g)),
+            _ => return,
+        };
+        let mut candidates: Vec<String> = Vec::new();
+        match (&shape, &*merged) {
+            (Shape::List, Value::Array(rows)) => {
+                for r in rows {
+                    if r.get("kind").and_then(Value::as_str) == Some("queen") {
+                        if let Some(name) = r.get("name").and_then(Value::as_str) {
+                            if name != "__QUEUE_MODE__" {
+                                candidates.push(name.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            (Shape::Lagging, Value::Array(rows)) => {
+                for r in rows {
+                    if r.get("kind").and_then(Value::as_str) == Some("queen") {
+                        if let Some(name) = r.get("consumer_group").and_then(Value::as_str) {
+                            if name != "__QUEUE_MODE__" {
+                                candidates.push(name.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            (Shape::Detail(g), Value::Object(map)) if g != "__QUEUE_MODE__" => {
+                if map
+                    .values()
+                    .any(|e| e.get("kind").and_then(Value::as_str) == Some("queen"))
+                {
+                    candidates.push(g.clone());
+                }
+            }
+            _ => return,
+        }
+        candidates.sort();
+        candidates.dedup();
+        if candidates.is_empty() {
+            return;
+        }
+
+        use crate::rsm::facade::real::{iso_ms, kafka_groups};
+        let d = self.default_group(&ctx.tenant);
+        let mut kafka: HashMap<String, kafka_groups::KafkaGroup> = HashMap::new();
+        for chunk in candidates.chunks(100) {
+            let mut keys: Vec<String> = Vec::with_capacity(chunk.len() * 2);
+            let mut idx_map: HashMap<String, String> = HashMap::with_capacity(chunk.len());
+            let mut live_map: HashMap<String, String> = HashMap::with_capacity(chunk.len());
+            for g in chunk {
+                let ik = kafka_groups::index_key(g);
+                let pk = kafka_groups::presence_key(g);
+                keys.push(ik.clone());
+                keys.push(pk.clone());
+                idx_map.insert(ik, g.clone());
+                live_map.insert(pk, g.clone());
+            }
+            let kv_req = KvReq {
+                ops: vec![json!({
+                    "op": "getMany",
+                    "namespace": namespaces::KAFKA_KV_NS,
+                    "keys": keys,
+                })],
+            };
+            let Ok(out) = self.group(d).kv_apply(next_ctx(ctx), kv_req).await else {
+                continue;
+            };
+            let Some(rows) = out
+                .results
+                .first()
+                .and_then(|r| r.get("rows"))
+                .and_then(Value::as_array)
+            else {
+                continue;
+            };
+            for row in rows {
+                let Some(key) = row.get("key").and_then(Value::as_str) else {
+                    continue;
+                };
+                if let Some(g) = idx_map.get(key) {
+                    kafka.entry(g.clone()).or_default();
+                } else if let Some(g) = live_map.get(key) {
+                    let entry = kafka.entry(g.clone()).or_default();
+                    let updated_us = row
+                        .get("updatedAt")
+                        .and_then(Value::as_str)
+                        .and_then(crate::rsm::dashboard::model::parse_ts_us)
+                        .unwrap_or_else(|| crate::util::now_epoch_ms().saturating_mul(1_000));
+                    if let Some(v) = row.get("value") {
+                        entry.presence = kafka_groups::Presence::parse_value(v, updated_us);
+                    }
+                }
+            }
+        }
+        if kafka.is_empty() {
+            return;
+        }
+        let now = crate::util::now_epoch_ms().saturating_mul(1_000);
+        let apply_readers = |o: &mut Map<String, Value>, k: &kafka_groups::KafkaGroup, queue: &str| {
+            let live = k.on(queue, now);
+            o.insert("kind".into(), json!("kafka"));
+            o.insert(
+                "liveMembers".into(),
+                live.map_or(Value::Null, |l| json!(l.live_members)),
+            );
+            o.insert(
+                "lastSeenAt".into(),
+                live.and_then(|l| l.last_seen_us)
+                    .map_or(Value::Null, |us| json!(iso_ms(us))),
+            );
+            o.insert(
+                "inactiveSeconds".into(),
+                live.and_then(|l| l.inactive_seconds(now))
+                    .map_or(Value::Null, |s| json!(s)),
+            );
+            live
+        };
+        match (shape, merged) {
+            (Shape::List, Value::Array(rows)) => {
+                for r in rows {
+                    let Some(o) = r.as_object_mut() else {
+                        continue;
+                    };
+                    if o.get("kind").and_then(Value::as_str) != Some("queen") {
+                        continue;
+                    }
+                    let Some(name) = o.get("name").and_then(Value::as_str).map(str::to_string)
+                    else {
+                        continue;
+                    };
+                    let Some(k) = kafka.get(&name) else {
+                        continue;
+                    };
+                    let queue = o
+                        .get("queueName")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let live = apply_readers(o, k, &queue);
+                    if let Some(l) = live {
+                        let max_time_lag =
+                            o.get("maxTimeLag").and_then(Value::as_i64).unwrap_or(0);
+                        let state = if !l.live {
+                            "Empty"
+                        } else if max_time_lag > 300 {
+                            "Lagging"
+                        } else {
+                            "Stable"
+                        };
+                        o.insert("state".into(), json!(state));
+                    }
+                }
+            }
+            (Shape::Lagging, Value::Array(rows)) => {
+                for r in rows {
+                    let Some(o) = r.as_object_mut() else {
+                        continue;
+                    };
+                    if o.get("kind").and_then(Value::as_str) != Some("queen") {
+                        continue;
+                    }
+                    if let Some(name) = o.get("consumer_group").and_then(Value::as_str) {
+                        if kafka.contains_key(name) {
+                            o.insert("kind".into(), json!("kafka"));
+                        }
+                    }
+                }
+            }
+            (Shape::Detail(g), Value::Object(map)) => {
+                if let Some(k) = kafka.get(&g) {
+                    for (queue, entry) in map.iter_mut() {
+                        let Some(o) = entry.as_object_mut() else {
+                            continue;
+                        };
+                        if o.get("kind").and_then(Value::as_str) == Some("queen") {
+                            let _ = apply_readers(o, k, queue);
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -2685,6 +3092,38 @@ impl GroupRouter {
         by
     }
 
+    /// The entries `todo` (indexes into `entries`) by the group `cat` places
+    /// each one's queue in, in entry order within each group.
+    fn by_group_in(
+        &self,
+        cat: &Catalog,
+        tenant: &str,
+        entries: &[RecordFetch],
+        todo: &[usize],
+    ) -> Vec<(usize, Vec<usize>)> {
+        let mut by: Vec<(usize, Vec<usize>)> = Vec::new();
+        for &i in todo {
+            let g = self.group_of_queue(cat, tenant, &entries[i].queue);
+            match by.iter_mut().find(|(h, _)| *h == g) {
+                Some((_, idx)) => idx.push(i),
+                None => by.push((g, vec![i])),
+            }
+        }
+        by
+    }
+
+    /// A record read: each entry to the group its queue's namespace lives
+    /// in; the entries a group refuses as living elsewhere go again where
+    /// the refusal points. Until 2026-12-21 a fetch went once to the group
+    /// the router's catalog named, and that group answered from what it held
+    /// of a namespace a move took away (Jepsen mv-dedup-part, 2026-12-20).
+    ///
+    /// When a waiting fetch (`max_wait_ms > 0 && min_bytes > 0`) spans
+    /// multiple sub-clusters, run an immediate non-blocking pass first; if
+    /// enough bytes are already available, return without stalling on idle
+    /// sub-clusters. Otherwise race the waiting passes across sub-clusters
+    /// so the first sub-cluster to deliver records wakes the fetch and sweeps
+    /// the others without waiting out their full `max_wait_ms`.
     pub(super) async fn ns_fetch_records(
         &self,
         ctx: ReqCtx,
@@ -2692,34 +3131,88 @@ impl GroupRouter {
         max_wait_ms: u64,
         min_bytes: usize,
     ) -> Result<RecordsHeld, RsmError> {
-        let by = self
-            .by_group(&ctx, entries.iter().map(|e| e.queue.as_str()))
-            .await;
+        if entries.is_empty() {
+            return Ok(RecordsHeld {
+                entries: Vec::new(),
+                held: None,
+                waited: false,
+                no_room: None,
+            });
+        }
+        if max_wait_ms > 0 && min_bytes > 0 && entries.len() > 1 {
+            let cat = self.catalog(&ctx).await;
+            let todo: Vec<usize> = (0..entries.len()).collect();
+            let by = self.by_group_in(&cat, &ctx.tenant, &entries, &todo);
+            if by.len() > 1 {
+                let first = self.ns_fetch_records_pass(&ctx, &entries, 0, 0).await?;
+                let first_bytes = fetched_payload_bytes(&first.entries);
+                if first_bytes >= min_bytes {
+                    return Ok(first);
+                }
+                return self
+                    .ns_fetch_records_race(&ctx, &entries, first, first_bytes, max_wait_ms, min_bytes)
+                    .await;
+            }
+        }
+        self.ns_fetch_records_pass(&ctx, &entries, max_wait_ms, min_bytes)
+            .await
+    }
+
+    async fn ns_fetch_records_race(
+        &self,
+        ctx: &ReqCtx,
+        entries: &[RecordFetch],
+        first: RecordsHeld,
+        first_bytes: usize,
+        max_wait_ms: u64,
+        min_bytes: usize,
+    ) -> Result<RecordsHeld, RsmError> {
+        use futures_util::stream::{FuturesUnordered, StreamExt};
+        let cat = self.catalog(ctx).await;
+        let todo: Vec<usize> = (0..entries.len()).collect();
+        let by = self.by_group_in(&cat, &ctx.tenant, entries, &todo);
         if by.len() <= 1 {
-            let g = by
-                .first()
-                .map_or_else(|| self.default_group(&ctx.tenant), |b| b.0);
             return self
-                .group(g)
-                .fetch_records(ctx, entries, max_wait_ms, min_bytes)
+                .ns_fetch_records_pass(ctx, entries, max_wait_ms, min_bytes)
                 .await;
         }
-        let answers = futures_util::future::join_all(by.into_iter().map(|(g, idx)| {
+        let mut futs = FuturesUnordered::new();
+        for (g, idx) in by {
             let part: Vec<RecordFetch> = idx.iter().map(|&i| entries[i].clone()).collect();
-            let (group, ctx) = (self.group(g), ctx.clone());
-            async move {
-                (
-                    idx,
-                    group.fetch_records(ctx, part, max_wait_ms, min_bytes).await,
-                )
-            }
-        }))
-        .await;
+            let already: usize = idx
+                .iter()
+                .map(|&i| {
+                    first.entries[i]
+                        .records
+                        .iter()
+                        .map(|r| r.payload.len())
+                        .sum::<usize>()
+                })
+                .sum();
+            let g_min = if already > 0 {
+                min_bytes
+            } else {
+                min_bytes.saturating_sub(first_bytes).max(1)
+            };
+            let (group, sub) = (self.group(g), ctx.clone());
+            futs.push(async move { (idx, group.fetch_records(sub, part, max_wait_ms, g_min).await) });
+        }
         let mut out: Vec<Option<RecordsFetched>> = (0..entries.len()).map(|_| None).collect();
         let mut held: Option<crate::membudget::Permit> = None;
         let (mut waited, mut no_room) = (false, None::<Duration>);
-        for (idx, a) in answers {
-            let a = a?;
+        while let Some((idx, res)) = futs.next().await {
+            let a = match res {
+                Ok(a) => a,
+                Err(e) => match wrong_of_rsm(&e) {
+                    Some(w) => {
+                        drop(futs);
+                        let _ = self.learn(ctx, &w).await;
+                        return self.ns_fetch_records_pass(ctx, entries, 0, 0).await;
+                    }
+                    None => return Err(e),
+                },
+            };
+            let got = fetched_payload_bytes(&a.entries);
             for (k, e) in a.entries.into_iter().enumerate() {
                 if let Some(&i) = idx.get(k) {
                     out[i] = Some(e);
@@ -2733,6 +3226,37 @@ impl GroupRouter {
             }
             waited |= a.waited;
             no_room = no_room.max(a.no_room);
+            if got > 0 {
+                // Cancel waiting on the other sub-clusters and sweep them once
+                // with zero wait so any concurrently-arrived records come along.
+                drop(futs);
+                let rest_idx: Vec<usize> = out
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, slot)| slot.is_none().then_some(i))
+                    .collect();
+                if !rest_idx.is_empty() {
+                    let rest_entries: Vec<RecordFetch> =
+                        rest_idx.iter().map(|&i| entries[i].clone()).collect();
+                    let swept = self
+                        .ns_fetch_records_pass(ctx, &rest_entries, 0, 0)
+                        .await?;
+                    for (k, e) in swept.entries.into_iter().enumerate() {
+                        if let Some(&i) = rest_idx.get(k) {
+                            out[i] = Some(e);
+                        }
+                    }
+                    if let Some(p) = swept.held {
+                        match held.as_mut() {
+                            Some(h) => h.absorb(p),
+                            None => held = Some(p),
+                        }
+                    }
+                    waited |= swept.waited;
+                    no_room = no_room.max(swept.no_room);
+                }
+                break;
+            }
         }
         Ok(RecordsHeld {
             entries: out.into_iter().map(Option::unwrap_or_default).collect(),
@@ -2742,6 +3266,82 @@ impl GroupRouter {
         })
     }
 
+    async fn ns_fetch_records_pass(
+        &self,
+        ctx: &ReqCtx,
+        entries: &[RecordFetch],
+        max_wait_ms: u64,
+        min_bytes: usize,
+    ) -> Result<RecordsHeld, RsmError> {
+        let mut cat = self.catalog(ctx).await;
+        let mut todo: Vec<usize> = (0..entries.len()).collect();
+        let mut out: Vec<Option<RecordsFetched>> = (0..entries.len()).map(|_| None).collect();
+        let mut held: Option<crate::membudget::Permit> = None;
+        let (mut waited, mut no_room) = (false, None::<Duration>);
+        for _ in 0..REROUTES {
+            let by = self.by_group_in(&cat, &ctx.tenant, entries, &todo);
+            let answers = futures_util::future::join_all(by.into_iter().map(|(g, idx)| {
+                let part: Vec<RecordFetch> = idx.iter().map(|&i| entries[i].clone()).collect();
+                let (group, ctx) = (self.group(g), ctx.clone());
+                async move {
+                    (
+                        idx,
+                        group.fetch_records(ctx, part, max_wait_ms, min_bytes).await,
+                    )
+                }
+            }))
+            .await;
+            let (mut again, mut wrong) = (Vec::new(), None::<WrongGroup>);
+            for (idx, a) in answers {
+                let a = match a {
+                    Ok(a) => a,
+                    Err(e) => match wrong_of_rsm(&e) {
+                        Some(w) => {
+                            again.extend(idx);
+                            wrong.get_or_insert(w);
+                            continue;
+                        }
+                        None => return Err(e),
+                    },
+                };
+                for (k, e) in a.entries.into_iter().enumerate() {
+                    if let Some(&i) = idx.get(k) {
+                        out[i] = Some(e);
+                    }
+                }
+                if let Some(p) = a.held {
+                    match held.as_mut() {
+                        Some(h) => h.absorb(p),
+                        None => held = Some(p),
+                    }
+                }
+                waited |= a.waited;
+                no_room = no_room.max(a.no_room);
+            }
+            let Some(w) = wrong else {
+                return Ok(RecordsHeld {
+                    entries: out.into_iter().map(Option::unwrap_or_default).collect(),
+                    held,
+                    waited,
+                    no_room,
+                });
+            };
+            cat = self.learn(ctx, &w).await;
+            again.sort_unstable();
+            todo = again;
+        }
+        Err(lost_its_way())
+    }
+
+    /// Total payload bytes across a slice of fetched entries.
+fn fetched_payload_bytes(entries: &[RecordsFetched]) -> usize {
+    entries
+        .iter()
+        .map(|e| e.records.iter().map(|r| r.payload.len()).sum::<usize>())
+        .sum()
+}
+
+/// [`GroupRouter::ns_fetch_records`] for the log's records.
     pub(super) async fn ns_fetch_log(
         &self,
         ctx: ReqCtx,
@@ -2749,38 +3349,49 @@ impl GroupRouter {
         max_wait_ms: u64,
         min_bytes: usize,
     ) -> Result<Vec<RecordsFetched>, RsmError> {
-        let by = self
-            .by_group(&ctx, entries.iter().map(|e| e.queue.as_str()))
-            .await;
-        if by.len() <= 1 {
-            let g = by
-                .first()
-                .map_or_else(|| self.default_group(&ctx.tenant), |b| b.0);
-            return self
-                .group(g)
-                .fetch_log(ctx, entries, max_wait_ms, min_bytes)
-                .await;
-        }
-        let answers = futures_util::future::join_all(by.into_iter().map(|(g, idx)| {
-            let part: Vec<RecordFetch> = idx.iter().map(|&i| entries[i].clone()).collect();
-            let (group, ctx) = (self.group(g), ctx.clone());
-            async move {
-                (
-                    idx,
-                    group.fetch_log(ctx, part, max_wait_ms, min_bytes).await,
-                )
-            }
-        }))
-        .await;
+        let mut cat = self.catalog(&ctx).await;
+        let mut todo: Vec<usize> = (0..entries.len()).collect();
         let mut out: Vec<Option<RecordsFetched>> = (0..entries.len()).map(|_| None).collect();
-        for (idx, a) in answers {
-            for (k, e) in a?.into_iter().enumerate() {
-                if let Some(&i) = idx.get(k) {
-                    out[i] = Some(e);
+        for _ in 0..REROUTES {
+            let by = self.by_group_in(&cat, &ctx.tenant, &entries, &todo);
+            let answers = futures_util::future::join_all(by.into_iter().map(|(g, idx)| {
+                let part: Vec<RecordFetch> = idx.iter().map(|&i| entries[i].clone()).collect();
+                let (group, ctx) = (self.group(g), ctx.clone());
+                async move {
+                    (
+                        idx,
+                        group.fetch_log(ctx, part, max_wait_ms, min_bytes).await,
+                    )
+                }
+            }))
+            .await;
+            let (mut again, mut wrong) = (Vec::new(), None::<WrongGroup>);
+            for (idx, a) in answers {
+                let a = match a {
+                    Ok(a) => a,
+                    Err(e) => match wrong_of_rsm(&e) {
+                        Some(w) => {
+                            again.extend(idx);
+                            wrong.get_or_insert(w);
+                            continue;
+                        }
+                        None => return Err(e),
+                    },
+                };
+                for (k, e) in a.into_iter().enumerate() {
+                    if let Some(&i) = idx.get(k) {
+                        out[i] = Some(e);
+                    }
                 }
             }
+            let Some(w) = wrong else {
+                return Ok(out.into_iter().map(Option::unwrap_or_default).collect());
+            };
+            cat = self.learn(&ctx, &w).await;
+            again.sort_unstable();
+            todo = again;
         }
-        Ok(out.into_iter().map(Option::unwrap_or_default).collect())
+        Err(lost_its_way())
     }
 
     pub(super) async fn ns_partitions_changed(
@@ -3904,6 +4515,43 @@ impl GroupRouter {
                 self.steps.add_pairs(&step_namespaces(&cat, txn));
                 return Ok(rolled_back(&step, &reason, &error));
             }
+            // Committed, but a part with reads did not answer whole (its
+            // finish failed, or found the part finished already by the
+            // resolver): its values are not here, and a success without them
+            // reads as keys not found. The outcome is unknown to this caller.
+            // Until 2026-12-21 the step answered success with the read's
+            // results missing (Jepsen bank, 2026-12-20: a read of every
+            // account with one namespace's balances nil, after a kill of
+            // that namespace's group).
+            let short = txn.is_short();
+            for ((_, p), out) in parts.iter().zip(&done) {
+                let reads = p.kv.iter().any(|op| {
+                    matches!(
+                        op.get("op").and_then(Value::as_str),
+                        Some("get" | "getMany")
+                    )
+                });
+                if !reads {
+                    continue;
+                }
+                let need = if short {
+                    p.rider_places.len()
+                } else {
+                    p.places.len()
+                };
+                let whole = out
+                    .as_ref()
+                    .ok()
+                    .filter(|o| o.status == 200 && o.committed)
+                    .and_then(|o| serde_json::from_str::<Value>(&o.body).ok())
+                    .and_then(|v| v.get("results").and_then(Value::as_array).map(Vec::len))
+                    .is_some_and(|n| n >= need);
+                if !whole {
+                    self.steps.add(&self.steps.committed, 1);
+                    self.steps.add_pairs(&step_namespaces(&cat, txn));
+                    return Err(RsmError::InDoubt);
+                }
+            }
             // Committed: every part's results in the whole answer's order. A
             // part whose finish did not answer still finishes (the resolver
             // carries on): it is committed.
@@ -4081,6 +4729,7 @@ impl GroupRouter {
     /// time: every one of them, however many are in flight (2026-12-17: one
     /// page of 1,000 left a stuck step past it unresolved, its keys held).
     pub(crate) async fn resolve_cross_steps_paged(&self, page: usize) -> usize {
+        use futures_util::StreamExt as _;
         let mut resolved = 0;
         let now = wall_us();
         let (mut waiting, mut oldest_us) = (0u64, 0i64);
@@ -4116,6 +4765,7 @@ impl GroupRouter {
                     .and_then(Value::as_array)
                     .cloned()
                     .unwrap_or_default();
+                let mut due: Vec<(String, String)> = Vec::new();
                 for row in rows {
                     let (Some(key), Some(v)) =
                         (row.get("key").and_then(Value::as_str), row.get("value"))
@@ -4136,11 +4786,26 @@ impl GroupRouter {
                     if v.get("deadlineUs").and_then(Value::as_i64).unwrap_or(0) > now {
                         continue;
                     }
-                    if self.resolve_step(g, tenant, step).await.is_ok() {
-                        resolved += 1;
-                        self.steps.add(&self.steps.resolved, 1);
-                    }
+                    due.push((tenant.to_string(), step.to_string()));
                 }
+                // Settled at once, a few dozen at a time: one whose decision
+                // group does not answer holds up only itself. Until
+                // 2026-12-21 they were settled one after the other, each with
+                // 10 s for its calls, every 5 s: after a group lost its
+                // quorum, the keys and partitions of every step it left
+                // prepared stayed held 10-30 s past its heal (Jepsen
+                // campaign 12, 2026-12-20: reads across namespaces refused,
+                // fetches of held partitions answered 503).
+                let settled = futures_util::stream::iter(due.drain(..))
+                    .map(|(tenant, step)| async move {
+                        self.resolve_step(g, &tenant, &step).await.is_ok()
+                    })
+                    .buffer_unordered(RESOLVE_AT_ONCE)
+                    .filter(|ok| std::future::ready(*ok))
+                    .count()
+                    .await;
+                resolved += settled;
+                self.steps.add(&self.steps.resolved, settled as u64);
                 match listed
                     .get("nextAfter")
                     .and_then(Value::as_str)
@@ -4159,10 +4824,7 @@ impl GroupRouter {
     }
 
     async fn resolve_step(&self, g: usize, tenant: &str, step: &str) -> Result<(), RsmError> {
-        let ctx = ReqCtx::new(
-            tenant,
-            crate::rsm::facade::Deadline::after(Duration::from_secs(10)),
-        );
+        let ctx = ReqCtx::new(tenant, crate::rsm::facade::Deadline::after(RESOLVE_BUDGET));
         // Its part here first: the step's groups, which name the group that
         // holds its decision.
         let prep = self
@@ -4358,7 +5020,7 @@ impl GroupRouter {
         let me = Arc::downgrade(self);
         tokio::spawn(async move {
             loop {
-                tokio::time::sleep(Duration::from_secs(5)).await;
+                tokio::time::sleep(RESOLVE_EVERY).await;
                 let Some(r) = me.upgrade() else { return };
                 r.resolve_cross_steps().await;
                 r.catalogs.drop_idle(CATALOG_IDLE);

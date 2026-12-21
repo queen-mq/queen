@@ -222,19 +222,21 @@ func TestRouteMapMirrorsTheBrokersRules(t *testing.T) {
 		ok  bool
 	}{{"1", 0, false}, {"17", 0, false}, {fmt.Sprint(uint64(1) << 40), 1, true},
 		{fmt.Sprint(uint64(2)<<40 + 99), 2, true}, {fmt.Sprint(uint64(63)<<40 + 1), 63, true},
-		{fmt.Sprint(uint64(64) << 40), 0, false}, {"x", 0, false}} {
+		{fmt.Sprint(uint64(64) << 40), 64, true}, {fmt.Sprint(uint64(4095)<<40 + 7), 4095, true},
+		{fmt.Sprint(uint64(4096) << 40), 0, false}, {"x", 0, false}} {
 		if g, ok := GroupOfPartitionID(c.pid); g != c.g || ok != c.ok {
 			t.Errorf("pid %s: %d %v, want %d %v", c.pid, g, ok, c.g, c.ok)
 		}
 	}
 	// Lease ids: `g<g>.` (namespaces::tag_lease); untagged, the default
-	// group's.
+	// group's. Up to 4 digits (MAX_GROUPS = 4096).
 	for _, c := range []struct {
 		lease string
 		g     int
 		ok    bool
-	}{{"g1.abc", 1, true}, {"g12.x", 12, true}, {"abc", 0, false}, {"g0.x", 0, false},
-		{"g01.x", 0, false}, {"g1.", 0, false}, {"g64.x", 0, false}, {"g123.x", 0, false}} {
+	}{{"g1.abc", 1, true}, {"g12.x", 12, true}, {"g64.x", 64, true}, {"g123.x", 123, true},
+		{"g4095.x", 4095, true}, {"abc", 0, false}, {"g0.x", 0, false},
+		{"g01.x", 0, false}, {"g1.", 0, false}, {"g4096.x", 0, false}, {"g10000.x", 0, false}} {
 		if g, ok := GroupOfLease(c.lease); g != c.g || ok != c.ok {
 			t.Errorf("lease %s: %d %v, want %d %v", c.lease, g, ok, c.g, c.ok)
 		}
@@ -268,10 +270,28 @@ func TestRouteMapMirrorsTheBrokersRules(t *testing.T) {
 		{KVNamespace: "queen-pg"}: 0, {KVNamespace: "queen-feed"}: 0, {}: 0,
 		{PartitionID: fmt.Sprint(uint64(1) << 40), Queue: "orders"}: 1,
 		{LeaseID: "g1.x", Queue: "orders"}:                          1,
+		// Lease wins over PartitionID: after a move, the partition id still
+		// names its birth group while the lease names who leased it now.
+		{PartitionID: fmt.Sprint(uint64(1) << 40), LeaseID: "g2.x"}:             2,
+		{PartitionID: fmt.Sprint(uint64(1) << 40), LeaseID: "untagged-on-home"}: 0,
 	} {
 		if got := m.GroupOf(h); got != g {
 			t.Errorf("%+v: group %d, want %d", h, got, g)
 		}
+	}
+	// ParseRouteMap also accepts subCluster aliases alongside group.
+	scMap, err := ParseRouteMap([]byte(`{
+		"version":"v-sc",
+		"namespaces":[{"namespace":"billing","subCluster":2}],
+		"queues":[{"queue":"invoices","namespace":"billing"}],
+		"groups":{"default":0},
+		"routes":[{"subCluster":2,"leader":9,"nodes":[{"id":9,"address":"n9:6632","voter":true}]}]
+	}`))
+	if err != nil {
+		t.Fatalf("subCluster parse: %v", err)
+	}
+	if scMap.Namespaces["billing"] != 2 || scMap.Groups[2].Leader != 9 {
+		t.Fatalf("subCluster map: %+v", scMap)
 	}
 	// An older broker's namespace list (no version, no routes) is no map.
 	if _, err := ParseRouteMap([]byte(`{"namespaces":[],"queues":[],"groups":{"default":0}}`)); err == nil {
@@ -282,8 +302,9 @@ func TestRouteMapMirrorsTheBrokersRules(t *testing.T) {
 func TestNamespaceStrategySendsEachRequestToItsGroupsLeader(t *testing.T) {
 	c := newFakeCluster(t, 1, 2, 3, 4)
 	c.billingMap("v1")
-	// The client knows one node only, a follower of the default group.
-	q := namespaceClient(t, []string{c.url(2)}, nil)
+	// Explicit leader-only mode: the client knows one node only, a follower of
+	// the default group.
+	q := namespaceClient(t, []string{c.url(2)}, &NamespaceRoutingConfig{RefreshMillis: 60000, LeaderOnly: true})
 	waitFor(t, "the map", func() bool { return routerOf(q).Map() != nil })
 	ctx := context.Background()
 	group1 := fmt.Sprint(uint64(1)<<40 + 5)
@@ -628,6 +649,102 @@ func TestAdminPlacesANamespace(t *testing.T) {
 	hits := cs.requests()
 	if len(hits) != 2 || hits[0].Method != "PUT" || hits[0].Path != "/api/v1/namespaces/billing" ||
 		string(hits[0].Body) != `{"group":1}` || hits[1].Method != "GET" || hits[1].Path != "/api/v1/namespaces/billing" {
+		t.Fatalf("requests: %+v", hits)
+	}
+}
+
+func TestNamespaceStrategyDefaultsToStickyFollowersAndReadsSubClusterHeaders(t *testing.T) {
+	// Group 0: leader 1, follower 2. Group 1 (billing): leader 4, followers 3 & 5.
+	c := newFakeCluster(t, 1, 2, 3, 4, 5)
+	c.setMap("v1", 0, map[string]int{"billing": 1}, map[string]string{"invoices": "billing"},
+		fakeGroup{group: 0, leader: 1, members: []uint64{1, 2}},
+		fakeGroup{group: 1, leader: 4, members: []uint64{3, 4, 5}},
+	)
+	// Nil NamespaceRouting defaults to sticky followers.
+	q := namespaceClient(t, []string{c.url(1)}, nil)
+	waitFor(t, "the map", func() bool { return routerOf(q).Map() != nil })
+	c.clear()
+	for i := 0; i < 6; i++ {
+		pushInvoices(q)
+	}
+	if len(c.took(4)) != 0 {
+		t.Fatalf("default namespace strategy hit leader 4: %d times", len(c.took(4)))
+	}
+	n3, n5 := len(c.took(3)), len(c.took(5))
+	if n3+n5 != 6 || (n3 != 0 && n5 != 0) {
+		t.Fatalf("default sticky follower: node 3=%d, node 5=%d, want all 6 on one follower", n3, n5)
+	}
+	// If the sticky follower fails, the next request stays in group 1 on the
+	// other healthy follower instead of bouncing to node 1 (group 0).
+	picked := uint64(3)
+	other := uint64(5)
+	if n5 == 6 {
+		picked, other = 5, 3
+	}
+	routerOf(q).Failed(c.url(picked))
+	c.clear()
+	pushInvoices(q)
+	if who, hits := c.whoTook(); who != other {
+		t.Fatalf("failover from suspected follower %d: reached %d (%v), want peer follower %d", picked, who, hits, other)
+	}
+
+	// Sub-cluster headers (x-queen-sub-cluster / x-queen-sub-cluster-leader)
+	// are observed the same as x-queen-group / x-queen-group-leader.
+	q2 := namespaceClient(t, []string{c.url(1)}, &NamespaceRoutingConfig{RefreshMillis: 60000, MinRefreshGapMillis: 1, LeaderOnly: true})
+	waitFor(t, "q2 map", func() bool { return routerOf(q2).Map() != nil })
+	n4 := c.nodes[4]
+	n4.mu.Lock()
+	n4.answer = func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(SubClusterHeader, "1")
+		w.Header().Set(SubClusterLeaderHeader, "3")
+		_, _ = w.Write([]byte(`{}`))
+	}
+	n4.mu.Unlock()
+	c.clear()
+	pushInvoices(q2)
+	c.clear()
+	pushInvoices(q2)
+	if who, hits := c.whoTook(); who != 3 {
+		t.Fatalf("after x-queen-sub-cluster-leader=3: reached %d (%v), want 3", who, hits)
+	}
+
+	// Node IDs are only unique inside a sub-cluster: two sub-clusters that
+	// both number their nodes 1, 2, 3 must keep separate URL tables.
+	m, err := ParseRouteMap([]byte(`{
+		"version":"v-dup-ids",
+		"namespaces":[{"namespace":"billing","subCluster":1}],
+		"queues":[{"queue":"invoices","namespace":"billing"}],
+		"groups":{"default":0},
+		"routes":[
+			{"subCluster":0,"leader":1,"nodes":[{"id":1,"address":"sc0-1:6632","voter":true},{"id":2,"address":"sc0-2:6632","voter":true}]},
+			{"subCluster":1,"leader":1,"nodes":[{"id":1,"address":"sc1-1:6632","voter":true},{"id":2,"address":"sc1-2:6632","voter":true}]}
+		]
+	}`))
+	if err != nil {
+		t.Fatalf("dup-ids map: %v", err)
+	}
+	dupR := NewNamespaceRouter(NamespaceRouterOptions{URLs: []string{"http://sc0-1:6632"}})
+	dupR.state.Store(dupR.derive(m))
+	if u, g, ok := dupR.Route(RouteHint{Queue: "orders"}); !ok || g != 0 || u != "http://sc0-1:6632" {
+		t.Fatalf("sc0 leader: %q %d %v, want http://sc0-1:6632", u, g, ok)
+	}
+	if u, g, ok := dupR.Route(RouteHint{Queue: "invoices"}); !ok || g != 1 || u != "http://sc1-1:6632" {
+		t.Fatalf("sc1 leader: %q %d %v, want http://sc1-1:6632", u, g, ok)
+	}
+}
+
+func TestAdminSetNamespaceAliases(t *testing.T) {
+	cs := newCaptureServer(t, okJSON(`{"ok":true}`))
+	q, err := New(ClientConfig{URL: cs.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.Admin().SetNamespaceAliases(context.Background(), "billing", []string{"rates"}, []string{"invoice-run"}); err != nil {
+		t.Fatal(err)
+	}
+	hits := cs.requests()
+	if len(hits) != 1 || hits[0].Method != "PUT" || hits[0].Path != "/api/v1/namespaces/billing/aliases" ||
+		string(hits[0].Body) != `{"kv":["rates"],"locks":["invoice-run"]}` {
 		t.Fatalf("requests: %+v", hits)
 	}
 }

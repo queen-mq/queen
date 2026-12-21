@@ -6,6 +6,7 @@
  * where you read them. The ones with a documented shape are typed.
  */
 
+import type { RouteMap } from '../http/NamespaceRouter.js'
 import type { QueenHttpClient, WhereInput } from '../types.js'
 
 /** Query parameters of the admin list endpoints; `null` and `undefined` values are left out. */
@@ -41,11 +42,43 @@ export interface SeekOptions {
   [key: string]: unknown
 }
 
+/** Options of `admin.placeNamespace()`. */
+export type NamespacePlacementOptions =
+  | number
+  | 'auto'
+  | { group: number }
+  | { subCluster: number | 'auto'; skipConsumed?: boolean | undefined }
+
+/** Aliases declared via `admin.setNamespaceAliases()`. */
+export interface NamespaceAliases {
+  kv?: string[] | undefined
+  locks?: string[] | undefined
+}
+
+/** Response of `admin.getNamespace()`. */
+export interface NamespaceInfo {
+  namespace: string
+  group: number
+  subCluster?: number
+  placementVersion?: number | null
+  aliases?: { kv: string[]; locks: string[] }
+  declared: boolean
+  [key: string]: unknown
+}
+
 export declare class Admin {
   constructor(httpClient: QueenHttpClient)
   /** System overview with queue counts, message stats, etc. */
   getOverview(): Promise<unknown>
   getNamespaces(): Promise<unknown>
+  /** Place a namespace in a raft group or sub-cluster (`PUT /api/v1/namespaces/<ns>`). */
+  placeNamespace(ns: string, groupOrOpts: NamespacePlacementOptions): Promise<unknown>
+  /** Read one namespace's placement (`GET /api/v1/namespaces/<ns>`). */
+  getNamespace(ns: string): Promise<NamespaceInfo>
+  /** Read the broker's namespace routing map (`GET /api/v1/namespaces`). */
+  routes(): Promise<RouteMap>
+  /** Declare KV namespace and lock aliases belonging to namespace `ns` (`PUT /api/v1/namespaces/<ns>/aliases`). */
+  setNamespaceAliases(ns: string, aliases: NamespaceAliases): Promise<unknown>
   getTasks(): Promise<unknown>
   /** List queues (limit, offset, search, ...). */
   listQueues(params?: AdminQueryParams): Promise<unknown>

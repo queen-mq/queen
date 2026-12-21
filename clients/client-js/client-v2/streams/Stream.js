@@ -64,6 +64,7 @@ export class Stream {
    * @param {object} queen - the Queen client
    * @param {object} [options]
    * @param {string|string[]} [options.queues] - names or patterns; default every queue
+   * @param {string} [options.namespace] - optional Queen namespace (scopes feed reads, KV `queen-feed.<ns>`, and locks `queen-locks.<ns>`)
    * @param {string|string[]} [options.partitions] - partition names
    * @param {number|'now'|'earliest'} [options.from='now'] - where a NEW query starts
    * @param {Date|number|string} [options.since] - a new query starts at messages created since ('1d', ISO, Date)
@@ -105,7 +106,7 @@ export class Stream {
    *
    * @param {object} queen
    * @param {string} queryId
-   * @param {{shards?: number, timeoutMillis?: number}} [opts]
+   * @param {{namespace?: string, shards?: number, timeoutMillis?: number}} [opts]
    * @returns {FeedView}
    */
   static view(queen, queryId, opts = {}) {

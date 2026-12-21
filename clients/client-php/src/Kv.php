@@ -3,6 +3,7 @@
 namespace Queen;
 
 use Queen\Http\HttpClient;
+use Queen\Http\RouteHint;
 use Queen\Support\KvOp;
 
 /**
@@ -176,9 +177,41 @@ class Kv
      */
     public function batch(array $ops): array
     {
-        $result = $this->httpClient->post('/api/v1/kv', ['operations' => array_values($ops)]);
+        $ops = array_values($ops);
+        $route = isset($ops[0]['ns']) && is_string($ops[0]['ns'])
+            ? RouteHint::forKVNamespace($ops[0]['ns'])
+            : null;
+        $result = $this->httpClient->post(
+            '/api/v1/kv',
+            ['operations' => $ops],
+            route: $route,
+            noFailoverRetry: self::isNonIdempotent($ops),
+        );
 
         return is_array($result) ? $result : [];
+    }
+
+    /**
+     * Whether a batch carries any write whose blind resend after a
+     * commit-then-disconnect would either double-apply (incr) or turn a
+     * committed write into a false applied:false (putIfAbsent, CAS put, delete).
+     */
+    private static function isNonIdempotent(array $ops): bool
+    {
+        foreach ($ops as $op) {
+            if (!is_array($op)) {
+                continue;
+            }
+            $kind = $op['op'] ?? null;
+            if (in_array($kind, ['putIfAbsent', 'incr', 'delete'], true)) {
+                return true;
+            }
+            if ($kind === 'put' && array_key_exists('expect', $op) && $op['expect'] !== null) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**

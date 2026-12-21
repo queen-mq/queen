@@ -53,6 +53,7 @@ class Lock
 {
     private Locks $locks;
     private string $name;
+    private string $namespace;
     private int $ttlSeconds;
     private int $limit;
     private string $owner;
@@ -71,21 +72,22 @@ class Lock
     private float $renewedAt = 0.0;
 
     /**
-     * @param array $opts ttlSeconds (required), limit (1), owner,
+     * @param array $opts ttlSeconds (required), limit (1), owner, namespace,
      *   retryMinMs (100), retryMaxMs (1000).
      */
     public function __construct(Locks $locks, string $name, array $opts = [])
     {
         foreach (array_keys($opts) as $option) {
-            if (!in_array($option, ['ttlSeconds', 'limit', 'owner', 'retryMinMs', 'retryMaxMs'], true)) {
+            if (!in_array($option, ['ttlSeconds', 'limit', 'owner', 'namespace', 'retryMinMs', 'retryMaxMs'], true)) {
                 throw new \InvalidArgumentException(
-                    "unknown lock option `{$option}`; a lock accepts: ttlSeconds, limit, owner, retryMinMs, retryMaxMs"
+                    "unknown lock option `{$option}`; a lock accepts: ttlSeconds, limit, owner, namespace, retryMinMs, retryMaxMs"
                 );
             }
         }
 
         $this->locks = $locks;
         $this->name = Locks::name($name);
+        $this->namespace = array_key_exists('namespace', $opts) ? Locks::namespaceOption($opts['namespace']) : '';
         $this->ttlSeconds = Locks::ttlSeconds($opts);
         $this->limit = Locks::limit($opts['limit'] ?? 1);
         $this->owner = array_key_exists('owner', $opts) ? Locks::owner($opts['owner']) : self::mintOwner();
@@ -96,6 +98,12 @@ class Lock
     public function name(): string
     {
         return $this->name;
+    }
+
+    /** The Queen namespace this lock is scoped to ('' for default). */
+    public function namespace(): string
+    {
+        return $this->namespace;
     }
 
     public function owner(): string
@@ -169,6 +177,9 @@ class Lock
         $deadline = self::now() + $waitSeconds;
         $pause = $this->retryMin;
         $opts = ['ttlSeconds' => $this->ttlSeconds, 'owner' => $this->owner];
+        if ($this->namespace !== '') {
+            $opts['namespace'] = $this->namespace;
+        }
         if ($this->limit > 1) {
             $opts['limit'] = $this->limit;
         }
@@ -204,11 +215,15 @@ class Lock
         }
 
         $sentAt = self::now();
-        $result = $this->locks->renew($this->name, $this->token, [
+        $opts = [
             'ttlSeconds' => $this->ttlSeconds,
             'slot' => $this->slot ?? 0,
             'owner' => $this->owner,
-        ]);
+        ];
+        if ($this->namespace !== '') {
+            $opts['namespace'] = $this->namespace;
+        }
+        $result = $this->locks->renew($this->name, $this->token, $opts);
 
         if (($result['renewed'] ?? false) !== true) {
             $this->drop();
@@ -260,7 +275,7 @@ class Lock
 
         [$token, $slot] = [$this->token, $this->slot ?? 0];
         $this->drop();
-        $result = $this->locks->release($this->name, $token, $slot);
+        $result = $this->locks->release($this->name, $token, $slot, $this->namespace);
 
         return ($result['released'] ?? false) === true;
     }

@@ -151,8 +151,12 @@ export async function feedSource(client: Queen): Promise<void> {
     })
     .run({ queryId: 'joined' })
 
-  const view = Stream.view(client, 'reply-time')
+  const view = Stream.view(client, 'reply-time', { namespace: 'billing' })
   const got = await view.get('perTenant', 'tenant-42')
   if (got.found) void got.value
   void (await view.list('perTenant', { limit: 50 })).items
+
+  await Stream.fromFeed(client, { queues: ['invoices'], namespace: 'billing' })
+    .to(client.queue('out'))
+    .run({ queryId: 'billing-copy', namespace: 'billing' })
 }

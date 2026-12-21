@@ -891,6 +891,8 @@ enum Job {
     Scan(Keyspace, Vec<u8>),
     /// The tenant's discovery groups, those of the namespace only.
     Discovery(Vec<u8>),
+    /// The tenant's ephemeral queue declarations, those of the namespace only.
+    EphConfig(Vec<u8>),
 }
 
 /// The jobs of queue `q`: its rows, then each partition's.
@@ -953,6 +955,7 @@ fn rest_jobs(k: &NsKey, query_ids: &[[u8; 16]], kv_scopes: &[(String, String)]) 
         jobs.push(Job::Scan(Keyspace::Kv, keys::kv(&k.tenant, ns, prefix)));
     }
     jobs.push(Job::Discovery(keys::groups_prefix(&k.tenant, "")));
+    jobs.push(Job::EphConfig(keys::eph_config_prefix(&k.tenant)));
     jobs
 }
 
@@ -1021,6 +1024,29 @@ fn run_job<R: Reads + ?Sized>(
                     }
                     let ours = rows::group_decode(v).is_ok_and(|g| g.meta.namespace == k.namespace);
                     if !ours || f(Keyspace::Groups, key, v) {
+                        true
+                    } else {
+                        stopped = Some(key.to_vec());
+                        false
+                    }
+                },
+            )?;
+            Ok(stopped)
+        }
+        Job::EphConfig(prefix) => {
+            let mut stopped: Option<Vec<u8>> = None;
+            r.scan_raw(
+                Keyspace::EphConfig,
+                after,
+                prefix,
+                usize::MAX,
+                &mut |key, v| {
+                    if !after.is_empty() && key <= after {
+                        return true;
+                    }
+                    let ours = rows::eph_config_decode(v)
+                        .is_ok_and(|row| owner::namespace_of_eph_options(&row.options) == k.namespace);
+                    if !ours || f(Keyspace::EphConfig, key, v) {
                         true
                     } else {
                         stopped = Some(key.to_vec());
@@ -1576,6 +1602,10 @@ impl owner::OwnerReads for CachedOwner<'_> {
             owner::StoreOwner(self.r).lock_alias(tenant, name)
         })
     }
+
+    fn row_value(&self, ks: Keyspace, key: &[u8]) -> Option<Vec<u8>> {
+        owner::StoreOwner(self.r).row_value(ks, key)
+    }
 }
 
 impl MoveWatch {
@@ -1608,7 +1638,11 @@ impl crate::rsm::store::watch::WriteWatch for MoveWatch {
         // they will be.
         let by_value = matches!(
             ks,
-            Keyspace::Queues | Keyspace::Groups | Keyspace::Partitions | Keyspace::StreamsQueries
+            Keyspace::Queues
+                | Keyspace::Groups
+                | Keyspace::Partitions
+                | Keyspace::StreamsQueries
+                | Keyspace::EphConfig
         );
         let old = if by_value {
             r.get_raw(ks, key).ok().flatten().map(<[u8]>::to_vec)

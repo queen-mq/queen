@@ -32,6 +32,8 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Union
 
 from typing_extensions import NotRequired, TypedDict
 
+from ..http.namespace_router import RouteHint
+
 # The broker refuses more than 1024 entries in one call; 1000 leaves room.
 ENTRIES_PER_CALL = 1000
 
@@ -171,7 +173,9 @@ async def fetch_partitions(
                 ],
                 "maxBytes": max_bytes,
             }
-            answer = await http_client.post("/api/v1/fetch", body, None, _read_affinity(queue))
+            answer = await http_client.post(
+                "/api/v1/fetch", body, None, _read_affinity(queue), route=RouteHint(queue=queue)
+            )
             entries = answer.get("entries") if isinstance(answer, dict) else None
             if not isinstance(entries, list) or len(entries) != len(chunk):
                 got = len(entries) if isinstance(entries, list) else "no"
@@ -282,7 +286,11 @@ async def partitions_changed_since(
         if after is not None:
             entry["after"] = after
         answer = await http_client.post(
-            "/api/v1/partitions/changed", {"entries": [entry]}, None, _read_affinity(queue)
+            "/api/v1/partitions/changed",
+            {"entries": [entry]},
+            None,
+            _read_affinity(queue),
+            route=RouteHint(queue=queue),
         )
         answer = answer if isinstance(answer, dict) else {}
         # Pages served by different nodes: the smallest is the one that holds

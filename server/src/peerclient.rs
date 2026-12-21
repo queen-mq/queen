@@ -54,6 +54,13 @@ const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 /// during the seconds of membership disagreement §1.4 permits.
 pub const FWD_HEADER: &str = "x-queen-eph-fwd";
 
+/// Marks an ephemeral request relayed across sub-clusters (from a node whose
+/// sub-cluster does not own the queue's namespace to a node of the owning
+/// sub-cluster). Separate from [`FWD_HEADER`] so the owning sub-cluster can
+/// still perform its single rendezvous hop to the owning node, while never
+/// re-relaying across sub-clusters.
+pub const SC_FWD_HEADER: &str = "x-queen-eph-sc-fwd";
+
 /// The cluster's shared secret on the HTTP port (`QUEEN_RAFT_TOKEN`, the value
 /// every Raft RPC already carries). A request presenting it comes from another
 /// broker of this cluster: a relayed ephemeral request, a ring hand-over, a
@@ -109,7 +116,18 @@ pub fn forwarded(h: &HeaderMap) -> bool {
     }
 }
 
-/// A relay PROVEN to come from another broker of this cluster: the forward
+/// Was this request already relayed from another sub-cluster?
+pub fn sub_cluster_forwarded(h: &HeaderMap) -> bool {
+    if !h.contains_key(SC_FWD_HEADER) {
+        return false;
+    }
+    match cluster_token() {
+        Some(_) => token_matches(h),
+        None => true,
+    }
+}
+
+/// A relay PROVEN to come from another broker of this cluster: a forward
 /// mark and the cluster token. Unlike [`forwarded`] it is never true without a
 /// configured token, because of what it unlocks: the tenant the relay names
 /// (`tenant.rs`), believed whatever `QUEEN_TENANCY_HEADER` says, and the
@@ -120,7 +138,7 @@ pub fn verified_relay(h: &HeaderMap) -> bool {
 }
 
 fn relay_proven(want: Option<&str>, h: &HeaderMap) -> bool {
-    h.contains_key(FWD_HEADER) && token_ok(want, h)
+    (h.contains_key(FWD_HEADER) || h.contains_key(SC_FWD_HEADER)) && token_ok(want, h)
 }
 
 /// The token every test that needs one shares: the first caller fixes the
@@ -144,6 +162,22 @@ pub fn internal_headers() -> Vec<(HeaderName, HeaderValue)> {
     let mut out = Vec::with_capacity(2);
     out.push((
         HeaderName::from_static(FWD_HEADER),
+        HeaderValue::from_static("1"),
+    ));
+    if let Some(t) = cluster_token() {
+        if let Ok(v) = HeaderValue::from_str(t) {
+            out.push((HeaderName::from_static(TOKEN_HEADER), v));
+        }
+    }
+    out
+}
+
+/// The headers for a sub-cluster-to-sub-cluster ephemeral relay
+/// ([`SC_FWD_HEADER`] plus the cluster token when configured).
+pub fn sub_cluster_headers() -> Vec<(HeaderName, HeaderValue)> {
+    let mut out = Vec::with_capacity(2);
+    out.push((
+        HeaderName::from_static(SC_FWD_HEADER),
         HeaderValue::from_static("1"),
     ));
     if let Some(t) = cluster_token() {

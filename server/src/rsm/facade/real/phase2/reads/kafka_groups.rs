@@ -44,7 +44,7 @@ use std::collections::{BTreeMap, HashMap};
 use serde_json::Value;
 
 use crate::rsm::store::rows::KvRow;
-use crate::rsm::store::TypedReads;
+use crate::rsm::store::{keys, rows, Keyspace, Reads, TypedReads};
 
 /// The facade's KV namespace (queen-kafka offsets.rs `NAMESPACE`).
 const NAMESPACE: &str = "queen-kafka";
@@ -84,18 +84,18 @@ fn escape(s: &str) -> String {
 }
 
 /// `group`'s index key.
-pub(super) fn index_key(group: &str) -> String {
+pub(in crate::rsm::facade) fn index_key(group: &str) -> String {
     format!("{INDEX_PREFIX}{}", escape(group))
 }
 
 /// `group`'s presence key.
-pub(super) fn presence_key(group: &str) -> String {
+pub(in crate::rsm::facade) fn presence_key(group: &str) -> String {
     format!("{PRESENCE_PREFIX}{}", escape(group))
 }
 
 /// One group's presence row, as read.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Presence {
+pub(in crate::rsm::facade) struct Presence {
     /// The group's members when the row was written.
     members: u64,
     /// Members per subscribed topic (a topic is a queue of the same name);
@@ -112,23 +112,23 @@ pub(super) struct Presence {
 
 /// What a presence row says about one of the group's queues, at one instant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Liveness {
+pub(in crate::rsm::facade) struct Liveness {
     /// The queue is being read for the group: a member subscribed to it, or
     /// a group with no members committing, and the row is fresh.
-    pub(super) live: bool,
+    pub(in crate::rsm::facade) live: bool,
     /// Members subscribed to the queue while the row is fresh, else 0.
-    pub(super) live_members: u64,
+    pub(in crate::rsm::facade) live_members: u64,
     /// When the facade last said the group was alive and reading the queue;
     /// `None` when its row does not name the queue — the group's members no
     /// longer subscribe to it, and nothing dates when they stopped.
-    pub(super) last_seen_us: Option<i64>,
+    pub(in crate::rsm::facade) last_seen_us: Option<i64>,
 }
 
 impl Liveness {
     /// Seconds since the queue was last seen read: 0 while it is, never 0
     /// when it is not (a group that left half a second ago is not live), and
     /// `None` when nothing dates it.
-    pub(super) fn inactive_seconds(&self, now_us: i64) -> Option<i64> {
+    pub(in crate::rsm::facade) fn inactive_seconds(&self, now_us: i64) -> Option<i64> {
         if self.live {
             return Some(0);
         }
@@ -141,8 +141,13 @@ impl Liveness {
 impl Presence {
     /// A row the facade wrote, or `None` when it is not one: not JSON, not
     /// version 1, or without a member count.
-    pub(super) fn parse(row: &KvRow) -> Option<Presence> {
+    pub(in crate::rsm::facade) fn parse(row: &KvRow) -> Option<Presence> {
         let v: Value = serde_json::from_slice(&row.value).ok()?;
+        Self::parse_value(&v, row.updated_at_us)
+    }
+
+    /// Parse a presence JSON value with its broker-stamped `updated_at_us`.
+    pub(in crate::rsm::facade) fn parse_value(v: &Value, updated_at_us: i64) -> Option<Presence> {
         let o = v.as_object()?;
         if o.get("v").and_then(Value::as_u64) != Some(1) {
             return None;
@@ -170,14 +175,14 @@ impl Presence {
             members,
             topics,
             committing,
-            seen_at_us: row.updated_at_us,
+            seen_at_us: updated_at_us,
             fresh_us: fresh_ms * 1_000,
         })
     }
 
     /// The row's verdict on `queue` at `now_us`. A row stamped after `now_us`
     /// (another node's clock ahead of this one's) is fresh.
-    pub(super) fn for_queue(&self, queue: &str, now_us: i64) -> Liveness {
+    pub(in crate::rsm::facade) fn for_queue(&self, queue: &str, now_us: i64) -> Liveness {
         let fresh = now_us.saturating_sub(self.seen_at_us) <= self.fresh_us;
         let (named, members) = match &self.topics {
             None => (true, self.members),
@@ -196,16 +201,16 @@ impl Presence {
 
 /// What the facade's rows say about one group.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(super) struct KafkaGroup {
+pub(in crate::rsm::facade) struct KafkaGroup {
     /// `None` when the facade has written no presence for it: a facade
     /// older than presence, presence turned off, or a group that only ever
     /// committed through an older one.
-    pub(super) presence: Option<Presence>,
+    pub(in crate::rsm::facade) presence: Option<Presence>,
 }
 
 impl KafkaGroup {
     /// The verdict on one of the group's queues, or `None` without presence.
-    pub(super) fn on(&self, queue: &str, now_us: i64) -> Option<Liveness> {
+    pub(in crate::rsm::facade) fn on(&self, queue: &str, now_us: i64) -> Option<Liveness> {
         self.presence.as_ref().map(|p| p.for_queue(queue, now_us))
     }
 }
@@ -242,13 +247,51 @@ pub(super) fn kafka_groups<'a, R: TypedReads + ?Sized>(
     Ok(out)
 }
 
+/// Metadata carried by a facade topic record (`qk:topiccfg:<topic>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::rsm::facade::real::phase2) struct TopicMeta {
+    pub(in crate::rsm::facade::real::phase2) qid: Option<String>,
+    pub(in crate::rsm::facade::real::phase2) partitions: Option<i32>,
+}
+
+fn ingest_topic_record(
+    out: &mut HashMap<String, TopicMeta>,
+    key: &str,
+    row: &KvRow,
+    now_us: i64,
+) {
+    if !row.live(now_us) {
+        return;
+    }
+    let Some(topic) = key.strip_prefix(TOPIC_PREFIX) else {
+        return;
+    };
+    let Ok(v) = serde_json::from_slice::<Value>(&row.value) else {
+        return;
+    };
+    let qid = v.get("qid").and_then(Value::as_str).map(str::to_string);
+    let partitions = v
+        .get("partitions")
+        .and_then(Value::as_i64)
+        .and_then(|n| i32::try_from(n).ok())
+        .filter(|&n| n > 0);
+    // A record written AHEAD of its queue's create has no id yet and
+    // may belong to a create that died: it marks nothing.
+    let pending = v.get("pending").and_then(Value::as_bool).unwrap_or(false);
+    if qid.is_some() || !pending {
+        out.insert(topic.to_string(), TopicMeta { qid, partitions });
+    }
+}
+
 /// The queues the facade created, by name, each with the queue id its record
-/// is pinned to (`None` for a record written without one).
-pub(in crate::rsm::facade::real::phase2) fn kafka_topics<R: TypedReads + ?Sized>(
+/// is pinned to (`None` for a record written without one) and declared width.
+/// Scans both the default `queen-kafka` KV namespace and every per-namespace
+/// `queen-kafka.<ns>` KV namespace present in this store.
+pub(in crate::rsm::facade::real::phase2) fn kafka_topics<R: Reads + ?Sized>(
     r: &R,
     tenant: &str,
     now_us: i64,
-) -> crate::rsm::store::Result<HashMap<String, Option<String>>> {
+) -> crate::rsm::store::Result<HashMap<String, TopicMeta>> {
     let mut out = HashMap::new();
     r.scan_kv(
         tenant,
@@ -257,25 +300,30 @@ pub(in crate::rsm::facade::real::phase2) fn kafka_topics<R: TypedReads + ?Sized>
         None,
         usize::MAX,
         &mut |key, row| {
-            if !row.live(now_us) {
-                return true;
-            }
-            let Some(topic) = key.strip_prefix(TOPIC_PREFIX) else {
-                return true;
-            };
-            let Ok(v) = serde_json::from_slice::<Value>(&row.value) else {
-                return true;
-            };
-            let qid = v.get("qid").and_then(Value::as_str).map(str::to_string);
-            // A record written AHEAD of its queue's create has no id yet and
-            // may belong to a create that died: it marks nothing.
-            let pending = v.get("pending").and_then(Value::as_bool).unwrap_or(false);
-            if qid.is_some() || !pending {
-                out.insert(topic.to_string(), qid);
-            }
+            ingest_topic_record(&mut out, key, &row, now_us);
             true
         },
     )?;
+    // Per-namespace topic records (`queen-kafka.<ns>`). `push_name` encodes
+    // ASCII names verbatim before the `0x00 0x00` terminator, so appending
+    // `queen-kafka.` to `kv_tenant_prefix(tenant)` matches every per-namespace
+    // Kafka KV namespace and nothing else.
+    let mut pref = keys::kv_tenant_prefix(tenant);
+    pref.extend_from_slice(crate::namespaces::KAFKA_KV_NS_PREFIX.as_bytes());
+    r.scan_raw(Keyspace::Kv, &[], &pref, usize::MAX, &mut |k, v| {
+        let Some((_t, ns, key)) = keys::kv_parts(k) else {
+            return true;
+        };
+        if !ns.starts_with(crate::namespaces::KAFKA_KV_NS_PREFIX)
+            || !key.starts_with(TOPIC_PREFIX)
+        {
+            return true;
+        }
+        if let Ok(row) = rows::kv_decode(v) {
+            ingest_topic_record(&mut out, &key, &row, now_us);
+        }
+        true
+    })?;
     Ok(out)
 }
 
@@ -283,13 +331,26 @@ pub(in crate::rsm::facade::real::phase2) fn kafka_topics<R: TypedReads + ?Sized>
 /// pinned to another id describes a queue that was dropped and recreated
 /// under the same name.
 pub(in crate::rsm::facade::real::phase2) fn is_kafka_topic(
-    topics: &HashMap<String, Option<String>>,
+    topics: &HashMap<String, TopicMeta>,
     name: &str,
     id: &str,
 ) -> bool {
     topics
         .get(name)
-        .is_some_and(|qid| qid.as_deref().is_none_or(|q| q == id))
+        .is_some_and(|m| m.qid.as_deref().is_none_or(|q| q == id))
+}
+
+/// Declared Kafka partition width of queue `name` (with id `id`), if its
+/// topic record matches this queue id and names a positive width.
+pub(in crate::rsm::facade::real::phase2) fn kafka_topic_width(
+    topics: &HashMap<String, TopicMeta>,
+    name: &str,
+    id: &str,
+) -> Option<i32> {
+    topics
+        .get(name)
+        .filter(|m| m.qid.as_deref().is_none_or(|q| q == id))
+        .and_then(|m| m.partitions)
 }
 
 #[cfg(test)]
@@ -432,14 +493,29 @@ mod tests {
     #[test]
     fn a_topic_record_marks_the_queue_it_is_pinned_to() {
         let mut topics = HashMap::new();
-        topics.insert("orders".to_string(), Some("id-1".to_string()));
-        topics.insert("old".to_string(), None);
+        topics.insert(
+            "orders".to_string(),
+            TopicMeta {
+                qid: Some("id-1".to_string()),
+                partitions: Some(6),
+            },
+        );
+        topics.insert(
+            "old".to_string(),
+            TopicMeta {
+                qid: None,
+                partitions: Some(3),
+            },
+        );
         assert!(is_kafka_topic(&topics, "orders", "id-1"));
+        assert_eq!(kafka_topic_width(&topics, "orders", "id-1"), Some(6));
         assert!(
             !is_kafka_topic(&topics, "orders", "id-2"),
             "dropped and recreated under the same name"
         );
+        assert_eq!(kafka_topic_width(&topics, "orders", "id-2"), None);
         assert!(is_kafka_topic(&topics, "old", "anything"));
+        assert_eq!(kafka_topic_width(&topics, "old", "anything"), Some(3));
         assert!(!is_kafka_topic(&topics, "native", "id-3"));
     }
 }

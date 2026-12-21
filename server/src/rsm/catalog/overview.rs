@@ -486,6 +486,7 @@ mod tests {
             sub_cluster: sub,
             raft: format!("10.0.0.{id}:6633"),
             http: format!("10.0.0.{id}:6632"),
+            kafka: None,
             zone: None,
             catalog_member: sub == 0,
         }

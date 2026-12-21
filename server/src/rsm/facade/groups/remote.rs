@@ -629,6 +629,9 @@ async fn run(g: &dyn Rsm, ctx: ReqCtx, call: Call) -> Answer {
                     Err(e) => err(e),
                 }
             } else {
+                if !g.leads(&ctx.tenant) {
+                    return err(RsmError::Retry { leader_hint: None });
+                }
                 match g.fetch_records(ctx, entries, max_wait_ms, min_bytes).await {
                     // The member's answers budget is held while the answer is
                     // encoded, and given back once it is on its way.

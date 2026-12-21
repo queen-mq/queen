@@ -6,6 +6,7 @@ use GuzzleHttp\Promise\PromiseInterface;
 use Queen\Queen;
 use Queen\Http\HttpClient;
 use Queen\Http\Retry429Policy;
+use Queen\Http\RouteHint;
 use Queen\Buffer\BufferManager;
 use Queen\Consumer\HighLevelConsumer;
 use Queen\Reads\OffsetReads;
@@ -704,7 +705,8 @@ class QueueBuilder
         // wait=true is a long-poll: on 429 it should back off and keep waiting
         // rather than give up after the bounded push-like budget.
         $retryKind = $this->consumeWait ? Retry429Policy::KIND_POP : null;
-        $result = $this->httpClient->get($this->popRequestPath(), $this->popRequestTimeoutMillis(), $this->getAffinityKey(), $retryKind);
+        $route = RouteHint::forPop($this->queueName, $this->namespace);
+        $result = $this->httpClient->get($this->popRequestPath(), $this->popRequestTimeoutMillis(), $this->getAffinityKey(), $retryKind, $route);
 
         return $this->popDecision($result);
     }
@@ -715,7 +717,11 @@ class QueueBuilder
      */
     public function popDetached(): PromiseInterface
     {
-        return $this->httpClient->getDetached($this->popRequestPath(), $this->getAffinityKey());
+        return $this->httpClient->getDetached(
+            $this->popRequestPath(),
+            $this->getAffinityKey(),
+            RouteHint::forPop($this->queueName, $this->namespace),
+        );
     }
 
     /**

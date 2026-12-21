@@ -3,6 +3,7 @@
 namespace Queen;
 
 use Queen\Http\HttpClient;
+use Queen\Http\RouteHint;
 
 /**
  * The four lock operations as the broker speaks them, reached through
@@ -42,6 +43,30 @@ class Locks
     }
 
     /**
+     * The KV namespace holding permits for Queen namespace $namespace:
+     * 'queen-locks' when empty, else 'queen-locks.<namespace>'.
+     */
+    public static function kvNamespace(string $namespace = ''): string
+    {
+        return $namespace === '' ? self::NAMESPACE : self::NAMESPACE . '.' . $namespace;
+    }
+
+    /**
+     * Scope a lock operation array to Queen namespace $namespace. Empty
+     * removes the 'namespace' field (selecting default 'queen-locks').
+     */
+    public static function withNamespace(array $op, string $namespace): array
+    {
+        if ($namespace === '') {
+            unset($op['namespace']);
+        } else {
+            $op['namespace'] = $namespace;
+        }
+
+        return $op;
+    }
+
+    /**
      * Several operations in one call, each on a different lock.
      *
      * @param array $ops operations built with the static factories below.
@@ -55,7 +80,31 @@ class Locks
             throw new \InvalidArgumentException('a locks call needs at least one operation');
         }
 
-        $body = $this->httpClient->post('/api/v1/locks', ['operations' => $ops]);
+        $firstNs = is_string($ops[0]['namespace'] ?? null) ? $ops[0]['namespace'] : '';
+        $route = RouteHint::forKVNamespace(self::kvNamespace($firstNs));
+        // release, renew, and owner-less acquire are not safe to blindly resend
+        // on a dropped connection or 5xx: if the first attempt committed before
+        // failing, a retry observes `released:false`/`lost` or takes another slot.
+        $noFailoverRetry = false;
+        foreach ($ops as $op) {
+            if (!is_array($op)) {
+                continue;
+            }
+            $kind = $op['op'] ?? null;
+            if ($kind === 'release'
+                || $kind === 'renew'
+                || ($kind === 'acquire' && (!is_string($op['owner'] ?? null) || $op['owner'] === ''))) {
+                $noFailoverRetry = true;
+                break;
+            }
+        }
+
+        $body = $this->httpClient->post(
+            '/api/v1/locks',
+            ['operations' => $ops],
+            route: $route,
+            noFailoverRetry: $noFailoverRetry,
+        );
         $results = is_array($body) ? ($body['results'] ?? null) : null;
 
         if (!is_array($results) || count($results) !== count($ops)) {
@@ -101,19 +150,30 @@ class Locks
      * @return array {released}; false with reason:'lost' when the token is no
      *   longer the row's.
      */
-    public function release(string $name, int $token, int $slot = 0): array
+    public function release(string $name, int $token, int $slot = 0, string $namespace = ''): array
     {
-        return $this->batch([self::releaseOp($name, $token, $slot)])[0];
+        return $this->batch([self::releaseOp($name, $token, $slot, $namespace)])[0];
     }
 
     /**
-     * Who holds it.
+     * Who holds it (in the default namespace, or $namespace when given).
      *
      * @return array {held, holders: [{slot, owner, token, since, expiresAt, renewedAt}]}
      */
-    public function get(string $name): array
+    public function get(string $name, string $namespace = ''): array
     {
-        return $this->batch([self::getOp($name)])[0];
+        return $this->batch([self::getOp($name, $namespace)])[0];
+    }
+
+    /**
+     * Who holds the lock in Queen namespace $namespace (`queen-locks.<ns>`,
+     * or `queen-locks` when empty).
+     *
+     * @return array {held, holders: [{slot, owner, token, since, expiresAt, renewedAt}]}
+     */
+    public function getIn(string $namespace, string $name): array
+    {
+        return $this->get($name, $namespace);
     }
 
     // ===========================
@@ -122,8 +182,14 @@ class Locks
 
     public static function acquireOp(string $name, array $opts = []): array
     {
-        self::onlyOptions($opts, ['ttlSeconds', 'owner', 'limit'], 'acquire');
+        self::onlyOptions($opts, ['ttlSeconds', 'owner', 'limit', 'namespace'], 'acquire');
         $op = ['op' => 'acquire', 'name' => self::name($name), 'ttlSeconds' => self::ttlSeconds($opts)];
+        if (array_key_exists('namespace', $opts)) {
+            $ns = self::namespaceOption($opts['namespace']);
+            if ($ns !== '') {
+                $op['namespace'] = $ns;
+            }
+        }
         if (array_key_exists('owner', $opts)) {
             $op['owner'] = self::owner($opts['owner']);
         }
@@ -136,13 +202,19 @@ class Locks
 
     public static function renewOp(string $name, int $token, array $opts = []): array
     {
-        self::onlyOptions($opts, ['ttlSeconds', 'slot', 'owner'], 'renew');
+        self::onlyOptions($opts, ['ttlSeconds', 'slot', 'owner', 'namespace'], 'renew');
         $op = [
             'op' => 'renew',
             'name' => self::name($name),
             'token' => self::token($token, 'renew'),
             'ttlSeconds' => self::ttlSeconds($opts),
         ];
+        if (array_key_exists('namespace', $opts)) {
+            $ns = self::namespaceOption($opts['namespace']);
+            if ($ns !== '') {
+                $op['namespace'] = $ns;
+            }
+        }
         if (($opts['slot'] ?? 0) !== 0) {
             $op['slot'] = (int) $opts['slot'];
         }
@@ -153,9 +225,12 @@ class Locks
         return $op;
     }
 
-    public static function releaseOp(string $name, int $token, int $slot = 0): array
+    public static function releaseOp(string $name, int $token, int $slot = 0, string $namespace = ''): array
     {
         $op = ['op' => 'release', 'name' => self::name($name), 'token' => self::token($token, 'release')];
+        if ($namespace !== '') {
+            $op['namespace'] = $namespace;
+        }
         if ($slot !== 0) {
             $op['slot'] = $slot;
         }
@@ -163,9 +238,26 @@ class Locks
         return $op;
     }
 
-    public static function getOp(string $name): array
+    public static function getOp(string $name, string $namespace = ''): array
     {
-        return ['op' => 'get', 'name' => self::name($name)];
+        $op = ['op' => 'get', 'name' => self::name($name)];
+        if ($namespace !== '') {
+            $op['namespace'] = $namespace;
+        }
+
+        return $op;
+    }
+
+    public static function namespaceOption(mixed $namespace): string
+    {
+        if ($namespace === null) {
+            return '';
+        }
+        if (!is_string($namespace)) {
+            throw new \InvalidArgumentException('namespace must be a string');
+        }
+
+        return $namespace;
     }
 
     /**

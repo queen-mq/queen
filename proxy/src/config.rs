@@ -482,8 +482,13 @@ pub const TENANT_VIEW_HEADER: &str = "x-queen-tenant-view";
 /// What brokers say to EACH OTHER, which a client must never be able to say.
 /// `gateway::handle` removes every one of these from the client's request
 /// before relaying it, to the HTTP upstream and to the in-process router alike.
-pub const BROKER_INTERNAL_HEADERS: &[&str] =
-    &[EPH_FWD_HEADER, RAFT_TOKEN_HEADER, RAFT_FORWARDED_HEADER];
+pub const EPH_SC_FWD_HEADER: &str = "x-queen-eph-sc-fwd";
+pub const BROKER_INTERNAL_HEADERS: &[&str] = &[
+    EPH_FWD_HEADER,
+    EPH_SC_FWD_HEADER,
+    RAFT_TOKEN_HEADER,
+    RAFT_FORWARDED_HEADER,
+];
 /// Broker response headers that describe the cell's internal sub-cluster
 /// layout (`rsm/facade/groups/served.rs`, PLAN_GROUPS_AND_MOVES_API.md):
 /// which sub-cluster served the call, which node leads it, the catalog

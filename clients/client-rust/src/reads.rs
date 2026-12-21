@@ -40,6 +40,7 @@ use queen_protocol::{
 
 use crate::error::{Error, Result};
 use crate::http::Opts;
+use crate::namespace_router::RouteHint;
 use crate::queue::QueueBuilder;
 
 /// The broker refuses more than 1024 entries in one call; 1000 leaves room.
@@ -199,7 +200,7 @@ struct FetchBody<'a> {
 /// Every call of one read goes to the same node: a follower answers from what
 /// it has applied, so two nodes can disagree about where a partition ends.
 fn read_opts(queue: &str) -> Opts {
-    Opts::affinity(Some(format!("{queue}:*:__READ__")))
+    Opts::affinity(Some(format!("{queue}:*:__READ__"))).with_route(Some(RouteHint::queue(queue)))
 }
 
 struct PartState {

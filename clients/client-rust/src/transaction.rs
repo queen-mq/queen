@@ -14,6 +14,7 @@ use queen_protocol::{
 use crate::error::{Error, Result};
 use crate::http::Opts;
 use crate::inner::Inner;
+use crate::namespace_router::RouteHint;
 use crate::routing::{self, Headers, LinkFrom, LinkSource};
 use crate::uuid;
 
@@ -599,16 +600,13 @@ impl TransactionBuilder {
                 kv.append(&mut req.kv);
                 req.kv = kv;
             }
+            let opts = Opts::default().with_route(transaction_route(&req, &links));
             let resp: Option<TransactionResponse> = if links.is_empty() {
-                self.inner.http.transaction(&req, &Opts::default()).await?
+                self.inner.http.transaction(&req, &opts).await?
             } else {
                 self.inner
                     .http
-                    .post_json(
-                        "/api/v1/transaction",
-                        &Linked::new(&req, &links),
-                        &Opts::default(),
-                    )
+                    .post_json("/api/v1/transaction", &Linked::new(&req, &links), &opts)
                     .await?
             };
             let resp =
@@ -653,6 +651,58 @@ pub(crate) enum TxOutcome {
 
 fn non_empty(s: &str) -> Option<String> {
     (!s.is_empty()).then(|| s.to_string())
+}
+
+/// First object a transaction touches, in the broker's order: an operation's
+/// push queue, ack partition/lease, or link queue; then a required lease; then
+/// a KV op's namespace; then a timer's queue.
+fn transaction_route(req: &TransactionRequest, links: &[(usize, LinkOp)]) -> Option<RouteHint> {
+    let mut link_iter = links.iter().peekable();
+    for (i, op) in req.operations.iter().enumerate() {
+        while let Some((_, link)) = link_iter.next_if(|(at, _)| *at <= i) {
+            if !link.queue.is_empty() {
+                return Some(RouteHint::queue(&link.queue));
+            }
+        }
+        match op {
+            TxnOperation::Push { items } => {
+                if let Some(first) = items.first() {
+                    if !first.queue.is_empty() {
+                        return Some(RouteHint::queue(&first.queue));
+                    }
+                }
+            }
+            TxnOperation::Ack(a) => {
+                if !a.partition_id.is_empty()
+                    || a.lease_id.as_deref().is_some_and(|l| !l.is_empty())
+                {
+                    return Some(RouteHint::ack(
+                        &a.partition_id,
+                        a.lease_id.as_deref().unwrap_or(""),
+                    ));
+                }
+            }
+        }
+    }
+    for (_, link) in link_iter {
+        if !link.queue.is_empty() {
+            return Some(RouteHint::queue(&link.queue));
+        }
+    }
+    for lease in &req.required_leases {
+        if !lease.is_empty() {
+            return Some(RouteHint::lease_id(lease));
+        }
+    }
+    if let Some(first) = req.kv.first() {
+        return Some(RouteHint::kv_namespace(&first.ns));
+    }
+    for timer in &req.timers {
+        if !timer.queue.is_empty() {
+            return Some(RouteHint::queue(&timer.queue));
+        }
+    }
+    None
 }
 
 #[cfg(test)]

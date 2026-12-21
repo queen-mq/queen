@@ -3,6 +3,7 @@
 namespace Queen\Buffer;
 
 use Queen\Http\HttpClient;
+use Queen\Http\RouteHint;
 use Queen\Support\Defaults;
 
 class BufferManager
@@ -119,7 +120,8 @@ class BufferManager
             }
 
             try {
-                $this->httpClient->post($destination->sink->path, $destination->format($messages));
+                $route = $destination->sink->path === '/api/v1/push' ? RouteHint::forPush($messages) : null;
+                $this->httpClient->post($destination->sink->path, $destination->format($messages), route: $route);
                 $this->flushCount++;
             } catch (\Throwable $error) {
                 $buffer->restoreMessages($messages);
@@ -209,9 +211,11 @@ class BufferManager
             // concurrent pass that posted every batch to the durable path would
             // deliver an ephemeral queue's messages to the log engine.
             $destination = $destinationByAddress[$address] ?? Destination::durable();
+            $route = $destination->sink->path === '/api/v1/push' ? RouteHint::forPush($messages) : null;
             $promises[$i] = $this->httpClient->postAsync(
                 $destination->sink->path,
-                $destination->format($messages)
+                $destination->format($messages),
+                route: $route,
             );
         }
 

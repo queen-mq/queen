@@ -85,6 +85,11 @@ pub enum CatalogOp {
     /// the catalog row on the tenant's default group, refused while the
     /// queue exists there.
     AssignQueue { queue: String, namespace: String },
+    /// Declared ephemeral queue `queue` is in namespace `namespace`, placed in
+    /// another group: the `eph/<queue>` catalog row on the tenant's default
+    /// group, refused while an ephemeral config for it exists there in another
+    /// namespace.
+    AssignEphQueue { queue: String, namespace: String },
     /// A step across namespaces (`planner/cross.rs`): this group's part
     /// prepared — `body` the part as the router sent it, `cmd` the
     /// transaction the facade built of it (postcard).
@@ -117,6 +122,9 @@ pub enum CatalogOp {
     /// the name is free again, in any namespace. A row that names another
     /// namespace stays.
     UnassignQueue { queue: String, namespace: String },
+    /// Declared ephemeral queue `queue` of namespace `namespace` is gone: its
+    /// `eph/<queue>` catalog row on the tenant's default group goes with it.
+    UnassignEphQueue { queue: String, namespace: String },
     /// Step `step` finished in every group: its decision, in its decision
     /// group, is no longer needed and goes.
     CrossForget { step: String },
@@ -272,6 +280,23 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         queue: &str,
     ) -> Result<(Option<String>, bool), Refusal> {
         let (row, settled) = self.catalog_row(ov, tenant, &namespaces::queue_key(queue))?;
+        Ok((
+            row.as_ref()
+                .and_then(QueueRow::from_json)
+                .map(|q| q.namespace),
+            settled,
+        ))
+    }
+
+    /// Ephemeral queue `queue`'s catalog row in this group: the namespace it
+    /// names, and whether the row is settled.
+    pub(crate) fn eph_queue_row(
+        &self,
+        ov: &Overlay,
+        tenant: &str,
+        queue: &str,
+    ) -> Result<(Option<String>, bool), Refusal> {
+        let (row, settled) = self.catalog_row(ov, tenant, &namespaces::eph_queue_key(queue))?;
         Ok((
             row.as_ref()
                 .and_then(QueueRow::from_json)
@@ -536,7 +561,15 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                 return self.plan_cross_finish(ov, &c.tenant, step, *commit, cmd);
             }
             CatalogOp::UnassignQueue { queue, namespace } => {
-                return self.plan_unassign_queue(ov, &c.tenant, queue, namespace)
+                return self.plan_unassign_key(ov, &c.tenant, namespaces::queue_key(queue), namespace)
+            }
+            CatalogOp::UnassignEphQueue { queue, namespace } => {
+                return self.plan_unassign_key(
+                    ov,
+                    &c.tenant,
+                    namespaces::eph_queue_key(queue),
+                    namespace,
+                )
             }
             _ => {}
         }
@@ -619,6 +652,61 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                     .to_json(),
                 )
             }
+            CatalogOp::AssignEphQueue { queue, namespace } => {
+                if !home {
+                    return Err(Refusal::client(
+                        "bad_request",
+                        format!(
+                            "group {} holds no catalog for this tenant: an ephemeral queue is \
+                             assigned in the tenant's default group",
+                            place.group
+                        ),
+                    ));
+                }
+                let (row, _) =
+                    self.catalog_row(ov, &c.tenant, &namespaces::namespace_key(namespace))?;
+                match row.as_ref().and_then(PlacementRow::from_json) {
+                    Some(p) if p.group != place.group => {}
+                    _ => {
+                        return Err(Refusal::client(
+                            "bad_request",
+                            format!(
+                                "namespace {namespace:?} is not placed in another group: its \
+                                 ephemeral queues live here and need no row"
+                            ),
+                        ))
+                    }
+                }
+                if self.eph_queue_row(ov, &c.tenant, queue)?.0.as_deref()
+                    == Some(namespace.as_str())
+                {
+                    return Ok(Plan::Empty(Outcome::Empty));
+                }
+                if let Some(existing) = self
+                    .reads()
+                    .eph_config(&c.tenant, queue)
+                    .map_err(store_err)?
+                {
+                    let existing_ns =
+                        crate::rsm::owner::namespace_of_eph_options(&existing.options);
+                    if existing_ns != *namespace {
+                        return Err(Refusal::client(
+                            NAMESPACE_HAS_DATA,
+                            format!(
+                                "ephemeral queue {queue} is already declared in namespace \
+                                 {existing_ns:?} on the tenant's default group"
+                            ),
+                        ));
+                    }
+                }
+                (
+                    namespaces::eph_queue_key(queue),
+                    QueueRow {
+                        namespace: namespace.clone(),
+                    }
+                    .to_json(),
+                )
+            }
             CatalogOp::Alias {
                 kind,
                 name,
@@ -631,7 +719,9 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                     || name == namespaces::PG_KV_NS
                     || name.starts_with(namespaces::PG_KV_NS_PREFIX)
                     || name == namespaces::FEED_KV_NS
-                    || name.starts_with(namespaces::FEED_KV_NS_PREFIX);
+                    || name.starts_with(namespaces::FEED_KV_NS_PREFIX)
+                    || name == namespaces::KAFKA_KV_NS
+                    || name.starts_with(namespaces::KAFKA_KV_NS_PREFIX);
                 let ok = match kind.as_str() {
                     namespaces::ALIAS_KV => !reserved && name != namespace,
                     namespaces::ALIAS_LOCK => {
@@ -674,6 +764,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
             | CatalogOp::CrossDecide { .. }
             | CatalogOp::CrossFinish { .. }
             | CatalogOp::UnassignQueue { .. }
+            | CatalogOp::UnassignEphQueue { .. }
             | CatalogOp::CrossForget { .. }
             | CatalogOp::Move(_) => unreachable!("planned above"),
         };
@@ -737,16 +828,16 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         Ok(Plan::logged(plan.effects, Outcome::Empty))
     }
 
-    /// [`CatalogOp::UnassignQueue`]: the queue's row goes, if it names
-    /// `namespace` (a row of another namespace, or none, is left as it is).
-    fn plan_unassign_queue(
+    /// [`CatalogOp::UnassignQueue`] and [`CatalogOp::UnassignEphQueue`]: the
+    /// queue's row goes, if it names `namespace` (a row of another namespace,
+    /// or none, is left as it is).
+    fn plan_unassign_key(
         &self,
         ov: &mut Overlay,
         tenant: &str,
-        queue: &str,
+        key: String,
         namespace: &str,
     ) -> Planned {
-        let key = namespaces::queue_key(queue);
         let (row, _) = self.catalog_row(ov, tenant, &key)?;
         let names_it = row
             .as_ref()
@@ -872,8 +963,17 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         if let Some(q) = found {
             return has_data(format!("queue {q}"));
         }
-        // KV rows: the namespace's own, its locks', its connectors' and its
-        // feed streams'.
+        // Ephemeral queue declarations of this namespace.
+        let ephs = crate::rsm::owner::eph_queues_of(
+            self.reads(),
+            &crate::rsm::owner::NsKey::new(tenant, namespace),
+        )
+        .map_err(store_err)?;
+        if let Some(q) = ephs.first() {
+            return has_data(format!("ephemeral queue {q}"));
+        }
+        // KV rows: the namespace's own, its locks', its connectors', its feed
+        // streams', and its Kafka topic records'.
         for kv_ns in crate::rsm::owner::kv_namespaces_of(namespace) {
             let mut flight: HashMap<String, Option<KvRow>> = HashMap::new();
             if ov.tenant_kv_in_flight(tenant, &kv_ns, &mut flight) {

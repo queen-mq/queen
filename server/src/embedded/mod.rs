@@ -749,6 +749,7 @@ impl Broker {
                 Extension(crate::tenant::Tenant::default_tenant()),
                 axum::http::HeaderMap::new(),
                 Path(queue.to_string()),
+                Query(std::collections::HashMap::new()),
             )
             .await,
         )
@@ -762,6 +763,9 @@ impl Broker {
                 State(self.inner.st.clone()),
                 Extension(crate::auth::AuthedSub(None)),
                 Extension(crate::tenant::Tenant::default_tenant()),
+                axum::http::HeaderMap::new(),
+                axum::http::Uri::from_static("/api/v1/ephemeral/queues"),
+                Query(std::collections::HashMap::new()),
             )
             .await,
         )
@@ -785,6 +789,8 @@ impl Broker {
                 State(self.inner.st.clone()),
                 Extension(crate::auth::AuthedSub(None)),
                 Extension(crate::tenant::Tenant::default_tenant()),
+                axum::http::HeaderMap::new(),
+                axum::http::Uri::from_static("/api/v1/ephemeral/queues"),
                 Path(queue.to_string()),
                 Query(q),
             )

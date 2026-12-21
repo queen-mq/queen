@@ -29,6 +29,9 @@ pub struct ClusterView {
     /// is one, a remote handle with that member's address otherwise.
     members: Vec<Arc<dyn Rsm>>,
     copy: RwLock<CatalogCopy>,
+    /// Each sub-cluster's latest leader node id as learned from catalog
+    /// reports (`sub_cluster → node_id`).
+    leaders: RwLock<std::collections::BTreeMap<usize, u64>>,
     /// Where the copy is kept for the next boot.
     path: Option<PathBuf>,
     /// The data directory: its disk is in the report.
@@ -89,6 +92,7 @@ impl ClusterView {
             me,
             members,
             copy: RwLock::new(copy),
+            leaders: RwLock::new(Default::default()),
             path,
             data_dir,
             token,
@@ -107,6 +111,38 @@ impl ClusterView {
     /// The catalog as this node holds it.
     pub fn copy(&self) -> CatalogCopy {
         self.copy.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Each sub-cluster's latest leader node id as learned from catalog
+    /// reports.
+    pub fn leaders(&self) -> std::collections::BTreeMap<usize, u64> {
+        self.leaders
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Sub-cluster `n`'s latest leader node id from catalog reports, if known.
+    pub fn sub_cluster_leader(&self, n: usize) -> Option<u64> {
+        self.leaders
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&n)
+            .copied()
+    }
+
+    /// Record a freshly observed leader for sub-cluster `n` (e.g. from a
+    /// live membership query).
+    pub fn note_leader(&self, n: usize, leader: Option<u64>) {
+        let mut map = self.leaders.write().unwrap_or_else(|e| e.into_inner());
+        match leader {
+            Some(id) => {
+                map.insert(n, id);
+            }
+            None => {
+                map.remove(&n);
+            }
+        }
     }
 
     /// The catalog's last refusal of this node.
@@ -422,6 +458,12 @@ impl GroupRouter {
                         tracing::error!(target: "rsm", reason = %why, "cluster: the catalog refuses this node");
                     }
                     *view.refused.lock().unwrap_or_else(|e| e.into_inner()) = out.refused.clone();
+                    if !out.leaders.is_empty() {
+                        let mut leaders = view.leaders.write().unwrap_or_else(|e| e.into_inner());
+                        for (sc, id) in &out.leaders {
+                            leaders.insert(*sc, *id);
+                        }
+                    }
                     let mut copy = view.copy.write().unwrap_or_else(|e| e.into_inner());
                     changed |= copy.apply(&out.rows);
                 }
@@ -1571,6 +1613,54 @@ impl GroupRouter {
         }
         Ok(best.map(|(_, id)| id))
     }
+    /// Mirror a cluster-wide flag (e.g. `ephemeral_enabled`) into the catalog
+    /// group so every sub-cluster's `CatalogCopy` converges on its next report.
+    pub(super) async fn mirror_catalog_flag(&self, key: &str, enabled: bool) {
+        let Some(view) = &self.cluster else { return };
+        let w = CatalogWrite {
+            key: cat::flag_key(key),
+            value: json!({"enabled": enabled}),
+            if_version: None,
+        };
+        for m in view.members() {
+            if let Ok(ClusterOut::Written(Some(version))) =
+                m.cluster(ctx(), ClusterReq::Write(w.clone())).await
+            {
+                let mut copy = view.copy.write().unwrap_or_else(|e| e.into_inner());
+                copy.flags.insert(key.to_string(), enabled);
+                copy.version = copy.version.max(version);
+                return;
+            }
+        }
+    }
+
+    /// Mirror a tenant's ephemeral quota grant into the catalog group so
+    /// every sub-cluster enforces the same allowance.
+    pub(super) async fn mirror_catalog_ephemeral_grant(
+        &self,
+        tenant: &str,
+        grant: crate::rsm::effect::QuotaGrant,
+    ) {
+        let Some(view) = &self.cluster else { return };
+        let Ok(value) = serde_json::to_value(&grant) else {
+            return;
+        };
+        let w = CatalogWrite {
+            key: cat::quota_key("ephemeral", tenant),
+            value,
+            if_version: None,
+        };
+        for m in view.members() {
+            if let Ok(ClusterOut::Written(Some(version))) =
+                m.cluster(ctx(), ClusterReq::Write(w.clone())).await
+            {
+                let mut copy = view.copy.write().unwrap_or_else(|e| e.into_inner());
+                copy.ephemeral_grants.insert(tenant.to_string(), grant);
+                copy.version = copy.version.max(version);
+                return;
+            }
+        }
+    }
 }
 
 impl GroupRouter {
@@ -1787,6 +1877,7 @@ mod whole_cluster_tests {
                     sub_cluster: sc,
                     raft: format!("127.0.0.1:{}", 17_750 + 3 * sc as u64 + id),
                     http: format!("127.0.0.1:{}", 17_650 + 3 * sc as u64 + id),
+                    kafka: None,
                     zone: None,
                     catalog_member: sc == 0,
                 },

@@ -4238,7 +4238,8 @@ impl<'s, S: Store> Applier<'s, S> {
             | Keyspace::Dedup
             | Keyspace::Txns
             | Keyspace::StreamsQueries
-            | Keyspace::StreamsState => match &row.value {
+            | Keyspace::StreamsState
+            | Keyspace::EphConfig => match &row.value {
                 Some(v) => self.writes.put_raw(ks, key, v)?,
                 None => {
                     self.writes.del_raw(ks, key)?;

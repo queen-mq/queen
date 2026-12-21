@@ -5,6 +5,7 @@
 
 import { HttpClient } from './http/HttpClient.js'
 import { LoadBalancer } from './http/LoadBalancer.js'
+import { NamespaceRouter, ROUTES_PATH } from './http/NamespaceRouter.js'
 import { BufferManager } from './buffer/BufferManager.js'
 import { QueueBuilder } from './builders/QueueBuilder.js'
 import { TransactionBuilder } from './builders/TransactionBuilder.js'
@@ -156,6 +157,14 @@ export class Queen {
     return this.#autopilotOff
   }
 
+  /**
+   * The active NamespaceRouter when `loadBalancingStrategy: 'namespace'`,
+   * or `null` under other strategies.
+   */
+  get namespaceRouter() {
+    return this.#httpClient.getLoadBalancer()?.getNamespaceRouter() ?? null
+  }
+
   #normalizeConfig(config) {
     // Handle different input formats
     if (typeof config === 'string') {
@@ -193,10 +202,10 @@ export class Queen {
   }
 
   #createHttpClient() {
-    const { urls, timeoutMillis, retryAttempts, retryDelayMillis, loadBalancingStrategy, affinityHashRing, healthRetryAfterMillis, enableFailover, headers, hostHeader, retry429, binaryPush, pushCompression, framedPop } = this.#config
+    const { urls, timeoutMillis, retryAttempts, retryDelayMillis, loadBalancingStrategy, namespaceRouting, affinityHashRing, healthRetryAfterMillis, enableFailover, headers, hostHeader, retry429, binaryPush, pushCompression, framedPop } = this.#config
     const bearerToken = this.#tokens
 
-    if (urls.length === 1) {
+    if (urls.length === 1 && loadBalancingStrategy !== 'namespace') {
       // Single server
       return new HttpClient({
         baseUrl: urls[0],
@@ -213,12 +222,13 @@ export class Queen {
       })
     }
 
-    // Multiple servers with load balancing
+    // Multiple servers (or namespace routing, which discovers peer nodes from
+    // even a single seed URL via GET /api/v1/namespaces).
     const loadBalancer = new LoadBalancer(urls, loadBalancingStrategy, {
       affinityHashRing,
       healthRetryAfterMillis
     })
-    return new HttpClient({
+    const httpClient = new HttpClient({
       loadBalancer,
       timeoutMillis,
       retryAttempts,
@@ -232,6 +242,26 @@ export class Queen {
       pushCompression,
       framedPop
     })
+    if (loadBalancingStrategy === 'namespace') {
+      const nr = namespaceRouting || {}
+      const suspectMillis = nr.suspectMillis > 0 ? nr.suspectMillis : healthRetryAfterMillis
+      const router = new NamespaceRouter({
+        urls,
+        fetch: (signal) => httpClient.get(ROUTES_PATH, 10000, null, null, signal),
+        refreshMillis: nr.refreshMillis,
+        minRefreshGapMillis: nr.minRefreshGapMillis,
+        suspectMillis,
+        members: nr.members,
+        followers: nr.followers,
+        sticky: nr.sticky,
+        seed: nr.seed,
+        knownUrlsOnly: nr.knownUrlsOnly,
+        leaderOnly: nr.leaderOnly
+      })
+      loadBalancer.setNamespaceRouter(router)
+      router.start()
+    }
+    return httpClient
   }
 
   #setupGracefulShutdown() {
@@ -621,10 +651,12 @@ export class Queen {
 
       // Call batch ack endpoint
       try {
+        const firstAck = acknowledgments[0]
+        const route = { leaseId: firstAck.leaseId || '', partitionId: String(firstAck.partitionId) }
         const result = await this.#httpClient.post('/api/v1/ack/batch', {
           acknowledgments,
           consumerGroup
-        })
+        }, null, null, null, null, { route })
 
         const results = parseAckResults(result, acknowledgments.length)
         const failed = results.filter(r => !r.success)
@@ -676,7 +708,8 @@ export class Queen {
     if (leaseId) body.leaseId = leaseId
 
     try {
-      const result = await this.#httpClient.post('/api/v1/ack', body)
+      const route = { leaseId: leaseId || '', partitionId: String(partitionId) }
+      const result = await this.#httpClient.post('/api/v1/ack', body, null, null, null, null, { route })
 
       const [ackResult] = parseAckResults(result, 1)
 
@@ -727,7 +760,7 @@ export class Queen {
     const results = []
     for (const leaseId of leaseIds) {
       try {
-        const result = await this.#httpClient.post(`/api/v1/lease/${leaseId}/extend`, {})
+        const result = await this.#httpClient.post(`/api/v1/lease/${leaseId}/extend`, {}, null, null, null, null, { route: { leaseId } })
         const outcome = parseRenewResult(result, leaseId)
         results.push(outcome)
         if (outcome.success) {

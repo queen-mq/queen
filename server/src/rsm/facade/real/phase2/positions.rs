@@ -89,12 +89,15 @@ impl RaftFacade {
                         }
                     }
                     None => {
+                        let asleep = crate::rsm::moving::sleeping(r)?;
                         // A filtered group's positions are on its hidden
                         // queue, in that queue's offsets: no position of the
                         // source.
                         let mut queues: Vec<String> = Vec::new();
-                        crate::rsm::route::scan_visible(r, &tenant, &mut |q, _| {
-                            queues.push(q.to_string());
+                        crate::rsm::route::scan_visible(r, &tenant, &mut |q, cfg| {
+                            if !asleep.contains(&(tenant.clone(), cfg.namespace.clone())) {
+                                queues.push(q.to_string());
+                            }
                             true
                         })?;
                         for queue in queues {

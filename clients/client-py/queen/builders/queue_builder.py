@@ -9,6 +9,7 @@ from urllib.parse import urlencode
 
 from ..errors import ConflationUnsupportedError, FilterUnsupportedError
 from ..feed.feed import normalize_where, where_condition, where_value
+from ..http.namespace_router import pop_route
 from ..reads.offset_reads import (
     DEFAULT_MAX_BYTES,
     ChangedPartitions,
@@ -730,6 +731,7 @@ class QueueBuilder:
             result = await self._http_client.get(
                 f"{path}?{query_string}", self._timeout_millis + 5000, affinity_key,
                 retry_kind="pop" if self._wait else None,
+                route=pop_route(self._queue_name, self._namespace),
             )
 
             # Before anything is returned to the caller: did the broker

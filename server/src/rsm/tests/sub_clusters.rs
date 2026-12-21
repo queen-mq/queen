@@ -192,6 +192,7 @@ fn open_node(root: &Path, ports: &[u16], id: u64, sub: usize, members: &[u64]) -
         sub_cluster: sub,
         raft: raft_addr(ports, id),
         http: format!("127.0.0.1:{id}"),
+        kafka: None,
         zone: None,
         catalog_member: CATALOG.contains(&id),
     };
@@ -749,6 +750,7 @@ async fn a_retired_number_is_refused_and_a_node_keeps_its_sub_cluster() {
         sub_cluster: 7,
         raft: "127.0.0.1:1".into(),
         http: "127.0.0.1:2".into(),
+        kafka: None,
         zone: None,
         catalog_member: false,
     };

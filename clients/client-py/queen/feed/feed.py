@@ -31,6 +31,7 @@ from typing import Any, AsyncIterator, Callable, Dict, List, Mapping, Optional
 import httpx
 
 from ..errors import QueenError
+from ..http.namespace_router import RouteHint, feed_route
 from ..streams.util.js import (
     UNDEFINED,
     is_number,
@@ -366,6 +367,8 @@ class FeedReader:
 
     Options (snake_case, or the JS camelCase names in a mapping):
         queues        names or patterns (``orders*``); default every queue
+        namespace     optional Queen namespace to scope the feed to (routes to
+                      that namespace's sub-cluster and reads only its queues)
         partitions    partition names
         where         conditions sent to the broker ([field, op, value] or {field, op, value})
         from_         first position, 'now' or 'earliest'; default 'now' ('earliest' with since)
@@ -395,8 +398,16 @@ class FeedReader:
         self._scheme = scheme or "http"
         since = _opt(o, "since")
         wait = _opt(o, "wait_millis", "waitMillis")
+        raw_ns = _opt(o, "namespace")
+        if raw_ns is UNDEFINED or raw_ns == "":
+            ns_str = ""
+        elif isinstance(raw_ns, str):
+            ns_str = raw_ns
+        else:
+            raise ValueError(f"feed: namespace must be a string, got {_jstr(raw_ns)}")
         self._opts: Dict[str, Any] = {
             "queues": _names(_opt(o, "queues", "queue"), "queues"),
+            "namespace": ns_str,
             "partitions": _names(_opt(o, "partitions", "partition"), "partitions"),
             "where": normalize_where(_opt(o, "where")),
             "kinds": _opt(o, "kinds"),
@@ -407,6 +418,7 @@ class FeedReader:
             "maxBytes": _opt(o, "max_bytes", "maxBytes"),
             "shard": _shard_option(_opt(o, "shard")),
         }
+        self._route: Optional[RouteHint] = feed_route(self._opts["namespace"], self._opts["queues"])
         self._followers: List[Dict[str, Any]] = []
         self._follower_at = 0
         self._fallback_until = 0
@@ -427,6 +439,11 @@ class FeedReader:
         """Where the next read starts: a position once a read has answered."""
         return self._position
 
+    @property
+    def namespace(self) -> str:
+        """The Queen namespace this feed reader is scoped to (``""`` for default)."""
+        return self._opts["namespace"]
+
     def seek(self, position: Any) -> None:
         """Move the reader (a runner whose commit lost goes back to the committed position)."""
         self._position = position
@@ -441,6 +458,8 @@ class FeedReader:
         o = self._opts
         if o["queues"]:
             body["queues"] = o["queues"]
+        if o["namespace"]:
+            body["namespace"] = o["namespace"]
         if o["partitions"]:
             body["partitions"] = o["partitions"]
         if o["where"]:
@@ -469,7 +488,10 @@ class FeedReader:
     async def probe(self) -> Dict[str, Any]:
         """One call that reads nothing (from 'now') and leaves the reader where it
         is: it raises what a read would, a broker without the feed included."""
-        answer = await self._post({"from": "now", "maxWaitMs": 0, "maxRecords": 1}, 10000)
+        body: Dict[str, Any] = {"from": "now", "maxWaitMs": 0, "maxRecords": 1}
+        if self._opts["namespace"]:
+            body["namespace"] = self._opts["namespace"]
+        answer = await self._post(body, 10000)
         return answer if isinstance(answer, dict) else {}
 
     def __aiter__(self) -> AsyncIterator[Dict[str, Any]]:
@@ -517,13 +539,23 @@ class FeedReader:
             seen.add(url)
             self._followers.append({"url": url, "client": self._client_for(url)})
 
-    async def _send(self, client: Any, body: Dict[str, Any], timeout_millis: float, signal: Optional[asyncio.Event]) -> Any:
+    async def _send(
+        self,
+        client: Any,
+        body: Dict[str, Any],
+        timeout_millis: float,
+        signal: Optional[asyncio.Event],
+        route: Optional[RouteHint] = None,
+    ) -> Any:
         wire = js_normalize(body)
+        kwargs: Dict[str, Any] = {}
+        if route is not None:
+            kwargs["route"] = route
         if signal is None:
-            return await client.post(_FEED_PATH, wire, timeout_millis)
+            return await client.post(_FEED_PATH, wire, timeout_millis, **kwargs)
         if signal.is_set():
             raise FeedAbortedError("feed read aborted by the caller")
-        task = asyncio.ensure_future(client.post(_FEED_PATH, wire, timeout_millis))
+        task = asyncio.ensure_future(client.post(_FEED_PATH, wire, timeout_millis, **kwargs))
         waiter = asyncio.ensure_future(signal.wait())
         try:
             done, _ = await asyncio.wait({task, waiter}, return_when=asyncio.FIRST_COMPLETED)
@@ -550,8 +582,9 @@ class FeedReader:
             use_follower = len(self._followers) > 0 and now_ms() >= self._fallback_until
             target = self._followers[self._follower_at % len(self._followers)] if use_follower else None
             client = target["client"] if target else self._http
+            route = self._route if target is None else None
             try:
-                return await self._send(client, body, timeout_millis, signal)
+                return await self._send(client, body, timeout_millis, signal, route)
             except FeedAbortedError:
                 raise
             except asyncio.CancelledError:

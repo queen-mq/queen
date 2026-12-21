@@ -9,6 +9,7 @@ import type { TimerBuilder } from './builders/TimerBuilder.js'
 import type { TransactionBuilder } from './builders/TransactionBuilder.js'
 import type { Ephemeral } from './ephemeral/Ephemeral.js'
 import type { FeedOptions, FeedReader } from './feed/Feed.js'
+import type { NamespaceRouter } from './http/NamespaceRouter.js'
 import type { Kv } from './kv/Kv.js'
 import type { Lock, LockHandleOptions, LockLifetime, Locks } from './locks/Locks.js'
 import type { StreamBuilder } from './stream/StreamBuilder.js'
@@ -55,6 +56,9 @@ export declare class Queen {
    * outranks it.
    */
   get autopilotOff(): boolean
+
+  /** The active NamespaceRouter when `loadBalancingStrategy: 'namespace'`, or `null` under other strategies. */
+  get namespaceRouter(): NamespaceRouter | null
 
   /** A queue builder. `T` is the payload of its messages (default `any`). */
   queue<T = any>(name?: string | null): QueueBuilder<T>

@@ -102,8 +102,9 @@ import {
 } from './feed/snapshot.js'
 import { StateServer, queryQueueName } from './feed/query.js'
 import { describeFeedStream, aboutKey, clip } from './feed/about.js'
+import { POSITION_NAMESPACE, positionNamespaceOf, requireNamespace } from './feed/namespace.js'
 
-export const POSITION_NAMESPACE = 'queen-feed'
+export { POSITION_NAMESPACE, positionNamespaceOf }
 const POSITION_COMMIT_MILLIS = 5000
 // The error a `stopped` record keeps, at most.
 const STOP_ERROR_MAX_CHARS = 500
@@ -236,6 +237,8 @@ export class FeedRunner {
   #stream
   #queen
   #queryId
+  #namespace
+  #posNS
   #id
   #shard
   #shardBy
@@ -370,6 +373,7 @@ export class FeedRunner {
   constructor({
     stream,
     queryId,
+    namespace,
     from,
     waitMillis = 5000,
     maxRecords,
@@ -398,6 +402,13 @@ export class FeedRunner {
     this.#stream = stream
     this.#queen = stream.source.queen
     this.#queryId = requireQueryId(queryId)
+    const sourceNs = requireNamespace(stream?.source?.options?.namespace)
+    const runNs = requireNamespace(namespace)
+    if (sourceNs && runNs && sourceNs !== runNs) {
+      throw new Error(`Stream.fromFeed: source namespace (${JSON.stringify(sourceNs)}) and run namespace (${JSON.stringify(runNs)}) disagree`)
+    }
+    this.#namespace = runNs || sourceNs
+    this.#posNS = positionNamespaceOf(this.#namespace)
     this.#shard = requireShard(shard)
     this.#id = shardId(this.#queryId, this.#shard)
     if (shardBy !== 'partition' && typeof shardBy !== 'function') {
@@ -437,7 +448,12 @@ export class FeedRunner {
     await this.#checkLayout()
 
     if (this.#opts.exclusive) {
-      this.#lock = this.#queen.lock(lockName(this.#queryId, this.#shard), { ttl: this.#opts.lockTtl, retryMinMs: 250, retryMaxMs: 2000 })
+      this.#lock = this.#queen.lock(lockName(this.#queryId, this.#shard), {
+        ttl: this.#opts.lockTtl,
+        retryMinMs: 250,
+        retryMaxMs: 2000,
+        ...(this.#namespace ? { namespace: this.#namespace } : {})
+      })
       this.#lock.onLost((why) => {
         this.#lockLost = true
         // It can commit nothing more: a standby from now on.
@@ -586,9 +602,11 @@ export class FeedRunner {
 
   #makeReader({ from, since, tablesOnly = false }) {
     const source = this.#stream.source.options || {}
+    const nsOpt = this.#namespace ? { namespace: this.#namespace } : {}
     if (tablesOnly) {
       return this.#queen.feed({
         queues: [...this.#tableQueues],
+        ...nsOpt,
         followerUrls: source.followerUrls,
         where: [{ field: 'transactionId', op: '!prefix', value: outputPrefix(this.#queryId) }],
         from,
@@ -599,6 +617,7 @@ export class FeedRunner {
     }
     return this.#queen.feed({
       queues: this.#brokerQueues ?? undefined,
+      ...nsOpt,
       partitions: this.#brokerPartitions ?? undefined,
       kinds: source.kinds,
       since,
@@ -621,7 +640,7 @@ export class FeedRunner {
    * after a `reset` changed it commits nothing more, and stops.
    */
   async #checkLayout() {
-    const ns = POSITION_NAMESPACE
+    const ns = this.#posNS
     const key = `${this.#queryId}#layout`
     const count = this.#shard ? this.#shard.count : 1
     const by = typeof this.#shardBy === 'function' ? 'function' : 'partition'
@@ -675,7 +694,7 @@ export class FeedRunner {
 
   /** The layout changed under this process: it stops (a newer deploy runs the stream). */
   async #layoutMoved() {
-    const row = await this.#queen.kv.get(POSITION_NAMESPACE, `${this.#queryId}#layout`)
+    const row = await this.#queen.kv.get(this.#posNS, `${this.#queryId}#layout`)
     const v = row && row.found ? row.version || 0 : 0
     if (v === this.#layoutVersion) return false
     throw Object.assign(new Error(
@@ -782,7 +801,7 @@ export class FeedRunner {
       this.#server?.stop()
       this.#server = new StateServer(
         this.#queen,
-        queryQueueName(this.#queryId, this.#shard ? this.#shard.index : 0),
+        queryQueueName(this.#queryId, this.#shard ? this.#shard.index : 0, this.#namespace),
         (req) => this.#answer(req),
         this.#opts.serveWaitMillis ? { waitMillis: this.#opts.serveWaitMillis } : undefined
       )
@@ -812,6 +831,7 @@ export class FeedRunner {
           stream: this.#stream,
           pipeline: this.#pipeline,
           queryId: this.#queryId,
+          namespace: this.#namespace,
           shard: this.#shard,
           shardBy: this.#shardBy,
           poison: this.#poison,
@@ -1551,7 +1571,7 @@ export class FeedRunner {
     const sid = newSnapshotId()
     const w = await writeLayer({
       queen: this.#queen,
-      ns: POSITION_NAMESPACE,
+      ns: this.#posNS,
       id: this.#id,
       sid,
       lock: this.#lock,
@@ -1654,13 +1674,13 @@ export class FeedRunner {
     if (this.#stopMark) value.stopped = this.#stopMark
     // Every shard writes the same description, under the lock like the rest of the commit.
     const about = this.#aboutOwed ? this.#aboutValue() : null
-    if (about) tx.kv.put(POSITION_NAMESPACE, aboutKey(this.#queryId), about, { forever: true })
+    if (about) tx.kv.put(this.#posNS, aboutKey(this.#queryId), about, { forever: true })
     // A layout another deploy wrote since this process started stops it here.
-    tx.kv.check(POSITION_NAMESPACE, `${this.#queryId}#layout`, { expect: this.#layoutVersion, required: true })
+    tx.kv.check(this.#posNS, `${this.#queryId}#layout`, { expect: this.#layoutVersion, required: true })
     if (this.#version > 0) {
-      tx.kv.put(POSITION_NAMESPACE, this.#id, value, { expect: this.#version, required: true, forever: true })
+      tx.kv.put(this.#posNS, this.#id, value, { expect: this.#version, required: true, forever: true })
     } else {
-      tx.kv.putIfAbsent(POSITION_NAMESPACE, this.#id, value, { required: true, forever: true })
+      tx.kv.putIfAbsent(this.#posNS, this.#id, value, { required: true, forever: true })
     }
     let res
     try {
@@ -1755,7 +1775,7 @@ export class FeedRunner {
       this.#hadStray = false
       try {
         const keep = new Set(layersOf(snap.pointer).map((l) => l.sid))
-        this.#oldKeys.push(...await strayChunkKeys({ queen: this.#queen, ns: POSITION_NAMESPACE, id: this.#id, keep }))
+        this.#oldKeys.push(...await strayChunkKeys({ queen: this.#queen, ns: this.#posNS, id: this.#id, keep }))
       } catch (err) {
         logger.warn('FeedRunner.snapshotStray', { queryId: this.#id, error: err?.message })
       }
@@ -1769,14 +1789,14 @@ export class FeedRunner {
     const keys = this.#oldKeys
     this.#oldKeys = []
     try {
-      await deleteKeys({ queen: this.#queen, ns: POSITION_NAMESPACE, keys, lock: this.#lock })
+      await deleteKeys({ queen: this.#queen, ns: this.#posNS, keys, lock: this.#lock })
     } catch (err) {
       logger.warn('FeedRunner.snapshotCleanup', { queryId: this.#id, keys: keys.length, error: err?.message })
     }
   }
 
   async #refreshVersion() {
-    const got = await this.#queen.kv.get(POSITION_NAMESPACE, this.#id)
+    const got = await this.#queen.kv.get(this.#posNS, this.#id)
     if (got && got.found) this.#version = got.version || this.#version
   }
 
@@ -1806,7 +1826,7 @@ export class FeedRunner {
     // Nothing of an earlier load or start carries over.
     this.#initialSnap = false
     this.#oldKeys = []
-    const row = await this.#queen.kv.get(POSITION_NAMESPACE, qid)
+    const row = await this.#queen.kv.get(this.#posNS, qid)
     const meta = row && row.found && row.value && typeof row.value === 'object' ? row.value : null
     const stored = meta && Number.isInteger(meta.position) ? meta : null
     this.#version = row && row.found ? row.version || 0 : 0
@@ -1888,14 +1908,14 @@ export class FeedRunner {
       try {
         if (layers.length && layers[0].v === 1) {
           // Format 1: one JSON of the whole state across the chunks of one id.
-          p.load(decodeSnapshot(await readChunks({ queen: this.#queen, ns: POSITION_NAMESPACE, id: qid, sid: layers[0].sid, count: layers[0].chunks })), snap.metas)
+          p.load(decodeSnapshot(await readChunks({ queen: this.#queen, ns: this.#posNS, id: qid, sid: layers[0].sid, count: layers[0].chunks })), snap.metas)
         } else {
           // Format 2: every layer in order, piece by piece; nothing ever holds the whole state at once.
           p.loadBegin()
           for (const l of layers) {
             await readLayer({
               queen: this.#queen,
-              ns: POSITION_NAMESPACE,
+              ns: this.#posNS,
               id: qid,
               sid: l.sid,
               count: l.chunks,
@@ -1907,7 +1927,7 @@ export class FeedRunner {
       } catch (err) {
         // Another process replaced the snapshot while this one read it
         // (exclusive: false): load again, from the record as it is now.
-        const now = await this.#queen.kv.get(POSITION_NAMESPACE, qid)
+        const now = await this.#queen.kv.get(this.#posNS, qid)
         const sids = (x) => layersOf(x).map((l) => l.sid).join(',')
         if (err.code === 'feed_snapshot_missing' && now && now.found && sids(now.value?.snapshot) !== sids(snap)) {
           throw Object.assign(new Error(`the snapshot of ${qid} was replaced while it loaded; loading again`), { code: 'feed_snapshot_moved' })
@@ -1932,7 +1952,7 @@ export class FeedRunner {
       // A record of the bucket format (before snapshots): the buckets are the
       // state at the position. Loaded once; the next commit writes a snapshot.
       const keys = Array.from({ length: stored.buckets }, (_, b) => `${qid}#${b}`)
-      const r = keys.length ? await this.#queen.kv.getMany(POSITION_NAMESPACE, keys) : { rows: [] }
+      const r = keys.length ? await this.#queen.kv.getMany(this.#posNS, keys) : { rows: [] }
       const entries = []
       for (const row of r.rows || []) {
         const e = row.value && typeof row.value === 'object' && row.value.e && typeof row.value.e === 'object' ? row.value.e : {}

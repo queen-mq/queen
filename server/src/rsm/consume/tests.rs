@@ -1196,6 +1196,67 @@ fn a_step_down_answers_every_held_reply_retry() {
     ));
 }
 
+/// A namespace that stops being active here (a move froze it) takes its
+/// groups out of the engine, and every answer still waiting on a checkpoint
+/// ends as on a change of leader: retry, or in doubt once a checkpoint
+/// carrying its change was sent; never the answer it prepared. Until
+/// 2026-12-21 they were released: a claim and an ack whose checkpoint the
+/// freeze refused were answered done, so an acked message came back from the
+/// sub-cluster the namespace went to, and two workers held one message
+/// (Jepsen mv-queue-step, mv-queue-move, 2026-12-20).
+#[test]
+fn a_namespace_that_leaves_ends_its_waiting_answers_unanswered() {
+    use crate::rsm::owner::NsKey;
+    use crate::rsm::planner::{AckCommand, AckStatus};
+    let mut h = H::new("leaves-waiting");
+    let in_ns = |ns: &str| QueueConfig {
+        namespace: Some(ns.to_string()),
+        ..qcfg()
+    };
+    // A claim no checkpoint made durable yet.
+    h.queue("q1", in_ns("jns1"));
+    h.push("q1", "p0", &["a"]);
+    let c = h.pop_cmd("q1", "g", "w1");
+    let mut claim_rx = h.later(Command::PopWildcard(c));
+    assert!(
+        claim_rx.try_recv().is_err(),
+        "nothing before the checkpoint"
+    );
+    h.e.forget_namespace(&NsKey::new(T, "jns1"));
+    match claim_rx.try_recv() {
+        Ok(Reply::Retry { .. }) => {}
+        other => panic!("a claim no checkpoint made durable answers retry: {other:?}"),
+    }
+    // An ack whose checkpoint was sent and refused (as the freeze refuses
+    // it): its change is not durable, and may not be called done.
+    h.queue("q2", in_ns("jns2"));
+    let pid = h.push("q2", "p0", &["b"]);
+    assert_eq!(
+        h.wildcard("q2", "g", "w2").len(),
+        1,
+        "the claim, checkpointed"
+    );
+    let t = h.ack_target(pid, "q2", "g", "w2", &[("b", AckStatus::Ok)]);
+    let ack = AckCommand {
+        request_id: h.rid(),
+        targets: vec![t],
+    };
+    let mut ack_rx = h.later(Command::Ack(ack));
+    assert!(
+        h.checkpoint_refused() > 0,
+        "its checkpoint was sent and refused"
+    );
+    assert!(
+        ack_rx.try_recv().is_err(),
+        "a refused checkpoint answers nothing"
+    );
+    h.e.forget_namespace(&NsKey::new(T, "jns2"));
+    match ack_rx.try_recv() {
+        Ok(Reply::Refused(r)) => assert_eq!(r.code, super::IN_DOUBT, "{r:?}"),
+        other => panic!("an ack a checkpoint carried answers in doubt: {other:?}"),
+    }
+}
+
 #[test]
 fn a_stale_leader_lease_answers_retry() {
     let mut h = H::new("lease-probe");

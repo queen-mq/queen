@@ -49,6 +49,7 @@
 
 import { MessageBuffer } from './MessageBuffer.js'
 import { DURABLE_SINK } from './sinks.js'
+import { pushRoute } from '../http/NamespaceRouter.js'
 import * as logger from '../utils/logger.js'
 
 /** Messages the whole client may hold buffered before a push waits. */
@@ -290,7 +291,8 @@ export class BufferManager {
 
         let result
         try {
-          result = await this.#httpClient.post(sink.path, sink.format(queue, partition, sent))
+          const route = durable ? pushRoute(sent) : null
+          result = await this.#httpClient.post(sink.path, sink.format(queue, partition, sent), null, null, null, null, route ? { route } : null)
           logger.debug('BufferManager.drain', { queueAddress, sink: sink.name, sent: sent.length, serverResponse: result ? `${result.length || 'N/A'} items` : 'null' })
           this.#flushCount++
         } catch (error) {

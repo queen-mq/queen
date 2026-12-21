@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use crate::error::{Error, Result};
 use crate::lb::Strategy;
+use crate::namespace_router::NamespaceRoutingConfig;
 
 /// Backoff policy for HTTP 429, separate from the 5xx/network retry budget.
 ///
@@ -144,6 +145,10 @@ pub struct Config {
 
     pub strategy: Strategy,
 
+    /// Settings for [`Strategy::Namespace`]. When `None`, defaults to sticky
+    /// followers ([`NamespaceRoutingConfig::default`]).
+    pub namespace_routing: Option<NamespaceRoutingConfig>,
+
     /// Virtual nodes per backend on the affinity ring.
     pub affinity_hash_ring: usize,
 
@@ -197,6 +202,7 @@ impl Default for Config {
             retry_attempts: 3,
             retry_delay: Duration::from_secs(1),
             strategy: Strategy::Affinity,
+            namespace_routing: None,
             // The JS LoadBalancer's own fallback is 150, but its client always
             // passes 128 from CLIENT_DEFAULTS, so 128 is the effective default
             // everywhere and the one to match.
@@ -263,13 +269,29 @@ impl Config {
         self
     }
 
+    /// Configure [`Strategy::Namespace`] routing behavior.
+    pub fn namespace_routing(mut self, cfg: NamespaceRoutingConfig) -> Self {
+        self.namespace_routing = Some(cfg);
+        self
+    }
+
     pub fn retry_attempts(mut self, attempts: u32) -> Self {
         self.retry_attempts = attempts;
         self
     }
 
+    pub fn retry_delay(mut self, delay: Duration) -> Self {
+        self.retry_delay = delay;
+        self
+    }
+
     pub fn failover(mut self, enabled: bool) -> Self {
         self.failover = enabled;
+        self
+    }
+
+    pub fn health_retry_after(mut self, after: Duration) -> Self {
+        self.health_retry_after = after;
         self
     }
 

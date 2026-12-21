@@ -454,4 +454,11 @@
     {:client          (map->Client {:fresh fresh})
      :checker         (checker)
      :generator       (generator opts fresh)
-     :final-generator (gen/each-thread {:f :final-read, :value nil})}))
+     ;; Each thread reads, about a second apart, until a read answers (at most
+     ;; 60): a step a fault left prepared holds what it touched until the
+     ;; resolver finishes it (campaign 12, 2026-12-20: one read a thread, all
+     ;; answered 503).
+     :final-generator (gen/each-thread
+                      (gen/until-ok
+                        (gen/limit 60
+                          (gen/stagger 1 (gen/repeat {:f :final-read, :value nil})))))}))

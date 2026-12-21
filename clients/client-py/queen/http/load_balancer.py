@@ -4,11 +4,14 @@ Supports round-robin, session, and affinity-based routing with virtual nodes
 """
 
 import time
-from typing import Dict, List, Optional, Any
+from typing import Dict, List, Mapping, Optional, Tuple, Any, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .namespace_router import NamespaceRouter, RouteHint
 
 
 class LoadBalancer:
-    """Load balancer with round-robin, session, and affinity strategies"""
+    """Load balancer with round-robin, session, affinity, and namespace strategies"""
 
     def __init__(
         self,
@@ -23,7 +26,7 @@ class LoadBalancer:
 
         Args:
             urls: List of server URLs
-            strategy: Load balancing strategy ('round-robin', 'session', 'affinity')
+            strategy: Load balancing strategy ('round-robin', 'session', 'affinity', 'namespace')
             affinity_hash_ring: Number of virtual nodes per server for affinity
             health_retry_after_millis: Retry unhealthy backends after N milliseconds
         """
@@ -34,6 +37,7 @@ class LoadBalancer:
         self._session_id = f"session_{int(time.time())}_{id(self)}"
         self._affinity_hash_ring = affinity_hash_ring
         self._health_retry_after_millis = health_retry_after_millis
+        self._namespace_router: Optional["NamespaceRouter"] = None
 
         # Health status: url -> {'healthy': bool, 'failures': int, 'last_failure': float}
         self._health_status: Dict[str, Dict[str, Any]] = {
@@ -255,6 +259,46 @@ class LoadBalancer:
         # Rebuild vnode ring to include recovered server
         if self._virtual_nodes is not None and was_unhealthy:
             self._rebuild_virtual_node_ring()
+
+    def set_namespace_router(self, router: Optional["NamespaceRouter"]) -> None:
+        """Attach the NamespaceRouter used when strategy is 'namespace'."""
+        self._namespace_router = router
+
+    @property
+    def namespace_router(self) -> Optional["NamespaceRouter"]:
+        """The attached NamespaceRouter, or None under other strategies."""
+        return self._namespace_router
+
+    def get_namespace_router(self) -> Optional["NamespaceRouter"]:
+        """Return the attached NamespaceRouter, or None under other strategies."""
+        return self._namespace_router
+
+    def ensure_router_started(self) -> None:
+        """Start the NamespaceRouter background refresh loop if attached."""
+        if self._namespace_router is not None:
+            self._namespace_router.ensure_started()
+
+    def route_url(self, hint: "RouteHint") -> Optional[Tuple[str, int]]:
+        """Choose ``(base_url, group)`` for ``hint`` under strategy 'namespace',
+        or ``None`` when the router cannot place it (caller falls back to
+        :meth:`get_next_url`)."""
+        if self._namespace_router is None:
+            return None
+        return self._namespace_router.route(hint)
+
+    def observe_route(self, base: str, group: int, headers: Optional[Mapping[str, str]]) -> None:
+        """Observe response headers from a namespace-routed request."""
+        if self._namespace_router is not None:
+            self._namespace_router.observe(base, group, headers)
+
+    def route_failed(self, base: str, wrong_group: bool = False) -> None:
+        """Report failure of a namespace-routed request on ``base``."""
+        if self._namespace_router is None:
+            return
+        if wrong_group:
+            self._namespace_router.wrong_group()
+        else:
+            self._namespace_router.failed(base)
 
     def get_health_status(self) -> Dict[str, Dict[str, Any]]:
         """Get health status of all backends"""

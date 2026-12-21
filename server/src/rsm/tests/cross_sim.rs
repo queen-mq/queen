@@ -216,6 +216,12 @@ struct FaultPlan {
     api_refused: AtomicU64,
     /// How long a `CrossForget` waits before it reaches its group.
     forget_delay: Mutex<Option<Duration>>,
+    /// The group whose `CrossFinish` applies and whose answer is lost
+    /// (a node killed after it finished).
+    finish_answer_lost: Mutex<Option<usize>>,
+    /// The group whose `CrossDecide` calls wait out their deadline and time
+    /// out (a decision group without a quorum).
+    decide_hang: Mutex<Option<usize>>,
 }
 
 impl FaultPlan {
@@ -233,6 +239,8 @@ impl FaultPlan {
             api_refusals: Mutex::new(0),
             api_refused: AtomicU64::new(0),
             forget_delay: Mutex::new(None),
+            finish_answer_lost: Mutex::new(None),
+            decide_hang: Mutex::new(None),
         })
     }
 
@@ -250,6 +258,14 @@ impl FaultPlan {
 
     fn set_finish_pause(&self, gate: Option<Arc<FinishPause>>) {
         *self.finish_pause.lock().unwrap() = gate;
+    }
+
+    fn set_decide_hang(&self, group: Option<usize>) {
+        *self.decide_hang.lock().unwrap() = group;
+    }
+
+    fn set_finish_answer_lost(&self, group: Option<usize>) {
+        *self.finish_answer_lost.lock().unwrap() = group;
     }
 
     fn set_before_finish(&self, hook: Option<AsyncHook>) {
@@ -430,6 +446,10 @@ impl Rsm for FaultyRsm {
                 if let Some(h) = hook {
                     h(self.group, &step).await;
                 }
+                if *self.plan.finish_answer_lost.lock().unwrap() == Some(self.group) {
+                    let _ = self.inner.transaction(ctx, req).await;
+                    return Err(RsmError::Timeout);
+                }
                 match self.plan.pick() {
                     FaultAction::DropBefore => Err(RsmError::Timeout),
                     FaultAction::DropAfter => {
@@ -499,6 +519,11 @@ impl Rsm for FaultyRsm {
                 CatalogOp::CrossForget { .. } => st.forgets += 1,
                 _ => {}
             }
+        }
+        let hang = *self.plan.decide_hang.lock().unwrap();
+        if matches!(op, CatalogOp::CrossDecide { .. }) && hang == Some(self.group) {
+            tokio::time::sleep(ctx.deadline.remaining()).await;
+            return Err(RsmError::Timeout);
         }
         let delay = *self.plan.forget_delay.lock().unwrap();
         if let (CatalogOp::CrossForget { .. }, Some(d)) = (&op, delay) {
@@ -1965,6 +1990,151 @@ async fn a_finished_step_answers_before_its_decision_is_forgotten() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert_eq!(plan.stats().forgets, 1);
+    drop(faulty);
+    drop(clean);
+    close_groups(groups).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A read across namespaces whose part in one group finished but did not
+/// answer (its node killed) is not answered success: the values of that part
+/// are not with the router, and a success without them reads as keys not
+/// found. Its outcome is unknown to the caller. Until 2026-12-21 the step
+/// answered success with that part's results missing (Jepsen bank,
+/// 2026-12-20: a read of every account with one namespace's balances nil).
+/// A write's lost answer still answers committed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_whose_part_did_not_answer_is_in_doubt_not_empty() {
+    let dir = scratch("read-lost-part");
+    let groups = open_groups(&dir, None).await;
+    let clean = Arc::new(clean_router(&groups));
+    place(&*clean, "billing", 1).await;
+    kv_put(&*clean, "core", "a", json!(1)).await;
+    kv_put(&*clean, "billing", "b", json!(2)).await;
+    let plan = FaultPlan::quiet(11);
+    plan.set_finish_answer_lost(Some(1));
+    let faulty = faulty_router(&groups, &plan);
+    let read = json!({"kv": [
+        {"op": "get", "ns": "core", "key": "a"},
+        {"op": "get", "ns": "billing", "key": "b"},
+    ]})
+    .to_string()
+    .into_bytes();
+    match faulty.transaction(ctx(), TxnReq { raw: read }).await {
+        Err(RsmError::InDoubt) => {}
+        Ok(out) => panic!(
+            "a read whose part's answer was lost answered {}: {}",
+            if out.committed {
+                "committed"
+            } else {
+                "rolled back"
+            },
+            out.body
+        ),
+        Err(e) => panic!("{e:?}"),
+    }
+    // A write's lost answer: committed, as before.
+    let write = json!({"kv": [
+        {"op": "put", "ns": "core", "key": "a", "value": 3, "forever": true},
+        {"op": "put", "ns": "billing", "key": "b", "value": 4, "forever": true},
+    ]})
+    .to_string()
+    .into_bytes();
+    let out = faulty
+        .transaction(ctx(), TxnReq { raw: write })
+        .await
+        .expect("a write step");
+    assert!(out.committed, "{}", out.body);
+    plan.set_finish_answer_lost(None);
+    assert_eq!(kv_get(&*clean, "billing", "b").await["value"], 4);
+    drop(faulty);
+    drop(clean);
+    close_groups(groups).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The resolver settles the steps a router left prepared at once: one whose
+/// decision group does not answer holds up only itself. Until 2026-12-21 it
+/// settled them one after the other, with 10 s for each one's calls, every
+/// 5 s: after a group lost its quorum, the steps behind the first it could
+/// not decide kept their keys and partitions held 10-30 s past the heal
+/// (Jepsen campaign 12, 2026-12-20).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_step_left_prepared_is_settled_while_another_waits_for_its_decision() {
+    use crate::rsm::facade::CrossRole;
+    let dir = scratch("resolve-at-once");
+    let groups = open_groups(&dir, None).await;
+    let clean = Arc::new(clean_router(&groups));
+    place(&*clean, "billing", 1).await;
+    let now_us = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_micros() as i64)
+            .unwrap_or(0)
+    };
+    // Two parts in group 1, prepared by a router that went away: the first
+    // is decided in group 0, the second in group 1. Both deadlines pass.
+    let deadline_us = now_us() + 300_000;
+    let mut steps = Vec::new();
+    for (key, decider) in [("x1", 0u32), ("x2", 1u32)] {
+        let step = crate::frames::uuid_bytes_to_string(&crate::util::uuidv7_bytes());
+        let sub = ReqCtx {
+            cross: Some(CrossRole::Prepare {
+                step: step.clone(),
+                deadline_us,
+                groups: vec![0, 1],
+                decider: Some(decider),
+            }),
+            ..ctx()
+        };
+        let body = json!({"kv": [
+            {"op": "put", "ns": "billing", "key": key, "value": 1, "forever": true}
+        ]});
+        let out = groups[1]
+            .transaction(
+                sub,
+                TxnReq {
+                    raw: body.to_string().into_bytes(),
+                },
+            )
+            .await
+            .expect("a prepare");
+        assert!(out.body.contains("\"yes\""), "{}", out.body);
+        steps.push(step);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let plan = FaultPlan::quiet(13);
+    plan.set_decide_hang(Some(0));
+    let faulty = Arc::new(faulty_router(&groups, &plan));
+    let r = faulty.clone();
+    let look = tokio::spawn(async move { r.resolve_cross_steps().await });
+    // The second is settled while the first waits for group 0.
+    let t0 = Instant::now();
+    loop {
+        let held = cross_keys(&*groups[1], TENANT, &format!("p/{}", steps[1])).await;
+        if held.is_empty() {
+            break;
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "the step decided in group 1 is still prepared after {:?}",
+            t0.elapsed()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let _ = look.await;
+    plan.set_decide_hang(None);
+    // Group 0 answers again: the next look settles the first.
+    let end = Instant::now() + Duration::from_secs(10);
+    while !cross_keys(&*groups[1], TENANT, &format!("p/{}", steps[0]))
+        .await
+        .is_empty()
+    {
+        faulty.resolve_cross_steps().await;
+        assert!(Instant::now() < end, "the first step was never settled");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     drop(faulty);
     drop(clean);
     close_groups(groups).await;

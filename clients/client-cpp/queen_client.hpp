@@ -125,6 +125,7 @@ class BufferManager;
 class MessageBuffer;
 class ConsumerManager;
 class Lock;
+class NamespaceRouter;
 
 // ============================================================================
 // Configuration Structures
@@ -170,7 +171,39 @@ struct Retry429Options {
 enum class LoadBalancing {
     Affinity,
     RoundRobin,
-    Session
+    Session,
+    Namespace
+};
+
+/**
+ * Tunes LoadBalancing::Namespace (or load_balancing_strategy = "namespace").
+ * Defaults route to sticky followers (members = true, followers = true,
+ * sticky = true) so each group's leader keeps its CPU for Raft consensus.
+ * Set leader_only = true (or members = false) to route straight to each
+ * group's leader instead.
+ */
+struct NamespaceRoutingConfig {
+    /// The routing map is read again at least this often (ms). <= 0 uses 5000.
+    int refresh_millis = 5000;
+    /// At most one header/failure-triggered read this often (ms). <= 0 uses 500.
+    int min_refresh_gap_millis = 500;
+    /// How long a node a routed request failed on is skipped (ms). <= 0 falls
+    /// back to ClientConfig::health_retry_after_millis (or 5000 standalone).
+    int suspect_millis = 0;
+    /// Spread a group's requests over its members instead of its leader alone.
+    bool members = true;
+    /// With members: prefer followers (leader only when all followers are
+    /// absent or suspected).
+    bool followers = true;
+    /// With members: keep to one node per group (picked by seed) rather than
+    /// round-robin each request.
+    bool sticky = true;
+    /// Picks a sticky router's node in each group; 0 picks one at random.
+    uint64_t seed = 0;
+    /// Route only to nodes whose address is the host(:port) of a configured URL.
+    bool known_urls_only = false;
+    /// Route only to each group's leader (forces members = false).
+    bool leader_only = false;
 };
 
 struct ClientConfig {
@@ -182,6 +215,9 @@ struct ClientConfig {
     /// The first pause between those tries; it doubles each time.
     int retry_delay_millis = 1000;
     LoadBalancing load_balancing = LoadBalancing::Affinity;
+    /// Optional string spelling ("affinity", "round-robin", "session",
+    /// "namespace"); when non-empty, overrides `load_balancing`.
+    std::string load_balancing_strategy;
     /// Virtual nodes per backend on the affinity ring (128 in every SDK).
     int affinity_hash_ring = 128;
     /// How long a backend that failed stays out before it is tried again.
@@ -244,6 +280,8 @@ struct ClientConfig {
     // know the parameter answers JSON, which is read as always. Needs a build
     // with QUEEN_CLIENT_ZSTD.
     bool framed_pop = false;
+    /// Tunes the "namespace" load-balancing strategy.
+    NamespaceRoutingConfig namespace_routing;
 };
 
 /**
@@ -2559,13 +2597,17 @@ inline void lock_require_token(long long token, const char* what) {
 }
 
 inline json lock_acquire_op(const std::string& name, long long ttl_seconds,
-                            const std::string& owner, int limit) {
+                            const std::string& owner, int limit,
+                            const std::string& ns = "") {
     lock_require_name(name);
     lock_require_ttl(ttl_seconds);
     if (limit < 1 || limit > 1024) {
         throw std::invalid_argument("limit is a whole number from 1 (a lock) to 1024");
     }
     json op = {{"op", "acquire"}, {"name", name}, {"ttlSeconds", ttl_seconds}};
+    if (!ns.empty()) {
+        op["namespace"] = ns;
+    }
     if (!owner.empty()) {
         op["owner"] = owner;
     }
@@ -2577,11 +2619,15 @@ inline json lock_acquire_op(const std::string& name, long long ttl_seconds,
 }
 
 inline json lock_renew_op(const std::string& name, long long token, long long ttl_seconds,
-                          int slot, const std::string& owner) {
+                          int slot, const std::string& owner,
+                          const std::string& ns = "") {
     lock_require_name(name);
     lock_require_token(token, "renew");
     lock_require_ttl(ttl_seconds);
     json op = {{"op", "renew"}, {"name", name}, {"token", token}, {"ttlSeconds", ttl_seconds}};
+    if (!ns.empty()) {
+        op["namespace"] = ns;
+    }
     // Slot 0, the only slot a lock has, is the default and is not sent.
     if (slot != 0) {
         op["slot"] = slot;
@@ -2592,19 +2638,27 @@ inline json lock_renew_op(const std::string& name, long long token, long long tt
     return op;
 }
 
-inline json lock_release_op(const std::string& name, long long token, int slot) {
+inline json lock_release_op(const std::string& name, long long token, int slot,
+                            const std::string& ns = "") {
     lock_require_name(name);
     lock_require_token(token, "release");
     json op = {{"op", "release"}, {"name", name}, {"token", token}};
+    if (!ns.empty()) {
+        op["namespace"] = ns;
+    }
     if (slot != 0) {
         op["slot"] = slot;
     }
     return op;
 }
 
-inline json lock_get_op(const std::string& name) {
+inline json lock_get_op(const std::string& name, const std::string& ns = "") {
     lock_require_name(name);
-    return json{{"op", "get"}, {"name", name}};
+    json op = {{"op", "get"}, {"name", name}};
+    if (!ns.empty()) {
+        op["namespace"] = ns;
+    }
+    return op;
 }
 
 inline json timer_schedule_op(const TimerSchedule& timer) {
@@ -3562,6 +3616,741 @@ inline json decode_pop_frames(const std::string& bytes) {
 } // namespace wire
 
 // ============================================================================
+// Namespace Routing (GET /api/v1/namespaces, LoadBalancing::Namespace)
+//
+// In a cluster with several raft groups / sub-clusters, each namespace lives
+// in one group. GET /api/v1/namespaces publishes the tenant's routing map:
+// placed namespaces, queues configured into non-default namespaces, default
+// group, each group's nodes and leader, and a map version. Every single-group
+// broker answer names the group and leader in response headers so clients
+// notice stale maps and failovers on the answers themselves.
+// ============================================================================
+
+inline constexpr const char* ROUTES_PATH = "/api/v1/namespaces";
+inline constexpr const char* GROUP_HEADER = "x-queen-group";
+inline constexpr const char* GROUP_LEADER_HEADER = "x-queen-group-leader";
+inline constexpr const char* SUB_CLUSTER_HEADER = "x-queen-sub-cluster";
+inline constexpr const char* SUB_CLUSTER_LEADER_HEADER = "x-queen-sub-cluster-leader";
+inline constexpr const char* WRONG_GROUP_CODE = "wrong_group";
+inline constexpr unsigned int PID_GROUP_SHIFT = 40;
+inline constexpr int MAX_GROUPS = 4096;
+
+namespace detail {
+
+inline std::optional<uint64_t> parse_u64_decimal(const std::string& raw, bool trim = true) {
+    size_t start = 0;
+    size_t end = raw.size();
+    if (trim) {
+        while (start < end && std::isspace(static_cast<unsigned char>(raw[start]))) ++start;
+        while (end > start && std::isspace(static_cast<unsigned char>(raw[end - 1]))) --end;
+    }
+    if (start >= end) return std::nullopt;
+    uint64_t value = 0;
+    for (size_t i = start; i < end; ++i) {
+        const unsigned char c = static_cast<unsigned char>(raw[i]);
+        if (c < '0' || c > '9') return std::nullopt;
+        const uint64_t digit = static_cast<uint64_t>(c - '0');
+        if (value > (std::numeric_limits<uint64_t>::max() - digit) / 10) return std::nullopt;
+        value = value * 10 + digit;
+    }
+    return value;
+}
+
+inline bool ascii_iequals(const std::string& a, const char* b) {
+    size_t i = 0;
+    for (; i < a.size() && b[i] != '\0'; ++i) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) !=
+            std::tolower(static_cast<unsigned char>(b[i]))) {
+            return false;
+        }
+    }
+    return i == a.size() && b[i] == '\0';
+}
+
+template <typename HeaderRange>
+inline std::string find_header_ci(const HeaderRange& headers, const char* name) {
+    for (const auto& entry : headers) {
+        if (ascii_iequals(entry.first, name) && !entry.second.empty()) {
+            return entry.second;
+        }
+    }
+    return std::string();
+}
+
+} // namespace detail
+
+/**
+ * The group a lease id's tag (`g<digits>.<tail>`) names, or std::nullopt for
+ * an untagged lease (the tenant's default group). Requires 1..4 digits with no
+ * leading '0', 1 <= g < MAX_GROUPS, and non-empty tail.
+ */
+inline std::optional<int> group_of_lease(const std::string& lease) {
+    if (lease.empty() || lease[0] != 'g') return std::nullopt;
+    const size_t dot = lease.find('.', 1);
+    if (dot == std::string::npos) return std::nullopt;
+    const size_t digits_len = dot - 1;
+    if (digits_len == 0 || digits_len > 4 || lease[1] == '0') return std::nullopt;
+    if (dot + 1 >= lease.size()) return std::nullopt;
+    int g = 0;
+    for (size_t i = 1; i < dot; ++i) {
+        const unsigned char c = static_cast<unsigned char>(lease[i]);
+        if (c < '0' || c > '9') return std::nullopt;
+        g = g * 10 + static_cast<int>(c - '0');
+    }
+    if (g < 1 || g >= MAX_GROUPS) return std::nullopt;
+    return g;
+}
+
+/**
+ * The group a decimal partition id names (`pid >> 40`), or std::nullopt for an
+ * id below every group's range (the tenant's default group).
+ */
+inline std::optional<int> group_of_partition_id(const std::string& pid) {
+    auto n = detail::parse_u64_decimal(pid, true);
+    if (!n) return std::nullopt;
+    const uint64_t g = *n >> PID_GROUP_SHIFT;
+    if (g == 0 || g >= static_cast<uint64_t>(MAX_GROUPS)) return std::nullopt;
+    return static_cast<int>(g);
+}
+
+/**
+ * The Queen namespace a KV namespace belongs to (matching server/src/namespaces.rs):
+ * broker internal default namespaces map to ""; `queen-locks.<ns>`,
+ * `queen-pg.<ns>`, `queen-feed.<ns>` (with non-empty suffix) map to `<ns>`;
+ * everything else maps to itself.
+ */
+inline std::string namespace_of_kv(const std::string& kv_ns) {
+    if (kv_ns == "queen-catalog" || kv_ns == "queen-locks" || kv_ns == "queen-cross" ||
+        kv_ns == "queen-pg" || kv_ns == "queen-feed") {
+        return std::string();
+    }
+    static constexpr const char* PREFIXES[] = {"queen-locks.", "queen-pg.", "queen-feed."};
+    for (const char* prefix : PREFIXES) {
+        const size_t len = std::strlen(prefix);
+        if (kv_ns.size() > len && kv_ns.compare(0, len, prefix) == 0) {
+            return kv_ns.substr(len);
+        }
+    }
+    return kv_ns;
+}
+
+/**
+ * What a request names that the broker routes it by. Precedence (lease first):
+ *   1. lease_id -> group_of_lease or default_group
+ *   2. partition_id -> group_of_partition_id or default_group
+ *   3. queue -> group_of_namespace(queues[queue])
+ *   4. ns -> group_of_namespace(ns)
+ *   5. kv_namespace -> group_of_namespace(namespace_of_kv(kv_namespace))
+ *   6. fallback -> default_group
+ */
+struct RouteHint {
+    std::string lease_id;
+    std::string partition_id;
+    std::string queue;
+    std::string ns;
+    std::string kv_namespace;
+
+    static RouteHint for_queue(std::string q) {
+        RouteHint h;
+        h.queue = std::move(q);
+        return h;
+    }
+
+    static RouteHint for_namespace(std::string n) {
+        RouteHint h;
+        h.ns = std::move(n);
+        return h;
+    }
+
+    static RouteHint for_kv_namespace(std::string kv_ns) {
+        RouteHint h;
+        h.kv_namespace = std::move(kv_ns);
+        return h;
+    }
+
+    static RouteHint for_lease(std::string lease) {
+        RouteHint h;
+        h.lease_id = std::move(lease);
+        return h;
+    }
+
+    static RouteHint for_partition(std::string pid, std::string lease = "") {
+        RouteHint h;
+        h.lease_id = std::move(lease);
+        h.partition_id = std::move(pid);
+        return h;
+    }
+
+    static RouteHint for_ack(std::string lease, std::string pid) {
+        RouteHint h;
+        h.lease_id = std::move(lease);
+        h.partition_id = std::move(pid);
+        return h;
+    }
+
+    bool empty() const {
+        return lease_id.empty() && partition_id.empty() && queue.empty() &&
+               ns.empty() && kv_namespace.empty();
+    }
+};
+
+/** One node of a raft group / sub-cluster: its id, client address and voter flag. */
+struct RouteNode {
+    uint64_t id = 0;
+    std::string address;
+    bool voter = false;
+};
+
+/** One raft group / sub-cluster's membership and leader in a RouteMap. */
+struct GroupRoute {
+    int group = 0;
+    std::optional<uint64_t> leader;
+    std::vector<RouteNode> nodes;
+
+    bool has_leader() const { return leader.has_value(); }
+};
+
+/** The broker's routing map for the client's tenant (GET /api/v1/namespaces). */
+struct RouteMap {
+    std::string version;
+    int default_group = 0;
+    std::unordered_map<std::string, int> namespaces;
+    std::unordered_map<std::string, std::string> queues;
+    std::unordered_map<int, GroupRoute> groups;
+
+    int group_of_namespace(const std::string& ns) const {
+        if (!ns.empty()) {
+            auto it = namespaces.find(ns);
+            if (it != namespaces.end()) return it->second;
+        }
+        return default_group;
+    }
+
+    /** The raft group / sub-cluster a request with hint `h` goes to (lease-first). */
+    int group_of(const RouteHint& h) const {
+        if (!h.lease_id.empty()) {
+            if (auto g = group_of_lease(h.lease_id)) return *g;
+            return default_group;
+        }
+        if (!h.partition_id.empty()) {
+            if (auto g = group_of_partition_id(h.partition_id)) return *g;
+            return default_group;
+        }
+        if (!h.queue.empty()) {
+            auto it = queues.find(h.queue);
+            return group_of_namespace(it != queues.end() ? it->second : std::string());
+        }
+        if (!h.ns.empty()) {
+            return group_of_namespace(h.ns);
+        }
+        if (!h.kv_namespace.empty()) {
+            return group_of_namespace(namespace_of_kv(h.kv_namespace));
+        }
+        return default_group;
+    }
+
+    /**
+     * Parse GET /api/v1/namespaces. Throws Error when `version` is missing/empty
+     * or `routes` is missing/null (an older broker without the routing call).
+     * Accepts `"subCluster"` as alias for `"group"` on `namespaces[]` and
+     * `routes[]`, preferring `"subCluster"` when present.
+     */
+    static RouteMap parse(const std::string& body) {
+        json doc;
+        try {
+            doc = json::parse(body);
+        } catch (const json::exception& e) {
+            throw Error(std::string("routing map: ") + e.what());
+        }
+        if (!doc.is_object() ||
+            !doc.contains("version") || !doc["version"].is_string() ||
+            doc["version"].get_ref<const std::string&>().empty() ||
+            !doc.contains("routes") || !doc["routes"].is_array()) {
+            throw Error("routing map: no version or no routes (a broker without the routing call)");
+        }
+
+        auto group_of_obj = [](const json& obj) -> int {
+            if (obj.contains("subCluster") && obj["subCluster"].is_number_integer()) {
+                return obj["subCluster"].get<int>();
+            }
+            if (obj.contains("group") && obj["group"].is_number_integer()) {
+                return obj["group"].get<int>();
+            }
+            return 0;
+        };
+
+        RouteMap m;
+        m.version = doc["version"].get<std::string>();
+        if (doc.contains("groups") && doc["groups"].is_object()) {
+            const auto& gobj = doc["groups"];
+            if (gobj.contains("default") && gobj["default"].is_number_integer()) {
+                m.default_group = gobj["default"].get<int>();
+            }
+        }
+        if (doc.contains("namespaces") && doc["namespaces"].is_array()) {
+            for (const auto& item : doc["namespaces"]) {
+                if (!item.is_object()) continue;
+                if (item.contains("namespace") && item["namespace"].is_string()) {
+                    m.namespaces[item["namespace"].get<std::string>()] = group_of_obj(item);
+                }
+            }
+        }
+        if (doc.contains("queues") && doc["queues"].is_array()) {
+            for (const auto& item : doc["queues"]) {
+                if (!item.is_object()) continue;
+                if (item.contains("queue") && item["queue"].is_string() &&
+                    item.contains("namespace") && item["namespace"].is_string()) {
+                    m.queues[item["queue"].get<std::string>()] = item["namespace"].get<std::string>();
+                }
+            }
+        }
+        for (const auto& item : doc["routes"]) {
+            if (!item.is_object()) continue;
+            GroupRoute gr;
+            gr.group = group_of_obj(item);
+            if (item.contains("leader") && item["leader"].is_number_integer()) {
+                const int64_t lid = item["leader"].get<int64_t>();
+                if (lid >= 0) gr.leader = static_cast<uint64_t>(lid);
+            }
+            if (item.contains("nodes") && item["nodes"].is_array()) {
+                for (const auto& n : item["nodes"]) {
+                    if (!n.is_object()) continue;
+                    RouteNode rn;
+                    if (n.contains("id") && n["id"].is_number_integer()) {
+                        const int64_t nid = n["id"].get<int64_t>();
+                        if (nid >= 0) rn.id = static_cast<uint64_t>(nid);
+                    }
+                    if (n.contains("address") && n["address"].is_string()) {
+                        rn.address = n["address"].get<std::string>();
+                    }
+                    if (n.contains("voter") && n["voter"].is_boolean()) {
+                        rn.voter = n["voter"].get<bool>();
+                    }
+                    gr.nodes.push_back(std::move(rn));
+                }
+            }
+            m.groups[gr.group] = std::move(gr);
+        }
+        return m;
+    }
+};
+
+/** One placement chosen by NamespaceRouter::route(). */
+struct RouteDecision {
+    std::string url;
+    int group = 0;
+};
+
+/**
+ * Routes requests by namespace from the broker's routing map
+ * (GET /api/v1/namespaces). Thread-safe; shuts down its background refresh
+ * thread cleanly on close() and destruction.
+ */
+class NamespaceRouter {
+public:
+    using Clock = std::chrono::steady_clock;
+    using FetchFn = std::function<std::string()>;
+
+private:
+    struct RouteState {
+        std::shared_ptr<const RouteMap> map;
+        std::unordered_map<int, std::unordered_map<uint64_t, std::string>> node_url;
+        std::unordered_map<int, uint64_t> leader;
+        std::unordered_map<int, std::vector<std::string>> members;
+        std::unordered_map<int, std::vector<std::string>> followers;
+    };
+
+    NamespaceRoutingConfig config_;
+    FetchFn fetch_;
+    std::unordered_map<std::string, std::string> seeds_;  // host[:port] -> configured base URL
+    std::string scheme_ = "http";
+    std::chrono::milliseconds refresh_interval_{5000};
+    std::chrono::milliseconds min_gap_{500};
+    std::chrono::milliseconds suspect_for_{5000};
+    uint64_t seed_ = 1;
+    std::atomic<uint64_t> rr_{0};
+    std::atomic<int64_t> reads_{0};
+
+    mutable std::mutex state_mutex_;
+    std::shared_ptr<const RouteState> state_;
+
+    mutable std::mutex suspects_mutex_;
+    std::unordered_map<std::string, Clock::time_point> suspects_;
+
+    mutable std::mutex loop_mutex_;
+    std::condition_variable loop_cv_;
+    bool started_ = false;
+    bool stopped_ = false;
+    bool kicked_ = false;
+    std::thread thread_;
+
+    std::string url_of(const std::string& address) const {
+        if (address.empty()) return std::string();
+        std::string trimmed = address;
+        while (!trimmed.empty() && trimmed.back() == '/') trimmed.pop_back();
+        if (trimmed.empty()) return std::string();
+        auto it = seeds_.find(trimmed);
+        if (it != seeds_.end()) return it->second;
+        const auto scheme_end = trimmed.find("://");
+        if (scheme_end != std::string::npos) {
+            std::string host = trimmed.substr(scheme_end + 3);
+            const auto slash = host.find('/');
+            if (slash != std::string::npos) host = host.substr(0, slash);
+            auto hit = seeds_.find(host);
+            if (hit != seeds_.end()) return hit->second;
+            if (config_.known_urls_only) return std::string();
+            return trimmed;
+        }
+        if (config_.known_urls_only) return std::string();
+        return scheme_ + "://" + trimmed;
+    }
+
+    std::shared_ptr<RouteState> derive(std::shared_ptr<const RouteMap> m) const {
+        auto st = std::make_shared<RouteState>();
+        st->map = std::move(m);
+        for (const auto& entry : st->map->groups) {
+            const int g = entry.first;
+            const GroupRoute& route = entry.second;
+            auto& g_nodes = st->node_url[g];
+            auto& g_members = st->members[g];
+            auto& g_followers = st->followers[g];
+            for (const auto& node : route.nodes) {
+                const std::string u = url_of(node.address);
+                g_nodes[node.id] = u;
+                if (!u.empty()) {
+                    g_members.push_back(u);
+                    if (!route.leader.has_value() || node.id != *route.leader) {
+                        g_followers.push_back(u);
+                    }
+                }
+            }
+            if (route.leader.has_value()) {
+                st->leader[g] = *route.leader;
+            }
+        }
+        return st;
+    }
+
+    void follow(int group, uint64_t leader_id) {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (!state_) return;
+        auto cur = state_->leader.find(group);
+        if (cur != state_->leader.end() && cur->second == leader_id) return;
+        auto next = std::make_shared<RouteState>(*state_);
+        next->leader[group] = leader_id;
+        auto git = next->map->groups.find(group);
+        auto nit = next->node_url.find(group);
+        if (git != next->map->groups.end() && nit != next->node_url.end()) {
+            std::vector<std::string> rebuilt;
+            for (const auto& node : git->second.nodes) {
+                auto uit = nit->second.find(node.id);
+                if (uit != nit->second.end() && !uit->second.empty() && node.id != leader_id) {
+                    rebuilt.push_back(uit->second);
+                }
+            }
+            next->followers[group] = std::move(rebuilt);
+        }
+        state_ = std::move(next);
+    }
+
+    bool is_suspected(const std::string& base_url) const {
+        std::lock_guard<std::mutex> lock(suspects_mutex_);
+        auto it = suspects_.find(base_url);
+        return it != suspects_.end() && Clock::now() < it->second;
+    }
+
+    std::optional<std::string> pick_unsuspected(const std::vector<std::string>& list,
+                                                uint64_t start) const {
+        if (list.empty()) return std::nullopt;
+        const size_t n = list.size();
+        for (size_t off = 0; off < n; ++off) {
+            const std::string& candidate = list[(start + off) % n];
+            if (!candidate.empty() && !is_suspected(candidate)) {
+                return candidate;
+            }
+        }
+        return std::nullopt;
+    }
+
+    bool is_stopped() const {
+        std::lock_guard<std::mutex> lock(loop_mutex_);
+        return stopped_;
+    }
+
+    void refresh_soon() {
+        {
+            std::lock_guard<std::mutex> lock(loop_mutex_);
+            if (stopped_) return;
+            kicked_ = true;
+        }
+        loop_cv_.notify_one();
+    }
+
+    void loop() noexcept {
+        auto do_read = [this]() {
+            try {
+                refresh();
+            } catch (const std::exception& e) {
+                if (!is_stopped()) {
+                    util::log_warn("NamespaceRouter.refresh", e.what());
+                }
+            } catch (...) {
+            }
+        };
+
+        do_read();
+        auto last = Clock::now();
+
+        std::unique_lock<std::mutex> lock(loop_mutex_);
+        while (!stopped_) {
+            const auto next_periodic = last + refresh_interval_;
+            loop_cv_.wait_until(lock, next_periodic, [this]() {
+                return stopped_ || kicked_;
+            });
+            if (stopped_) break;
+
+            if (kicked_) {
+                kicked_ = false;
+                const auto earliest = last + min_gap_;
+                const auto now = Clock::now();
+                if (now < earliest) {
+                    loop_cv_.wait_until(lock, earliest, [this]() {
+                        return stopped_;
+                    });
+                    if (stopped_) break;
+                    kicked_ = false;
+                }
+            }
+
+            lock.unlock();
+            do_read();
+            last = Clock::now();
+            lock.lock();
+        }
+    }
+
+    template <typename HeaderRange>
+    void observe_impl(const std::string& /*base_url*/, int group, const HeaderRange& headers) {
+        std::string gs = detail::find_header_ci(headers, SUB_CLUSTER_HEADER);
+        if (gs.empty()) gs = detail::find_header_ci(headers, GROUP_HEADER);
+        if (gs.empty()) return;
+
+        auto parsed_g = detail::parse_u64_decimal(gs, true);
+        if (!parsed_g || *parsed_g > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
+            return;
+        }
+        const int served_group = static_cast<int>(*parsed_g);
+
+        std::shared_ptr<const RouteState> st;
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            st = state_;
+        }
+        if (!st) return;
+
+        if (served_group != group) {
+            refresh_soon();
+            return;
+        }
+
+        std::string ls = detail::find_header_ci(headers, SUB_CLUSTER_LEADER_HEADER);
+        if (ls.empty()) ls = detail::find_header_ci(headers, GROUP_LEADER_HEADER);
+        if (ls.empty()) {
+            refresh_soon();
+            return;
+        }
+
+        auto parsed_leader = detail::parse_u64_decimal(ls, true);
+        if (!parsed_leader) return;
+        const uint64_t leader_id = *parsed_leader;
+
+        auto cur = st->leader.find(served_group);
+        if (cur != st->leader.end() && cur->second == leader_id) return;
+
+        auto nit = st->node_url.find(served_group);
+        if (nit != st->node_url.end()) {
+            auto uit = nit->second.find(leader_id);
+            if (uit != nit->second.end() && !uit->second.empty()) {
+                follow(served_group, leader_id);
+            }
+        }
+        refresh_soon();
+    }
+
+public:
+    NamespaceRouter(std::vector<std::string> urls, FetchFn fetch,
+                    NamespaceRoutingConfig config = NamespaceRoutingConfig())
+        : config_(config), fetch_(std::move(fetch)) {
+        if (config_.leader_only) {
+            config_.members = false;
+        }
+        refresh_interval_ = std::chrono::milliseconds(
+            config_.refresh_millis > 0 ? config_.refresh_millis : 5000);
+        min_gap_ = std::chrono::milliseconds(
+            config_.min_refresh_gap_millis > 0 ? config_.min_refresh_gap_millis : 500);
+        suspect_for_ = std::chrono::milliseconds(
+            config_.suspect_millis > 0 ? config_.suspect_millis : 5000);
+
+        if (config_.seed != 0) {
+            seed_ = config_.seed;
+        } else {
+            std::random_device rd;
+            seed_ = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd()) ^
+                    static_cast<uint64_t>(Clock::now().time_since_epoch().count());
+            if (seed_ == 0) seed_ = 1;
+        }
+
+        bool first_valid = true;
+        for (const auto& raw : urls) {
+            std::string trimmed = raw;
+            while (!trimmed.empty() && trimmed.back() == '/') trimmed.pop_back();
+            const auto scheme_end = trimmed.find("://");
+            if (scheme_end == std::string::npos) continue;
+            const std::string sc = trimmed.substr(0, scheme_end);
+            std::string host = trimmed.substr(scheme_end + 3);
+            const auto slash = host.find('/');
+            if (slash != std::string::npos) host = host.substr(0, slash);
+            if (host.empty()) continue;
+            if (first_valid && !sc.empty()) {
+                scheme_ = sc;
+                first_valid = false;
+            }
+            seeds_.emplace(host, trimmed);
+        }
+    }
+
+    ~NamespaceRouter() { close(); }
+
+    NamespaceRouter(const NamespaceRouter&) = delete;
+    NamespaceRouter& operator=(const NamespaceRouter&) = delete;
+
+    /** Start background periodic and header-triggered map reads. */
+    void start() {
+        std::lock_guard<std::mutex> lock(loop_mutex_);
+        if (started_ || stopped_) return;
+        started_ = true;
+        thread_ = std::thread(&NamespaceRouter::loop, this);
+    }
+
+    /** Stop the background refresh thread and wait for it to finish. */
+    void close() {
+        std::thread to_join;
+        {
+            std::lock_guard<std::mutex> lock(loop_mutex_);
+            stopped_ = true;
+            to_join = std::move(thread_);
+        }
+        loop_cv_.notify_all();
+        if (to_join.joinable() && to_join.get_id() != std::this_thread::get_id()) {
+            to_join.join();
+        }
+    }
+
+    /** Current routing map, or nullptr before the first successful read. */
+    std::shared_ptr<const RouteMap> map() const {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        return state_ ? state_->map : nullptr;
+    }
+
+    /** Completed reads of the routing map. */
+    int64_t reads() const { return reads_.load(std::memory_order_relaxed); }
+
+    const NamespaceRoutingConfig& config() const { return config_; }
+    uint64_t seed() const { return seed_; }
+
+    /** Read the map synchronously. Keeps the previous map on error. */
+    void refresh() {
+        if (!fetch_) {
+            throw Error("routing map: no fetch callback");
+        }
+        const std::string body = fetch_();
+        auto parsed = std::make_shared<const RouteMap>(RouteMap::parse(body));
+        auto next = derive(parsed);
+        std::string old_version;
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            if (state_ && state_->map) old_version = state_->map->version;
+            state_ = std::move(next);
+        }
+        reads_.fetch_add(1, std::memory_order_relaxed);
+        if (old_version != parsed->version) {
+            util::log("NamespaceRouter.map",
+                      "version=" + parsed->version + " groups=" + std::to_string(parsed->groups.size()));
+        }
+    }
+
+    /**
+     * Pick the target node URL and group for `hint`, or std::nullopt when no
+     * map is loaded, no reachable candidate exists, or all candidates are
+     * currently suspected.
+     */
+    std::optional<RouteDecision> route(const RouteHint& hint) {
+        std::shared_ptr<const RouteState> st;
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            st = state_;
+        }
+        if (!st || !st->map) return std::nullopt;
+
+        const int g = st->map->group_of(hint);
+        const bool use_members = config_.members && !config_.leader_only;
+
+        if (use_members) {
+            const uint64_t start = config_.sticky
+                ? seed_
+                : rr_.fetch_add(1, std::memory_order_relaxed);
+            if (config_.followers) {
+                auto fit = st->followers.find(g);
+                if (fit != st->followers.end() && !fit->second.empty()) {
+                    if (auto chosen = pick_unsuspected(fit->second, start)) {
+                        return RouteDecision{std::move(*chosen), g};
+                    }
+                }
+            }
+            auto mit = st->members.find(g);
+            if (mit != st->members.end()) {
+                if (auto chosen = pick_unsuspected(mit->second, start)) {
+                    return RouteDecision{std::move(*chosen), g};
+                }
+            }
+            return std::nullopt;
+        }
+
+        auto lit = st->leader.find(g);
+        if (lit == st->leader.end()) return std::nullopt;
+        auto nit = st->node_url.find(g);
+        if (nit == st->node_url.end()) return std::nullopt;
+        auto uit = nit->second.find(lit->second);
+        if (uit == nit->second.end() || uit->second.empty() || is_suspected(uit->second)) {
+            return std::nullopt;
+        }
+        return RouteDecision{uit->second, g};
+    }
+
+    /** Observe response headers from a routed request (case-insensitive). */
+    void observe(const std::string& base_url, int group, const httplib::Headers& headers) {
+        observe_impl(base_url, group, headers);
+    }
+
+    void observe(const std::string& base_url, int group,
+                 const std::vector<std::pair<std::string, std::string>>& headers) {
+        observe_impl(base_url, group, headers);
+    }
+
+    /** A routed request to `base_url` failed (5xx or transport fault). */
+    void failed(const std::string& base_url) {
+        {
+            std::lock_guard<std::mutex> lock(suspects_mutex_);
+            suspects_[base_url] = Clock::now() + suspect_for_;
+        }
+        refresh_soon();
+    }
+
+    /** A routed request was refused with code `wrong_group`. */
+    void wrong_group() { refresh_soon(); }
+};
+
+// ============================================================================
 // LoadBalancer - backend selection across broker replicas
 // ============================================================================
 
@@ -3611,6 +4400,7 @@ private:
     std::vector<VNode> ring_;
     size_t next_ = 0;
     std::optional<size_t> session_;
+    std::shared_ptr<NamespaceRouter> router_;
 
     std::vector<VNode> build_ring(const std::vector<size_t>& servers) const {
         std::vector<VNode> ring;
@@ -3699,6 +4489,9 @@ public:
             session_ = live[next_ % live.size()];
             ++next_;
             return *session_;
+        case LoadBalancing::Namespace:
+            // Anything RouteURL did not place falls back to round-robin.
+            break;
         case LoadBalancing::RoundRobin:
             break;
         }
@@ -3738,6 +4531,47 @@ public:
     }
 
     std::vector<std::string> get_all_urls() const { return urls_; }
+
+    /** Index of `base_url` in urls_, if it is one of the configured URLs. */
+    std::optional<size_t> index_of(const std::string& base_url) const {
+        for (size_t i = 0; i < urls_.size(); ++i) {
+            if (urls_[i] == base_url) return i;
+        }
+        return std::nullopt;
+    }
+
+    void set_namespace_router(std::shared_ptr<NamespaceRouter> router) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        router_ = std::move(router);
+    }
+
+    std::shared_ptr<NamespaceRouter> namespace_router() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return router_;
+    }
+
+    std::optional<RouteDecision> route_url(const RouteHint& hint) const {
+        auto r = namespace_router();
+        if (!r) return std::nullopt;
+        return r->route(hint);
+    }
+
+    void observe_route(const std::string& base_url, int group,
+                       const httplib::Headers& headers) const {
+        if (auto r = namespace_router()) {
+            r->observe(base_url, group, headers);
+        }
+    }
+
+    void route_failed(const std::string& base_url, bool wrong_group) const {
+        auto r = namespace_router();
+        if (!r) return;
+        if (wrong_group) {
+            r->wrong_group();
+        } else {
+            r->failed(base_url);
+        }
+    }
 };
 
 // ============================================================================
@@ -3758,6 +4592,10 @@ struct RequestOptions {
     /// One attempt on one backend (429s are still waited out): for a write
     /// whose verdict the caller has to read, which a blind resend would hide.
     bool no_retry = false;
+    /// Alias for no_retry used on non-idempotent KV and lock writes.
+    bool no_failover_retry = false;
+    /// What the broker routes this request by under LoadBalancing::Namespace.
+    std::optional<RouteHint> route;
 };
 
 /**
@@ -3874,6 +4712,7 @@ public:
         std::string body;
         std::string content_type;
         std::optional<double> retry_after_seconds;  // 429 only
+        httplib::Headers headers;
     };
 
 private:
@@ -4012,9 +4851,11 @@ private:
         if (response.status == 429) {
             response.retry_after_seconds = parse_retry_after(result->get_header_value("Retry-After"));
         }
+        const bool keep_conn = result->get_header_value("Connection") != "close";
+        response.headers = std::move(result->headers);
         // The answer was read whole, so the connection is clean: keep it,
         // unless the server said it is closing it.
-        if (result->get_header_value("Connection") != "close") {
+        if (keep_conn) {
             release(base_url, std::move(connection));
         }
         return response;
@@ -4071,7 +4912,8 @@ private:
      */
     Response attempt_with_429(const std::string& base_url, const std::string& method,
                               const std::string& path, const std::string& body,
-                              const char* content_type, const RequestOptions& options) {
+                              const char* content_type, const RequestOptions& options,
+                              const std::function<void(const httplib::Headers&)>& observe = {}) {
         const Retry429Policy policy = retry429_policy_for(options.retry_kind);
         int tries = 0;
         bool refreshed = false;
@@ -4082,6 +4924,9 @@ private:
             const std::string token = token_source_ ? token_source_->get() : std::string();
             Response response = execute_once(base_url, method, path, body, content_type,
                                              options.timeout_millis, token);
+            if (observe) {
+                observe(response.headers);
+            }
             if (response.status == 401 && token_source_ && !refreshed) {
                 // A token the broker no longer takes (expired, or its key
                 // changed): one new token and the request once more. It counts
@@ -4130,11 +4975,116 @@ private:
         }
     }
 
-    /** Failover across backends, retry within one, 429 in place. */
+    /** Failover across backends, retry within one, 429 in place, namespace routing on attempt 0. */
     Response send(const std::string& method, const std::string& path, const std::string& body,
                   const char* content_type, const RequestOptions& options) {
+        const bool suppress_retry = options.no_retry || options.no_failover_retry;
         const size_t n = load_balancer_->urls().size();
-        const bool use_failover = config_.enable_failover && n > 1 && !options.no_retry;
+
+        // Under LoadBalancing::Namespace, attempt 0 of a request carrying a
+        // RouteHint goes straight to the node chosen by NamespaceRouter. Any
+        // retry falls back to configured URLs via LoadBalancer::pick().
+        std::optional<size_t> skip_backend;
+        bool routed_failed = false;
+        std::exception_ptr routed_err;
+        if (options.route.has_value()) {
+            if (auto decision = load_balancer_->route_url(*options.route)) {
+                const std::string routed_url = decision->url;
+                const int routed_group = decision->group;
+                auto observe = [this, &routed_url, routed_group](const httplib::Headers& headers) {
+                    load_balancer_->observe_route(routed_url, routed_group, headers);
+                };
+                try {
+                    Response response = attempt_with_429(
+                        routed_url, method, path, body, content_type, options, observe);
+                    if (auto idx = load_balancer_->index_of(routed_url)) {
+                        load_balancer_->mark_healthy(*idx);
+                    }
+                    return response;
+                } catch (const HttpError& e) {
+                    if (e.status_code() < 500) {
+                        if (e.code() == WRONG_GROUP_CODE) {
+                            load_balancer_->route_failed(routed_url, true);
+                        }
+                        throw;
+                    }
+                    load_balancer_->route_failed(routed_url, false);
+                    if (auto idx = load_balancer_->index_of(routed_url)) {
+                        load_balancer_->mark_unhealthy(*idx);
+                        skip_backend = idx;
+                    }
+                    if (suppress_retry) throw;
+                    routed_failed = true;
+                    routed_err = std::current_exception();
+                } catch (const NetworkError&) {
+                    load_balancer_->route_failed(routed_url, false);
+                    if (auto idx = load_balancer_->index_of(routed_url)) {
+                        load_balancer_->mark_unhealthy(*idx);
+                        skip_backend = idx;
+                    }
+                    if (suppress_retry) throw;
+                    routed_failed = true;
+                    routed_err = std::current_exception();
+                }
+            }
+        }
+
+        if (routed_failed) {
+            if (config_.enable_failover && (!skip_backend.has_value() || n > 1)) {
+                std::vector<size_t> attempted;
+                if (skip_backend.has_value()) attempted.push_back(*skip_backend);
+                std::exception_ptr last = routed_err;
+                for (size_t round = 0; round < n; ++round) {
+                    const size_t backend = load_balancer_->pick(options.affinity_key);
+                    if (std::find(attempted.begin(), attempted.end(), backend) != attempted.end()) {
+                        continue;
+                    }
+                    attempted.push_back(backend);
+                    const std::string& base_url = load_balancer_->urls()[backend];
+                    try {
+                        Response response = attempt_with_429(
+                            base_url, method, path, body, content_type, options);
+                        load_balancer_->mark_healthy(backend);
+                        return response;
+                    } catch (const HttpError& e) {
+                        if (e.status_code() < 500) throw;
+                        load_balancer_->mark_unhealthy(backend);
+                        last = std::current_exception();
+                    } catch (const NetworkError&) {
+                        load_balancer_->mark_unhealthy(backend);
+                        last = std::current_exception();
+                    }
+                }
+                std::rethrow_exception(last);
+            }
+            const int total_attempts = std::max(1, config_.retry_attempts);
+            if (total_attempts <= 1) std::rethrow_exception(routed_err);
+            std::exception_ptr last = routed_err;
+            for (int attempt = 1; attempt < total_attempts; ++attempt) {
+                const long long delay = static_cast<long long>(config_.retry_delay_millis) << (attempt - 1);
+                util::log_warn("HttpClient.retry", method + " " + path + " attempt " +
+                    std::to_string(attempt) + " failed, retrying in " + std::to_string(delay) + "ms");
+                std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+                const size_t backend = load_balancer_->pick(options.affinity_key);
+                const std::string& base_url = load_balancer_->urls()[backend];
+                try {
+                    Response response = attempt_with_429(
+                        base_url, method, path, body, content_type, options);
+                    load_balancer_->mark_healthy(backend);
+                    return response;
+                } catch (const HttpError& e) {
+                    if (!e.is_retryable() || e.status_code() == 429) throw;
+                    load_balancer_->mark_unhealthy(backend);
+                    last = std::current_exception();
+                } catch (const NetworkError&) {
+                    load_balancer_->mark_unhealthy(backend);
+                    last = std::current_exception();
+                }
+            }
+            std::rethrow_exception(last);
+        }
+
+        const bool use_failover = config_.enable_failover && n > 1 && !suppress_retry;
         const size_t rounds = use_failover ? n : 1;
 
         std::vector<size_t> attempted;
@@ -4149,7 +5099,7 @@ private:
             const std::string& base_url = load_balancer_->urls()[backend];
             try {
                 // Failover already moves elsewhere, so one attempt per backend.
-                Response response = (use_failover || options.no_retry)
+                Response response = (use_failover || suppress_retry)
                     ? attempt_with_429(base_url, method, path, body, content_type, options)
                     : attempt_with_retry(base_url, method, path, body, content_type, options);
                 load_balancer_->mark_healthy(backend);
@@ -4167,6 +5117,13 @@ private:
         }
         if (last) std::rethrow_exception(last);
         throw NetworkError("no backend available");
+    }
+
+    /** Reads GET /api/v1/namespaces from any configured node (no route hint). */
+    std::string fetch_routes() {
+        RequestOptions options;
+        options.timeout_millis = std::min(config_.timeout_millis, 10000);
+        return send("GET", ROUTES_PATH, std::string(), "application/json", options).body;
     }
 
     static json parse_body(const Response& response) {
@@ -4211,6 +5168,20 @@ private:
             throw std::invalid_argument(
                 "bearer_token and token_source are two answers to one question: set one");
         }
+        if (!config_.load_balancing_strategy.empty()) {
+            const std::string& s = config_.load_balancing_strategy;
+            if (s == "namespace") {
+                config_.load_balancing = LoadBalancing::Namespace;
+            } else if (s == "affinity") {
+                config_.load_balancing = LoadBalancing::Affinity;
+            } else if (s == "round-robin" || s == "round_robin") {
+                config_.load_balancing = LoadBalancing::RoundRobin;
+            } else if (s == "session") {
+                config_.load_balancing = LoadBalancing::Session;
+            } else {
+                throw std::invalid_argument("unknown load_balancing_strategy: '" + s + "'");
+            }
+        }
         load_balancer_ = std::make_shared<LoadBalancer>(
             config_.urls, config_.load_balancing, config_.affinity_hash_ring,
             config_.health_retry_after_millis);
@@ -4226,6 +5197,17 @@ private:
             base_headers_.emplace(header.first, header.second);
         }
         set_wire_forms(config_.binary_push, config_.push_compression, config_.framed_pop);
+
+        if (config_.load_balancing == LoadBalancing::Namespace) {
+            NamespaceRoutingConfig nr = config_.namespace_routing;
+            if (nr.suspect_millis <= 0) {
+                nr.suspect_millis = config_.health_retry_after_millis;
+            }
+            auto router = std::make_shared<NamespaceRouter>(
+                config_.urls, [this]() { return fetch_routes(); }, nr);
+            load_balancer_->set_namespace_router(router);
+            router->start();
+        }
     }
 
 public:
@@ -4248,6 +5230,18 @@ public:
 
     HttpClient(const HttpClient&) = delete;
     HttpClient& operator=(const HttpClient&) = delete;
+
+    ~HttpClient() { close(); }
+
+    /** Stop the namespace router (if running) and close every idle connection. */
+    void close() {
+        if (load_balancer_) {
+            if (auto router = load_balancer_->namespace_router()) {
+                router->close();
+            }
+        }
+        close_idle_connections();
+    }
 
     const ClientConfig& config() const { return config_; }
 
@@ -4966,7 +5960,13 @@ public:
             if (it == buffers_.end()) {
                 auto sender = [this](const std::vector<json>& items) {
                     json request = {{"items", items}};
-                    http_client_->post("/api/v1/push", request);
+                    RequestOptions options;
+                    if (!items.empty() && items[0].is_object() &&
+                        items[0].contains("queue") && items[0]["queue"].is_string()) {
+                        const std::string q = items[0]["queue"].get<std::string>();
+                        if (!q.empty()) options.route = RouteHint::for_queue(q);
+                    }
+                    http_client_->post("/api/v1/push", request, options);
                     flush_count_++;
                 };
                 it = buffers_.emplace(queue_address,
@@ -5104,14 +6104,114 @@ public:
 // stops working -- for the guard, for the next renew, for the release.
 // ============================================================================
 
-/** The KV namespace the permits live in. */
+/** The default KV namespace the permits live in. */
 inline const char* const LOCK_NAMESPACE = "queen-locks";
+
+/**
+ * The KV namespace holding permits for Queen namespace `ns`:
+ * "queen-locks" when empty, else "queen-locks.<ns>".
+ */
+inline std::string lock_kv_namespace(const std::string& ns) {
+    return ns.empty() ? std::string(LOCK_NAMESPACE) : std::string(LOCK_NAMESPACE) + "." + ns;
+}
+
+/**
+ * One operation of a POST /api/v1/locks call. Build with the static helpers
+ * (`LockOp::acquire`, `LockOp::renew`, `LockOp::release`, `LockOp::get`) and
+ * chain `.with_namespace(ns)`, `.with_owner(...)`, `.with_limit(...)`,
+ * `.with_slot(...)`. `"namespace"` is serialized into JSON only when non-empty.
+ */
+struct LockOp {
+    std::string op;
+    std::string name;
+    std::string ns;
+    long long ttl_seconds = 0;
+    std::string owner;
+    int limit = 1;
+    int slot = 0;
+    long long token = 0;
+
+    static LockOp acquire(const std::string& name, long long ttl_seconds) {
+        LockOp o;
+        o.op = "acquire";
+        o.name = name;
+        o.ttl_seconds = ttl_seconds;
+        return o;
+    }
+
+    static LockOp renew(const std::string& name, long long token, long long ttl_seconds) {
+        LockOp o;
+        o.op = "renew";
+        o.name = name;
+        o.token = token;
+        o.ttl_seconds = ttl_seconds;
+        return o;
+    }
+
+    static LockOp release(const std::string& name, long long token) {
+        LockOp o;
+        o.op = "release";
+        o.name = name;
+        o.token = token;
+        return o;
+    }
+
+    static LockOp get(const std::string& name) {
+        LockOp o;
+        o.op = "get";
+        o.name = name;
+        return o;
+    }
+
+    LockOp with_namespace(std::string namespace_name) const {
+        LockOp copy = *this;
+        copy.ns = std::move(namespace_name);
+        return copy;
+    }
+
+    LockOp with_owner(std::string value) const {
+        LockOp copy = *this;
+        copy.owner = std::move(value);
+        return copy;
+    }
+
+    LockOp with_limit(int value) const {
+        LockOp copy = *this;
+        copy.limit = value;
+        return copy;
+    }
+
+    LockOp with_slot(int value) const {
+        LockOp copy = *this;
+        copy.slot = value;
+        return copy;
+    }
+
+    json to_json() const {
+        if (op == "acquire") {
+            return wire::lock_acquire_op(name, ttl_seconds, owner, limit, ns);
+        }
+        if (op == "renew") {
+            return wire::lock_renew_op(name, token, ttl_seconds, slot, owner, ns);
+        }
+        if (op == "release") {
+            return wire::lock_release_op(name, token, slot, ns);
+        }
+        if (op == "get") {
+            return wire::lock_get_op(name, ns);
+        }
+        throw std::invalid_argument("unknown lock op: '" + op + "'");
+    }
+};
 
 /**
  * How a Lock behaves. The lifetime is not here: it is mandatory and is an
  * argument of Queen::lock.
  */
 struct LockOptions {
+    /// Queen namespace scoping this lock (`queen-locks.<ns>`). Empty uses the
+    /// default `queen-locks` namespace.
+    std::string ns;
     /// The holder's identity, instead of the one minted per handle. Two handles
     /// with one owner are one holder.
     std::string owner;
@@ -5143,15 +6243,35 @@ public:
 
     /**
      * Several operations in one call, each on a different lock (build them with
-     * the wire::lock_*_op functions). One result per operation, in order; they
-     * are independent, nothing here is all-or-nothing.
+     * LockOp or the wire::lock_*_op functions). One result per operation, in
+     * order; they are independent, nothing here is all-or-nothing.
      */
     json batch(const json& operations, const RequestOptions& options = RequestOptions()) {
         if (!operations.is_array() || operations.empty()) {
             throw std::invalid_argument("a locks call needs at least one operation");
         }
+        RequestOptions req_opts = options;
+        if (!req_opts.route.has_value()) {
+            std::string op_ns;
+            if (operations[0].is_object() && operations[0].contains("namespace") &&
+                operations[0]["namespace"].is_string()) {
+                op_ns = operations[0]["namespace"].get<std::string>();
+            }
+            req_opts.route = RouteHint::for_kv_namespace(lock_kv_namespace(op_ns));
+        }
+        // release, renew, and owner-less acquire are not safe to blindly resend
+        // on a 5xx or dropped connection.
+        for (const auto& op : operations) {
+            if (!op.is_object()) continue;
+            const std::string kind = op.value("op", std::string());
+            const std::string owner = op.value("owner", std::string());
+            if (kind == "release" || kind == "renew" || (kind == "acquire" && owner.empty())) {
+                req_opts.no_failover_retry = true;
+                break;
+            }
+        }
         json response =
-            http_client_->post("/api/v1/locks", json{{"operations", operations}}, options);
+            http_client_->post("/api/v1/locks", json{{"operations", operations}}, req_opts);
         if (!response.is_object() || !response.contains("results") ||
             !response["results"].is_array() ||
             response["results"].size() != operations.size()) {
@@ -5162,6 +6282,23 @@ public:
         return response["results"];
     }
 
+    /** Send a batch of typed LockOp values. */
+    json batch(const std::vector<LockOp>& ops, const RequestOptions& options = RequestOptions()) {
+        if (ops.empty()) {
+            throw std::invalid_argument("a locks call needs at least one operation");
+        }
+        json arr = json::array();
+        for (const auto& op : ops) {
+            arr.push_back(op.to_json());
+        }
+        return batch(arr, options);
+    }
+
+    /** Send one typed LockOp. */
+    json send(const LockOp& op, const RequestOptions& options = RequestOptions()) {
+        return batch(std::vector<LockOp>{op}, options)[0];
+    }
+
     /**
      * Take a permit: {acquired, slot, token, owner, guard, already?}, or
      * {acquired:false, reason:"held"|"contended", holders}. `limit` above 1
@@ -5169,15 +6306,17 @@ public:
      * which is stored nowhere.
      */
     json acquire(const std::string& name, long long ttl_seconds,
-                 const std::string& owner = "", int limit = 1) {
-        return batch(json::array({wire::lock_acquire_op(name, ttl_seconds, owner, limit)}))[0];
+                 const std::string& owner = "", int limit = 1,
+                 const std::string& ns = "") {
+        return batch(json::array({wire::lock_acquire_op(name, ttl_seconds, owner, limit, ns)}))[0];
     }
 
     /** Extend a permit: {renewed, slot, token, guard} with a NEW token, or
      *  {renewed:false, reason:"lost", holders}. */
     json renew(const std::string& name, long long token, long long ttl_seconds, int slot = 0,
-               const std::string& owner = "", const RequestOptions& options = RequestOptions()) {
-        return batch(json::array({wire::lock_renew_op(name, token, ttl_seconds, slot, owner)}),
+               const std::string& owner = "", const RequestOptions& options = RequestOptions(),
+               const std::string& ns = "") {
+        return batch(json::array({wire::lock_renew_op(name, token, ttl_seconds, slot, owner, ns)}),
                      options)[0];
     }
 
@@ -5186,15 +6325,23 @@ public:
 
     /** Give a permit back: {released}; false with reason "lost" when the token
      *  is no longer the row's. */
-    json release(const std::string& name, long long token, int slot = 0) {
-        return batch(json::array({wire::lock_release_op(name, token, slot)}))[0];
+    json release(const std::string& name, long long token, int slot = 0,
+                 const std::string& ns = "") {
+        return batch(json::array({wire::lock_release_op(name, token, slot, ns)}))[0];
     }
 
-    /** Who holds it: {held, holders:[{slot, owner, token, since, expiresAt, renewedAt}]}. */
+    /** Who holds it in the default namespace: {held, holders:[...]}. */
     json get(const std::string& name) {
         return batch(json::array({wire::lock_get_op(name)}))[0];
     }
+
+    /** Who holds it in Queen namespace `ns` (`queen-locks.<ns>`, or default when empty). */
+    json get_in(const std::string& ns, const std::string& name) {
+        return batch(json::array({wire::lock_get_op(name, ns)}))[0];
+    }
 };
+
+using Locks = LocksBuilder;
 
 /** Thrown where something needed a held lock and the handle holds none. */
 class LockNotHeldError : public Error {
@@ -5368,7 +6515,8 @@ private:
                 json result;
                 std::string failure;
                 try {
-                    result = s->locks.renew(s->name, token, s->ttl_seconds, slot, s->owner, once);
+                    result = s->locks.renew(s->name, token, s->ttl_seconds, slot, s->owner, once,
+                                            s->options.ns);
                 } catch (const std::exception& e) {
                     failure = e.what();
                 }
@@ -5426,7 +6574,7 @@ public:
         const std::string owner = options.owner.empty() ? mint_owner() : options.owner;
         // Validated here, so a bad name or lifetime surfaces where the handle
         // is made and not at the first acquire.
-        (void)wire::lock_acquire_op(name, ttl_seconds, owner, limit);
+        (void)wire::lock_acquire_op(name, ttl_seconds, owner, limit, options.ns);
         s_ = std::make_unique<State>(std::move(http_client), name, ttl_seconds, limit, options, owner);
     }
 
@@ -5443,6 +6591,8 @@ public:
     ~Lock() { shutdown(); }
 
     const std::string& name() const { return state().name; }
+    const std::string& ns() const { return state().options.ns; }
+    const std::string& namespace_name() const { return state().options.ns; }
     const std::string& owner() const { return state().owner; }
     int limit() const { return state().limit; }
 
@@ -5501,7 +6651,7 @@ public:
         std::uniform_real_distribution<double> jitter(0.75, 1.0);
         for (;;) {
             const auto sent_at = Clock::now();
-            json result = s.locks.acquire(s.name, s.ttl_seconds, s.owner, s.limit);
+            json result = s.locks.acquire(s.name, s.ttl_seconds, s.owner, s.limit, s.options.ns);
             if (result.value("acquired", false)) {
                 uint64_t epoch;
                 {
@@ -5547,7 +6697,8 @@ public:
         const auto sent_at = Clock::now();
         json result;
         try {
-            result = s.locks.renew(s.name, token, s.ttl_seconds, slot, s.owner);
+            result = s.locks.renew(s.name, token, s.ttl_seconds, slot, s.owner, RequestOptions(),
+                                   s.options.ns);
         } catch (...) {
             std::lock_guard<std::mutex> lock(s.mutex);
             s.renewing = false;
@@ -5608,7 +6759,7 @@ public:
             drop(s, false);
         }
         join_renewer();
-        return s.locks.release(s.name, token, slot).value("released", false);
+        return s.locks.release(s.name, token, slot, s.options.ns).value("released", false);
     }
 
     /**
@@ -5673,6 +6824,49 @@ private:
     // as operations: the token is read when commit() sends, because a renew
     // between here and there changes it. Each must outlive the commit.
     std::vector<Lock*> guards_;
+
+    /**
+     * Route a transaction to where its first object lives, in broker order:
+     * push queue / ack lease_id+partition_id / link queue -> required_leases ->
+     * kv[0]["ns"] -> timers[0]["queue"].
+     */
+    static std::optional<RouteHint> route_for(const json& operations,
+                                              const std::vector<std::string>& leases,
+                                              const json& kv,
+                                              const json& timers) {
+        if (operations.is_array()) {
+            for (const auto& op : operations) {
+                if (!op.is_object()) continue;
+                const std::string type = op.value("type", std::string());
+                if (type == "push" && op.contains("items") && op["items"].is_array() &&
+                    !op["items"].empty() && op["items"][0].is_object()) {
+                    const std::string q = op["items"][0].value("queue", std::string());
+                    if (!q.empty()) return RouteHint::for_queue(q);
+                }
+                const std::string pid = op.value("partitionId", std::string());
+                const std::string lid = op.value("leaseId", std::string());
+                if (!pid.empty() || !lid.empty()) {
+                    return RouteHint::for_ack(lid, pid);
+                }
+                const std::string q = op.value("queue", std::string());
+                if (!q.empty()) return RouteHint::for_queue(q);
+            }
+        }
+        for (const auto& l : leases) {
+            if (!l.empty()) return RouteHint::for_lease(l);
+        }
+        if (kv.is_array() && !kv.empty() && kv[0].is_object()) {
+            return RouteHint::for_kv_namespace(kv[0].value("ns", std::string()));
+        }
+        if (timers.is_array()) {
+            for (const auto& t : timers) {
+                if (!t.is_object()) continue;
+                const std::string q = t.value("queue", std::string());
+                if (!q.empty()) return RouteHint::for_queue(q);
+            }
+        }
+        return std::nullopt;
+    }
 
     void add_ack(const Message& message, AckStatus status, const std::string& reason) {
         if (message.partition_id.empty()) {
@@ -6077,8 +7271,13 @@ public:
             if (!kv.empty()) request["kv"] = std::move(kv);
             if (!timer_ops_.empty()) request["timers"] = timer_ops_;
 
+            RequestOptions req_opts;
+            req_opts.route = route_for(
+                operations_, leases,
+                request.contains("kv") ? request["kv"] : json::array(),
+                timer_ops_);
             TransactionResult result =
-                TransactionResult::from_json(http_client_->post("/api/v1/transaction", request));
+                TransactionResult::from_json(http_client_->post("/api/v1/transaction", request, req_opts));
 
             if (result.success) return result;
             if (!result.lost_precondition()) throw TransactionError(std::move(result));
@@ -6132,9 +7331,22 @@ private:
     std::shared_ptr<HttpClient> http_client_;
     std::string namespace_;
 
+    static bool is_non_idempotent(const json& op) {
+        if (!op.is_object()) return false;
+        const std::string kind = op.value("op", std::string());
+        if (kind == "putIfAbsent" || kind == "incr" || kind == "delete") return true;
+        if (kind == "put" && op.contains("expect") && !op["expect"].is_null()) return true;
+        return false;
+    }
+
     json apply(const json& op, const char* what) {
+        RequestOptions options;
+        options.route = RouteHint::for_kv_namespace(namespace_);
+        if (is_non_idempotent(op)) {
+            options.no_failover_retry = true;
+        }
         json request = {{"operations", json::array({op})}};
-        return wire::single_result(http_client_->post("/api/v1/kv", request), what);
+        return wire::single_result(http_client_->post("/api/v1/kv", request, options), what);
     }
 
 public:
@@ -6286,8 +7498,10 @@ public:
      * be correlated before it exists.
      */
     json schedule(const TimerSchedule& timer) {
+        RequestOptions options;
+        options.route = RouteHint::for_queue(timer.queue);
         json request = {{"operations", json::array({wire::timer_schedule_op(timer)})}};
-        return wire::single_result(http_client_->post("/api/v1/timers", request),
+        return wire::single_result(http_client_->post("/api/v1/timers", request, options),
                                    "timer schedule");
     }
 
@@ -6323,7 +7537,9 @@ public:
         if (!txn.empty()) {
             path += "?txn=" + util::url_encode(txn);
         }
-        return http_client_->del(path);
+        RequestOptions options;
+        options.route = RouteHint::for_queue(queue);
+        return http_client_->del(path, options);
     }
 
     /**
@@ -6334,8 +7550,10 @@ public:
      * when the message has some.
      */
     json peek(const std::string& queue, const std::string& timer_key) {
+        RequestOptions options;
+        options.route = RouteHint::for_queue(queue);
         return http_client_->get("/api/v1/timers/" + util::url_encode(queue) + "/" +
-                                 util::url_encode(timer_key));
+                                 util::url_encode(timer_key), options);
     }
 
     /**
@@ -6350,7 +7568,9 @@ public:
         if (!after.empty()) query += "after=" + util::url_encode(after);
         if (limit > 0) query += (query.empty() ? "" : "&") + std::string("limit=") + std::to_string(limit);
         if (!query.empty()) path += "?" + query;
-        json out = http_client_->get(path);
+        RequestOptions options;
+        options.route = RouteHint::for_queue(queue);
+        json out = http_client_->get(path, options);
         return out.is_null()
             ? json{{"rows", json::array()}, {"truncated", false}, {"nextAfter", nullptr}}
             : out;
@@ -6825,7 +8045,10 @@ inline std::map<std::string, FetchedPartition> fetch(HttpClient& http, const std
                                    {"offset", state[pending[j]].read.next_offset},
                                    {"maxBytes", options.max_bytes}});
             }
-            json answer = http.post("/api/v1/fetch", {{"entries", entries}, {"maxBytes", options.max_bytes}});
+            RequestOptions req_opts;
+            req_opts.affinity_key = queue + ":*:__READ__";
+            req_opts.route = RouteHint::for_queue(queue);
+            json answer = http.post("/api/v1/fetch", {{"entries", entries}, {"maxBytes", options.max_bytes}}, req_opts);
             const size_t asked = end_of_chunk - i;
             if (!answer.is_object() || !answer.contains("entries") || !answer["entries"].is_array() ||
                 answer["entries"].size() != asked) {
@@ -6919,7 +8142,10 @@ inline ChangedPartitions changed_since(HttpClient& http, const std::string& queu
         if (!after.empty()) {
             entry["after"] = after;
         }
-        json answer = http.post("/api/v1/partitions/changed", {{"entries", json::array({entry})}});
+        RequestOptions req_opts;
+        req_opts.affinity_key = queue + ":*:__READ__";
+        req_opts.route = RouteHint::for_queue(queue);
+        json answer = http.post("/api/v1/partitions/changed", {{"entries", json::array({entry})}}, req_opts);
         if (!answer.is_object()) {
             throw Error("changed_since " + queue + ": the broker answered no entry");
         }
@@ -7090,6 +8316,31 @@ public:
     json namespaces() { return http_->get("/api/v1/resources/namespaces"); }
     json tasks() { return http_->get("/api/v1/resources/tasks"); }
 
+    // --------------------------------------------------- namespace routing
+
+    /** Place namespace `ns` in raft group / sub-cluster `group` (PUT /api/v1/namespaces/<ns>). */
+    json place_namespace(const std::string& ns, int group) {
+        return http_->put("/api/v1/namespaces/" + enc(ns), json{{"group", group}});
+    }
+
+    /** Read one namespace's placement and aliases (GET /api/v1/namespaces/<ns>). */
+    json get_namespace(const std::string& ns) {
+        return http_->get("/api/v1/namespaces/" + enc(ns));
+    }
+
+    /** Read the broker's routing map (GET /api/v1/namespaces). */
+    RouteMap routes() {
+        return RouteMap::parse(http_->get_text(ROUTES_PATH));
+    }
+
+    /** Associate KV namespaces and lock names with namespace `ns` (PUT /api/v1/namespaces/<ns>/aliases). */
+    json set_namespace_aliases(const std::string& ns,
+                               const std::vector<std::string>& kv = {},
+                               const std::vector<std::string>& locks = {}) {
+        return http_->put("/api/v1/namespaces/" + enc(ns) + "/aliases",
+                          json{{"kv", kv}, {"locks", locks}});
+    }
+
     /** Filters: namespace, task, search, limit, offset. */
     json list_queues(const Query& params = {}) {
         return http_->get(with_query("/api/v1/resources/queues", params));
@@ -7233,7 +8484,9 @@ public:
     json renew_lease(const std::string& lease_id, int seconds = 0) {
         json body = json::object();
         if (seconds > 0) body["seconds"] = seconds;
-        return http_->post("/api/v1/lease/" + enc(lease_id) + "/extend", body);
+        RequestOptions options;
+        options.route = RouteHint::for_lease(lease_id);
+        return http_->post("/api/v1/lease/" + enc(lease_id) + "/extend", body, options);
     }
 
     // --------------------------------------------------------------- status
@@ -7520,6 +8773,8 @@ inline PopResult pop_once(HttpClient& http, const PopTarget& t) {
     options.timeout_millis = t.wait ? t.timeout_millis + 5000 : t.timeout_millis;
     options.retry_kind = t.wait ? RetryKind::Pop : RetryKind::Default;
     options.affinity_key = affinity_key(t);
+    options.route = !t.queue.empty() ? RouteHint::for_queue(t.queue)
+                                     : RouteHint::for_namespace(t.namespace_name);
 
     json answer = http.get(pop_path(t) + pop_query(t), options);
 
@@ -7983,6 +9238,7 @@ public:
         }
         RequestOptions options;
         options.affinity_key = affinity_key();
+        options.route = RouteHint::for_queue(queue_name_);
         return util::parse_push_results(
             http_client_->post("/api/v1/push", json{{"items", std::move(formatted)}}, options));
     }
@@ -8326,8 +9582,11 @@ public:
     /** Fetch an exact job progress record with a read-only token. A miss returns JSON null. */
     json get_progress(const std::string& id, const std::string& ns = "queen-metrics") {
         const auto key = progress_key(id);
+        RequestOptions options;
+        options.route = RouteHint::for_kv_namespace(ns);
         const auto page = http_client_->post("/api/v1/resources/kv/list",
-                                              {{"namespace", ns}, {"prefix", key}, {"limit", 1}});
+                                              {{"namespace", ns}, {"prefix", key}, {"limit", 1}},
+                                              options);
         const auto& rows = page.at("rows");
         if (rows.empty() || rows.at(0).at("key") != key) return nullptr;
         return rows.at(0).at("value");
@@ -8453,7 +9712,9 @@ public:
             {"consumerGroup", util::group_on_wire(message.consumer_group)}
         };
         if (!message.lease_id.empty()) body["leaseId"] = message.lease_id;
-        return util::parse_ack_results(http_client_->post("/api/v1/ack", body), 1)[0];
+        RequestOptions options;
+        options.route = RouteHint::for_ack(message.lease_id, message.partition_id);
+        return util::parse_ack_results(http_client_->post("/api/v1/ack", body, options), 1)[0];
     }
 
     /** Mark a message completed: its group's cursor moves past it. */
@@ -8498,7 +9759,9 @@ public:
             {"acknowledgments", std::move(acknowledgments)},
             {"consumerGroup", util::group_on_wire(group)}
         };
-        return util::parse_ack_results(http_client_->post("/api/v1/ack/batch", body), messages.size());
+        RequestOptions options;
+        options.route = RouteHint::for_ack(messages[0].lease_id, messages[0].partition_id);
+        return util::parse_ack_results(http_client_->post("/api/v1/ack/batch", body, options), messages.size());
     }
 
     std::vector<AckResult> ack_all(const std::vector<Message>& messages) {
@@ -8518,8 +9781,10 @@ public:
         if (lease_id.empty()) {
             throw std::invalid_argument("renew needs a lease id (a commit-on-delivery pop has none)");
         }
+        RequestOptions options;
+        options.route = RouteHint::for_lease(lease_id);
         json answer = http_client_->post("/api/v1/lease/" + util::url_encode(lease_id) + "/extend",
-                                         json::object());
+                                         json::object(), options);
         return util::parse_renew(answer, lease_id);
     }
 
@@ -8568,7 +9833,7 @@ public:
             util::log_warn_always("Queen.close", std::string("buffers not flushed: ") + e.what());
         }
         buffer_manager_->cleanup();
-        http_client_->close_idle_connections();
+        http_client_->close();
     }
 
     /** close() was called, or a handled signal arrived (ClientConfig::handle_signals). */

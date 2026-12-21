@@ -56,18 +56,36 @@ import secrets
 import socket
 import time
 from datetime import timedelta
-from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Union
+from typing import Any, Awaitable, Callable, Dict, Iterable, List, Mapping, Optional, Union
 
 from ..errors import LockError, LockNotHeldError, wrap_http_error
+from ..http.namespace_router import RouteHint
 from ..kv.ops import UNSET, is_unset
 from ..utils import logger
 
+LOCK_NAMESPACE = "queen-locks"
 _PATH = "/api/v1/locks"
 _NAME_MAX_BYTES = 256
 _OWNER_MAX_BYTES = 256
 _LIMIT_MAX = 1024
 
 Seconds = Union[int, float, timedelta]
+
+
+def lock_kv_namespace(namespace: Optional[str] = "") -> str:
+    """The KV namespace holding permits for Queen namespace ``namespace``:
+    ``"queen-locks"`` when empty, else ``"queen-locks.<namespace>"``."""
+    if not namespace:
+        return LOCK_NAMESPACE
+    return f"{LOCK_NAMESPACE}.{namespace}"
+
+
+def _namespace(namespace: Any) -> str:
+    if namespace is None or namespace == "":
+        return ""
+    if not isinstance(namespace, str):
+        raise ValueError(f"namespace must be a string, got {namespace!r}")
+    return namespace
 
 
 def _is_control(ch: str) -> bool:
@@ -147,6 +165,163 @@ def _mint_owner() -> str:
     return f"{socket.gethostname()[:128]}:{os.getpid()}:{secrets.token_hex(6)}"
 
 
+class LockOp(dict):
+    """One operation of a ``POST /api/v1/locks`` call.
+
+    Subclasses ``dict`` so it serializes directly onto the wire. Wire JSON
+    includes ``"namespace"`` ONLY when non-empty.
+    """
+
+    __slots__ = ()
+
+    def __init__(
+        self,
+        op: Union[str, Mapping[str, Any]],
+        name: Optional[str] = None,
+        *,
+        namespace: Optional[str] = None,
+        ttl_seconds: Any = UNSET,
+        ttl: Any = UNSET,
+        owner: Optional[str] = None,
+        limit: Optional[int] = None,
+        slot: Optional[int] = None,
+        token: Optional[int] = None,
+    ) -> None:
+        if isinstance(op, Mapping):
+            data = dict(op)
+            if namespace is not None:
+                ns = _namespace(namespace)
+                if ns:
+                    data["namespace"] = ns
+                else:
+                    data.pop("namespace", None)
+            elif "namespace" in data:
+                ns = _namespace(data["namespace"])
+                if ns:
+                    data["namespace"] = ns
+                else:
+                    data.pop("namespace", None)
+            super().__init__(data)
+            return
+
+        if name is None:
+            raise ValueError("LockOp requires a lock name")
+        data = {"op": op, "name": _name(name)}
+        ns = _namespace(namespace)
+        if ns:
+            data["namespace"] = ns
+        if not is_unset(ttl_seconds) or not is_unset(ttl):
+            data["ttlSeconds"] = lock_ttl_seconds(ttl_seconds, ttl)
+        elif op in ("acquire", "renew"):
+            data["ttlSeconds"] = lock_ttl_seconds(ttl_seconds, ttl)
+        if token is not None or op in ("renew", "release"):
+            data["token"] = _token(token, op)
+        if slot is not None:
+            data["slot"] = slot
+        if owner is not None:
+            data["owner"] = _owner(owner)
+        if limit is not None:
+            data["limit"] = _limit(limit)
+        super().__init__(data)
+
+    @classmethod
+    def acquire(
+        cls,
+        name: str,
+        *,
+        ttl_seconds: Any = UNSET,
+        ttl: Any = UNSET,
+        owner: Optional[str] = None,
+        limit: Optional[int] = None,
+        namespace: Optional[str] = None,
+    ) -> "LockOp":
+        return cls(
+            "acquire",
+            name,
+            ttl_seconds=ttl_seconds,
+            ttl=ttl,
+            owner=owner,
+            limit=limit,
+            namespace=namespace,
+        )
+
+    @classmethod
+    def renew(
+        cls,
+        name: str,
+        *,
+        token: int,
+        ttl_seconds: Any = UNSET,
+        ttl: Any = UNSET,
+        slot: Optional[int] = None,
+        owner: Optional[str] = None,
+        namespace: Optional[str] = None,
+    ) -> "LockOp":
+        return cls(
+            "renew",
+            name,
+            token=token,
+            ttl_seconds=ttl_seconds,
+            ttl=ttl,
+            slot=slot,
+            owner=owner,
+            namespace=namespace,
+        )
+
+    @classmethod
+    def release(
+        cls,
+        name: str,
+        *,
+        token: int,
+        slot: Optional[int] = None,
+        namespace: Optional[str] = None,
+    ) -> "LockOp":
+        return cls("release", name, token=token, slot=slot, namespace=namespace)
+
+    @classmethod
+    def get(cls, name: str, *, namespace: Optional[str] = None) -> "LockOp":
+        return cls("get", name, namespace=namespace)
+
+    def with_namespace(self, namespace: Optional[str]) -> "LockOp":
+        """Scope this operation to Queen namespace ``namespace`` (``""``/``None``
+        for the default ``queen-locks`` namespace)."""
+        out = dict(self)
+        ns = _namespace(namespace)
+        if ns:
+            out["namespace"] = ns
+        else:
+            out.pop("namespace", None)
+        return LockOp(out)
+
+    def with_owner(self, owner: str) -> "LockOp":
+        out = dict(self)
+        out["owner"] = _owner(owner)
+        return LockOp(out)
+
+    def with_limit(self, limit: int) -> "LockOp":
+        out = dict(self)
+        out["limit"] = _limit(limit)
+        return LockOp(out)
+
+    def with_slot(self, slot: int) -> "LockOp":
+        out = dict(self)
+        out["slot"] = slot
+        return LockOp(out)
+
+
+def _lock_ops_non_idempotent(ops: List[Dict[str, Any]]) -> bool:
+    """release, renew, and owner-less acquire are not safe to blindly resend on
+    a dropped connection or 5xx failover."""
+    for op in ops:
+        kind = op.get("op")
+        if kind in ("release", "renew"):
+            return True
+        if kind == "acquire" and not op.get("owner"):
+            return True
+    return False
+
+
 class LockResult(dict):
     """One result of a locks call: a plain dict whose ``bool`` is the verdict.
 
@@ -175,20 +350,38 @@ class Locks:
     ``acquired: False``.
     """
 
+    op = LockOp
+
     def __init__(self, http_client: Any) -> None:
         self._http_client = http_client
         self._held: "set[Lock]" = set()
 
-    async def batch(self, operations: Iterable[Dict[str, Any]]) -> List[LockResult]:
+    async def batch(self, operations: Iterable[Mapping[str, Any]]) -> List[LockResult]:
         """Several operations in one call, each on a different lock: one result
         per operation, in order. They are independent -- nothing here is
         all-or-nothing."""
-        op_list = list(operations)
+        op_list: List[Dict[str, Any]] = []
+        for raw in operations:
+            op = dict(raw)
+            if "namespace" in op:
+                ns = _namespace(op["namespace"])
+                if ns:
+                    op["namespace"] = ns
+                else:
+                    op.pop("namespace", None)
+            op_list.append(op)
         if not op_list:
             return []
         logger.log("Locks.batch", {"count": len(op_list), "ops": [o.get("op") for o in op_list]})
+        route = RouteHint(kv_namespace=lock_kv_namespace(op_list[0].get("namespace") or ""))
+        no_failover_retry = _lock_ops_non_idempotent(op_list)
         try:
-            response = await self._http_client.post(_PATH, {"operations": op_list})
+            response = await self._http_client.post(
+                _PATH,
+                {"operations": op_list},
+                route=route,
+                no_failover_retry=no_failover_retry,
+            )
         except Exception as error:  # noqa: BLE001 - re-raised, possibly re-typed
             raise wrap_http_error(error, LockError) from None
         results = (response or {}).get("results")
@@ -209,22 +402,23 @@ class Locks:
         ttl: Any = UNSET,
         owner: Optional[str] = None,
         limit: Optional[int] = None,
+        namespace: Optional[str] = None,
     ) -> LockResult:
         """Take a permit: ``{acquired, slot, token, owner, guard, already?}``,
         or ``{acquired: False, reason: 'held' | 'contended', holders}``.
 
         ``limit`` above 1 makes it a semaphore of that many permits. Every
         caller of one name passes the same limit; it is stored nowhere.
+        ``namespace`` scopes the permit to ``queen-locks.<namespace>``.
         """
-        op: Dict[str, Any] = {
-            "op": "acquire",
-            "name": _name(name),
-            "ttlSeconds": lock_ttl_seconds(ttl_seconds, ttl),
-        }
-        if owner is not None:
-            op["owner"] = _owner(owner)
-        if limit is not None:
-            op["limit"] = _limit(limit)
+        op = LockOp.acquire(
+            name,
+            ttl_seconds=ttl_seconds,
+            ttl=ttl,
+            owner=owner,
+            limit=limit,
+            namespace=namespace,
+        )
         return await self._one(op)
 
     async def renew(
@@ -236,32 +430,42 @@ class Locks:
         ttl: Any = UNSET,
         slot: Optional[int] = None,
         owner: Optional[str] = None,
+        namespace: Optional[str] = None,
     ) -> LockResult:
         """Extend a permit: ``{renewed, slot, token, guard}`` with a NEW token,
         or ``{renewed: False, reason: 'lost', holders}``."""
-        op: Dict[str, Any] = {
-            "op": "renew",
-            "name": _name(name),
-            "token": _token(token, "renew"),
-            "ttlSeconds": lock_ttl_seconds(ttl_seconds, ttl),
-        }
-        if slot is not None:
-            op["slot"] = slot
-        if owner is not None:
-            op["owner"] = _owner(owner)
+        op = LockOp.renew(
+            name,
+            token=token,
+            ttl_seconds=ttl_seconds,
+            ttl=ttl,
+            slot=slot,
+            owner=owner,
+            namespace=namespace,
+        )
         return await self._one(op)
 
-    async def release(self, name: str, *, token: int, slot: Optional[int] = None) -> LockResult:
+    async def release(
+        self,
+        name: str,
+        *,
+        token: int,
+        slot: Optional[int] = None,
+        namespace: Optional[str] = None,
+    ) -> LockResult:
         """Give a permit back: ``{released}``; ``False`` with ``reason: 'lost'``
         when the token is no longer the row's."""
-        op: Dict[str, Any] = {"op": "release", "name": _name(name), "token": _token(token, "release")}
-        if slot is not None:
-            op["slot"] = slot
+        op = LockOp.release(name, token=token, slot=slot, namespace=namespace)
         return await self._one(op)
 
-    async def get(self, name: str) -> LockResult:
+    async def get(self, name: str, *, namespace: Optional[str] = None) -> LockResult:
         """Who holds it: ``{held, holders: [{slot, owner, token, since, expiresAt, renewedAt}]}``."""
-        return await self._one({"op": "get", "name": _name(name)})
+        return await self._one(LockOp.get(name, namespace=namespace))
+
+    async def get_in(self, namespace: str, name: str) -> LockResult:
+        """Who holds ``name`` in Queen namespace ``namespace``
+        (``queen-locks.<namespace>``, or ``queen-locks`` when empty)."""
+        return await self.get(name, namespace=namespace)
 
     # ---- the handles of this client, for close() ------------------------------
 
@@ -309,6 +513,7 @@ class Lock:
         ttl: Any = UNSET,
         limit: int = 1,
         owner: Optional[str] = None,
+        namespace: Optional[str] = "",
         auto_renew: bool = True,
         renew_every: Optional[Seconds] = None,
         wait: Seconds = 0,
@@ -320,6 +525,7 @@ class Lock:
         self._ttl_seconds = lock_ttl_seconds(ttl_seconds, ttl)
         self._limit = _limit(limit)
         self._owner = _owner(owner) if owner is not None else _mint_owner()
+        self._namespace = _namespace(namespace)
         self._auto_renew = auto_renew
         every = _seconds(renew_every) if renew_every is not None else self._ttl_seconds / 3
         if not 0 < every < self._ttl_seconds:
@@ -348,6 +554,11 @@ class Lock:
     @property
     def name(self) -> str:
         return self._name
+
+    @property
+    def namespace(self) -> str:
+        """Queen namespace the lock is scoped to (``""`` for default)."""
+        return self._namespace
 
     @property
     def owner(self) -> str:
@@ -417,6 +628,7 @@ class Lock:
                 ttl_seconds=self._ttl_seconds,
                 owner=self._owner,
                 limit=self._limit if self._limit > 1 else None,
+                namespace=self._namespace or None,
             )
             if result.get("acquired"):
                 self._take(result, sent_at)
@@ -466,6 +678,7 @@ class Lock:
             slot=self._slot,
             ttl_seconds=self._ttl_seconds,
             owner=self._owner,
+            namespace=self._namespace or None,
         )
         # Released, or lost, while the renew was in flight: its answer is about
         # a permit this handle no longer has.
@@ -493,7 +706,9 @@ class Lock:
             return False
         token, slot = self._token, self._slot
         self._drop()
-        result = await self._locks.release(self._name, token=token, slot=slot)
+        result = await self._locks.release(
+            self._name, token=token, slot=slot, namespace=self._namespace or None
+        )
         return bool(result.get("released"))
 
     async def run(self, fn: Callable[["Lock"], Awaitable[Any]], *, wait: Optional[Seconds] = None) -> Dict[str, Any]:

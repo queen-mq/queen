@@ -7,6 +7,7 @@ use Queen\Exceptions\HttpException;
 use Queen\Exceptions\RoutingUnsupportedException;
 use Queen\Http\HttpClient;
 use Queen\Http\Retry429Policy;
+use Queen\Http\RouteHint;
 use Queen\Queen;
 use Queen\Support\ConflationGuard;
 use Queen\Support\Defaults;
@@ -49,6 +50,7 @@ class HighLevelConsumer
      */
     private array $popArgs = [];
     private ?string $affinityKey = null;
+    private ?RouteHint $route = null;
     /** [requested, queue, group, namespace, task] — see ConflationGuard. */
     private array $conflationScope = [false, null, null, null, null];
     /** Whether the pops send a `where` and must say they filtered — see FilterGuard. */
@@ -101,6 +103,7 @@ class HighLevelConsumer
             'where' => $this->options['where'] ?? null,
         ];
         $this->affinityKey = $this->getAffinityKey($queue, $partition, $namespace, $task, $group);
+        $this->route = RouteHint::forPop($queue, $namespace);
         $this->conflationScope = [$conflation, $queue, $group, $namespace, $task];
         $this->filtered = $this->popArgs['where'] !== null;
         $this->subscribed = true;
@@ -148,7 +151,7 @@ class HighLevelConsumer
             $clientTimeout = $timeoutMs + 5000;
             // Always a long-poll (wait=true above): a 429 backs off and keeps
             // waiting instead of exhausting the bounded push-like budget.
-            $result = $this->httpClient->get("{$this->popPath}?{$queryString}", $clientTimeout, $this->affinityKey, Retry429Policy::KIND_POP);
+            $result = $this->httpClient->get("{$this->popPath}?{$queryString}", $clientTimeout, $this->affinityKey, Retry429Policy::KIND_POP, $this->route);
             $this->lastPopError = null;
 
             // Ahead of the empty-response shortcut: an old broker answers an
@@ -254,7 +257,7 @@ class HighLevelConsumer
 
         try {
             $clientTimeout = $timeoutMs + 5000;
-            $result = $this->httpClient->get("{$this->popPath}?{$queryString}", $clientTimeout, $this->affinityKey, Retry429Policy::KIND_POP);
+            $result = $this->httpClient->get("{$this->popPath}?{$queryString}", $clientTimeout, $this->affinityKey, Retry429Policy::KIND_POP, $this->route);
             $this->lastPopError = null;
 
             // See consume(): the check goes ahead of the empty shortcut so an
@@ -403,7 +406,7 @@ class HighLevelConsumer
                     'traceNames' => $traceNames,
                     'eventType' => $traceConfig['eventType'] ?? 'info',
                     'data' => $traceConfig['data'],
-                ]);
+                ], route: isset($message['partitionId']) ? RouteHint::forPartition((string) $message['partitionId']) : null);
 
                 return array_merge(['success' => true], $response ?? []);
             } catch (\Throwable $error) {

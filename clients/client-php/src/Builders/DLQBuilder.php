@@ -3,6 +3,7 @@
 namespace Queen\Builders;
 
 use Queen\Http\HttpClient;
+use Queen\Http\RouteHint;
 
 class DLQBuilder
 {
@@ -72,7 +73,7 @@ class DLQBuilder
         }
 
         $query = http_build_query($params);
-        $result = $this->httpClient->get("/api/v1/dlq?{$query}");
+        $result = $this->httpClient->get("/api/v1/dlq?{$query}", route: RouteHint::forQueue($this->queueName));
         return $result ?? ['messages' => [], 'total' => 0];
     }
 }

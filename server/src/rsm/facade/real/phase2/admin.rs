@@ -675,7 +675,35 @@ impl RaftFacade {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| super::reject("bad_request", "queue is required"))?;
-        let opts = v.get("options").cloned().unwrap_or_else(|| json!({}));
+        let mut opts = v.get("options").cloned().unwrap_or_else(|| json!({}));
+        let ns = v
+            .get("namespace")
+            .and_then(Value::as_str)
+            .or_else(|| opts.get("namespace").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(ref ns) = ns {
+            if !crate::namespaces::valid_name(ns) {
+                return Err(super::reject(
+                    "bad_request",
+                    format!(
+                        "namespace {ns:?} does not match ^[a-z0-9][a-z0-9._-]*$ \
+                         (at most {} bytes, no queen- prefix)",
+                        crate::namespaces::MAX_NAME_LEN
+                    ),
+                ));
+            }
+            if let Some(obj) = opts.as_object_mut() {
+                obj.insert("namespace".to_string(), Value::String(ns.clone()));
+            }
+        } else if let Some(obj) = opts.as_object_mut() {
+            // Strip an explicit empty `"namespace": ""` so default-namespace
+            // rows stay identical to rows created without one.
+            if obj.get("namespace").is_some_and(|n| n.as_str() == Some("")) {
+                obj.remove("namespace");
+            }
+        }
         self.submit_effects(
             &ctx,
             vec![Effect::EphemeralConfigSet {
@@ -686,10 +714,11 @@ impl RaftFacade {
             }],
         )
         .await?;
-        Ok(ApiOut::json(
-            201,
-            json!({"queue":queue,"options":opts,"declared":true}).to_string(),
-        ))
+        let mut resp = json!({"queue":queue,"options":opts,"declared":true});
+        if let Some(ns) = ns {
+            resp["namespace"] = Value::String(ns);
+        }
+        Ok(ApiOut::json(201, resp.to_string()))
     }
     pub(super) async fn api_ephemeral_delete(
         &self,

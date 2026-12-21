@@ -17,6 +17,7 @@ import { checkFilteredResponse, checkRouteAnswer, FILTERED_GROUPS_UNSUPPORTED } 
 import { popSizing, parseAutopilotDecision } from '../utils/autopilot.js'
 import { fetchPartitions, partitionsChangedSince } from '../reads/offsetReads.js'
 import { whereCondition, normalizeWhere, whereValue } from '../feed/Feed.js'
+import { popRoute, pushRoute } from '../http/NamespaceRouter.js'
 import * as logger from '../utils/logger.js'
 
 // Per-item push statuses that mean the broker took the message: `queued`
@@ -739,7 +740,8 @@ export class QueueBuilder {
 
       // wait=true is a long-poll: on 429 it should back off and keep waiting
       // rather than give up after a handful of tries (retryKind: 'pop').
-      const result = await this.#httpClient.get(`${path}?${params}`, this.#timeoutMillis + 5000, affinityKey, effectiveWait ? 'pop' : null)
+      const route = popRoute(this.#queueName, this.#namespace)
+      const result = await this.#httpClient.get(`${path}?${params}`, this.#timeoutMillis + 5000, affinityKey, effectiveWait ? 'pop' : null, null, { route })
 
       // Degrade-loudly (PLAN_CONFLATION §4), BEFORE the empty-response return:
       // an old broker's empty pop is a bodiless 204 (result === null), and that
@@ -1152,7 +1154,8 @@ class PushBuilder {
 
     // Immediate push
     try {
-      const results = await this.#httpClient.post('/api/v1/push', { items: this.#formattedItems })
+      const route = pushRoute(this.#formattedItems)
+      const results = await this.#httpClient.post('/api/v1/push', { items: this.#formattedItems }, null, null, null, null, route ? { route } : null)
 
       // Server returns an array of results with status for each item
       if (Array.isArray(results)) {
@@ -1306,7 +1309,7 @@ class DLQBuilder {
     logger.log('DLQBuilder.get', { queue: this.#queueName, consumerGroup: this.#consumerGroup, partition: this.#partition, limit: this.#limit, offset: this.#offset })
 
     try {
-      const result = await this.#httpClient.get(`/api/v1/dlq?${params}`)
+      const result = await this.#httpClient.get(`/api/v1/dlq?${params}`, null, null, null, null, { route: { queue: this.#queueName } })
       logger.log('DLQBuilder.get', { status: 'success', total: result?.total || 0, messages: result?.messages?.length || 0 })
       return result || { messages: [], total: 0 }
     } catch (error) {

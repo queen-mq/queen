@@ -53,17 +53,23 @@ const (
 	// GroupLeaderHeader names the node that leads that group, as the node
 	// that answered knows it (absent when it does not).
 	GroupLeaderHeader = "x-queen-group-leader"
+	// SubClusterHeader and SubClusterLeaderHeader are the sub-cluster twins of
+	// GroupHeader and GroupLeaderHeader (PLAN_GROUPS_AND_MOVES_API.md).
+	SubClusterHeader       = "x-queen-sub-cluster"
+	SubClusterLeaderHeader = "x-queen-sub-cluster-leader"
 
 	// pidGroupShift: group g >= 1 numbers its partitions from g << 40.
 	pidGroupShift = 40
-	// maxGroups: the most raft groups a cluster runs.
-	maxGroups = 64
+	// maxGroups: the most sub-cluster / raft group numbers a cluster may use
+	// (server/src/namespaces.rs MAX_GROUPS).
+	maxGroups = 4096
 )
 
 // RouteHint is what a request names that the broker routes it by. The first
-// field set wins, in the broker's order: a partition id, a lease id, a queue,
-// a namespace (a discovery pop), a KV namespace. An empty hint routes to the
-// tenant's default group.
+// field set wins, in the broker's order: a lease id (tagged or untagged — it
+// names the sub-cluster that leased the partition, even after a move), a
+// partition id, a queue, a namespace (a discovery pop), a KV namespace. An
+// empty hint routes to the tenant's default group.
 type RouteHint struct {
 	PartitionID string
 	LeaseID     string
@@ -110,8 +116,9 @@ type RouteMap struct {
 type routeMapWire struct {
 	Version    *string `json:"version"`
 	Namespaces []struct {
-		Namespace string `json:"namespace"`
-		Group     int    `json:"group"`
+		Namespace  string `json:"namespace"`
+		Group      int    `json:"group"`
+		SubCluster *int   `json:"subCluster"`
 	} `json:"namespaces"`
 	Queues []struct {
 		Queue     string `json:"queue"`
@@ -121,9 +128,10 @@ type routeMapWire struct {
 		Default int `json:"default"`
 	} `json:"groups"`
 	Routes []struct {
-		Group  int         `json:"group"`
-		Leader *uint64     `json:"leader"`
-		Nodes  []RouteNode `json:"nodes"`
+		Group      int         `json:"group"`
+		SubCluster *int        `json:"subCluster"`
+		Leader     *uint64     `json:"leader"`
+		Nodes      []RouteNode `json:"nodes"`
 	} `json:"routes"`
 }
 
@@ -146,31 +154,39 @@ func ParseRouteMap(body []byte) (*RouteMap, error) {
 		Groups:       make(map[int]GroupRoute, len(w.Routes)),
 	}
 	for _, n := range w.Namespaces {
-		m.Namespaces[n.Namespace] = n.Group
+		grp := n.Group
+		if n.SubCluster != nil {
+			grp = *n.SubCluster
+		}
+		m.Namespaces[n.Namespace] = grp
 	}
 	for _, q := range w.Queues {
 		m.Queues[q.Queue] = q.Namespace
 	}
 	for _, r := range w.Routes {
-		g := GroupRoute{Group: r.Group, Nodes: r.Nodes}
+		grp := r.Group
+		if r.SubCluster != nil {
+			grp = *r.SubCluster
+		}
+		g := GroupRoute{Group: grp, Nodes: r.Nodes}
 		if r.Leader != nil {
 			g.Leader, g.HasLeader = *r.Leader, true
 		}
-		m.Groups[r.Group] = g
+		m.Groups[grp] = g
 	}
 	return m, nil
 }
 
 // GroupOf is the raft group a request with hint h goes to.
 func (m *RouteMap) GroupOf(h RouteHint) int {
-	if h.PartitionID != "" {
-		if g, ok := GroupOfPartitionID(h.PartitionID); ok {
+	if h.LeaseID != "" {
+		if g, ok := GroupOfLease(h.LeaseID); ok {
 			return g
 		}
 		return m.DefaultGroup
 	}
-	if h.LeaseID != "" {
-		if g, ok := GroupOfLease(h.LeaseID); ok {
+	if h.PartitionID != "" {
+		if g, ok := GroupOfPartitionID(h.PartitionID); ok {
 			return g
 		}
 		return m.DefaultGroup
@@ -218,7 +234,7 @@ func GroupOfLease(lease string) (int, bool) {
 		return 0, false
 	}
 	digits, tail, ok := strings.Cut(rest, ".")
-	if !ok || digits == "" || len(digits) > 2 || digits[0] == '0' || tail == "" {
+	if !ok || digits == "" || len(digits) > 4 || digits[0] == '0' || tail == "" {
 		return 0, false
 	}
 	g, err := strconv.Atoi(digits)
@@ -286,9 +302,9 @@ type NamespaceRouterOptions struct {
 // once published (a leader learned from an answer publishes a copy).
 type routeState struct {
 	m       *RouteMap
-	nodeURL map[uint64]string // node id → base URL ("" when it cannot be reached)
-	leader  map[int]uint64    // group → leader node id (absent: not known)
-	members map[int][]string  // group → its reachable members' base URLs
+	nodeURL map[int]map[uint64]string // group → (node id → base URL)
+	leader  map[int]uint64            // group → leader node id (absent: not known)
+	members map[int][]string          // group → its reachable members' base URLs
 	// group → its reachable members but its leader (Followers)
 	followers map[int][]string
 }
@@ -401,15 +417,16 @@ func (r *NamespaceRouter) Refresh(ctx context.Context) error {
 func (r *NamespaceRouter) derive(m *RouteMap) *routeState {
 	st := &routeState{
 		m:         m,
-		nodeURL:   make(map[uint64]string),
+		nodeURL:   make(map[int]map[uint64]string, len(m.Groups)),
 		leader:    make(map[int]uint64, len(m.Groups)),
 		members:   make(map[int][]string, len(m.Groups)),
 		followers: make(map[int][]string, len(m.Groups)),
 	}
 	for g, route := range m.Groups {
+		byID := make(map[uint64]string, len(route.Nodes))
 		for _, n := range route.Nodes {
 			u := r.urlOf(n.Address)
-			st.nodeURL[n.ID] = u
+			byID[n.ID] = u
 			if u != "" {
 				st.members[g] = append(st.members[g], u)
 				if !route.HasLeader || n.ID != route.Leader {
@@ -417,6 +434,7 @@ func (r *NamespaceRouter) derive(m *RouteMap) *routeState {
 				}
 			}
 		}
+		st.nodeURL[g] = byID
 		if route.HasLeader {
 			st.leader[g] = route.Leader
 		}
@@ -449,24 +467,39 @@ func (r *NamespaceRouter) Route(h RouteHint) (string, int, bool) {
 	g := st.m.GroupOf(h)
 	var base string
 	if r.opts.Members {
-		ms := st.members[g]
-		if fs := st.followers[g]; r.opts.Followers && len(fs) > 0 {
-			ms = fs
+		pick := func(pool []string) string {
+			if len(pool) == 0 {
+				return ""
+			}
+			i := r.seed
+			if !r.opts.Sticky {
+				i = r.rr.Add(1)
+			}
+			n := uint64(len(pool))
+			for off := uint64(0); off < n; off++ {
+				cand := pool[(i+off)%n]
+				if cand != "" && !r.suspected(cand) {
+					return cand
+				}
+			}
+			return ""
 		}
-		if len(ms) == 0 {
+		if r.opts.Followers {
+			base = pick(st.followers[g])
+		}
+		if base == "" {
+			base = pick(st.members[g])
+		}
+		if base == "" {
 			return "", g, false
 		}
-		i := r.seed
-		if !r.opts.Sticky {
-			i = r.rr.Add(1)
-		}
-		base = ms[i%uint64(len(ms))]
+		return base, g, true
 	} else {
 		id, ok := st.leader[g]
 		if !ok {
 			return "", g, false
 		}
-		base = st.nodeURL[id]
+		base = st.nodeURL[g][id]
 	}
 	if base == "" || r.suspected(base) {
 		return "", g, false
@@ -485,7 +518,10 @@ func (r *NamespaceRouter) suspected(base string) bool {
 // another leader named (a failover) asks for a fresh map; a new leader the
 // map knows is followed at once.
 func (r *NamespaceRouter) Observe(base string, group int, h http.Header) {
-	gs := h.Get(GroupHeader)
+	gs := h.Get(SubClusterHeader)
+	if gs == "" {
+		gs = h.Get(GroupHeader)
+	}
 	if gs == "" {
 		// No single group served it, or the broker sends no such header.
 		return
@@ -502,7 +538,10 @@ func (r *NamespaceRouter) Observe(base string, group int, h http.Header) {
 		r.refreshSoon()
 		return
 	}
-	ls := h.Get(GroupLeaderHeader)
+	ls := h.Get(SubClusterLeaderHeader)
+	if ls == "" {
+		ls = h.Get(GroupLeaderHeader)
+	}
 	if ls == "" {
 		r.refreshSoon()
 		return
@@ -514,7 +553,7 @@ func (r *NamespaceRouter) Observe(base string, group int, h http.Header) {
 	if cur, ok := st.leader[g]; ok && cur == id {
 		return
 	}
-	if st.nodeURL[id] != "" {
+	if st.nodeURL[g][id] != "" {
 		r.follow(g, id)
 	}
 	r.refreshSoon()
@@ -536,6 +575,21 @@ func (r *NamespaceRouter) follow(g int, id uint64) {
 			next.leader[k] = v
 		}
 		next.leader[g] = id
+		next.followers = make(map[int][]string, len(st.followers))
+		for k, v := range st.followers {
+			next.followers[k] = v
+		}
+		if route, ok := st.m.Groups[g]; ok {
+			var fs []string
+			for _, n := range route.Nodes {
+				if n.ID != id {
+					if u := st.nodeURL[g][n.ID]; u != "" {
+						fs = append(fs, u)
+					}
+				}
+			}
+			next.followers[g] = fs
+		}
 		if r.state.CompareAndSwap(st, &next) {
 			return
 		}

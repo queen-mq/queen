@@ -31,9 +31,11 @@
 //!   namespace's in `queen-locks`. The broker's own KV namespaces (the
 //!   catalog, the steps across namespaces) are the group's.
 //! - A stream query is its source queue's, and so is its state.
-//! - Request ids, flags, meta, quotas, ephemeral configurations, traces and a
-//!   tenant's totals are the group's: they stay where they were written.
-//!   Partition files, segment locations and the file table are the node's.
+//! - An ephemeral queue's configuration carries its namespace label (default
+//!   namespace when omitted) and moves with it.
+//! - Request ids, flags, meta, quotas, traces and a tenant's totals are the
+//!   group's: they stay where they were written. Partition files, segment
+//!   locations and the file table are the node's.
 
 use crate::namespaces::{self, CATALOG_KV_NS, CROSS_KV_NS};
 use crate::rsm::effect::{Effect, Pid, QueueConfig};
@@ -109,6 +111,26 @@ pub trait OwnerReads {
     fn row_value(&self, _ks: crate::rsm::store::Keyspace, _key: &[u8]) -> Option<Vec<u8>> {
         None
     }
+    /// The namespace an ephemeral queue's stored configuration names (`None`
+    /// when no configuration row exists; `Some(ns)` with `""` for default).
+    fn eph_namespace(&self, tenant: &str, queue: &str) -> Option<String> {
+        let raw = self.row_value(Keyspace::EphConfig, &keys::eph_config(tenant, queue))?;
+        let row = rows::eph_config_decode(&raw).ok()?;
+        Some(namespace_of_eph_options(&row.options))
+    }
+}
+
+/// The namespace an ephemeral queue's stored options JSON names (`""` when
+/// omitted, empty, or not valid JSON).
+pub fn namespace_of_eph_options(options: &[u8]) -> String {
+    serde_json::from_slice::<serde_json::Value>(options)
+        .ok()
+        .and_then(|v| {
+            v.get("namespace")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_default()
 }
 
 /// The namespace a queue's configuration puts it in.
@@ -291,10 +313,28 @@ pub fn effect_owners(e: &Effect, r: &dyn OwnerReads, out: &mut Vec<Owner>) {
             out.push(queue_owner(r, tenant, &row.source_queue))
         }
         Effect::TenantPurge { tenant } => out.push(Owner::Tenant(tenant.clone())),
+        Effect::EphemeralConfigSet {
+            tenant,
+            queue,
+            options,
+            ..
+        } => {
+            let new = Owner::ns(tenant, &namespace_of_eph_options(options));
+            if let Some(old_ns) = r.eph_namespace(tenant, queue) {
+                let old = Owner::ns(tenant, &old_ns);
+                if old != new {
+                    out.push(old);
+                }
+            }
+            out.push(new);
+        }
+        Effect::EphemeralConfigDelete { tenant, queue } => {
+            let ns = r.eph_namespace(tenant, queue).unwrap_or_default();
+            out.push(Owner::ns(tenant, &ns));
+        }
         // Bookkeeping of the group: partitions it already retired (their
         // queue is gone), its clock of request ids, its version, its members,
-        // its flags, quotas and ephemeral configurations, and traces, which
-        // stay where they were written.
+        // its flags and quotas, and traces, which stay where they were written.
         Effect::GarbageAdd { .. }
         | Effect::DeleteChunk { .. }
         | Effect::RequestIdsExpire { .. }
@@ -302,8 +342,6 @@ pub fn effect_owners(e: &Effect, r: &dyn OwnerReads, out: &mut Vec<Owner>) {
         | Effect::MembershipNote { .. }
         | Effect::FlagSet { .. }
         | Effect::QuotaSet { .. }
-        | Effect::EphemeralConfigSet { .. }
-        | Effect::EphemeralConfigDelete { .. }
         | Effect::TraceAppend { .. }
         | Effect::TraceExpire { .. }
         | Effect::TraceRecord { .. }
@@ -368,7 +406,8 @@ pub fn keyspace_role(ks: Keyspace) -> KeyspaceRole {
         | Keyspace::Kv
         | Keyspace::Timers
         | Keyspace::StreamsQueries
-        | Keyspace::StreamsState => Row,
+        | Keyspace::StreamsState
+        | Keyspace::EphConfig => Row,
         Keyspace::PartitionsByKey
         | Keyspace::QueuePartitions
         | Keyspace::LeasesByWorker
@@ -381,7 +420,6 @@ pub fn keyspace_role(ks: Keyspace) -> KeyspaceRole {
         | Keyspace::RequestExpiry
         | Keyspace::Flags
         | Keyspace::Quotas
-        | Keyspace::EphConfig
         | Keyspace::Traces
         | Keyspace::TraceNames
         | Keyspace::TraceExpiry => Group,
@@ -470,13 +508,17 @@ pub fn row_owner(ks: Keyspace, key: &[u8], value: &[u8], r: &dyn OwnerReads) -> 
             s if s == CounterScope::Tenant as u8 => Owner::Group,
             _ => return None,
         },
+        Keyspace::EphConfig => {
+            let (t, _q, _) = tenant_queue(key, 0)?;
+            let row = rows::eph_config_decode(value).ok()?;
+            Owner::ns(&t, &namespace_of_eph_options(&row.options))
+        }
         Keyspace::Meta
         | Keyspace::Garbage
         | Keyspace::RequestIds
         | Keyspace::RequestExpiry
         | Keyspace::Flags
         | Keyspace::Quotas
-        | Keyspace::EphConfig
         | Keyspace::Traces
         | Keyspace::TraceNames
         | Keyspace::TraceExpiry
@@ -528,18 +570,45 @@ impl<R: Reads + ?Sized> OwnerReads for StoreOwner<'_, R> {
 // ---------------------------------------------------------------------------
 
 /// The KV namespaces of namespace `ns`: its own (when non-empty), its locks',
-/// its connectors' runtime state, and its feed streams'. The default namespace
-/// has no KV namespace of its own name; its broker-prefixed state lives in
-/// `queen-locks`, `queen-pg` and `queen-feed`.
+/// its connectors' runtime state, its feed streams', and its Kafka topic
+/// records'. The default namespace has no KV namespace of its own name; its
+/// broker-prefixed state lives in `queen-locks`, `queen-pg`, `queen-feed` and
+/// `queen-kafka`.
 pub fn kv_namespaces_of(ns: &str) -> Vec<String> {
-    let mut out = Vec::with_capacity(4);
+    let mut out = Vec::with_capacity(5);
     if !ns.is_empty() {
         out.push(ns.to_string());
     }
     out.push(namespaces::locks_kv_ns(ns));
     out.push(namespaces::pg_kv_ns(ns));
     out.push(namespaces::feed_kv_ns(ns));
+    out.push(namespaces::kafka_kv_ns(ns));
     out
+}
+
+/// The declared ephemeral queues of namespace `k`, read from `r`: every
+/// ephemeral config row of the tenant whose options name the namespace.
+pub fn eph_queues_of<R: Reads + ?Sized>(r: &R, k: &NsKey) -> StoreResult<Vec<String>> {
+    let mut out = Vec::new();
+    r.scan_raw(
+        Keyspace::EphConfig,
+        &[],
+        &keys::eph_config_prefix(&k.tenant),
+        usize::MAX,
+        &mut |key, v| {
+            if let (Some((_t, at)), Ok(row)) = (keys::read_name(key, 0), rows::eph_config_decode(v))
+            {
+                if let Some((q, _)) = keys::read_name(key, at) {
+                    if namespace_of_eph_options(&row.options) == k.namespace {
+                        out.push(q);
+                    }
+                }
+            }
+            true
+        },
+    )?;
+    out.sort();
+    Ok(out)
 }
 
 /// The queues of namespace `k`, read from `r`: every queue of the tenant whose
@@ -683,6 +752,27 @@ pub fn for_each_row<R: Reads + ?Sized>(
     for (key, v) in disc {
         if go {
             go = f(Keyspace::Groups, &key, &v);
+        }
+    }
+    // Declared ephemeral queues of the namespace.
+    let mut ephs = Vec::new();
+    r.scan_raw(
+        Keyspace::EphConfig,
+        &[],
+        &keys::eph_config_prefix(&k.tenant),
+        usize::MAX,
+        &mut |key, v| {
+            if let Ok(row) = rows::eph_config_decode(v) {
+                if namespace_of_eph_options(&row.options) == k.namespace {
+                    ephs.push((key.to_vec(), v.to_vec()));
+                }
+            }
+            true
+        },
+    )?;
+    for (key, v) in ephs {
+        if go {
+            go = f(Keyspace::EphConfig, &key, &v);
         }
     }
     Ok(go)

@@ -56,9 +56,28 @@ import { parseDurationMs } from '../kv/expiry.js'
 /** `.code` of the error a guarded step throws when its lock is not held. */
 export const LOCK_NOT_HELD = 'LOCK_NOT_HELD'
 
+/** Default KV namespace holding lock permits; a scoped lock lives in `queen-locks.<namespace>`. */
+export const LOCK_NAMESPACE = 'queen-locks'
+
+/**
+ * KV namespace holding permits for Queen namespace `namespace`:
+ * `'queen-locks'` when empty, else `'queen-locks.' + namespace`.
+ */
+export function lockKVNamespace(namespace = '') {
+  return namespace ? `${LOCK_NAMESPACE}.${namespace}` : LOCK_NAMESPACE
+}
+
 const NAME_MAX_BYTES = 256
 const OWNER_MAX_BYTES = 256
 const LIMIT_MAX = 1024
+
+function optionalNamespace(ns) {
+  if (ns === undefined || ns === null || ns === '') return ''
+  if (typeof ns !== 'string') {
+    throw new Error(`lock: namespace must be a string, got ${JSON.stringify(ns)}`)
+  }
+  return ns
+}
 
 function requireName(name) {
   // The broker's rule, checked here so the mistake surfaces at the call: no
@@ -149,10 +168,26 @@ export class Locks {
     if (!Array.isArray(operations) || operations.length === 0) {
       throw new Error('locks: batch needs a non-empty array of operations')
     }
-    logger.log('Locks.batch', { count: operations.length, ops: operations.map(o => o.op) })
+    const wireOps = operations.map((op) => {
+      if (!op || typeof op !== 'object') return op
+      const ns = optionalNamespace(op.namespace)
+      if (!ns && 'namespace' in op) {
+        const { namespace: _omitted, ...rest } = op
+        return rest
+      }
+      return op
+    })
+    logger.log('Locks.batch', { count: wireOps.length, ops: wireOps.map(o => o.op) })
+    const route = { kvNamespace: lockKVNamespace(optionalNamespace(wireOps[0]?.namespace)) }
+    // release, renew, and owner-less acquire are not safe to blindly resend on
+    // a dropped connection: if the first attempt committed before disconnecting,
+    // a retry observes `released:false`/`lost` (or takes another slot).
+    const noFailoverRetry = wireOps.some(
+      (op) => op && (op.op === 'release' || op.op === 'renew' || (op.op === 'acquire' && !op.owner))
+    )
     let body
     try {
-      body = await this.#httpClient.post('/api/v1/locks', { operations })
+      body = await this.#httpClient.post('/api/v1/locks', { operations: wireOps }, null, null, null, null, { route, noFailoverRetry })
     } catch (error) {
       // These routes put the code in `error`, which HttpClient maps onto the
       // message: mirror it on `.code` so nobody branches on prose (as Kv does).
@@ -161,9 +196,9 @@ export class Locks {
       throw error
     }
     const results = body && Array.isArray(body.results) ? body.results : null
-    if (!results || results.length !== operations.length) {
+    if (!results || results.length !== wireOps.length) {
       throw new Error(
-        `locks: expected {"results":[...]} with ${operations.length} element(s), got ` +
+        `locks: expected {"results":[...]} with ${wireOps.length} element(s), got ` +
         (results ? `${results.length}` : 'another envelope')
       )
     }
@@ -187,6 +222,8 @@ export class Locks {
    */
   async acquire(name, opts = {}) {
     const op = { op: 'acquire', name: requireName(name), ttlSeconds: lockTtlSeconds(opts) }
+    const ns = optionalNamespace(opts.namespace)
+    if (ns) op.namespace = ns
     if (opts.owner !== undefined && opts.owner !== null) op.owner = requireOwner(opts.owner)
     if (opts.limit !== undefined) {
       if (!Number.isInteger(opts.limit) || opts.limit < 1 || opts.limit > LIMIT_MAX) {
@@ -206,6 +243,8 @@ export class Locks {
     if (!Number.isSafeInteger(op.token) || op.token <= 0) {
       throw new Error('lock: renew needs the token of the permit (the one the last acquire or renew answered)')
     }
+    const ns = optionalNamespace(opts.namespace)
+    if (ns) op.namespace = ns
     if (opts.slot !== undefined) op.slot = opts.slot
     if (opts.owner !== undefined && opts.owner !== null) op.owner = requireOwner(opts.owner)
     return this.#one(op, 'renewed')
@@ -217,13 +256,24 @@ export class Locks {
     if (!Number.isSafeInteger(op.token) || op.token <= 0) {
       throw new Error('lock: release needs the token of the permit (the one the last acquire or renew answered)')
     }
+    const ns = optionalNamespace(opts.namespace)
+    if (ns) op.namespace = ns
     if (opts.slot !== undefined) op.slot = opts.slot
     return this.#one(op, 'released')
   }
 
   /** Who holds it: `{held, holders: [{slot, owner, token, since, expiresAt, renewedAt}]}`. */
-  async get(name) {
-    return this.#one({ op: 'get', name: requireName(name) }, 'held')
+  async get(name, opts = {}) {
+    const op = { op: 'get', name: requireName(name) }
+    const ns = optionalNamespace(opts?.namespace)
+    if (ns) op.namespace = ns
+    return this.#one(op, 'held')
+  }
+
+  /** Who holds the lock in Queen namespace `namespace` (`queen-locks.<namespace>`, or `queen-locks` when empty). */
+  async getIn(namespace, name) {
+    const ns = optionalNamespace(namespace)
+    return this.get(name, ns ? { namespace: ns } : {})
   }
 
   // ---- the handles of this client, for close() -------------------------------
@@ -263,6 +313,7 @@ export class Locks {
 export class Lock {
   #locks
   #name
+  #namespace
   #limit
   #owner
   #ttlSeconds
@@ -284,6 +335,7 @@ export class Lock {
   constructor(locks, name, opts = {}) {
     this.#locks = locks
     this.#name = requireName(name)
+    this.#namespace = optionalNamespace(opts.namespace)
     this.#ttlSeconds = lockTtlSeconds(opts)
     this.#limit = opts.limit ?? 1
     if (!Number.isInteger(this.#limit) || this.#limit < 1 || this.#limit > LIMIT_MAX) {
@@ -302,6 +354,7 @@ export class Lock {
   }
 
   get name() { return this.#name }
+  get namespace() { return this.#namespace }
   get owner() { return this.#owner }
   get limit() { return this.#limit }
   get ttlSeconds() { return this.#ttlSeconds }
@@ -371,6 +424,7 @@ export class Lock {
       const r = await this.#locks.acquire(this.#name, {
         ttlSeconds: this.#ttlSeconds,
         owner: this.#owner,
+        ...(this.#namespace ? { namespace: this.#namespace } : {}),
         ...(this.#limit > 1 ? { limit: this.#limit } : {})
       })
       if (r.acquired) {
@@ -409,7 +463,8 @@ export class Lock {
       token,
       slot: this.#slot,
       ttlSeconds: this.#ttlSeconds,
-      owner: this.#owner
+      owner: this.#owner,
+      ...(this.#namespace ? { namespace: this.#namespace } : {})
     })
     // Released, or lost, while the renew was in flight: its answer is about a
     // permit this handle no longer has.
@@ -436,7 +491,11 @@ export class Lock {
     const token = this.#token
     const slot = this.#slot
     this.#drop()
-    const r = await this.#locks.release(this.#name, { token, slot })
+    const r = await this.#locks.release(this.#name, {
+      token,
+      slot,
+      ...(this.#namespace ? { namespace: this.#namespace } : {})
+    })
     logger.log('Lock.release', { name: this.#name, released: r.released })
     return r.released === true
   }
