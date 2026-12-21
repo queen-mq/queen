@@ -33,6 +33,16 @@ type observation struct {
 	// The pod that gave the leader's view of the membership.
 	via string
 	o   Observed
+	// The client of this cluster's raft group: its probes and changes.
+	bc *broker.Client
+	// The pod template wanted for a StatefulSet of n pods: the cluster's
+	// own, or a sub-cluster's (`subStatefulSet`), which carries its number
+	// and the catalog's addresses.
+	tmpl func(pods int) corev1.PodTemplateSpec
+	// On the pods that hold the catalog: its client, and the pod that gave
+	// its leader's view.
+	catalog    *broker.Client
+	catalogVia string
 }
 
 // progress remembers where the leader last saw each member, to tell a voter
@@ -83,11 +93,16 @@ func (p *progress) forget(key types.NamespacedName) {
 	delete(p.seen, key)
 }
 
-func (r *QueenClusterReconciler) observe(ctx context.Context, qc *queenv1.QueenCluster, sts *appsv1.StatefulSet, bc *broker.Client) (*observation, error) {
+// observe reads the cluster `qc` describes (the cluster's own StatefulSet,
+// or a sub-cluster's as its view sees it) through bc, the client of its raft
+// group. tmpl is its pod template; cc, when its pods hold the catalog, the
+// catalog's client.
+func (r *QueenClusterReconciler) observe(ctx context.Context, qc *queenv1.QueenCluster, sts *appsv1.StatefulSet, bc *broker.Client,
+	tmpl func(pods int) corev1.PodTemplateSpec, cc *broker.Client) (*observation, error) {
 	now := r.now()
 	key := client.ObjectKeyFromObject(qc)
 	pods := int(*sts.Spec.Replicas)
-	obs := &observation{sts: sts, pods: map[int]*corev1.Pod{}}
+	obs := &observation{sts: sts, pods: map[int]*corev1.Pod{}, bc: bc, tmpl: tmpl, catalog: cc}
 
 	var list corev1.PodList
 	if err := r.List(ctx, &list, client.InNamespace(qc.Namespace), client.MatchingLabels(selectorLabels(qc))); err != nil {
@@ -103,7 +118,7 @@ func (r *QueenClusterReconciler) observe(ctx context.Context, qc *queenv1.QueenC
 		Voters:          int(qc.Spec.Replicas),
 		StatefulSetPods: pods,
 		Size:            qc.Spec.Storage.Size,
-		Hash:            podTemplate(qc, pods).Annotations[hashAnnotation],
+		Hash:            tmpl(pods).Annotations[hashAnnotation],
 		Formed:          len(qc.Status.Voters) > 0,
 		LastPhase:       qc.Status.Phase,
 		MinReady:        time.Duration(qc.Spec.MinReadySeconds) * time.Second,
@@ -196,6 +211,24 @@ func (r *QueenClusterReconciler) observe(ctx context.Context, qc *queenv1.QueenC
 	}
 	if o.Membership != nil {
 		o.Stalled = r.progress.stalled(key, o.Membership, now)
+	}
+
+	// The catalog's membership, the same way, from the pods that hold it.
+	if cc != nil {
+		o.CatalogMode = true
+		o.CatalogFormed = len(qc.Status.CatalogVoters) > 0
+		for i := 0; i < pods && o.Catalog == nil; i++ {
+			if o.Pods[i].Health == nil {
+				continue
+			}
+			mctx, cancel := context.WithTimeout(ctx, brokerTimeout)
+			m, err := cc.Membership(mctx, podName(qc, i))
+			cancel()
+			if err == nil && m.Source == "leader" && m.Leader != nil {
+				o.Catalog = m
+				obs.catalogVia = podName(qc, i)
+			}
+		}
 	}
 
 	if pod := qc.Annotations[queenv1.ReplaceAnnotation]; pod != "" {

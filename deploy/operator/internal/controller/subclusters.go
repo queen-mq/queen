@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -54,15 +56,41 @@ func retiredSubClusters(ctx context.Context, qc *queenv1.QueenCluster, bc *broke
 	return nil, last
 }
 
-// syncSubClusters keeps one StatefulSet and one peer Service per listed
-// sub-cluster, and removes a sub-cluster that left the list once the
-// catalog says it is retired. A sub-cluster keeps the size it was created
-// with: its membership is its own Raft group's. The answer is what holds
-// the cluster up, empty when nothing does.
+// syncSubClusters keeps one StatefulSet, one peer Service and one disruption
+// budget per listed sub-cluster, and removes a sub-cluster that left the list
+// once the catalog says it is retired, then its volume claims. A number the
+// catalog lists as retired is never created again. A sub-cluster's size
+// changes like the cluster's (its own Raft group's membership), between 3 and
+// 5 only. The answer is what holds the cluster up, empty when nothing does.
 func (r *QueenClusterReconciler) syncSubClusters(ctx context.Context, qc *queenv1.QueenCluster, bc *broker.Client) (string, error) {
 	listed := map[int32]bool{}
+	var held []string
+	// The catalog's retired numbers, read once and only when needed.
+	var retired map[int32]bool
+	var retiredErr error
+	readRetired := func() (map[int32]bool, error) {
+		if retired == nil && retiredErr == nil {
+			retired, retiredErr = retiredSubClusters(ctx, qc, bc)
+		}
+		return retired, retiredErr
+	}
 	for _, sc := range qc.Spec.SubClusters {
 		listed[sc.Number] = true
+		var sts appsv1.StatefulSet
+		key := types.NamespacedName{Namespace: qc.Namespace, Name: subName(qc, sc.Number)}
+		err := r.Get(ctx, key, &sts)
+		if err != nil && !apierrors.IsNotFound(err) {
+			return "", err
+		}
+		if apierrors.IsNotFound(err) {
+			// A number is never used twice: the catalog refuses the nodes of
+			// a retired one. A catalog that cannot be read (none yet, while
+			// the first sub-cluster is made) knows no retired number.
+			if ret, err := readRetired(); err == nil && ret[sc.Number] {
+				held = append(held, fmt.Sprintf("sub-cluster %d was retired and a number is never used twice: list the new one under a new number", sc.Number))
+				continue
+			}
+		}
 		want := subHeadlessService(qc, sc)
 		got := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: want.Name, Namespace: want.Namespace}}
 		if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, got, func() error {
@@ -77,9 +105,15 @@ func (r *QueenClusterReconciler) syncSubClusters(ctx context.Context, qc *queenv
 		}); err != nil {
 			return "", err
 		}
-		var sts appsv1.StatefulSet
-		key := types.NamespacedName{Namespace: qc.Namespace, Name: subName(qc, sc.Number)}
-		err := r.Get(ctx, key, &sts)
+		wantPDB := subDisruptionBudget(qc, sc)
+		gotPDB := &policyv1.PodDisruptionBudget{ObjectMeta: metav1.ObjectMeta{Name: wantPDB.Name, Namespace: wantPDB.Namespace}}
+		if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, gotPDB, func() error {
+			gotPDB.Labels = mergeLabels(gotPDB.Labels, wantPDB.Labels)
+			gotPDB.Spec = wantPDB.Spec
+			return controllerutil.SetControllerReference(qc, gotPDB, r.Scheme)
+		}); err != nil {
+			return "", err
+		}
 		if apierrors.IsNotFound(err) {
 			fresh := subStatefulSet(qc, sc, int(subView(qc, sc).Spec.Replicas))
 			if err := controllerutil.SetControllerReference(qc, fresh, r.Scheme); err != nil {
@@ -90,9 +124,6 @@ func (r *QueenClusterReconciler) syncSubClusters(ctx context.Context, qc *queenv
 			}
 			r.event(qc, "SubClusterCreated", "created sub-cluster %d: StatefulSet %s with %d pods", sc.Number, fresh.Name, *fresh.Spec.Replicas)
 			continue
-		}
-		if err != nil {
-			return "", err
 		}
 		want2 := subStatefulSet(qc, sc, int(*sts.Spec.Replicas))
 		before := sts.DeepCopy()
@@ -115,36 +146,133 @@ func (r *QueenClusterReconciler) syncSubClusters(ctx context.Context, qc *queenv
 		return "", err
 	}
 	var gone []appsv1.StatefulSet
+	running := map[int32]bool{}
 	for _, sts := range all.Items {
 		n, err := strconv.Atoi(sts.Labels[subClusterLabel])
-		if err != nil || listed[int32(n)] || !metav1.IsControlledBy(&sts, qc) {
+		if err != nil || !metav1.IsControlledBy(&sts, qc) {
+			continue
+		}
+		running[int32(n)] = true
+		if listed[int32(n)] {
 			continue
 		}
 		gone = append(gone, sts)
 	}
-	if len(gone) == 0 {
-		return "", nil
+	pruneSubStatus(qc, listed, running)
+	if len(gone) > 0 {
+		ret, err := readRetired()
+		if err != nil {
+			held = append(held, fmt.Sprintf("a sub-cluster left the list and the catalog cannot be read to see whether it is retired: %v", err))
+			return strings.Join(held, "; "), nil
+		}
+		for i := range gone {
+			sts := &gone[i]
+			n, _ := strconv.Atoi(sts.Labels[subClusterLabel])
+			if !ret[int32(n)] {
+				held = append(held, fmt.Sprintf("sub-cluster %d left the list but is not retired: move its namespaces out and retire it (POST /api/v1/cluster/sub-clusters/%d/retire) first; it keeps running", n, n))
+				continue
+			}
+			if err := r.Delete(ctx, sts); err != nil && !apierrors.IsNotFound(err) {
+				return "", err
+			}
+			svc := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: headlessName(&queenv1.QueenCluster{ObjectMeta: metav1.ObjectMeta{Name: sts.Name}}), Namespace: qc.Namespace}}
+			if err := r.Delete(ctx, svc); err != nil && !apierrors.IsNotFound(err) {
+				return "", err
+			}
+			pdb := &policyv1.PodDisruptionBudget{ObjectMeta: metav1.ObjectMeta{Name: sts.Name, Namespace: qc.Namespace}}
+			if err := r.Delete(ctx, pdb); err != nil && !apierrors.IsNotFound(err) {
+				return "", err
+			}
+			r.event(qc, "SubClusterRemoved", "removed retired sub-cluster %d (StatefulSet %s); its volume claims go once its pods are gone", n, sts.Name)
+			delete(running, int32(n))
+		}
+		pruneSubStatus(qc, listed, running)
 	}
-	retired, err := retiredSubClusters(ctx, qc, bc)
+	if err := r.deleteRetiredClaims(ctx, qc, listed, running, readRetired); err != nil {
+		return "", err
+	}
+	return strings.Join(held, "; "), nil
+}
+
+// deleteRetiredClaims deletes the volume claims of a sub-cluster the catalog
+// lists as retired, once nothing of it is left: not listed, no StatefulSet,
+// no pod. A retired sub-cluster owns nothing (the retire refuses one that
+// does), and its number is never used again, so its claims would only cost
+// their disks. Each is deleted by the UID it was seen with.
+func (r *QueenClusterReconciler) deleteRetiredClaims(ctx context.Context, qc *queenv1.QueenCluster,
+	listed, running map[int32]bool, readRetired func() (map[int32]bool, error)) error {
+	var claims corev1.PersistentVolumeClaimList
+	if err := r.List(ctx, &claims, client.InNamespace(qc.Namespace)); err != nil {
+		return err
+	}
+	byNumber := map[int32][]corev1.PersistentVolumeClaim{}
+	for _, c := range claims.Items {
+		n, ok := subClaimNumber(qc, c.Name)
+		if !ok || listed[n] || running[n] || c.DeletionTimestamp != nil {
+			continue
+		}
+		byNumber[n] = append(byNumber[n], c)
+	}
+	if len(byNumber) == 0 {
+		return nil
+	}
+	ret, err := readRetired()
 	if err != nil {
-		return fmt.Sprintf("a sub-cluster left the list and the catalog cannot be read to see whether it is retired: %v", err), nil
+		return nil
 	}
-	for i := range gone {
-		sts := &gone[i]
-		n, _ := strconv.Atoi(sts.Labels[subClusterLabel])
-		if !retired[int32(n)] {
-			return fmt.Sprintf("sub-cluster %d left the list but is not retired: move its namespaces out and retire it (POST /api/v1/cluster/sub-clusters/%d/retire) first; it keeps running", n, n), nil
+	for n, cs := range byNumber {
+		if !ret[n] {
+			continue
 		}
-		if err := r.Delete(ctx, sts); err != nil && !apierrors.IsNotFound(err) {
-			return "", err
+		var pods corev1.PodList
+		if err := r.List(ctx, &pods, client.InNamespace(qc.Namespace), client.MatchingLabels(selectorLabels(&queenv1.QueenCluster{ObjectMeta: metav1.ObjectMeta{Name: subName(qc, n)}}))); err != nil {
+			return err
 		}
-		svc := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: headlessName(&queenv1.QueenCluster{ObjectMeta: metav1.ObjectMeta{Name: sts.Name}}), Namespace: qc.Namespace}}
-		if err := r.Delete(ctx, svc); err != nil && !apierrors.IsNotFound(err) {
-			return "", err
+		if len(pods.Items) > 0 {
+			continue
 		}
-		r.event(qc, "SubClusterRemoved", "removed retired sub-cluster %d (StatefulSet %s; its volume claims are kept)", n, sts.Name)
+		for i := range cs {
+			uid := cs[i].UID
+			if err := r.Delete(ctx, &cs[i], client.Preconditions{UID: &uid}); err != nil && !apierrors.IsNotFound(err) {
+				return err
+			}
+		}
+		r.event(qc, "SubClusterVolumesDeleted", "deleted the %d volume claims of retired sub-cluster %d", len(cs), n)
 	}
-	return "", nil
+	return nil
+}
+
+// subClaimNumber is the sub-cluster number of a claim of a sub-cluster's
+// StatefulSet: data-<cluster>-sc<number>-<ordinal>.
+func subClaimNumber(qc *queenv1.QueenCluster, name string) (int32, bool) {
+	rest, ok := strings.CutPrefix(name, dataVolume+"-"+qc.Name+"-sc")
+	if !ok {
+		return 0, false
+	}
+	num, ord, ok := strings.Cut(rest, "-")
+	if !ok {
+		return 0, false
+	}
+	n, err := strconv.Atoi(num)
+	if err != nil || n < 1 || strconv.Itoa(n) != num {
+		return 0, false
+	}
+	if o, err := strconv.Atoi(ord); err != nil || o < 0 || strconv.Itoa(o) != ord {
+		return 0, false
+	}
+	return int32(n), true
+}
+
+// pruneSubStatus drops the status of a sub-cluster that is neither listed
+// nor running any more.
+func pruneSubStatus(qc *queenv1.QueenCluster, listed, running map[int32]bool) {
+	kept := qc.Status.SubClusters[:0]
+	for _, s := range qc.Status.SubClusters {
+		if listed[s.Number] || running[s.Number] {
+			kept = append(kept, s)
+		}
+	}
+	qc.Status.SubClusters = kept
 }
 
 // reconcileSubCluster runs the cluster's own steps (observe, plan, act) on
@@ -154,8 +282,11 @@ func (r *QueenClusterReconciler) syncSubClusters(ctx context.Context, qc *queenv
 func (r *QueenClusterReconciler) reconcileSubCluster(ctx context.Context, qc *queenv1.QueenCluster, sc queenv1.SubClusterSpec, sts *appsv1.StatefulSet) error {
 	v := subView(qc, sc)
 	v.Status = clusterStatusOf(subStatus(qc, sc.Number))
-	bc := &broker.Client{T: r.Transport(v)}
-	obs, err := r.observe(ctx, v, sts, bc)
+	// Every request names the sub-cluster's own group: its nodes run that
+	// group alone and learn the others from the catalog.
+	bc := &broker.Client{T: r.Transport(v), Group: strconv.Itoa(int(sc.Number))}
+	tmpl := func(pods int) corev1.PodTemplateSpec { return subStatefulSet(qc, sc, pods).Spec.Template }
+	obs, err := r.observe(ctx, v, sts, bc, tmpl, nil)
 	if err != nil {
 		return err
 	}

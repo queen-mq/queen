@@ -93,6 +93,18 @@ type Observed struct {
 	// The claims of the pods the StatefulSet no longer asks for: what a
 	// scale-down left, the operator's or anyone's.
 	Leftover []LeftoverClaim
+
+	// A cluster made of sub-clusters: these pods (sub-cluster 0's) also hold
+	// the catalog, a raft group of its own over the same nodes. Its members
+	// follow this group's voters: a node leaves the catalog before it
+	// leaves the cluster, and joins it once it is a voter again.
+	CatalogMode bool
+	// The catalog's membership as its leader sees it; nil when no pod gave
+	// that view.
+	Catalog *broker.Membership
+	// The catalog had voters at an earlier look: one that cannot be read now
+	// is not still forming.
+	CatalogFormed bool
 }
 
 type ActionKind int
@@ -167,6 +179,9 @@ type Action struct {
 	Pods    int
 	// The step stops a pod: a write must commit through another pod first.
 	Disruptive bool
+	// A membership change of the catalog's own raft group, not of the
+	// cluster's.
+	Catalog bool
 }
 
 func wait(phase, format string, args ...any) Action {
@@ -215,6 +230,9 @@ func plan(o *Observed) Action {
 	if m.ChangeInFlight || len(m.Joint) > 0 {
 		return wait(PhaseScaling, "a membership change is in flight")
 	}
+	if c := o.Catalog; o.CatalogMode && c != nil && (c.ChangeInFlight || len(c.Joint) > 0) {
+		return wait(PhaseScaling, "a change of the catalog's membership is in flight")
+	}
 
 	if o.ReplacePod != "" {
 		if a, decided := planReplace(o); decided {
@@ -227,8 +245,12 @@ func plan(o *Observed) Action {
 	if a, decided := planMembers(o); decided {
 		return a
 	}
+	if a, decided := planCatalogMembers(o); decided {
+		return a
+	}
 	if o.ReplacePod != "" {
-		// The node is a voter again: the replacement is over.
+		// The node is a voter again, of the catalog too: the replacement is
+		// over.
 		return Action{Kind: FinishReplace, Phase: PhaseReplacing, Ordinal: o.ReplaceOrdinal,
 			Message: fmt.Sprintf("pod %d is a voter again", o.ReplaceOrdinal)}
 	}
@@ -265,6 +287,13 @@ func planReplace(o *Observed) (Action, bool) {
 		}
 		return Action{Kind: StartReplace, Phase: PhaseReplacing, Ordinal: i,
 			Message: fmt.Sprintf("replacing pod %d", i)}, true
+	}
+	if o.CatalogMode && p.ClaimExists && p.ClaimUID == o.ReplaceClaimUID {
+		// The volume holds the node's copy of the catalog too: the node
+		// leaves the catalog first, for the same reason.
+		if a, decided := catalogLeave(o, i, PhaseReplacing); decided {
+			return a, true
+		}
 	}
 	if m.IsMember(id) && p.ClaimExists && p.ClaimUID == o.ReplaceClaimUID {
 		// Still on the volume to replace: out of the membership first. A
@@ -386,6 +415,11 @@ func planMembers(o *Observed) (Action, bool) {
 		sort.Slice(extra, func(a, b int) bool { return extra[a] > extra[b] })
 		id := extra[0]
 		i := int(id - 1)
+		if o.CatalogMode {
+			if a, decided := catalogLeave(o, i, PhaseScaling); decided {
+				return a, true
+			}
+		}
 		if *m.Leader == id {
 			p := o.pod(i)
 			if p == nil || !p.Exists || p.Terminating {
@@ -510,7 +544,137 @@ func notSafeToStop(o *Observed, target int) string {
 			return fmt.Sprintf("node %d is behind the leader%s", id, lagText(mem))
 		}
 	}
+	return catalogNotSafeToStop(o, target)
+}
+
+// catalogNotSafeToStop is notSafeToStop for the catalog's own raft group,
+// on the pods that hold it: stopping one must not cost the catalog its
+// majority either. A voter whose pod still runs an older template is left
+// to the cluster's own checks above (its pod is Ready, its node live): it
+// may not run the catalog yet, while the cluster turns into one made of
+// sub-clusters one pod at a time.
+func catalogNotSafeToStop(o *Observed, target int) string {
+	if !o.CatalogMode {
+		return ""
+	}
+	c := o.Catalog
+	if c == nil || c.Leader == nil {
+		if o.CatalogFormed {
+			return "no pod answers with a leader's view of the catalog's membership"
+		}
+		return ""
+	}
+	for _, id := range c.Voters {
+		i := int(id - 1)
+		if (target >= 0 && i == target) || i >= len(o.Pods) {
+			continue
+		}
+		if p := o.pod(i); p == nil || p.Hash != o.Hash {
+			continue
+		}
+		mem := c.Member(id)
+		if mem == nil || !mem.Live {
+			return fmt.Sprintf("the catalog's leader has not heard from node %d", id)
+		}
+		if mem.Lag == nil || *mem.Lag > c.PromoteMaxLag {
+			return fmt.Sprintf("node %d is behind the catalog's leader%s", id, lagText(mem))
+		}
+	}
 	return ""
+}
+
+// catalogLeave takes node `ordinal`+1 out of the catalog before it leaves
+// the cluster or loses its volume: the catalog's leader first hands its
+// leadership away, then removes it. Not decided once the node is out.
+func catalogLeave(o *Observed, ordinal int, phase string) (Action, bool) {
+	id := nodeID(ordinal)
+	c := o.Catalog
+	if c == nil || c.Leader == nil {
+		if !o.CatalogFormed {
+			// No catalog yet: nothing to leave.
+			return Action{}, false
+		}
+		return wait(phase, "node %d holds a copy of the catalog, whose membership cannot be read: it stays until it can leave the catalog first", id), true
+	}
+	if !c.IsMember(id) {
+		return Action{}, false
+	}
+	if *c.Leader == id {
+		p := o.pod(ordinal)
+		if p == nil || !p.Exists || p.Terminating {
+			return wait(phase, "node %d leads the catalog and is leaving it: waiting for another leader", id), true
+		}
+		return Action{Kind: RestartPod, Phase: phase, Ordinal: ordinal, Disruptive: true,
+			Message: fmt.Sprintf("node %d leads the catalog: stopping its pod once so it hands leadership away before it leaves the catalog", id)}, true
+	}
+	return Action{Kind: RemoveMember, Catalog: true, Phase: phase, NodeIDs: []int64{id}, Ordinal: ordinal,
+		Message: fmt.Sprintf("removing node %d from the catalog", id)}, true
+}
+
+// planCatalogMembers brings the catalog's members to the cluster's voters
+// 1..Voters, once the cluster's own membership is whole: a voter missing
+// from it (a new pod, or one whose volume was replaced) is added as a
+// learner and promoted once it caught up; a member that is no voter wanted
+// is removed (a scale-down takes its node out before, catalogLeave).
+//
+// Before the catalog has ever had a leader it forms on its own, from the
+// pods' peer list: nothing is done.
+func planCatalogMembers(o *Observed) (Action, bool) {
+	if !o.CatalogMode {
+		return Action{}, false
+	}
+	c := o.Catalog
+	if c == nil || c.Leader == nil {
+		if !o.CatalogFormed {
+			return Action{}, false
+		}
+		return wait(o.ongoing(PhaseDegraded), "no pod answers with a leader's view of the catalog's membership: an election is under way, or the catalog lost its majority"), true
+	}
+	phase := PhaseScaling
+	if o.ReplacePod != "" {
+		phase = PhaseReplacing
+	}
+	var missing, learners []int64
+	for i := 0; i < o.Voters; i++ {
+		id := nodeID(i)
+		switch {
+		case c.IsVoter(id):
+		case c.IsLearner(id):
+			learners = append(learners, id)
+		default:
+			missing = append(missing, id)
+		}
+	}
+	for _, id := range missing {
+		i := int(id - 1)
+		p := o.pod(i)
+		if p == nil || !p.Exists || p.Terminating || !p.Running || p.Health == nil {
+			return wait(phase, "waiting for pod %d to start before node %d joins the catalog", i, id), true
+		}
+		return Action{Kind: AddLearner, Catalog: true, Phase: phase, Ordinal: i, NodeIDs: []int64{id},
+			Message: fmt.Sprintf("adding node %d to the catalog as a learner", id)}, true
+	}
+	if len(learners) > 0 {
+		for _, id := range learners {
+			mem := c.Member(id)
+			if mem == nil || !mem.Live || mem.Lag == nil || *mem.Lag > c.PromoteMaxLag {
+				return wait(phase, "catalog learner %d is catching up%s", id, lagText(mem)), true
+			}
+		}
+		return Action{Kind: Promote, Catalog: true, Phase: phase, NodeIDs: learners,
+			Message: fmt.Sprintf("promoting %s to voters of the catalog", idsText(learners))}, true
+	}
+	var extra []int64
+	for _, id := range append(append([]int64{}, c.Voters...), c.Learners...) {
+		if id > int64(o.Voters) {
+			extra = append(extra, id)
+		}
+	}
+	if len(extra) > 0 {
+		sort.Slice(extra, func(a, b int) bool { return extra[a] > extra[b] })
+		return catalogLeave(o, int(extra[0]-1), phase)
+	}
+	return Action{}, false
 }
 
 func lagText(m *broker.Member) string {

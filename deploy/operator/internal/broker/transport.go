@@ -8,7 +8,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
+	"strings"
 
 	"k8s.io/client-go/rest"
 )
@@ -50,12 +52,27 @@ type ViaAPIServer struct {
 }
 
 func (v *ViaAPIServer) Do(ctx context.Context, pod, method, path string, body []byte) (int, []byte, error) {
+	// The query goes as the request's own parameters, which the API server
+	// passes on to the pod: in the suffix its `?` would be escaped into the
+	// path, and the broker would never see `?group=`.
+	path, rawQuery, _ := strings.Cut(path, "?")
 	req := v.REST.Verb(method).
 		Namespace(v.Namespace).
 		Resource("pods").
 		Name(net.JoinHostPort(pod, strconv.Itoa(int(v.Port)))).
 		SubResource("proxy").
 		Suffix(path)
+	if rawQuery != "" {
+		q, err := url.ParseQuery(rawQuery)
+		if err != nil {
+			return 0, nil, fmt.Errorf("the query of %s: %w", path, err)
+		}
+		for k, vs := range q {
+			for _, val := range vs {
+				req = req.Param(k, val)
+			}
+		}
+	}
 	if body != nil {
 		req = req.SetHeader("Content-Type", "application/json").Body(body)
 	}

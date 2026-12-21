@@ -134,8 +134,16 @@ func (r *QueenClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return ctrl.Result{}, err
 	}
 
+	// A cluster made of sub-clusters: every request names its raft group,
+	// and these pods hold the catalog too.
 	bc := &broker.Client{T: r.Transport(&qc)}
-	obs, err := r.observe(ctx, &qc, &sts, bc)
+	var cc *broker.Client
+	if madeOfSubClusters(&qc) {
+		bc.Group = "0"
+		cc = &broker.Client{T: r.Transport(&qc), Group: broker.CatalogGroup}
+	}
+	tmpl := func(pods int) corev1.PodTemplateSpec { return podTemplate(&qc, pods) }
+	obs, err := r.observe(ctx, &qc, &sts, bc, tmpl, cc)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -233,7 +241,8 @@ func setDefaults(qc *queenv1.QueenCluster) {
 }
 
 func (r *QueenClusterReconciler) syncServices(ctx context.Context, qc *queenv1.QueenCluster) error {
-	services := []*corev1.Service{clientService(qc), headlessService(qc)}
+	every := madeOfSubClusters(qc) && r.ownPodsCarryClusterLabel(ctx, qc)
+	services := []*corev1.Service{clientService(qc, every), headlessService(qc)}
 	if qc.Spec.Proxy.Enabled {
 		services = append(services, proxyService(qc))
 	}
@@ -269,6 +278,29 @@ func (r *QueenClusterReconciler) syncServices(ctx context.Context, qc *queenv1.Q
 		return controllerutil.SetControllerReference(qc, got, r.Scheme)
 	})
 	return err
+}
+
+// ownPodsCarryClusterLabel says whether every pod of the cluster's own
+// StatefulSet carries the cluster label: the client Service selects every
+// sub-cluster's pods by it only then, so pods that have not restarted into
+// it yet stay in the Service.
+func (r *QueenClusterReconciler) ownPodsCarryClusterLabel(ctx context.Context, qc *queenv1.QueenCluster) bool {
+	var list corev1.PodList
+	if err := r.List(ctx, &list, client.InNamespace(qc.Namespace), client.MatchingLabels(selectorLabels(qc))); err != nil {
+		return false
+	}
+	found := false
+	for i := range list.Items {
+		p := &list.Items[i]
+		if _, ok := ordinalOf(qc, p.Name); !ok || p.DeletionTimestamp != nil {
+			continue
+		}
+		if p.Labels[clusterLabel] != qc.Name {
+			return false
+		}
+		found = true
+	}
+	return found
 }
 
 func mergeLabels(have, want map[string]string) map[string]string {
@@ -357,24 +389,27 @@ func (r *QueenClusterReconciler) act(ctx context.Context, qc *queenv1.QueenClust
 	case ScalePods:
 		before := obs.sts.DeepCopy()
 		obs.sts.Spec.Replicas = ptr.To(int32(a.Pods))
-		obs.sts.Spec.Template = statefulSet(qc, a.Pods).Spec.Template
+		obs.sts.Spec.Template = obs.tmpl(a.Pods)
 		if err := r.Patch(ctx, obs.sts, client.MergeFrom(before)); err != nil {
 			return a, err
 		}
 
 	case AddLearner:
+		mc, via := membershipOf(obs, bc, a)
 		id := a.NodeIDs[0]
-		if _, err := bc.AddLearner(cctx, obs.via, id, raftAddr(qc, a.Ordinal), httpAddr(qc, a.Ordinal)); err != nil {
+		if _, err := mc.AddLearner(cctx, via, id, raftAddr(qc, a.Ordinal), httpAddr(qc, a.Ordinal)); err != nil {
 			return refusedOrError(a, err)
 		}
 
 	case Promote:
-		if _, err := bc.Promote(cctx, obs.via, a.NodeIDs); err != nil {
+		mc, via := membershipOf(obs, bc, a)
+		if _, err := mc.Promote(cctx, via, a.NodeIDs); err != nil {
 			return refusedOrError(a, err)
 		}
 
 	case RemoveMember:
-		if _, err := bc.Remove(cctx, obs.via, a.NodeIDs[0]); err != nil {
+		mc, via := membershipOf(obs, bc, a)
+		if _, err := mc.Remove(cctx, via, a.NodeIDs[0]); err != nil {
 			return refusedOrError(a, err)
 		}
 
@@ -450,9 +485,36 @@ func (r *QueenClusterReconciler) act(ctx context.Context, qc *queenv1.QueenClust
 			}
 		}
 	}
+	// A sub-cluster's step is the cluster's event, named by the
+	// sub-cluster's StatefulSet: its view is no object of its own.
+	if owner != nil && owner != qc {
+		logger.Info(a.Message, "phase", a.Phase, "statefulSet", qc.Name)
+		r.event(owner, a.Kind.Reason(), "%s: %s", qc.Name, a.Message)
+		return a, nil
+	}
 	logger.Info(a.Message, "phase", a.Phase)
 	r.event(qc, a.Kind.Reason(), "%s", a.Message)
 	return a, nil
+}
+
+// membershipOf is the client and the leader's pod a membership change of
+// step `a` goes through: the catalog's for a change of the catalog, else the
+// cluster's own.
+func membershipOf(obs *observation, bc *broker.Client, a Action) (*broker.Client, string) {
+	if a.Catalog && obs.catalog != nil {
+		return obs.catalog, obs.catalogVia
+	}
+	return bc, obs.via
+}
+
+// madeOfSubClusters says whether the cluster is one of sub-clusters: its own
+// pods are sub-cluster 0's and hold the catalog. Once its catalog has had
+// voters it stays one with no other sub-cluster listed: sub-cluster 0 keeps
+// the catalog, its record of the retired numbers among it, and its pods are
+// not restarted into a cluster of one group (whose requests their broker
+// would no longer answer the same way).
+func madeOfSubClusters(qc *queenv1.QueenCluster) bool {
+	return len(qc.Spec.SubClusters) > 0 || len(qc.Status.CatalogVoters) > 0
 }
 
 // A refusal with a code is the leader's answer to the state the cluster is
@@ -509,8 +571,15 @@ func (r *QueenClusterReconciler) fillStatus(ctx context.Context, qc *queenv1.Que
 		// A cluster at rest proves it commits once a minute; a step that
 		// stops a pod already did.
 		if o.Membership != nil && (st.LastProbeTime == nil || r.now().Sub(st.LastProbeTime.Time) >= probeEvery) {
-			bc := &broker.Client{T: r.Transport(qc)}
+			bc := obs.bc
+			if bc == nil {
+				bc = &broker.Client{T: r.Transport(qc)}
+			}
 			_ = r.probe(ctx, qc, obs, bc, -1)
+		}
+		if c := o.Catalog; c != nil {
+			st.CatalogLeader = *c.Leader
+			st.CatalogVoters, st.CatalogLearners = c.Voters, c.Learners
 		}
 		st.Members = st.Members[:0]
 		version, mixed := "", false
@@ -577,11 +646,7 @@ func (r *QueenClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	// A pod belongs to the StatefulSet, not to the QueenCluster: its changes
 	// reach the cluster through the instance label.
 	podToCluster := handler.EnqueueRequestsFromMapFunc(func(_ context.Context, o client.Object) []reconcile.Request {
-		l := o.GetLabels()
-		if l["app.kubernetes.io/name"] != "queen" || l["app.kubernetes.io/instance"] == "" {
-			return nil
-		}
-		return []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: o.GetNamespace(), Name: l["app.kubernetes.io/instance"]}}}
+		return podCluster(o)
 	})
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&queenv1.QueenCluster{}).
@@ -592,12 +657,40 @@ func (r *QueenClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Complete(r)
 }
 
-// hasSubClusters says whether StatefulSets of this cluster's sub-clusters
-// exist: with the list emptied, the last ones still need their removal.
+// podCluster is the QueenCluster a pod's change is reconciled for: its
+// instance's, or for a sub-cluster's pod (whose instance is the sub-cluster's
+// own name) the cluster it is part of.
+func podCluster(o client.Object) []reconcile.Request {
+	l := o.GetLabels()
+	if l["app.kubernetes.io/name"] != "queen" || l["app.kubernetes.io/instance"] == "" {
+		return nil
+	}
+	name := l["app.kubernetes.io/instance"]
+	if c := l[clusterLabel]; c != "" {
+		name = c
+	}
+	return []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: o.GetNamespace(), Name: name}}}
+}
+
+// hasSubClusters says whether anything of this cluster's sub-clusters is
+// left: a StatefulSet, a status, a volume claim. With the list emptied, the
+// last ones still need their removal, and a retired one's claims theirs.
 func (r *QueenClusterReconciler) hasSubClusters(ctx context.Context, qc *queenv1.QueenCluster) bool {
+	if len(qc.Status.SubClusters) > 0 {
+		return true
+	}
 	var all appsv1.StatefulSetList
-	if err := r.List(ctx, &all, client.InNamespace(qc.Namespace), client.MatchingLabels{clusterLabel: qc.Name}); err != nil {
+	if err := r.List(ctx, &all, client.InNamespace(qc.Namespace), client.MatchingLabels{clusterLabel: qc.Name}); err == nil && len(all.Items) > 0 {
+		return true
+	}
+	var claims corev1.PersistentVolumeClaimList
+	if err := r.List(ctx, &claims, client.InNamespace(qc.Namespace)); err != nil {
 		return false
 	}
-	return len(all.Items) > 0
+	for _, c := range claims.Items {
+		if _, ok := subClaimNumber(qc, c.Name); ok {
+			return true
+		}
+	}
+	return false
 }

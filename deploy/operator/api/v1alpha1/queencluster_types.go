@@ -9,6 +9,10 @@ import (
 // storage.dataSubdir is held here rather than on its field: a rule on a field
 // does not run when the old object did not have it.
 // +kubebuilder:validation:XValidation:rule="(has(self.storage) && has(self.storage.dataSubdir) ? self.storage.dataSubdir : '') == (has(oldSelf.storage) && has(oldSelf.storage.dataSubdir) ? oldSelf.storage.dataSubdir : '')",message="storage.dataSubdir is where every node keeps its data: it cannot change once the cluster exists"
+// The size of sub-cluster 0 in a cluster made of sub-clusters: a transaction
+// across namespaces is never decided in a sub-cluster of one node while a
+// bigger one takes part, so a size of 1 is fixed there.
+// +kubebuilder:validation:XValidation:rule="!has(self.subClusters) || size(self.subClusters) == 0 || !has(oldSelf.replicas) || !has(self.replicas) || self.replicas == oldSelf.replicas || (self.replicas != 1 && oldSelf.replicas != 1)",message="in a cluster made of sub-clusters, replicas changes between 3 and 5 only: a sub-cluster of one node decides no transaction while a bigger one takes part"
 
 // QueenClusterSpec is the cluster an operator wants: the release it runs, how
 // many voters it has and what each pod gets.
@@ -36,7 +40,9 @@ type QueenClusterSpec struct {
 	ContainerName string `json:"containerName,omitempty"`
 
 	// Voters: 1, 3 or 5. Changing it adds or removes voters through the
-	// membership API, one change at a time.
+	// membership API, one change at a time; in a cluster made of
+	// sub-clusters the catalog's members follow them, and the size changes
+	// between 3 and 5 only.
 	// +kubebuilder:validation:Enum=1;3;5
 	// +kubebuilder:default=3
 	Replicas int32 `json:"replicas,omitempty"`
@@ -98,12 +104,15 @@ type QueenClusterSpec struct {
 
 	// More sub-clusters beside this one (a cluster made of sub-clusters,
 	// PLAN_GROUPS_AND_MOVES.md): each its own StatefulSet,
-	// <name>-sc<number>, numbered for life. Empty: one cluster, as before.
-	// With any, this StatefulSet is sub-cluster 0, its pods hold the
-	// catalog, and every tenant's home is here. A sub-cluster leaves the
-	// list only once the catalog says it is retired (POST
-	// /api/v1/cluster/sub-clusters/<n>/retire); until then the operator
-	// keeps it and says so.
+	// <name>-sc<number>, with its own disruption budget, numbered for life.
+	// Empty: one cluster, as before. With any, this StatefulSet is
+	// sub-cluster 0, its pods hold the catalog, every tenant's home is here,
+	// and the client Service selects the pods of every sub-cluster. A
+	// sub-cluster leaves the list only once the catalog says it is retired
+	// (POST /api/v1/cluster/sub-clusters/<n>/retire); until then the
+	// operator keeps it and says so. A retired sub-cluster's volume claims
+	// are deleted once its pods are gone, and its number is never created
+	// again.
 	// +listType=map
 	// +listMapKey=number
 	SubClusters []SubClusterSpec `json:"subClusters,omitempty"`
@@ -118,11 +127,14 @@ type SubClusterSpec struct {
 	// +kubebuilder:validation:Maximum=4094
 	Number int32 `json:"number"`
 
-	// 1, 3 or 5, fixed once the sub-cluster exists. A sub-cluster of one pod
-	// keeps one copy of its data and takes no part in transactions across
-	// namespaces unless QUEEN_SINGLE_NODE_CROSS_STEPS=1.
+	// 1, 3 or 5. It changes between 3 and 5 like the cluster's own voters,
+	// through the sub-cluster's own membership; a size of 1 is fixed once the
+	// sub-cluster exists. A sub-cluster of one pod keeps one copy of its data
+	// and takes no part in transactions across namespaces unless
+	// QUEEN_SINGLE_NODE_CROSS_STEPS=1.
 	// +kubebuilder:validation:Enum=1;3;5
 	// +kubebuilder:default=3
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf || (self != 1 && oldSelf != 1)",message="a sub-cluster's size changes between 3 and 5 only: one of one node decides no transaction while a bigger one takes part"
 	Replicas int32 `json:"replicas,omitempty"`
 
 	// The cluster's when empty.
@@ -200,6 +212,13 @@ type QueenClusterStatus struct {
 
 	// Each listed sub-cluster as the operator last saw it.
 	SubClusters []SubClusterStatus `json:"subClusters,omitempty"`
+
+	// In a cluster made of sub-clusters, the catalog's own raft membership
+	// as its leader reports it: its members follow this StatefulSet's
+	// voters.
+	CatalogLeader   int64   `json:"catalogLeader,omitempty"`
+	CatalogVoters   []int64 `json:"catalogVoters,omitempty"`
+	CatalogLearners []int64 `json:"catalogLearners,omitempty"`
 }
 
 // SubClusterStatus is one sub-cluster's part of the status: what the

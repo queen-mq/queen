@@ -120,11 +120,19 @@ func peers(qc *queenv1.QueenCluster, pods int) string {
 	return strings.Join(parts, ",")
 }
 
-func clientService(qc *queenv1.QueenCluster) *corev1.Service {
+// clientService is the Service clients reach the cluster at: its own pods,
+// or, with `everySubCluster`, the pods of every sub-cluster of it (any node
+// serves any queue: traffic for a sub-cluster's namespaces then need not
+// enter through sub-cluster 0's pods).
+func clientService(qc *queenv1.QueenCluster, everySubCluster bool) *corev1.Service {
+	selector := selectorLabels(qc)
+	if everySubCluster {
+		selector = map[string]string{"app.kubernetes.io/name": "queen", clusterLabel: qc.Name}
+	}
 	s := &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{Name: qc.Name, Namespace: qc.Namespace, Labels: objectLabels(qc, "client")},
 		Spec: corev1.ServiceSpec{
-			Selector: selectorLabels(qc),
+			Selector: selector,
 			Ports:    []corev1.ServicePort{{Name: "http", Port: qc.Spec.Port, TargetPort: intstr.FromString("http")}},
 		},
 	}
@@ -232,7 +240,7 @@ func podTemplate(qc *queenv1.QueenCluster, pods int) corev1.PodTemplateSpec {
 	}
 	// A cluster made of sub-clusters: these pods are sub-cluster 0 and hold
 	// the catalog.
-	if len(spec.SubClusters) > 0 {
+	if madeOfSubClusters(qc) {
 		env = append(env,
 			corev1.EnvVar{Name: "QUEEN_SUB_CLUSTER", Value: "0"},
 			corev1.EnvVar{Name: "QUEEN_CATALOG_PEERS", Value: peers(qc, peerCount(qc, pods))},
@@ -284,6 +292,10 @@ func podTemplate(qc *queenv1.QueenCluster, pods int) corev1.PodTemplateSpec {
 	}
 
 	labels := selectorLabels(qc)
+	if madeOfSubClusters(qc) {
+		// The label every sub-cluster's pods share: the client Service's.
+		labels[clusterLabel] = qc.Name
+	}
 	for k, v := range spec.PodLabels {
 		if _, reserved := labels[k]; !reserved {
 			labels[k] = v
@@ -365,14 +377,18 @@ func podTemplate(qc *queenv1.QueenCluster, pods int) corev1.PodTemplateSpec {
 	return tmpl
 }
 
-// configHash is the hash of a pod template with the peer list blanked: what
-// a running pod has to be restarted for.
+// configHash is the hash of a pod template with the peer lists blanked: what
+// a running pod has to be restarted for. QUEEN_CATALOG_PEERS changes with the
+// number of sub-cluster 0's pods like QUEEN_RAFT_PEERS: a node that holds the
+// catalog takes its members from the catalog's log, and any other reaches the
+// catalog through any member its list still names.
 func configHash(tmpl corev1.PodTemplateSpec) string {
 	t := tmpl.DeepCopy()
 	delete(t.Annotations, hashAnnotation)
 	for c := range t.Spec.Containers {
 		for e := range t.Spec.Containers[c].Env {
-			if t.Spec.Containers[c].Env[e].Name == "QUEEN_RAFT_PEERS" {
+			switch t.Spec.Containers[c].Env[e].Name {
+			case "QUEEN_RAFT_PEERS", "QUEEN_CATALOG_PEERS":
 				t.Spec.Containers[c].Env[e].Value = ""
 			}
 		}
@@ -470,13 +486,30 @@ func subStatefulSet(qc *queenv1.QueenCluster, sc queenv1.SubClusterSpec, pods in
 	sts := statefulSet(v, pods)
 	sts.Labels[clusterLabel] = qc.Name
 	sts.Labels[subClusterLabel] = strconv.Itoa(int(sc.Number))
-	c := &sts.Spec.Template.Spec.Containers[0]
+	tmpl := &sts.Spec.Template
+	tmpl.Labels[clusterLabel] = qc.Name
+	tmpl.Labels[subClusterLabel] = strconv.Itoa(int(sc.Number))
+	c := &tmpl.Spec.Containers[0]
 	c.Env = append(c.Env,
 		corev1.EnvVar{Name: "QUEEN_SUB_CLUSTER", Value: strconv.Itoa(int(sc.Number))},
 		corev1.EnvVar{Name: "QUEEN_CATALOG_PEERS", Value: peers(qc, peerCount(qc, int(qc.Spec.Replicas)))},
 		corev1.EnvVar{Name: "QUEEN_NODE_NAME", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}},
 	)
+	// The hash of the template as it is now: its number and the catalog's
+	// addresses are part of what a pod runs.
+	tmpl.Annotations[hashAnnotation] = configHash(*tmpl)
 	return sts
+}
+
+// subDisruptionBudget is sub-cluster sc's own: one of its pods at a time,
+// like the cluster's. A budget over every sub-cluster's pods would let a
+// drain stop pods of one sub-cluster only one at a time across all of them,
+// and one over sub-cluster 0's alone leaves the others with none.
+func subDisruptionBudget(qc *queenv1.QueenCluster, sc queenv1.SubClusterSpec) *policyv1.PodDisruptionBudget {
+	b := disruptionBudget(subView(qc, sc))
+	b.Labels[clusterLabel] = qc.Name
+	b.Labels[subClusterLabel] = strconv.Itoa(int(sc.Number))
+	return b
 }
 
 // subHeadlessService is sub-cluster sc's peer Service.

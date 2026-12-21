@@ -347,7 +347,9 @@ spec:
                 default: 3
                 description: |-
                   Voters: 1, 3 or 5. Changing it adds or removes voters through the
-                  membership API, one change at a time.
+                  membership API, one change at a time; in a cluster made of
+                  sub-clusters the catalog's members follow them, and the size changes
+                  between 3 and 5 only.
                 enum:
                 - 1
                 - 3
@@ -454,12 +456,15 @@ spec:
                 description: |-
                   More sub-clusters beside this one (a cluster made of sub-clusters,
                   PLAN_GROUPS_AND_MOVES.md): each its own StatefulSet,
-                  <name>-sc<number>, numbered for life. Empty: one cluster, as before.
-                  With any, this StatefulSet is sub-cluster 0, its pods hold the
-                  catalog, and every tenant's home is here. A sub-cluster leaves the
-                  list only once the catalog says it is retired (POST
-                  /api/v1/cluster/sub-clusters/<n>/retire); until then the operator
-                  keeps it and says so.
+                  <name>-sc<number>, with its own disruption budget, numbered for life.
+                  Empty: one cluster, as before. With any, this StatefulSet is
+                  sub-cluster 0, its pods hold the catalog, every tenant's home is here,
+                  and the client Service selects the pods of every sub-cluster. A
+                  sub-cluster leaves the list only once the catalog says it is retired
+                  (POST /api/v1/cluster/sub-clusters/<n>/retire); until then the
+                  operator keeps it and says so. A retired sub-cluster's volume claims
+                  are deleted once its pods are gone, and its number is never created
+                  again.
                 items:
                   description: |-
                     SubClusterSpec is one more sub-cluster: a StatefulSet of 1, 3 or 5 pods
@@ -480,15 +485,22 @@ spec:
                     replicas:
                       default: 3
                       description: |-
-                        1, 3 or 5, fixed once the sub-cluster exists. A sub-cluster of one pod
-                        keeps one copy of its data and takes no part in transactions across
-                        namespaces unless QUEEN_SINGLE_NODE_CROSS_STEPS=1.
+                        1, 3 or 5. It changes between 3 and 5 like the cluster's own voters,
+                        through the sub-cluster's own membership; a size of 1 is fixed once the
+                        sub-cluster exists. A sub-cluster of one pod keeps one copy of its data
+                        and takes no part in transactions across namespaces unless
+                        QUEEN_SINGLE_NODE_CROSS_STEPS=1.
                       enum:
                       - 1
                       - 3
                       - 5
                       format: int32
                       type: integer
+                      x-kubernetes-validations:
+                      - message: 'a sub-cluster''s size changes between 3 and 5 only:
+                          one of one node decides no transaction while a bigger one
+                          takes part'
+                        rule: self == oldSelf || (self != 1 && oldSelf != 1)
                     resources:
                       description: The cluster's when empty.
                       properties:
@@ -618,10 +630,33 @@ spec:
               rule: '(has(self.storage) && has(self.storage.dataSubdir) ? self.storage.dataSubdir
                 : '''') == (has(oldSelf.storage) && has(oldSelf.storage.dataSubdir)
                 ? oldSelf.storage.dataSubdir : '''')'
+            - message: 'in a cluster made of sub-clusters, replicas changes between
+                3 and 5 only: a sub-cluster of one node decides no transaction while
+                a bigger one takes part'
+              rule: '!has(self.subClusters) || size(self.subClusters) == 0 || !has(oldSelf.replicas)
+                || !has(self.replicas) || self.replicas == oldSelf.replicas || (self.replicas
+                != 1 && oldSelf.replicas != 1)'
           status:
             description: QueenClusterStatus is what the operator last saw, and what
               it is doing.
             properties:
+              catalogLeader:
+                description: |-
+                  In a cluster made of sub-clusters, the catalog's own raft membership
+                  as its leader reports it: its members follow this StatefulSet's
+                  voters.
+                format: int64
+                type: integer
+              catalogLearners:
+                items:
+                  format: int64
+                  type: integer
+                type: array
+              catalogVoters:
+                items:
+                  format: int64
+                  type: integer
+                type: array
               commits:
                 description: |-
                   Whether the last write probe committed, and when it ran. A cluster
