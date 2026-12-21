@@ -688,7 +688,7 @@ impl Txns {
                 // broker asks to retry killed the producer (fatal in the Java
                 // client): ten producers committing one group's offsets on the
                 // same partitions met it in Jepsen.
-                tracing::debug!(target: "kafka", %tid, %why, "a transaction commit met a busy cursor; held for the retry");
+                tracing::debug!(target: "kafka", %tid, %why, "a transaction commit was refused for now; held for the retry");
                 if let Stage::Open(o) = &mut t.stage {
                     o.committing = false;
                 }
@@ -792,7 +792,9 @@ pub enum Committed {
     /// Refused, nothing written, and the same commit can land a moment later:
     /// another transaction or a checkpoint held a cursor it positions for the
     /// broker's whole wait (`reserved`), or the leader could not read the
-    /// state it needs (`unavailable`).
+    /// state it needs (`unavailable`); or, for a commit over several
+    /// sub-clusters (a step across namespaces), the step was aborted because
+    /// another step held what it needs or a part could not be prepared now.
     Busy(String),
     /// Refused for another reason (a body too large, a bad record).
     Refused(String),
@@ -813,6 +815,8 @@ mod tests {
     enum Answer {
         /// Refused with this reason, nothing written.
         Refuse(&'static str),
+        /// Refused with this reason and the broker's own words for it.
+        RefuseWith(&'static str, &'static str),
         /// Committed: the fence lands as a KV write would.
         Commit,
     }
@@ -903,6 +907,13 @@ mod tests {
                     "success": false,
                     "reason": reason,
                     "error": "scripted refusal",
+                    "results": [],
+                }),
+                Answer::RefuseWith(reason, error) => json!({
+                    "transactionId": "t",
+                    "success": false,
+                    "reason": reason,
+                    "error": error,
                     "results": [],
                 }),
                 Answer::Commit => {
@@ -1047,6 +1058,88 @@ mod tests {
                 txns.held.load(Ordering::Relaxed),
                 0,
                 "{reason}: nothing held"
+            );
+        }
+    }
+
+    /// A commit whose records or offsets live in several sub-clusters is a
+    /// step across namespaces. Aborted because another step held what it
+    /// needs (a partition it pushes to, a cursor it sets), because its
+    /// deadline passed, or because a part could not be prepared now, it wrote
+    /// nothing in any of them, and the same commit can land a moment later:
+    /// it stays open and lands on the client's retry. Answered
+    /// INVALID_TXN_STATE before, the Java producer it reached was dead
+    /// (Jepsen mv-k-sub-txn-move, 2026-12-21: 31 producers). A NO a retry
+    /// meets again is still final.
+    #[tokio::test]
+    async fn a_step_across_namespaces_that_aborted_lands_on_the_retry() {
+        // The broker's own words (`rsm/planner/cross.rs`, `RsmError`).
+        let passes = [
+            (
+                "cross_vote_no",
+                "partition 2 of queue jepsen-t23 is held by step \
+                 01a29910-7179-7001-8ace-ba75a693a475 across namespaces",
+            ),
+            (
+                "cross_vote_no",
+                "the cursor of g on partition 4194307 is held by step \
+                 01a29910-7179-7001-8ace-ba75a693a475",
+            ),
+            (
+                "cross_vote_no",
+                "key queen-kafka-txn/jepsen-txn-5 is held by step \
+                 01a29910-7179-7001-8ace-ba75a693a475 across namespaces",
+            ),
+            (
+                "cross_vote_no",
+                "the step's deadline passed before this part was prepared",
+            ),
+            ("retry", "no quorum-ack lease; retry"),
+            ("no_leader", "no leader is known; retry after"),
+            ("timeout", "the request deadline elapsed"),
+            ("cross_aborted", "the step was aborted"),
+        ];
+        for (reason, error) in passes {
+            let broker = Scripted::new(vec![Answer::RefuseWith(reason, error), Answer::Commit]);
+            let txns = Txns::new(Queen::new(broker.clone()));
+            let (pid, epoch) = open_one(&txns).await;
+            assert_eq!(
+                txns.end(None, TID, pid, epoch, true).await,
+                CONCURRENT_TRANSACTIONS,
+                "{reason}: {error}"
+            );
+            assert_eq!(
+                txns.end(None, TID, pid, epoch, true).await,
+                NONE,
+                "{reason}: {error}"
+            );
+            let sent = broker.sent();
+            assert_eq!(sent.len(), 2, "{error}");
+            assert_eq!(
+                sent[0], sent[1],
+                "{error}: the retry carries the same commit"
+            );
+            assert_eq!(txns.held.load(Ordering::Relaxed), 0, "{error}");
+        }
+        let stays = [
+            "cross_step_too_large: this part carries 9000000 bytes, more than 8388608 \
+             (QUEEN_CROSS_STEP_PART_MAX_BYTES): a prepared part is kept whole in RAM until \
+             its finish; split the transaction, or keep it in one namespace",
+            "kv_precondition: a required KV precondition does not hold",
+        ];
+        for error in stays {
+            let broker = Scripted::new(vec![Answer::RefuseWith("cross_vote_no", error)]);
+            let txns = Txns::new(Queen::new(broker.clone()));
+            let (pid, epoch) = open_one(&txns).await;
+            let code = txns.end(None, TID, pid, epoch, true).await;
+            assert!(
+                code != NONE && code != CONCURRENT_TRANSACTIONS,
+                "{error}: answered {code}, a retry would meet it again"
+            );
+            assert_eq!(
+                txns.held.load(Ordering::Relaxed),
+                0,
+                "{error}: its records are dropped"
             );
         }
     }

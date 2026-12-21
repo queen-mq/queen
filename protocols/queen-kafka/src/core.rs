@@ -1005,6 +1005,18 @@ impl Queen {
                 // The broker's "retry": nothing was written, and the same
                 // commit can land later (docs: reference/transaction.mdx).
                 "reserved" | "unavailable" => Committed::Busy(why()),
+                // A commit whose records or offsets live in several
+                // sub-clusters is a step across namespaces, and a step the
+                // broker answers rolled back was aborted in every one of
+                // them: nothing was written anywhere.
+                STEP_VOTED_NO if step_no_passes(v.error.as_deref().unwrap_or_default()) => {
+                    Committed::Busy(why())
+                }
+                // One of its parts could not be prepared now (a group with
+                // no leader yet, a deadline, a call that did not answer), or
+                // a resolver aborted it past its deadline.
+                "retry" | "no_leader" | "timeout" | "overloaded" | "outcome_unknown"
+                | "cross_aborted" => Committed::Busy(why()),
                 _ => Committed::Refused(why()),
             });
         }
@@ -1128,7 +1140,26 @@ struct TxnAnswer {
     #[serde(default)]
     reason: Option<String>,
     #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
     results: Vec<TxnResult>,
+}
+
+/// The reason of a step across namespaces that one of its groups voted
+/// against (the broker's `rsm::planner::cross::VOTE_NO`).
+const STEP_VOTED_NO: &str = "cross_vote_no";
+
+/// Whether the same commit, sent again, can pass the NO a step met: the NO
+/// says why in its own words (`error`, written by the broker's planner,
+/// `rsm/planner/cross.rs`). Another step held what this one needs (a
+/// partition it pushes to, a cursor it sets, a key), and lets go once it
+/// finishes, in milliseconds, or past its deadline; or this step's own
+/// deadline passed before a part was prepared, and the retry is a new step.
+/// Any other NO (the fence's precondition lost, a part too large, a record
+/// refused) would be met again.
+fn step_no_passes(error: &str) -> bool {
+    error.contains(" is held by ")
+        || error.starts_with("the step's deadline passed before this part was prepared")
 }
 
 #[derive(Deserialize)]
