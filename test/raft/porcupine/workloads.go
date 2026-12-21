@@ -1553,6 +1553,7 @@ func isDefiniteAbortReason(reason string) bool {
 	switch reason {
 	case queen.ReasonKVPrecondition,
 		"cross_vote_no",
+		"cross_vote_busy",
 		"cross_aborted",
 		"cross_held",
 		"lease_invalid",

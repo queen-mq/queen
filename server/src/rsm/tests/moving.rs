@@ -3965,7 +3965,7 @@ fn guard_and_pre_propose_backstop_stop_writes_before_import_lands() {
     use crate::rsm::effect::{Effect, GroupMeta, QueueConfig, SubscriptionMode};
     use crate::rsm::moving::OwnerStates;
     use crate::rsm::planner::catalog::{CatalogCommand, CatalogOp};
-    use crate::rsm::planner::cross::VOTE_NO;
+    use crate::rsm::planner::cross::{VOTE_BUSY, VOTE_NO};
     use crate::rsm::planner::txn::TxnCommand;
     use crate::rsm::planner::{Overlay, PlanConfig, Planner, PushCommand, PushItem};
     use crate::rsm::state::Committed;
@@ -4129,7 +4129,7 @@ fn guard_and_pre_propose_backstop_stop_writes_before_import_lands() {
                 .plan_catalog(&mut ov, &prep)
                 .expect_err("CrossPrepare must not prepare into arriving queue");
             assert!(
-                err.code == "unavailable" || err.code == VOTE_NO,
+                err.code == "unavailable" || err.code == VOTE_BUSY || err.code == VOTE_NO,
                 "unexpected CrossPrepare refusal: {err:?}"
             );
 

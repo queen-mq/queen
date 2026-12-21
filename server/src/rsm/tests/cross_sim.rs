@@ -1834,8 +1834,8 @@ async fn a_step_does_not_wait_out_its_deadline_on_a_cursor_another_step_holds() 
     let answer = parse(&second.body);
     assert!(!second.committed, "{answer}");
     assert_eq!(
-        answer["reason"], "cross_vote_no",
-        "a definite no, not a wait: {answer}"
+        answer["reason"], "cross_vote_busy",
+        "a definite transient vote, not a wait: {answer}"
     );
     assert!(
         answer["error"]

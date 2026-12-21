@@ -264,7 +264,7 @@ async fn prepare(
                 let nap = jittered(wait, &t.request_id, round);
                 if step && began.elapsed() + nap > STEP_RESERVED_WAIT {
                     return Err(Refusal::client(
-                        crate::rsm::planner::cross::VOTE_NO,
+                        crate::rsm::planner::cross::VOTE_BUSY,
                         format!(
                             "a cursor this part sets or acks is held by another step or \
                              transaction for longer than a step's part waits ({} ms): the step \

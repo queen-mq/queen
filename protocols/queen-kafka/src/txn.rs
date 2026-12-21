@@ -1073,27 +1073,16 @@ mod tests {
     /// meets again is still final.
     #[tokio::test]
     async fn a_step_across_namespaces_that_aborted_lands_on_the_retry() {
-        // The broker's own words (`rsm/planner/cross.rs`, `RsmError`).
+        // Transient cross-step votes branch on the structured reason code
+        // (`cross_vote_busy`, `wrong_group`, ...), never on error prose.
         let passes = [
             (
-                "cross_vote_no",
+                "cross_vote_busy",
                 "partition 2 of queue jepsen-t23 is held by step \
                  01a29910-7179-7001-8ace-ba75a693a475 across namespaces",
             ),
-            (
-                "cross_vote_no",
-                "the cursor of g on partition 4194307 is held by step \
-                 01a29910-7179-7001-8ace-ba75a693a475",
-            ),
-            (
-                "cross_vote_no",
-                "key queen-kafka-txn/jepsen-txn-5 is held by step \
-                 01a29910-7179-7001-8ace-ba75a693a475 across namespaces",
-            ),
-            (
-                "cross_vote_no",
-                "the step's deadline passed before this part was prepared",
-            ),
+            ("cross_vote_busy", "arbitrary reworded transient reason"),
+            ("wrong_group", "namespace moved during prepare"),
             ("retry", "no quorum-ack lease; retry"),
             ("no_leader", "no leader is known; retry after"),
             ("timeout", "the request deadline elapsed"),
@@ -1121,11 +1110,13 @@ mod tests {
             );
             assert_eq!(txns.held.load(Ordering::Relaxed), 0, "{error}");
         }
+        // Permanent `cross_vote_no` stays final regardless of error prose.
         let stays = [
             "cross_step_too_large: this part carries 9000000 bytes, more than 8388608 \
              (QUEEN_CROSS_STEP_PART_MAX_BYTES): a prepared part is kept whole in RAM until \
              its finish; split the transaction, or keep it in one namespace",
             "kv_precondition: a required KV precondition does not hold",
+            "permanent failure whose text mentions is held by something",
         ];
         for error in stays {
             let broker = Scripted::new(vec![Answer::RefuseWith("cross_vote_no", error)]);

@@ -60,9 +60,16 @@ use super::kv::{KvExpiry, KvOp};
 use super::txn::TxnCommand;
 use super::{Overlay, Plan, Planned, Planner, Refusal};
 
-/// The refusal that is a prepare's NO: the part would not commit, or a key
-/// it needs is held by another step. Its message says why.
+/// The refusal that is a prepare's permanent NO: the part would not commit on
+/// a retry either (a lost KV precondition, a part above the size cap, or a
+/// rejected op). Its message says why.
 pub const VOTE_NO: &str = "cross_vote_no";
+
+/// The refusal that is a prepare's transient NO: another step or transaction
+/// held a key, partition or cursor this part needs, the step's deadline passed
+/// before this part was prepared, or a namespace moved (`wrong_group`). The
+/// step is rolled back and the caller may send the same commit again.
+pub const VOTE_BUSY: &str = "cross_vote_busy";
 
 /// The refusal of a part a step across groups cannot carry yet.
 pub const UNSUPPORTED: &str = "cross_step_unsupported";
@@ -608,7 +615,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         // hold its keys until the resolver lets it go.
         if deadline_us <= self.now_us {
             return Err(Refusal::client(
-                VOTE_NO,
+                VOTE_BUSY,
                 "the step's deadline passed before this part was prepared",
             ));
         }
@@ -627,7 +634,12 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
             return Err(if r.retryable {
                 r
             } else {
-                Refusal::client(VOTE_NO, format!("{}: {}", r.code, r.message))
+                let code = if r.code == namespaces::WRONG_GROUP {
+                    VOTE_BUSY
+                } else {
+                    VOTE_NO
+                };
+                Refusal::client(code, format!("{}: {}", r.code, r.message))
             });
         }
         // Open on its namespaces from its prepare to its finish: a freeze of
@@ -678,7 +690,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                 .and_then(|v| v.get("step").and_then(|s| s.as_str()).map(str::to_string));
             if let Some(other) = holder.filter(|other| other != step) {
                 return Err(Refusal::client(
-                    VOTE_NO,
+                    VOTE_BUSY,
                     format!("the cursor of {group} on partition {pid} is held by step {other}"),
                 ));
             }
@@ -687,7 +699,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         for (ns, key) in &keys {
             if let Some(other) = self.cross_hold(ov, tenant, ns, key)? {
                 return Err(Refusal::client(
-                    VOTE_NO,
+                    VOTE_BUSY,
                     format!("key {ns}/{key} is held by step {other} across namespaces"),
                 ));
             }
@@ -703,7 +715,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
             if let Some(other) = self.cross_part_hold(ov, tenant, queue, partition)? {
                 if other != step {
                     return Err(Refusal::client(
-                        VOTE_NO,
+                        VOTE_BUSY,
                         format!(
                             "partition {partition} of queue {queue} is held by step {other} \
                              across namespaces"
@@ -731,10 +743,12 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
             }
             Ok(Plan::Refused(r)) | Err(r) if r.retryable => return Err(r),
             Ok(Plan::Refused(r)) | Err(r) => {
-                return Err(Refusal::client(
-                    VOTE_NO,
-                    format!("{}: {}", r.code, r.message),
-                ))
+                let code = if r.code == namespaces::WRONG_GROUP {
+                    VOTE_BUSY
+                } else {
+                    VOTE_NO
+                };
+                return Err(Refusal::client(code, format!("{}: {}", r.code, r.message)));
             }
         }
         // Prepared: the part (its consumption rows with it), its holds, its
