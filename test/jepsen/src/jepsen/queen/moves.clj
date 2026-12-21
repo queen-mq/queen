@@ -4,7 +4,9 @@
   namespace has one owner at every instant.
 
   --nemesis move: one move at a time, forever: a namespace of the test
-  (jepsen.queen.namespaces/movable) to another sub-cluster, by POST
+  (jepsen.queen.namespaces/movable-now: the Kafka buckets of the test's
+  topics once a client made them, else every jns<g>) to another
+  sub-cluster, by POST
   /api/v1/cluster/moves or, every other time, by PUT
   /api/v1/namespaces/<ns> {subCluster} (the placement that is a move).
   The nemesis polls the move every 50 ms (GET /api/v1/cluster/moves/<id>)
@@ -100,7 +102,7 @@
   there is called off (kept_copy) until the copy is cleaned. The value:
   {:id :ns :from :to :via}, or {:refused ...}."
   [test http last-took]
-  (let [ns   (rand/nth (nsm/movable test))
+  (let [ns   (rand/nth (nsm/movable-now test))
         from (any-node test #(nsm/namespace-group http % ns 2000))
         subs (range (count (:sub-clusters test)))
         to   (when from (rand/nth (vec (remove #{from} subs))))

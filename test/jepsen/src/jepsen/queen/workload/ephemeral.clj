@@ -25,7 +25,16 @@
   kill, pause or partition and 10 s after it (`handover-windows`), is
   counted as :reordered-at-handover, not judged. Until 2026-11-16 every
   such pair failed the run, in every campaign (eph-restart, -kill, -part,
-  -pause)."
+  -pause).
+
+  With --sub-clusters (the moves tests), jep-eph is declared in namespace
+  jns1 (POST /api/v1/ephemeral/configure with its namespace: an eph/<queue>
+  row in the catalog), whose home is sub-cluster 1: a client on a node of
+  another sub-cluster is relayed to jns1's (handlers/ephemeral.rs). A move
+  of jns1 takes the queue's home, not its rings: what the old home's rings
+  held is lost there, by design, as at a crash (a move is a fault, so
+  losses are counted, not judged), and a pair pushed across the move is
+  judged as across a hand-over (`move-windows`)."
   (:require [clojure.tools.logging :refer [info warn]]
             [jepsen [checker :as checker]
                     [client :as client]
@@ -33,7 +42,8 @@
                     [history :as h]
                     [random :as rand]
                     [util :as util]]
-            [jepsen.queen.http :as qh])
+            [jepsen.queen [http :as qh]
+                          [namespaces :as nsm]])
   (:import (java.net URLEncoder)))
 
 (def queue "jep-eph")
@@ -42,6 +52,14 @@
 
 (defn- enc [s] (URLEncoder/encode (str s) "UTF-8"))
 (defn pname [p] (str "e" p))
+
+(defn queue-namespace
+  "The namespace jep-eph is declared in: jns1 with --sub-clusters (its home
+  sub-cluster 1, so clients of the others go through the relay), else none
+  (the default namespace)."
+  [test]
+  (when (nsm/sub-cluster-mode? test)
+    (nsm/group-namespace 1)))
 
 (defn- request
   [client method url body timeout]
@@ -115,10 +133,20 @@
       ; Nothing may leave the ring but by consumption: an hour of ttl, room
       ; for every push, and refusals (not silent drops) past the bound.
       (let [r (request this :post (str base "/api/v1/ephemeral/configure")
-                       {:queue queue, :options {:leaseSeconds 3, :retryLimit 5, :ttlSeconds 3600
-                                                :maxLength 10000000, :policy "reject"}}
+                       (cond-> {:queue queue, :options {:leaseSeconds 3, :retryLimit 5, :ttlSeconds 3600
+                                                        :maxLength 10000000, :policy "reject"}}
+                         (queue-namespace test) (assoc :namespace (queue-namespace test)))
                        (:client-timeout-ms test))]
-        (info "ephemeral queue configured:" (or (:status r) (:exception r)) (:body r)))
+        (info "ephemeral queue configured:" (or (:status r) (:exception r)) (:body r))
+        ; Every move takes jns1, the queue's namespace (not jns2, which
+        ; holds nothing of this test).
+        (when (queue-namespace test)
+          (nsm/note-movable! test (queue-namespace test)))
+        ; Its declaration is what places it in jns1: without it every call
+        ; would go to the default namespace's sub-cluster, testing nothing.
+        (when (and (queue-namespace test) (not (#{200 201} (:status r))))
+          (throw (ex-info "could not declare the ephemeral queue in its namespace"
+                          {:namespace (queue-namespace test), :answer r}))))
       ; Both groups on every partition's ring before the first push: a group
       ; is made at its first pop and starts at the ring's head, and a message
       ; every KNOWN group has passed is freed (ephemeral.rs, ONE RING, N GROUP
@@ -171,6 +199,31 @@
 
 (def ^:private fault-ends #{:start :resume :stop-partition :heal})
 
+(def ^:private move-fs
+  "The moves nemesis's ops (jepsen.queen.moves): their windows are the
+  moves', not open-ended faults."
+  #{:start-move :poll-move :heal-move :end-moves})
+
+(defn move-windows
+  "`[from to]` times when a move could take jep-eph's namespace elsewhere:
+  from each move's start to the first poll that saw it end (or the next
+  :heal-move / :end-moves), and `settle-ns` after; a move with no end lasts
+  to the end of the history."
+  [history settle-ns]
+  (let [ns (->> history (filter #(= :nemesis (:process %))) (sort-by :time) vec)
+        id-of (fn [op] (let [v (:value op)] (when (map? v) (:id v))))]
+    (->> ns
+         (filter #(and (= :start-move (:f %)) (= :info (:type %)) (id-of %)))
+         (mapv (fn [s]
+                 (let [id  (id-of s)
+                       end (some #(when (and (<= (:time s) (:time %))
+                                             (or (and (= :poll-move (:f %)) (= id (id-of %))
+                                                      (:ended? (:value %)))
+                                                 (#{:heal-move :end-moves} (:f %))))
+                                    (:time %))
+                                 ns)]
+                   [(:time s) (if end (+ end settle-ns) Long/MAX_VALUE)]))))))
+
 (defn handover-windows
   "`[from to]` times when a partition can change its owner: from each fault
   (a restart, a kill, a pause, a partition) to its end, the next op that
@@ -180,7 +233,7 @@
   ([history settle-ns]
    (let [ns (->> history (filter #(= :nemesis (:process %))) (sort-by :time) vec)]
      (->> ns
-          (remove #(fault-ends (:f %)))
+          (remove #(or (fault-ends (:f %)) (move-fs (:f %))))
           (mapv (fn [s]
                   (let [end (if (= :restart (:f s))
                               (:time s)
@@ -209,7 +262,8 @@
             cod-twice (->> (ds "gc") (map :v) frequencies (filter #(< 1 (val %))) (map key) sort vec)
             ; Within one answer: per partition, a push acknowledged before
             ; another was sent comes first.
-            windows  (handover-windows history settle-ns)
+            windows  (into (handover-windows history settle-ns)
+                           (move-windows history settle-ns))
             inverted (->> pops
                           (mapcat (fn [op]
                                     (for [[p ms] (group-by :partition (:msgs op))

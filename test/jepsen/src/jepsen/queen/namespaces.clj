@@ -106,6 +106,53 @@
   [test]
   (mapv group-namespace (namespace-group-ids test)))
 
+(defn kafka-bucket
+  "The bucket (0..n-1) the Kafka facade hash-places a new topic in, and so
+  its namespace kafka-<bucket> (queen-kafka topics.rs bucket_of: FNV-1a over
+  the name's bytes, then SplitMix64's finalizer, unsigned modulo)."
+  [^String topic n]
+  (if (<= (long n) 1)
+    0
+    (let [h (reduce (fn [h b]
+                      (unchecked-multiply (bit-xor h (bit-and (long b) 0xff)) 0x100000001b3))
+                    (unchecked-long 0xcbf29ce484222325N)
+                    (.getBytes topic "UTF-8"))
+          h (bit-xor h (unsigned-bit-shift-right h 30))
+          h (unchecked-multiply h (unchecked-long 0xbf58476d1ce4e5b9N))
+          h (bit-xor h (unsigned-bit-shift-right h 27))
+          h (unchecked-multiply h (unchecked-long 0x94d049bb133111ebN))
+          h (bit-xor h (unsigned-bit-shift-right h 31))]
+      (Long/remainderUnsigned h (long n)))))
+
+(defn kafka-buckets
+  "QUEEN_KAFKA_BUCKETS as the nodes have it: --env's, else the facade's
+  default, 32 under --sub-clusters and 0 (no buckets) without."
+  [test]
+  (let [env (merge (:env test) (:extra-env test))
+        v   (or (get env "QUEEN_KAFKA_BUCKETS") (get env "KAFKA_BUCKETS")
+                (get env :QUEEN_KAFKA_BUCKETS) (get env :KAFKA_BUCKETS))]
+    (cond v                         (parse-long (str v))
+          (sub-cluster-mode? test)  32
+          :else                     0)))
+
+(defonce ^:private movable-extra
+  ; test start time -> the namespaces the clients made movable
+  (atom {}))
+
+(defn note-movable!
+  "Namespace `ns` holds the test's data and may be moved: a Kafka topic's
+  bucket, once a client made the topic. The moves nemesis takes it too."
+  [test ns]
+  (swap! movable-extra update (:start-time test) (fnil conj #{}) ns))
+
+(defn movable-now
+  "What a move takes now: the namespaces the clients made movable (the
+  Kafka buckets of the test's topics), else every jns<g>."
+  [test]
+  (if-let [extra (seq (get @movable-extra (:start-time test)))]
+    (vec (sort extra))
+    (movable test)))
+
 (defn home-of
   "Where jns<g> is placed at setup: group g, or sub-cluster g mod S."
   [test g]

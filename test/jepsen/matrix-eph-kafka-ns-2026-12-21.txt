@@ -1,0 +1,30 @@
+# Ephemeral queues and the Kafka facade by namespace (2026-12-21): six nodes, sub-cluster 0 = n1-n3
+# (and the catalog), sub-cluster 1 = n4-n6, as matrix-moves-2026-12-19.txt.
+#
+# ephemeral: jep-eph is declared in jns1 (home sub-cluster 1): a client of n1-n3 is relayed to
+# jns1's sub-cluster. Every move takes jns1 (the queue's home moves, its rings do not: what the
+# old home held is lost there, counted, not judged; order across a move is judged as across a
+# hand-over). Without faults (mv-eph-none) every acknowledged push must be received.
+#
+# kafka: the facade hash-places each new topic in a namespace kafka-<b> (QUEEN_KAFKA_BUCKETS, 32
+# under sub-clusters), bucket b on sub-cluster b mod 2: the test's topics spread over both
+# sub-clusters, a transaction over two topics crosses them (its records staged at sub-cluster
+# 0's coordinator), and the moves take the buckets of the test's topics.
+mv-eph-none                       --workload ephemeral --nemesis none --sub-clusters 3,3 --time-limit 300 --rate 200
+mv-eph-move                       --workload ephemeral --nemesis move --sub-clusters 3,3 --time-limit 300 --rate 200
+mv-eph-step                       --workload ephemeral --nemesis move-step --sub-clusters 3,3 --time-limit 300 --rate 200
+mv-eph-restart                    --workload ephemeral --nemesis move,restart --sub-clusters 3,3 --time-limit 300 --rate 200
+mv-eph-kill                       --workload ephemeral --nemesis move,kill --sub-clusters 3,3 --time-limit 300 --rate 200
+mv-eph-part                       --workload ephemeral --nemesis move,partition --sub-clusters 3,3 --time-limit 300 --rate 200
+mv-eph-pause                      --workload ephemeral --nemesis move,pause --sub-clusters 3,3 --time-limit 300 --rate 200
+mv-k-none                         --workload kafka --nemesis none --sub-clusters 3,3 --time-limit 300 --rate 200
+mv-k-txn-none                     --workload kafka --txn --nemesis none --sub-clusters 3,3 --time-limit 300 --rate 200
+mv-k-move                         --workload kafka --nemesis move --sub-clusters 3,3 --time-limit 300 --rate 200
+mv-k-txn-move                     --workload kafka --txn --nemesis move --sub-clusters 3,3 --time-limit 300 --rate 200
+mv-k-txn-step                     --workload kafka --txn --nemesis move-step --sub-clusters 3,3 --time-limit 300 --rate 200
+mv-k-kill                         --workload kafka --nemesis move,kill --sub-clusters 3,3 --time-limit 300 --rate 200
+mv-k-txn-kill                     --workload kafka --txn --nemesis move,kill --sub-clusters 3,3 --time-limit 300 --rate 200
+mv-k-txn-part                     --workload kafka --txn --nemesis move,partition --sub-clusters 3,3 --time-limit 300 --rate 200
+mv-k-txn-pause                    --workload kafka --txn --nemesis move,pause --sub-clusters 3,3 --time-limit 300 --rate 200
+mv-k-sub-txn-move                 --workload kafka --sub-via-kafka assign,subscribe --txn --nemesis move --sub-clusters 3,3 --time-limit 300 --rate 200
+mv-k-txn-lz-kill                  --workload kafka --txn --lazyfs --nemesis move,kill --sub-clusters 3,3 --time-limit 300 --rate 200

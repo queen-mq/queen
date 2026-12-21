@@ -7,6 +7,11 @@
   An abstract key k is one Kafka topic-partition: topic \"jepsen-t<k div 8>\",
   partition k mod 8. The topics are created through the facade's admin API
   (CreateTopics, 8 partitions each) before the first op that needs them.
+  Under --sub-clusters the facade places each new topic in one of its
+  bucket namespaces kafka-<b> (QUEEN_KAFKA_BUCKETS, 32), bucket b on
+  sub-cluster b mod S: the test's topics spread over the sub-clusters, a
+  transaction over two of them crosses sub-clusters, and with --nemesis move
+  the moves take those buckets (jepsen.queen.namespaces/note-movable!).
 
   Each client has a producer and a consumer, bound to its own node as their
   bootstrap server; the facade then sends them to the raft leader, which
@@ -78,6 +83,7 @@
                     [store :as store]
                     [util :as util]]
             [jepsen.control.net :as cn]
+            [jepsen.queen.namespaces :as nsm]
             [jepsen.tests.kafka :as kafka]
             [jepsen.tests.cycle.append :as append])
   (:import (java.time Duration)
@@ -182,7 +188,13 @@
           (when mine (swap! topics dissoc k))
           (throw (ex-info "topic not available"
                           {:type ::no-topic, :topic t
-                           :cause (if (instance? Throwable r) (str r) r)})))))))
+                           :cause (if (instance? Throwable r) (str r) r)})))
+        ; Under --sub-clusters the facade hash-places a new topic in a
+        ; namespace kafka-<b>, b on sub-cluster b mod S: that namespace holds
+        ; the test's records now, and the moves nemesis may take it.
+        (let [n (nsm/kafka-buckets test)]
+          (when (pos? n)
+            (nsm/note-movable! test (str "kafka-" (nsm/kafka-bucket t n)))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Kafka clients
