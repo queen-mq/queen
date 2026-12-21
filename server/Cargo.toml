@@ -91,6 +91,10 @@ bytes = "1"
 # lock (0.1.91) transitively via axum; this makes it a direct
 # dependency so `rsm/replicator` can name it. One line, added by WP-1.6a.
 async-trait = "0.1"
+# The router's routing table, home index and catalog cache are read with no
+# lock on nearly every request (2026-12-21). Already in the lock (1.9.5)
+# transitively; this makes it a direct dependency.
+arc-swap = "1"
 rand = "0.8"
 zstd = "0.13"
 base64 = "0.22"

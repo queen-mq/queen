@@ -115,18 +115,14 @@ impl ClusterView {
 
     /// `tenant`'s home as this node's catalog copy records it (its `homes`
     /// row, else `default_home` at version 0). The router asks it for nearly
-    /// every request: with no `homes` row at all (the common case) it reads
-    /// two atomics and takes no lock; otherwise it reads under the lock and
-    /// clones nothing.
+    /// every request: it reads the copy's home index, a snapshot swapped whole
+    /// by each write that changes it, with no lock and no clone.
     pub fn home_of(&self, tenant: &str) -> (usize, u64) {
-        use std::sync::atomic::Ordering;
-        if !self.copy.any_home.load(Ordering::Acquire) {
-            return (self.copy.default_home.load(Ordering::Acquire), 0);
-        }
-        let copy = self.copy.read().unwrap_or_else(|e| e.into_inner());
-        copy.homes
+        let ix = self.copy.homes.load();
+        ix.homes
             .get(tenant)
-            .map_or((copy.default_home, 0), |h| (h.sub_cluster, h.version))
+            .copied()
+            .unwrap_or((ix.default_home, 0))
     }
 
     /// Each sub-cluster's latest leader node id as learned from catalog
@@ -2362,18 +2358,20 @@ impl GroupRouter {
 mod whole_cluster_tests {
     use super::*;
 
-    /// The router reads a tenant's home off two atomics while no tenant has a
-    /// `homes` row: each write of the copy must store them, or the router
-    /// routes by a home the catalog no longer gives (or misses a new one).
+    /// The router reads a tenant's home off the copy's home index, with no
+    /// lock: each write of the copy that changes a home or the default home
+    /// must swap a new index in, or the router routes by a home the catalog
+    /// no longer gives (or misses a new one).
     #[test]
-    fn the_home_flags_follow_every_write_of_the_copy() {
-        use std::sync::atomic::Ordering;
+    fn the_home_index_follows_every_write_of_the_copy() {
         let cell = CopyCell::new(two_sub_clusters());
-        assert!(!cell.any_home.load(Ordering::Acquire));
-        assert_eq!(cell.default_home.load(Ordering::Acquire), 0);
+        let ix = |c: &CopyCell| {
+            let i = c.homes.load();
+            (i.default_home, i.homes.get("acme").copied())
+        };
+        assert_eq!(ix(&cell), (0, None));
         cell.write().unwrap_or_else(|e| e.into_inner()).default_home = 1;
-        assert_eq!(cell.default_home.load(Ordering::Acquire), 1);
-        assert!(!cell.any_home.load(Ordering::Acquire));
+        assert_eq!(ix(&cell), (1, None), "a new default home is seen");
         cell.write()
             .unwrap_or_else(|e| e.into_inner())
             .homes
@@ -2381,18 +2379,17 @@ mod whole_cluster_tests {
                 "acme".into(),
                 cat::HomeRow {
                     tenant: "acme".into(),
-                    sub_cluster: 1,
+                    sub_cluster: 0,
                     version: 3,
                     updated_us: 0,
                 },
             );
-        assert!(cell.any_home.load(Ordering::Acquire));
+        assert_eq!(ix(&cell), (1, Some((0, 3))), "a new home row is seen");
         cell.write()
             .unwrap_or_else(|e| e.into_inner())
             .homes
             .clear();
-        assert!(!cell.any_home.load(Ordering::Acquire));
-        assert_eq!(cell.default_home.load(Ordering::Acquire), 1);
+        assert_eq!(ix(&cell), (1, None), "a home row gone is gone");
     }
 
     fn two_sub_clusters() -> CatalogCopy {
@@ -2493,20 +2490,40 @@ mod whole_cluster_tests {
 }
 
 /// The catalog copy behind its lock, with what the router reads on nearly
-/// every request kept beside it in atomics: whether any tenant has a `homes`
-/// row, and the default home. Every write goes through [`CopyCell::write`],
-/// whose guard stores both before it lets the lock go.
+/// every request kept beside it as a snapshot swapped whole: each tenant's
+/// home row and the default home ([`HomeIndex`]). Every write goes through
+/// [`CopyCell::write`], whose guard swaps a new index in when the write
+/// changed it, before it lets the lock go.
 struct CopyCell {
     lock: RwLock<CatalogCopy>,
-    any_home: std::sync::atomic::AtomicBool,
-    default_home: std::sync::atomic::AtomicUsize,
+    homes: arc_swap::ArcSwap<HomeIndex>,
+}
+
+/// The homes of a catalog copy: `tenant -> (sub-cluster, version)` for each
+/// `homes` row, and the default home.
+#[derive(Debug, Default, PartialEq)]
+struct HomeIndex {
+    homes: std::collections::HashMap<String, (usize, u64)>,
+    default_home: usize,
+}
+
+impl HomeIndex {
+    fn of(copy: &CatalogCopy) -> HomeIndex {
+        HomeIndex {
+            homes: copy
+                .homes
+                .iter()
+                .map(|(t, h)| (t.clone(), (h.sub_cluster, h.version)))
+                .collect(),
+            default_home: copy.default_home,
+        }
+    }
 }
 
 impl CopyCell {
     fn new(copy: CatalogCopy) -> CopyCell {
         CopyCell {
-            any_home: std::sync::atomic::AtomicBool::new(!copy.homes.is_empty()),
-            default_home: std::sync::atomic::AtomicUsize::new(copy.default_home),
+            homes: arc_swap::ArcSwap::from_pointee(HomeIndex::of(&copy)),
             lock: RwLock::new(copy),
         }
     }
@@ -2526,10 +2543,9 @@ impl CopyCell {
     }
 }
 
-/// A write to the catalog copy: on drop it stores the copy's default home and
-/// whether it has a `homes` row in [`CopyCell`]'s atomics, still under the
-/// lock (the default home first, so a reader that sees no `homes` row reads
-/// the default home that came with it).
+/// A write to the catalog copy: on drop, still under the lock (so writers
+/// swap in order), it swaps in the copy's new [`HomeIndex`] if the write
+/// changed it.
 struct CopyWrite<'a> {
     guard: std::sync::RwLockWriteGuard<'a, CatalogCopy>,
     cell: &'a CopyCell,
@@ -2550,12 +2566,9 @@ impl std::ops::DerefMut for CopyWrite<'_> {
 
 impl Drop for CopyWrite<'_> {
     fn drop(&mut self) {
-        use std::sync::atomic::Ordering;
-        self.cell
-            .default_home
-            .store(self.guard.default_home, Ordering::Release);
-        self.cell
-            .any_home
-            .store(!self.guard.homes.is_empty(), Ordering::Release);
+        let next = HomeIndex::of(&self.guard);
+        if **self.cell.homes.load() != next {
+            self.cell.homes.store(Arc::new(next));
+        }
     }
 }

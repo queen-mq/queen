@@ -39,7 +39,8 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -314,13 +315,33 @@ impl Catalog {
 }
 
 struct Cached {
-    catalog: Arc<Catalog>,
-    read_at: Instant,
-    refreshing: bool,
-    /// When a call last used it ([`now_ms`]): a tenant unused for
-    /// [`CATALOG_IDLE`] is dropped ([`Catalogs::drop_idle`]).
-    used: std::sync::atomic::AtomicU64,
+    /// Swapped whole when the catalog is read again or a refusal teaches it
+    /// something.
+    catalog: arc_swap::ArcSwap<Catalog>,
+    /// When it was last read off its group ([`now_ms`]).
+    read_at: AtomicU64,
+    refreshing: AtomicBool,
+    /// When a call last used it ([`now_ms`], stored at most every
+    /// [`USED_EVERY_MS`]: every call of every core reads it): a tenant unused
+    /// for [`CATALOG_IDLE`] is dropped ([`Catalogs::drop_idle`]).
+    used: AtomicU64,
 }
+
+impl Cached {
+    fn new(catalog: Arc<Catalog>, now: u64) -> Cached {
+        Cached {
+            catalog: arc_swap::ArcSwap::new(catalog),
+            read_at: AtomicU64::new(now),
+            refreshing: AtomicBool::new(false),
+            used: AtomicU64::new(now),
+        }
+    }
+}
+
+/// How often a call stores that it used a tenant's catalog: often enough for
+/// [`CATALOG_IDLE`], rarely enough that the cores reading it on nearly every
+/// request do not fight over its cache line.
+const USED_EVERY_MS: u64 = 10;
 
 /// Milliseconds since this process first asked: the catalog cache's clock.
 fn now_ms() -> u64 {
@@ -328,107 +349,149 @@ fn now_ms() -> u64 {
     EPOCH.elapsed().as_millis() as u64
 }
 
-/// Every tenant's cached catalog.
+/// Every tenant's cached catalog. Nearly every request reads it, on every
+/// core, with no lock: the tenants are a map swapped whole when one is added
+/// or dropped, and each tenant's catalog is swapped on its own. Writers are
+/// rare (a read every [`CATALOG_TTL`], a refusal, an idle sweep) and take
+/// `write` among themselves, so none loses another's change; readers never
+/// take it.
 #[derive(Default)]
 pub(super) struct Catalogs {
-    by_tenant: RwLock<HashMap<String, Cached>>,
-    /// How many tenants' cached catalogs name a home (`namespaces[""]`),
-    /// stored after each write that changes a catalog: while it is zero,
-    /// [`Catalogs::home_of`] (asked for nearly every request) takes no lock.
-    homes_n: std::sync::atomic::AtomicUsize,
+    by_tenant: arc_swap::ArcSwap<HashMap<String, Arc<Cached>>>,
+    /// Each tenant's learned home (`namespaces[""]` of its cached catalog,
+    /// with its version), kept apart for [`Catalogs::home_of`].
+    homes: arc_swap::ArcSwap<HashMap<String, (usize, u64)>>,
+    write: std::sync::Mutex<()>,
+}
+
+/// The home a catalog names (`namespaces[""]`), with its version.
+fn home_in(cat: &Catalog) -> Option<(usize, u64)> {
+    let g = *cat.namespaces.get("")?;
+    Some((g, cat.versions.get("").copied().unwrap_or(1)))
 }
 
 impl Catalogs {
-    fn recount(&self, map: &HashMap<String, Cached>) {
-        let n = map
-            .values()
-            .filter(|c| c.catalog.namespaces.contains_key(""))
-            .count();
-        self.homes_n.store(n, std::sync::atomic::Ordering::Release);
+    fn writing(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.write.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn get(&self, tenant: &str) -> Option<(Arc<Catalog>, Instant)> {
-        let map = self.by_tenant.read().unwrap_or_else(|p| p.into_inner());
-        map.get(tenant).map(|c| {
-            c.used.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
-            (c.catalog.clone(), c.read_at)
-        })
+    /// Keep `tenant`'s learned home in step with its cached catalog (under
+    /// `write`): a new map only when it changed.
+    fn set_home(&self, tenant: &str, home: Option<(usize, u64)>) {
+        let cur = self.homes.load();
+        if cur.get(tenant).copied() == home {
+            return;
+        }
+        let mut next = (**cur).clone();
+        match home {
+            Some(h) => {
+                next.insert(tenant.to_string(), h);
+            }
+            None => {
+                next.remove(tenant);
+            }
+        }
+        self.homes.store(Arc::new(next));
+    }
+
+    /// `tenant`'s cached catalog and how long ago it was read off its group.
+    fn get(&self, tenant: &str) -> Option<(Arc<Catalog>, Duration)> {
+        let map = self.by_tenant.load();
+        let c = map.get(tenant)?;
+        let now = now_ms();
+        if now.saturating_sub(c.used.load(Ordering::Relaxed)) >= USED_EVERY_MS {
+            c.used.store(now, Ordering::Relaxed);
+        }
+        let age = now.saturating_sub(c.read_at.load(Ordering::Relaxed));
+        Some((c.catalog.load_full(), Duration::from_millis(age)))
     }
 
     /// Drop the tenants no call used for `idle`: a tenant seen once is not
     /// kept, and read again every [`CATALOG_TTL`], for the life of the
     /// process (2026-12-17). Its next call reads its catalog again.
     pub(super) fn drop_idle(&self, idle: Duration) -> usize {
+        let _w = self.writing();
         let cut = now_ms().saturating_sub(idle.as_millis() as u64);
-        let mut map = self.by_tenant.write().unwrap_or_else(|p| p.into_inner());
-        let before = map.len();
-        map.retain(|_, c| c.used.load(std::sync::atomic::Ordering::Relaxed) >= cut);
-        self.recount(&map);
-        before - map.len()
+        let cur = self.by_tenant.load_full();
+        let (keep, gone): (Vec<_>, Vec<_>) = cur
+            .iter()
+            .partition(|(_, c)| c.used.load(Ordering::Relaxed) >= cut);
+        if gone.is_empty() {
+            return 0;
+        }
+        for (t, _) in &gone {
+            self.set_home(t, None);
+        }
+        let next: HashMap<String, Arc<Cached>> = keep
+            .into_iter()
+            .map(|(t, c)| (t.clone(), c.clone()))
+            .collect();
+        self.by_tenant.store(Arc::new(next));
+        gone.len()
     }
 
     fn put(&self, tenant: &str, catalog: Arc<Catalog>) {
-        let mut map = self.by_tenant.write().unwrap_or_else(|p| p.into_inner());
-        map.insert(
-            tenant.to_string(),
-            Cached {
-                catalog,
-                read_at: Instant::now(),
-                refreshing: false,
-                used: std::sync::atomic::AtomicU64::new(now_ms()),
-            },
-        );
-        self.recount(&map);
+        let _w = self.writing();
+        let now = now_ms();
+        let map = self.by_tenant.load();
+        if let Some(c) = map.get(tenant) {
+            c.catalog.store(catalog.clone());
+            c.read_at.store(now, Ordering::Relaxed);
+            c.refreshing.store(false, Ordering::Release);
+            c.used.store(now, Ordering::Relaxed);
+        } else {
+            let mut next = (**map).clone();
+            next.insert(
+                tenant.to_string(),
+                Arc::new(Cached::new(catalog.clone(), now)),
+            );
+            self.by_tenant.store(Arc::new(next));
+        }
+        self.set_home(tenant, home_in(&catalog));
     }
 
     /// Mark `tenant`'s copy as being read again: `false` when it already is.
     fn begin_refresh(&self, tenant: &str) -> bool {
-        let mut map = self.by_tenant.write().unwrap_or_else(|p| p.into_inner());
-        match map.get_mut(tenant) {
-            Some(c) if !c.refreshing => {
-                c.refreshing = true;
-                true
-            }
-            _ => false,
-        }
+        self.by_tenant.load().get(tenant).is_some_and(|c| {
+            c.refreshing
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        })
     }
 
     fn end_refresh(&self, tenant: &str) {
-        let mut map = self.by_tenant.write().unwrap_or_else(|p| p.into_inner());
-        if let Some(c) = map.get_mut(tenant) {
-            c.refreshing = false;
+        if let Some(c) = self.by_tenant.load().get(tenant) {
+            c.refreshing.store(false, Ordering::Release);
         }
     }
 
     /// The tenant's learned home sub-cluster and version from its `ns/` row
-    /// (or a `WrongGroup` home redirect), when known.
+    /// (or a `WrongGroup` home redirect), when known: no lock.
     pub(super) fn home_of(&self, tenant: &str) -> Option<(usize, u64)> {
-        if self.homes_n.load(std::sync::atomic::Ordering::Acquire) == 0 {
-            return None;
-        }
-        let map = self.by_tenant.read().unwrap_or_else(|p| p.into_inner());
-        let cat = &map.get(tenant)?.catalog;
-        let g = *cat.namespaces.get("")?;
-        let v = cat.versions.get("").copied().unwrap_or(1);
-        Some((g, v))
+        self.homes.load().get(tenant).copied()
     }
 
     /// What a refusal that named the namespace's own group teaches: the
     /// placement, and the queue's row when its home is not its name's.
     fn learn(&self, tenant: &str, w: &WrongGroup) -> Arc<Catalog> {
-        let mut map = self.by_tenant.write().unwrap_or_else(|p| p.into_inner());
-        let cached = map.entry(tenant.to_string()).or_insert_with(|| Cached {
-            catalog: Arc::new(Catalog::default()),
-            read_at: Instant::now(),
-            refreshing: false,
-            used: std::sync::atomic::AtomicU64::new(now_ms()),
-        });
-        let mut cat = (*cached.catalog).clone();
+        let _w = self.writing();
+        let map = self.by_tenant.load();
+        let cached = match map.get(tenant) {
+            Some(c) => c.clone(),
+            None => {
+                let c = Arc::new(Cached::new(Arc::new(Catalog::default()), now_ms()));
+                let mut next = (**map).clone();
+                next.insert(tenant.to_string(), c.clone());
+                self.by_tenant.store(Arc::new(next));
+                c
+            }
+        };
+        let mut cat = (**cached.catalog.load()).clone();
         if let Some(ns) = w.namespace.as_ref() {
             // Rule 4: an older placement never replaces a newer one.
             if let (Some(v), Some(have)) = (w.version, cat.versions.get(ns)) {
                 if v < *have {
-                    return cached.catalog.clone();
+                    return cached.catalog.load_full();
                 }
             }
             if let Some(v) = w.version {
@@ -441,9 +504,9 @@ impl Catalogs {
                 }
             }
         }
-        cached.catalog = Arc::new(cat);
-        let out = cached.catalog.clone();
-        self.recount(&map);
+        let out = Arc::new(cat);
+        cached.catalog.store(out.clone());
+        self.set_home(tenant, home_in(&out));
         out
     }
 }
@@ -539,8 +602,8 @@ impl GroupRouter {
     /// once it is older than [`CATALOG_TTL`]; read now when there is none.
     pub(super) async fn catalog(&self, ctx: &ReqCtx) -> Arc<Catalog> {
         let d = self.default_group(&ctx.tenant);
-        if let Some((cat, at)) = self.catalogs.get(&ctx.tenant) {
-            if at.elapsed() >= CATALOG_TTL && self.catalogs.begin_refresh(&ctx.tenant) {
+        if let Some((cat, age)) = self.catalogs.get(&ctx.tenant) {
+            if age >= CATALOG_TTL && self.catalogs.begin_refresh(&ctx.tenant) {
                 let (group, cats, ctx) = (self.group(d), self.catalogs.clone(), ctx.clone());
                 tokio::spawn(async move {
                     match read_catalog(&*group, &ctx).await {
@@ -3090,8 +3153,14 @@ impl GroupRouter {
 impl Catalogs {
     /// Drop `tenant`'s cached catalog: the next call reads it again.
     pub(super) fn forget(&self, tenant: &str) {
-        let mut map = self.by_tenant.write().unwrap_or_else(|p| p.into_inner());
-        map.remove(tenant);
+        let _w = self.writing();
+        let map = self.by_tenant.load();
+        if map.contains_key(tenant) {
+            let mut next = (**map).clone();
+            next.remove(tenant);
+            self.by_tenant.store(Arc::new(next));
+        }
+        self.set_home(tenant, None);
     }
 }
 
@@ -4931,7 +5000,7 @@ impl GroupRouter {
         let mut resolved = 0;
         let now = wall_us();
         let (mut waiting, mut oldest_us) = (0u64, 0i64);
-        for (g, group) in self.table().groups.iter().enumerate() {
+        for (g, group) in self.table_owned().groups.iter().enumerate() {
             if !self.is_local(g) || group.health().role != "leader" || group.is_standby() {
                 continue;
             }
@@ -5171,9 +5240,9 @@ impl GroupRouter {
     /// this node runs and leads.
     pub async fn watch_moves(&self) -> super::mover::Watched {
         let mut all = super::mover::Watched::default();
-        let table = self.table();
+        let table = self.table_owned();
         let group = move |g: usize| table.groups.get(g).cloned();
-        for (g, h) in self.table().groups.iter().enumerate() {
+        for (g, h) in self.table_owned().groups.iter().enumerate() {
             if !self.is_local(g) || !h.leads("") || h.is_standby() {
                 continue;
             }
@@ -5231,12 +5300,13 @@ impl GroupRouter {
 mod home_cache_tests {
     use super::*;
 
-    /// [`Catalogs::home_of`] answers off a count while no cached catalog
-    /// names a home: each write of the cache (a read, a learned refusal, an
-    /// idle tenant dropped) must keep it, or a learned home goes unseen.
+    /// [`Catalogs::home_of`] reads the learned homes with no lock: each
+    /// write of the cache (a read, a learned refusal, an idle tenant dropped,
+    /// a tenant forgotten) must keep them in step, or a learned home goes
+    /// unseen (or a gone one stays).
     #[test]
-    fn the_learned_homes_count_follows_every_write_of_the_cache() {
-        let homes = |c: &Catalogs| c.homes_n.load(std::sync::atomic::Ordering::Acquire);
+    fn the_learned_homes_follow_every_write_of_the_cache() {
+        let homes = |c: &Catalogs| c.homes.load().len();
         let cats = Catalogs::default();
         assert_eq!(cats.home_of("acme"), None);
         cats.learn(
@@ -5249,21 +5319,43 @@ mod home_cache_tests {
                 version: Some(2),
             },
         );
-        assert_eq!(homes(&cats), 1, "a learned home is counted");
-        assert_eq!(cats.home_of("beta"), Some((1, 2)));
+        assert_eq!(cats.home_of("beta"), Some((1, 2)), "a learned home is seen");
         let mut cat = Catalog::default();
         cat.namespaces.insert("billing".into(), 1);
         cats.put("acme", Arc::new(cat.clone()));
-        assert_eq!(homes(&cats), 1, "a namespace row is no home");
-        assert_eq!(cats.home_of("acme"), None);
+        assert_eq!(cats.home_of("acme"), None, "a namespace row is no home");
+        assert_eq!(homes(&cats), 1);
         cat.namespaces.insert(String::new(), 1);
         cat.versions.insert(String::new(), 4);
+        cats.put("acme", Arc::new(cat.clone()));
+        assert_eq!(cats.home_of("acme"), Some((1, 4)), "a read home is seen");
+        cat.namespaces.remove("");
         cats.put("acme", Arc::new(cat));
-        assert_eq!(homes(&cats), 2, "a catalog read with a home is counted");
-        assert_eq!(cats.home_of("acme"), Some((1, 4)));
+        assert_eq!(
+            cats.home_of("acme"),
+            None,
+            "a home gone from a read is gone"
+        );
+        assert!(cats.begin_refresh("acme"));
+        assert!(!cats.begin_refresh("acme"), "one read again at a time");
+        cats.end_refresh("acme");
+        assert!(cats.begin_refresh("acme"));
+        cats.forget("beta");
+        assert_eq!(cats.home_of("beta"), None, "a forgotten tenant has no home");
+        cats.learn(
+            "beta",
+            &WrongGroup {
+                group: 1,
+                namespace: Some(String::new()),
+                queue: None,
+                placed: true,
+                version: Some(2),
+            },
+        );
         std::thread::sleep(Duration::from_millis(5));
         assert_eq!(cats.drop_idle(Duration::from_millis(1)), 2);
-        assert_eq!(homes(&cats), 0, "idle tenants dropped take their homes");
-        assert_eq!(cats.home_of("acme"), None);
+        assert_eq!(cats.home_of("beta"), None, "a dropped tenant has no home");
+        assert_eq!(homes(&cats), 0);
+        assert!(cats.get("acme").is_none());
     }
 }

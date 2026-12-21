@@ -244,12 +244,9 @@ pub fn placement_with(
 pub struct GroupRouter {
     /// Who answers for each group number, and whether this node runs it:
     /// swapped whole when a sub-cluster joins (part 2 of
-    /// PLAN_GROUPS_AND_MOVES.md).
-    table: std::sync::RwLock<Arc<Table>>,
-    /// The table's group count, kept beside it (stored under its write lock;
-    /// the table only grows): [`GroupRouter::default_group`], asked for
-    /// nearly every request, reads it without taking the table's lock.
-    groups_n: std::sync::atomic::AtomicUsize,
+    /// PLAN_GROUPS_AND_MOVES.md). Read with no lock (an `ArcSwap`): nearly
+    /// every request reads it, often once per item, on every core.
+    table: arc_swap::ArcSwap<Table>,
     /// How many of the groups, from the first, place tenants
     /// (`QUEEN_RAFT_GROUPS`); the rest are namespace groups.
     tenant_groups: usize,
@@ -349,10 +346,8 @@ impl GroupRouter {
         assert!(local.iter().any(|l| *l), "a node runs a group");
         let first = local.iter().position(|l| *l).unwrap_or(0);
         let notifier = groups[first].notifier().cloned();
-        let groups_n = std::sync::atomic::AtomicUsize::new(groups.len());
         GroupRouter {
-            table: std::sync::RwLock::new(Arc::new(Table { groups, local })),
-            groups_n,
+            table: arc_swap::ArcSwap::from_pointee(Table { groups, local }),
             tenant_groups,
             notifier,
             overrides,
@@ -362,9 +357,16 @@ impl GroupRouter {
         }
     }
 
-    /// The groups as they are now.
-    pub(crate) fn table(&self) -> Arc<Table> {
-        self.table.read().unwrap_or_else(|e| e.into_inner()).clone()
+    /// The groups as they are now: a guard on the current table, taken with
+    /// no lock and no write to memory another core reads. Hold it briefly: a
+    /// caller that keeps the table across an await takes [`Self::table_owned`].
+    pub(crate) fn table(&self) -> arc_swap::Guard<Arc<Table>> {
+        self.table.load()
+    }
+
+    /// The groups as they are now, owned.
+    pub(crate) fn table_owned(&self) -> Arc<Table> {
+        self.table.load_full()
     }
 
     /// Group `g`'s handle. A number past the table is a broken caller, as an
@@ -393,22 +395,24 @@ impl GroupRouter {
     /// no address, which answers that it cannot reach its group. The table is
     /// swapped whole: a call in flight keeps the one it started with.
     pub fn set_group(&self, g: usize, handle: Arc<dyn Rsm>, local: bool) {
-        let mut t = self.table.write().unwrap_or_else(|e| e.into_inner());
-        let mut groups = t.groups.clone();
-        let mut flags = t.local.clone();
-        while groups.len() <= g {
-            let n = groups.len();
-            groups.push(Arc::new(remote::RemoteGroup::new(n, Vec::new(), None)));
-            flags.push(false);
-        }
-        groups[g] = handle;
-        flags[g] = local;
-        *t = Arc::new(Table {
-            groups,
-            local: flags,
+        // A writer is rare (a sub-cluster joins, or gets new addresses): the
+        // new table is made from the newest one and swapped in, again if
+        // another writer swapped first.
+        self.table.rcu(|t| {
+            let mut groups = t.groups.clone();
+            let mut flags = t.local.clone();
+            while groups.len() <= g {
+                let n = groups.len();
+                groups.push(Arc::new(remote::RemoteGroup::new(n, Vec::new(), None)));
+                flags.push(false);
+            }
+            groups[g] = handle.clone();
+            flags[g] = local;
+            Table {
+                groups,
+                local: flags,
+            }
         });
-        self.groups_n
-            .store(t.groups.len(), std::sync::atomic::Ordering::Release);
     }
 
     /// The first group this node runs: the one that answers for the node
@@ -424,10 +428,10 @@ impl GroupRouter {
     /// redirect (`Catalogs`) or the cluster catalog (`CatalogCopy.homes` /
     /// `default_home`), falling back to static tenant hashing / pins.
     fn default_group(&self, tenant: &str) -> usize {
-        // Nearly every request asks this, on every core: no lock is taken
-        // unless some tenant has a home row (the group count, the learned
-        // homes and the catalog's homes each have an atomic beside their lock).
-        let n = self.groups_n.load(std::sync::atomic::Ordering::Acquire);
+        // Nearly every request asks this, often once per item, on every core:
+        // the table, the learned homes and the catalog's homes are each read
+        // through a snapshot swapped whole on a change, with no lock.
+        let n = self.group_count();
         let learned = self.catalogs.home_of(tenant).filter(|(g, _)| *g < n);
         let from_cluster = self
             .cluster
@@ -955,7 +959,7 @@ impl Rsm for GroupRouter {
     /// Every group's membership: each group is a Raft cluster of its own.
     async fn raft_membership(&self, ctx: ReqCtx) -> Result<ApiOut, RsmError> {
         let mut groups = Vec::with_capacity(self.group_count());
-        for (g, r) in self.table().groups.iter().enumerate() {
+        for (g, r) in self.table_owned().groups.iter().enumerate() {
             let out = r.raft_membership(ctx.clone()).await?;
             groups.push(serde_json::json!({
                 "group": g,
@@ -1055,7 +1059,7 @@ impl Rsm for GroupRouter {
     /// forwarded: the probe says that the group of the pod it is sent to
     /// commits, through that pod.
     async fn raft_probe(&self, ctx: ReqCtx, group: Option<usize>) -> Result<ApiOut, RsmError> {
-        let t = self.table();
+        let t = self.table_owned();
         let g = match group {
             Some(g) => g,
             None => t.local.iter().position(|l| *l).unwrap_or(0),
@@ -1092,7 +1096,7 @@ impl Rsm for GroupRouter {
         }
         let mut groups = Vec::with_capacity(self.group_count());
         let mut status = 200u16;
-        for (g, r) in self.table().groups.iter().enumerate() {
+        for (g, r) in self.table_owned().groups.iter().enumerate() {
             let this = match &change {
                 MembershipChange::AddLearner { node, raft, http } => {
                     let raft = crate::rsm::replicator::raft::cluster::group_raft_addr(raft, g)
@@ -1283,7 +1287,7 @@ impl Rsm for GroupRouter {
     fn prometheus(&self) -> String {
         let first = self.table().local.iter().position(|l| *l).unwrap_or(0);
         let mut out = String::new();
-        for (g, r) in self.table().groups.iter().enumerate() {
+        for (g, r) in self.table_owned().groups.iter().enumerate() {
             if self.is_local(g) {
                 out.push_str(&label_group(&r.prometheus(), g, g == first));
             }
