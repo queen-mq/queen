@@ -1603,7 +1603,10 @@ pub async fn handle_ephemeral_depth(
             .await
         {
             let pq = match uri.query() {
-                Some(qs) => format!("/api/v1/ephemeral/queues/{}/depth?{qs}", percent_path(&queue)),
+                Some(qs) => format!(
+                    "/api/v1/ephemeral/queues/{}/depth?{qs}",
+                    percent_path(&queue)
+                ),
                 None => format!("/api/v1/ephemeral/queues/{}/depth", percent_path(&queue)),
             };
             return relay_sub_cluster(

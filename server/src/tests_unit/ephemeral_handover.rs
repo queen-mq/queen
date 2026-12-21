@@ -739,8 +739,16 @@ async fn sub_cluster_relay_routes_push_pop_ack_depth_reset_and_delete() {
         )
         .await
         .expect("push");
-    assert_eq!(r.status, StatusCode::CREATED, "{}", String::from_utf8_lossy(&r.body));
-    assert!(sc0.ephemeral.depth_detail(DEFAULT_TENANT, "billing-eph", None).is_none());
+    assert_eq!(
+        r.status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&r.body)
+    );
+    assert!(sc0
+        .ephemeral
+        .depth_detail(DEFAULT_TENANT, "billing-eph", None)
+        .is_none());
     assert_eq!(
         sc1.ephemeral
             .depth_detail(DEFAULT_TENANT, "billing-eph", None)
@@ -851,7 +859,12 @@ async fn sub_cluster_relay_routes_push_pop_ack_depth_reset_and_delete() {
         )
         .await
         .expect("delete");
-    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(
+        r.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&r.body)
+    );
     assert!(
         sc1.ephemeral
             .depth_detail(DEFAULT_TENANT, "billing-eph", None)
