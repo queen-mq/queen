@@ -15,7 +15,17 @@
 //! Group 0 serves it on its own runtime, as it always did, its own requests
 //! taking no step more; another group's request is handed to that group's
 //! routes and runs on that group's own runtime. A node that runs no group 0
-//! serves the port on a small runtime of the port's own.
+//! and whose groups keep no ports of their own (`QUEEN_RAFT_GROUP_PORTS=0`;
+//! every node of a sub-cluster other than 0, `QUEEN_SUB_CLUSTER`) has the
+//! first group to serve do as group 0 does, on its own runtime: all that
+//! group's raft calls, and every call a follower forwards to its leader, come
+//! here, so none of them takes a hop from a runtime of the port's own, and its
+//! socket work is not left to that runtime's two threads. (At 3M msg/s into
+//! each of two sub-clusters, 2026-12-21, sub-cluster 1 measured the same with
+//! and without the hop: push p99 19.6 ms against 19.8; it is the cost at more
+//! than that this saves.) A node that runs no group 0 and keeps its own ports
+//! serves the base port, which then carries little, on a small runtime of the
+//! port's own.
 //!
 //! # The callers
 //!
@@ -376,7 +386,7 @@ pub(crate) mod serve {
 
     use super::super::cluster::TOKEN_HEADER;
     use super::super::network;
-    use super::{split_path, GROUPS_PATH};
+    use super::{group_prefix, split_path, GROUPS_PATH};
 
     /// A group's routes on the port, and the runtime they run on.
     struct Group {
@@ -387,8 +397,10 @@ pub(crate) mod serve {
     /// A node's base Raft port.
     struct Port {
         /// The groups whose requests [`dispatch`] hands over: every group
-        /// served here but a group 0 that serves the port itself. Written
-        /// only when a group starts or stops; read once a request.
+        /// served here but a group 0 that serves the port itself (another
+        /// group that serves it is here too, for the requests its routes do
+        /// not take). Written only when a group starts or stops; read once a
+        /// request.
         groups: RwLock<BTreeMap<usize, Group>>,
         state: Mutex<PortState>,
         /// The cluster's Raft token: what [`GROUPS_PATH`] asks for.
@@ -404,8 +416,10 @@ pub(crate) mod serve {
         holders: BTreeSet<usize>,
         /// Bound, and not listened on yet.
         socket: Option<tokio::net::TcpSocket>,
-        /// Group 0 serves the port on its own runtime.
-        direct: bool,
+        /// The group that serves the port on its own runtime: group 0, or on
+        /// a node without one whose groups keep no ports of their own, the
+        /// first group to serve.
+        direct: Option<usize>,
         stop: Option<oneshot::Sender<()>>,
         /// The port's own runtime, when no group 0 serves it.
         runtime: Option<tokio::runtime::Runtime>,
@@ -414,8 +428,8 @@ pub(crate) mod serve {
     static PORTS: LazyLock<Mutex<HashMap<String, Arc<Port>>>> = LazyLock::new(Default::default);
 
     /// A group's hold on its node's base Raft port. Let go when the group
-    /// stops: the last hold stops the port, and group 0, when it serves the
-    /// port on its runtime, takes it down with it.
+    /// stops: the last hold stops the port, and the group that serves the
+    /// port on its runtime takes it down with it.
     pub(crate) struct Hold {
         base: String,
         group: usize,
@@ -474,23 +488,43 @@ pub(crate) mod serve {
         /// Serve the group's `router` on the port from now on, on the
         /// calling runtime (the group's own). The first group to serve
         /// listens: group 0 on its runtime, its routes first and the other
-        /// groups' behind them; any other group on a runtime of the port's
+        /// groups' behind them; on a node without group 0 whose groups keep no
+        /// ports of their own, that first group the same way, its routes under
+        /// its `/g/<group>`; any other first group on a runtime of the port's
         /// own.
         pub(crate) fn serve(&mut self, router: axum::Router) -> std::io::Result<()> {
             let rt = tokio::runtime::Handle::current();
             let port = self.port.clone();
             let mut st = port.state.lock().unwrap_or_else(|p| p.into_inner());
-            if self.group == 0 {
+            if self.group == 0 || !port.own_ports {
                 if let Some(socket) = st.socket.take() {
                     let listener = network::listen(socket)?;
+                    let routes = if self.group == 0 {
+                        router
+                    } else {
+                        // Its requests its routes do not take (a path they do
+                        // not know) still reach them through `dispatch`.
+                        port.groups
+                            .write()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .insert(
+                                self.group,
+                                Group {
+                                    router: router.clone(),
+                                    rt: rt.clone(),
+                                },
+                            );
+                        self.registered = true;
+                        axum::Router::new().nest(&group_prefix(self.group), router)
+                    };
                     let others = port.clone();
-                    let app = router.fallback(move |req: axum::extract::Request| {
+                    let app = routes.fallback(move |req: axum::extract::Request| {
                         let port = others.clone();
                         async move { dispatch(&port, req).await }
                     });
                     let (stop_tx, stop_rx) = oneshot::channel::<()>();
                     st.stop = Some(stop_tx);
-                    st.direct = true;
+                    st.direct = Some(self.group);
                     rt.spawn(serve_app(listener, app, port.token.is_some(), stop_rx));
                     return Ok(());
                 }
@@ -549,16 +583,16 @@ pub(crate) mod serve {
             let mut ports = PORTS.lock().unwrap_or_else(|p| p.into_inner());
             let mut st = self.port.state.lock().unwrap_or_else(|p| p.into_inner());
             st.holders.remove(&self.group);
-            // Group 0 serving the port on its runtime takes it down with
+            // The group serving the port on its runtime takes it down with
             // it: the node's other groups are no longer reached there (a
             // node stops its groups together).
-            if !(st.holders.is_empty() || (self.group == 0 && st.direct)) {
+            if !(st.holders.is_empty() || st.direct == Some(self.group)) {
                 return;
             }
             if let Some(stop) = st.stop.take() {
                 let _ = stop.send(());
             }
-            st.direct = false;
+            st.direct = None;
             st.socket = None;
             let runtime = st.runtime.take();
             drop(st);
@@ -578,6 +612,23 @@ pub(crate) mod serve {
                 });
             }
         }
+    }
+
+    /// Whether the node's base port `base` is served on a runtime of the
+    /// port's own (tests).
+    #[cfg(test)]
+    pub(crate) fn on_a_runtime_of_its_own(base: &str) -> bool {
+        PORTS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(base)
+            .is_some_and(|p| {
+                p.state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .runtime
+                    .is_some()
+            })
     }
 
     fn token_ok(want: &Option<Arc<str>>, headers: &axum::http::HeaderMap) -> bool {
@@ -604,7 +655,7 @@ pub(crate) mod serve {
             if !token_ok(&port.token, req.headers()) {
                 return (StatusCode::UNAUTHORIZED, "bad raft token").into_response();
             }
-            let direct = port.state.lock().unwrap_or_else(|p| p.into_inner()).direct;
+            let direct = port.state.lock().unwrap_or_else(|p| p.into_inner()).direct == Some(0);
             let mut groups: Vec<usize> = port
                 .groups
                 .read()
@@ -980,5 +1031,64 @@ mod serve_tests {
                 (200, "0 group-0".into())
             );
         });
+    }
+
+    /// A sub-cluster's node (no group 0, no ports of its own): all its
+    /// group's raft calls and forwarded calls come to the base port, so the
+    /// group serves it on its own runtime, as group 0 does, with no runtime of
+    /// the port's own between them.
+    #[test]
+    fn a_node_without_group_0_or_ports_of_its_own_serves_its_base_port_on_its_groups_runtime() {
+        let port = free_base();
+        let base = format!("127.0.0.1:{port}");
+        let (g1, g2, client) = (runtime("group-1"), runtime("group-2"), runtime("client"));
+        let mut h1 = hold(&base, 1, None, false).unwrap();
+        g1.block_on(async { h1.serve(routes(1)).unwrap() });
+        assert!(
+            !super::serve::on_a_runtime_of_its_own(&base),
+            "the port is served on group 1's runtime, not one of its own"
+        );
+        client.block_on(async {
+            let at = |path: &str| format!("http://{base}{path}");
+            assert_eq!(
+                post(&at("/g/1/raft/v1/state"), None).await.unwrap(),
+                (200, "1 group-1".into())
+            );
+            // A path group 1 does not know, and no group 0: as before.
+            assert_eq!(
+                post(&at("/g/1/raft/v1/nothing"), None).await.unwrap().0,
+                404
+            );
+            assert_eq!(post(&at("/raft/v1/state"), None).await.unwrap().0, 404);
+            let said = post(&at(GROUPS_PATH), None).await.unwrap().1;
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&said).unwrap(),
+                serde_json::json!({"groups": [1], "ownPorts": false})
+            );
+        });
+        // Another group of the node is handed its requests, on its runtime.
+        let mut h2 = hold(&base, 2, None, false).unwrap();
+        g2.block_on(async { h2.serve(routes(2)).unwrap() });
+        client.block_on(async {
+            assert_eq!(
+                post(&format!("http://{base}/g/2/raft/v1/state"), None)
+                    .await
+                    .unwrap(),
+                (200, "2 group-2".into())
+            );
+        });
+        drop(h2);
+        // Group 1 takes the port down with it, and lets it go.
+        drop(h1);
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            match hold(&base, 1, None, false) {
+                Ok(_) => break,
+                Err(e) => {
+                    assert!(Instant::now() < end, "the port stays taken: {e}");
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
     }
 }
