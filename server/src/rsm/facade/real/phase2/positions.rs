@@ -95,7 +95,8 @@ impl RaftFacade {
                         // source.
                         let mut queues: Vec<String> = Vec::new();
                         crate::rsm::route::scan_visible(r, &tenant, &mut |q, cfg| {
-                            if !asleep.contains(&(tenant.clone(), cfg.namespace.clone())) {
+                            let ns = cfg.namespace.as_deref().unwrap_or("");
+                            if !asleep.contains(&crate::rsm::owner::NsKey::new(&tenant, ns)) {
                                 queues.push(q.to_string());
                             }
                             true

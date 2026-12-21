@@ -175,9 +175,32 @@ func TestASubClusterIsTheClustersTemplateUnderItsOwnNameAndNumber(t *testing.T) 
 	if !strings.HasPrefix(peers, "1=queen-sc2-0.queen-sc2-headless.") || strings.Contains(peers, ",") {
 		t.Fatalf("its own one pod as its peers: %q", peers)
 	}
-	// Neither the proxy nor Kafka: the cluster's own pods run them.
+	// No proxy in a sub-cluster (sub-cluster 0 runs the proxy).
 	if _, ok := envValue(c, "QUEEN_PROXY_EMBEDDED"); ok {
 		t.Fatalf("no proxy in a sub-cluster")
+	}
+	// Kafka runs on every sub-cluster when enabled on the cluster, advertising
+	// the sub-cluster's own headless DNS name.
+	qcKafka := qc.DeepCopy()
+	qcKafka.Spec.Kafka.Enabled = true
+	qcKafka.Spec.Kafka.Port = 9092
+	stsK := subStatefulSet(qcKafka, qcKafka.Spec.SubClusters[0], 1)
+	cK := &stsK.Spec.Template.Spec.Containers[0]
+	if v, _ := envValue(cK, "QUEEN_KAFKA_EMBEDDED"); v != "true" {
+		t.Fatalf("expected QUEEN_KAFKA_EMBEDDED=true on sub-cluster, got %q", v)
+	}
+	if v, _ := envValue(cK, "QUEEN_KAFKA_ADVERTISED_ADDR"); !strings.Contains(v, "queen-sc2-headless.") {
+		t.Fatalf("expected sub-cluster headless DNS in QUEEN_KAFKA_ADVERTISED_ADDR, got %q", v)
+	}
+	svcK := subHeadlessService(qcKafka, qcKafka.Spec.SubClusters[0])
+	hasKafkaPort := false
+	for _, p := range svcK.Spec.Ports {
+		if p.Name == "kafka" && p.Port == 9092 {
+			hasKafkaPort = true
+		}
+	}
+	if !hasKafkaPort {
+		t.Fatalf("expected kafka port 9092 on sub-cluster headless service, got %v", svcK.Spec.Ports)
 	}
 	svc := subHeadlessService(qc, qc.Spec.SubClusters[0])
 	if svc.Name != "queen-sc2-headless" || svc.Spec.Selector["app.kubernetes.io/instance"] != "queen-sc2" {

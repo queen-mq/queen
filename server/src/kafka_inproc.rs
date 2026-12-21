@@ -27,9 +27,9 @@ use std::time::{Duration, Instant};
 
 use futures_util::FutureExt;
 use queen_kafka::core::{
-    AnswerHold, BoxFuture, Broker, ClusterView, FetchEntry, FetchRead, FetchedFrom, Holds,
-    LocalAnswer, LocalRequest, LocalResponse, Node, OrderedLocal, Permit, Pushed, RawFetched,
-    RawPush, RawRecord,
+    broker_id, AnswerHold, BoxFuture, Broker, ClusterView, FetchEntry, FetchRead, FetchedFrom,
+    Holds, LocalAnswer, LocalRequest, LocalResponse, Node, OrderedLocal, Permit, Pushed,
+    RawFetched, RawPush, RawRecord, SubClusterView,
 };
 use tower::ServiceExt;
 
@@ -137,10 +137,139 @@ struct RouterDispatch {
     broker: tokio::runtime::Handle,
     rsm: Arc<dyn Rsm>,
     auth: Arc<crate::auth::Authenticator>,
+    peers: Arc<crate::peerclient::PeerClient>,
+    /// Last time we triggered a background probe for missing remote sub-cluster
+    /// Raft leaders (throttled to avoid spamming remote membership calls).
+    last_leader_probe: Mutex<Option<Instant>>,
     /// This node's raft id.
     node_id: u64,
     /// Every voter as a Kafka broker: raft id → (host, port).
     nodes: BTreeMap<u64, (String, i32)>,
+}
+
+/// Wire body for internal cross-sub-cluster transactional Produce staging
+/// (`POST /api/v1/kafka/_txn/stage`).
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StageBody {
+    tid: String,
+    pid: i64,
+    epoch: i16,
+    topic: String,
+    partition: i32,
+    records: Vec<StageRecord>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StageRecord {
+    queue: String,
+    partition: String,
+    payload_b64: String,
+    txn: Option<String>,
+}
+
+/// Active transaction-staging handle for the in-process Kafka facade on this
+/// node (present while `queen_kafka::serve_with_stage` is running).
+static TXN_STAGE: OnceLock<Mutex<Option<(tokio::runtime::Handle, queen_kafka::TxnStageHandle)>>> =
+    OnceLock::new();
+
+fn set_txn_stage(handle: Option<(tokio::runtime::Handle, queen_kafka::TxnStageHandle)>) {
+    let slot = TXN_STAGE.get_or_init(|| Mutex::new(None));
+    *slot.lock().unwrap_or_else(|e| e.into_inner()) = handle;
+}
+
+/// `POST /api/v1/kafka/_txn/stage` — broker to broker: stage decoded
+/// transactional Produce records from a non-coordinator sub-cluster's
+/// partition leader onto sub-cluster 0's transaction coordinator.
+pub async fn handle_txn_stage(
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    if !crate::peerclient::forwarded(&headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            [(axum::http::header::CONTENT_TYPE, "application/json")],
+            "{\"error\":\"internal_only\"}",
+        )
+            .into_response();
+    }
+    let req: StageBody = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                format!("{{\"error\":\"bad stage body: {e}\"}}"),
+            )
+                .into_response();
+        }
+    };
+    let mut records = Vec::with_capacity(req.records.len());
+    for r in req.records {
+        let Ok(payload) = STANDARD.decode(&r.payload_b64) else {
+            return (
+                StatusCode::BAD_REQUEST,
+                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                "{\"error\":\"invalid payload_b64\"}",
+            )
+                .into_response();
+        };
+        records.push(RawPush {
+            queue: r.queue,
+            partition: r.partition,
+            payload,
+            txn: r.txn,
+        });
+    }
+    let bearer = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(|raw| {
+            if raw.len() > 7 && raw[..7].eq_ignore_ascii_case("bearer ") {
+                raw[7..].to_string()
+            } else {
+                raw.to_string()
+            }
+        });
+    let active = TXN_STAGE
+        .get()
+        .and_then(|m| m.lock().ok().and_then(|g| g.clone()));
+    let Some((rt, handle)) = active else {
+        // 16 = NOT_COORDINATOR
+        return (
+            StatusCode::OK,
+            [(axum::http::header::CONTENT_TYPE, "application/json")],
+            "{\"code\":16}",
+        )
+            .into_response();
+    };
+    let code = match rt
+        .spawn(async move {
+            handle
+                .stage_records(
+                    bearer.as_deref(),
+                    &req.tid,
+                    req.pid,
+                    req.epoch,
+                    &req.topic,
+                    req.partition,
+                    records,
+                )
+                .await
+        })
+        .await
+    {
+        Ok(code) => code,
+        Err(_) => 16,
+    };
+    (
+        StatusCode::OK,
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        format!("{{\"code\":{code}}}"),
+    )
+        .into_response()
 }
 
 impl RouterDispatch {
@@ -451,16 +580,76 @@ impl Broker for RouterDispatch {
 
     fn cluster(&self) -> ClusterView {
         let tenant = RouterDispatch::tenant();
+        if let Some(topo) = self.rsm.kafka_topology(&tenant) {
+            let mut nodes = Vec::new();
+            let mut sub_clusters = Vec::with_capacity(topo.sub_clusters.len());
+            let mut missing_leader = false;
+            for sc in &topo.sub_clusters {
+                if sc.leader_node.is_none() && sc.id != topo.local_sub_cluster {
+                    missing_leader = true;
+                }
+                let sc_nodes: Vec<i32> = sc
+                    .nodes
+                    .iter()
+                    .map(|(nid, host, port)| {
+                        let id = broker_id(sc.id, *nid);
+                        nodes.push(Node {
+                            id,
+                            host: host.clone(),
+                            port: *port,
+                        });
+                        id
+                    })
+                    .collect();
+                sub_clusters.push(SubClusterView {
+                    id: sc.id,
+                    leader: sc.leader_node.map(|l| broker_id(sc.id, l)),
+                    nodes: sc_nodes,
+                });
+            }
+            if missing_leader {
+                let should_probe = {
+                    let mut last = self
+                        .last_leader_probe
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if last.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
+                        *last = Some(Instant::now());
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if should_probe {
+                    let rsm = Arc::clone(&self.rsm);
+                    let t = tenant.clone();
+                    self.broker.spawn(async move {
+                        rsm.refresh_kafka_leaders(&t).await;
+                    });
+                }
+            }
+            let leader0 = sub_clusters
+                .iter()
+                .find(|s| s.id == 0)
+                .and_then(|s| s.leader);
+            return ClusterView {
+                node_id: broker_id(topo.local_sub_cluster, topo.local_node_id),
+                leader: leader0,
+                nodes,
+                local_sub_cluster: topo.local_sub_cluster,
+                leads_local: topo.leads_local,
+                sub_clusters,
+            };
+        }
         let leader = if self.rsm.leads(&tenant) {
             Some(self.node_id)
         } else {
             self.rsm.leader_node(&tenant)
         };
-        ClusterView {
-            node_id: self.node_id as i32,
-            leader: leader.map(|l| l as i32),
-            nodes: self
-                .nodes
+        ClusterView::single(
+            self.node_id as i32,
+            leader.map(|l| l as i32),
+            self.nodes
                 .iter()
                 .map(|(id, (host, port))| Node {
                     id: *id as i32,
@@ -468,7 +657,110 @@ impl Broker for RouterDispatch {
                     port: *port,
                 })
                 .collect(),
-        }
+        )
+    }
+
+    fn place_topic_namespace(
+        &self,
+        _bearer: Option<String>,
+        topic: String,
+        buckets: u32,
+    ) -> BoxFuture<'static, Result<Option<(String, usize)>, String>> {
+        let rsm = Arc::clone(&self.rsm);
+        let bucket = queen_kafka::bucket_of(&topic, buckets);
+        let task = self.broker.spawn(async move {
+            rsm.ensure_kafka_bucket(&RouterDispatch::tenant(), bucket)
+                .await
+                .map_err(|e| e.to_string())
+        });
+        Box::pin(async move {
+            task.await
+                .map_err(|e| format!("topic bucket placement task failed: {e}"))?
+        })
+    }
+
+    fn stage_txn_records(
+        &self,
+        bearer: Option<String>,
+        tid: String,
+        pid: i64,
+        epoch: i16,
+        topic: String,
+        partition: i32,
+        records: Vec<RawPush>,
+    ) -> BoxFuture<'static, Result<i16, String>> {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let rsm = Arc::clone(&self.rsm);
+        let peers = Arc::clone(&self.peers);
+        let task = self.broker.spawn(async move {
+            let addrs = rsm.kafka_coordinator_http_addrs();
+            if addrs.is_empty() {
+                return Err("no coordinator (sub-cluster 0) HTTP addresses known".to_string());
+            }
+            let body = StageBody {
+                tid,
+                pid,
+                epoch,
+                topic,
+                partition,
+                records: records
+                    .into_iter()
+                    .map(|r| StageRecord {
+                        queue: r.queue,
+                        partition: r.partition,
+                        payload_b64: STANDARD.encode(&r.payload),
+                        txn: r.txn,
+                    })
+                    .collect(),
+            };
+            let raw = serde_json::to_vec(&body).map_err(|e| format!("encode stage body: {e}"))?;
+            let bytes = axum::body::Bytes::from(raw);
+            let mut headers = crate::peerclient::internal_headers();
+            if let Some(tok) = bearer.filter(|s| !s.is_empty()) {
+                if let Ok(v) = axum::http::HeaderValue::from_str(&format!("Bearer {tok}")) {
+                    headers.push((axum::http::header::AUTHORIZATION, v));
+                }
+            }
+            let mut last_err = String::from("coordinator unreachable");
+            for addr in addrs {
+                let url = format!("{}/api/v1/kafka/_txn/stage", addr.trim_end_matches('/'));
+                match peers
+                    .call(
+                        axum::http::Method::POST,
+                        &url,
+                        &headers,
+                        bytes.clone(),
+                        RECORDS_BUDGET,
+                    )
+                    .await
+                {
+                    Ok(resp) if resp.status.is_success() => {
+                        let v: serde_json::Value = serde_json::from_slice(&resp.body)
+                            .map_err(|e| format!("bad stage response: {e}"))?;
+                        let code = v.get("code").and_then(|c| c.as_i64()).unwrap_or(16) as i16;
+                        // 16 = NOT_COORDINATOR: try next sub-cluster 0 node.
+                        if code == 16 {
+                            last_err = format!("node {addr} is not coordinator");
+                            continue;
+                        }
+                        return Ok(code);
+                    }
+                    Ok(resp) => {
+                        last_err = format!(
+                            "coordinator {addr} answered {}: {}",
+                            resp.status.as_u16(),
+                            String::from_utf8_lossy(&resp.body)
+                        );
+                    }
+                    Err(e) => last_err = e,
+                }
+            }
+            Err(last_err)
+        });
+        Box::pin(async move {
+            task.await
+                .map_err(|e| format!("txn stage task failed: {e}"))?
+        })
     }
 
     /// The dashboard's count of Kafka reads, per queue, as the answer carried
@@ -644,6 +936,8 @@ pub fn start(
         broker: tokio::runtime::Handle::current(),
         rsm,
         auth,
+        peers: Arc::new(crate::peerclient::PeerClient::new()),
+        last_leader_probe: Mutex::new(None),
         node_id,
         nodes,
     });
@@ -722,13 +1016,16 @@ async fn supervise(
         let stop_signal = async move {
             let _ = until.wait_for(|stopping| *stopping).await;
         };
-        let outcome = AssertUnwindSafe(queen_kafka::serve(
+        let rt_handle = tokio::runtime::Handle::current();
+        let outcome = AssertUnwindSafe(queen_kafka::serve_with_stage(
             cfg.clone(),
             Arc::clone(&broker),
             stop_signal,
+            move |handle| set_txn_stage(Some((rt_handle, handle))),
         ))
         .catch_unwind()
         .await;
+        set_txn_stage(None);
         if *stop.borrow() {
             break;
         }

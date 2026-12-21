@@ -839,17 +839,28 @@ impl Rsm for GroupRouter {
                                         .unwrap_or(true),
                                     max_rows: i64_f("maxRows", "max_rows"),
                                     max_bytes: i64_f("maxBytes", "max_bytes"),
-                                    max_ops_per_sec: i64_f("maxOpsPerSec", "max_ops_per_sec")
-                                        .and_then(|n| i32::try_from(n).ok()),
-                                    max_timers: i64_f("maxTimers", "max_timers")
-                                        .and_then(|n| i32::try_from(n).ok()),
+                                    max_timers: i64_f("maxTimers", "max_timers"),
+                                    max_timer_horizon_s: i64_f(
+                                        "maxTimerHorizonS",
+                                        "max_timer_horizon_s",
+                                    ),
+                                    max_reads_per_sec: i64_f(
+                                        "maxReadsPerSec",
+                                        "max_reads_per_sec",
+                                    )
+                                    .and_then(|n| i32::try_from(n).ok()),
+                                    max_writes_per_sec: i64_f(
+                                        "maxWritesPerSec",
+                                        "max_writes_per_sec",
+                                    )
+                                    .and_then(|n| i32::try_from(n).ok()),
                                     max_queues: i64_f("maxQueues", "max_queues")
                                         .and_then(|n| i32::try_from(n).ok()),
                                     max_msgs_per_sec: i64_f("maxMsgsPerSec", "max_msgs_per_sec")
                                         .and_then(|n| i32::try_from(n).ok()),
-                                    max_queries: i64_f("maxQueries", "max_queries")
-                                        .and_then(|n| i32::try_from(n).ok()),
-                                    max_state_bytes: i64_f("maxStateBytes", "max_state_bytes"),
+                                    max_queries: i64_f("maxQueries", "max_queries"),
+                                    updated_at_us: crate::util::now_epoch_ms()
+                                        .saturating_mul(1_000),
                                 };
                                 self.mirror_catalog_ephemeral_grant(&target, grant).await;
                             }
@@ -1150,6 +1161,115 @@ impl Rsm for GroupRouter {
         self.ephemeral_sub_cluster_addrs_impl(tenant, queue, namespace)
             .await
     }
+
+    fn kafka_topology(&self, tenant: &str) -> Option<super::KafkaTopology> {
+        let view = self.cluster.as_ref()?;
+        let copy = view.copy();
+        let mut leaders = view.leaders();
+        let me = view.me.sub_cluster;
+        let local_node_id = view.me.id;
+        let leads_local = self.group(me).leads(tenant);
+        if leads_local {
+            leaders.insert(me, local_node_id);
+        } else if let Some(l) = self.group(me).leader_node(tenant) {
+            leaders.insert(me, l);
+        } else {
+            leaders.remove(&me);
+        }
+        let mut sc_ids = copy.active_subs();
+        if !sc_ids.contains(&me) {
+            sc_ids.push(me);
+        }
+        sc_ids.sort_unstable();
+        sc_ids.dedup();
+        let mut sub_clusters = Vec::with_capacity(sc_ids.len());
+        for sc in sc_ids {
+            let mut by_id: std::collections::BTreeMap<u64, (String, i32)> =
+                std::collections::BTreeMap::new();
+            for n in copy.nodes.values() {
+                if n.sub_cluster != sc {
+                    continue;
+                }
+                if let Some((h, p)) = n.kafka.as_deref().and_then(split_kafka_host_port) {
+                    by_id.insert(n.id, (h, p));
+                }
+            }
+            if sc == me {
+                if let Some((h, p)) = view.me.kafka.as_deref().and_then(split_kafka_host_port) {
+                    by_id.entry(local_node_id).or_insert((h, p));
+                }
+            }
+            let leader_node = leaders
+                .get(&sc)
+                .copied()
+                .filter(|id| by_id.is_empty() || by_id.contains_key(id));
+            sub_clusters.push(super::KafkaSubCluster {
+                id: sc,
+                leader_node,
+                nodes: by_id
+                    .into_iter()
+                    .map(|(id, (h, p))| (id, h, p))
+                    .collect(),
+            });
+        }
+        Some(super::KafkaTopology {
+            local_sub_cluster: me,
+            local_node_id,
+            leads_local,
+            sub_clusters,
+        })
+    }
+
+    async fn refresh_kafka_leaders(&self, tenant: &str) {
+        self.refresh_kafka_leaders_impl(tenant).await;
+    }
+
+    fn kafka_coordinator_http_addrs(&self) -> Vec<String> {
+        let Some(view) = self.cluster.as_ref() else {
+            return Vec::new();
+        };
+        let copy = view.copy();
+        let leader0 = view.sub_cluster_leader(0);
+        let fmt_http = |http: &str| {
+            if http.starts_with("http://") || http.starts_with("https://") {
+                http.to_string()
+            } else {
+                format!("http://{http}")
+            }
+        };
+        let mut out = Vec::new();
+        if let Some(lid) = leader0 {
+            if let Some(n) = copy.nodes.get(&crate::rsm::catalog::gid(0, lid)) {
+                if !n.http.is_empty() {
+                    out.push(fmt_http(&n.http));
+                }
+            }
+        }
+        for addr in copy.http_addrs_of(0) {
+            if !out.contains(&addr) {
+                out.push(addr);
+            }
+        }
+        out
+    }
+
+    async fn ensure_kafka_bucket(
+        &self,
+        tenant: &str,
+        bucket: u32,
+    ) -> Result<Option<(String, usize)>, RsmError> {
+        self.ensure_kafka_bucket_impl(tenant, bucket).await
+    }
+}
+
+fn split_kafka_host_port(s: &str) -> Option<(String, i32)> {
+    let (host, port) = s.trim().rsplit_once(':')?;
+    let port: i32 = port.parse().ok().filter(|p| (1..=65535).contains(p))?;
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if host.is_empty() {
+        return None;
+    }
+    Some((host.to_string(), port))
 }
 
 #[cfg(test)]

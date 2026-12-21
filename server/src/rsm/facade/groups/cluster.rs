@@ -114,21 +114,29 @@ impl ClusterView {
     }
 
     /// Each sub-cluster's latest leader node id as learned from catalog
-    /// reports.
+    /// reports (and local catalog reports directly when this node is a catalog
+    /// member).
     pub fn leaders(&self) -> std::collections::BTreeMap<usize, u64> {
-        self.leaders
+        let mut out = self
+            .leaders
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .clone()
+            .clone();
+        if let Some(rep) = self
+            .local_catalog
+            .as_ref()
+            .and_then(|c| c.cluster_reports())
+        {
+            for (sc, leader) in rep.leaders() {
+                out.insert(sc, leader);
+            }
+        }
+        out
     }
 
     /// Sub-cluster `n`'s latest leader node id from catalog reports, if known.
     pub fn sub_cluster_leader(&self, n: usize) -> Option<u64> {
-        self.leaders
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&n)
-            .copied()
+        self.leaders().get(&n).copied()
     }
 
     /// Record a freshly observed leader for sub-cluster `n` (e.g. from a

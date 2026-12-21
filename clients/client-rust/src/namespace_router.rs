@@ -236,8 +236,8 @@ struct WireRouteMap {
 /// Accepts `"subCluster"` as an alias for `"group"` on `namespaces[]` and
 /// `routes[]`, preferring `"subCluster"` when both are present.
 pub fn parse_route_map(body: &[u8]) -> Result<RouteMap> {
-    let wire: WireRouteMap = serde_json::from_slice(body)
-        .map_err(|e| Error::Decode(format!("routing map: {e}")))?;
+    let wire: WireRouteMap =
+        serde_json::from_slice(body).map_err(|e| Error::Decode(format!("routing map: {e}")))?;
     let version = match wire.version {
         Some(v) if !v.is_empty() => v,
         _ => {
@@ -546,16 +546,13 @@ impl NamespaceRouter {
         } else {
             config.min_refresh_gap_ms
         };
-        let suspect_ms = config
-            .suspect_ms
-            .filter(|&ms| ms > 0)
-            .unwrap_or_else(|| {
-                if fallback_suspect_ms > 0 {
-                    fallback_suspect_ms
-                } else {
-                    DEFAULT_SUSPECT_MS
-                }
-            });
+        let suspect_ms = config.suspect_ms.filter(|&ms| ms > 0).unwrap_or_else(|| {
+            if fallback_suspect_ms > 0 {
+                fallback_suspect_ms
+            } else {
+                DEFAULT_SUSPECT_MS
+            }
+        });
 
         let mut seeds = HashMap::with_capacity(urls.len());
         let mut scheme = "http".to_string();
@@ -820,9 +817,7 @@ impl NamespaceRouter {
         if guard.is_empty() {
             return false;
         }
-        guard
-            .get(base)
-            .is_some_and(|&until| Instant::now() < until)
+        guard.get(base).is_some_and(|&until| Instant::now() < until)
     }
 
     /// Inspect response headers from a request routed to `base` for `group`.
@@ -832,8 +827,8 @@ impl NamespaceRouter {
     /// A mismatched group or missing leader schedules a map refresh. A new
     /// leader id is followed immediately if known in `node_url`, plus a refresh.
     pub fn observe(&self, _base: &str, group: usize, headers: &reqwest::header::HeaderMap) {
-        let gs = header_str(headers, SUB_CLUSTER_HEADER)
-            .or_else(|| header_str(headers, GROUP_HEADER));
+        let gs =
+            header_str(headers, SUB_CLUSTER_HEADER).or_else(|| header_str(headers, GROUP_HEADER));
         let Some(gs) = gs else {
             // No single group served it, or the broker sends no such header.
             return;
@@ -1187,8 +1182,14 @@ mod tests {
         // Namespace & KV namespace.
         assert_eq!(m.group_of(&RouteHint::namespace("billing")), 1);
         assert_eq!(m.group_of(&RouteHint::namespace("other")), 0);
-        assert_eq!(m.group_of(&RouteHint::kv_namespace("queen-locks.billing")), 1);
-        assert_eq!(m.group_of(&RouteHint::kv_namespace("queen-feed.billing")), 1);
+        assert_eq!(
+            m.group_of(&RouteHint::kv_namespace("queen-locks.billing")),
+            1
+        );
+        assert_eq!(
+            m.group_of(&RouteHint::kv_namespace("queen-feed.billing")),
+            1
+        );
         assert_eq!(m.group_of(&RouteHint::kv_namespace("queen-pg.billing")), 1);
         assert_eq!(m.group_of(&RouteHint::kv_namespace("queen-locks")), 0);
         assert_eq!(m.group_of(&RouteHint::kv_namespace("queen-feed")), 0);
@@ -1197,7 +1198,9 @@ mod tests {
 
     #[test]
     fn parse_route_map_requires_version_and_routes_and_accepts_sub_cluster_alias() {
-        assert!(parse_route_map(br#"{"namespaces":[],"queues":[],"groups":{"default":0}}"#).is_err());
+        assert!(
+            parse_route_map(br#"{"namespaces":[],"queues":[],"groups":{"default":0}}"#).is_err()
+        );
         assert!(parse_route_map(br#"{"version":"","routes":[]}"#).is_err());
         assert!(parse_route_map(br#"{"version":"v1","routes":null}"#).is_err());
 
@@ -1621,9 +1624,7 @@ mod tests {
     fn default_broker_reply(hit: &MockHit) -> MockAction {
         let route = hit.route();
         if route == "/api/v1/push" {
-            let n = hit.json()["items"]
-                .as_array()
-                .map_or(1, |a| a.len());
+            let n = hit.json()["items"].as_array().map_or(1, |a| a.len());
             let res: Vec<Value> = (0..n)
                 .map(|i| json!({"index": i, "status": "queued", "message_id": format!("m{i}"), "transaction_id": format!("t{i}"), "queueName": "q"}))
                 .collect();
@@ -1659,7 +1660,9 @@ mod tests {
             return MockAction::ok(json!({"results": res}).to_string());
         }
         if route.starts_with("/api/v1/kv/") {
-            return MockAction::ok(r#"{"index":0,"op":"get","found":false,"applied":true,"version":1}"#);
+            return MockAction::ok(
+                r#"{"index":0,"op":"get","found":false,"applied":true,"version":1}"#,
+            );
         }
         if route == "/api/v1/timers" {
             let n = hit.json()["operations"].as_array().map_or(1, |a| a.len());
@@ -1673,7 +1676,9 @@ mod tests {
                 return MockAction::ok(r#"{"count":0}"#);
             }
             if hit.method == "DELETE" {
-                return MockAction::ok(r#"{"index":0,"op":"cancel","ok":true,"status":"cancelled"}"#);
+                return MockAction::ok(
+                    r#"{"index":0,"op":"cancel","ok":true,"status":"cancelled"}"#,
+                );
             }
             if route.matches('/').count() == 4 {
                 // GET /api/v1/timers/:queue (list)
@@ -1710,7 +1715,10 @@ mod tests {
             return MockAction::ok(r#"{"entries":[],"next":0,"caughtUp":true}"#);
         }
         if route == "/api/v1/fetch" {
-            let req_entries = hit.json()["entries"].as_array().cloned().unwrap_or_default();
+            let req_entries = hit.json()["entries"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
             let entries: Vec<Value> = req_entries
                 .iter()
                 .map(|e| {
@@ -1733,6 +1741,7 @@ mod tests {
             return MockAction::ok(
                 json!({
                     "safeTime": "2026-12-21T00:00:00.000000Z",
+                    "safeTimeDegraded": false,
                     "entries": [{"queue": q, "partitions": []}]
                 })
                 .to_string(),
@@ -1923,12 +1932,9 @@ mod tests {
         assert_eq!(c.who_took().0, 1, "ack default group");
 
         c.clear_hits();
-        q.ack_all(&[
-            sample_msg(&pid_g1, "g1.l"),
-            sample_msg(&pid_g1, "g1.l"),
-        ])
-        .await
-        .unwrap();
+        q.ack_all(&[sample_msg(&pid_g1, "g1.l"), sample_msg(&pid_g1, "g1.l")])
+            .await
+            .unwrap();
         assert_eq!(c.who_took().0, 4, "ack_all group 1");
 
         // 5. Lease renew (Queen::renew & Admin::renew_lease)
@@ -2134,7 +2140,11 @@ mod tests {
         c.clear_hits();
         let mut fr_glob = q.feed(FeedOptions::new().queues(["inv*"])).unwrap();
         fr_glob.read(Some(0)).await.unwrap();
-        assert_eq!(c.who_took().0, 2, "feed glob queue falls back to seed node 2");
+        assert_eq!(
+            c.who_took().0,
+            2,
+            "feed glob queue falls back to seed node 2"
+        );
         fr_glob.close();
 
         // 12. Reads (fetch, changed_since) & DLQ
@@ -2157,7 +2167,10 @@ mod tests {
         let m = q.admin().routes().await.unwrap();
         assert_eq!(m.version, "v1");
         assert_eq!(m.namespaces.get("billing"), Some(&1));
-        assert_eq!(m.queues.get("invoices").map(String::as_str), Some("billing"));
+        assert_eq!(
+            m.queues.get("invoices").map(String::as_str),
+            Some("billing")
+        );
         assert_eq!(m.groups[&1].leader, Some(4));
 
         q.close().await.unwrap();
@@ -2225,7 +2238,10 @@ mod tests {
         }
         assert_eq!(c.took(3).len(), 3);
         assert_eq!(c.took(5).len(), 3);
-        assert!(c.took(4).is_empty(), "leader must not be hit in followers mode");
+        assert!(
+            c.took(4).is_empty(),
+            "leader must not be hit in followers mode"
+        );
         q_f.close().await.unwrap();
 
         // known_urls_only: seeds [1, 3] with leader_only -> group 1 leader 4 is unknown, group 0 leader 1 is known
@@ -2241,7 +2257,10 @@ mod tests {
         wait_for("map", || q_k.namespace_router().unwrap().map().is_some()).await;
         c.clear_hits();
         q_k.queue("invoices").push(json!({"n": 1})).await.unwrap();
-        assert!(c.took(4).is_empty(), "unknown leader 4 must not be routed to");
+        assert!(
+            c.took(4).is_empty(),
+            "unknown leader 4 must not be routed to"
+        );
         c.clear_hits();
         q_k.queue("orders").push(json!({"n": 1})).await.unwrap();
         assert_eq!(c.who_took().0, 1);
@@ -2249,7 +2268,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn header_observation_follows_leaders_handles_group_mismatch_and_skips_redundant_refreshes() {
+    async fn header_observation_follows_leaders_handles_group_mismatch_and_skips_redundant_refreshes(
+    ) {
         let c = FakeCluster::start(&[1, 2, 3, 4]).await;
         c.billing_map("v1");
 
@@ -2439,11 +2459,7 @@ mod tests {
         // 3. Periodic refresh picks up leader move with zero traffic
         let q_p = ns_client(
             vec![c.url(1)],
-            Some(
-                NamespaceRoutingConfig::new()
-                    .leader_only()
-                    .refresh_ms(25),
-            ),
+            Some(NamespaceRoutingConfig::new().leader_only().refresh_ms(25)),
         );
         let r_p = q_p.namespace_router().unwrap();
         wait_for("v1", || r_p.map().is_some_and(|m| m.version == "v1")).await;
@@ -2755,11 +2771,7 @@ pub(crate) mod mock_http {
         }
     }
 
-    async fn serve_conn(
-        mut stream: TcpStream,
-        hits: Arc<Mutex<Vec<MockHit>>>,
-        handler: Handler,
-    ) {
+    async fn serve_conn(mut stream: TcpStream, hits: Arc<Mutex<Vec<MockHit>>>, handler: Handler) {
         let mut buf: Vec<u8> = Vec::with_capacity(2048);
         loop {
             let head_end = loop {
@@ -2810,7 +2822,8 @@ pub(crate) mod mock_http {
                     headers,
                     body,
                 } => {
-                    let mut resp = format!("HTTP/1.1 {status} Status\r\nContent-Type: application/json\r\n");
+                    let mut resp =
+                        format!("HTTP/1.1 {status} Status\r\nContent-Type: application/json\r\n");
                     for (k, v) in headers {
                         resp.push_str(&format!("{k}: {v}\r\n"));
                     }

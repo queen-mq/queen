@@ -48,7 +48,7 @@ pub async fn produce(
     // HTTP edge sizes a push by its Content-Length before reading the body:
     // a producer that must wait holds its compressed frame, never what it
     // decodes to. Held until the push answers. Only the leader decodes.
-    let admitted = if ctx.broker.cluster().leads() {
+    let admitted = if ctx.broker.cluster().leads_any() {
         match ctx.broker.admit(frame_len).await {
             Ok(permit) => permit,
             Err(retry_after_s) => {
@@ -71,8 +71,9 @@ pub async fn produce(
     }
     let acks = req.acks;
     let bearer = conn.bearer.clone();
-    let leads = ctx.broker.cluster().leads();
-    let snap = if leads {
+    let view = ctx.broker.cluster();
+    let leads_any = view.leads_any();
+    let snap = if leads_any {
         let names = req.topic_data.iter().map(|t| t.name.0.as_str());
         ctx.topics.covering(bearer.as_deref(), names).await.ok()
     } else {
@@ -91,6 +92,9 @@ pub async fn produce(
         // topic's real width would widen it for good (width = partitions that
         // exist), and keyed producers would re-hash.
         let width = snap.as_ref().and_then(|s| s.widths.get(&name).copied());
+        let leads_topic = snap
+            .as_ref()
+            .is_some_and(|s| view.leads_sub_cluster(s.sub_cluster(&name)));
         let mut slots = Vec::with_capacity(t.partition_data.len());
         for p in t.partition_data {
             let mut slot = Slot {
@@ -99,10 +103,14 @@ pub async fn produce(
                 first: items.len(),
                 count: 0,
             };
-            if !leads {
+            if !leads_any {
                 slot.error = NOT_LEADER_OR_FOLLOWER;
             } else if snap.is_none() {
                 slot.error = REQUEST_TIMED_OUT;
+            } else if width.is_none() {
+                slot.error = UNKNOWN_TOPIC_OR_PARTITION;
+            } else if !leads_topic {
+                slot.error = NOT_LEADER_OR_FOLLOWER;
             } else if !width.is_some_and(|w| (0..w).contains(&p.index)) {
                 slot.error = UNKNOWN_TOPIC_OR_PARTITION;
             } else if let Some(raw) = p.records {
@@ -309,8 +317,10 @@ async fn produce_txn(
     req: ProduceRequest,
 ) -> ProduceResponse {
     let bearer = conn.bearer.clone();
-    let leads = ctx.broker.cluster().leads();
-    let snap = if leads {
+    let view = ctx.broker.cluster();
+    let leads_any = view.leads_any();
+    let leads_coord = view.leads_coordinator();
+    let snap = if leads_any {
         let names = req.topic_data.iter().map(|t| t.name.0.as_str());
         ctx.topics.covering(bearer.as_deref(), names).await.ok()
     } else {
@@ -321,12 +331,19 @@ async fn produce_txn(
     for t in req.topic_data {
         let name = t.name.0.to_string();
         let width = snap.as_ref().and_then(|s| s.widths.get(&name).copied());
+        let leads_topic = snap
+            .as_ref()
+            .is_some_and(|s| view.leads_sub_cluster(s.sub_cluster(&name)));
         let mut partition_responses = Vec::with_capacity(t.partition_data.len());
         for p in t.partition_data {
-            let code = if !leads {
+            let code = if !leads_any {
                 NOT_LEADER_OR_FOLLOWER
             } else if snap.is_none() {
                 REQUEST_TIMED_OUT
+            } else if width.is_none() {
+                UNKNOWN_TOPIC_OR_PARTITION
+            } else if !leads_topic {
+                NOT_LEADER_OR_FOLLOWER
             } else if !width.is_some_and(|w| (0..w).contains(&p.index)) {
                 UNKNOWN_TOPIC_OR_PARTITION
             } else {
@@ -334,16 +351,38 @@ async fn produce_txn(
                     None => NONE,
                     Some(Err(code)) => code,
                     Some(Ok((records, (pid, epoch)))) if !records.is_empty() => {
-                        ctx.txns
-                            .stage_records(
-                                bearer.as_deref(),
-                                tid,
-                                pid,
-                                epoch,
-                                (&name, p.index),
-                                records,
-                            )
-                            .await
+                        if leads_coord {
+                            ctx.txns
+                                .stage_records(
+                                    bearer.as_deref(),
+                                    tid,
+                                    pid,
+                                    epoch,
+                                    (&name, p.index),
+                                    records,
+                                )
+                                .await
+                        } else {
+                            match ctx
+                                .broker
+                                .stage_txn_records(
+                                    bearer.clone(),
+                                    tid.to_string(),
+                                    pid,
+                                    epoch,
+                                    name.clone(),
+                                    p.index,
+                                    records,
+                                )
+                                .await
+                            {
+                                Ok(code) => code,
+                                Err(e) => {
+                                    tracing::warn!(target: "kafka", %tid, topic = %name, partition = p.index, error = %e, "failed to stage txn records on coordinator");
+                                    NOT_COORDINATOR
+                                }
+                            }
+                        }
                     }
                     Some(Ok(_)) => NONE,
                 }

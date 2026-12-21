@@ -221,6 +221,13 @@ pub struct FetchedFrom {
     pub lag_max_ms: u64,
 }
 
+/// Encode `(sub_cluster, raft_node_id)` into a Kafka `BrokerId` (`i32`).
+/// For `sub_cluster == 0`, this equals `node_id as i32`, preserving exact
+/// single-cluster broker IDs.
+pub fn broker_id(sub_cluster: usize, node_id: u64) -> i32 {
+    (((sub_cluster as i32) & 0x7fff) << 16) | ((node_id as i32) & 0xffff)
+}
+
 /// One raft member as Kafka sees it: a broker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Node {
@@ -229,20 +236,104 @@ pub struct Node {
     pub port: i32,
 }
 
+/// One sub-cluster's Kafka brokers and Raft leader.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubClusterView {
+    pub id: usize,
+    /// Encoded broker ID (`broker_id(id, raft_leader_id)`) of this
+    /// sub-cluster's Raft leader, when known.
+    pub leader: Option<i32>,
+    /// Encoded broker IDs of every Kafka-enabled node in this sub-cluster.
+    pub nodes: Vec<i32>,
+}
+
 /// The raft cluster now, as this node knows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClusterView {
+    /// This node's encoded broker ID (`broker_id(local_sub_cluster, raft_id)`).
     pub node_id: i32,
-    /// The raft leader, when known. It leads every partition and coordinates
-    /// every group.
+    /// Sub-cluster 0's Raft leader (the Kafka controller and group/txn
+    /// coordinator), when known.
     pub leader: Option<i32>,
-    /// Every voter, this node included.
+    /// Every Kafka-enabled broker across all sub-clusters, this node included.
     pub nodes: Vec<Node>,
+    /// This node's sub-cluster ID (`0` in single-group mode).
+    pub local_sub_cluster: usize,
+    /// Whether this node currently leads its own sub-cluster's Raft group.
+    pub leads_local: bool,
+    /// Per-sub-cluster leaders and replica lists. Empty in single-group mode
+    /// (every topic falls back to `leader` and `nodes`).
+    pub sub_clusters: Vec<SubClusterView>,
 }
 
 impl ClusterView {
+    /// Convenience constructor for a single-group cluster (sub-cluster 0 only).
+    pub fn single(node_id: i32, leader: Option<i32>, nodes: Vec<Node>) -> ClusterView {
+        ClusterView {
+            leads_local: leader == Some(node_id),
+            local_sub_cluster: 0,
+            node_id,
+            leader,
+            nodes,
+            sub_clusters: Vec::new(),
+        }
+    }
+
+    /// Whether this node leads the coordinator sub-cluster (sub-cluster 0).
     pub fn leads(&self) -> bool {
-        self.leader == Some(self.node_id)
+        self.leads_coordinator()
+    }
+
+    /// Whether this node leads sub-cluster 0 (controller, group coordinator,
+    /// transaction coordinator).
+    pub fn leads_coordinator(&self) -> bool {
+        self.local_sub_cluster == 0 && self.leader == Some(self.node_id)
+    }
+
+    /// Whether this node leads either its own sub-cluster or the coordinator
+    /// sub-cluster (i.e. may serve Produce/Fetch/ListOffsets for at least one
+    /// sub-cluster).
+    pub fn leads_any(&self) -> bool {
+        self.leads_local || self.leads_coordinator()
+    }
+
+    /// The Kafka sub-cluster entry for `sc`, when `sc` has Kafka brokers.
+    pub fn sub_cluster(&self, sc: usize) -> Option<&SubClusterView> {
+        self.sub_clusters
+            .iter()
+            .find(|s| s.id == sc && !s.nodes.is_empty())
+    }
+
+    /// Encoded broker ID of the leader for topics owned by sub-cluster `sc`.
+    /// Falls back to sub-cluster 0's leader in single-group mode or when `sc`
+    /// has no Kafka brokers of its own.
+    pub fn sub_cluster_leader(&self, sc: usize) -> Option<i32> {
+        match self.sub_cluster(sc) {
+            Some(s) => s.leader,
+            None => self.leader,
+        }
+    }
+
+    /// Encoded broker IDs of the replica set for topics owned by sub-cluster
+    /// `sc`. Falls back to sub-cluster 0 (or all nodes in single-group mode)
+    /// when `sc` has no Kafka brokers of its own.
+    pub fn sub_cluster_replicas(&self, sc: usize) -> Vec<i32> {
+        if let Some(s) = self.sub_cluster(sc) {
+            return s.nodes.clone();
+        }
+        if let Some(s0) = self.sub_cluster(0) {
+            return s0.nodes.clone();
+        }
+        self.nodes.iter().map(|n| n.id).collect()
+    }
+
+    /// Whether THIS node is the Kafka partition leader for topics owned by
+    /// sub-cluster `sc`.
+    pub fn leads_sub_cluster(&self, sc: usize) -> bool {
+        match self.sub_cluster(sc) {
+            Some(s) => s.id == self.local_sub_cluster && self.leads_local,
+            None => self.leads_coordinator(),
+        }
     }
 
     pub fn leader_node(&self) -> Option<&Node> {
@@ -292,6 +383,36 @@ pub trait Broker: Send + Sync + 'static {
     /// What one Fetch answer carried, per queue, for the dashboard: Kafka
     /// reads count there as pops do.
     fn note_fetched(&self, _bearer: Option<&str>, _from: &[FetchedFrom]) {}
+
+    /// Ensure the fixed hash-bucket namespace (`kafka-<b>`) for a new topic
+    /// is placed in Queen's catalog, returning `Some((namespace, sub_cluster))`
+    /// when sub-cluster bucketing is active, or `None` in single-group mode.
+    fn place_topic_namespace(
+        &self,
+        _bearer: Option<String>,
+        _topic: String,
+        _buckets: u32,
+    ) -> BoxFuture<'static, Result<Option<(String, usize)>, String>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Forward decoded transactional Produce records from a non-coordinator
+    /// sub-cluster's partition leader to sub-cluster 0's transaction
+    /// coordinator (`POST /api/v1/kafka/_txn/stage`), returning the Kafka
+    /// error code.
+    #[allow(clippy::too_many_arguments)]
+    fn stage_txn_records(
+        &self,
+        _bearer: Option<String>,
+        _tid: String,
+        _pid: i64,
+        _epoch: i16,
+        _topic: String,
+        _partition: i32,
+        _records: Vec<RawPush>,
+    ) -> BoxFuture<'static, Result<i16, String>> {
+        Box::pin(async { Err("cross-sub-cluster txn staging is not supported".to_string()) })
+    }
 }
 
 // ------------------------------------------------------------------ routes
@@ -334,6 +455,16 @@ pub struct QueueRow {
     /// How many partitions exist (any name).
     #[serde(default)]
     pub partitions: i64,
+    /// Queen namespace holding this queue (`""` = default namespace).
+    #[serde(default)]
+    pub namespace: String,
+    /// Sub-cluster owning this queue (`0` in single-group mode).
+    #[serde(rename = "subCluster", default)]
+    pub sub_cluster: usize,
+    /// Declared Kafka partition width from this sub-cluster's `queen-kafka` /
+    /// `queen-kafka.<ns>` topic record, when present.
+    #[serde(rename = "kafkaWidth", default)]
+    pub kafka_width: Option<i32>,
 }
 
 /// One KV operation (`POST /api/v1/kv`, or a rider of a transaction).
@@ -603,6 +734,7 @@ impl Queen {
         name: &str,
         dedup_window_seconds: i64,
         retention_seconds: Option<i64>,
+        namespace: Option<&str>,
     ) -> Result<(), CallError> {
         let mut options = serde_json::Map::new();
         if dedup_window_seconds > 0 {
@@ -611,6 +743,9 @@ impl Queen {
         if let Some(s) = retention_seconds {
             options.insert("retentionEnabled".into(), json!(true));
             options.insert("retentionSeconds".into(), json!(s));
+        }
+        if let Some(ns) = namespace.filter(|s| !s.is_empty()) {
+            options.insert("namespace".into(), json!(ns));
         }
         self.configure(bearer, name, Value::Object(options)).await
     }

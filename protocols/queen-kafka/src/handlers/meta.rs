@@ -76,12 +76,11 @@ pub async fn metadata(
                 .with_port(n.port)
         })
         .collect();
-    let replicas: Vec<BrokerId> = view.nodes.iter().map(|n| BrokerId(n.id)).collect();
-    let leader = view.leader.unwrap_or(-1);
+    let controller = view.leader.unwrap_or(-1);
     let resp = MetadataResponse::default()
         .with_brokers(brokers)
         .with_cluster_id(Some(s(CLUSTER_ID)))
-        .with_controller_id(BrokerId(leader));
+        .with_controller_id(BrokerId(controller));
 
     // v0: an empty list is every topic; v1+: null is every topic. A name
     // asked twice is answered once.
@@ -118,7 +117,13 @@ pub async fn metadata(
         }
     };
 
-    let partitions = |width: i32| -> Vec<MetadataResponsePartition> {
+    let partitions = |width: i32, sc: usize| -> Vec<MetadataResponsePartition> {
+        let leader = view.sub_cluster_leader(sc).unwrap_or(-1);
+        let replicas: Vec<BrokerId> = view
+            .sub_cluster_replicas(sc)
+            .into_iter()
+            .map(BrokerId)
+            .collect();
         (0..width)
             .map(|i| {
                 MetadataResponsePartition::default()
@@ -135,12 +140,12 @@ pub async fn metadata(
             })
             .collect()
     };
-    let topic = |name: &str, error: i16, width: i32| {
+    let topic = |name: &str, error: i16, width: i32, sc: usize| {
         MetadataResponseTopic::default()
             .with_name(Some(TopicName(s(name))))
             .with_error_code(error)
             .with_partitions(if error == NONE {
-                partitions(width)
+                partitions(width, sc)
             } else {
                 Vec::new()
             })
@@ -168,10 +173,11 @@ pub async fn metadata(
             let mut names: Vec<(&String, &i32)> = snap.widths.iter().collect();
             names.sort();
             for (name, width) in names {
+                let sc = snap.sub_cluster(name);
                 if fits(*width) {
-                    topics.push(topic(name, NONE, *width));
+                    topics.push(topic(name, NONE, *width, sc));
                 } else {
-                    topics.push(topic(name, POLICY_VIOLATION, 0));
+                    topics.push(topic(name, POLICY_VIOLATION, 0, sc));
                 }
             }
         }
@@ -180,49 +186,82 @@ pub async fn metadata(
             let mut creates = 0usize;
             for name in names {
                 if !valid_topic_name(&name) {
-                    topics.push(topic(&name, INVALID_TOPIC_EXCEPTION, 0));
+                    topics.push(topic(&name, INVALID_TOPIC_EXCEPTION, 0, 0));
                 } else if let Some(w) = snap.widths.get(&name) {
+                    let sc = snap.sub_cluster(&name);
                     if fits(*w) {
-                        topics.push(topic(&name, NONE, *w));
+                        topics.push(topic(&name, NONE, *w, sc));
                     } else {
-                        topics.push(topic(&name, POLICY_VIOLATION, 0));
+                        topics.push(topic(&name, POLICY_VIOLATION, 0, sc));
                     }
                 } else if allow_create && creates >= MAX_AUTO_CREATES {
-                    topics.push(topic(&name, LEADER_NOT_AVAILABLE, 0));
+                    topics.push(topic(&name, LEADER_NOT_AVAILABLE, 0, 0));
                 } else if allow_create {
                     creates += 1;
+                    let (target_ns, target_sc) = if ctx.cfg.buckets > 0 {
+                        match ctx
+                            .broker
+                            .place_topic_namespace(
+                                bearer.map(str::to_string),
+                                name.clone(),
+                                ctx.cfg.buckets,
+                            )
+                            .await
+                        {
+                            Ok(Some((ns, sc))) => (Some(ns), sc),
+                            Ok(None) => (None, 0),
+                            Err(e) => {
+                                tracing::warn!(target: "kafka", topic = %name, error = %e, "cannot place topic bucket");
+                                topics.push(topic(&name, LEADER_NOT_AVAILABLE, 0, 0));
+                                continue;
+                            }
+                        }
+                    } else {
+                        (None, 0)
+                    };
                     // The width row first: a node that lists the queue has
                     // applied it, and the console knows a Kafka topic by it.
                     // Only where no row is: a topic created a moment ago
                     // through another node keeps the width it was given.
                     let width = ctx.topics.default_partitions();
-                    if let Err(e) = ctx.topics.declare_if_absent(bearer, &name, width).await {
+                    let ns_ref = target_ns.as_deref().unwrap_or("");
+                    if let Err(e) = ctx
+                        .topics
+                        .declare_if_absent(bearer, &name, width, ns_ref)
+                        .await
+                    {
                         tracing::debug!(target: "kafka", topic = %name, error = %e, "cannot write the topic's width row");
                     }
                     match ctx
                         .queen
                         // Created on first use: no configs, so no retention
                         // (`retention.ms=-1`, as on Kafka's create path here).
-                        .create_queue(bearer, &name, ctx.cfg.dedup_window_seconds, None)
+                        .create_queue(
+                            bearer,
+                            &name,
+                            ctx.cfg.dedup_window_seconds,
+                            None,
+                            target_ns.as_deref(),
+                        )
                         .await
                     {
                         Ok(()) => {
                             created = true;
-                            tracing::info!(target: "kafka", topic = %name, "topic created on first use");
+                            tracing::info!(target: "kafka", topic = %name, namespace = %ns_ref, sub_cluster = target_sc, "topic created on first use");
                             let width = ctx.topics.default_partitions();
                             if fits(width) {
-                                topics.push(topic(&name, NONE, width));
+                                topics.push(topic(&name, NONE, width, target_sc));
                             } else {
-                                topics.push(topic(&name, LEADER_NOT_AVAILABLE, 0));
+                                topics.push(topic(&name, LEADER_NOT_AVAILABLE, 0, target_sc));
                             }
                         }
                         Err(e) => {
                             tracing::warn!(target: "kafka", topic = %name, error = %e, "cannot create the topic");
-                            topics.push(topic(&name, LEADER_NOT_AVAILABLE, 0));
+                            topics.push(topic(&name, LEADER_NOT_AVAILABLE, 0, target_sc));
                         }
                     }
                 } else {
-                    topics.push(topic(&name, UNKNOWN_TOPIC_OR_PARTITION, 0));
+                    topics.push(topic(&name, UNKNOWN_TOPIC_OR_PARTITION, 0, 0));
                 }
             }
             if created {
@@ -296,7 +335,13 @@ pub async fn init_producer_id(
             .with_producer_epoch(req.producer_epoch + 1);
     }
     let seq = ctx.producer_ids.fetch_add(1, Ordering::Relaxed);
-    let node = ctx.broker.cluster().node_id.max(0) as i64;
+    let view = ctx.broker.cluster();
+    let raw_node = (view.node_id.max(0) & 0xffff) as i64;
+    let node = if view.local_sub_cluster == 0 {
+        raw_node
+    } else {
+        (view.local_sub_cluster as i64) * 4 + raw_node
+    };
     let id = ((now_ms() & ((1 << 41) - 1)) << 20) | ((node & 0xf) << 16) | (seq as i64 & 0xffff);
     InitProducerIdResponse::default()
         .with_producer_id(ProducerId(id))

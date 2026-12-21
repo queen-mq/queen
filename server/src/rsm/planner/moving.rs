@@ -1474,19 +1474,4 @@ impl<R: Reads + ?Sized> owner::OwnerReads for PlannerOwner<'_, R> {
             .flatten()
             .map(|v| v.to_vec())
     }
-
-    fn eph_namespace(&self, tenant: &str, queue: &str) -> Option<String> {
-        if let Some(v) = self
-            .step_ephs
-            .get(&(tenant.to_string(), queue.to_string()))
-        {
-            return v.clone();
-        }
-        let raw = self.row_value(
-            crate::rsm::store::Keyspace::EphConfig,
-            &crate::rsm::store::keys::eph_config(tenant, queue),
-        )?;
-        let row = crate::rsm::store::rows::eph_config_decode(&raw).ok()?;
-        Some(owner::namespace_of_eph_options(&row.options))
-    }
 }

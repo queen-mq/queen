@@ -835,7 +835,7 @@ impl QuotaKind {
 /// The union of the three grant kinds; `None` = unlimited, and the ABSENCE
 /// of the row is a denial once the grant is required. A field a kind does not
 /// use is `None`.
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct QuotaGrant {
     pub enabled: bool,
     pub max_rows: Option<i64>,

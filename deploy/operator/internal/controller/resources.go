@@ -434,9 +434,10 @@ const (
 )
 
 // subView is the QueenCluster as sub-cluster sc sees it: its own name
-// (<cluster>-sc<number>), size, resources and machines, and neither the
-// proxy nor the Kafka facade (the cluster's own pods run those). Every
-// name the builders make from it is the sub-cluster's own.
+// (<cluster>-sc<number>), size, resources and machines, without the proxy
+// (the cluster's own pods run the proxy; Kafka runs on every sub-cluster when
+// enabled so each sub-cluster leads its own topics directly). Every name the
+// builders make from it is the sub-cluster's own.
 func subView(qc *queenv1.QueenCluster, sc queenv1.SubClusterSpec) *queenv1.QueenCluster {
 	v := qc.DeepCopy()
 	v.Name = subName(qc, sc.Number)
@@ -452,7 +453,6 @@ func subView(qc *queenv1.QueenCluster, sc queenv1.SubClusterSpec) *queenv1.Queen
 	}
 	v.Spec.SubClusters = nil
 	v.Spec.Proxy.Enabled = false
-	v.Spec.Kafka.Enabled = false
 	v.Status = queenv1.QueenClusterStatus{}
 	return v
 }

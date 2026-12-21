@@ -21,7 +21,7 @@ use super::s;
 use crate::conn::Conn;
 use crate::errors::*;
 use crate::server::Ctx;
-use crate::topics::valid_topic_name;
+use crate::topics::{valid_namespace_name, valid_topic_name};
 
 /// The width a topic may be created with or grown to: every partition is a
 /// line of every Metadata answer that names the topic.
@@ -36,7 +36,8 @@ pub async fn create_topics(
     version: i16,
 ) -> CreateTopicsResponse {
     let bearer = conn.bearer.as_deref();
-    let voters = ctx.broker.cluster().nodes.len().max(1) as i16;
+    let view = ctx.broker.cluster();
+    let default_voters = view.sub_cluster_replicas(0).len().max(1) as i16;
     let snap = ctx.topics.refresh(bearer).await;
     let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for t in &req.topics {
@@ -55,6 +56,12 @@ pub async fn create_topics(
                 .iter()
                 .map(|c| (c.name.as_str(), c.value.as_ref().map(|v| v.as_str()))),
         );
+        let explicit_ns = namespace_of(
+            t.configs
+                .iter()
+                .map(|c| (c.name.as_str(), c.value.as_ref().map(|v| v.as_str()))),
+        );
+        let mut voters = default_voters;
         let (error, message): (i16, Option<String>) = if seen.get(&name).copied().unwrap_or(0) > 1 {
             (
                 INVALID_REQUEST,
@@ -68,6 +75,8 @@ pub async fn create_topics(
                 Some("topic names are 1-249 of [a-zA-Z0-9._-] and do not start with __".into()),
             )
         } else if let Err(why) = &retention {
+            (INVALID_CONFIG, Some(why.clone()))
+        } else if let Err(why) = &explicit_ns {
             (INVALID_CONFIG, Some(why.clone()))
         } else if !t.assignments.is_empty() {
             (INVALID_REPLICA_ASSIGNMENT, Some("every partition is led by the raft leader; manual replica assignment is not supported".into()))
@@ -84,22 +93,52 @@ pub async fn create_topics(
                     Some(format!("Topic '{name}' already exists.")),
                 ),
                 Ok(_) if req.validate_only => (NONE, None),
-                Ok(_) => match ctx.topics.declare(bearer, &name, partitions).await {
-                    Err(e) => (of_call(&e), Some(e.to_string())),
-                    Ok(()) => match ctx
-                        .queen
-                        .create_queue(
-                            bearer,
-                            &name,
-                            ctx.cfg.dedup_window_seconds,
-                            retention.clone().ok().flatten(),
-                        )
-                        .await
-                    {
-                        Ok(()) => (NONE, None),
-                        Err(e) => (of_call(&e), Some(e.to_string())),
-                    },
-                },
+                Ok(_) => {
+                    let target_ns: Result<Option<String>, String> =
+                        match explicit_ns.as_ref().ok().and_then(|o| o.clone()) {
+                            Some(ns) => Ok(Some(ns)),
+                            None if ctx.cfg.buckets > 0 => match ctx
+                                .broker
+                                .place_topic_namespace(
+                                    bearer.map(str::to_string),
+                                    name.clone(),
+                                    ctx.cfg.buckets,
+                                )
+                                .await
+                            {
+                                Ok(Some((ns, sc))) => {
+                                    voters = view.sub_cluster_replicas(sc).len().max(1) as i16;
+                                    Ok(Some(ns))
+                                }
+                                Ok(None) => Ok(None),
+                                Err(e) => Err(e),
+                            },
+                            None => Ok(None),
+                        };
+                    match target_ns {
+                        Err(e) => (LEADER_NOT_AVAILABLE, Some(e)),
+                        Ok(ns) => {
+                            let ns_ref = ns.as_deref().unwrap_or("");
+                            match ctx.topics.declare(bearer, &name, partitions, ns_ref).await {
+                                Err(e) => (of_call(&e), Some(e.to_string())),
+                                Ok(()) => match ctx
+                                    .queen
+                                    .create_queue(
+                                        bearer,
+                                        &name,
+                                        ctx.cfg.dedup_window_seconds,
+                                        retention.clone().ok().flatten(),
+                                        ns.as_deref(),
+                                    )
+                                    .await
+                                {
+                                    Ok(()) => (NONE, None),
+                                    Err(e) => (of_call(&e), Some(e.to_string())),
+                                },
+                            }
+                        }
+                    }
+                }
             }
         };
         let mut r = CreatableTopicResult::default()
@@ -130,12 +169,17 @@ pub async fn delete_topics(
     } else {
         req.topic_names
     };
+    let snap = ctx.topics.snapshot(bearer).await.ok();
     let mut out = Vec::with_capacity(names.len());
     for n in names {
         let name = n.0.to_string();
+        let ns = snap
+            .as_ref()
+            .map(|s| s.namespace(&name))
+            .unwrap_or("");
         let error = match ctx.queen.delete_queue(bearer, &name).await {
             Ok(true) => {
-                if let Err(e) = ctx.topics.forget(bearer, &name).await {
+                if let Err(e) = ctx.topics.forget(bearer, &name, ns).await {
                     tracing::warn!(target: "kafka", topic = %name, error = %e, "cannot drop the width row");
                 }
                 NONE
@@ -187,7 +231,11 @@ pub async fn create_partitions(
                     (INVALID_PARTITIONS, Some(format!("partitions must be 1..={MAX_PARTITIONS}")))
                 }
                 Some(_) if req.validate_only => (NONE, None),
-                Some(_) => match ctx.topics.declare(bearer, &name, t.count).await {
+                Some(_) => match ctx
+                    .topics
+                    .declare(bearer, &name, t.count, s.namespace(&name))
+                    .await
+                {
                     Ok(()) => (NONE, None),
                     Err(e) => (of_call(&e), Some(e.to_string())),
                 },
@@ -258,6 +306,31 @@ pub(crate) fn retention_of<'a>(
         }
     }
     Ok((deletes && ms > 0).then_some(ms / 1000))
+}
+
+/// Optional `queen.namespace` topic config: places the new topic in the named
+/// Queen namespace instead of the default namespace / hash bucket.
+pub(crate) fn namespace_of<'a>(
+    configs: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+) -> Result<Option<String>, String> {
+    let mut found: Option<String> = None;
+    for (name, value) in configs {
+        if name != "queen.namespace" {
+            continue;
+        }
+        let v = value.unwrap_or("").trim();
+        if v.is_empty() {
+            found = None;
+            continue;
+        }
+        if !valid_namespace_name(v) {
+            return Err(format!(
+                "queen.namespace={v}: expected 1..=52 of [a-zA-Z0-9_-] not starting with 'queen'"
+            ));
+        }
+        found = Some(v.to_string());
+    }
+    Ok(found)
 }
 
 pub async fn describe_configs(

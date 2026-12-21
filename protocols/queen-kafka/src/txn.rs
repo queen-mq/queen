@@ -959,11 +959,7 @@ mod tests {
         }
 
         fn cluster(&self) -> ClusterView {
-            ClusterView {
-                node_id: 1,
-                leader: Some(1),
-                nodes: Vec::new(),
-            }
+            ClusterView::single(1, Some(1), Vec::new())
         }
     }
 

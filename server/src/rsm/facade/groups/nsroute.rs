@@ -1888,13 +1888,14 @@ impl GroupRouter {
             return self.ns_ephemeral_configure(ctx, req).await;
         }
         if req.method == "DELETE" {
-            if let Some(q) = req
+            let eph_q = req
                 .path
                 .trim_matches('/')
                 .strip_prefix("api/v1/ephemeral/queue/")
                 .filter(|q| !q.is_empty() && !q.contains('/'))
-            {
-                return self.ns_ephemeral_delete(ctx, req, &percent_decode(q)).await;
+                .map(percent_decode);
+            if let Some(q) = eph_q {
+                return self.ns_ephemeral_delete(ctx, req, &q).await;
             }
         }
         if let Some(out) = self.body_queues_across_groups(&ctx, &req).await {
@@ -2222,11 +2223,44 @@ impl GroupRouter {
         if !self.namespaces_on() {
             return None;
         }
-        let ctx = ReqCtx::new(tenant, crate::rsm::facade::Deadline::after(Duration::from_secs(3)));
-        let cat = self.catalog(&ctx).await;
+        let ctx = ReqCtx::new(
+            tenant,
+            crate::rsm::facade::Deadline::after(Duration::from_secs(3)),
+        );
+        let mut cat = self.catalog(&ctx).await;
         let g = match namespace.filter(|s| !s.is_empty()) {
-            Some(ns) => self.group_of_ns(&cat, tenant, ns),
-            None if !queue.is_empty() => self.group_of_eph_queue(&cat, tenant, queue),
+            Some(ns) => {
+                if !cat.namespaces.contains_key(ns) {
+                    cat = self.reload_catalog(&ctx).await;
+                }
+                self.group_of_ns(&cat, tenant, ns)
+            }
+            None if !queue.is_empty() => {
+                if let Some(ns) = cat.eph_queues.get(queue) {
+                    self.group_of_ns(&cat, tenant, ns)
+                } else {
+                    // Fast local check: if this node's own sub-cluster already
+                    // holds an active `EphConfig` row for `(tenant, queue)`,
+                    // it owns this queue regardless of catalog cache age.
+                    if let Some(ctl) = self.group(view.me.sub_cluster).ephemeral_control() {
+                        if ctl
+                            .configs
+                            .iter()
+                            .any(|(t, q, _)| t == tenant && q == queue)
+                        {
+                            return None;
+                        }
+                    }
+                    // On a node of the tenant's default group, refreshing the
+                    // catalog is a local read, so a newly declared ephemeral
+                    // queue configured through another node is seen immediately.
+                    let d = self.default_group(tenant);
+                    if self.is_local(d) {
+                        cat = self.reload_catalog(&ctx).await;
+                    }
+                    self.group_of_eph_queue(&cat, tenant, queue)
+                }
+            }
             None => self.default_group(tenant),
         };
         if self.is_local(g) {
@@ -2234,6 +2268,109 @@ impl GroupRouter {
         }
         let addrs = view.copy().http_addrs_of(g);
         (!addrs.is_empty()).then_some(addrs)
+    }
+
+    /// Ensure the fixed Kafka hash-bucket namespace `kafka-<bucket>` is placed
+    /// ONCE in `tenant`'s catalog across active sub-clusters. Once recorded,
+    /// adding or retiring sub-clusters never rehashes existing topics, and an
+    /// operator can rebalance any bucket via `/api/v1/cluster/moves`.
+    pub(super) async fn ensure_kafka_bucket_impl(
+        &self,
+        tenant: &str,
+        bucket: u32,
+    ) -> Result<Option<(String, usize)>, RsmError> {
+        if !self.namespaces_on() || self.group_count() <= 1 {
+            return Ok(None);
+        }
+        let ns = format!("kafka-{bucket}");
+        let ctx = ReqCtx::new(
+            tenant,
+            crate::rsm::facade::Deadline::after(Duration::from_secs(10)),
+        );
+        let cat = self.catalog(&ctx).await;
+        if let Some(&g) = cat.namespaces.get(&ns) {
+            return Ok(Some((ns, g)));
+        }
+        let cat = self.reload_catalog(&ctx).await;
+        if let Some(&g) = cat.namespaces.get(&ns) {
+            return Ok(Some((ns, g)));
+        }
+        let subs: Vec<usize> = self
+            .cluster
+            .as_ref()
+            .map(|c| c.copy().active_subs())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| (0..self.group_count()).collect());
+        let target = subs[(bucket as usize) % subs.len()];
+        let d = self.default_group(tenant);
+        let place = crate::rsm::planner::catalog::CatalogOp::Place {
+            namespace: ns.clone(),
+            group: target as u32,
+        };
+        if target != d {
+            match self
+                .group(target)
+                .catalog_change(next_ctx(&ctx), place.clone())
+                .await
+            {
+                Ok(()) => {}
+                Err(RsmError::Rejected { code, .. })
+                    if code == crate::rsm::planner::catalog::CATALOG_CONFLICT =>
+                {
+                    let fresh = self.reload_catalog(&ctx).await;
+                    let g = self.group_of_ns(&fresh, tenant, &ns);
+                    return Ok(Some((ns, g)));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        match self.group(d).catalog_change(next_ctx(&ctx), place).await {
+            Ok(()) => {}
+            Err(RsmError::Rejected { code, .. })
+                if code == crate::rsm::planner::catalog::CATALOG_CONFLICT =>
+            {
+                let fresh = self.reload_catalog(&ctx).await;
+                let g = self.group_of_ns(&fresh, tenant, &ns);
+                return Ok(Some((ns, g)));
+            }
+            Err(e) => return Err(e),
+        }
+        self.catalogs.learn(
+            tenant,
+            &WrongGroup {
+                group: target,
+                namespace: Some(ns.clone()),
+                queue: None,
+                placed: true,
+                version: None,
+            },
+        );
+        Ok(Some((ns, target)))
+    }
+
+    /// Probe remote active sub-clusters whose Raft leader is not yet known in
+    /// `ClusterView::leaders`, updating `view.note_leader` so Kafka `Metadata`
+    /// advertises their leaders without waiting for the next catalog report.
+    pub(super) async fn refresh_kafka_leaders_impl(&self, tenant: &str) {
+        let Some(view) = self.cluster.as_ref() else {
+            return;
+        };
+        let me = view.me.sub_cluster;
+        let known = view.leaders();
+        let active = view.copy().active_subs();
+        let ctx = ReqCtx::new(
+            tenant,
+            crate::rsm::facade::Deadline::after(Duration::from_secs(3)),
+        );
+        for sc in active {
+            if sc == me || known.contains_key(&sc) {
+                continue;
+            }
+            let r = self.group_route(&ctx, sc).await;
+            if let Some(leader) = r.get("leader").and_then(Value::as_u64) {
+                view.note_leader(sc, Some(leader));
+            }
+        }
     }
 
     /// A route asked of every group, the answers joined: `200` when one
@@ -2382,11 +2519,11 @@ impl GroupRouter {
             let kv_req = KvReq {
                 ops: vec![json!({
                     "op": "getMany",
-                    "namespace": namespaces::KAFKA_KV_NS,
+                    "ns": namespaces::KAFKA_KV_NS,
                     "keys": keys,
                 })],
             };
-            let Ok(out) = self.group(d).kv_apply(next_ctx(ctx), kv_req).await else {
+            let Ok(out) = self.group(d).kv(next_ctx(ctx), kv_req).await else {
                 continue;
             };
             let Some(rows) = out
@@ -3145,7 +3282,7 @@ impl GroupRouter {
             let by = self.by_group_in(&cat, &ctx.tenant, &entries, &todo);
             if by.len() > 1 {
                 let first = self.ns_fetch_records_pass(&ctx, &entries, 0, 0).await?;
-                let first_bytes = fetched_payload_bytes(&first.entries);
+                let first_bytes = Self::fetched_payload_bytes(&first.entries);
                 if first_bytes >= min_bytes {
                     return Ok(first);
                 }
@@ -3212,7 +3349,7 @@ impl GroupRouter {
                     None => return Err(e),
                 },
             };
-            let got = fetched_payload_bytes(&a.entries);
+            let got = Self::fetched_payload_bytes(&a.entries);
             for (k, e) in a.entries.into_iter().enumerate() {
                 if let Some(&i) = idx.get(k) {
                     out[i] = Some(e);

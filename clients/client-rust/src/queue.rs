@@ -774,8 +774,10 @@ impl QueueBuilder {
             encode_pairs(&self.pop_pairs(commit_on_delivery)?)
         );
 
-        let mut opts = Opts::affinity(self.affinity_key())
-            .with_route(Some(pop_route(self.queue.as_deref(), self.namespace.as_deref())));
+        let mut opts = Opts::affinity(self.affinity_key()).with_route(Some(pop_route(
+            self.queue.as_deref(),
+            self.namespace.as_deref(),
+        )));
         if self.wait {
             // Five seconds of slack so the broker's long-poll timer fires
             // before the client's, and a quiet queue reads as an empty poll

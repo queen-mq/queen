@@ -28,9 +28,7 @@ use queen_protocol::{
 use crate::config::{Config, RetryKind};
 use crate::error::{Error, Result};
 use crate::lb::{LoadBalancer, Strategy};
-use crate::namespace_router::{
-    FetchFn, NamespaceRouter, RouteHint, ROUTES_PATH, WRONG_GROUP_CODE,
-};
+use crate::namespace_router::{FetchFn, NamespaceRouter, RouteHint, ROUTES_PATH, WRONG_GROUP_CODE};
 use crate::{pop_frames, push_binary};
 
 /// Per-request knobs.
@@ -356,8 +354,7 @@ impl HttpClient {
 
             // Routed first attempt failed with a 5xx or transport fault: fall
             // back to configured backends (any broker node can forward).
-            let has_other_seed =
-                self.config.failover && (n > 1 || (n == 1 && seed_idx.is_none()));
+            let has_other_seed = self.config.failover && (n > 1 || (n == 1 && seed_idx.is_none()));
             if has_other_seed {
                 for _ in 0..n {
                     let backend = self.lb.pick(opts.affinity_key.as_deref());
@@ -437,8 +434,7 @@ impl HttpClient {
                     Ok(v)
                 }
                 Err(e) => {
-                    let is_client_error =
-                        matches!(e.status(), Some(s) if (400..500).contains(&s));
+                    let is_client_error = matches!(e.status(), Some(s) if (400..500).contains(&s));
                     if !is_client_error && !matches!(e, Error::Token(_)) {
                         self.lb.mark_unhealthy(backend);
                     }

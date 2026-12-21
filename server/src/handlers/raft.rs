@@ -1409,6 +1409,11 @@ pub(crate) fn build_raft_router(
             "/api/v1/ephemeral/_ready",
             get(super::handle_ephemeral_ready),
         );
+    #[cfg(feature = "kafka")]
+    let routes = routes.route(
+        "/api/v1/kafka/_txn/stage",
+        post(crate::kafka_inproc::handle_txn_stage),
+    );
     // ------------------- Postgres connectors (PLAN_PG_CONNECTORS.md §3.1)
     // The documents every node's manager runs (pg_inproc.rs), stored in the
     // broker-internal tenant. A document is small: the body limit here, not

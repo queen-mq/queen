@@ -32,11 +32,52 @@ pub struct Ctx {
     pub logins: crate::handlers::sasl::Logins,
 }
 
+/// Shared handle to a running facade's transaction coordinator, so the
+/// embedding broker can accept staged transactional records forwarded from
+/// another sub-cluster's partition leader (`POST /api/v1/kafka/_txn/stage`).
+#[derive(Clone)]
+pub struct TxnStageHandle {
+    ctx: Arc<Ctx>,
+}
+
+impl TxnStageHandle {
+    #[allow(clippy::too_many_arguments)]
+    pub async fn stage_records(
+        &self,
+        bearer: Option<&str>,
+        tid: &str,
+        pid: i64,
+        epoch: i16,
+        topic: &str,
+        partition: i32,
+        records: Vec<crate::core::RawPush>,
+    ) -> i16 {
+        if !self.ctx.broker.cluster().leads_coordinator() {
+            return crate::errors::NOT_COORDINATOR;
+        }
+        self.ctx
+            .txns
+            .stage_records(bearer, tid, pid, epoch, (topic, partition), records)
+            .await
+    }
+}
+
 /// Serve Kafka clients until `stop` resolves.
 pub async fn serve(
     cfg: Config,
     broker: Arc<dyn Broker>,
     stop: impl Future<Output = ()> + Send,
+) -> Result<(), String> {
+    serve_with_stage(cfg, broker, stop, |_| {}).await
+}
+
+/// Serve Kafka clients until `stop` resolves, handing `on_ready` a
+/// [`TxnStageHandle`] once the listener is bound and initialized.
+pub async fn serve_with_stage(
+    cfg: Config,
+    broker: Arc<dyn Broker>,
+    stop: impl Future<Output = ()> + Send,
+    on_ready: impl FnOnce(TxnStageHandle) + Send,
 ) -> Result<(), String> {
     let listener = TcpListener::bind(&cfg.listen)
         .await
@@ -65,6 +106,9 @@ pub async fn serve(
         "Kafka listener up"
     );
     ctx.txns.set_node(ctx.broker.cluster().node_id);
+    on_ready(TxnStageHandle {
+        ctx: Arc::clone(&ctx),
+    });
     let ticker = tokio::spawn(tick(Arc::clone(&ctx)));
     let slots = Arc::new(Semaphore::new(ctx.cfg.max_connections));
     tokio::pin!(stop);
@@ -104,13 +148,16 @@ pub async fn serve(
 /// a node that stops leading drops every group.
 async fn tick(ctx: Arc<Ctx>) {
     let mut led = false;
+    let mut led_local = false;
     let mut n: u64 = 0;
     let mut writing: Option<tokio::task::JoinHandle<()>> = None;
     let mut every = tokio::time::interval(Duration::from_millis(100));
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         every.tick().await;
-        let leads = ctx.broker.cluster().leads();
+        let view = ctx.broker.cluster();
+        let leads = view.leads_coordinator();
+        let leads_local = view.leads_local;
         if led && !leads {
             if !ctx.groups.is_empty() {
                 tracing::info!(target: "kafka", "raft leadership moved away: consumer groups handed to the new leader");
@@ -123,10 +170,11 @@ async fn tick(ctx: Arc<Ctx>) {
             let c = Arc::clone(&ctx);
             tokio::spawn(async move { c.txns.release(cleared).await });
         }
-        if leads != led {
+        if leads != led || leads_local != led_local {
             ctx.topics.invalidate();
         }
         led = leads;
+        led_local = leads_local;
         ctx.groups.tick(Instant::now());
         n += 1;
         if leads && n.is_multiple_of(10) {

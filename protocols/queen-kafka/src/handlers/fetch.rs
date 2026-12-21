@@ -55,8 +55,9 @@ pub async fn fetch(
     _version: i16,
 ) -> (FetchResponse, Holds) {
     let bearer = conn.bearer.clone();
-    let leads = ctx.broker.cluster().leads();
-    let snap = if leads {
+    let view = ctx.broker.cluster();
+    let leads_any = view.leads_any();
+    let snap = if leads_any {
         let names = req.topics.iter().map(|t| t.topic.0.as_str());
         ctx.topics.covering(bearer.as_deref(), names).await.ok()
     } else {
@@ -68,6 +69,9 @@ pub async fn fetch(
     for t in req.topics {
         let name = t.topic.0.to_string();
         let width = snap.as_ref().and_then(|s| s.widths.get(&name).copied());
+        let leads_topic = snap
+            .as_ref()
+            .is_some_and(|s| view.leads_sub_cluster(s.sub_cluster(&name)));
         let mut wants = Vec::with_capacity(t.partitions.len());
         for p in t.partitions {
             let mut w = Want {
@@ -76,7 +80,11 @@ pub async fn fetch(
                 error: NONE,
                 entry: None,
             };
-            if !leads || snap.is_none() {
+            if !leads_any || snap.is_none() {
+                w.error = NOT_LEADER_OR_FOLLOWER;
+            } else if width.is_none() {
+                w.error = UNKNOWN_TOPIC_OR_PARTITION;
+            } else if !leads_topic {
                 w.error = NOT_LEADER_OR_FOLLOWER;
             } else if !width.is_some_and(|wd| (0..wd).contains(&p.partition)) {
                 w.error = UNKNOWN_TOPIC_OR_PARTITION;
@@ -422,8 +430,9 @@ pub async fn list_offsets(
         return ListOffsetsResponse::default().with_topics(topics);
     }
     let bearer = conn.bearer.clone();
-    let leads = ctx.broker.cluster().leads();
-    let snap = if leads {
+    let view = ctx.broker.cluster();
+    let leads_any = view.leads_any();
+    let snap = if leads_any {
         ctx.topics.snapshot(bearer.as_deref()).await.ok()
     } else {
         None
@@ -434,9 +443,16 @@ pub async fn list_offsets(
     for t in req.topics {
         let name = t.name.0.to_string();
         let width = snap.as_ref().and_then(|s| s.widths.get(&name).copied());
+        let leads_topic = snap
+            .as_ref()
+            .is_some_and(|s| view.leads_sub_cluster(s.sub_cluster(&name)));
         let mut idx = Vec::new();
         for p in t.partitions {
-            let error = if !leads || snap.is_none() {
+            let error = if !leads_any || snap.is_none() {
+                NOT_LEADER_OR_FOLLOWER
+            } else if width.is_none() {
+                UNKNOWN_TOPIC_OR_PARTITION
+            } else if !leads_topic {
                 NOT_LEADER_OR_FOLLOWER
             } else if !width.is_some_and(|w| (0..w).contains(&p.partition_index)) {
                 UNKNOWN_TOPIC_OR_PARTITION

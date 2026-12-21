@@ -191,8 +191,8 @@ fn open_node(root: &Path, ports: &[u16], id: u64, sub: usize, members: &[u64]) -
         name: format!("node-{id}"),
         sub_cluster: sub,
         raft: raft_addr(ports, id),
-        http: format!("127.0.0.1:{id}"),
-        kafka: None,
+        http: format!("127.0.0.1:{}", 18000 + id),
+        kafka: Some(format!("127.0.0.1:{}", 19090 + id)),
         zone: None,
         catalog_member: CATALOG.contains(&id),
     };
@@ -1246,4 +1246,176 @@ fn only_the_catalogs_own_nodes_take_themselves_for_its_members() {
     }
     // Their default names differ too.
     assert_ne!(default_node_name(0, 1), default_node_name(1, 1));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn sub_cluster_ephemeral_controls_and_kafka_topology_and_buckets() {
+    let root = scratch("eph-kafka-sc");
+    let ports = free_ports(6);
+    let sub0 = open_nodes(&root, &ports, SUB0, 0, SUB0).await;
+    let sub1 = open_nodes(&root, &ports, SUB1, 1, SUB1).await;
+    let all: Vec<&Node> = sub0.iter().chain(sub1.iter()).collect();
+    ready(&all).await;
+    report_all(&all).await;
+    report_all(&all).await;
+
+    // 1. Sub-cluster 1 nodes expose `members()` (enabling local HRW ephemeral
+    //    placement) and `ephemeral_control()`.
+    let m1 = sub1[0].router.members().expect("sub1 exposes members()");
+    assert_eq!(m1.node_id, sub1[0].id, "{m1:?}");
+    assert!(m1.leader.is_some(), "{m1:?}");
+    let leader_sc1 = sub1
+        .iter()
+        .find(|n| n.router.members().and_then(|m| m.view).is_some())
+        .expect("sub1 leader has MembersView");
+    assert_eq!(
+        leader_sc1
+            .router
+            .members()
+            .unwrap()
+            .view
+            .unwrap()
+            .members
+            .len(),
+        3
+    );
+
+    // 2. Kill-switch and ephemeral quota grant written on sub-cluster 0 mirror
+    //    via the catalog to sub-cluster 1's `ephemeral_control()`.
+    let (s, b) = api(
+        &*sub0[0].router,
+        "POST",
+        "/api/v1/system/ephemeral",
+        json!({"enabled": false}),
+    )
+    .await;
+    assert_eq!(s, 200, "disable ephemeral: {b}");
+    let (s, b) = api(
+        &*sub0[0].router,
+        "POST",
+        "/api/v1/system/quotas",
+        json!({
+            "tenant": TENANT,
+            "kind": "ephemeral",
+            "enabled": true,
+            "maxBytes": 123456,
+            "maxQueues": 7,
+            "maxMsgsPerSec": 50
+        }),
+    )
+    .await;
+    assert!(s < 300, "ephemeral quota grant: {s} {b}");
+    report_all(&all).await;
+    let ctl1 = sub1[0]
+        .router
+        .ephemeral_control()
+        .expect("sub1 ephemeral_control");
+    assert!(!ctl1.enabled, "kill switch mirrored to sub-cluster 1");
+    let grant = ctl1
+        .grants
+        .iter()
+        .find(|(t, _)| t == TENANT)
+        .map(|(_, g)| g)
+        .expect("ephemeral grant mirrored to sub-cluster 1");
+    assert!(grant.enabled);
+    assert_eq!(grant.max_bytes, Some(123456));
+    assert_eq!(grant.max_queues, Some(7));
+
+    // Re-enable ephemeral surface.
+    let (s, b) = api(
+        &*sub0[0].router,
+        "POST",
+        "/api/v1/system/ephemeral",
+        json!({"enabled": true}),
+    )
+    .await;
+    assert_eq!(s, 200, "re-enable ephemeral: {b}");
+    report_all(&all).await;
+    assert!(sub1[0].router.ephemeral_control().unwrap().enabled);
+
+    // 3. `kafka_topology` advertises both sub-clusters' Kafka brokers and Raft
+    //    leaders, and `kafka_coordinator_http_addrs` puts sub-cluster 0's leader first.
+    let end = Instant::now() + Duration::from_secs(20);
+    let topo = loop {
+        report_all(&all).await;
+        let t = sub1[0]
+            .router
+            .kafka_topology(TENANT)
+            .expect("kafka_topology on sub-cluster 1");
+        let both_leaders = t.sub_clusters.len() == 2
+            && t.sub_clusters.iter().all(|sc| sc.leader_node.is_some());
+        if both_leaders {
+            break t;
+        }
+        assert!(Instant::now() < end, "leaders did not converge: {t:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(topo.local_sub_cluster, 1);
+    assert_eq!(topo.sub_clusters[0].id, 0);
+    assert_eq!(topo.sub_clusters[0].nodes.len(), 3);
+    assert_eq!(topo.sub_clusters[1].id, 1);
+    assert_eq!(topo.sub_clusters[1].nodes.len(), 3);
+    let leader0 = topo.sub_clusters[0].leader_node.unwrap();
+    let coord_addrs = sub1[0].router.kafka_coordinator_http_addrs();
+    assert_eq!(coord_addrs.len(), 3);
+    assert_eq!(
+        coord_addrs[0],
+        format!("http://127.0.0.1:{}", 18000 + leader0),
+        "leader of sub-cluster 0 must come first: {coord_addrs:?}"
+    );
+
+    // 4. `ensure_kafka_bucket` places `kafka-0` on sub-cluster 0 and `kafka-1`
+    //    on sub-cluster 1 once in `queen-catalog`, stably across sub-clusters.
+    let b0 = sub0[0]
+        .router
+        .ensure_kafka_bucket(TENANT, 0)
+        .await
+        .expect("bucket 0");
+    let b1 = sub0[0]
+        .router
+        .ensure_kafka_bucket(TENANT, 1)
+        .await
+        .expect("bucket 1");
+    assert_eq!(b0, Some(("kafka-0".to_string(), 0)));
+    assert_eq!(b1, Some(("kafka-1".to_string(), 1)));
+    assert_eq!(
+        sub1[0]
+            .router
+            .ensure_kafka_bucket(TENANT, 1)
+            .await
+            .expect("bucket 1 from sc1"),
+        Some(("kafka-1".to_string(), 1))
+    );
+
+    // 5. Ephemeral queue declared in `kafka-1` (on sub-cluster 1): sub-cluster 0
+    //    resolves sub-cluster 1's HTTP addresses for relay; sub-cluster 1 sees None (local).
+    let (s, b) = api(
+        &*sub0[0].router,
+        "POST",
+        "/api/v1/ephemeral/configure",
+        json!({"queue": "eph-in-sc1", "namespace": "kafka-1", "options": {"maxLength": 42}}),
+    )
+    .await;
+    assert_eq!(s, 201, "eph configure in kafka-1: {b}");
+    let remote = sub0[0]
+        .router
+        .ephemeral_sub_cluster_addrs(TENANT, "eph-in-sc1", None)
+        .await
+        .expect("sub0 must relay eph-in-sc1 to sub1");
+    assert_eq!(remote.len(), 3, "{remote:?}");
+    assert!(
+        remote.iter().all(|a| a.contains("18004") || a.contains("18005") || a.contains("18006")),
+        "expected sub1 HTTP addrs, got {remote:?}"
+    );
+    assert!(
+        sub1[0]
+            .router
+            .ephemeral_sub_cluster_addrs(TENANT, "eph-in-sc1", None)
+            .await
+            .is_none(),
+        "sub1 owns eph-in-sc1 locally"
+    );
+
+    close(sub0.into_iter().chain(sub1).collect()).await;
+    let _ = std::fs::remove_dir_all(&root);
 }

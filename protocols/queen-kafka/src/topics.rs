@@ -16,6 +16,7 @@ use serde_json::json;
 use crate::core::{CallError, KvOp, Queen};
 
 pub const NS: &str = "queen-kafka";
+pub const NS_PREFIX: &str = "queen-kafka.";
 pub const WIDTH_PREFIX: &str = "qk:topiccfg:";
 const TTL: Duration = Duration::from_millis(1000);
 /// A snapshot younger than this is not re-read for a missing name: a client
@@ -25,13 +26,74 @@ const MISS_FLOOR: Duration = Duration::from_millis(100);
 const PAGE: i64 = 1000;
 const MAX_PAGES: usize = 100;
 
-/// Every topic of one tenant at one moment: name → width.
+/// The KV namespace that stores topic records for Queen namespace `namespace`:
+/// `"queen-kafka"` for the default namespace (`""`), else
+/// `"queen-kafka.<namespace>"` so topic records travel with their namespace.
+pub fn kafka_kv_ns(namespace: &str) -> String {
+    if namespace.is_empty() {
+        NS.to_string()
+    } else {
+        format!("{NS_PREFIX}{namespace}")
+    }
+}
+
+/// Deterministic bucket index in `0..buckets` for a topic name.
+/// Only consulted when placing a new topic; once its `kafka-<b>` namespace is
+/// placed in Queen's catalog, the catalog owns the mapping permanently.
+pub fn bucket_of(topic: &str, buckets: u32) -> u32 {
+    if buckets <= 1 {
+        return 0;
+    }
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in topic.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    // SplitMix64 finalizer so sequential names (e.g. "t0", "t1", "t2") spread
+    // uniformly across power-of-two bucket counts.
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58476d1ce4e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d049bb133111eb);
+    h ^= h >> 31;
+    (h % u64::from(buckets)) as u32
+}
+
+/// Matches Queen's `namespaces::valid_name` rule for explicit `queen.namespace`
+/// topic configs (1..=52 ASCII alphanumeric/`-`/`_`, not starting with `queen`).
+pub fn valid_namespace_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 52
+        && !name.starts_with("queen")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Every topic of one tenant at one moment: name → width, namespace, sub-cluster.
 #[derive(Debug)]
 pub struct Snapshot {
     pub widths: HashMap<String, i32>,
     /// Topics with a width row: the ones the console shows as Kafka topics.
     pub declared: std::collections::HashSet<String>,
+    /// Queen namespace of each topic (`""` = default namespace).
+    pub namespaces: HashMap<String, String>,
+    /// Owning sub-cluster ID of each topic (`0` in single-group mode).
+    pub sub_clusters: HashMap<String, usize>,
     pub at: Instant,
+}
+
+impl Snapshot {
+    pub fn namespace(&self, topic: &str) -> &str {
+        self.namespaces
+            .get(topic)
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+
+    pub fn sub_cluster(&self, topic: &str) -> usize {
+        self.sub_clusters.get(topic).copied().unwrap_or(0)
+    }
 }
 
 struct Entry {
@@ -86,7 +148,10 @@ impl Topics {
         {
             return;
         }
-        if let Err(e) = self.declare_if_absent(bearer, topic, width).await {
+        if let Err(e) = self
+            .declare_if_absent(bearer, topic, width, snap.namespace(topic))
+            .await
+        {
             tracing::debug!(target: "kafka", %topic, error = %e, "cannot write the topic's width row");
             self.marked
                 .lock()
@@ -234,22 +299,37 @@ impl Topics {
             }
         };
         let mut widths = HashMap::with_capacity(queues.len());
+        let mut declared_set: std::collections::HashSet<String> =
+            declared.keys().cloned().collect();
+        let mut namespaces = HashMap::with_capacity(queues.len());
+        let mut sub_clusters = HashMap::with_capacity(queues.len());
         for q in queues {
             if !valid_topic_name(&q.name) {
                 continue;
             }
-            let floor = declared
-                .get(&q.name)
-                .copied()
+            let row_width = q.kafka_width.filter(|&w| w > 0);
+            if row_width.is_some() {
+                declared_set.insert(q.name.clone());
+            }
+            let floor = row_width
+                .or_else(|| declared.get(&q.name).copied())
                 .unwrap_or(self.default_partitions);
             let width = floor
                 .max(q.partitions.clamp(0, i32::MAX as i64) as i32)
                 .max(1);
+            if !q.namespace.is_empty() {
+                namespaces.insert(q.name.clone(), q.namespace);
+            }
+            if q.sub_cluster != 0 {
+                sub_clusters.insert(q.name.clone(), q.sub_cluster);
+            }
             widths.insert(q.name, width);
         }
         let snap = Arc::new(Snapshot {
-            declared: declared.keys().cloned().collect(),
+            declared: declared_set,
             widths,
+            namespaces,
+            sub_clusters,
             at: Instant::now(),
         });
         self.cache.lock().unwrap_or_else(|p| p.into_inner()).insert(
@@ -292,15 +372,18 @@ impl Topics {
         Ok(out)
     }
 
-    /// Declare a topic's width, before its queue exists.
+    /// Declare a topic's width in its namespace's Kafka KV, before its queue
+    /// exists.
     pub async fn declare(
         &self,
         bearer: Option<&str>,
         topic: &str,
         partitions: i32,
+        namespace: &str,
     ) -> Result<(), CallError> {
+        let kv_ns = kafka_kv_ns(namespace);
         let ops = [KvOp::put(
-            NS,
+            &kv_ns,
             &format!("{WIDTH_PREFIX}{topic}"),
             json!({ "partitions": partitions, "at": now_ms(), "set": {} }),
         )];
@@ -313,9 +396,11 @@ impl Topics {
         bearer: Option<&str>,
         topic: &str,
         partitions: i32,
+        namespace: &str,
     ) -> Result<(), CallError> {
+        let kv_ns = kafka_kv_ns(namespace);
         let ops = [KvOp::put_at(
-            NS,
+            &kv_ns,
             &format!("{WIDTH_PREFIX}{topic}"),
             json!({ "partitions": partitions, "at": now_ms(), "set": {} }),
             0,
@@ -323,9 +408,15 @@ impl Topics {
         self.queen.kv(bearer, &ops).await.map(|_| ())
     }
 
-    pub async fn forget(&self, bearer: Option<&str>, topic: &str) -> Result<(), CallError> {
+    pub async fn forget(
+        &self,
+        bearer: Option<&str>,
+        topic: &str,
+        namespace: &str,
+    ) -> Result<(), CallError> {
+        let kv_ns = kafka_kv_ns(namespace);
         let ops = [KvOp::Delete {
-            ns: NS.to_string(),
+            ns: kv_ns,
             key: format!("{WIDTH_PREFIX}{topic}"),
         }];
         self.queen.kv(bearer, &ops).await.map(|_| ())
@@ -361,5 +452,36 @@ mod tests {
         assert!(!valid_topic_name(".."));
         assert!(!valid_topic_name("a/b"));
         assert!(!valid_topic_name(&"x".repeat(250)));
+    }
+
+    #[test]
+    fn kafka_kv_ns_and_buckets_and_namespace_names() {
+        assert_eq!(kafka_kv_ns(""), "queen-kafka");
+        assert_eq!(kafka_kv_ns("billing"), "queen-kafka.billing");
+        assert_eq!(kafka_kv_ns("kafka-7"), "queen-kafka.kafka-7");
+
+        assert!(valid_namespace_name("billing"));
+        assert!(valid_namespace_name("kafka-0"));
+        assert!(valid_namespace_name("a_b-1"));
+        assert!(!valid_namespace_name(""));
+        assert!(!valid_namespace_name("queen"));
+        assert!(!valid_namespace_name("queen-kafka"));
+        assert!(!valid_namespace_name("bad.name"));
+        assert!(!valid_namespace_name(&"a".repeat(53)));
+
+        assert_eq!(bucket_of("anything", 0), 0);
+        assert_eq!(bucket_of("anything", 1), 0);
+        let b = bucket_of("orders", 32);
+        assert!(b < 32);
+        assert_eq!(bucket_of("orders", 32), b, "deterministic");
+        let mut hit = std::collections::HashSet::new();
+        for i in 0..64 {
+            hit.insert(bucket_of(&format!("topic-{i}"), 32));
+        }
+        assert!(
+            hit.len() >= 20,
+            "sequential topic names should spread across 32 buckets, hit {}",
+            hit.len()
+        );
     }
 }

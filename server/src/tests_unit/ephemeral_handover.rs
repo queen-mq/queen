@@ -580,3 +580,282 @@ fn a_hand_over_body_carries_pre_filled_places_and_when_groups_were_seen() {
     assert!(!old.pre_filled);
     assert_eq!(old.seen_ms, None);
 }
+
+/// Cross-sub-cluster ephemeral HTTP relay over real JWT-authenticated axum
+/// routers: broker A (sub-cluster 0) relays `push`, `pop`, `ack`, `depth`,
+/// `reset`, `queues?namespace=...`, and `delete` to broker B (sub-cluster 1)
+/// with `x-queen-eph-sc-fwd` + the cluster token + the caller's JWT.
+#[tokio::test]
+async fn sub_cluster_relay_routes_push_pop_ack_depth_reset_and_delete() {
+    let _tok = crate::peerclient::test_token();
+    let sc1 = node();
+    let sc1_addr = serve(&sc1).await;
+
+    struct RelayStub {
+        inner: crate::rsm::facade::NotReady,
+        target: String,
+    }
+    #[async_trait::async_trait]
+    impl crate::rsm::facade::Rsm for RelayStub {
+        async fn push(
+            &self,
+            ctx: crate::rsm::facade::ReqCtx,
+            req: crate::rsm::facade::PushReq,
+        ) -> Result<crate::rsm::facade::PushOut, crate::rsm::facade::RsmError> {
+            self.inner.push(ctx, req).await
+        }
+        async fn pop_wildcard(
+            &self,
+            ctx: crate::rsm::facade::ReqCtx,
+            req: crate::rsm::facade::PopReq,
+        ) -> Result<crate::rsm::facade::PopOut, crate::rsm::facade::RsmError> {
+            self.inner.pop_wildcard(ctx, req).await
+        }
+        async fn pop_pinned(
+            &self,
+            ctx: crate::rsm::facade::ReqCtx,
+            req: crate::rsm::facade::PopPinnedReq,
+        ) -> Result<crate::rsm::facade::PopOut, crate::rsm::facade::RsmError> {
+            self.inner.pop_pinned(ctx, req).await
+        }
+        async fn pop_discover(
+            &self,
+            ctx: crate::rsm::facade::ReqCtx,
+            req: crate::rsm::facade::PopDiscoverReq,
+        ) -> Result<crate::rsm::facade::PopOut, crate::rsm::facade::RsmError> {
+            self.inner.pop_discover(ctx, req).await
+        }
+        async fn ack(
+            &self,
+            ctx: crate::rsm::facade::ReqCtx,
+            req: crate::rsm::facade::AckReq,
+        ) -> Result<crate::rsm::facade::AckOut, crate::rsm::facade::RsmError> {
+            self.inner.ack(ctx, req).await
+        }
+        async fn renew(
+            &self,
+            ctx: crate::rsm::facade::ReqCtx,
+            req: crate::rsm::facade::RenewReq,
+        ) -> Result<crate::rsm::facade::RenewOut, crate::rsm::facade::RsmError> {
+            self.inner.renew(ctx, req).await
+        }
+        async fn transaction(
+            &self,
+            ctx: crate::rsm::facade::ReqCtx,
+            req: crate::rsm::facade::TxnReq,
+        ) -> Result<crate::rsm::facade::TxnOut, crate::rsm::facade::RsmError> {
+            self.inner.transaction(ctx, req).await
+        }
+        async fn dlq_head(
+            &self,
+            ctx: crate::rsm::facade::ReqCtx,
+            req: crate::rsm::facade::DlqHeadReq,
+        ) -> Result<crate::rsm::facade::DlqHeadOut, crate::rsm::facade::RsmError> {
+            self.inner.dlq_head(ctx, req).await
+        }
+        async fn has_pending(
+            &self,
+            ctx: crate::rsm::facade::ReqCtx,
+            req: crate::rsm::facade::PendingReq,
+        ) -> Result<bool, crate::rsm::facade::RsmError> {
+            self.inner.has_pending(ctx, req).await
+        }
+        async fn depth(
+            &self,
+            ctx: crate::rsm::facade::ReqCtx,
+            req: crate::rsm::facade::DepthReq,
+        ) -> Result<crate::rsm::facade::DepthOut, crate::rsm::facade::RsmError> {
+            self.inner.depth(ctx, req).await
+        }
+        fn health(&self) -> crate::rsm::facade::RaftHealth {
+            self.inner.health()
+        }
+        async fn ephemeral_sub_cluster_addrs(
+            &self,
+            _tenant: &str,
+            queue: &str,
+            namespace: Option<&str>,
+        ) -> Option<Vec<String>> {
+            if queue == "billing-eph" || namespace == Some("billing") {
+                Some(vec![self.target.clone()])
+            } else {
+                None
+            }
+        }
+        async fn api(
+            &self,
+            _ctx: crate::rsm::facade::ReqCtx,
+            req: crate::rsm::facade::ApiReq,
+        ) -> Result<crate::rsm::facade::ApiOut, crate::rsm::facade::RsmError> {
+            if req.method == "DELETE" && req.path.starts_with("/api/v1/ephemeral/queue/") {
+                return Ok(crate::rsm::facade::ApiOut::json(
+                    200,
+                    r#"{"queue":"billing-eph","deleted":true,"declared":true}"#,
+                ));
+            }
+            Err(crate::rsm::facade::RsmError::Unsupported)
+        }
+    }
+
+    let mut cfg = crate::config::load();
+    cfg.ephemeral_require_grant = false;
+    cfg.tenancy_header = false;
+    let stub: Arc<dyn crate::rsm::facade::Rsm> = Arc::new(RelayStub {
+        inner: crate::rsm::facade::NotReady::new(),
+        target: sc1_addr.clone(),
+    });
+    let sc0 = crate::handlers::raft::build_raft_state_with(&cfg, Some(stub)).expect("sc0");
+    let sc0_addr = serve(&sc0).await;
+
+    // Mint a valid HS256 JWT for the client (proving `Authorization` survives
+    // the sub-cluster relay hop).
+    let claims = serde_json::json!({
+        "sub": "client-1",
+        "roles": ["admin"],
+        "exp": (crate::util::now_epoch_ms() / 1000) + 3600,
+    });
+    let jwt = jsonwebtoken::encode(
+        &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+        &claims,
+        &jsonwebtoken::EncodingKey::from_secret(SECRET.as_bytes()),
+    )
+    .expect("jwt");
+    let auth_hdr = vec![(
+        axum::http::header::AUTHORIZATION,
+        HeaderValue::from_str(&format!("Bearer {jwt}")).unwrap(),
+    )];
+    let client = crate::peerclient::PeerClient::new();
+
+    // 1. Push via sc0 -> lands in sc1's RAM (not sc0's).
+    let r = client
+        .call(
+            Method::POST,
+            &format!("{sc0_addr}/api/v1/ephemeral/push"),
+            &auth_hdr,
+            Bytes::from_static(
+                br#"{"queue":"billing-eph","namespace":"billing","messages":[{"payload":{"v":42}}]}"#,
+            ),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("push");
+    assert_eq!(r.status, StatusCode::CREATED, "{}", String::from_utf8_lossy(&r.body));
+    assert!(sc0.ephemeral.depth_detail(DEFAULT_TENANT, "billing-eph", None).is_none());
+    assert_eq!(
+        sc1.ephemeral
+            .depth_detail(DEFAULT_TENANT, "billing-eph", None)
+            .expect("ring on sc1")
+            .pending,
+        1
+    );
+
+    // 2. Depth & queues?namespace=billing via sc0 -> answered from sc1.
+    let r = client
+        .call(
+            Method::GET,
+            &format!("{sc0_addr}/api/v1/ephemeral/queues/billing-eph/depth"),
+            &auth_hdr,
+            Bytes::new(),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("depth");
+    assert_eq!(r.status, StatusCode::OK);
+    let dv: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+    assert_eq!(dv["pending"], 1, "{dv}");
+
+    let r = client
+        .call(
+            Method::GET,
+            &format!("{sc0_addr}/api/v1/ephemeral/queues?namespace=billing"),
+            &auth_hdr,
+            Bytes::new(),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("queues");
+    assert_eq!(r.status, StatusCode::OK);
+    let qv: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+    assert_eq!(qv["count"], 1, "{qv}");
+
+    // 3. Pop & Ack via sc0 -> served by sc1.
+    let r = client
+        .call(
+            Method::GET,
+            &format!("{sc0_addr}/api/v1/ephemeral/pop?queue=billing-eph&batch=1"),
+            &auth_hdr,
+            Bytes::new(),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("pop");
+    assert_eq!(r.status, StatusCode::OK);
+    let pv: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+    let msg_id = pv["messages"][0]["id"].as_str().expect("id").to_string();
+    assert_eq!(pv["messages"][0]["payload"]["v"], 42);
+
+    let r = client
+        .call(
+            Method::POST,
+            &format!("{sc0_addr}/api/v1/ephemeral/ack"),
+            &auth_hdr,
+            Bytes::from(
+                serde_json::json!({
+                    "queue": "billing-eph",
+                    "acks": [{"id": msg_id, "status": "completed"}]
+                })
+                .to_string(),
+            ),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("ack");
+    assert_eq!(r.status, StatusCode::OK);
+    let av: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+    assert_eq!(av["results"][0]["outcome"], "acked", "{av}");
+
+    // 4. Push another, Reset via sc0 -> drops ring on sc1.
+    let _ = client
+        .call(
+            Method::POST,
+            &format!("{sc0_addr}/api/v1/ephemeral/push"),
+            &auth_hdr,
+            Bytes::from_static(br#"{"queue":"billing-eph","messages":[{"payload":{"v":99}}]}"#),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("push 2");
+    let r = client
+        .call(
+            Method::POST,
+            &format!("{sc0_addr}/api/v1/ephemeral/reset"),
+            &auth_hdr,
+            Bytes::from_static(br#"{"queue":"billing-eph"}"#),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("reset");
+    assert_eq!(r.status, StatusCode::OK);
+    let rv: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+    assert_eq!(rv["dropped"], 1, "{rv}");
+
+    // 5. Delete via sc0 -> relays DELETE with `x-queen-eph-sc-fwd` to sc1 and
+    //    removes sc1's RAM ring.
+    let r = client
+        .call(
+            Method::DELETE,
+            &format!("{sc0_addr}/api/v1/ephemeral/queue/billing-eph"),
+            &auth_hdr,
+            Bytes::new(),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("delete");
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    assert!(
+        sc1.ephemeral
+            .depth_detail(DEFAULT_TENANT, "billing-eph", None)
+            .is_none(),
+        "sc1 ring must be dropped after cross-sub-cluster delete"
+    );
+}

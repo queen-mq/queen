@@ -344,7 +344,7 @@ pub struct KafkaFacadeConfig {
 }
 
 impl KafkaFacadeConfig {
-    fn from_env() -> KafkaFacadeConfig {
+    pub(crate) fn from_env() -> KafkaFacadeConfig {
         KafkaFacadeConfig {
             enabled: env_bool("QUEEN_KAFKA_EMBEDDED", false),
             // Floored at 100ms because a grace of zero is an abort with extra steps.

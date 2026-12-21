@@ -1208,7 +1208,11 @@ fn require_query_id(q: &str) -> std::result::Result<(), FeedErr> {
 impl Core {
     fn new(compiled: CompiledFeed, o: FeedRunOptions) -> std::result::Result<Core, FeedErr> {
         require_query_id(&o.query_id)?;
-        let src_ns = compiled.source.namespace.as_deref().filter(|s| !s.is_empty());
+        let src_ns = compiled
+            .source
+            .namespace
+            .as_deref()
+            .filter(|s| !s.is_empty());
         let opt_ns = o.namespace.as_deref().filter(|s| !s.is_empty());
         let namespace: Option<String> = match (src_ns, opt_ns) {
             (Some(s), Some(r)) if s != r => {

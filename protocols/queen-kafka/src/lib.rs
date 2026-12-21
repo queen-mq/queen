@@ -34,4 +34,5 @@ mod txn;
 mod versions;
 
 pub use config::Config;
-pub use server::serve;
+pub use server::{serve, serve_with_stage, TxnStageHandle};
+pub use topics::{bucket_of, kafka_kv_ns, valid_namespace_name};

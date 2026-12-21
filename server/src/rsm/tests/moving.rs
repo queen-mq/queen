@@ -4369,3 +4369,324 @@ async fn queen_pg_and_queen_feed_live_with_their_namespace_and_move_with_it() {
     close(gs).await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Ephemeral queue declarations (`Keyspace::EphConfig`) and per-namespace Kafka
+/// topic records (`queen-kafka.<ns>`) move with their namespace, while Kafka
+/// group presence in `queen-kafka` (sub-cluster 0) enriches console reads of
+/// groups reading topics on sub-cluster 1, and multi-sub-cluster Kafka pushes,
+/// positions reads, and waiting fetches work cleanly across groups.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ephemeral_config_and_kafka_topic_records_move_with_their_namespace() {
+    let dir = scratch("eph-kafka-move");
+    let gs = open_groups(&dir, 50).await;
+    let g0: &dyn Rsm = &*gs[0];
+
+    // 1. Place `billing` on group 0 and configure both an ephemeral queue and a
+    //    Kafka-backed durable queue in `billing`, plus a default-ns queue on g0.
+    g0.catalog_change(
+        ctx(),
+        crate::rsm::planner::catalog::CatalogOp::Place {
+            namespace: "billing".into(),
+            group: 0,
+        },
+    )
+    .await
+    .expect("place billing on g0");
+
+    let (s, b) = api(
+        g0,
+        "POST",
+        "/api/v1/ephemeral/configure",
+        json!({
+            "queue": "eph-billing",
+            "namespace": "billing",
+            "options": {"maxLength": 500, "ttlSeconds": 120}
+        }),
+    )
+    .await;
+    assert_eq!(s, 201, "eph configure: {s} {b}");
+    assert_eq!(b["namespace"], "billing", "{b}");
+    assert!(
+        g0.ephemeral_control()
+            .expect("eph ctl")
+            .configs
+            .iter()
+            .any(|(_, q, _)| q == "eph-billing"),
+        "g0 exposes eph-billing before move"
+    );
+
+    let (s, b) = api(
+        g0,
+        "POST",
+        "/api/v1/configure",
+        json!({"queue": "k-billing", "namespace": "billing"}),
+    )
+    .await;
+    assert!(s < 300, "configure k-billing: {s} {b}");
+    let (s, b) = api(
+        g0,
+        "POST",
+        "/api/v1/configure",
+        json!({"queue": "k-default"}),
+    )
+    .await;
+    assert!(s < 300, "configure k-default: {s} {b}");
+
+    // Topic record for `k-billing` in `queen-kafka.billing` (moves with billing),
+    // and Kafka group index + fresh presence for `cg-billing` in `queen-kafka`
+    // (stays on group 0).
+    kv(
+        g0,
+        json!([
+            {"op": "put", "ns": "queen-kafka.billing", "key": "qk:topiccfg:k-billing",
+             "value": {"partitions": 6}, "forever": true},
+            {"op": "put", "ns": "queen-kafka", "key": "qk:groups:cg-billing",
+             "value": {"at": 1}, "forever": true},
+            {"op": "put", "ns": "queen-kafka", "key": "qk:live:cg-billing",
+             "value": {"v": 1, "members": 2, "topics": {"k-billing": 2}, "freshMs": 60000},
+             "forever": true},
+        ]),
+    )
+    .await
+    .expect("seed kafka kv");
+
+    // Push a message on both queues first, then commit positions for `cg-billing`.
+    push(g0, json!([item("k-billing", "0", 1), item("k-default", "0", 2)]))
+        .await
+        .expect("seed push");
+    let txn = g0
+        .transaction(
+            ctx(),
+            crate::rsm::facade::TxnReq {
+                raw: json!({
+                    "positions": [
+                        {"consumerGroup": "cg-billing", "queue": "k-billing", "partition": "0", "offset": 1, "metadata": "m1"},
+                        {"consumerGroup": "cg-billing", "queue": "k-default", "partition": "0", "offset": 1, "metadata": "m0"},
+                    ]
+                })
+                .to_string()
+                .into_bytes(),
+            },
+        )
+        .await
+        .expect("seed positions");
+    assert_eq!(parse(&txn.body)["success"], true, "{}", txn.body);
+
+    // 2. Move `billing` from group 0 to group 1.
+    let sp = spec("m-eph-kafka", "billing", 0, 1);
+    mover::run(
+        &groups_of(&gs, 0, 1),
+        sp.clone(),
+        MoveOptions::default(),
+        &|_p| {},
+    )
+    .await
+    .unwrap_or_else(|e| panic!("move: {} {}", e.code, e.message));
+
+    // Ephemeral config moved: g0 hides sleeping billing, g1 exposes eph-billing.
+    assert!(
+        !g0.ephemeral_control()
+            .expect("g0 ctl")
+            .configs
+            .iter()
+            .any(|(_, q, _)| q == "eph-billing"),
+        "g0 must not expose sleeping eph-billing"
+    );
+    let g1_eph = gs[1].ephemeral_control().expect("g1 ctl");
+    let moved_eph = g1_eph
+        .configs
+        .iter()
+        .find(|(_, q, _)| q == "eph-billing")
+        .expect("g1 exposes moved eph-billing");
+    assert_eq!(moved_eph.2["maxLength"], 500);
+
+    let router = crate::rsm::facade::groups::GroupRouter::with_namespaces(
+        gs.iter().map(|f| f.clone() as Arc<dyn Rsm>).collect(),
+        TENANT_GROUPS,
+        HashMap::new(),
+    );
+
+    // 3. Console queue list marks `k-billing` on group 1 as `kafkaTopic: true`,
+    //    and `stats=lanes` exposes `namespace`, `subCluster`, and `kafkaWidth`.
+    let (qs, qb) = api(&router, "GET", "/api/v1/resources/queues", Value::Null).await;
+    assert_eq!(qs, 200, "{qb}");
+    let kb_row = qb["queues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|q| q["name"] == "k-billing")
+        .expect("k-billing row");
+    assert_eq!(kb_row["kafkaTopic"], true, "{kb_row}");
+
+    let (ls, lb) = api(
+        &router,
+        "GET",
+        "/api/v1/resources/queues?stats=lanes",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(ls, 200, "{lb}");
+    let kb_lane = lb["queues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|q| q["name"] == "k-billing")
+        .expect("k-billing lane row");
+    assert_eq!(kb_lane["namespace"], "billing", "{kb_lane}");
+    assert_eq!(kb_lane["subCluster"], 1, "{kb_lane}");
+    assert_eq!(kb_lane["kafkaWidth"], 6, "{kb_lane}");
+
+    // 4. Console consumer-groups read enriches `cg-billing` on `k-billing`
+    //    (group 1) with Kafka presence from `queen-kafka` on group 0.
+    let (gs_code, gs_body) = api(&router, "GET", "/api/v1/consumer-groups", Value::Null).await;
+    assert_eq!(gs_code, 200, "{gs_body}");
+    let cg_row = gs_body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "cg-billing" && r["queueName"] == "k-billing")
+        .expect("cg-billing row for k-billing");
+    assert_eq!(cg_row["kind"], "kafka", "{cg_row}");
+    assert_eq!(cg_row["liveMembers"], 2, "{cg_row}");
+    assert_eq!(cg_row["state"], "Stable", "{cg_row}");
+
+    // 5. Cross-group `POST /api/v1/consumer-groups/positions` (both per-entry
+    //    and empty-entries full fan-out).
+    let (ps, pb) = api(
+        &router,
+        "POST",
+        "/api/v1/consumer-groups/positions",
+        json!({
+            "consumerGroup": "cg-billing",
+            "entries": [
+                {"queue": "k-billing", "partition": "0"},
+                {"queue": "k-default", "partition": "0"},
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(ps, 200, "{pb}");
+    let pos_entries = pb["entries"].as_array().unwrap();
+    assert_eq!(pos_entries.len(), 2, "{pb}");
+    assert_eq!(pos_entries[0]["queue"], "k-billing");
+    assert_eq!(pos_entries[0]["offset"], 1);
+    assert_eq!(pos_entries[1]["queue"], "k-default");
+    assert_eq!(pos_entries[1]["offset"], 1);
+
+    let (ps2, pb2) = api(
+        &router,
+        "POST",
+        "/api/v1/consumer-groups/positions",
+        json!({"consumerGroup": "cg-billing"}),
+    )
+    .await;
+    assert_eq!(ps2, 200, "{pb2}");
+    let all_entries = pb2["entries"].as_array().unwrap();
+    assert!(
+        all_entries
+            .iter()
+            .any(|e| e["queue"] == "k-billing" && e["offset"] == 1),
+        "fan-out positions missing k-billing: {pb2}"
+    );
+    assert!(
+        all_entries
+            .iter()
+            .any(|e| e["queue"] == "k-default" && e["offset"] == 1),
+        "fan-out positions missing k-default: {pb2}"
+    );
+
+    // 6. Cross-group ordered `push_records` succeeds (settles `in_log = false`
+    //    rather than refusing with `cross_namespace`).
+    let (ordered, in_log) = crate::rsm::facade::OrderedPush::new();
+    let mut octx = ctx();
+    octx.ordered = Some(ordered);
+    let pushed = router
+        .push_records(
+            octx,
+            vec![
+                crate::rsm::facade::RecordPush {
+                    queue: "k-default".into(),
+                    partition: "0".into(),
+                    payload: b"{\"v\":\"d\"}".to_vec(),
+                    txn: Some("ord-d-1".into()),
+                    headers: Vec::new(),
+                },
+                crate::rsm::facade::RecordPush {
+                    queue: "k-billing".into(),
+                    partition: "0".into(),
+                    payload: b"{\"v\":\"b\"}".to_vec(),
+                    txn: Some("ord-b-1".into()),
+                    headers: Vec::new(),
+                },
+            ],
+        )
+        .await
+        .expect("cross-group ordered push_records");
+    assert_eq!(pushed.len(), 2);
+    assert_eq!(pushed[0].status, "queued");
+    assert_eq!(pushed[1].status, "queued");
+    assert!(!in_log.await.unwrap_or(true));
+
+    // 7. Cross-group waiting `fetch_records` does NOT stall on an idle group
+    //    when another group already has records.
+    let t0 = std::time::Instant::now();
+    let fetched = router
+        .fetch_records(
+            ctx(),
+            vec![
+                crate::rsm::facade::RecordFetch {
+                    queue: "k-default".into(),
+                    partition: "0".into(),
+                    offset: 99,
+                    max_bytes: 65_536,
+                },
+                crate::rsm::facade::RecordFetch {
+                    queue: "k-billing".into(),
+                    partition: "0".into(),
+                    offset: 0,
+                    max_bytes: 65_536,
+                },
+            ],
+            5_000,
+            1,
+        )
+        .await
+        .expect("cross-group fetch_records");
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(2),
+        "cross-group fetch stalled on idle group: {:?}",
+        t0.elapsed()
+    );
+    assert!(!fetched.entries[1].records.is_empty());
+
+    // 8. Cleanup on group 0 deletes moved `EphConfig` and `queen-kafka.billing`.
+    mover::cleanup(&*gs[0], &sp, 1000).await.expect("cleanup");
+    assert!(
+        rows_of(&gs[0], "billing").is_empty(),
+        "g0 must hold no billing rows after cleanup: {:?}",
+        rows_of(&gs[0], "billing")
+    );
+
+    // 9. Deleting the ephemeral queue through the router removes it from group 1.
+    let (ds, db) = api(
+        &router,
+        "DELETE",
+        "/api/v1/ephemeral/queue/eph-billing",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(ds, 200, "{db}");
+    assert!(
+        !gs[1]
+            .ephemeral_control()
+            .expect("g1 ctl after delete")
+            .configs
+            .iter()
+            .any(|(_, q, _)| q == "eph-billing"),
+        "eph-billing removed from g1"
+    );
+
+    drop(router);
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

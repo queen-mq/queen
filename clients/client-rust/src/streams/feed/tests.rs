@@ -1863,7 +1863,10 @@ fn position_namespace_and_query_queue_name_in_and_validation() {
     assert_eq!(position_namespace_of(Some("billing")), "queen-feed.billing");
 
     // query_queue_name_in matches the exact sha256("{pos_ns}\n{query_id}")[:16] formula.
-    assert_eq!(query_queue_name_in(None, "q1", 0), query_queue_name("q1", 0));
+    assert_eq!(
+        query_queue_name_in(None, "q1", 0),
+        query_queue_name("q1", 0)
+    );
     assert_eq!(
         query_queue_name_in(Some(""), "q1", 2),
         query_queue_name("q1", 2)
@@ -1880,7 +1883,14 @@ fn position_namespace_and_query_queue_name_in_and_validation() {
 
     // Valid namespaces: ^[a-z0-9][a-z0-9._-]{0,51}$ and not starting with "queen-".
     let max_len = "a".repeat(52);
-    for ok in [None, Some(""), Some("a"), Some("billing"), Some("a.b_c-1"), Some(max_len.as_str())] {
+    for ok in [
+        None,
+        Some(""),
+        Some("a"),
+        Some("billing"),
+        Some("a.b_c-1"),
+        Some(max_len.as_str()),
+    ] {
         assert!(
             super::runner::require_namespace(ok).is_ok(),
             "should accept {ok:?}"
@@ -1928,10 +1938,13 @@ async fn feed_source_and_run_options_namespace_mismatch_is_rejected() {
 
 #[test]
 fn about_description_includes_namespace_only_when_set() {
-    let compiled = Stream::from_feed(&queen(), FeedSource::new().queues(["invoices"]).namespace("billing"))
-        .to("out")
-        .compile()
-        .unwrap();
+    let compiled = Stream::from_feed(
+        &queen(),
+        FeedSource::new().queues(["invoices"]).namespace("billing"),
+    )
+    .to("out")
+    .compile()
+    .unwrap();
     let pipeline = Pipeline::new(&compiled.steps).unwrap();
     let lock_ttl = FeedDuration::Text("15s".into());
     let poison = Poison::Stop;
@@ -2256,9 +2269,7 @@ async fn namespaced_feed_runner_and_view_scope_kv_locks_feed_and_query_queue() {
     let view = Stream::view(
         &q,
         "inv-agg",
-        ViewOptions::new()
-            .namespace("billing")
-            .timeout_millis(2000),
+        ViewOptions::new().namespace("billing").timeout_millis(2000),
     )
     .unwrap();
     let got = view.get("totals", "cust-1").await.unwrap();
@@ -2295,7 +2306,11 @@ async fn namespaced_feed_runner_and_view_scope_kv_locks_feed_and_query_queue() {
         "every KV op must use queen-feed.billing or queen-locks.billing (never bare queen-feed/queen-locks): {:?}",
         s.kv_namespaces
     );
-    let about = &s.kv[&("queen-feed.billing".to_string(), "inv-agg#about".to_string())].0;
+    let about = &s.kv[&(
+        "queen-feed.billing".to_string(),
+        "inv-agg#about".to_string(),
+    )]
+        .0;
     assert_eq!(about["namespace"], "billing");
     assert!(
         s.kv.contains_key(&("queen-feed.billing".to_string(), "inv-agg".to_string())),

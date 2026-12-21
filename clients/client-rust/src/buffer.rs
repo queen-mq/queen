@@ -205,7 +205,8 @@ impl Sink {
                 // chunk so it can put it back when the request fails — or when
                 // the flush future is dropped mid-request.
                 Destination::Durable => {
-                    let opts = Opts::default().with_route(crate::namespace_router::push_route(items));
+                    let opts =
+                        Opts::default().with_route(crate::namespace_router::push_route(items));
                     http.push(items, &opts).await
                 }
                 Destination::Ephemeral { queue, partition } => {

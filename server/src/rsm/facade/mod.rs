@@ -1625,6 +1625,54 @@ pub trait Rsm: Send + Sync {
     async fn owns_queue(&self, _tenant: &str, _queue: &str) -> bool {
         true
     }
+
+    /// Snapshot of every sub-cluster's Kafka brokers and Raft leaders
+    /// (`GroupRouter` in sub-cluster mode only; `None` in single-group mode).
+    fn kafka_topology(&self, _tenant: &str) -> Option<KafkaTopology> {
+        None
+    }
+
+    /// Refresh unknown remote sub-cluster Raft leaders in the cluster view so
+    /// Kafka `Metadata` learns them without waiting for the next catalog
+    /// report interval.
+    async fn refresh_kafka_leaders(&self, _tenant: &str) {}
+
+    /// HTTP base URLs of sub-cluster 0's nodes (leader first when known), used
+    /// by non-coordinator sub-clusters to forward transactional Produce
+    /// records to sub-cluster 0's transaction coordinator.
+    fn kafka_coordinator_http_addrs(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Ensure the fixed Kafka hash-bucket namespace (`kafka-<bucket>`) is
+    /// placed in `tenant`'s catalog once across active sub-clusters, returning
+    /// `Some((namespace, sub_cluster))` when sub-cluster namespaces are active.
+    async fn ensure_kafka_bucket(
+        &self,
+        _tenant: &str,
+        _bucket: u32,
+    ) -> Result<Option<(String, usize)>, RsmError> {
+        Ok(None)
+    }
+}
+
+/// One sub-cluster's Kafka brokers and Raft leader, for [`Rsm::kafka_topology`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KafkaSubCluster {
+    pub id: usize,
+    pub leader_node: Option<u64>,
+    /// `(node_id, host, port)` of every node in this sub-cluster with an
+    /// advertised Kafka address.
+    pub nodes: Vec<(u64, String, i32)>,
+}
+
+/// Cluster-wide Kafka topology across sub-clusters ([`Rsm::kafka_topology`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KafkaTopology {
+    pub local_sub_cluster: usize,
+    pub local_node_id: u64,
+    pub leads_local: bool,
+    pub sub_clusters: Vec<KafkaSubCluster>,
 }
 
 /// [`Rsm::ephemeral_control`]'s answer.

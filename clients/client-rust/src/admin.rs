@@ -89,7 +89,11 @@ impl Admin {
     ///
     /// Returns an error against an older broker without the routing endpoint.
     pub async fn routes(&self) -> Result<RouteMap> {
-        let raw = self.inner.http.get_bytes(ROUTES_PATH, &Opts::default()).await?;
+        let raw = self
+            .inner
+            .http
+            .get_bytes(ROUTES_PATH, &Opts::default())
+            .await?;
         parse_route_map(&raw)
     }
 

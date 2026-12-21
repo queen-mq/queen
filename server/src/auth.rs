@@ -641,10 +641,11 @@ pub fn route_access_level(method: &Method, path: &str) -> AccessLevel {
 /// no end user to present one, and a broker holds no key to mint one. Exact
 /// method and path: every other route — the relayed push, pop and ack among
 /// them, which re-present their caller's own credential — stays a client's.
-const PEER_CALLS: [(&str, &str); 3] = [
+const PEER_CALLS: [(&str, &str); 4] = [
     ("POST", "/api/v1/ephemeral/_adopt"),
     ("POST", "/api/v1/ephemeral/_leaving"),
     ("GET", "/api/v1/ephemeral/_ready"),
+    ("POST", "/api/v1/kafka/_txn/stage"),
 ];
 
 /// Is this one broker's call on another ([`PEER_CALLS`]), proven by the

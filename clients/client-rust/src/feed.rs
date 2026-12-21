@@ -1498,10 +1498,9 @@ mod tests {
         use crate::namespace_router::mock_http::{MockAction, MockServer};
         use crate::Queen;
 
-        let srv = MockServer::start(|_| {
-            MockAction::ok(r#"{"entries":[],"next":7,"caughtUp":true}"#)
-        })
-        .await;
+        let srv =
+            MockServer::start(|_| MockAction::ok(r#"{"entries":[],"next":7,"caughtUp":true}"#))
+                .await;
         let q = Queen::connect_to(srv.url()).unwrap();
 
         let mut scoped = q

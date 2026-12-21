@@ -39,6 +39,11 @@ pub struct Config {
     /// `QUEEN_KAFKA_MAX_REQUEST_BYTES`, default 100 MiB (Kafka's
     /// `socket.request.max.bytes`).
     pub max_request_bytes: usize,
+    /// `QUEEN_KAFKA_BUCKETS`, default `32` when `QUEEN_SUB_CLUSTER` is set,
+    /// `0` otherwise: number of fixed `kafka-0..kafka-(K-1)` namespaces used
+    /// to hash-place newly created Kafka topics that do not declare an
+    /// explicit `queen.namespace` config. `0` disables automatic bucketing.
+    pub buckets: u32,
 }
 
 impl Config {
@@ -82,6 +87,11 @@ impl Config {
                 ))
             }
         };
+        let default_buckets = if env("QUEEN_SUB_CLUSTER").is_some() {
+            32
+        } else {
+            0
+        };
         Ok(Config {
             listen,
             advertised_host,
@@ -99,6 +109,7 @@ impl Config {
             max_connections: int("QUEEN_KAFKA_MAX_CONNECTIONS", 10_000, 1, 1_000_000)? as usize,
             max_request_bytes: int("QUEEN_KAFKA_MAX_REQUEST_BYTES", 100 << 20, 1 << 20, 1 << 30)?
                 as usize,
+            buckets: int("QUEEN_KAFKA_BUCKETS", default_buckets, 0, 1024)? as u32,
         })
     }
 
@@ -333,5 +344,29 @@ mod tests {
         }
         let e = with("scram").unwrap_err();
         assert!(e.contains("QUEEN_KAFKA_SASL=scram"), "{e}");
+    }
+
+    #[test]
+    fn kafka_buckets_defaults_to_32_with_sub_clusters_and_0_without() {
+        let c0 = cfg(&[("QUEEN_KAFKA_ADVERTISED_ADDR", "kafka-0.svc:9092")]).unwrap();
+        assert_eq!(c0.buckets, 0);
+        let c1 = cfg(&[
+            ("QUEEN_KAFKA_ADVERTISED_ADDR", "kafka-0.svc:9092"),
+            ("QUEEN_SUB_CLUSTER", "1"),
+        ])
+        .unwrap();
+        assert_eq!(c1.buckets, 32);
+        let c2 = cfg(&[
+            ("QUEEN_KAFKA_ADVERTISED_ADDR", "kafka-0.svc:9092"),
+            ("QUEEN_SUB_CLUSTER", "0"),
+            ("QUEEN_KAFKA_BUCKETS", "64"),
+        ])
+        .unwrap();
+        assert_eq!(c2.buckets, 64);
+        assert!(cfg(&[
+            ("QUEEN_KAFKA_ADVERTISED_ADDR", "kafka-0.svc:9092"),
+            ("QUEEN_KAFKA_BUCKETS", "2000"),
+        ])
+        .is_err());
     }
 }

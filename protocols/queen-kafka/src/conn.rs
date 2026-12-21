@@ -566,11 +566,7 @@ mod tests {
         }
 
         fn cluster(&self) -> ClusterView {
-            ClusterView {
-                node_id: 1,
-                leader: Some(1),
-                nodes: Vec::new(),
-            }
+            ClusterView::single(1, Some(1), Vec::new())
         }
     }
 
@@ -586,6 +582,7 @@ mod tests {
             sasl_required: false,
             max_connections: 10,
             max_request_bytes: 1 << 20,
+            buckets: 0,
         };
         let broker: Arc<dyn Broker> = broker;
         let queen = crate::core::Queen::new(Arc::clone(&broker));
@@ -766,5 +763,375 @@ mod tests {
         let p = &out.responses[0].partitions[0];
         assert_eq!(p.error_code, crate::errors::NONE);
         assert_eq!(p.records.as_ref().map(|r| r.len()), Some(0));
+    }
+
+    /// Multi-sub-cluster Kafka facade test:
+    /// - Metadata advertises every sub-cluster's brokers and each topic's
+    ///   owning sub-cluster's leader & replicas (controller = sub-cluster 0).
+    /// - FindCoordinator always points to sub-cluster 0's leader.
+    /// - Fetch / ListOffsets / Produce accept topics owned by the local
+    ///   sub-cluster's leader and return NOT_LEADER_OR_FOLLOWER for topics
+    ///   owned by another sub-cluster.
+    /// - Transactional Produce on a non-coordinator sub-cluster leader stages
+    ///   decoded records onto sub-cluster 0 via `Broker::stage_txn_records`.
+    /// - CreateTopics supports explicit `queen.namespace` and hash buckets.
+    #[tokio::test]
+    async fn sub_cluster_metadata_routing_buckets_and_txn_staging() {
+        use crate::core::{broker_id, Node, SubClusterView};
+        use kafka_protocol::messages::create_topics_request::{
+            CreatableTopic, CreatableTopicConfig,
+        };
+        use kafka_protocol::messages::list_offsets_request::{
+            ListOffsetsPartition, ListOffsetsTopic,
+        };
+        use kafka_protocol::messages::metadata_request::MetadataRequestTopic;
+        use kafka_protocol::messages::produce_request::{PartitionProduceData, TopicProduceData};
+        use kafka_protocol::messages::{
+            CreateTopicsRequest, CreateTopicsResponse, FindCoordinatorRequest,
+            FindCoordinatorResponse, ListOffsetsRequest, ListOffsetsResponse, MetadataRequest,
+            MetadataResponse, ProduceRequest, ProduceResponse, TransactionalId,
+        };
+        use kafka_protocol::records::{
+            Compression, Record, RecordBatchEncoder, RecordEncodeOptions, TimestampType,
+        };
+
+        struct SubClusterMock {
+            view: ClusterView,
+            calls: Mutex<Vec<(String, String, Option<String>)>>,
+            staged: Mutex<Vec<(String, i64, i16, String, i32, usize)>>,
+            placed: Mutex<Vec<(String, u32)>>,
+        }
+
+        impl Broker for SubClusterMock {
+            fn call(&self, req: LocalRequest) -> BoxFuture<'static, Result<LocalResponse, String>> {
+                self.calls.lock().unwrap().push((
+                    req.method.to_string(),
+                    req.path.clone(),
+                    req.body.clone(),
+                ));
+                let body = if req.path.starts_with("/api/v1/resources/queues") {
+                    serde_json::json!({
+                        "queues": [
+                            {"name": "orders", "partitions": 4, "namespace": "", "subCluster": 0, "kafkaWidth": 4},
+                            {"name": "events", "partitions": 6, "namespace": "kafka-1", "subCluster": 1, "kafkaWidth": 6},
+                        ]
+                    })
+                    .to_string()
+                } else if req.path == "/api/v1/kv" {
+                    r#"{"ok":true,"results":[{"index":0,"rows":[],"applied":true,"version":1}]}"#
+                        .to_string()
+                } else if req.path == "/api/v1/configure" {
+                    r#"{"configured":true}"#.to_string()
+                } else {
+                    "{}".to_string()
+                };
+                Box::pin(async move {
+                    Ok(LocalResponse {
+                        status: 200,
+                        retry_after: None,
+                        body,
+                    })
+                })
+            }
+
+            fn push(
+                &self,
+                _: Option<String>,
+                items: Vec<crate::core::RawPush>,
+                _: Option<crate::core::Permit>,
+            ) -> crate::core::OrderedLocal {
+                let n = items.len();
+                crate::core::OrderedLocal {
+                    in_log: Box::pin(async { true }),
+                    done: Box::pin(async move {
+                        Ok(LocalAnswer::Done(
+                            (0..n)
+                                .map(|i| crate::core::Pushed {
+                                    status: "queued".into(),
+                                    offset: Some(i as i64),
+                                })
+                                .collect(),
+                        ))
+                    }),
+                }
+            }
+
+            fn fetch(
+                &self,
+                _: Option<String>,
+                entries: Vec<FetchEntry>,
+                _: i64,
+                _: i64,
+                _: Option<i64>,
+            ) -> BoxFuture<'static, Result<LocalAnswer<FetchRead>, String>> {
+                let parts = entries
+                    .into_iter()
+                    .map(|_| RawFetched {
+                        records: Vec::new(),
+                        high_watermark: 10,
+                        log_start_offset: 0,
+                        error: None,
+                    })
+                    .collect();
+                Box::pin(async move {
+                    Ok(LocalAnswer::Done(FetchRead {
+                        parts,
+                        hold: Holds::default(),
+                        throttle_ms: 0,
+                    }))
+                })
+            }
+
+            fn cluster(&self) -> ClusterView {
+                self.view.clone()
+            }
+
+            fn place_topic_namespace(
+                &self,
+                _: Option<String>,
+                topic: String,
+                buckets: u32,
+            ) -> BoxFuture<'static, Result<Option<(String, usize)>, String>> {
+                self.placed.lock().unwrap().push((topic.clone(), buckets));
+                let b = crate::topics::bucket_of(&topic, buckets);
+                let sc = (b as usize) % 2;
+                Box::pin(async move { Ok(Some((format!("kafka-{b}"), sc))) })
+            }
+
+            fn stage_txn_records(
+                &self,
+                _: Option<String>,
+                tid: String,
+                pid: i64,
+                epoch: i16,
+                topic: String,
+                partition: i32,
+                records: Vec<crate::core::RawPush>,
+            ) -> BoxFuture<'static, Result<i16, String>> {
+                self.staged
+                    .lock()
+                    .unwrap()
+                    .push((tid, pid, epoch, topic, partition, records.len()));
+                Box::pin(async { Ok(crate::errors::NONE) })
+            }
+        }
+
+        let sc0_l = broker_id(0, 1);
+        let sc1_l = broker_id(1, 1);
+        let view = ClusterView {
+            node_id: sc1_l,
+            leader: Some(sc0_l),
+            nodes: vec![
+                Node { id: broker_id(0, 1), host: "sc0-1".into(), port: 9092 },
+                Node { id: broker_id(0, 2), host: "sc0-2".into(), port: 9092 },
+                Node { id: broker_id(1, 1), host: "sc1-1".into(), port: 9092 },
+                Node { id: broker_id(1, 2), host: "sc1-2".into(), port: 9092 },
+            ],
+            local_sub_cluster: 1,
+            leads_local: true,
+            sub_clusters: vec![
+                SubClusterView {
+                    id: 0,
+                    leader: Some(sc0_l),
+                    nodes: vec![broker_id(0, 1), broker_id(0, 2)],
+                },
+                SubClusterView {
+                    id: 1,
+                    leader: Some(sc1_l),
+                    nodes: vec![broker_id(1, 1), broker_id(1, 2)],
+                },
+            ],
+        };
+        let mock = Arc::new(SubClusterMock {
+            view,
+            calls: Mutex::new(Vec::new()),
+            staged: Mutex::new(Vec::new()),
+            placed: Mutex::new(Vec::new()),
+        });
+        let cfg = crate::config::Config {
+            listen: "127.0.0.1:0".into(),
+            advertised_host: "sc1-1".into(),
+            advertised_port: 9092,
+            default_partitions: 4,
+            join_delay: Duration::from_millis(10),
+            dedup_window_seconds: 0,
+            auto_create: false,
+            sasl_required: false,
+            max_connections: 10,
+            max_request_bytes: 1 << 20,
+            buckets: 32,
+        };
+        let broker: Arc<dyn Broker> = Arc::clone(&mock) as Arc<dyn Broker>;
+        let queen = crate::core::Queen::new(Arc::clone(&broker));
+        let ctx = Arc::new(Ctx {
+            topics: crate::topics::Topics::new(queen.clone(), 4, 0),
+            groups: crate::groups::Coordinator::new(cfg.join_delay),
+            txns: crate::txn::Txns::new(queen.clone()),
+            producer_ids: std::sync::atomic::AtomicU64::new(0),
+            indexed: crate::presence::Indexed::default(),
+            frame_bytes: Semaphore::new(1 << 20),
+            logins: crate::handlers::sasl::Logins::default(),
+            queen,
+            broker,
+            cfg,
+        });
+        let c = conn();
+
+        // 1. Metadata advertises each topic's owning sub-cluster leader & replicas.
+        let mreq = MetadataRequest::default().with_topics(Some(vec![
+            MetadataRequestTopic::default().with_name(Some(TopicName(StrBytes::from_static_str("orders")))),
+            MetadataRequestTopic::default().with_name(Some(TopicName(StrBytes::from_static_str("events")))),
+        ]));
+        let mresp: MetadataResponse = crate::handlers::meta::metadata(&ctx, &c, mreq, 9).await;
+        assert_eq!(mresp.brokers.len(), 4);
+        assert_eq!(mresp.controller_id.0, sc0_l);
+        let t_orders = mresp
+            .topics
+            .iter()
+            .find(|t| t.name.as_ref().unwrap().0.as_str() == "orders")
+            .unwrap();
+        let t_events = mresp
+            .topics
+            .iter()
+            .find(|t| t.name.as_ref().unwrap().0.as_str() == "events")
+            .unwrap();
+        assert_eq!(t_orders.partitions.len(), 4);
+        assert_eq!(t_orders.partitions[0].leader_id.0, sc0_l);
+        assert_eq!(t_orders.partitions[0].replica_nodes, vec![BrokerId(broker_id(0, 1)), BrokerId(broker_id(0, 2))]);
+        assert_eq!(t_events.partitions.len(), 6);
+        assert_eq!(t_events.partitions[0].leader_id.0, sc1_l);
+        assert_eq!(t_events.partitions[0].replica_nodes, vec![BrokerId(broker_id(1, 1)), BrokerId(broker_id(1, 2))]);
+
+        // 2. FindCoordinator points to sub-cluster 0's leader.
+        let fc: FindCoordinatorResponse =
+            crate::handlers::meta::find_coordinator(&ctx, FindCoordinatorRequest::default(), 2);
+        assert_eq!(fc.error_code, crate::errors::NONE);
+        assert_eq!(fc.node_id.0, sc0_l);
+        assert_eq!(fc.host.as_str(), "sc0-1");
+
+        // 3. Fetch: local sub-cluster 1 topic succeeds; sub-cluster 0 topic -> NOT_LEADER_OR_FOLLOWER.
+        let freq = FetchRequest::default()
+            .with_max_wait_ms(0)
+            .with_min_bytes(0)
+            .with_topics(vec![
+                FetchTopic::default()
+                    .with_topic(TopicName(StrBytes::from_static_str("events")))
+                    .with_partitions(vec![FetchPartition::default().with_partition(0).with_fetch_offset(0).with_partition_max_bytes(1024)]),
+                FetchTopic::default()
+                    .with_topic(TopicName(StrBytes::from_static_str("orders")))
+                    .with_partitions(vec![FetchPartition::default().with_partition(0).with_fetch_offset(0).with_partition_max_bytes(1024)]),
+            ]);
+        let (fresp, _hold) = crate::handlers::fetch::fetch(&ctx, &c, freq, 4).await;
+        assert_eq!(fresp.responses[0].partitions[0].error_code, crate::errors::NONE);
+        assert_eq!(fresp.responses[1].partitions[0].error_code, crate::errors::NOT_LEADER_OR_FOLLOWER);
+
+        // 4. ListOffsets: local sub-cluster 1 succeeds; sub-cluster 0 -> NOT_LEADER_OR_FOLLOWER.
+        let loreq = ListOffsetsRequest::default().with_topics(vec![
+            ListOffsetsTopic::default()
+                .with_name(TopicName(StrBytes::from_static_str("events")))
+                .with_partitions(vec![ListOffsetsPartition::default().with_partition_index(0).with_timestamp(-1)]),
+            ListOffsetsTopic::default()
+                .with_name(TopicName(StrBytes::from_static_str("orders")))
+                .with_partitions(vec![ListOffsetsPartition::default().with_partition_index(0).with_timestamp(-1)]),
+        ]);
+        let loresp: ListOffsetsResponse =
+            crate::handlers::fetch::list_offsets(&ctx, &c, loreq, 1).await;
+        assert_eq!(loresp.topics[0].partitions[0].error_code, crate::errors::NONE);
+        assert_eq!(loresp.topics[0].partitions[0].offset, 10);
+        assert_eq!(loresp.topics[1].partitions[0].error_code, crate::errors::NOT_LEADER_OR_FOLLOWER);
+
+        // 5. Transactional Produce on sub-cluster 1 leader stages records to coordinator.
+        let mut batch_bytes = BytesMut::new();
+        RecordBatchEncoder::encode(
+            &mut batch_bytes,
+            &[Record {
+                transactional: true,
+                control: false,
+                partition_leader_epoch: 0,
+                producer_id: 99,
+                producer_epoch: 1,
+                timestamp_type: TimestampType::Creation,
+                offset: 0,
+                sequence: 0,
+                timestamp: 1000,
+                key: None,
+                value: Some(Bytes::from_static(b"hello")),
+                headers: Default::default(),
+                delete_horizon: false,
+            }],
+            &RecordEncodeOptions {
+                version: 2,
+                compression: Compression::None,
+            },
+        )
+        .unwrap();
+        let raw_batch = batch_bytes.freeze();
+        let preq = ProduceRequest::default()
+            .with_transactional_id(Some(TransactionalId(StrBytes::from_static_str("tx-1"))))
+            .with_acks(-1)
+            .with_topic_data(vec![
+                TopicProduceData::default()
+                    .with_name(TopicName(StrBytes::from_static_str("events")))
+                    .with_partition_data(vec![PartitionProduceData::default()
+                        .with_index(0)
+                        .with_records(Some(raw_batch.clone()))]),
+                TopicProduceData::default()
+                    .with_name(TopicName(StrBytes::from_static_str("orders")))
+                    .with_partition_data(vec![PartitionProduceData::default()
+                        .with_index(0)
+                        .with_records(Some(raw_batch))]),
+            ]);
+        let step = crate::handlers::produce::produce(&ctx, &c, preq, 7, 42, 128).await;
+        let frame = match step {
+            Step::Reply(f) => f.await.unwrap(),
+            _ => panic!("expected reply"),
+        };
+        let mut fbuf = frame.slice(4..);
+        let _rh = ResponseHeader::decode(&mut fbuf, ApiKey::Produce.response_header_version(7)).unwrap();
+        let presp = ProduceResponse::decode(&mut fbuf, 7).unwrap();
+        assert_eq!(presp.responses[0].partition_responses[0].error_code, crate::errors::NONE);
+        assert_eq!(presp.responses[1].partition_responses[0].error_code, crate::errors::NOT_LEADER_OR_FOLLOWER);
+        let staged = mock.staged.lock().unwrap().clone();
+        assert_eq!(staged, vec![("tx-1".to_string(), 99, 1, "events".to_string(), 0, 1)]);
+
+        // 6. CreateTopics: explicit queen.namespace, invalid queen.namespace, and hash bucket.
+        mock.calls.lock().unwrap().clear();
+        let creq = CreateTopicsRequest::default().with_topics(vec![
+            CreatableTopic::default()
+                .with_name(TopicName(StrBytes::from_static_str("invoices")))
+                .with_num_partitions(3)
+                .with_configs(vec![CreatableTopicConfig::default()
+                    .with_name(StrBytes::from_static_str("queen.namespace"))
+                    .with_value(Some(StrBytes::from_static_str("billing")))]),
+            CreatableTopic::default()
+                .with_name(TopicName(StrBytes::from_static_str("badns")))
+                .with_num_partitions(2)
+                .with_configs(vec![CreatableTopicConfig::default()
+                    .with_name(StrBytes::from_static_str("queen.namespace"))
+                    .with_value(Some(StrBytes::from_static_str("queen-reserved")))]),
+            CreatableTopic::default()
+                .with_name(TopicName(StrBytes::from_static_str("clicks")))
+                .with_num_partitions(5),
+        ]);
+        let cresp: CreateTopicsResponse =
+            crate::handlers::admin::create_topics(&ctx, &c, creq, 5).await;
+        assert_eq!(cresp.topics[0].error_code, crate::errors::NONE);
+        assert_eq!(cresp.topics[1].error_code, crate::errors::INVALID_CONFIG);
+        assert_eq!(cresp.topics[2].error_code, crate::errors::NONE);
+        assert_eq!(mock.placed.lock().unwrap().as_slice(), &[("clicks".to_string(), 32)]);
+        let calls = mock.calls.lock().unwrap().clone();
+        assert!(
+            calls.iter().any(|(_, p, b)| p == "/api/v1/kv" && b.as_deref().unwrap_or("").contains("queen-kafka.billing")),
+            "expected topic record in queen-kafka.billing: {calls:?}"
+        );
+        assert!(
+            calls.iter().any(|(_, p, b)| p == "/api/v1/configure" && b.as_deref().unwrap_or("").contains("\"namespace\":\"billing\"")),
+            "expected configure with namespace billing: {calls:?}"
+        );
+        let clicks_bucket = format!("kafka-{}", crate::topics::bucket_of("clicks", 32));
+        assert!(
+            calls.iter().any(|(_, p, b)| p == "/api/v1/kv" && b.as_deref().unwrap_or("").contains(&format!("queen-kafka.{clicks_bucket}"))),
+            "expected topic record in queen-kafka.{clicks_bucket}: {calls:?}"
+        );
     }
 }

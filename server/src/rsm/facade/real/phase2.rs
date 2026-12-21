@@ -714,7 +714,8 @@ impl RaftFacade {
                 // A filtered group's hidden queue is no topic of its own.
                 let mut queues = Vec::new();
                 crate::rsm::route::scan_visible(r, &tenant, &mut |name, cfg| {
-                    if !asleep.contains(&(tenant.clone(), cfg.namespace.clone())) {
+                    let ns = cfg.namespace.as_deref().unwrap_or("");
+                    if !asleep.contains(&crate::rsm::owner::NsKey::new(&tenant, ns)) {
                         queues.push((name.to_string(), cfg));
                     }
                     true
@@ -748,7 +749,7 @@ impl RaftFacade {
                         "name": name,
                         "queue": name,
                         "partitions": lanes,
-                        "namespace": cfg.namespace,
+                        "namespace": cfg.namespace.as_deref().unwrap_or(""),
                         "subCluster": sub_cluster,
                         "createdAt": crate::rsm::planner::timers::iso_us(cfg.created_at_us),
                     });

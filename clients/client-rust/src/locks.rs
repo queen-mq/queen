@@ -786,7 +786,10 @@ mod tests {
         );
 
         // From<LockOperation> keeps every field and omits namespace.
-        let converted: LockOp = LockOperation::renew("job", 7, 60).slot(1).owner("w1").into();
+        let converted: LockOp = LockOperation::renew("job", 7, 60)
+            .slot(1)
+            .owner("w1")
+            .into();
         assert_eq!(converted.namespace, None);
         assert_eq!(converted.token, Some(7));
         assert_eq!(converted.slot, Some(1));
