@@ -173,10 +173,7 @@ pub async fn delete_topics(
     let mut out = Vec::with_capacity(names.len());
     for n in names {
         let name = n.0.to_string();
-        let ns = snap
-            .as_ref()
-            .map(|s| s.namespace(&name))
-            .unwrap_or("");
+        let ns = snap.as_ref().map(|s| s.namespace(&name)).unwrap_or("");
         let error = match ctx.queen.delete_queue(bearer, &name).await {
             Ok(true) => {
                 if let Err(e) = ctx.topics.forget(bearer, &name, ns).await {

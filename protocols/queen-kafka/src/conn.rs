@@ -908,10 +908,14 @@ mod tests {
                 partition: i32,
                 records: Vec<crate::core::RawPush>,
             ) -> BoxFuture<'static, Result<i16, String>> {
-                self.staged
-                    .lock()
-                    .unwrap()
-                    .push((tid, pid, epoch, topic, partition, records.len()));
+                self.staged.lock().unwrap().push((
+                    tid,
+                    pid,
+                    epoch,
+                    topic,
+                    partition,
+                    records.len(),
+                ));
                 Box::pin(async { Ok(crate::errors::NONE) })
             }
         }
@@ -922,10 +926,26 @@ mod tests {
             node_id: sc1_l,
             leader: Some(sc0_l),
             nodes: vec![
-                Node { id: broker_id(0, 1), host: "sc0-1".into(), port: 9092 },
-                Node { id: broker_id(0, 2), host: "sc0-2".into(), port: 9092 },
-                Node { id: broker_id(1, 1), host: "sc1-1".into(), port: 9092 },
-                Node { id: broker_id(1, 2), host: "sc1-2".into(), port: 9092 },
+                Node {
+                    id: broker_id(0, 1),
+                    host: "sc0-1".into(),
+                    port: 9092,
+                },
+                Node {
+                    id: broker_id(0, 2),
+                    host: "sc0-2".into(),
+                    port: 9092,
+                },
+                Node {
+                    id: broker_id(1, 1),
+                    host: "sc1-1".into(),
+                    port: 9092,
+                },
+                Node {
+                    id: broker_id(1, 2),
+                    host: "sc1-2".into(),
+                    port: 9092,
+                },
             ],
             local_sub_cluster: 1,
             leads_local: true,
@@ -979,8 +999,10 @@ mod tests {
 
         // 1. Metadata advertises each topic's owning sub-cluster leader & replicas.
         let mreq = MetadataRequest::default().with_topics(Some(vec![
-            MetadataRequestTopic::default().with_name(Some(TopicName(StrBytes::from_static_str("orders")))),
-            MetadataRequestTopic::default().with_name(Some(TopicName(StrBytes::from_static_str("events")))),
+            MetadataRequestTopic::default()
+                .with_name(Some(TopicName(StrBytes::from_static_str("orders")))),
+            MetadataRequestTopic::default()
+                .with_name(Some(TopicName(StrBytes::from_static_str("events")))),
         ]));
         let mresp: MetadataResponse = crate::handlers::meta::metadata(&ctx, &c, mreq, 9).await;
         assert_eq!(mresp.brokers.len(), 4);
@@ -997,10 +1019,16 @@ mod tests {
             .unwrap();
         assert_eq!(t_orders.partitions.len(), 4);
         assert_eq!(t_orders.partitions[0].leader_id.0, sc0_l);
-        assert_eq!(t_orders.partitions[0].replica_nodes, vec![BrokerId(broker_id(0, 1)), BrokerId(broker_id(0, 2))]);
+        assert_eq!(
+            t_orders.partitions[0].replica_nodes,
+            vec![BrokerId(broker_id(0, 1)), BrokerId(broker_id(0, 2))]
+        );
         assert_eq!(t_events.partitions.len(), 6);
         assert_eq!(t_events.partitions[0].leader_id.0, sc1_l);
-        assert_eq!(t_events.partitions[0].replica_nodes, vec![BrokerId(broker_id(1, 1)), BrokerId(broker_id(1, 2))]);
+        assert_eq!(
+            t_events.partitions[0].replica_nodes,
+            vec![BrokerId(broker_id(1, 1)), BrokerId(broker_id(1, 2))]
+        );
 
         // 2. FindCoordinator points to sub-cluster 0's leader.
         let fc: FindCoordinatorResponse =
@@ -1016,29 +1044,51 @@ mod tests {
             .with_topics(vec![
                 FetchTopic::default()
                     .with_topic(TopicName(StrBytes::from_static_str("events")))
-                    .with_partitions(vec![FetchPartition::default().with_partition(0).with_fetch_offset(0).with_partition_max_bytes(1024)]),
+                    .with_partitions(vec![FetchPartition::default()
+                        .with_partition(0)
+                        .with_fetch_offset(0)
+                        .with_partition_max_bytes(1024)]),
                 FetchTopic::default()
                     .with_topic(TopicName(StrBytes::from_static_str("orders")))
-                    .with_partitions(vec![FetchPartition::default().with_partition(0).with_fetch_offset(0).with_partition_max_bytes(1024)]),
+                    .with_partitions(vec![FetchPartition::default()
+                        .with_partition(0)
+                        .with_fetch_offset(0)
+                        .with_partition_max_bytes(1024)]),
             ]);
         let (fresp, _hold) = crate::handlers::fetch::fetch(&ctx, &c, freq, 4).await;
-        assert_eq!(fresp.responses[0].partitions[0].error_code, crate::errors::NONE);
-        assert_eq!(fresp.responses[1].partitions[0].error_code, crate::errors::NOT_LEADER_OR_FOLLOWER);
+        assert_eq!(
+            fresp.responses[0].partitions[0].error_code,
+            crate::errors::NONE
+        );
+        assert_eq!(
+            fresp.responses[1].partitions[0].error_code,
+            crate::errors::NOT_LEADER_OR_FOLLOWER
+        );
 
         // 4. ListOffsets: local sub-cluster 1 succeeds; sub-cluster 0 -> NOT_LEADER_OR_FOLLOWER.
         let loreq = ListOffsetsRequest::default().with_topics(vec![
             ListOffsetsTopic::default()
                 .with_name(TopicName(StrBytes::from_static_str("events")))
-                .with_partitions(vec![ListOffsetsPartition::default().with_partition_index(0).with_timestamp(-1)]),
+                .with_partitions(vec![ListOffsetsPartition::default()
+                    .with_partition_index(0)
+                    .with_timestamp(-1)]),
             ListOffsetsTopic::default()
                 .with_name(TopicName(StrBytes::from_static_str("orders")))
-                .with_partitions(vec![ListOffsetsPartition::default().with_partition_index(0).with_timestamp(-1)]),
+                .with_partitions(vec![ListOffsetsPartition::default()
+                    .with_partition_index(0)
+                    .with_timestamp(-1)]),
         ]);
         let loresp: ListOffsetsResponse =
             crate::handlers::fetch::list_offsets(&ctx, &c, loreq, 1).await;
-        assert_eq!(loresp.topics[0].partitions[0].error_code, crate::errors::NONE);
+        assert_eq!(
+            loresp.topics[0].partitions[0].error_code,
+            crate::errors::NONE
+        );
         assert_eq!(loresp.topics[0].partitions[0].offset, 10);
-        assert_eq!(loresp.topics[1].partitions[0].error_code, crate::errors::NOT_LEADER_OR_FOLLOWER);
+        assert_eq!(
+            loresp.topics[1].partitions[0].error_code,
+            crate::errors::NOT_LEADER_OR_FOLLOWER
+        );
 
         // 5. Transactional Produce on sub-cluster 1 leader stages records to coordinator.
         let mut batch_bytes = BytesMut::new();
@@ -1087,12 +1137,22 @@ mod tests {
             _ => panic!("expected reply"),
         };
         let mut fbuf = frame.slice(4..);
-        let _rh = ResponseHeader::decode(&mut fbuf, ApiKey::Produce.response_header_version(7)).unwrap();
+        let _rh =
+            ResponseHeader::decode(&mut fbuf, ApiKey::Produce.response_header_version(7)).unwrap();
         let presp = ProduceResponse::decode(&mut fbuf, 7).unwrap();
-        assert_eq!(presp.responses[0].partition_responses[0].error_code, crate::errors::NONE);
-        assert_eq!(presp.responses[1].partition_responses[0].error_code, crate::errors::NOT_LEADER_OR_FOLLOWER);
+        assert_eq!(
+            presp.responses[0].partition_responses[0].error_code,
+            crate::errors::NONE
+        );
+        assert_eq!(
+            presp.responses[1].partition_responses[0].error_code,
+            crate::errors::NOT_LEADER_OR_FOLLOWER
+        );
         let staged = mock.staged.lock().unwrap().clone();
-        assert_eq!(staged, vec![("tx-1".to_string(), 99, 1, "events".to_string(), 0, 1)]);
+        assert_eq!(
+            staged,
+            vec![("tx-1".to_string(), 99, 1, "events".to_string(), 0, 1)]
+        );
 
         // 6. CreateTopics: explicit queen.namespace, invalid queen.namespace, and hash bucket.
         mock.calls.lock().unwrap().clear();
@@ -1118,19 +1178,29 @@ mod tests {
         assert_eq!(cresp.topics[0].error_code, crate::errors::NONE);
         assert_eq!(cresp.topics[1].error_code, crate::errors::INVALID_CONFIG);
         assert_eq!(cresp.topics[2].error_code, crate::errors::NONE);
-        assert_eq!(mock.placed.lock().unwrap().as_slice(), &[("clicks".to_string(), 32)]);
+        assert_eq!(
+            mock.placed.lock().unwrap().as_slice(),
+            &[("clicks".to_string(), 32)]
+        );
         let calls = mock.calls.lock().unwrap().clone();
         assert!(
-            calls.iter().any(|(_, p, b)| p == "/api/v1/kv" && b.as_deref().unwrap_or("").contains("queen-kafka.billing")),
+            calls.iter().any(|(_, p, b)| p == "/api/v1/kv"
+                && b.as_deref().unwrap_or("").contains("queen-kafka.billing")),
             "expected topic record in queen-kafka.billing: {calls:?}"
         );
         assert!(
-            calls.iter().any(|(_, p, b)| p == "/api/v1/configure" && b.as_deref().unwrap_or("").contains("\"namespace\":\"billing\"")),
+            calls.iter().any(|(_, p, b)| p == "/api/v1/configure"
+                && b.as_deref()
+                    .unwrap_or("")
+                    .contains("\"namespace\":\"billing\"")),
             "expected configure with namespace billing: {calls:?}"
         );
         let clicks_bucket = format!("kafka-{}", crate::topics::bucket_of("clicks", 32));
         assert!(
-            calls.iter().any(|(_, p, b)| p == "/api/v1/kv" && b.as_deref().unwrap_or("").contains(&format!("queen-kafka.{clicks_bucket}"))),
+            calls.iter().any(|(_, p, b)| p == "/api/v1/kv"
+                && b.as_deref()
+                    .unwrap_or("")
+                    .contains(&format!("queen-kafka.{clicks_bucket}"))),
             "expected topic record in queen-kafka.{clicks_bucket}: {calls:?}"
         );
     }

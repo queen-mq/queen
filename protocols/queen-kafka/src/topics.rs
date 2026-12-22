@@ -85,10 +85,7 @@ pub struct Snapshot {
 
 impl Snapshot {
     pub fn namespace(&self, topic: &str) -> &str {
-        self.namespaces
-            .get(topic)
-            .map(String::as_str)
-            .unwrap_or("")
+        self.namespaces.get(topic).map(String::as_str).unwrap_or("")
     }
 
     pub fn sub_cluster(&self, topic: &str) -> usize {
