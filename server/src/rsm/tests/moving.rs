@@ -2131,6 +2131,10 @@ async fn counted_once(ns: &str) {
     // A group lags once what it has not read is a second old.
     tokio::time::sleep(Duration::from_millis(1_100)).await;
     let before = read().await;
+    // There is a dead letter to be counted.
+    let overview = paths.iter().position(|p| p.ends_with("/overview"));
+    let dead = before[overview.expect("asked")].get(".messages.deadLetter");
+    assert_eq!(dead.map(String::as_str), Some("1"), "in the overview");
     moves_of(&gs, "m-once", ns, 0, 1).await;
     // The catalog's own rows are new, and a time lag grows.
     let not_the_tenants = |k: &str| {
