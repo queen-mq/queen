@@ -144,10 +144,15 @@ func padding(n int) string {
 	return string(b)
 }
 
+// pushBench pushes benchTotal messages. Its error is a *refusedError when all
+// of them were sent and the broker refused some: a rate that counts those is a
+// rate the broker did not reach.
 func pushBench(ctx context.Context, q *queen.Queen, queueName string, payload map[string]any) error {
 	if benchProducers <= 0 {
 		benchProducers = 1
 	}
+	var mu sync.Mutex
+	refused := &refusedError{of: benchTotal}
 	per := benchTotal / benchProducers
 	rem := benchTotal % benchProducers
 	var wg sync.WaitGroup
@@ -177,9 +182,24 @@ func pushBench(ctx context.Context, q *queen.Queen, queueName string, payload ma
 					items = append(items, p)
 				}
 				partition := fmt.Sprintf("p%d", (producerID+i)%benchPartitions)
-				if _, err := q.Queue(queueName).Partition(partition).Push(items).Execute(ctx); err != nil {
+				answers, err := q.Queue(queueName).Partition(partition).Push(items).Execute(ctx)
+				if err != nil {
 					errCh <- err
 					return
+				}
+				for _, a := range answers {
+					// A push sent again after a lost answer finds its messages stored.
+					if a.Status == "queued" || a.Status == "duplicate" {
+						continue
+					}
+					mu.Lock()
+					refused.refused++
+					if refused.why == "" {
+						if refused.why = a.Error; refused.why == "" {
+							refused.why = fmt.Sprintf("item status %q", a.Status)
+						}
+					}
+					mu.Unlock()
 				}
 			}
 		}()
@@ -188,6 +208,9 @@ func pushBench(ctx context.Context, q *queen.Queen, queueName string, payload ma
 	close(errCh)
 	if err, ok := <-errCh; ok {
 		return err
+	}
+	if refused.refused > 0 {
+		return refused
 	}
 	return nil
 }
