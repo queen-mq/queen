@@ -244,7 +244,7 @@ pub struct OwnerRow {
     /// While `frozen`: the instant past which the source calls it off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline_us: Option<i64>,
-    /// While `moved`: the KV version counter of the source when it gave the
+    /// Once given away: the KV version counter of the source when it gave the
     /// namespace away; the target raises its own above it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kv_next: Option<u64>,

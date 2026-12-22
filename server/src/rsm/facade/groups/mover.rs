@@ -20,10 +20,17 @@
 //! Before the give-away any failure calls the move off: the source thaws and
 //! the target drops what it copied; nothing changed for clients. After it,
 //! the driver only goes forward: it retries the take until it lands.
+//!
+//! While a namespace moves there are two copies of it, and neither goes on a
+//! guess. The target's goes once the source's own row says that the move is
+//! off for good ([`Said::Off`]); the source's once its new owner's row says
+//! that it has the namespace ([`took`]). A group that does not answer proves
+//! nothing: both copies stay, and it is asked again.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::rsm::catalog::MoveRow;
 use crate::rsm::facade::{Deadline, ReqCtx, Rsm, RsmError};
 use crate::rsm::moving::{
     self as mv, MoveOp, MoveOut, MoveReq, MoveSpec, OwnerRow, OwnerState, RowCursor, Survey,
@@ -65,12 +72,18 @@ pub struct Moved {
     pub restarts: u32,
 }
 
-/// Why a move did not happen; the move was called off unless `given_away`.
+/// Why a move did not happen: it was called off, unless it is still `open`.
 #[derive(Clone, Debug)]
 pub struct MoveFailed {
     pub code: String,
     pub message: String,
-    pub given_away: bool,
+    /// The driver stops, and the move is not over: its source does not say
+    /// whether it gave the namespace away, or it did and the target has not
+    /// taken it yet. Both copies stay; the groups' watchers go on with it
+    /// ([`watch`]), and the catalog says how it ended ([`settle`]).
+    pub open: bool,
+    /// The group answered no: it did nothing of what it was asked.
+    refused: bool,
 }
 
 impl MoveFailed {
@@ -78,7 +91,8 @@ impl MoveFailed {
         MoveFailed {
             code: code.to_string(),
             message: message.into(),
-            given_away: false,
+            open: false,
+            refused: false,
         }
     }
 }
@@ -89,7 +103,8 @@ impl From<RsmError> for MoveFailed {
             RsmError::Rejected { code, message } => MoveFailed {
                 code,
                 message,
-                given_away: false,
+                open: false,
+                refused: true,
             },
             other => MoveFailed::of(other.code(), other.to_string()),
         }
@@ -332,6 +347,11 @@ struct Run<'a> {
     parts: Vec<PartCopy>,
     queues_sent: std::collections::HashSet<String>,
     progress: Progress,
+    /// When this driver last asked the source to freeze; `None`: it never
+    /// did, and no one else does for its move.
+    frozen_at: Option<Instant>,
+    /// Whole copies of the rows started again.
+    restarts: u32,
     report: &'a (dyn Fn(&Progress) + Send + Sync),
 }
 
@@ -711,28 +731,129 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// Call the move off: the source thaws, the target drops what it copied.
-    async fn call_off(&self) {
-        self.unfollow().await;
-        let _ = write(
-            &*self.g.source,
-            &self.spec.tenant,
-            MoveOp::Thaw {
-                spec: self.spec.clone(),
-            },
-        )
-        .await;
-        drop_arrived(&*self.g.target, &self.spec, self.opts.drop_limit).await;
+    /// Call the move off, and say what its source said then: it may have
+    /// given the namespace away, with only the answer lost.
+    async fn call_off(&self) -> Said {
+        call_off(self.g, &self.spec).await.unwrap_or_else(|e| {
+            tracing::warn!(target: "rsm", move_id = %self.spec.id, code = %e.code, error = %e.message, "move: the source does not answer the call-off");
+            Said::Open
+        })
     }
+}
+
+/// What a move's source says of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Said {
+    /// It gave the namespace to the move's target, at this version, with its
+    /// KV counter there.
+    Gave { version: u64, kv_next: u64 },
+    /// The move is off for good: the source refuses its freeze and its
+    /// give-away from now on.
+    Off,
+    /// Neither yet.
+    Open,
+}
+
+/// What `o`, the source's own row, says of move `spec`. A move gives its
+/// namespace the version after its source's, and a call-off uses that version
+/// up (`Planner::plan_thaw`): a source at the move's version whose row does
+/// not name its target never gives the namespace to it.
+fn says(spec: &MoveSpec, o: &OwnerRow) -> Said {
+    let ours = o.move_id.as_deref() == Some(spec.id.as_str());
+    // Without the move's id: a release before 2026-12-22 cleaned the source
+    // up and kept only where the namespace went.
+    if o.group == spec.to && (ours || o.version >= spec.version) {
+        return Said::Gave {
+            version: o.version,
+            kv_next: o.kv_next.unwrap_or(0),
+        };
+    }
+    if ours && matches!(o.state, Some(OwnerState::Frozen | OwnerState::Moved)) {
+        return Said::Open;
+    }
+    // Active under the move's id: called off by a release that left the
+    // version as it was.
+    if ours || o.version >= spec.version {
+        return Said::Off;
+    }
+    Said::Open
+}
+
+/// [`says`] for a source with no row of the namespace. It is not the tenant's
+/// default group, and the namespace left it: by a later move, when `home`,
+/// the default group's row, names another owner at the move's version or
+/// above. Anything else proves nothing, and the target's copy may be the only
+/// one: a release before 2026-12-22 cleaned the source up without asking.
+fn says_without_a_row(spec: &MoveSpec, home: Option<&OwnerRow>) -> Said {
+    let later = home.is_some_and(|h| {
+        h.move_id.as_deref() != Some(spec.id.as_str())
+            && h.group != spec.to
+            && h.version >= spec.version
+    });
+    if later {
+        Said::Off
+    } else {
+        Said::Open
+    }
+}
+
+/// How long a call-off waits for its source to say one thing or the other: a
+/// give-away planned before it may still be on its way to being durable.
+const CALL_OFF_WAIT: Duration = Duration::from_secs(10);
+
+/// Call move `spec` off at its source, unless the source gave the namespace
+/// away, and answer what the source's row says then. The row is read after the
+/// call-off, whatever that answered: an answer may be lost, and "nothing to
+/// do" is what a source answers that already gave the namespace away.
+async fn call_off(g: &MoveGroups, spec: &MoveSpec) -> Result<Said, MoveFailed> {
+    let end = Instant::now() + CALL_OFF_WAIT;
+    let mut asked = None;
+    loop {
+        let said = match owner_in(&*g.source, spec).await? {
+            Some(o) => says(spec, &o),
+            // Nothing arrives at the target: there is nothing to be sure of.
+            None if spec.version == 0 => Said::Off,
+            None if asked == Some(true) => {
+                let home = owner_in(&*g.home, spec).await?;
+                return Ok(says_without_a_row(spec, home.as_ref()));
+            }
+            None => Said::Open,
+        };
+        if said != Said::Open || (asked.is_some() && Instant::now() >= end) {
+            return Ok(said);
+        }
+        if asked.is_some() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let thaw = MoveOp::Thaw { spec: spec.clone() };
+        asked = Some(write(&*g.source, &spec.tenant, thaw).await.is_ok());
+    }
+}
+
+/// The tenant's default group names the target as the namespace's owner, at
+/// `version`. Not for a home move: its source and target wrote `ns/`
+/// themselves, and the cluster catalog records `home/<tenant>`. When it does
+/// not land, the source tells the default group before its own row goes
+/// ([`watch`]).
+async fn record(g: &MoveGroups, spec: &MoveSpec, version: u64) {
+    if spec.namespace.is_empty() {
+        return;
+    }
+    let op = MoveOp::Record {
+        namespace: spec.namespace.clone(),
+        group: spec.to,
+        version,
+    };
+    let _ = write(&*g.home, &spec.tenant, op).await;
 }
 
 fn p_done(next: Option<u64>, upto: i64) -> bool {
     next.is_some_and(|n| n as i64 > upto)
 }
 
-/// The target drops what a called-off move copied, until nothing is left
-/// (bounded: a node that keeps refusing leaves it to the next try).
-pub async fn drop_arrived(target: &dyn Rsm, spec: &MoveSpec, limit: u32) {
+/// The target drops what a called-off move copied, until nothing is left:
+/// `true` then (bounded: a node that keeps refusing leaves it to the next try).
+pub async fn drop_arrived(target: &dyn Rsm, spec: &MoveSpec, limit: u32) -> bool {
     let end = Instant::now() + Duration::from_secs(120);
     while Instant::now() < end {
         match write(
@@ -745,14 +866,15 @@ pub async fn drop_arrived(target: &dyn Rsm, spec: &MoveSpec, limit: u32) {
         )
         .await
         {
-            Ok(0) => return,
+            Ok(0) => return true,
             Ok(_) => {}
             Err(e) if waits(&e) => {
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
-            Err(_) => return,
+            Err(_) => return false,
         }
     }
+    false
 }
 
 /// The source's cleanup after the keep time: its kept rows go, a chunk at a
@@ -792,6 +914,9 @@ pub struct Watched {
     pub dropped: usize,
     /// Chunks of kept copies deleted past their keep time.
     pub cleaned: usize,
+    /// Kept copies past their keep time that stay: no group says yet that it
+    /// has the namespace.
+    pub waiting: usize,
 }
 
 /// One chunk of a drop or a cleanup: `Ok(true)` once nothing is left.
@@ -803,89 +928,223 @@ async fn one_chunk(g: &dyn Rsm, tenant: &str, op: MoveOp) -> Result<bool, MoveFa
     }
 }
 
+/// How long [`watch`] waits for another group's answer. A look goes over
+/// every namespace that moves, and a group that does not answer must not hold
+/// the others up: it is asked again at the next look.
+const ASK_WAIT: Duration = Duration::from_secs(5);
+
+/// How often [`watch`] says which kept copies wait past their keep time.
+const WAITING_SAID_EVERY_US: i64 = 60_000_000;
+
+/// The other groups, as one look of [`watch`] asks them.
+struct Asks<'a> {
+    group: &'a (dyn Fn(usize) -> Option<Arc<dyn Rsm>> + Send + Sync),
+    /// Those that did not answer in this look: not asked again in it.
+    silent: std::collections::HashSet<usize>,
+}
+
+impl Asks<'_> {
+    async fn send(&mut self, g: usize, tenant: &str, req: MoveReq) -> Option<MoveOut> {
+        if self.silent.contains(&g) {
+            return None;
+        }
+        let at = (self.group)(g)?;
+        let ctx = ReqCtx::new(tenant, Deadline::after(ASK_WAIT));
+        match at.moving(ctx, req).await {
+            Ok(out) => Some(out),
+            Err(e) => {
+                tracing::debug!(target: "rsm", group = g, error = %e, "moves: a group did not answer the watcher; asked again at the next look");
+                if !matches!(e, RsmError::Rejected { .. }) {
+                    self.silent.insert(g);
+                }
+                None
+            }
+        }
+    }
+
+    /// Group `g`'s owner row of the namespace `l` lists; `None`: it did not
+    /// answer.
+    async fn owner(&mut self, g: usize, l: &mv::ListedOwner) -> Option<Option<OwnerRow>> {
+        let req = MoveReq::Owner {
+            tenant: l.tenant.clone(),
+            namespace: l.namespace.clone(),
+        };
+        match self.send(g, &l.tenant, req).await? {
+            MoveOut::Owner(o) => Some(o),
+            _ => None,
+        }
+    }
+}
+
+/// Whether `o`, the row of the group that move `spec` gave its namespace to,
+/// says that the group took it: the row is at the move's version, or at a
+/// later one (it may have passed the namespace on since). Not while the
+/// namespace still arrives there, and not while the group holds it after a
+/// restore from before the take ([`check_after_restore`]): what it has then
+/// is older than what it was given.
+fn took(spec: &MoveSpec, o: &OwnerRow) -> bool {
+    let waits = o.move_id.as_deref() == Some(spec.id.as_str())
+        && matches!(o.state, Some(OwnerState::Arriving | OwnerState::Frozen));
+    o.version >= spec.version && !waits
+}
+
+/// The owner of the namespace whose copy group `me` keeps (`l`), and its
+/// version, as a group that has it says; `None` while none does. That is the
+/// group the move named, or, when that one does not say so, the owner that
+/// the tenant's default group names (`home`, its row): the namespace moved on
+/// from the target, which keeps no row of it once its own copy is gone.
+async fn owner_after(
+    asks: &mut Asks<'_>,
+    me: usize,
+    l: &mv::ListedOwner,
+    spec: &MoveSpec,
+    home: Option<&OwnerRow>,
+) -> Option<(usize, u64)> {
+    let r = &l.row;
+    if let Some(Some(o)) = asks.owner(r.group, l).await {
+        if took(spec, &o) {
+            // On its way back there by a later move: it names the group that
+            // still has it, at a version that is not its own yet.
+            let back = o.state == Some(OwnerState::Arriving);
+            return Some(if back {
+                (r.group, r.version)
+            } else {
+                (o.group, o.version)
+            });
+        }
+    }
+    let on = home
+        .map(|h| h.group)
+        .filter(|g| *g != me && *g != r.group)?;
+    let o = asks.owner(on, l).await??;
+    (o.here(on) == mv::Here::Active && o.version > r.version).then_some((on, o.version))
+}
+
 /// One look at the namespaces that are not active in group `me` (`here`,
 /// which this node leads), and the steps that end their moves with no
 /// driver left: after the freeze the two groups finish alone.
 ///
 /// - Frozen past its deadline: the move is off, the namespace active again.
-/// - Arriving: the source says. Given away to here by this move: take it.
-///   Active again after this move, or frozen or given away by another one:
-///   the copy goes. Frozen for this move: wait (the give-away or the
-///   deadline comes). Never frozen for this move: nothing; its driver, or
-///   the catalog's register of moves, ends it.
-/// - Given away, past the keep time: the kept rows go, a chunk a look.
+/// - Arriving: the source says. Given away to here by this move (its copy
+///   still kept or not): take it. Off for good: the copy goes. Neither yet:
+///   wait for the give-away, the deadline, its driver, or the catalog's
+///   register of moves.
+/// - Given away, past the keep time: once the new owner says that it has the
+///   namespace, and the tenant's default group names it, the kept rows go, a
+///   chunk a look. Until then they stay: they may be the only copy, and this
+///   group's row the only one that says where the namespace went.
 ///
-/// `group` gives the handle of another group, local or remote.
+/// Nothing in a group restored or recovered, until it has checked the
+/// catalog's moves: its rows say what was so before.
+///
+/// `group` gives the handle of another group, local or remote; `home` the
+/// default group of a tenant.
 pub async fn watch(
     me: usize,
     here: &dyn Rsm,
     group: &(dyn Fn(usize) -> Option<Arc<dyn Rsm>> + Send + Sync),
+    home: &(dyn Fn(&str) -> usize + Send + Sync),
     limit: u32,
 ) -> Result<Watched, MoveFailed> {
+    let mut w = Watched::default();
+    if here.restore_held() {
+        return Ok(w);
+    }
     let MoveOut::Listed { now_us, rows } = call(here, "", MoveReq::Listed).await? else {
         return Err(MoveFailed::of("internal", "a list answered something else"));
     };
-    let mut w = Watched::default();
-    for l in rows {
+    let of = |l: &mv::ListedOwner, id: &str, from: usize, to: usize| MoveSpec {
+        id: id.to_string(),
+        tenant: l.tenant.clone(),
+        namespace: l.namespace.clone(),
+        from,
+        to,
+        version: l.row.version,
+    };
+    // The frozen ones first: clients wait for them, and no other group is
+    // asked.
+    for l in &rows {
         let r = &l.row;
-        let Some(id) = r.move_id.clone() else {
+        let (Some(id), Some(OwnerState::Frozen)) = (&r.move_id, r.state) else {
             continue;
         };
-        let spec = |from: usize, to: usize, version: u64| MoveSpec {
-            id: id.clone(),
-            tenant: l.tenant.clone(),
-            namespace: l.namespace.clone(),
-            from,
-            to,
-            version,
-        };
+        if r.deadline_us.is_some_and(|d| now_us >= d) {
+            let spec = of(l, id, me, r.to.unwrap_or(me));
+            write(here, &l.tenant, MoveOp::Expire { spec }).await?;
+            w.thawed += 1;
+        }
+    }
+    let mut asks = Asks {
+        group,
+        silent: Default::default(),
+    };
+    let mut waiting = Vec::new();
+    for l in &rows {
+        let r = &l.row;
+        let Some(id) = &r.move_id else { continue };
         match r.state {
-            Some(OwnerState::Frozen) if r.deadline_us.is_some_and(|d| now_us >= d) => {
-                let s = spec(me, r.to.unwrap_or(me), r.version);
-                write(here, &l.tenant, MoveOp::Expire { spec: s }).await?;
-                w.thawed += 1;
-            }
             Some(OwnerState::Arriving) => {
                 let Some(from) = r.from else { continue };
-                let Some(src) = group(from) else { continue };
-                let owner = call(
-                    &*src,
-                    &l.tenant,
-                    MoveReq::Owner {
-                        tenant: l.tenant.clone(),
-                        namespace: l.namespace.clone(),
+                let spec = of(l, id, from, me);
+                let said = match asks.owner(from, l).await {
+                    Some(Some(o)) => says(&spec, &o),
+                    Some(None) => match asks.owner(home(&l.tenant), l).await {
+                        Some(h) => says_without_a_row(&spec, h.as_ref()),
+                        None => continue,
                     },
-                )
-                .await;
-                // The source did not answer: ask again at the next look.
-                let Ok(MoveOut::Owner(at_source)) = owner else {
-                    continue;
+                    None => continue,
                 };
-                let s = spec(from, me, r.version);
-                let ours = |o: &OwnerRow| o.move_id.as_deref() == Some(id.as_str());
-                match at_source {
-                    Some(o) if ours(&o) && o.state == Some(OwnerState::Moved) && o.group == me => {
-                        let kv_next = o.kv_next.unwrap_or(0);
-                        write(here, &l.tenant, MoveOp::Take { spec: s, kv_next }).await?;
+                match said {
+                    Said::Gave { kv_next, .. } => {
+                        write(here, &l.tenant, MoveOp::Take { spec, kv_next }).await?;
                         w.taken += 1;
                     }
-                    Some(o) if ours(&o) && o.state == Some(OwnerState::Frozen) => {}
-                    Some(o)
-                        if ours(&o)
-                            || matches!(o.state, Some(OwnerState::Frozen | OwnerState::Moved)) =>
-                    {
-                        one_chunk(here, &l.tenant, MoveOp::DropArrived { spec: s, limit }).await?;
+                    Said::Off => {
+                        one_chunk(here, &l.tenant, MoveOp::DropArrived { spec, limit }).await?;
                         w.dropped += 1;
                     }
-                    _ => {}
+                    Said::Open => {}
                 }
             }
             Some(OwnerState::Moved) if r.keep_until_us.is_some_and(|k| now_us >= k) => {
-                let s = spec(me, r.group, r.version);
-                one_chunk(here, &l.tenant, MoveOp::Cleanup { spec: s, limit }).await?;
+                let spec = of(l, id, me, r.group);
+                let at_home = asks.owner(home(&l.tenant), l).await;
+                let named = at_home.as_ref().and_then(Option::as_ref);
+                let Some((owner, version)) = owner_after(&mut asks, me, l, &spec, named).await
+                else {
+                    waiting.push(format!("{}/{} (to {})", l.tenant, l.namespace, r.group));
+                    continue;
+                };
+                // The default group is told where the namespace went when it
+                // does not know (it had no leader as the move ended), and says
+                // it at the next look. A home's own row stays (`ns/`).
+                let known = named.map_or(1, |h| h.version) >= version;
+                if !l.namespace.is_empty() && !known {
+                    if at_home.is_some() {
+                        let op = MoveOp::Record {
+                            namespace: l.namespace.clone(),
+                            group: owner,
+                            version,
+                        };
+                        asks.send(home(&l.tenant), &l.tenant, MoveReq::Write(op))
+                            .await;
+                    }
+                    w.waiting += 1;
+                    continue;
+                }
+                one_chunk(here, &l.tenant, MoveOp::Cleanup { spec, limit }).await?;
                 w.cleaned += 1;
             }
             _ => {}
+        }
+    }
+    if !waiting.is_empty() {
+        w.waiting += waiting.len();
+        static SAID_US: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+        let last = SAID_US.load(std::sync::atomic::Ordering::Relaxed);
+        if now_us.saturating_sub(last) >= WAITING_SAID_EVERY_US {
+            SAID_US.store(now_us, std::sync::atomic::Ordering::Relaxed);
+            tracing::warn!(target: "rsm", group = me, namespaces = %waiting.join(", "), "moves: copies kept past their keep time stay: the sub-cluster they moved to does not say that it has them");
         }
     }
     Ok(w)
@@ -925,87 +1184,95 @@ async fn owner_in(g: &dyn Rsm, spec: &MoveSpec) -> Result<Option<OwnerRow>, Move
 /// End move `spec` whose driver is gone, wherever it stopped, from what the
 /// two groups' own rows say (not from what the driver last wrote):
 ///
-/// - taken by the target: done (the tenant's default group records it);
+/// - taken by the target: done (the tenant's default group records it), at
+///   any time later, the source's kept copy long gone or not;
 /// - given away by the source: the target takes it (the decision is made);
-/// - frozen for it: the source thaws now, without waiting for the deadline
-///   (nothing was given away, so the move is off);
-/// - before the freeze: the move is off.
+/// - anything before: the source calls the move off now, without waiting for
+///   a freeze's deadline, and its row says so before anything else is done.
 ///
 /// A move that is off loses the target's copy, a chunk a call. Safe to run
-/// while the driver still lives: every step it would take next is refused
-/// once the move is off, and it calls the move off itself.
+/// while the driver still lives, cut off from the catalog: the source takes
+/// either the driver's give-away or this call-off, never both. A source that
+/// does not say which it took leaves the move open: an error, and both copies
+/// stay.
 pub async fn settle(g: &MoveGroups, spec: &MoveSpec, limit: u32) -> Result<Settled, MoveFailed> {
     let ours = |o: &OwnerRow| o.move_id.as_deref() == Some(spec.id.as_str());
-    let record = |version: u64| MoveOp::Record {
-        namespace: spec.namespace.clone(),
-        group: spec.to,
-        version,
-    };
     let dst = owner_in(&*g.target, spec).await?;
-    if let Some(d) = dst
-        .as_ref()
-        .filter(|o| ours(o) && o.here(spec.to) == mv::Here::Active)
-    {
-        if !spec.namespace.is_empty() {
-            let _ = write(&*g.home, &spec.tenant, record(d.version)).await;
-        }
+    let taken = dst.as_ref().filter(|o| o.here(spec.to) == mv::Here::Active);
+    if let Some(d) = taken.filter(|o| ours(o)) {
+        record(g, spec, d.version).await;
         return Ok(Settled::Moved);
     }
-    let src = owner_in(&*g.source, spec).await?;
-    if let Some(s) = src
-        .as_ref()
-        .filter(|o| ours(o) && o.state == Some(OwnerState::Moved) && o.group == spec.to)
-    {
-        let take = MoveSpec {
-            version: s.version,
-            ..spec.clone()
-        };
-        write(
-            &*g.target,
-            &spec.tenant,
-            MoveOp::Take {
-                spec: take,
-                kv_next: s.kv_next.unwrap_or(0),
-            },
-        )
-        .await?;
-        if !spec.namespace.is_empty() {
-            let _ = write(&*g.home, &spec.tenant, record(s.version)).await;
+    // A target of an older release kept no id on the row it took (a version
+    // above 1: a move's, no placement's), and a source that is not the
+    // default group keeps no row once its copy is gone. In the default group
+    // no row is no proof: the namespace lives there.
+    if let Some(d) = taken.filter(|o| o.move_id.is_none() && o.version > 1) {
+        if !spec.namespace.is_empty()
+            && owner_in(&*g.source, spec).await?.is_none()
+            && owner_in(&*g.home, spec).await?.is_some()
+        {
+            record(g, spec, d.version).await;
+            return Ok(Settled::Moved);
         }
-        return Ok(Settled::Moved);
     }
-    if src
+    let arriving = dst
         .as_ref()
-        .is_some_and(|o| ours(o) && o.state == Some(OwnerState::Frozen))
-    {
-        write(
-            &*g.source,
-            &spec.tenant,
-            MoveOp::Thaw { spec: spec.clone() },
-        )
-        .await?;
+        .filter(|o| ours(o) && o.state == Some(OwnerState::Arriving));
+    // The version the move takes the namespace at: the target's row has it.
+    let spec = MoveSpec {
+        version: arriving.map_or(0, |o| o.version),
+        ..spec.clone()
+    };
+    match call_off(g, &spec).await? {
+        Said::Gave { version, kv_next } => {
+            // A source marked after a restore has the version it had then.
+            let version = version.max(spec.version);
+            let spec = MoveSpec { version, ..spec };
+            let take = MoveOp::Take {
+                spec: spec.clone(),
+                kv_next,
+            };
+            write(&*g.target, &spec.tenant, take).await?;
+            record(g, &spec, version).await;
+            Ok(Settled::Moved)
+        }
+        Said::Off if arriving.is_none() => {
+            // Its arrival may still be on its way there. The version it would
+            // take, the one after the source's, is used up now: the target
+            // drops its mark when it lands, and does not keep it for good.
+            let row = owner_in(&*g.source, &spec).await?;
+            if !row.as_ref().is_some_and(ours) {
+                let version = row.map_or(1, |o| o.version) + 1;
+                let thaw = MoveOp::Thaw {
+                    spec: MoveSpec {
+                        version,
+                        ..spec.clone()
+                    },
+                };
+                write(&*g.source, &spec.tenant, thaw).await?;
+            }
+            Ok(Settled::CalledOff)
+        }
+        Said::Off => {
+            let drop = MoveOp::DropArrived {
+                spec: spec.clone(),
+                limit,
+            };
+            Ok(match one_chunk(&*g.target, &spec.tenant, drop).await? {
+                true => Settled::CalledOff,
+                false => Settled::Pending,
+            })
+        }
+        Said::Open => Err(MoveFailed::of(
+            "outcome_unknown",
+            format!(
+                "sub-cluster {} does not say whether it gave the namespace away: the copy in \
+                 sub-cluster {} stays until it does",
+                spec.from, spec.to
+            ),
+        )),
     }
-    if let Some(d) = dst
-        .as_ref()
-        .filter(|o| ours(o) && o.state == Some(OwnerState::Arriving))
-    {
-        let drop = MoveSpec {
-            version: d.version,
-            ..spec.clone()
-        };
-        let done = one_chunk(
-            &*g.target,
-            &spec.tenant,
-            MoveOp::DropArrived { spec: drop, limit },
-        )
-        .await?;
-        return Ok(if done {
-            Settled::CalledOff
-        } else {
-            Settled::Pending
-        });
-    }
-    Ok(Settled::CalledOff)
 }
 
 /// What [`check_after_restore`] did.
@@ -1017,65 +1284,141 @@ pub struct RestoreChecked {
     pub held: Vec<String>,
 }
 
+/// Whether move `m`, as its row in the catalog has it, gave its namespace away.
+fn gave_away(m: &MoveRow) -> bool {
+    m.step != "calledOff"
+        && (m.steps.iter().any(|s| s.step == "givenAway")
+            || matches!(
+                m.step.as_str(),
+                "givenAway" | "taken" | "keeping" | "cleaning" | "done"
+            ))
+}
+
+/// Whether move `m`, not over in the catalog, gave its namespace away. It
+/// names group `me`, restored or recovered, whose row of the namespace is
+/// `row`. The catalog's row follows the driver, a second behind it, and says
+/// "givenAway" before the source is asked to: the other group knows.
+async fn gave_away_open(
+    g: &MoveGroups,
+    m: &MoveRow,
+    me: usize,
+    row: Option<&OwnerRow>,
+) -> Result<bool, MoveFailed> {
+    let ours = |o: &OwnerRow| o.move_id.as_deref() == Some(m.id.as_str());
+    let arriving = |o: &OwnerRow| ours(o) && o.state == Some(OwnerState::Arriving);
+    let spec = MoveSpec {
+        id: m.id.clone(),
+        tenant: m.tenant.clone(),
+        namespace: m.namespace.clone(),
+        from: m.from,
+        to: m.to,
+        version: row.filter(|o| arriving(o)).map_or(0, |o| o.version),
+    };
+    if m.to == me {
+        // The copy here lacks what came after the restored state: the move is
+        // off, unless its source gave the namespace away already.
+        return match call_off(g, &spec).await? {
+            Said::Gave { .. } => Ok(true),
+            Said::Off => Ok(false),
+            Said::Open => Err(MoveFailed::of(
+                "outcome_unknown",
+                format!(
+                    "move {}: sub-cluster {} does not say whether it gave the namespace away",
+                    m.id, m.from
+                ),
+            )),
+        };
+    }
+    // Called off here before the restored state.
+    if row.is_some_and(|o| ours(o) && o.here(me) == mv::Here::Active) {
+        return Ok(false);
+    }
+    Ok(match owner_in(&*g.target, &spec).await {
+        // Whole once its driver was about to have it given away: it compares
+        // the two copies before.
+        Ok(Some(o)) if arriving(&o) => gave_away(m),
+        Ok(o) => o.is_some_and(|o| ours(&o) || o.here(m.to) == mv::Here::Active),
+        Err(_) => gave_away(m),
+    })
+}
+
 /// Rule 4 for group `me` (`here`), restored or recovered: from the catalog's
 /// moves, for each namespace the latest move that gave it away and named
-/// `me`. Left from here: marked as the target's. Came here: held frozen
-/// unless the restored rows say it was taken by that very move. Then the
-/// group's hold is released. Moves called off, and moves before their
-/// give-away, change nothing: the restored state is theirs.
+/// `me`. Left from here: marked as the group's where it lives now, by the
+/// latest move of all (this group names it to others when it is the tenant's
+/// default group, and the namespace may have moved on since). Came here: held
+/// frozen unless the restored rows say it was taken by that very move, or a
+/// later one began to take it on from here. Then the group's hold is released.
+/// Moves called off, and moves before their give-away, change nothing: the
+/// restored state is theirs. For a move that is not over in the catalog, the
+/// other group says which it is ([`gave_away_open`]).
 /// `here` reaches the group's leader (its rows are read and written there);
-/// `local` is this node's own facade of it, whose hold is released.
+/// `local` is this node's own facade of it, whose hold is released; `groups`
+/// gives the groups of a move.
 pub async fn check_after_restore(
     here: &dyn Rsm,
     local: &dyn Rsm,
     me: usize,
-    moves: &[crate::rsm::catalog::MoveRow],
+    moves: &[MoveRow],
+    groups: &(dyn Fn(&MoveRow) -> MoveGroups + Send + Sync),
 ) -> Result<RestoreChecked, MoveFailed> {
-    use std::collections::BTreeMap;
-    let given = |m: &crate::rsm::catalog::MoveRow| {
-        m.step != "calledOff"
-            && (m.steps.iter().any(|s| s.step == "givenAway")
-                || matches!(
-                    m.step.as_str(),
-                    "givenAway" | "taken" | "keeping" | "cleaning" | "done"
-                ))
+    let spec_of = |m: &MoveRow| MoveSpec {
+        id: m.id.clone(),
+        tenant: m.tenant.clone(),
+        namespace: m.namespace.clone(),
+        from: m.from,
+        to: m.to,
+        version: 0,
     };
-    let mut latest: BTreeMap<(String, String), &crate::rsm::catalog::MoveRow> = BTreeMap::new();
-    for m in moves
-        .iter()
-        .filter(|m| (m.from == me || m.to == me) && given(m))
-    {
-        let k = (m.tenant.clone(), m.namespace.clone());
-        if latest.get(&k).is_none_or(|l| l.started_us < m.started_us) {
-            latest.insert(k, m);
+    // The latest move of each namespace that gave it away, and of those the
+    // latest that names this group. An open move between two others is not
+    // among them: its end tells the default group.
+    type Latest<'a> = std::collections::BTreeMap<(&'a str, &'a str), &'a MoveRow>;
+    let (mut last, mut named) = (Latest::new(), Latest::new());
+    for m in moves {
+        let names_me = m.from == me || m.to == me;
+        let gave = if m.ended() || m.step == "taken" {
+            gave_away(m)
+        } else if names_me {
+            let row = owner_in(here, &spec_of(m)).await?;
+            gave_away_open(&groups(m), m, me, row.as_ref()).await?
+        } else {
+            false
+        };
+        if !gave {
+            continue;
+        }
+        let k = (m.tenant.as_str(), m.namespace.as_str());
+        for (latest, counts) in [(&mut last, true), (&mut named, names_me)] {
+            if counts && latest.get(&k).is_none_or(|l| l.started_us < m.started_us) {
+                latest.insert(k, m);
+            }
         }
     }
     let mut out = RestoreChecked::default();
-    for m in latest.values() {
-        let spec = MoveSpec {
-            id: m.id.clone(),
-            tenant: m.tenant.clone(),
-            namespace: m.namespace.clone(),
-            from: m.from,
-            to: m.to,
-            version: 0,
-        };
-        let row = owner_in(here, &spec).await?;
-        let ours = row
-            .as_ref()
-            .is_some_and(|o| o.move_id.as_deref() == Some(m.id.as_str()));
+    for (k, m) in named {
+        let row = owner_in(here, &spec_of(m)).await?;
         if m.from == me {
-            if !(ours
-                && row
-                    .as_ref()
-                    .is_some_and(|o| o.state == Some(OwnerState::Moved)))
-            {
+            let now = last[&k];
+            let knows = row.as_ref().is_some_and(|o| {
+                matches!(o.here(me), mv::Here::Moved { to } | mv::Here::Elsewhere { group: to } if to == now.to)
+            });
+            if !knows {
+                let spec = spec_of(now);
                 write(here, &m.tenant, MoveOp::RestoredAway { spec }).await?;
                 out.away.push(m.namespace.clone());
             }
-        } else if !(ours && row.as_ref().is_some_and(|o| o.here(me) == mv::Here::Active)) {
-            write(here, &m.tenant, MoveOp::RestoredHold { spec }).await?;
-            out.held.push(m.namespace.clone());
+        } else {
+            // Active under the id of this move, or of a later one that was
+            // called off here. A row an older release took names no move: held.
+            let id = row.as_ref().and_then(|o| o.move_id.as_deref());
+            let since = |l: &MoveRow| id == Some(l.id.as_str()) && l.started_us >= m.started_us;
+            let active = row.as_ref().is_some_and(|o| o.here(me) == mv::Here::Active);
+            if !(active && moves.iter().any(since)) {
+                let spec = spec_of(m);
+                write(here, &m.tenant, MoveOp::RestoredHold { spec }).await?;
+                out.held.push(m.namespace.clone());
+            }
         }
     }
     local.release_restore_hold();
@@ -1084,7 +1427,10 @@ pub async fn check_after_restore(
 
 /// Undo move `spec` (the move as it ran, from its source to its target): the
 /// source drops the copy it kept, then the namespace moves back as any move
-/// does, with a new version. `g` is the groups of the move being undone.
+/// does, with a new version. `g` is the groups of the move being undone. The
+/// target says first that the namespace is active there: one that does not,
+/// or that holds it after a restore from before it took it, may have nothing
+/// to move back, and the kept copy is then the only one.
 pub async fn undo(
     g: &MoveGroups,
     spec: &MoveSpec,
@@ -1092,6 +1438,17 @@ pub async fn undo(
     opts: MoveOptions,
     report: &(dyn Fn(&Progress) + Send + Sync),
 ) -> Result<Moved, MoveFailed> {
+    let there = owner_in(&*g.target, spec).await?;
+    if !there.is_some_and(|o| o.here(spec.to) == mv::Here::Active) {
+        return Err(MoveFailed::of(
+            crate::rsm::planner::moving::MOVE_NOT_HERE,
+            format!(
+                "the namespace is not active in sub-cluster {}: there is nothing to move back, \
+                 and sub-cluster {} keeps its copy",
+                spec.to, spec.from
+            ),
+        ));
+    }
     if !cleanup(&*g.source, spec, opts.drop_limit).await? {
         return Err(MoveFailed::of(
             "cleanup_waits",
@@ -1179,33 +1536,71 @@ pub async fn run(
             estimated_pause_ms: None,
             paused_ms: None,
         },
+        frozen_at: None,
+        restarts: 0,
         report,
     };
     run.step("registered");
     // 2. Arriving.
-    write(
-        &*g.target,
-        &spec.tenant,
-        MoveOp::Arrive {
-            spec: spec.clone(),
-            aliases: s.aliases.clone(),
-        },
-    )
-    .await?;
-    run.dies("registered")?;
-    let result = run_copy(&mut run, &s).await;
-    match result {
-        Ok(moved) => Ok(moved),
-        Err(e) if e.given_away || e.code == DRIVER_DIED => Err(e),
-        Err(e) => {
-            run.call_off().await;
-            run.step("calledOff");
-            Err(e)
+    let arrive = MoveOp::Arrive {
+        spec: spec.clone(),
+        aliases: s.aliases.clone(),
+    };
+    let arrived = write(&*g.target, &spec.tenant, arrive).await;
+    // Unknown, and the target may still take it later.
+    let unsure = arrived.is_err();
+    let copied = match arrived {
+        Ok(_) => {
+            run.dies("registered")?;
+            run_copy(&mut run, &s).await
         }
+        // The target takes no part in it.
+        Err(e) if e.refused => return Err(e),
+        // It may hold the namespace as arriving: called off below.
+        Err(e) => Err(e),
+    };
+    let failed = match copied {
+        Ok(()) => return finish(&mut run).await,
+        Err(e) if e.code == DRIVER_DIED => return Err(e),
+        Err(e) => e,
+    };
+    run.unfollow().await;
+    let limit = run.opts.drop_limit;
+    // This driver alone freezes the namespace for its move. Before it asked
+    // to, nothing was given away, whatever the source would say, and the move
+    // is over once the target's copy is gone. The source is not told: its row
+    // would place a namespace that has none, and keep it from going along with
+    // its tenant's home.
+    let not_given = run.frozen_at.is_none() && !unsure;
+    if not_given && drop_arrived(&*g.target, &run.spec, limit).await {
+        run.step("calledOff");
+        return Err(failed);
+    }
+    match run.call_off().await {
+        // What a target that does not answer keeps, its own watcher drops.
+        Said::Off => {
+            if !not_given {
+                drop_arrived(&*g.target, &run.spec, limit).await;
+            }
+            run.step("calledOff");
+            Err(failed)
+        }
+        // Only the answer to the give-away was lost.
+        Said::Gave { .. } => finish(&mut run).await,
+        Said::Open => Err(MoveFailed {
+            message: format!(
+                "{} (sub-cluster {} does not say whether it gave the namespace away: both copies \
+                 stay, and the move ends once it does)",
+                failed.message, spec.from
+            ),
+            open: true,
+            ..failed
+        }),
     }
 }
 
-async fn run_copy(run: &mut Run<'_>, s: &Survey) -> Result<Moved, MoveFailed> {
+/// Steps 3 to 8: the copy, the freeze and the give-away.
+async fn run_copy(run: &mut Run<'_>, s: &Survey) -> Result<(), MoveFailed> {
     let spec = run.spec.clone();
     // 3. Messages, while clients keep working: from each partition's floor
     //    when only what consumers still need is copied.
@@ -1240,7 +1635,6 @@ async fn run_copy(run: &mut Run<'_>, s: &Survey) -> Result<Moved, MoveFailed> {
     //    changed, until one is small (part 4b).
     run.check_cancel()?;
     run.step("copyingRows");
-    let mut restarts = 0u32;
     let mut rows = run.copy_all_rows().await?;
     run.dies("copyingRows")?;
     if run.opts.lose_changes_once {
@@ -1256,9 +1650,9 @@ async fn run_copy(run: &mut Run<'_>, s: &Survey) -> Result<Moved, MoveFailed> {
         .await;
         let n = match pass {
             Ok(n) => n,
-            Err(e) if e.code == mv::CHANGES_LOST && restarts < MAX_RESTARTS => {
-                restarts += 1;
-                tracing::warn!(target: "rsm", move_id = %spec.id, restarts, "move: the source lost the changes it followed; the rows are copied again");
+            Err(e) if e.code == mv::CHANGES_LOST && run.restarts < MAX_RESTARTS => {
+                run.restarts += 1;
+                tracing::warn!(target: "rsm", move_id = %spec.id, restarts = run.restarts, "move: the source lost the changes it followed; the rows are copied again");
                 rows = run.copy_all_rows().await?;
                 continue;
             }
@@ -1300,6 +1694,7 @@ async fn run_copy(run: &mut Run<'_>, s: &Survey) -> Result<Moved, MoveFailed> {
     // freeze until then, and new steps of it meanwhile.
     let steps_end = Instant::now() + Duration::from_millis(run.opts.steps_wait_ms);
     loop {
+        run.frozen_at = Some(Instant::now());
         let frozen = write(
             &*run.g.source,
             &spec.tenant,
@@ -1326,7 +1721,7 @@ async fn run_copy(run: &mut Run<'_>, s: &Survey) -> Result<Moved, MoveFailed> {
             Err(e) => return Err(e),
         }
     }
-    let frozen_at = Instant::now();
+    run.frozen_at = Some(Instant::now());
     run.step("frozen");
     run.dies("frozen")?;
     run.check_floors().await?;
@@ -1368,89 +1763,61 @@ async fn run_copy(run: &mut Run<'_>, s: &Survey) -> Result<Moved, MoveFailed> {
         MoveOp::GiveAway { spec: spec.clone() },
     )
     .await?;
-    run.dies("givenAway")?;
-    // From here the move only goes forward. The take needs the source's KV
-    // counter as it gave the namespace away: without it a key's version
-    // could go back, so it is read until it is.
+    run.dies("givenAway")
+}
+
+/// The source gave the namespace away: from here the move only goes forward.
+async fn finish(run: &mut Run<'_>) -> Result<Moved, MoveFailed> {
+    let spec = run.spec.clone();
+    // The take needs the source's KV counter as it gave the namespace away:
+    // without it a key's version could go back, so it is read until it is.
     let take_end = Instant::now() + Duration::from_secs(600);
     let kv_next = loop {
-        let owner = call(
-            &*run.g.source,
-            &spec.tenant,
-            MoveReq::Owner {
-                tenant: spec.tenant.clone(),
-                namespace: spec.namespace.clone(),
-            },
-        )
-        .await;
-        match owner {
-            Ok(MoveOut::Owner(Some(o)))
-                if o.state == Some(OwnerState::Moved)
-                    && o.move_id.as_deref() == Some(spec.id.as_str()) =>
-            {
-                break o.kv_next.unwrap_or(0);
-            }
+        match owner_in(&*run.g.source, &spec)
+            .await
+            .map(|o| o.map(|o| says(&spec, &o)))
+        {
+            Ok(Some(Said::Gave { kv_next, .. })) => break kv_next,
             _ if Instant::now() < take_end => {
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
             _ => {
                 return Err(MoveFailed {
-                    code: "outcome_unknown".into(),
-                    message: "the source gave the namespace away and its row cannot be read; \
-                              the target's watcher takes it"
-                        .into(),
-                    given_away: true,
+                    open: true,
+                    ..MoveFailed::of(
+                        "outcome_unknown",
+                        "the source gave the namespace away and its row cannot be read; the \
+                         target's watcher takes it",
+                    )
                 })
             }
         }
     };
     loop {
-        match write(
-            &*run.g.target,
-            &spec.tenant,
-            MoveOp::Take {
-                spec: spec.clone(),
-                kv_next,
-            },
-        )
-        .await
-        {
+        let take = MoveOp::Take {
+            spec: spec.clone(),
+            kv_next,
+        };
+        match write(&*run.g.target, &spec.tenant, take).await {
             Ok(_) => break,
             Err(e) if Instant::now() < take_end => {
                 tracing::warn!(target: "rsm", code = %e.code, "move: the take did not land; again");
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
-            Err(mut e) => {
-                e.given_away = true;
-                return Err(e);
-            }
+            Err(e) => return Err(MoveFailed { open: true, ..e }),
         }
     }
-    let paused = frozen_at.elapsed();
+    let paused = run.frozen_at.map_or(Duration::ZERO, |at| at.elapsed());
     run.progress.paused_ms = Some(paused.as_millis() as u64);
     run.step("taken");
     run.dies("taken")?;
-    // The tenant's default group names the new owner (not needed for a home
-    // move: the source and target wrote `ns/` themselves, and the cluster
-    // catalog records `home/<tenant>`).
-    if !spec.namespace.is_empty() {
-        let _ = write(
-            &*run.g.home,
-            &spec.tenant,
-            MoveOp::Record {
-                namespace: spec.namespace.clone(),
-                group: spec.to,
-                version: spec.version,
-            },
-        )
-        .await;
-    }
+    record(run.g, &spec, spec.version).await;
     run.step("keeping");
     Ok(Moved {
         paused,
-        rows,
+        rows: run.progress.rows_copied,
         bytes: run.progress.bytes_copied,
         passes: run.progress.passes,
-        restarts,
+        restarts: run.restarts,
     })
 }

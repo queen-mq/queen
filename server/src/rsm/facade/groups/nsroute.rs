@@ -5283,16 +5283,18 @@ impl GroupRouter {
         let mut all = super::mover::Watched::default();
         let table = self.table_owned();
         let group = move |g: usize| table.groups.get(g).cloned();
+        let home = |tenant: &str| self.default_group(tenant);
         for (g, h) in self.table_owned().groups.iter().enumerate() {
             if !self.is_local(g) || !h.leads("") || h.is_standby() {
                 continue;
             }
-            match super::mover::watch(g, &**h, &group, 2_000).await {
+            match super::mover::watch(g, &**h, &group, &home, 2_000).await {
                 Ok(w) => {
                     all.thawed += w.thawed;
                     all.taken += w.taken;
                     all.dropped += w.dropped;
                     all.cleaned += w.cleaned;
+                    all.waiting += w.waiting;
                 }
                 // Below cluster version 10 there is nothing to watch.
                 Err(e) if e.code == crate::rsm::planner::moving::NEEDS_VERSION_10 => {}

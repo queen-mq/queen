@@ -52,6 +52,9 @@ pub struct ClusterView {
     /// Tests: told once a move started here died at `test_die_after`.
     #[doc(hidden)]
     pub test_driver_died: tokio::sync::Notify,
+    /// Tests: how the driver of a move started here reaches its groups.
+    #[doc(hidden)]
+    pub test_move_groups: Mutex<Option<TestGroups>>,
     /// A move whose row has not changed for this long has lost its driver
     /// (µs; 60 s).
     #[doc(hidden)]
@@ -60,6 +63,10 @@ pub struct ClusterView {
     reports_ok: std::sync::atomic::AtomicU64,
     reports_failed: std::sync::atomic::AtomicU64,
 }
+
+/// See [`ClusterView::test_move_groups`].
+#[doc(hidden)]
+pub type TestGroups = Box<dyn Fn(super::mover::MoveGroups) -> super::mover::MoveGroups + Send>;
 
 /// The readings of the last report, for rates.
 struct Prev {
@@ -104,6 +111,7 @@ impl ClusterView {
             reports_failed: Default::default(),
             test_die_after: Mutex::new(None),
             test_driver_died: tokio::sync::Notify::new(),
+            test_move_groups: Mutex::new(None),
             stale_move_us: std::sync::atomic::AtomicI64::new(STALE_MOVE_US),
         }
     }
@@ -181,6 +189,35 @@ impl ClusterView {
     /// This node's own catalog group, when it is a member.
     pub fn local_catalog(&self) -> Option<&Arc<dyn Rsm>> {
         self.local_catalog.as_ref()
+    }
+
+    /// A call to the catalog, its members in turn until one answers.
+    async fn call(&self, req: ClusterReq) -> Result<ClusterOut, RsmError> {
+        let mut last = RsmError::NoLeader;
+        for m in &self.members {
+            match m.cluster(ctx(), req.clone()).await {
+                Ok(out) => return Ok(out),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+
+    /// Write one catalog row: its new version, or `None` when its condition
+    /// did not hold. No answer: it may be stored, now or later.
+    async fn write(&self, w: CatalogWrite) -> Result<Option<u64>, RsmError> {
+        match self.call(ClusterReq::Write(w)).await? {
+            ClusterOut::Written(v) => Ok(v),
+            other => Err(RsmError::Internal(format!("catalog write: {other:?}"))),
+        }
+    }
+
+    /// Row `key` of the catalog as it is now.
+    async fn row(&self, key: &str) -> Result<Option<cat::CatalogRow>, RsmError> {
+        match self.call(ClusterReq::Rows { since: 0 }).await? {
+            ClusterOut::Rows(out) => Ok(out.rows.into_iter().find(|r| r.key == key)),
+            other => Err(RsmError::Internal(format!("rows: {other:?}"))),
+        }
     }
 }
 
@@ -515,7 +552,8 @@ impl GroupRouter {
                 // The group's rows through its members: its leader may be
                 // another node; each node releases its own hold.
                 let ops = self.move_groups(&view, &copy, "", me, me).source;
-                match super::mover::check_after_restore(&*ops, &*local, me, &moves).await {
+                let of = |m: &MoveRow| self.move_groups(&view, &copy, &m.tenant, m.from, m.to);
+                match super::mover::check_after_restore(&*ops, &*local, me, &moves, &of).await {
                     Ok(c) => {
                         tracing::warn!(target: "rsm", away = ?c.away, held = ?c.held, "cluster: the restore check is done; namespaces that left are marked, namespaces that came after the restore stay frozen")
                     }
@@ -842,20 +880,14 @@ impl GroupRouter {
                 message: "this node is not one of sub-clusters".into(),
             });
         };
-        let mut last = RsmError::NoLeader;
         let read = matches!(
             req,
             ClusterReq::Overview | ClusterReq::History { .. } | ClusterReq::Rows { .. }
         );
         if !read {
-            for m in view.members() {
-                match m.cluster(ctx(), req.clone()).await {
-                    Ok(out) => return Ok(out),
-                    Err(e) => last = e,
-                }
-            }
-            return Err(last);
+            return view.call(req).await;
         }
+        let mut last = RsmError::NoLeader;
         let mut rest = view.members().iter();
         let mut asked = futures_util::stream::FuturesUnordered::new();
         loop {
@@ -1386,52 +1418,91 @@ fn advance(row: &mut MoveRow, p: &super::mover::Progress) {
     row.updated_us = wall_us();
 }
 
-/// Write move row `row` through any catalog member (best effort: the next
-/// write carries everything).
-async fn put_move(view: &ClusterView, row: &MoveRow) {
-    let Ok(value) = serde_json::to_value(row) else {
-        return;
-    };
+/// Write move row `row` over the one the catalog holds at version `over`:
+/// what the catalog holds then, and its version. That is another row, and
+/// nothing is written, when another node wrote the row first, or an earlier
+/// write of this node was stored and its answer lost. This node's copy takes
+/// what the catalog holds, never what it was only asked to hold.
+async fn put_move(
+    view: &ClusterView,
+    row: &MoveRow,
+    over: u64,
+) -> Result<(MoveRow, u64), RsmError> {
+    let bad = |e: serde_json::Error| RsmError::Internal(format!("move {}: {e}", row.id));
+    let key = cat::move_key(&row.id);
     let w = CatalogWrite {
-        key: cat::move_key(&row.id),
-        value,
-        if_version: None,
+        key: key.clone(),
+        value: serde_json::to_value(row).map_err(bad)?,
+        if_version: Some(over),
     };
-    for m in view.members() {
-        if m.cluster(ctx(), ClusterReq::Write(w.clone())).await.is_ok() {
-            break;
+    let (held, version) = match view.write(w).await? {
+        Some(version) => (row.clone(), version),
+        None => {
+            let r = view.row(&key).await?.ok_or_else(|| {
+                RsmError::Internal(format!("the catalog holds no move {}", row.id))
+            })?;
+            (serde_json::from_value(r.value).map_err(bad)?, r.version)
         }
-    }
+    };
     let mut copy = view.copy.write().unwrap_or_else(|e| e.into_inner());
-    copy.moves.insert(row.id.clone(), row.clone());
+    // A copy at this version or above holds this row already, or a later one.
+    if version > copy.version {
+        copy.moves.insert(row.id.clone(), held.clone());
+    }
+    Ok((held, version))
 }
 
-/// Record `tenant`'s new home sub-cluster `to` in the cluster catalog and in
-/// this node's local copy, raising its version past any previous row.
-async fn put_home(view: &ClusterView, tenant: &str, to: usize, min_version: Option<u64>) {
-    let prev = view.copy().homes.get(tenant).map_or(1, |h| h.version);
-    let version = min_version.unwrap_or(prev + 1).max(prev + 1);
-    let row = cat::HomeRow {
-        tenant: tenant.to_string(),
-        sub_cluster: to,
-        version,
-        updated_us: wall_us(),
-    };
-    let Ok(value) = serde_json::to_value(&row) else {
-        return;
-    };
-    let w = CatalogWrite {
-        key: cat::home_key(tenant),
-        value,
-        if_version: None,
-    };
-    for m in view.members() {
-        if m.cluster(ctx(), ClusterReq::Write(w.clone())).await.is_ok() {
-            break;
+/// Record in the catalog that sub-cluster `to` is `tenant`'s home, as its own
+/// group (`target`) says, above any version recorded before. A home that has
+/// moved on since is its later move's to record.
+async fn put_home(
+    view: &ClusterView,
+    target: &dyn Rsm,
+    tenant: &str,
+    to: usize,
+) -> Result<(), RsmError> {
+    use crate::rsm::moving::{Here, MoveOut, MoveReq};
+    let key = cat::home_key(tenant);
+    loop {
+        // The catalog's row before the group's: a home recorded after this
+        // read fails the write below.
+        let held = view.row(&key).await?;
+        let owner = MoveReq::Owner {
+            tenant: tenant.to_string(),
+            namespace: String::new(),
+        };
+        let tctx = ReqCtx::new(tenant, Deadline::after(Duration::from_secs(10)));
+        let owned = match target.moving(tctx, owner).await? {
+            MoveOut::Owner(Some(o)) if o.here(to) == Here::Active => o.version,
+            _ => return Ok(()),
+        };
+        let prev = held
+            .as_ref()
+            .and_then(|r| serde_json::from_value::<cat::HomeRow>(r.value.clone()).ok());
+        let there = |h: &cat::HomeRow| h.sub_cluster == to && h.version >= owned;
+        if prev.as_ref().is_some_and(there) {
+            return Ok(());
+        }
+        let row = cat::HomeRow {
+            tenant: tenant.to_string(),
+            sub_cluster: to,
+            version: owned.max(prev.map_or(1, |h| h.version) + 1),
+            updated_us: wall_us(),
+        };
+        let w = CatalogWrite {
+            key: key.clone(),
+            value: serde_json::to_value(&row).map_err(|e| RsmError::Internal(e.to_string()))?,
+            if_version: Some(held.map_or(0, |r| r.version)),
+        };
+        if view.write(w).await?.is_some() {
+            let mut copy = view.copy.write().unwrap_or_else(|e| e.into_inner());
+            let newer = |h: &cat::HomeRow| h.version < row.version;
+            if copy.homes.get(tenant).is_none_or(newer) {
+                copy.homes.insert(tenant.to_string(), row);
+            }
+            return Ok(());
         }
     }
-    let mut copy = view.copy.write().unwrap_or_else(|e| e.into_inner());
-    copy.homes.insert(tenant.to_string(), row);
 }
 
 impl GroupRouter {
@@ -1672,7 +1743,7 @@ impl GroupRouter {
         }
         let id = format!("m-{}", uuid_hex());
         let now = wall_us();
-        let mut row = MoveRow {
+        let row = MoveRow {
             id: id.clone(),
             tenant: tenant.to_string(),
             namespace: if home { String::new() } else { ns.to_string() },
@@ -1702,18 +1773,25 @@ impl GroupRouter {
             value: serde_json::to_value(&row).map_err(|e| RsmError::Internal(e.to_string()))?,
             if_version: Some(0),
         };
-        if self.write_catalog(w).await?.is_none() {
+        let Some(version) = self.write_catalog(w).await? else {
             return Ok(refusal(
                 409,
                 "move_running",
                 "a move with this id exists",
                 Value::Null,
             ));
-        }
+        };
         // Every group through its members, this node's own too: a move's
         // reads are its leader's, and the leader may be another node or
         // change while the move runs.
-        let groups = self.move_groups(&view, &copy, tenant, from, to);
+        let mut groups = self.move_groups(&view, &copy, tenant, from, to);
+        if let Some(way) = &*view
+            .test_move_groups
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+        {
+            groups = way(groups);
+        }
         let catalogs = self.catalogs.clone();
         let cancel_view = view.clone();
         let cancel_id = id.clone();
@@ -1743,29 +1821,45 @@ impl GroupRouter {
             let report = move |p: &super::mover::Progress| {
                 *feed.lock().unwrap_or_else(|e| e.into_inner()) = Some(p.clone());
             };
-            let writer_row = Arc::new(Mutex::new(row.clone()));
+            // The row, and the version the catalog holds it at: each write
+            // goes over the one before it, so none that arrives late does
+            // over a later one.
+            let writer_row = Arc::new(Mutex::new((row, version)));
             let (wv, wl, wr) = (view.clone(), latest.clone(), writer_row.clone());
             let writer = tokio::spawn(async move {
                 // The row follows the driver every second it moves, and at
                 // least every 10 seconds: a row that stops changing tells the
                 // catalog the driver is gone (`supervise_moves`).
                 let mut beat = Instant::now();
+                let mut stored = true;
                 loop {
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     let p = wl.lock().unwrap_or_else(|e| e.into_inner()).take();
-                    if p.is_none() && beat.elapsed() < MOVE_HEARTBEAT {
+                    if p.is_none() && stored && beat.elapsed() < MOVE_HEARTBEAT {
                         continue;
                     }
                     beat = Instant::now();
-                    let r = {
-                        let mut r = wr.lock().unwrap_or_else(|e| e.into_inner());
+                    let (r, over) = {
+                        let mut w = wr.lock().unwrap_or_else(|e| e.into_inner());
                         match &p {
-                            Some(p) => advance(&mut r, p),
-                            None => r.updated_us = wall_us(),
+                            Some(p) => advance(&mut w.0, p),
+                            None => w.0.updated_us = wall_us(),
                         }
-                        r.clone()
+                        w.clone()
                     };
-                    put_move(&wv, &r).await;
+                    // Its end is written below, once all it says is so.
+                    if r.ended() {
+                        return;
+                    }
+                    let held = put_move(&wv, &r, over).await;
+                    stored = matches!(&held, Ok((h, _)) if *h == r);
+                    match held {
+                        // The catalog took the driver for gone and ended the
+                        // move: the driver is refused at its next step.
+                        Ok((h, _)) if h.ended() => return,
+                        Ok((_, v)) => wr.lock().unwrap_or_else(|e| e.into_inner()).1 = v,
+                        Err(_) => {}
+                    }
                 }
             });
             let out = match &undoes {
@@ -1788,35 +1882,34 @@ impl GroupRouter {
                 None => super::mover::run(&groups, spec, opts, &report).await,
             };
             writer.abort();
+            let _ = writer.await;
             // Tests: a driver that "died" takes its whole task with it, as a
             // node that stops would: no last row; the catalog settles it.
             if matches!(&out, Err(e) if e.code == super::mover::DRIVER_DIED) {
                 view.test_driver_died.notify_one();
                 return;
             }
-            row = writer_row.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let (mut row, mut over) = writer_row.lock().unwrap_or_else(|e| e.into_inner()).clone();
             if let Some(p) = latest.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 advance(&mut row, &p);
             }
+            let new_home = (home && out.is_ok()).then(|| groups.target.clone());
+            // Not over: the row stays open with what the driver last knew and
+            // why it stops, and `supervise_moves` ends it from what the groups
+            // say, without waiting for the row to go stale.
+            if let Err(e) = &out {
+                if e.open {
+                    tracing::warn!(target: "rsm", move_id = %row.id, step = %row.step, code = %e.code, error = %e.message, "moves: a move's driver stops before its end is known; the catalog ends it");
+                    row.error = Some(format!("{}: {}", e.code, e.message));
+                    row.updated_us = wall_us();
+                    if let Err(e) = put_move(&view, &row, over).await {
+                        tracing::warn!(target: "rsm", move_id = %row.id, error = %e, "moves: the catalog did not take why a move's driver stopped");
+                    }
+                    return;
+                }
+            }
             match out {
                 Ok(moved) => {
-                    if home {
-                        let v = match groups
-                            .target
-                            .moving(
-                                ReqCtx::new(&tenant_s, Deadline::after(Duration::from_secs(10))),
-                                crate::rsm::moving::MoveReq::Owner {
-                                    tenant: tenant_s.clone(),
-                                    namespace: String::new(),
-                                },
-                            )
-                            .await
-                        {
-                            Ok(crate::rsm::moving::MoveOut::Owner(Some(o))) => Some(o.version),
-                            _ => None,
-                        };
-                        put_home(&view, &tenant_s, to, v).await;
-                    }
                     row.step = "keeping".into();
                     row.paused_ms = Some(moved.paused.as_millis() as u64);
                     row.passes = moved.passes;
@@ -1824,7 +1917,7 @@ impl GroupRouter {
                         Some(wall_us() + crate::rsm::moving::keep_seconds() as i64 * 1_000_000);
                 }
                 Err(e) => {
-                    row.step = if e.given_away { "failed" } else { "calledOff" }.into();
+                    row.step = "calledOff".into();
                     row.error = Some(format!("{}: {}", e.code, e.message));
                 }
             }
@@ -1833,8 +1926,37 @@ impl GroupRouter {
                 at_us: wall_us(),
             });
             row.updated_us = wall_us();
-            put_move(&view, &row).await;
             catalogs.forget(&tenant_s);
+            // The end, until the catalog holds one: it may take no write now.
+            // The new home goes first: nobody looks at a move that is over. A
+            // node that closes meanwhile is not held open for it, and leaves
+            // the move to `supervise_moves`.
+            let weak = Arc::downgrade(&view);
+            drop((view, groups));
+            let mut warned = false;
+            while let Some(view) = weak.upgrade() {
+                let held = async {
+                    if let Some(target) = &new_home {
+                        put_home(&view, &**target, &tenant_s, to).await?;
+                    }
+                    put_move(&view, &row, over).await
+                };
+                match held.await {
+                    // The driver saw the move through: a catalog that took it
+                    // for gone and called the move off is wrong.
+                    Ok((h, at)) if h.step == "calledOff" && row.step == "keeping" => over = at,
+                    Ok((h, _)) if h.ended() => break,
+                    // A write of its progress whose answer was lost.
+                    Ok((_, at)) => over = at,
+                    Err(e) => {
+                        if !std::mem::replace(&mut warned, true) {
+                            tracing::warn!(target: "rsm", move_id = %row.id, step = %row.step, error = %e, "moves: the catalog did not take how a move ended; sent again every second until it does");
+                        }
+                        drop(view);
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                }
+            }
         });
         Ok(ApiOut::json(201, &json!({ "id": id }).to_string()))
     }
@@ -1883,6 +2005,7 @@ impl GroupRouter {
     /// move took the namespace, so it holds it frozen; this serves what it
     /// holds there, older than what it served before the restore.
     async fn release_after_restore(&self, id: &str) -> Result<ApiOut, RsmError> {
+        use crate::rsm::moving::{MoveOp, MoveOut, MoveReq, MoveSpec, OwnerState};
         let view = self.cluster.clone().expect("checked");
         let copy = view.copy();
         let Some(m) = copy.moves.get(id).cloned() else {
@@ -1894,27 +2017,65 @@ impl GroupRouter {
             ));
         };
         let groups = self.move_groups(&view, &copy, &m.tenant, m.from, m.to);
-        let spec = crate::rsm::moving::MoveSpec {
+        // In the tenant's own name: a group refuses a move command that comes
+        // in another's.
+        let tctx = || ReqCtx::new(&m.tenant, Deadline::after(Duration::from_secs(10)));
+        let owner_in = |g: Arc<dyn Rsm>| {
+            let req = MoveReq::Owner {
+                tenant: m.tenant.clone(),
+                namespace: m.namespace.clone(),
+            };
+            async move {
+                match g.moving(tctx(), req).await? {
+                    MoveOut::Owner(o) => Ok(o),
+                    other => Err(RsmError::Internal(format!("an owner read: {other:?}"))),
+                }
+            }
+        };
+        let not_held = || {
+            refusal(
+                409,
+                "not_held",
+                format!(
+                    "namespace {} is not held after a restore in sub-cluster {}",
+                    m.namespace, m.to
+                ),
+                Value::Null,
+            )
+        };
+        let held = owner_in(groups.target.clone()).await?.is_some_and(|o| {
+            o.move_id.as_deref() == Some(m.id.as_str())
+                && o.state == Some(OwnerState::Frozen)
+                && o.deadline_us.is_none()
+        });
+        if !held {
+            return Ok(not_held());
+        }
+        // Released at the highest version the other groups know, the move's:
+        // the source judges by it whether the target has the namespace, and
+        // the tenant's default group whether a later move is later.
+        let mut version = 0;
+        for g in [&groups.home, &groups.source] {
+            if let Ok(Some(o)) = owner_in(g.clone()).await {
+                version = version.max(o.version);
+            }
+        }
+        let spec = MoveSpec {
             id: m.id.clone(),
             tenant: m.tenant.clone(),
             namespace: m.namespace.clone(),
             from: m.to,
             to: m.to,
-            version: 0,
+            version,
         };
-        let req = crate::rsm::moving::MoveReq::Write(crate::rsm::moving::MoveOp::Thaw { spec });
-        match groups.target.moving(ctx(), req).await {
-            Ok(crate::rsm::moving::MoveOut::Written { index }) if index > 0 => Ok(ApiOut::json(
+        let req = MoveReq::Write(MoveOp::Thaw { spec });
+        match groups.target.moving(tctx(), req).await {
+            Ok(MoveOut::Written { index }) if index > 0 => Ok(ApiOut::json(
                 200,
                 &json!({"move": id, "namespace": m.namespace, "subCluster": m.to, "released": true})
                     .to_string(),
             )),
-            Ok(_) => Ok(refusal(
-                409,
-                "not_held",
-                format!("namespace {} is not held after a restore in sub-cluster {}", m.namespace, m.to),
-                Value::Null,
-            )),
+            Ok(_) => Ok(not_held()),
             Err(e) => Err(e),
         }
     }
@@ -2305,10 +2466,10 @@ impl GroupRouter {
         }
     }
 
-    /// Moves whose driver is gone (their row stopped changing) are ended
-    /// from the groups' own rows ([`super::mover::settle`]) by the node
-    /// whose catalog group leads, and their row says how. How many it
-    /// looked at.
+    /// Moves whose driver is gone (it said why it stopped before the end, or
+    /// their row stopped changing) are ended from the groups' own rows
+    /// ([`super::mover::settle`]) by the node whose catalog group leads, and
+    /// their row says how. How many it looked at.
     pub async fn supervise_moves(&self) -> usize {
         let Some(view) = self.cluster.clone() else {
             return 0;
@@ -2319,17 +2480,27 @@ impl GroupRouter {
         if !local.leads(cat::TENANT) || self.group(self.local_sub_cluster()).is_standby() {
             return 0;
         }
-        let copy = view.copy();
+        // The rows as the catalog holds them, each with its version: an end is
+        // written over the row it was judged by, never over a later one.
+        let read = ClusterReq::Rows { since: 0 };
+        let Ok(ClusterOut::Rows(out)) = local.cluster(ctx(), read).await else {
+            return 0;
+        };
+        let mut copy = CatalogCopy::default();
+        copy.apply(&out.rows);
         let now = wall_us();
         let stale = view
             .stale_move_us
             .load(std::sync::atomic::Ordering::Relaxed);
         let mut looked = 0;
-        for m in copy
-            .moves
-            .values()
-            .filter(|m| !m.ended() && now - m.updated_us > stale)
-        {
+        for r in &out.rows {
+            let id = r.key.strip_prefix("move/");
+            // Nobody drives it: its driver said why it stopped before the end,
+            // or its row stopped changing.
+            let m = match id.and_then(|id| copy.moves.get(id)) {
+                Some(m) if !m.ended() && (m.error.is_some() || now - m.updated_us > stale) => m,
+                _ => continue,
+            };
             looked += 1;
             let groups = self.move_groups(&view, &copy, &m.tenant, m.from, m.to);
             let spec = crate::rsm::moving::MoveSpec {
@@ -2344,23 +2515,6 @@ impl GroupRouter {
             let mut row = m.clone();
             match out {
                 Ok(super::mover::Settled::Moved) => {
-                    if m.home {
-                        let v = match groups
-                            .target
-                            .moving(
-                                ReqCtx::new(&m.tenant, Deadline::after(Duration::from_secs(10))),
-                                crate::rsm::moving::MoveReq::Owner {
-                                    tenant: m.tenant.clone(),
-                                    namespace: String::new(),
-                                },
-                            )
-                            .await
-                        {
-                            Ok(crate::rsm::moving::MoveOut::Owner(Some(o))) => Some(o.version),
-                            _ => None,
-                        };
-                        put_home(&view, &m.tenant, m.to, v).await;
-                    }
                     row.step = "keeping".into();
                     row.keep_until_us =
                         Some(now + crate::rsm::moving::keep_seconds() as i64 * 1_000_000);
@@ -2372,11 +2526,14 @@ impl GroupRouter {
                 }
                 Ok(super::mover::Settled::CalledOff) => {
                     row.step = "calledOff".into();
-                    row.error = Some(
-                        "driver_stopped: the node that ran the move stopped before the give-away; \
-                         nothing changed for clients"
+                    row.error = Some(match &m.error {
+                        Some(e) => format!(
+                            "{e}; the catalog then called it off: nothing changed for clients"
+                        ),
+                        None => "driver_stopped: the node that ran the move stopped before the \
+                                 give-away; nothing changed for clients"
                             .into(),
-                    );
+                    });
                 }
                 // The copy still goes, a chunk at a time: the next look goes on.
                 Ok(super::mover::Settled::Pending) => continue,
@@ -2390,7 +2547,18 @@ impl GroupRouter {
                 at_us: now,
             });
             row.updated_us = now;
-            put_move(&view, &row).await;
+            // The new home first, as the driver does; not stored: the next
+            // look settles the move the same way.
+            let held = async {
+                if m.home && row.step == "keeping" {
+                    put_home(&view, &*groups.target, &m.tenant, m.to).await?;
+                }
+                put_move(&view, &row, r.version).await
+            };
+            if let Err(e) = held.await {
+                tracing::warn!(target: "rsm", move_id = %m.id, step = %row.step, error = %e, "moves: how a move whose driver stopped ended could not be recorded; again in 5 seconds");
+                continue;
+            }
             self.catalogs.forget(&m.tenant);
         }
         looked

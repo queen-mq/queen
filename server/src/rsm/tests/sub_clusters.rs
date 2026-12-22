@@ -19,15 +19,21 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::rsm::batcher::BatcherConfig;
-use crate::rsm::catalog::{self as cat, ClusterOut, ClusterReq, NodeRow, SubState};
+use crate::rsm::catalog::{self as cat, CatalogWrite, ClusterOut, ClusterReq, NodeRow, SubState};
 use crate::rsm::facade::groups::cluster::ClusterView;
 use crate::rsm::facade::groups::remote::RemoteGroup;
 use crate::rsm::facade::groups::{group_place, placement_with, GroupRouter};
 use crate::rsm::facade::real::RaftFacade;
-use crate::rsm::facade::{ApiReq, Deadline, PushReq, ReqCtx, Rsm, RsmBuildCtx, RsmError};
+use crate::rsm::facade::{
+    AckOut, AckReq, ApiReq, Deadline, DepthOut, DepthReq, DlqHeadOut, DlqHeadReq, PendingReq,
+    PopDiscoverReq, PopOut, PopPinnedReq, PopReq, PushOut, PushReq, RaftHealth, RenewOut, RenewReq,
+    ReqCtx, Rsm, RsmBuildCtx, RsmError, TxnOut, TxnReq,
+};
 use crate::rsm::link::driver::LinkSetup;
 use crate::rsm::replicator::raft::cluster::group_raft_addr;
 use crate::rsm::replicator::raft::{ClusterConfig, RaftOpts};
+
+use super::moving::{billing_part, finish_part, prepare_part, set_owner_row, through};
 
 const TENANT: &str = "acme";
 const TOKEN: &str = "the-sub-clusters-token";
@@ -1007,6 +1013,817 @@ async fn a_move_whose_driver_died_is_settled_by_the_catalog() {
     assert!(held_by(&n4.data), "sub-cluster 1 still holds it");
     assert!(push(n3.router.clone(), 2).await, "and serves it");
     close(vec![n1, n2, n3, n4, n5, n6]).await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// What becomes of a write a node sends to the catalog.
+enum Fate {
+    Lands,
+    /// The member knows no leader: nothing is stored.
+    Refused,
+    /// Stored, and the answer is lost.
+    AnswerLost,
+    /// Its sender hears nothing; it is on its way until the test delivers it.
+    OnItsWay,
+}
+
+type FateOf = Box<dyn Fn(&CatalogWrite) -> Fate + Send>;
+/// One side says it is there, and waits for the other's word.
+type Stop = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+
+/// The way from one node to the catalog, as a test shapes it.
+struct Way {
+    fate: std::sync::Mutex<FateOf>,
+    /// The writes sent: once answered, or once refused, lost or on their way.
+    seen: std::sync::Mutex<Vec<CatalogWrite>>,
+    /// Where the next read stops, answered and on its way back.
+    read: std::sync::Mutex<Option<Stop>>,
+    /// The writes on their way: the word to go, then whether each was stored.
+    late: std::sync::Mutex<
+        Vec<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<bool>,
+        )>,
+    >,
+}
+
+impl Way {
+    fn new(fate: impl Fn(&CatalogWrite) -> Fate + Send + 'static) -> Arc<Way> {
+        Arc::new(Way {
+            fate: std::sync::Mutex::new(Box::new(fate)),
+            seen: Default::default(),
+            read: Default::default(),
+            late: Default::default(),
+        })
+    }
+
+    fn set(&self, fate: impl Fn(&CatalogWrite) -> Fate + Send + 'static) {
+        *self.fate.lock().unwrap() = Box::new(fate);
+    }
+
+    /// Stop the next read on its way back: its caller holds what the catalog
+    /// said then. Whether it is there, and the word to go on.
+    fn stop_a_read(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (there, is_there) = tokio::sync::oneshot::channel();
+        let (go, word) = tokio::sync::oneshot::channel();
+        *self.read.lock().unwrap() = Some((there, word));
+        (is_there, go)
+    }
+
+    /// Until `n` writes that match `what` were sent.
+    async fn saw(&self, n: usize, what: impl Fn(&CatalogWrite) -> bool, why: &str) {
+        let end = Instant::now() + Duration::from_secs(40);
+        while self.seen.lock().unwrap().iter().filter(|w| what(w)).count() < n {
+            assert!(Instant::now() < end, "{why}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Deliver what is on its way: whether the catalog stored any of it.
+    async fn deliver(&self) -> bool {
+        let late = std::mem::take(&mut *self.late.lock().unwrap());
+        assert!(!late.is_empty(), "a write is on its way");
+        let mut stored = false;
+        for (go, answer) in late {
+            let _ = go.send(());
+            stored |= answer.await.expect("delivered");
+        }
+        stored
+    }
+}
+
+/// A catalog member, reached over a [`Way`].
+struct Over {
+    member: Arc<dyn Rsm>,
+    way: Arc<Way>,
+}
+
+#[async_trait::async_trait]
+impl Rsm for Over {
+    async fn cluster(&self, ctx: ReqCtx, req: ClusterReq) -> Result<ClusterOut, RsmError> {
+        let ClusterReq::Write(w) = &req else {
+            let out = self.member.cluster(ctx, req).await;
+            let stop = self.way.read.lock().unwrap().take();
+            if let Some((there, word)) = stop {
+                let _ = there.send(());
+                let _ = word.await;
+            }
+            return out;
+        };
+        let w = w.clone();
+        let fate = (self.way.fate.lock().unwrap())(&w);
+        if matches!(fate, Fate::Lands) {
+            let out = self.member.cluster(ctx, req).await;
+            self.way.seen.lock().unwrap().push(w);
+            return out;
+        }
+        self.way.seen.lock().unwrap().push(w);
+        match fate {
+            Fate::Lands => unreachable!("above"),
+            Fate::Refused => Err(RsmError::NoLeader),
+            Fate::AnswerLost => {
+                self.member.cluster(ctx, req).await?;
+                Err(RsmError::Timeout)
+            }
+            Fate::OnItsWay => {
+                let (go, gone) = tokio::sync::oneshot::channel();
+                let (stored, was_stored) = tokio::sync::oneshot::channel();
+                let (tell, answer) = tokio::sync::oneshot::channel();
+                self.way.late.lock().unwrap().push((go, was_stored));
+                let member = self.member.clone();
+                tokio::spawn(async move {
+                    let _ = gone.await;
+                    let ctx = ReqCtx::new(cat::TENANT, Deadline::after(Duration::from_secs(10)));
+                    let out = member.cluster(ctx, req).await;
+                    let _ = stored.send(matches!(out, Ok(ClusterOut::Written(Some(_)))));
+                    let _ = tell.send(out);
+                });
+                match tokio::time::timeout(Duration::from_millis(300), answer).await {
+                    Ok(Ok(out)) => out,
+                    _ => Err(RsmError::Timeout),
+                }
+            }
+        }
+    }
+    fn cluster_reports(&self) -> Option<Arc<cat::Reports>> {
+        self.member.cluster_reports()
+    }
+    fn leads(&self, tenant: &str) -> bool {
+        self.member.leads(tenant)
+    }
+    fn health(&self) -> RaftHealth {
+        self.member.health()
+    }
+    async fn push(&self, _: ReqCtx, _: PushReq) -> Result<PushOut, RsmError> {
+        Err(RsmError::Unsupported)
+    }
+    async fn pop_wildcard(&self, _: ReqCtx, _: PopReq) -> Result<PopOut, RsmError> {
+        Err(RsmError::Unsupported)
+    }
+    async fn pop_pinned(&self, _: ReqCtx, _: PopPinnedReq) -> Result<PopOut, RsmError> {
+        Err(RsmError::Unsupported)
+    }
+    async fn pop_discover(&self, _: ReqCtx, _: PopDiscoverReq) -> Result<PopOut, RsmError> {
+        Err(RsmError::Unsupported)
+    }
+    async fn ack(&self, _: ReqCtx, _: AckReq) -> Result<AckOut, RsmError> {
+        Err(RsmError::Unsupported)
+    }
+    async fn renew(&self, _: ReqCtx, _: RenewReq) -> Result<RenewOut, RsmError> {
+        Err(RsmError::Unsupported)
+    }
+    async fn transaction(&self, _: ReqCtx, _: TxnReq) -> Result<TxnOut, RsmError> {
+        Err(RsmError::Unsupported)
+    }
+    async fn dlq_head(&self, _: ReqCtx, _: DlqHeadReq) -> Result<DlqHeadOut, RsmError> {
+        Err(RsmError::Unsupported)
+    }
+    async fn has_pending(&self, _: ReqCtx, _: PendingReq) -> Result<bool, RsmError> {
+        Err(RsmError::Unsupported)
+    }
+    async fn depth(&self, _: ReqCtx, _: DepthReq) -> Result<DepthOut, RsmError> {
+        Err(RsmError::Unsupported)
+    }
+}
+
+/// A router of node `n` of its own, that reaches the catalog over `way`.
+async fn router_over(n: &Node, way: &Arc<Way>) -> Arc<GroupRouter> {
+    let view = n.router.cluster_view().expect("a view");
+    let sub = view.me.sub_cluster;
+    let members = view
+        .members()
+        .iter()
+        .map(|m| -> Arc<dyn Rsm> {
+            Arc::new(Over {
+                member: m.clone(),
+                way: way.clone(),
+            })
+        })
+        .collect();
+    let groups = (0..=sub)
+        .map(|g| -> Arc<dyn Rsm> {
+            if g == sub {
+                n.data.clone()
+            } else {
+                Arc::new(RemoteGroup::new(g, Vec::new(), Some(TOKEN.into())))
+            }
+        })
+        .collect();
+    let local = (0..=sub).map(|g| g == sub).collect();
+    let dir = std::env::temp_dir();
+    let own = ClusterView::new(view.me.clone(), members, None, dir, Some(TOKEN.into()));
+    let r = GroupRouter::with_remote(groups, local, 1, HashMap::new()).with_cluster(own);
+    while r.report_once().await == 0 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Arc::new(r)
+}
+
+/// Sub-clusters 0 (nodes 1-3, the catalog's members) and 1 (nodes 4-6),
+/// every node knowing them all.
+async fn two_sub_clusters(tag: &str) -> (PathBuf, Vec<Node>) {
+    let root = scratch(tag);
+    let ports = free_ports(6);
+    let mut nodes = open_nodes(&root, &ports, SUB0, 0, SUB0).await;
+    nodes.extend(open_nodes(&root, &ports, SUB1, 1, SUB1).await);
+    let all: Vec<&Node> = nodes.iter().collect();
+    ready(&all).await;
+    report_all(&all).await;
+    (root, nodes)
+}
+
+/// Sub-cluster `g`'s group, through the nodes that run it.
+fn group_through(nodes: &[Node], g: usize) -> RemoteGroup {
+    let me = |n: &Node| n.router.cluster_view().expect("a view").me.clone();
+    let addrs = nodes
+        .iter()
+        .map(me)
+        .filter(|m| m.sub_cluster == g)
+        .map(|m| group_raft_addr(&m.raft, g).expect("addr"))
+        .collect();
+    RemoteGroup::new(g, addrs, Some(TOKEN.into()))
+}
+
+/// Row `key` of the catalog and its version, read of a member itself.
+async fn catalog_row(nodes: &[Node], key: &str) -> Option<(Value, u64)> {
+    let end = Instant::now() + Duration::from_secs(30);
+    loop {
+        for n in nodes {
+            let Some(c) = &n.catalog else { continue };
+            let read = ClusterReq::Rows { since: 0 };
+            if let Ok(ClusterOut::Rows(out)) = Rsm::cluster(&**c, ctx(), read).await {
+                let row = out.rows.into_iter().find(|r| r.key == key);
+                return row.map(|r| (r.value, r.version));
+            }
+        }
+        assert!(Instant::now() < end, "a catalog member answers");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Move `id`'s row in the catalog, once `done` or after 15 s as it is.
+async fn move_row(nodes: &[Node], id: &str, done: impl Fn(&cat::MoveRow) -> bool) -> cat::MoveRow {
+    let end = Instant::now() + Duration::from_secs(15);
+    loop {
+        let (v, _) = catalog_row(nodes, &cat::move_key(id)).await.expect("a row");
+        let row: cat::MoveRow = serde_json::from_value(v).expect("a move's row");
+        if done(&row) || Instant::now() >= end {
+            return row;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The move a write of the catalog carries.
+fn move_in(w: &CatalogWrite) -> Option<cat::MoveRow> {
+    let v = w.key.starts_with("move/").then(|| w.value.clone())?;
+    Some(serde_json::from_value(v).expect("a move's row"))
+}
+
+/// A write that says how a move ended.
+fn ends(w: &CatalogWrite) -> bool {
+    move_in(w).is_some_and(|m| m.ended())
+}
+
+/// A write that says how far a move is, after its first row.
+fn beats(w: &CatalogWrite) -> bool {
+    move_in(w).is_some_and(|m| !m.ended()) && w.if_version != Some(0)
+}
+
+/// `billing`, at home in sub-cluster 0 with a queue.
+async fn billing_at_home(nodes: &[Node]) {
+    let (s, b) = api(
+        &*nodes[0].router,
+        "POST",
+        "/api/v1/configure",
+        json!({"queue": "billing.orders", "namespace": "billing"}),
+    )
+    .await;
+    assert!(s < 300, "configure: {s} {b}");
+}
+
+/// [`billing_at_home`], and a step across namespaces open on it: a move of it
+/// waits before its freeze until [`let_freeze`].
+async fn billing_held_before_a_freeze(nodes: &[Node]) {
+    billing_at_home(nodes).await;
+    let g0 = group_through(nodes, 0);
+    let vote = prepare_part(&g0, ctx(), OPEN_STEP, &billing_part("step")).await;
+    assert_eq!(vote.expect("prepare")["vote"], "yes");
+}
+
+const OPEN_STEP: &str = "0193b1c2-0000-7000-8000-00000000f0aa";
+
+async fn let_freeze(nodes: &[Node]) {
+    finish_part(
+        &group_through(nodes, 0),
+        OPEN_STEP,
+        true,
+        &billing_part("step"),
+    )
+    .await;
+}
+
+/// Start moving `billing` to sub-cluster 1 from router `r`: the move's id.
+async fn start_billing(r: &GroupRouter) -> String {
+    let (s, b) = api(
+        r,
+        "POST",
+        "/api/v1/cluster/moves",
+        json!({"tenant": TENANT, "namespaces": ["billing"], "to": 1}),
+    )
+    .await;
+    assert_eq!(s, 201, "{b}");
+    b["id"].as_str().expect("an id").to_string()
+}
+
+/// Seen in Jepsen (mv-dlq-skip-step, 2026-12-21): the catalog had no leader
+/// when a move ended. Its last row was sent once and lost, the catalog said
+/// "following" for a minute and then called the finished move off. The last
+/// row is sent until it is stored, also over a write whose answer was lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_moves_end_is_stored_once_the_catalog_takes_writes_again() {
+    let (root, nodes) = two_sub_clusters("end-refused").await;
+    billing_held_before_a_freeze(&nodes).await;
+    // The driver never learns that a row of its progress was stored, and no
+    // member takes the last one.
+    let way = Way::new(|w| match () {
+        _ if ends(w) => Fate::Refused,
+        _ if beats(w) => Fate::AnswerLost,
+        _ => Fate::Lands,
+    });
+    let driver = router_over(&nodes[4], &way).await;
+    let id = start_billing(&driver).await;
+    way.saw(1, beats, "the driver writes how far it is").await;
+    let_freeze(&nodes).await;
+    way.saw(CATALOG.len(), ends, "the driver writes the end")
+        .await;
+    let meanwhile = move_row(&nodes, &id, |_| true).await;
+    assert!(!meanwhile.ended(), "refused: {meanwhile:?}");
+    let own = driver.cluster_view().expect("a view").copy();
+    // The catalog takes writes again.
+    way.set(|_| Fate::Lands);
+    let last = move_row(&nodes, &id, cat::MoveRow::ended).await;
+    assert_eq!(last.step, "keeping", "the move ended: {last:?}");
+    assert!(
+        last.keep_until_us.is_some() && last.error.is_none(),
+        "{last:?}"
+    );
+    assert!(
+        own.moves.get(&id).is_none_or(|m| !m.ended()),
+        "the driver's node holds no end the catalog does not: {:?}",
+        own.moves.get(&id)
+    );
+    drop(driver);
+    close(nodes).await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A node that closes while the driver it ran still waits for the catalog to
+/// take a move's end is not held open: the catalog ends the move.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_node_closes_while_the_catalog_takes_no_end_of_its_move() {
+    let (root, nodes) = two_sub_clusters("end-closes").await;
+    billing_at_home(&nodes).await;
+    let way = Way::new(|w| match ends(w) {
+        true => Fate::Refused,
+        false => Fate::Lands,
+    });
+    // A member of the catalog: its driver writes to its own group first.
+    let driver = router_over(&nodes[0], &way).await;
+    start_billing(&driver).await;
+    way.saw(CATALOG.len(), ends, "the driver writes the end")
+        .await;
+    drop(driver);
+    close(nodes).await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A row of a move's progress still on its way when the move ends (a member
+/// that lost its majority may store it much later) does not replace the end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_late_write_of_a_moves_progress_does_not_replace_its_end() {
+    let (root, nodes) = two_sub_clusters("late-beat").await;
+    billing_held_before_a_freeze(&nodes).await;
+    let way = Way::new(|w| match beats(w) {
+        true => Fate::OnItsWay,
+        false => Fate::Lands,
+    });
+    let driver = router_over(&nodes[4], &way).await;
+    let id = start_billing(&driver).await;
+    way.saw(1, beats, "the driver writes how far it is").await;
+    let_freeze(&nodes).await;
+    let last = move_row(&nodes, &id, cat::MoveRow::ended).await;
+    assert_eq!(last.step, "keeping", "the move ended: {last:?}");
+    let stored = way.deliver().await;
+    assert_eq!(
+        move_row(&nodes, &id, |_| true).await,
+        last,
+        "the late row was stored: {stored}"
+    );
+    drop(driver);
+    close(nodes).await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The node whose catalog group leads.
+async fn catalog_leader(nodes: &[Node]) -> &Node {
+    let end = Instant::now() + Duration::from_secs(30);
+    loop {
+        let leads = |n: &&Node| n.catalog.as_ref().is_some_and(|c| c.leads(cat::TENANT));
+        if let Some(n) = nodes.iter().find(leads) {
+            return n;
+        }
+        assert!(Instant::now() < end, "the catalog has a leader");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Write move row `row` over the catalog's row at `version`, as another node
+/// does.
+async fn write_move(nodes: &[Node], row: &cat::MoveRow, version: u64) {
+    let c = catalog_leader(nodes).await.catalog.as_ref().expect("led");
+    let w = CatalogWrite {
+        key: cat::move_key(&row.id),
+        value: serde_json::to_value(row).expect("json"),
+        if_version: Some(version),
+    };
+    match Rsm::cluster(&**c, ctx(), ClusterReq::Write(w)).await {
+        Ok(ClusterOut::Written(Some(_))) => {}
+        other => panic!("written, not {other:?}"),
+    }
+}
+
+/// A router of the catalog leader's node, over `way`, that takes every move
+/// not over yet for one whose driver is gone.
+async fn supervisor_over(nodes: &[Node], way: &Arc<Way>) -> Arc<GroupRouter> {
+    let r = router_over(catalog_leader(nodes).await, way).await;
+    let view = r.cluster_view().expect("a view");
+    view.stale_move_us.store(0, Ordering::Relaxed);
+    r
+}
+
+/// The driver of a move started at node `n` died after `step`, as if its node
+/// stopped there: the move's id.
+async fn dies_after(n: &Node, step: &'static str, path: &str, body: Value) -> String {
+    let view = n.router.cluster_view().expect("a view");
+    *view.test_die_after.lock().unwrap() = Some(step);
+    let (s, b) = api(&*n.router, "POST", path, body).await;
+    assert_eq!(s, 201, "{b}");
+    let died = view.test_driver_died.notified();
+    tokio::time::timeout(Duration::from_secs(30), died)
+        .await
+        .expect("the driver dies");
+    *view.test_die_after.lock().unwrap() = None;
+    b["id"].as_str().expect("an id").to_string()
+}
+
+/// The last row of move `id`'s driver, written over the row the catalog holds.
+async fn drivers_last_row(nodes: &[Node], id: &str) -> cat::MoveRow {
+    let (v, version) = catalog_row(nodes, &cat::move_key(id)).await.expect("a row");
+    let last = cat::MoveRow {
+        step: "keeping".into(),
+        paused_ms: Some(42),
+        keep_until_us: Some(i64::MAX),
+        ..serde_json::from_value(v).expect("a move's row")
+    };
+    write_move(nodes, &last, version).await;
+    last
+}
+
+/// The catalog settles a move from its groups' rows, and its driver's last row
+/// lands meanwhile, as the catalog's own is on its way or before it is made:
+/// the driver's row stays, with what only the driver knows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn the_catalogs_end_of_a_move_does_not_replace_its_drivers() {
+    let (root, nodes) = two_sub_clusters("two-ends").await;
+    billing_at_home(&nodes).await;
+    let mv = json!({"tenant": TENANT, "namespaces": ["billing"], "to": 1});
+    let id = dies_after(&nodes[4], "taken", "/api/v1/cluster/moves", mv).await;
+    let way = Way::new(|w| match ends(w) {
+        true => Fate::OnItsWay,
+        false => Fate::Lands,
+    });
+    let catalog = supervisor_over(&nodes, &way).await;
+    catalog.supervise_moves().await;
+    way.saw(1, ends, "the catalog ends the move").await;
+    let last = drivers_last_row(&nodes, &id).await;
+    let stored = way.deliver().await;
+    assert_eq!(
+        move_row(&nodes, &id, |_| true).await,
+        last,
+        "the catalog's row was stored: {stored}"
+    );
+
+    // The move back: the catalog has read its rows, and settles it from them.
+    let undo = format!("/api/v1/cluster/moves/{id}/undo");
+    let back = dies_after(&nodes[4], "taken", &undo, Value::Null).await;
+    way.set(|_| Fate::Lands);
+    let (read, go) = way.stop_a_read();
+    let c = catalog.clone();
+    let look = tokio::spawn(async move { c.supervise_moves().await });
+    tokio::time::timeout(Duration::from_secs(30), read)
+        .await
+        .expect("the catalog reads its rows")
+        .expect("a read");
+    let last = drivers_last_row(&nodes, &back).await;
+    go.send(()).expect("the catalog waits");
+    assert_eq!(look.await.expect("a look"), 1);
+    assert_eq!(move_row(&nodes, &back, |_| true).await, last);
+    drop(catalog);
+    close(nodes).await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Push order `n` of `billing` through router `r`: whether it was taken.
+async fn push_order(r: &GroupRouter, n: u64) -> bool {
+    let raw = json!({"items": [{"queue": "billing.orders", "partition": "p0",
+                                "payload": {"n": n}, "transactionId": format!("o-{n}")}]})
+    .to_string()
+    .into_bytes();
+    let out = r.push(ctx(), PushReq { raw }).await;
+    out.is_ok_and(|o| o.body.contains("queued"))
+}
+
+/// The driver asks the source to give the namespace away, and hears from it no
+/// more. Until 2026-12-22 it took that for a no and dropped the target's copy,
+/// though the source had given the namespace away: then no sub-cluster served
+/// it. It drops nothing now, and says that the end is not known: the catalog
+/// ends the move from what the groups say, whichever it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_move_whose_give_away_goes_unanswered_is_ended_by_the_catalog() {
+    use crate::rsm::facade::groups::mover::MoveGroups;
+    use crate::rsm::moving::{MoveOp, MoveReq};
+    let (root, nodes) = two_sub_clusters("unanswered").await;
+    billing_at_home(&nodes).await;
+    // It takes a move for one with no driver after a minute, as it always does.
+    let catalog = router_over(catalog_leader(&nodes).await, &Way::new(|_| Fate::Lands)).await;
+    let mut orders = 0;
+    for given in [false, true] {
+        for _ in 0..3 {
+            orders += 1;
+            assert!(push_order(&nodes[1].router, orders).await, "given: {given}");
+        }
+        let driver = router_over(&nodes[4], &Way::new(|_| Fate::Lands)).await;
+        let view = driver.cluster_view().expect("a view");
+        *view.test_move_groups.lock().unwrap() = Some(Box::new(move |g: MoveGroups| {
+            let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let source = through(&g.source, move |g, ctx, req| {
+                let gone = gone.clone();
+                Box::pin(async move {
+                    let asked = matches!(req, MoveReq::Write(MoveOp::GiveAway { .. }));
+                    if gone.fetch_or(asked, Ordering::SeqCst) || (asked && !given) {
+                        return Err(RsmError::InDoubt);
+                    }
+                    let out = g.moving(ctx, req).await;
+                    match asked {
+                        true => Err(RsmError::InDoubt),
+                        false => out,
+                    }
+                })
+            });
+            MoveGroups { source, ..g }
+        }));
+        let id = start_billing(&driver).await;
+        let open = move_row(&nodes, &id, |m| m.error.is_some() || m.ended()).await;
+        let says = open.error.clone().unwrap_or_default();
+        assert!(
+            !open.ended() && says.starts_with("outcome_unknown"),
+            "given: {given}: the driver leaves it open: {open:?}"
+        );
+        let end = Instant::now() + Duration::from_secs(30);
+        let ended = loop {
+            catalog.supervise_moves().await;
+            let row = move_row(&nodes, &id, |_| true).await;
+            if row.ended() {
+                break row;
+            }
+            assert!(Instant::now() < end, "the catalog ends the move: {row:?}");
+        };
+        let (step, says) = match given {
+            true => ("keeping", "the catalog finished it"),
+            false => ("calledOff", "the catalog then called it off"),
+        };
+        let error = ended.error.clone().unwrap_or_default();
+        assert_eq!(ended.step, step, "given: {given}: {ended:?}");
+        assert!(error.contains(says), "given: {given}: {error}");
+        // One sub-cluster has every order, and takes the next one.
+        orders += 1;
+        assert!(push_order(&nodes[1].router, orders).await, "given: {given}");
+        let all = crate::rsm::facade::PopReq {
+            queue: "billing.orders".into(),
+            group: Some(format!("given-{given}")),
+            batch: 50,
+            auto_ack: false,
+            wait: false,
+            timeout_ms: 1000,
+            options: Default::default(),
+        };
+        let got = nodes[2].router.pop_wildcard(ctx(), all).await.expect("pop");
+        for n in 1..=orders {
+            let order = format!("\"o-{n}\"");
+            assert!(
+                got.body.contains(&order),
+                "given: {given}: {order} of {orders}: {}",
+                got.body
+            );
+        }
+    }
+    drop(catalog);
+    close(nodes).await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A sub-cluster restored from before it took a namespace holds it frozen
+/// until a person releases it. Released, it has the version of the move that
+/// brought it: at the one the backup knew, no later move of it would be
+/// recorded, and its source would keep its copy for good. Only a namespace
+/// that is held can be released.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_namespace_released_after_a_restore_has_its_moves_version() {
+    use crate::rsm::moving::{MoveOut, MoveReq, OwnerRow};
+    let (root, nodes) = two_sub_clusters("released").await;
+    billing_at_home(&nodes).await;
+    let id = start_billing(&nodes[4].router).await;
+    let row = move_row(&nodes, &id, cat::MoveRow::ended).await;
+    assert_eq!(row.step, "keeping", "{row:?}");
+    report_all(&nodes.iter().collect::<Vec<_>>()).await;
+    let release = format!("/api/v1/cluster/moves/{id}/release");
+    let (s, b) = api(&*nodes[4].router, "POST", &release, Value::Null).await;
+    assert_eq!((s, &b["code"]), (409, &json!("not_held")), "{b}");
+    let leader = |nodes: &[Node]| {
+        let n = nodes.iter().find(|n| n.data.leads(TENANT));
+        n.expect("a leader").data.clone()
+    };
+    // The namespace had moved before: this move gave it version 4.
+    set_owner_row(&leader(&nodes[..3]), "billing", |mut v| {
+        v["version"] = json!(4);
+        Some(v)
+    })
+    .await;
+    // As the check after a restore leaves it: the backup knew no move of it.
+    set_owner_row(&leader(&nodes[3..]), "billing", |_| {
+        Some(json!({"group": 1, "version": 1, "state": "frozen", "move": id}))
+    })
+    .await;
+    assert!(!push_order(&nodes[4].router, 1).await, "held");
+    let (s, b) = api(&*nodes[4].router, "POST", &release, Value::Null).await;
+    assert_eq!((s, &b["released"]), (200, &json!(true)), "{b}");
+    let owner = MoveReq::Owner {
+        tenant: TENANT.into(),
+        namespace: "billing".into(),
+    };
+    let at: OwnerRow = match group_through(&nodes, 1).moving(ctx(), owner).await {
+        Ok(MoveOut::Owner(Some(o))) => o,
+        other => panic!("an owner row, not {other:?}"),
+    };
+    assert_eq!((at.group, at.version, at.state), (1, 4, None), "{at:?}");
+    assert!(push_order(&nodes[4].router, 2).await, "served again");
+    close(nodes).await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The other way round: the catalog ended a move whose driver lives, cut off
+/// from it. The driver goes on, is refused, and what it writes then does not
+/// replace the end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_move_the_catalog_ended_stays_ended_while_its_driver_lives() {
+    let (root, nodes) = two_sub_clusters("driver-lives").await;
+    billing_held_before_a_freeze(&nodes).await;
+    let way = Way::new(|_| Fate::Lands);
+    let driver = router_over(&nodes[4], &way).await;
+    let id = start_billing(&driver).await;
+    let copied = move_row(&nodes, &id, |m| m.step == "following").await;
+    assert_eq!(copied.step, "following", "{copied:?}");
+    let catalog = supervisor_over(&nodes, &Way::new(|_| Fate::Lands)).await;
+    let end = Instant::now() + Duration::from_secs(30);
+    let ended = loop {
+        catalog.supervise_moves().await;
+        let row = move_row(&nodes, &id, |_| true).await;
+        if row.ended() {
+            break row;
+        }
+        assert!(Instant::now() < end, "the catalog ends the move: {row:?}");
+    };
+    assert_eq!(ended.step, "calledOff", "{ended:?}");
+    let_freeze(&nodes).await;
+    way.saw(1, ends, "the driver ends too").await;
+    assert_eq!(move_row(&nodes, &id, |_| true).await, ended);
+    drop((driver, catalog));
+    close(nodes).await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The catalog can call a move off while its driver, cut off from it, brings
+/// the move to its end. The driver saw the target take the namespace: its
+/// "keeping" goes over a "calledOff" that is not true.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_move_that_finished_is_not_left_called_off() {
+    let (root, nodes) = two_sub_clusters("not-off").await;
+    billing_at_home(&nodes).await;
+    let way = Way::new(|w| match ends(w) {
+        true => Fate::Refused,
+        false => Fate::Lands,
+    });
+    let driver = router_over(&nodes[4], &way).await;
+    let id = start_billing(&driver).await;
+    way.saw(CATALOG.len(), ends, "the driver writes the end")
+        .await;
+    let (v, version) = catalog_row(&nodes, &cat::move_key(&id))
+        .await
+        .expect("a row");
+    let off = cat::MoveRow {
+        step: "calledOff".into(),
+        ..serde_json::from_value(v).expect("a move's row")
+    };
+    write_move(&nodes, &off, version).await;
+    way.set(|_| Fate::Lands);
+    let last = move_row(&nodes, &id, |m| m.step == "keeping").await;
+    assert_eq!(last.step, "keeping", "{last:?}");
+    drop(driver);
+    close(nodes).await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A tenant's home moved while the catalog took no write. The catalog names
+/// the new home once it takes writes again, and before the move's row says it
+/// is over: nobody looks at a move that is over. So does the catalog when it
+/// ends a home move whose driver is gone; and a write of an earlier home that
+/// was on its way does not bring that home back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_tenants_new_home_is_recorded_once_the_catalog_takes_writes_again() {
+    let (root, nodes) = two_sub_clusters("home-refused").await;
+    let plain = json!({"queue": "plain"});
+    let (s, b) = api(&*nodes[0].router, "POST", "/api/v1/configure", plain).await;
+    assert!(s < 300, "configure: {s} {b}");
+    let home_key = cat::home_key(TENANT);
+    let homes = |w: &CatalogWrite| w.key.starts_with("home/");
+    let home = || async {
+        let row = catalog_row(&nodes, &home_key).await;
+        row.map(|(v, _)| v["subCluster"].as_u64().expect("a home"))
+    };
+    // The home's first write is on its way, the next ones are refused.
+    let first = std::sync::atomic::AtomicBool::new(true);
+    let way = Way::new(move |w| match homes(w) {
+        true if first.swap(false, Ordering::SeqCst) => Fate::OnItsWay,
+        true => Fate::Refused,
+        false => Fate::Lands,
+    });
+    let driver = router_over(&nodes[4], &way).await;
+    let (s, b) = api(
+        &*driver,
+        "POST",
+        "/api/v1/cluster/homes/move",
+        json!({"tenant": TENANT, "to": 1}),
+    )
+    .await;
+    assert_eq!(s, 201, "{b}");
+    let there = b["id"].as_str().expect("an id").to_string();
+    way.saw(CATALOG.len(), homes, "the driver records the home")
+        .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let meanwhile = move_row(&nodes, &there, |_| true).await;
+    assert!(
+        !meanwhile.ended(),
+        "over before its home is recorded ({:?}): {meanwhile:?}",
+        home().await
+    );
+    way.set(|_| Fate::Lands);
+    let last = move_row(&nodes, &there, cat::MoveRow::ended).await;
+    assert_eq!((last.step.as_str(), home().await), ("keeping", Some(1)));
+
+    // Back, by a driver that dies once the target took it; the catalog ends
+    // the move, first without its writes of the home.
+    report_all(&nodes.iter().collect::<Vec<_>>()).await;
+    let undo = format!("/api/v1/cluster/moves/{there}/undo");
+    let back = dies_after(&nodes[4], "taken", &undo, Value::Null).await;
+    let refused = Way::new(move |w| match homes(w) {
+        true => Fate::Refused,
+        false => Fate::Lands,
+    });
+    let catalog = supervisor_over(&nodes, &refused).await;
+    catalog.supervise_moves().await;
+    refused
+        .saw(CATALOG.len(), homes, "the catalog records the home")
+        .await;
+    let meanwhile = move_row(&nodes, &back, |_| true).await;
+    assert!(!meanwhile.ended(), "over with no home: {meanwhile:?}");
+    refused.set(|_| Fate::Lands);
+    catalog.supervise_moves().await;
+    let last = move_row(&nodes, &back, cat::MoveRow::ended).await;
+    assert_eq!((last.step.as_str(), home().await), ("keeping", Some(0)));
+    // The first move's write of the home arrives now.
+    let stored = way.deliver().await;
+    assert_eq!(home().await, Some(0), "the late home was stored: {stored}");
+    drop((driver, catalog));
+    close(nodes).await;
     let _ = std::fs::remove_dir_all(&root);
 }
 

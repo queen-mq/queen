@@ -100,6 +100,20 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
                 return Err(refuse("bad_request", "a move command names another tenant"));
             }
         }
+        // Restored or recovered, and not checked yet: the rows here say what
+        // was so then. Judged by them, a target takes half a copy, and a
+        // source calls off a move that it made.
+        let check = matches!(
+            op,
+            MoveOp::RestoredAway { .. } | MoveOp::RestoredHold { .. }
+        );
+        if self.cfg.owners.held() && !check {
+            return Err(Refusal::retry(
+                "unavailable",
+                "this sub-cluster was restored or recovered: it takes no part in a move until \
+                 it has checked the catalog's moves",
+            ));
+        }
         match op {
             MoveOp::Arrive { spec, aliases } => self.plan_arrive(ov, spec, aliases),
             MoveOp::Import {
@@ -246,6 +260,24 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
         k: &NsKey,
         row: Option<&OwnerRow>,
     ) -> Result<Vec<Effect>, Refusal> {
+        let mut effects = self.owner_put(ov, k, row)?;
+        let state = row.and_then(|r| r.guarded().then_some(r.state).flatten());
+        effects.push(Effect::FlagSet {
+            key: moving_flag(k),
+            value: moving_flag_value(state),
+        });
+        self.cfg.owners.add_planned(k.clone());
+        Ok(effects)
+    }
+
+    /// The effects that write owner row `row` alone: a row whose state, and
+    /// so the namespace's flag, stays as it is.
+    fn owner_put(
+        &self,
+        ov: &Overlay,
+        k: &NsKey,
+        row: Option<&OwnerRow>,
+    ) -> Result<Vec<Effect>, Refusal> {
         let key = namespaces::namespace_key(&k.namespace);
         let op = match row {
             Some(r) => KvOp::Put {
@@ -271,14 +303,7 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
                 "the owner row changed under this command; retry",
             ));
         }
-        let mut effects = plan.effects;
-        let state = row.and_then(|r| r.guarded().then_some(r.state).flatten());
-        effects.push(Effect::FlagSet {
-            key: moving_flag(k),
-            value: moving_flag_value(state),
-        });
-        self.cfg.owners.add_planned(k.clone());
-        Ok(effects)
+        Ok(plan.effects)
     }
 
     fn logged(&self, ov: &mut Overlay, effects: Vec<Effect>) -> Planned {
@@ -733,7 +758,11 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
             }
         }
         self.arriving(ov, spec)?;
-        let row = OwnerRow::active(me, spec.version);
+        // The row keeps the move's id: which move brought the namespace here
+        // is asked long after it (`mover::settle`, once the source's row says
+        // it no more, and `mover::check_after_restore`).
+        let mut row = OwnerRow::active(me, spec.version);
+        row.move_id = Some(spec.id.clone());
         let mut effects = self.owner_effects(ov, &k, Some(&row))?;
         // The counter rises after this entry: the batcher ends the entry
         // here (`Command::cuts_entry`), so no version of it is drawn above.
@@ -877,6 +906,13 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
                 }
                 return Err(refuse(MOVE_RUNNING, "another move holds this namespace"));
             }
+            // Under this move's id: called off here by a release that left
+            // the version as it was.
+            Some((crate::rsm::moving::Here::Active, r))
+                if r.move_id.as_deref() == Some(spec.id.as_str()) =>
+            {
+                return Err(refuse(MOVE_NOT_HERE, "the move was called off"))
+            }
             Some((crate::rsm::moving::Here::Active, r)) => r.version,
             None if self.is_home_here(ov, &spec.tenant)? => 1,
             _ => {
@@ -888,8 +924,12 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
         };
         if spec.version <= version {
             return Err(refuse(
-                "bad_request",
-                format!("a move takes the namespace at a version above {version}"),
+                MOVE_NOT_HERE,
+                format!(
+                    "the move takes the namespace at version {}, and it is at {version} here: \
+                     the move was called off, or another one went first",
+                    spec.version
+                ),
             ));
         }
         if spec.namespace.is_empty() {
@@ -1040,7 +1080,7 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
                 state: Some(OwnerState::Moved),
                 move_id: Some(spec.id.clone()),
                 keep_until_us: Some(self.now_us),
-                ..OwnerRow::active(spec.to, spec.version.max(1))
+                ..OwnerRow::active(spec.to, row.map_or(1, |r| r.version).max(spec.version))
             };
             let owner = self.owner_effects(ov, &k, Some(&moved))?;
             self.fold(ov, &owner)?;
@@ -1085,20 +1125,40 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
         self.logged(ov, effects)
     }
 
-    /// The move is off: active again at the version it had. The row keeps
-    /// the move's id: the target that reads it knows its copy is to go.
+    /// The move is off, for good: the namespace is active here, at the version
+    /// the move would have given it. Each move takes the version after its
+    /// source's, so this one's is used up: its freeze is refused from here on
+    /// however late it comes ([`Planner::plan_freeze`]), and its give-away
+    /// with it. That is what lets the target drop its copy (`mover::says`).
+    /// A move that never froze the namespace is called off the same way.
     /// `past_deadline`: only once the freeze's deadline has passed.
     fn plan_thaw(&self, ov: &mut Overlay, spec: &MoveSpec, past_deadline: bool) -> Planned {
+        let me = self.me();
         let k = spec.key();
-        let Some(frozen) = self.frozen(ov, spec)? else {
-            return Ok(Plan::Empty(Outcome::Empty));
+        if let Some(frozen) = self.frozen(ov, spec)? {
+            if past_deadline && frozen.deadline_us.is_some_and(|d| self.now_us < d) {
+                return Ok(Plan::Empty(Outcome::Empty));
+            }
+            let mut row = OwnerRow::active(me, spec.version.max(frozen.version + 1));
+            row.move_id = frozen.move_id.clone();
+            let effects = self.owner_effects(ov, &k, Some(&row))?;
+            return self.logged(ov, effects);
+        }
+        let (row, _) = self.owner_row(ov, &spec.tenant, &spec.namespace)?;
+        let row = match row {
+            Some(r) if r.here(me) == crate::rsm::moving::Here::Active => r,
+            None if self.is_home_here(ov, &spec.tenant)? => OwnerRow::active(me, 1),
+            // Not active here: this move can freeze nothing.
+            _ => return Ok(Plan::Empty(Outcome::Empty)),
         };
-        if past_deadline && frozen.deadline_us.is_some_and(|d| self.now_us < d) {
+        if past_deadline || row.version >= spec.version {
             return Ok(Plan::Empty(Outcome::Empty));
         }
-        let mut row = OwnerRow::active(self.me(), frozen.version);
-        row.move_id = frozen.move_id.clone();
-        let effects = self.owner_effects(ov, &k, Some(&row))?;
+        let used = OwnerRow {
+            version: spec.version,
+            ..row
+        };
+        let effects = self.owner_put(ov, &k, Some(&used))?;
         self.logged(ov, effects)
     }
 
@@ -1133,6 +1193,8 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
                 DropNext::Done => {
                     // Nothing kept any more: the row stays as a placement that
                     // names the new owner (routers learn from it), the flag goes.
+                    // The KV counter stays with it, for a target that was down
+                    // all the keep time and takes the namespace only now.
                     if spec.namespace.is_empty() {
                         let cat_del = self.delete_foreign_home_catalog(ov, &spec.tenant)?;
                         prefix.extend(cat_del);
@@ -1140,6 +1202,7 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
                     let r = row.expect("moved");
                     let mut kept = OwnerRow::active(r.group, r.version);
                     kept.move_id = r.move_id.clone();
+                    kept.kv_next = r.kv_next;
                     let keep_row =
                         spec.namespace.is_empty() || self.is_home_here(ov, &spec.tenant)?;
                     let effects = if keep_row {
@@ -1184,18 +1247,28 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
         }
         let me = self.me();
         let (row, _) = self.owner_row(ov, tenant, namespace)?;
-        if let Some(r) = &row {
-            if r.version >= version || r.guarded() {
-                // Newer, or this group takes part in a move of it: the
-                // move's own commands keep its row.
-                return Ok(Plan::Empty(Outcome::Empty));
-            }
-        }
-        if group == me {
+        if row.as_ref().is_some_and(|r| r.version >= version) || group == me {
             return Ok(Plan::Empty(Outcome::Empty));
         }
         let k = NsKey::new(tenant, namespace);
-        let effects = self.owner_effects(ov, &k, Some(&OwnerRow::active(group, version)))?;
+        let effects = match row {
+            // The namespace moved on while this group keeps the copy of the
+            // move that took it from here: the row names its new owner, and
+            // stays the kept copy's. Left as it was (2026-12-22), it named
+            // the group in between for good, and clients went there.
+            Some(r) if r.state == Some(OwnerState::Moved) => {
+                let on = OwnerRow {
+                    group,
+                    version,
+                    ..r
+                };
+                self.owner_put(ov, &k, Some(&on))?
+            }
+            // This group takes part in a move of it: the move's own commands
+            // keep its row.
+            Some(r) if r.guarded() => return Ok(Plan::Empty(Outcome::Empty)),
+            _ => self.owner_effects(ov, &k, Some(&OwnerRow::active(group, version)))?,
+        };
         self.logged(ov, effects)
     }
 }

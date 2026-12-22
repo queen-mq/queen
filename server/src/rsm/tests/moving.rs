@@ -802,7 +802,7 @@ async fn a_frozen_namespace_takes_no_position_that_makes_a_partition() {
 
 /// A part of step `step` sent straight to group `g`, as its router sends it:
 /// its vote, or the call's error.
-async fn prepare_part(
+pub(super) async fn prepare_part(
     g: &dyn Rsm,
     cx: ReqCtx,
     step: &str,
@@ -833,7 +833,7 @@ async fn prepare_part(
 }
 
 /// The finish of step `step` in group `g`, as decided.
-async fn finish_part(g: &dyn Rsm, step: &str, commit: bool, body: &Value) {
+pub(super) async fn finish_part(g: &dyn Rsm, step: &str, commit: bool, body: &Value) {
     g.transaction(
         ReqCtx {
             cross: Some(crate::rsm::facade::CrossRole::Finish {
@@ -855,7 +855,7 @@ fn short_ctx(ms: u64) -> ReqCtx {
 }
 
 /// A step's part that writes KV key `key` of namespace `billing`.
-fn billing_part(key: &str) -> Value {
+pub(super) fn billing_part(key: &str) -> Value {
     json!({"kv": [{"op": "put", "ns": "billing", "key": key, "value": 1, "forever": true}]})
 }
 
@@ -1827,7 +1827,7 @@ async fn a_move_past_its_freeze_deadline_is_called_off_and_changes_nothing() {
     )
     .await
     .expect_err("the move is called off");
-    assert!(!e.given_away, "{} {}", e.code, e.message);
+    assert!(!e.open, "{} {}", e.code, e.message);
     assert_eq!(e.code, "move_deadline", "{}", e.message);
     assert_eq!(
         rows_of(&gs[0], "billing"),
@@ -1851,7 +1851,7 @@ async fn a_move_past_its_freeze_deadline_is_called_off_and_changes_nothing() {
 async fn watch(gs: &[Arc<RaftFacade>], g: usize) -> mover::Watched {
     let handles: Vec<Arc<dyn Rsm>> = gs.iter().map(|f| f.clone() as Arc<dyn Rsm>).collect();
     let group = move |n: usize| handles.get(n).cloned();
-    mover::watch(g, &*gs[g], &group, 1000)
+    mover::watch(g, &*gs[g], &group, &|_| 0, 1000)
         .await
         .unwrap_or_else(|e| panic!("watch {g}: {} {}", e.code, e.message))
 }
@@ -2203,6 +2203,1611 @@ async fn a_driver_dead_at_any_step_leaves_one_owner_once_settled() {
     }
 }
 
+/// Namespace `ns`'s owner row in group `g`.
+async fn owner_row(g: &dyn Rsm, ns: &str) -> Option<crate::rsm::moving::OwnerRow> {
+    let req = MoveReq::Owner {
+        tenant: TENANT.into(),
+        namespace: ns.into(),
+    };
+    match g.moving(ctx(), req).await {
+        Ok(MoveOut::Owner(o)) => o,
+        other => panic!("an owner row of {ns:?}, not {other:?}"),
+    }
+}
+
+/// [`mover::settle`], asked again while it drops a copy.
+async fn settle(g: &MoveGroups, s: &MoveSpec) -> mover::Settled {
+    let end = Instant::now() + Duration::from_secs(20);
+    loop {
+        let out = mover::settle(g, s, 1000)
+            .await
+            .unwrap_or_else(|e| panic!("{}: settle: {} {}", s.id, e.code, e.message));
+        if out != mover::Settled::Pending {
+            return out;
+        }
+        assert!(Instant::now() < end, "{}: the copy is dropped", s.id);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The moves a driver can leave taken by their target, by what their source
+/// is: the tenant's default group, another one, one that gives the namespace
+/// back to the default group (a move, or an undo), and a tenant's whole home
+/// (namespace "").
+const TAKEN: [(&str, &str, usize, usize); 5] = [
+    ("m-from-home", "billing", 0, 1),
+    ("m-between", "billing", 1, 2),
+    ("m-to-home", "billing", 1, 0),
+    ("m-undo", "billing", 1, 0),
+    ("m-home", "", 0, 1),
+];
+
+/// Move `(id, ns, from, to)` of [`TAKEN`], from a workload of its own, by a
+/// driver that dies once the target took it. Its spec.
+async fn dies_once_taken(
+    gs: &[Arc<RaftFacade>],
+    (id, ns, from, to): (&str, &str, usize, usize),
+) -> MoveSpec {
+    billing_workload(&*gs[0]).await;
+    let there = spec("m-there", ns, 0, from);
+    if from != 0 {
+        mover::run(
+            &groups_of(gs, 0, from),
+            there.clone(),
+            MoveOptions::default(),
+            &|_p| {},
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{id}: move there: {} {}", e.code, e.message));
+    }
+    let dies = MoveOptions {
+        die_after: Some("taken"),
+        ..MoveOptions::default()
+    };
+    let s = spec(id, ns, from, to);
+    let out = if id == "m-undo" {
+        mover::undo(&groups_of(gs, 0, from), &there, id, dies, &|_p| {}).await
+    } else {
+        if from != 0 {
+            let done = mover::cleanup(&*gs[0], &there, 1000).await;
+            assert!(done.is_ok_and(|d| d), "{id}: the first copy goes");
+        }
+        mover::run(&groups_of(gs, from, to), s.clone(), dies, &|_p| {}).await
+    };
+    let e = out.expect_err("the driver died");
+    assert_eq!(e.code, mover::DRIVER_DIED, "{id}: {}", e.message);
+    s
+}
+
+/// Seen in Jepsen (mv-dlq-skip-step, 2026-12-21): a move was over, its
+/// driver's last row never reached the catalog, and the source had cleaned up
+/// its copy (its keep time was 20 s) when the catalog came to settle the move
+/// a minute later. Neither the target's row nor the source's named the move
+/// any more, and the catalog called it off: "nothing changed for clients".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_move_its_target_took_is_settled_as_moved_after_the_source_cleaned_up() {
+    let mut wrong = Vec::new();
+    for case in TAKEN {
+        let (id, ns, from, to) = case;
+        let dir = scratch("settle-late");
+        let gs = open_groups(&dir, 50).await;
+        let s = dies_once_taken(&gs, case).await;
+        let held = rows_of(&gs[to], ns);
+        // The keep time is over: the source's copy goes.
+        let done = mover::cleanup(&*gs[from], &s, 1000).await;
+        assert!(done.is_ok_and(|d| d), "{id}: the source cleans up");
+        let rows = format!(
+            "source {:?}, target {:?}",
+            owner_row(&*gs[from], ns).await,
+            owner_row(&*gs[to], ns).await,
+        );
+        let g = groups_of(&gs, from, to);
+        let said = [settle(&g, &s).await, settle(&g, &s).await];
+        drop(g);
+        if said != [mover::Settled::Moved; 2] {
+            wrong.push(format!("{id}: {said:?} ({rows})"));
+        } else {
+            assert_eq!(
+                rows_of(&gs[to], ns),
+                held,
+                "{id}: the target keeps its rows"
+            );
+            assert_eq!(
+                owner_row(&*gs[0], ns).await.map(|o| o.group),
+                Some(to),
+                "{id}: the default group names the new owner"
+            );
+            let ok = push(&*gs[to], json!([item("billing.orders", "p0", 950)]))
+                .await
+                .unwrap_or_else(|e| panic!("{id}: push: {e:?}"));
+            assert_eq!(ok[0]["status"], "queued", "{id}: the target serves it");
+        }
+        close(gs).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    assert!(
+        wrong.is_empty(),
+        "moved, but settled as:\n{}",
+        wrong.join("\n")
+    );
+}
+
+/// The give-away is decided in the source's log, and stays decided once the
+/// source has cleaned up its copy: a target that was down all the keep time
+/// (its driver too) takes the namespace when it is back, on its own or asked
+/// by the catalog, and its KV versions go on from the source's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_target_back_after_the_keep_time_takes_what_it_was_given() {
+    for ns in ["billing", ""] {
+        for alone in [true, false] {
+            let what = format!("{ns:?}, on its own: {alone}");
+            let dir = scratch("take-late");
+            let gs = open_groups(&dir, 50).await;
+            billing_workload(&*gs[0]).await;
+            // Versions the target has not drawn: its counter is behind.
+            for i in 0..50 {
+                let op = json!([{"op": "put", "ns": "billing", "key": "drawn", "value": i,
+                                 "forever": true}]);
+                kv(&*gs[0], op).await.expect("put");
+            }
+            let get = json!([{"op": "get", "ns": "billing", "key": "drawn"}]);
+            let drawn = kv(&*gs[0], get).await.expect("get")[0]["version"]
+                .as_u64()
+                .expect("a version");
+            let s = spec("m-late", ns, 0, 1);
+            let dies = MoveOptions {
+                die_after: Some("givenAway"),
+                ..MoveOptions::default()
+            };
+            let e = mover::run(&groups_of(&gs, 0, 1), s.clone(), dies, &|_p| {})
+                .await
+                .expect_err("the driver died");
+            assert_eq!(e.code, mover::DRIVER_DIED, "{}", e.message);
+            let done = mover::cleanup(&*gs[0], &s, 1000).await;
+            assert!(done.is_ok_and(|d| d), "{what}: the source cleans up");
+            if alone {
+                let seen = watch(&gs, 1).await;
+                assert_eq!((seen.taken, seen.dropped), (1, 0), "{what}: {seen:?}");
+            }
+            assert_eq!(
+                settle(&groups_of(&gs, 0, 1), &s).await,
+                mover::Settled::Moved,
+                "{what}"
+            );
+            let ok = push(&*gs[1], json!([item("billing.orders", "p0", 950)]))
+                .await
+                .unwrap_or_else(|e| panic!("{what}: push: {e:?}"));
+            assert_eq!(ok[0]["status"], "queued", "{what}: the target serves it");
+            let put = json!([{"op": "put", "ns": "billing", "key": "drawn", "value": 99,
+                              "expect": drawn, "forever": true}]);
+            let put = kv(&*gs[1], put).await.expect("put at the target");
+            assert!(
+                put[0]["version"].as_u64().is_some_and(|v| v > drawn),
+                "{what}: above version {drawn}: {put:?}"
+            );
+            close(gs).await;
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+/// Write namespace `ns`'s owner row in group `g` as `change` makes it, and the
+/// flag that goes with it, with no command of a move (`None`: no row).
+pub(super) async fn set_owner_row(
+    g: &RaftFacade,
+    ns: &str,
+    change: impl Fn(Value) -> Option<Value>,
+) {
+    use crate::rsm::store::{keys, rows, Keyspace, TypedReads};
+    let key = format!("ns/{ns}");
+    let row = g
+        .with_store_for_test(|r| r.kv(TENANT, "queen-catalog", &key))
+        .expect("an owner row");
+    let now = change(serde_json::from_slice(&row.value).expect("json"));
+    let state = now
+        .as_ref()
+        .and_then(crate::rsm::moving::OwnerRow::from_json)
+        .and_then(|o| o.guarded().then_some(o.state).flatten());
+    let flag = crate::rsm::effect::Effect::FlagSet {
+        key: crate::rsm::moving::moving_flag(&crate::rsm::owner::NsKey::new(TENANT, ns)),
+        value: crate::rsm::moving::moving_flag_value(state),
+    };
+    let row = crate::rsm::effect::ImportedRow {
+        ks: Keyspace::Kv.slot() as u8,
+        key: keys::kv(TENANT, "queen-catalog", &key),
+        value: now.map(|v| {
+            rows::kv_encode(&rows::KvRow {
+                value: serde_json::to_vec(&v).expect("json"),
+                ..row
+            })
+        }),
+    };
+    let e = crate::rsm::effect::Effect::ImportRows { rows: vec![row] };
+    g.submit_effects_for_test(&ctx(), vec![e, flag])
+        .await
+        .expect("write");
+}
+
+/// Namespace `ns` in group `g` as an older release's node took it: its row
+/// does not name the move.
+async fn as_an_older_release_took_it(g: &RaftFacade, ns: &str) {
+    set_owner_row(g, ns, |mut v| {
+        v.as_object_mut().expect("an object").remove("move");
+        Some(v)
+    })
+    .await;
+}
+
+/// A namespace an older release's node took has no id on its row. Where the
+/// two groups' rows still prove the move, it is settled as moved all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_move_taken_by_an_older_release_is_settled_as_moved() {
+    for case in TAKEN {
+        let (id, ns, from, to) = case;
+        let dir = scratch("settle-older");
+        let gs = open_groups(&dir, 50).await;
+        let s = dies_once_taken(&gs, case).await;
+        as_an_older_release_took_it(&gs[to], ns).await;
+        for kept in [true, false] {
+            if !kept {
+                let done = mover::cleanup(&*gs[from], &s, 1000).await;
+                assert!(done.is_ok_and(|d| d), "{id}: the source cleans up");
+            }
+            assert_eq!(
+                settle(&groups_of(&gs, from, to), &s).await,
+                mover::Settled::Moved,
+                "{id}, its source's copy kept: {kept}"
+            );
+        }
+        close(gs).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A move that did not happen is called off, whatever its groups' rows still
+/// say of an earlier one: the source took the namespace by a move of its own,
+/// and the target owned it before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_move_that_did_not_happen_is_settled_as_called_off() {
+    // The namespace's moves, each `(from, to)`: the last one's driver dies.
+    let cases: [(&str, &[(usize, usize)]); 4] = [
+        ("billing", &[(0, 1)]),
+        ("billing", &[(0, 1), (1, 0)]),
+        ("billing", &[(0, 1), (1, 2), (2, 1)]),
+        ("", &[(0, 1), (1, 0)]),
+    ];
+    for (ns, moves) in cases {
+        let (&(from, to), before) = moves.split_last().expect("a move");
+        for step in ["registered", "following", "frozen"] {
+            for older in [false, true] {
+                let what = format!("{ns:?} {moves:?}, dead at {step}, older: {older}");
+                let dir = scratch("settle-off");
+                let gs = open_groups(&dir, 50).await;
+                billing_workload(&*gs[0]).await;
+                for (i, &(a, b)) in before.iter().enumerate() {
+                    let there = spec(&format!("m-before-{i}"), ns, a, b);
+                    let g = groups_of(&gs, a, b);
+                    mover::run(&g, there.clone(), MoveOptions::default(), &|_p| {})
+                        .await
+                        .unwrap_or_else(|e| panic!("{what}: {} {}", e.code, e.message));
+                    let done = mover::cleanup(&*gs[a], &there, 1000).await;
+                    assert!(done.is_ok_and(|d| d), "{what}: the first copy goes");
+                    if older {
+                        as_an_older_release_took_it(&gs[b], ns).await;
+                    }
+                }
+                let held = rows_of(&gs[from], ns);
+                let s = spec("m-off", ns, from, to);
+                let dies = MoveOptions {
+                    die_after: Some(step),
+                    ..MoveOptions::default()
+                };
+                let g = groups_of(&gs, from, to);
+                let e = mover::run(&g, s.clone(), dies, &|_p| {})
+                    .await
+                    .expect_err("the driver died");
+                assert_eq!(e.code, mover::DRIVER_DIED, "{what}: {}", e.message);
+                for _ in 0..2 {
+                    assert_eq!(settle(&g, &s).await, mover::Settled::CalledOff, "{what}");
+                }
+                drop(g);
+                assert_eq!(rows_of(&gs[from], ns), held, "{what}: the source keeps it");
+                let ok = push(&*gs[from], json!([item("billing.orders", "p0", 950)]))
+                    .await
+                    .unwrap_or_else(|e| panic!("{what}: push: {e:?}"));
+                assert_eq!(ok[0]["status"], "queued", "{what}: the source serves it");
+                close(gs).await;
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+    // The default group restored, with the catalog, from before a move: it
+    // has no row of the namespace again, so it owns it, and so does the
+    // target. A new move there never got to its first row.
+    for older in [false, true] {
+        let dir = scratch("settle-two-owners");
+        let gs = open_groups(&dir, 50).await;
+        billing_workload(&*gs[0]).await;
+        let there = spec("m-before", "billing", 0, 1);
+        let g = groups_of(&gs, 0, 1);
+        mover::run(&g, there, MoveOptions::default(), &|_p| {})
+            .await
+            .unwrap_or_else(|e| panic!("move: {} {}", e.code, e.message));
+        if older {
+            as_an_older_release_took_it(&gs[1], "billing").await;
+        }
+        set_owner_row(&gs[0], "billing", |_| None).await;
+        let s = spec("m-off", "billing", 0, 1);
+        assert_eq!(
+            settle(&g, &s).await,
+            mover::Settled::CalledOff,
+            "two owners, the target's row an older release's: {older}"
+        );
+        drop(g);
+        close(gs).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Two copies while a namespace moves: neither goes before the other group has
+// the namespace for good
+// ---------------------------------------------------------------------------
+
+type Reached =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<MoveOut, RsmError>> + Send>>;
+
+/// A group as another sub-cluster reaches it: `way` makes each call of a move
+/// to it, and what `way` answers is what the caller hears.
+struct Through<G: ?Sized> {
+    group: Arc<G>,
+    way: Box<dyn Fn(Arc<G>, ReqCtx, MoveReq) -> Reached + Send + Sync>,
+}
+
+pub(super) fn through<G: Rsm + ?Sized + 'static>(
+    group: &Arc<G>,
+    way: impl Fn(Arc<G>, ReqCtx, MoveReq) -> Reached + Send + Sync + 'static,
+) -> Arc<dyn Rsm> {
+    Arc::new(Through {
+        group: group.clone(),
+        way: Box::new(way),
+    })
+}
+
+/// `group`, that nobody reaches.
+fn unreachable(group: &Arc<RaftFacade>) -> Arc<dyn Rsm> {
+    through(group, |_, _, _| Box::pin(async { Err(RsmError::InDoubt) }))
+}
+
+#[async_trait::async_trait]
+impl<G: Rsm + ?Sized + 'static> Rsm for Through<G> {
+    async fn moving(&self, ctx: ReqCtx, req: MoveReq) -> Result<MoveOut, RsmError> {
+        (self.way)(self.group.clone(), ctx, req).await
+    }
+    fn health(&self) -> crate::rsm::facade::RaftHealth {
+        self.group.health()
+    }
+    async fn push(&self, _: ReqCtx, _: PushReq) -> Result<crate::rsm::facade::PushOut, RsmError> {
+        Err(RsmError::Unsupported)
+    }
+    async fn pop_wildcard(
+        &self,
+        _: ReqCtx,
+        _: PopReq,
+    ) -> Result<crate::rsm::facade::PopOut, RsmError> {
+        Err(RsmError::Unsupported)
+    }
+    async fn pop_pinned(
+        &self,
+        _: ReqCtx,
+        _: crate::rsm::facade::PopPinnedReq,
+    ) -> Result<crate::rsm::facade::PopOut, RsmError> {
+        Err(RsmError::Unsupported)
+    }
+    async fn pop_discover(
+        &self,
+        _: ReqCtx,
+        _: crate::rsm::facade::PopDiscoverReq,
+    ) -> Result<crate::rsm::facade::PopOut, RsmError> {
+        Err(RsmError::Unsupported)
+    }
+    async fn ack(&self, _: ReqCtx, _: AckReq) -> Result<crate::rsm::facade::AckOut, RsmError> {
+        Err(RsmError::Unsupported)
+    }
+    async fn renew(
+        &self,
+        _: ReqCtx,
+        _: crate::rsm::facade::RenewReq,
+    ) -> Result<crate::rsm::facade::RenewOut, RsmError> {
+        Err(RsmError::Unsupported)
+    }
+    async fn transaction(
+        &self,
+        _: ReqCtx,
+        _: crate::rsm::facade::TxnReq,
+    ) -> Result<crate::rsm::facade::TxnOut, RsmError> {
+        Err(RsmError::Unsupported)
+    }
+    async fn dlq_head(
+        &self,
+        _: ReqCtx,
+        _: crate::rsm::facade::DlqHeadReq,
+    ) -> Result<crate::rsm::facade::DlqHeadOut, RsmError> {
+        Err(RsmError::Unsupported)
+    }
+    async fn has_pending(
+        &self,
+        _: ReqCtx,
+        _: crate::rsm::facade::PendingReq,
+    ) -> Result<bool, RsmError> {
+        Err(RsmError::Unsupported)
+    }
+    async fn depth(
+        &self,
+        _: ReqCtx,
+        _: crate::rsm::facade::DepthReq,
+    ) -> Result<crate::rsm::facade::DepthOut, RsmError> {
+        Err(RsmError::Unsupported)
+    }
+}
+
+/// [`watch`] in group `g`, which does not reach the groups of `silent`.
+async fn watch_without(gs: &[Arc<RaftFacade>], g: usize, silent: &[usize]) -> mover::Watched {
+    let handles: Vec<Arc<dyn Rsm>> = gs
+        .iter()
+        .enumerate()
+        .map(|(n, f)| match silent.contains(&n) {
+            true => unreachable(f),
+            false => f.clone() as Arc<dyn Rsm>,
+        })
+        .collect();
+    let group = move |n: usize| handles.get(n).cloned();
+    mover::watch(g, &*gs[g], &group, &|_| 0, 1000)
+        .await
+        .unwrap_or_else(|e| panic!("watch {g}: {} {}", e.code, e.message))
+}
+
+/// The keep time of the copy of `ns` in group `g` is over.
+async fn keep_time_over(g: &RaftFacade, ns: &str) {
+    set_owner_row(g, ns, |mut v| {
+        assert_eq!(v["state"], "moved", "a kept copy: {v}");
+        v["keepUntilUs"] = json!(1);
+        Some(v)
+    })
+    .await;
+}
+
+/// Group `g`'s watcher looks until it holds no row of `ns` and nothing is left
+/// to do; it panics after 20 s with the copy still there.
+async fn copy_goes(gs: &[Arc<RaftFacade>], g: usize, ns: &str) {
+    let end = Instant::now() + Duration::from_secs(20);
+    while watch(gs, g).await != mover::Watched::default() || !rows_of(&gs[g], ns).is_empty() {
+        assert!(
+            Instant::now() < end,
+            "group {g} still holds {:?} of {ns:?}, its row {:?}",
+            rows_of(&gs[g], ns),
+            owner_row(&*gs[g], ns).await
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Move `billing` as `id` from `from` to `to`, whole.
+async fn moves(gs: &[Arc<RaftFacade>], id: &str, from: usize, to: usize) -> MoveSpec {
+    let s = spec(id, "billing", from, to);
+    mover::run(
+        &groups_of(gs, from, to),
+        s.clone(),
+        MoveOptions::default(),
+        &|_p| {},
+    )
+    .await
+    .unwrap_or_else(|e| panic!("{id}: {} {}", e.code, e.message));
+    s
+}
+
+/// The group that group `g` names as the owner of `billing`, by its answer to a
+/// push.
+async fn sent_to(gs: &[Arc<RaftFacade>], g: usize) -> usize {
+    let v = push(&*gs[g], json!([item("billing.orders", "p0", 9_999)]))
+        .await
+        .unwrap_or_else(|e| panic!("a push to group {g}: {e:?}"));
+    let said = v[0]["error"].as_str().unwrap_or_default();
+    WrongGroup::parse(said)
+        .unwrap_or_else(|| panic!("group {g} sends it elsewhere: {v:?}"))
+        .group
+}
+
+/// `billing` in group `from`, moved there when that is not the default group.
+async fn billing_in(gs: &[Arc<RaftFacade>], from: usize) {
+    billing_workload(&*gs[0]).await;
+    if from != 0 {
+        moves(gs, "m-there", 0, from).await;
+        keep_time_over(&gs[0], "billing").await;
+        copy_goes(gs, 0, "billing").await;
+    }
+}
+
+/// Group `g` serves `billing`: it takes a push.
+async fn serves(gs: &[Arc<RaftFacade>], g: usize, what: &str) {
+    static N: AtomicU64 = AtomicU64::new(10_000);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    let ok = push(&*gs[g], json!([item("billing.orders", "p0", n)]))
+        .await
+        .unwrap_or_else(|e| panic!("{what}: a push to group {g}: {e:?}"));
+    assert_eq!(ok[0]["status"], "queued", "{what}: group {g} serves it");
+}
+
+/// The keep time is over and the target has not taken the namespace: it was
+/// down since the give-away, its driver too. The source keeps its copy until
+/// the target says it has the namespace. It deleted it unasked (2026-12-22):
+/// a source that is not the tenant's default group then had no row left that
+/// says where the namespace went, the move was called off, and the target
+/// dropped the only copy there was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_source_keeps_its_copy_until_the_target_has_the_namespace() {
+    for (from, to) in [(1, 2), (0, 1), (1, 0)] {
+        let what = format!("{from} to {to}");
+        let dir = scratch("keeps-until");
+        let gs = open_groups(&dir, 50).await;
+        billing_in(&gs, from).await;
+        let before = rows_of(&gs[from], "billing");
+        let s = spec("m-kept", "billing", from, to);
+        let dies = MoveOptions {
+            die_after: Some("givenAway"),
+            ..MoveOptions::default()
+        };
+        let e = mover::run(&groups_of(&gs, from, to), s.clone(), dies, &|_p| {})
+            .await
+            .expect_err("the driver died");
+        assert_eq!(e.code, mover::DRIVER_DIED, "{what}: {}", e.message);
+        keep_time_over(&gs[from], "billing").await;
+        for silent in [&[to][..], &[]] {
+            for _ in 0..3 {
+                let w = watch_without(&gs, from, silent).await;
+                assert_eq!(w.cleaned, 0, "{what}, not reached {silent:?}: {w:?}");
+            }
+            assert_eq!(
+                rows_of(&gs[from], "billing"),
+                before,
+                "{what}, not reached {silent:?}: the source keeps its copy"
+            );
+        }
+        // The catalog comes to settle the move: it is done, not called off.
+        assert_eq!(
+            settle(&groups_of(&gs, from, to), &s).await,
+            mover::Settled::Moved,
+            "{what}"
+        );
+        assert_eq!(rows_of(&gs[to], "billing"), before, "{what}: every row");
+        copy_goes(&gs, from, "billing").await;
+        assert_eq!(
+            rows_of(&gs[to], "billing"),
+            before,
+            "{what}: the target's stays"
+        );
+        serves(&gs, to, &what).await;
+        close(gs).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The source gave the namespace away and its answer was lost: the driver took
+/// the move for one that failed, thawed nothing and had the target drop its
+/// copy, while the source's own went with its keep time (2026-12-22). The
+/// source's row says what happened, so the move goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_move_goes_on_when_the_answer_of_its_give_away_is_lost() {
+    for (from, to) in [(0, 1), (1, 2)] {
+        let what = format!("{from} to {to}");
+        let dir = scratch("unheard");
+        let gs = open_groups(&dir, 50).await;
+        billing_in(&gs, from).await;
+        let before = rows_of(&gs[from], "billing");
+        let g = MoveGroups {
+            source: through(&gs[from], |g, ctx, req| {
+                Box::pin(async move {
+                    let unheard = matches!(req, MoveReq::Write(MoveOp::GiveAway { .. }));
+                    let out = g.moving(ctx, req).await;
+                    if unheard {
+                        Err(RsmError::InDoubt)
+                    } else {
+                        out
+                    }
+                })
+            }),
+            ..groups_of(&gs, from, to)
+        };
+        let s = spec("m-unheard", "billing", from, to);
+        let out = mover::run(&g, s, MoveOptions::default(), &|_p| {}).await;
+        drop(g);
+        assert_eq!(
+            rows_of(&gs[to], "billing"),
+            before,
+            "{what}: the target has every row; the driver said {out:?}"
+        );
+        assert!(out.is_ok(), "{what}: {out:?}");
+        serves(&gs, to, &what).await;
+        assert_eq!(
+            owner_row(&*gs[0], "billing").await.map(|o| o.group),
+            Some(to),
+            "{what}: the default group names the new owner"
+        );
+        close(gs).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The same, and the source is not heard again: whether it gave the namespace
+/// away is not known, so the target drops nothing. The catalog settles the
+/// move once the source answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_stays_while_its_source_does_not_say_what_it_decided() {
+    // What the source heard last, and how the move ends.
+    for (gave_away, ends) in [
+        (true, mover::Settled::Moved),
+        (false, mover::Settled::CalledOff),
+    ] {
+        let what = format!("gave it away: {gave_away}");
+        let dir = scratch("not-heard");
+        let gs = open_groups(&dir, 50).await;
+        billing_workload(&*gs[0]).await;
+        let before = rows_of(&gs[0], "billing");
+        let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let g = MoveGroups {
+            source: through(&gs[0], move |g, ctx, req| {
+                let gone = gone.clone();
+                Box::pin(async move {
+                    if matches!(req, MoveReq::Write(MoveOp::GiveAway { .. })) {
+                        gone.store(true, Ordering::SeqCst);
+                        if gave_away {
+                            g.moving(ctx, req).await.expect("the give-away");
+                        }
+                        return Err(RsmError::InDoubt);
+                    }
+                    if gone.load(Ordering::SeqCst) {
+                        return Err(RsmError::InDoubt);
+                    }
+                    g.moving(ctx, req).await
+                })
+            }),
+            ..groups_of(&gs, 0, 1)
+        };
+        let s = spec("m-not-heard", "billing", 0, 1);
+        let e = mover::run(&g, s.clone(), MoveOptions::default(), &|_p| {})
+            .await
+            .expect_err("nobody says how it ended");
+        drop(g);
+        assert!(e.open, "{what}: not over: {} {}", e.code, e.message);
+        assert_eq!(
+            rows_of(&gs[1], "billing"),
+            before,
+            "{what}: the target keeps its copy; the driver said {} {}",
+            e.code,
+            e.message
+        );
+        assert_eq!(settle(&groups_of(&gs, 0, 1), &s).await, ends, "{what}");
+        let (owner, other) = if gave_away { (1, 0) } else { (0, 1) };
+        assert_eq!(rows_of(&gs[owner], "billing"), before, "{what}");
+        serves(&gs, owner, &what).await;
+        if !gave_away {
+            assert!(rows_of(&gs[other], "billing").is_empty(), "{what}");
+        }
+        close(gs).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The catalog settles a move whose driver it takes for dead, and the driver
+/// lives, cut off from the catalog only. It goes on right after any of the
+/// calls the settling makes to the source: it freezes the namespace and gives
+/// it away, and only then is the settling answered. One group ends with the
+/// namespace, whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_move_settled_while_its_driver_goes_on_ends_with_one_owner() {
+    use tokio::sync::Notify;
+    let mut wrong = Vec::new();
+    for (from, to) in [(0, 1), (1, 2)] {
+        // What the driver is about to ask when the catalog comes.
+        for freezes in [true, false] {
+            for after in 1..=4 {
+                let asks = if freezes { "to freeze" } else { "to give away" };
+                let what = format!("{from} to {to}, about {asks}, goes on after call {after}");
+                let dir = scratch("two-hands");
+                let gs = open_groups(&dir, 50).await;
+                billing_in(&gs, from).await;
+                let before = rows_of(&gs[from], "billing");
+                let s = spec("m-two", "billing", from, to);
+                let (there, go) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+                let over = Arc::new(Notify::new());
+                let driver = {
+                    let (there, go) = (there.clone(), go.clone());
+                    let g = MoveGroups {
+                        source: through(&gs[from], move |g, ctx, req| {
+                            let (there, go) = (there.clone(), go.clone());
+                            Box::pin(async move {
+                                let stops = match &req {
+                                    MoveReq::Write(MoveOp::Freeze { .. }) => freezes,
+                                    MoveReq::Write(MoveOp::GiveAway { .. }) => !freezes,
+                                    _ => false,
+                                };
+                                if stops {
+                                    there.notify_one();
+                                    go.notified().await;
+                                }
+                                g.moving(ctx, req).await
+                            })
+                        }),
+                        ..groups_of(&gs, from, to)
+                    };
+                    let (s, over) = (s.clone(), over.clone());
+                    tokio::spawn(async move {
+                        let dies = MoveOptions {
+                            die_after: Some("givenAway"),
+                            ..MoveOptions::default()
+                        };
+                        let out = mover::run(&g, s, dies, &|_p| {}).await;
+                        over.notify_one();
+                        out.expect_err("it stops at the give-away at the latest")
+                            .code
+                    })
+                };
+                there.notified().await;
+                let calls = Arc::new(AtomicU64::new(0));
+                let g = {
+                    let (go, over) = (go.clone(), over.clone());
+                    MoveGroups {
+                        source: through(&gs[from], move |g, ctx, req| {
+                            let (go, over, calls) = (go.clone(), over.clone(), calls.clone());
+                            Box::pin(async move {
+                                let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                                let out = g.moving(ctx, req).await;
+                                if n == after {
+                                    go.notify_one();
+                                    over.notified().await;
+                                }
+                                out
+                            })
+                        }),
+                        ..groups_of(&gs, from, to)
+                    }
+                };
+                let said = settle(&g, &s).await;
+                drop(g);
+                go.notify_one();
+                let driver = driver.await.expect("the driver");
+                // The groups finish alone.
+                for _ in 0..3 {
+                    for g in [from, to] {
+                        watch(&gs, g).await;
+                    }
+                }
+                let owner = match owner_row(&*gs[from], "billing").await {
+                    Some(o) if o.here(from) != crate::rsm::moving::Here::Active => to,
+                    _ => from,
+                };
+                let rows = rows_of(&gs[owner], "billing");
+                if rows != before {
+                    wrong.push(format!(
+                        "{what}: settled as {said:?}, the driver {driver}; group {owner} owns it \
+                         and holds {rows:?}"
+                    ));
+                } else {
+                    serves(&gs, owner, &what).await;
+                }
+                close(gs).await;
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "lost:\n{}", wrong.join("\n"));
+}
+
+/// A move that is off stays off: its driver, late or asking again, cannot
+/// freeze the namespace any more, whether it had frozen it or not, and not
+/// after another move came and went either. Another move can.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_move_called_off_never_freezes_its_namespace_again() {
+    for from in [0, 1] {
+        for how in ["before its freeze", "after it", "past its deadline"] {
+            let what = format!("from {from}, called off {how}");
+            let dir = scratch("off-for-good");
+            let gs = open_groups(&dir, 50).await;
+            billing_in(&gs, from).await;
+            let g = &*gs[from];
+            // A move takes the version after its source's.
+            let start = |id: &'static str| async move {
+                let at = owner_row(g, "billing").await.map_or(1, |o| o.version);
+                MoveSpec {
+                    version: at + 1,
+                    ..spec(id, "billing", from, 2)
+                }
+            };
+            let freeze = |s: &MoveSpec, max_ms: u64| MoveOp::Freeze {
+                spec: s.clone(),
+                max_ms,
+            };
+            let off = start("m-off").await;
+            let thaw = MoveOp::Thaw { spec: off.clone() };
+            match how {
+                "before its freeze" => {
+                    write(g, thaw).await.expect("off");
+                }
+                "after it" => {
+                    write(g, freeze(&off, 10_000)).await.expect("frozen");
+                    write(g, thaw).await.expect("off");
+                }
+                _ => {
+                    write(g, freeze(&off, 1)).await.expect("frozen");
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    let expire = MoveOp::Expire { spec: off.clone() };
+                    write(g, expire).await.expect("off");
+                }
+            }
+            for (then, next) in [
+                ("at once", "m-second"),
+                ("after another move came and went", "m-third"),
+            ] {
+                serves(&gs, from, &what).await;
+                let late = write(g, freeze(&off, 10_000)).await;
+                assert!(
+                    matches!(&late, Err(RsmError::Rejected { code, .. })
+                        if code == crate::rsm::planner::moving::MOVE_NOT_HERE),
+                    "{what}, {then}: {late:?}"
+                );
+                serves(&gs, from, &what).await;
+                let other = start(next).await;
+                write(g, freeze(&other, 10_000))
+                    .await
+                    .unwrap_or_else(|e| panic!("{what}: another move: {e:?}"));
+                write(g, MoveOp::Thaw { spec: other }).await.expect("off");
+            }
+            close(gs).await;
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+/// A namespace that moves on while the copy of its last move is still kept is
+/// found where it lives once both copies are gone, in whatever order they go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_namespace_moved_twice_within_the_keep_time_is_found() {
+    let mut lost = Vec::new();
+    for order in [[0, 1], [1, 0]] {
+        let dir = scratch("moved-twice");
+        let gs = open_groups(&dir, 50).await;
+        billing_workload(&*gs[0]).await;
+        let before = rows_of(&gs[0], "billing");
+        moves(&gs, "m-one", 0, 1).await;
+        moves(&gs, "m-two", 1, 2).await;
+        for g in order {
+            keep_time_over(&gs[g], "billing").await;
+            copy_goes(&gs, g, "billing").await;
+        }
+        assert_eq!(rows_of(&gs[2], "billing"), before, "{order:?}: every row");
+        serves(&gs, 2, "moved twice").await;
+        let named = sent_to(&gs, 0).await;
+        if named != 2 {
+            lost.push(format!(
+                "copies gone in order {order:?}: the default group names {named}"
+            ));
+        }
+        close(gs).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    assert!(lost.is_empty(), "it lives in group 2:\n{}", lost.join("\n"));
+}
+
+/// The tenant's default group did not hear where a namespace went (it had no
+/// leader when the move ended). The source's row still says it, so that row
+/// stays until the default group knows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_source_forgets_a_namespace_only_once_the_default_group_names_its_owner() {
+    let dir = scratch("home-deaf");
+    let gs = open_groups(&dir, 50).await;
+    billing_in(&gs, 1).await;
+    let g = MoveGroups {
+        home: unreachable(&gs[0]),
+        ..groups_of(&gs, 1, 2)
+    };
+    let s = spec("m-deaf", "billing", 1, 2);
+    mover::run(&g, s, MoveOptions::default(), &|_p| {})
+        .await
+        .unwrap_or_else(|e| panic!("{} {}", e.code, e.message));
+    drop(g);
+    keep_time_over(&gs[1], "billing").await;
+    for _ in 0..3 {
+        watch_without(&gs, 1, &[0]).await;
+    }
+    assert_eq!(
+        owner_row(&*gs[1], "billing").await.map(|o| o.group),
+        Some(2),
+        "the source still says where it went"
+    );
+    assert_eq!(sent_to(&gs, 1).await, 2);
+    copy_goes(&gs, 1, "billing").await;
+    assert_eq!(sent_to(&gs, 0).await, 2, "the default group knows");
+    serves(&gs, 2, "the owner").await;
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An undo deletes the kept copy before it moves the namespace back: only
+/// once the owner says it has the namespace. An owner that does not answer, or
+/// that holds it after a restore from before it took it, may have lost it, and
+/// the kept copy is then the best one there is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_undo_keeps_the_kept_copy_while_the_owner_may_have_lost_the_namespace() {
+    let dir = scratch("undo-asks");
+    let gs = open_groups(&dir, 50).await;
+    billing_workload(&*gs[0]).await;
+    let before = rows_of(&gs[0], "billing");
+    let s = moves(&gs, "m-one", 0, 1).await;
+    let g = MoveGroups {
+        target: unreachable(&gs[1]),
+        ..groups_of(&gs, 0, 1)
+    };
+    let e = mover::undo(&g, &s, "m-back-1", MoveOptions::default(), &|_p| {})
+        .await
+        .expect_err("nobody answers for it");
+    drop(g);
+    assert_eq!(
+        rows_of(&gs[0], "billing"),
+        before,
+        "the kept copy stays: {} {}",
+        e.code,
+        e.message
+    );
+    write(&*gs[1], MoveOp::RestoredHold { spec: s.clone() })
+        .await
+        .expect("held");
+    let e = mover::undo(
+        &groups_of(&gs, 0, 1),
+        &s,
+        "m-back-2",
+        MoveOptions::default(),
+        &|_p| {},
+    )
+    .await
+    .expect_err("the owner was restored from before it took it");
+    assert_eq!(
+        rows_of(&gs[0], "billing"),
+        before,
+        "the kept copy stays: {} {}",
+        e.code,
+        e.message
+    );
+    // The owner has it: the undo runs.
+    write(&*gs[1], MoveOp::Thaw { spec: s.clone() })
+        .await
+        .expect("released");
+    mover::undo(
+        &groups_of(&gs, 0, 1),
+        &s,
+        "m-back-3",
+        MoveOptions::default(),
+        &|_p| {},
+    )
+    .await
+    .unwrap_or_else(|e| panic!("undo: {} {}", e.code, e.message));
+    assert_eq!(rows_of(&gs[0], "billing"), before, "it is back");
+    serves(&gs, 0, "undone").await;
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A copy is not kept for ever when the group it was given to passed the
+/// namespace on and forgot it: the tenant's default group says who has it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_goes_when_its_namespace_moved_on_from_the_target() {
+    for (from, on) in [(1, 0), (0, 2)] {
+        let via = if from == 1 { 2 } else { 1 };
+        let what = format!("{from} to {via} to {on}");
+        let dir = scratch("moved-on");
+        let gs = open_groups(&dir, 50).await;
+        billing_in(&gs, from).await;
+        moves(&gs, "m-one", from, via).await;
+        moves(&gs, "m-two", via, on).await;
+        keep_time_over(&gs[via], "billing").await;
+        copy_goes(&gs, via, "billing").await;
+        keep_time_over(&gs[from], "billing").await;
+        copy_goes(&gs, from, "billing").await;
+        serves(&gs, on, &what).await;
+        close(gs).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The tenant's default group restored, by a backup from before a namespace
+/// left it, from between its two moves, or from after both. It names the
+/// group where the namespace lives now, not the one it went to first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restored_default_group_names_the_last_owner_of_a_namespace() {
+    let mut wrong = Vec::new();
+    for backup in ["before", "between", "after"] {
+        let dir = scratch("restored-two");
+        let gs = open_groups(&dir, 50).await;
+        billing_workload(&*gs[0]).await;
+        let mut between = None;
+        for (id, from, to) in [("m-one", 0, 1), ("m-two", 1, 2)] {
+            moves(&gs, id, from, to).await;
+            keep_time_over(&gs[from], "billing").await;
+            copy_goes(&gs, from, "billing").await;
+            if from == 0 {
+                between = owner_row(&*gs[0], "billing").await;
+            }
+        }
+        match backup {
+            "before" => set_owner_row(&gs[0], "billing", |_| None).await,
+            "between" => {
+                let row = between.expect("the default group keeps a row").to_json();
+                set_owner_row(&gs[0], "billing", |_| Some(row.clone())).await;
+            }
+            _ => {}
+        }
+        gs[0].hold_for_restore();
+        let mut second = given_away("m-two", 1, 2);
+        second.started_us = 10;
+        checked(&gs, 0, &[given_away("m-one", 0, 1), second]).await;
+        for _ in 0..5 {
+            watch(&gs, 0).await;
+        }
+        let named = sent_to(&gs, 0).await;
+        if named != 2 {
+            wrong.push(format!("a backup from {backup}: it names group {named}"));
+        }
+        serves(&gs, 2, "after the restore").await;
+        close(gs).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    assert!(
+        wrong.is_empty(),
+        "it lives in group 2:\n{}",
+        wrong.join("\n")
+    );
+}
+
+/// [`write`], given up after half a second: a held group answers "retry".
+async fn write_briefly(g: &dyn Rsm, op: MoveOp) -> Result<MoveOut, RsmError> {
+    let ctx = ReqCtx::new(TENANT, Deadline::after(Duration::from_millis(500)));
+    g.moving(ctx, MoveReq::Write(op)).await
+}
+
+/// A target restored from a backup made while the namespace was being copied
+/// to it. The source gave the namespace away since, so by the rows alone it
+/// is the target's to take, with the half of the copy the backup has. It
+/// takes nothing before it has checked the catalog's moves, and holds the
+/// namespace then, also when the catalog's row is behind: its driver died
+/// before it wrote more. A move that its source did not make is called off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restored_target_does_not_take_half_a_copy() {
+    for (made, row) in [
+        (true, given_away("m-r", 0, 1)),
+        (true, open_move("m-r", 0, 1, "following")),
+        (false, open_move("m-r", 0, 1, "following")),
+    ] {
+        let what = format!("made: {made}, the catalog says {}", row.step);
+        let dir = scratch("half-copy");
+        let gs = open_groups(&dir, 50).await;
+        billing_workload(&*gs[0]).await;
+        let before = rows_of(&gs[0], "billing");
+        let s = spec("m-r", "billing", 0, 1);
+        let dies = MoveOptions {
+            die_after: Some("copyingMessages"),
+            ..MoveOptions::default()
+        };
+        mover::run(&groups_of(&gs, 0, 1), s.clone(), dies, &|_p| {})
+            .await
+            .expect_err("the driver died");
+        let half = rows_of(&gs[1], "billing");
+        assert_ne!(half, before, "a copy that is not done");
+        let s = MoveSpec { version: 2, ..s };
+        if made {
+            let freeze = MoveOp::Freeze {
+                spec: s.clone(),
+                max_ms: 10_000,
+            };
+            write(&*gs[0], freeze).await.expect("frozen");
+            write(&*gs[0], MoveOp::GiveAway { spec: s.clone() })
+                .await
+                .expect("given away");
+            keep_time_over(&gs[0], "billing").await;
+        }
+        gs[1].hold_for_restore();
+        assert_eq!(watch(&gs, 1).await, mover::Watched::default(), "{what}");
+        let take = MoveOp::Take {
+            spec: s.clone(),
+            kv_next: 1,
+        };
+        let took = write_briefly(&*gs[1], take).await;
+        assert!(took.is_err(), "{what}: held: {took:?}");
+        assert_eq!(watch(&gs, 0).await.cleaned, 0, "{what}: the source's copy");
+        if !row.ended() {
+            // While the source does not answer nothing is known: still held.
+            let g: &dyn Rsm = &*gs[1];
+            let mute = |_: &crate::rsm::catalog::MoveRow| MoveGroups {
+                source: unreachable(&gs[0]),
+                ..groups_of(&gs, 0, 1)
+            };
+            let moves = std::slice::from_ref(&row);
+            let out = mover::check_after_restore(g, g, 1, moves, &mute).await;
+            assert!(out.is_err() && gs[1].restore_held(), "{what}: {out:?}");
+        }
+        let out = checked(&gs, 1, &[row]).await;
+        let held = match made {
+            true => vec!["billing".to_string()],
+            false => Vec::new(),
+        };
+        assert_eq!((&out.held, out.away.len()), (&held, 0), "{what}: {out:?}");
+        for g in [1, 0, 1, 0] {
+            let w = watch(&gs, g).await;
+            assert_eq!((w.taken, w.cleaned), (0, 0), "{what}: group {g}: {w:?}");
+        }
+        assert_eq!(rows_of(&gs[0], "billing"), before, "{what}: the whole copy");
+        if !made {
+            copy_goes(&gs, 1, "billing").await;
+            assert_eq!(owner_row(&*gs[1], "billing").await, None, "{what}");
+            serves(&gs, 0, &what).await;
+        }
+        close(gs).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A source restored from a backup made while it was frozen, just before it
+/// gave the namespace away. By its rows alone the move is past its deadline
+/// and off, and the target would drop the only copy that has everything. It
+/// calls nothing off before it has checked the catalog's moves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restored_source_does_not_call_off_a_move_it_made() {
+    let dir = scratch("made-it");
+    let gs = open_groups(&dir, 50).await;
+    billing_workload(&*gs[0]).await;
+    let before = rows_of(&gs[0], "billing");
+    let s = spec("m-r", "billing", 0, 1);
+    let dies = MoveOptions {
+        die_after: Some("givenAway"),
+        ..MoveOptions::default()
+    };
+    mover::run(&groups_of(&gs, 0, 1), s.clone(), dies, &|_p| {})
+        .await
+        .expect_err("the driver died");
+    set_owner_row(&gs[0], "billing", |_| Some(frozen_for("m-r"))).await;
+    gs[0].hold_for_restore();
+    for g in [0, 1, 0, 1] {
+        assert_eq!(watch(&gs, g).await, mover::Watched::default(), "group {g}");
+    }
+    let off = write_briefly(&*gs[0], MoveOp::Thaw { spec: s.clone() }).await;
+    assert!(off.is_err(), "held: {off:?}");
+    let out = checked(&gs, 0, &[open_move("m-r", 0, 1, "givenAway")]).await;
+    assert_eq!(out.away, vec!["billing".to_string()], "{out:?}");
+    assert_eq!(
+        settle(&groups_of(&gs, 0, 1), &s).await,
+        mover::Settled::Moved
+    );
+    assert_eq!(rows_of(&gs[1], "billing"), before, "every row");
+    let at = owner_row(&*gs[1], "billing").await.expect("a row");
+    assert_eq!(
+        at.version, 2,
+        "the move's version, not the backup's: {at:?}"
+    );
+    serves(&gs, 1, "the target").await;
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The default group's row of `billing`, frozen for move `id` to group 1 and
+/// past its deadline.
+fn frozen_for(id: &str) -> Value {
+    json!({"group": 0, "version": 1, "state": "frozen", "move": id, "to": 1, "deadlineUs": 1})
+}
+
+/// A source restored in the middle of a move whose driver died with it. The
+/// catalog's row is up to a second behind what the groups did, and says
+/// "givenAway" before the source is asked to. The target knows: one group
+/// serves the namespace after the check, whatever the row says.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restored_source_asks_the_target_about_an_open_move() {
+    for (dies_at, row_says, backup, owner) in [
+        // The target took it, and the row does not say so yet.
+        ("taken", "frozen", "before the move", 1),
+        // Called off before the give-away that the row announces, and the
+        // target dropped its copy.
+        ("frozen", "givenAway", "while it was frozen", 0),
+        // The same, and the target has its copy still. The source took more
+        // since, and the backup has it.
+        ("frozen", "givenAway", "after it was called off", 0),
+        // Half way through the copy.
+        ("copyingMessages", "copyingMessages", "before the move", 0),
+    ] {
+        let what = format!("{dies_at}, the catalog says {row_says}, a backup from {backup}");
+        let dir = scratch("open-move");
+        let gs = open_groups(&dir, 50).await;
+        billing_workload(&*gs[0]).await;
+        let s = spec("m-r", "billing", 0, 1);
+        let dies = MoveOptions {
+            die_after: Some(dies_at),
+            ..MoveOptions::default()
+        };
+        let g = groups_of(&gs, 0, 1);
+        mover::run(&g, s.clone(), dies, &|_p| {})
+            .await
+            .expect_err("the driver died");
+        let row = match backup {
+            "before the move" => None,
+            "while it was frozen" => {
+                assert_eq!(settle(&g, &s).await, mover::Settled::CalledOff, "{what}");
+                Some(frozen_for("m-r"))
+            }
+            _ => {
+                let version = owner_row(&*gs[1], "billing").await.expect("a row").version;
+                let off = MoveSpec {
+                    version,
+                    ..s.clone()
+                };
+                write(&*gs[0], MoveOp::Thaw { spec: off })
+                    .await
+                    .expect("off");
+                serves(&gs, 0, &what).await;
+                let row = owner_row(&*gs[0], "billing").await;
+                Some(row.expect("a row").to_json())
+            }
+        };
+        let before = rows_of(&gs[0], "billing");
+        if owner_row(&*gs[0], "billing").await.is_some() {
+            set_owner_row(&gs[0], "billing", |_| row.clone()).await;
+        }
+        gs[0].hold_for_restore();
+        let out = checked(&gs, 0, &[open_move("m-r", 0, 1, row_says)]).await;
+        let away = match owner {
+            1 => vec!["billing".to_string()],
+            _ => Vec::new(),
+        };
+        assert_eq!((&out.away, out.held.len()), (&away, 0), "{what}: {out:?}");
+        for g in [0, 1, 0, 1] {
+            watch(&gs, g).await;
+        }
+        assert_eq!(rows_of(&gs[owner], "billing"), before, "{what}: every row");
+        serves(&gs, owner, &what).await;
+        if owner == 1 {
+            assert_eq!(sent_to(&gs, 0).await, 1, "{what}");
+        } else {
+            assert_eq!(settle(&g, &s).await, mover::Settled::CalledOff, "{what}");
+            assert_eq!(owner_row(&*gs[1], "billing").await, None, "{what}");
+        }
+        drop(g);
+        close(gs).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The target of a move that was called off was down meanwhile, and the
+/// namespace went elsewhere by a later move, whose source keeps no row of it.
+/// The tenant's default group names the later owner: the stale copy goes, and
+/// the namespace can come here again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stale_copy_goes_when_its_source_has_no_row_any_more() {
+    let dir = scratch("stale");
+    let gs = open_groups(&dir, 50).await;
+    billing_in(&gs, 1).await;
+    let s = spec("m-off", "billing", 1, 2);
+    let dies = MoveOptions {
+        die_after: Some("following"),
+        ..MoveOptions::default()
+    };
+    mover::run(&groups_of(&gs, 1, 2), s.clone(), dies, &|_p| {})
+        .await
+        .expect_err("the driver died");
+    let version = owner_row(&*gs[2], "billing").await.expect("a row").version;
+    let off = MoveOp::Thaw {
+        spec: MoveSpec { version, ..s },
+    };
+    write(&*gs[1], off).await.expect("called off");
+    moves(&gs, "m-on", 1, 0).await;
+    keep_time_over(&gs[1], "billing").await;
+    copy_goes(&gs, 1, "billing").await;
+    assert_eq!(owner_row(&*gs[1], "billing").await, None);
+    let before = rows_of(&gs[0], "billing");
+    copy_goes(&gs, 2, "billing").await;
+    assert_eq!(owner_row(&*gs[2], "billing").await, None);
+    moves(&gs, "m-again", 0, 2).await;
+    assert_eq!(rows_of(&gs[2], "billing"), before);
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A release before 2026-12-22 cleaned the source up without asking the
+/// target: the target's copy is then the only one. Where the source keeps a
+/// row that names the target (the tenant's default group), the target takes
+/// the namespace. Where it keeps none, no row says that the move was called
+/// off, and the copy stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_only_copy_stays_when_an_older_release_cleaned_its_source_up() {
+    for from in [0, 1] {
+        let dir = scratch("only-copy");
+        let gs = open_groups(&dir, 50).await;
+        billing_in(&gs, from).await;
+        let before = rows_of(&gs[from], "billing");
+        let s = spec("m-only", "billing", from, 2);
+        let dies = MoveOptions {
+            die_after: Some("givenAway"),
+            ..MoveOptions::default()
+        };
+        mover::run(&groups_of(&gs, from, 2), s.clone(), dies, &|_p| {})
+            .await
+            .expect_err("the driver died");
+        let done = mover::cleanup(&*gs[from], &s, 1000).await;
+        assert!(done.is_ok_and(|d| d), "the source cleans up, unasked");
+        if from == 0 {
+            // That release kept no more of the row than this.
+            set_owner_row(&gs[0], "billing", |_| {
+                Some(json!({"group": 2, "version": 2}))
+            })
+            .await;
+        }
+        for _ in 0..3 {
+            let w = watch(&gs, 2).await;
+            assert_eq!((w.dropped, w.cleaned), (0, 0), "from {from}: {w:?}");
+        }
+        let out = mover::settle(&groups_of(&gs, from, 2), &s, 1000).await;
+        assert_eq!(rows_of(&gs[2], "billing"), before, "from {from}: {out:?}");
+        if from == 0 {
+            assert!(
+                matches!(out, Ok(mover::Settled::Moved)),
+                "from {from}: {out:?}"
+            );
+            serves(&gs, 2, "the target took it").await;
+        } else {
+            assert!(out.is_err(), "from {from}: not called off: {out:?}");
+        }
+        close(gs).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A node of an older release thawed the namespace and left its version as it
+/// was: its row, active under the move's id, says all the same that the move
+/// is off. The target's copy goes, by its watcher or by the catalog, and the
+/// move freezes the namespace no more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_move_called_off_by_an_older_release_is_over() {
+    for (from, by_catalog) in [(0, false), (1, false), (0, true), (1, true)] {
+        let what = format!("from {from}, ended by the catalog: {by_catalog}");
+        let dir = scratch("older-thaw");
+        let gs = open_groups(&dir, 50).await;
+        billing_in(&gs, from).await;
+        let s = spec("m-older", "billing", from, 2);
+        let dies = MoveOptions {
+            die_after: Some("frozen"),
+            ..MoveOptions::default()
+        };
+        let g = groups_of(&gs, from, 2);
+        mover::run(&g, s.clone(), dies, &|_p| {})
+            .await
+            .expect_err("the driver died");
+        let version = owner_row(&*gs[2], "billing").await.expect("a row").version;
+        let thawed = json!({"group": from, "version": version - 1, "move": "m-older"});
+        set_owner_row(&gs[from], "billing", |_| Some(thawed.clone())).await;
+        if by_catalog {
+            assert_eq!(settle(&g, &s).await, mover::Settled::CalledOff, "{what}");
+        }
+        drop(g);
+        copy_goes(&gs, 2, "billing").await;
+        assert_eq!(owner_row(&*gs[2], "billing").await, None, "{what}");
+        let freeze = MoveOp::Freeze {
+            spec: MoveSpec { version, ..s },
+            max_ms: 10_000,
+        };
+        let late = write(&*gs[from], freeze).await;
+        assert!(
+            matches!(&late, Err(RsmError::Rejected { code, .. })
+                if code == crate::rsm::planner::moving::MOVE_NOT_HERE),
+            "{what}: {late:?}"
+        );
+        serves(&gs, from, &what).await;
+        close(gs).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A move that fails before its freeze is off once the target's copy is gone:
+/// its driver alone freezes for it. Its source need not answer, and is told
+/// nothing: a row would place the namespace, which then stays behind when its
+/// tenant's home moves. When the target is silent too, the move stays open and
+/// the catalog ends it once they answer: nobody else would drop the copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_move_that_never_froze_is_off_though_its_source_is_silent() {
+    for silent in [[false, false], [true, false], [true, true]] {
+        let what = format!("source and target silent: {silent:?}");
+        let dir = scratch("never-froze");
+        let gs = open_groups(&dir, 50).await;
+        billing_workload(&*gs[0]).await;
+        let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reach = |g: usize| {
+            let (gone, silent) = (gone.clone(), silent[g]);
+            through(&gs[g], move |g, ctx, req| {
+                let gone = gone.clone();
+                Box::pin(async move {
+                    if matches!(req, MoveReq::Rows { .. }) {
+                        gone.store(true, Ordering::SeqCst);
+                    }
+                    match silent && gone.load(Ordering::SeqCst) {
+                        true => Err(RsmError::InDoubt),
+                        false => g.moving(ctx, req).await,
+                    }
+                })
+            })
+        };
+        let whole = groups_of(&gs, 0, 1);
+        let g = MoveGroups {
+            source: reach(0),
+            target: reach(1),
+            home: whole.home.clone(),
+        };
+        // Called off by a person when both answer.
+        let cancelled = !silent[0];
+        let opts = MoveOptions {
+            cancelled: Some(Arc::new(move || cancelled)),
+            ..MoveOptions::default()
+        };
+        let s = spec("m-silent", "billing", 0, 1);
+        let e = mover::run(&g, s.clone(), opts, &|_p| {})
+            .await
+            .expect_err("it fails before the freeze");
+        drop(g);
+        assert_eq!(e.open, silent[1], "{what}: {} {}", e.code, e.message);
+        assert_eq!(owner_row(&*gs[0], "billing").await, None, "{what}");
+        if silent[1] {
+            assert_eq!(watch(&gs, 1).await, mover::Watched::default(), "{what}");
+            assert_eq!(settle(&whole, &s).await, mover::Settled::CalledOff);
+        }
+        drop(whole);
+        assert!(rows_of(&gs[1], "billing").is_empty(), "{what}: the copy");
+        assert_eq!(owner_row(&*gs[1], "billing").await, None, "{what}");
+        serves(&gs, 0, "the source").await;
+        close(gs).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The target marked the namespace as arriving and its answer was lost, or it
+/// does so only after the move is over, ended by its driver or, when the
+/// source was silent too, by the catalog: the move is called off there too.
+/// It left the mark for good (2026-12-22), and the target refused every later
+/// move of the namespace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_move_whose_arrival_goes_unanswered_leaves_nothing_behind() {
+    use tokio::sync::Notify;
+    for (late, by_catalog) in [(false, false), (true, false), (true, true)] {
+        let what = format!("it arrives after the end: {late}, the catalog's: {by_catalog}");
+        let dir = scratch("arrival");
+        let gs = open_groups(&dir, 50).await;
+        billing_workload(&*gs[0]).await;
+        let before = rows_of(&gs[0], "billing");
+        let (go, landed) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let (word, there) = (go.clone(), landed.clone());
+        let asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sent = asked.clone();
+        let g = MoveGroups {
+            source: through(&gs[0], move |g, ctx, req| {
+                let silent = by_catalog && asked.load(Ordering::SeqCst);
+                Box::pin(async move {
+                    match silent {
+                        true => Err(RsmError::InDoubt),
+                        false => g.moving(ctx, req).await,
+                    }
+                })
+            }),
+            target: through(&gs[1], move |g, ctx, req| {
+                let (word, there, sent) = (word.clone(), there.clone(), sent.clone());
+                Box::pin(async move {
+                    if !matches!(req, MoveReq::Write(MoveOp::Arrive { .. })) {
+                        return g.moving(ctx, req).await;
+                    }
+                    sent.store(true, Ordering::SeqCst);
+                    let lands = async move {
+                        if late {
+                            word.notified().await;
+                        }
+                        let out = g.moving(ctx, req).await;
+                        assert!(out.is_ok(), "it lands: {out:?}");
+                        there.notify_one();
+                    };
+                    match late {
+                        true => drop(tokio::spawn(lands)),
+                        false => lands.await,
+                    }
+                    Err(RsmError::InDoubt)
+                })
+            }),
+            ..groups_of(&gs, 0, 1)
+        };
+        let s = spec("m-arrival", "billing", 0, 1);
+        let e = mover::run(&g, s.clone(), MoveOptions::default(), &|_p| {})
+            .await
+            .expect_err("not heard");
+        drop(g);
+        assert_eq!(e.open, by_catalog, "{what}: {} {}", e.code, e.message);
+        if by_catalog {
+            let whole = groups_of(&gs, 0, 1);
+            assert_eq!(settle(&whole, &s).await, mover::Settled::CalledOff);
+        }
+        if late {
+            go.notify_one();
+            landed.notified().await;
+            assert!(owner_row(&*gs[1], "billing").await.is_some(), "{what}");
+            copy_goes(&gs, 1, "billing").await;
+        }
+        assert_eq!(owner_row(&*gs[1], "billing").await, None, "{what}");
+        moves(&gs, "m-again", 0, 1).await;
+        assert_eq!(rows_of(&gs[1], "billing"), before, "{what}");
+        serves(&gs, 1, "moved the second time").await;
+        close(gs).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A frozen namespace past its deadline is given back at once, though another
+/// namespace arrives from a group that does not answer. The watcher went over
+/// them in the order of their names, and asked the silent group for 30 s
+/// first: the namespace stood still that much longer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_frozen_namespace_is_given_back_though_another_group_is_silent() {
+    let dir = scratch("silent-first");
+    let gs = open_groups(&dir, 50).await;
+    billing_in(&gs, 1).await;
+    let (s, b) = api(
+        &*gs[0],
+        "POST",
+        "/api/v1/configure",
+        json!({"queue": "archive.pages", "namespace": "archive"}),
+    )
+    .await;
+    assert!(s < 300, "{s} {b}");
+    let dies = MoveOptions {
+        die_after: Some("following"),
+        ..MoveOptions::default()
+    };
+    mover::run(
+        &groups_of(&gs, 0, 1),
+        spec("m-archive", "archive", 0, 1),
+        dies,
+        &|_p| {},
+    )
+    .await
+    .expect_err("the driver died");
+    set_owner_row(&gs[1], "billing", |_| {
+        Some(
+            json!({"group": 1, "version": 2, "state": "frozen", "move": "m-on", "to": 2,
+                    "deadlineUs": 1}),
+        )
+    })
+    .await;
+    let silent = through(&gs[0], |_, ctx, _| {
+        Box::pin(async move {
+            tokio::time::sleep(ctx.deadline.remaining()).await;
+            Err(RsmError::Timeout)
+        })
+    });
+    let here = gs[1].clone();
+    let look = tokio::spawn(async move {
+        let group = move |_: usize| Some(silent.clone());
+        mover::watch(1, &*here, &group, &|_| 0, 1000).await
+    });
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let at = owner_row(&*gs[1], "billing").await.expect("a row");
+    assert_eq!(at.state, None, "active again within 2 s: {at:?}");
+    serves(&gs, 1, "given back").await;
+    let w = tokio::time::timeout(Duration::from_secs(10), look)
+        .await
+        .expect("the look ends soon after")
+        .expect("a look")
+        .unwrap_or_else(|e| panic!("{} {}", e.code, e.message));
+    assert_eq!((w.thawed, w.taken, w.dropped), (1, 0, 0), "{w:?}");
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Copy directory `from` to `to`, leaving out `skip` at its top.
 fn copy_dir(from: &Path, to: &Path, skip: &[&str]) {
     std::fs::create_dir_all(to).expect("mkdir");
@@ -2235,6 +3840,42 @@ fn restore_dir(snap: &Path, dir: &Path, keep: &[&str]) {
         }
     }
     copy_dir(snap, dir, &[]);
+}
+
+/// Group `me`, restored, checks the catalog's `moves`.
+async fn checked(
+    gs: &[Arc<RaftFacade>],
+    me: usize,
+    moves: &[crate::rsm::catalog::MoveRow],
+) -> mover::RestoreChecked {
+    let g: &dyn Rsm = &*gs[me];
+    let of = |m: &crate::rsm::catalog::MoveRow| groups_of(gs, m.from, m.to);
+    mover::check_after_restore(g, g, me, moves, &of)
+        .await
+        .unwrap_or_else(|e| panic!("check: {} {}", e.code, e.message))
+}
+
+/// The catalog's row of a move whose driver last wrote `step`: not over.
+fn open_move(id: &str, from: usize, to: usize, step: &str) -> crate::rsm::catalog::MoveRow {
+    let steps = [
+        "registered",
+        "copyingMessages",
+        "following",
+        "frozen",
+        "givenAway",
+    ];
+    let upto = steps.iter().position(|s| *s == step).expect("a step") + 1;
+    crate::rsm::catalog::MoveRow {
+        step: step.into(),
+        steps: steps[..upto]
+            .iter()
+            .map(|s| crate::rsm::catalog::StepAt {
+                step: s.to_string(),
+                at_us: 1,
+            })
+            .collect(),
+        ..given_away(id, from, to)
+    }
 }
 
 fn given_away(id: &str, from: usize, to: usize) -> crate::rsm::catalog::MoveRow {
@@ -2323,9 +3964,7 @@ async fn a_group_restored_from_before_a_move_serves_nothing_until_checked() {
                 .is_err(),
             "{restored}: no read while held"
         );
-        let checked = mover::check_after_restore(g, g, restored, &[given_away("m-r", 0, 1)])
-            .await
-            .unwrap_or_else(|e| panic!("check: {} {}", e.code, e.message));
+        let checked = checked(&gs, restored, &[given_away("m-r", 0, 1)]).await;
         let billing_here = push(g, json!([item("billing.orders", "p0", 900)]))
             .await
             .map(|v| v[0]["status"] == "queued")
@@ -2378,6 +4017,66 @@ async fn a_group_restored_from_before_a_move_serves_nothing_until_checked() {
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&snap);
     }
+}
+
+/// The other half of rule 4: a group recovered by force, or restored from
+/// after the move, holds the namespace it took itself. Its rows say so, and
+/// it serves it once checked. A later move that wanted to take the namespace
+/// on from here and was called off changes nothing of that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_group_restored_from_after_a_move_serves_what_it_took() {
+    let mut wrong = Vec::new();
+    for later in [false, true] {
+        let dir = scratch("restore-after");
+        let gs = open_groups(&dir, 50).await;
+        billing_workload(&*gs[0]).await;
+        mover::run(
+            &groups_of(&gs, 0, 1),
+            spec("m-in", "billing", 0, 1),
+            MoveOptions::default(),
+            &|_p| {},
+        )
+        .await
+        .unwrap_or_else(|e| panic!("move: {} {}", e.code, e.message));
+        let mut moves = vec![given_away("m-in", 0, 1)];
+        if later {
+            // Frozen for a move on to group 2, and called off.
+            let out = spec("m-out", "billing", 1, 2);
+            let dies = MoveOptions {
+                die_after: Some("frozen"),
+                ..MoveOptions::default()
+            };
+            let e = mover::run(&groups_of(&gs, 1, 2), out.clone(), dies, &|_p| {})
+                .await
+                .expect_err("the driver died");
+            assert_eq!(e.code, mover::DRIVER_DIED, "{}", e.message);
+            assert_eq!(
+                settle(&groups_of(&gs, 1, 2), &out).await,
+                mover::Settled::CalledOff
+            );
+            moves.push(crate::rsm::catalog::MoveRow {
+                step: "calledOff".into(),
+                started_us: 10,
+                steps: Vec::new(),
+                ..given_away("m-out", 1, 2)
+            });
+        }
+        let g: &dyn Rsm = &*gs[1];
+        gs[1].hold_for_restore();
+        let checked = checked(&gs, 1, &moves).await;
+        let served = push(g, json!([item("billing.orders", "p0", 900)]))
+            .await
+            .map(|v| v[0]["status"] == "queued")
+            .unwrap_or(false);
+        if checked != mover::RestoreChecked::default() || !served {
+            wrong.push(format!(
+                "a later move called off: {later}: {checked:?}, served: {served}"
+            ));
+        }
+        close(gs).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    assert!(wrong.is_empty(), "it took billing:\n{}", wrong.join("\n"));
 }
 
 /// Gemini's review (12-18), point 2: the move's watch judged a written row
