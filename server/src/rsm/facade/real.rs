@@ -2152,6 +2152,7 @@ impl RaftFacade {
     pub(crate) fn group_pending_counters_for_test(
         &self,
     ) -> Vec<crate::rsm::dashboard::collector::GroupLag> {
+        self.counters_written_for_test();
         phase2::group_pending_counters_of(&self.store).expect("read the group counters")
     }
 

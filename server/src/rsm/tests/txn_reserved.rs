@@ -30,7 +30,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use super::leader_lease::{close, cluster_config, free_ports, leading, open, ONE_AT_A_TIME};
+use super::leader_lease::{close, cluster_config, leading, open, ONE_AT_A_TIME};
+use super::ports::free_ports;
 use crate::rsm::consume::Engine;
 use crate::rsm::entry::RequestId;
 use crate::rsm::facade::real::RaftFacade;

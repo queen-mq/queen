@@ -79,11 +79,7 @@ async fn serve(st: &Arc<AppState>) -> String {
 
 /// A port nothing listens on yet.
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("bind")
-        .local_addr()
-        .expect("addr")
-        .port()
+    crate::rsm::tests::ports::free_ports(1)[0]
 }
 
 /// A placement that gives every partition to one peer at `addr`, as a node

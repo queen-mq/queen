@@ -561,6 +561,23 @@ impl RaftFacade {
         self.store.read(|r| f(r)).expect("read the store")
     }
 
+    /// Test-only: returns once the store has the counters of every entry
+    /// applied so far. An entry's counters are written after its answer, at
+    /// the store's next commit: a test that reads them right away can miss
+    /// some (red in CI, 2026-12-21 and 22). A durable point that covers the
+    /// entry has written them all.
+    #[cfg(test)]
+    pub(crate) fn counters_written_for_test(&self) {
+        use crate::rsm::store::TypedReads;
+        use std::time::{Duration, Instant};
+        let applied = self.with_store_for_test(|r| r.applied_index());
+        let end = Instant::now() + Duration::from_secs(20);
+        while self.with_store_for_test(|r| r.durable_index()) < applied {
+            assert!(Instant::now() < end, "no durable point covers {applied}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// Test-only: the raw row count of the two KV keyspaces, expired rows
     /// included — what the sweep is judged by.
     #[cfg(test)]

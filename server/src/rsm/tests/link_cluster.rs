@@ -77,6 +77,7 @@ use crate::rsm::replicator::Replicator;
 use crate::rsm::store::Store;
 
 use super::link::{comparable, flags_without_the_link, request_rows};
+use super::ports::{free_port_runs, free_ports};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -109,15 +110,6 @@ fn scratch(tag: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("scratch dir");
     dir
-}
-
-fn free_ports(n: usize) -> Vec<u16> {
-    let ls: Vec<std::net::TcpListener> = (0..n)
-        .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("bind"))
-        .collect();
-    ls.iter()
-        .map(|l| l.local_addr().expect("addr").port())
-        .collect()
 }
 
 fn raft_addrs(ports: &[u16]) -> Vec<String> {
@@ -1509,42 +1501,6 @@ struct Grouped {
     by_group: Vec<Nodes>,
     /// `routers[i]`: node `i`, as its clients reach it.
     routers: Vec<GroupRouter>,
-}
-
-/// `n` Raft ports for nodes of `groups` raft groups: group `g` of a node
-/// listens on the node's port plus `g`, so each port has the `groups - 1`
-/// after it free as well.
-///
-/// Not ports the system hands out. A node opens its groups one after the
-/// other, so the port of its last group is bound long after it was chosen —
-/// and a bind of port 0, which is how every other test of this binary gets
-/// its ports, is given the port after the last one handed out: exactly the
-/// one a run found free beside its first. The runs are taken below that
-/// range instead, where only a bind that names a port lands, and spread by
-/// process so two test binaries running at once do not walk the same ones.
-fn free_port_runs(n: usize, groups: usize) -> Vec<u16> {
-    /// Below every system's range for port 0 (32768 and up on Linux, 49152
-    /// and up on macOS).
-    const FIRST: u64 = 20_000;
-    const SPAN: u64 = 9_000;
-    /// More than any test's groups: two runs never share a port.
-    const STEP: u64 = 16;
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    assert!(groups as u64 <= STEP, "a run of {groups} ports");
-    let mut ports = Vec::new();
-    while ports.len() < n {
-        let slot = NEXT.fetch_add(1, Ordering::Relaxed);
-        let offset = (std::process::id() as u64 * 7919 + slot * STEP) % SPAN;
-        let port = (FIRST + offset / STEP * STEP) as u16;
-        // Free now, all of them: something else on this machine may listen
-        // there.
-        let free = (0..groups as u16)
-            .all(|g| std::net::TcpListener::bind(("127.0.0.1", port + g)).is_ok());
-        if free {
-            ports.push(port);
-        }
-    }
-    ports
 }
 
 /// Where group `g` of the node at `dir` keeps its data.

@@ -54,6 +54,8 @@
 //!   the catalogue-version gate in a mixed cluster.
 //! - [`link`] the cluster link (`rsm/link`): a standby proposed the source's
 //!   entries through the mirror holds the source's state.
+//! - [`ports`] the ports of the tests' nodes: none that the system or another
+//!   test takes before the node binds it.
 
 mod apply;
 mod apply_crash;
@@ -96,6 +98,7 @@ mod planner_indexes;
 mod planner_overlay;
 mod planner_push;
 mod planner_txn;
+pub(crate) mod ports;
 mod positions;
 mod push_runs;
 mod qlog_read;

@@ -155,7 +155,7 @@ func TestPush_DelayedProcessing(t *testing.T) {
 	pushOne(t, q, "", map[string]any{"hello": "world"})
 
 	// Immediate non-blocking pop must yield nothing.
-	got := popN(t, q, 1, "--cg", "ct-delay", "--from-mode", "all", "--commit-on-delivery", "--wait=false", "--timeout", "100ms")
+	got := popN(t, q, 1, "--cg", "ct-delay", "--from-mode", "all", "--commit-on-delivery", "--wait=false")
 	if len(got) != 0 {
 		t.Fatalf("immediate pop returned %d msgs, expected 0 (delayed)", len(got))
 	}
@@ -176,7 +176,7 @@ func TestPush_WindowBuffer(t *testing.T) {
 		map[string]any{"i": 3},
 	})
 	// Inside the window, the broker should not surface anything yet.
-	got := popN(t, q, 1, "--cg", "ct-win", "--from-mode", "all", "--commit-on-delivery", "--wait=false", "--timeout", "100ms")
+	got := popN(t, q, 1, "--cg", "ct-win", "--from-mode", "all", "--commit-on-delivery", "--wait=false")
 	if len(got) != 0 {
 		t.Fatalf("inside window: pop returned %d, expected 0", len(got))
 	}

@@ -32,6 +32,7 @@ use crate::rsm::replicator::{AppliedAt, Replicator, Role};
 use crate::rsm::store::HeedStore;
 
 use super::apply::{cfg, seg_opts, store_opts, Workload};
+use super::ports::free_ports;
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -47,15 +48,6 @@ fn scratch(tag: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("scratch dir");
     dir
-}
-
-fn free_ports(n: usize) -> Vec<u16> {
-    let ls: Vec<std::net::TcpListener> = (0..n)
-        .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("bind"))
-        .collect();
-    ls.iter()
-        .map(|l| l.local_addr().expect("addr").port())
-        .collect()
 }
 
 fn node_config(dir: &Path, id: u64) -> OpenConfig {

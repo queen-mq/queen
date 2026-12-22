@@ -42,7 +42,6 @@ func TestSubscription_NewModeSkipsHistorical(t *testing.T) {
 		"--from-mode", "new",
 		"--commit-on-delivery",
 		"--wait=false",
-		"--timeout", "200ms",
 	)
 	if len(got) != 0 {
 		t.Errorf("--from-mode new should skip historical, got %d", len(got))
@@ -81,7 +80,7 @@ func TestSubscription_NewModeReturnsFutureMessages(t *testing.T) {
 	// First call to register the CG with subscriptionMode=new.
 	popN(t, q, 1,
 		"--cg", "ct-sub-future", "--from-mode", "new",
-		"--commit-on-delivery", "--wait=false", "--timeout", "200ms",
+		"--commit-on-delivery", "--wait=false",
 	)
 	time.Sleep(200 * time.Millisecond)
 	pushOne(t, q, "", map[string]any{"who": "future"})
@@ -180,7 +179,7 @@ func TestReplay_SeekToEndDrainsCG(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 	got := popN(t, q, 10,
 		"--cg", "ct-replay-end",
-		"--commit-on-delivery", "--wait=false", "--timeout", "200ms")
+		"--commit-on-delivery", "--wait=false")
 	if len(got) != 0 {
 		t.Errorf("seek-to-end should skip pending msgs, got %d", len(got))
 	}

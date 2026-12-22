@@ -13,7 +13,7 @@ import (
 func TestPop_EmptyQueue(t *testing.T) {
 	q := uniqueQueue(t, "pop-empty")
 	createQueue(t, q)
-	_, _, code := run("pop", q, "--cg", "ct-pe", "-n", "1", "--wait=false", "--timeout", "100ms")
+	_, _, code := run("pop", q, "--cg", "ct-pe", "-n", "1", "--wait=false")
 	if code != 4 {
 		t.Errorf("empty queue pop should exit 4 (Empty), got %d", code)
 	}
@@ -113,7 +113,7 @@ func TestPop_CommitOnDelivery(t *testing.T) {
 		if flag == "--auto-ack" && !strings.Contains(stderr, "--commit-on-delivery") {
 			t.Errorf("--auto-ack must point at --commit-on-delivery on stderr, got: %s", stderr)
 		}
-		if again := popN(t, q, 1, "--cg", "ct-cod", "--wait=false", "--timeout", "200ms"); len(again) != 0 {
+		if again := popN(t, q, 1, "--cg", "ct-cod", "--wait=false"); len(again) != 0 {
 			t.Errorf("%s: the message was committed on delivery, yet the next pop returned %d", flag, len(again))
 		}
 	}

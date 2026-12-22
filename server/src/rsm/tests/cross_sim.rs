@@ -55,6 +55,8 @@ use crate::rsm::replicator::raft::{ClusterConfig, RaftOpts};
 use crate::rsm::replicator::{ClusterMembers, MembershipChange};
 use crate::rsm::store::{Store, StoreMetrics};
 
+use super::ports::free_port_runs;
+
 const TENANT: &str = "sim";
 const TENANT_GROUPS: usize = 1;
 const NS_GROUPS: usize = 2;
@@ -2401,25 +2403,6 @@ async fn sim_api_helper_sends_again_after_not_the_leader() {
 
 const RAFT_TOKEN: &str = "sim-cluster-token";
 const MEMBERS: [&[u64]; 2] = [&[1, 2, 3], &[2, 3, 4]];
-
-fn free_port_runs(n: usize, groups: usize) -> Vec<u16> {
-    const FIRST: u64 = 35_000;
-    const SPAN: u64 = 3_000;
-    const STEP: u64 = 8;
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let mut ports = Vec::new();
-    while ports.len() < n {
-        let slot = NEXT.fetch_add(1, Ordering::Relaxed);
-        let offset = (std::process::id() as u64 * 7919 + slot * STEP) % SPAN;
-        let port = (FIRST + offset / STEP * STEP) as u16;
-        let free = (0..groups as u16)
-            .all(|g| std::net::TcpListener::bind(("127.0.0.1", port + g)).is_ok());
-        if free {
-            ports.push(port);
-        }
-    }
-    ports
-}
 
 fn raft_test_opts() -> RaftOpts {
     RaftOpts {

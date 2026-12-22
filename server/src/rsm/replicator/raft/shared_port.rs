@@ -840,16 +840,7 @@ mod serve_tests {
 
     /// A free port with a few free ones above it.
     fn free_base() -> u16 {
-        loop {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let p = l.local_addr().unwrap().port();
-            drop(l);
-            if p < 65_000
-                && (1..4).all(|g| std::net::TcpListener::bind(("127.0.0.1", p + g)).is_ok())
-            {
-                return p;
-            }
-        }
+        crate::rsm::tests::ports::free_port_runs(1, 4)[0]
     }
 
     /// The status and body of a POST, or what failed.

@@ -20,7 +20,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use super::leader_lease::{close, cluster_config, free_ports, leading, open};
+use super::leader_lease::{close, cluster_config, leading, open};
+use super::ports::free_ports;
 use super::rowless::{configure, ctx, parse, push, scratch};
 use crate::rsm::facade::real::RaftFacade;
 use crate::rsm::facade::{PushReq, Rsm};

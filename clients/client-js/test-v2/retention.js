@@ -57,8 +57,13 @@ export async function retentionTest(client) {
 }
 
 
-// maxWaitTimeSeconds eviction, which is a different retention phase with its own
-// backoff map -- so it is not subject to the bound above and 15s has held.
+// maxWaitTimeSeconds eviction: a message is gone after the first sweep past its
+// limit, so within 10s + one RETENTION_INTERVAL (5s) + that sweep's own time. The
+// wait was 15s, which left nothing for the last part: a sweep a moment before the
+// newest messages reached 10s, the next one a moment after the pop (8 and 19 of
+// 100 left, in CI). Two more intervals are the margin.
+const MAX_WAIT_SWEEP_WAIT_MS = 25000
+
 export async function retentionTestMaxTime(client) {
     const queueName = 'test-queue-retention-02';
     const queue = await client
@@ -74,7 +79,7 @@ export async function retentionTestMaxTime(client) {
         .push([{ data: { message: i } }])
     }
 
-    await new Promise(resolve => setTimeout(resolve, 15000))
+    await new Promise(resolve => setTimeout(resolve, MAX_WAIT_SWEEP_WAIT_MS))
 
     const messages = await client
     .queue(queueName)
@@ -86,5 +91,5 @@ export async function retentionTestMaxTime(client) {
         return { success: true, message: 'Messages cleaned up' }
     }
 
-    return { success: false, message: `max-wait eviction left ${messages.length}/100 messages` }
+    return { success: false, message: `max-wait eviction left ${messages.length}/100 messages after ${MAX_WAIT_SWEEP_WAIT_MS / 1000}s` }
 }

@@ -34,6 +34,7 @@ use crate::rsm::replicator::raft::cluster::group_raft_addr;
 use crate::rsm::replicator::raft::{ClusterConfig, RaftOpts};
 
 use super::moving::{billing_part, finish_part, prepare_part, set_owner_row, through};
+use super::ports::free_ports;
 
 const TENANT: &str = "acme";
 const TOKEN: &str = "the-sub-clusters-token";
@@ -54,22 +55,6 @@ fn scratch(tag: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("scratch dir");
     dir
-}
-
-/// One free port per node, in a range of their own.
-fn free_ports(n: usize) -> Vec<u16> {
-    const FIRST: u64 = 41_000;
-    const SPAN: u64 = 4_000;
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let mut ports = Vec::new();
-    while ports.len() < n {
-        let slot = NEXT.fetch_add(1, Ordering::Relaxed);
-        let port = (FIRST + (std::process::id() as u64 * 7919 + slot * 3) % SPAN) as u16;
-        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() && !ports.contains(&port) {
-            ports.push(port);
-        }
-    }
-    ports
 }
 
 fn raft_addr(ports: &[u16], id: u64) -> String {

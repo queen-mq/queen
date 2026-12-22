@@ -224,8 +224,9 @@ async fn kv(r: &dyn Rsm, ops: Value) -> Result<Vec<Value>, crate::rsm::facade::K
     .map(|o| o.results)
 }
 
-/// A namespace's rows in a group, counted by keyspace.
+/// A namespace's rows in a group, counted by keyspace, its counters included.
 fn rows_of(f: &RaftFacade, ns: &str) -> HashMap<String, u64> {
+    f.counters_written_for_test();
     let k = NsKey::new(TENANT, ns);
     f.with_store_for_test(|r| {
         let mut out: HashMap<String, u64> = HashMap::new();
@@ -1552,25 +1553,6 @@ async fn a_frozen_namespace_takes_no_new_partition_by_any_kind_of_push() {
         .await
         .expect("first push");
     assert_eq!(made[0]["status"], "queued", "{made:?}");
-    // Its counters reach the store at the next flush, after its rows (seen
-    // on Linux: they landed during the freeze): the baseline below waits for
-    // them, so it holds everything written before the freeze.
-    let end = Instant::now() + Duration::from_secs(10);
-    while gs[0].with_store_for_test(|r| {
-        use crate::rsm::store::TypedReads;
-        r.queue_counter(
-            TENANT,
-            "billing.created",
-            crate::rsm::store::keys::Counter::Pushed,
-        )
-    }) < 1
-    {
-        assert!(
-            Instant::now() < end,
-            "the first push's counters are written"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
     let s = MoveSpec {
         version: 2,
         ..spec("m-np", "billing", 0, 1)

@@ -33,6 +33,8 @@ use crate::rsm::link::driver::LinkSetup;
 use crate::rsm::replicator::raft::cluster::group_raft_addr;
 use crate::rsm::replicator::raft::{ClusterConfig, RaftOpts};
 
+use super::ports::free_port_runs;
+
 const TENANT: &str = "acme";
 const TOKEN: &str = "the-clusters-token";
 /// Node ids of each group's members.
@@ -51,27 +53,6 @@ fn scratch(tag: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("scratch dir");
     dir
-}
-
-/// `n` runs of `groups` consecutive free ports (group `g` of a node listens
-/// on its port + `g`), in a range of their own.
-fn free_port_runs(n: usize, groups: usize) -> Vec<u16> {
-    const FIRST: u64 = 29_000;
-    const SPAN: u64 = 3_000;
-    const STEP: u64 = 8;
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let mut ports = Vec::new();
-    while ports.len() < n {
-        let slot = NEXT.fetch_add(1, Ordering::Relaxed);
-        let offset = (std::process::id() as u64 * 7919 + slot * STEP) % SPAN;
-        let port = (FIRST + offset / STEP * STEP) as u16;
-        let free = (0..groups as u16)
-            .all(|g| std::net::TcpListener::bind(("127.0.0.1", port + g)).is_ok());
-        if free {
-            ports.push(port);
-        }
-    }
-    ports
 }
 
 /// Node `n`'s client (HTTP) address in these tests: `127.0.0.1:n`, a port

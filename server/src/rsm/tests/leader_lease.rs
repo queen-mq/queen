@@ -25,6 +25,8 @@ use crate::rsm::facade::real::RaftFacade;
 use crate::rsm::facade::Rsm;
 use crate::rsm::replicator::raft::{ClusterConfig, RaftOpts};
 
+use super::ports::free_ports;
+
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// One cluster at a time from this file and `txn_reserved.rs`, which opens
@@ -42,15 +44,6 @@ fn scratch(tag: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("scratch dir");
     dir
-}
-
-pub(super) fn free_ports(n: usize) -> Vec<u16> {
-    let ls: Vec<std::net::TcpListener> = (0..n)
-        .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("bind"))
-        .collect();
-    ls.iter()
-        .map(|l| l.local_addr().expect("addr").port())
-        .collect()
 }
 
 pub(super) fn cluster_config(ports: &[u16], id: u64) -> ClusterConfig {
