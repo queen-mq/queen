@@ -200,6 +200,8 @@ struct Inner {
     /// to the apply thread on it ([`super::state_machine`]), and a leader's
     /// batcher watches it (`Replicator::committed_watch`).
     committed_at: tokio::sync::watch::Sender<(u64, u64)>,
+    /// The index of `committed_at`, for a reader that takes no lock.
+    committed_index: Arc<AtomicU64>,
     /// Makes purge points durable in the background.
     purger: Purger,
     /// A test's hold on the replication streams' reads.
@@ -698,6 +700,7 @@ impl LogStore {
                     cache_cap: cfg.cache_cap,
                     written,
                     committed_at: tokio::sync::watch::Sender::new((0, 0)),
+                    committed_index: Arc::new(AtomicU64::new(0)),
                     #[cfg(test)]
                     read_gate: ReadGate::new(),
                     #[cfg(test)]
@@ -762,6 +765,13 @@ impl LogStore {
     /// until the first save of this run. Only ever moves forward.
     pub(crate) fn subscribe_committed(&self) -> tokio::sync::watch::Receiver<(u64, u64)> {
         self.inner.committed_at.subscribe()
+    }
+
+    /// The RSM index of the last entry known committed here (`0`: none yet
+    /// this run). It is set before anyone who waits for an entry's commit is
+    /// told of it.
+    pub(crate) fn committed_index(&self) -> Arc<AtomicU64> {
+        self.inner.committed_index.clone()
     }
 
     /// The entries with an openraft index in `[start, end)` that are in memory,
@@ -1293,6 +1303,7 @@ impl RaftLogStorage<TypeConfig> for LogStore {
         // queues the apply: the feeder starts on it at once.
         if let Some(c) = committed {
             let at = (rsm_index(c.index), term_of(&c));
+            self.inner.committed_index.fetch_max(at.0, Ordering::AcqRel);
             self.inner.committed_at.send_if_modified(|v| {
                 let moved = at.0 > v.0;
                 if moved {

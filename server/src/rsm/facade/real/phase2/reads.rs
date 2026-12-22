@@ -222,6 +222,47 @@ pub(super) fn pct_decode(segment: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// A read of this node's own copy, which can be behind what is committed.
+/// What it does not find it looks for once more:
+///
+/// - an error ("no such partition", "past its end") is said of the cluster,
+///   so the node catches up with the leader first (the read barrier);
+/// - "nothing yet" is said of this node, which owes its callers what it
+///   answered them itself: a push is answered once it is committed, before
+///   it applies here ([`crate::rsm::replicator::raft::Progress`]).
+struct Again {
+    unapplied: Option<u64>,
+    barrier: bool,
+}
+
+impl Again {
+    fn new(f: &RaftFacade) -> Again {
+        Again {
+            unapplied: f.engine.unapplied(),
+            barrier: true,
+        }
+    }
+
+    /// Whether another read can say more than one with an `error`, or one
+    /// that found `nothing`. Once for each.
+    async fn can_say_more(
+        &mut self,
+        f: &RaftFacade,
+        ctx: &ReqCtx,
+        error: bool,
+        nothing: bool,
+    ) -> bool {
+        if error && std::mem::take(&mut self.barrier) {
+            self.unapplied = None;
+            return f.linearizable(ctx).await.is_ok();
+        }
+        match self.unapplied.take_if(|_| nothing) {
+            Some(index) => f.engine.wait_applied(index, ctx.deadline.instant()).await,
+            None => false,
+        }
+    }
+}
+
 impl RaftFacade {
     /// Every route with a name in its path: a queue, partition, consumer
     /// group, transaction id, trace name or DLQ id. The path is split at its
@@ -548,22 +589,25 @@ impl RaftFacade {
             qkeys.dedup();
             self.notifier.watch_topics(&qkeys)
         });
+        let mut again = Again::new(self);
         let early = std::time::Instant::now() + floor;
         // The topic was written on this node since the fetch arrived.
         let mut moved = false;
         // The last answer that did not end the wait: what a re-read that
-        // gets no slot answers.
+        // gets no slot answers. None while there is none to give: before the
+        // first read, and before the second look at what a read did not find.
         let mut last: Option<crate::rsm::facade::RecordsHeld> = None;
         // Whether any read of this call waited for room in the budget.
         let mut waited = false;
+        let mut first = true;
         loop {
-            // A move ended the wait: the next call reads where the queue went.
-            if last.is_some()
-                && self
-                    .serves_now(ctx, asks.iter().map(|a| a.queue.as_str()))
-                    .is_err()
-            {
-                return Ok(last.expect("read once"));
+            // A move ended the wait: the next call reads where the queue
+            // went. With no answer to give, this one is sent there.
+            if !std::mem::take(&mut first) {
+                let queues = asks.iter().map(|a| a.queue.as_str());
+                if let Err(gone) = self.serves_now(ctx, queues) {
+                    return last.ok_or(gone);
+                }
             }
             // 2.12: a heavy-read slot around the read only, not the wait
             // (`heavy_slot`). The Kafka facade's fetches take one too.
@@ -596,13 +640,18 @@ impl RaftFacade {
                 waited,
                 no_room: read.no_room,
             };
+            let error = answer.entries.iter().any(|a| a.error.is_some());
+            let nothing = bytes == 0 && (max_wait == 0 || min_bytes == 0);
+            if answer.no_room.is_none() && again.can_say_more(self, ctx, error, nothing).await {
+                last = None;
+                continue;
+            }
             // No room for a record within the wait: answered now, empty. A
             // long poll that parked on top of its wait for room would hold
             // its client longer than it asked.
             if max_wait == 0 || min_bytes == 0 || answer.no_room.is_some() {
                 return Ok(answer);
             }
-            let error = answer.entries.iter().any(|a| a.error.is_some());
             let now = std::time::Instant::now();
             // The early answer is an EMPTY one: a fetch holding some bytes keeps
             // waiting for its `min_bytes`, which is how a client asks for batches.
@@ -950,15 +999,27 @@ impl RaftFacade {
         self.changed_read(&ctx, asks).await
     }
 
-    /// The read of a discovery call, the route's and the typed one alike.
+    /// The read of a discovery call, the route's and the typed one alike. It
+    /// lists what this node has written so far, so a caller finds in it what
+    /// this node has answered: what is committed and not applied yet is waited
+    /// for first, and past the deadline the list is as good as its `safeTime`.
     async fn changed_read(
         &self,
         ctx: &ReqCtx,
         asks: Vec<ChangedAsk>,
     ) -> Result<PartitionsChanged, RsmError> {
-        self.serves(ctx, asks.iter().map(|a| a.queue.as_str()))
-            .await?;
-        self.changed_once(ctx, asks).await
+        let mut again = Again::new(self);
+        again.can_say_more(self, ctx, false, true).await;
+        let queues = || asks.iter().map(|a| a.queue.as_str());
+        self.serves(ctx, queues()).await?;
+        loop {
+            let read = self.changed_once(ctx, asks.clone()).await?;
+            let error = read.entries.iter().any(|a| a.error.is_some());
+            if !again.can_say_more(self, ctx, error, false).await {
+                return Ok(read);
+            }
+            self.serves_now(ctx, queues())?;
+        }
     }
 
     /// ONE store read in one blocking task, `safeTime` first, then one page

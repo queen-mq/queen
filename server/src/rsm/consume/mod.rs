@@ -85,6 +85,7 @@ use crate::rsm::entry::{AckOutcome, Outcome, PopOutcome, RequestId};
 use crate::rsm::planner::txn::TxnCommand;
 use crate::rsm::planner::{EffectsCommand, Refusal};
 use crate::rsm::qlog::set::QLogReader;
+use crate::rsm::replicator::raft::Progress;
 use crate::rsm::store::{HeedStore, Reads, Result as StoreResult};
 
 pub use idle::{IdleClaim, IdleClaimCommand};
@@ -340,6 +341,9 @@ pub struct Engine {
     /// planner and kept by apply. The engine serves none of them.
     owners: Arc<crate::rsm::moving::OwnerStates>,
     lease: RwLock<Option<LeaderLease>>,
+    /// What this node knows committed and has not applied
+    /// ([`Engine::set_progress`]).
+    progress: std::sync::OnceLock<Progress>,
     waker: RwLock<Option<Waker>>,
     /// This node's queue logs ([`Engine::set_log_reader`]).
     qlog: RwLock<Option<QLogReader>>,
@@ -472,6 +476,7 @@ impl Engine {
             place: RwLock::new(crate::namespaces::GroupPlace::single()),
             owners: Arc::new(crate::rsm::moving::OwnerStates::new()),
             lease: RwLock::new(None),
+            progress: std::sync::OnceLock::new(),
             waker: RwLock::new(None),
             qlog: RwLock::new(None),
             mode_override: RwLock::new(None),
@@ -525,6 +530,27 @@ impl Engine {
     /// serves only while it answers an age within `QUEEN_CONSUME_LEADER_LEASE_MS`.
     pub fn set_leader_lease(&self, f: LeaderLease) {
         *write(&self.lease) = Some(f);
+    }
+
+    /// Install this node's progress (right after [`Engine::new`]). An engine
+    /// without one runs where a write is answered after it applied.
+    pub fn set_progress(&self, p: Progress) {
+        let _ = self.progress.set(p);
+    }
+
+    /// [`Progress::unapplied`]: the last entry this node knows committed,
+    /// while it is not applied here. The engine and the store know nothing of
+    /// it, though its writers may have been answered.
+    pub(crate) fn unapplied(&self) -> Option<u64> {
+        self.progress.get().and_then(Progress::unapplied)
+    }
+
+    /// [`Progress::wait_applied`].
+    pub(crate) async fn wait_applied(&self, index: u64, deadline: std::time::Instant) -> bool {
+        match self.progress.get() {
+            Some(p) => p.wait_applied(index, deadline).await,
+            None => true,
+        }
     }
 
     /// Replace the memory probe of the group loads (tests: the guard is off

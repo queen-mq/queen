@@ -81,8 +81,19 @@ pub(super) fn next_command(ctx: &ReqCtx) -> ReqCtx {
 }
 
 impl RaftFacade {
+    /// A route's answer. "Not found" is said of the cluster, by a node whose
+    /// own copy may be behind: a write is answered before it applies here, and
+    /// by other nodes. So the node catches up and looks once more.
     pub(super) async fn api_impl(&self, ctx: ReqCtx, req: ApiReq) -> Result<ApiOut, RsmError> {
-        self.serves_route(&ctx, &req).await?;
+        let out = self.api_once(ctx.clone(), &req).await?;
+        if out.status == 404 && self.linearizable(&ctx).await.is_ok() {
+            return self.api_once(ctx, &req).await;
+        }
+        Ok(out)
+    }
+
+    async fn api_once(&self, ctx: ReqCtx, req: &ApiReq) -> Result<ApiOut, RsmError> {
+        self.serves_route(&ctx, req).await?;
         match (req.method.as_str(), req.path.as_str()) {
             ("POST", "/api/v1/configure") => self.api_configure(ctx, &req.body).await,
             ("GET", "/api/v1/resources/queues") => {
@@ -180,7 +191,7 @@ impl RaftFacade {
             ("POST", "/streams/v1/claim") => self.api_streams_claim(ctx, &req.body).await,
             ("POST", "/streams/v1/cycle") => self.api_streams_cycle(ctx, &req.body).await,
             _ => {
-                if let Some(out) = self.api_dynamic(&ctx, &req).await? {
+                if let Some(out) = self.api_dynamic(&ctx, req).await? {
                     return Ok(out);
                 }
                 Ok(ApiOut::json(
@@ -277,38 +288,6 @@ impl RaftFacade {
             .await
             .map(|_| ())
             .map_err(map_propose)
-    }
-
-    /// [`RaftFacade::linearizable`] for a read the leader could answer
-    /// instead: `true` once this node has applied everything the cluster had
-    /// committed when the read began, `false` when it is still behind that
-    /// point a moment later ([`CAUGHT_UP_GRACE`]). A follower's no-wait pop
-    /// that looks empty here can ask this before it looks again: behind, it
-    /// sends the pop to the leader at once instead of first waiting to catch
-    /// up and then again for its claim to apply — the apply lag paid twice.
-    /// The leader and a single node are never behind.
-    pub(crate) async fn caught_up(&self, ctx: &ReqCtx) -> Result<bool, RsmError> {
-        use crate::rsm::replicator::node::NodeReplicator;
-        use crate::rsm::replicator::raft::RemoteError;
-        let NodeReplicator::Raft(r) = &*self.repl else {
-            return Ok(true);
-        };
-        if !self.offload || self.repl.role().is_leader() {
-            self.linearizable(ctx).await?;
-            return Ok(true);
-        }
-        let index = match r.leader_read_index(ctx.deadline.remaining()).await {
-            Ok(i) => i,
-            Err(RemoteError::NoLeader) => return Err(RsmError::NoLeader),
-            Err(RemoteError::Transport(m)) | Err(RemoteError::Lost(m)) => {
-                return Err(RsmError::Internal(m))
-            }
-        };
-        let grace = ctx
-            .deadline
-            .instant()
-            .min(std::time::Instant::now() + CAUGHT_UP_GRACE);
-        Ok(r.wait_applied(index, grace).await)
     }
 
     async fn api_configure(&self, ctx: ReqCtx, body: &[u8]) -> Result<ApiOut, RsmError> {
@@ -2621,11 +2600,6 @@ fn queue_sizes<R: TypedReads + ?Sized>(
     }
     Ok(Some((sizes, truncated)))
 }
-
-/// How long [`RaftFacade::caught_up`] waits for this node to apply the
-/// leader's read index before it calls the node behind: an append's round
-/// trip and an apply, not a lag.
-const CAUGHT_UP_GRACE: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// `QUEEN_DASH_SIZES_MAX` (default 100,000): the most partitions one
 /// `/sizes` answer lists.

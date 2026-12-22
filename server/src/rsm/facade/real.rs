@@ -1292,6 +1292,9 @@ impl RaftFacade {
                 repl_w.upgrade().and_then(|r| r.quorum_ack_age())
             }));
         }
+        if let Some(p) = repl.progress() {
+            engine.set_progress(p);
+        }
         engine.set_log_reader(reader.clone());
         // A pop the engine did not hold parks here on its group's gate: the
         // engine wakes it when a partition of the group becomes claimable.

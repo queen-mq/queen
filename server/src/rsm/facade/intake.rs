@@ -24,7 +24,7 @@ use super::RsmError;
 use crate::rsm::batcher::{Command, CommandTx, Reply, Submission};
 use crate::rsm::consume::{Engine, Served, RESERVED};
 use crate::rsm::effect::Effect;
-use crate::rsm::entry::RequestId;
+use crate::rsm::entry::{Outcome, RequestId};
 use crate::rsm::planner::catalog::{CatalogCommand, CatalogOp};
 use crate::rsm::planner::txn::TxnCommand;
 use crate::rsm::planner::{EffectsCommand, Refusal};
@@ -143,10 +143,8 @@ pub(super) async fn submit_here(
         c.deadline_us = pop_deadline_us(engine, deadline);
     }
     if command.is_consumption() || matches!(&command, Command::Effects(c) if writes_positions(c)) {
-        match engine.serve(&command, engine.now_us()) {
-            Served::Now(reply) => return Ok(reply),
-            Served::Later(rx) => return answer_later(rx, deadline).await,
-            Served::NotMine => {}
+        if let Some(reply) = consume(engine, &command, deadline).await? {
+            return Ok(reply);
         }
     }
     let Some(tx) = batcher() else {
@@ -164,6 +162,57 @@ pub(super) async fn submit_here(
         engine.txn_resolve(step, false);
     }
     reply
+}
+
+/// Serve a command of the engine's; `None` when it is not one.
+///
+/// A push is answered once its entry is committed, which is before it applies
+/// here, and the engine knows what applied. So "nothing there" (an empty pop,
+/// the refusal of what does not exist) is said only once everything committed
+/// when the command came has applied, after a second look. Until 2026-12-22
+/// about one pop in two hundred, sent to the leader right behind the push that
+/// created its queue or its partition, came back empty.
+async fn consume(
+    engine: &Engine,
+    command: &Command,
+    deadline: Instant,
+) -> Result<Option<Reply>, RsmError> {
+    let unapplied = engine.unapplied();
+    let reply = look(engine, command, deadline).await?;
+    match (unapplied, &reply) {
+        (Some(index), Some(r))
+            if nothing_there(r) && engine.wait_applied(index, deadline).await =>
+        {
+            look(engine, command, deadline).await
+        }
+        _ => Ok(reply),
+    }
+}
+
+/// The engine's answer to `command`, given now or later.
+async fn look(
+    engine: &Engine,
+    command: &Command,
+    deadline: Instant,
+) -> Result<Option<Reply>, RsmError> {
+    match engine.serve(command, engine.now_us()) {
+        Served::Now(reply) => Ok(Some(reply)),
+        Served::Later(rx) => answer_later(rx, deadline).await.map(Some),
+        Served::NotMine => Ok(None),
+    }
+}
+
+/// Whether `reply` says that what its command names is not there. Its command
+/// did nothing, so it can run again.
+fn nothing_there(reply: &Reply) -> bool {
+    match reply {
+        Reply::Done {
+            outcome: Outcome::Pop(p),
+            ..
+        } => p.claims.is_empty(),
+        Reply::Refused(r) => !r.retryable,
+        _ => false,
+    }
 }
 
 /// A step's prepare (`planner/cross.rs`) whose part carries a consumption
@@ -249,6 +298,9 @@ async fn prepare_step(
 /// message).
 ///
 /// A step's part (`step`) waits [`STEP_RESERVED_WAIT`] at most, then votes no.
+///
+/// A queue the engine does not have is refused after a second look, as
+/// [`consume`] does.
 async fn prepare(
     engine: &Engine,
     mut t: TxnCommand,
@@ -258,6 +310,7 @@ async fn prepare(
     let mut wait = RESERVED_FIRST_WAIT;
     let mut round = 0usize;
     let began = Instant::now();
+    let mut unapplied = engine.unapplied();
     let part = loop {
         match engine.txn_prepare(&t, engine.now_us()) {
             Err(r) if r.retryable && r.code == RESERVED => {
@@ -280,6 +333,10 @@ async fn prepare(
                 wait = (wait * 2).min(RESERVED_LONGEST_WAIT);
                 round += 1;
             }
+            Err(r) if !r.retryable => match unapplied.take() {
+                Some(index) if engine.wait_applied(index, deadline).await => {}
+                _ => return Err(r),
+            },
             other => break other?,
         }
     };

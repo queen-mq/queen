@@ -138,7 +138,7 @@ pub(crate) struct Shared {
     /// Which raft group of its node this is ([`ClusterConfig::group`]): where
     /// its peers serve it ([`shared_port`]).
     group: usize,
-    applied_index: AtomicU64,
+    applied_index: Arc<AtomicU64>,
     applied_term: AtomicU64,
     durable_index: AtomicU64,
     proposals: AtomicU64,
@@ -275,6 +275,13 @@ impl Shared {
         self.poison.lock().expect("poison").clone()
     }
 
+    /// [`RaftReplicator::wait_applied`].
+    async fn wait_applied(&self, index: u64, deadline: Instant) -> bool {
+        self.applied_index.load(Ordering::Acquire) >= index
+            || self.edge.applied.wait(index, deadline).await
+            || self.applied_index.load(Ordering::Acquire) >= index
+    }
+
     pub(crate) fn replicated(&self) -> u64 {
         self.replicated.load(Ordering::Acquire)
     }
@@ -337,6 +344,49 @@ impl Edge {
 }
 
 type ReadIndexAnswer = Result<u64, RemoteError>;
+
+/// What this node knows committed, against what it has applied.
+///
+/// A write is answered once its entry is committed (by the leader's batcher,
+/// and by a follower's [`RaftReplicator::wait_committed`]), which is before it
+/// applies here: for that moment this node's state does not show what a
+/// client was already told. Whoever is about to say "nothing there" from that
+/// state asks here first.
+///
+/// Asked for every pop, ack, transaction and fetch: two loads, no lock.
+#[derive(Clone)]
+pub struct Progress {
+    committed: Arc<AtomicU64>,
+    applied: Arc<AtomicU64>,
+    /// For the wait alone. Weak: the replicator holds the facade's handlers,
+    /// which hold this.
+    shared: std::sync::Weak<Shared>,
+}
+
+impl Progress {
+    /// The last entry this node knows committed, while it is not applied
+    /// here. Everything a client was answered by this node so far is at or
+    /// below it.
+    pub fn unapplied(&self) -> Option<u64> {
+        let committed = self.committed.load(Ordering::Acquire);
+        (committed > self.applied.load(Ordering::Acquire)).then_some(committed)
+    }
+
+    /// Wait until `index` is applied here; `false` at the deadline, or once
+    /// this node stopped applying short of it.
+    pub async fn wait_applied(&self, index: u64, deadline: Instant) -> bool {
+        match self.shared.upgrade() {
+            Some(shared) => shared.wait_applied(index, deadline).await,
+            None => false,
+        }
+    }
+}
+
+/// How long a read waits for a leader: one that hands over answers "not me"
+/// until the next one is known, which takes a planned hand-over a few
+/// milliseconds. Past it the caller is told to come back (`503`), as it is
+/// when an election is on.
+const READ_HANDOVER: Duration = Duration::from_millis(500);
 
 /// The shared read-index calls of a follower.
 #[derive(Default)]
@@ -1643,7 +1693,7 @@ impl<S: Store + 'static> RaftReplicator<S> {
         let shared = Arc::new(Shared {
             node_id: cfg.node_id,
             group: cluster.as_ref().map_or(0, |c| c.group),
-            applied_index: AtomicU64::new(applied),
+            applied_index: Arc::new(AtomicU64::new(applied)),
             applied_term: AtomicU64::new(term),
             durable_index: AtomicU64::new(durable),
             proposals: AtomicU64::new(0),
@@ -2509,11 +2559,64 @@ impl<S: Store + 'static> RaftReplicator<S> {
     /// Wait until this node has applied `index`; `false` at the deadline, or
     /// once this node stopped applying short of it.
     pub async fn wait_applied(&self, index: u64, deadline: Instant) -> bool {
-        if self.shared.applied_index.load(Ordering::Acquire) >= index {
-            return true;
+        self.shared.wait_applied(index, deadline).await
+    }
+
+    /// This node's [`Progress`].
+    pub fn progress(&self) -> Progress {
+        Progress {
+            committed: self.log.committed_index(),
+            applied: self.shared.applied_index.clone(),
+            shared: Arc::downgrade(&self.shared),
         }
-        self.shared.edge.applied.wait(index, deadline).await
-            || self.shared.applied_index.load(Ordering::Acquire) >= index
+    }
+
+    /// [`Replicator::read_barrier`], asked once.
+    async fn read_barrier_once(&self, deadline: Instant) -> Result<u64, ProposeError> {
+        if let Some(why) = self.shared.poisoned() {
+            return Err(ProposeError::Fatal(why));
+        }
+        let Some(raft) = self.raft.as_ref() else {
+            return Err(ProposeError::Fatal("openraft stopped".into()));
+        };
+        // A follower serving its own clients asks the leader for the read
+        // index and waits until it has applied that far itself.
+        if self.is_cluster()
+            && client_offload_from_env()
+            && !matches!(*self.role_rx.borrow(), Role::Leader { .. })
+        {
+            let ttl = deadline.saturating_duration_since(Instant::now());
+            let index = match self.leader_read_index(ttl).await {
+                Ok(i) => i,
+                // The leader this node knows does not lead any more, or cannot
+                // be reached: "who leads?" has no answer now, as with none
+                // known. What the connection said names this cluster's
+                // addresses, and is for the log.
+                Err(e) => {
+                    tracing::debug!(target: "rsm", error = ?e, "raft: no read index from the leader");
+                    return Err(ProposeError::NotLeader { hint: None });
+                }
+            };
+            if !self.wait_applied(index, deadline).await {
+                return Err(ProposeError::Timeout);
+            }
+            return Ok(index);
+        }
+        let read = tokio::time::timeout_at(
+            tokio::time::Instant::from_std(deadline),
+            raft.ensure_linearizable(ReadPolicy::ReadIndex),
+        )
+        .await
+        .map_err(|_| ProposeError::Timeout)?
+        .map_err(|e| match (e.forward_to_leader(), e.fatal()) {
+            (Some(f), _) => ProposeError::NotLeader { hint: f.leader_id },
+            (None, Some(f)) => ProposeError::Fatal(f.to_string()),
+            // It leads by its own account, and no majority confirms it.
+            (None, None) => ProposeError::NotLeader { hint: None },
+        })?;
+        // The read index is an openraft index; the answer is the RSM index the
+        // caller must see applied before it reads (openraft waited for it).
+        Ok(rsm_index(read.index()))
     }
 
     /// Wait until this node knows the entry at RSM `index` committed, and say
@@ -2591,6 +2694,7 @@ impl<S: Store + 'static> RaftReplicator<S> {
         edge.commit_watch.get_or_init(|| {
             let mut metrics = raft.metrics();
             let shared = Arc::downgrade(&self.shared);
+            let known = self.log.committed_index();
             rt.spawn(async move {
                 loop {
                     let committed = metrics
@@ -2601,6 +2705,8 @@ impl<S: Store + 'static> RaftReplicator<S> {
                     let Some(sh) = shared.upgrade() else {
                         return;
                     };
+                    // openraft may show a commit here before it saves it.
+                    known.fetch_max(committed, Ordering::AcqRel);
                     sh.edge.committed.advance_and_drain(committed);
                     drop(sh);
                     if metrics.changed().await.is_err() {
@@ -3397,46 +3503,19 @@ impl<S: Store + 'static> Replicator for RaftReplicator<S> {
     }
 
     async fn read_barrier(&self, deadline: Instant) -> Result<u64, ProposeError> {
-        if let Some(why) = self.shared.poisoned() {
-            return Err(ProposeError::Fatal(why));
-        }
-        let Some(raft) = self.raft.as_ref() else {
-            return Err(ProposeError::Fatal("openraft stopped".into()));
-        };
-        // A follower serving its own clients asks the leader for the read
-        // index and waits until it has applied that far itself.
-        if self.is_cluster()
-            && client_offload_from_env()
-            && !matches!(*self.role_rx.borrow(), Role::Leader { .. })
-        {
-            let ttl = deadline.saturating_duration_since(Instant::now());
-            let index = match self.leader_read_index(ttl).await {
-                Ok(i) => i,
-                Err(RemoteError::NoLeader) => {
-                    return Err(ProposeError::NotLeader { hint: None });
+        // A read is safe to ask again, so a leader that hands over, or is
+        // gone, is looked for again, wherever it is by then.
+        let until = deadline.min(Instant::now() + READ_HANDOVER);
+        let mut nap = Duration::from_millis(5);
+        loop {
+            match self.read_barrier_once(deadline).await {
+                Err(ProposeError::NotLeader { .. }) if Instant::now() + nap < until => {
+                    tokio::time::sleep(nap).await;
+                    nap = (nap * 2).min(Duration::from_millis(80));
                 }
-                Err(RemoteError::Transport(m)) | Err(RemoteError::Lost(m)) => {
-                    return Err(ProposeError::Refused(m))
-                }
-            };
-            if !self.wait_applied(index, deadline).await {
-                return Err(ProposeError::Timeout);
+                answer => return answer,
             }
-            return Ok(index);
         }
-        let read = tokio::time::timeout_at(
-            tokio::time::Instant::from_std(deadline),
-            raft.ensure_linearizable(ReadPolicy::ReadIndex),
-        )
-        .await
-        .map_err(|_| ProposeError::Timeout)?
-        .map_err(|e| match e.forward_to_leader() {
-            Some(f) => ProposeError::NotLeader { hint: f.leader_id },
-            None => ProposeError::Refused(e.to_string()),
-        })?;
-        // The read index is an openraft index; the answer is the RSM index the
-        // caller must see applied before it reads (openraft waited for it).
-        Ok(rsm_index(read.index()))
     }
 
     fn applied_index(&self) -> u64 {

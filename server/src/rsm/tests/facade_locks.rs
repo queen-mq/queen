@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+use super::apply_held::ApplyHeld;
 use crate::locks;
 use crate::rsm::facade::real::RaftFacade;
 use crate::rsm::facade::{Deadline, KvReq, ReqCtx, Rsm, RsmBuildCtx, TxnReq};
@@ -662,41 +663,6 @@ async fn one_call_carries_many_locks_and_tenants_never_meet() {
 
     f.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// Keeps apply from starting its next entry until it is dropped, so that what
-/// is planned meanwhile lands late (`RaftFacade::hold_apply`; as in
-/// `facade_kv.rs`).
-struct ApplyHeld {
-    release: std::sync::mpsc::Sender<()>,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-impl ApplyHeld {
-    fn new(f: &Arc<RaftFacade>) -> ApplyHeld {
-        let (release, wait) = std::sync::mpsc::channel::<()>();
-        let (held, is_held) = std::sync::mpsc::channel::<()>();
-        let f = f.clone();
-        let thread = std::thread::spawn(move || {
-            let _gate = f.hold_apply();
-            let _ = held.send(());
-            let _ = wait.recv();
-        });
-        is_held.recv().expect("the gate is held");
-        ApplyHeld {
-            release,
-            thread: Some(thread),
-        }
-    }
-}
-
-impl Drop for ApplyHeld {
-    fn drop(&mut self) {
-        let _ = self.release.send(());
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
-    }
 }
 
 /// A lock is a `putIfAbsent` with a lifetime, and the lifetime is stamped

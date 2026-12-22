@@ -325,6 +325,15 @@ impl<S: Store + 'static> NodeReplicator<S> {
         }
     }
 
+    /// What this node knows committed, against what it has applied. `None` on
+    /// a single node, which answers a write only after its own apply.
+    pub fn progress(&self) -> Option<super::raft::Progress> {
+        match self {
+            NodeReplicator::Local(_) => None,
+            NodeReplicator::Raft(r) => Some(r.progress()),
+        }
+    }
+
     /// Wait until this node has applied `index`; `false` at the deadline.
     pub async fn wait_applied(&self, index: u64, deadline: std::time::Instant) -> bool {
         match self {

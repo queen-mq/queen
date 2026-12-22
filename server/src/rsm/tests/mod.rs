@@ -59,11 +59,14 @@
 //!   the catalogue-version gate in a mixed cluster.
 //! - [`link`] the cluster link (`rsm/link`): a standby proposed the source's
 //!   entries through the mirror holds the source's state.
+//! - [`read_own_writes`] a read finds what its node has already answered,
+//!   applied there or not.
 //! - [`ports`] the ports of the tests' nodes: none that the system or another
 //!   test takes before the node binds it.
 
 pub(crate) mod apply;
 mod apply_crash;
+mod apply_held;
 mod apply_shards;
 mod batcher;
 #[cfg(feature = "kafka")]
@@ -112,6 +115,7 @@ mod qlog_wal;
 mod raft;
 mod raft_apply_ahead;
 mod raft_cluster;
+mod read_own_writes;
 mod replicator;
 mod replicator_crash;
 mod retention_per_file;

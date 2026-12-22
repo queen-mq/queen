@@ -26,7 +26,7 @@ use crate::rsm::facade::{AckReq, Deadline, PopReq, PushReq, ReqCtx, Rsm};
 use crate::rsm::qlog::{Fsync, QLogOptions};
 use crate::rsm::replicator::local::{NoWaker, OpenConfig};
 use crate::rsm::replicator::raft::{snapshot, ClusterConfig, Landed, RaftOpts, RaftReplicator};
-use crate::rsm::replicator::{AppliedAt, Replicator, Role};
+use crate::rsm::replicator::{AppliedAt, ProposeError, Replicator, Role};
 use crate::rsm::store::HeedStore;
 
 use super::apply::{cfg, store_opts, Workload};
@@ -35,7 +35,7 @@ use super::ports::free_ports;
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// One cluster at a time from this file (each runs three full nodes).
-static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(super) static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn scratch(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -255,6 +255,83 @@ async fn concurrent_read_barriers_on_a_follower_share_their_calls() {
     close_all(nodes, dirs);
 }
 
+/// A read is asked again while the leadership moves, and what it is answered
+/// when nobody leads is "no leader" (`503`, come back). Until 2026-12-22 a
+/// follower that asked the node that had just stopped leading handed its
+/// caller that node's refusal as an internal error: a `500` with the
+/// cluster's addresses in it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_read_barrier_across_a_hand_over_is_no_internal_error() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let (nodes, dirs, mut l) = three_nodes("handover").await;
+    propose(&nodes[l], 0x4A4D, 20).await;
+    let nodes = Arc::new(nodes);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let readers: Vec<_> = (0..12)
+        .map(|i| {
+            let (nodes, stop) = (nodes.clone(), stop.clone());
+            tokio::spawn(async move {
+                let (mut read, mut refused) = (0u64, Vec::new());
+                while !stop.load(Ordering::Relaxed) {
+                    let within = Instant::now() + Duration::from_secs(10);
+                    match nodes[i % 3].read_barrier(within).await {
+                        Ok(_) => read += 1,
+                        Err(e) => refused.push(e),
+                    }
+                }
+                (read, refused)
+            })
+        })
+        .collect();
+    for _ in 0..6 {
+        let to = (l + 1) % 3;
+        nodes[l]
+            .transfer_leadership(Some(to as u64 + 1), Instant::now() + Duration::from_secs(5))
+            .await
+            .expect("transfer");
+        let end = Instant::now() + Duration::from_secs(10);
+        while !matches!(nodes[to].role(), Role::Leader { .. }) {
+            assert!(Instant::now() < end, "node {} never led", to + 1);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        l = to;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    stop.store(true, Ordering::Relaxed);
+    let (mut read, mut refused) = (0, Vec::new());
+    for r in readers {
+        let (n, no) = r.await.expect("reader");
+        read += n;
+        refused.extend(no);
+    }
+    assert!(read > 100, "{read} reads across six hand-overs");
+    refused.retain(|e| !matches!(e, ProposeError::NotLeader { .. }));
+    assert!(refused.is_empty(), "{read} answered, and: {refused:?}");
+    let nodes = Arc::try_unwrap(nodes).unwrap_or_else(|_| panic!("still shared"));
+    close_all(nodes, dirs);
+}
+
+/// A leader no majority confirms any more does not know whether it leads: a
+/// read there is answered "no leader" too, never an internal error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_on_a_leader_without_its_quorum_is_answered_no_leader() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let (mut nodes, dirs, l) = three_nodes("alone").await;
+    propose(&nodes[l], 0xA10E, 5).await;
+    let leader = nodes.swap_remove(l);
+    for n in nodes {
+        close_node(n);
+    }
+    let t0 = Instant::now();
+    let answer = leader.read_barrier(t0 + Duration::from_secs(8)).await;
+    assert!(
+        matches!(answer, Err(ProposeError::NotLeader { .. })),
+        "after {:?}: {answer:?}",
+        t0.elapsed()
+    );
+    close_all(vec![leader], dirs);
+}
+
 fn push_cmd() -> Command {
     Command::Push(crate::rsm::planner::PushCommand {
         request_id: [1; 16],
@@ -404,7 +481,7 @@ fn open_facade(dir: &Path, cluster: ClusterConfig) -> RaftFacade {
         .unwrap_or_else(|e| panic!("open facade {id}: {e}"))
 }
 
-async fn close_facade(f: Arc<RaftFacade>) {
+pub(super) async fn close_facade(f: Arc<RaftFacade>) {
     let end = Instant::now() + Duration::from_secs(10);
     let mut f = f;
     loop {
@@ -419,17 +496,13 @@ async fn close_facade(f: Arc<RaftFacade>) {
     }
 }
 
-fn parse(body: &str) -> Value {
+pub(super) fn parse(body: &str) -> Value {
     serde_json::from_str(body).unwrap_or_else(|e| panic!("bad JSON body: {e}\n{body}"))
 }
 
-/// Push (several partitions, then a duplicate), pop and ack through a
-/// follower: every command reaches the leader over the follower's streams,
-/// and every answer is the one the leader's own client would get.
-#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
-async fn a_follower_serves_push_pop_ack_over_its_streams() {
-    let _one = ONE_AT_A_TIME.lock().await;
-    let dirs: Vec<PathBuf> = (0..3).map(|_| scratch("streams")).collect();
+/// Three facades of one cluster, and the index of the one that leads.
+pub(super) async fn three_facades(tag: &str) -> (Vec<Arc<RaftFacade>>, Vec<PathBuf>, usize) {
+    let dirs: Vec<PathBuf> = (0..3).map(|_| scratch(tag)).collect();
     let ports = free_ports(3);
     let mut hs = Vec::new();
     for (i, d) in dirs.iter().enumerate() {
@@ -451,6 +524,16 @@ async fn a_follower_serves_push_pop_ack_over_its_streams() {
         assert!(Instant::now() < end, "no single ready leader");
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
+    (nodes, dirs, l)
+}
+
+/// Push (several partitions, then a duplicate), pop and ack through a
+/// follower: every command reaches the leader over the follower's streams,
+/// and every answer is the one the leader's own client would get.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_follower_serves_push_pop_ack_over_its_streams() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let (nodes, dirs, l) = three_facades("streams").await;
     let follower = nodes[(l + 1) % 3].clone();
     let leader = nodes[l].clone();
     let ctx = || {
@@ -558,14 +641,6 @@ async fn a_follower_serves_push_pop_ack_over_its_streams() {
         }
         acked += msgs.len();
     }
-    // Nothing behind: both answer that a local read is linearizable (a
-    // follower's pop fast path asks before it reads its own state).
-    assert!(follower
-        .caught_up(&ctx())
-        .await
-        .expect("follower read index"));
-    assert!(leader.caught_up(&ctx()).await.expect("leader read index"));
-
     // Nothing is left for the leader's own consumer.
     let left = leader
         .pop_wildcard(
@@ -601,28 +676,7 @@ async fn a_follower_serves_push_pop_ack_over_its_streams() {
 async fn a_follower_long_poll_is_held_on_the_leader_and_answered_promptly() {
     use crate::rsm::facade::PopOptions;
     let _one = ONE_AT_A_TIME.lock().await;
-    let dirs: Vec<PathBuf> = (0..3).map(|_| scratch("longpoll")).collect();
-    let ports = free_ports(3);
-    let mut hs = Vec::new();
-    for (i, d) in dirs.iter().enumerate() {
-        let (d, c) = (d.clone(), cluster_config(&ports, i as u64 + 1));
-        hs.push(tokio::task::spawn_blocking(move || open_facade(&d, c)));
-    }
-    let mut nodes = Vec::new();
-    for h in hs {
-        nodes.push(Arc::new(h.await.expect("open")));
-    }
-    let end = Instant::now() + Duration::from_secs(30);
-    let l = loop {
-        let leaders: Vec<usize> = (0..3)
-            .filter(|i| nodes[*i].health().role == "leader")
-            .collect();
-        if leaders.len() == 1 {
-            break leaders[0];
-        }
-        assert!(Instant::now() < end, "no single ready leader");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    };
+    let (nodes, dirs, l) = three_facades("longpoll").await;
     let leader = nodes[l].clone();
     let follower = nodes[(l + 1) % 3].clone();
     let other = nodes[(l + 2) % 3].clone();

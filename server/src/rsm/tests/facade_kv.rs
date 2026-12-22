@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+use super::apply_held::ApplyHeld;
 use crate::rsm::facade::real::RaftFacade;
 use crate::rsm::facade::{Deadline, KvFailure, KvListReq, KvReq, ReqCtx, Rsm, RsmBuildCtx};
 
@@ -455,42 +456,6 @@ async fn a_call_whose_writes_all_lose_still_answers_its_reads() {
     assert!(took < Duration::from_secs(1), "answered late: {took:?}");
     f.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// Keeps apply from starting its next entry until it is dropped: what is
-/// planned and committed meanwhile lands late, as an entry does that a leader
-/// without its quorum kept in its log (`RaftFacade::hold_apply`). The guard
-/// lives on a thread of its own, so no lock is held across an await.
-struct ApplyHeld {
-    release: std::sync::mpsc::Sender<()>,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-impl ApplyHeld {
-    fn new(f: &Arc<RaftFacade>) -> ApplyHeld {
-        let (release, wait) = std::sync::mpsc::channel::<()>();
-        let (held, is_held) = std::sync::mpsc::channel::<()>();
-        let f = f.clone();
-        let thread = std::thread::spawn(move || {
-            let _gate = f.hold_apply();
-            let _ = held.send(());
-            let _ = wait.recv();
-        });
-        is_held.recv().expect("the gate is held");
-        ApplyHeld {
-            release,
-            thread: Some(thread),
-        }
-    }
-}
-
-impl Drop for ApplyHeld {
-    fn drop(&mut self) {
-        let _ = self.release.send(());
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
-    }
 }
 
 /// Jepsen W25, 2026-11-14 (2.8.1 too): two holders of one claim. A
