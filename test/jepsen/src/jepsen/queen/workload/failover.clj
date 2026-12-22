@@ -1279,5 +1279,6 @@
              :nemesis-package (package state {:mode    (:failover opts :crash)
                                               :at      at
                                               :seed-at seed})}
-      ; The counters run far above the default per-tenant KV rates.
-      (:w12-kv opts) (assoc :db-env kv/db-env))))
+      ; The counters run far above the default per-tenant KV rates, and every
+      ; node of a cluster must read the same count at the end.
+      (:w12-kv opts) (assoc :db-env kv/db-env, :settle-s qh/settle-s))))

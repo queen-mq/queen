@@ -263,6 +263,7 @@
    :checker         (checker)
    :db-env          kv/db-env
    :generator       (map (fn [t] {:f :txn, :value t}) (range))
+   :settle-s        qh/settle-s
    ; Each thread reads, about a second apart, until a read answers (at most
    ; 60): a step a fault left prepared holds what it touched until the
    ; resolver finishes it (txnelle's final read, campaign 12).

@@ -363,6 +363,7 @@
    :checker         (dlq-checker)
    :generator       (gen/mix [(map (fn [v] {:f :enqueue, :value v}) (range))
                               (repeat {:f :dequeue, :value nil})])
+   :settle-s        qh/settle-s
    :final-generator (gen/phases
                       (gen/each-thread (queue/->DrainUntilEmpty 8 0))
                       (gen/sleep 5)

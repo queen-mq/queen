@@ -227,6 +227,28 @@
 ;; ---------------------------------------------------------------------------
 ;; Workloads
 
+(def clients-per-key
+  "How many clients may touch one key of W3 before the workload goes on to the
+  next. A client whose write has no known outcome (:info: a crash, a lost
+  answer) comes back as a new one, and the write stays open to the end of the
+  key: the checker tries it at every later point, which can double what it
+  holds in memory. Under kills one key of 200 operations was left with 63 such
+  writes, and the checker ran out of 58 GB without a verdict
+  (mv-register-lz-kill, 2026-12-22). A key now ends with its twentieth client,
+  so it has twenty open at most; five clients that never crash still give it
+  all its operations."
+  20)
+
+(defn- register-ops
+  "One key's operations: reads, writes and compare-and-sets, until it had
+  `ops` of them or `clients-per-key` clients."
+  [ops]
+  (->> (gen/mix [(repeat {:f :read})
+                 (fn [] {:f :write, :value (rand/long 5)})
+                 (fn [] {:f :cas, :value [(rand/long 5) (rand/long 5)]})])
+       (gen/limit ops)
+       (gen/process-limit clients-per-key)))
+
 (defn register-workload
   [opts]
   (let [n (:threads-per-key opts 5)]
@@ -237,11 +259,7 @@
      :generator (independent/concurrent-generator
                   n
                   (range)
-                  (fn [k]
-                    (->> (gen/mix [(repeat {:f :read})
-                                   (fn [] {:f :write, :value (rand/long 5)})
-                                   (fn [] {:f :cas, :value [(rand/long 5) (rand/long 5)]})])
-                         (gen/limit (:ops-per-key opts 200)))))
+                  (fn [_] (register-ops (:ops-per-key opts 200))))
      :db-env    kv/db-env}))
 
 (defn counter-workload

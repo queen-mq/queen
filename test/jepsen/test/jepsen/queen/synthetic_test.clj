@@ -1091,7 +1091,7 @@
   ; reads the end state only once it has also been quiet for `quiet-ns`.
   (let [quiet 1000
         ops   (gt/perfect (gen/clients (gen/each-thread
-                                         (pipeline/->ProcessUntilEmpty 2 quiet 0 nil false))))
+                                         (pipeline/->ProcessUntilEmpty 2 quiet 0 nil false 0))))
         by-p  (group-by :process ops)]
     (is (= 2 (count by-p)) "one drain a client thread")
     (doseq [[p os] by-p]
@@ -1103,7 +1103,7 @@
                  (- (:time fin) (:time (first procs))) " ns of quiet"))))
     (testing "with no quiet time, `need` empty pops end it, as before"
       (let [ops (gt/perfect (gen/clients (gen/each-thread
-                                           (pipeline/->ProcessUntilEmpty 2 0 0 nil false))))]
+                                           (pipeline/->ProcessUntilEmpty 2 0 0 nil false 0))))]
         (is (every? #(= [:process :process :final-read] (map :f %))
                     (vals (group-by :process ops))))))))
 

@@ -446,6 +446,23 @@
                                                  "=" v)))
                            (str/join ","))))))
 
+(defn phases
+  "A test's generator: the workload under the faults for --time-limit, the
+  faults healed, then the final polls. Between the heal and the polls,
+  --recovery-time, or the workload's :settle-s when that is longer
+  (`qh/settle-s`)."
+  [opts workload nemesis]
+  (gen/phases
+    (->> (:generator workload)
+         (gen/stagger (/ (:rate opts)))
+         (gen/nemesis (:generator nemesis))
+         (gen/time-limit (:time-limit opts)))
+    (gen/nemesis (:final-generator nemesis))
+    (gen/log "Healed; waiting for recovery")
+    (gen/sleep (max (:recovery-time opts) (:settle-s workload 0)))
+    (gen/time-limit (:final-time-limit opts)
+                    (gen/clients (:final-generator workload)))))
+
 (defn queen-test
   "A test map from parsed CLI options."
   [opts]
@@ -547,8 +564,7 @@
 
                      ; A workload's own nemesis steps (W12: the failover).
                      (:nemesis-package workload)
-                     (conj (:nemesis-package workload))))
-        fg       (:final-generator workload)]
+                     (conj (:nemesis-package workload))))]
     (merge tests/noop-test
            opts
            ; A workload's other test-map keys (W21: :tenants).
@@ -581,17 +597,7 @@
             :faults      (set (:nemesis opts))
             :client-timeout-ms (+ (:server-timeout-ms opts) 5000)
             :generator
-            ((:wrap-generator workload identity)
-             (gen/phases
-               (->> (:generator workload)
-                    (gen/stagger (/ (:rate opts)))
-                    (gen/nemesis (:generator nemesis))
-                    (gen/time-limit (:time-limit opts)))
-               (gen/nemesis (:final-generator nemesis))
-               (gen/log "Healed; waiting for recovery")
-               (gen/sleep (:recovery-time opts))
-               (gen/time-limit (:final-time-limit opts)
-                               (gen/clients fg))))
+            ((:wrap-generator workload identity) (phases opts workload nemesis))
             :checker     (checker/compose
                            {:stats    (stats-checker-without (:refused-by-design workload #{}))
                             :perf     (perf-checker {:nemeses (:perf nemesis)})

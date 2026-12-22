@@ -348,6 +348,7 @@
      :checker         (checker)
      :db-env          kv/db-env
      :generator       (gen/map (fn [op] (with-parts counter steps? true op)) (:generator w))
+     :settle-s        qh/settle-s
      :final-generator (gen/phases
                         (gen/map (fn [op] (with-parts counter steps? false op)) (:final-generator w))
                         ; Each thread reads, about a second apart, until a

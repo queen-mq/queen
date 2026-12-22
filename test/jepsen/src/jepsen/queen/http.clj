@@ -25,6 +25,20 @@
                           HttpTimeoutException)
            (java.time Duration)))
 
+(def settle-s
+  "Seconds after its last op was sent until nothing of a test can still
+  commit. A client gives an op up after 10 s; the broker works on it for 30
+  (QUEEN_STMT_TIMEOUT_MS), and what a step across namespaces left prepared is
+  finished by the resolver 5 s after that, in rounds of a second with 3 s each
+  (nsroute.rs: STEP_GRACE, RESOLVE_EVERY, RESOLVE_BUDGET): 39 s, and some room.
+
+  A workload whose final reads must agree on every node, or show a transaction
+  whole, has it as :settle-s: such a read is one fetch after another, and a
+  transaction nobody was answered about may land between two of them
+  (mv-txnelle-packet, 2026-12-22: sent at 296.6 s while packets were lost, it
+  landed after 320 s, and two of twelve reads did not have it)."
+  45)
+
 (def http-port
   "The broker's HTTP port on every node: 6632. QUEEN_JEPSEN_HTTP_PORT moves it,
   for a smoke run of a client against a scratch broker on a laptop."

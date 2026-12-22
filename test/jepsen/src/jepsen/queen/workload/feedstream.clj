@@ -380,5 +380,5 @@
    :nemesis-package (runner-package {:faults   (set (:nemesis opts))
                                      :interval (:nemesis-interval opts 10)})
    :generator       (map (fn [v] {:f :enqueue, :value v}) (range))
-   :final-generator (gen/phases (gen/sleep 25)
-                                (gen/each-thread (gen/once {:f :read, :value nil})))})
+   :settle-s        qh/settle-s
+   :final-generator (gen/each-thread (gen/once {:f :read, :value nil}))})

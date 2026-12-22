@@ -407,6 +407,7 @@
      :generator       (gen/mix [(map (fn [v] {:f :enqueue, :value v}) (range))
                                 (repeat {:f :process, :value nil})
                                 (repeat {:f :flush, :value nil})])
+     :settle-s        qh/settle-s
      :final-generator (gen/phases
                         (gen/each-thread (->DrainUntilEmpty 0 0))
                         (gen/sleep 4)

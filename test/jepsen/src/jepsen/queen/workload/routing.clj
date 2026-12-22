@@ -810,6 +810,7 @@
                                          {:f :make-reader, :value nil, :reader "jepsen-r3"}
                                          {:f :dequeue, :value nil
                                           :reader (rand/nth (vec (sort @made)))}))])
+     :settle-s        qh/settle-s
      :final-generator (gen/phases
                         (gen/once {:f :finish-catch-up, :value nil, :reader "jepsen-r3"})
                         (gen/each-thread
@@ -981,6 +982,7 @@
                               (repeat {:f :forward, :value nil})
                               (repeat {:f :forward, :value nil})
                               (repeat {:f :relink, :value nil})])
+   :settle-s        qh/settle-s
    :final-generator (gen/phases
                       (gen/each-thread (->DrainForward 8 0))
                       (gen/each-thread (gen/once {:f :read, :value nil})))})
