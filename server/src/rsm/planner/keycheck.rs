@@ -280,105 +280,39 @@ pub fn overlong(e: &Effect, max: usize) -> Option<Overlong> {
             max,
             &[("consumerGroup", group)],
         ),
-        _ => None,
+        // Keyed by pids, ids and numbers.
+        Effect::GarbageAdd {
+            scope: GarbageScope::Queue | GarbageScope::Tenant,
+            ..
+        }
+        | Effect::DeleteChunk {
+            scope: GarbageScope::Queue | GarbageScope::Tenant,
+            ..
+        }
+        | Effect::Noop
+        | Effect::PartitionDelete { .. }
+        | Effect::Append { .. }
+        | Effect::Watermark { .. }
+        | Effect::TraceExpire { .. }
+        | Effect::RequestIdsExpire { .. }
+        | Effect::ClusterVersionSet { .. }
+        | Effect::MembershipNote { .. }
+        | Effect::TraceTrim { .. }
+        | Effect::CountersRaise { .. } => None,
+        // `traces::check_keys`.
+        Effect::TraceAppend { .. } | Effect::TraceRecord { .. } => None,
+        // The keys of rows a store with this limit holds already.
+        Effect::ImportRows { .. } | Effect::MoveUnindex { .. } | Effect::MoveDrop { .. } => None,
     }
 }
 
-/// A command's planned bytes in the log, estimated the way the push and KV
-/// planners estimate theirs: a fixed cost per effect plus its variable bytes.
-/// Used against `QUEEN_RAFT_ENTRY_MAX_BYTES` for commands that carry many
-/// effects (admin deletes, seeks, resets): one entry over the follower's frame
-/// limit never replicates, and one over the codec limit stops the log writer.
+/// A command's planned bytes in the log: what its effects encode to, and 96 B
+/// each for the header and what the entry adds. Used against
+/// `QUEEN_RAFT_ENTRY_MAX_BYTES` for commands that carry many effects (admin
+/// deletes, seeks, resets): one entry over the follower's frame limit never
+/// replicates, and one over the codec limit stops the log writer.
 pub fn planned_bytes(effects: &[Effect]) -> usize {
-    effects.iter().map(effect_bytes).sum()
-}
-
-fn effect_bytes(e: &Effect) -> usize {
-    const FIXED: usize = 96;
-    FIXED
-        + match e {
-            Effect::QueueUpsert { tenant, queue, .. } => tenant.len() + queue.len() + 256,
-            Effect::QueueDelete { tenant, queue }
-            | Effect::EphemeralConfigDelete { tenant, queue } => tenant.len() + queue.len(),
-            Effect::GroupUpsert {
-                tenant,
-                queue,
-                group,
-                ..
-            }
-            | Effect::GroupDelete {
-                tenant,
-                queue,
-                group,
-            } => tenant.len() + queue.len() + group.len(),
-            Effect::PartitionCreate {
-                tenant,
-                queue,
-                partition,
-                ..
-            } => tenant.len() + queue.len() + partition.len(),
-            Effect::Append { hashes, blob, .. } => hashes.len() + blob.len(),
-            Effect::CursorSet { group, .. } | Effect::CursorDelete { group, .. } => {
-                group.len() + 64
-            }
-            Effect::DlqInsert {
-                tenant,
-                queue,
-                group,
-                txn,
-                payload,
-                error,
-                ..
-            } => tenant.len() + queue.len() + group.len() + txn.len() + payload.len() + error.len(),
-            Effect::DlqDelete { tenant, queue, .. } => tenant.len() + queue.len(),
-            Effect::KvPut {
-                tenant,
-                ns,
-                key,
-                value,
-                ..
-            } => tenant.len() + ns.len() + key.len() + value.len(),
-            Effect::KvDelete { tenant, ns, key } => tenant.len() + ns.len() + key.len(),
-            Effect::TimerUpsert {
-                tenant,
-                queue,
-                key,
-                row,
-            } => {
-                tenant.len()
-                    + queue.len()
-                    + key.len()
-                    + row.frame.len()
-                    + row.txn.len()
-                    + row.partition.len()
-            }
-            Effect::TimerDelete { tenant, queue, key } => tenant.len() + queue.len() + key.len(),
-            Effect::TimerBackoff {
-                tenant,
-                queue,
-                key,
-                last_error,
-                ..
-            } => {
-                tenant.len() + queue.len() + key.len() + last_error.as_ref().map_or(0, String::len)
-            }
-            Effect::StreamsQueryUpsert { tenant, .. } => tenant.len() + 256,
-            Effect::StreamsStatePut { key, value, .. } => key.len() + value.len(),
-            Effect::StreamsStateDelete { key, .. } => key.len(),
-            Effect::FlagSet { key, value } => key.len() + value.len(),
-            Effect::QuotaSet { tenant, .. } | Effect::TenantPurge { tenant } => tenant.len() + 64,
-            Effect::EphemeralConfigSet {
-                tenant,
-                queue,
-                options,
-                ..
-            } => tenant.len() + queue.len() + options.len(),
-            Effect::GarbageAdd { pids, .. } => pids.len() * 8,
-            Effect::DeleteChunk { pids, resume, .. } => pids.len() * 8 + resume.len(),
-            Effect::MembershipNote { address, .. } => address.len(),
-            Effect::TraceAppend { .. } | Effect::TraceRecord { .. } => 1024,
-            _ => 0,
-        }
+    effects.iter().map(|e| 96 + e.encoded_len()).sum()
 }
 
 #[cfg(test)]

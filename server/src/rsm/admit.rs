@@ -62,6 +62,8 @@ use std::time::Duration;
 use rand::Rng;
 use tokio::sync::oneshot;
 
+use crate::config::{env_positive, env_u64};
+
 const DEFAULT_HOLD_MS: u64 = 15_000;
 const DEFAULT_FWD_HOLD_MS: u64 = 2_000;
 
@@ -221,12 +223,11 @@ const DEFAULT_MIN_CAP_BYTES: u64 = 128 << 20;
 /// node's memory, at least 16 MiB). Until 2.12 a 512 MiB node had a 128 MiB
 /// push budget, a quarter of its memory, beside everything else it holds.
 fn default_cap_bytes() -> u64 {
-    let pipeline = env_u64("QUEEN_RAFT_PIPELINE")
-        .filter(|v| *v > 0)
-        .unwrap_or(8);
-    let drain = env_u64("QUEEN_RAFT_BATCH_MAX_BYTES")
-        .filter(|v| *v > 0)
-        .unwrap_or(crate::rsm::entry::BATCH_MAX_BYTES_DEFAULT as u64);
+    let pipeline = env_positive("QUEEN_RAFT_PIPELINE", 8);
+    let drain = env_positive(
+        "QUEEN_RAFT_BATCH_MAX_BYTES",
+        crate::rsm::entry::BATCH_MAX_BYTES_DEFAULT as u64,
+    );
     crate::membudget::push_admission_cap_bytes(wanted_cap_bytes(pipeline, drain))
 }
 
@@ -465,10 +466,6 @@ impl State {
         }
         grants
     }
-}
-
-fn env_u64(key: &str) -> Option<u64> {
-    std::env::var(key).ok().and_then(|v| v.trim().parse().ok())
 }
 
 /// Prometheus lines for the admission budget.

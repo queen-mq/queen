@@ -85,7 +85,6 @@ use crate::rsm::entry::{AckOutcome, Outcome, PopOutcome, RequestId};
 use crate::rsm::planner::txn::TxnCommand;
 use crate::rsm::planner::{EffectsCommand, Refusal};
 use crate::rsm::qlog::set::QLogReader;
-use crate::rsm::segments;
 use crate::rsm::store::HeedStore;
 
 pub use idle::{IdleClaim, IdleClaimCommand};
@@ -272,38 +271,29 @@ pub(crate) struct Knobs {
     pub load_reserve_bytes: u64,
 }
 
-fn env_u64(name: &str, default: u64) -> u64 {
-    std::env::var(name)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(default)
-}
-
 impl Knobs {
     pub fn from_env() -> Knobs {
+        use crate::config::{env_int, env_u64};
         Knobs {
-            lanes: env_u64("QUEEN_PLANNER_THREADS", env_u64("QUEEN_LANES", 8)).max(1),
-            ckpt_ms: env_u64("QUEEN_CONSUME_CHECKPOINT_MS", 5).max(1),
+            lanes: env_u64("QUEEN_PLANNER_THREADS")
+                .or_else(|| env_u64("QUEEN_LANES"))
+                .unwrap_or(8)
+                .max(1),
+            ckpt_ms: env_u64("QUEEN_CONSUME_CHECKPOINT_MS").unwrap_or(5).max(1),
             fast: crate::config::env_bool("QUEEN_CONSUME_FAST", false),
             eager: crate::config::env_bool("QUEEN_CONSUME_CHECKPOINT_EAGER", true),
-            lease_ms: env_u64("QUEEN_CONSUME_LEADER_LEASE_MS", 400),
-            skew_us: std::env::var("QUEEN_RAFT_MAX_CLOCK_SKEW_MS")
-                .ok()
-                .and_then(|v| v.trim().parse::<i64>().ok())
-                .map_or(500_000, |ms| ms.max(0) * 1000),
-            margin_us: std::env::var("QUEEN_RAFT_POP_REPLY_MARGIN_MS")
-                .ok()
-                .and_then(|v| v.trim().parse::<i64>().ok())
-                .unwrap_or(50)
-                .max(0)
-                * 1000,
-            rows_per_cmd: env_u64("QUEEN_CONSUME_ROWS_PER_COMMAND", 4096).max(1) as usize,
-            txn_ttl_us: env_u64("QUEEN_CONSUME_TXN_TTL_MS", 30_000) as i64 * 1000,
-            idle_unload_us: env_u64("QUEEN_CONSUME_IDLE_UNLOAD_S", 600) as i64 * SEC_US,
-            dlq_max_bytes: env_u64("QUEEN_DLQ_MAX_BYTES_TOTAL", 512 << 20),
+            lease_ms: env_u64("QUEEN_CONSUME_LEADER_LEASE_MS").unwrap_or(400),
+            skew_us: env_u64("QUEEN_RAFT_MAX_CLOCK_SKEW_MS").unwrap_or(500) as i64 * 1000,
+            margin_us: env_int("QUEEN_RAFT_POP_REPLY_MARGIN_MS", 50).max(0) * 1000,
+            rows_per_cmd: env_u64("QUEEN_CONSUME_ROWS_PER_COMMAND")
+                .unwrap_or(4096)
+                .max(1) as usize,
+            txn_ttl_us: env_u64("QUEEN_CONSUME_TXN_TTL_MS").unwrap_or(30_000) as i64 * 1000,
+            idle_unload_us: env_u64("QUEEN_CONSUME_IDLE_UNLOAD_S").unwrap_or(600) as i64 * SEC_US,
+            dlq_max_bytes: env_u64("QUEEN_DLQ_MAX_BYTES_TOTAL").unwrap_or(512 << 20),
             dlq_max_rows_per_queue: crate::rsm::maintenance::DlqCaps::from_env().max_rows,
-            loads_max: env_u64("QUEEN_CONSUME_LOADS_MAX", 2).max(1) as usize,
-            load_reserve_bytes: env_u64("QUEEN_CONSUME_LOAD_RESERVE_MB", 0) << 20,
+            loads_max: env_u64("QUEEN_CONSUME_LOADS_MAX").unwrap_or(2).max(1) as usize,
+            load_reserve_bytes: env_u64("QUEEN_CONSUME_LOAD_RESERVE_MB").unwrap_or(0) << 20,
         }
     }
 }
@@ -342,7 +332,8 @@ pub struct Engine {
     owners: Arc<crate::rsm::moving::OwnerStates>,
     lease: RwLock<Option<LeaderLease>>,
     waker: RwLock<Option<Waker>>,
-    seg: RwLock<Option<frames::SegSource>>,
+    /// This node's queue logs ([`Engine::set_log_reader`]).
+    qlog: RwLock<Option<QLogReader>>,
     /// Test override of the dedup authority (`None`: the process's).
     mode_override: RwLock<Option<IndexMode>>,
     pub(crate) leader: AtomicBool,
@@ -473,7 +464,7 @@ impl Engine {
             owners: Arc::new(crate::rsm::moving::OwnerStates::new()),
             lease: RwLock::new(None),
             waker: RwLock::new(None),
-            seg: RwLock::new(None),
+            qlog: RwLock::new(None),
             mode_override: RwLock::new(None),
             leader: AtomicBool::new(false),
             standby: AtomicBool::new(false),
@@ -588,11 +579,10 @@ impl Engine {
         *write(&self.waker) = Some(w);
     }
 
-    /// The segment-authority readers (`QUEEN_RAFT_DEDUP_INDEX=segment`), where
-    /// no `txns` row exists: the claims and the ack resolution read the frames
-    /// through them.
-    pub fn set_segment_readers(&self, reader: segments::Reader, qlog: Option<QLogReader>) {
-        *write(&self.seg) = Some(frames::SegSource { reader, qlog });
+    /// This node's queue-log reader: the claims and the ack resolution read
+    /// through it the frames that have no `txns` row.
+    pub fn set_log_reader(&self, reader: QLogReader) {
+        *write(&self.qlog) = Some(reader);
     }
 
     #[cfg(test)]
@@ -620,8 +610,8 @@ impl Engine {
         self.me.upgrade()
     }
 
-    pub(crate) fn seg_source(&self) -> Option<frames::SegSource> {
-        read(&self.seg).clone()
+    pub(crate) fn log_reader(&self) -> Option<QLogReader> {
+        read(&self.qlog).clone()
     }
 
     pub(crate) fn wake_facade(&self, tenant: &str, queue: &str, group: &str) {
@@ -818,10 +808,11 @@ impl Engine {
             // a namespace that is not active here, so it finds nothing of one.
             Command::Renew(_) => {}
             Command::DlqHead(c) => touched.extend(queue_of(&c.tenant, &c.queue)),
+            // A seek: cursor rows alone ([`ack::is_seek`]).
             Command::Effects(c) => {
                 for e in &c.effects {
-                    if let Some(pid) = crate::rsm::moving::pid_of_effect(e) {
-                        touched.extend(pid_ns(pid));
+                    if let Effect::CursorSet { pid, .. } = e {
+                        touched.extend(pid_ns(*pid));
                     }
                 }
             }
@@ -1148,8 +1139,7 @@ impl Engine {
         if hashes.is_empty() || !self.leader.load(Ordering::Acquire) {
             return;
         }
-        let qlog = read(&self.seg).as_ref().and_then(|s| s.qlog.clone());
-        if let Some(qlog) = qlog {
+        if let Some(qlog) = self.log_reader() {
             let qid = QLogReader::queue_id_of(tenant, queue);
             qlog.cache_committed_hashes(qid, pid, base_offset, end, created_at_us, hashes);
         }

@@ -72,19 +72,6 @@ use pipeline::Pipeline;
 use pointer::{MyPointer, MyPosition};
 use table::MyTable;
 
-/// `QUEEN_PG_SNAPSHOT_CHUNK_MAX_BYTES` (default 64 MiB): what one chunk may
-/// hold before the next is made smaller (shared with Postgres).
-fn snapshot_chunk_max_bytes() -> usize {
-    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| {
-        std::env::var("QUEEN_PG_SNAPSHOT_CHUNK_MAX_BYTES")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|n| *n > 0)
-            .unwrap_or(64 * 1024 * 1024)
-    })
-}
-
 /// The replica id a source registers with: the document's, or one derived
 /// from the tenant and the name in 2^31..2^32, away from the small ids
 /// people give their replicas (two readers with one id: the server drops

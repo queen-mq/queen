@@ -153,7 +153,7 @@ mv-kvttl-move                     --workload kvttl --nemesis move --sub-clusters
 mv-kvttl-step                     --workload kvttl --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300
 mv-kvttl-kill                     --workload kvttl --nemesis move,kill --sub-clusters 3,3 --queues 3 --time-limit 300
 
-# 1-thread serial planner (plan_commands_serial cuts_entry path)
+# 1-thread serial planner (plan_serial cuts_entry path)
 mv-txnelle-t1-step                --workload txnelle --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --env QUEEN_PLANNER_THREADS=1
 mv-txnmix-t1-step                 --workload txnmix --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --env QUEEN_PLANNER_THREADS=1
 mv-pipe-t1-step                   --workload pipeline --nemesis move-step --sub-clusters 3,3 --queues 3 --time-limit 300 --env QUEEN_PLANNER_THREADS=1

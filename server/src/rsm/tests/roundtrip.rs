@@ -1160,7 +1160,7 @@ fn payload_free_entry_carries_the_frame_length_and_matches_its_length_blob_twin(
     };
     // The frame length the payload-free entry carries in place of the payload:
     // frame::encoded_len(count, payload_len) — the segment's own pos.len.
-    let frame_len = crate::rsm::segments::frame::encoded_len(2, payload.len()) as u32;
+    let frame_len = crate::rsm::qlog::record::retained_len(2, payload.len()) as u32;
     let length_blob = Effect::Append {
         pid: 7,
         bucket: 2,

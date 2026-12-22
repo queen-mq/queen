@@ -1869,8 +1869,6 @@ fn idle_pass_never_removes_shared_logs() {
     set.idle_pass(1_000 + 3_600_000_000, std::time::Duration::from_secs(1))
         .unwrap();
     assert!(root.join(format!("q{log}")).is_dir(), "a shared log stays");
-    // remove() of a queue in a shared directory leaves the log alone.
-    set.remove("t", "x");
     assert!(reader.log_ids().contains(&log));
 }
 

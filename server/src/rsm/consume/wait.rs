@@ -32,13 +32,7 @@ const NO_DEADLINE_RECHECK_US: i64 = 1_000_000;
 /// channel, and nothing else bounded how many clients could park.
 pub(crate) fn max_parked_pops() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| {
-        std::env::var("QUEEN_MAX_PARKED_POPS")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|n| *n > 0)
-            .unwrap_or(50_000)
-    })
+    *V.get_or_init(|| crate::config::env_positive("QUEEN_MAX_PARKED_POPS", 50_000))
 }
 
 /// How often the parked count is taken again from the groups themselves

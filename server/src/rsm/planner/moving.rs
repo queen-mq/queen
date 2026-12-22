@@ -1687,7 +1687,42 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
                 Effect::EphemeralConfigDelete { tenant, queue } => {
                     step_ephs.insert((tenant.clone(), queue.clone()), None);
                 }
-                _ => {}
+                // They change no owner a later effect is judged by. A move's
+                // do, and its commands are not judged here (`Command::plan`).
+                Effect::Noop
+                | Effect::GroupUpsert { .. }
+                | Effect::GroupDelete { .. }
+                | Effect::PartitionDelete { .. }
+                | Effect::Append { .. }
+                | Effect::CursorSet { .. }
+                | Effect::CursorDelete { .. }
+                | Effect::DlqInsert { .. }
+                | Effect::DlqDelete { .. }
+                | Effect::Watermark { .. }
+                | Effect::KvPut { .. }
+                | Effect::KvDelete { .. }
+                | Effect::TimerUpsert { .. }
+                | Effect::TimerDelete { .. }
+                | Effect::TimerBackoff { .. }
+                | Effect::StreamsQueryUpsert { .. }
+                | Effect::StreamsStatePut { .. }
+                | Effect::StreamsStateDelete { .. }
+                | Effect::TraceAppend { .. }
+                | Effect::TraceExpire { .. }
+                | Effect::FlagSet { .. }
+                | Effect::QuotaSet { .. }
+                | Effect::GarbageAdd { .. }
+                | Effect::DeleteChunk { .. }
+                | Effect::RequestIdsExpire { .. }
+                | Effect::ClusterVersionSet { .. }
+                | Effect::MembershipNote { .. }
+                | Effect::TenantPurge { .. }
+                | Effect::TraceRecord { .. }
+                | Effect::TraceTrim { .. }
+                | Effect::ImportRows { .. }
+                | Effect::CountersRaise { .. }
+                | Effect::MoveUnindex { .. }
+                | Effect::MoveDrop { .. } => {}
             }
         }
         None

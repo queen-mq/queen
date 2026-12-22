@@ -22,15 +22,15 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 
-use crate::rsm::apply::{self, state_digest, StateDigest, SystemClock};
+use crate::rsm::apply::{state_digest, StateDigest, SystemClock};
 use crate::rsm::entry::encode_entry;
+use crate::rsm::qlog::{Fsync, QLogOptions};
 use crate::rsm::replicator::local::{NoWaker, OpenConfig};
-use crate::rsm::replicator::log::{Fsync, LogOptions};
 use crate::rsm::replicator::raft::RaftReplicator;
 use crate::rsm::replicator::Replicator;
 use crate::rsm::store::{HeedStore, Store};
 
-use super::apply::{cfg, seg_opts, store_opts, Workload};
+use super::apply::{cfg, store_opts, Workload};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -50,21 +50,12 @@ fn scratch(tag: &str) -> PathBuf {
 fn repl_config(dir: &Path) -> OpenConfig {
     OpenConfig {
         node_id: 1,
-        log_dir: dir.join("log"),
-        log_opts: LogOptions {
-            segment_bytes: 64 << 10,
-            fsync: Fsync::Off,
-        },
-        seg_root: dir.join("seg"),
-        seg_opts: seg_opts(),
-        apply_cfg: apply::ApplyConfig {
-            qlog: true,
-            ..cfg()
-        },
+        data_dir: dir.to_path_buf(),
+        qopts: QLogOptions::testing_durable(8 << 10, Fsync::Data),
+        apply_cfg: cfg(),
         // Small, so the feeder also meets a full apply channel.
         apply_channel_capacity: 4,
         replay_deadline: Duration::from_secs(30),
-        writer_pipeline: false,
     }
 }
 

@@ -63,9 +63,7 @@ impl Drop for WaitAll<'_> {
 fn threads() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
     *N.get_or_init(|| {
-        std::env::var("QUEEN_QLOG_WRITE_THREADS")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
+        crate::config::env_usize("QUEEN_QLOG_WRITE_THREADS")
             .unwrap_or(8)
             .clamp(1, 64)
     })

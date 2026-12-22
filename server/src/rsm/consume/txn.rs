@@ -66,11 +66,7 @@ const RECENT_MAX: usize = 65_536;
 fn recent_ttl_us() -> i64 {
     static TTL: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
     *TTL.get_or_init(|| {
-        let window_s = std::env::var("QUEEN_RAFT_REQUEST_ID_WINDOW_S")
-            .ok()
-            .and_then(|v| v.trim().parse::<i64>().ok())
-            .filter(|v| *v > 0)
-            .unwrap_or(60);
+        let window_s = crate::config::env_positive("QUEEN_RAFT_REQUEST_ID_WINDOW_S", 60_i64);
         (window_s * 1_000_000 * 9 / 10).max(1_000_000)
     })
 }
@@ -110,9 +106,9 @@ impl Engine {
                 return Ok(p.clone());
             }
         }
-        let seg = self.seg_source();
+        let qlog = self.log_reader();
         let out = self.store.read(|r| {
-            let fr = self.frames(r, &seg);
+            let fr = self.frames(r, &qlog);
             // The shadows, keyed by (pid, gid), in first-touch order.
             let mut order: Vec<(Pid, Gid)> = Vec::new();
             // (cursor, has_row, delete, dead letters, the live version read).

@@ -218,8 +218,8 @@ pub(crate) fn layout(ks: Keyspace) -> Layout {
             lead: &[],
             empty_fast_path: true,
         },
-        // Written per dead letter, per sealed file and (index mode `rows`
-        // only) per message: empty or near it on the default path.
+        // Written per dead letter and (index mode `rows` only) per message:
+        // empty or near it on the default path.
         Keyspace::DlqByPos | Keyspace::PartitionFiles | Keyspace::Dedup => Layout::Dense {
             lead: &[],
             empty_fast_path: true,
@@ -4164,10 +4164,6 @@ mod tests {
         assert!(dense(Keyspace::SegLoc, &keys::seg_loc(7, 9)));
         assert!(dense(Keyspace::Dedup, &keys::dedup(7, &[1; 16])));
         assert!(dense(Keyspace::DlqByPos, &keys::dlq_by_pos(7, "g", -1)));
-        assert!(dense(
-            Keyspace::PartitionFiles,
-            &keys::partition_files(7, 3)
-        ));
         assert!(dense(
             Keyspace::Counters,
             &keys::counter_partition(7, Counter::Pushed)

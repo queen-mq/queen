@@ -62,9 +62,7 @@ pub mod served;
 /// `QUEEN_RAFT_GROUPS`: how many Raft groups this node runs (default 1, at
 /// most 64). Every node of a cluster must use the same value.
 pub fn groups_from_env() -> usize {
-    std::env::var("QUEEN_RAFT_GROUPS")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
+    crate::config::env_usize("QUEEN_RAFT_GROUPS")
         .unwrap_or(1)
         .clamp(1, 64)
 }
@@ -77,9 +75,7 @@ pub fn groups_from_env() -> usize {
 /// are counted apart. Every node of a cluster must use the same value; the
 /// groups together are at most 64.
 pub fn namespace_groups_from_env(tenant_groups: usize) -> usize {
-    std::env::var("QUEEN_NAMESPACE_GROUPS")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
+    crate::config::env_usize("QUEEN_NAMESPACE_GROUPS")
         .unwrap_or(0)
         .min(crate::namespaces::MAX_GROUPS.saturating_sub(tenant_groups))
 }

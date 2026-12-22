@@ -167,19 +167,13 @@ pub fn queue_sleeps<R: Reads + ?Sized>(
 /// How long a sub-cluster keeps the rows of a namespace it gave away, so an
 /// undo can bring them back (`QUEEN_MOVE_KEEP_S`, default an hour).
 pub fn keep_seconds() -> u64 {
-    std::env::var("QUEEN_MOVE_KEEP_S")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(3600)
+    crate::config::env_u64("QUEEN_MOVE_KEEP_S").unwrap_or(3600)
 }
 
 /// The longest a namespace may stay frozen before its source calls the move
 /// off (`QUEEN_MOVE_FREEZE_MAX_MS`, default 10 s).
 pub fn freeze_max_ms() -> u64 {
-    std::env::var("QUEEN_MOVE_FREEZE_MAX_MS")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(10_000)
+    crate::config::env_u64("QUEEN_MOVE_FREEZE_MAX_MS").unwrap_or(10_000)
 }
 
 /// How long a move waits to freeze while steps across namespaces are open
@@ -188,19 +182,13 @@ pub fn freeze_max_ms() -> u64 {
 /// finishes it after its deadline. Past it the move is called off, nothing
 /// frozen.
 pub fn steps_wait_ms() -> u64 {
-    std::env::var("QUEEN_MOVE_STEPS_WAIT_MS")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(30_000)
+    crate::config::env_u64("QUEEN_MOVE_STEPS_WAIT_MS").unwrap_or(30_000)
 }
 
 /// The most bytes of rows or records one copy page carries
 /// (`QUEEN_MOVE_PAGE_BYTES`, default 2 MiB): one import command each.
 pub fn page_bytes() -> usize {
-    std::env::var("QUEEN_MOVE_PAGE_BYTES")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(2 << 20)
+    crate::config::env_usize("QUEEN_MOVE_PAGE_BYTES").unwrap_or(2 << 20)
 }
 
 // ---------------------------------------------------------------------------
@@ -1611,20 +1599,6 @@ pub fn note_backstop_hit() {
 
 pub fn backstop_hits() -> u64 {
     BACKSTOP_HITS.load(Ordering::Relaxed)
-}
-
-/// The partition a pid-keyed effect writes, when it is one.
-pub fn pid_of_effect(e: &crate::rsm::effect::Effect) -> Option<Pid> {
-    use crate::rsm::effect::Effect;
-    match e {
-        Effect::Append { pid, .. }
-        | Effect::CursorSet { pid, .. }
-        | Effect::CursorDelete { pid, .. }
-        | Effect::Watermark { pid, .. }
-        | Effect::DlqInsert { pid, .. }
-        | Effect::PartitionDelete { pid } => Some(*pid),
-        _ => None,
-    }
 }
 
 // ---------------------------------------------------------------------------

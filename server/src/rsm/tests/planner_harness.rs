@@ -35,7 +35,7 @@ use crate::rsm::store::keys::Counter;
 use crate::rsm::store::rows::{DlqRow, PartitionRow};
 use crate::rsm::store::{Reads, Store, TypedReads};
 
-use super::apply::{cfg, seg_opts, Node};
+use super::apply::{cfg, Node};
 
 pub const TENANT: &str = "t1";
 pub const BASE_US: i64 = 1_800_000_000_000_000;
@@ -352,8 +352,7 @@ impl Cell {
             let term = self.term;
             let (mut a, _rec) = Applier::open(
                 self.node.store(),
-                &self.node.seg_dir(),
-                seg_opts(),
+                self.node.path(),
                 cfg(),
                 Arc::new(NoNotify),
             )

@@ -425,91 +425,111 @@ fn difffuzz_txns_vs_rows_50_seeds() {
 }
 
 // ===========================================================================
-// The segment authority (STORAGE_V2 Lever 2, DEDUP_INDEX=segment) vs txns.
+// The queue-log authority (STORAGE_V2 Lever 2, DEDUP_INDEX=segment) vs txns.
 //
 // Under `segment` mode apply writes NO `Txns` row; the committed dedup facts
-// are served from the SEGMENT files (frame hashes + `.qidx`/RAM active index),
+// are served from the QUEUE LOGS (record hashes + `.qidx`/RAM active index),
 // bounded to the committed partition `last_offset`. These tests reconstruct
-// that committed view with `segments::Reader::committed_dedup_rows` and prove
-// the segment-sourced verdicts are EXACT against the `txns` keyspace over the
-// same committed history — including the one correctness invariant: frames on
-// disk that are applied-but-not-yet-committed (offsets past the committed tail)
-// MUST be ignored by the committed leg (the overlay covers them).
+// that committed view with `QLogReader::committed_frames` and prove the
+// verdicts are EXACT against the `txns` keyspace over the same committed
+// history — including the one correctness invariant: records on disk that are
+// written-but-not-yet-committed (offsets past the committed tail) MUST be
+// ignored by the committed leg (the overlay covers them).
 // ===========================================================================
 
-use crate::rsm::segments::{self, Options, Segments};
+use crate::rsm::qlog::set::{QLogReader, QLogSet};
+use crate::rsm::qlog::{QLogOptions, RecordInput};
 
-/// A segment tree in a self-cleaning temp dir, with active-hash retention on
-/// (as a `DEDUP_INDEX=segment` node boots it). `segment_bytes` is small so a
-/// short workload seals several files, exercising the active AND sealed paths.
-struct SegTree {
+/// The queue every [`LogTree`] writes.
+const LOG_QUEUE: u64 = 77;
+
+/// One queue's log in a self-cleaning temp dir. Its files are small, so a short
+/// workload seals several and the reads cross the active AND the sealed ones.
+struct LogTree {
     dir: std::path::PathBuf,
-    segs: Segments,
+    set: QLogSet,
+    seq: u64,
 }
 
-impl Drop for SegTree {
+impl Drop for LogTree {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
-impl SegTree {
-    fn new(tag: &str) -> SegTree {
+impl LogTree {
+    fn new(tag: &str) -> LogTree {
         use std::sync::atomic::{AtomicU64, Ordering};
         static N: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
-            "queen-rsm-segdedup-{tag}-{}-{}",
+            "queen-rsm-logdedup-{tag}-{}-{}",
             std::process::id(),
             N.fetch_add(1, Ordering::Relaxed)
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
-        // 1 KiB files (the floor) so ~7-10 small frames fill one and roll.
-        let (mut segs, _rec) =
-            Segments::open(&dir.join("seg"), Options::testing_buckets(1024, 8), &[])
-                .expect("open segment tree");
-        segs.retain_active_hashes(true);
-        SegTree { dir, segs }
+        let set = QLogSet::new(dir.clone(), QLogOptions::testing(1024));
+        LogTree { dir, set, seq: 0 }
     }
 
-    /// Append one frame (bucket 0). Frames are the committed-history unit; the
-    /// caller writes the matching `txns` row separately for the committed ones.
+    /// Open the directory again, as a restart does: every sealed file is then
+    /// read through its `.qidx`, and no hash block is in memory.
+    fn reopen(&mut self) {
+        self.set = QLogSet::new(self.dir.clone(), QLogOptions::testing(1024));
+        self.set.reopen_all().expect("reopen the queue logs");
+    }
+
+    /// Write one record. Records are the committed-history unit; the caller
+    /// writes the matching `txns` row separately for the committed ones.
     fn append(&mut self, pid: u64, base: u64, hashes: &[[u8; 16]], created: i64) {
         let flat: Vec<u8> = hashes.iter().flatten().copied().collect();
-        self.segs
-            .append(0, pid, base, hashes.len() as u32, created, &flat, b"blob")
-            .expect("segment append");
+        self.seq += 1;
+        let log = self.set.log_id_for(LOG_QUEUE, pid);
+        self.set
+            .write_group_for_qid(
+                log,
+                &[RecordInput {
+                    seq: self.seq,
+                    pid,
+                    base_offset: base,
+                    count: hashes.len() as u32,
+                    created_at_us: created,
+                    txn: None,
+                    hashes: &flat,
+                    payload: b"blob",
+                }],
+            )
+            .expect("write the record");
     }
 
-    /// The file ids that are SEALED (what `partition_files` would list).
-    fn sealed_files(&self) -> Vec<u32> {
-        self.segs
-            .files()
-            .into_iter()
-            .filter(|(_, _, m)| m.sealed)
-            .map(|(_, id, _)| id)
-            .collect()
+    /// How many files the log of `pid` has sealed.
+    fn sealed_files(&self, pid: u64) -> usize {
+        let log = self
+            .set
+            .log(self.set.log_id_for(LOG_QUEUE, pid))
+            .expect("the log is open");
+        let log = log.read().expect("qlog lock");
+        log.files().iter().filter(|m| m.sealed).count()
     }
 
-    fn reader(&self) -> segments::Reader {
-        self.segs.reader()
+    fn reader(&self) -> QLogReader {
+        self.set.reader()
     }
 }
 
-/// Reconstruct the committed dedup rows of `pid` from the segments, bounded to
+/// Reconstruct the committed dedup rows of `pid` from its queue log, bounded to
 /// `committed_end` (= committed `last_offset + 1`), as the planner's
-/// `committed_txns_rows` does — `DedupFrame::end` is EXCLUSIVE, a `TxnsRow`'s is
+/// `committed_txns_rows` does — a frame's `end` is EXCLUSIVE, a `TxnsRow`'s is
 /// INCLUSIVE, so subtract one on the way in.
-fn seg_cache(
-    reader: &segments::Reader,
+fn log_cache(
+    reader: &QLogReader,
     pid: u64,
     from_base: u64,
     committed_end: u64,
-    sealed: &[u32],
 ) -> Vec<(u64, TxnsRow)> {
     reader
-        .committed_dedup_rows(0, pid, from_base, committed_end, sealed)
-        .expect("committed_dedup_rows")
+        .committed_frames(LOG_QUEUE, pid, from_base, committed_end, true)
+        .expect("committed_frames")
         .into_iter()
         .map(|f| {
             (
@@ -525,7 +545,7 @@ fn seg_cache(
 }
 
 /// The committed `txns` rows a store holds for `pid`, base-sorted — the exact
-/// shape the segment cache must reproduce.
+/// shape the queue-log read must reproduce.
 fn store_txns_rows(s: &HeedStore, pid: u64) -> Vec<(u64, TxnsRow)> {
     let mut out = Vec::new();
     let prefix = keys::txns_prefix(pid);
@@ -541,36 +561,36 @@ fn store_txns_rows(s: &HeedStore, pid: u64) -> Vec<(u64, TxnsRow)> {
 }
 
 #[test]
-fn segment_cache_ignores_frames_past_the_committed_tail() {
-    // THE invariant: the segment tree holds frames the store has NOT committed
+fn the_log_read_ignores_records_past_the_committed_tail() {
+    // THE invariant: the queue log holds records the store has NOT committed
     // (offsets past `last_offset`); the committed leg must drop them.
     let t = TempStore::new();
-    let mut seg = SegTree::new("bound");
+    let mut log = LogTree::new("bound");
     // Committed history: offsets 0..=4 (two appends), written to BOTH.
     record_txns_only(t.s(), 1, 0, &[fh(1), fh(2), fh(3)], 1_000);
     record_txns_only(t.s(), 1, 3, &[fh(4), fh(5)], 2_000);
-    seg.append(1, 0, &[fh(1), fh(2), fh(3)], 1_000);
-    seg.append(1, 3, &[fh(4), fh(5)], 2_000);
-    // Applied-but-uncommitted tail: offsets 5.. in the segments ONLY.
-    seg.append(1, 5, &[fh(6), fh(7)], 3_000);
-    seg.append(1, 7, &[fh(1)], 4_000); // even a DUPLICATE of fh(1), uncommitted
+    log.append(1, 0, &[fh(1), fh(2), fh(3)], 1_000);
+    log.append(1, 3, &[fh(4), fh(5)], 2_000);
+    // Written-but-uncommitted tail: offsets 5.. in the queue log ONLY.
+    log.append(1, 5, &[fh(6), fh(7)], 3_000);
+    log.append(1, 7, &[fh(1)], 4_000); // even a DUPLICATE of fh(1), uncommitted
 
     let committed_end = 5; // committed last_offset = 4
-    let reader = seg.reader();
-    let cache = seg_cache(&reader, 1, 0, committed_end, &seg.sealed_files());
-    // The cache is EXACTLY the committed txns rows — no uncommitted frame leaks.
+    let reader = log.reader();
+    let cache = log_cache(&reader, 1, 0, committed_end);
+    // The read is EXACTLY the committed txns rows — no uncommitted record leaks.
     assert_eq!(
         cache,
         store_txns_rows(t.s(), 1),
-        "segment committed leg diverged from txns"
+        "the queue log's committed leg diverged from txns"
     );
     // The hash-free SHAPE path (the pop walk) reports the same bounded frames,
     // just without hashes.
     let shape = reader
-        .committed_dedup_shape(0, 1, 0, committed_end, &seg.sealed_files())
+        .committed_frames(LOG_QUEUE, 1, 0, committed_end, false)
         .unwrap();
     let rows = reader
-        .committed_dedup_rows(0, 1, 0, committed_end, &seg.sealed_files())
+        .committed_frames(LOG_QUEUE, 1, 0, committed_end, true)
         .unwrap();
     assert_eq!(shape.len(), rows.len());
     for (s, r) in shape.iter().zip(&rows) {
@@ -592,11 +612,10 @@ fn segment_cache_ignores_frames_past_the_committed_tail() {
 }
 
 #[test]
-fn segment_duplicate_in_a_sealed_file_and_the_active_file() {
+fn a_duplicate_in_a_sealed_file_and_in_the_active_file() {
     // A hash pushed early (sealed after rolls) and again late (active file):
-    // the probe must return the FIRST (sealed) offset, reading a sealed frame's
-    // hashes from disk and an active frame's from RAM.
-    let mut seg = SegTree::new("sealed-active");
+    // the probe must return the FIRST (sealed) offset.
+    let mut log = LogTree::new("sealed-active");
     let t = TempStore::new();
     // Many small appends so the early ones seal; fh(42) at offset 0 and again
     // near the tail.
@@ -604,24 +623,22 @@ fn segment_duplicate_in_a_sealed_file_and_the_active_file() {
     let mut base = 0u64;
     // first frame carries the duplicate hash
     record_txns_only(t.s(), 7, base, &[fh(42)], 1_000);
-    seg.append(7, base, &[fh(42)], 1_000);
+    log.append(7, base, &[fh(42)], 1_000);
     base += 1;
     for i in 1..n {
         record_txns_only(t.s(), 7, base, &[fh(1_000 + i)], 1_000 + i as i64);
-        seg.append(7, base, &[fh(1_000 + i)], 1_000 + i as i64);
+        log.append(7, base, &[fh(1_000 + i)], 1_000 + i as i64);
         base += 1;
     }
     // the duplicate again, in the (current) active file
     record_txns_only(t.s(), 7, base, &[fh(42)], 1_000 + n as i64);
-    seg.append(7, base, &[fh(42)], 1_000 + n as i64);
+    log.append(7, base, &[fh(42)], 1_000 + n as i64);
     let committed_end = base + 1;
 
     // Sealed files exist (rolls happened) AND at least one active file remains.
-    let sealed = seg.sealed_files();
-    assert!(!sealed.is_empty(), "the workload must seal a file");
+    assert!(log.sealed_files(7) > 0, "the workload must seal a file");
 
-    let reader = seg.reader();
-    let cache = seg_cache(&reader, 7, 0, committed_end, &sealed);
+    let cache = log_cache(&log.reader(), 7, 0, committed_end);
     assert_eq!(cache, store_txns_rows(t.s(), 7), "sealed+active diverged");
     // The min occurrence is the sealed one at offset 0.
     assert_eq!(scan_seg_rows_for_hash(&cache, &fh(42), i64::MIN), Some(0));
@@ -629,66 +646,43 @@ fn segment_duplicate_in_a_sealed_file_and_the_active_file() {
         scan_seg_rows_for_hash(&cache, &fh(42), i64::MIN),
         probe_txns_whole(t.s(), 7, &fh(42), i64::MIN),
     );
-    // And after forgetting the sealed indexes (partition_files/.qidx path only),
+    // And after a restart, when the sealed files are read through their `.qidx`,
     // the answer is unchanged.
-    for id in &sealed {
-        seg.segs.forget_sealed(0, *id);
-    }
-    let cache2 = seg_cache(&seg.reader(), 7, 0, committed_end, &sealed);
-    assert_eq!(cache2, cache, "qidx path diverged from sealed_recent path");
+    log.reopen();
+    let again = log_cache(&log.reader(), 7, 0, committed_end);
+    assert_eq!(again, cache, "the reopened log answers differently");
 }
 
 #[test]
-fn segment_bounded_pop_read_matches_whole_window_for_a_lagging_consumer() {
+fn a_bounded_read_matches_the_whole_window_for_a_lagging_consumer() {
     // The pop-path fix: reading from a lower bound (the covering base of the
     // claimed range) must return the SAME frames the whole-window read filtered
-    // to that bound would — while `pread`ing only the frames at or above it, so a
-    // consumer near the tail never reads the whole committed history.
-    let mut seg = SegTree::new("bounded");
+    // to that bound would, and none below it, so a consumer near the tail never
+    // reads the whole committed history.
+    let mut log = LogTree::new("bounded");
     let n = 200u64; // ~200 single-message appends over 1 KiB files -> many seals
     for i in 0..n {
-        seg.append(9, i, &[fh(1_000 + i)], 1_000 + i as i64);
+        log.append(9, i, &[fh(1_000 + i)], 1_000 + i as i64);
     }
     let committed_end = n; // committed last_offset = n - 1
-    let sealed = seg.sealed_files();
-    assert!(sealed.len() >= 2, "workload must seal several files");
-    let reader = seg.reader();
+    assert!(
+        log.sealed_files(9) >= 2,
+        "the workload must seal several files"
+    );
+    let reader = log.reader();
 
     // A cursor well behind the tail: read only from the middle of the history up.
     let start_base = n / 2;
-
-    // Whole-window read (from_base 0), filtered to >= start_base.
-    let (c0, _, _) = reader.counters();
-    let whole = seg_cache(&reader, 9, 0, committed_end, &sealed);
-    let (c1, _, _) = reader.counters();
-    let whole_filtered: Vec<(u64, TxnsRow)> = whole
-        .iter()
+    let whole_filtered: Vec<(u64, TxnsRow)> = log_cache(&reader, 9, 0, committed_end)
+        .into_iter()
         .filter(|(base, _)| *base >= start_base)
-        .cloned()
         .collect();
-
-    // Bounded read (from_base = start_base).
-    let bounded = seg_cache(&reader, 9, start_base, committed_end, &sealed);
-    let (c2, _, _) = reader.counters();
-
+    let bounded = log_cache(&reader, 9, start_base, committed_end);
     assert_eq!(
         bounded, whole_filtered,
         "bounded read diverged from whole-window-filtered"
     );
-    // The bounded read `pread` FAR fewer sealed frames than the whole window: the
-    // whole read touched (roughly) the whole history, the bounded read only the
-    // upper half.
-    let whole_reads = c1 - c0;
-    let bounded_reads = c2 - c1;
-    assert!(
-        bounded_reads < whole_reads,
-        "bounded read touched {bounded_reads} frames, whole touched {whole_reads} — not bounded"
-    );
-    assert!(
-        bounded_reads <= n - start_base,
-        "bounded read touched {bounded_reads} frames, expected <= {}",
-        n - start_base
-    );
+    assert_eq!(bounded.len() as u64, n - start_base);
 }
 
 /// The distinct hashes delivered in `[lo, hi]` from a `txns` store — the delivered
@@ -719,22 +713,24 @@ fn txns_delivered(s: &HeedStore, pid: u64, lo: u64, hi: u64) -> Vec<[u8; 16]> {
 }
 
 #[test]
-fn segment_claim_walk_is_o_claimed_not_o_cursor_to_tail() {
+fn the_claim_walk_is_o_claimed_not_o_cursor_to_tail() {
     // THE lag-independence fix: a pop whose cursor is FAR behind the tail (deep
     // committed history, many sealed files) must walk only ~budget frames — the
     // delivered-set cost is O(claimed), NOT O(cursor->tail) — and deliver the
     // SAME hashes as the txns-mode pop. This is what keeps lag from exploding.
-    let mut seg = SegTree::new("claimed");
+    let mut log = LogTree::new("claimed");
     let t = TempStore::new();
     let n = 300u64; // deep history over 1 KiB files -> many seals
     for i in 0..n {
-        seg.append(9, i, &[fh(1_000 + i)], 1_000 + i as i64);
+        log.append(9, i, &[fh(1_000 + i)], 1_000 + i as i64);
         record_txns_only(t.s(), 9, i, &[fh(1_000 + i)], 1_000 + i as i64);
     }
     let committed_end = n;
-    let sealed = seg.sealed_files();
-    assert!(sealed.len() >= 3, "workload must seal several files");
-    let reader = seg.reader();
+    assert!(
+        log.sealed_files(9) >= 3,
+        "the workload must seal several files"
+    );
+    let reader = log.reader();
 
     // Cursor near the very start: the claim begins deep in the sealed history.
     let wanted = 5u64;
@@ -744,16 +740,16 @@ fn segment_claim_walk_is_o_claimed_not_o_cursor_to_tail() {
     let mut delivered: Vec<[u8; 16]> = Vec::new();
     let mut avail = 0i64;
     let mut last = wanted;
-    let (c0, _, _) = reader.counters();
+    let mut claim_reads = 0u64; // each call is one record read
     reader
         .claim_frames(
-            0,
+            LOG_QUEUE,
             9,
             wanted,
             committed_end,
-            &sealed,
             true,
             &mut |base, end_incl, _created, hashes| {
+                claim_reads += 1;
                 let seg_from = base.max(wanted);
                 avail += end_incl as i64 - seg_from as i64 + 1;
                 last = end_incl;
@@ -767,8 +763,6 @@ fn segment_claim_walk_is_o_claimed_not_o_cursor_to_tail() {
             },
         )
         .unwrap();
-    let (c1, _, _) = reader.counters();
-    let claim_reads = c1 - c0;
 
     // The delivered set is byte-identical to the txns-mode delivered set.
     assert_eq!(
@@ -777,37 +771,28 @@ fn segment_claim_walk_is_o_claimed_not_o_cursor_to_tail() {
         "claim-walk delivered set diverged from txns"
     );
 
-    // O(claimed): the walk `pread`s ~budget frames. A whole-window read touches
-    // (nearly) the whole history — the walk must be far below that.
-    let (w0, _, _) = reader.counters();
-    let _ = seg_cache(&reader, 9, 0, committed_end, &sealed);
-    let (w1, _, _) = reader.counters();
-    let whole_reads = w1 - w0;
+    // O(claimed): the walk reads ~budget records, of the 300 up to the tail.
     assert!(
         claim_reads <= budget as u64 + 1,
-        "claim walk read {claim_reads} frames, expected <= {}",
+        "claim walk read {claim_reads} records, expected <= {}",
         budget + 1
-    );
-    assert!(
-        claim_reads * 4 < whole_reads,
-        "claim walk not bounded: {claim_reads} frames vs whole-window {whole_reads}"
     );
 }
 
-/// The segment-authority push verdict (always the whole-window scan of the
+/// The queue-log authority's push verdict (always the whole-window scan of the
 /// reconstructed committed rows — the front's cold path, i.e. a restart).
-fn probe_seg(cache: &[(u64, TxnsRow)], hash: &[u8; 16], floor: i64) -> Option<u64> {
+fn probe_log(cache: &[(u64, TxnsRow)], hash: &[u8; 16], floor: i64) -> Option<u64> {
     scan_seg_rows_for_hash(cache, hash, floor)
 }
 
 #[test]
-fn difffuzz_segment_vs_txns_50_seeds() {
+fn difffuzz_queue_log_vs_txns_50_seeds() {
     const PIDS: u64 = 3;
     let mut divergences = 0u64;
     for seed in 0..50u64 {
         let mut rng = Rng(0x5E60_0000_0000_0001 ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let t = TempStore::new();
-        let mut seg = SegTree::new(&format!("fuzz-{seed}"));
+        let mut log = LogTree::new(&format!("fuzz-{seed}"));
 
         let mut next_base = [0u64; PIDS as usize];
         let mut created = [1_000i64; PIDS as usize];
@@ -816,9 +801,9 @@ fn difffuzz_segment_vs_txns_50_seeds() {
         let mut counter = 0u64;
 
         // Build each pid's history: a committed prefix (into BOTH the store and
-        // the segments) then an uncommitted tail (segments ONLY). Appends of the
-        // three pids interleave into the shared bucket-0 files, so a file holds
-        // frames of several pids at mixed offsets.
+        // the queue log) then an uncommitted tail (the queue log ONLY). The
+        // three pids share the queue's log, so a file holds records of several
+        // pids at mixed offsets.
         for p in 0..PIDS as usize {
             let committed = 4 + rng.below(14);
             let uncommitted = rng.below(4);
@@ -840,7 +825,7 @@ fn difffuzz_segment_vs_txns_50_seeds() {
                 if a < committed {
                     record_txns_only(t.s(), p as u64, base, &hs, created[p]);
                 }
-                seg.append(p as u64, base, &hs, created[p]);
+                log.append(p as u64, base, &hs, created[p]);
                 next_base[p] = base + count;
                 if a == committed - 1 {
                     committed_end[p] = next_base[p]; // committed last_offset + 1
@@ -848,20 +833,16 @@ fn difffuzz_segment_vs_txns_50_seeds() {
             }
         }
 
-        // Half the seeds forget the sealed indexes, forcing the committed read
-        // through the `partition_files`/`.qidx` + disk-hash path; the other half
-        // keep them in `sealed_recent`. Both must answer identically.
+        // Half the seeds restart first, so the committed read goes through every
+        // sealed file's `.qidx`. Both halves must answer identically.
         if seed % 2 == 0 {
-            for id in seg.sealed_files() {
-                seg.segs.forget_sealed(0, id);
-            }
+            log.reopen();
         }
 
-        let reader = seg.reader();
-        let sealed = seg.sealed_files();
+        let reader = log.reader();
         for p in 0..PIDS as usize {
             let pid = p as u64;
-            let cache = seg_cache(&reader, pid, 0, committed_end[p], &sealed);
+            let cache = log_cache(&reader, pid, 0, committed_end[p]);
 
             // (1) The committed leg is EXACTLY the committed txns rows.
             let store_rows = store_txns_rows(t.s(), pid);
@@ -884,18 +865,18 @@ fn difffuzz_segment_vs_txns_50_seeds() {
                 } else {
                     1_000 + rng.below((created[p] as u64).max(1)) as i64
                 };
-                let seg_probe = probe_seg(&cache, &hash, floor);
+                let log_probe = probe_log(&cache, &hash, floor);
                 let txns_probe = probe_txns_whole(t.s(), pid, &hash, floor);
-                if seg_probe != txns_probe {
+                if log_probe != txns_probe {
                     divergences += 1;
                     eprintln!(
-                        "seed {seed} pid {pid} probe divergence: seg={seg_probe:?} txns={txns_probe:?} floor={floor}"
+                        "seed {seed} pid {pid} probe divergence: log={log_probe:?} txns={txns_probe:?} floor={floor}"
                     );
                 }
             }
         }
     }
-    assert_eq!(divergences, 0, "segment and txns authorities diverged");
+    assert_eq!(divergences, 0, "queue-log and txns authorities diverged");
 }
 
 // ---------------------------------------------------------------------------

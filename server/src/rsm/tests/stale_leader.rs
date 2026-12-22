@@ -69,7 +69,8 @@ struct SupersededLeader {
     role_rx: watch::Receiver<Role>,
     next_index: AtomicU64,
     applied: AtomicU64,
-    applied_notify: Arc<Notify>,
+    /// The applied-index wake, or `None` for a backend that offers none.
+    applied_notify: Option<Arc<Notify>>,
     /// `(index, term)` of what this node applied (the term-2 leader's).
     applied_terms: Mutex<Vec<(u64, u64)>>,
     parked: Mutex<Vec<oneshot::Sender<Result<AppliedAt, ProposeError>>>>,
@@ -77,14 +78,14 @@ struct SupersededLeader {
 }
 
 impl SupersededLeader {
-    fn new() -> SupersededLeader {
+    fn new(wake: bool) -> SupersededLeader {
         let (role_tx, role_rx) = watch::channel(Role::Leader { term: 1 });
         SupersededLeader {
             role_tx,
             role_rx,
             next_index: AtomicU64::new(1),
             applied: AtomicU64::new(0),
-            applied_notify: Arc::new(Notify::new()),
+            applied_notify: wake.then(|| Arc::new(Notify::new())),
             applied_terms: Mutex::new(Vec::new()),
             parked: Mutex::new(Vec::new()),
             proposals: AtomicU64::new(0),
@@ -104,7 +105,9 @@ impl SupersededLeader {
         }
         drop(t);
         self.applied.fetch_max(upto, Ordering::AcqRel);
-        self.applied_notify.notify_one();
+        if let Some(n) = &self.applied_notify {
+            n.notify_one();
+        }
     }
 
     /// openraft truncates the term-1 suffix: every parked propose resolves
@@ -151,7 +154,7 @@ impl Replicator for SupersededLeader {
     }
 
     fn applied_notify(&self) -> Option<Arc<Notify>> {
-        Some(self.applied_notify.clone())
+        self.applied_notify.clone()
     }
 
     async fn read_barrier(&self, _deadline: Instant) -> Result<u64, ProposeError> {
@@ -215,7 +218,7 @@ impl Replicator for SupersededLeader {
 }
 
 /// Jepsen W3c's claim: `PUT /api/v1/kv/jepsen/<key>` `{value, forever, expect: 0}`.
-fn claim(id: u64, key: &str, value: &str) -> Command {
+pub(super) fn claim(id: u64, key: &str, value: &str) -> Command {
     let ops = json!([{
         "op": "put", "ns": "jepsen", "key": key,
         "value": value, "forever": true, "expect": 0
@@ -234,7 +237,7 @@ fn claim(id: u64, key: &str, value: &str) -> Command {
     })
 }
 
-async fn until(what: &str, f: impl Fn() -> bool) {
+pub(super) async fn until(what: &str, f: impl Fn() -> bool) {
     let end = Instant::now() + Duration::from_secs(10);
     while !f() {
         assert!(Instant::now() < end, "timed out waiting for {what}");
@@ -273,13 +276,10 @@ fn acknowledged(reply: &Reply) -> Option<String> {
     }
 }
 
-async fn a_superseded_leader_never_acknowledges_its_uncommitted_entries(
-    lanes: u64,
-    driver_notify: bool,
-) {
-    let dir = scratch(&format!("lanes{lanes}-notify{driver_notify}"));
+async fn a_superseded_leader_never_acknowledges_its_uncommitted_entries(lanes: u64, wake: bool) {
+    let dir = scratch(&format!("lanes{lanes}-wake{wake}"));
     let store = Arc::new(HeedStore::open(&dir.join("store"), &store_opts()).expect("store"));
-    let repl = Arc::new(SupersededLeader::new());
+    let repl = Arc::new(SupersededLeader::new(wake));
     let cfg = BatcherConfig {
         pipeline: 4,
         batch_max_cmds: 1,
@@ -287,7 +287,6 @@ async fn a_superseded_leader_never_acknowledges_its_uncommitted_entries(
         request_expire_every_ms: 3_600_000,
         kv_sweep_every_ms: 3_600_000,
         planner_threads: lanes,
-        driver_notify,
         ..BatcherConfig::default()
     };
     let (tx, handle) = Batcher::new(store.clone(), repl.clone(), cfg).spawn();
@@ -332,7 +331,7 @@ async fn a_superseded_leader_never_acknowledges_its_uncommitted_entries(
 
     assert!(
         acked.is_empty(),
-        "QUEEN_LANES={lanes} QUEEN_RAFT_DRIVER_NOTIFY={driver_notify}: nothing this node proposed in term 1 ever committed (the \
+        "QUEEN_LANES={lanes}, applied-index wake {wake}: nothing this node proposed in term 1 ever committed (the \
          indexes hold term 2's entries, applied by term {:?}), yet its waiters were answered \
          as committed — a forwarding follower's wait_applied(at.index) passes at once and the \
          client gets an acknowledged write no node will ever read:\n  {}",
@@ -352,8 +351,8 @@ async fn a_superseded_leader_never_acknowledges_its_uncommitted_entries_lanes() 
     a_superseded_leader_never_acknowledges_its_uncommitted_entries(16, true).await;
 }
 
-/// The control: with the PERF-G applied-index wake off
-/// (`QUEEN_RAFT_DRIVER_NOTIFY=0`) the same interleaving answers every waiter
+/// The control: on a backend that offers no applied-index wake the same
+/// interleaving answers every waiter
 /// `Retry` — only the propose future (openraft's responder, exact to the log
 /// id) resolves an entry, and it says `LogEntryDiscarded`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

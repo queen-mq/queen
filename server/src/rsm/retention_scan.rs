@@ -21,7 +21,7 @@
 //! Watermarks from an old snapshot are otherwise safe: they only cover data
 //! older than the snapshot, and consumer positions in it are behind the current
 //! ones. Leader only; a group per batcher, so every raft group has its own.
-//! `QUEEN_RAFT_RETENTION_SCAN=0` puts the walk back on the planner thread.
+//! A node that cannot start the thread keeps the walk on the planner thread.
 //!
 //! # Rounds (2026-10-01)
 //!
@@ -69,7 +69,7 @@ impl Proposal {
     }
 }
 
-/// `QUEEN_RAFT_RETENTION_SCAN` (default on) and its pace. The rounds' cadence
+/// The scanner's pace. The rounds' cadence
 /// is the batcher's maintenance interval, handed to [`spawn`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScanConfig {
@@ -82,20 +82,14 @@ pub struct ScanConfig {
 }
 
 impl ScanConfig {
-    /// `None` when `QUEEN_RAFT_RETENTION_SCAN` (default on) is off.
-    pub fn from_env() -> Option<ScanConfig> {
-        if !crate::config::env_bool("QUEEN_RAFT_RETENTION_SCAN", true) {
-            return None;
-        }
-        let per_s = std::env::var("QUEEN_RAFT_RETENTION_SCAN_PER_S")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
+    pub fn from_env() -> ScanConfig {
+        let per_s = crate::config::env_u64("QUEEN_RAFT_RETENTION_SCAN_PER_S")
             .unwrap_or(50_000)
             .max(1);
-        Some(ScanConfig {
+        ScanConfig {
             per_s,
             slice: 2_048,
-        })
+        }
     }
 }
 

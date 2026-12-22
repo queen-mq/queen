@@ -4,8 +4,8 @@
 //!   real `LocalReplicator` writes every entry's payload-free entry record into
 //!   exactly the queue logs its effects touch (appends to two queues → both; a
 //!   pop / an ack on one queue → that queue only; a `Noop` → the system log),
-//!   with `copies` = the number of those logs, the payload records beside them,
-//!   and NOTHING in the raft log;
+//!   with `copies` = the number of those logs, and the payload records beside
+//!   them;
 //! - **the merge** ([`scan_entries_merges_dedups_orders_and_skips_a_torn_tail`]):
 //!   `QLogSet::scan_entries` merges the logs by seq, delivers each entry once,
 //!   in order, across rolled (sealed) files, and a torn tail is dropped by the
@@ -16,13 +16,11 @@
 //!   removes the unacknowledged tail (entries AND payload records) durably, so
 //!   its seqs can be reused;
 //! - **the floor** ([`unlink_never_drops_a_file_above_the_recovery_floor`]);
-//! - **the proof** ([`the_queue_logs_alone_recover_acked_work`],
-//!   [`the_queue_logs_alone_recover_acked_work_pipelined`]): pushes, pops and
-//!   acks across two queues, the store rolled back to an OLDER durable
-//!   checkpoint, and a reopen that replays from the queue logs ALONE (the raft
-//!   log holds nothing) reaches the live state byte-for-byte; the writer then
-//!   continues at the next index and routes to partitions created inside the
-//!   replay window;
+//! - **the proof** ([`the_queue_logs_alone_recover_acked_work`]): pushes, pops
+//!   and acks across two queues, the store rolled back to an OLDER durable
+//!   checkpoint, and a reopen that replays from the queue logs reaches the live
+//!   state byte-for-byte; the writer then continues at the next index and routes
+//!   to partitions created inside the replay window;
 //! - **the cut, end to end** ([`an_incomplete_tail_is_cut_and_its_seqs_are_reused`]):
 //!   an injected incomplete group (a partial entry + a stale payload record +
 //!   an orphan later entry) is discarded at reopen, its seq is reused by a new
@@ -43,9 +41,7 @@ use crate::rsm::apply::{self, state_digest, StateDigest, SystemClock};
 use crate::rsm::effect::{Effect, GroupMeta, Kind};
 use crate::rsm::entry::{encode_entry, encode_entry_payload_free, Entry, Outcome};
 use crate::rsm::replicator::local::{LocalReplicator, NoWaker, OpenConfig};
-use crate::rsm::replicator::log::{Fsync as LogFsync, LogOptions, LogStore};
 use crate::rsm::replicator::{AppliedAt, Replicator};
-use crate::rsm::segments;
 use crate::rsm::store::{HeedStore, Store, StoreOpts, TypedReads};
 use crate::rsm::tests::samples;
 
@@ -755,33 +751,19 @@ fn open_store(dir: &Path) -> Arc<HeedStore> {
     Arc::new(HeedStore::open(&dir.join("store"), &store_opts()).expect("open store"))
 }
 
-/// The qlog knob ON, no timed durable point (only shutdown takes one), small
-/// files so the queue logs roll.
-fn open_cfg(dir: &Path, writer_pipeline: bool) -> OpenConfig {
+/// No timed durable point (only shutdown takes one), small files so the queue
+/// logs roll.
+fn open_cfg(dir: &Path) -> OpenConfig {
     OpenConfig {
         node_id: 1,
-        log_dir: dir.join("log"),
-        log_opts: LogOptions {
-            segment_bytes: 16 << 10,
-            fsync: LogFsync::Off,
-        },
-        seg_root: dir.join("seg"),
-        seg_opts: segments::Options {
-            segment_bytes: 4 << 10,
-            fsync: segments::FsyncMode::Data,
-            fsync_threads: 1,
-            nbuckets: segments::NBUCKETS,
-        },
+        data_dir: dir.to_path_buf(),
+        qopts: QLogOptions::testing_durable(4 << 10, super::Fsync::Data),
         apply_cfg: apply::ApplyConfig {
-            qlog: true,
             durable_every_ms: 3_600_000,
-            durable_every_bytes: 1 << 40,
-            apply_writers: 0,
             ..apply::ApplyConfig::default()
         },
         apply_channel_capacity: 64,
         replay_deadline: Duration::from_secs(30),
-        writer_pipeline,
     }
 }
 
@@ -797,24 +779,19 @@ fn one_lane(dir: &Path) {
     .expect("LANES");
 }
 
-fn open_repl(
-    dir: &Path,
-    store: Arc<HeedStore>,
-    writer_pipeline: bool,
-) -> LocalReplicator<HeedStore> {
-    open_repl_with(dir, store, writer_pipeline, EntryLayout::Copies)
+fn open_repl(dir: &Path, store: Arc<HeedStore>) -> LocalReplicator<HeedStore> {
+    open_repl_with(dir, store, EntryLayout::Copies)
 }
 
 /// [`open_repl`] with the entry layout pinned (never read from the env).
 fn open_repl_with(
     dir: &Path,
     store: Arc<HeedStore>,
-    writer_pipeline: bool,
     layout: EntryLayout,
 ) -> LocalReplicator<HeedStore> {
     LocalReplicator::open_with_entry_layout(
         store,
-        open_cfg(dir, writer_pipeline),
+        open_cfg(dir),
         Arc::new(NoWaker),
         Arc::new(SystemClock),
         layout,
@@ -890,13 +867,6 @@ fn entries_in(set: &QLogSet, qid: u64) -> Vec<(u64, u32)> {
     }
 }
 
-fn raft_log_last_index(dir: &Path) -> u64 {
-    LogStore::open(&dir.join("log"), LogOptions::testing(16 << 10))
-        .expect("open raft log")
-        .0
-        .last_index()
-}
-
 fn copy_dir(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).expect("mkdir");
     for e in std::fs::read_dir(from).expect("read_dir") {
@@ -959,7 +929,7 @@ async fn every_entry_lands_in_exactly_the_logs_it_touches() {
 
     {
         let store = open_store(dir);
-        let repl = open_repl(dir, store, false);
+        let repl = open_repl(dir, store);
         let at = repl
             .propose(wire(&entries[0]), deadline())
             .await
@@ -1002,16 +972,13 @@ async fn every_entry_lands_in_exactly_the_logs_it_touches() {
     let r = reader.read_owned(qb, pb, 0).unwrap().expect("B offset 0");
     assert_eq!((r.seq, r.count), (2, 1));
     assert!(reader.read_owned(qb, pa, 0).unwrap().is_none());
-
-    // And the raft log was never written.
-    assert_eq!(raft_log_last_index(dir), 0, "the raft log holds no entry");
 }
 
 /// Pushes, pops and acks across two queues; the store is rolled back to an
 /// OLDER durable checkpoint (K) while the queue logs hold everything through
-/// N; the raft log holds nothing. The reopen must replay K+1..N from the queue
-/// logs ALONE and land on the live state byte-for-byte.
-async fn recover_from_the_queue_logs_alone(tag: &str, writer_pipeline: bool, layout: EntryLayout) {
+/// N. The reopen must replay K+1..N from them and land on the live state
+/// byte-for-byte.
+async fn recover_from_the_queue_logs_alone(tag: &str, layout: EntryLayout) {
     let td = TmpDir::new(tag);
     let dir = td.path();
     // This test pins the ONE-lane layout (which log holds which copy).
@@ -1022,7 +989,7 @@ async fn recover_from_the_queue_logs_alone(tag: &str, writer_pipeline: bool, lay
     // Phase 1: K entries, clean shutdown (a durable point at K), snapshot.
     let (pa, pb, k) = {
         let store = open_store(dir);
-        let repl = open_repl_with(dir, store, writer_pipeline, layout);
+        let repl = open_repl_with(dir, store, layout);
         let mut e = g.begin();
         let pa = g.create_queue(&mut e, QA);
         let pb = g.create_queue(&mut e, QB);
@@ -1045,7 +1012,7 @@ async fn recover_from_the_queue_logs_alone(tag: &str, writer_pipeline: bool, lay
     let (live, n, pc) = {
         let store = open_store(dir);
         assert_eq!(store_point(&store), (k, k));
-        let repl = open_repl_with(dir, store, writer_pipeline, layout);
+        let repl = open_repl_with(dir, store, layout);
         assert_eq!(repl.applied_index(), k);
         let mut batch: Vec<Bytes> = Vec::new();
         let mut e = g.begin();
@@ -1095,16 +1062,12 @@ async fn recover_from_the_queue_logs_alone(tag: &str, writer_pipeline: bool, lay
         (shutdown_and_digest(repl), n, pc)
     };
 
-    // The raft log holds NOTHING: whatever the reopen recovers, it recovers
-    // from the queue logs.
-    assert_eq!(raft_log_last_index(dir), 0, "the raft log was written");
-
     // Phase 3: power loss — the store reopens at the OLDER checkpoint K.
     roll_store_back(dir, &snapshot);
     let recovered = {
         let store = open_store(dir);
         assert_eq!(store_point(&store), (k, k), "the rolled-back checkpoint");
-        let repl = open_repl_with(dir, store, writer_pipeline, layout);
+        let repl = open_repl_with(dir, store, layout);
         assert_eq!(
             repl.applied_index(),
             n,
@@ -1127,7 +1090,7 @@ async fn recover_from_the_queue_logs_alone(tag: &str, writer_pipeline: bool, lay
     roll_store_back(dir, &snapshot);
     let live2 = {
         let store = open_store(dir);
-        let repl = open_repl_with(dir, store, writer_pipeline, layout);
+        let repl = open_repl_with(dir, store, layout);
         assert_eq!(repl.applied_index(), n);
         let mut e = g.begin();
         g.push(&mut e, pc, 1);
@@ -1142,7 +1105,7 @@ async fn recover_from_the_queue_logs_alone(tag: &str, writer_pipeline: bool, lay
     roll_store_back(dir, &snapshot);
     let recovered2 = {
         let store = open_store(dir);
-        let repl = open_repl_with(dir, store, writer_pipeline, layout);
+        let repl = open_repl_with(dir, store, layout);
         assert_eq!(repl.applied_index(), n + 1);
         shutdown_and_digest(repl)
     };
@@ -1161,17 +1124,11 @@ async fn recover_from_the_queue_logs_alone(tag: &str, writer_pipeline: bool, lay
         .unwrap()
         .expect("the new push to the window-created partition");
     assert_eq!(r.seq, n + 1);
-    assert_eq!(raft_log_last_index(dir), 0, "the raft log was written");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_queue_logs_alone_recover_acked_work() {
-    recover_from_the_queue_logs_alone("recover", false, EntryLayout::Copies).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_queue_logs_alone_recover_acked_work_pipelined() {
-    recover_from_the_queue_logs_alone("recover-wp", true, EntryLayout::Copies).await;
+    recover_from_the_queue_logs_alone("recover", EntryLayout::Copies).await;
 }
 
 /// An incomplete group left on disk (a partial entry, its stale payload
@@ -1189,7 +1146,7 @@ async fn an_incomplete_tail_is_cut_and_its_seqs_are_reused() {
     // A clean run to N, store durable at N; snapshot it.
     let (pa, n) = {
         let store = open_store(dir);
-        let repl = open_repl(dir, store, false);
+        let repl = open_repl(dir, store);
         let mut e = g.begin();
         let pa = g.create_queue(&mut e, QA);
         let _pb = g.create_queue(&mut e, QB);
@@ -1231,7 +1188,7 @@ async fn an_incomplete_tail_is_cut_and_its_seqs_are_reused() {
     // would fail to decode the garbage), and the writer reuses N+1.
     let new_entry = {
         let store = open_store(dir);
-        let repl = open_repl(dir, store, false);
+        let repl = open_repl(dir, store);
         assert_eq!(repl.applied_index(), n);
         assert_eq!(repl.metrics().last_log_index, n);
         let mut e = g.begin();
@@ -1263,7 +1220,7 @@ async fn an_incomplete_tail_is_cut_and_its_seqs_are_reused() {
     roll_store_back(dir, &snapshot);
     let store = open_store(dir);
     assert_eq!(store_point(&store), (n, n));
-    let repl = open_repl(dir, store, false);
+    let repl = open_repl(dir, store);
     assert_eq!(repl.applied_index(), n + 1);
     let _ = shutdown_and_digest(repl);
 }
@@ -1276,12 +1233,7 @@ async fn an_incomplete_tail_is_cut_and_its_seqs_are_reused() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_queue_logs_alone_recover_acked_work_stub_layout() {
-    recover_from_the_queue_logs_alone("recover-stub", false, EntryLayout::Stub).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_queue_logs_alone_recover_acked_work_stub_layout_pipelined() {
-    recover_from_the_queue_logs_alone("recover-stub-wp", true, EntryLayout::Stub).await;
+    recover_from_the_queue_logs_alone("recover-stub", EntryLayout::Stub).await;
 }
 
 /// A stub for the whole record `whole` of `seq`.
@@ -1565,7 +1517,7 @@ async fn the_stub_layout_writes_each_entry_once() {
         one_lane(dir);
         {
             let store = open_store(dir);
-            let repl = open_repl_with(dir, store, false, layout);
+            let repl = open_repl_with(dir, store, layout);
             let at = repl.propose(wire(&entries[0]), deadline()).await.unwrap();
             assert_eq!(at.index, 1);
             let idx = propose_all(&repl, entries[1..].iter().map(wire).collect()).await;
@@ -1643,7 +1595,7 @@ async fn stub_layout_a_lost_part_is_cut_and_its_index_reused() {
         // Phase 1: to K, checkpoint.
         let (pa, pb, k) = {
             let store = open_store(dir);
-            let repl = open_repl_with(dir, store, false, EntryLayout::Stub);
+            let repl = open_repl_with(dir, store, EntryLayout::Stub);
             let mut e = g.begin();
             let pa = g.create_queue(&mut e, QA);
             let pb = g.create_queue(&mut e, QB);
@@ -1660,7 +1612,7 @@ async fn stub_layout_a_lost_part_is_cut_and_its_index_reused() {
         // Phase 2: to N-1 (pops, acks, pushes over both queues); the state there.
         let (before, n) = {
             let store = open_store(dir);
-            let repl = open_repl_with(dir, store, true, EntryLayout::Stub);
+            let repl = open_repl_with(dir, store, EntryLayout::Stub);
             let mut batch = Vec::new();
             let mut e = g.begin();
             g.pop(&mut e, pa);
@@ -1678,7 +1630,7 @@ async fn stub_layout_a_lost_part_is_cut_and_its_index_reused() {
         let (base_a, base_b) = (g.last[&pa] + 1, g.last[&pb] + 1);
         {
             let store = open_store(dir);
-            let repl = open_repl_with(dir, store, false, EntryLayout::Stub);
+            let repl = open_repl_with(dir, store, EntryLayout::Stub);
             let mut e = g.begin();
             g.push(&mut e, pa, 1);
             g.push(&mut e, pb, 1);
@@ -1714,7 +1666,7 @@ async fn stub_layout_a_lost_part_is_cut_and_its_index_reused() {
         roll_store_back(dir, &snapshot);
         {
             let store = open_store(dir);
-            let repl = open_repl_with(dir, store, false, EntryLayout::Stub);
+            let repl = open_repl_with(dir, store, EntryLayout::Stub);
             assert_eq!(repl.applied_index(), n - 1, "{missing}: N is not durable");
             assert_eq!(repl.metrics().last_log_index, n - 1);
             let after = shutdown_and_digest(repl);
@@ -1731,7 +1683,7 @@ async fn stub_layout_a_lost_part_is_cut_and_its_index_reused() {
         // The index is reused by a NEW entry.
         {
             let store = open_store(dir);
-            let repl = open_repl_with(dir, store, false, EntryLayout::Stub);
+            let repl = open_repl_with(dir, store, EntryLayout::Stub);
             let mut e = g.begin();
             g.push(&mut e, pa, 1);
             assert_eq!(repl.propose(wire(&e), deadline()).await.unwrap().index, n);
@@ -2019,6 +1971,67 @@ async fn read_range_case(elide: bool) {
     let _ = (pb, pc);
 }
 
+/// A queue's delete that Raft cuts (its leader was lost before a quorum had it)
+/// leaves the routes of the partitions it named: the next leader appends to
+/// them, and here that may come before apply has their creation, when no row
+/// says which queue's log is theirs. Without its route such an append stops the
+/// log's writer.
+#[test]
+fn a_queues_delete_that_raft_cuts_leaves_its_partitions_routes() {
+    use crate::rsm::effect::GarbageScope;
+    use crate::rsm::replicator::local::{
+        seed_pid_qid_from, ElideGate, GroupBody, GroupItem, QlogWrite,
+    };
+
+    let td = TmpDir::new("cut-delete");
+    one_lane(td.path());
+    let mut set = QLogSet::new(td.path().join("qlog"), QLogOptions::testing(1 << 20));
+    set.reopen_all().unwrap();
+    let mut g = Gen::new();
+    let mut created = g.begin();
+    let pa = g.create_queue(&mut created, QA);
+    let mut deleted = g.begin();
+    let page = Effect::GarbageAdd {
+        pids: vec![pa],
+        scope: GarbageScope::Queue,
+        deleted_at_us: BASE_US,
+    };
+    g.cmd(&mut deleted, vec![page]);
+    let mut pushed = g.begin();
+    g.push(&mut pushed, pa, 1);
+
+    let mut w = QlogWrite {
+        set,
+        pid_qid: HashMap::new(),
+        // Nothing is applied yet.
+        lookup: Arc::new(|_| Ok(None)),
+        layout: EntryLayout::Stub,
+        elide: ElideGate::never(),
+    };
+    let item = |seq: u64, e: &Entry| GroupItem {
+        seq,
+        term: seq,
+        body: GroupBody::Entry {
+            entry: Arc::new(e.clone()),
+            pre: Vec::new(),
+            z: None,
+            pf: None,
+        },
+    };
+    w.write_group(&mut [item(1, &created), item(2, &deleted)])
+        .unwrap();
+    // The same after a restart, whose replay reads the delete too.
+    let mut seeded = HashMap::new();
+    for e in [&created, &deleted] {
+        seed_pid_qid_from(&mut seeded, e);
+    }
+    assert_eq!(seeded, w.pid_qid);
+    w.set.truncate_from_across(2).unwrap();
+    w.write_group(&mut [item(2, &pushed)]).unwrap();
+    let in_a = entries_in(&w.set, QLogSet::queue_id_of(TENANT, QA));
+    assert_eq!(in_a.last().map(|e| e.0), Some(2), "in its queue's log");
+}
+
 /// Jepsen P6: every log's fsync'd tail waits until apply passes it (a
 /// follower's unapplied suffix may still be cut by Raft), a Raft cut drops
 /// the tails above it, and a reopened log that ends below its recorded tail
@@ -2128,7 +2141,7 @@ async fn a_replicator_refuses_a_queue_log_cut_inside_applied_records() {
     }
     {
         let store = open_store(dir);
-        let repl = open_repl_with(dir, store, false, EntryLayout::Stub);
+        let repl = open_repl_with(dir, store, EntryLayout::Stub);
         propose_all(&repl, batch).await;
         // Shutdown takes the durable point that records the tails.
         let _ = shutdown_and_digest(repl);
@@ -2157,7 +2170,7 @@ async fn a_replicator_refuses_a_queue_log_cut_inside_applied_records() {
     let store = open_store(dir);
     let res = LocalReplicator::open_with_entry_layout(
         store,
-        open_cfg(dir, false),
+        open_cfg(dir),
         Arc::new(NoWaker),
         Arc::new(SystemClock),
         EntryLayout::Stub,

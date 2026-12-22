@@ -669,9 +669,9 @@ mod planner_e2e {
     use crate::rsm::entry::{Entry, Outcome, PushVerdict};
     use crate::rsm::planner::{Overlay, Plan, PlanConfig, Planned, Planner, PushCommand, PushItem};
     use crate::rsm::qlog::set::QLogReader;
-    use crate::rsm::segments;
     use crate::rsm::state::Committed;
     use crate::rsm::store::{HeedStore, Store, StoreOpts, TypedReads};
+    use crate::rsm::tests::apply::LogWriter;
 
     const BASE_US: i64 = 1_800_000_000_000_000;
 
@@ -744,8 +744,7 @@ mod planner_e2e {
                     index_mode: IndexMode::Segment,
                     ..PlanConfig::default()
                 };
-                let mut planner = Planner::new(committed, now, cfg, front, None);
-                planner.set_qlog_reader(Some(ql.clone()));
+                let planner = Planner::new(committed, now, cfg, front, Some(ql.clone()));
                 let results: Vec<Planned> =
                     cmds.iter().map(|c| planner.plan_push(&mut ov, c)).collect();
                 let mut entry = Entry::new(now, ov.cycle_pid_base(), ov.cycle_kv_base());
@@ -785,26 +784,15 @@ mod planner_e2e {
             },
         )
         .expect("open store");
-        let seg = segments::Options {
-            segment_bytes: 64 << 10,
-            fsync: segments::FsyncMode::Data,
-            fsync_threads: 1,
-            nbuckets: segments::NBUCKETS,
-        };
-        let acfg = ApplyConfig {
-            qlog: true,
-            qlog_writer_external: false,
-            ..ApplyConfig::default()
-        };
+        let mut w = LogWriter::open(td.path());
         let (mut a, _) = Applier::open(
             &store,
-            &td.path().join("seg"),
-            seg,
-            acfg,
+            td.path(),
+            ApplyConfig::default(),
             Arc::new(NoNotify),
         )
         .expect("open applier");
-        let ql = a.qlog_reader().expect("qlog on");
+        let ql = w.set().reader();
         let front = DedupFront::new(true, 64 << 20);
 
         // 48 committed pushes of 100 fresh messages: 4800 hashes, so the front
@@ -822,12 +810,12 @@ mod planner_e2e {
                     other => panic!("fresh message {t} was not created: {other:?}"),
                 }
             }
-            a.apply(&ApplyCommitted {
+            let written = w.write(&ApplyCommitted {
                 index: c + 1,
                 term: 1,
                 entry: entry.expect("a logged push").into(),
-            })
-            .expect("apply");
+            });
+            a.apply(&written).expect("apply");
             a.durable_point().expect("durable point");
             wall += 1_000;
         }

@@ -74,10 +74,7 @@ type Metrics = openraft::RaftMetrics<TypeConfig>;
 /// `QUEEN_RAFT_PROMOTE_MAX_LAG` (default 1000): how many entries behind the
 /// leader's last one a learner may be and still be promoted without `force`.
 pub(crate) fn promote_max_lag_from_env() -> u64 {
-    std::env::var("QUEEN_RAFT_PROMOTE_MAX_LAG")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(1000)
+    crate::config::env_u64("QUEEN_RAFT_PROMOTE_MAX_LAG").unwrap_or(1000)
 }
 
 /// What the membership checks share on one node: the lock that keeps changes

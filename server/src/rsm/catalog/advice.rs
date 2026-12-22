@@ -30,17 +30,12 @@ pub struct AdviceCfg {
 
 impl AdviceCfg {
     pub fn from_env() -> AdviceCfg {
-        let f = |k: &str, d: f64| {
-            std::env::var(k)
-                .ok()
-                .and_then(|v| v.trim().parse::<f64>().ok())
-                .unwrap_or(d)
-        };
+        use crate::config::env_f64;
         AdviceCfg {
-            hot_share: f("QUEEN_ADVICE_HOT_PCT", 85.0) / 100.0,
-            hot_minutes: f("QUEEN_ADVICE_HOT_MINUTES", 10.0).max(1.0) as usize,
-            cross_line: f("QUEEN_ADVICE_CROSS_LINE", 1.0),
-            copy_bytes_per_s: f("QUEEN_ADVICE_COPY_MBPS", 100.0) * 1e6,
+            hot_share: env_f64("QUEEN_ADVICE_HOT_PCT").unwrap_or(85.0) / 100.0,
+            hot_minutes: env_f64("QUEEN_ADVICE_HOT_MINUTES").unwrap_or(10.0).max(1.0) as usize,
+            cross_line: env_f64("QUEEN_ADVICE_CROSS_LINE").unwrap_or(1.0),
+            copy_bytes_per_s: env_f64("QUEEN_ADVICE_COPY_MBPS").unwrap_or(100.0) * 1e6,
         }
     }
 }

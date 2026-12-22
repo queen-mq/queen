@@ -42,13 +42,11 @@
 //!   every overlay and a commit flushes them all. Additive counters fold by
 //!   sum and stamps by max, so the committed value is the single overlay's —
 //!   the argument that made the overlay transparent in the first place.
-//! - NODE-LOCAL side effects: segment appends and releases, the apply-owned
-//!   qlog buffer, the D17 journal. Their ORDER is in the bytes they leave, so
-//!   a shard never makes them ([`Side::Deferred`]): the coordinator writes a
-//!   run's frames BEFORE it in entry order (a pre-pass), and applies the
-//!   releases and journal records the shards kept AFTER it, in entry order
-//!   again. On the live path (the queue logs written by the log writer, D8's
-//!   `qlog_writer_external`) there are no frames and no releases at all.
+//! - The NODE-LOCAL side effect, the D17 journal. Its ORDER is in the rows it
+//!   leaves, so a shard never writes it ([`Side::Deferred`]): the coordinator
+//!   writes the records the shards kept after the run, in entry order. (The
+//!   payloads are no side effect of apply: the log writer put them in the
+//!   queue logs before the entry got here.)
 //! - WAKES. A shard counts them per (tenant, queue, group); the coordinator
 //!   merges the counts and emits the sequence one thread would have emitted
 //!   ([`super::Applier`]'s `emit_wakes`).
@@ -87,15 +85,13 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 
 use super::{
-    partition_scoped, ApplyConfig, ApplyError, ApplyStats, CounterCache, Result,
-    DLQ_TRIM_PER_WATERMARK,
+    partition_scoped, ApplyError, ApplyStats, CounterCache, Result, DLQ_TRIM_PER_WATERMARK,
 };
 use crate::rsm::dedup;
 use crate::rsm::effect::{CursorRow, Effect, Pid, RowsMark};
 use crate::rsm::fasthash::{FxBuild, FxHasher};
 use crate::rsm::local_metrics::LocalMetrics;
-use crate::rsm::qlog::set::QLogSet;
-use crate::rsm::segments::{Position, Release, Segments};
+use crate::rsm::qlog::record::retained_len;
 use crate::rsm::store::keys::{self, Counter, CounterScope};
 use crate::rsm::store::rows::{self, DlqRow, PartitionRow, SegLocRow};
 use crate::rsm::store::{Keyspace, Reads, StoreError, TypedReads, TypedWrites, Writes};
@@ -118,7 +114,37 @@ pub(super) fn pid_keyed(e: &Effect) -> Option<Pid> {
         | Effect::PartitionCreate { pid, .. }
         | Effect::StreamsStatePut { pid, .. }
         | Effect::StreamsStateDelete { pid, .. } => Some(*pid),
-        _ => None,
+        Effect::Noop
+        | Effect::QueueUpsert { .. }
+        | Effect::QueueDelete { .. }
+        | Effect::GroupUpsert { .. }
+        | Effect::GroupDelete { .. }
+        | Effect::PartitionDelete { .. }
+        | Effect::DlqDelete { .. }
+        | Effect::KvPut { .. }
+        | Effect::KvDelete { .. }
+        | Effect::TimerUpsert { .. }
+        | Effect::TimerDelete { .. }
+        | Effect::TimerBackoff { .. }
+        | Effect::StreamsQueryUpsert { .. }
+        | Effect::TraceAppend { .. }
+        | Effect::TraceExpire { .. }
+        | Effect::FlagSet { .. }
+        | Effect::QuotaSet { .. }
+        | Effect::EphemeralConfigSet { .. }
+        | Effect::EphemeralConfigDelete { .. }
+        | Effect::GarbageAdd { .. }
+        | Effect::DeleteChunk { .. }
+        | Effect::RequestIdsExpire { .. }
+        | Effect::ClusterVersionSet { .. }
+        | Effect::MembershipNote { .. }
+        | Effect::TenantPurge { .. }
+        | Effect::TraceRecord { .. }
+        | Effect::TraceTrim { .. }
+        | Effect::ImportRows { .. }
+        | Effect::CountersRaise { .. }
+        | Effect::MoveUnindex { .. }
+        | Effect::MoveDrop { .. } => None,
     }
 }
 
@@ -228,16 +254,12 @@ impl Run {
 
 /// The entry an effect belongs to, read-only for every shard.
 pub(super) struct Cx<'a> {
-    pub(super) cfg: &'a ApplyConfig,
     pub(super) index: u64,
     pub(super) now_us: i64,
     /// [`super::Notify::wants_appended`], read once per entry.
     pub(super) wants_appended: bool,
     /// [`super::Notify::wants_append_wakes`], read once per entry.
     pub(super) wants_append_wakes: bool,
-    /// The segment positions the coordinator's pre-pass gave this run's
-    /// `Append`s, by effect ordinal (empty on the inline path).
-    pub(super) positions: &'a [Option<Position>],
     /// The consumption engine appends and cursor effects are reported to.
     pub(super) engine: Option<&'a std::sync::Arc<crate::rsm::consume::Engine>>,
     /// The entry's raft term ([`super::EntryCx`]).
@@ -247,18 +269,13 @@ pub(super) struct Cx<'a> {
     pub(super) front: Option<&'a std::sync::Arc<crate::rsm::dedup::DedupFront>>,
 }
 
-/// Where a pid-keyed effect's NODE-LOCAL side effects go (module header).
+/// Where a pid-keyed effect's journal records go (module header).
+#[derive(Clone, Copy)]
 pub(super) enum Side<'a> {
-    /// One shard, or the coordinator: straight into the segment writer, the
-    /// apply-owned qlog and the journal, exactly as the one-thread path did.
-    Inline {
-        segments: &'a mut Segments,
-        qlog: Option<&'a mut QLogSet>,
-        metrics: &'a LocalMetrics,
-    },
-    /// A shard in a run: the frames were written by the pre-pass
-    /// ([`Cx::positions`]); releases and journal records are kept in the
-    /// shard, by ordinal, for the coordinator to apply after the run.
+    /// One shard, or the coordinator: straight into the journal.
+    Inline(&'a LocalMetrics),
+    /// A shard in a run: kept in the shard, by ordinal, for the coordinator to
+    /// write after the run.
     Deferred,
 }
 
@@ -497,8 +514,6 @@ pub(super) struct Shard {
     /// The highest `created_at` this shard's appends wrote (§7.4); the
     /// coordinator takes the maximum over shards.
     pub(super) max_created_at_us: i64,
-    /// Deferred segment releases of the current run, by ordinal.
-    pub(super) releases: Vec<(u32, Position, Release)>,
     /// Deferred retention records of the current run, by ordinal.
     pub(super) retention: Vec<(u32, RetentionRec)>,
     /// Ordinals of the current run's `PartitionCreate`s (the churn journal).
@@ -514,14 +529,13 @@ pub(super) struct Shard {
 }
 
 impl Shard {
-    pub(super) fn new(batch_counters: bool, max_created_at_us: i64) -> Shard {
+    pub(super) fn new(max_created_at_us: i64) -> Shard {
         Shard {
-            ctr: CounterCache::new(batch_counters),
+            ctr: CounterCache::default(),
             queues: QueueCache::default(),
             appended: Vec::new(),
             stats: ApplyStats::default(),
             max_created_at_us,
-            releases: Vec::new(),
             retention: Vec::new(),
             churn: Vec::new(),
             failed: None,
@@ -532,10 +546,9 @@ impl Shard {
     }
 
     /// Execute this shard's effects of a run, in entry order, with its
-    /// side effects deferred. Stops at its first refusal, and at any ordinal
-    /// at or past the lowest one refused so far (`first_fail`, the pre-pass
-    /// included): that entry is lost anyway, and the report names the lowest
-    /// ordinal.
+    /// journal records deferred. Stops at its first refusal, and at any ordinal
+    /// at or past the lowest one refused so far (`first_fail`): that entry is
+    /// lost anyway, and the report names the lowest ordinal.
     pub(super) fn run<W: Writes + ?Sized>(
         &mut self,
         w: &mut W,
@@ -544,13 +557,12 @@ impl Shard {
         ords: &[u32],
         first_fail: &AtomicU32,
     ) {
-        let mut side = Side::Deferred;
         let last = effects.len().saturating_sub(1) as u32;
         for &ord in ords {
             if ord >= first_fail.load(Ordering::Relaxed) {
                 break;
             }
-            if let Err(e) = self.effect(w, cx, &mut side, ord, &effects[ord as usize]) {
+            if let Err(e) = self.effect(w, cx, Side::Deferred, ord, &effects[ord as usize]) {
                 first_fail.fetch_min(ord, Ordering::Relaxed);
                 self.failed = Some((ord, e));
                 break;
@@ -573,7 +585,7 @@ impl Shard {
         &mut self,
         w: &mut W,
         cx: &Cx<'_>,
-        side: &mut Side<'_>,
+        side: Side<'_>,
         ord: u32,
         e: &Effect,
     ) -> Result<()> {
@@ -590,8 +602,6 @@ impl Shard {
                 let imported = self.append(
                     w,
                     cx,
-                    side,
-                    ord,
                     AppendArgs {
                         pid: *pid,
                         bucket: *bucket,
@@ -698,9 +708,7 @@ impl Shard {
                 }
                 // The dashboard's partition churn (node-local, D17).
                 match side {
-                    Side::Inline { metrics, .. } => {
-                        metrics.record_churn(cx.now_us, tenant, queue, 1, 0)
-                    }
+                    Side::Inline(metrics) => metrics.record_churn(cx.now_us, tenant, queue, 1, 0),
                     Side::Deferred => self.churn.push(ord),
                 }
                 if let Some(en) = cx.engine {
@@ -732,9 +740,40 @@ impl Shard {
                 }
                 Ok(())
             }
-            other => Err(ApplyError::Inconsistent {
+            // Global: [`pid_keyed`] gives them no shard.
+            Effect::Noop
+            | Effect::QueueUpsert { .. }
+            | Effect::QueueDelete { .. }
+            | Effect::GroupUpsert { .. }
+            | Effect::GroupDelete { .. }
+            | Effect::PartitionDelete { .. }
+            | Effect::DlqDelete { .. }
+            | Effect::KvPut { .. }
+            | Effect::KvDelete { .. }
+            | Effect::TimerUpsert { .. }
+            | Effect::TimerDelete { .. }
+            | Effect::TimerBackoff { .. }
+            | Effect::StreamsQueryUpsert { .. }
+            | Effect::TraceAppend { .. }
+            | Effect::TraceExpire { .. }
+            | Effect::FlagSet { .. }
+            | Effect::QuotaSet { .. }
+            | Effect::EphemeralConfigSet { .. }
+            | Effect::EphemeralConfigDelete { .. }
+            | Effect::GarbageAdd { .. }
+            | Effect::DeleteChunk { .. }
+            | Effect::RequestIdsExpire { .. }
+            | Effect::ClusterVersionSet { .. }
+            | Effect::MembershipNote { .. }
+            | Effect::TenantPurge { .. }
+            | Effect::TraceRecord { .. }
+            | Effect::TraceTrim { .. }
+            | Effect::ImportRows { .. }
+            | Effect::CountersRaise { .. }
+            | Effect::MoveUnindex { .. }
+            | Effect::MoveDrop { .. } => Err(ApplyError::Inconsistent {
                 what: "sharded apply",
-                detail: format!("{} is not a pid-keyed effect", other.kind().name()),
+                detail: format!("{} is not a pid-keyed effect", e.kind().name()),
             }),
         }
     }
@@ -749,8 +788,6 @@ impl Shard {
         &mut self,
         w: &mut W,
         cx: &Cx<'_>,
-        side: &mut Side<'_>,
-        ord: u32,
         a: AppendArgs<'_>,
     ) -> Result<bool> {
         let AppendArgs {
@@ -799,107 +836,36 @@ impl Shard {
             }
         });
 
-        // A3b (`ALICE_PGLESS_NEWARCH.md` §5, the double-write kill): on the LIVE
-        // path (`qlog_writer_external`) the payload lives ONCE, in the qlog —
-        // written + fsync'd by the log writer BEFORE this entry was made durable,
-        // never in a segment. So apply files NO segment; `retained_len` is still
-        // the frame length the segment WOULD have taken (`frame::encoded_len`
-        // == the segment's own `pos.len`, a pure function of `count` and the
-        // payload size), so `RetainedBytes` — a REPLICATED counter — is
-        // byte-for-byte the knob-off value and the off-vs-on digest stays
-        // transparent. Knob OFF, or the unit-test path where apply owns the qlog
-        // (`!qlog_writer_external`): file the payload into a segment and record
-        // its location, exactly today — the seg + qlog are both written there so
-        // the read-match tests can compare them.
-        // B07: the frame length retention gives back rides on the append's
-        // `txns` row (a v2 row, `dedup::record_with_len`) whenever the index
-        // mode writes one — every mode but `DEDUP_INDEX=segment`.
-        let carry = dedup::txns_carry_len() && !hashes.is_empty();
-        let retained_len: u64 = if cx.cfg.qlog && cx.cfg.qlog_writer_external {
-            // No segment (the payload lives once, in the qlog). The reference
-            // entry carries the payload's 4-byte FRAME LENGTH in place of the
-            // payload (`effect::write_effect_payload_free`), and the writer hands
-            // apply that SAME length-only form live — so `len` is read from the
-            // entry IDENTICALLY whether this `Append` came live or from a replay
-            // of the payload-free log. That is what makes `RetainedBytes` — a
-            // REPLICATED counter — REPLAY-STABLE (I2).
-            let len: u64 = if blob.len() == 4 {
-                u32::from_le_bytes(blob.try_into().expect("4-byte frame length")) as u64
-            } else {
-                // Defensive only: the writer/replay never hand apply a full blob on
-                // this path. Account a stray shape rather than lose it.
-                crate::rsm::segments::frame::encoded_len(count, blob.len()) as u64
-            };
-            // The length's only other copy used to be a node-local `seg_loc`
-            // row with a sentinel `file_id = 0`, offset 0 (no segment claim),
-            // written per append just so the watermark could give the bytes
-            // back — a second B-tree row for every append, ~45% of the
-            // per-append RAM at one message per append. With the length on
-            // the txns row it is not written; `DEDUP_INDEX=segment`, which
-            // writes no txns row, keeps it.
-            if !carry {
-                w.put_seg_loc(
-                    pid,
-                    base_offset,
-                    &SegLocRow {
-                        bucket,
-                        file_id: 0,
-                        offset: 0,
-                        len: len as u32,
-                    },
-                )?;
-            }
-            len
-        } else {
-            let pos = match side {
-                Side::Inline { segments, .. } => {
-                    let pos = segments.append(
-                        bucket,
-                        pid,
-                        base_offset,
-                        count,
-                        created_at_us,
-                        hashes,
-                        blob,
-                    )?;
-                    // §13.5 `apply.segment_written`: the payload bytes are in a
-                    // segment file (page cache, unsynced) and the store commit
-                    // that records this append and the applied index has NOT
-                    // happened. A crash here reopens at the previous applied
-                    // index; recovery truncates the file to the length the
-                    // reopened store records and the entry replays (I11).
-                    crate::rsm::faults::hit("apply.segment_written");
-                    pos
-                }
-                // The coordinator wrote the frame before the run, in entry
-                // order, so the file bytes are the one-thread path's.
-                Side::Deferred => cx
-                    .positions
-                    .get(ord as usize)
-                    .copied()
-                    .flatten()
-                    .ok_or_else(|| ApplyError::Inconsistent {
-                        what: "Append",
-                        detail: format!("pid {pid}: no frame position from the run's pre-pass"),
-                    })?,
-            };
+        // What this append retains. Its payload is in its queue's log, written
+        // and fsynced by the log writer before the entry got here; the entry
+        // carries the 4 bytes of its length in its place
+        // (`effect::write_effect_payload_free`), live and on a replay alike.
+        // That is what makes `RetainedBytes`, a REPLICATED counter, the same
+        // number on every node and every replay (I2). An entry with its
+        // payload still in it (a caller that is not the log writer) counts the
+        // same bytes.
+        let len: u32 = match <[u8; 4]>::try_from(blob) {
+            Ok(b) => u32::from_le_bytes(b),
+            Err(_) => retained_len(count, blob.len()) as u32,
+        };
+        // B07: retention gives those bytes back from the append's `txns` row
+        // (a v2 row, `dedup::record_with_len`) whenever the index mode writes
+        // one. `DEDUP_INDEX=segment` writes none, and keeps the length in a
+        // node-local `seg_loc` row (`file_id` 0, offset 0).
+        if !dedup::txns_carry_len() || hashes.is_empty() {
             w.put_seg_loc(
                 pid,
                 base_offset,
                 &SegLocRow {
-                    bucket: pos.bucket,
-                    file_id: pos.file_id,
-                    offset: pos.offset,
-                    len: pos.len,
+                    bucket,
+                    file_id: 0,
+                    offset: 0,
+                    len,
                 },
             )?;
-            pos.len as u64
-        };
+        }
         // The dedup index and the txns row (D10 option (a), lean), the row
-        // carrying the retained length (B07) on EVERY path, the segment one
-        // included: the replicated `txns` keyspace is then the same whether
-        // this node's payloads live in the queue logs or in segment files (a
-        // v1 row on one path and a v2 on the other would split the digest).
+        // carrying the retained length (B07).
         // Apply re-reads the row it extends rather than carrying the planner's
         // view forward: the probe ran in another transaction, on another node.
         // `DEDUP_INDEX=segment` records no row at all, so the list is not built.
@@ -912,15 +878,7 @@ impl Shard {
                     a.copy_from_slice(h);
                     (a, base_offset + i as u64)
                 }));
-            dedup::record_with_len(
-                w,
-                pid,
-                base_offset,
-                end,
-                &self.accepted,
-                created_at_us,
-                retained_len as u32,
-            )?;
+            dedup::record_with_len(w, pid, base_offset, end, &self.accepted, created_at_us, len)?;
         }
 
         p.last_offset = end as i64;
@@ -971,28 +929,6 @@ impl Shard {
             }
         }
 
-        // The apply-owned qlog record (unit tests, A1-A3a): buffered here on
-        // the inline path, flushed at the end of the entry and fsync'd at the
-        // commit. A run's records were buffered by the coordinator's pre-pass,
-        // in entry order; the live path's external writer wrote them before
-        // the entry was durable.
-        if let Side::Inline {
-            qlog: Some(qlog), ..
-        } = side
-        {
-            qlog.buffer(
-                tenant,
-                queue,
-                cx.index,
-                pid,
-                base_offset,
-                count,
-                created_at_us,
-                hashes,
-                blob,
-            );
-        }
-
         // §7.4: `meta.max_created_at_us` is the floor the next planner stamp
         // has to clear, and segment stamps can run ahead of `now` by a
         // microsecond per segment in a cycle.
@@ -1014,25 +950,18 @@ impl Shard {
             queue,
             None,
             Counter::RetainedBytes,
-            retained_len as i64,
+            i64::from(len),
         )?;
         self.stamp(w, pid, tenant, queue, Counter::LastPushUs, created_at_us)?;
 
         // Every subscribed group's `pending` gauge (§6.4), and its wake: the
         // group has new work.
         let slot = self.queues.slot(tenant, queue);
-        let groups = self.groups_of(w, cx.cfg, slot)?;
+        let groups = self.groups_of(w, slot)?;
         for (gi, g) in groups.iter().enumerate() {
             key_group(&mut self.key, tenant, queue, g, Counter::Pending);
             self.ctr.add(w, &self.key, n)?;
-            if cx.cfg.batch_counters {
-                self.queues.wake_index(slot, gi);
-            } else {
-                // A fresh scan each append (the ablation path): the list the
-                // counts would index is not the cached one.
-                self.queues.touch(slot);
-                self.queues.slots[slot as usize].named_slot(g).1 += 1;
-            }
+            self.queues.wake_index(slot, gi);
         }
         if cx.wants_append_wakes {
             self.queues.wake_all(slot);
@@ -1040,14 +969,10 @@ impl Shard {
 
         self.stats.appends += 1;
         self.stats.messages += count as u64;
-        self.stats.bytes_appended += retained_len;
+        self.stats.bytes_appended += u64::from(len);
         Ok(false)
     }
 
-    /// The queue's subscribed group names, in key order. With
-    /// `batch_counters` on they are cached in the slot across commits and
-    /// invalidated on any change to the queue's group set; with it off, a
-    /// fresh scan each call, exactly as before (the ablation path).
     /// `(tenant, queue)`'s dedup window in microseconds (`0`: none or no
     /// queue), from the slot cache ([`QueueCtx::dedup_window_us`]).
     fn dedup_window_us<R: Reads + ?Sized>(
@@ -1067,17 +992,13 @@ impl Shard {
         Ok(v)
     }
 
-    fn groups_of<R: Reads + ?Sized>(
-        &mut self,
-        r: &R,
-        cfg: &ApplyConfig,
-        slot: u32,
-    ) -> Result<Arc<[Arc<str>]>> {
+    /// The queue's subscribed group names, in key order: cached in the slot
+    /// across commits, and dropped on any change to the queue's group set
+    /// ([`QueueCache::invalidate`]).
+    fn groups_of<R: Reads + ?Sized>(&mut self, r: &R, slot: u32) -> Result<Arc<[Arc<str>]>> {
         let q = &mut self.queues.slots[slot as usize];
-        if cfg.batch_counters {
-            if let Some(g) = &q.groups {
-                return Ok(g.clone());
-            }
+        if let Some(g) = &q.groups {
+            return Ok(g.clone());
         }
         let mut names: Vec<Arc<str>> = Vec::new();
         r.scan_groups(&q.tenant, &q.queue, usize::MAX, &mut |g, _row| {
@@ -1085,10 +1006,8 @@ impl Shard {
             true
         })?;
         let list: Arc<[Arc<str>]> = names.into();
-        if cfg.batch_counters {
-            q.freeze();
-            q.groups = Some(list.clone());
-        }
+        q.freeze();
+        q.groups = Some(list.clone());
         Ok(list)
     }
 
@@ -1192,10 +1111,8 @@ impl Shard {
     ///
     /// `log_start` is where the payload begins, `txns_start` where the hash
     /// lists begin, and `txns_start ≤ log_start` — the hash lists outlive the
-    /// segments retention deletes, because the dedup probe and ack-by-hash
-    /// below the cursor still read them inside the txns window (D10). Each
-    /// frame is therefore released TWICE, once per watermark, and only the
-    /// second release lets its file die (§11.7).
+    /// payloads retention gives back, because the dedup probe and ack-by-hash
+    /// below the cursor still read them inside the txns window (D10).
     ///
     /// `rows` (catalogue version 6) also moves `rows_start`, the first offset
     /// that keeps its `txns` row. It may pass `log_start`: a row then leaves
@@ -1211,7 +1128,7 @@ impl Shard {
         &mut self,
         w: &mut W,
         cx: &Cx<'_>,
-        side: &mut Side<'_>,
+        side: Side<'_>,
         ord: u32,
         pid: Pid,
         log_start: u64,
@@ -1315,36 +1232,30 @@ impl Shard {
                 return Err(StoreError::corrupt(Keyspace::Txns, "txns key").into());
             }
         }
-        let mut released: Vec<(u64, SegLocRow)> = Vec::new();
         w.scan_seg_loc(pid, p.log_start, usize::MAX, &mut |base, row| {
             if base >= log_start {
                 return false;
             }
-            released.push((base, row));
-            true
-        })?;
-        for (base, row) in &released {
-            self.release_seg_loc(cx.cfg, side, ord, row, Release::Retained);
             // Both scans are in base order, so `carried` is sorted. A frame
             // below the rows has no row to carry its length: it went into
             // `unrowed_bytes` when the row left, and came back above.
-            if *base >= old_rows_start && carried.binary_search(base).is_err() {
+            if base >= old_rows_start && carried.binary_search(&base).is_err() {
                 bytes_freed += row.len as i64;
             }
-        }
+            true
+        })?;
         // 2. The hash lists: every frame whose base crossed `txns_start`. Now
         //    the frame is gone for good, so its `seg_loc` row goes with it.
-        let mut expired: Vec<(u64, SegLocRow)> = Vec::new();
-        w.scan_seg_loc(pid, p.txns_start, usize::MAX, &mut |base, row| {
+        let mut expired: Vec<u64> = Vec::new();
+        w.scan_seg_loc(pid, p.txns_start, usize::MAX, &mut |base, _row| {
             if base >= txns_start {
                 return false;
             }
-            expired.push((base, row));
+            expired.push(base);
             true
         })?;
-        for (base, row) in &expired {
-            self.release_seg_loc(cx.cfg, side, ord, row, Release::Window);
-            w.del_seg_loc(pid, *base)?;
+        for base in expired {
+            w.del_seg_loc(pid, base)?;
         }
         // The rows below the new `rows_start` go — once the partition row
         // says so (below): a reader that finds a row missing reads the
@@ -1389,7 +1300,7 @@ impl Shard {
         w.put_partition(pid, &p)?;
         self.delete_rows(w, pid, &expired_rows)?;
         match side {
-            Side::Inline { metrics, .. } => metrics.record_retention(
+            Side::Inline(metrics) => metrics.record_retention(
                 cx.now_us,
                 &p.tenant,
                 &p.queue,
@@ -1419,35 +1330,6 @@ impl Shard {
             }
         }
         Ok(())
-    }
-
-    /// Retire one `seg_loc` row's claim on its segment file (§11.7).
-    ///
-    /// A row the qlog path filed (`file_id` 0, offset 0: the payload lives
-    /// once, in the qlog) holds no claim. File 0 is nonetheless a real file of
-    /// its bucket, so releasing against it would drive that file's counters
-    /// below the truth ("a segment claim was released twice").
-    fn release_seg_loc(
-        &mut self,
-        cfg: &ApplyConfig,
-        side: &mut Side<'_>,
-        ord: u32,
-        row: &SegLocRow,
-        what: Release,
-    ) {
-        if cfg.qlog && cfg.qlog_writer_external && row.file_id == 0 && row.offset == 0 {
-            return;
-        }
-        let pos = Position {
-            bucket: row.bucket,
-            file_id: row.file_id,
-            offset: row.offset,
-            len: row.len,
-        };
-        match side {
-            Side::Inline { segments, .. } => segments.release(pos, what),
-            Side::Deferred => self.releases.push((ord, pos, what)),
-        }
     }
 
     /// Dead letters follow the queue's retention: one goes when `log_start`
@@ -1555,9 +1437,8 @@ impl Shard {
     ) -> Result<(Vec<(u64, dedup::TxnsRow)>, u64)> {
         // STORAGE_V2 Lever 2 (`DEDUP_INDEX=segment`): there are NO `Txns` (or
         // `Dedup`) rows to expire — `record` wrote none. The dedup window is
-        // enforced entirely by the segment scan's `created >= floor` filter and
-        // by segment-file GC. So this is a no-op: no store write on the
-        // retention path.
+        // enforced entirely by the `created >= floor` filter of the queue-log
+        // read. So this is a no-op: no store write on the retention path.
         if dedup::record_index_mode() == dedup::IndexMode::Segment || to <= from {
             return Ok((Vec::new(), 0));
         }

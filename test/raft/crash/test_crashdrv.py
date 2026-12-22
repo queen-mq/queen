@@ -25,22 +25,22 @@ import scenarios  # noqa: E402
 # --- the catalogue ------------------------------------------------------------
 
 def test_every_point_of_section_135_is_declared():
-    # The 24 points §13.5 lists, by name, PLUS the 2 ALICE_PGLESS_NEWARCH §5
-    # (Phase A3a) qlog WAL points. This test is the contract with rsm/faults.rs:
+    # The points §13.5 lists, by name, less the three of the storage that is
+    # gone, plus the two of the queue logs. This test is the contract with rsm/faults.rs:
     # when a point is renamed there, it is renamed here, and the diff shows up in
     # review instead of a silently untested code path.
     section_135 = {
         "batcher.drained", "planner.planned", "propose.sent",
         "log.appended", "log.flushed", "commit.before_apply", "apply.mid_entry",
-        "apply.segment_written", "apply.store_committed",
+        "apply.store_committed",
         "durable.files_synced", "durable.store_committed",
         "snapshot.sealed", "snapshot.built", "snapshot.file_sent",
         "snapshot.install_staged", "snapshot.install_activated",
-        "gc.before_unlink", "gc.after_unlink", "compaction.copied", "compaction.loc_committed",
+        "compaction.copied", "compaction.loc_committed",
         "transfer.started", "identity.written", "membership.learner_added", "membership.changed",
     }
-    qlog_a3a = {"qlog.record_written", "qlog.record_fsynced"}
-    assert set(points.BY_NAME) == section_135 | qlog_a3a
+    queue_logs = {"qlog.record_written", "qlog.record_fsynced"}
+    assert set(points.BY_NAME) == section_135 | queue_logs
 
 
 def test_every_point_names_a_stage_and_an_invariant():
@@ -60,16 +60,16 @@ def test_fault_spec_format():
 
 
 def test_fault_env_is_the_only_knob():
-    env = crashdrv.fault_env("gc.after_unlink", 2)
-    assert env == {"QUEEN_TEST_FAULTS": "gc.after_unlink:2"}
+    env = crashdrv.fault_env("log.flushed", 2)
+    assert env == {"QUEEN_TEST_FAULTS": "log.flushed:2"}
 
 
 # --- the plan -----------------------------------------------------------------
 
 def test_plan_carries_the_point_and_ends_with_the_checks():
-    scen, point, actions = crashdrv.build_plan("push-ack", "apply.segment_written", 2, "raft1")
-    assert scen.name == "push-ack" and point.name == "apply.segment_written"
-    assert any("apply.segment_written:2" in a.what for a in actions)
+    scen, point, actions = crashdrv.build_plan("push-ack", "apply.mid_entry", 2, "raft1")
+    assert scen.name == "push-ack" and point.name == "apply.mid_entry"
+    assert any("apply.mid_entry:2" in a.what for a in actions)
     kinds = [a.kind for a in actions]
     assert kinds[0] == "start"
     assert "restart" in kinds, "a crash scenario that never restarts checks nothing"
@@ -137,7 +137,7 @@ def test_dry_run_of_a_stub_scenario_says_so(capsys):
 def test_list_points_marks_what_the_topology_supports(capsys):
     crashdrv.main(["--list-points", "--topology", "raft1"])
     out = capsys.readouterr().out
-    assert "[x] apply.segment_written" in out.replace("    ", " ").replace("  ", " ")
+    assert "[x] apply.mid_entry" in out.replace("    ", " ").replace("  ", " ")
     assert "[ ] snapshot.install_staged" in out.replace("    ", " ").replace("  ", " ")
 
 
@@ -165,15 +165,14 @@ def test_push_ack_is_implemented_and_has_a_runner():
 
 
 def test_phase_marks_the_wired_phase_one_points():
-    # 13 §13.5 phase-1 points + 2 ALICE_PGLESS_NEWARCH §5 (Phase A3a) qlog points.
+    # 10 §13.5 phase-1 points + 2 of the queue logs.
     wired = [p for p in points.POINTS if p.phase == 1]
     names = {p.name for p in wired}
     assert names == {
         "batcher.drained", "planner.planned", "propose.sent",
         "log.appended", "log.flushed", "commit.before_apply", "apply.mid_entry",
-        "apply.segment_written", "apply.store_committed",
+        "apply.store_committed",
         "durable.files_synced", "durable.store_committed",
-        "gc.before_unlink", "gc.after_unlink",
         "qlog.record_written", "qlog.record_fsynced",
     }
 

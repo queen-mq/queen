@@ -12,7 +12,6 @@ use crate::frames::{unpack_frames_ref, uuid_bytes_to_string, uuid_string_to_byte
 use crate::rsm::dashboard::collector::{GroupLag, GroupLagRead, QueuePartitions};
 use crate::rsm::effect::{Pid, TraceEvent};
 use crate::rsm::facade::{ChangedAnswer, ChangedAsk, ChangedPartition, PartitionsChanged};
-use crate::rsm::planner::bucket_of;
 use crate::rsm::qlog::set::QLogReader;
 use crate::rsm::store::keys;
 use crate::rsm::store::rows::{self, DlqRow, PartitionRow};
@@ -27,7 +26,6 @@ pub(super) use kafka_groups::{is_kafka_topic, kafka_topic_width, kafka_topics};
 pub(super) struct Part {
     pub(super) pid: Pid,
     pub(super) row: PartitionRow,
-    pub(super) sealed: Vec<u32>,
 }
 
 #[derive(Clone)]
@@ -60,9 +58,6 @@ fn newest_stamp(p: &PartitionRow) -> i64 {
 /// The most partition rows a lookup by partition uuid reads
 /// ([`RaftFacade::resolve_pid`]).
 const UUID_SCAN_MAX_ROWS: usize = 2_000_000;
-
-/// Offsets read per backward step of the message list.
-const MESSAGE_CHUNK: u64 = 256;
 
 /// One partition the message list may read, with what a status needs.
 struct MsgPart {
@@ -650,7 +645,6 @@ impl RaftFacade {
         use crate::rsm::facade::{RecordRead, RecordsFetched};
         let store = self.store.clone();
         let tenant = ctx.tenant.clone();
-        let qlog = self.qlog_reader.clone();
         let reader = self.reader.clone();
         let encryption = self.encryption.clone();
         // 2.12: every call has a ceiling, in-process ones too (the S3 sink
@@ -677,26 +671,13 @@ impl RaftFacade {
             .map(|a| (a.queue.clone(), a.partition.clone(), a.offset, a.max_bytes))
             .collect();
         tokio::task::spawn_blocking(move || -> Result<_, RsmError> {
-            // The sealed segment files are the segment reader's index; the
-            // queue log finds a record by itself, so a qlog node lists none.
-            let list_sealed = qlog.is_none();
             let mut retained = crate::rsm::route::link::retained_from(&*store);
             let parts = store
                 .read(|r| {
                     let mut out = Vec::with_capacity(asks.len());
                     for (queue, part, _, _) in &asks {
                         let p = match r.pid_of(&tenant, queue, part)? {
-                            Some(pid) => {
-                                let row = r.partition(pid)?;
-                                let mut sealed = Vec::new();
-                                if list_sealed {
-                                    r.scan_partition_files(pid, usize::MAX, &mut |f| {
-                                        sealed.push(f);
-                                        true
-                                    })?;
-                                }
-                                row.map(|row| Part { pid, row, sealed })
-                            }
+                            Some(pid) => r.partition(pid)?.map(|row| Part { pid, row }),
                             None => None,
                         };
                         // The queue row is read only to tell an unknown queue
@@ -753,7 +734,6 @@ impl RaftFacade {
                 let mut used = 0usize;
                 walk_payloads(
                     &reader,
-                    qlog.as_ref(),
                     Some(&mut retained),
                     &tenant,
                     &queue,
@@ -1075,7 +1055,6 @@ impl RaftFacade {
             US_PER_MIN,
         ) + US_PER_MIN;
 
-        let need_sealed = self.qlog_reader.is_none();
         let store = self.store.clone();
         let tenant = ctx.tenant.clone();
         let (mode, mut cands) = tokio::task::spawn_blocking(move || {
@@ -1139,15 +1118,8 @@ impl RaftFacade {
                             }
                             true
                         })?;
-                        let mut sealed = Vec::new();
-                        if need_sealed {
-                            r.scan_partition_files(pid, usize::MAX, &mut |f| {
-                                sealed.push(f);
-                                true
-                            })?;
-                        }
                         cands.push(MsgPart {
-                            part: Part { pid, row, sealed },
+                            part: Part { pid, row },
                             cursors,
                             dlq,
                             namespace: ns.clone(),
@@ -1174,8 +1146,6 @@ impl RaftFacade {
         .map_err(read_error)?;
 
         cands.sort_by_key(|c| std::cmp::Reverse(newest_stamp(&c.part.row)));
-        let need = offset.saturating_add(limit);
-        let qlog = self.qlog_reader.clone();
         let reader = self.reader.clone();
         let tenant = ctx.tenant.clone();
         let status_filter = status.clone();
@@ -1189,106 +1159,28 @@ impl RaftFacade {
             crate::rsm::facade::answer_permit::RESERVE_WAIT.min(ctx.deadline.remaining()),
         );
         let (picked, cands, read_cut, permit) = tokio::task::spawn_blocking(move || {
-            if let Some(qlog) = qlog.as_ref() {
-                let (picked, read_cut) = messages::indexed_page(
-                    qlog,
-                    &tenant,
-                    &cands,
-                    &messages::Window {
-                        from_us,
-                        to_us,
-                        now,
-                        status: status_filter.as_deref(),
-                        offset,
-                        limit,
-                        max_bytes: page_max,
-                    },
-                    &mut |w| room.cover(w),
-                )?;
-                if picked.is_empty() && read_cut {
-                    // Not one row could be held.
-                    return Err(RsmError::Overloaded {
-                        retry_after_s: crate::memguard::retry_after_s(),
-                    });
-                }
-                return Ok((picked, cands, read_cut, room.into_permit()));
+            let (picked, read_cut) = messages::indexed_page(
+                &reader,
+                &tenant,
+                &cands,
+                &messages::Window {
+                    from_us,
+                    to_us,
+                    now,
+                    status: status_filter.as_deref(),
+                    offset,
+                    limit,
+                    max_bytes: page_max,
+                },
+                &mut |w| room.cover(w),
+            )?;
+            if picked.is_empty() && read_cut {
+                // Not one row could be held.
+                return Err(RsmError::Overloaded {
+                    retry_after_s: crate::memguard::retry_after_s(),
+                });
             }
-            // (created_at, offset, candidate, status, consumedBy, totalGroups, record),
-            // kept sorted newest first and at most `need` long.
-            let mut best: Vec<Picked> = Vec::new();
-            for (ci, c) in cands.iter().enumerate() {
-                if best.len() >= need
-                    && best
-                        .last()
-                        .is_some_and(|w| newest_stamp(&c.part.row) < w.created_at_us)
-                {
-                    break; // no message of this or any later partition is newer
-                }
-                let low = c.part.row.log_start;
-                let mut high = (c.part.row.last_offset + 1).max(0) as u64;
-                'partition: while high > low {
-                    let lo = high.saturating_sub(MESSAGE_CHUNK).max(low);
-                    let mut chunk = Vec::new();
-                    walk_records(
-                        &reader,
-                        qlog.as_ref(),
-                        None,
-                        &tenant,
-                        &c.part,
-                        lo,
-                        high,
-                        usize::MAX,
-                        |rec| {
-                            chunk.push(rec);
-                            true
-                        },
-                    )?;
-                    for rec in chunk.into_iter().rev() {
-                        if rec.created_at_us >= to_us {
-                            continue;
-                        }
-                        if rec.created_at_us < from_us {
-                            break 'partition;
-                        }
-                        let (st, consumed_by, total) =
-                            message_status(rec.offset, &c.cursors, &c.dlq, now);
-                        if status_filter.as_deref().is_some_and(|f| f != st) {
-                            continue;
-                        }
-                        let key = (rec.created_at_us, rec.offset);
-                        if best.len() >= need
-                            && best
-                                .last()
-                                .is_some_and(|w| key <= (w.created_at_us, w.offset))
-                        {
-                            // A partition's stamps only grow with the offset:
-                            // nothing older here can make the page either.
-                            break 'partition;
-                        }
-                        let at = best.partition_point(|w| (w.created_at_us, w.offset) > key);
-                        best.insert(
-                            at,
-                            Picked {
-                                created_at_us: rec.created_at_us,
-                                offset: rec.offset,
-                                cand: ci,
-                                status: st,
-                                consumed_by,
-                                total_groups: total,
-                                record: rec,
-                            },
-                        );
-                        best.truncate(need);
-                    }
-                    high = lo;
-                }
-            }
-            Ok::<_, RsmError>((
-                best.into_iter().skip(offset).take(limit).collect(),
-                cands,
-                false,
-                None,
-            ))
+            Ok((picked, cands, read_cut, room.into_permit()))
         })
         .await
         .map_err(|e| RsmError::Internal(format!("message list walk: {e}")))??;
@@ -1648,15 +1540,14 @@ impl RaftFacade {
         only: Option<&str>,
     ) -> Result<ApiOut, RsmError> {
         let store = self.store.clone();
-        let qlog = self.qlog_reader.clone();
         let reader = self.reader.clone();
         let tenant = ctx.tenant.clone();
         let only = only.map(str::to_string);
         let now = super::super::wall_micros();
         let answer = tokio::task::spawn_blocking(move || {
             store.read(|r| match only.as_deref() {
-                Some(group) => group_detail(r, qlog.as_ref(), &reader, &tenant, group, now),
-                None => group_view(r, qlog.as_ref(), &reader, &tenant, now).map(Value::Array),
+                Some(group) => group_detail(r, &reader, &tenant, group, now),
+                None => group_view(r, &reader, &tenant, now).map(Value::Array),
             })
         })
         .await
@@ -1693,11 +1584,10 @@ impl RaftFacade {
             .clamp(1, 10_000);
         let now = super::super::wall_micros();
         let store = self.store.clone();
-        let qlog = self.qlog_reader.clone();
         let reader = self.reader.clone();
         let tenant = ctx.tenant.clone();
         let rows = tokio::task::spawn_blocking(move || {
-            store.read(|r| lagging_partitions(r, qlog.as_ref(), &reader, &tenant, min, now, limit))
+            store.read(|r| lagging_partitions(r, &reader, &tenant, min, now, limit))
         })
         .await
         .map_err(|e| RsmError::Internal(format!("lag read: {e}")))?
@@ -2107,7 +1997,6 @@ impl RaftFacade {
         limit: usize,
     ) -> Result<Vec<Record>, RsmError> {
         let parts = self.parts(tenant, queue, partition).await?;
-        let qlog = self.qlog_reader.clone();
         let reader = self.reader.clone();
         let tenant = tenant.to_string();
         let rstore = self.store.clone();
@@ -2118,7 +2007,6 @@ impl RaftFacade {
                 let high = (p.row.last_offset + 1).max(0) as u64;
                 walk_records(
                     &reader,
-                    qlog.as_ref(),
                     Some(&mut retained),
                     &tenant,
                     &p,
@@ -2170,12 +2058,7 @@ impl RaftFacade {
                     r.scan_queue_partitions(&tenant, &q, None, usize::MAX, &mut |pid| {
                         if let Ok(Some(row)) = r.partition(pid) {
                             if partition.as_ref().is_none_or(|x| x == &row.partition) {
-                                let mut sealed = Vec::new();
-                                let _ = r.scan_partition_files(pid, usize::MAX, &mut |f| {
-                                    sealed.push(f);
-                                    true
-                                });
-                                out.push(Part { pid, row, sealed });
+                                out.push(Part { pid, row });
                             }
                         }
                         true
@@ -2197,21 +2080,13 @@ impl RaftFacade {
     ) -> Result<Option<(Part, Record)>, RsmError> {
         let pid = self.resolve_pid(tenant, Some(partition)).await?;
         let Some(pid) = pid else { return Ok(None) };
-        // That one partition's row and files, not every partition of the
-        // tenant with its file list.
+        // That one partition's row, not every partition of the tenant.
         let store = self.store.clone();
         let t = tenant.to_string();
         let part = tokio::task::spawn_blocking(move || {
             store.read(|r| {
-                let Some(row) = r.partition(pid)?.filter(|row| row.tenant == t) else {
-                    return Ok(None);
-                };
-                let mut sealed = Vec::new();
-                r.scan_partition_files(pid, usize::MAX, &mut |f| {
-                    sealed.push(f);
-                    true
-                })?;
-                Ok(Some(Part { pid, row, sealed }))
+                let row = r.partition(pid)?.filter(|row| row.tenant == t);
+                Ok(row.map(|row| Part { pid, row }))
             })
         })
         .await
@@ -2220,7 +2095,6 @@ impl RaftFacade {
         let Some(part) = part else {
             return Ok(None);
         };
-        let qlog = self.qlog_reader.clone();
         let reader = self.reader.clone();
         let tenant = tenant.to_string();
         let txn = txn.to_string();
@@ -2232,7 +2106,6 @@ impl RaftFacade {
             let high = (p2.row.last_offset + 1).max(0) as u64;
             walk_records(
                 &reader,
-                qlog.as_ref(),
                 Some(&mut retained),
                 &tenant,
                 &p2,
@@ -2261,8 +2134,7 @@ impl RaftFacade {
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn walk_records(
-    reader: &crate::rsm::segments::Reader,
-    qlog: Option<&QLogReader>,
+    reader: &QLogReader,
     mut retained: Option<&mut dyn FnMut(u64) -> Option<u64>>,
     tenant: &str,
     part: &Part,
@@ -2271,25 +2143,13 @@ pub(super) fn walk_records(
     limit: usize,
     mut cb: impl FnMut(Record) -> bool,
 ) -> Result<(), RsmError> {
-    let qid = qlog.map(|_| QLogReader::queue_id_of(tenant, &part.row.queue));
+    let qid = QLogReader::queue_id_of(tenant, &part.row.queue);
     let mut n = 0usize;
     while off < high && n < limit {
-        let got = match (qlog, qid) {
-            (Some(q), Some(id)) => q
-                .read_owned(id, part.pid, off)
-                .map_err(|e| RsmError::Internal(format!("qlog read: {e}")))?
-                .map(|r| (r.base_offset, r.created_at_us, r.count, r.payload)),
-            _ => reader
-                .read_at_within(
-                    bucket_of(tenant, &part.row.queue, &part.row.partition),
-                    part.pid,
-                    off,
-                    &part.sealed,
-                    None,
-                )
-                .map_err(|e| RsmError::Internal(format!("segment read: {e}")))?
-                .map(|r| (r.base_offset, r.created_at_us, r.count, r.blob)),
-        };
+        let got = reader
+            .read_owned(qid, part.pid, off)
+            .map_err(|e| RsmError::Internal(format!("qlog read: {e}")))?
+            .map(|r| (r.base_offset, r.created_at_us, r.count, r.payload));
         let Some((base, created, count, blob)) = got else {
             off += 1;
             continue;
@@ -2298,9 +2158,9 @@ pub(super) fn walk_records(
         // messages and the gone ones left out; without it (a walk for offsets
         // and stamps) they stay as they are.
         let resolving = retained.is_some();
-        let blob = match (qlog, retained.as_deref_mut()) {
-            (Some(q), Some(ret)) => crate::rsm::route::link::resolve(q, blob, ret),
-            _ => blob,
+        let blob = match retained.as_deref_mut() {
+            Some(ret) => crate::rsm::route::link::resolve(reader, blob, ret),
+            None => blob,
         };
         if let Some(frames) = unpack_frames_ref(&blob) {
             for (i, f) in frames.into_iter().enumerate() {
@@ -2392,11 +2252,11 @@ struct FetchRead {
 }
 
 /// [`walk_records`] for a reader that wants only the payloads: each record's
-/// offset, its segment's write time, its transaction id when `want_txn`, its
-/// payload as a slice of the segment it was read from (no copy) and whether that
+/// offset, its record's write time, its transaction id when `want_txn`, its
+/// payload as a slice of the record it was read from (no copy) and whether that
 /// payload is encrypted. Same walk, same bounds, same gaps.
 ///
-/// From the queue log a record is read as a pop renders it: looked up under
+/// A record is read as a pop renders it: looked up under
 /// its log's lock and read with the lock released, the next one looked for in
 /// the file this one came from. The walk used to hold the lock across the
 /// read: a fetch from an old offset reads from the disk, and the appends to
@@ -2405,8 +2265,7 @@ struct FetchRead {
 /// ([`QLogReader::read_owned_ahead`]).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn walk_payloads(
-    reader: &crate::rsm::segments::Reader,
-    qlog: Option<&QLogReader>,
+    reader: &QLogReader,
     mut retained: Option<&mut dyn FnMut(u64) -> Option<u64>>,
     tenant: &str,
     queue: &str,
@@ -2417,34 +2276,22 @@ pub(super) fn walk_payloads(
     want_txn: bool,
     mut cb: impl FnMut(u64, i64, Option<String>, bytes::Bytes, bool, Option<bytes::Bytes>) -> bool,
 ) -> Result<(), RsmError> {
-    let qid = qlog.map(|_| QLogReader::queue_id_of(tenant, queue));
+    let qid = QLogReader::queue_id_of(tenant, queue);
     let mut ahead = crate::rsm::qlog::set::ReadAhead::default();
     let mut n = 0usize;
     while off < high && n < limit {
-        let got = match (qlog, qid) {
-            (Some(q), Some(id)) => q
-                .read_owned_ahead(id, part.pid, off, high, &mut ahead)
-                .map_err(|e| RsmError::Internal(format!("qlog read: {e}")))?
-                .map(|r| (r.base_offset, r.created_at_us, r.count, r.payload)),
-            _ => reader
-                .read_at_within(
-                    bucket_of(tenant, &part.row.queue, &part.row.partition),
-                    part.pid,
-                    off,
-                    &part.sealed,
-                    None,
-                )
-                .map_err(|e| RsmError::Internal(format!("segment read: {e}")))?
-                .map(|r| (r.base_offset, r.created_at_us, r.count, r.blob)),
-        };
+        let got = reader
+            .read_owned_ahead(qid, part.pid, off, high, &mut ahead)
+            .map_err(|e| RsmError::Internal(format!("qlog read: {e}")))?
+            .map(|r| (r.base_offset, r.created_at_us, r.count, r.payload));
         let Some((base, created, count, blob)) = got else {
             off += 1;
             continue;
         };
         let resolving = retained.is_some();
-        let blob = match (qlog, retained.as_deref_mut()) {
-            (Some(q), Some(ret)) => crate::rsm::route::link::resolve(q, blob, ret),
-            _ => blob,
+        let blob = match retained.as_deref_mut() {
+            Some(ret) => crate::rsm::route::link::resolve(reader, blob, ret),
+            None => blob,
         };
         let blob = bytes::Bytes::from(blob);
         if let Some(frames) = unpack_frames_ref(&blob) {
@@ -2480,14 +2327,6 @@ pub(super) fn walk_payloads(
     Ok(())
 }
 
-fn env_limit(name: &str, default: usize) -> usize {
-    std::env::var(name)
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or(default)
-}
-
 /// `POST /api/v1/fetch`'s call total when the body names none
 /// (`QUEEN_FETCH_MAX_BYTES`, default 50 MiB).
 /// `QUEEN_FETCH_CEILING_BYTES` (default 64 MiB): the most one fetch may
@@ -2496,12 +2335,12 @@ fn env_limit(name: &str, default: usize) -> usize {
 /// it in several calls.
 fn fetch_ceiling_bytes() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| env_limit("QUEEN_FETCH_CEILING_BYTES", 64 << 20))
+    *V.get_or_init(|| crate::config::env_positive("QUEEN_FETCH_CEILING_BYTES", 64 << 20))
 }
 
 fn fetch_default_max_bytes() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| env_limit("QUEEN_FETCH_MAX_BYTES", 50 << 20))
+    *V.get_or_init(|| crate::config::env_positive("QUEEN_FETCH_MAX_BYTES", 50 << 20))
 }
 
 /// The bytes one page of messages, dead letters or traces may carry
@@ -2509,13 +2348,13 @@ fn fetch_default_max_bytes() -> usize {
 /// and says so in its paging; the first row always goes out.
 pub(super) fn read_page_max_bytes() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| env_limit("QUEEN_READ_PAGE_MAX_BYTES", 16 << 20))
+    *V.get_or_init(|| crate::config::env_positive("QUEEN_READ_PAGE_MAX_BYTES", 16 << 20))
 }
 
 /// One trace's `data` at most (`QUEEN_TRACE_MAX_BYTES`, default 1 MiB).
 fn trace_max_bytes() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| env_limit("QUEEN_TRACE_MAX_BYTES", 1 << 20))
+    *V.get_or_init(|| crate::config::env_positive("QUEEN_TRACE_MAX_BYTES", 1 << 20))
 }
 
 pub(super) fn payload_json(b: &[u8]) -> Value {
@@ -2616,7 +2455,7 @@ fn message_fields(r: &Record) -> Vec<(&'static str, Field<'_>)> {
 /// (`QUEEN_MESSAGES_MAX_OFFSET`, default 10,000).
 fn messages_max_offset() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| env_limit("QUEEN_MESSAGES_MAX_OFFSET", 10_000))
+    *V.get_or_init(|| crate::config::env_positive("QUEEN_MESSAGES_MAX_OFFSET", 10_000))
 }
 
 pub(super) fn scan_dlq_rows<R: Reads + ?Sized>(
@@ -2865,12 +2704,10 @@ impl CursorLag {
 /// hidden queue it then reads the link there and its message's record
 /// ([`linked_stamp`]).
 pub(super) fn oldest_unconsumed_us(
-    qlog: Option<&QLogReader>,
-    reader: &crate::rsm::segments::Reader,
+    reader: &QLogReader,
     tenant: &str,
     pid: Pid,
     p: &PartitionRow,
-    sealed: &dyn Fn() -> Vec<u32>,
     committed: i64,
 ) -> Option<i64> {
     let high = (p.last_offset + 1).max(0) as u64;
@@ -2878,52 +2715,29 @@ pub(super) fn oldest_unconsumed_us(
     if from >= high {
         return None;
     }
-    match qlog {
-        Some(q) => {
-            let qid = QLogReader::queue_id_of(tenant, &p.queue);
-            let mut found = None;
-            let _ = q.claim_frames(
-                qid,
-                pid,
-                from,
-                high,
-                false,
-                &mut |base, _, created_at_us, _| {
-                    found = Some((base, created_at_us));
-                    false
-                },
-            );
-            let (base, stamp) = found?;
-            // A filtered group's links are stamped when they were written,
-            // a catch-up's long after their messages: its backlog is as old
-            // as its first message. A reading queue keeps its links' stamps.
-            if crate::rsm::route::is_hidden(&p.queue) {
-                if let Some(t) = linked_stamp(q, qid, pid, from.max(base)) {
-                    return Some(t);
-                }
-            }
-            Some(stamp)
-        }
-        None => {
-            let files = sealed();
-            let mut off = from;
-            // A retention gap at `from`: the next live record is the oldest.
-            while off < high {
-                match reader.read_at_within(
-                    bucket_of(tenant, &p.queue, &p.partition),
-                    pid,
-                    off,
-                    &files,
-                    None,
-                ) {
-                    Ok(Some(f)) => return Some(f.created_at_us),
-                    Ok(None) => off += 1,
-                    Err(_) => return None,
-                }
-            }
-            None
+    let qid = QLogReader::queue_id_of(tenant, &p.queue);
+    let mut found = None;
+    let _ = reader.claim_frames(
+        qid,
+        pid,
+        from,
+        high,
+        false,
+        &mut |base, _, created_at_us, _| {
+            found = Some((base, created_at_us));
+            false
+        },
+    );
+    let (base, stamp) = found?;
+    // A filtered group's links are stamped when they were written, a
+    // catch-up's long after their messages: its backlog is as old as its
+    // first message. A reading queue keeps its links' stamps.
+    if crate::rsm::route::is_hidden(&p.queue) {
+        if let Some(t) = linked_stamp(reader, qid, pid, from.max(base)) {
+            return Some(t);
         }
     }
+    Some(stamp)
 }
 
 /// The stamp of the message the link at `offset` of partition `pid` stands
@@ -2945,8 +2759,7 @@ fn linked_stamp(q: &QLogReader, qid: u64, pid: u64, offset: u64) -> Option<i64> 
 /// inputs. Queue-mode cursors (`__QUEUE_MODE__`) are included.
 fn cursor_lags<R: Reads + ?Sized>(
     r: &R,
-    qlog: Option<&QLogReader>,
-    reader: &crate::rsm::segments::Reader,
+    reader: &QLogReader,
     tenant: &str,
     only: Option<&str>,
     now: i64,
@@ -2982,15 +2795,7 @@ fn cursor_lags<R: Reads + ?Sized>(
             for (group, c) in cursors {
                 let pending = p.pending_from(c.committed);
                 let oldest = if pending > 0 {
-                    let sealed = || {
-                        let mut files = Vec::new();
-                        let _ = r.scan_partition_files(pid, usize::MAX, &mut |f| {
-                            files.push(f);
-                            true
-                        });
-                        files
-                    };
-                    oldest_unconsumed_us(qlog, reader, tenant, pid, &p, &sealed, c.committed)
+                    oldest_unconsumed_us(reader, tenant, pid, &p, c.committed)
                 } else {
                     None
                 };
@@ -3032,8 +2837,7 @@ fn cursor_lags<R: Reads + ?Sized>(
 /// count for no queue.
 pub(crate) fn group_lags<R: Reads + ?Sized>(
     r: &R,
-    qlog: Option<&QLogReader>,
-    reader: &crate::rsm::segments::Reader,
+    reader: &QLogReader,
     now: i64,
     budget: usize,
 ) -> crate::rsm::store::Result<(Option<GroupLagRead>, usize)> {
@@ -3081,17 +2885,8 @@ pub(crate) fn group_lags<R: Reads + ?Sized>(
             if walked > budget {
                 return Ok((None, walked));
             }
-            let sealed = || {
-                let mut files = Vec::new();
-                let _ = r.scan_partition_files(pid, usize::MAX, &mut |f| {
-                    files.push(f);
-                    true
-                });
-                files
-            };
             // The stamp of the first live message at or after offset `k`.
-            let stamp_at =
-                |k: i64| oldest_unconsumed_us(qlog, reader, &tenant, pid, &p, &sealed, k - 1);
+            let stamp_at = |k: i64| oldest_unconsumed_us(reader, &tenant, pid, &p, k - 1);
             let mut add = |group: &str, cursor: bool, pending: u64, oldest_us: Option<i64>| {
                 let a = agg
                     .entry((tenant.clone(), shown.clone(), group.to_string()))
@@ -3247,13 +3042,12 @@ fn subscription_ts_json(us: i64) -> Value {
 /// partitions: [...] } }`, the reader fields as the listing's ([`Readers`]).
 fn group_detail<R: Reads + ?Sized>(
     r: &R,
-    qlog: Option<&QLogReader>,
-    reader: &crate::rsm::segments::Reader,
+    reader: &QLogReader,
     tenant: &str,
     group: &str,
     now: i64,
 ) -> crate::rsm::store::Result<Value> {
-    let lags = cursor_lags(r, qlog, reader, tenant, Some(group), now)?;
+    let lags = cursor_lags(r, reader, tenant, Some(group), now)?;
     let mut by_queue: std::collections::BTreeMap<String, Vec<&CursorLag>> =
         std::collections::BTreeMap::new();
     for l in &lags {
@@ -3326,14 +3120,13 @@ fn insert_filter(row: &mut serde_json::Map<String, Value>, filter: Option<String
 /// first.
 fn lagging_partitions<R: Reads + ?Sized>(
     r: &R,
-    qlog: Option<&QLogReader>,
-    reader: &crate::rsm::segments::Reader,
+    reader: &QLogReader,
     tenant: &str,
     min_lag_seconds: i64,
     now: i64,
     limit: usize,
 ) -> crate::rsm::store::Result<Vec<Value>> {
-    let mut lagging: Vec<(i64, CursorLag)> = cursor_lags(r, qlog, reader, tenant, None, now)?
+    let mut lagging: Vec<(i64, CursorLag)> = cursor_lags(r, reader, tenant, None, now)?
         .into_iter()
         .filter_map(|l| {
             let lag = l.lag_seconds(now)?;
@@ -3451,8 +3244,7 @@ impl Readers {
 /// `Empty` (Kafka's word for a group with no members) when it is not.
 fn group_view<R: Reads + ?Sized>(
     r: &R,
-    qlog: Option<&QLogReader>,
-    reader: &crate::rsm::segments::Reader,
+    reader: &QLogReader,
     tenant: &str,
     now: i64,
 ) -> crate::rsm::store::Result<Vec<Value>> {
@@ -3466,7 +3258,7 @@ fn group_view<R: Reads + ?Sized>(
     }
     let mut groups: std::collections::BTreeMap<(String, String), Agg> =
         std::collections::BTreeMap::new();
-    for l in cursor_lags(r, qlog, reader, tenant, None, now)? {
+    for l in cursor_lags(r, reader, tenant, None, now)? {
         let a = groups
             .entry((l.group.clone(), l.queue.clone()))
             .or_default();
@@ -3757,9 +3549,6 @@ mod tests {
 fn topic_wake_floor() -> std::time::Duration {
     static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     std::time::Duration::from_millis(*MS.get_or_init(|| {
-        std::env::var("QUEEN_FETCH_TOPIC_WAKE_MS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(5, |v| v.min(30_000))
+        crate::config::env_u64("QUEEN_FETCH_TOPIC_WAKE_MS").map_or(5, |v| v.min(30_000))
     }))
 }

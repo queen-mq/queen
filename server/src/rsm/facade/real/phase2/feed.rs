@@ -1230,16 +1230,7 @@ impl RaftFacade {
         if let Some(out) = self.feed_refusal() {
             return Ok(out);
         }
-        let Some(qlog) = self.qlog_reader.clone() else {
-            return Ok(ApiOut::json(
-                501,
-                json!({
-                    "error": "the feed reads the queue logs, and this node keeps its messages in segment files",
-                    "code": "feed_unavailable",
-                })
-                .to_string(),
-            ));
-        };
+        let qlog = self.reader.clone();
         let deadline = Instant::now() + Duration::from_millis(max_wait);
         let mut armed = false;
         let mut watch: Option<crate::notify::PartitionWatch> = None;

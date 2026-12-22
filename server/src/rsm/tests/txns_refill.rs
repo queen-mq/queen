@@ -243,7 +243,6 @@ fn a_restart_refills_the_rows_from_the_sealed_files_hash_sidecars() {
         }
         w.durable_commit().expect("durable commit");
     }
-    set.flush().expect("flush");
     set.sync().expect("sync");
 
     // Without sidecars, for the bytes it costs.

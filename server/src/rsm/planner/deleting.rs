@@ -390,7 +390,50 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                     self.cfg.deleting.clear(tenant, Some(queue))
                 }
                 Effect::TenantPurge { tenant } => self.cfg.deleting.clear(tenant, None),
-                _ => {}
+                // No step of one queue's delete.
+                Effect::GarbageAdd {
+                    scope: GarbageScope::Tenant | GarbageScope::Group { .. },
+                    ..
+                }
+                | Effect::DeleteChunk {
+                    scope: GarbageScope::Tenant | GarbageScope::Group { .. },
+                    ..
+                }
+                | Effect::Noop
+                | Effect::QueueUpsert { .. }
+                | Effect::GroupUpsert { .. }
+                | Effect::GroupDelete { .. }
+                | Effect::PartitionCreate { .. }
+                | Effect::PartitionDelete { .. }
+                | Effect::Append { .. }
+                | Effect::CursorSet { .. }
+                | Effect::CursorDelete { .. }
+                | Effect::DlqInsert { .. }
+                | Effect::DlqDelete { .. }
+                | Effect::Watermark { .. }
+                | Effect::KvPut { .. }
+                | Effect::KvDelete { .. }
+                | Effect::TimerUpsert { .. }
+                | Effect::TimerDelete { .. }
+                | Effect::TimerBackoff { .. }
+                | Effect::StreamsQueryUpsert { .. }
+                | Effect::StreamsStatePut { .. }
+                | Effect::StreamsStateDelete { .. }
+                | Effect::TraceAppend { .. }
+                | Effect::TraceExpire { .. }
+                | Effect::FlagSet { .. }
+                | Effect::QuotaSet { .. }
+                | Effect::EphemeralConfigSet { .. }
+                | Effect::EphemeralConfigDelete { .. }
+                | Effect::RequestIdsExpire { .. }
+                | Effect::ClusterVersionSet { .. }
+                | Effect::MembershipNote { .. }
+                | Effect::TraceRecord { .. }
+                | Effect::TraceTrim { .. }
+                | Effect::ImportRows { .. }
+                | Effect::CountersRaise { .. }
+                | Effect::MoveUnindex { .. }
+                | Effect::MoveDrop { .. } => {}
             }
         }
         Ok(())

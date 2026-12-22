@@ -4,7 +4,7 @@
 //! which the boot paths register and the WP-1.7a seam tests must not see), each
 //! over its own throwaway data directory, and drive the message path the way a
 //! receiver does: a wire-shaped body in, the rendered wire body out, and — for a
-//! pop — the payload bytes read back off this node's own segment files.
+//! pop — the payload bytes read back off this node's own queue logs.
 //!
 //! What they prove:
 //! - push renders `queued` verdicts with offsets, and a retry with the same
@@ -927,7 +927,7 @@ async fn phase_two_admin_detail_and_stream_state_accept_the_raft_partition_id() 
 /// The two lean reads — the queue list with `?stats=lanes` and a queue's
 /// per-partition `sizes` — answer the same numbers the full renders do, from an
 /// index walk and one counter per partition instead of every partition's
-/// cursors and segment files.
+/// cursors.
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn the_lean_queue_reads_answer_what_the_full_ones_do() {
     let dir = scratch("lean-reads");
@@ -1556,23 +1556,13 @@ fn perf1_instrumentation_overhead() {
                 m.arrival_to_proposed.record_dur(now.elapsed());
             }
         }
-        // per entry: the writer group, the segment appends, the apply split.
+        // per entry: the writer group, the apply.
         timing::apply_channel_send();
         timing::apply_channel_recv();
-        let before = timing::segment_write_ns_total();
-        for _ in 0..MSGS_PER_ENTRY {
-            if let Some(s) = timing::stamp() {
-                timing::record_segment_write(s.elapsed());
-            }
-        }
         // apply reads the injected clock twice (t0, then total) — modelled here
         // with two `stamp`s so the ablation prices both.
         if let (Some(t0e), Some(_probe)) = (timing::stamp(), timing::stamp()) {
-            let total = t0e.elapsed();
-            let seg = timing::segment_write_ns_total().saturating_sub(before);
-            m.apply_entry.record_dur(total);
-            m.apply_other
-                .record((total.as_nanos() as u64).saturating_sub(seg));
+            m.apply_entry.record_dur(t0e.elapsed());
         }
         if let Some(s) = timing::stamp() {
             m.log_fsync.record_dur(s.elapsed());

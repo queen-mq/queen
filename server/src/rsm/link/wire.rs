@@ -553,7 +553,7 @@ pub fn full_entry(stored: &[u8]) -> io::Result<Entry> {
             Ok(b) => u32::from_le_bytes(b) as usize,
             Err(_) => return Err(bad("stored entry: an append is not payload-free")),
         };
-        if crate::rsm::segments::frame::encoded_len(*count, payload.len()) != want {
+        if crate::rsm::qlog::record::retained_len(*count, payload.len()) != want {
             return Err(bad(
                 "stored entry: a payload is not the length its append names",
             ));
@@ -566,16 +566,9 @@ pub fn full_entry(stored: &[u8]) -> io::Result<Entry> {
     Ok(entry)
 }
 
-/// What a rebuilt entry weighs in memory, near enough: its payloads, and a
-/// little for each effect.
+/// What a rebuilt entry weighs in memory, near enough.
 pub fn entry_weight(e: &Entry) -> usize {
-    e.effects
-        .iter()
-        .map(|eff| match eff {
-            Effect::Append { blob, .. } => 64 + blob.len(),
-            _ => 64,
-        })
-        .sum()
+    e.effects.iter().map(Effect::mem_bytes).sum()
 }
 
 #[cfg(test)]

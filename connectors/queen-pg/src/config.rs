@@ -449,6 +449,9 @@ impl ConnectorDoc {
     }
 }
 
+/// The default of `QUEEN_PG_SNAPSHOT_CHUNK_MAX_BYTES`.
+pub(crate) const SNAPSHOT_CHUNK_MAX_BYTES: usize = 64 * 1024 * 1024;
+
 /// The node-wide knobs (environment only, PLAN §3.3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeKnobs {
@@ -458,6 +461,9 @@ pub struct NodeKnobs {
     pub reload_ms: u64,
     pub lease_ttl_ms: u64,
     pub shutdown_grace_ms: u64,
+    /// What one snapshot chunk may hold, Postgres or MySQL, before the next is
+    /// made smaller.
+    pub snapshot_chunk_max_bytes: usize,
     pub allow_private_networks: bool,
 }
 
@@ -470,6 +476,7 @@ impl NodeKnobs {
             reload_ms: 5_000,
             lease_ttl_ms: 10_000,
             shutdown_grace_ms: 10_000,
+            snapshot_chunk_max_bytes: SNAPSHOT_CHUNK_MAX_BYTES,
             allow_private_networks: true,
         }
     }

@@ -9,7 +9,7 @@ data path — the flatness preloader — is Go.
 
     crashdrv.py --list-points                    # the fault catalogue (§13.5)
     crashdrv.py --list-scenarios
-    crashdrv.py --dry-run --scenario push-ack --point apply.segment_written
+    crashdrv.py --dry-run --scenario push-ack --point apply.mid_entry
     crashdrv.py --dry-run --matrix --topology raft3
     crashdrv.py --selftest
 
@@ -167,15 +167,15 @@ def selftest(out=None) -> int:
             failures.append(f"{name}: {exc}")
 
     def every_point_has_a_stage():
-        # 24 §13.5 points + 2 ALICE_PGLESS_NEWARCH §5 (Phase A3a) qlog points = 26.
-        assert len(points.POINTS) == 26, f"24 §13.5 + 2 qlog points = 26, the catalogue has {len(points.POINTS)}"
+        # 21 §13.5 points + 2 of the queue logs = 23.
+        assert len(points.POINTS) == 23, f"21 §13.5 + 2 queue-log points = 23, the catalogue has {len(points.POINTS)}"
         for p in points.POINTS:
             assert p.stage and p.invariant, f"{p.name} has no stage or no invariant"
             assert p.topology, f"{p.name} names no topology"
 
     def spec_format():
-        assert points.spec("gc.before_unlink") == "gc.before_unlink"
-        assert points.spec("gc.before_unlink", 3) == "gc.before_unlink:3"
+        assert points.spec("log.flushed") == "log.flushed"
+        assert points.spec("log.flushed", 3) == "log.flushed:3"
         try:
             points.spec("no.such.point")
         except KeyError:
@@ -184,8 +184,8 @@ def selftest(out=None) -> int:
             raise AssertionError("an unknown point was accepted")
 
     def plan_substitutes_the_point():
-        _, _, actions = build_plan("push-ack", "apply.segment_written", 2, "raft1")
-        assert any("apply.segment_written:2" in a.what for a in actions), "the plan does not carry the fault spec"
+        _, _, actions = build_plan("push-ack", "apply.mid_entry", 2, "raft1")
+        assert any("apply.mid_entry:2" in a.what for a in actions), "the plan does not carry the fault spec"
         assert actions[0].kind == "start" and actions[-1].kind == "scan", "the plan does not start and end where §13.5 says"
         assert any(a.kind == "check" for a in actions), "a plan with no check proves nothing"
 
@@ -217,12 +217,10 @@ def selftest(out=None) -> int:
 
     def the_run_matrix_covers_the_wired_phase_one_points():
         wired = [p for p in points.POINTS if p.phase == 1 and "raft1" in p.topology]
-        # 13 §13.5 phase-1 points + 2 A3a qlog points = 15 wired; 13 are
-        # push-ack-reachable (11 §13.5 + the 2 qlog cells), 2 (gc.*) need
-        # retention. The matrix arms all 15 and reports the 2 gc.* as N/A.
-        assert len(wired) == 15, f"{len(wired)} wired phase-1 raft1 points, want 15"
-        reachable = [p for p in wired if p.name in runner.PUSHACK_REACHABLE]
-        assert len(reachable) == 13, f"{len(reachable)} push-ack-reachable, want 13"
+        # 10 §13.5 phase-1 points + 2 of the queue logs, all of them reached
+        # by a push/pop/ack workload.
+        assert len(wired) == 12, f"{len(wired)} wired phase-1 raft1 points, want 12"
+        assert {p.name for p in wired} == runner.PUSHACK_REACHABLE
 
     check("every point has a stage", every_point_has_a_stage)
     check("fault spec format", spec_format)
@@ -237,7 +235,7 @@ def selftest(out=None) -> int:
         print(f"selftest FAILED: {f}", file=sys.stderr)
     if failures:
         return 2
-    print("crashdrv selftest ok (26 points, plan, matrix, refusals, phase-1 run matrix)", file=out)
+    print("crashdrv selftest ok (23 points, plan, matrix, refusals, phase-1 run matrix)", file=out)
     return 0
 
 
@@ -383,20 +381,13 @@ def _results_header_lines(broker_bin, run_dir, late_nth):
                  "the broker's stderr tail — when it does not.")
     lines.append(f"- **cadence** `QUEEN_RAFT_DURABLE_EVERY_MS=150` so a later hit crosses a "
                  "durable point quickly (§13.6: cover every periodic boundary)")
-    lines.append(f"- **qlog** `QUEEN_RAFT_QLOG=1` (ALICE_PGLESS_NEWARCH.md §5, Phase A3b — the "
-                 "double-write kill): the payload is written ONCE. The LOG WRITER writes each "
-                 "`Append`'s payload to its queue's qlog and fsyncs it BEFORE the referencing "
-                 "raft-log entry, which is now PAYLOAD-FREE; apply does the metadata only and "
-                 "reads the payload from the qlog. This run proves (a) the two writer cells "
-                 "`qlog.record_written` (payload on the page cache, entry not written) and "
-                 "`qlog.record_fsynced` (payload DURABLE, entry not written) both recover — a kill "
-                 "before the group fsync loses the unacked op cleanly, a kill after it recovers the "
-                 "op with its payload; (b) every EXISTING §13.5 cell still recovers with the knob "
-                 "on; and (c) `apply.segment_written` is N/A (apply writes no segment on this "
-                 "path). With the knob on, pop reads the payload FROM the qlog, so the cells also "
-                 "cross \"acked records are readable from the qlog\". A knob-OFF control run "
-                 "(`QUEEN_RAFT_QLOG=0`) arms `apply.segment_written` and marks the two qlog cells "
-                 "N/A, proving today's path is unchanged.")
+    lines.append("- **payloads** are written ONCE: the LOG WRITER writes each `Append`'s payload, "
+                 "and the entry that names it, to its queue's log and fsyncs them before anything "
+                 "is answered; apply does the metadata only, and a pop reads the payload from the "
+                 "queue log. So a kill before the group fsync (`qlog.record_written`) loses the "
+                 "unanswered op cleanly, a kill after it (`qlog.record_fsynced`) recovers the op "
+                 "with its payload, and every cell crosses \"acked records are readable from the "
+                 "queue logs\".")
     lines.append(f"- **nth** each point armed at `nth=1` and `nth={late_nth}` (a later hit)")
     lines.append(f"- **run dir** `{run_dir}` (data dirs, per-cell `run.jsonl`, `pre.stderr`, "
                  "`post.stderr`)")
@@ -526,15 +517,6 @@ def _write_results_md(path, results, broker_bin, run_dir, late_nth):
         lines.append("")
     lines.append("## Points not run here, and why")
     lines.append("")
-    lines.append("- **`gc.before_unlink`, `gc.after_unlink`** — phase-1 §13.5 points, WIRED in "
-                 "`rsm/apply.rs::unlink_staged` and proven to fire by the Rust apply-crash fault "
-                 "test (`rsm::tests::apply_crash`), but NOT reachable from a phase-1 push/pop/ack "
-                 "workload: a file becomes collectable only through retention or a delete, and "
-                 "neither has an HTTP route in phase 1 (§10.3). The gc-compaction scenario drives "
-                 "them once retention lands (WP-2.7).")
-    lines.append("- **`seg.rolled`, `seg.qidx_written`** — extra points (R-107) for the segment "
-                 "roll tests, not in the §13.5 HTTP matrix; the default 64 MiB segment does not "
-                 "roll under a phase-1 workload.")
     lines.append("- **snapshots, compaction, identity, membership, transfer** — phase 2+ / "
                  "raft3-only (`points.py` `phase`/`topology`); their code paths do not exist in a "
                  "phase-1 raft1 broker, which refuses to arm them (`rsm/faults.rs` exits 2).")
@@ -553,7 +535,7 @@ def main(argv=None) -> int:
     ap.add_argument("--topology", default="raft1", choices=("raft1", "raft3"))
     ap.add_argument("--scenario", default=None,
                     help="scenario name (--list-scenarios); default: push-ack for a run, ALL for --matrix")
-    ap.add_argument("--point", default="apply.segment_written", help="crash point (--list-points)")
+    ap.add_argument("--point", default="apply.mid_entry", help="crash point (--list-points)")
     ap.add_argument("--nth", type=int, default=1, help="fire the nth time control reaches the point (1-based)")
     ap.add_argument("--run-dir", default=None, help="directory for data dirs, logs and the run log")
     ap.add_argument("--dry-run", action="store_true", help="print the plan and the armed environment, run nothing")

@@ -72,10 +72,6 @@ pub fn push_u16(out: &mut Vec<u8>, v: u16) {
     out.extend_from_slice(&v.to_be_bytes());
 }
 
-pub fn push_u32(out: &mut Vec<u8>, v: u32) {
-    out.extend_from_slice(&v.to_be_bytes());
-}
-
 pub fn push_u64(out: &mut Vec<u8>, v: u64) {
     out.extend_from_slice(&v.to_be_bytes());
 }
@@ -83,10 +79,6 @@ pub fn push_u64(out: &mut Vec<u8>, v: u64) {
 /// Big-endian with the sign bit flipped, so negatives sort below zero.
 pub fn push_i64(out: &mut Vec<u8>, v: i64) {
     out.extend_from_slice(&((v as u64) ^ (1u64 << 63)).to_be_bytes());
-}
-
-pub fn read_u16(b: &[u8], at: usize) -> Option<u16> {
-    Some(u16::from_be_bytes(b.get(at..at + 2)?.try_into().ok()?))
 }
 
 pub fn read_u32(b: &[u8], at: usize) -> Option<u32> {
@@ -324,23 +316,6 @@ pub fn queue_partitions_prefix(tenant: &str, queue: &str) -> Vec<u8> {
 /// The pid at the end of a `queue_partitions` key.
 pub fn queue_partitions_pid_of(k: &[u8]) -> Option<Pid> {
     read_u64(k, k.len().checked_sub(8)?)
-}
-
-/// `(pid, file_id)` → (): which sealed segment files hold data of a partition
-/// (§6.1, G0 amendment).
-pub fn partition_files(p: Pid, file_id: u32) -> Vec<u8> {
-    let mut k = with(12);
-    push_u64(&mut k, p);
-    push_u32(&mut k, file_id);
-    k
-}
-
-pub fn partition_files_prefix(p: Pid) -> Vec<u8> {
-    pid(p)
-}
-
-pub fn partition_files_file_of(k: &[u8]) -> Option<u32> {
-    read_u32(k, 8)
 }
 
 // ---------------------------------------------------------------------------
@@ -963,24 +938,6 @@ pub fn seg_loc_base_of(k: &[u8]) -> Option<u64> {
     read_u64(k, 8)
 }
 
-/// `(bucket, file_id)` → the file's row. Node-local (§6.2, I11).
-pub fn files(bucket: u16, file_id: u32) -> Vec<u8> {
-    let mut k = with(6);
-    push_u16(&mut k, bucket);
-    push_u32(&mut k, file_id);
-    k
-}
-
-pub fn files_prefix(bucket: u16) -> Vec<u8> {
-    let mut k = with(2);
-    push_u16(&mut k, bucket);
-    k
-}
-
-pub fn files_parts(k: &[u8]) -> Option<(u16, u32)> {
-    Some((read_u16(k, 0)?, read_u32(k, 2)?))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1060,8 +1017,6 @@ mod tests {
         assert!(txns(3, 12).starts_with(&txns_prefix(3)));
         assert!(dlq("t", "q", &[1u8; 16]).starts_with(&dlq_prefix("t", "q")));
         assert!(dlq_by_pos(3, "g", -1).starts_with(&dlq_by_pos_prefix(3, "g")));
-        assert!(partition_files(3, 4).starts_with(&partition_files_prefix(3)));
-        assert!(files(2, 4).starts_with(&files_prefix(2)));
         assert!(counter_partition(3, Counter::Pushed).starts_with(&counter_partition_prefix(3)));
     }
 
@@ -1080,8 +1035,6 @@ mod tests {
         );
         assert_eq!(txns_base_of(&txns(1, 77)), Some(77));
         assert_eq!(seg_loc_base_of(&seg_loc(1, 77)), Some(77));
-        assert_eq!(files_parts(&files(255, 9)), Some((255, 9)));
-        assert_eq!(partition_files_file_of(&partition_files(1, 9)), Some(9));
         let id = [3u8; 16];
         assert_eq!(
             request_expiry_parts(&request_expiry(-7, &id)),

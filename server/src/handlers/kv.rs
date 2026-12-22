@@ -146,23 +146,15 @@ pub(super) fn write_footprint(ops: &[Value]) -> (i64, i64) {
     (rows, bytes)
 }
 
-/// Read a positive integer env knob once. These ceilings are the HTTP-edge half
-/// of §9.2: the planner is the floor nothing can get under, while these guard
-/// the body BEFORE any work is done. The op and key ceilings here may be
-/// stricter than the planner's constants. The value ceiling is ONE setting,
-/// `QUEEN_KV_MAX_VALUE_BYTES`, resolved once by the planner
-/// ([`crate::rsm::planner::kv::max_value_bytes`]) and read here, so the two
-/// halves cannot disagree — they only measure different things: raw body bytes
-/// here, compact JSON in the planner, normally shorter. That surprise belongs in
-/// the documentation, not in a bug report from the first user with a value near
-/// the ceiling.
-fn env_usize(key: &'static str, def: usize) -> usize {
-    std::env::var(key)
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or(def)
-}
+// The ceilings below are the HTTP-edge half of §9.2: the planner is the floor
+// nothing can get under, while these guard the body BEFORE any work is done. The
+// op and key ceilings here may be stricter than the planner's constants. The
+// value ceiling is ONE setting, `QUEEN_KV_MAX_VALUE_BYTES`, resolved once by the
+// planner (`crate::rsm::planner::kv::max_value_bytes`) and read here, so the two
+// halves cannot disagree — they only measure different things: raw body bytes
+// here, compact JSON in the planner, normally shorter. That surprise belongs in
+// the documentation, not in a bug report from the first user with a value near
+// the ceiling.
 
 fn max_value_bytes() -> usize {
     crate::rsm::planner::kv::max_value_bytes()
@@ -170,7 +162,7 @@ fn max_value_bytes() -> usize {
 
 fn max_ops_per_call() -> usize {
     static V: OnceLock<usize> = OnceLock::new();
-    *V.get_or_init(|| env_usize("QUEEN_KV_MAX_OPS_PER_CALL", 256))
+    *V.get_or_init(|| crate::config::env_positive("QUEEN_KV_MAX_OPS_PER_CALL", 256))
 }
 
 /// 1024 and not the planner's 4096: the edge is allowed to be STRICTER
@@ -181,7 +173,7 @@ fn max_ops_per_call() -> usize {
 /// they must move onto `AppState` (see the seam note above).
 fn max_keys_per_call() -> usize {
     static V: OnceLock<usize> = OnceLock::new();
-    *V.get_or_init(|| env_usize("QUEEN_KV_MAX_KEYS_PER_CALL", 1024))
+    *V.get_or_init(|| crate::config::env_positive("QUEEN_KV_MAX_KEYS_PER_CALL", 1024))
 }
 
 // ---------------------------------------------------------------------------

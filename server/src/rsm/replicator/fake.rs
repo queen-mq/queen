@@ -60,10 +60,9 @@ struct Shared {
     log: Mutex<Vec<Bytes>>,
     script: Mutex<VecDeque<Step>>,
     default: Mutex<Step>,
-    /// PERF-G: pulsed whenever `applied` advances, so a driver in
-    /// `QUEEN_RAFT_DRIVER_NOTIFY` mode resolves the entry off this signal
-    /// (mirrors `LocalReplicator`, so the batcher tests exercise the same
-    /// path the shipped binary takes).
+    /// PERF-G: pulsed whenever `applied` advances, so the driver resolves the
+    /// entry off this signal (mirrors `LocalReplicator`, so the batcher tests
+    /// exercise the same path the shipped binary takes).
     applied_notify: Arc<Notify>,
 }
 
@@ -81,6 +80,9 @@ impl Shared {
 /// A `Replicator` a test drives step by step.
 pub struct FakeReplicator {
     shared: Arc<Shared>,
+    /// Whether the driver is offered the applied-index wake
+    /// ([`FakeReplicator::without_applied_wake`]).
+    offers_wake: bool,
     role_tx: watch::Sender<Role>,
     role_rx: watch::Receiver<Role>,
 }
@@ -103,9 +105,18 @@ impl FakeReplicator {
                 default: Mutex::new(Step::Now),
                 applied_notify: Arc::new(Notify::new()),
             }),
+            offers_wake: true,
             role_tx,
             role_rx,
         }
+    }
+
+    /// A backend that does not offer the applied-index wake
+    /// ([`Replicator::applied_notify`]): the driver learns every outcome from
+    /// the propose future alone.
+    pub fn without_applied_wake(mut self) -> FakeReplicator {
+        self.offers_wake = false;
+        self
     }
 
     /// What a `propose` does when the script queue is empty.
@@ -250,7 +261,7 @@ impl Replicator for FakeReplicator {
     }
 
     fn applied_notify(&self) -> Option<Arc<Notify>> {
-        Some(self.shared.applied_notify.clone())
+        self.offers_wake.then(|| self.shared.applied_notify.clone())
     }
 
     async fn read_barrier(&self, _deadline: Instant) -> Result<u64, ProposeError> {

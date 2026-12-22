@@ -81,13 +81,6 @@ pub(crate) struct Autopilot {
     hasher: std::collections::hash_map::RandomState,
 }
 
-fn env_u64(name: &str, default: u64) -> u64 {
-    std::env::var(name)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(default)
-}
-
 impl Autopilot {
     pub(crate) fn new(drain_budget_ms: u64, batch_min: u32, batch_max: u32) -> Autopilot {
         let batch_min = batch_min.clamp(1, 10_000);
@@ -105,10 +98,11 @@ impl Autopilot {
     /// `QUEEN_RAFT_AUTOPILOT_DRAIN_MS` (200), `QUEEN_RAFT_AUTOPILOT_BATCH_MIN`
     /// (100), `QUEEN_RAFT_AUTOPILOT_BATCH_MAX` (1000).
     pub(crate) fn from_env() -> Autopilot {
+        use crate::config::env_u64;
         Autopilot::new(
-            env_u64("QUEEN_RAFT_AUTOPILOT_DRAIN_MS", 200),
-            env_u64("QUEEN_RAFT_AUTOPILOT_BATCH_MIN", 100) as u32,
-            env_u64("QUEEN_RAFT_AUTOPILOT_BATCH_MAX", 1000) as u32,
+            env_u64("QUEEN_RAFT_AUTOPILOT_DRAIN_MS").unwrap_or(200),
+            env_u64("QUEEN_RAFT_AUTOPILOT_BATCH_MIN").unwrap_or(100) as u32,
+            env_u64("QUEEN_RAFT_AUTOPILOT_BATCH_MAX").unwrap_or(1000) as u32,
         )
     }
 

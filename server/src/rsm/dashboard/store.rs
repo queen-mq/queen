@@ -36,17 +36,12 @@ impl Retention {
     /// `QUEEN_DASH_NODE_RETENTION_H` (default 168), `QUEEN_DASH_QUEUE_RETENTION_H`
     /// (default 24), `QUEEN_DASH_MAX_QUEUE_ROWS` (default 500 000).
     pub fn from_env() -> Retention {
-        let h = |k: &str, d: i64| {
-            std::env::var(k)
-                .ok()
-                .and_then(|v| v.trim().parse::<i64>().ok())
-                .filter(|v| *v > 0)
-                .unwrap_or(d)
-        };
+        use crate::config::env_positive;
+        let hours = |n: i64| n.saturating_mul(3600 * US_PER_SEC);
         Retention {
-            node_us: h("QUEEN_DASH_NODE_RETENTION_H", 168) * 3600 * US_PER_SEC,
-            queue_us: h("QUEEN_DASH_QUEUE_RETENTION_H", 24) * 3600 * US_PER_SEC,
-            max_queue_rows: h("QUEEN_DASH_MAX_QUEUE_ROWS", 500_000) as usize,
+            node_us: hours(env_positive("QUEEN_DASH_NODE_RETENTION_H", 168)),
+            queue_us: hours(env_positive("QUEEN_DASH_QUEUE_RETENTION_H", 24)),
+            max_queue_rows: env_positive("QUEEN_DASH_MAX_QUEUE_ROWS", 500_000),
         }
     }
 }

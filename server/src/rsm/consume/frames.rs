@@ -5,9 +5,8 @@
 //! authority is the `txns` keyspace: one row per append, keyed `(pid, base)`,
 //! written by apply before the append's hook runs (every keyspace is a RAM
 //! table read LIVE, so what apply wrote is visible at once). Under `segment`
-//! no `txns` row exists: the frames come from the queue log (or the segment
-//! files) through the readers the facade installs
-//! ([`super::Engine::set_segment_readers`]).
+//! no `txns` row exists: the frames come from the queue log through the reader
+//! the facade installs ([`super::Engine::set_log_reader`]).
 //!
 //! # Messages without a row (catalogue version 6)
 //!
@@ -38,7 +37,6 @@ use std::collections::HashMap;
 use crate::rsm::dedup::{AckRes, IndexMode, TXNS_HEADER_LEN, TXNS_LEN_TAIL};
 use crate::rsm::effect::Pid;
 use crate::rsm::qlog::set::QLogReader;
-use crate::rsm::segments;
 use crate::rsm::store::{keys, Keyspace, Reads, StoreError, TypedReads};
 
 type Result<T> = std::result::Result<T, StoreError>;
@@ -57,15 +55,8 @@ pub(crate) struct Seg {
     pub hashes: Option<Vec<[u8; 16]>>,
     /// The append's retained frame bytes, when its `txns` row carries them
     /// (a v2 row): what a pop's byte budget weighs it by. `None` from the
-    /// queue log and the segment files, which do not say it without a read.
+    /// queue log, which does not say it without a read.
     pub bytes: Option<u64>,
-}
-
-/// The segment-authority readers (`DEDUP_INDEX=segment`).
-#[derive(Clone)]
-pub(crate) struct SegSource {
-    pub reader: segments::Reader,
-    pub qlog: Option<QLogReader>,
 }
 
 /// What a walk needed from the queue log and was not allowed to read
@@ -125,7 +116,8 @@ const UNROWED_SCANS: usize = 4;
 /// The frame reads of one store read transaction.
 pub(crate) struct Frames<'a, R: Reads + ?Sized> {
     pub r: &'a R,
-    pub seg: Option<&'a SegSource>,
+    /// This node's queue logs. `None`: an engine without a facade.
+    pub qlog: Option<&'a QLogReader>,
     pub mode: IndexMode,
     /// Do not read the queue log in a walk (the caller holds the consume
     /// shard lock): note the need ([`Frames::take_cold_need`]) and stop.
@@ -184,16 +176,16 @@ fn hashes_of(b: &[u8]) -> Vec<[u8; 16]> {
 
 impl<'a, R: Reads + ?Sized> Frames<'a, R> {
     /// Whether this node can read the frames at all (a `segment` authority
-    /// with no readers installed cannot: nothing is claimed, and nothing is
+    /// with no reader installed cannot: nothing is claimed, and nothing is
     /// sealed on the strength of a read that could not see the data).
     pub fn available(&self) -> bool {
-        self.mode != IndexMode::Segment || self.seg.is_some()
+        self.mode != IndexMode::Segment || self.qlog.is_some()
     }
 
-    pub fn new(r: &'a R, seg: Option<&'a SegSource>, mode: IndexMode) -> Frames<'a, R> {
+    pub fn new(r: &'a R, qlog: Option<&'a QLogReader>, mode: IndexMode) -> Frames<'a, R> {
         Frames {
             r,
-            seg,
+            qlog,
             mode,
             defer_cold: false,
             cold: RefCell::new(ColdState::default()),
@@ -230,7 +222,7 @@ impl<'a, R: Reads + ?Sized> Frames<'a, R> {
     }
 
     fn qlog(&self) -> Result<&QLogReader> {
-        self.seg.and_then(|s| s.qlog.as_ref()).ok_or_else(|| {
+        self.qlog.ok_or_else(|| {
             StoreError::Io(
                 "messages without a row need the queue log, and this node has no reader for it"
                     .into(),
@@ -244,10 +236,7 @@ impl<'a, R: Reads + ?Sized> Frames<'a, R> {
     pub fn preload(&self, pid: Pid, from: u64, budget: i64, want_hashes: bool) -> Result<()> {
         if self.mode == IndexMode::Segment {
             self.cold.borrow_mut().ready.remove(&pid);
-            let Some(src) = self.seg else {
-                return Ok(());
-            };
-            let Some(q) = src.qlog.as_ref() else {
+            let Some(q) = self.qlog else {
                 return Ok(());
             };
             let Some((log_start, end, qid)) = self.r.partition_with(pid, |p| {
@@ -582,14 +571,13 @@ impl<'a, R: Reads + ?Sized> Frames<'a, R> {
         defer: bool,
         cb: &mut WalkFn<'_>,
     ) -> Result<()> {
-        let Some(src) = self.seg else {
+        let Some(q) = self.qlog else {
             return Ok(());
         };
-        let Some((log_start, end, bucket, qid)) = self.r.partition_with(pid, |p| {
+        let Some((log_start, end, qid)) = self.r.partition_with(pid, |p| {
             (
                 p.head.log_start,
                 (p.head.last_offset + 1).max(0) as u64,
-                crate::rsm::planner::bucket_of(p.tenant, p.queue, p.partition),
                 QLogReader::queue_id_of(p.tenant, p.queue),
             )
         })?
@@ -633,25 +621,15 @@ impl<'a, R: Reads + ?Sized> Frames<'a, R> {
             self.seg_len.set(None);
             cb(base, end_incl, created, hashes.as_deref())
         };
-        if let Some(q) = &src.qlog {
-            let miss = q
-                .claim_frames_with_defer(qid, pid, next, end, want_hashes, defer, &mut shim)
-                .map_err(|e| StoreError::Io(format!("qlog claim walk: {e}")))?;
-            if miss.is_some() {
-                // Record the full start `lo` so `preload` populates ColdReady
-                // covering the entire claim even if the hash cache is disabled.
-                self.cold.borrow_mut().need = Some(ColdNeed { pid, from: lo });
-            }
-            return Ok(());
+        let miss = q
+            .claim_frames_with_defer(qid, pid, next, end, want_hashes, defer, &mut shim)
+            .map_err(|e| StoreError::Io(format!("qlog claim walk: {e}")))?;
+        if miss.is_some() {
+            // Record the full start `lo` so `preload` populates ColdReady
+            // covering the entire claim even if the hash cache is disabled.
+            self.cold.borrow_mut().need = Some(ColdNeed { pid, from: lo });
         }
-        let mut sealed: Vec<u32> = Vec::new();
-        self.r.scan_partition_files(pid, usize::MAX, &mut |f| {
-            sealed.push(f);
-            true
-        })?;
-        src.reader
-            .claim_frames(bucket, pid, next, end, &sealed, want_hashes, &mut shim)
-            .map_err(|e| StoreError::Io(format!("segment claim walk: {e}")))
+        Ok(())
     }
 
     /// The appends a plain claim from `wanted` can touch: from the one covering
@@ -957,7 +935,7 @@ impl<'a, R: Reads + ?Sized> Frames<'a, R> {
         if a >= b {
             return Ok(None);
         }
-        let Some(q) = self.seg.and_then(|s| s.qlog.as_ref()) else {
+        let Some(q) = self.qlog else {
             return Ok(None);
         };
         let mut scans = self.scans.borrow_mut();

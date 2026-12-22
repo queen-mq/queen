@@ -25,7 +25,6 @@ use super::{
 };
 use crate::rsm::apply::{self, ApplyStats};
 use crate::rsm::qlog::set::QLogReader;
-use crate::rsm::segments;
 use crate::rsm::store::Store;
 
 /// Which replicator a node runs.
@@ -115,11 +114,7 @@ impl<S: Store + 'static> NodeReplicator<S> {
         exit_on_restart: bool,
         opts: Option<super::raft::RaftOpts>,
     ) -> io::Result<NodeReplicator<S>> {
-        let data_dir = cfg
-            .seg_root
-            .parent()
-            .map(|p| p.to_path_buf())
-            .unwrap_or_default();
+        let data_dir = &cfg.data_dir;
         match kind {
             ReplicatorKind::Local => {
                 if cluster.is_some() {
@@ -202,13 +197,6 @@ impl<S: Store + 'static> NodeReplicator<S> {
         match self {
             NodeReplicator::Local(_) => None,
             NodeReplicator::Raft(r) => Some(r.link_source()),
-        }
-    }
-
-    pub fn reader(&self) -> segments::Reader {
-        match self {
-            NodeReplicator::Local(r) => r.reader(),
-            NodeReplicator::Raft(r) => r.reader(),
         }
     }
 
@@ -349,7 +337,8 @@ impl<S: Store + 'static> NodeReplicator<S> {
         }
     }
 
-    pub fn qlog_reader(&self) -> Option<QLogReader> {
+    /// Reads the node's live queue logs: pop payloads and the planner's dedup.
+    pub fn qlog_reader(&self) -> QLogReader {
         match self {
             NodeReplicator::Local(r) => r.qlog_reader(),
             NodeReplicator::Raft(r) => r.qlog_reader(),

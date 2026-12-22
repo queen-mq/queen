@@ -131,14 +131,6 @@ pub fn body_class(method: &axum::http::Method, path: &str) -> BodyClass {
     BodyClass::Write
 }
 
-fn env_kb(key: &str, default_kb: u64) -> u64 {
-    std::env::var(key)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(default_kb)
-        .saturating_mul(KIB)
-}
-
 /// The limits, read once.
 #[derive(Clone, Copy, Debug)]
 pub struct BodyLimits {
@@ -162,17 +154,16 @@ pub struct BodyLimits {
 
 impl BodyLimits {
     pub fn from_env() -> BodyLimits {
+        use crate::config::env_u64;
+        let kib = |n: u64| n.saturating_mul(KIB);
         static V: OnceLock<BodyLimits> = OnceLock::new();
         *V.get_or_init(|| BodyLimits {
-            free_bytes: env_kb("QUEEN_BODY_FREE_KB", 8),
-            small_max_bytes: env_kb("QUEEN_SMALL_BODY_MAX_KB", 64).max(KIB),
-            chunked_max_bytes: env_kb("QUEEN_CHUNKED_BODY_MAX_KB", 1024).max(KIB),
+            free_bytes: kib(env_u64("QUEEN_BODY_FREE_KB").unwrap_or(8)),
+            small_max_bytes: kib(env_u64("QUEEN_SMALL_BODY_MAX_KB").unwrap_or(64)).max(KIB),
+            chunked_max_bytes: kib(env_u64("QUEEN_CHUNKED_BODY_MAX_KB").unwrap_or(1024)).max(KIB),
             drain_hold: Duration::from_secs(5),
             body_stall: {
-                let ms = std::env::var("QUEEN_HTTP_BODY_STALL_MS")
-                    .ok()
-                    .and_then(|v| v.trim().parse::<u64>().ok())
-                    .unwrap_or(0);
+                let ms = env_u64("QUEEN_HTTP_BODY_STALL_MS").unwrap_or(0);
                 (ms > 0).then(|| Duration::from_millis(ms))
             },
         })
@@ -230,9 +221,7 @@ fn watch_stall(
 pub fn drain_budget() -> &'static ByteBudget {
     static B: OnceLock<ByteBudget> = OnceLock::new();
     B.get_or_init(|| {
-        let cap = std::env::var("QUEEN_DRAIN_BODY_BUDGET_MB")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
+        let cap = crate::config::env_u64("QUEEN_DRAIN_BODY_BUDGET_MB")
             .filter(|mb| *mb > 0)
             .map(|mb| mb.saturating_mul(MIB))
             .unwrap_or_else(|| crate::membudget::share(4, 16 * MIB, 512 * MIB));
@@ -248,9 +237,7 @@ pub fn drain_budget() -> &'static ByteBudget {
 pub fn ask_budget() -> &'static ByteBudget {
     static B: OnceLock<ByteBudget> = OnceLock::new();
     B.get_or_init(|| {
-        let cap = std::env::var("QUEEN_ASK_BODY_BUDGET_MB")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
+        let cap = crate::config::env_u64("QUEEN_ASK_BODY_BUDGET_MB")
             .filter(|mb| *mb > 0)
             .map(|mb| mb.saturating_mul(MIB))
             .unwrap_or_else(|| crate::membudget::share(2, 8 * MIB, 256 * MIB));

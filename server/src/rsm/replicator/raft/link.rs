@@ -84,7 +84,7 @@ const RESTART_GRACE: Duration = Duration::from_secs(60);
 /// follower's hold (`QUEEN_RAFT_PURGE_HOLD_S`): what a standby that is given
 /// up on costs is a whole new seed.
 pub(crate) fn hold_from_env() -> Duration {
-    Duration::from_secs(super::env_u64("QUEEN_LINK_HOLD_S", 3600))
+    Duration::from_secs(crate::config::env_positive("QUEEN_LINK_HOLD_S", 3600))
 }
 
 /// `QUEEN_LINK_HOLD_DISK_PCT` (default: `QUEEN_RAFT_DISK_LOW_PCT`, itself 80):
@@ -93,17 +93,14 @@ pub(crate) fn hold_from_env() -> Duration {
 /// (`QUEEN_RAFT_DISK_HIGH_PCT`), so a standby that reads too slowly, or not at
 /// all, loses its place and never costs the source its writes. 100: never.
 pub(crate) fn hold_disk_pct_from_env() -> f64 {
-    let pct = |name: &str| {
-        std::env::var(name)
-            .ok()
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .filter(|v| (1.0..=100.0).contains(v))
-    };
-    pct("QUEEN_LINK_HOLD_DISK_PCT")
-        .or_else(|| pct("QUEEN_RAFT_DISK_LOW_PCT"))
-        // The unit tests open their nodes on the developer's disk, however
-        // full it is.
-        .unwrap_or(if cfg!(test) { 100.0 } else { 80.0 })
+    use crate::config::env_pct;
+    // The unit tests open their nodes on the developer's disk, however full
+    // it is.
+    let low = if cfg!(test) { 100.0 } else { 80.0 };
+    env_pct(
+        "QUEEN_LINK_HOLD_DISK_PCT",
+        env_pct("QUEEN_RAFT_DISK_LOW_PCT", low),
+    )
 }
 
 fn wall_ms() -> u64 {

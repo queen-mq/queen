@@ -131,7 +131,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                 Some(l) => {
                     // A link (a transaction's `link`): what it stands for is in
                     // the committed log; read it for what a condition needs.
-                    let (payload, src_headers) = match &self.qlog_reader {
+                    let (payload, src_headers) = match &self.reader {
                         Some(ql) => {
                             let resolved =
                                 route::link::resolve(ql, item.frame.to_vec(), &mut |_| Some(0));

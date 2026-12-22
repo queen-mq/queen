@@ -33,17 +33,15 @@ use openraft::{EntryPayload, OptionalSend, RaftSnapshotBuilder, StorageError};
 
 use crate::rsm::apply::{self, state_digest, StateDigest, SystemClock};
 use crate::rsm::entry::encode_entry;
-use crate::rsm::qlog::QLogOptions;
+use crate::rsm::qlog::{Fsync, QLogOptions};
 use crate::rsm::replicator::local::{LocalReplicator, NoWaker, OpenConfig};
-use crate::rsm::replicator::log::{Fsync, LogOptions};
 use crate::rsm::replicator::raft::log_store::{LogStore, OpenCfg};
 use crate::rsm::replicator::raft::types::{LogId, SnapshotMeta, StoredMembership, TypeConfig};
 use crate::rsm::replicator::raft::RaftReplicator;
 use crate::rsm::replicator::{Replicator, Role};
-use crate::rsm::segments;
-use crate::rsm::store::{HeedStore, Store, TypedReads};
+use crate::rsm::store::{meta, HeedStore, Store, TypedReads, TypedWrites, Writes};
 
-use super::apply::{cfg, run_workload, seg_opts, store_opts, Node, Workload, BASE_US};
+use super::apply::{cfg, run_workload, store_opts, Node, Workload, BASE_US};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -201,20 +199,11 @@ fn openraft_storage_suite_passes_on_the_queue_logs() {
 fn repl_config(dir: &Path) -> OpenConfig {
     OpenConfig {
         node_id: 1,
-        log_dir: dir.join("log"),
-        log_opts: LogOptions {
-            segment_bytes: 64 << 10,
-            fsync: Fsync::Off,
-        },
-        seg_root: dir.join("seg"),
-        seg_opts: seg_opts(),
-        apply_cfg: apply::ApplyConfig {
-            qlog: true,
-            ..cfg()
-        },
+        data_dir: dir.to_path_buf(),
+        qopts: QLogOptions::testing_durable(8 << 10, Fsync::Data),
+        apply_cfg: cfg(),
         apply_channel_capacity: 64,
         replay_deadline: Duration::from_secs(30),
-        writer_pipeline: false,
     }
 }
 
@@ -334,6 +323,41 @@ async fn raft_builds_the_same_state_as_the_local_replicator() {
     );
 }
 
+/// NA-QLOG-I1: a store that records queue-log entries the logs do not have
+/// (lost committed records) stops the boot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn raft_refuses_queue_logs_behind_the_recorded_index() {
+    let dir = scratch("behind");
+    let repl = open_raft(&dir, repl_config(&dir));
+    for e in workload(SEED, 5) {
+        repl.propose(e, deadline()).await.expect("propose");
+    }
+    let (_s, store) = repl.shutdown().expect("shutdown");
+    {
+        let mut w = store.write().expect("write handle");
+        w.set_meta_u64(meta::QLOG_DURABLE_INDEX, 103)
+            .expect("forge the index");
+        w.durable_commit().expect("durable commit");
+    }
+    digest_and_close(store);
+
+    let store = Arc::new(HeedStore::open(&dir.join("store"), &store_opts()).expect("store"));
+    let err = RaftReplicator::open(
+        store,
+        repl_config(&dir),
+        Arc::new(NoWaker),
+        Arc::new(SystemClock),
+    )
+    .err()
+    .expect("booted on queue logs behind the store's recorded index")
+    .to_string();
+    assert!(
+        err.contains("NA-QLOG-I1") && err.contains("BEHIND"),
+        "{err}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn raft_reopens_and_continues() {
     const N: u64 = 150;
@@ -408,16 +432,8 @@ const KILL_AFTER: [Duration; 5] = [
 fn crash_config(dir: &Path) -> OpenConfig {
     OpenConfig {
         // Small queue-log files, so a kill also lands across rolls.
-        seg_opts: segments::Options {
-            segment_bytes: 32 << 10,
-            fsync: segments::FsyncMode::Data,
-            fsync_threads: 1,
-            nbuckets: segments::NBUCKETS,
-        },
-        apply_cfg: apply::ApplyConfig {
-            qlog: true,
-            ..apply::ApplyConfig::default()
-        },
+        qopts: QLogOptions::testing_durable(32 << 10, Fsync::Data),
+        apply_cfg: apply::ApplyConfig::default(),
         replay_deadline: Duration::from_secs(60),
         ..repl_config(dir)
     }

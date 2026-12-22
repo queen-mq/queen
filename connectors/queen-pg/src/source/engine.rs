@@ -440,7 +440,7 @@ impl<'a> Engine<'a> {
                     .sum::<usize>()
             })
             .sum();
-        let budget = snapshot_chunk_max_bytes();
+        let budget = self.src.ctx.knobs.snapshot_chunk_max_bytes;
         if bytes > budget && !ans.rows.is_empty() {
             let per_row = (bytes / ans.rows.len()).max(1);
             self.chunk_rows = (budget / per_row).clamp(1, self.chunk_rows_max);
@@ -575,16 +575,3 @@ const SNAPSHOT_FIRST_CHUNK_ROWS: usize = 256;
 /// The largest chunk a document may ask for, whatever it says (validation
 /// allows 100,000; a chunk is held whole in the broker's memory).
 const SNAPSHOT_CHUNK_ROWS_CEILING: usize = 10_000;
-
-/// `QUEEN_PG_SNAPSHOT_CHUNK_MAX_BYTES` (default 64 MiB): the text one snapshot
-/// chunk may hold before the next chunk is made smaller.
-fn snapshot_chunk_max_bytes() -> usize {
-    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| {
-        std::env::var("QUEEN_PG_SNAPSHOT_CHUNK_MAX_BYTES")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|n| *n > 0)
-            .unwrap_or(64 * 1024 * 1024)
-    })
-}

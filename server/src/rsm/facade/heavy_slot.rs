@@ -58,13 +58,7 @@ pub async fn scoped<F: Future>(
 /// the answers budget, not by this count.
 pub fn data_reads_max() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| {
-        std::env::var("QUEEN_DATA_READS_MAX")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|n| *n > 0)
-            .unwrap_or(64)
-    })
+    *V.get_or_init(|| crate::config::env_positive("QUEEN_DATA_READS_MAX", 64))
 }
 
 /// The node's data-read slots ([`data_reads_max`]).

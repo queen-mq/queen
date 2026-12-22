@@ -14,7 +14,7 @@ FLIP='flip() { perl -e '"'"'my ($f,$at)=@ARGV; my $sz=-s $f; my $off=defined $at
 BUSY='busy() { ls -S qlog/q*/r*.qlog 2>/dev/null | head -1 | xargs dirname; }'
 declare -a ALL=(qlog-flip-sealed qlog-flip-active qlog-trunc-active qlog-delete-sealed store-flip store-trunc store-delete
                 state-garbage state-delete membership-garbage committed-garbage localdb-garbage dashdb-garbage
-                shards-delete seg-garbage snapshot-marker-garbage)
+                shards-delete snapshot-marker-garbage)
 damage() {
   case "$1" in
     qlog-flip-sealed)   echo "$FLIP; $BUSY; d=\$(busy); f=\$(ls \$d/r*.qlog | sort | head -1); flip \$f" ;;
@@ -31,7 +31,6 @@ damage() {
     localdb-garbage)    echo "$FLIP; ls -la local.db; flip local.db 0; flip local.db" ;;
     dashdb-garbage)     echo "$FLIP; ls -la dash.db; flip dash.db 0; flip dash.db" ;;
     shards-delete)      echo "cat qlog/SHARDS; echo; rm -v qlog/SHARDS" ;;
-    seg-garbage)        echo "head -c 4096 /dev/urandom > seg/b000/f0000000000.seg; echo garbage into seg/b000/f0000000000.seg" ;;
     snapshot-marker-garbage) echo "printf 'garbage' > snapshot.pending; echo wrote a garbage snapshot.pending" ;;
   esac
 }

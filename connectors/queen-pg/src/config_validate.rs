@@ -759,12 +759,24 @@ pub(crate) fn knobs_from(
             ))
         }
     };
+    let chunk_default = crate::config::SNAPSHOT_CHUNK_MAX_BYTES;
+    // 0 is no size of a chunk: it keeps the default.
+    let chunk = match num(
+        "QUEEN_PG_SNAPSHOT_CHUNK_MAX_BYTES",
+        chunk_default as u64,
+        0,
+        u64::MAX,
+    )? {
+        0 => chunk_default,
+        n => usize::try_from(n).unwrap_or(usize::MAX),
+    };
     Ok(NodeKnobs {
         node: node.to_string(),
         threads: num("QUEEN_PG_THREADS", 2, 1, 16)? as usize,
         reload_ms: num("QUEEN_PG_RELOAD_MS", 5_000, 500, 60_000)?,
         lease_ttl_ms: num("QUEEN_PG_LEASE_TTL_MS", 10_000, 3_000, 120_000)?,
         shutdown_grace_ms: num("QUEEN_PG_SHUTDOWN_GRACE_MS", 10_000, 0, 120_000)?,
+        snapshot_chunk_max_bytes: chunk,
         allow_private_networks: allow_private,
     })
 }
@@ -1521,7 +1533,13 @@ mod tests {
                 .threads,
             2
         );
+        for (v, bytes) in [("1048576", 1 << 20), ("0", 64 << 20), ("", 64 << 20)] {
+            let one = |k: &str| (k == "QUEEN_PG_SNAPSHOT_CHUNK_MAX_BYTES").then(|| v.to_string());
+            let k = knobs_from(one, "n", false).unwrap();
+            assert_eq!(k.snapshot_chunk_max_bytes, bytes, "{v:?}");
+        }
         for (var, v) in [
+            ("QUEEN_PG_SNAPSHOT_CHUNK_MAX_BYTES", "64MB"),
             ("QUEEN_PG_THREADS", "0"),
             ("QUEEN_PG_THREADS", "17"),
             ("QUEEN_PG_THREADS", "two"),

@@ -150,86 +150,6 @@ struct AppEntryInner {
     mem: OnceLock<usize>,
 }
 
-/// What one effect holds in memory: its variable-length fields, plus a fixed
-/// 64 B for the rest. Every body counts — a KV value, a streams state, a dead
-/// letter's payload, a timer's frame, a trace's data — not only `Append`'s.
-pub(crate) fn effect_mem_bytes(eff: &crate::rsm::effect::Effect) -> usize {
-    use crate::rsm::effect::Effect;
-    64 + match eff {
-        Effect::Append { blob, hashes, .. } => blob.len() + hashes.len(),
-        Effect::KvPut {
-            tenant,
-            ns,
-            key,
-            value,
-            ..
-        } => tenant.len() + ns.len() + key.len() + value.len(),
-        Effect::KvDelete { tenant, ns, key } => tenant.len() + ns.len() + key.len(),
-        Effect::StreamsStatePut { key, value, .. } => key.len() + value.len(),
-        Effect::StreamsStateDelete { key, .. } => key.len(),
-        Effect::DlqInsert {
-            tenant,
-            queue,
-            group,
-            txn,
-            payload,
-            error,
-            ..
-        } => tenant.len() + queue.len() + group.len() + txn.len() + payload.len() + error.len(),
-        Effect::DlqDelete { tenant, queue, .. } => tenant.len() + queue.len(),
-        Effect::TimerUpsert {
-            tenant,
-            queue,
-            key,
-            row,
-        } => {
-            tenant.len()
-                + queue.len()
-                + key.len()
-                + row.frame.len()
-                + row.partition.len()
-                + row.txn.len()
-                + row.last_error.as_ref().map_or(0, |e| e.len())
-                + row.producer_sub.as_ref().map_or(0, |p| p.len())
-        }
-        Effect::TimerDelete { tenant, queue, key } => tenant.len() + queue.len() + key.len(),
-        Effect::TraceAppend { event } | Effect::TraceRecord { event } => {
-            event.tenant.len()
-                + event.txn.len()
-                + event.event_type.len()
-                + event.data.len()
-                + event.consumer_group.as_ref().map_or(0, |g| g.len())
-                + event.worker.as_ref().map_or(0, |w| w.len())
-                + event.names.iter().map(|n| n.len() + 24).sum::<usize>()
-        }
-        Effect::FlagSet { key, value } => key.len() + value.len(),
-        Effect::EphemeralConfigSet {
-            tenant,
-            queue,
-            options,
-            ..
-        } => tenant.len() + queue.len() + options.len(),
-        Effect::GarbageAdd { pids, .. } => pids.len() * 8,
-        Effect::DeleteChunk { pids, resume, .. } => pids.len() * 8 + resume.len(),
-        Effect::CursorSet { group, row, .. } => {
-            group.len()
-                + row.metadata.len()
-                + row.delivered.len() * 16
-                + row.worker.as_ref().map_or(0, |w| w.len())
-        }
-        Effect::QueueUpsert { tenant, queue, .. } | Effect::QueueDelete { tenant, queue } => {
-            tenant.len() + queue.len()
-        }
-        Effect::PartitionCreate {
-            tenant,
-            queue,
-            partition,
-            ..
-        } => tenant.len() + queue.len() + partition.len(),
-        _ => 0,
-    }
-}
-
 fn appends_of(e: &Entry) -> usize {
     e.effects
         .iter()
@@ -538,7 +458,7 @@ impl AppEntry {
 
     /// The bytes this entry holds in memory: what the raft log cache counts
     /// against its cap (`log_store.rs` `evict`), and a gauge. Every effect's
-    /// body counts ([`effect_mem_bytes`]), in each decoded form the entry
+    /// body counts ([`Effect::mem_bytes`]), in each decoded form the entry
     /// holds, and each encoded form: when only the `Append` payloads counted,
     /// a cache of state, KV and dead-letter entries "at" its 512 MB cap held
     /// several times that.
@@ -551,7 +471,7 @@ impl AppEntry {
     /// raft cache counts it at append, before the writer and the wire make
     /// them), one more copy of its bodies for them.
     fn mem_estimate(&self) -> usize {
-        let blobs = |e: &Entry| -> usize { e.effects.iter().map(effect_mem_bytes).sum() };
+        let blobs = |e: &Entry| -> usize { e.effects.iter().map(|x| x.mem_bytes()).sum() };
         let decoded = self.0.full.as_ref().map(|e| blobs(e)).unwrap_or(0)
             + self.0.payload_free.get().map(|e| blobs(e)).unwrap_or(0);
         let encoded = self.0.pf_bytes.get().map(|b| b.len()).unwrap_or(0)

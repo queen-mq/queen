@@ -35,9 +35,9 @@ use crate::rsm::batcher::{
 use crate::rsm::effect::Effect;
 use crate::rsm::entry::{decode_entry, Outcome, PushVerdict};
 use crate::rsm::planner::{EffectsCommand, PushCommand};
+use crate::rsm::qlog::{Fsync, QLogOptions};
 use crate::rsm::replicator::fake::{FakeReplicator, Step};
 use crate::rsm::replicator::local::{LocalReplicator, NoWaker, OpenConfig};
-use crate::rsm::replicator::log::{Fsync, LogOptions};
 use crate::rsm::replicator::{
     AppliedAt, Membership, MembershipChange, NodeId, ProposeError, ReplError, ReplMetrics,
     Replicator, Role,
@@ -48,8 +48,9 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use tokio::sync::watch;
 
-use super::apply::{cfg, seg_opts, store_opts};
+use super::apply::{cfg, store_opts};
 use super::planner_harness::{cursor_row, item, qcfg, rid, TENANT};
+use super::stale_leader::{claim, until};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -173,9 +174,13 @@ struct FakeFixture {
 
 impl FakeFixture {
     fn open(tag: &str, cfg: BatcherConfig) -> FakeFixture {
+        FakeFixture::open_on(tag, cfg, FakeReplicator::new(1))
+    }
+
+    fn open_on(tag: &str, cfg: BatcherConfig, fake: FakeReplicator) -> FakeFixture {
         let dir = scratch(tag);
         let store = Arc::new(HeedStore::open(&dir.join("store"), &store_opts()).expect("store"));
-        let fake = Arc::new(FakeReplicator::new(1));
+        let fake = Arc::new(fake);
         let batcher = Batcher::new(store.clone(), fake.clone(), cfg);
         let (tx, handle) = batcher.spawn();
         FakeFixture {
@@ -508,22 +513,19 @@ async fn a_propose_error_mid_pipeline_drops_the_whole_depth_four_overlay() {
 /// I3: a `Timeout` keeps the entry in flight, so a later command does not
 /// reuse its offset, and the timed-out entry still commits.
 ///
-/// This pins the pure propose-future timeout path (`QUEEN_RAFT_DRIVER_NOTIFY`
-/// OFF, the semantics a backend that exposes no applied-index wake takes — the
-/// phase-3 openraft path, GH#2080). There the driver learns the outcome only
+/// This pins the pure propose-future timeout path, the one a backend that
+/// offers no applied-index wake takes. There the driver learns the outcome only
 /// from the propose future, which the fake parks to the deadline and answers
-/// `Timeout`, so the waiter retries even though the entry commits late. The
-/// driver-notify ON path answers that same entry `Done` at apply time (see
-/// [`a_timeout_then_commit_is_answered_done_under_driver_notify`]); the offset
+/// `Timeout`, so the waiter retries even though the entry commits late. With
+/// the wake that same entry is answered `Done` at apply time (see
+/// [`a_timeout_then_commit_is_answered_done_off_the_applied_wake`]); the offset
 /// safety this test's second push proves holds on both paths.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_timeout_keeps_the_entry_in_flight_without_duplicate_offsets() {
-    let fx = FakeFixture::open(
+    let fx = FakeFixture::open_on(
         "timeout",
-        BatcherConfig {
-            driver_notify: false,
-            ..small_pipeline(2, 60)
-        },
+        small_pipeline(2, 60),
+        FakeReplicator::new(1).without_applied_wake(),
     );
     // Entry 1: the caller sees Timeout, but the fake commits it late (I3).
     fx.fake
@@ -547,6 +549,45 @@ async fn a_timeout_keeps_the_entry_in_flight_without_duplicate_offsets() {
         "the second push allocated the offset after the entry kept in flight"
     );
 
+    fx.close().await;
+}
+
+/// A command that is not a push does not wait behind the pushes queued before
+/// it: each cycle drains its lane first. With one queue for both, pops waited
+/// behind a push backlog past their deadline while pushes kept landing
+/// (2026-09-23).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queued_command_that_is_not_a_push_goes_before_the_queued_pushes() {
+    let fx = FakeFixture::open("lane-first", small_pipeline(1, 10_000));
+    // The first push holds the only place in the pipeline while the rest queue.
+    fx.fake.push_step(Step::After(Duration::from_millis(300)));
+    fx.fake.set_default(Step::Now);
+    let mut replies = Vec::new();
+    for cmd in [
+        push(1, "q", "p0", &["a"]),
+        push(2, "q", "p1", &["b"]),
+        push(3, "q", "p2", &["c"]),
+        claim(4, "k", "v"),
+    ] {
+        let (sub, rx) = Submission::new(cmd);
+        fx.tx.send(sub).await.expect("send");
+        replies.push(rx);
+        until("the first push is proposed", || {
+            !fx.fake.proposals().is_empty()
+        })
+        .await;
+    }
+    for rx in replies {
+        let reply = rx.await.expect("reply");
+        assert!(done(&reply).1.is_some(), "each is logged: {reply:?}");
+    }
+    let order: Vec<_> = fx
+        .fake
+        .proposals()
+        .iter()
+        .map(|b| decode_entry(b).expect("decode").commands[0].request_id)
+        .collect();
+    assert_eq!(order, [rid(1), rid(4), rid(2), rid(3)]);
     fx.close().await;
 }
 
@@ -613,7 +654,7 @@ async fn a_closing_driver_does_not_wait_for_an_entry_that_never_commits() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// PERF-G (`QUEEN_RAFT_DRIVER_NOTIFY`, default on): when the applied index
+/// PERF-G: when the applied index
 /// advances past an in-flight entry the driver answers its waiter `Done` off
 /// the applied-index wake, WITHOUT waiting for the propose future — so an entry
 /// that commits + applies well inside the deadline is answered the real
@@ -621,8 +662,8 @@ async fn a_closing_driver_does_not_wait_for_an_entry_that_never_commits() {
 /// cares about (no reused offset) still holds: the second push to the same
 /// partition allocates the next offset.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_timeout_then_commit_is_answered_done_under_driver_notify() {
-    // driver_notify defaults on; the fake exposes the applied-index wake.
+async fn a_timeout_then_commit_is_answered_done_off_the_applied_wake() {
+    // The fake offers the applied-index wake.
     let fx = FakeFixture::open("driver-notify", small_pipeline(2, 5_000));
     // The fake parks its propose future to the deadline (would answer Timeout),
     // but commits + advances applied at 15 ms and pulses the applied wake.
@@ -639,10 +680,7 @@ async fn a_timeout_then_commit_is_answered_done_under_driver_notify() {
     // Offset safety still holds: the next push takes the following offset.
     let second = submit(&fx.tx, push(2, "q", "p0", &["b"])).await;
     let (_pid, offset) = push_created(&second);
-    assert_eq!(
-        offset, 1,
-        "no reused offset under the driver-notify fast path"
-    );
+    assert_eq!(offset, 1, "no reused offset under the applied-index wake");
 
     fx.close().await;
 }
@@ -689,14 +727,8 @@ async fn step_down_with_four_in_flight_leaves_committed_state_equal_to_the_log()
     let apply_dir = scratch("stepdown-apply");
     {
         let store = HeedStore::open(&apply_dir.join("store"), &store_opts()).expect("store");
-        let (mut a, _rec) = Applier::open(
-            &store,
-            &apply_dir.join("seg"),
-            seg_opts(),
-            cfg(),
-            Arc::new(NoNotify),
-        )
-        .expect("open applier");
+        let (mut a, _rec) =
+            Applier::open(&store, &apply_dir, cfg(), Arc::new(NoNotify)).expect("open applier");
         for (i, bytes) in proposals.iter().enumerate() {
             let entry = decode_entry(bytes).expect("decode");
             a.apply(&ApplyCommitted {
@@ -865,17 +897,11 @@ fn open_repl(dir: &Path, store: Arc<HeedStore>) -> LocalReplicator<HeedStore> {
         store,
         OpenConfig {
             node_id: 1,
-            log_dir: dir.join("log"),
-            log_opts: LogOptions {
-                segment_bytes: 64 << 10,
-                fsync: Fsync::Off,
-            },
-            seg_root: dir.join("seg"),
-            seg_opts: seg_opts(),
+            data_dir: dir.to_path_buf(),
+            qopts: QLogOptions::testing_durable(8 << 10, Fsync::Data),
             apply_cfg: cfg(),
             apply_channel_capacity: 64,
             replay_deadline: Duration::from_secs(30),
-            writer_pipeline: crate::rsm::replicator::local::writer_pipeline_from_env(),
         },
         Arc::new(NoWaker),
         Arc::new(SystemClock),

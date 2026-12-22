@@ -588,10 +588,10 @@ impl Engine {
         if expired(c, now, self.k.margin_us) {
             return Ok(Some(Engine::empty_pop()));
         }
-        let seg = self.seg_source();
+        let qlog = self.log_reader();
         let gen = self.gen.load(Ordering::Acquire);
         let res = self.store.read(|r| {
-            let fr = self.frames_deferring(r, &seg);
+            let fr = self.frames_deferring(r, &qlog);
             match kind {
                 Kind::Discover => self.pop_discover(r, &fr, c, now, sink),
                 Kind::Wildcard => self.pop_queue(r, &fr, c, now, sink, None),
@@ -1369,9 +1369,9 @@ impl Engine {
                 .send(crate::rsm::batcher::Reply::Retry { hint: None });
             return None;
         }
-        let seg = self.seg_source();
+        let qlog = self.log_reader();
         let res = self.store.read(|r| {
-            let fr = self.frames_deferring(r, &seg);
+            let fr = self.frames_deferring(r, &qlog);
             let mut walk = Walk::default();
             if let Some(pid) = w.pinned {
                 // Its partition may be one the unloader dropped and an append

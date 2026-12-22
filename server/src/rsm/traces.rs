@@ -189,10 +189,7 @@ impl TraceOpts {
     #[allow(clippy::disallowed_methods)]
     pub fn from_env() -> TraceOpts {
         TraceOpts {
-            map_bytes: std::env::var("QUEEN_RAFT_TRACE_MAP_BYTES")
-                .ok()
-                .and_then(|v| v.trim().parse::<usize>().ok())
-                .filter(|v| *v > 0),
+            map_bytes: crate::config::env_usize("QUEEN_RAFT_TRACE_MAP_BYTES").filter(|v| *v > 0),
             ..TraceOpts::default()
         }
     }

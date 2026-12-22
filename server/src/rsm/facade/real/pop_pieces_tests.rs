@@ -1,7 +1,8 @@
 //! 2.12 READS R1: a pop's answer in pieces, against the 2.11 render.
 //!
-//! `render_pop_body_211` below is the 2.11 render, kept as it was: the
-//! answers in pieces must be the same bytes, at every piece size.
+//! `render_pop_body_211` below is the 2.11 render, kept as it was but for its
+//! branch that read the old segment files: the answers in pieces must be the
+//! same bytes, at every piece size.
 
 use super::*;
 use crate::membudget::ByteBudget;
@@ -12,8 +13,7 @@ use crate::rsm::facade::{Deadline, PopReq, PushReq, ReqCtx, Rsm, RsmBuildCtx};
 #[allow(clippy::too_many_arguments)]
 fn render_pop_body_211(
     store: &HeedStore,
-    qlog_reader: Option<&QLogReader>,
-    reader: &segments::Reader,
+    ql: &QLogReader,
     encryption: &crate::encryption::Encryption,
     tenant: &str,
     top_queue: &str,
@@ -21,7 +21,6 @@ fn render_pop_body_211(
     worker: &str,
     auto_ack: bool,
     claims: &[PopClaim],
-    deadline: Deadline,
     infos: &std::collections::HashMap<Pid, PartInfo>,
 ) -> Result<PopOut, String> {
     let lease_id = if auto_ack || claims.is_empty() {
@@ -56,7 +55,6 @@ fn render_pop_body_211(
     crate::util::json_escape_into(&mut out, group);
     out.push_str("\",\"messages\":[");
 
-    let dl = Some(deadline.instant());
     let mut count = 0usize;
     // Dashboard: per queue (messages, Σ lag ms, max lag ms), lag = delivery −
     // creation.
@@ -77,12 +75,11 @@ fn render_pop_body_211(
         };
         let attempt = claim.delivery_attempt.max(1);
         let partition_id = claim.pid.to_string();
-        // Phase A2: the queue-log id for this partition's queue, when the qlog
-        // read path is on. The claimed offsets are all committed (the claim came
-        // from a committed plan), and the qlog is flushed BEFORE the store commit
-        // that made them committed, so the record is always present — a `None`
-        // here is a genuine gap, exactly as a segment miss.
-        let qlog_qid = qlog_reader.map(|_| QLogReader::queue_id_of(tenant, &info.queue));
+        // The claimed offsets are all committed (the claim came from a committed
+        // plan), and a record is in its queue's log BEFORE the store commit that
+        // made it committed, so it is always present — a `None` here is a
+        // genuine gap.
+        let qid = QLogReader::queue_id_of(tenant, &info.queue);
         let mut off = claim.start_offset;
         // DIAG (render gaps): one bounded wait per claim for a missing record.
         let mut waited = false;
@@ -90,70 +87,58 @@ fn render_pop_body_211(
         // is looked for there first.
         let mut file_hint: Option<u64> = None;
         while off <= claim.end_offset {
-            // The payload bytes: from the QUEUE LOG when the knob is on (Phase
-            // A2), else the segment files. Both return the same `(base_offset,
-            // created_at, count, blob)` for a committed offset, so the rendered
-            // wire body is byte-identical.
-            let popped: Option<(u64, i64, u32, Vec<u8>)> = match (qlog_reader, qlog_qid) {
-                (Some(ql), Some(qid)) => {
-                    match ql.read_owned_hinted(qid, claim.pid, off, &mut file_hint) {
-                        Ok(Some(r)) => Some((r.base_offset, r.created_at_us, r.count, r.payload)),
-                        Ok(None) if !waited => {
-                            waited = true;
-                            use crate::rsm::dbgctr::{inc, C};
-                            inc(&C.render_gap_claims, 1);
-                            let before = ql.describe(qid, claim.pid, off);
-                            let mut got = None;
-                            for _ in 0..50 {
-                                std::thread::sleep(std::time::Duration::from_millis(1));
-                                if let Ok(Some(r)) = ql.read_owned(qid, claim.pid, off) {
-                                    got = Some(r);
-                                    break;
-                                }
-                            }
-                            static LOGGED: std::sync::atomic::AtomicU64 =
-                                std::sync::atomic::AtomicU64::new(0);
-                            if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40 {
-                                // Through the logger, not `eprintln!`: that
-                                // macro panics when stderr cannot be written.
-                                tracing::warn!(
-                                    target: "pop",
-                                    "RENDER_GAP pid={} off={off} claim={}..={} attempt={} recovered={} | {before} || after: {}",
-                                    claim.pid,
-                                    claim.start_offset,
-                                    claim.end_offset,
-                                    claim.delivery_attempt,
-                                    got.is_some(),
-                                    ql.describe(qid, claim.pid, off)
-                                );
-                            }
-                            match got {
-                                Some(r) => {
-                                    inc(&C.render_gap_recovered, 1);
-                                    Some((r.base_offset, r.created_at_us, r.count, r.payload))
-                                }
-                                None => None,
-                            }
+            // The payload bytes, from the queue log.
+            let popped: Option<(u64, i64, u32, Vec<u8>)> = match ql.read_owned_hinted(
+                qid,
+                claim.pid,
+                off,
+                &mut file_hint,
+            ) {
+                Ok(Some(r)) => Some((r.base_offset, r.created_at_us, r.count, r.payload)),
+                Ok(None) if !waited => {
+                    waited = true;
+                    use crate::rsm::dbgctr::{inc, C};
+                    inc(&C.render_gap_claims, 1);
+                    let before = ql.describe(qid, claim.pid, off);
+                    let mut got = None;
+                    for _ in 0..50 {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                        if let Ok(Some(r)) = ql.read_owned(qid, claim.pid, off) {
+                            got = Some(r);
+                            break;
                         }
-                        Ok(None) => None,
-                        Err(e) => {
-                            return Err(format!(
-                                "read pop payload (qlog) at pid {} off {off}: {e}",
-                                claim.pid
-                            ))
+                    }
+                    static LOGGED: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(0);
+                    if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40 {
+                        // Through the logger, not `eprintln!`: that
+                        // macro panics when stderr cannot be written.
+                        tracing::warn!(
+                            target: "pop",
+                            "RENDER_GAP pid={} off={off} claim={}..={} attempt={} recovered={} | {before} || after: {}",
+                            claim.pid,
+                            claim.start_offset,
+                            claim.end_offset,
+                            claim.delivery_attempt,
+                            got.is_some(),
+                            ql.describe(qid, claim.pid, off)
+                        );
+                    }
+                    match got {
+                        Some(r) => {
+                            inc(&C.render_gap_recovered, 1);
+                            Some((r.base_offset, r.created_at_us, r.count, r.payload))
                         }
+                        None => None,
                     }
                 }
-                _ => match reader.read_at_within(info.bucket, claim.pid, off, &info.sealed, dl) {
-                    Ok(Some(f)) => Some((f.base_offset, f.created_at_us, f.count, f.blob)),
-                    Ok(None) => None,
-                    Err(e) => {
-                        return Err(format!(
-                            "read pop payload at pid {} off {off}: {e}",
-                            claim.pid
-                        ))
-                    }
-                },
+                Ok(None) => None,
+                Err(e) => {
+                    return Err(format!(
+                        "read pop payload (qlog) at pid {} off {off}: {e}",
+                        claim.pid
+                    ))
+                }
             };
             let (base, created_at_us, frame_count, blob) = match popped {
                 Some(t) => t,
@@ -192,10 +177,7 @@ fn render_pop_body_211(
             };
             let seg_created = iso_from_us(created_at_us);
             // A reading queue's links, read through to their messages.
-            let blob = match qlog_reader {
-                Some(ql) => crate::rsm::route::link::resolve(ql, blob, &mut retained),
-                None => blob,
-            };
+            let blob = crate::rsm::route::link::resolve(ql, blob, &mut retained);
             let frames = unpack_frames_ref(&blob);
             if let Some(frames) = frames {
                 for (i, fr) in frames.iter().enumerate() {
@@ -393,7 +375,7 @@ fn claims_of(
         conflated: false,
     }];
     let mut infos = std::collections::HashMap::new();
-    render_part_infos(&f.store, tenant, &claims, &mut infos).expect("infos");
+    render_part_infos(&f.store, &claims, &mut infos).expect("infos");
     (claims, infos)
 }
 
@@ -406,7 +388,6 @@ fn old_answer(
 ) -> String {
     let mut out = render_pop_body_211(
         &f.store,
-        f.qlog_reader.as_ref(),
         &f.reader,
         &f.encryption,
         crate::config::DEFAULT_TENANT,
@@ -415,7 +396,6 @@ fn old_answer(
         "w-1",
         false,
         claims,
-        Deadline::after(Duration::from_secs(10)),
         infos,
     )
     .expect("2.11 render")
@@ -456,7 +436,6 @@ async fn new_answer(
     let (tx, rx) = tokio::sync::oneshot::channel();
     let store = f.store.clone();
     let reader = f.reader.clone();
-    let ql = f.qlog_reader.clone();
     let enc = f.encryption.clone();
     let (claims, infos) = (claims.to_vec(), clone_infos(infos));
     let queue = queue.to_string();
@@ -473,7 +452,6 @@ async fn new_answer(
         sink.flags = echo.flags();
         let res = render_pop_body(
             &store,
-            ql.as_ref(),
             &reader,
             &enc,
             crate::config::DEFAULT_TENANT,
@@ -482,7 +460,6 @@ async fn new_answer(
             "w-1",
             false,
             &claims,
-            Deadline::after(Duration::from_secs(10)),
             &infos,
             &echo,
             &mut sink,
@@ -515,8 +492,6 @@ fn clone_infos(
                 PartInfo {
                     name: i.name.clone(),
                     queue: i.queue.clone(),
-                    bucket: i.bucket,
-                    sealed: i.sealed.clone(),
                     log_start: i.log_start,
                 },
             )

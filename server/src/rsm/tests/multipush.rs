@@ -16,11 +16,11 @@ use crate::rsm::batcher::{
 };
 use crate::rsm::entry::{Outcome, PushVerdict};
 use crate::rsm::planner::PushCommand;
+use crate::rsm::qlog::{Fsync, QLogOptions};
 use crate::rsm::replicator::local::{LocalReplicator, NoWaker, OpenConfig};
-use crate::rsm::replicator::log::{Fsync, LogOptions};
 use crate::rsm::store::{HeedStore, Store, TypedReads};
 
-use super::apply::{cfg, seg_opts, store_opts};
+use super::apply::{cfg, store_opts};
 use super::planner_harness::{item, qcfg, rid, TENANT};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -41,17 +41,11 @@ fn open_repl(dir: &Path, store: Arc<HeedStore>) -> LocalReplicator<HeedStore> {
         store,
         OpenConfig {
             node_id: 1,
-            log_dir: dir.join("log"),
-            log_opts: LogOptions {
-                segment_bytes: 64 << 10,
-                fsync: Fsync::Off,
-            },
-            seg_root: dir.join("seg"),
-            seg_opts: seg_opts(),
+            data_dir: dir.to_path_buf(),
+            qopts: QLogOptions::testing_durable(8 << 10, Fsync::Data),
             apply_cfg: cfg(),
             apply_channel_capacity: 64,
             replay_deadline: Duration::from_secs(30),
-            writer_pipeline: crate::rsm::replicator::local::writer_pipeline_from_env(),
         },
         Arc::new(NoWaker),
         Arc::new(SystemClock),

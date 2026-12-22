@@ -79,7 +79,7 @@ use std::time::{Duration, Instant};
 
 use super::{push_items, refused_items, Command, InEntry, Reply, Slot};
 use crate::rsm::dedup::DedupFront;
-use crate::rsm::effect::{Effect, QueueConfig};
+use crate::rsm::effect::{Assigns, Effect, QueueConfig};
 use crate::rsm::entry::{
     Entry, KvOpOutcome, KvOutcome, Outcome, PushOutcome, PushVerdict, RequestId,
 };
@@ -92,7 +92,6 @@ use crate::rsm::planner::{
     PartShard, Plan, PlanConfig, Planner, PushCommand, Refusal, ShardMask, Undo, NEW_SHARD,
 };
 use crate::rsm::qlog::set::QLogReader;
-use crate::rsm::segments::Reader;
 use crate::rsm::state::Committed;
 use crate::rsm::store::{Reads, Store};
 
@@ -598,7 +597,33 @@ impl<'p, 'a, R: Reads + ?Sized> Router<'p, 'a, R> {
                 | Effect::TraceRecord { .. }
                 | Effect::Noop => {}
                 Effect::GroupUpsert { .. } | Effect::GroupDelete { .. } => pl.late = true,
-                _ => return Ok(false),
+                Effect::QueueUpsert { .. }
+                | Effect::QueueDelete { .. }
+                | Effect::PartitionCreate { .. }
+                | Effect::PartitionDelete { .. }
+                | Effect::Append { .. }
+                | Effect::Watermark { .. }
+                | Effect::KvPut { .. }
+                | Effect::KvDelete { .. }
+                | Effect::TimerUpsert { .. }
+                | Effect::TimerDelete { .. }
+                | Effect::TimerBackoff { .. }
+                | Effect::TraceExpire { .. }
+                | Effect::FlagSet { .. }
+                | Effect::QuotaSet { .. }
+                | Effect::EphemeralConfigSet { .. }
+                | Effect::EphemeralConfigDelete { .. }
+                | Effect::GarbageAdd { .. }
+                | Effect::DeleteChunk { .. }
+                | Effect::RequestIdsExpire { .. }
+                | Effect::ClusterVersionSet { .. }
+                | Effect::MembershipNote { .. }
+                | Effect::TenantPurge { .. }
+                | Effect::TraceTrim { .. }
+                | Effect::ImportRows { .. }
+                | Effect::CountersRaise { .. }
+                | Effect::MoveUnindex { .. }
+                | Effect::MoveDrop { .. } => return Ok(false),
             }
         }
         Ok(true)
@@ -753,7 +778,35 @@ fn effect_writes(e: &Effect, out: &mut Vec<u64>) {
         | Effect::TimerBackoff {
             tenant, queue, key, ..
         } => out.push(footprint::timer(tenant, queue, key)),
-        _ => {}
+        // No state of the planner's, or never a home's ([`home_may_log`]).
+        Effect::Noop
+        | Effect::QueueDelete { .. }
+        | Effect::PartitionDelete { .. }
+        | Effect::CursorSet { .. }
+        | Effect::CursorDelete { .. }
+        | Effect::DlqInsert { .. }
+        | Effect::DlqDelete { .. }
+        | Effect::StreamsQueryUpsert { .. }
+        | Effect::StreamsStatePut { .. }
+        | Effect::StreamsStateDelete { .. }
+        | Effect::TraceAppend { .. }
+        | Effect::TraceExpire { .. }
+        | Effect::FlagSet { .. }
+        | Effect::QuotaSet { .. }
+        | Effect::EphemeralConfigSet { .. }
+        | Effect::EphemeralConfigDelete { .. }
+        | Effect::GarbageAdd { .. }
+        | Effect::DeleteChunk { .. }
+        | Effect::RequestIdsExpire { .. }
+        | Effect::ClusterVersionSet { .. }
+        | Effect::MembershipNote { .. }
+        | Effect::TenantPurge { .. }
+        | Effect::TraceRecord { .. }
+        | Effect::TraceTrim { .. }
+        | Effect::ImportRows { .. }
+        | Effect::CountersRaise { .. }
+        | Effect::MoveUnindex { .. }
+        | Effect::MoveDrop { .. } => {}
     }
 }
 
@@ -1245,20 +1298,21 @@ impl Numbering {
     /// versions still rise in the order its group planned.
     fn assign(&mut self, effects: &[Effect], next: &mut (u64, u64)) {
         for e in effects {
-            match e {
-                Effect::PartitionCreate { pid, .. } => {
-                    if is_placeholder(*pid) && !give(&mut self.pids, *pid, next.0) {
+            match e.assigns() {
+                Assigns::Pid(pid) => {
+                    if is_placeholder(pid) && !give(&mut self.pids, pid, next.0) {
                         self.ok = false;
                     }
                     next.0 += 1;
                 }
-                Effect::KvPut { version, .. } => {
-                    if is_placeholder(*version) && !give(&mut self.kvs, *version, next.1) {
+                Assigns::KvVersion(version) => {
+                    if is_placeholder(version) && !give(&mut self.kvs, version, next.1) {
                         self.ok = false;
                     }
                     next.1 += 1;
                 }
-                _ => {}
+                // A raise is of the next entry's base, not of this one's.
+                Assigns::KvRaise(_) | Assigns::Nothing => {}
             }
         }
     }
@@ -1444,8 +1498,7 @@ impl Numbering {
 pub(super) struct Cx<'c> {
     pub(super) now_us: i64,
     pub(super) cfg: &'c PlanConfig,
-    pub(super) reader: &'c Option<Reader>,
-    pub(super) qlog_reader: &'c Option<QLogReader>,
+    pub(super) reader: &'c Option<QLogReader>,
     pub(super) started: Instant,
     pub(super) budget: Duration,
     /// The committed partition counter the cycle read when it began: a pid at
@@ -1599,37 +1652,12 @@ pub(super) fn plan_commands<S: Store + 'static, R: Reads + ?Sized>(
     let t0 = Instant::now();
     let n = batch.len();
     let threads = sched.threads();
-    let mut slots: Vec<Option<Slot>> = (0..n).map(|_| None).collect();
     let mut cmds: Vec<Option<Command>> = batch.into_iter().map(Some).collect();
-
-    // S5: request ids, once. `firsts` maps an id the batch plans to the
-    // position planning it; a later command with it waits for the end.
-    let mut firsts: HashMap<RequestId, usize, FxBuild> = HashMap::default();
-    let mut dups: Vec<(usize, usize)> = Vec::new();
-    let mut plan: Vec<usize> = Vec::with_capacity(n);
-    for (i, c) in cmds.iter().enumerate() {
-        let Some(cmd) = c else { continue };
-        let id = cmd.request_id();
-        match planner.lookup_request_id(kept.overlay(), &id) {
-            Err(refusal) => slots[i] = Some(Slot::Immediate(Reply::Refused(refusal))),
-            Ok(Lookup::Committed(outcome)) => {
-                slots[i] = Some(Slot::Immediate(Reply::Done { outcome, at: None }))
-            }
-            Ok(Lookup::InFlight(outcome)) => {
-                slots[i] = Some(Slot::InFlightHit {
-                    request_id: id,
-                    outcome,
-                })
-            }
-            Ok(Lookup::Miss) => match firsts.get(&id) {
-                Some(&first) => dups.push((i, first)),
-                None => {
-                    firsts.insert(id, i);
-                    plan.push(i);
-                }
-            },
-        }
-    }
+    let Ids {
+        mut slots,
+        plan,
+        dups,
+    } = look_up_ids(planner, kept.overlay(), &cmds);
 
     // The batch cut into runs at the commands that plan on their own (S3),
     // and each command of a run sent to its home or kept for after the homes
@@ -1907,14 +1935,7 @@ pub(super) fn plan_commands<S: Store + 'static, R: Reads + ?Sized>(
         p.here(kept.overlay_mut())?;
     }
 
-    // S5: a later command with an id the batch planned.
-    for (i, first) in dups {
-        let Some(cmd) = cmds[i].take() else { continue };
-        slots[i] = Some(match &slots[first] {
-            Some(Slot::Logged(cmd)) => Slot::SameCycle(*cmd),
-            _ => Slot::Deferred(Box::new(cmd)),
-        });
-    }
+    let slots = answers(&mut cmds, slots, dups);
     // What is left are the planned commands: their frames are in the entry.
     sched.discard(cmds);
 
@@ -1931,24 +1952,113 @@ pub(super) fn plan_commands<S: Store + 'static, R: Reads + ?Sized>(
         }
         .fetch_add(1, Ordering::Relaxed);
     }
-    let slots = slots
-        .into_iter()
-        .map(|s| {
-            s.unwrap_or_else(|| {
-                Slot::Immediate(Reply::Refused(Refusal::retry(
-                    "internal",
-                    "a command the scheduler did not answer",
-                )))
-            })
-        })
-        .collect();
     Ok((slots, mode))
 }
 
-/// The single planner's loop over `positions`: each command whole, against
-/// the kept overlay, logged into the entry in order. Past the planning budget
-/// the rest go to the next cycle (one command at least, as the single planner
-/// does).
+/// The single planner ([`super::plan_cycle_blocking`] with one planning
+/// thread): the whole batch on the cycle thread, in order.
+pub(super) fn plan_on_one_thread<R: Reads + ?Sized>(
+    planner: &Planner<'_, R>,
+    ov: &mut Overlay,
+    entry: &mut Entry,
+    batch: Vec<Command>,
+    cx: &Cx<'_>,
+) -> Vec<Slot> {
+    let n = batch.len();
+    let mut cmds: Vec<Option<Command>> = batch.into_iter().map(Some).collect();
+    let Ids {
+        mut slots,
+        plan,
+        dups,
+    } = look_up_ids(planner, ov, &cmds);
+    let mut cut = false;
+    plan_serial(
+        planner, ov, entry, &mut cmds, &plan, &mut slots, cx, n, &mut cut,
+    );
+    answers(&mut cmds, slots, dups)
+}
+
+/// What the batch's request ids say before anything is planned (S5).
+struct Ids {
+    /// By position: the answer of a command whose id has one already.
+    slots: Vec<Option<Slot>>,
+    /// The commands to plan, in batch order.
+    plan: Vec<usize>,
+    /// Each later command with an id the batch plans, and the position
+    /// planning it: it waits for the end ([`answers`]).
+    dups: Vec<(usize, usize)>,
+}
+
+fn look_up_ids<R: Reads + ?Sized>(
+    planner: &Planner<'_, R>,
+    ov: &Overlay,
+    cmds: &[Option<Command>],
+) -> Ids {
+    let mut slots: Vec<Option<Slot>> = (0..cmds.len()).map(|_| None).collect();
+    let mut firsts: HashMap<RequestId, usize, FxBuild> = HashMap::default();
+    let mut dups: Vec<(usize, usize)> = Vec::new();
+    let mut plan: Vec<usize> = Vec::with_capacity(cmds.len());
+    for (i, c) in cmds.iter().enumerate() {
+        let Some(cmd) = c else { continue };
+        let id = cmd.request_id();
+        match planner.lookup_request_id(ov, &id) {
+            Err(refusal) => slots[i] = Some(Slot::Immediate(Reply::Refused(refusal))),
+            Ok(Lookup::Committed(outcome)) => {
+                slots[i] = Some(Slot::Immediate(Reply::Done { outcome, at: None }))
+            }
+            Ok(Lookup::InFlight(outcome)) => {
+                slots[i] = Some(Slot::InFlightHit {
+                    request_id: id,
+                    outcome,
+                })
+            }
+            Ok(Lookup::Miss) => match firsts.get(&id) {
+                Some(&first) => dups.push((i, first)),
+                None => {
+                    firsts.insert(id, i);
+                    plan.push(i);
+                }
+            },
+        }
+    }
+    Ids { slots, plan, dups }
+}
+
+/// The batch's slots once it is planned: a later command with an id the batch
+/// planned waits on that command's entry, or goes to the next cycle when it
+/// logged nothing (S5).
+fn answers(
+    cmds: &mut [Option<Command>],
+    mut slots: Vec<Option<Slot>>,
+    dups: Vec<(usize, usize)>,
+) -> Vec<Slot> {
+    for (i, first) in dups {
+        let Some(cmd) = cmds[i].take() else { continue };
+        slots[i] = Some(match &slots[first] {
+            Some(Slot::Logged(cmd)) => Slot::SameCycle(*cmd),
+            _ => Slot::Deferred(Box::new(cmd)),
+        });
+    }
+    let unanswered = || {
+        Slot::Immediate(Reply::Refused(Refusal::retry(
+            "internal",
+            "a command the planner did not answer",
+        )))
+    };
+    slots
+        .into_iter()
+        .map(|s| s.unwrap_or_else(unanswered))
+        .collect()
+}
+
+/// The command loop over `positions`: each command whole, against the
+/// overlay, logged into the entry in order. Past the planning budget the rest
+/// go to the next cycle (one command at least).
+///
+/// A command folds exactly what it logs: a refused or empty one folds nothing
+/// (a refused transaction restores the overlay). One that folded and was not
+/// logged left effects in the overlay that no entry carries, which the cycle's
+/// check of every fold against its entry finds: the overlay is then not kept.
 #[allow(clippy::too_many_arguments)]
 fn plan_serial<R: Reads + ?Sized>(
     planner: &Planner<'_, R>,
@@ -2085,12 +2195,11 @@ fn plan_parallel<S: Store + 'static, R: Reads + ?Sized>(
             base.clone(),
             tx.clone(),
         );
-        let (cfg, reader, qlog) = (cx.cfg.clone(), cx.reader.clone(), cx.qlog_reader.clone());
+        let (cfg, reader) = (cx.cfg.clone(), cx.reader.clone());
         let (now_us, base_pid) = (cx.now_us, cx.base_pid);
         let job: Job = Box::new(move || {
             let out = store.read(|r| {
                 let mut p = Planner::new(Committed::new(r), now_us, cfg, &front, reader);
-                p.set_qlog_reader(qlog);
                 p.set_base_pid(base_pid);
                 if CHECK_KEYS {
                     p.record_touches();
@@ -2124,7 +2233,6 @@ fn plan_parallel<S: Store + 'static, R: Reads + ?Sized>(
             planner.front(),
             cx.reader.clone(),
         );
-        p.set_qlog_reader(cx.qlog_reader.clone());
         p.set_base_pid(cx.base_pid);
         if CHECK_KEYS {
             p.record_touches();
@@ -2496,10 +2604,10 @@ fn assemble<R: Reads + ?Sized>(
     let mut num = Numbering::new(groups);
     let mut next = entry.effects[..e0].iter().fold(
         (entry.pid_base, entry.kv_version_base),
-        |(p, k), e| match e {
-            Effect::PartitionCreate { .. } => (p + 1, k),
-            Effect::KvPut { .. } => (p, k + 1),
-            _ => (p, k),
+        |(p, k), e| match e.assigns() {
+            Assigns::Pid(_) => (p + 1, k),
+            Assigns::KvVersion(_) => (p, k + 1),
+            Assigns::KvRaise(_) | Assigns::Nothing => (p, k),
         },
     );
     num.assign(&entry.effects[e0..], &mut next);

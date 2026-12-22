@@ -28,15 +28,13 @@ use bytes::Bytes;
 
 use crate::rsm::apply::{self, state_digest, StateDigest, SystemClock};
 use crate::rsm::entry::encode_entry;
+use crate::rsm::qlog::{Fsync, QLogOptions};
 use crate::rsm::replicator::local::{NoWaker, OpenConfig};
-use crate::rsm::replicator::log::{Fsync, LogOptions};
-use crate::rsm::replicator::raft::{
-    qlog_options, snapshot, ClusterConfig, RaftOpts, RaftReplicator,
-};
+use crate::rsm::replicator::raft::{snapshot, ClusterConfig, RaftOpts, RaftReplicator};
 use crate::rsm::replicator::{Replicator, Role};
 use crate::rsm::store::{HeedStore, Store};
 
-use super::apply::{cfg, run_workload, seg_opts, store_opts, Node, Workload};
+use super::apply::{cfg, run_workload, store_opts, Node, Workload};
 use super::ports::free_ports;
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -79,24 +77,12 @@ fn scratch(tag: &str) -> PathBuf {
 fn node_config(dir: &Path, id: u64) -> OpenConfig {
     OpenConfig {
         node_id: id,
-        log_dir: dir.join("log"),
-        log_opts: LogOptions {
-            segment_bytes: 64 << 10,
-            fsync: Fsync::Off,
-        },
-        seg_root: dir.join("seg"),
+        data_dir: dir.to_path_buf(),
         // Small queue-log files: catch-up and snapshots cross many of them.
-        seg_opts: crate::rsm::segments::Options {
-            segment_bytes: 64 << 10,
-            ..seg_opts()
-        },
-        apply_cfg: apply::ApplyConfig {
-            qlog: true,
-            ..cfg()
-        },
+        qopts: QLogOptions::testing_durable(64 << 10, Fsync::Data),
+        apply_cfg: cfg(),
         apply_channel_capacity: 64,
         replay_deadline: Duration::from_secs(60),
-        writer_pipeline: false,
     }
 }
 
@@ -149,7 +135,7 @@ fn open_node_in(
     opts: RaftOpts,
 ) -> RaftReplicator<HeedStore> {
     let cfg = node_config(dir, id);
-    snapshot::apply_pending(dir, qlog_options(&cfg)).expect("apply a pending snapshot");
+    snapshot::apply_pending(dir, cfg.qopts).expect("apply a pending snapshot");
     let store = Arc::new(HeedStore::open(&dir.join("store"), &store_opts()).expect("store"));
     RaftReplicator::open_with(
         store,
@@ -2158,7 +2144,7 @@ fn try_open_node_in(
     opts: RaftOpts,
 ) -> std::io::Result<RaftReplicator<HeedStore>> {
     let cfg = node_config(dir, id);
-    snapshot::apply_pending(dir, qlog_options(&cfg))?;
+    snapshot::apply_pending(dir, cfg.qopts)?;
     let store = Arc::new(
         HeedStore::open(&dir.join("store"), &store_opts())
             .map_err(|e| std::io::Error::other(e.to_string()))?,
@@ -2915,7 +2901,7 @@ async fn an_entry_every_node_refuses_is_skipped_and_leaves_nothing_behind() {
             "node {} lists the skip: {st}",
             i + 1
         );
-        let qr = n.qlog_reader().expect("qlog reader");
+        let qr = n.qlog_reader();
         let mut reread = 0;
         for o in base..base + 3 {
             if let Some(rec) = qr.read_owned(qid, pid, o).expect("read") {

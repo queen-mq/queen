@@ -126,28 +126,8 @@ pub const SWEEP_LIMIT_DEFAULT: usize = 512;
 pub fn max_value_bytes() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
-        let raw = std::env::var("QUEEN_KV_MAX_VALUE_BYTES").ok();
-        let n = value_ceiling(raw.as_deref());
-        if raw
-            .as_deref()
-            .is_some_and(|r| r.trim().parse::<usize>().ok() != Some(n))
-        {
-            tracing::warn!(
-                target: "boot",
-                value = raw.as_deref().unwrap_or(""),
-                ceiling = n,
-                "QUEEN_KV_MAX_VALUE_BYTES is not a positive byte count; using the default"
-            );
-        }
-        n
+        crate::config::env_positive("QUEEN_KV_MAX_VALUE_BYTES", MAX_VALUE_BYTES_DEFAULT)
     })
-}
-
-/// [`max_value_bytes`]'s parse: a positive byte count, anything else the default.
-pub fn value_ceiling(raw: Option<&str>) -> usize {
-    raw.and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or(MAX_VALUE_BYTES_DEFAULT)
 }
 
 const SEC_US: i64 = 1_000_000;

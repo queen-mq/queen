@@ -53,7 +53,7 @@ use bytes::Bytes;
 use serde_json::json;
 use tokio::sync::watch;
 
-use crate::rsm::apply::{self, state_digest, StateDigest, SystemClock};
+use crate::rsm::apply::{state_digest, StateDigest, SystemClock};
 use crate::rsm::batcher::{
     Batcher, BatcherConfig, Command, CommandTx, LinkBoot, LinkOp, LinkSubmission, LinkTx, Reply,
     Submission, DIVERGED_CODE, NOT_STANDBY_CODE, OUT_OF_SEQUENCE_CODE,
@@ -68,8 +68,8 @@ use crate::rsm::link::{self, Cursor, Position, Role};
 use crate::rsm::planner::kv::{parse_ops, KvCommand};
 use crate::rsm::planner::timers::{parse_timer_ops, TimersCommand};
 use crate::rsm::planner::{EffectsCommand, PushCommand};
+use crate::rsm::qlog::{Fsync, QLogOptions};
 use crate::rsm::replicator::local::{NoWaker, OpenConfig};
-use crate::rsm::replicator::log::{Fsync, LogOptions};
 use crate::rsm::replicator::raft::RaftReplicator;
 use crate::rsm::replicator::{
     AppliedAt, Membership, MembershipChange, NodeId, ProposeError, ReplError, ReplMetrics,
@@ -77,7 +77,7 @@ use crate::rsm::replicator::{
 };
 use crate::rsm::store::{HeedStore, Keyspace, Reads, Store, TypedReads};
 
-use super::apply::{cfg, seg_opts, store_opts, Workload, QUEUE, TENANT};
+use super::apply::{cfg, store_opts, Workload, QUEUE, TENANT};
 use super::planner_harness::{cursor_row, item, qcfg, rid};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -98,20 +98,11 @@ fn scratch(tag: &str) -> PathBuf {
 fn repl_config(dir: &Path) -> OpenConfig {
     OpenConfig {
         node_id: 1,
-        log_dir: dir.join("log"),
-        log_opts: LogOptions {
-            segment_bytes: 64 << 10,
-            fsync: Fsync::Off,
-        },
-        seg_root: dir.join("seg"),
-        seg_opts: seg_opts(),
-        apply_cfg: apply::ApplyConfig {
-            qlog: true,
-            ..cfg()
-        },
+        data_dir: dir.to_path_buf(),
+        qopts: QLogOptions::testing_durable(8 << 10, Fsync::Data),
+        apply_cfg: cfg(),
         apply_channel_capacity: 64,
         replay_deadline: Duration::from_secs(30),
-        writer_pipeline: false,
     }
 }
 

@@ -34,7 +34,7 @@ use crate::rsm::replicator::raft::cluster::group_raft_addr;
 use crate::rsm::replicator::raft::{ClusterConfig, RaftOpts};
 
 use super::moving::{billing_part, finish_part, prepare_part, set_owner_row, through};
-use super::ports::free_ports;
+use super::ports::free_port_runs;
 
 const TENANT: &str = "acme";
 const TOKEN: &str = "the-sub-clusters-token";
@@ -42,6 +42,12 @@ const TOKEN: &str = "the-sub-clusters-token";
 const SUB0: &[u64] = &[1, 2, 3];
 const SUB1: &[u64] = &[4, 5, 6];
 const CATALOG: &[u64] = &[1, 2, 3];
+
+/// The ports of the six nodes. One of sub-cluster 1 listens on its port plus
+/// one (raft group 1), so each node has two.
+fn node_ports() -> Vec<u16> {
+    free_port_runs(SUB0.len() + SUB1.len(), 2)
+}
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -338,7 +344,7 @@ async fn api(r: &dyn Rsm, method: &str, path: &str, body: Value) -> (u16, Value)
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_sub_cluster_joins_by_reporting_and_every_router_reaches_it() {
     let root = scratch("join");
-    let ports = free_ports(6);
+    let ports = node_ports();
     // Sub-cluster 0 and the catalog, alone first.
     let mut sub0 = open_nodes(&root, &ports, SUB0, 0, SUB0).await.into_iter();
     let (n1, n2, n3) = (
@@ -698,7 +704,7 @@ async fn a_sub_cluster_joins_by_reporting_and_every_router_reaches_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_retired_number_is_refused_and_a_node_keeps_its_sub_cluster() {
     let root = scratch("retired");
-    let ports = free_ports(6);
+    let ports = node_ports();
     let mut sub0 = open_nodes(&root, &ports, SUB0, 0, SUB0).await.into_iter();
     let (n1, n2, n3) = (
         sub0.next().unwrap(),
@@ -809,7 +815,7 @@ async fn a_retired_number_is_refused_and_a_node_keeps_its_sub_cluster() {
 async fn a_one_node_sub_cluster_takes_no_part_in_steps_across_namespaces() {
     const ONE: &[u64] = &[4];
     let root = scratch("one");
-    let ports = free_ports(6);
+    let ports = node_ports();
     let mut sub0 = open_nodes(&root, &ports, SUB0, 0, SUB0).await.into_iter();
     let (n1, n2, n3) = (
         sub0.next().unwrap(),
@@ -866,7 +872,7 @@ async fn a_one_node_sub_cluster_takes_no_part_in_steps_across_namespaces() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_move_whose_driver_died_is_settled_by_the_catalog() {
     let root = scratch("died");
-    let ports = free_ports(6);
+    let ports = node_ports();
     let mut sub0 = open_nodes(&root, &ports, SUB0, 0, SUB0).await.into_iter();
     let (n1, n2, n3) = (
         sub0.next().unwrap(),
@@ -1216,7 +1222,7 @@ async fn router_over(n: &Node, way: &Arc<Way>) -> Arc<GroupRouter> {
 /// every node knowing them all.
 async fn two_sub_clusters(tag: &str) -> (PathBuf, Vec<Node>) {
     let root = scratch(tag);
-    let ports = free_ports(6);
+    let ports = node_ports();
     let mut nodes = open_nodes(&root, &ports, SUB0, 0, SUB0).await;
     nodes.extend(open_nodes(&root, &ports, SUB1, 1, SUB1).await);
     let all: Vec<&Node> = nodes.iter().collect();
@@ -1818,7 +1824,7 @@ async fn a_tenants_new_home_is_recorded_once_the_catalog_takes_writes_again() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_namespace_placed_away_from_home_takes_pushes_after_its_move() {
     let root = scratch("placed-away");
-    let ports = free_ports(6);
+    let ports = node_ports();
     let mut sub0 = open_nodes(&root, &ports, SUB0, 0, SUB0).await.into_iter();
     let (n1, n2, n3) = (
         sub0.next().unwrap(),
@@ -1942,7 +1948,7 @@ async fn a_namespace_placed_away_from_home_takes_pushes_after_its_move() {
 async fn an_ephemeral_queue_is_served_only_where_its_namespace_lives_after_a_move() {
     use crate::rsm::facade::EphHome;
     let root = scratch("eph-moved");
-    let ports = free_ports(6);
+    let ports = node_ports();
     let sub0 = open_nodes(&root, &ports, SUB0, 0, SUB0).await;
     let sub1 = open_nodes(&root, &ports, SUB1, 1, SUB1).await;
     let all: Vec<&Node> = sub0.iter().chain(sub1.iter()).collect();
@@ -2075,7 +2081,7 @@ async fn an_ephemeral_queue_is_served_only_where_its_namespace_lives_after_a_mov
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_catalog_read_is_answered_while_the_first_member_is_silent() {
     let root = scratch("silent-member");
-    let ports = free_ports(6);
+    let ports = node_ports();
     let sub0 = open_nodes(&root, &ports, SUB0, 0, SUB0).await;
     let all: Vec<&Node> = sub0.iter().collect();
     ready(&all).await;
@@ -2151,7 +2157,7 @@ async fn a_catalog_read_is_answered_while_the_first_member_is_silent() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn the_overview_and_the_health_score_cover_every_sub_cluster() {
     let root = scratch("whole");
-    let ports = free_ports(6);
+    let ports = node_ports();
     let sub0 = open_nodes(&root, &ports, SUB0, 0, SUB0).await;
     ready(&sub0.iter().collect::<Vec<_>>()).await;
     let sub1 = open_nodes(&root, &ports, SUB1, 1, SUB1).await;
@@ -2264,7 +2270,7 @@ fn only_the_catalogs_own_nodes_take_themselves_for_its_members() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn sub_cluster_ephemeral_controls_and_kafka_topology_and_buckets() {
     let root = scratch("eph-kafka-sc");
-    let ports = free_ports(6);
+    let ports = node_ports();
     let sub0 = open_nodes(&root, &ports, SUB0, 0, SUB0).await;
     let sub1 = open_nodes(&root, &ports, SUB1, 1, SUB1).await;
     let all: Vec<&Node> = sub0.iter().chain(sub1.iter()).collect();
@@ -2444,7 +2450,7 @@ async fn sub_cluster_ephemeral_controls_and_kafka_topology_and_buckets() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_tenant_home_moves_between_sub_clusters_and_undoes_cleanly() {
     let root = scratch("home-move");
-    let ports = free_ports(6);
+    let ports = node_ports();
     let sub0 = open_nodes(&root, &ports, SUB0, 0, SUB0).await;
     let sub1 = open_nodes(&root, &ports, SUB1, 1, SUB1).await;
     let all: Vec<&Node> = sub0.iter().chain(sub1.iter()).collect();
@@ -2835,8 +2841,9 @@ async fn a_multi_sub_cluster_standby_replays_moves_mirrors_catalog_and_promotes(
 
     const LINK_TOKEN: &str = "multi-sc-link-secret";
     let root = scratch("multi-sc-link");
-    let src_ports = free_ports(2);
-    let sb_ports = free_ports(2);
+    // Sub-clusters 0 and 2: a node listens on its port plus its number.
+    let src_ports = free_port_runs(2, 3);
+    let sb_ports = free_port_runs(2, 3);
 
     // Helper: open a 1-node sub-cluster with optional link_token (source) and
     // optional data-group LinkSetup (standby). Catalog group ALWAYS gets
@@ -3267,7 +3274,7 @@ async fn the_operator_reads_changes_and_probes_each_group_alone() {
     use crate::rsm::facade::KvReq;
     use crate::rsm::replicator::MembershipChange;
     let root = scratch("operator");
-    let ports = free_ports(6);
+    let ports = node_ports();
     let sub0 = open_nodes(&root, &ports, SUB0, 0, SUB0).await;
     ready(&sub0.iter().collect::<Vec<_>>()).await;
     let sub1 = open_nodes(&root, &ports, SUB1, 1, SUB1).await;

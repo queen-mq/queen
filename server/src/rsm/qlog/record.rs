@@ -1,7 +1,6 @@
 //! The per-queue log record of `ALICE_PGLESS_NEWARCH.md` §3.1 — one
-//! [`crate::rsm::effect::Effect::Append`]'s bytes on disk, extended from the
-//! segment [`crate::rsm::segments::frame`] with the leader's `seq` stamp and
-//! the cross-queue transaction envelope Phase B will fill in.
+//! [`crate::rsm::effect::Effect::Append`]'s bytes on disk, with the leader's
+//! `seq` stamp and the cross-queue transaction envelope Phase B will fill in.
 //!
 //! ```text
 //! len:u32 | xxh3:u64 | seq:u64 | pid:u64 | base_offset:u64 | count:u32 |
@@ -14,11 +13,10 @@
 //! marks a message record whose payload is stored zstd-compressed (the log
 //! writer's node-local codec, [`super::codec`]). [`Header::kind`] masks it off.
 //!
-//! Little-endian throughout, hand-rolled in the style of
-//! `segments/frame.rs` and the pgless `native/record.rs`: no serde on disk,
-//! every field written in one place and read in one place.
+//! Little-endian throughout, hand-rolled: no serde on disk, every field
+//! written in one place and read in one place.
 //!
-//! Two spans decide what the format can do, exactly as in `frame.rs`:
+//! Two spans decide what the format can do:
 //!
 //! - `len` counts every byte AFTER itself, so a scanner that has read the
 //!   first four bytes knows exactly where the next record starts without
@@ -130,9 +128,19 @@ pub fn stub_fields(payload: &[u8]) -> Option<(u64, u32)> {
 /// carry it; the kind is `txn_kind & !FLAG_PAYLOAD_ZSTD` ([`Header::kind`]).
 pub const FLAG_PAYLOAD_ZSTD: u8 = 0x80;
 
-/// One message's hash, in bytes: the xxh3_128 of its transaction id, exactly as
-/// [`crate::rsm::segments::frame::HASH_LEN`].
+/// One message's hash, in bytes: the xxh3_128 of its transaction id.
 pub const HASH_LEN: usize = 16;
+
+/// The bytes one append counts for: 40, its hash list and its payload.
+///
+/// It is NOT the length of its record here. It is the length its frame had in
+/// the segment files (`.seg`) of the first builds, and it stays that number
+/// because it is REPLICATED: the `retained_bytes` counters are sums of it, and
+/// a payload-free entry carries it in place of the payload
+/// ([`crate::rsm::effect::write_effect_payload_free`]).
+pub fn retained_len(count: u32, payload_len: usize) -> usize {
+    40 + count as usize * HASH_LEN + payload_len
+}
 
 /// The fixed, always-present prefix:
 /// `len:u32 | xxh3:u64 | seq:u64 | pid:u64 | base_offset:u64 | count:u32 |
@@ -153,10 +161,9 @@ pub const UNCHECKED_PREFIX: usize = 4 + 8; // 12
 /// `8 * n` bytes follows it).
 const TXN_ENVELOPE: usize = 16 + 2; // 18
 
-/// The largest `len` (body length) a record header may declare. As in
-/// `frame.rs` this is NOT the planner's entry cap; it is the bound that keeps a
-/// damaged or hostile header from being believed far enough to drive an
-/// allocation. It matches [`crate::rsm::segments::frame::MAX_FRAME_BODY_LEN`].
+/// The largest `len` (body length) a record header may declare. This is NOT
+/// the planner's entry cap; it is the bound that keeps a damaged or hostile
+/// header from being believed far enough to drive an allocation.
 pub const MAX_RECORD_BODY: u32 = 256 * 1024 * 1024;
 
 /// What a record's bytes can be wrong about. Every variant is a statement about

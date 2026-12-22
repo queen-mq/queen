@@ -2782,9 +2782,7 @@ fn reconcile_control(st: &AppState) {
 /// `QUEEN_EPHEMERAL_MEMBER_TTL_MS` (default 4000): a member the raft leader
 /// has not heard from for this long owns no ephemeral partition.
 fn member_ttl_ms() -> u64 {
-    std::env::var("QUEEN_EPHEMERAL_MEMBER_TTL_MS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
+    crate::config::env_u64("QUEEN_EPHEMERAL_MEMBER_TTL_MS")
         .filter(|v| *v >= 200)
         .unwrap_or(4_000)
 }

@@ -30,7 +30,7 @@ use crate::rsm::effect::{
 
 use super::keys::{self, Counter};
 use super::rows::{
-    self, DlqRow, EphConfigRow, FileRow, GarbageRow, GroupRow, KvRow, PartitionHead, PartitionRef,
+    self, DlqRow, EphConfigRow, GarbageRow, GroupRow, KvRow, PartitionHead, PartitionRef,
     PartitionRow, RequestIdRow, SegLocRow, StreamsStateRow,
 };
 use super::{Keyspace, Reads, Result, StoreError, Writes};
@@ -303,40 +303,6 @@ pub trait TypedReads: Reads {
     /// starts from a name asks. An empty garbage set answers without a lock.
     fn is_garbage(&self, pid: Pid) -> Result<bool> {
         self.get_with(Keyspace::Garbage, &keys::pid_key(pid), &mut |_| {})
-    }
-
-    /// The sealed segment files that hold data of a partition, in file order
-    /// (§6.1, G0 amendment). NODE-LOCAL: the file ids are this node's, so these
-    /// rows are never in a digest and never shipped (D8, I7; see the
-    /// [`super`] module header on the plan's wording).
-    fn scan_partition_files(
-        &self,
-        pid: Pid,
-        limit: usize,
-        cb: &mut dyn FnMut(u32) -> bool,
-    ) -> Result<usize> {
-        let prefix = keys::partition_files_prefix(pid);
-        let mut err: Option<StoreError> = None;
-        let n = self.scan_raw(
-            Keyspace::PartitionFiles,
-            &prefix,
-            &prefix,
-            limit,
-            &mut |k, _v| match keys::partition_files_file_of(k) {
-                Some(f) => cb(f),
-                None => {
-                    err = Some(StoreError::corrupt(
-                        Keyspace::PartitionFiles,
-                        "file id in key",
-                    ));
-                    false
-                }
-            },
-        )?;
-        match err {
-            Some(e) => Err(e),
-            None => Ok(n),
-        }
     }
 
     // -------------------------------------------------------------- cursors
@@ -899,48 +865,6 @@ pub trait TypedReads: Reads {
             None => Ok(n),
         }
     }
-
-    /// One segment file's row: its length at the last store commit, whether it
-    /// is sealed, its live bytes and its snapshot references (I11, §11.7).
-    fn file(&self, bucket: u16, file_id: u32) -> Result<Option<FileRow>> {
-        let k = keys::files(bucket, file_id);
-        decode_at(self, Keyspace::Files, &k, rows::file_decode)
-    }
-
-    /// Every segment file this node knows, in `(bucket, file_id)` order. This
-    /// is what recovery truncates to (§11.5 step 3).
-    fn scan_files(
-        &self,
-        limit: usize,
-        cb: &mut dyn FnMut(u16, u32, FileRow) -> bool,
-    ) -> Result<usize> {
-        let mut err: Option<StoreError> = None;
-        // The CAUSE travels with the refusal: a row this build cannot read is
-        // fatal for the node (§11.5 answers a disagreement by discarding the
-        // state directory), so "file row" alone leaves the operator unable to
-        // tell a version mismatch from damage.
-        let n = self.scan_raw(Keyspace::Files, &[], &[], limit, &mut |k, v| match (
-            keys::files_parts(k),
-            rows::file_decode(v),
-        ) {
-            (Some((b, f)), Ok(row)) => cb(b, f, row),
-            (None, _) => {
-                err = Some(StoreError::corrupt(Keyspace::Files, "file row key"));
-                false
-            }
-            (_, Err(e)) => {
-                err = Some(StoreError::corrupt(
-                    Keyspace::Files,
-                    format!("file row: {e}"),
-                ));
-                false
-            }
-        })?;
-        match err {
-            Some(e) => Err(e),
-            None => Ok(n),
-        }
-    }
 }
 
 impl<T: Reads + ?Sized> TypedReads for T {}
@@ -1074,18 +998,6 @@ pub trait TypedWrites: Writes {
 
     fn del_garbage(&mut self, pid: Pid) -> Result<bool> {
         self.del_raw(Keyspace::Garbage, &keys::pid_key(pid))
-    }
-
-    /// Record that this node's sealed file `file_id` holds data of `pid`
-    /// (node-local, written at seal, §11.7 reads it to decide a file's fate).
-    fn put_partition_file(&mut self, pid: Pid, file_id: u32) -> Result<()> {
-        let k = keys::partition_files(pid, file_id);
-        self.put_raw(Keyspace::PartitionFiles, &k, rows::UNIT)
-    }
-
-    fn del_partition_file(&mut self, pid: Pid, file_id: u32) -> Result<bool> {
-        let k = keys::partition_files(pid, file_id);
-        self.del_raw(Keyspace::PartitionFiles, &k)
     }
 
     // -------------------------------------------------------------- cursors
@@ -1373,38 +1285,6 @@ pub trait TypedWrites: Writes {
     fn del_seg_loc(&mut self, pid: Pid, base_offset: u64) -> Result<bool> {
         let k = keys::pid_u64_key(pid, base_offset);
         self.del_raw(Keyspace::SegLoc, &k)
-    }
-
-    fn put_file(&mut self, bucket: u16, file_id: u32, row: &FileRow) -> Result<()> {
-        let k = keys::files(bucket, file_id);
-        self.put_raw(Keyspace::Files, &k, &rows::file_encode(row))
-    }
-
-    fn del_file(&mut self, bucket: u16, file_id: u32) -> Result<bool> {
-        let k = keys::files(bucket, file_id);
-        self.del_raw(Keyspace::Files, &k)
-    }
-
-    /// Record a file's length at this commit: the second half of I11, always
-    /// in the same transaction as [`TypedWrites::set_applied`].
-    ///
-    /// It preserves the row's LIVENESS, which is the half of the row apply
-    /// must not lose (see [`FileRow`]); a caller that has the whole file state
-    /// — the apply thread, at every store commit — writes it with
-    /// [`TypedWrites::put_file`] instead.
-    fn set_file_len(&mut self, bucket: u16, file_id: u32, len: u64) -> Result<()> {
-        let mut row = self.file(bucket, file_id)?.unwrap_or(FileRow {
-            len: 0,
-            durable_len: 0,
-            sealed: false,
-            frames: 0,
-            retained_frames: 0,
-            retained_bytes: 0,
-            window_frames: 0,
-            snapshot_refs: 0,
-        });
-        row.len = len;
-        self.put_file(bucket, file_id, &row)
     }
 }
 

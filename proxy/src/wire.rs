@@ -29,8 +29,8 @@
 //! forwarding a body it could not count. That is the lesson of 2026-10-12: the
 //! binary bodies reached the broker uncounted for as long as "cannot read it"
 //! meant "let the broker answer". The layouts are the broker's own,
-//! server/src/rsm/facade/real.rs: `push_binary`, `frame_groups`, `txn_impl`
-//! and `render_pop_frames`.
+//! server/src/rsm/facade/txn_body.rs (`TxnBody`, `frame_groups`) and
+//! server/src/rsm/facade/real.rs (`push_binary`, `render_pop_frames`).
 
 /// First bytes of a binary push body, a binary transaction body and a framed
 /// pop answer.

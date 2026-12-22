@@ -1659,7 +1659,7 @@ fn a_freeze_writes_the_counters_of_what_came_before_it() {
     use crate::rsm::moving::{moving_flag, moving_flag_value, OwnerState};
     use crate::rsm::store::keys::Counter;
     use crate::rsm::store::{Store, TypedReads};
-    use crate::rsm::tests::apply::{cfg, seg_opts};
+    use crate::rsm::tests::apply::cfg;
     use crate::rsm::tests::planner_harness as h;
 
     let cell = h::Cell::new("freeze-counters");
@@ -1683,8 +1683,7 @@ fn a_freeze_writes_the_counters_of_what_came_before_it() {
         .expect("an entry");
     let (mut a, _) = Applier::open(
         cell.node.store(),
-        &cell.node.seg_dir(),
-        seg_opts(),
+        cell.node.path(),
         cfg(),
         Arc::new(NoNotify),
     )
@@ -4222,8 +4221,8 @@ const KEPT_WINDOW_S: u64 = 5;
 /// namespace that is not active here: the copy keeps its rows until the
 /// move's cleanup drops them, and the source goes on applying.
 ///
-/// `scan`: the background scanner (`QUEEN_RAFT_RETENTION_SCAN`, the default);
-/// otherwise the walk on the planner thread.
+/// `scan`: the background scanner, every real node's; otherwise the walk on the
+/// planner thread, which a node whose scanner did not start keeps.
 async fn kept_copy_past_its_retention(tag: &str, scan: bool) {
     use crate::rsm::moving::OwnerState;
     use crate::rsm::replicator::Replicator;
@@ -4429,12 +4428,11 @@ async fn a_timer_due_in_the_cycle_that_freezes_its_namespace_does_not_fire() {
 
 /// Regression for the Jepsen W32/W5/W18 I18 halt + serial-planner `cuts_entry`
 /// + `skip_marker_of`:
-/// 1. With `threads == 1` (`plan_commands_serial`), a `MoveOp::Take` raising
+/// 1. With `threads == 1` (`plan_on_one_thread`), a `MoveOp::Take` raising
 ///    `kv_version_next` cuts the entry so a KV write in the same batch is
 ///    deferred rather than stamped with a mismatched KV version.
 /// 2. Planning the deferred KV write in the very next cycle while `Take` is
-///    still in flight (both `KEEP_OVERLAY` advancing and `KEEP_OVERLAY` off /
-///    rebuilding) stamps `kv_version_base == raised`, and both entries apply
+///    still in flight (the kept overlay advanced, or rebuilt) stamps `kv_version_base == raised`, and both entries apply
 ///    without tripping `I18`.
 /// 3. `apply::skip_marker_of` on the `Take` entry advances `kv_version_base`
 ///    to the raised counter.
@@ -4447,7 +4445,7 @@ fn take_raising_kv_version_pipelined_and_serial_apply_without_i18() {
     use crate::rsm::planner::catalog::{CatalogCommand, CatalogOp};
     use crate::rsm::planner::kv::{KvCommand, KvExpiry, KvOp};
     use crate::rsm::planner::PlanConfig;
-    use crate::rsm::tests::apply::{cfg as apply_cfg, seg_opts};
+    use crate::rsm::tests::apply::cfg as apply_cfg;
     use crate::rsm::tests::planner_harness as h;
 
     const RAISED: u64 = 50_000;
@@ -4465,8 +4463,7 @@ fn take_raising_kv_version_pipelined_and_serial_apply_without_i18() {
     let apply_one = |index: u64, entry: Arc<crate::rsm::entry::Entry>| {
         let (mut a, _) = Applier::open(
             cell.node.store(),
-            &cell.node.seg_dir(),
-            seg_opts(),
+            cell.node.path(),
             apply_cfg(),
             Arc::new(NoNotify),
         )
@@ -4501,7 +4498,6 @@ fn take_raising_kv_version_pipelined_and_serial_apply_without_i18() {
     });
     let mut state = PlannerState::default();
     let keep = KeepCfg {
-        enabled: true,
         epoch: 1,
         verify: true,
         reset_every: 0,
@@ -4512,7 +4508,6 @@ fn take_raising_kv_version_pipelined_and_serial_apply_without_i18() {
         &mut state,
         keep,
         1,
-        None,
         None,
         Vec::new(),
         vec![arrive],
@@ -4528,7 +4523,7 @@ fn take_raising_kv_version_pipelined_and_serial_apply_without_i18() {
     let arrive_entry = out.entry.expect("arrive entry");
     apply_one(1, arrive_entry);
 
-    // 2. Same batch on 1 planner thread (`plan_commands_serial`): Take raising
+    // 2. Same batch on 1 planner thread (`plan_on_one_thread`): Take raising
     //    KV version to RAISED, followed by a KV write. Take must cut the entry.
     let take_cmd = Command::Catalog(CatalogCommand {
         request_id: h::rid(2),
@@ -4557,7 +4552,6 @@ fn take_raising_kv_version_pipelined_and_serial_apply_without_i18() {
         &mut state,
         keep,
         1,
-        None,
         None,
         Vec::new(),
         vec![take_cmd, kv_cmd],
@@ -4591,7 +4585,6 @@ fn take_raising_kv_version_pipelined_and_serial_apply_without_i18() {
         &mut state,
         keep,
         1,
-        None,
         None,
         vec![(2, take_entry.clone())],
         vec![deferred],
@@ -4636,7 +4629,7 @@ fn relabel_and_alias_wait_for_open_cross_steps_and_respect_freeze() {
     use crate::rsm::planner::{EffectsCommand, Overlay, Plan, PlanConfig, Planner};
     use crate::rsm::state::Committed;
     use crate::rsm::store::{Store, TypedReads};
-    use crate::rsm::tests::apply::{cfg as apply_cfg, seg_opts};
+    use crate::rsm::tests::apply::cfg as apply_cfg;
     use crate::rsm::tests::planner_harness as h;
 
     let cell = h::Cell::new("relabel-alias-open-step");
@@ -4689,8 +4682,7 @@ fn relabel_and_alias_wait_for_open_cross_steps_and_respect_freeze() {
     {
         let (mut a, _) = Applier::open(
             cell.node.store(),
-            &cell.node.seg_dir(),
-            seg_opts(),
+            cell.node.path(),
             apply_cfg(),
             Arc::new(NoNotify),
         )
@@ -5078,7 +5070,7 @@ fn import_rows_in_flight_is_seen_by_the_guard_and_matches_kept_overlay_rebuild()
     use crate::rsm::planner::kept::KeptOverlay;
     use crate::rsm::planner::{EffectsCommand, PlanConfig, PushCommand, PushItem};
     use crate::rsm::store::{keys, meta, rows, Keyspace, Store, TypedWrites, Writes};
-    use crate::rsm::tests::apply::{cfg as apply_cfg, seg_opts};
+    use crate::rsm::tests::apply::cfg as apply_cfg;
     use crate::rsm::tests::planner_harness as h;
 
     let cell = h::Cell::new("import-overlay");
@@ -5123,7 +5115,6 @@ fn import_rows_in_flight_is_seen_by_the_guard_and_matches_kept_overlay_rebuild()
         ..PlanConfig::default()
     };
     let keep = KeepCfg {
-        enabled: true,
         epoch: 1,
         verify: true,
         reset_every: 0,
@@ -5235,7 +5226,6 @@ fn import_rows_in_flight_is_seen_by_the_guard_and_matches_kept_overlay_rebuild()
         keep,
         1,
         None,
-        None,
         Vec::new(),
         vec![
             arrive_cmd,
@@ -5276,7 +5266,6 @@ fn import_rows_in_flight_is_seen_by_the_guard_and_matches_kept_overlay_rebuild()
         keep,
         1,
         None,
-        None,
         vec![(1, e1.clone())],
         vec![admin_group_upsert(5), implicit_push(6)],
         cfg.clone(),
@@ -5313,8 +5302,7 @@ fn import_rows_in_flight_is_seen_by_the_guard_and_matches_kept_overlay_rebuild()
     let before_hits = crate::rsm::moving::backstop_hits();
     let (mut applier, _) = Applier::open(
         cell.node.store(),
-        &cell.node.seg_dir(),
-        seg_opts(),
+        cell.node.path(),
         apply_cfg(),
         Arc::new(NoNotify),
     )
@@ -5374,7 +5362,7 @@ fn an_import_out_of_order_is_refused_and_the_group_applies_on() {
     use crate::rsm::planner::moving::MOVE_IMPORT_GAP;
     use crate::rsm::planner::PlanConfig;
     use crate::rsm::store::{keys, meta, rows, Keyspace, Store, TypedReads, TypedWrites, Writes};
-    use crate::rsm::tests::apply::{cfg as apply_cfg, seg_opts};
+    use crate::rsm::tests::apply::cfg as apply_cfg;
     use crate::rsm::tests::planner_harness as h;
 
     // Two records the way a source holds them: a push's append.
@@ -5437,7 +5425,6 @@ fn an_import_out_of_order_is_refused_and_the_group_applies_on() {
         ..PlanConfig::default()
     };
     let keep = KeepCfg {
-        enabled: true,
         epoch: 1,
         verify: true,
         reset_every: 0,
@@ -5516,7 +5503,6 @@ fn an_import_out_of_order_is_refused_and_the_group_applies_on() {
             keep,
             1,
             None,
-            None,
             Vec::new(),
             cmds,
             cfg.clone(),
@@ -5533,8 +5519,7 @@ fn an_import_out_of_order_is_refused_and_the_group_applies_on() {
             index += 1;
             let (mut a, _) = Applier::open(
                 cell.node.store(),
-                &cell.node.seg_dir(),
-                seg_opts(),
+                cell.node.path(),
                 apply_cfg(),
                 Arc::new(NoNotify),
             )

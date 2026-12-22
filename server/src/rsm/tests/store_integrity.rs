@@ -21,13 +21,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use super::apply::{
-    cfg, group_meta, hashes, queue_config, seg_opts, settle, uuid, Build, Workload, BASE_US, QUEUE,
-    TENANT,
+    cfg, group_meta, hashes, queue_config, settle, uuid, Build, Workload, BASE_US, QUEUE, TENANT,
 };
 use super::samples;
-use crate::rsm::apply::{local_digest, state_digest, Applier, NoNotify, StateDigest};
+use crate::rsm::apply::{state_digest, Applier, NoNotify, StateDigest};
 use crate::rsm::effect::{Effect, GroupMeta, SubscriptionMode};
-use crate::rsm::segments;
 use crate::rsm::store::integrity::StoreFormat;
 use crate::rsm::store::keys::{self, Counter};
 use crate::rsm::store::rows::{self, GroupRow, PartitionRow};
@@ -58,42 +56,27 @@ fn opts(format: StoreFormat) -> StoreOpts {
     }
 }
 
-fn digests(store: &HeedStore) -> (StateDigest, StateDigest) {
-    store
-        .read(|r| Ok((state_digest(r)?, local_digest(r)?)))
-        .expect("digest")
+fn digest(store: &HeedStore) -> StateDigest {
+    store.read(|r| state_digest(r)).expect("digest")
 }
 
 /// Apply `count` entries of the shared workload to a fresh store in `format`,
-/// with durable points and file GC as `run_workload` does, and settle.
-fn run_workload_on(
-    dir: &Path,
-    format: StoreFormat,
-    seed: u64,
-    count: u64,
-) -> (StateDigest, StateDigest) {
+/// with durable points as `run_workload` does, and settle.
+fn run_workload_on(dir: &Path, format: StoreFormat, seed: u64, count: u64) -> StateDigest {
     let store = HeedStore::open(&dir.join("store"), &opts(format)).expect("open");
     assert_eq!(store.format(), format);
     {
-        let (mut a, _) = Applier::open(
-            &store,
-            &dir.join("seg"),
-            seg_opts(),
-            cfg(),
-            Arc::new(NoNotify),
-        )
-        .expect("applier");
+        let (mut a, _) = Applier::open(&store, &dir, cfg(), Arc::new(NoNotify)).expect("applier");
         let mut w = Workload::new(seed);
         for n in 1..=count {
             a.apply(&w.next()).expect("apply");
             if n % 64 == 0 {
                 a.durable_point().expect("durable point");
             }
-            a.gc_pass().expect("gc");
         }
         settle(&mut a);
     }
-    let d = digests(&store);
+    let d = digest(&store);
     store.close();
     d
 }
@@ -102,8 +85,8 @@ fn run_workload_on(
 fn a_workload_digests_the_same_on_both_formats_and_after_a_migration() {
     let v1 = tmp("v1");
     let v0 = tmp("v0");
-    let (s1, _) = run_workload_on(&v1, StoreFormat::V1, 0x5EED, 300);
-    let (s0, l0) = run_workload_on(&v0, StoreFormat::Legacy, 0x5EED, 300);
+    let s1 = run_workload_on(&v1, StoreFormat::V1, 0x5EED, 300);
+    let s0 = run_workload_on(&v0, StoreFormat::Legacy, 0x5EED, 300);
     assert_eq!(
         s1,
         s0,
@@ -111,8 +94,8 @@ fn a_workload_digests_the_same_on_both_formats_and_after_a_migration() {
         s1.first_difference(&s0)
     );
     // The format-0 node is migrated at its next open: the same replicated
-    // state, and — the one comparison node-local state allows, one node across
-    // a restart — the same node-local state.
+    // state. (Node-local rows, of which this workload writes none:
+    // `store::integrity_tests`.)
     let store = HeedStore::open(
         &v0.join("store"),
         &StoreOpts {
@@ -122,13 +105,12 @@ fn a_workload_digests_the_same_on_both_formats_and_after_a_migration() {
     )
     .expect("reopen with the migration");
     assert_eq!(store.format(), StoreFormat::V1);
-    let (m, lm) = digests(&store);
+    let m = digest(&store);
     store.close();
     assert_eq!(m, s0, "the migration changed the replicated state");
-    assert_eq!(lm, l0, "the migration changed the node-local state");
     // And the format-1 node reopens verified, at the same digest.
     let store = HeedStore::open(&v1.join("store"), &opts(StoreFormat::V1)).expect("reopen");
-    assert_eq!(digests(&store).0, s1);
+    assert_eq!(digest(&store), s1);
     store.close();
     let _ = std::fs::remove_dir_all(&v1);
     let _ = std::fs::remove_dir_all(&v0);
@@ -138,15 +120,6 @@ fn a_workload_digests_the_same_on_both_formats_and_after_a_migration() {
 // The A/B measurement
 // ---------------------------------------------------------------------------
 
-/// Segment files large enough that apply is not sealing a file every few
-/// hundred messages: the measurement is about the store, not file churn.
-fn perf_seg_opts() -> segments::Options {
-    segments::Options {
-        segment_bytes: 64 << 20,
-        ..seg_opts()
-    }
-}
-
 /// Apply ns per `Append` entry in the PERF-D shape: `parts` partitions,
 /// `batch` messages per append, `groups` groups, `windows` × 256 entries with
 /// a store commit per 256 (the shipped cadence).
@@ -154,14 +127,7 @@ fn apply_appends(format: StoreFormat, parts: u64, batch: u32, groups: u64, windo
     let dir = tmp("ab-apply");
     let store = HeedStore::open(&dir.join("store"), &opts(format)).expect("open");
     let ns = {
-        let (mut a, _) = Applier::open(
-            &store,
-            &dir.join("seg"),
-            perf_seg_opts(),
-            cfg(),
-            Arc::new(NoNotify),
-        )
-        .expect("applier");
+        let (mut a, _) = Applier::open(&store, &dir, cfg(), Arc::new(NoNotify)).expect("applier");
         let mut now = BASE_US;
         let mut ids = 0u64;
         let mut effects = vec![Effect::QueueUpsert {
@@ -234,14 +200,7 @@ fn apply_workload(format: StoreFormat, count: u64) -> f64 {
     let dir = tmp("ab-workload");
     let store = HeedStore::open(&dir.join("store"), &opts(format)).expect("open");
     let ns = {
-        let (mut a, _) = Applier::open(
-            &store,
-            &dir.join("seg"),
-            perf_seg_opts(),
-            cfg(),
-            Arc::new(NoNotify),
-        )
-        .expect("applier");
+        let (mut a, _) = Applier::open(&store, &dir, cfg(), Arc::new(NoNotify)).expect("applier");
         let mut w = Workload::new(0xAB);
         let entries: Vec<_> = (0..count).map(|_| w.next()).collect();
         let t0 = Instant::now();

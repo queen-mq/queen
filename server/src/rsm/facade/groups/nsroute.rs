@@ -55,6 +55,10 @@ use crate::rsm::facade::{
     TxnReq,
 };
 
+use super::super::real::{
+    PUSH_BINARY_FRAMES, PUSH_BINARY_MAGIC, PUSH_BINARY_SHORT, PUSH_BINARY_TXN, PUSH_BINARY_ZSTD,
+};
+use super::super::txn_body::{self, FrameGroup, TxnBody};
 use super::GroupRouter;
 
 /// How long a tenant's cached catalog is used before it is read again (in
@@ -200,18 +204,6 @@ impl Redirects {
 /// How long a finished step's forget may take, once its caller has its answer
 /// ([`GroupRouter::forget_step_later`]).
 const FORGET_BUDGET: Duration = Duration::from_secs(10);
-
-/// The first bytes of a binary push body (`RaftFacade::push_binary`).
-const PUSH_BINARY_MAGIC: &[u8] = b"QPB1";
-const PUSH_BINARY_ZSTD: u8 = 1;
-const PUSH_BINARY_SHORT: u8 = 2;
-const PUSH_BINARY_TXN: u8 = 4;
-const PUSH_BINARY_FRAMES: u8 = 8;
-
-/// Binary transaction body (`rsm::facade::real::TXN_BINARY_MAGIC`):
-/// `"QTB1" | u8 flags | u32 LE head_len | head | u32 LE groups | groups`.
-const TXN_BINARY_MAGIC: &[u8] = b"QTB1";
-const TXN_BINARY_SHORT: u8 = 2;
 
 /// The text a refusal of the namespace fence carries (`WrongGroup::message`):
 /// what a push answer's refused item is searched for.
@@ -1164,6 +1156,10 @@ fn json_units(raw: &[u8]) -> Option<Vec<Unit<'_>>> {
 /// A binary push body's groups, as units, over `body` (the decompressed body
 /// when the whole was compressed). `None` when it is not one this reads.
 fn binary_units(body: &[u8], flags: u8) -> Option<Vec<Unit<'_>>> {
+    if flags & PUSH_BINARY_FRAMES != 0 {
+        let (groups, rest) = txn_body::frame_groups(body).ok()?;
+        return rest.is_empty().then(|| framed_units(groups));
+    }
     let mut at = 0usize;
     let take = |at: &mut usize, n: usize| -> Option<&[u8]> {
         let s = body.get(*at..at.checked_add(n)?)?;
@@ -1188,18 +1184,13 @@ fn binary_units(body: &[u8], flags: u8) -> Option<Vec<Unit<'_>>> {
         let plen = u16_at(&mut at)?;
         take(&mut at, plen)?;
         let n = u32_at(&mut at)?;
-        if flags & PUSH_BINARY_FRAMES != 0 {
-            let zlen = u32_at(&mut at)?;
-            take(&mut at, zlen)?;
-        } else {
-            for _ in 0..n {
-                if flags & PUSH_BINARY_TXN != 0 {
-                    let tlen = u16_at(&mut at)?;
-                    take(&mut at, tlen)?;
-                }
-                let len = u32_at(&mut at)?;
-                take(&mut at, len)?;
+        for _ in 0..n {
+            if flags & PUSH_BINARY_TXN != 0 {
+                let tlen = u16_at(&mut at)?;
+                take(&mut at, tlen)?;
             }
+            let len = u32_at(&mut at)?;
+            take(&mut at, len)?;
         }
         units.push(Unit {
             queue: Cow::Borrowed(queue),
@@ -1210,6 +1201,22 @@ fn binary_units(body: &[u8], flags: u8) -> Option<Vec<Unit<'_>>> {
         first += n;
     }
     (at == body.len()).then_some(units)
+}
+
+/// The groups of a framed push or of a binary transaction, as units.
+fn framed_units(groups: Vec<FrameGroup<'_>>) -> Vec<Unit<'_>> {
+    let mut units = Vec::with_capacity(groups.len());
+    let mut first = 0usize;
+    for g in groups {
+        units.push(Unit {
+            queue: Cow::Borrowed(g.queue),
+            bytes: g.bytes,
+            first,
+            slots: g.count,
+        });
+        first += g.count;
+    }
+    units
 }
 
 /// What one group answered for its part of a push.
@@ -1279,8 +1286,8 @@ impl GroupRouter {
                 &req.raw[5..]
             };
             match binary_units(body, flags) {
-                Some(u) => (Form::Binary(flags & !PUSH_BINARY_ZSTD), u),
-                None => return self.serve(&ctx.tenant).push(ctx, req).await,
+                Some(u) if !u.is_empty() => (Form::Binary(flags & !PUSH_BINARY_ZSTD), u),
+                _ => return self.serve(&ctx.tenant).push(ctx, req).await,
             }
         } else {
             match json_units(&req.raw) {
@@ -4101,6 +4108,74 @@ mod tests {
         assert!(binary_units(&longer, PUSH_BINARY_TXN).is_none());
     }
 
+    /// A framed push and a binary transaction carry their groups in one layout
+    /// (`txn_body`), cut here without inflating any. What a raft group refuses
+    /// as malformed is not cut: the default group refuses it, whole.
+    #[test]
+    fn framed_groups_are_cut_alike_and_a_malformed_one_is_not() {
+        let group = |queue: &str, partition: &[u8], count: u32| {
+            let mut g = (queue.len() as u16).to_le_bytes().to_vec();
+            g.extend_from_slice(queue.as_bytes());
+            g.extend_from_slice(&(partition.len() as u16).to_le_bytes());
+            g.extend_from_slice(partition);
+            g.extend_from_slice(&count.to_le_bytes());
+            g.extend_from_slice(&2u32.to_le_bytes());
+            g.extend_from_slice(b"zz");
+            g
+        };
+        let push = |groups: &[&[u8]]| {
+            let n = (groups.len() as u32).to_le_bytes();
+            [&n[..], &groups.concat()].concat()
+        };
+        let (a, b, bad) = (
+            group("a.x", b"p0", 2),
+            group("b", b"p1", 1),
+            group("b", b"\xff", 1),
+        );
+        let at = |units: &[Unit<'_>]| -> Vec<(String, usize, usize)> {
+            let place = |u: &Unit<'_>| (u.queue.to_string(), u.first, u.slots);
+            units.iter().map(place).collect()
+        };
+        let want = [("a.x".to_string(), 0, 2), ("b".to_string(), 2, 1)];
+        let pushed = push(&[&a, &b]);
+        let units = binary_units(&pushed, PUSH_BINARY_FRAMES).expect("a framed push");
+        assert_eq!(at(&units), want);
+        assert_eq!((units[0].bytes, units[1].bytes), (&a[..], &b[..]));
+        let whole = txn_body::write(2, b"{}", &[&a, &b]);
+        let txn = parse_txn_body(&whole).expect("a binary transaction");
+        assert_eq!((at(&txn.bin_groups), txn.short), (want.to_vec(), true));
+        // A part is a whole body of its own.
+        let part = Part {
+            bin_flags: txn.bin_flags,
+            bin_groups: vec![b.clone()],
+            ..Default::default()
+        }
+        .body();
+        let part = parse_txn_body(&part).expect("a part");
+        assert_eq!(at(&part.bin_groups), [("b".to_string(), 0, 1)]);
+        assert!(part.short);
+
+        for (what, groups) in [
+            ("a partition that is not UTF-8", &bad[..]),
+            ("a cut", &b[1..]),
+        ] {
+            assert!(
+                binary_units(&push(&[&a, groups]), PUSH_BINARY_FRAMES).is_none(),
+                "push: {what}"
+            );
+            assert!(
+                parse_txn_body(&txn_body::write(0, b"{}", &[&a, groups])).is_none(),
+                "transaction: {what}"
+            );
+        }
+        let longer = push(&[&a, &b, b"x"]);
+        assert!(binary_units(&longer, PUSH_BINARY_FRAMES).is_none());
+        let (n, longer) = longer.split_first_chunk::<4>().unwrap();
+        assert_eq!(n, &3u32.to_le_bytes());
+        let longer = [&2u32.to_le_bytes()[..], longer].concat();
+        assert!(binary_units(&longer, PUSH_BINARY_FRAMES).is_none());
+    }
+
     #[test]
     fn fan_out_answers_add_counts_and_keep_the_rest() {
         let a = json!({"queues":[{"name":"a"}],"total":2,"limit":100,"maxLagMs":5,"node":"n1"});
@@ -4235,13 +4310,7 @@ const TOUCHED_MAX: usize = 10_000;
 /// counted as waiting (`queen_cross_steps_waiting`).
 fn step_wait_s() -> u64 {
     static WAIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *WAIT.get_or_init(|| {
-        #[allow(clippy::disallowed_methods)]
-        std::env::var("QUEEN_CROSS_STEP_WAIT_S")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(5)
-    })
+    *WAIT.get_or_init(|| crate::config::env_u64("QUEEN_CROSS_STEP_WAIT_S").unwrap_or(5))
 }
 
 impl StepCounters {
@@ -4339,55 +4408,34 @@ impl StepCounters {
     }
 }
 
-/// The namespaces a step's body names: its queues' (a queue's row, else the
-/// default namespace) and its KV namespaces'.
 /// A parsed transaction body: plain JSON (`bin_flags == None`) or a binary
 /// `QTB1` envelope (`head` JSON + zero-copy framed push `bin_groups`).
 struct ParsedTxn<'a> {
     head: Value,
+    /// Its answer counts the pushes and the acks ([`TxnBody::short`]).
+    short: bool,
     bin_flags: Option<u8>,
     bin_groups: Vec<Unit<'a>>,
 }
 
-impl ParsedTxn<'_> {
-    fn is_short(&self) -> bool {
-        self.bin_flags.is_some_and(|f| f & TXN_BINARY_SHORT != 0)
-    }
-}
-
-/// Parse a JSON or `QTB1` transaction body without decompressing any binary
-/// push frames. Returns `None` for malformed bodies so the default group
-/// answers with the exact `400 bad_request`.
+/// Parse a JSON or `QTB1` transaction body ([`TxnBody`]) without decompressing
+/// any binary push frames. Returns `None` for malformed bodies so the default
+/// group answers with the exact `400 bad_request`.
 fn parse_txn_body(raw: &[u8]) -> Option<ParsedTxn<'_>> {
-    if let Some(b) = raw.strip_prefix(TXN_BINARY_MAGIC) {
-        let flags = *b.first()?;
-        if flags & !TXN_BINARY_SHORT != 0 {
-            return None;
-        }
-        let head_len = u32::from_le_bytes(b.get(1..5)?.try_into().ok()?) as usize;
-        let head_end = 5usize.checked_add(head_len)?;
-        let head_slice = b.get(5..head_end)?;
-        let head_json = if head_slice.is_empty() {
-            b"{}"
-        } else {
-            head_slice
-        };
-        let head: Value = serde_json::from_slice(head_json).ok()?;
-        let bin_groups = binary_units(b.get(head_end..)?, PUSH_BINARY_FRAMES)?;
-        return Some(ParsedTxn {
-            head,
-            bin_flags: Some(flags),
-            bin_groups,
-        });
-    }
-    let head: Value = serde_json::from_slice(raw).ok()?;
+    let body = TxnBody::open(raw).ok()?;
     Some(ParsedTxn {
-        head,
-        bin_flags: None,
-        bin_groups: Vec::new(),
+        head: serde_json::from_slice(body.head).ok()?,
+        short: body.short(),
+        bin_flags: body.binary.map(|b| b.flags),
+        bin_groups: match body.binary {
+            Some(b) => framed_units(b.groups().ok()?),
+            None => Vec::new(),
+        },
     })
 }
 
+/// The namespaces a step's body names: its queues' (a queue's row, else the
+/// default namespace) and its KV namespaces'.
 fn step_namespaces(cat: &Catalog, txn: &ParsedTxn<'_>) -> std::collections::BTreeSet<String> {
     let body = &txn.head;
     let mut out = std::collections::BTreeSet::new();
@@ -4475,17 +4523,8 @@ impl Part {
         let Some(flags) = self.bin_flags else {
             return head;
         };
-        let extra: usize = self.bin_groups.iter().map(Vec::len).sum();
-        let mut out = Vec::with_capacity(TXN_BINARY_MAGIC.len() + 1 + 4 + head.len() + 4 + extra);
-        out.extend_from_slice(TXN_BINARY_MAGIC);
-        out.push(flags);
-        out.extend_from_slice(&(head.len() as u32).to_le_bytes());
-        out.extend_from_slice(&head);
-        out.extend_from_slice(&(self.bin_groups.len() as u32).to_le_bytes());
-        for g in &self.bin_groups {
-            out.extend_from_slice(g);
-        }
-        out
+        let groups: Vec<&[u8]> = self.bin_groups.iter().map(Vec::as_slice).collect();
+        txn_body::write(flags, &head, &groups)
     }
 }
 
@@ -4523,7 +4562,7 @@ impl GroupRouter {
     /// `txn`, a transaction (JSON or `QTB1`) over several groups, cut into one
     /// part per group: pushes by their queue's group, acks by their partition's,
     /// KV ops by their namespace's, timers and positions by their queue's.
-    /// Flat ordinals follow `real.rs`: head operations, then binary push groups'
+    /// Flat ordinals follow `real/txn.rs`: head operations, then binary push groups'
     /// messages, then KV ops, then timers, then positions.
     fn step_parts(
         &self,
@@ -4606,7 +4645,7 @@ impl GroupRouter {
             }
         }
         // Binary `QTB1` framed push groups follow the head's operations in the
-        // flat result space (`real.rs::txn_impl`).
+        // flat result space (`real/txn.rs`).
         for u in &txn.bin_groups {
             let g = self.group_of_queue(cat, tenant, &u.queue);
             bin_placed.push((g, u.bytes, flat, u.slots));
@@ -4831,7 +4870,7 @@ impl GroupRouter {
             // results missing (Jepsen bank, 2026-12-20: a read of every
             // account with one namespace's balances nil, after a kill of
             // that namespace's group).
-            let short = txn.is_short();
+            let short = txn.short;
             for ((_, p), out) in parts.iter().zip(&done) {
                 let reads = p.kv.iter().any(|op| {
                     matches!(
@@ -4864,7 +4903,7 @@ impl GroupRouter {
             // part whose finish did not answer still finishes (the resolver
             // carries on): it is committed.
             let total: usize = parts.iter().map(|(_, p)| p.places.len()).sum();
-            let body = if txn.is_short() {
+            let body = if txn.short {
                 let mut pushed = 0u64;
                 let mut duplicate = 0u64;
                 let mut acked = 0u64;

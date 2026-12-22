@@ -70,6 +70,8 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::Semaphore;
 
+use crate::config::env_u64;
+
 const MIB: u64 = 1 << 20;
 
 /// The memory the plan divides when nothing says what the node has.
@@ -91,12 +93,6 @@ const MAX_CONNECTIONS_CEIL: u64 = 20_000;
 /// after the other instead of stopping. Past this point the node is a few
 /// megabytes from its limit and no budget can save it.
 const ROOM_FLOOR_BYTES: u64 = 8 * MIB;
-
-fn env_u64(key: &str) -> Option<u64> {
-    std::env::var(key)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-}
 
 /// The memory this node may use: the cgroup's limit, else
 /// `QUEEN_MEMORY_LIMIT_BYTES` (the memory guard's own order), else the

@@ -123,9 +123,9 @@ use super::{
     AppliedAt, Membership, MembershipChange, NodeId, ProposeError, ReplError, ReplMetrics,
     Replicator, Role,
 };
+use crate::config::env_positive;
 use crate::rsm::apply::{self, ApplyStats, Notify};
 use crate::rsm::qlog::set::{QLogReader, QLogSet};
-use crate::rsm::segments;
 use crate::rsm::store::{Store, TypedReads};
 
 pub(crate) type RaftHandle<S> = openraft::Raft<TypeConfig, QueenSm<S>>;
@@ -267,9 +267,7 @@ pub fn client_offload_from_env() -> bool {
 /// are not gated.
 fn forward_gate() -> &'static tokio::sync::Semaphore {
     static GATE: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
-    GATE.get_or_init(|| {
-        tokio::sync::Semaphore::new(env_u64("QUEEN_RAFT_FWD_INFLIGHT", 4096) as usize)
-    })
+    GATE.get_or_init(|| tokio::sync::Semaphore::new(env_positive("QUEEN_RAFT_FWD_INFLIGHT", 4096)))
 }
 
 impl Shared {
@@ -733,24 +731,16 @@ impl<S: Store + 'static> SubmitGate<S> {
     }
 }
 
-fn env_u64(name: &str, default: u64) -> u64 {
-    std::env::var(name)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|v| *v > 0)
-        .unwrap_or(default)
-}
-
 /// `QUEEN_RAFT_ELECTION_MS` / `QUEEN_RAFT_HEARTBEAT_MS`: openraft's timers.
 /// A cluster defaults to a 100 ms heartbeat and a 1-2 s election timeout
 /// (a leader under a disk stall is not deposed by a slow fsync); a single
 /// voter elects itself at once.
 fn raft_config(cluster: bool) -> io::Result<Arc<openraft::Config>> {
     let (hb, el) = if cluster { (100, 1000) } else { (50, 150) };
-    let election = env_u64("QUEEN_RAFT_ELECTION_MS", el);
+    let election = env_positive("QUEEN_RAFT_ELECTION_MS", el);
     let config = openraft::Config {
         cluster_name: "queen".to_string(),
-        heartbeat_interval: env_u64("QUEEN_RAFT_HEARTBEAT_MS", hb),
+        heartbeat_interval: env_positive("QUEEN_RAFT_HEARTBEAT_MS", hb),
         election_timeout_min: election,
         election_timeout_max: election * 2,
         // Snapshots are built by the purge driver, never on a schedule.
@@ -942,15 +932,12 @@ pub struct RaftOpts {
 /// `QUEEN_RAFT_MEMBER_HOLD_DISK_PCT`, else `QUEEN_RAFT_DISK_LOW_PCT`, else 80
 /// (100 in the unit tests, which run on the developer's disk).
 fn member_hold_disk_pct_from_env() -> f64 {
-    let pct = |name: &str| {
-        std::env::var(name)
-            .ok()
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .filter(|v| (1.0..=100.0).contains(v))
-    };
-    pct("QUEEN_RAFT_MEMBER_HOLD_DISK_PCT")
-        .or_else(|| pct("QUEEN_RAFT_DISK_LOW_PCT"))
-        .unwrap_or(if cfg!(test) { 100.0 } else { 80.0 })
+    use crate::config::env_pct;
+    let low = if cfg!(test) { 100.0 } else { 80.0 };
+    env_pct(
+        "QUEEN_RAFT_MEMBER_HOLD_DISK_PCT",
+        env_pct("QUEEN_RAFT_DISK_LOW_PCT", low),
+    )
 }
 
 impl RaftOpts {
@@ -969,8 +956,8 @@ impl RaftOpts {
         let join = crate::config::env_bool("QUEEN_RAFT_JOIN", false);
         Ok(RaftOpts {
             exit_on_restart,
-            purge_hold: Duration::from_secs(env_u64("QUEEN_RAFT_PURGE_HOLD_S", 600)),
-            log_keep: env_u64("QUEEN_RAFT_LOG_KEEP", 4096),
+            purge_hold: Duration::from_secs(env_positive("QUEEN_RAFT_PURGE_HOLD_S", 600)),
+            log_keep: env_positive("QUEEN_RAFT_LOG_KEEP", 4096),
             purge_batch: 1024,
             cache_cap: log_store::cache_cap_from_env(),
             join,
@@ -980,7 +967,7 @@ impl RaftOpts {
             kinds: Some(crate::rsm::effect::SUPPORTED_KINDS_VERSION),
             link_hold: link::hold_from_env(),
             link_hold_disk_pct: link::hold_disk_pct_from_env(),
-            member_hold: Duration::from_secs(env_u64("QUEEN_RAFT_MEMBER_HOLD_S", 21_600)),
+            member_hold: Duration::from_secs(env_positive("QUEEN_RAFT_MEMBER_HOLD_S", 21_600)),
             member_hold_disk_pct: member_hold_disk_pct_from_env(),
         })
     }
@@ -1456,9 +1443,7 @@ pub struct RaftReplicator<S: Store + 'static> {
     writer_join: Option<JoinHandle<()>>,
     apply_join: Option<JoinHandle<apply::Result<ApplyStats>>>,
     store: Arc<S>,
-    reader: segments::Reader,
     qlog_reader: QLogReader,
-    qlog_codec: bool,
     /// Stops the group's own Raft RPC server (a group ≥ 1 with its own port).
     server_stop: Option<oneshot::Sender<()>>,
     /// The group's hold on its node's base Raft port ([`shared_port`]): let
@@ -1468,17 +1453,6 @@ pub struct RaftReplicator<S: Store + 'static> {
     /// A cluster node's client for its own calls to the leader (prepared
     /// commands, read index), and the cluster token.
     rpc: Option<(network::HttpClient, Option<Arc<str>>)>,
-}
-
-/// The queue logs' options: the segment roll size and fsync mode.
-pub fn qlog_options(cfg: &OpenConfig) -> crate::rsm::qlog::QLogOptions {
-    crate::rsm::qlog::QLogOptions {
-        segment_bytes: cfg.seg_opts.segment_bytes,
-        fsync: match cfg.seg_opts.fsync {
-            segments::FsyncMode::Full => crate::rsm::qlog::Fsync::Full,
-            segments::FsyncMode::Data => crate::rsm::qlog::Fsync::Data,
-        },
-    }
 }
 
 /// The network a node runs (one per node: the variants' size difference is
@@ -1516,12 +1490,6 @@ impl<S: Store + 'static> RaftReplicator<S> {
         clock: Arc<dyn apply::Clock>,
         opts: RaftOpts,
     ) -> io::Result<RaftReplicator<S>> {
-        let mut apply_cfg = cfg.apply_cfg;
-        if !apply_cfg.qlog {
-            return Err(io::Error::other(
-                "the openraft replicator keeps its log in the queue logs: QUEEN_RAFT_QLOG must be on",
-            ));
-        }
         if let Some(c) = &cluster {
             if c.node_id != cfg.node_id {
                 return Err(io::Error::other(format!(
@@ -1545,11 +1513,7 @@ impl<S: Store + 'static> RaftReplicator<S> {
                 )));
             }
         }
-        let data_dir = cfg
-            .seg_root
-            .parent()
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| PathBuf::from("."));
+        let data_dir = cfg.data_dir;
         let state_dir = data_dir.join("raft");
         let group = repair::group_of_dir(&data_dir);
 
@@ -1617,7 +1581,6 @@ impl<S: Store + 'static> RaftReplicator<S> {
             ));
         }
 
-        let qopts = qlog_options(&cfg);
         let store_for_lookup = store.clone();
         let lookup: PartitionLookup = Arc::new(move |pid| {
             store_for_lookup
@@ -1632,7 +1595,7 @@ impl<S: Store + 'static> RaftReplicator<S> {
         let poison: Poison = Arc::new(Mutex::new(None));
         let opened = LogStore::open(OpenCfg {
             qlog_root: data_dir.join("qlog"),
-            qopts,
+            qopts: cfg.qopts,
             state_dir: state_dir.clone(),
             lookup,
             durable_index: durable,
@@ -1671,7 +1634,7 @@ impl<S: Store + 'static> RaftReplicator<S> {
         // within two election timeouts (2 s by default: heartbeats go out
         // every 100 ms).
         let live_within = Duration::from_millis(
-            2 * env_u64(
+            2 * env_positive(
                 "QUEEN_RAFT_ELECTION_MS",
                 if cluster.is_some() { 1000 } else { 150 },
             ),
@@ -1732,9 +1695,7 @@ impl<S: Store + 'static> RaftReplicator<S> {
             });
         }
 
-        // The apply thread: the queue logs are written by our log writer, never
-        // by the applier.
-        apply_cfg.qlog_writer_external = true;
+        // The apply thread.
         let (apply_tx, apply_rx) = apply::channel(cfg.apply_channel_capacity);
         let notify: Arc<dyn Notify> = Arc::new(RaftNotify {
             shared: shared.clone(),
@@ -1742,18 +1703,7 @@ impl<S: Store + 'static> RaftReplicator<S> {
             gate: opened.gate.clone(),
             group,
         });
-        let reader_sink: Arc<OnceLock<segments::Reader>> = Arc::new(OnceLock::new());
-        let mut apply_join = Some(apply::spawn_with_reader(
-            store.clone(),
-            cfg.seg_root.clone(),
-            cfg.seg_opts,
-            apply_cfg,
-            notify,
-            clock,
-            apply_rx,
-            Some(reader_sink.clone()),
-            Some(qlog_tails),
-        ));
+        let mut apply_join = None;
 
         // Everything below owns a thread or a runtime: on failure, unwind in
         // order (openraft, then the log writer, then the apply thread).
@@ -1775,17 +1725,21 @@ impl<S: Store + 'static> RaftReplicator<S> {
             e
         };
 
-        let reader = match wait_reader(
-            &reader_sink,
-            apply_join.as_ref().unwrap(),
-            cfg.replay_deadline,
+        match apply::spawn(
+            store.clone(),
+            data_dir.clone(),
+            cfg.apply_cfg,
+            notify,
+            clock,
+            apply_rx,
+            Some(qlog_tails),
         ) {
-            Ok(r) => r,
+            Ok(j) => apply_join = Some(j),
             Err(e) => {
-                drop(apply_tx);
+                let e = io::Error::other(format!("start the apply thread: {e}"));
                 return Err(fail(e, None, &mut writer_join, &mut apply_join, &log));
             }
-        };
+        }
 
         let sm = match QueenSm::new(
             store.clone(),
@@ -1813,7 +1767,7 @@ impl<S: Store + 'static> RaftReplicator<S> {
         // Two threads ran ~60% busy on a leader shipping ~700 MB/s to two
         // followers (1M msg/s), and every commit queued behind them.
         let rt = match tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(env_u64("QUEEN_RAFT_RT_THREADS", 4) as usize)
+            .worker_threads(env_positive("QUEEN_RAFT_RT_THREADS", 4))
             .thread_name("queen-raft")
             .enable_all()
             .build()
@@ -1822,12 +1776,9 @@ impl<S: Store + 'static> RaftReplicator<S> {
             Err(e) => return Err(fail(e, None, &mut writer_join, &mut apply_join, &log)),
         };
         // Committed entries reach the apply thread the moment openraft commits
-        // them, not when it next calls the state machine
-        // (`QUEEN_RAFT_APPLY_AHEAD`, [`state_machine`]).
+        // them, not when it next calls the state machine ([`state_machine`]).
         let mut sm = sm;
-        if state_machine::apply_ahead_from_env() {
-            sm.start_apply_ahead(rt.handle());
-        }
+        sm.start_apply_ahead(rt.handle());
 
         // The operator's repairs, before openraft reads the log ([`repair`]):
         // an apply-skip rewrite a crash interrupted, the entries
@@ -2297,9 +2248,7 @@ impl<S: Store + 'static> RaftReplicator<S> {
             writer_join,
             apply_join,
             store,
-            reader,
             qlog_reader: opened.reader,
-            qlog_codec: true,
             server_stop,
             #[cfg(feature = "server")]
             port_hold,
@@ -2481,8 +2430,8 @@ impl<S: Store + 'static> RaftReplicator<S> {
     }
 
     /// Send a prepared command to the leader; the answer is the encoded reply.
-    /// Over this node's batched streams ([`forward`], `QUEEN_RAFT_FWD_BATCH`),
-    /// or as one `/raft/v1/submit` call when that is off or the leader does
+    /// Over this node's batched streams ([`forward`]), or as one
+    /// `/raft/v1/submit` call to a leader that does
     /// not serve them (an older version). `drain`: a command that stores
     /// nothing (a pop, an ack), which does not wait for the forward window.
     pub async fn forward_command(
@@ -2491,25 +2440,26 @@ impl<S: Store + 'static> RaftReplicator<S> {
         ttl: Duration,
         drain: bool,
     ) -> Result<bytes::Bytes, RemoteError> {
-        let cfg = forward::FwdConfig::from_env();
-        if cfg.on {
-            let Some((_, token)) = self.rpc.as_ref() else {
-                return Err(RemoteError::NoLeader);
-            };
-            let Some(addr) = self.shared.leader_raft.read().expect("leader_raft").clone() else {
-                return Err(RemoteError::NoLeader);
-            };
-            let fwd = self.shared.edge.fwd.get_or_init(|| {
-                forward::Forwarder::new(self.shared.node_id, token.clone(), cfg)
-                    .for_group(self.shared.group)
-            });
-            if !fwd.is_legacy(&addr) {
-                match fwd.call(&addr, body.clone(), ttl, drain).await {
-                    Ok(answer) => return Ok(answer),
-                    Err(forward::FwdError::Transport(m)) => return Err(RemoteError::Transport(m)),
-                    Err(forward::FwdError::Lost(m)) => return Err(RemoteError::Lost(m)),
-                    Err(forward::FwdError::Unsupported) => {}
-                }
+        let Some((_, token)) = self.rpc.as_ref() else {
+            return Err(RemoteError::NoLeader);
+        };
+        let Some(addr) = self.shared.leader_raft.read().expect("leader_raft").clone() else {
+            return Err(RemoteError::NoLeader);
+        };
+        let fwd = self.shared.edge.fwd.get_or_init(|| {
+            forward::Forwarder::new(
+                self.shared.node_id,
+                token.clone(),
+                forward::FwdConfig::from_env(),
+            )
+            .for_group(self.shared.group)
+        });
+        if !fwd.is_legacy(&addr) {
+            match fwd.call(&addr, body.clone(), ttl, drain).await {
+                Ok(answer) => return Ok(answer),
+                Err(forward::FwdError::Transport(m)) => return Err(RemoteError::Transport(m)),
+                Err(forward::FwdError::Lost(m)) => return Err(RemoteError::Lost(m)),
+                Err(forward::FwdError::Unsupported) => {}
             }
         }
         self.call_leader("/raft/v1/submit", "application/octet-stream", body, ttl)
@@ -2921,14 +2871,9 @@ impl<S: Store + 'static> RaftReplicator<S> {
             .unwrap_or(0)
     }
 
-    /// The segment reader for pop payloads (§7.5).
-    pub fn reader(&self) -> segments::Reader {
-        self.reader.clone()
-    }
-
     /// The per-queue-log reader: pop payloads and the planner's dedup reads.
-    pub fn qlog_reader(&self) -> Option<QLogReader> {
-        Some(self.qlog_reader.clone())
+    pub fn qlog_reader(&self) -> QLogReader {
+        self.qlog_reader.clone()
     }
 
     /// On the way out (the binary's SIGTERM): a leader hands its leadership to
@@ -3089,31 +3034,6 @@ fn shutdown_raft<S: Store + 'static>(rt: tokio::runtime::Runtime, raft: Option<R
     });
 }
 
-/// Wait for the apply thread to publish its segment reader.
-fn wait_reader(
-    sink: &OnceLock<segments::Reader>,
-    apply_join: &JoinHandle<apply::Result<ApplyStats>>,
-    deadline: Duration,
-) -> io::Result<segments::Reader> {
-    let end = Instant::now() + deadline;
-    loop {
-        if let Some(r) = sink.get() {
-            return Ok(r.clone());
-        }
-        if apply_join.is_finished() {
-            return Err(io::Error::other(
-                "apply thread exited before it published the segment reader",
-            ));
-        }
-        if Instant::now() >= end {
-            return Err(io::Error::other(
-                "apply thread did not publish the segment reader in time",
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
-}
-
 /// What `POST /raft/v1/state` answers: whether a node holds cluster state (a
 /// fresh node asks its peers before it initializes a cluster).
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -3264,9 +3184,7 @@ pub(crate) enum Found {
 /// Joining is safe whatever the peers hold: a joiner never initializes, it
 /// only takes a log from a leader.
 pub(crate) fn catalog_found_wait() -> Duration {
-    std::env::var("QUEEN_CATALOG_FOUND_WAIT_S")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
+    crate::config::env_u64("QUEEN_CATALOG_FOUND_WAIT_S")
         .map_or(Duration::from_secs(30), Duration::from_secs)
 }
 
@@ -3397,21 +3315,17 @@ impl<S: Store + 'static> Replicator for RaftReplicator<S> {
                 })
             }
         }
-        let pre = if self.qlog_codec {
-            planned
-                .effects
-                .iter()
-                .enumerate()
-                .filter_map(|(i, eff)| match eff {
-                    crate::rsm::effect::Effect::Append { .. } => {
-                        Some(crate::rsm::qlog::codec::Pre::start_append(&planned, i))
-                    }
-                    _ => None,
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let pre = planned
+            .effects
+            .iter()
+            .enumerate()
+            .filter_map(|(i, eff)| match eff {
+                crate::rsm::effect::Effect::Append { .. } => {
+                    Some(crate::rsm::qlog::codec::Pre::start_append(&planned, i))
+                }
+                _ => None,
+            })
+            .collect();
         let (responder, rx) = ProgressResponder::<TypeConfig, _>::complete_only();
         let sent = match self.submit_tx.as_ref() {
             Some(tx) => tx

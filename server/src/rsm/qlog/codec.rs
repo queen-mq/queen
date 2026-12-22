@@ -41,19 +41,15 @@ const MAX_RAW_BYTES: u64 = 256 * 1024 * 1024;
 pub fn level() -> i32 {
     static LEVEL: OnceLock<i32> = OnceLock::new();
     *LEVEL.get_or_init(|| {
-        std::env::var("QUEEN_RAFT_QLOG_ZSTD_LEVEL")
-            .ok()
-            .and_then(|v| v.trim().parse::<i32>().ok())
-            .unwrap_or(1)
+        crate::config::env_int("QUEEN_RAFT_QLOG_ZSTD_LEVEL", 1)
+            .clamp(i32::MIN.into(), i32::MAX.into()) as i32
     })
 }
 
 fn threads() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
     *N.get_or_init(|| {
-        std::env::var("QUEEN_RAFT_QLOG_ZSTD_THREADS")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
+        crate::config::env_usize("QUEEN_RAFT_QLOG_ZSTD_THREADS")
             .unwrap_or(4)
             .max(1)
     })

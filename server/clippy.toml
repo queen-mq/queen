@@ -13,17 +13,29 @@
 #     the file, which is the scope I2 names. Nothing else in the crate changes
 #     behaviour because of this file.
 #
-# The two `#[allow]`s inside that scope are both boot-only or node-local and
-# both carry the reason at the allow: `ApplyConfig::from_env` (read once at
-# boot, never from the apply loop) and `SystemClock::now` (the store-commit and
-# durable-point cadence, which decides WHEN bytes move and never WHAT they
-# are).
+# Every `#[allow]` inside that scope is boot-only or node-local and carries the
+# reason at the allow: `ApplyConfig::from_env` (read once at boot, never from
+# the apply loop), `SystemClock::now` (the store-commit and durable-point
+# cadence, which decides WHEN bytes move and never WHAT they are) and the two
+# checkpoint settings of `rsm/store/heed_store.rs` (read once; how a checkpoint
+# is written, never what a row holds).
 disallowed-methods = [
     { path = "std::time::SystemTime::now", reason = "I2: apply has no clock; the planner stamps time (D5) and the entry carries it" },
     { path = "std::time::Instant::now", reason = "I2: apply has no clock; the cadence clock is injected through rsm::apply::Clock" },
     { path = "std::env::var", reason = "I2: apply reads no environment; knobs are resolved at boot into ApplyConfig" },
     { path = "std::env::var_os", reason = "I2: apply reads no environment; knobs are resolved at boot into ApplyConfig" },
     { path = "std::env::vars", reason = "I2: apply reads no environment; knobs are resolved at boot into ApplyConfig" },
+    # The readers of `config.rs`: the same environment by another name.
+    # `allow-invalid`: the module is private, and the integration tests under
+    # tests/ see the crate from outside, where these paths name nothing.
+    { path = "queen::config::env_bool", reason = "I2: apply reads no environment; knobs are resolved at boot into ApplyConfig", allow-invalid = true },
+    { path = "queen::config::env_u64", reason = "I2: apply reads no environment; knobs are resolved at boot into ApplyConfig", allow-invalid = true },
+    { path = "queen::config::env_usize", reason = "I2: apply reads no environment; knobs are resolved at boot into ApplyConfig", allow-invalid = true },
+    { path = "queen::config::env_positive", reason = "I2: apply reads no environment; knobs are resolved at boot into ApplyConfig", allow-invalid = true },
+    { path = "queen::config::env_u64_or_off", reason = "I2: apply reads no environment; knobs are resolved at boot into ApplyConfig", allow-invalid = true },
+    { path = "queen::config::env_int", reason = "I2: apply reads no environment; knobs are resolved at boot into ApplyConfig", allow-invalid = true },
+    { path = "queen::config::env_f64", reason = "I2: apply reads no environment; knobs are resolved at boot into ApplyConfig", allow-invalid = true },
+    { path = "queen::config::env_pct", reason = "I2: apply reads no environment; knobs are resolved at boot into ApplyConfig", allow-invalid = true },
     { path = "rand::random", reason = "I2: apply is deterministic; randomness is the planner's (§5.2 rules)" },
     # The DEFINITION paths, not the re-export, and one per rand in the graph.
     #

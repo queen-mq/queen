@@ -66,12 +66,7 @@ impl RaftFacade {
         from_us: Option<i64>,
     ) -> Result<bool, RsmError> {
         let started = Instant::now();
-        let Some(ql) = self.qlog_reader.clone() else {
-            return Err(RsmError::Rejected {
-                code: "bad_request".into(),
-                message: "a catch-up reads the queue log (QUEEN_RAFT_QLOG)".into(),
-            });
-        };
+        let ql = self.reader.clone();
         let mut flips = 0usize;
         loop {
             let Some(cfg) = self.queue_config_of(&ctx.tenant, queue).await? else {

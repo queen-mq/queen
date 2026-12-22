@@ -1,6 +1,6 @@
 //! Batched forwarding: a follower's prepared commands reach the leader over a
 //! few long-lived streams, many commands to a write, each answered on its own
-//! as it resolves (`QUEEN_RAFT_FWD_BATCH`, default on).
+//! as it resolves.
 //!
 //! The per-command path (`/raft/v1/submit`) holds one HTTP/1 connection per
 //! command in flight, under `QUEEN_RAFT_FWD_INFLIGHT` (4096) slots: a follower
@@ -137,10 +137,7 @@ pub(crate) fn sent_for_test() -> u64 {
 fn max_frame() -> usize {
     static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *MAX.get_or_init(|| {
-        let client = std::env::var("QUEEN_MAX_BODY_BYTES")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(64 * 1024 * 1024);
+        let client = crate::config::max_body_bytes();
         2 * client + (1 << 20)
     })
 }
@@ -148,9 +145,6 @@ fn max_frame() -> usize {
 /// The follower side's knobs, resolved once.
 #[derive(Clone, Debug)]
 pub(crate) struct FwdConfig {
-    /// `QUEEN_RAFT_FWD_BATCH` (default on): forward over the streams; off,
-    /// one `/raft/v1/submit` call per command, as before.
-    pub on: bool,
     /// `QUEEN_RAFT_FWD_STREAMS` (default 4): streams to the leader.
     pub streams: usize,
     /// `QUEEN_RAFT_FWD_INFLIGHT_MB` (default 64): command bytes in flight.
@@ -168,19 +162,13 @@ impl FwdConfig {
     pub(crate) fn from_env() -> FwdConfig {
         static CFG: std::sync::OnceLock<FwdConfig> = std::sync::OnceLock::new();
         CFG.get_or_init(|| {
-            let num = |k: &str, d: u64| -> u64 {
-                std::env::var(k)
-                    .ok()
-                    .and_then(|v| v.trim().parse::<u64>().ok())
-                    .unwrap_or(d)
-            };
-            let on = crate::config::env_bool("QUEEN_RAFT_FWD_BATCH", true);
+            use crate::config::env_u64;
             FwdConfig {
-                on,
-                streams: num("QUEEN_RAFT_FWD_STREAMS", 4).clamp(1, 64) as usize,
-                inflight_bytes: num("QUEEN_RAFT_FWD_INFLIGHT_MB", 64).max(1) << 20,
-                batch_bytes: (num("QUEEN_RAFT_FWD_BATCH_KB", 1024).max(16) << 10) as usize,
-                linger: Duration::from_micros(num("QUEEN_RAFT_FWD_LINGER_US", 0)),
+                streams: env_u64("QUEEN_RAFT_FWD_STREAMS").unwrap_or(4).clamp(1, 64) as usize,
+                inflight_bytes: env_u64("QUEEN_RAFT_FWD_INFLIGHT_MB").unwrap_or(64).max(1) << 20,
+                batch_bytes: (env_u64("QUEEN_RAFT_FWD_BATCH_KB").unwrap_or(1024).max(16) << 10)
+                    as usize,
+                linger: Duration::from_micros(env_u64("QUEEN_RAFT_FWD_LINGER_US").unwrap_or(0)),
             }
         })
         .clone()
@@ -571,11 +559,7 @@ const DRAIN_CALL_COST: u64 = 1024;
 fn drain_inflight_bytes() -> u64 {
     static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
-        std::env::var("QUEEN_RAFT_FWD_DRAIN_INFLIGHT_MB")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|n| *n > 0)
-            .unwrap_or(64)
+        crate::config::env_positive("QUEEN_RAFT_FWD_DRAIN_INFLIGHT_MB", 64_u64)
             .saturating_mul(1024 * 1024)
             .min(tokio::sync::Semaphore::MAX_PERMITS as u64)
             .min(u32::MAX as u64)
@@ -1200,7 +1184,6 @@ mod tests {
 
     fn cfg() -> FwdConfig {
         FwdConfig {
-            on: true,
             streams: 2,
             inflight_bytes: 1 << 20,
             batch_bytes: 64 << 10,

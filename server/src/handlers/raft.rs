@@ -541,21 +541,11 @@ pub(crate) async fn dispatch_transaction(
     }
 }
 
-/// The binary transaction body's magic (`rsm::facade::real`'s
-/// `TXN_BINARY_MAGIC`): `"QTB1" | u8 flags | u32 LE len | head | groups`.
-const TXN_BINARY_MAGIC: &[u8] = b"QTB1";
-
 /// The `kv` rider of a transaction body (JSON, or the JSON head of a binary
 /// body), `None` when it has none. The body is parsed again only when its
 /// head names a `kv` key at all: a transaction of pushes pays one byte scan.
 fn transaction_kv_ops(body: &[u8]) -> Option<Vec<serde_json::Value>> {
-    let head: &[u8] = match body.strip_prefix(TXN_BINARY_MAGIC) {
-        Some(b) => {
-            let len = u32::from_le_bytes(b.get(1..5)?.try_into().ok()?) as usize;
-            b.get(5..5usize.checked_add(len)?)?
-        }
-        None => body,
-    };
+    let head = facade::txn_body::TxnBody::open(body).ok()?.head;
     if !head.windows(4).any(|w| w == b"\"kv\"") {
         return None;
     }
@@ -1496,10 +1486,7 @@ pub(crate) fn build_raft_router(
         // the request from and its leader, as two headers (`served_headers`).
         .layer(axum::middleware::from_fn(served_headers))
         .layer(axum::extract::DefaultBodyLimit::max(
-            std::env::var("QUEEN_MAX_BODY_BYTES")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(64 * 1024 * 1024),
+            crate::config::max_body_bytes(),
         ))
         // Room for every body but a push's or a transaction's (those take
         // it in `admit_edge`), taken before the body is read

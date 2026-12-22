@@ -27,10 +27,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 pub fn write_stall() -> Option<Duration> {
     static V: OnceLock<Option<Duration>> = OnceLock::new();
     *V.get_or_init(|| {
-        let ms = std::env::var("QUEEN_HTTP_WRITE_STALL_MS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(30_000);
+        let ms = crate::config::env_u64("QUEEN_HTTP_WRITE_STALL_MS").unwrap_or(30_000);
         (ms > 0).then(|| Duration::from_millis(ms))
     })
 }

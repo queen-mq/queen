@@ -1,6 +1,6 @@
 //! Env-driven configuration. Same parsing semantics as the broker's config.rs:
-//! only the literal "true" is truthy, empty strings are preserved, ints fall back
-//! on parse failure.
+//! a boolean or a number that is set to something else refuses the build of the
+//! proxy ([`check_settings`]); unset and empty keep the default.
 
 use std::env;
 
@@ -12,7 +12,7 @@ pub fn env_opt(key: &str) -> Option<String> {
     env::var(key).ok().filter(|s| !s.is_empty())
 }
 
-/// Every boolean setting of the proxy ([`check_bools`]).
+/// Every boolean setting of the proxy ([`check_settings`]).
 const BOOL_KEYS: [&str; 6] = [
     "QUEEN_PROXY_AUTH_HOST",
     "QUEEN_PROXY_DEV_INSECURE",
@@ -33,21 +33,56 @@ pub fn parse_bool(raw: &str) -> Option<bool> {
     }
 }
 
-/// The boolean settings whose value is not a boolean, all in one message: the
-/// proxy is not built with one.
-pub fn check_bools() -> Result<(), String> {
-    check_bools_of(|k| env::var(k).ok())
+/// Every number setting of the proxy read with [`env_u64`]
+/// ([`check_settings`]). The edge's own (`QUEEN_EDGE_*`, `QUEEN_LOGIN_*`) are
+/// refused where they are read (harden.rs).
+const NUMBER_KEYS: [&str; 19] = [
+    "QUEEN_PROXY_CELL_MAX_PARKED",
+    "QUEEN_PROXY_INVAL_POLL_MS",
+    "QUEEN_PROXY_JWT_TTL_S",
+    "QUEEN_PROXY_KEY_TOUCH_MS",
+    "QUEEN_PROXY_LONGPOLL_MARGIN_MS",
+    "QUEEN_PROXY_LONGPOLL_MAX_MS",
+    "QUEEN_PROXY_MAX_BODY_BYTES",
+    "QUEEN_PROXY_METER_FLUSH_MS",
+    "QUEEN_PROXY_QUOTA_WARN_PERCENT",
+    "QUEEN_PROXY_RECONCILE_MS",
+    "QUEEN_PROXY_REGISTRY_PERSIST_MS",
+    "QUEEN_PROXY_REVOCATION_SWEEP_MS",
+    "QUEEN_PROXY_ROLLUP_MS",
+    "QUEEN_PROXY_SHUTDOWN_DRAIN_MS",
+    "QUEEN_PROXY_STALE_GRACE_MS",
+    "QUEEN_PROXY_STORAGE_REFRESH_MS",
+    "QUEEN_PROXY_UPSTREAM_CONNECT_TIMEOUT_MS",
+    "QUEEN_PROXY_UPSTREAM_TIMEOUT_MS",
+    "QUEEN_PROXY_USAGE_KEEP_DAYS",
+];
+
+fn parse_u64(raw: &str) -> Option<u64> {
+    raw.trim().parse().ok()
 }
 
-fn check_bools_of(value: impl Fn(&str) -> Option<String>) -> Result<(), String> {
-    let wrong: Vec<String> = BOOL_KEYS
-        .iter()
-        .filter_map(|k| Some((k, value(k)?)))
-        .filter(|(_, v)| !v.trim().is_empty() && parse_bool(v).is_none())
+/// The settings whose value is not what the setting takes, all in one
+/// message: the proxy is not built with one.
+pub fn check_settings() -> Result<(), String> {
+    check_settings_of(|k| env::var(k).ok())
+}
+
+fn check_settings_of(value: impl Fn(&str) -> Option<String>) -> Result<(), String> {
+    let set = |k: &'static str| Some((k, value(k).filter(|v| !v.trim().is_empty())?));
+    let bools = BOOL_KEYS
+        .into_iter()
+        .filter_map(set)
+        .filter(|(_, v)| parse_bool(v).is_none())
         .map(|(k, v)| {
             format!("{k}=\"{v}\" is not a boolean (expected true/false, 1/0, yes/no, on/off)")
-        })
-        .collect();
+        });
+    let numbers = NUMBER_KEYS
+        .into_iter()
+        .filter_map(set)
+        .filter(|(_, v)| parse_u64(v).is_none())
+        .map(|(k, v)| format!("{k}=\"{v}\" is not a whole number from 0 (digits only, no unit)"));
+    let wrong: Vec<String> = bools.chain(numbers).collect();
     if wrong.is_empty() {
         Ok(())
     } else {
@@ -64,10 +99,12 @@ pub fn env_bool(key: &str, default: bool) -> bool {
         .unwrap_or(default)
 }
 
+/// A number setting; unset or empty, `default`.
 pub fn env_u64(key: &str, default: u64) -> u64 {
+    debug_assert!(NUMBER_KEYS.contains(&key), "{key} is not checked at boot");
     env::var(key)
         .ok()
-        .and_then(|v| v.parse().ok())
+        .and_then(|v| parse_u64(&v))
         .unwrap_or(default)
 }
 
@@ -805,14 +842,73 @@ mod tests {
             Some(v.to_string())
         };
         assert_eq!(
-            check_bools_of(env),
+            check_settings_of(env),
             Err(
                 "QUEEN_PROXY_ENFORCE=\"ture\" is not a boolean (expected true/false, 1/0, \
                  yes/no, on/off)"
                     .to_string()
             )
         );
-        assert_eq!(check_bools_of(|_| None), Ok(()));
+        assert_eq!(check_settings_of(|_| None), Ok(()));
+    }
+
+    #[test]
+    fn a_number_with_a_unit_or_a_typo_is_refused_with_the_booleans() {
+        let env = |k: &str| {
+            let v = match k {
+                "QUEEN_PROXY_ENFORCE" => "ture",
+                "QUEEN_PROXY_JWT_TTL_S" => "24h",
+                "QUEEN_PROXY_MAX_BODY_BYTES" => "-1",
+                "QUEEN_PROXY_METER_FLUSH_MS" => " 1000 ",
+                "QUEEN_PROXY_ROLLUP_MS" => "",
+                "QUEEN_PROXY_REVOCATION_SWEEP_MS" => "0",
+                _ => return None,
+            };
+            Some(v.to_string())
+        };
+        assert_eq!(
+            check_settings_of(env),
+            Err(
+                "QUEEN_PROXY_ENFORCE=\"ture\" is not a boolean (expected true/false, 1/0, \
+                 yes/no, on/off); QUEEN_PROXY_JWT_TTL_S=\"24h\" is not a whole number from 0 \
+                 (digits only, no unit); QUEEN_PROXY_MAX_BODY_BYTES=\"-1\" is not a whole number \
+                 from 0 (digits only, no unit)"
+                    .to_string()
+            )
+        );
+    }
+
+    /// A number read with [`env_u64`] and left out of [`NUMBER_KEYS`] would
+    /// keep its default on a typo, without a word.
+    #[test]
+    fn every_number_setting_is_checked_at_boot() {
+        fn sources(dir: &std::path::Path, out: &mut String) {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    sources(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    out.push_str(&std::fs::read_to_string(&p).unwrap());
+                }
+            }
+        }
+        let mut all = String::new();
+        sources(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut all,
+        );
+        let all: String = all.split_whitespace().collect();
+        let call = concat!("env_u64", "(");
+        let mut read: Vec<&str> = all
+            .split(call)
+            .skip(1)
+            .filter(|rest| !rest.starts_with("key:"))
+            .map(|rest| rest.strip_prefix('"').expect("a literal name"))
+            .map(|rest| &rest[..rest.find('"').unwrap()])
+            .collect();
+        read.sort_unstable();
+        read.dedup();
+        assert_eq!(read, NUMBER_KEYS);
     }
 
     #[test]

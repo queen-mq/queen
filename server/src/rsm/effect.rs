@@ -580,7 +580,7 @@ impl RouteCfg {
             && self.marks.is_empty()
     }
 
-    pub(crate) fn write(&self, w: &mut Writer) {
+    pub(crate) fn write<O: Out>(&self, w: &mut Writer<O>) {
         w.u32(self.sources.len() as u32);
         for s in &self.sources {
             w.str(&s.queue);
@@ -937,9 +937,9 @@ pub enum Effect {
     /// at is node-local and never appears here (D8, I7).
     Append {
         pid: Pid,
-        /// `xxh3(tenant ␟ queue ␟ partition) % 256`: which segment file group
-        /// the payload lands in. Carried so every node files the bytes the
-        /// same way without re-hashing names it may not have cached.
+        /// `xxh3(tenant ␟ queue ␟ partition) % 256`: the group of segment files
+        /// the payload went to, before the queue logs. It stays in the entry's
+        /// encoding.
         bucket: u16,
         base_offset: u64,
         count: u32,
@@ -1173,8 +1173,8 @@ pub struct ImportedRow {
     pub value: Option<Vec<u8>>,
 }
 
-/// The counter an effect consumes from the entry header's bases (I18, §5.1).
-/// See [`Effect::assigns`].
+/// What an effect does to the two counters an entry header carries the bases
+/// of (I18, §5.1). See [`Effect::assigns`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Assigns {
     /// Neither a partition id nor a KV version.
@@ -1183,6 +1183,9 @@ pub enum Assigns {
     Pid(Pid),
     /// A KV version, which must be `entry.kv_version_base + ordinal`.
     KvVersion(u64),
+    /// No version of this entry's: the least the next entry's base may be once
+    /// this one applies (a move brought rows with versions below it).
+    KvRaise(u64),
 }
 
 impl Effect {
@@ -1327,12 +1330,12 @@ impl Effect {
         match self {
             Effect::PartitionCreate { pid, .. } => Assigns::Pid(*pid),
             Effect::KvPut { version, .. } => Assigns::KvVersion(*version),
+            Effect::CountersRaise { kv_version_next } => Assigns::KvRaise(*kv_version_next),
 
             // A move's import writes rows as they are: their partition ids
             // and versions were handed out by the sub-cluster that gives the
             // namespace away, never from this entry's bases.
             Effect::ImportRows { .. }
-            | Effect::CountersRaise { .. }
             | Effect::MoveUnindex { .. }
             | Effect::MoveDrop { .. }
             | Effect::Noop
@@ -1396,7 +1399,34 @@ impl Effect {
 
     /// The body only, without the `kind | version | len` header.
     pub fn encode_body(&self) -> Vec<u8> {
-        let mut w = Writer::with_capacity(self.body_size_hint());
+        let mut w = Writer::with_capacity(self.encoded_len());
+        self.write_body(&mut w);
+        w.into_inner()
+    }
+
+    /// The length of [`Effect::encode_body`], counted by the encoder itself:
+    /// a field or a type it writes is counted wherever a size starts from this
+    /// (or from [`Effect::mem_bytes`]), with no second list to keep in step.
+    pub fn encoded_len(&self) -> usize {
+        self.count().bytes
+    }
+
+    /// What this effect holds in memory, near enough: what it encodes to, the
+    /// header of each buffer in it (a `String`, a `Vec`), and 64 B.
+    pub fn mem_bytes(&self) -> usize {
+        let c = self.count();
+        64 + c.bytes + c.buffers * std::mem::size_of::<Vec<u8>>()
+    }
+
+    fn count(&self) -> Count {
+        let mut w = Writer {
+            buf: Count::default(),
+        };
+        self.write_body(&mut w);
+        w.buf
+    }
+
+    fn write_body<O: Out>(&self, w: &mut Writer<O>) {
         match self {
             Effect::Noop => {}
 
@@ -1427,7 +1457,7 @@ impl Effect {
                 w.i32(cfg.retention_sink_hold_max_seconds);
                 w.i64(cfg.created_at_us);
                 if let Some(route) = cfg.route() {
-                    route.write(&mut w);
+                    route.write(w);
                 }
             }
             Effect::QueueDelete { tenant, queue } => {
@@ -1692,7 +1722,7 @@ impl Effect {
                 w.str(key);
             }
 
-            Effect::TraceAppend { event } => write_trace_event(&mut w, event),
+            Effect::TraceAppend { event } => write_trace_event(w, event),
             Effect::TraceExpire { cutoff_us } => w.i64(*cutoff_us),
 
             Effect::FlagSet { key, value } => {
@@ -1802,30 +1832,11 @@ impl Effect {
             Effect::TenantPurge { tenant } => w.str(tenant),
 
             // The body of a `TraceAppend`, byte for byte.
-            Effect::TraceRecord { event } => write_trace_event(&mut w, event),
+            Effect::TraceRecord { event } => write_trace_event(w, event),
             Effect::TraceTrim { cutoff_us, limit } => {
                 w.i64(*cutoff_us);
                 w.u32(*limit);
             }
-        }
-        w.into_inner()
-    }
-
-    fn body_size_hint(&self) -> usize {
-        match self {
-            Effect::Append { hashes, blob, .. } => 48 + hashes.len() + blob.len(),
-            Effect::DlqInsert {
-                payload,
-                txn,
-                error,
-                headers,
-                ..
-            } => 128 + payload.len() + txn.len() + error.len() + headers.len(),
-            Effect::TimerUpsert { row, .. } => 160 + row.frame.len(),
-            Effect::CursorSet { row, .. } => 96 + row.delivered.len() * 16 + row.metadata.len(),
-            Effect::KvPut { value, key, .. } => 96 + value.len() + key.len(),
-            Effect::TraceAppend { event } | Effect::TraceRecord { event } => 160 + event.data.len(),
-            _ => 128,
         }
     }
 
@@ -2239,7 +2250,7 @@ pub fn kinds_version_of(effects: &[Effect]) -> u32 {
 
 /// The body of a trace effect ([`Kind::TraceAppend`] and, unchanged,
 /// [`Kind::TraceRecord`]): one place writes it, one reads it.
-fn write_trace_event(w: &mut Writer, event: &TraceEvent) {
+fn write_trace_event<O: Out>(w: &mut Writer<O>, event: &TraceEvent) {
     w.bytes16(&event.trace_id);
     w.str(&event.tenant);
     w.opt_u64(event.pid);
@@ -2271,7 +2282,7 @@ fn read_trace_event(r: &mut Reader<'_>) -> Result<TraceEvent, CodecError> {
 
 /// One effect, framed: `kind:u16 | version:u16 | body_len:u32 | body`.
 pub fn encode_effect(e: &Effect) -> Vec<u8> {
-    let mut out = Vec::with_capacity(EFFECT_HEADER_LEN + e.body_size_hint());
+    let mut out = Vec::with_capacity(EFFECT_HEADER_LEN + e.encoded_len());
     write_effect(&mut out, e);
     out
 }
@@ -2294,9 +2305,8 @@ pub fn write_effect(out: &mut Vec<u8>, e: &Effect) {
 /// This is the ONE serialization difference the log-native write path
 /// introduces (`ALICE_PGLESS_NEWARCH.md` A3b): the payload lives ONCE, in its
 /// queue's qlog, so the raft-log entry that references it carries no payload —
-/// its `blob` field instead holds the payload's 4-byte FRAME LENGTH (`u32`,
-/// little-endian: `frame::encoded_len(count, payload_len)`, i.e. the segment's
-/// own `pos.len`).
+/// its `blob` field instead holds the 4 bytes of the append's retained LENGTH
+/// (`u32`, little-endian: [`crate::rsm::qlog::record::retained_len`]).
 ///
 /// Carrying the LENGTH (not the payload) is what makes the replicated digest
 /// REPLAY-STABLE (I2): apply computes `RetainedBytes` — a replicated counter —
@@ -2319,7 +2329,7 @@ pub fn write_effect_payload_free(out: &mut Vec<u8>, e: &Effect) {
             hashes,
             blob,
         } => {
-            let frame_len = crate::rsm::segments::frame::encoded_len(*count, blob.len()) as u32;
+            let frame_len = crate::rsm::qlog::record::retained_len(*count, blob.len()) as u32;
             let mut w = Writer::with_capacity(HEADER_HINT_APPEND + hashes.len());
             w.u64(*pid);
             w.u16(*bucket);
@@ -2327,7 +2337,7 @@ pub fn write_effect_payload_free(out: &mut Vec<u8>, e: &Effect) {
             w.u32(*count);
             w.i64(*created_at_us);
             w.blob(hashes);
-            // The payload lives once, in the qlog; the entry carries its frame
+            // The payload lives once, in the qlog; the entry carries its
             // LENGTH (4 bytes) so RetainedBytes is identical live and on replay.
             w.blob(&frame_len.to_le_bytes());
             let body = w.into_inner();
@@ -2512,8 +2522,44 @@ impl std::error::Error for CodecError {}
 /// strings, blobs and counted vectors all carry a `u32` prefix (pgless used a
 /// `u16` for strings and asserted on overflow — an error string or a KV key is
 /// not bounded that tightly here, and a codec must not panic on data).
-pub struct Writer {
-    buf: Vec<u8>,
+pub struct Writer<O: Out = Vec<u8>> {
+    buf: O,
+}
+
+/// Where a [`Writer`] puts its bytes: a buffer, or a [`Count`] of them.
+pub trait Out {
+    fn push(&mut self, b: u8);
+    fn extend_from_slice(&mut self, b: &[u8]);
+    /// The next bytes are one string or blob.
+    fn buffer(&mut self) {}
+}
+
+impl Out for Vec<u8> {
+    fn push(&mut self, b: u8) {
+        self.push(b)
+    }
+    fn extend_from_slice(&mut self, b: &[u8]) {
+        self.extend_from_slice(b)
+    }
+}
+
+/// How much a [`Writer`] was given, and how many strings and blobs.
+#[derive(Default)]
+struct Count {
+    bytes: usize,
+    buffers: usize,
+}
+
+impl Out for Count {
+    fn push(&mut self, _: u8) {
+        self.bytes += 1;
+    }
+    fn extend_from_slice(&mut self, b: &[u8]) {
+        self.bytes += b.len();
+    }
+    fn buffer(&mut self) {
+        self.buffers += 1;
+    }
 }
 
 impl Writer {
@@ -2525,6 +2571,9 @@ impl Writer {
     pub fn into_inner(self) -> Vec<u8> {
         self.buf
     }
+}
+
+impl<O: Out> Writer<O> {
     pub fn u8(&mut self, v: u8) {
         self.buf.push(v);
     }
@@ -2553,6 +2602,7 @@ impl Writer {
         self.blob(s.as_bytes());
     }
     pub fn blob(&mut self, b: &[u8]) {
+        self.buf.buffer();
         self.buf.extend_from_slice(&(b.len() as u32).to_le_bytes());
         self.buf.extend_from_slice(b);
     }

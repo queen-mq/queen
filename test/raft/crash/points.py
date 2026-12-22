@@ -5,7 +5,7 @@ process (or return an error, or stall) when `QUEEN_TEST_FAULTS` names it. The
 wire format is the one pgless used, because the harness and the broker have to
 agree on it before either exists:
 
-    QUEEN_TEST_FAULTS="apply.segment_written:2,gc.before_unlink"
+    QUEEN_TEST_FAULTS="apply.mid_entry:2,qlog.record_fsynced"
 
     point            fire the first time control reaches it
     point:nth        fire the nth time (1-based)
@@ -40,7 +40,7 @@ class Point:
     # The phase whose WP wires this point into a real code path. A point above
     # the current phase is a valid §13.5 name whose code does not exist yet, so
     # the broker of an earlier phase refuses to arm it (rsm/faults.rs exits 2).
-    # WP-1.8 wires the 13 phase-1 points; the rest are named here for the
+    # The phase-1 points are wired; the rest are named here for the
     # catalogue and set to the phase that owns them.
     phase: int = 1
 
@@ -69,25 +69,19 @@ POINTS = [
     Point("apply.mid_entry", "log and apply",
           "some effects of one entry are applied, the rest are not: the atomicity test",
           "I1, I11"),
-    Point("apply.segment_written", "log and apply",
-          "payload bytes are in a segment file, the store commit has not happened",
-          "I11"),
     Point("apply.store_committed", "log and apply",
           "the store commit carrying the applied index landed; files may be unsynced",
           "I11"),
-    # --- qlog WAL durability (ALICE_PGLESS_NEWARCH.md §5, Phase A3a) -------
-    # NOT §13.5: these fire only with QUEEN_RAFT_QLOG on, inside the store
-    # commit's qlog block, and prove the per-queue qlog is durable AT the store
-    # commit (so A3b can remove the raft-log payload). raft1 only in phase 1.
-    Point("qlog.record_written", "qlog WAL durability",
-          "A3b: the writer wrote this group's Append payloads to the qlog page cache; the qlog fsync has NOT run and the raft-log entry is NOT written",
+    # --- the queue logs, on the log writer (not in §13.5) -----------------
+    Point("qlog.record_written", "queue logs",
+          "the writer wrote this group's payloads and entries to the queue logs (page cache); their fsync has NOT run",
           "NA-QLOG-I1", ("raft1", "raft3")),
-    Point("qlog.record_fsynced", "qlog WAL durability",
-          "A3b: the writer fsynced the qlog payloads (durable); the referencing raft-log entry is still NOT written — a kill here loses the unacked op cleanly (orphan payload, no entry)",
+    Point("qlog.record_fsynced", "queue logs",
+          "the writer fsynced the group's payloads and entries; nobody was answered and nothing is applied yet",
           "NA-QLOG-I1", ("raft1", "raft3")),
     # --- durable points ---------------------------------------------------
     Point("durable.files_synced", "durable points",
-          "segment files are fsynced, the store commit that records their lengths has not landed",
+          "the queue logs are fsynced through the applied index, the durable store commit that records it has not landed",
           "I11"),
     Point("durable.store_committed", "durable points",
           "the durable point is complete; the next entries are not durable yet",
@@ -109,14 +103,8 @@ POINTS = [
           "CURRENT names the new directory; the old one is not yet reclaimed",
           "I17", ("raft3",), phase=4),
     # --- GC and compaction ------------------------------------------------
-    Point("gc.before_unlink", "GC and compaction",
-          "a store commit no longer references the file; the file is still on disk",
-          "I10"),
-    Point("gc.after_unlink", "GC and compaction",
-          "the file is unlinked; a reader or a manifest may still believe in it",
-          "I10"),
     Point("compaction.copied", "GC and compaction",
-          "live frames are copied into a new file; positions still point at the old one",
+          "the live records are copied into a new file; the old one is still in place",
           "I7, I10", phase=2),
     Point("compaction.loc_committed", "GC and compaction",
           "positions point at the new file; the old file is not yet unlinked",

@@ -905,9 +905,7 @@ mod inflight_tests {
 fn worker_threads() -> usize {
     let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
     let default = (cores / 2).clamp(1, 4);
-    std::env::var("QUEEN_KAFKA_THREADS")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
+    crate::config::env_usize("QUEEN_KAFKA_THREADS")
         .filter(|n| (1..=256).contains(n))
         .unwrap_or(default)
 }

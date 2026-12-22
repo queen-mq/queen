@@ -240,7 +240,6 @@
 (def file-classes
   "Which files a corruption may hit, by class."
   {:qlog  #"/qlog/q\d+/r\d+\.qlog$"
-   :seg   #"/seg/b\d+/"
    :store #"/store/data\.mdb$"
    :state #"/raft/state\.json$"})
 
@@ -501,9 +500,7 @@
       (teardown! [this test]))))
 
 (def default-corrupt-classes
-  "File classes a corrupt op draws from, with repeats as weights. The seg
-  files are empty on the raft engine (the queue logs are the only WAL): the
-  data lives in qlog and store."
+  "File classes a corrupt op draws from, with repeats as weights."
   [:qlog :qlog :qlog :store :store :state])
 
 (defn corrupt-package

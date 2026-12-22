@@ -11,7 +11,7 @@
 //! in flight, in index order — the one the planner thread KEPT from the last
 //! cycle, minus the entries that have landed since (KEEP_OVERLAY,
 //! [`crate::rsm::planner::kept`]), or one rebuilt from scratch
-//! ([`Overlay::ingest_entry`]) with the knob off and on every fallback; mark
+//! ([`Overlay::ingest_entry`]) when there is none to advance; mark
 //! the cycle start so the entry gets the `pid_base`/`kv_version_base` apply
 //! will assert against `meta` (I18); for each command look the request id up
 //! (§5.4, I6) and,
@@ -81,7 +81,7 @@
 //! entries are in flight at once without the driver blocking on any. No
 //! `std::sync::Mutex` is held across an `.await`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
@@ -100,12 +100,11 @@ pub use crate::rsm::planner::txn::{TxnCommand, TxnOutcome};
 use crate::rsm::planner::Refusal;
 use crate::rsm::planner::{
     AckCommand, AckPositionalCommand, CommandKind, DlqHeadCommand, EffectsCommand, KvCommand,
-    Links, Lookup, NackCommand, Overlay, Plan, PlanConfig, Planned, Planner, PopCommand,
-    PushCommand, RenewCommand,
+    Links, NackCommand, Overlay, Plan, PlanConfig, Planned, Planner, PopCommand, PushCommand,
+    RenewCommand,
 };
 use crate::rsm::qlog::set::QLogReader;
 use crate::rsm::replicator::{AppliedAt, NodeId, ProposeError, Replicator, Role};
-use crate::rsm::segments::Reader;
 use crate::rsm::state::Committed;
 use crate::rsm::store::{Reads, Store, TypedReads};
 
@@ -215,36 +214,6 @@ pub struct BatcherConfig {
     pub command_queue_depth: usize,
     /// The planner's own budget and slow-command threshold (O17, O18).
     pub plan: PlanConfig,
-    /// `QUEEN_RAFT_DRIVER_NOTIFY` (PERF-G, default on): resolve an in-flight
-    /// entry off the replicator's applied-index notify (one cross-thread wake)
-    /// instead of waiting for its per-propose forwarding task to deliver the
-    /// result through the `mpsc`. It only makes the happy-path answer arrive
-    /// sooner — the propose future still runs, so `Timeout`/`Fatal` are
-    /// unchanged and D7/I4 still gate the answer on commit + local apply. Off:
-    /// the pre-PERF-G path (the forwarding task alone). Inert on a backend that
-    /// returns no `applied_notify`.
-    pub driver_notify: bool,
-    /// `QUEEN_RAFT_PUSH_PRIORITY` (PERF-J, default on): drain a batch so pushes
-    /// are not head-of-line-blocked behind the expensive pop/other commands.
-    /// The batch is round-robined push-first (a push, then one other, then a
-    /// push, …) so a burst of ~0.5 ms pop plans cannot push a cheap ~4 µs push
-    /// past the `plan_budget_ms` cut into the next cycle, while non-push
-    /// commands still get every other early slot (no lane starves). Per-partition
-    /// push order is preserved (the partition is stable, and the push lane is
-    /// consumed in order). Off: the pre-PERF-J FIFO drain.
-    pub push_priority: bool,
-    /// `QUEEN_RAFT_DRAIN_GREEDY` (PERF-L): pull the whole channel into one
-    /// batch before planning, so one entry carries many commands.
-    pub drain_greedy: bool,
-    /// `QUEEN_RAFT_DRAIN_LANE` (default on): every non-push command (acks, pops,
-    /// renewals, nacks, transactions, timers, KV) waits in a priority lane that
-    /// each cycle drains BEFORE any push, and a budget-cut command returns to the
-    /// front of its own lane. Measured 2026-09-23 at 200k msg/s: with one FIFO
-    /// queue, budget-cut pushes went back to its front and each 4 MB drain filled
-    /// with them, so pops waited behind them past their long-poll deadline and
-    /// consumption fell to zero while pushes kept landing. Draining first keeps
-    /// the work that empties the system ahead of the work that fills it.
-    pub drain_lane: bool,
     /// `QUEEN_RAFT_KV_SWEEP_MS` (WP-2.2, 026's cadence role): how often the
     /// leader plans one bounded KV expiry step. Reads never wait for it — an
     /// expired key reads as absent at once (§5.7) — so this only bounds how
@@ -268,13 +237,10 @@ pub struct BatcherConfig {
     /// at most this often too ([`crate::rsm::retention_scan::round_wait`]).
     pub maintenance_every_ms: u64,
     pub maintenance: crate::rsm::maintenance::Config,
-    /// `QUEEN_RAFT_KEEP_OVERLAY` (default on): the planner thread keeps the
-    /// overlay BETWEEN cycles and updates it per landed entry
-    /// ([`crate::rsm::planner::kept`]). Off: every cycle rebuilds it from
-    /// scratch, the path before the knob.
-    pub keep_overlay: bool,
-    /// `QUEEN_RAFT_KEEP_OVERLAY_VERIFY` (default off): also rebuild the overlay
-    /// the old way every cycle and compare. A difference is logged and counted
+    /// `QUEEN_RAFT_KEEP_OVERLAY_VERIFY` (default off): also rebuild the
+    /// overlay the planner thread keeps between cycles
+    /// ([`crate::rsm::planner::kept`]) from the entries in flight, every
+    /// cycle, and compare. A difference is logged and counted
     /// (`queen_raft_keep_overlay_total{outcome="mismatch"}`) and the rebuild is
     /// what plans. A diagnostic: it costs the rebuild it exists to save.
     pub keep_overlay_verify: bool,
@@ -288,10 +254,10 @@ pub struct BatcherConfig {
     /// ([`RunState::plan_wall`]); `wall` stamps the wall clock every cycle, as
     /// before.
     pub monotonic_clock: bool,
-    /// `QUEEN_RAFT_RETENTION_SCAN` (default on in production): the retention
-    /// walk runs on a background thread ([`crate::rsm::retention_scan`]) and
-    /// the planner only judges what it proposes. `None` keeps the walk on the
-    /// planning thread.
+    /// The retention walk runs on a background thread
+    /// ([`crate::rsm::retention_scan`]) and the planner only judges what it
+    /// proposes. `None`, the programmatic default, keeps the walk on the
+    /// planning thread, where a node whose scanner did not start keeps it too.
     pub retention_scan: Option<crate::rsm::retention_scan::ScanConfig>,
     /// `QUEEN_RAFT_CLUSTER_VERSION_MS` (default 1000 on real nodes; `0` = off,
     /// the programmatic default): how often the leader compares the cluster
@@ -319,17 +285,12 @@ impl Default for BatcherConfig {
             // at ~1024 per plan window with one command per message.
             command_queue_depth: 16_384,
             plan: PlanConfig::default(),
-            driver_notify: true,
-            push_priority: true,
-            drain_greedy: true,
-            drain_lane: true,
             kv_sweep_every_ms: 1_000,
             kv_sweep_limit: crate::rsm::planner::kv::SWEEP_LIMIT_DEFAULT,
             timer_tick_ms: 0,
             timer_fire: TimerFireConfig::default(),
             maintenance_every_ms: 0,
             maintenance: crate::rsm::maintenance::Config::default(),
-            keep_overlay: true,
             keep_overlay_verify: false,
             planner_threads: 8,
             monotonic_clock: true,
@@ -343,14 +304,6 @@ impl Default for BatcherConfig {
 /// how late a due timer fires on an idle node, and the cost of one cheap
 /// planning cycle (one fire-order seek) when nothing is due.
 pub const TIMER_TICK_MS_DEFAULT: u64 = 50;
-
-/// `QUEEN_QLOG_RECLAIM` (default on): whether the maintenance tick starts the
-/// node-local queue-log reclaim. Off keeps every sealed file (disk grows); it
-/// exists to measure what the reclaim costs the pipeline.
-fn qlog_reclaim_from_env() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::config::env_bool("QUEEN_QLOG_RECLAIM", true))
-}
 
 /// Say so, at most every ten minutes, while the sealed-file indexes this
 /// process maps are past 70% of what the kernel allows it
@@ -402,13 +355,6 @@ impl BatcherConfig {
     /// Resolve from the environment. Called ONCE at boot by the storage seam
     /// (WP-1.7).
     pub fn from_env() -> BatcherConfig {
-        fn num(name: &str, cur: u64) -> u64 {
-            std::env::var(name)
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .filter(|v| *v > 0)
-                .unwrap_or(cur)
-        }
         // PERF-E: the dedup index authority the planner reads. The apply-side
         // `record` global is set separately at the production boot seam
         // (`real_builder`), NOT here — the facade's own unit tests build
@@ -417,96 +363,88 @@ impl BatcherConfig {
         // from the same `QUEEN_RAFT_DEDUP_INDEX`, so they agree; in a facade
         // test the planner runs `txns` while `record` stays `rows` (writes both
         // keyspaces), which the txns reader handles correctly.
-        use crate::config::env_bool;
+        use crate::config::{env_bool, env_positive, env_u64};
         let index_mode = crate::rsm::dedup::IndexMode::from_env();
         let d = BatcherConfig::default();
         BatcherConfig {
-            pipeline: num("QUEEN_RAFT_PIPELINE", d.pipeline as u64) as usize,
-            link_pipeline: num("QUEEN_LINK_PIPELINE", d.link_pipeline as u64) as usize,
-            batch_max_cmds: num("QUEEN_RAFT_BATCH_MAX_CMDS", d.batch_max_cmds as u64) as usize,
-            batch_max_bytes: num("QUEEN_RAFT_BATCH_MAX_BYTES", d.batch_max_bytes as u64) as usize,
-            propose_ms: num("QUEEN_RAFT_PROPOSE_MS", d.propose_ms),
-            request_id_window_s: num("QUEEN_RAFT_REQUEST_ID_WINDOW_S", d.request_id_window_s),
+            pipeline: env_positive("QUEEN_RAFT_PIPELINE", d.pipeline),
+            link_pipeline: env_positive("QUEEN_LINK_PIPELINE", d.link_pipeline),
+            batch_max_cmds: env_positive("QUEEN_RAFT_BATCH_MAX_CMDS", d.batch_max_cmds),
+            batch_max_bytes: env_positive("QUEEN_RAFT_BATCH_MAX_BYTES", d.batch_max_bytes),
+            propose_ms: env_positive("QUEEN_RAFT_PROPOSE_MS", d.propose_ms),
+            request_id_window_s: env_positive(
+                "QUEEN_RAFT_REQUEST_ID_WINDOW_S",
+                d.request_id_window_s,
+            ),
             request_expire_every_ms: d.request_expire_every_ms,
-            // Read without `num`'s floor: `0` is this setting's off.
-            request_expire_fast_ms: std::env::var("QUEEN_RAFT_REQUEST_EXPIRE_FAST_MS")
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(10),
-            command_queue_depth: num(
+            // `0` is this setting's off.
+            request_expire_fast_ms: env_u64("QUEEN_RAFT_REQUEST_EXPIRE_FAST_MS").unwrap_or(10),
+            command_queue_depth: env_positive(
                 "QUEEN_RAFT_COMMAND_QUEUE_DEPTH",
-                d.command_queue_depth as u64,
-            ) as usize,
+                d.command_queue_depth,
+            ),
             plan: PlanConfig {
-                entry_max_bytes: num("QUEEN_RAFT_ENTRY_MAX_BYTES", d.plan.entry_max_bytes as u64)
-                    as usize,
-                plan_budget_ms: num("QUEEN_RAFT_PLAN_MAX_MS", d.plan.plan_budget_ms),
-                slow_command_ms: num("QUEEN_RAFT_SLOW_COMMAND_MS", d.plan.slow_command_ms),
+                entry_max_bytes: env_positive("QUEEN_RAFT_ENTRY_MAX_BYTES", d.plan.entry_max_bytes),
+                plan_budget_ms: env_positive("QUEEN_RAFT_PLAN_MAX_MS", d.plan.plan_budget_ms),
+                slow_command_ms: env_positive("QUEEN_RAFT_SLOW_COMMAND_MS", d.plan.slow_command_ms),
                 index_mode,
                 cycle_cluster_version: None,
-                deleting: std::sync::Arc::new(crate::rsm::planner::deleting::Deleting::new(num(
-                    "QUEEN_QUEUE_DELETE_HOLD_MS",
-                    crate::rsm::planner::deleting::HOLD_MS_DEFAULT,
-                ))),
+                deleting: std::sync::Arc::new(crate::rsm::planner::deleting::Deleting::new(
+                    env_positive(
+                        "QUEEN_QUEUE_DELETE_HOLD_MS",
+                        crate::rsm::planner::deleting::HOLD_MS_DEFAULT,
+                    ),
+                )),
                 // The group's own: the facade sets it when it opens the group.
                 place: Default::default(),
-                step_done_keep_s: num("QUEEN_RAFT_REQUEST_ID_WINDOW_S", d.request_id_window_s),
-                step_part_max_bytes: num(
+                step_done_keep_s: env_positive(
+                    "QUEEN_RAFT_REQUEST_ID_WINDOW_S",
+                    d.request_id_window_s,
+                ),
+                step_part_max_bytes: env_positive(
                     "QUEEN_CROSS_STEP_PART_MAX_BYTES",
-                    d.plan.step_part_max_bytes as u64,
-                ) as usize,
+                    d.plan.step_part_max_bytes,
+                ),
                 owners: Default::default(),
             },
-            driver_notify: env_bool("QUEEN_RAFT_DRIVER_NOTIFY", d.driver_notify),
-            push_priority: env_bool("QUEEN_RAFT_PUSH_PRIORITY", d.push_priority),
-            drain_greedy: env_bool("QUEEN_RAFT_DRAIN_GREEDY", d.drain_greedy),
-            drain_lane: env_bool("QUEEN_RAFT_DRAIN_LANE", d.drain_lane),
-            kv_sweep_every_ms: num("QUEEN_RAFT_KV_SWEEP_MS", d.kv_sweep_every_ms),
-            kv_sweep_limit: num("QUEEN_RAFT_KV_SWEEP_LIMIT", d.kv_sweep_limit as u64) as usize,
+            kv_sweep_every_ms: env_positive("QUEEN_RAFT_KV_SWEEP_MS", d.kv_sweep_every_ms),
+            kv_sweep_limit: env_positive("QUEEN_RAFT_KV_SWEEP_LIMIT", d.kv_sweep_limit),
             // `0` is honoured here (firing off), unlike the other numeric knobs.
-            timer_tick_ms: std::env::var("QUEEN_RAFT_TIMER_TICK_MS")
-                .ok()
-                .and_then(|v| v.trim().parse::<u64>().ok())
-                .unwrap_or(TIMER_TICK_MS_DEFAULT),
+            timer_tick_ms: env_u64("QUEEN_RAFT_TIMER_TICK_MS").unwrap_or(TIMER_TICK_MS_DEFAULT),
             timer_fire: TimerFireConfig::from_env(),
-            maintenance_every_ms: std::env::var("RETENTION_INTERVAL")
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(5_000)
-                .max(1),
+            maintenance_every_ms: env_u64("RETENTION_INTERVAL").unwrap_or(5_000).max(1),
             maintenance: crate::rsm::maintenance::Config {
-                row_limit: num("RETENTION_BATCH_SIZE", d.maintenance.row_limit as u64) as usize,
-                trace_retention_s: num(
+                row_limit: env_positive("RETENTION_BATCH_SIZE", d.maintenance.row_limit),
+                trace_retention_s: env_positive(
                     "QUEEN_RAFT_TRACE_RETENTION_S",
-                    d.maintenance.trace_retention_s as u64,
-                ) as i64,
+                    d.maintenance.trace_retention_s,
+                ),
                 partition_cleanup_enabled: env_bool(
                     "QUEEN_PARTITION_CLEANUP_ENABLED",
                     d.maintenance.partition_cleanup_enabled,
                 ),
                 partition_cleanup_s: crate::rsm::maintenance::cleanup_age_s(
-                    std::env::var("PARTITION_CLEANUP_SECONDS").ok().as_deref(),
-                    std::env::var("PARTITION_CLEANUP_DAYS").ok().as_deref(),
+                    env_u64("PARTITION_CLEANUP_SECONDS"),
+                    env_u64("PARTITION_CLEANUP_DAYS"),
                 ),
-                visit_cap: num("QUEEN_RAFT_RETENTION_VISIT", d.maintenance.visit_cap as u64)
-                    as usize,
+                visit_cap: env_positive("QUEEN_RAFT_RETENTION_VISIT", d.maintenance.visit_cap),
                 walk: Default::default(),
-                visit_total: num(
+                visit_total: env_positive(
                     "QUEEN_RAFT_RETENTION_VISIT_TOTAL",
-                    d.maintenance.visit_total as u64,
-                ) as usize,
+                    d.maintenance.visit_total,
+                ),
                 walk_queue: Default::default(),
-                txn_window_min_s: num(
+                txn_window_min_s: env_positive(
                     "QUEEN_RAFT_TXN_WINDOW_MIN_S",
-                    d.maintenance.txn_window_min_s as u64,
-                ) as i64,
+                    d.maintenance.txn_window_min_s,
+                ),
                 partition_walk: true,
                 // The facade names its data directory's trace environment.
                 traces_dir: None,
-                trace_trim_limit: num(
+                trace_trim_limit: env_positive(
                     "QUEEN_RAFT_TRACE_TRIM_LIMIT",
-                    d.maintenance.trace_trim_limit as u64,
-                ) as usize,
+                    d.maintenance.trace_trim_limit,
+                ),
                 rows_window: env_bool("QUEEN_RAFT_ROWS_WINDOW", d.maintenance.rows_window),
                 // The driver hands over its queue-log reader when it starts.
                 qlog: None,
@@ -515,22 +453,16 @@ impl BatcherConfig {
                 streams_state_ttl_s: crate::rsm::maintenance::streams_state_ttl_s(),
                 streams_walk: Default::default(),
             },
-            keep_overlay: env_bool("QUEEN_RAFT_KEEP_OVERLAY", d.keep_overlay),
-            planner_threads: std::env::var("QUEEN_PLANNER_THREADS")
-                .or_else(|_| std::env::var("QUEEN_LANES"))
-                .ok()
-                .and_then(|v| v.trim().parse::<u64>().ok())
+            planner_threads: env_u64("QUEEN_PLANNER_THREADS")
+                .or_else(|| env_u64("QUEEN_LANES"))
                 .unwrap_or(d.planner_threads)
                 .clamp(1, 64),
             monotonic_clock: std::env::var("QUEEN_RAFT_CLOCK")
                 .map(|v| !v.trim().eq_ignore_ascii_case("wall"))
                 .unwrap_or(d.monotonic_clock),
-            retention_scan: crate::rsm::retention_scan::ScanConfig::from_env(),
+            retention_scan: Some(crate::rsm::retention_scan::ScanConfig::from_env()),
             // `0` is honoured here (off), as for the timer tick.
-            cluster_version_every_ms: std::env::var("QUEEN_RAFT_CLUSTER_VERSION_MS")
-                .ok()
-                .and_then(|v| v.trim().parse::<u64>().ok())
-                .unwrap_or(1_000),
+            cluster_version_every_ms: env_u64("QUEEN_RAFT_CLUSTER_VERSION_MS").unwrap_or(1_000),
             keep_overlay_verify: env_bool("QUEEN_RAFT_KEEP_OVERLAY_VERIFY", false),
         }
     }
@@ -822,7 +754,7 @@ impl Command {
                     + c.timers.iter().map(|t| t.size_hint()).sum::<usize>()
                     + c.extra_effects
                         .iter()
-                        .map(|e| e.encode_body().len() + 8)
+                        .map(|e| e.encoded_len() + 8)
                         .sum::<usize>()
                     + c.positions
                         .iter()
@@ -844,11 +776,7 @@ impl Command {
             }
             Command::Timers(c) => c.ops.iter().map(|o| o.size_hint()).sum::<usize>() + 64,
             Command::Effects(c) => {
-                c.effects
-                    .iter()
-                    .map(|e| e.encode_body().len() + 8)
-                    .sum::<usize>()
-                    + 64
+                c.effects.iter().map(|e| e.encoded_len() + 8).sum::<usize>() + 64
             }
             _ => 128,
         }
@@ -1475,29 +1403,27 @@ const KEEP_MISMATCH_KEEP: usize = 16;
 /// How one cycle treats the state the planner thread keeps (KEEP_OVERLAY).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct KeepCfg {
-    /// [`BatcherConfig::keep_overlay`]. Off: the overlay is rebuilt from
-    /// scratch every cycle and nothing is kept.
-    pub(crate) enabled: bool,
     /// The driver's epoch. It moves whenever the in-flight list stops being
     /// "the entries this thread planned, minus the ones that landed" — a lost
     /// leadership drains it, an entry that was planned but never proposed, a
     /// cycle that failed — and a state kept under another epoch is dropped.
     pub(crate) epoch: u64,
-    /// [`BatcherConfig::keep_overlay_verify`]: compare with the old path's
-    /// rebuild every cycle; plan from the rebuild when they differ.
+    /// [`BatcherConfig::keep_overlay_verify`]: compare with a rebuild every
+    /// cycle; plan from the rebuild when they differ.
     pub(crate) verify: bool,
     /// Drop the kept state every this many cycles (`0` = never).
     pub(crate) reset_every: u64,
 }
 
 impl KeepCfg {
-    /// The old path: rebuild everything every cycle.
-    pub(crate) fn off() -> KeepCfg {
+    /// Nothing is kept: every cycle builds its overlay from the entries in
+    /// flight. What the tests hold the kept overlay to.
+    #[cfg(test)]
+    pub(crate) fn rebuild_every_cycle() -> KeepCfg {
         KeepCfg {
-            enabled: false,
             epoch: 0,
             verify: false,
-            reset_every: 0,
+            reset_every: 1,
         }
     }
 }
@@ -1508,7 +1434,7 @@ pub(crate) struct KeepStats {
     /// Cycles that advanced a kept overlay.
     pub(crate) kept: u64,
     /// Cycles that built the overlay from scratch with nothing kept (the first
-    /// cycle, a new epoch, a periodic reset, the knob off).
+    /// cycle, a new epoch, a periodic reset).
     pub(crate) rebuilt: u64,
     /// Kept overlays that could not be advanced (rebuilt that cycle).
     pub(crate) fallbacks: u64,
@@ -1597,8 +1523,7 @@ pub(crate) fn plan_cycle_blocking<S: Store + 'static>(
     state: &mut PlannerState,
     keep: KeepCfg,
     threads: usize,
-    reader: Option<Reader>,
-    qlog_reader: Option<QLogReader>,
+    reader: Option<QLogReader>,
     folded: Vec<(u64, Arc<Entry>)>,
     batch: Vec<Command>,
     cfg: PlanConfig,
@@ -1609,9 +1534,9 @@ pub(crate) fn plan_cycle_blocking<S: Store + 'static>(
     maintenance: Option<crate::rsm::maintenance::Config>,
     scan: Option<Arc<crate::rsm::retention_scan::ScanShared>>,
 ) -> crate::rsm::store::Result<PlanOutput> {
-    // KEEP_OVERLAY: a state kept under another epoch (or with the knob off) is
-    // gone, and every `reset_every` cycles it is rebuilt whatever it says.
-    if !keep.enabled || state.epoch != keep.epoch {
+    // KEEP_OVERLAY: a state kept under another epoch is gone, and every
+    // `reset_every` cycles it is rebuilt whatever it says.
+    if state.epoch != keep.epoch {
         state.overlay = None;
         state.epoch = keep.epoch;
     }
@@ -1655,9 +1580,9 @@ pub(crate) fn plan_cycle_blocking<S: Store + 'static>(
         let cluster_version = r.cluster_version()?;
 
         // The overlay (§7.2): every in-flight entry the committed read does not
-        // yet reflect, folded. KEEP_OVERLAY advances the kept one past the
-        // entries that landed; the old path — the only one with the knob off,
-        // and every fallback — rebuilds it from the in-flight list. Either way
+        // yet reflect, folded. The kept one is advanced past the entries that
+        // landed (KEEP_OVERLAY); with none kept, or one that could not be
+        // advanced, it is built from the in-flight list. Either way
         // its `Overlay::plan_now` lifts the stamp above every folded `now_us`
         // and `created_at`, so the effects a folded append carries stay
         // monotone (I5).
@@ -1675,7 +1600,7 @@ pub(crate) fn plan_cycle_blocking<S: Store + 'static>(
         // before. A verified cycle compares the overlay at once, so it lands
         // here.
         let mut landing: Option<scheduler::PendingLanding> = None;
-        let verify = keep.enabled && keep.verify;
+        let verify = keep.verify;
         let advanced = prior.map(|k| match sched.as_deref() {
             Some(_) if !verify => k.advance_with(
                 &folded,
@@ -1718,7 +1643,7 @@ pub(crate) fn plan_cycle_blocking<S: Store + 'static>(
                 KeptOverlay::rebuild_homed(homes.clone(), &folded, store_applied, base_pid, base_kv)
             }
         };
-        if keep.enabled && keep.verify {
+        if verify {
             let reference = KeptOverlay::rebuild_homed(
                 homes.clone(),
                 &folded,
@@ -1756,11 +1681,6 @@ pub(crate) fn plan_cycle_blocking<S: Store + 'static>(
             ..cfg.clone()
         };
         let mut planner = Planner::new(committed, now_us, cfg.clone(), front, reader.clone());
-        // Phase A2: when the qlog knob is on, the planner reads the committed
-        // `DEDUP_INDEX=segment` dedup authority from the per-queue log instead of
-        // the `.seg` files (same committed bound, same O(claimed) walk). `None`
-        // leaves the segment path untouched.
-        planner.set_qlog_reader(qlog_reader.clone());
         planner.set_base_pid(base_pid);
 
         let mut entry = Entry::with_capacity(
@@ -1772,16 +1692,15 @@ pub(crate) fn plan_cycle_blocking<S: Store + 'static>(
         let start = Instant::now();
         let loop_cpu0 = crate::rsm::timing::thread_cpu_ns();
         let budget = Duration::from_millis(cfg.plan_budget_ms);
+        let cx = scheduler::Cx {
+            now_us,
+            cfg: &cfg,
+            reader: &reader,
+            started: start,
+            budget,
+            base_pid,
+        };
         let slots = if let Some(sched) = sched.as_deref() {
-            let cx = scheduler::Cx {
-                now_us,
-                cfg: &cfg,
-                reader: &reader,
-                qlog_reader: &qlog_reader,
-                started: start,
-                budget,
-                base_pid,
-            };
             let landed_late = |why: &'static str| {
                 crate::rsm::store::StoreError::Io(format!("kept overlay landing: {why}"))
             };
@@ -1809,15 +1728,7 @@ pub(crate) fn plan_cycle_blocking<S: Store + 'static>(
             }
             slots
         } else {
-            plan_commands_serial(
-                &planner,
-                kept.overlay_mut(),
-                &mut entry,
-                batch,
-                &cfg,
-                start,
-                budget,
-            )
+            scheduler::plan_on_one_thread(&planner, kept.overlay_mut(), &mut entry, batch, &cx)
         };
         if crate::rsm::timing::enabled() {
             let tm = crate::rsm::timing::metrics();
@@ -1884,7 +1795,7 @@ pub(crate) fn plan_cycle_blocking<S: Store + 'static>(
             }
         }
 
-        // Background retention (`QUEEN_RAFT_RETENTION_SCAN`): what the scanner
+        // Background retention ([`crate::rsm::retention_scan`]): what the scanner
         // proposed, judged again against committed state and everything in
         // flight — its snapshot may be old — and logged like the walk's own.
         if let Some(scan) = scan.as_ref() {
@@ -1983,19 +1894,17 @@ pub(crate) fn plan_cycle_blocking<S: Store + 'static>(
         // flight — for the next cycle. An overlay that folded anything its
         // entry does not carry, or whose build met a request id twice, is
         // dropped: the next cycle rebuilds.
-        if keep.enabled {
-            let mut keep_it = !poisoned && kept.exact();
-            if keep_it {
-                if let Some(e) = &entry {
-                    keep_it = kept.push_entry(e.clone(), cycle_tag).is_ok();
-                }
+        let mut keep_it = !poisoned && kept.exact();
+        if keep_it {
+            if let Some(e) = &entry {
+                keep_it = kept.push_entry(e.clone(), cycle_tag).is_ok();
             }
-            if keep_it {
-                state.overlay = Some(kept);
-            } else {
-                state.stats.poisoned += 1;
-                bump(&tm.keep_poisoned);
-            }
+        }
+        if keep_it {
+            state.overlay = Some(kept);
+        } else {
+            state.stats.poisoned += 1;
+            bump(&tm.keep_poisoned);
         }
         Ok(PlanOutput {
             store_applied,
@@ -2014,87 +1923,6 @@ pub(crate) fn plan_cycle_blocking<S: Store + 'static>(
     });
     state.sched = sched;
     out
-}
-
-/// The single planner's command loop: every command in batch order against
-/// one overlay, logged into `entry` as it goes. Request ids are looked up as
-/// each command comes; a same-cycle retry of a logged id waits on this entry.
-fn plan_commands_serial<R: Reads + ?Sized>(
-    planner: &Planner<'_, R>,
-    ov: &mut Overlay,
-    entry: &mut Entry,
-    batch: Vec<Command>,
-    cfg: &PlanConfig,
-    start: Instant,
-    budget: Duration,
-) -> Vec<Slot> {
-    let mut slots: Vec<Slot> = Vec::with_capacity(batch.len());
-    // Ids already logged into THIS entry, so a same-cycle retry becomes a
-    // second waiter rather than a second command (§5.4; `Entry::validate`
-    // forbids two commands sharing an id).
-    let mut seen: HashMap<RequestId, InEntry> = HashMap::new();
-    let batch_len = batch.len() as u64;
-    let mut cut = false;
-    for cmd in batch {
-        if cut {
-            slots.push(Slot::Deferred(Box::new(cmd)));
-            continue;
-        }
-        let id = cmd.request_id();
-        if let Some(first) = seen.get(&id) {
-            slots.push(Slot::SameCycle(*first));
-            cut = start.elapsed() > budget;
-            continue;
-        }
-        // O18: per-command planning time, per-kind counter and the slow log.
-        // The clock read is gated on the knob (`stamp` is `None` when metrics
-        // are off), so the ablation prices the whole per-command O18 leg —
-        // the two clock reads and the record — not just the histogram write.
-        let cmd_started = crate::rsm::timing::stamp();
-        let cuts = cmd.cuts_entry();
-        let slot = match planner.lookup_request_id(ov, &id) {
-            Err(refusal) => Slot::Immediate(Reply::Refused(refusal)),
-            Ok(Lookup::Committed(outcome)) => Slot::Immediate(Reply::Done { outcome, at: None }),
-            Ok(Lookup::InFlight(outcome)) => Slot::InFlightHit {
-                request_id: id,
-                outcome,
-            },
-            Ok(Lookup::Miss) => match cmd.plan(planner, ov) {
-                Ok(Plan::Logged { effects, outcome }) => {
-                    match entry.add_command(id, outcome, effects) {
-                        Ok(()) => {
-                            let logged = InEntry::last(entry);
-                            seen.insert(id, logged);
-                            // A move's take ends its entry: the KV counter rises
-                            // for the entries after it (`planner/moving.rs`).
-                            if cuts {
-                                cut = true;
-                            }
-                            Slot::Logged(logged)
-                        }
-                        Err(e) => Slot::Immediate(Reply::Refused(Refusal::retry(
-                            "internal",
-                            format!("entry build: {e:?}"),
-                        ))),
-                    }
-                }
-                Ok(Plan::Empty(outcome)) => Slot::Empty(outcome),
-                Ok(Plan::Refused(refusal)) => Slot::Immediate(Reply::Refused(refusal)),
-                Err(refusal) => Slot::Immediate(Reply::Refused(refusal)),
-            },
-        };
-        // A command folds exactly what it logs: a refused or empty one
-        // folds nothing (a refused transaction restores the overlay). One
-        // that folded and was not logged left effects in the overlay that
-        // no entry carries, which the cycle's check of every fold against
-        // its entry finds: the overlay is then not kept.
-        slots.push(slot);
-        if let Some(cmd_started) = cmd_started {
-            record_command(&cmd, cmd_started.elapsed(), cfg.slow_command_ms, batch_len);
-        }
-        cut = cut || start.elapsed() > budget;
-    }
-    slots
 }
 
 // ---------------------------------------------------------------------------
@@ -2152,14 +1980,10 @@ pub struct Batcher<S: Store, R: Replicator> {
     /// The persistent dedup front (PERF-B), shared with the blocking planner
     /// each cycle. One per broker; reset on leadership regain.
     front: Arc<DedupFront>,
-    /// PERF-E `DEDUP_INDEX=segment`: the segment read side the planner serves the
-    /// committed dedup authority from. `None` until the facade hands it in with
-    /// [`Batcher::with_reader`]; only `segment` mode reads it.
-    reader: Option<Reader>,
-    /// Phase A2 (`QUEEN_RAFT_QLOG`): the per-queue-log read side. When present
-    /// AND `DEDUP_INDEX=segment`, the planner reads the committed dedup authority
-    /// from the qlog instead of the `.seg` files. `None` when the knob is off.
-    qlog_reader: Option<QLogReader>,
+    /// This node's queue-log reader ([`Batcher::with_reader`]): the planner's,
+    /// retention's and the queue logs' reclaim pass. `None` in a driver test
+    /// without queue logs.
+    reader: Option<QLogReader>,
     /// Membership changes pausing the driver ([`QuiesceReq`]).
     quiesce_rx: Option<mpsc::UnboundedReceiver<QuiesceReq>>,
     /// The facade's consumption engine ([`crate::rsm::consume`]): told when
@@ -2185,17 +2009,8 @@ static ANSWER_AT_COMMIT: std::sync::LazyLock<bool> =
 /// Each is folded into every planning overlay until it applies, and holds its
 /// entry in RAM.
 static COMMIT_LAG_MAX: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-    std::env::var("QUEEN_RAFT_COMMIT_LAG_MAX")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(64)
+    crate::config::env_usize("QUEEN_RAFT_COMMIT_LAG_MAX").unwrap_or(64)
 });
-
-/// `QUEEN_RAFT_PIPELINED_PLANNING` (default on): a cycle launches the next
-/// one as soon as its own entry is known good, before routing its answers and
-/// proposing it ([`RunState::prefetch`]).
-static PIPELINED_PLANNING: std::sync::LazyLock<bool> =
-    std::sync::LazyLock::new(|| crate::config::env_bool("QUEEN_RAFT_PIPELINED_PLANNING", true));
 
 /// A cycle handed to the planner thread and not finished yet: everything
 /// the second half needs ([`RunState::finish`]).
@@ -2261,7 +2076,6 @@ impl<S: Store + 'static, R: Replicator> Batcher<S, R> {
             cfg,
             front,
             reader: None,
-            qlog_reader: None,
             quiesce_rx: None,
             engine: None,
             link_rx: None,
@@ -2304,21 +2118,9 @@ impl<S: Store + 'static, R: Replicator> Batcher<S, R> {
         self
     }
 
-    /// Hand the batcher the segment [`Reader`] the planner uses to serve the
-    /// committed dedup authority under `DEDUP_INDEX=segment` (PERF-E). The
-    /// facade owns the `Segments`/apply and clones a `Reader` for the planner
-    /// side; the default modes never read it.
-    pub fn with_reader(mut self, reader: Reader) -> Batcher<S, R> {
+    /// Hand the batcher this node's queue-log reader.
+    pub fn with_reader(mut self, reader: QLogReader) -> Batcher<S, R> {
         self.reader = Some(reader);
-        self
-    }
-
-    /// Hand the batcher the per-queue-log [`QLogReader`] (Phase A2). When present
-    /// and `DEDUP_INDEX=segment`, the planner reads the committed dedup authority
-    /// from the qlog instead of the segments; `None` (the knob off) keeps the
-    /// segment path.
-    pub fn with_qlog_reader(mut self, qlog_reader: Option<QLogReader>) -> Batcher<S, R> {
-        self.qlog_reader = qlog_reader;
         self
     }
 
@@ -2400,14 +2202,9 @@ impl<S: Store + 'static, R: Replicator> Batcher<S, R> {
         let role_rx = self.repl.watch_role();
         let role = *role_rx.borrow();
         let next_index = self.repl.metrics().last_log_index + 1;
-        // PERF-G: the applied-index wake, when the backend and the knob both
-        // offer it. `None` disables the driver-notify select arm and keeps the
-        // per-propose await path.
-        let applied_notify = if self.cfg.driver_notify {
-            self.repl.applied_notify()
-        } else {
-            None
-        };
+        // PERF-G: the applied-index wake, when the backend offers it. `None`
+        // disables its select arm and leaves the per-propose await path.
+        let applied_notify = self.repl.applied_notify();
         // Background retention: the partition walk leaves the planning thread.
         // With lanes, each watermark proposal is judged by its partition's
         // lane, in parallel, and only partition deletes go to control: the walk
@@ -2417,7 +2214,7 @@ impl<S: Store + 'static, R: Replicator> Batcher<S, R> {
         let mut cfg = self.cfg;
         // Retention reads the queue log's index for the messages that have no
         // row any more (catalogue version 6, `maintenance::Config::qlog`).
-        cfg.maintenance.qlog = self.qlog_reader.clone();
+        cfg.maintenance.qlog = self.reader.clone();
         let scan = match cfg.retention_scan {
             Some(scan_cfg) if maintenance_on => {
                 let shared = crate::rsm::retention_scan::ScanShared::new(&cfg.maintenance);
@@ -2468,7 +2265,6 @@ impl<S: Store + 'static, R: Replicator> Batcher<S, R> {
             cfg,
             front: self.front,
             reader: self.reader,
-            qlog_reader: self.qlog_reader,
             role_rx,
             cmd_rx,
             result_tx,
@@ -2599,8 +2395,7 @@ impl<S: Store + 'static, R: Replicator> Batcher<S, R> {
                     st.note_wake("resume");
                     st.on_resume();
                 }
-                // PERF-G: the applied index advanced (QUEEN_RAFT_DRIVER_NOTIFY).
-                // Resolve every in-flight entry the apply has now passed, so the
+                // PERF-G: the applied index advanced. Resolve every in-flight entry the apply has now passed, so the
                 // freed pipeline slot is reused on this one wake rather than
                 // waiting for each entry's forwarding task.
                 _ = wait_notify(&st.applied_notify), if st.applied_notify.is_some() => {
@@ -2677,10 +2472,8 @@ impl<S: Store + 'static, R: Replicator> Batcher<S, R> {
                             // one log entry (hence one fsync) carries many
                             // commands, instead of ~one per select wake. Order
                             // preserved; drain_batch still applies the caps.
-                            if st.cfg.drain_greedy {
-                                while let Ok(more) = st.cmd_rx.try_recv() {
-                                    st.enqueue(more);
-                                }
+                            while let Ok(more) = st.cmd_rx.try_recv() {
+                                st.enqueue(more);
                             }
                         }
                         None => st.closing = true,
@@ -2725,11 +2518,7 @@ type PlannerJob = Box<dyn FnOnce(&mut PlannerState) + Send>;
 /// job was handed over, a fifth of the cycle (2026-09-29). Without the
 /// privilege (most containers) the call fails and nothing changes.
 static PLAN_NICE: std::sync::LazyLock<i32> = std::sync::LazyLock::new(|| {
-    std::env::var("QUEEN_RAFT_PLAN_NICE")
-        .ok()
-        .and_then(|v| v.trim().parse::<i32>().ok())
-        .unwrap_or(-10)
-        .clamp(-20, 19)
+    crate::config::env_int("QUEEN_RAFT_PLAN_NICE", -10).clamp(-20, 19) as i32
 });
 
 /// Give the calling thread [`PLAN_NICE`] (Linux; best effort).
@@ -2799,26 +2588,34 @@ struct RunState<S: Store, R: Replicator> {
     repl: Arc<R>,
     cfg: BatcherConfig,
     front: Arc<DedupFront>,
-    /// PERF-E: the segment reader for `DEDUP_INDEX=segment`, cloned into each
-    /// blocking plan cycle. `None` outside `segment` mode.
-    reader: Option<Reader>,
-    /// Phase A2: the per-queue-log reader, cloned into each blocking plan cycle
-    /// when `QUEEN_RAFT_QLOG` is on. The planner reads the committed dedup
-    /// authority from it (under `DEDUP_INDEX=segment`) instead of the segments.
-    qlog_reader: Option<QLogReader>,
+    /// [`Batcher::reader`], cloned into each blocking plan cycle.
+    reader: Option<QLogReader>,
     role_rx: watch::Receiver<Role>,
     cmd_rx: mpsc::Receiver<Submission>,
     result_tx: mpsc::UnboundedSender<(u64, Result<AppliedAt, ProposeError>)>,
     result_rx: mpsc::UnboundedReceiver<(u64, Result<AppliedAt, ProposeError>)>,
-    /// PERF-G: the replicator's applied-index wake (`QUEEN_RAFT_DRIVER_NOTIFY`),
-    /// or `None` when the knob is off or the backend does not expose it.
+    /// PERF-G: the replicator's applied-index wake
+    /// ([`Replicator::applied_notify`]): an entry in flight is resolved on
+    /// this one cross-thread wake, instead of once its forwarding task has
+    /// delivered the propose's result. The propose future still runs, so
+    /// `Timeout` and `Fatal` arrive as ever, and the answer still waits for
+    /// commit and local apply (D7, I4). `None` on a backend that does not
+    /// offer it: the forwarding task alone.
     applied_notify: Option<Arc<Notify>>,
     /// The replicator's committed log id ([`Replicator::committed_watch`]),
     /// `None` when `QUEEN_RAFT_ANSWER_AT_COMMIT=0` or the backend reports
     /// commits only through apply.
     committed_rx: Option<watch::Receiver<(u64, u64)>>,
     queue: VecDeque<Submission>,
-    /// The priority lane (`drain_lane`): non-push commands, drained first.
+    /// The priority lane: every command that is not a push (acks, pops,
+    /// renewals, nacks, transactions, timers, KV) waits here, each cycle
+    /// drains it BEFORE any push, and a budget-cut command returns to the
+    /// front of its own lane. With one queue for both, at 200k msg/s
+    /// (2026-09-23), budget-cut pushes went back to its front and each 4 MB
+    /// drain filled with them: pops waited behind them past their long-poll
+    /// deadline, and consumption fell to zero while pushes kept landing.
+    /// Draining this first keeps the work that empties the system ahead of
+    /// the work that fills it.
     lane: VecDeque<Submission>,
     inflight: VecDeque<InFlightEntry>,
     next_seq: u64,
@@ -2868,8 +2665,9 @@ struct RunState<S: Store, R: Replicator> {
     quiesce_rx: Option<mpsc::UnboundedReceiver<QuiesceReq>>,
     /// See [`Batcher::engine`].
     engine: Option<Arc<crate::rsm::consume::Engine>>,
-    /// The next cycle, launched by the one being finished before it proposed
-    /// (`QUEEN_RAFT_PIPELINED_PLANNING`); finished by the next `plan_cycle`.
+    /// The next cycle, launched by the one being finished as soon as that
+    /// one's entry is known good, before it routes its answers and proposes;
+    /// finished by the next `plan_cycle`.
     prefetch: Option<Launched>,
     quiescing: Option<Quiescing>,
     /// The pipeline was dropped while this node still leads in the term it
@@ -2934,10 +2732,10 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
 
         // Node-local: every node of a cluster reclaims its own queue logs, the
         // followers included (the retention floor keeps what the log needs).
-        if self.closing || !qlog_reclaim_from_env() {
+        if self.closing {
             return;
         }
-        let Some(qlogs) = self.qlog_reader.clone() else {
+        let Some(qlogs) = self.reader.clone() else {
             return;
         };
         if self
@@ -3065,7 +2863,7 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
     }
 
     /// Queue a submission at the back of its lane: pushes in `queue`, every
-    /// other command in the priority `lane` (when `drain_lane` is on). While
+    /// other command in the priority `lane`. While
     /// another node leads, answer it `Retry` instead ([`Self::bounce_hint`]):
     /// a command parked here would wait for this node to lead again — its
     /// caller's whole deadline, or for ever — though the leader could plan it
@@ -3131,20 +2929,20 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
                 }
             }
         }
-        if self.cfg.drain_lane && !matches!(sub.command, Command::Push(_) | Command::MultiPush(_)) {
-            self.lane.push_back(sub);
-        } else {
+        if matches!(sub.command, Command::Push(_) | Command::MultiPush(_)) {
             self.queue.push_back(sub);
+        } else {
+            self.lane.push_back(sub);
         }
     }
 
     /// Put a submission back at the FRONT of its lane (a budget-cut
     /// deferral): it is the next of its kind to be planned.
     fn requeue_front(&mut self, sub: Submission) {
-        if self.cfg.drain_lane && !matches!(sub.command, Command::Push(_) | Command::MultiPush(_)) {
-            self.lane.push_front(sub);
-        } else {
+        if matches!(sub.command, Command::Push(_) | Command::MultiPush(_)) {
             self.queue.push_front(sub);
+        } else {
+            self.lane.push_front(sub);
         }
     }
 
@@ -3208,14 +3006,11 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
     }
 
     /// Drain up to the caps (§5.1) into one batch, leaving the rest queued.
-    /// PERF-J: with `push_priority` on, the drained batch is round-robined
-    /// push-first so a cheap push is never budget-cut behind the batch's
-    /// expensive pops.
     fn drain_batch(&mut self) -> Vec<Submission> {
         let mut batch = Vec::new();
         let mut bytes = 0usize;
         let (max_cmds, max_bytes) = (self.cfg.batch_max_cmds, self.cfg.batch_max_bytes);
-        // The priority lane first (empty when `drain_lane` is off), then pushes.
+        // The priority lane first, then pushes.
         for q in [&mut self.lane, &mut self.queue] {
             while let Some(front) = q.front() {
                 if batch.len() >= max_cmds {
@@ -3255,9 +3050,6 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
                 batch.push(q.pop_front().unwrap());
             }
         }
-        if self.cfg.push_priority && !self.cfg.drain_lane && batch.len() > 1 {
-            batch = interleave_push_first(batch);
-        }
         batch
     }
 
@@ -3293,8 +3085,7 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
     /// its source never logged. Every node refused the next entry it replayed
     /// (I5) and stopped for good (Jepsen `fo-crash-lz-kill`, 2026-10-08).
     fn can_prefetch(&self) -> bool {
-        *PIPELINED_PLANNING
-            && self.prefetch.is_none()
+        self.prefetch.is_none()
             && !self.stopped
             && !self.paused
             && !self.closing
@@ -3449,12 +3240,10 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
         let cfg = self.cfg.plan.clone();
         let front = self.front.clone();
         let reader = self.reader.clone();
-        let qlog_reader = self.qlog_reader.clone();
         let fire_cfg = fire.then(|| self.cfg.timer_fire.clone());
         let maintenance_cfg = maintenance.then(|| self.cfg.maintenance.clone());
         let scan = self.scan.clone();
         let keep = KeepCfg {
-            enabled: self.cfg.keep_overlay,
             epoch: self.plan_epoch,
             verify: self.cfg.keep_overlay_verify,
             reset_every: KEEP_RESET_EVERY,
@@ -3473,7 +3262,6 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
                 keep,
                 threads,
                 reader,
-                qlog_reader,
                 folded,
                 commands,
                 cfg,
@@ -4623,7 +4411,7 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
         self.wake_seq = self.wake_seq.wrapping_add(1);
     }
 
-    /// PERF-G: the applied index advanced (`QUEEN_RAFT_DRIVER_NOTIFY`). Resolve
+    /// PERF-G: the applied index advanced. Resolve
     /// every in-flight entry the apply has now passed, so the freed pipeline
     /// slot is reused on this one wake instead of each entry's forwarding task.
     fn on_applied_wake(&mut self) {
@@ -4827,51 +4615,6 @@ fn now_micros() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_micros() as i64)
         .unwrap_or(0)
-}
-
-/// PERF-J (`QUEEN_RAFT_PUSH_PRIORITY`): reorder a drained batch push-first so a
-/// cheap push (~4 µs plan) is not budget-cut behind the batch's expensive pops
-/// (~0.5 ms each). Round-robin, starting with a push: `[push, other, push,
-/// other, …]` then the longer lane's tail. Both lanes keep their relative order
-/// (`Vec::into_iter().partition` is stable and each lane is consumed in order),
-/// so per-partition push order is preserved AND no lane can be starved — every
-/// non-push still lands on an early (pre-cut) slot. Callers gate on the knob and
-/// on `batch.len() > 1`, so a single-command batch is never reordered.
-fn interleave_push_first(batch: Vec<Submission>) -> Vec<Submission> {
-    let n = batch.len();
-    let (pushes, others): (Vec<Submission>, Vec<Submission>) = batch
-        .into_iter()
-        .partition(|s| matches!(s.command, Command::Push(_) | Command::MultiPush(_)));
-    // All one kind: nothing to interleave, and the original order is already
-    // right (the partition preserved it).
-    if pushes.is_empty() || others.is_empty() {
-        let mut out = pushes;
-        out.extend(others);
-        return out;
-    }
-    let mut out = Vec::with_capacity(n);
-    let mut pi = pushes.into_iter();
-    let mut oi = others.into_iter();
-    loop {
-        match (pi.next(), oi.next()) {
-            (Some(p), Some(o)) => {
-                out.push(p);
-                out.push(o);
-            }
-            (Some(p), None) => {
-                out.push(p);
-                out.extend(pi);
-                break;
-            }
-            (None, Some(o)) => {
-                out.push(o);
-                out.extend(oi);
-                break;
-            }
-            (None, None) => break,
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -5121,151 +4864,15 @@ mod perf1_arrival_tests {
 
 #[cfg(test)]
 mod perf_j_tests {
-    //! PERF-J: the push-priority drain reorder ([`interleave_push_first`]) and the
-    //! split arrival/enqueue stamps on [`Submission`]. Both are new this round, so
-    //! these fail to build against the pre-fix tree.
-    use super::{interleave_push_first, Command, Submission};
-    use crate::rsm::effect::QueueConfig;
+    //! PERF-J: the split arrival/enqueue stamps on [`Submission`].
+    use super::{Command, Submission};
     use crate::rsm::entry::RequestId;
-    use crate::rsm::planner::{PushCommand, RenewCommand};
+    use crate::rsm::planner::RenewCommand;
 
     fn rid(n: u8) -> RequestId {
         let mut id = [0u8; 16];
         id[0] = n;
         id
-    }
-
-    fn qc() -> QueueConfig {
-        QueueConfig {
-            id: [0u8; 16],
-            namespace: None,
-            task: None,
-            priority: 0,
-            lease_time: 30,
-            retry_limit: 3,
-            retry_delay: 0,
-            ttl: 0,
-            dead_letter_queue: true,
-            dlq_after_max_retries: true,
-            delayed_processing: 0,
-            window_buffer: 0,
-            retention_seconds: 0,
-            completed_retention_seconds: 0,
-            retention_enabled: false,
-            encryption_enabled: false,
-            max_wait_time_seconds: 0,
-            max_queue_size: 0,
-            min_pop_wait_time: 0,
-            dedup_window_seconds: 0,
-            retention_sink_hold: String::new(),
-            retention_sink_hold_max_seconds: 0,
-            created_at_us: 0,
-            route: None,
-        }
-    }
-
-    /// A push submission tagged by `id`, to partition `part`.
-    fn push_sub(id: u8, part: &str) -> Submission {
-        let cmd = Command::Push(PushCommand {
-            request_id: rid(id),
-            tenant: "t".into(),
-            queue: "q".into(),
-            partition: part.into(),
-            items: Vec::new(),
-            create_cfg: qc(),
-            links: Default::default(),
-        });
-        Submission::new(cmd).0
-    }
-
-    /// A non-push (renew) submission tagged by `id`.
-    fn other_sub(id: u8) -> Submission {
-        let cmd = Command::Renew(RenewCommand {
-            request_id: rid(id),
-            tenant: None,
-            worker: "w".into(),
-            seconds: 30,
-        });
-        Submission::new(cmd).0
-    }
-
-    fn ids(batch: &[Submission]) -> Vec<u8> {
-        batch.iter().map(|s| s.command.request_id()[0]).collect()
-    }
-
-    fn is_push(s: &Submission) -> bool {
-        matches!(s.command, Command::Push(_))
-    }
-
-    #[test]
-    fn push_priority_round_robins_push_first_and_keeps_push_order() {
-        // A mixed batch as FIFO arrival order: other, push(p0), other, push(p0),
-        // push(p1), other. Pre-fix (FIFO) would plan the leading `other`(10)
-        // BEFORE the first push, so a budget cut on the expensive pops could defer
-        // the pushes. PERF-J round-robins push-first.
-        let batch = vec![
-            other_sub(10),
-            push_sub(1, "p0"),
-            other_sub(11),
-            push_sub(2, "p0"),
-            push_sub(3, "p1"),
-            other_sub(12),
-        ];
-        let out = interleave_push_first(batch);
-        // pushes [1,2,3] (stable) interleaved with others [10,11,12] (stable),
-        // starting with a push: [1,10,2,11,3,12].
-        assert_eq!(ids(&out), vec![1, 10, 2, 11, 3, 12]);
-        // The first planned command is a push (never head-of-line-blocked).
-        assert!(is_push(&out[0]));
-        // Per-partition push order preserved: 1 (p0) before 2 (p0) before 3 (p1).
-        let push_ids: Vec<u8> = out
-            .iter()
-            .filter(|s| is_push(s))
-            .map(|s| s.command.request_id()[0])
-            .collect();
-        assert_eq!(push_ids, vec![1, 2, 3], "push order must be preserved");
-        // No lane starves: every `other` is present, none dropped.
-        let other_ids: Vec<u8> = out
-            .iter()
-            .filter(|s| !is_push(s))
-            .map(|s| s.command.request_id()[0])
-            .collect();
-        assert_eq!(other_ids, vec![10, 11, 12]);
-    }
-
-    #[test]
-    fn push_priority_lifts_the_only_push_ahead_of_many_others() {
-        // One push behind three others: the push must not wait behind them.
-        let batch = vec![
-            other_sub(10),
-            other_sub(11),
-            other_sub(12),
-            push_sub(1, "p0"),
-        ];
-        let out = interleave_push_first(batch);
-        assert_eq!(ids(&out), vec![1, 10, 11, 12]);
-    }
-
-    #[test]
-    fn push_priority_never_starves_the_only_other() {
-        // Many pushes, one other: the other still lands on an early (pre-cut)
-        // slot rather than behind every push.
-        let batch = vec![
-            push_sub(1, "p0"),
-            push_sub(2, "p0"),
-            push_sub(3, "p0"),
-            other_sub(10),
-        ];
-        let out = interleave_push_first(batch);
-        assert_eq!(ids(&out), vec![1, 10, 2, 3]);
-    }
-
-    #[test]
-    fn push_priority_is_a_noop_on_a_single_kind() {
-        let all_push = vec![push_sub(1, "p0"), push_sub(2, "p1"), push_sub(3, "p0")];
-        assert_eq!(ids(&interleave_push_first(all_push)), vec![1, 2, 3]);
-        let all_other = vec![other_sub(10), other_sub(11)];
-        assert_eq!(ids(&interleave_push_first(all_other)), vec![10, 11]);
     }
 
     #[test]

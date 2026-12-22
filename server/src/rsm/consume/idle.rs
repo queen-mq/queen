@@ -99,12 +99,12 @@ impl Engine {
         {
             return retry();
         }
-        let seg = self.seg_source();
+        let qlog = self.log_reader();
         let grace = self.grace();
         let worker: std::sync::Arc<str> = std::sync::Arc::from(c.worker.as_str());
         let lease_us = i64::from(c.lease_seconds.max(1)) * SEC_US;
         let res = self.store.read(|r| {
-            let fr = self.frames(r, &seg);
+            let fr = self.frames(r, &qlog);
             let mut out = Vec::with_capacity(c.pids.len());
             let mut deps = Deps::default();
             let mut claims = Vec::new();

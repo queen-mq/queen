@@ -58,15 +58,12 @@ pub const CORE_THREAD_PREFIXES: &[&str] = &[
     "queen-planner",
     // rsm/batcher_scheduler.rs — the footprint scheduler's planning threads.
     "queen-plan-",
-    // rsm/apply.rs — apply, its checkpoint writer and the segment preflusher.
+    // rsm/apply.rs — apply and its checkpoint writer.
     "queen-rsm-apply",
     "queen-rsm-ckpt",
-    "queen-rsm-preflush",
     // rsm/replicator/local.rs — the single-node log writer and its syncer.
     "queen-rsm-log",
     "queen-rsm-sync",
-    // rsm/segments/mod.rs — segment writer pool.
-    "queen-rsm-segwriter-",
     // rsm/replicator/raft — the openraft runtime workers (`queen-raft`), the
     // raft log writer/syncer (`queen-raft-log`, `queen-raft-sync`) and the
     // snapshot sender/receiver (`queen-raft-snap-*`).
@@ -426,10 +423,8 @@ mod tests {
             "queen-plan-3",
             "queen-rsm-apply",
             "queen-rsm-ckpt",
-            "queen-rsm-preflush",
             "queen-rsm-log",
             "queen-rsm-sync",
-            "queen-rsm-segwriter-0",
             "queen-raft",
             "queen-raft-log",
             "queen-raft-sync",

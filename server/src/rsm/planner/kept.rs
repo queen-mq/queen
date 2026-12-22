@@ -1,4 +1,4 @@
-//! KEEP_OVERLAY (`QUEEN_RAFT_KEEP_OVERLAY`, default on): the planner's
+//! KEEP_OVERLAY: the planner's
 //! [`Overlay`] kept BETWEEN planning cycles.
 //!
 //! The batcher used to rebuild the overlay every cycle: a fresh one over the
@@ -73,7 +73,7 @@ use super::homes::Homes;
 use super::{
     is_partition_state, InFlightOutcome, Overlay, PartsMap, Tagged, NEW_SHARD, PART_SHARDS,
 };
-use crate::rsm::effect::Effect;
+use crate::rsm::effect::{Assigns, Effect, GarbageScope};
 use crate::rsm::entry::Entry;
 use crate::rsm::fasthash::FxBuild;
 
@@ -99,17 +99,16 @@ impl KeptEntry {
     fn new(entry: Arc<Entry>, tag: u64, parts: bool) -> KeptEntry {
         let (mut pid_hi, mut kv_hi, mut created_hi) = (0u64, 0u64, 0i64);
         for eff in &entry.effects {
-            match eff {
-                Effect::PartitionCreate {
-                    pid, created_at_us, ..
-                } => {
-                    pid_hi = pid_hi.max(pid.saturating_add(1));
-                    created_hi = created_hi.max(*created_at_us);
-                }
-                Effect::Append { created_at_us, .. } => created_hi = created_hi.max(*created_at_us),
-                Effect::KvPut { version, .. } => kv_hi = kv_hi.max(version.saturating_add(1)),
-                Effect::CountersRaise { kv_version_next } => kv_hi = kv_hi.max(*kv_version_next),
-                _ => {}
+            match eff.assigns() {
+                Assigns::Pid(pid) => pid_hi = pid_hi.max(pid.saturating_add(1)),
+                Assigns::KvVersion(version) => kv_hi = kv_hi.max(version.saturating_add(1)),
+                Assigns::KvRaise(next) => kv_hi = kv_hi.max(next),
+                Assigns::Nothing => {}
+            }
+            if let Effect::PartitionCreate { created_at_us, .. }
+            | Effect::Append { created_at_us, .. } = eff
+            {
+                created_hi = created_hi.max(*created_at_us);
             }
         }
         KeptEntry {
@@ -145,10 +144,10 @@ pub(crate) struct KeptOverlay {
 pub(crate) const PARTITIONS_IDLE_CYCLES: u64 = 8;
 
 impl KeptOverlay {
-    /// THE OLD PATH: a fresh overlay over the committed bases with every entry
-    /// in flight above `store_applied` folded in index order (§7.2) — what the
-    /// batcher did every cycle before KEEP_OVERLAY, what it still does with the
-    /// knob off, and what every fallback does.
+    /// A fresh overlay over the committed bases with every entry
+    /// in flight above `store_applied` folded in index order (§7.2): what the
+    /// batcher did every cycle before KEEP_OVERLAY, and what it does when it
+    /// has none to advance or could not advance the one it kept.
     pub(crate) fn rebuild(
         folded: &[(u64, Arc<Entry>)],
         store_applied: u64,
@@ -836,9 +835,11 @@ impl Overlay {
                 Effect::TenantPurge { tenant } => {
                     drop_if_tagged(&mut self.purged_tenants, tenant, tag)?;
                 }
-                Effect::GarbageAdd { pids, scope, .. }
-                    if !matches!(scope, crate::rsm::effect::GarbageScope::Group { .. }) =>
-                {
+                Effect::GarbageAdd {
+                    pids,
+                    scope: GarbageScope::Queue | GarbageScope::Tenant,
+                    ..
+                } => {
                     for pid in pids {
                         drop_if_tagged(&mut self.gone, pid, tag)?;
                     }
@@ -963,8 +964,37 @@ impl Overlay {
                         }
                     }
                 }
+                // Partition state: `unfold_parts` takes it out.
+                Effect::Append { .. } | Effect::Watermark { .. } => {}
+                // A maximum over the entries kept (`KeptEntry::kv_hi`).
+                Effect::CountersRaise { .. } => {}
                 // Not folded (see `fold_effect`): nothing to take out.
-                _ => {}
+                Effect::GarbageAdd {
+                    scope: GarbageScope::Group { .. },
+                    ..
+                }
+                | Effect::Noop
+                | Effect::CursorSet { .. }
+                | Effect::CursorDelete { .. }
+                | Effect::DlqInsert { .. }
+                | Effect::DlqDelete { .. }
+                | Effect::StreamsQueryUpsert { .. }
+                | Effect::StreamsStatePut { .. }
+                | Effect::StreamsStateDelete { .. }
+                | Effect::TraceAppend { .. }
+                | Effect::TraceExpire { .. }
+                | Effect::FlagSet { .. }
+                | Effect::QuotaSet { .. }
+                | Effect::EphemeralConfigSet { .. }
+                | Effect::EphemeralConfigDelete { .. }
+                | Effect::DeleteChunk { .. }
+                | Effect::RequestIdsExpire { .. }
+                | Effect::ClusterVersionSet { .. }
+                | Effect::MembershipNote { .. }
+                | Effect::TraceRecord { .. }
+                | Effect::TraceTrim { .. }
+                | Effect::MoveUnindex { .. }
+                | Effect::MoveDrop { .. } => {}
             }
         }
         if !self.record_ids {

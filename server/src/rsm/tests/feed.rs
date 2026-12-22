@@ -851,7 +851,7 @@ async fn a_file_without_a_usable_index_gives_the_same_answers() {
     }
     {
         let repl = f.repl_for_test();
-        let reader = repl.qlog_reader().expect("qlog reader");
+        let reader = repl.qlog_reader();
         reader.check_indexes().expect("check the indexes");
     }
     for (index, want) in before.iter().enumerate() {

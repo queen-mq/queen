@@ -199,9 +199,7 @@ const MIB: u64 = 1 << 20;
 /// data, not the node's own writes, and are not waited for here: a node over
 /// 85% starts, replicates and serves reads and deletes, as in 2.11.
 pub fn boot_min_free_bytes() -> u64 {
-    std::env::var("QUEEN_BOOT_MIN_FREE_MB")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
+    crate::config::env_u64("QUEEN_BOOT_MIN_FREE_MB")
         .unwrap_or(256)
         .saturating_mul(MIB)
 }
@@ -460,9 +458,6 @@ mod tests {
             ApplyError::Gap {
                 expected: 2,
                 got: 5,
-            },
-            ApplyError::Disagreement {
-                detail: "digest".into(),
             },
             ApplyError::Qlog(io::Error::from_raw_os_error(libc::ENOENT)),
         ];

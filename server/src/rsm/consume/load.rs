@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use crate::rsm::effect::{Effect, GroupMeta, Pid, QueueConfig, SubscriptionMode};
 use crate::rsm::planner::SubIntent;
+use crate::rsm::qlog::set::QLogReader;
 use crate::rsm::store::{Reads, Store, StoreError, TypedReads};
 
 use super::frames::Frames;
@@ -63,9 +64,9 @@ impl Engine {
     pub(crate) fn frames<'a, R: Reads + ?Sized>(
         &self,
         r: &'a R,
-        seg: &'a Option<super::frames::SegSource>,
+        qlog: &'a Option<QLogReader>,
     ) -> Frames<'a, R> {
-        Frames::new(r, seg.as_ref(), self.mode())
+        Frames::new(r, qlog.as_ref(), self.mode())
     }
 
     /// [`Engine::frames`] for a pop: a walk under the consume shard lock does
@@ -74,9 +75,9 @@ impl Engine {
     pub(crate) fn frames_deferring<'a, R: Reads + ?Sized>(
         &self,
         r: &'a R,
-        seg: &'a Option<super::frames::SegSource>,
+        qlog: &'a Option<QLogReader>,
     ) -> Frames<'a, R> {
-        let mut fr = Frames::new(r, seg.as_ref(), self.mode());
+        let mut fr = Frames::new(r, qlog.as_ref(), self.mode());
         fr.defer_cold = true;
         fr
     }
@@ -689,10 +690,10 @@ impl Engine {
                 }
             }
             let now = me.now_us();
-            let seg = me.seg_source();
+            let qlog = me.log_reader();
             let mut cost = 0u64;
             res = me.store.read(|r| {
-                let fr = me.frames(r, &seg);
+                let fr = me.frames(r, &qlog);
                 for pid in chunk {
                     if full {
                         me.ensure_part(r, &fr, g, *pid, Seed::Policy, now)?;

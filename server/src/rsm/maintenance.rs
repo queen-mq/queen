@@ -70,8 +70,8 @@ pub struct Config {
     pub rows_window: bool,
     /// This node's queue-log reader: where retention finds the appends of
     /// messages that have no row any more (`[log_start, rows_start)`). `None`
-    /// (a batcher without a facade, or the queue log off): rows are never let
-    /// past `log_start` by this leader, and such messages are not judged.
+    /// (a batcher without a facade): rows are never let past `log_start` by
+    /// this leader, and such messages are not judged.
     pub qlog: Option<QLogReader>,
     /// The dead-letter caps per queue ([`DlqCaps`]): past them the oldest
     /// dead letters are deleted, at most [`DLQ_DELETES_PER_PASS`] a pass
@@ -110,17 +110,13 @@ impl DlqCaps {
     pub fn from_env() -> DlqCaps {
         static V: std::sync::OnceLock<DlqCaps> = std::sync::OnceLock::new();
         *V.get_or_init(|| {
-            let num = |k: &str, d: u64| -> u64 {
-                std::env::var(k)
-                    .ok()
-                    .and_then(|v| v.trim().parse::<u64>().ok())
-                    .unwrap_or(d)
-            };
+            use crate::config::env_u64;
             DlqCaps {
-                max_rows: num("QUEEN_DLQ_MAX_ROWS_PER_QUEUE", 100_000),
-                max_bytes: num("QUEEN_DLQ_MAX_BYTES_PER_QUEUE", 1 << 30),
-                max_age_s: num("QUEEN_DLQ_MAX_AGE_S", 1_209_600).min(i64::MAX as u64 / 1_000_000)
-                    as i64,
+                max_rows: env_u64("QUEEN_DLQ_MAX_ROWS_PER_QUEUE").unwrap_or(100_000),
+                max_bytes: env_u64("QUEEN_DLQ_MAX_BYTES_PER_QUEUE").unwrap_or(1 << 30),
+                max_age_s: env_u64("QUEEN_DLQ_MAX_AGE_S")
+                    .unwrap_or(1_209_600)
+                    .min(i64::MAX as u64 / 1_000_000) as i64,
             }
         })
     }
@@ -149,11 +145,7 @@ pub struct DlqWalk {
 pub fn streams_state_ttl_s() -> i64 {
     static V: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
-        std::env::var("QUEEN_STREAMS_STATE_TTL_S")
-            .ok()
-            .and_then(|v| v.trim().parse::<i64>().ok())
-            .filter(|v| *v > 0)
-            .map_or(0, |v| v.min(i64::MAX / 1_000_000))
+        crate::config::env_int("QUEEN_STREAMS_STATE_TTL_S", 0).clamp(0, i64::MAX / 1_000_000)
     })
 }
 
@@ -162,13 +154,7 @@ pub fn streams_state_ttl_s() -> i64 {
 /// of years kept every push's row, and every idle partition, for years.
 pub fn max_dedup_window_s() -> i64 {
     static V: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
-    *V.get_or_init(|| {
-        std::env::var("QUEEN_MAX_DEDUP_WINDOW_S")
-            .ok()
-            .and_then(|v| v.trim().parse::<i64>().ok())
-            .filter(|v| *v > 0)
-            .unwrap_or(604_800)
-    })
+    *V.get_or_init(|| crate::config::env_positive("QUEEN_MAX_DEDUP_WINDOW_S", 604_800))
 }
 
 /// The cleanup age when neither setting is given: 30 days.
@@ -177,15 +163,12 @@ pub const DEFAULT_PARTITION_CLEANUP_S: i64 = 30 * 86_400;
 /// The shortest cleanup age `PARTITION_CLEANUP_SECONDS` takes.
 pub const MIN_PARTITION_CLEANUP_S: i64 = 60;
 
-/// The cleanup age from its two settings: `PARTITION_CLEANUP_SECONDS` when it
-/// is a positive number of seconds (at least [`MIN_PARTITION_CLEANUP_S`]),
-/// else `PARTITION_CLEANUP_DAYS` when it is a positive number of days, else
+/// The cleanup age from its two settings: `PARTITION_CLEANUP_SECONDS` unless it
+/// is unset or 0 (at least [`MIN_PARTITION_CLEANUP_S`]), else
+/// `PARTITION_CLEANUP_DAYS` unless it is unset or 0, else
 /// [`DEFAULT_PARTITION_CLEANUP_S`].
-pub fn cleanup_age_s(seconds: Option<&str>, days: Option<&str>) -> i64 {
-    let positive = |v: Option<&str>| {
-        v.and_then(|v| v.trim().parse::<i64>().ok())
-            .filter(|v| *v > 0)
-    };
+pub fn cleanup_age_s(seconds: Option<u64>, days: Option<u64>) -> i64 {
+    let positive = |v: Option<u64>| v.and_then(|v| i64::try_from(v).ok()).filter(|v| *v > 0);
     match (positive(seconds), positive(days)) {
         (Some(s), _) => s.max(MIN_PARTITION_CLEANUP_S),
         (None, Some(d)) => d.saturating_mul(86_400),
@@ -382,10 +365,7 @@ impl PassRows {
 fn reclaim_boost() -> usize {
     static BOOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *BOOST.get_or_init(|| {
-        std::env::var("QUEEN_QLOG_RECLAIM_BOOST")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .map_or(4, |b| b.clamp(1, 64))
+        crate::config::env_usize("QUEEN_QLOG_RECLAIM_BOOST").map_or(4, |b| b.clamp(1, 64))
     })
 }
 
@@ -401,10 +381,7 @@ fn reclaim_rewrite_grace() -> std::time::Duration {
     static GRACE: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
     *GRACE.get_or_init(|| {
         std::time::Duration::from_millis(
-            std::env::var("QUEEN_QLOG_REWRITE_GRACE_MS")
-                .ok()
-                .and_then(|v| v.trim().parse::<u64>().ok())
-                .unwrap_or(60_000),
+            crate::config::env_u64("QUEEN_QLOG_REWRITE_GRACE_MS").unwrap_or(60_000),
         )
     })
 }

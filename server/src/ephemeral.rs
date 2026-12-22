@@ -188,13 +188,6 @@ const RING_GROUPS_CAP: usize = 256;
 /// the stall this loop exists to prevent.
 const SWEEP_BATCH: usize = 4096;
 
-fn env_i64(name: &str, default: i64) -> i64 {
-    std::env::var(name)
-        .ok()
-        .and_then(|v| v.trim().parse::<i64>().ok())
-        .unwrap_or(default)
-}
-
 /// `QUEEN_EPHEMERAL_IMPLICIT_TTL_S` (600), in ms: an implicit queue nobody
 /// pushed to, popped or acked for this long is collected EVEN IF it still
 /// holds messages. An inbox whose requester went away would otherwise keep its
@@ -202,7 +195,7 @@ fn env_i64(name: &str, default: i64) -> i64 {
 pub(crate) fn implicit_ttl_ms_env() -> i64 {
     static V: OnceLock<i64> = OnceLock::new();
     *V.get_or_init(|| {
-        env_i64("QUEEN_EPHEMERAL_IMPLICIT_TTL_S", 600)
+        crate::config::env_int("QUEEN_EPHEMERAL_IMPLICIT_TTL_S", 600)
             .max(0)
             .saturating_mul(1000)
     })
@@ -212,14 +205,16 @@ pub(crate) fn implicit_ttl_ms_env() -> i64 {
 /// declared and implicit together. Past it, creating one answers 503. 0 = off.
 pub(crate) fn max_queues_env() -> usize {
     static V: OnceLock<usize> = OnceLock::new();
-    *V.get_or_init(|| env_i64("QUEEN_EPHEMERAL_MAX_QUEUES", 100_000).max(0) as usize)
+    *V.get_or_init(|| crate::config::env_int("QUEEN_EPHEMERAL_MAX_QUEUES", 100_000).max(0) as usize)
 }
 
 /// `QUEEN_EPHEMERAL_POP_MAX_BYTES` (16 MiB): payload bytes one pop answer may
 /// carry. A pop always takes at least one message, whatever its size.
 pub(crate) fn pop_max_bytes() -> usize {
     static V: OnceLock<usize> = OnceLock::new();
-    *V.get_or_init(|| env_i64("QUEEN_EPHEMERAL_POP_MAX_BYTES", 16 * 1024 * 1024).max(1) as usize)
+    *V.get_or_init(|| {
+        crate::config::env_int("QUEEN_EPHEMERAL_POP_MAX_BYTES", 16 * 1024 * 1024).max(1) as usize
+    })
 }
 
 /// What a full queue does to the next push (§1.6 rung 1).

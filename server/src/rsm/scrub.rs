@@ -45,20 +45,20 @@ impl Default for Config {
 }
 
 impl Config {
-    /// `QUEEN_STORE_SCRUB_EVERY_S` and `QUEEN_STORE_SCRUB_ROWS_PER_S`; a value
-    /// that does not parse keeps the default.
+    /// `QUEEN_STORE_SCRUB_EVERY_S` and `QUEEN_STORE_SCRUB_ROWS_PER_S`.
     pub fn from_env() -> Config {
-        Config::from_vars(|k| std::env::var(k).ok())
+        Config::from_settings(
+            crate::config::env_u64("QUEEN_STORE_SCRUB_EVERY_S"),
+            crate::config::env_u64("QUEEN_STORE_SCRUB_ROWS_PER_S"),
+        )
     }
 
-    pub(crate) fn from_vars(var: impl Fn(&str) -> Option<String>) -> Config {
+    /// `every_s` 0 is off; a pace of 0 keeps the default.
+    pub(crate) fn from_settings(every_s: Option<u64>, rows_per_s: Option<u64>) -> Config {
         let d = Config::default();
-        let num = |k: &str| var(k).and_then(|v| v.trim().parse::<u64>().ok());
         Config {
-            every: num("QUEEN_STORE_SCRUB_EVERY_S").map_or(d.every, Duration::from_secs),
-            rows_per_s: num("QUEEN_STORE_SCRUB_ROWS_PER_S")
-                .filter(|n| *n > 0)
-                .unwrap_or(d.rows_per_s),
+            every: every_s.map_or(d.every, Duration::from_secs),
+            rows_per_s: rows_per_s.filter(|n| *n > 0).unwrap_or(d.rows_per_s),
         }
     }
 }

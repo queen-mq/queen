@@ -160,7 +160,7 @@ pub struct Embedded {
 /// serves the returned router (it replaces the broker's own router on the
 /// public port). Configured from the `QUEEN_PROXY_*` environment.
 pub fn build_embedded(e: Embedded) -> Result<(St, Router), String> {
-    config::check_bools()?;
+    config::check_settings()?;
     let cfg = config::Config::load();
     let store = crate::store::Store::Kv(e.kv);
     let upstream = crate::upstream::Upstream::InProcess(e.broker);

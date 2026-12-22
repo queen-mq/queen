@@ -288,7 +288,7 @@ pub struct PartitionRow {
     /// Retention watermark: every offset below it is gone.
     pub log_start: u64,
     /// Dedup watermark: hash lists below it have been pruned. It trails
-    /// `log_start`, because the hash lists outlive the segments (D10, §11.7).
+    /// `log_start`, because the hash lists outlive the messages (D10, §11.7).
     pub txns_start: u64,
     /// The stamp of the last write.
     pub last_write_at_us: i64,
@@ -1320,75 +1320,6 @@ pub fn trace_decode(b: &[u8]) -> Result<TraceEvent, CodecError> {
     })
 }
 
-/// One segment file as this node knows it (§6.2, I11).
-///
-/// `len` is the length AT THE LAST STORE COMMIT that recorded it — the number
-/// recovery truncates the file to (§11.5 step 3). It is written in the same
-/// transaction as `meta.applied_index`, which is the whole of I11.
-///
-/// The other fields are the file's LIVENESS, and they are here because
-/// `segments::Segments::open` refuses to reopen without them (WP-1.3
-/// `FileState`): a row that carried only `len` and `sealed` came back from a
-/// restart with every counter at zero, which is `FileMeta::is_dead` for every
-/// sealed file — a two-phase GC that unlinks unacked payloads, hash lists
-/// still inside the txns window and files a live snapshot hard-links (I10,
-/// §11.7). The two structs are therefore the same row: WP-1.4's apply thread
-/// writes one from the other at every store commit.
-///
-/// Widening it is what [`ROW_V2`] is for: the WP-1.2 cut wrote
-/// `len | sealed | live_bytes | snapshot_refs`, and a data directory from that
-/// build must be refused by its VERSION rather than decoded into whatever the
-/// new field order makes of those bytes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FileRow {
-    pub len: u64,
-    /// The length at the last DURABLE point (§11.4), at or below `len`. It is
-    /// the floor of recovery's checksum verification: the frames above it are
-    /// the ones no barrier has covered (§11.5 step 3).
-    pub durable_len: u64,
-    pub sealed: bool,
-    /// Frames written into it, ever. Never decreases.
-    pub frames: u64,
-    /// Frames whose payload retention still keeps, and their bytes (§11.7):
-    /// the "live bytes per file" a GC candidate must have none of.
-    pub retained_frames: u64,
-    pub retained_bytes: u64,
-    /// Frames whose hash list is still inside their partition's txns window —
-    /// the lists that outlive the segments retention deletes (D10).
-    pub window_frames: u64,
-    /// How many snapshot manifests hold a hard link to it.
-    pub snapshot_refs: u32,
-}
-
-pub fn file_encode(f: &FileRow) -> Vec<u8> {
-    let mut w = Writer::with_capacity(56);
-    head_v2(&mut w);
-    w.u64(f.len);
-    w.u64(f.durable_len);
-    w.bool(f.sealed);
-    w.u64(f.frames);
-    w.u64(f.retained_frames);
-    w.u64(f.retained_bytes);
-    w.u64(f.window_frames);
-    w.u32(f.snapshot_refs);
-    w.into_inner()
-}
-
-pub fn file_decode(b: &[u8]) -> Result<FileRow, CodecError> {
-    let mut r = Reader::new(b);
-    expect_row(&mut r, ROW_V2, "file row version")?;
-    Ok(FileRow {
-        len: r.u64("len")?,
-        durable_len: r.u64("durable_len")?,
-        sealed: r.bool("sealed")?,
-        frames: r.u64("frames")?,
-        retained_frames: r.u64("retained_frames")?,
-        retained_bytes: r.u64("retained_bytes")?,
-        window_frames: r.u64("window_frames")?,
-        snapshot_refs: r.u32("snapshot_refs")?,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1610,46 +1541,6 @@ mod tests {
         assert_eq!(garbage_decode(&garbage_encode(&g)).unwrap(), g);
     }
 
-    /// The WP-1.2 cut's `files` row, byte for byte: version 1, then
-    /// `len | sealed | live_bytes | snapshot_refs`.
-    ///
-    /// A data directory written by `be28a050` must be refused by its VERSION.
-    /// Decoded as a version-2 row these 22 bytes read `durable_len` out of
-    /// `sealed ‖ live_bytes` and then run out of buffer — a
-    /// `CodecError::Field("frames")`, which names a field that build never
-    /// wrote and says nothing about what actually happened.
-    #[test]
-    fn the_old_file_row_is_refused_by_its_version_and_not_mis_read() {
-        let mut old = Writer::with_capacity(24);
-        old.u8(ROW_V1);
-        old.u64(1 << 26); // len
-        old.bool(true); // sealed
-        old.u64(42); // live_bytes, the field WP-1.4 split into four
-        old.u32(1); // snapshot_refs
-        let old = old.into_inner();
-        assert_eq!(old.len(), 22);
-        match file_decode(&old) {
-            Err(CodecError::UnknownVersion { kind, version }) => {
-                assert_eq!((kind, version), (0, ROW_V1 as u16));
-            }
-            other => panic!("the old layout must be refused by its version: {other:?}"),
-        }
-        // And this build's own row still round trips, at version 2.
-        let f = FileRow {
-            len: 1 << 26,
-            durable_len: 1 << 25,
-            sealed: true,
-            frames: 9,
-            retained_frames: 3,
-            retained_bytes: 42,
-            window_frames: 7,
-            snapshot_refs: 1,
-        };
-        let bytes = file_encode(&f);
-        assert_eq!(bytes[0], ROW_V2);
-        assert_eq!(file_decode(&bytes).unwrap(), f);
-    }
-
     /// The `dlq_by_pos` value did NOT need a version: it never had a header.
     ///
     /// WP-1.2 wrote the 16 raw bytes of one dlq id; WP-1.4 writes the list,
@@ -1679,17 +1570,6 @@ mod tests {
             len: 4096,
         };
         assert_eq!(seg_loc_decode(&seg_loc_encode(&s)).unwrap(), s);
-        let f = FileRow {
-            len: 1 << 26,
-            durable_len: 1 << 25,
-            sealed: true,
-            frames: 9,
-            retained_frames: 3,
-            retained_bytes: 42,
-            window_frames: 7,
-            snapshot_refs: 1,
-        };
-        assert_eq!(file_decode(&file_encode(&f)).unwrap(), f);
     }
 
     #[test]

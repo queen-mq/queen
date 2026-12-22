@@ -92,10 +92,10 @@ pub enum IndexMode {
     Rows,
     /// PERF-E / STORAGE_V2 Lever 2: NO store keyspace is the authority. Apply
     /// writes neither `Dedup` nor `Txns` rows; the committed dedup facts are
-    /// served from the SEGMENT files (frame hashes + the `.qidx`/RAM active
+    /// served from the QUEUE LOGS (record hashes + the `.qidx`/RAM active
     /// index), bounded to the committed partition `last_offset`. The single
     /// scattered per-append `Txns` write — STORAGE_V2's biggest per-append
-    /// value — is gone. Read side lives in the planner + `segments::Reader`.
+    /// value — is gone. Read side: the planner and [`crate::rsm::qlog`].
     Segment,
 }
 
@@ -401,12 +401,12 @@ pub fn record<W: Writes + ?Sized>(
     match record_index_mode() {
         IndexMode::Txns => record_txns(writes, pid, base, end, accepted, created_at_us),
         IndexMode::Rows => record_rows(writes, pid, base, end, accepted, created_at_us),
-        // STORAGE_V2 Lever 2: the segment append (apply.rs, just before this
-        // call) already persisted pid/base/count/created/hashes/blob into the
-        // frame, which IS the committed dedup authority in this mode. So apply
-        // writes ZERO store rows here — no `Txns` row (the biggest scattered
-        // per-append value), no `Dedup` row. The planner serves every dedup
-        // read from the segments, bounded to the committed tail.
+        // STORAGE_V2 Lever 2: the log writer already persisted
+        // pid/base/count/created/hashes/payload into the append's record, which
+        // IS the committed dedup authority in this mode. So apply writes ZERO
+        // store rows here — no `Txns` row (the biggest scattered per-append
+        // value), no `Dedup` row. The planner serves every dedup read from the
+        // queue logs, bounded to the committed tail.
         IndexMode::Segment => Ok(()),
     }
 }
@@ -746,19 +746,19 @@ pub(crate) fn first_appended_at_or_after<R: Reads + ?Sized>(
 }
 
 // ---------------------------------------------------------------------------
-// Probe / resolve over the SEGMENT authority (PERF-E, DEDUP_INDEX=segment)
+// Probe / resolve over the queue logs (PERF-E, DEDUP_INDEX=segment)
 // ---------------------------------------------------------------------------
 //
 // Under `segment` the planner reconstructs a partition's committed `txns` rows
-// from the SEGMENT files — bounded to the committed `last_offset`, see
-// `segments::Reader::committed_dedup_rows` — into a base-sorted
+// from the queue logs — bounded to the committed `last_offset`, see
+// `QLogReader::committed_dedup_rows` — into a base-sorted
 // `[(base, TxnsRow)]` slice, then answers every dedup question from it. The
 // per-hash logic is IDENTICAL to the `txns`-keyspace scans above
 // (`scan_txns_range_for_hash` / `resolve_txns`); only the source differs (a RAM
 // slice vs an ordered store scan), so the verdicts are exact — the differential
 // fuzzer proves 0 divergences. `TxnsRow::end` here is INCLUSIVE (the last
 // offset), exactly as a stored `txns` row carries it (the planner converts the
-// segment frame's exclusive end when it builds the slice).
+// record's exclusive end when it builds the slice).
 
 /// The push dedup verdict for one hash over the committed segment rows: the MIN
 /// in-window (`created >= floor_us`) offset it occurs at, or `None`. `rows` is
@@ -2190,15 +2190,11 @@ impl DedupFront {
     /// never) forgets quiet partitions ([`DedupFront::set_quiet_us`]).
     pub fn from_env() -> DedupFront {
         let enabled = crate::config::env_bool("QUEEN_RAFT_DEDUP_FRONT", true);
-        let mb = std::env::var("QUEEN_RAFT_DEDUP_FRONT_MB")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
+        let mb = crate::config::env_usize("QUEEN_RAFT_DEDUP_FRONT_MB")
             .filter(|v| *v > 0)
             .unwrap_or_else(|| default_cap_mb(Some(crate::membudget::plan_limit_bytes())));
         let f = DedupFront::new(enabled, mb << 20);
-        let quiet_s = std::env::var("QUEEN_RAFT_DEDUP_FRONT_QUIET_S")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
+        let quiet_s = crate::config::env_u64("QUEEN_RAFT_DEDUP_FRONT_QUIET_S")
             .unwrap_or(FRONT_QUIET_DEFAULT_S);
         f.set_quiet_us(quiet_s.saturating_mul(1_000_000).min(i64::MAX as u64) as i64);
         f

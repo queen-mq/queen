@@ -1,63 +1,32 @@
-//! `rsm/qlog/set.rs` — the applier-owned per-queue [`QLog`] registry and the
-//! cloneable [`QLogReader`] the facade + planner read through
-//! (`ALICE_PGLESS_NEWARCH.md` §1–§5, Phase A1 write / Phase A2 read).
-//!
-//! # A1 write, A2 read
-//!
-//! A0 built the per-queue store ([`QLog`]); A1 made this registry SHADOW-write
-//! every `Append` a second time (behind `QUEEN_RAFT_QLOG`, default off) into its
-//! queue's log, alongside the still-authoritative segment write. A2 switches the
-//! READS over: with the knob on, the pop payload read and the
-//! `DEDUP_INDEX=segment` dedup authority read from the queue log instead of the
-//! `.seg` files and the LMDB keyspaces. The segments and the raft-log blob are
-//! still written (removed in A3), so off-vs-on stays behaviourally identical.
+//! `rsm/qlog/set.rs` — the per-queue [`QLog`] registry the log writer owns, and
+//! the cloneable [`QLogReader`] everything else reads through
+//! (`ALICE_PGLESS_NEWARCH.md` §1–§5).
 //!
 //! # The single writer, and the concurrent readers
 //!
-//! One [`QLog`] per queue, opened under `<data_dir>/qlog/q<queue_id>/` (sibling
-//! to `seg/`, `log/`, `store/`). The applier is the SINGLE writer (`buffer` +
-//! `flush`, on the apply thread), exactly as it is the single writer of
-//! [`crate::rsm::segments::Segments`]. But the READS run on OTHER threads — the
-//! pop render on the blocking pool, the dedup probe on the batcher — so each
-//! queue's [`QLog`] lives behind an `RwLock`, and the map of them behind another,
-//! shared with a cloneable [`QLogReader`] the way `Segments::reader()` shares the
-//! segment file set. A write takes the queue's write lock only for its one
-//! `append_group` (one `write` + one fsync); a read takes the read lock.
+//! One [`QLog`] per queue, under `<data_dir>/qlog/q<queue_id>/`. The log writer
+//! (`replicator/local.rs`, which the Raft log store uses too) is the SINGLE
+//! writer: it puts every record of an entry here BEFORE the entry is applied, so
+//! a pop answered right after apply finds its payload. The READS run on OTHER
+//! threads — the pop render on the blocking pool, the dedup probe on the
+//! planner — so each queue's [`QLog`] lives behind an `RwLock`, and the map of
+//! them behind another, shared with the readers. A write takes the queue's write
+//! lock only to publish what it wrote ([`QLogSet::write_mixed_shared`]); a read
+//! takes the read lock.
 //!
-//! # Reopen on restart (A2)
+//! # Reopen on restart
 //!
-//! [`QLogSet::reopen_all`] discovers every existing `q<id>/` directory at
-//! `Applier::open` and reopens it ([`QLog::open`] — torn-tail truncate + `.qidx`
-//! rebuild), so a reopened node serves reads from the qlog immediately, before
-//! any new append. A genuinely new queue is still opened lazily on its first
-//! flush; A0's `QLog::open` reopens an existing directory rather than
-//! `create_new`-colliding with it, so the lazy path and the reopen path share one
-//! constructor.
-//!
-//! # An `Append` is buffered, written per entry, fsync'd per durable point
-//!
-//! An `Append` is [`QLogSet::buffer`]ed — copied into an owned record keyed by
-//! its queue — during `apply`, because the effect's `hashes`/`blob` borrow the
-//! entry and are freed when `apply` returns. [`QLogSet::flush`] then drains each
-//! queue's buffer into ONE [`QLog::write_group`] (a `write`, NO fsync) at the END
-//! of that entry's apply — right after `segments.flush_writes`, before the leader
-//! answers. That per-entry write is the A2 read invariant: the leader answers a
-//! pop right after apply, and a pop can claim (through the overlay) an offset an
-//! in-flight push appended in the SAME uncommitted commit window, so the record
-//! MUST be readable from the qlog the moment the entry is applied — not one store
-//! commit later. The segment path does exactly this (`flush_writes` per entry).
-//! [`QLogSet::sync`] fsyncs the queues written since the last durable point, so
-//! the barrier stays batched, the qlog twin of the segment durable point.
+//! [`QLogSet::reopen_all`] discovers every existing `q<id>/` directory at boot
+//! and reopens it ([`QLog::open`] — torn-tail truncate + `.qidx` rebuild), so a
+//! reopened node serves reads before any new append. A genuinely new queue is
+//! opened lazily by the first group that carries a record for it.
 //!
 //! # Determinism (I2)
 //!
-//! Nothing here reads a clock, the environment or randomness. `seq` and
-//! `created_at_us` are the leader's inputs (from the entry/effect); `queue_id`
-//! is a stable [`xxhash_rust::xxh3`] of `(tenant, queue)` (see
+//! `seq` and `created_at_us` are the leader's inputs (from the entry/effect);
+//! `queue_id` is a stable [`xxhash_rust::xxh3`] of `(tenant, queue)` (see
 //! [`QLogSet::queue_id_of`]) — the same shape `planner::bucket_of` uses. The
-//! queue id is node-local anyway (it only names a directory, never replicated
-//! state), but keeping it a pure function of the two names keeps the shadow
-//! path free of any environment the I2 deny-gate forbids.
+//! queue id is node-local (it only names a directory, never replicated state).
 
 use std::collections::BTreeMap;
 use std::io;
@@ -224,11 +193,11 @@ pub struct EntryScan {
     pub stopped: Option<String>,
 }
 
-/// The shared map of per-queue logs. The applier owns the [`QLogSet`] that
+/// The shared map of per-queue logs. The log writer owns the [`QLogSet`] that
 /// writes them; a [`QLogReader`] clones this `Arc` and reads them. The outer
-/// `RwLock` guards the MAP (opens/removes, rare, apply-thread only); each inner
-/// `RwLock` guards ONE queue's [`QLog`] (its writes are the applier's, its reads
-/// the pool's / the batcher's).
+/// `RwLock` guards the MAP (opens/removes, rare, writer only); each inner
+/// `RwLock` guards ONE queue's [`QLog`] (its writes are the log writer's, its
+/// reads the pool's / the planner's).
 type SharedLogs = Arc<RwLock<BTreeMap<u64, Arc<RwLock<QLog>>>>>;
 
 /// Per-log read-cache handles mirrored alongside [`SharedLogs`] so committed
@@ -250,53 +219,26 @@ fn replace_total(total: &AtomicU64, before: u64, after: u64) {
     }
 }
 
-/// One `Append` buffered until the next flush, OWNING its bytes.
-///
-/// The effect's `hashes`/`blob` are borrowed from the entry and go away when
-/// `apply` returns; the flush that writes them runs later (at a commit or a
-/// durable point), so the buffer keeps its own copies. Bounded by one
-/// store-commit window's worth of appends (the flush drains it every commit).
-struct Buffered {
-    seq: u64,
-    pid: u64,
-    base_offset: u64,
-    count: u32,
-    created_at_us: i64,
-    hashes: Vec<u8>,
-    payload: Vec<u8>,
-}
-
-/// The per-queue [`QLog`] registry (Phase A1 shadow write / A2 read). One
-/// instance per applier; the write methods take `&mut self` (the applier is the
-/// single writer). Reads go through a [`QLogReader`] clone, off other threads.
+/// The per-queue [`QLog`] registry. One instance per node or raft group, owned
+/// by its log writer, the single writer. Reads go through a [`QLogReader`]
+/// clone, off other threads.
 pub struct QLogSet {
     /// `<data_dir>/qlog`. Each queue's files live under `q<queue_id>/` below it.
     root: PathBuf,
-    /// Roll size + fsync mode, mirrored from the segment writer's options so the
-    /// shadow rolls and fsyncs on the same terms the authoritative store does.
+    /// Roll size + fsync mode.
     opts: QLogOptions,
     /// One open log per queue id, shared with every [`QLogReader`].
     logs: SharedLogs,
     /// Per-log [`super::ReadCache`] handles mirrored from [`Self::logs`].
     caches: SharedCaches,
-    /// Records buffered within ONE entry, per queue id. Drained (written to the
-    /// file + index) at the end of that entry's apply by [`QLogSet::flush`], so a
-    /// record is readable before the leader answers. Apply-thread only.
-    pending: BTreeMap<u64, Vec<Buffered>>,
-    /// Queue ids written since the last [`QLogSet::sync`]: their active file has
-    /// an un-fsync'd tail, fsync'd together at the durable point. Apply-thread
-    /// only.
+    /// Queue ids written since the last ticket ([`QLogSet::take_ticket`]):
+    /// their active file has an un-fsync'd tail. Log writer only.
     dirty: std::collections::BTreeSet<u64>,
-    /// A3a durable index (`ALICE_PGLESS_NEWARCH.md` §5). The highest record `seq`
-    /// (the leader's order stamp = the entry index) that [`QLogSet::flush`] has
-    /// written to a file (page cache), across every queue. Apply-thread only.
+    /// The highest record `seq` (the entry index) written to a file (page
+    /// cache), across every queue. Log writer only.
     written_seq: u64,
-    /// The highest `seq` that [`QLogSet::sync`] has made DURABLE (fsync'd). Every
-    /// queue [`QLogSet::flush`] wrote is marked `dirty` and [`QLogSet::sync`]
-    /// fsyncs all of them, so once a sync returns every written record is on the
-    /// platter and this equals `written_seq`. The applier records it into the
-    /// store (`meta::QLOG_DURABLE_INDEX`) in the SAME commit that follows the
-    /// sync, so recovery can reconcile the qlog's durable tail against it.
+    /// The highest `seq` made DURABLE (fsync'd): what a returned ticket covered
+    /// ([`QLogSet::note_durable`]).
     durable_seq: u64,
     /// Phase C recovery floor, shared with every log this set opens and with
     /// every [`QLogReader`]: no file holding a record with `seq >` it is ever
@@ -463,9 +405,7 @@ pub const MAX_LANES: u64 = 64;
 /// touches is one more fsync per group, which on a single disk costs more than
 /// the parallel write gains unless the device has the IOPS to spare.
 pub fn lanes_from_env() -> u64 {
-    std::env::var("QUEEN_QLOG_LANES")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
+    crate::config::env_u64("QUEEN_QLOG_LANES")
         .unwrap_or(1)
         .clamp(1, MAX_LANES)
 }
@@ -485,9 +425,7 @@ pub const MAX_SHARDS: u64 = 4096;
 /// queue with 10,000 partitions (one log) stayed at ~10 ms. An existing
 /// directory keeps the layout it was created with.
 pub fn shards_from_env() -> u64 {
-    std::env::var("QUEEN_QLOG_SHARDS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
+    crate::config::env_u64("QUEEN_QLOG_SHARDS")
         .unwrap_or(0)
         .min(MAX_SHARDS)
 }
@@ -527,12 +465,7 @@ pub const SHARED_COMPACT_MIN_DEAD_PCT: u8 = 50;
 /// data this old is sealed by the writer's idle pass so retention can reclaim
 /// it ([`QLogSet::idle_pass`]).
 pub fn seal_age_from_env() -> std::time::Duration {
-    std::time::Duration::from_secs(
-        std::env::var("QUEEN_QLOG_SEAL_AGE_S")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(600),
-    )
+    std::time::Duration::from_secs(crate::config::env_u64("QUEEN_QLOG_SEAL_AGE_S").unwrap_or(600))
 }
 
 /// How often the writer runs [`QLogSet::idle_pass`].
@@ -558,9 +491,7 @@ struct FsyncJob {
 fn fsync_pool() -> &'static FsyncPool {
     static POOL: std::sync::OnceLock<FsyncPool> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
-        let n = std::env::var("QUEEN_QLOG_FSYNC_THREADS")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
+        let n = crate::config::env_usize("QUEEN_QLOG_FSYNC_THREADS")
             .unwrap_or(32)
             .clamp(1, 1024);
         let (tx, rx) = std::sync::mpsc::channel::<FsyncJob>();
@@ -616,9 +547,7 @@ pub struct QLogSyncer {
 fn test_fsync_delay() -> Option<std::time::Duration> {
     static DELAY: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
     *DELAY.get_or_init(|| {
-        std::env::var("QUEEN_TEST_FSYNC_DELAY_MS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
+        crate::config::env_u64("QUEEN_TEST_FSYNC_DELAY_MS")
             .filter(|ms| *ms > 0)
             .map(std::time::Duration::from_millis)
     })
@@ -794,7 +723,7 @@ fn read_lanes_file(root: &std::path::Path) -> io::Result<Option<u64>> {
 impl QLogSet {
     /// A fresh registry rooted at `root` (`<data_dir>/qlog`). Opens no file yet;
     /// call [`QLogSet::reopen_all`] to pick up an existing directory's queues,
-    /// and each genuinely new queue's log is created on the first flush that
+    /// and each genuinely new queue's log is created by the first group that
     /// carries a record for it.
     pub fn new(root: PathBuf, opts: QLogOptions) -> QLogSet {
         QLogSet {
@@ -802,7 +731,6 @@ impl QLogSet {
             opts,
             logs: Arc::new(RwLock::new(BTreeMap::new())),
             caches: Arc::new(RwLock::new(BTreeMap::new())),
-            pending: BTreeMap::new(),
             dirty: std::collections::BTreeSet::new(),
             written_seq: 0,
             durable_seq: 0,
@@ -1066,10 +994,7 @@ impl QLogSet {
         )
     }
 
-    /// The A3a durable index: the highest record `seq` fsync'd by
-    /// [`QLogSet::sync`] (`ALICE_PGLESS_NEWARCH.md` §5). The applier writes it to
-    /// `meta::QLOG_DURABLE_INDEX` in the commit that follows the sync; recovery
-    /// reconciles the reopened qlog's durable tail against it.
+    /// The highest record `seq` fsync'd (`ALICE_PGLESS_NEWARCH.md` §5).
     pub fn durable_seq(&self) -> u64 {
         self.durable_seq
     }
@@ -1077,10 +1002,8 @@ impl QLogSet {
     /// The stable per-queue id: `xxh3_64(tenant ␟ queue)`, the two-name twin of
     /// `planner::bucket_of`'s `xxh3(tenant ␟ queue ␟ partition)`. Deterministic
     /// and collision-free on the `0x1F` separator (it cannot occur inside a name
-    /// segment). A1 has no catalog-assigned queue id — queues are keyed by their
-    /// `(tenant, queue)` names throughout — so this hash IS the id; a later
-    /// phase may replace it with a catalog id without changing any record's
-    /// bytes.
+    /// segment). Queues are keyed by their `(tenant, queue)` names throughout,
+    /// so this hash IS the id.
     ///
     /// Phase C: `0` is [`SYSTEM_QUEUE_ID`], reserved for the system log, so a
     /// name whose hash is 0 (probability 2^-64) is remapped to 1.
@@ -1097,10 +1020,9 @@ impl QLogSet {
 
     /// A cloneable reader over this set's per-queue logs, for the pop payload
     /// read (facade) and the `DEDUP_INDEX=segment` dedup read (planner). It
-    /// shares the applier's live logs, so it sees every append the moment
-    /// [`QLogSet::flush`] lands it — the qlog twin of `Segments::reader()`. It
-    /// also carries the set's recovery-floor handle (Phase C), so whoever holds a
-    /// reader can raise the floor after a durable point.
+    /// shares the writer's live logs, so it sees every append the moment it is
+    /// written. It also carries the set's recovery-floor handle (Phase C), so
+    /// whoever holds a reader can raise the floor after a durable point.
     pub fn reader(&self) -> QLogReader {
         QLogReader {
             logs: self.logs.clone(),
@@ -1126,17 +1048,16 @@ impl QLogSet {
         }
     }
 
-    /// Reopen every existing `q<id>/` directory under the root (A2 recovery), so
-    /// a reopened applier serves reads from the qlog before it writes anything.
-    /// Each is [`QLog::open`] — torn-tail truncate on the active file, `.qidx`
-    /// rebuild on the sealed files. A missing root (a node that never turned the
-    /// knob on) is not an error: there is simply nothing to reopen.
+    /// Reopen every existing `q<id>/` directory under the root, so a reopened
+    /// node serves reads from the queue logs before it writes anything. Each is
+    /// [`QLog::open`] — torn-tail truncate on the active file, `.qidx` rebuild
+    /// on the sealed files. A missing root (a new node) is not an error: there
+    /// is simply nothing to reopen.
     ///
-    /// Returns the qlog's DURABLE TAIL (A3a, `ALICE_PGLESS_NEWARCH.md` §5): the
-    /// highest record `seq` that survived recovery across every queue. The
-    /// applier reconciles it against the store's `meta::QLOG_DURABLE_INDEX`, and
-    /// this seeds `written_seq`/`durable_seq` so the next commit's recorded index
-    /// never goes backwards over the reopened tail.
+    /// Returns the DURABLE TAIL (`ALICE_PGLESS_NEWARCH.md` §5): the highest
+    /// record `seq` that survived recovery across every queue. The boot
+    /// reconciles it against the store's `meta::QLOG_DURABLE_INDEX`, and it
+    /// seeds `written_seq`/`durable_seq`.
     pub fn reopen_all(&mut self) -> io::Result<u64> {
         self.reopen_all_guarded(0)
     }
@@ -1394,91 +1315,10 @@ impl QLogSet {
         Ok(())
     }
 
-    /// Buffer one `Append` for its queue (a shadow of the `segments.append`
-    /// that just ran). Copies the bytes so the record can outlive the entry.
-    /// `seq` is the entry index (the leader's global order stamp).
-    #[allow(clippy::too_many_arguments)]
-    pub fn buffer(
-        &mut self,
-        tenant: &str,
-        queue: &str,
-        seq: u64,
-        pid: u64,
-        base_offset: u64,
-        count: u32,
-        created_at_us: i64,
-        hashes: &[u8],
-        payload: &[u8],
-    ) {
-        // The partition's lane log of its queue, as the writer routes it.
-        let qid = self.log_id_for(Self::queue_id_of(tenant, queue), pid);
-        self.pending.entry(qid).or_default().push(Buffered {
-            seq,
-            pid,
-            base_offset,
-            count,
-            created_at_us,
-            hashes: hashes.to_vec(),
-            payload: payload.to_vec(),
-        });
-    }
-
-    /// Drain every queue's buffer into ONE [`QLog::write_group`] per queue — one
-    /// `write` each, NO fsync — opening a genuinely new queue's log lazily. Apply
-    /// calls it at the END of every entry (right after `segments.flush_writes`,
-    /// before the leader answers), so a record is page-cache readable the moment
-    /// the entry is applied — which is what a pop rendered right after apply, and
-    /// a planner claim over committed state, both need (the A2 read invariant).
-    /// The fsync is deferred to [`QLogSet::sync`] at the durable point, exactly as
-    /// the segment path fsyncs per durable point, not per entry.
-    ///
-    /// A group is taken out of `pending` BEFORE the (fallible) open/write, so a
-    /// mid-flush I/O error does not leave a half-written group buffered for a
-    /// retry: the applier poisons and is dropped, and the shadow log is reopened
-    /// (torn tail truncated) on restart.
-    pub fn flush(&mut self) -> io::Result<()> {
-        let qids: Vec<u64> = self
-            .pending
-            .iter()
-            .filter(|(_, v)| !v.is_empty())
-            .map(|(k, _)| *k)
-            .collect();
-        for qid in qids {
-            let bufs = std::mem::take(self.pending.get_mut(&qid).expect("pending queue present"));
-            // The highest `seq` in this group advances the A3a written watermark
-            // (the buffer is filled in apply order, so the last is the highest).
-            let group_max_seq = bufs.iter().map(|b| b.seq).max().unwrap_or(0);
-            let inputs: Vec<RecordInput<'_>> = bufs
-                .iter()
-                .map(|b| RecordInput {
-                    seq: b.seq,
-                    pid: b.pid,
-                    base_offset: b.base_offset,
-                    count: b.count,
-                    created_at_us: b.created_at_us,
-                    txn: None,
-                    hashes: &b.hashes,
-                    payload: &b.payload,
-                })
-                .collect();
-            self.write_tracked(qid, |log| log.write_group(&inputs).map(|_| ()))?;
-            self.written_seq = self.written_seq.max(group_max_seq);
-        }
-        Ok(())
-    }
-
-    /// Write one queue's group of records directly (one `write`, NO fsync),
-    /// opening the queue's log lazily — the log-native WRITER path
-    /// (`ALICE_PGLESS_NEWARCH.md` A3b). The writer thread keys by `queue_id` (it
-    /// holds a `pid -> queue_id` map, not the queue names the [`QLogSet::buffer`]
-    /// applier path carries), groups a written raft-log group's `Append`s by
-    /// queue, and calls this once per touched queue BEFORE it fsyncs — then
-    /// [`QLogSet::sync`] makes them durable, and only THEN is the referencing
-    /// raft-log entry written and fsynced (the payload-before-entry ordering that
-    /// keeps a committed entry from ever pointing at a missing payload). `records`
-    /// carry `seq` = the entry index (the leader's order stamp), exactly as the
-    /// applier path's buffer did. Marks the queue dirty for the next `sync` and
-    /// advances the written watermark.
+    /// Write one queue's group of message records (one `write`, NO fsync),
+    /// opening the queue's log lazily. Marks the queue dirty for the next
+    /// [`QLogSet::sync`] and advances the written watermark. The tests' writer:
+    /// a node writes whole entries ([`QLogSet::write_mixed_shared`]).
     pub fn write_group_for_qid(&mut self, qid: u64, records: &[RecordInput<'_>]) -> io::Result<()> {
         if records.is_empty() {
             return Ok(());
@@ -1570,11 +1410,8 @@ impl QLogSet {
         self.durable_seq = self.durable_seq.max(seq);
     }
 
-    /// Fsync every queue written since the last sync (§5: a durable point leaves
-    /// every buffered record fsync'd). One fsync per touched queue, batched across
-    /// the entries since the last durable point — the qlog twin of the segment
-    /// durable point, not a per-entry barrier. Apply calls it at the durable point
-    /// only.
+    /// Fsync every queue written since the last sync, one fsync per touched
+    /// queue: a ticket taken and synced on this thread.
     pub fn sync(&mut self) -> io::Result<()> {
         let t = self.take_ticket();
         self.syncer().sync(&t)?;
@@ -1614,23 +1451,6 @@ impl QLogSet {
             .expect("qlog caches poisoned")
             .insert(qid, cache);
         Ok(arc)
-    }
-
-    /// A queue was deleted: drop any records still buffered for it (the applier
-    /// path). Its logs stay OPEN, so retention sees them: its partitions are
-    /// gone, so every message record in them is dead and whole files are
-    /// unlinked; the writer's [`QLogSet::idle_pass`] seals the last file once
-    /// it is old and removes the directory once nothing is left
-    /// (§NA-I5: a log for a dropped queue is GC'd). A shared log is never
-    /// removed: the queue's records die there the same way.
-    pub fn remove(&mut self, tenant: &str, queue: &str) {
-        if self.shards() > 0 {
-            return;
-        }
-        let queue_id = Self::queue_id_of(tenant, queue);
-        for lane in 0..self.lanes() {
-            self.pending.remove(&lane_log_id(queue_id, lane));
-        }
     }
 
     /// [`QLogSet::idle_pass`] at most every few seconds (writer thread).
@@ -1693,7 +1513,7 @@ impl QLogSet {
                 self.idle_cursor = id;
                 break;
             }
-            if self.dirty.contains(&id) || self.pending.contains_key(&id) {
+            if self.dirty.contains(&id) {
                 continue;
             }
             let (seal, empty) = {
@@ -1790,7 +1610,7 @@ impl QLogSet {
     }
 
     /// The open log for a queue id, for the read-match / reopen tests. Test-only:
-    /// the product reads the shadow set through a [`QLogReader`].
+    /// the product reads the set through a [`QLogReader`].
     #[cfg(test)]
     pub fn log(&self, queue_id: u64) -> Option<Arc<RwLock<QLog>>> {
         self.logs
@@ -1801,11 +1621,11 @@ impl QLogSet {
     }
 }
 
-/// A cloneable, `Send + Sync` reader over an applier's per-queue logs (Phase
-/// A2). The facade clones one for each blocking pop render; the batcher clones
-/// one for the planner's `DEDUP_INDEX=segment` dedup read. Every method keys by
-/// `queue_id` ([`QLogSet::queue_id_of`]) and reads under the queue's read lock,
-/// off the SAME live logs the applier appends to.
+/// A cloneable, `Send + Sync` reader over a node's per-queue logs. The facade
+/// clones one for each blocking pop render; the batcher clones one for the
+/// planner's `DEDUP_INDEX=segment` dedup read. Every method keys by `queue_id`
+/// ([`QLogSet::queue_id_of`]) and reads under the queue's read lock, off the
+/// SAME live logs the log writer appends to.
 impl std::fmt::Debug for QLogReader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("QLogReader")
@@ -2892,8 +2712,8 @@ impl QLogReader {
         }
     }
 
-    /// The open log for `queue_id`, or `None` when the applier has never written
-    /// (or has removed) that queue. Clones the inner `Arc` so the caller reads
+    /// The open log for `queue_id`, or `None` when nothing was ever written to
+    /// that queue (or its log is gone). Clones the inner `Arc` so the caller reads
     /// without holding the map lock across the read.
     fn log(&self, queue_id: u64) -> Option<Arc<RwLock<QLog>>> {
         self.logs
@@ -2935,7 +2755,7 @@ impl QLogReader {
 
     /// The whole record holding `(pid, offset)` — the pop payload read. `None`
     /// when the queue is unknown or no live file holds the offset (a gap the pop
-    /// render skips, exactly as a segment `read_at_within` miss).
+    /// render skips).
     pub fn read_owned(
         &self,
         queue_id: u64,
@@ -3108,8 +2928,7 @@ impl QLogReader {
 
     /// The O(claimed) forward claim walk of `pid` from `from_offset`, bounded to
     /// `committed_end` (the exactly-once invariant), for the dedup delivered set
-    /// / resolve. The qlog twin of `segments::Reader::claim_frames`. A no-op when
-    /// the queue is unknown.
+    /// / resolve. A no-op when the queue is unknown.
     #[allow(clippy::too_many_arguments)]
     pub fn claim_frames(
         &self,
@@ -3337,13 +3156,12 @@ impl QLogReader {
 
     /// The committed dedup rows (or shape, when `!with_hashes`) of `pid` from
     /// `from_base`, bounded to `committed_end` — the dedup probe / resolve / seed
-    /// authority. The qlog twin of `segments::Reader::committed_dedup_rows` /
-    /// `committed_dedup_shape`. Empty when the queue is unknown.
+    /// authority. Empty when the queue is unknown.
     ///
     /// PLAN_RAFT_DRAIN_FIX P3: the index walk + cache probes run under the
     /// queue's read lock; the misses' hashes-only `pread`s run AFTER it is
     /// released (committed records are immutable, each miss holds its fd), so a
-    /// whole-window read never holds the applier's append behind its I/O.
+    /// whole-window read never holds the writer's append behind its I/O.
     pub fn committed_frames(
         &self,
         queue_id: u64,

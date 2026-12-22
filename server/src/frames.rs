@@ -229,24 +229,14 @@ pub const MAX_HEADER_KEY_BYTES: usize = 64;
 /// `QUEEN_MAX_HEADERS`, read once.
 pub fn max_headers() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| {
-        std::env::var("QUEEN_MAX_HEADERS")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|n| *n > 0)
-            .unwrap_or(MAX_HEADERS_DEFAULT)
-    })
+    *V.get_or_init(|| crate::config::env_positive("QUEEN_MAX_HEADERS", MAX_HEADERS_DEFAULT))
 }
 
 /// `QUEEN_MAX_HEADER_BYTES`, read once, at most 65,535 (the frame's u16).
 pub fn max_header_bytes() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
-        std::env::var("QUEEN_MAX_HEADER_BYTES")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|n| *n > 0)
-            .unwrap_or(MAX_HEADER_BYTES_DEFAULT)
+        crate::config::env_positive("QUEEN_MAX_HEADER_BYTES", MAX_HEADER_BYTES_DEFAULT)
             .min(u16::MAX as usize)
     })
 }
@@ -757,20 +747,12 @@ pub fn zstd_decompress_bounded(blob: &[u8], limit: usize) -> Result<Vec<u8>, Zst
     Ok(out)
 }
 
-fn env_limit(name: &str, default: usize) -> usize {
-    std::env::var(name)
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or(default)
-}
-
 /// The most messages one pop may ask for (`QUEEN_POP_MAX_BATCH`, default
 /// 10,000). A larger `batch` is clamped, never refused: the client gets a
 /// full batch and pops again.
 pub fn pop_max_batch() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| env_limit("QUEEN_POP_MAX_BATCH", 10_000))
+    *V.get_or_init(|| crate::config::env_positive("QUEEN_POP_MAX_BATCH", 10_000))
 }
 
 /// The payload bytes one pop answer may carry (`QUEEN_POP_MAX_BYTES`,
@@ -779,7 +761,7 @@ pub fn pop_max_batch() -> usize {
 /// one-megabyte messages is not rendered into one 10 GB string.
 pub fn pop_max_bytes() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| env_limit("QUEEN_POP_MAX_BYTES", 64 << 20))
+    *V.get_or_init(|| crate::config::env_positive("QUEEN_POP_MAX_BYTES", 64 << 20))
 }
 
 #[cfg(test)]

@@ -10,7 +10,7 @@
 //! `memory.max`, else `QUEEN_MEMORY_LIMIT_BYTES`; neither: the guard is off)
 //! and this process's anonymous resident memory (`RssAnon` in
 //! `/proc/self/status`; not Linux: off). Anonymous memory is the part the
-//! kernel cannot reclaim: the page cache of the segment files is counted by
+//! kernel cannot reclaim: the page cache of the queue logs is counted by
 //! the cgroup too, but is dropped before anyone is killed.
 //!
 //! Two levels, in percent of the limit:
@@ -47,6 +47,8 @@
 
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::time::Duration;
+
+use crate::config::env_u64;
 
 /// How often the guard reads the process's memory.
 pub const TICK: Duration = Duration::from_millis(250);
@@ -99,12 +101,6 @@ pub fn note_refused_pressure() {
 /// Count one heavy read refused because every heavy-read slot stayed taken.
 pub fn note_refused_busy() {
     REFUSED_BUSY.fetch_add(1, Ordering::Relaxed);
-}
-
-fn env_u64(key: &str) -> Option<u64> {
-    std::env::var(key)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
 }
 
 /// `QUEEN_MEMGUARD_SOFT_PCT` (default 70, 1 to 100).

@@ -1,11 +1,10 @@
 //! Sharded apply (`QUEEN_RAFT_APPLY_SHARDS`) against the one-thread path.
 //!
 //! The claim `apply_shard.rs` makes is that the shard count is invisible:
-//! the same entries give byte-identical replicated state, byte-identical
-//! node-local state (segment files, their table, `seg_loc`), the same qlog
-//! bytes, the same notifications in the same order, the same counts and the
-//! same refusal report, whatever the count. Every test here runs one workload
-//! at one shard and at several and compares all of that, not "no error".
+//! the same entries give byte-identical state, the same notifications in the
+//! same order, the same counts and the same refusal report, whatever the count.
+//! Every test here runs one workload at one shard and at several and compares
+//! all of that, not "no error".
 //!
 //! The workload ([`Wide`]) is what makes runs interesting: entries of up to
 //! ~60 effects over dozens of partitions of three queues, with partition
@@ -27,7 +26,7 @@ use crate::rsm::entry::{CommandRecord, Entry, Outcome, PushOutcome, PushVerdict}
 use crate::rsm::store::{Keyspace, Reads, Store};
 
 use super::apply::{
-    cfg, fresh_cursor, group_meta, hashes, queue_config, seg_opts, settle, uuid, Node, BASE_US,
+    cfg, fresh_cursor, group_meta, hashes, queue_config, settle, uuid, Node, BASE_US,
 };
 
 // ---------------------------------------------------------------------------
@@ -714,11 +713,9 @@ impl Notify for Calls {
 /// Everything a run leaves that must not depend on the shard count.
 struct Seen {
     digest: StateDigest,
-    local: StateDigest,
     rows: Vec<(&'static str, Vec<u8>, Vec<u8>)>,
     calls: Vec<String>,
     stats: ApplyStats,
-    qlog: Vec<(String, Vec<u8>)>,
 }
 
 fn sharded(base: ApplyConfig, shards: usize, min: usize) -> ApplyConfig {
@@ -745,32 +742,8 @@ fn dump(node: &Node) -> Vec<(&'static str, Vec<u8>, Vec<u8>)> {
         .expect("dump")
 }
 
-/// Every file under the node's `qlog/`, by relative path, with its bytes.
-fn qlog_files(node: &Node) -> Vec<(String, Vec<u8>)> {
-    fn walk(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<(String, Vec<u8>)>) {
-        let Ok(rd) = std::fs::read_dir(dir) else {
-            return;
-        };
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                walk(root, &p, out);
-            } else if let Ok(b) = std::fs::read(&p) {
-                let rel = p.strip_prefix(root).unwrap().to_string_lossy().to_string();
-                out.push((rel, b));
-            }
-        }
-    }
-    let root = node.path().join("qlog");
-    let mut out = Vec::new();
-    walk(&root, &root, &mut out);
-    out.sort();
-    out
-}
-
 /// Apply `entries` of the wide workload at `cfg`, with a commit every few
-/// entries, a durable point every so often and a GC pass every turn, as the
-/// apply loop does.
+/// entries and a durable point every so often, as the apply loop does.
 fn run(tag: &str, seed: u64, entries: u64, cfg: ApplyConfig, append_wakes: bool) -> Seen {
     let node = Node::new(tag);
     let calls = Arc::new(Calls {
@@ -779,14 +752,8 @@ fn run(tag: &str, seed: u64, entries: u64, cfg: ApplyConfig, append_wakes: bool)
     });
     let stats;
     {
-        let (mut a, _) = Applier::open(
-            node.store(),
-            &node.seg_dir(),
-            seg_opts(),
-            cfg,
-            calls.clone(),
-        )
-        .expect("open");
+        let (mut a, _) =
+            Applier::open(node.store(), node.path(), cfg, calls.clone()).expect("open");
         assert_eq!(a.shards(), cfg.apply_shards.max(1));
         let mut w = Wide::new(seed);
         for n in 1..=entries {
@@ -797,7 +764,6 @@ fn run(tag: &str, seed: u64, entries: u64, cfg: ApplyConfig, append_wakes: bool)
             } else if n.is_multiple_of(5) {
                 a.commit().expect("commit");
             }
-            a.gc_pass().expect("gc");
         }
         settle(&mut a);
         stats = a.stats();
@@ -805,11 +771,9 @@ fn run(tag: &str, seed: u64, entries: u64, cfg: ApplyConfig, append_wakes: bool)
     let calls = calls.log.lock().unwrap().clone();
     Seen {
         digest: node.digest(),
-        local: node.local_digest(),
         rows: dump(&node),
         calls,
         stats,
-        qlog: qlog_files(&node),
     }
 }
 
@@ -835,12 +799,6 @@ fn assert_same(what: &str, want: &Seen, got: &Seen) {
         "{what}: replicated digest, first at {:?}",
         want.digest.first_difference(&got.digest)
     );
-    assert_eq!(
-        want.local,
-        got.local,
-        "{what}: node-local digest, first at {:?}",
-        want.local.first_difference(&got.local)
-    );
     if want.calls != got.calls {
         let first = want
             .calls
@@ -857,18 +815,6 @@ fn assert_same(what: &str, want: &Seen, got: &Seen) {
         );
     }
     assert_eq!(want.stats, got.stats, "{what}: stats");
-    assert_eq!(
-        want.qlog
-            .iter()
-            .map(|(p, b)| (p, b.len()))
-            .collect::<Vec<_>>(),
-        got.qlog
-            .iter()
-            .map(|(p, b)| (p, b.len()))
-            .collect::<Vec<_>>(),
-        "{what}: qlog files"
-    );
-    assert!(want.qlog == got.qlog, "{what}: qlog bytes");
 }
 
 /// The shared test config with the shard count forced (the suite's own
@@ -884,7 +830,7 @@ const ENTRIES: u64 = 260;
 // ---------------------------------------------------------------------------
 
 #[test]
-fn every_shard_count_leaves_the_one_thread_state_rows_files_and_wakes() {
+fn every_shard_count_leaves_the_one_thread_state_rows_and_wakes() {
     for seed in [0x5A4D_0001u64, 0x5A4D_0002, 0x5A4D_0003] {
         let want = run("wide-1", seed, ENTRIES, base(), false);
         assert!(
@@ -906,53 +852,20 @@ fn every_shard_count_leaves_the_one_thread_state_rows_files_and_wakes() {
 }
 
 #[test]
-fn the_live_path_external_queue_logs_is_shard_invariant() {
-    // `qlog_writer_external`: no segment frames, sentinel `seg_loc` rows, no
-    // release. What the live broker runs.
-    let live = ApplyConfig {
-        qlog: true,
-        qlog_writer_external: true,
-        ..base()
-    };
-    let want = run("live-1", 0x11FE_0001, ENTRIES, live, true);
+fn the_append_wakes_are_shard_invariant() {
+    // A notifier that takes the appends' wakes apart from the others, as the
+    // live broker's does (`Notify::wake_append`).
+    let want = run("live-1", 0x11FE_0001, ENTRIES, base(), true);
     for shards in [2usize, 4, 5] {
         let got = run(
             &format!("live-{shards}"),
             0x11FE_0001,
             ENTRIES,
-            sharded(live, shards, 1),
+            sharded(base(), shards, 1),
             true,
         );
-        assert_same(&format!("live path, {shards} shards"), &want, &got);
+        assert_same(&format!("append wakes, {shards} shards"), &want, &got);
     }
-}
-
-#[test]
-fn an_apply_owned_queue_log_gets_the_same_records_in_the_same_order() {
-    // The unit-test qlog path: apply buffers every append's record, which a
-    // run's pre-pass does in entry order. Compared file by file, byte by byte.
-    let owned = ApplyConfig {
-        qlog: true,
-        qlog_writer_external: false,
-        ..base()
-    };
-    let want = run("qlog-1", 0x0106_0001, 160, owned, false);
-    assert!(!want.qlog.is_empty(), "the qlog was written");
-    let got = run("qlog-4", 0x0106_0001, 160, sharded(owned, 4, 1), false);
-    assert_same("apply-owned qlog, 4 shards", &want, &got);
-}
-
-#[test]
-fn the_ablation_path_is_shard_invariant_too() {
-    // Counters batched off: shards write counters straight into the store, so
-    // the runs execute one shard after another (no pool).
-    let c = ApplyConfig {
-        batch_counters: false,
-        ..base()
-    };
-    let want = run("unbatched-1", 0xAB1A_7E00, 180, c, true);
-    let got = run("unbatched-4", 0xAB1A_7E00, 180, sharded(c, 4, 1), true);
-    assert_same("unbatched, 4 shards", &want, &got);
 }
 
 #[test]
@@ -984,8 +897,7 @@ fn the_shard_count_may_change_across_a_restart() {
     for (shards, upto) in [(4usize, 80u64), (3, 160), (1, 240)] {
         let (mut a, rec) = Applier::open(
             node.store(),
-            &node.seg_dir(),
-            seg_opts(),
+            node.path(),
             sharded(base(), shards, 1),
             calls.clone(),
         )
@@ -1002,12 +914,10 @@ fn the_shard_count_may_change_across_a_restart() {
             } else if n.is_multiple_of(5) {
                 a.commit().expect("commit");
             }
-            a.gc_pass().expect("gc");
         }
         settle(&mut a);
     }
     assert_eq!(node.digest(), want.digest, "replicated state");
-    assert_eq!(node.local_digest(), want.local, "node-local state");
     assert!(dump(&node) == want.rows, "rows");
 }
 
@@ -1020,8 +930,7 @@ fn the_shared_workload_at_four_shards_is_the_one_thread_workload() {
     {
         let (mut a, _) = Applier::open(
             node.store(),
-            &node.seg_dir(),
-            seg_opts(),
+            node.path(),
             sharded(base(), 4, 1),
             Arc::new(crate::rsm::apply::NoNotify),
         )
@@ -1032,16 +941,10 @@ fn the_shared_workload_at_four_shards_is_the_one_thread_workload() {
             if n.is_multiple_of(97) {
                 a.durable_point().expect("durable point");
             }
-            a.gc_pass().expect("gc");
         }
         settle(&mut a);
     }
     assert_eq!(node.digest(), want, "replicated state");
-    assert_eq!(
-        node.local_digest(),
-        ref_node.local_digest(),
-        "node-local state"
-    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1049,17 +952,14 @@ fn the_shared_workload_at_four_shards_is_the_one_thread_workload() {
 // ---------------------------------------------------------------------------
 
 /// Setup (queue, group, 8 partitions with a frame each), then one entry whose
-/// effects are appends to every partition, with `bad` ordinals broken: a base
-/// offset that does not continue the partition (a deterministic refusal) or a
-/// bucket out of range (a segment refusal, node-local, made by the run's
-/// pre-pass). Returns the failure report.
-fn refusal_report(shards: usize, bad: &[(usize, &str)]) -> ApplyFailure {
+/// effects are appends to every partition, with the `bad` ordinals broken: a
+/// base offset that does not continue the partition. Returns the failure report.
+fn refusal_report(shards: usize, bad: &[usize]) -> ApplyFailure {
     let node = Node::new(&format!("refusal-{shards}"));
     let calls = Arc::new(Calls::default());
     let (mut a, _) = Applier::open(
         node.store(),
-        &node.seg_dir(),
-        seg_opts(),
+        node.path(),
         sharded(base(), shards, 1),
         calls.clone(),
     )
@@ -1102,14 +1002,13 @@ fn refusal_report(shards: usize, bad: &[(usize, &str)]) -> ApplyFailure {
     let mut e = Entry::new(now, 9, 1);
     for pid in 1..=8u64 {
         let ord = (pid - 1) as usize;
-        let how = bad.iter().find(|(o, _)| *o == ord).map(|(_, h)| *h);
         e.add_command(
             super::apply::request_id(10 + pid),
             Outcome::Empty,
             vec![Effect::Append {
                 pid,
-                bucket: if how == Some("bucket") { 300 } else { 1 },
-                base_offset: if how == Some("offset") { 5 } else { 0 },
+                bucket: 1,
+                base_offset: if bad.contains(&ord) { 5 } else { 0 },
                 count: 2,
                 created_at_us: now,
                 hashes: hashes(pid, 2),
@@ -1133,16 +1032,7 @@ fn refusal_report(shards: usize, bad: &[(usize, &str)]) -> ApplyFailure {
 
 #[test]
 fn a_refused_run_reports_the_effect_one_thread_stops_at() {
-    for bad in [
-        vec![(5usize, "offset")],
-        vec![(6, "offset"), (2, "offset")],
-        vec![(3, "offset"), (4, "offset"), (7, "offset")],
-        // A segment refusal from the pre-pass AFTER a deterministic one: one
-        // thread never reaches the segment write, so the report is the offset.
-        vec![(6, "bucket"), (2, "offset")],
-        // And before it: the pre-pass refusal is the first one.
-        vec![(1, "bucket"), (5, "offset")],
-    ] {
+    for bad in [vec![5usize], vec![6, 2], vec![3, 4, 7], vec![0, 7]] {
         let want = refusal_report(1, &bad);
         for shards in [2usize, 4, 8] {
             let got = refusal_report(shards, &bad);
@@ -1170,8 +1060,7 @@ fn recorded_outcomes_are_byte_for_byte_the_row_codec_s() {
     {
         let (mut a, _) = Applier::open(
             node.store(),
-            &node.seg_dir(),
-            seg_opts(),
+            node.path(),
             base(),
             Arc::new(crate::rsm::apply::NoNotify),
         )
@@ -1229,8 +1118,7 @@ fn append_wakes_come_through_wake_append_and_releases_through_wake() {
         });
         let (mut a, _) = Applier::open(
             node.store(),
-            &node.seg_dir(),
-            seg_opts(),
+            node.path(),
             sharded(base(), shards, 1),
             calls.clone(),
         )
@@ -1260,8 +1148,7 @@ fn a_wide_entry_really_runs_on_several_shards() {
     let node = Node::new("spread");
     let (mut a, _) = Applier::open(
         node.store(),
-        &node.seg_dir(),
-        seg_opts(),
+        node.path(),
         sharded(base(), 4, 1),
         Arc::new(crate::rsm::apply::NoNotify),
     )
@@ -1317,8 +1204,7 @@ fn the_append_path_sees_catalogue_changes_at_once() {
         let node = Node::new(&format!("catalogue-{shards}"));
         let (mut a, _) = Applier::open(
             node.store(),
-            &node.seg_dir(),
-            seg_opts(),
+            node.path(),
             sharded(base(), shards, 1),
             Arc::new(crate::rsm::apply::NoNotify),
         )
@@ -1451,8 +1337,7 @@ fn wakes_come_in_key_order_one_per_event() {
         });
         let (mut a, _) = Applier::open(
             node.store(),
-            &node.seg_dir(),
-            seg_opts(),
+            node.path(),
             sharded(base(), shards, 1),
             calls.clone(),
         )
@@ -1562,8 +1447,8 @@ fn wakes_come_in_key_order_one_per_event() {
 
 /// Apply throughput at one shard and at several, on the target shape: pushes
 /// of one message to each of many partitions (each message its own key),
-/// claims and acks, on the live path (queue logs external). Prints events per
-/// second; the entries are built before the clock starts. Run with:
+/// claims and acks. Prints events per second; the entries are built before the
+/// clock starts. Run with:
 ///   cargo test --profile fastrel --lib rsm::tests::apply_shards::measure \
 ///     -- --ignored --nocapture
 /// `QUEEN_MEASURE_PARTS` (default 200000) and `QUEEN_MEASURE_ENTRIES` (300)
@@ -1581,11 +1466,6 @@ fn measure_sharded_apply() {
         .unwrap_or(300);
     const APPENDS: u64 = 600;
     const CURSORS: u64 = 200;
-    let live = ApplyConfig {
-        qlog: true,
-        qlog_writer_external: true,
-        ..base()
-    };
     let t = BASE_US;
     // Setup: one queue, one group, `parts` partitions, in entries of 5000.
     let mut setup: Vec<Committed> = Vec::new();
@@ -1656,7 +1536,7 @@ fn measure_sharded_apply() {
                     count: 1,
                     created_at_us: now,
                     hashes: hashes(p ^ base, 1),
-                    blob: (crate::rsm::segments::frame::encoded_len(1, 200) as u32)
+                    blob: (crate::rsm::qlog::record::retained_len(1, 200) as u32)
                         .to_le_bytes()
                         .to_vec(),
                 });
@@ -1697,9 +1577,8 @@ fn measure_sharded_apply() {
         let node = Node::new(&format!("measure-{shards}"));
         let (mut a, _) = Applier::open(
             node.store(),
-            &node.seg_dir(),
-            seg_opts(),
-            sharded(live, shards, 8),
+            node.path(),
+            sharded(base(), shards, 8),
             Arc::new(crate::rsm::apply::NoNotify),
         )
         .expect("open");

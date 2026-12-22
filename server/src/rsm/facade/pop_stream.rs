@@ -23,6 +23,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::config::{env_positive, env_u64};
 use crate::membudget::{charged, ByteBudget, Permit};
 
 /// A budget a caller hands a pop ([`super::ReqCtx::answers`]): tests use
@@ -48,12 +49,6 @@ const FIRST_PERMIT: usize = 64 * 1024;
 /// than a quarter of what the pop has left, nor past its answer margin).
 const FIRST_WAIT_MAX: Duration = Duration::from_secs(2);
 
-fn env_u64(key: &str) -> Option<u64> {
-    std::env::var(key)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-}
-
 /// `QUEEN_POP_PIECE_BYTES` (default 4 MiB, at least 1 KiB): the largest piece
 /// of a pop's answer. An answer that fits is sent as one buffer with
 /// `Content-Length`, exactly as 2.11 did; a larger one is streamed in pieces of
@@ -77,13 +72,7 @@ pub fn piece_bytes() -> usize {
 /// to a client that reads.
 pub fn piece_stall() -> Duration {
     static V: OnceLock<Duration> = OnceLock::new();
-    *V.get_or_init(|| {
-        Duration::from_millis(
-            env_u64("QUEEN_POP_PIECE_STALL_MS")
-                .filter(|n| *n > 0)
-                .unwrap_or(30_000),
-        )
-    })
+    *V.get_or_init(|| Duration::from_millis(env_positive("QUEEN_POP_PIECE_STALL_MS", 30_000)))
 }
 
 // ---------------------------------------------------------------------------

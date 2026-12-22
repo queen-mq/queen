@@ -55,8 +55,7 @@
 //! # Older nodes
 //!
 //! A follower that does not serve the route (404) is reached over the unary
-//! route for a minute before the stream is tried again; so is every follower
-//! with `QUEEN_RAFT_STREAM_APPEND=0`. The handshake's answer headers say what
+//! route for a minute before the stream is tried again. The handshake's answer headers say what
 //! the follower reads, as the unary route's answers do: compressed entries
 //! ([`wire::WIRE_HEADER`]) and the effect catalogue
 //! ([`super::members::KINDS_HEADER`], D20); an older follower sends neither.
@@ -97,24 +96,12 @@ const TAG_ANSWER: u8 = 2;
 /// stopped.
 pub(crate) type Answer = Result<StreamAppendResult<TypeConfig>, String>;
 
-/// `QUEEN_RAFT_STREAM_APPEND` (default on): replicate over the stream. Off:
-/// the unary route, one append in flight per follower (the path before it,
-/// kept for an A/B).
-pub(crate) fn enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::config::env_bool("QUEEN_RAFT_STREAM_APPEND", true))
-}
-
 /// `QUEEN_RAFT_STREAM_INFLIGHT_MB` (default 64): unanswered frame bytes per
 /// follower before the leader stops reading more requests.
 pub(crate) fn inflight_cap() -> usize {
     static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| {
-        std::env::var("QUEEN_RAFT_STREAM_INFLIGHT_MB")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|v| *v > 0)
-            .unwrap_or(64)
+        crate::config::env_positive("QUEEN_RAFT_STREAM_INFLIGHT_MB", 64_usize)
             .saturating_mul(1 << 20)
     })
 }
@@ -132,10 +119,7 @@ const CONNECT_TTL: Duration = Duration::from_secs(5);
 pub(crate) fn max_frame() -> usize {
     static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *MAX.get_or_init(|| {
-        let client = std::env::var("QUEEN_MAX_BODY_BYTES")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(64 * 1024 * 1024);
+        let client = crate::config::max_body_bytes();
         2 * client.max(wire::MAX_APPEND_BYTES) + (2 << 20)
     })
 }
@@ -422,7 +406,7 @@ pub(crate) struct StreamPeer {
 impl StreamPeer {
     /// Whether to take the unary route now.
     pub(crate) fn unary(&self) -> bool {
-        !enabled() || self.unary_until.is_some_and(|t| Instant::now() < t)
+        self.unary_until.is_some_and(|t| Instant::now() < t)
     }
 
     /// The open stream, opening one if needed. `Ok(None)`: the follower does
@@ -671,7 +655,7 @@ where
         &mut self,
         req: AppendEntriesRequest<TypeConfig>,
     ) -> Result<(), RPCError<TypeConfig>> {
-        let zstd = self.conn.reads_zstd && wire::zstd_from_env() && !req.entries.is_empty();
+        let zstd = self.conn.reads_zstd && !req.entries.is_empty();
         if zstd {
             wire::prepare_zstd(&req).await.map_err(|e| {
                 tracing::error!(target: "rsm", target_node = self.ctx.target, error = %e, "raft append does not compress");

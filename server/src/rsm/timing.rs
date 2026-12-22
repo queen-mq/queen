@@ -11,15 +11,13 @@
 //! - the coarse apply / commit / durable-point stage timings are taken in
 //!   `apply::run` through the INJECTED [`apply::Clock`] (the one clock the apply
 //!   side already turns on the cadence, never `Instant::now()` in `apply.rs`);
-//! - the fsync-bound sub-stages are measured where the syscall is, in
-//!   `segments` and the replicator `log`/`local` (none under the I2 deny);
+//! - the fsync-bound sub-stages are measured where the syscall is, in the
+//!   replicators (none under the I2 deny);
 //! - the planner, batcher and facade stages are measured in `batcher` and
 //!   `facade` (the planner is exempt from the deny, §5.2).
 //!
 //! The store layer deliberately keeps NO clock (`store/mod.rs`: "the metrics
-//! below are counts"), so the per-entry LMDB puts are not clocked here; the
-//! per-entry split the exporter shows is `segment` (the file `write_all`, the
-//! real per-entry I/O) versus `other` (everything else, = total − segment).
+//! below are counts"), so the per-entry LMDB puts are not clocked here.
 //!
 //! # The knob
 //!
@@ -189,10 +187,8 @@ pub fn cycle_trace_dropped() -> u64 {
 /// the apply counters. `QUEEN_RAFT_TIMING_LOG_MS` overrides it (still gated by
 /// `QUEEN_RAFT_METRICS`); 0 disables only the log line, not the histograms.
 pub fn timing_log_interval() -> Duration {
-    static MS: LazyLock<u64> = LazyLock::new(|| match std::env::var("QUEEN_RAFT_TIMING_LOG_MS") {
-        Ok(v) => v.trim().parse().unwrap_or(10_000),
-        Err(_) => 10_000,
-    });
+    static MS: LazyLock<u64> =
+        LazyLock::new(|| crate::config::env_u64("QUEEN_RAFT_TIMING_LOG_MS").unwrap_or(10_000));
     Duration::from_millis(*MS)
 }
 
@@ -407,8 +403,6 @@ pub struct ApplyStatsMirror {
     pub durable_points_failed: AtomicU64,
     pub outcomes_recorded: AtomicU64,
     pub wakes: AtomicU64,
-    pub files_unlinked: AtomicU64,
-    pub gc_deferred: AtomicU64,
     pub rows_swept: AtomicU64,
     pub missing_rows: AtomicU64,
 }
@@ -430,9 +424,6 @@ impl ApplyStatsMirror {
         self.outcomes_recorded
             .store(s.outcomes_recorded, Ordering::Relaxed);
         self.wakes.store(s.wakes, Ordering::Relaxed);
-        self.files_unlinked
-            .store(s.files_unlinked, Ordering::Relaxed);
-        self.gc_deferred.store(s.gc_deferred, Ordering::Relaxed);
         self.rows_swept.store(s.rows_swept, Ordering::Relaxed);
         self.missing_rows.store(s.missing_rows, Ordering::Relaxed);
     }
@@ -489,30 +480,21 @@ pub struct RsmMetrics {
     // -- apply thread --
     /// Per-entry apply duration, total (measured through the injected clock).
     pub apply_entry: Histogram,
-    /// The segment `write_all` portion of an entry (the per-entry file I/O).
-    pub apply_segment: Histogram,
-    /// Per-entry remainder: store puts (page cache, not clocked) + dispatch +
-    /// derived-RAM. Recorded as `apply_entry − apply_segment` by `apply::run`.
-    pub apply_other: Histogram,
     /// Apply channel depth observed at each receive.
     pub apply_channel_depth: Histogram,
     /// Store commit duration (§11.3).
     pub store_commit: Histogram,
     // -- durable point (§11.4) --
-    /// Whole durable point ON THE APPLY THREAD: the inline point, or with
-    /// `QUEEN_RAFT_CHECKPOINT_ASYNC` only its preparation and the cut.
+    /// The durable point ON THE APPLY THREAD: its preparation and the cut, or
+    /// the whole point on a store that cannot cut.
     pub durable_point: Histogram,
     /// The async durable point's store half on the checkpoint thread: the cut
     /// written into LMDB, committed and synced.
     pub checkpoint_write: Histogram,
     /// Rows per checkpoint cut (raw count).
     pub checkpoint_rows: Histogram,
-    /// The segment-file fsync portion.
-    pub durable_seg_fsync: Histogram,
-    /// The directory fsync portion.
-    pub durable_dir_fsync: Histogram,
     // -- facade --
-    /// Pop payload read latency (the blocking segment render).
+    /// Pop payload read latency (the blocking render).
     pub pop_read: Histogram,
     // -- PERF-J: the PUSH HTTP boundary, push-only (the mixed `arrival_to_proposed`
     // is dominated by the empty polling POP commands, so its p50 hides the push).
@@ -584,32 +566,6 @@ pub fn metrics() -> &'static RsmMetrics {
 
 static APPLY_DEPTH: AtomicU64 = AtomicU64::new(0);
 
-/// Monotone total of segment `write_all` time, in ns, so `apply::run` can
-/// split a per-entry apply into its segment portion and the rest without a
-/// clock of its own (I2: apply.rs holds none). Only the single apply thread
-/// appends in phase 1, so the delta a run-loop reads across one `apply` call is
-/// that entry's segment write time.
-static SEG_WRITE_NS: AtomicU64 = AtomicU64::new(0);
-
-/// `segments` calls this after each payload `write_all`: it records the
-/// per-append duration into `apply_segment` and adds it to the running total
-/// `apply::run` reads for the per-entry split.
-#[inline]
-pub fn record_segment_write(d: Duration) {
-    if !enabled() {
-        return;
-    }
-    let ns = d.as_nanos().min(u64::MAX as u128) as u64;
-    metrics().apply_segment.record(ns);
-    SEG_WRITE_NS.fetch_add(ns, Ordering::Relaxed);
-}
-
-/// The running total of segment write ns (see [`record_segment_write`]).
-#[inline]
-pub fn segment_write_ns_total() -> u64 {
-    SEG_WRITE_NS.load(Ordering::Relaxed)
-}
-
 /// The log writer calls this immediately before handing a `Committed` to the
 /// apply channel, so the apply thread can read how deep the channel ran.
 #[inline]
@@ -657,7 +613,7 @@ pub fn render_prometheus(out: &mut String) {
     let m = metrics();
 
     // Latency summaries (ns → seconds).
-    let lat: [(&str, &str, &Histogram); 25] = [
+    let lat: [(&str, &str, &Histogram); 21] = [
         ("queen_raft_plan_seconds", "Planner cycle duration", &m.plan),
         (
             "queen_raft_plan_cpu_seconds",
@@ -740,16 +696,6 @@ pub fn render_prometheus(out: &mut String) {
             &m.apply_entry,
         ),
         (
-            "queen_raft_apply_segment_seconds",
-            "Per-entry segment write_all duration",
-            &m.apply_segment,
-        ),
-        (
-            "queen_raft_apply_other_seconds",
-            "Per-entry apply remainder (store puts + dispatch + derived)",
-            &m.apply_other,
-        ),
-        (
             "queen_raft_store_commit_seconds",
             "Store commit duration",
             &m.store_commit,
@@ -765,18 +711,8 @@ pub fn render_prometheus(out: &mut String) {
             &m.checkpoint_write,
         ),
         (
-            "queen_raft_durable_seg_fsync_seconds",
-            "Durable point segment-file fsync duration",
-            &m.durable_seg_fsync,
-        ),
-        (
-            "queen_raft_durable_dir_fsync_seconds",
-            "Durable point directory fsync duration",
-            &m.durable_dir_fsync,
-        ),
-        (
             "queen_raft_pop_read_seconds",
-            "Pop payload read (segment render) latency",
+            "Pop payload read (render) latency",
             &m.pop_read,
         ),
     ];
@@ -928,7 +864,7 @@ pub fn render_prometheus(out: &mut String) {
 
     // ApplyStats mirror (counters).
     let s = &m.apply_stats;
-    let stats: [(&str, u64); 15] = [
+    let stats: [(&str, u64); 13] = [
         ("entries", s.entries.load(Ordering::Relaxed)),
         ("skipped", s.skipped.load(Ordering::Relaxed)),
         ("effects", s.effects.load(Ordering::Relaxed)),
@@ -946,8 +882,6 @@ pub fn render_prometheus(out: &mut String) {
             s.outcomes_recorded.load(Ordering::Relaxed),
         ),
         ("wakes", s.wakes.load(Ordering::Relaxed)),
-        ("files_unlinked", s.files_unlinked.load(Ordering::Relaxed)),
-        ("gc_deferred", s.gc_deferred.load(Ordering::Relaxed)),
         ("rows_swept", s.rows_swept.load(Ordering::Relaxed)),
         ("missing_rows", s.missing_rows.load(Ordering::Relaxed)),
     ];
@@ -1072,7 +1006,6 @@ pub fn emit_timing_log(stats: &ApplyStats) {
     let pickup = m.writer_pickup.snapshot();
     let fsync = m.log_fsync.snapshot();
     let ae = m.apply_entry.snapshot();
-    let seg = m.apply_segment.snapshot();
     let sc = m.store_commit.snapshot();
     let dp = m.durable_point.snapshot();
     let depth = m.apply_channel_depth.snapshot();
@@ -1102,7 +1035,6 @@ pub fn emit_timing_log(stats: &ApplyStats) {
         writer_pickup_us_p50 = us(pickup.p50), writer_pickup_us_p99 = us(pickup.p99),
         log_fsync_us_p50 = us(fsync.p50), log_fsync_us_p99 = us(fsync.p99),
         apply_us_p50 = us(ae.p50), apply_us_p99 = us(ae.p99),
-        apply_seg_us_p50 = us(seg.p50), apply_seg_us_p99 = us(seg.p99),
         store_commit_us_p50 = us(sc.p50), store_commit_us_p99 = us(sc.p99),
         durable_us_p50 = us(dp.p50), durable_us_p99 = us(dp.p99),
         pop_read_us_p50 = us(popr.p50), pop_read_us_p99 = us(popr.p99),

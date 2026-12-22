@@ -31,8 +31,7 @@ val() { # $1 body  $2 grep-pattern
 
 # Header: enumerate the columns once from the first scrape.
 LAT="plan arrival_to_proposed propose_roundtrip proposed_to_committed log_fsync \
-apply_entry apply_segment apply_other store_commit durable_point durable_seg_fsync \
-durable_dir_fsync pop_read"
+apply_entry store_commit durable_point pop_read"
 SIZE="drain_commands drain_messages group_entries group_bytes apply_channel_depth"
 
 hdr="ts"

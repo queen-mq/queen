@@ -1,11 +1,14 @@
-//! The apply thread against a real store and real segment files (WP-1.4).
+//! The apply thread against a real store (WP-1.4). The entries go straight to
+//! apply, with their payloads still in them: the log writer in front of it, and
+//! the payloads' way back out of the queue logs, are `qlog_wal`'s, `qlog_read`'s
+//! and `replicator`'s.
 //!
 //! Everything here opens a throwaway data directory under the system temp
 //! directory and removes it on the way out ([`Node`]). Nothing writes into the
 //! repository, every file the tests make is a few kilobytes, and no test
 //! leaves a process behind.
 //!
-//! The four properties the work package owes are:
+//! The three properties the work package owes are:
 //!
 //! - **I2** — [`two_nodes_with_different_hash_seeds_reach_the_same_digest`]:
 //!   the same entries against two fresh states give byte-equal digests of
@@ -15,10 +18,8 @@
 //!   `apply_crash.rs`).
 //! - **counters** — [`counters_equal_a_recount`]: every counter §6.4 maintains
 //!   is recomputed from the rows and compared.
-//! - **pins** — [`a_pin_blocks_the_unlink_until_it_is_dropped`]: I4's claim pin
-//!   against I10's two-phase GC.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -32,9 +33,12 @@ use crate::rsm::effect::{
     CursorRow, Effect, GarbageScope, GroupMeta, Pid, QueueConfig, SubscriptionMode,
 };
 use crate::rsm::entry::{Entry, Outcome, RequestId};
-use crate::rsm::segments::{self, FsyncMode};
+use crate::rsm::qlog::record::retained_len;
+use crate::rsm::qlog::set::{EntryLayout, QLogSet};
+use crate::rsm::qlog::QLogOptions;
+use crate::rsm::replicator::local::{ElideGate, GroupBody, GroupItem, QlogWrite};
 use crate::rsm::store::keys::{self, Counter};
-use crate::rsm::store::{HeedStore, Keyspace, Reads, Store, StoreOpts, TypedReads};
+use crate::rsm::store::{HeedStore, Keyspace, Reads, Store, StoreOpts, TypedReads, Writes};
 
 // ---------------------------------------------------------------------------
 // A throwaway node
@@ -42,7 +46,7 @@ use crate::rsm::store::{HeedStore, Keyspace, Reads, Store, StoreOpts, TypedReads
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// A data directory that removes itself, in the §11.1 shape (`store/`, `seg/`).
+/// A data directory that removes itself, in the §11.1 shape (`store/`, …).
 pub struct Node {
     dir: PathBuf,
     store: Option<std::sync::Arc<HeedStore>>,
@@ -86,10 +90,6 @@ impl Node {
         self.store.as_ref().expect("store is open")
     }
 
-    pub fn seg_dir(&self) -> PathBuf {
-        self.dir.join("seg")
-    }
-
     pub fn path(&self) -> &Path {
         &self.dir
     }
@@ -107,14 +107,6 @@ impl Node {
     pub fn digest(&self) -> StateDigest {
         self.store()
             .read(|r| Ok(state_digest(r).expect("digest")))
-            .expect("read")
-    }
-
-    /// The NODE-LOCAL half: `seg_loc`, `files`, `partition_files`. Comparable
-    /// only on one node, across a restart (§6.2, D8).
-    pub fn local_digest(&self) -> StateDigest {
-        self.store()
-            .read(|r| Ok(crate::rsm::apply::local_digest(r).expect("digest")))
             .expect("read")
     }
 }
@@ -135,12 +127,62 @@ pub fn tmp_dir(tag: &str) -> PathBuf {
 pub fn open_at(node: &Node) -> (Applier<'_, HeedStore>, crate::rsm::apply::Recovered) {
     Applier::open(
         node.store(),
-        &node.seg_dir(),
-        seg_opts(),
+        node.path(),
         cfg(),
         Arc::new(crate::rsm::apply::NoNotify),
     )
     .expect("open")
+}
+
+/// The log writer in front of a node's applier, as a replicator runs the two:
+/// an entry's payloads and its entry record go to the queue logs, and apply
+/// gets the entry without its payloads.
+pub struct LogWriter(QlogWrite);
+
+impl LogWriter {
+    /// Open the queue logs of the node at `dir`, with files of 8 KiB.
+    pub fn open(dir: &Path) -> LogWriter {
+        let mut set = QLogSet::new(dir.join("qlog"), QLogOptions::testing(8 << 10));
+        set.reopen_all().expect("open the queue logs");
+        LogWriter(QlogWrite {
+            set,
+            pid_qid: HashMap::new(),
+            lookup: Arc::new(|_| Ok(None)),
+            layout: EntryLayout::Copies,
+            elide: ElideGate::never(),
+        })
+    }
+
+    /// Write one entry. What comes back is what apply takes.
+    pub fn write(&mut self, c: &Committed) -> Committed {
+        let mut group = [GroupItem {
+            seq: c.index,
+            term: c.term,
+            body: GroupBody::Entry {
+                entry: c.entry.clone(),
+                pre: Vec::new(),
+                z: None,
+                pf: None,
+            },
+        }];
+        self.0.write_group(&mut group).expect("write the group");
+        let [GroupItem {
+            body: GroupBody::Entry { entry, .. },
+            ..
+        }] = group
+        else {
+            unreachable!("the group holds the entry it was given")
+        };
+        Committed {
+            index: c.index,
+            term: c.term,
+            entry,
+        }
+    }
+
+    pub fn set(&self) -> &QLogSet {
+        &self.0.set
+    }
 }
 
 impl Drop for Node {
@@ -160,52 +202,13 @@ pub fn store_opts() -> StoreOpts {
     }
 }
 
-/// Small files, so a handful of appends rolls one and the seal, the `.qidx`
-/// and the GC paths are all exercised; `Data` keeps the tests off macOS's
-/// serialized `F_FULLFSYNC`.
-pub fn seg_opts() -> segments::Options {
-    seg_opts_buckets(segments::NBUCKETS)
-}
-
-/// PERF-F: the same small-file options with a chosen bucket count, for the
-/// crash-harness cells that run apply at `QUEEN_RAFT_BUCKETS` = 1 and 16.
-pub fn seg_opts_buckets(nbuckets: usize) -> segments::Options {
-    segments::Options {
-        segment_bytes: 8 << 10,
-        fsync: FsyncMode::Data,
-        fsync_threads: 1,
-        nbuckets,
-    }
-}
-
 pub fn cfg() -> ApplyConfig {
     ApplyConfig {
         store_commit_ms: 4,
         store_commit_entries: 256,
         durable_every_ms: 1000,
-        durable_every_bytes: 256 << 20,
         durable_phase_ms: None,
-        gc_per_pass: 32,
         idle_tick_ms: 2,
-        durable_async: true,
-        // The async durable point is on across the suite: every test that runs
-        // the apply loop (`apply::spawn`) takes its points through the
-        // checkpoint thread, as the shipped binary does.
-        checkpoint_async: true,
-        // PERF-C: exercise write coalescing across the whole apply suite; the
-        // pool is off here (no writer-thread churn per test), and covered by
-        // its own tests that set `apply_writers`.
-        seg_buffered: true,
-        apply_writers: 0,
-        // PERF-D: batch counters everywhere (transparent).
-        batch_counters: true,
-        // Phase A1: the shadow qlog is off across the shared apply suite, so
-        // every existing test runs today's exact path; the qlog tests opt in.
-        qlog: false,
-        // A3b: unit tests drive apply directly (no external writer), so apply
-        // owns any qlog it opens; the qlog tests opt into `qlog: true` and rely
-        // on this being false so apply writes the qlog they read back.
-        qlog_writer_external: false,
         // One shard (the one-thread path) unless `QUEEN_TEST_APPLY_SHARDS`
         // asks for more — then every entry, however small, runs its pid-keyed
         // effects on the shards, so the whole suite checks the sharded path.
@@ -628,18 +631,12 @@ impl Workload {
 
 /// Apply `count` entries of a workload to a node, with a durable point every
 /// `durable_every` entries, and return the digest of its replicated state.
-///
-/// It runs file GC on every turn, exactly as [`crate::rsm::apply::run`] does:
-/// a workload with retention in it kills files, and a reference run that never
-/// collected them would not be comparable with one that did — and would leave
-/// the whole of §11.7 outside every test that uses this.
 pub fn run_workload(node: &Node, seed: u64, count: u64, durable_every: u64) -> StateDigest {
     let mut w = Workload::new(seed);
     {
         let (mut a, _rec) = Applier::open(
             node.store(),
-            &node.seg_dir(),
-            seg_opts(),
+            node.path(),
             cfg(),
             Arc::new(crate::rsm::apply::NoNotify),
         )
@@ -650,47 +647,40 @@ pub fn run_workload(node: &Node, seed: u64, count: u64, durable_every: u64) -> S
             if durable_every > 0 && n % durable_every == 0 {
                 a.durable_point().expect("durable point");
             }
-            a.gc_pass().expect("gc");
         }
         settle(&mut a);
-        // The dead-file set is maintained incrementally at every mutation of
-        // the file table (§11.7, I8): if a mutation forgot to tell it, GC would
-        // either leak a file for ever or offer a live one. A full workload,
-        // with its appends, seals, watermarks, partition deletes and unlinks,
-        // is where that drift would appear, so it is checked HERE against a
-        // scan of the whole table — the scan the product code no longer does.
-        let by_scan: Vec<(u16, u32)> = a
-            .segments_mut()
-            .files()
-            .into_iter()
-            .filter(|(_, _, m)| m.is_dead())
-            .map(|(b, id, _)| (b, id))
-            .collect();
-        let incremental = a.segments_mut().gc_candidates(usize::MAX);
-        assert_eq!(
-            incremental, by_scan,
-            "the incremental dead set drifted from the file table",
-        );
     }
     node.digest()
 }
 
-/// Bring a node to rest: everything applied is durable, every dead file has
-/// been through both phases of GC, and nothing is left staged.
-///
-/// Two rounds because GC is two-phase by construction (I10): the first
-/// durable point stops naming the files, the second unlinks them and stages
-/// whatever the first round's unlinks made collectable.
+/// The bytes the appends of `pid` at or above offset `from` retain, summed from
+/// the length each one's `txns` row carries (B07).
+fn retained_from<R: Reads + ?Sized>(
+    r: &R,
+    pid: Pid,
+    from: u64,
+) -> Result<i64, crate::rsm::store::StoreError> {
+    let mut sum = 0i64;
+    r.scan_raw(
+        Keyspace::Txns,
+        &keys::txns(pid, from),
+        &keys::txns_prefix(pid),
+        usize::MAX,
+        &mut |_k, v| {
+            sum += dedup::TxnsRow::retained_len_of(v).expect("a row with its length") as i64;
+            true
+        },
+    )?;
+    Ok(sum)
+}
+
+/// Bring a node to rest: everything applied is durable.
 pub fn settle<S: Store>(a: &mut Applier<'_, S>) {
-    for _ in 0..3 {
-        a.gc_pass().expect("gc");
-        a.durable_point().expect("durable point");
-    }
+    a.durable_point().expect("durable point");
 }
 
 /// PERF-D laptop smoke: store puts per append and apply time under the A20k and
-/// C1000 shapes, with the batching levers off (before), counters on, and both
-/// on (after). Prints the numbers PERF-D reports; run with:
+/// C1000 shapes. Prints the numbers PERF-D reports; run with:
 ///   cargo test -p queen-engine --lib rsm::tests::apply::perf_d_store_ops_per_append \
 ///     -- --ignored --nocapture
 #[test]
@@ -700,17 +690,12 @@ fn perf_d_store_ops_per_append() {
     // subscribed groups. Returns (puts/append, ns/append) over `windows` × 256
     // append entries applied after setup, committing every 256 (the shipped
     // store-commit cadence), so the counter flush at each commit is amortised in.
-    fn run(parts: u64, batch: u32, groups: u64, batch_counters: bool, windows: u64) -> (f64, f64) {
+    fn run(parts: u64, batch: u32, groups: u64, windows: u64) -> (f64, f64) {
         let node = Node::new("perfd");
-        let cfg = ApplyConfig {
-            batch_counters,
-            ..cfg()
-        };
         let (mut a, _) = Applier::open(
             node.store(),
-            &node.seg_dir(),
-            seg_opts(),
-            cfg,
+            node.path(),
+            cfg(),
             Arc::new(crate::rsm::apply::NoNotify),
         )
         .expect("open");
@@ -790,12 +775,10 @@ fn perf_d_store_ops_per_append() {
         ("A20k", 100u64, 10u32, 1u64, 40u64),
         ("C1000", 1000, 1, 1, 40),
     ] {
-        let off = run(parts, batch, groups, false, windows);
-        let ctr = run(parts, batch, groups, true, windows);
+        let (puts, ns) = run(parts, batch, groups, windows);
         println!(
             "{name} ({parts} parts, batch {batch}, {groups} grp): \
-             puts/append off={:.2} counters={:.2} | ns/append off={:.0} counters={:.0}",
-            off.0, ctr.0, off.1, ctr.1
+             puts/append={puts:.2} | ns/append={ns:.0}"
         );
     }
 }
@@ -818,8 +801,7 @@ fn batched_counters_are_independent_of_the_commit_cadence() {
         {
             let (mut a, _) = Applier::open(
                 node.store(),
-                &node.seg_dir(),
-                seg_opts(),
+                node.path(),
                 cfg,
                 Arc::new(crate::rsm::apply::NoNotify),
             )
@@ -874,8 +856,7 @@ fn crash_at_non_durable_commit() {
     {
         let (mut a, _) = Applier::open(
             clean.store(),
-            &clean.seg_dir(),
-            seg_opts(),
+            clean.path(),
             cfg,
             Arc::new(crate::rsm::apply::NoNotify),
         )
@@ -895,8 +876,7 @@ fn crash_at_non_durable_commit() {
     {
         let (mut a, _) = Applier::open(
             node.store(),
-            &node.seg_dir(),
-            seg_opts(),
+            node.path(),
             cfg,
             Arc::new(crate::rsm::apply::NoNotify),
         )
@@ -920,8 +900,7 @@ fn crash_at_non_durable_commit() {
     {
         let (mut a, rec) = Applier::open(
             node.store(),
-            &node.seg_dir(),
-            seg_opts(),
+            node.path(),
             cfg,
             Arc::new(crate::rsm::apply::NoNotify),
         )
@@ -955,8 +934,7 @@ fn an_entry_at_or_below_the_applied_index_is_skipped() {
     let node = Node::new("skip");
     let (mut a, rec) = Applier::open(
         node.store(),
-        &node.seg_dir(),
-        seg_opts(),
+        node.path(),
         cfg(),
         Arc::new(crate::rsm::apply::NoNotify),
     )
@@ -988,8 +966,7 @@ fn a_hole_in_the_log_is_refused() {
     let node = Node::new("gap");
     let (mut a, _) = Applier::open(
         node.store(),
-        &node.seg_dir(),
-        seg_opts(),
+        node.path(),
         cfg(),
         Arc::new(crate::rsm::apply::NoNotify),
     )
@@ -1011,8 +988,7 @@ fn the_planner_assigned_bases_are_asserted_against_meta() {
     let node = Node::new("bases");
     let (mut a, _) = Applier::open(
         node.store(),
-        &node.seg_dir(),
-        seg_opts(),
+        node.path(),
         cfg(),
         Arc::new(crate::rsm::apply::NoNotify),
     )
@@ -1085,8 +1061,7 @@ fn time_never_goes_backwards() {
     let node = Node::new("time");
     let (mut a, _) = Applier::open(
         node.store(),
-        &node.seg_dir(),
-        seg_opts(),
+        node.path(),
         cfg(),
         Arc::new(crate::rsm::apply::NoNotify),
     )
@@ -1111,8 +1086,7 @@ fn a_phase_two_kind_is_applied_not_skipped() {
     let node = Node::new("phase2-kind");
     let (mut a, _) = Applier::open(
         node.store(),
-        &node.seg_dir(),
-        seg_opts(),
+        node.path(),
         cfg(),
         Arc::new(crate::rsm::apply::NoNotify),
     )
@@ -1132,18 +1106,12 @@ fn a_phase_two_kind_is_applied_not_skipped() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn an_append_writes_the_payload_the_index_and_the_counters() {
+fn an_append_writes_the_index_and_the_counters() {
     let node = Node::new("append");
     let rec = Arc::new(Recorder::default());
     {
-        let (mut a, _) = Applier::open(
-            node.store(),
-            &node.seg_dir(),
-            seg_opts(),
-            cfg(),
-            rec.clone(),
-        )
-        .expect("open");
+        let (mut a, _) =
+            Applier::open(node.store(), node.path(), cfg(), rec.clone()).expect("open");
 
         a.apply(
             &Build::new(BASE_US, 1, 0)
@@ -1172,7 +1140,6 @@ fn an_append_writes_the_payload_the_index_and_the_counters() {
         )
         .expect("apply");
 
-        let blob = b"the packed frames".to_vec();
         a.apply(
             &Build::new(BASE_US + 10, 2, 10)
                 .cmd(vec![Effect::Append {
@@ -1182,32 +1149,12 @@ fn an_append_writes_the_payload_the_index_and_the_counters() {
                     count: 3,
                     created_at_us: BASE_US + 10,
                     hashes: hashes(42, 3),
-                    blob: blob.clone(),
+                    blob: b"the packed frames".to_vec(),
                 }])
                 .at(2, 1),
         )
         .expect("apply");
         a.commit().expect("commit");
-
-        // The bytes are readable through the position the store recorded, and
-        // the frame verifies on the way out.
-        let pos = node
-            .store()
-            .read(|r| r.seg_loc(1, 0))
-            .expect("read")
-            .expect("a seg_loc row for the append");
-        let frame = a
-            .reader()
-            .read(segments::Position {
-                bucket: pos.bucket,
-                file_id: pos.file_id,
-                offset: pos.offset,
-                len: pos.len,
-            })
-            .expect("read the frame");
-        assert_eq!(frame.blob, blob);
-        assert_eq!(frame.pid, 1);
-        assert_eq!(frame.count, 3);
     }
 
     node.store()
@@ -1247,7 +1194,10 @@ fn an_append_writes_the_payload_the_index_and_the_counters() {
             assert_eq!(r.partition_counter(1, Counter::Pushed).unwrap(), 0);
             assert_eq!(r.queue_counter(TENANT, QUEUE, Counter::Pushed).unwrap(), 3);
             assert_eq!(r.tenant_counter(TENANT, Counter::Pushed).unwrap(), 3);
-            assert!(r.partition_counter(1, Counter::RetainedBytes).unwrap() > 0);
+            assert_eq!(
+                r.partition_counter(1, Counter::RetainedBytes).unwrap(),
+                retained_len(3, b"the packed frames".len()) as i64
+            );
             Ok(())
         })
         .expect("read");
@@ -1304,8 +1254,7 @@ fn a_watch_armed_while_an_entry_applies_is_woken_by_it() {
     let notifier = crate::notify::Notifier::new(false);
     let (mut a, _) = Applier::open(
         node.store(),
-        &node.seg_dir(),
-        seg_opts(),
+        node.path(),
         cfg(),
         Arc::new(ToNotifier(notifier.clone())),
     )
@@ -1382,8 +1331,7 @@ fn an_append_that_does_not_continue_the_partition_is_refused() {
     let node = Node::new("gapless");
     let (mut a, _) = Applier::open(
         node.store(),
-        &node.seg_dir(),
-        seg_opts(),
+        node.path(),
         cfg(),
         Arc::new(crate::rsm::apply::NoNotify),
     )
@@ -1423,14 +1371,8 @@ fn a_checkpointed_cursor_moves_the_group_counters_and_wakes_on_release() {
     let node = Node::new("cursor");
     let rec = Arc::new(Recorder::default());
     {
-        let (mut a, _) = Applier::open(
-            node.store(),
-            &node.seg_dir(),
-            seg_opts(),
-            cfg(),
-            rec.clone(),
-        )
-        .expect("open");
+        let (mut a, _) =
+            Applier::open(node.store(), node.path(), cfg(), rec.clone()).expect("open");
         a.apply(
             &Build::new(BASE_US, 1, 0)
                 .cmd(vec![
@@ -1558,15 +1500,13 @@ fn a_checkpointed_cursor_moves_the_group_counters_and_wakes_on_release() {
 
 #[test]
 fn a_watermark_releases_the_payload_before_the_hash_lists() {
-    // D10: the hash lists outlive the segments retention deletes, so a
-    // re-push inside the txns window is still a duplicate after the payload
-    // has gone.
+    // D10: the hash lists outlive the payloads retention deletes, so a re-push
+    // inside the txns window is still a duplicate after the payload has gone.
     let node = Node::new("watermark");
     {
         let (mut a, _) = Applier::open(
             node.store(),
-            &node.seg_dir(),
-            seg_opts(),
+            node.path(),
             cfg(),
             Arc::new(crate::rsm::apply::NoNotify),
         )
@@ -1625,11 +1565,13 @@ fn a_watermark_releases_the_payload_before_the_hash_lists() {
                 assert_eq!(
                     dedup::probe_one(r, 1, &hash_at(100, 0), 0).unwrap(),
                     Some(0),
-                    "the hash list outlives the segment (D10)"
+                    "the hash list outlives the payload (D10)"
                 );
                 assert!(
-                    r.seg_loc(1, 0).unwrap().is_some(),
-                    "the position stays while the hash list needs to be findable"
+                    r.get_raw(Keyspace::Txns, &keys::txns(1, 0))
+                        .unwrap()
+                        .is_some(),
+                    "its row stays"
                 );
                 assert!(r.partition_counter(1, Counter::RetainedBytes).unwrap() < retained_before);
                 Ok(())
@@ -1653,8 +1595,9 @@ fn a_watermark_releases_the_payload_before_the_hash_lists() {
             .read(|r| {
                 assert_eq!(dedup::probe_one(r, 1, &hash_at(100, 0), 0).unwrap(), None);
                 assert_eq!(dedup::probe_one(r, 1, &hash_at(101, 0), 0).unwrap(), None);
-                assert!(r.seg_loc(1, 0).unwrap().is_none());
-                assert!(r.seg_loc(1, 2).unwrap().is_some(), "offset 2 is still live");
+                let row = |base| r.get_raw(Keyspace::Txns, &keys::txns(1, base)).unwrap();
+                assert!(row(0).is_none());
+                assert!(row(2).is_some(), "offset 2 is still live");
                 assert_eq!(
                     dedup::probe_one(r, 1, &hash_at(102, 0), 0).unwrap(),
                     Some(2)
@@ -1693,8 +1636,7 @@ fn a_rows_watermark_drops_rows_of_messages_that_stay() {
     let node = Node::new("rows-watermark");
     let (mut a, _) = Applier::open(
         node.store(),
-        &node.seg_dir(),
-        seg_opts(),
+        node.path(),
         cfg(),
         Arc::new(crate::rsm::apply::NoNotify),
     )
@@ -1852,11 +1794,7 @@ fn a_rows_watermark_drops_rows_of_messages_that_stay() {
 fn retention_takes_the_dead_letters_it_passes_and_moves_the_oldest_stamp() {
     // Dead letters follow the queue's retention: one goes when `log_start`
     // passes its message; a timer's (offset −1) holds no message and stays.
-    // The partition's oldest stamp (`oldestMessage`) follows `log_start`. And
-    // the qlog path's `seg_loc` rows (file 0, offset 0) hold no segment claim:
-    // retention must not release them against bucket 1's REAL file 0, which a
-    // frame filed before the switch to the qlog created ("a segment claim was
-    // released twice", seen on stage).
+    // The partition's oldest stamp (`oldestMessage`) follows `log_start`.
     let node = Node::new("dlq-retention");
     let create = |pid: u64| Effect::PartitionCreate {
         pid,
@@ -1875,43 +1813,21 @@ fn retention_takes_the_dead_letters_it_passes_and_moves_the_oldest_stamp() {
         hashes: hashes(200 + n, 1),
         blob,
     };
-    {
-        let (mut a, _) = open_at(&node);
-        a.apply(
-            &Build::new(BASE_US, 1, 0)
-                .cmd(vec![
-                    Effect::QueueUpsert {
-                        tenant: TENANT.into(),
-                        queue: QUEUE.into(),
-                        cfg: queue_config(BASE_US),
-                    },
-                    create(1),
-                ])
-                .at(1, 1),
-        )
-        .expect("apply");
-        a.apply(
-            &Build::new(BASE_US + 10, 2, 10)
-                .cmd(vec![append(0, vec![7; 16])])
-                .at(2, 1),
-        )
-        .expect("apply");
-        a.commit().expect("commit");
-    }
-    let qlog_cfg = ApplyConfig {
-        qlog: true,
-        qlog_writer_external: true,
-        ..cfg()
-    };
-    let (mut a, _) = Applier::open(
-        node.store(),
-        &node.seg_dir(),
-        seg_opts(),
-        qlog_cfg,
-        Arc::new(crate::rsm::apply::NoNotify),
+    let (mut a, _) = open_at(&node);
+    a.apply(
+        &Build::new(BASE_US, 1, 0)
+            .cmd(vec![
+                Effect::QueueUpsert {
+                    tenant: TENANT.into(),
+                    queue: QUEUE.into(),
+                    cfg: queue_config(BASE_US),
+                },
+                create(1),
+            ])
+            .at(1, 1),
     )
-    .expect("reopen on the qlog path");
-    for n in 1..6u64 {
+    .expect("apply");
+    for n in 0..6u64 {
         a.apply(
             &Build::new(BASE_US + 10 + n as i64, 2, 10 + n * 10)
                 .cmd(vec![append(n, 64u32.to_le_bytes().to_vec())])
@@ -2005,11 +1921,6 @@ fn retention_takes_the_dead_letters_it_passes_and_moves_the_oldest_stamp() {
             Ok(())
         })
         .expect("read");
-    assert_eq!(
-        a.segments_mut().saturated_releases(),
-        0,
-        "a segment claim was released twice"
-    );
 }
 
 #[test]
@@ -2022,8 +1933,7 @@ fn a_queue_delete_frees_the_names_and_the_chunks_take_the_rest() {
     {
         let (mut a, _) = Applier::open(
             node.store(),
-            &node.seg_dir(),
-            seg_opts(),
+            node.path(),
             cfg(),
             Arc::new(crate::rsm::apply::NoNotify),
         )
@@ -2153,6 +2063,51 @@ fn a_queue_delete_frees_the_names_and_the_chunks_take_the_rest() {
     }
 }
 
+#[test]
+fn the_rows_of_the_old_segment_files_are_gone_from_disk_at_the_first_open() {
+    // A node up to 2.12 kept a row per segment file. A snapshot copies the
+    // store as it is on disk, so an open that only dropped them from memory
+    // would still send them, for files the receiver does not get.
+    let mut node = Node::new("retired-rows");
+    node.keep();
+    let old = [Keyspace::Files, Keyspace::PartitionFiles];
+    let count = |node: &Node| {
+        node.store()
+            .read(|r| Ok((r.count(old[0])?, r.count(old[1])?, r.applied_index()?)))
+            .expect("read")
+    };
+    {
+        let (mut a, _) = open_at(&node);
+        let mut w = Workload::new(1);
+        for _ in 0..3 {
+            a.apply(&w.next()).expect("apply");
+        }
+        a.durable_point().expect("durable point");
+    }
+    let applied = count(&node).2;
+    assert!(applied > 0);
+    {
+        // More rows than one step of the deletion takes.
+        let mut w = node.store().write().expect("write");
+        for i in 0..5_000u32 {
+            w.put_raw(old[0], &i.to_be_bytes(), b"row").expect("put");
+        }
+        w.put_raw(old[1], b"row", b"").expect("put");
+        w.durable_commit().expect("commit");
+    }
+    let dir = node.path().to_path_buf();
+    node.close();
+
+    let mut node = Node::at(dir.clone());
+    node.keep();
+    assert_eq!(count(&node), (5_000, 1, applied));
+    drop(open_at(&node));
+    node.close();
+
+    let node = Node::at(dir);
+    assert_eq!(count(&node), (0, 0, applied));
+}
+
 // ---------------------------------------------------------------------------
 // Counters
 // ---------------------------------------------------------------------------
@@ -2194,20 +2149,11 @@ fn counters_equal_a_recount() {
                 );
                 queue_pushed += pushed;
 
-                // Retained bytes: the sum of the live positions.
-                let mut retained = 0i64;
-                r.scan_seg_loc(*pid, 0, usize::MAX, &mut |_b, row| {
-                    retained += row.len as i64;
-                    true
-                })?;
-                // The positions of frames whose payload retention dropped are
-                // still there while their hash lists are (D10), so the counter
-                // is the sum over offsets at or above `log_start`.
-                let mut live = 0i64;
-                r.scan_seg_loc(*pid, p.log_start, usize::MAX, &mut |_b, row| {
-                    live += row.len as i64;
-                    true
-                })?;
+                // Retained bytes. The rows of appends whose payload retention
+                // dropped are still there while their hash lists are (D10), so
+                // the counter is the sum over offsets at or above `log_start`.
+                let retained = retained_from(r, *pid, 0)?;
+                let live = retained_from(r, *pid, p.log_start)?;
                 assert_eq!(
                     r.partition_counter(*pid, Counter::RetainedBytes).unwrap(),
                     live,
@@ -2354,8 +2300,7 @@ fn re_applying_from_the_durable_index_changes_nothing() {
         {
             let (mut a, _) = Applier::open(
                 node.store(),
-                &node.seg_dir(),
-                seg_opts(),
+                node.path(),
                 cfg(),
                 Arc::new(crate::rsm::apply::NoNotify),
             )
@@ -2393,7 +2338,7 @@ fn re_applying_from_the_durable_index_changes_nothing() {
 }
 
 // ---------------------------------------------------------------------------
-// Recovery, durable points and GC
+// Recovery and durable points
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -2410,8 +2355,7 @@ fn a_reopened_node_recovers_its_indexes_and_replays_from_the_durable_point() {
         let mut w = Workload::new(11);
         let (mut a, _) = Applier::open(
             node.store(),
-            &node.seg_dir(),
-            seg_opts(),
+            node.path(),
             cfg(),
             Arc::new(crate::rsm::apply::NoNotify),
         )
@@ -2436,8 +2380,7 @@ fn a_reopened_node_recovers_its_indexes_and_replays_from_the_durable_point() {
     {
         let (_a, rec) = Applier::open(
             node.store(),
-            &node.seg_dir(),
-            seg_opts(),
+            node.path(),
             cfg(),
             Arc::new(crate::rsm::apply::NoNotify),
         )
@@ -2447,10 +2390,6 @@ fn a_reopened_node_recovers_its_indexes_and_replays_from_the_durable_point() {
         assert_eq!(rec.applied_index, 40);
         assert_eq!(rec.durable_index, 40);
         assert_eq!(rec.replay_after, 40);
-        // Step 3, Phase C: the segment bytes above the checkpoint are
-        // referenced by no recovered row, so they are CUT (the WAL replay
-        // re-appends them) — never verified-and-kept.
-        assert!(rec.segments.verified.is_empty(), "{:?}", rec.segments);
     }
     let _ = before;
     assert_eq!(
@@ -2469,14 +2408,7 @@ fn a_failed_durable_point_reports_no_durable_index() {
     // replay (I4, I11).
     let node = Node::new("fsync-fail");
     let rec = Arc::new(Recorder::default());
-    let (mut a, _) = Applier::open(
-        node.store(),
-        &node.seg_dir(),
-        seg_opts(),
-        cfg(),
-        rec.clone(),
-    )
-    .expect("open");
+    let (mut a, _) = Applier::open(node.store(), node.path(), cfg(), rec.clone()).expect("open");
     a.apply(
         &Build::new(BASE_US, 1, 0)
             .cmd(vec![Effect::PartitionCreate {
@@ -2503,117 +2435,6 @@ fn a_failed_durable_point_reports_no_durable_index() {
     assert_eq!(a.stats().durable_points_failed, 1);
 }
 
-#[test]
-fn a_pin_blocks_the_unlink_until_it_is_dropped() {
-    // I4 and I10 together: a committed pop claim pins the files holding its
-    // segments until the payloads have been read, so retention cannot unlink
-    // the bytes between the claim's apply and the payload read.
-    let dir = tmp_dir("pins");
-    let mut node = Node::at(dir.clone());
-    let (mut a, _) = open_at(&node);
-    a.apply(
-        &Build::new(BASE_US, 1, 0)
-            .cmd(vec![Effect::PartitionCreate {
-                pid: 1,
-                uuid: uuid(1),
-                tenant: TENANT.into(),
-                queue: QUEUE.into(),
-                partition: "p0".into(),
-                created_at_us: BASE_US,
-            }])
-            .at(1, 1),
-    )
-    .expect("apply");
-
-    // Enough appends to roll the 8 KiB file, so there is a SEALED file to
-    // unlink (the active one never is).
-    let mut index = 2u64;
-    for n in 0..24u64 {
-        a.apply(
-            &Build::new(BASE_US + 10 + n as i64, 2, 100 + n * 10)
-                .cmd(vec![Effect::Append {
-                    pid: 1,
-                    bucket: 1,
-                    base_offset: n,
-                    count: 1,
-                    created_at_us: BASE_US + 10 + n as i64,
-                    hashes: hashes(500 + n, 1),
-                    blob: vec![9; 700],
-                }])
-                .at(index, 1),
-        )
-        .expect("apply");
-        index += 1;
-    }
-    a.durable_point().expect("durable point");
-    let sealed: Vec<(u16, u32)> = a
-        .segments_mut()
-        .files()
-        .into_iter()
-        .filter(|(_, _, m)| m.sealed)
-        .map(|(b, id, _)| (b, id))
-        .collect();
-    assert!(!sealed.is_empty(), "the appends must have rolled a file");
-    let (bucket, file_id) = sealed[0];
-
-    // A reader holds the file, exactly as a committed claim does.
-    let reader = a.reader();
-    let pin = reader.pin(bucket, file_id).expect("a pin for a live file");
-
-    // Retention drops everything: the file is dead but pinned.
-    let last = 24u64;
-    a.apply(
-        &Build::new(BASE_US + 1000, 2, 9000)
-            .cmd(vec![Effect::Watermark {
-                pid: 1,
-                log_start: last,
-                txns_start: last,
-                rows: None,
-            }])
-            .at(index, 1),
-    )
-    .expect("apply");
-    a.gc_pass().expect("gc");
-    a.durable_point().expect("durable point");
-    a.gc_pass().expect("gc");
-    a.durable_point().expect("durable point");
-    assert!(
-        a.segments_mut().file_meta(bucket, file_id).is_some(),
-        "a pinned file is never unlinked"
-    );
-    // Its unpinned neighbours are free to go; this one is not.
-    let unlinked_while_pinned = a.stats().files_unlinked;
-
-    drop(pin);
-    drop(reader);
-    // Phase one removes the rows, the durable point that follows unlinks the
-    // bytes (I10: never before a durable commit that no longer names it).
-    a.gc_pass().expect("gc");
-    a.durable_point().expect("durable point");
-    assert!(
-        a.segments_mut().file_meta(bucket, file_id).is_none(),
-        "the file goes once nothing holds it"
-    );
-    assert!(
-        a.stats().files_unlinked > unlinked_while_pinned,
-        "the pinned file was unlinked only after the pin went"
-    );
-    assert_eq!(a.segments_mut().saturated_releases(), 0);
-    drop(a);
-    node.close();
-
-    // And the node this GC left behind starts. The two phases ran here with a
-    // pin in the middle, a deferral, and unlinks in two different durable
-    // points — every shape that can leave the store naming a file that is not
-    // there (I10, I11).
-    let node = Node::at(dir);
-    let (_a, rec) = open_at(&node);
-    assert!(
-        rec.segments.deleted.is_empty() && rec.segments.truncated.is_empty(),
-        "recovery had to reconcile nothing: {rec:?}"
-    );
-}
-
 // ---------------------------------------------------------------------------
 // The thread
 // ---------------------------------------------------------------------------
@@ -2622,7 +2443,6 @@ fn a_pin_blocks_the_unlink_until_it_is_dropped() {
 fn the_thread_applies_in_order_and_flushes_when_the_channel_closes() {
     let node = Node::new("thread");
     let dir = node.path().to_path_buf();
-    let seg = node.seg_dir();
     // The thread owns the store, so this node hands it over: heed refuses two
     // opens of one path in a process.
     let mut node = node;
@@ -2635,8 +2455,7 @@ fn the_thread_applies_in_order_and_flushes_when_the_channel_closes() {
     let clock = Arc::new(crate::rsm::apply::SystemClock);
     let handle = crate::rsm::apply::spawn(
         store.clone(),
-        seg,
-        seg_opts(),
+        dir.clone(),
         ApplyConfig {
             durable_every_ms: 20,
             ..cfg()
@@ -2644,7 +2463,9 @@ fn the_thread_applies_in_order_and_flushes_when_the_channel_closes() {
         rec.clone(),
         clock,
         rx,
-    );
+        None,
+    )
+    .expect("open");
 
     let mut w = Workload::new(5);
     for _ in 0..50 {
@@ -2676,214 +2497,14 @@ fn the_thread_applies_in_order_and_flushes_when_the_channel_closes() {
 }
 
 #[test]
-fn the_async_durable_knob_leaves_the_same_state_and_reopens_clean() {
-    // `QUEEN_RAFT_DURABLE_ASYNC` is a page-cache warm-up, not a change to what a
-    // durable point records: the same log, driven through the real apply thread
-    // with the helper on and with it off, must leave the SAME committed state
-    // (I11), and each must reopen with recovery reconciling nothing. A tight
-    // 15 ms durable cadence over 200 entries makes the loop take many points
-    // under continuous appends — the shape the lever exists for.
-    fn run(tag: &str, durable_async: bool) -> (StateDigest, StateDigest, u64) {
-        let mut node = Node::new(tag);
-        let dir = node.path().to_path_buf();
-        let seg = node.seg_dir();
-        node.keep();
-        node.close();
-        drop(node);
-
-        let store = Arc::new(HeedStore::open(&dir.join("store"), &store_opts()).expect("open"));
-        let rec = Arc::new(Recorder::default());
-        let (tx, rx) = crate::rsm::apply::channel(8);
-        let clock = Arc::new(crate::rsm::apply::SystemClock);
-        let handle = crate::rsm::apply::spawn(
-            store.clone(),
-            seg,
-            seg_opts(),
-            ApplyConfig {
-                durable_every_ms: 15,
-                durable_async,
-                ..cfg()
-            },
-            rec.clone(),
-            clock,
-            rx,
-        );
-        let mut w = Workload::new(9);
-        for _ in 0..200 {
-            tx.send(w.next()).expect("send");
-        }
-        drop(tx);
-        let stats = handle.join().expect("join").expect("the loop");
-        assert_eq!(stats.entries, 200);
-        assert!(stats.durable_points >= 1, "{tag}: {stats:?}");
-
-        let store = Arc::try_unwrap(store)
-            .ok()
-            .expect("the apply thread released the store");
-        let digest = store
-            .read(|r| Ok(state_digest(r).expect("digest")))
-            .expect("read");
-        store.close();
-
-        // Reopen from the platter: nothing to truncate or delete (I11).
-        let node = Node::at(dir.clone());
-        {
-            let (a, rerec) = open_at(&node);
-            assert!(
-                rerec.segments.truncated.is_empty() && rerec.segments.deleted.is_empty(),
-                "{tag}: a clean reopen, got {:?}",
-                rerec.segments
-            );
-            drop(a);
-        }
-        let redigest = node.digest();
-        drop(node);
-        let _ = std::fs::remove_dir_all(&dir);
-        (digest, redigest, stats.durable_points)
-    }
-
-    let (on, on_re, on_points) = run("async-on", true);
-    let (off, off_re, _off_points) = run("async-off", false);
-    assert_eq!(
-        on.whole, off.whole,
-        "the async knob does not change committed state"
-    );
-    assert_eq!(on.whole, on_re.whole, "state survives a reopen (async on)");
-    assert_eq!(
-        off.whole, off_re.whole,
-        "state survives a reopen (async off)"
-    );
-    assert!(
-        on_points >= 1,
-        "the async run took durable points: {on_points}"
-    );
-}
-
-/// The laptop before/after of PERF-A. Not a gate (macOS `fsync` is not the VM's
-/// `fdatasync`, §0.3), printed on demand:
-///
-/// ```text
-/// QUEEN_RAFT_METRICS=1 QUEEN_RAFT_DURABLE_ASYNC=0 \
-///   cargo test -p queen-engine --lib -- --ignored --nocapture measure_async_durable_point
-/// QUEEN_RAFT_METRICS=1 QUEEN_RAFT_DURABLE_ASYNC=1 \
-///   cargo test -p queen-engine --lib -- --ignored --nocapture measure_async_durable_point
-/// ```
-///
-/// Each run is a fresh process, so the global histograms hold one config only.
-/// It drives a sustained-append workload through the real apply thread and
-/// prints the durable-point, its segment-fsync leg, and the per-entry apply
-/// histograms — the "durable point under continuous appends" numbers.
-#[test]
-#[ignore = "measurement, not a gate; run with --ignored --nocapture"]
-fn measure_async_durable_point() {
-    let durable_async = std::env::var("QUEEN_RAFT_DURABLE_ASYNC")
-        .map(|v| v != "0")
-        .unwrap_or(true);
-    let entries: u64 = std::env::var("MEASURE_ENTRIES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(20_000);
-
-    let node = Node::new("measure-async");
-    let dir = node.path().to_path_buf();
-    let seg = node.seg_dir();
-    let mut node = node;
-    node.close();
-    drop(node);
-
-    let store = Arc::new(HeedStore::open(&dir.join("store"), &store_opts()).expect("open"));
-    let rec = Arc::new(Recorder::default());
-    let (tx, rx) = crate::rsm::apply::channel(64);
-    let clock = Arc::new(crate::rsm::apply::SystemClock);
-    // A tight 50 ms durable cadence over many small-file appends: lots of
-    // points under continuous writes, which is what the lever is for.
-    let handle = crate::rsm::apply::spawn(
-        store.clone(),
-        seg,
-        seg_opts(),
-        ApplyConfig {
-            durable_every_ms: 50,
-            durable_async,
-            ..cfg()
-        },
-        rec.clone(),
-        clock,
-        rx,
-    );
-
-    let t0 = std::time::Instant::now();
-    let mut w = Workload::new(1);
-    for _ in 0..entries {
-        tx.send(w.next()).expect("send");
-    }
-    drop(tx);
-    let stats = handle.join().expect("join").expect("the loop");
-    let wall = t0.elapsed();
-
-    let m = crate::rsm::timing::metrics();
-    let dp = m.durable_point.snapshot();
-    let seg_fsync = m.durable_seg_fsync.snapshot();
-    let ae = m.apply_entry.snapshot();
-    let ms = |ns: u64| ns as f64 / 1e6;
-    let mean = |s: crate::rsm::timing::HistSnapshot| {
-        if s.count == 0 {
-            0.0
-        } else {
-            s.sum as f64 / s.count as f64 / 1e6
-        }
-    };
-    let store = Arc::try_unwrap(store).ok().expect("released");
-    store.close();
-    let _ = std::fs::remove_dir_all(&dir);
-
-    println!(
-        "\n== measure_async_durable_point  QUEEN_RAFT_DURABLE_ASYNC={} ==",
-        durable_async as u8
-    );
-    println!(
-        "entries {entries}  wall {:.2}s  durable_points {}  appends {}  bytes_appended {}",
-        wall.as_secs_f64(),
-        stats.durable_points,
-        stats.appends,
-        stats.bytes_appended,
-    );
-    println!(
-        "durable_point     mean {:.3}  p50 {:.3}  p99 {:.3}  max {:.3} ms  (n={})",
-        mean(dp),
-        ms(dp.p50),
-        ms(dp.p99),
-        ms(dp.max),
-        dp.count
-    );
-    println!(
-        "durable_seg_fsync mean {:.3}  p50 {:.3}  p99 {:.3}  max {:.3} ms  (n={})",
-        mean(seg_fsync),
-        ms(seg_fsync.p50),
-        ms(seg_fsync.p99),
-        ms(seg_fsync.max),
-        seg_fsync.count
-    );
-    println!(
-        "apply_entry       mean {:.4}  p50 {:.3}  p99 {:.3}  max {:.3} ms  (n={})",
-        mean(ae),
-        ms(ae.p50),
-        ms(ae.p99),
-        ms(ae.max),
-        ae.count
-    );
-    assert!(stats.durable_points >= 1, "the run took durable points");
-}
-
-#[test]
 fn the_cadences_are_node_local_and_bounded() {
     // §11.3/§11.4: the store commit is every 4 ms or 256 entries, the durable
-    // point every 1000 ms or 256 MiB. A manual clock drives both, so the test
-    // decides the time rather than the machine.
+    // point every 1000 ms. A manual clock drives both, so the test decides the
+    // time rather than the machine.
     let node = Node::new("cadence");
     let (mut a, _) = Applier::open(
         node.store(),
-        &node.seg_dir(),
-        seg_opts(),
+        node.path(),
         ApplyConfig {
             store_commit_entries: 4,
             ..cfg()
@@ -2918,390 +2539,6 @@ fn the_cadences_are_node_local_and_bounded() {
     assert!(
         !a.commit_due(Duration::from_secs(1)),
         "nothing left to commit"
-    );
-}
-
-#[test]
-fn a_damaged_frame_below_a_recorded_length_refuses_to_start() {
-    // §11.5 step 3 and I11: the store and the files disagree, and there is
-    // nothing safe to assume. Phase 1 has no snapshot to repair from (WP-4.6),
-    // so the answer is a TYPED refusal — never a truncation, never a partition
-    // that quietly starts one message short.
-    let dir = std::env::temp_dir().join(format!(
-        "queen-rsm-apply-damaged-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    let mut node = Node::at(dir.clone());
-    let (bucket, file_id) = {
-        let (mut a, _) = Applier::open(
-            node.store(),
-            &node.seg_dir(),
-            seg_opts(),
-            cfg(),
-            Arc::new(crate::rsm::apply::NoNotify),
-        )
-        .expect("open");
-        a.apply(
-            &Build::new(BASE_US, 1, 0)
-                .cmd(vec![Effect::PartitionCreate {
-                    pid: 1,
-                    uuid: uuid(1),
-                    tenant: TENANT.into(),
-                    queue: QUEUE.into(),
-                    partition: "p0".into(),
-                    created_at_us: BASE_US,
-                }])
-                .at(1, 1),
-        )
-        .expect("apply");
-        for n in 0..3u64 {
-            a.apply(
-                &Build::new(BASE_US + 10 + n as i64, 2, 100 + n * 10)
-                    .cmd(vec![Effect::Append {
-                        pid: 1,
-                        bucket: 3,
-                        base_offset: n,
-                        count: 1,
-                        created_at_us: BASE_US + 10 + n as i64,
-                        hashes: hashes(77 + n, 1),
-                        blob: vec![5; 64],
-                    }])
-                    .at(2 + n, 1),
-            )
-            .expect("apply");
-        }
-        a.flush().expect("flush");
-        (
-            3u16,
-            a.segments_mut().active_file(3).expect("an active file"),
-        )
-    };
-    node.close();
-
-    // One byte of the first frame's payload, well below the length the durable
-    // point recorded.
-    let path = node
-        .seg_dir()
-        .join(format!("b{bucket:03}"))
-        .join(format!("f{file_id:010}.seg"));
-    let mut bytes =
-        std::fs::read(&path).unwrap_or_else(|e| panic!("the segment file {}: {e}", path.display()));
-    assert!(bytes.len() > 64, "a frame to damage");
-    bytes[60] ^= 0xFF;
-    std::fs::write(&path, &bytes).expect("damage the frame");
-
-    let node = Node::at(dir);
-    let opened = Applier::open(
-        node.store(),
-        &node.seg_dir(),
-        seg_opts(),
-        cfg(),
-        Arc::new(crate::rsm::apply::NoNotify),
-    );
-    match opened {
-        Err(e @ ApplyError::Disagreement { .. }) => {
-            assert!(e.fatal(), "a disagreement stops this node");
-        }
-        Err(other) => panic!("expected the I11 disagreement, got {other:?}"),
-        Ok(_) => panic!("a damaged frame below the recorded length must not be ignored"),
-    }
-}
-
-#[test]
-fn a_sealed_file_records_which_partitions_it_holds() {
-    // §6.1's G0 amendment: `partition_files` is written once per SEAL, not
-    // once per append, and it is what a read path needs to know which sealed
-    // files can answer for a partition.
-    let node = Node::new("seals");
-    {
-        let (mut a, _) = Applier::open(
-            node.store(),
-            &node.seg_dir(),
-            seg_opts(),
-            cfg(),
-            Arc::new(crate::rsm::apply::NoNotify),
-        )
-        .expect("open");
-        a.apply(
-            &Build::new(BASE_US, 1, 0)
-                .cmd(vec![Effect::PartitionCreate {
-                    pid: 1,
-                    uuid: uuid(1),
-                    tenant: TENANT.into(),
-                    queue: QUEUE.into(),
-                    partition: "p0".into(),
-                    created_at_us: BASE_US,
-                }])
-                .at(1, 1),
-        )
-        .expect("apply");
-        for n in 0..24u64 {
-            a.apply(
-                &Build::new(BASE_US + 10 + n as i64, 2, 100 + n * 10)
-                    .cmd(vec![Effect::Append {
-                        pid: 1,
-                        bucket: 2,
-                        base_offset: n,
-                        count: 1,
-                        created_at_us: BASE_US + 10 + n as i64,
-                        hashes: hashes(900 + n, 1),
-                        blob: vec![3; 700],
-                    }])
-                    .at(2 + n, 1),
-            )
-            .expect("apply");
-        }
-        a.flush().expect("flush");
-        let sealed: Vec<u32> = a
-            .segments_mut()
-            .files()
-            .into_iter()
-            .filter(|(b, _, m)| *b == 2 && m.sealed)
-            .map(|(_, id, _)| id)
-            .collect();
-        assert!(!sealed.is_empty(), "the appends must have rolled a file");
-
-        let recorded: Vec<u32> = node
-            .store()
-            .read(|r| {
-                let mut v = Vec::new();
-                r.scan_partition_files(1, 64, &mut |f| {
-                    v.push(f);
-                    true
-                })?;
-                Ok(v)
-            })
-            .expect("read");
-        for id in &sealed {
-            assert!(
-                recorded.contains(id),
-                "sealed file {id} is not in partition_files ({recorded:?})"
-            );
-        }
-        // The ACTIVE file is not recorded: its index is in RAM and its rows
-        // are written when it seals.
-        let active = a.segments_mut().active_file(2).expect("an active file");
-        assert!(!recorded.contains(&active));
-    }
-}
-
-// ---------------------------------------------------------------------------
-// File GC (§11.7) and what it leaves on disk (I10, I11)
-// ---------------------------------------------------------------------------
-
-/// A partition, `appends` frames of `bytes`, and the retention that kills them.
-///
-/// Returns the applier's stats after the GC that follows, so a caller can
-/// assert files actually went.
-fn retention_cycle<S: Store>(a: &mut Applier<'_, S>, bucket: u16, appends: u64, bytes: usize) {
-    a.apply(
-        &Build::new(BASE_US, 1, 0)
-            .cmd(vec![Effect::PartitionCreate {
-                pid: 1,
-                uuid: uuid(1),
-                tenant: TENANT.into(),
-                queue: QUEUE.into(),
-                partition: "p0".into(),
-                created_at_us: BASE_US,
-            }])
-            .at(1, 1),
-    )
-    .expect("apply");
-    let mut index = 2u64;
-    for n in 0..appends {
-        a.apply(
-            &Build::new(BASE_US + 10 + n as i64, 2, 100 + n * 10)
-                .cmd(vec![Effect::Append {
-                    pid: 1,
-                    bucket,
-                    base_offset: n,
-                    count: 1,
-                    created_at_us: BASE_US + 10 + n as i64,
-                    hashes: hashes(500 + n, 1),
-                    blob: vec![9; bytes],
-                }])
-                .at(index, 1),
-        )
-        .expect("apply");
-        index += 1;
-    }
-    a.durable_point().expect("durable point");
-    // Retention, then the txns purge: both watermarks past the last frame, so
-    // every sealed file is dead (§11.7).
-    a.apply(
-        &Build::new(BASE_US + 1_000_000, 2, 900_000)
-            .cmd(vec![Effect::Watermark {
-                pid: 1,
-                log_start: appends,
-                txns_start: appends,
-                rows: None,
-            }])
-            .at(index, 1),
-    )
-    .expect("apply");
-}
-
-#[test]
-fn a_collected_file_leaves_a_node_that_reopens() {
-    // I10 and I11 together, in the order §11.7 prescribes: `gc_pass` takes the
-    // dead file's rows out, and the durable point that follows unlinks its
-    // bytes because no committed transaction names it any more.
-    //
-    // The first cut of this work package failed exactly here. `release` marks
-    // a file TOUCHED, the durable point drains the touched set into the very
-    // commit that is supposed to stop naming the file, and the row came back
-    // — after which the same call unlinked the file. The next open answered
-    // `Disagreement { segment b001/f0 is missing }`: a node that cannot boot
-    // after an ordinary retention cycle, and in raft3 a state directory
-    // discarded and a snapshot installed over routine retention (§11.5).
-    let dir = tmp_dir("collected");
-    let mut node = Node::at(dir.clone());
-    let unlinked = {
-        let (mut a, _) = open_at(&node);
-        retention_cycle(&mut a, 1, 24, 700);
-        a.gc_pass().expect("gc");
-        a.durable_point().expect("durable point");
-        let n = a.stats().files_unlinked;
-        assert!(n > 0, "the retention cycle must have collected a file");
-        // Nothing this node holds is claimed twice (§11.7's figures feed
-        // compaction).
-        assert_eq!(a.segments_mut().saturated_releases(), 0);
-        n
-    };
-    node.close();
-
-    // The whole of the check: the node comes back.
-    let node = Node::at(dir);
-    let (mut a, rec) = open_at(&node);
-    assert!(
-        rec.segments.deleted.is_empty(),
-        "the store and the disk agreed, so recovery had nothing to delete: {:?}",
-        rec.segments.deleted
-    );
-    assert!(rec.segments.truncated.is_empty());
-
-    // And the two agree in the other direction too: every row names a file
-    // that exists, and the collected ones left no rows behind.
-    let rows = node
-        .store()
-        .read(|r| {
-            let mut files = Vec::new();
-            r.scan_files(usize::MAX, &mut |b, id, _row| {
-                files.push((b, id));
-                true
-            })?;
-            let mut pf = Vec::new();
-            r.scan_partition_files(1, usize::MAX, &mut |id| {
-                pf.push(id);
-                true
-            })?;
-            Ok((files, pf))
-        })
-        .expect("read");
-    for (b, id) in &rows.0 {
-        assert!(
-            a.reader().has_file(*b, *id),
-            "the store names b{b:03}/f{id}, which is not on disk",
-        );
-    }
-    // The EXACT surviving set, both ways. A count is not enough: "fewer rows
-    // than files plus unlinks" is satisfied while every collected file has
-    // left every one of its rows behind, which is the leak this asserts
-    // against.
-    let orphans: Vec<u32> = rows
-        .1
-        .iter()
-        .copied()
-        .filter(|id| !rows.0.iter().any(|(_, f)| f == id))
-        .collect();
-    assert!(
-        orphans.is_empty(),
-        "partition_files rows of pid 1 name files that are gone: {orphans:?}",
-    );
-    let mut owed = 0usize;
-    for (b, id) in &rows.0 {
-        let sealed = a.segments_mut().file_meta(*b, *id).expect("meta").sealed;
-        if sealed
-            && a.segments_mut()
-                .pids_in(*b, *id)
-                .expect("index")
-                .contains(&1)
-        {
-            owed += 1;
-            assert!(
-                rows.1.contains(id),
-                "a sealed file that holds pid 1 has no partition_files row: b{b:03}/f{id}",
-            );
-        }
-    }
-    assert_eq!(
-        rows.1.len(),
-        owed,
-        "the rows that survived are exactly the sealed files that survived: {:?}",
-        rows.1
-    );
-    assert!(unlinked > 0);
-}
-
-#[test]
-fn a_file_collected_after_a_restart_takes_its_partition_files_rows_with_it() {
-    // I8: "durable points cost proportional to change". The rows that say
-    // which sealed files hold a partition's data were deleted through a RAM
-    // map that `Applier::open` rebuilds EMPTY, so every file that sealed
-    // before a restart and was collected after it kept its rows — one per
-    // partition, per file, for ever, naming a file that is not on disk. They
-    // come from the file's own index now, which a restart does not forget.
-    let dir = tmp_dir("pf-restart");
-    let mut node = Node::at(dir.clone());
-    {
-        let (mut a, _) = open_at(&node);
-        retention_cycle(&mut a, 4, 24, 700);
-        a.flush().expect("flush");
-        let recorded = node
-            .store()
-            .read(|r| {
-                let mut v = Vec::new();
-                r.scan_partition_files(1, usize::MAX, &mut |id| {
-                    v.push(id);
-                    true
-                })?;
-                Ok(v)
-            })
-            .expect("read");
-        assert!(
-            !recorded.is_empty(),
-            "the sealed files must have been recorded first"
-        );
-    }
-    node.close();
-
-    // A NEW process: nothing in RAM remembers which partitions those files
-    // hold.
-    let node = Node::at(dir);
-    {
-        let (mut a, _) = open_at(&node);
-        settle(&mut a);
-        assert!(
-            a.stats().files_unlinked > 0,
-            "the dead files must be collected after the restart"
-        );
-    }
-    let left = node
-        .store()
-        .read(|r| {
-            let mut v = Vec::new();
-            r.scan_partition_files(1, usize::MAX, &mut |id| {
-                v.push(id);
-                true
-            })?;
-            Ok(v)
-        })
-        .expect("read");
-    assert!(
-        left.is_empty(),
-        "partition_files rows survived the files they name: {left:?}"
     );
 }
 
@@ -3348,10 +2585,7 @@ fn recount(node: &Node) -> Recount {
             })?;
             for pid in &pids {
                 let p = r.partition(*pid).unwrap().expect("partition row");
-                r.scan_seg_loc(*pid, p.log_start, usize::MAX, &mut |_b, row| {
-                    out.queue_retained += row.len as i64;
-                    true
-                })?;
+                out.queue_retained += retained_from(r, *pid, p.log_start)?;
                 for g in &groups {
                     let committed = r
                         .cursor(*pid, g)
@@ -3624,7 +2858,6 @@ fn the_gauges_settle_when_groups_partitions_and_queues_are_deleted() {
     assert_eq!(left.2, 0, "the chunks finished");
     assert_eq!(left.0, 0, "the tenant's dead letters went with its queue");
     assert_eq!(left.1, 0, "and so did its retained bytes");
-    assert_eq!(a.segments_mut().saturated_releases(), 0);
 }
 
 #[test]
@@ -3848,7 +3081,7 @@ fn a_group_chunk_in_flight_does_not_drop_a_queue_delete_s_marker() {
     // wider one. The group chunk that arrives next used to delete that marker
     // as if it were its own — after which every `DeleteChunk` of the queue
     // delete finds no garbage row and does nothing, and the partition, its
-    // `seg_loc` rows, its dedup and its counters stay on the node for ever
+    // `txns` rows, its dedup and its counters stay on the node for ever
     // (§5.2: the pid-keyed data goes in chunks, behind the marker).
     let node = Node::new("marker");
     let (mut a, _) = open_at(&node);
@@ -3976,18 +3209,17 @@ fn a_group_chunk_in_flight_does_not_drop_a_queue_delete_s_marker() {
     let left = node
         .store()
         .read(|r| {
-            let mut seg = 0usize;
-            r.scan_seg_loc(1, 0, usize::MAX, &mut |_b, _row| {
-                seg += 1;
-                true
-            })?;
-            Ok((r.partition(1)?.is_some(), seg, r.count(Keyspace::Garbage)?))
+            Ok((
+                r.partition(1)?.is_some(),
+                r.count(Keyspace::Txns)?,
+                r.count(Keyspace::Garbage)?,
+            ))
         })
         .expect("read");
     assert_eq!(
         left,
         (false, 0, 0),
-        "(partition row, seg_loc rows, garbage rows) after the queue delete finished",
+        "(partition row, txns rows, garbage rows) after the queue delete finished",
     );
 }
 
@@ -4006,386 +3238,22 @@ fn node_counters(node: &Node) -> (i64, i64, i64) {
 }
 
 // ---------------------------------------------------------------------------
-// What a GC pass costs, and what it may not block (I8, I10, §11.7)
-// ---------------------------------------------------------------------------
-
-/// A partition of its own in a bucket of its own, filled until it has rolled
-/// at least one sealed file. Returns the next entry index.
-fn fill_a_bucket<S: Store>(
-    a: &mut Applier<'_, S>,
-    pid: Pid,
-    bucket: u16,
-    appends: u64,
-    mut index: u64,
-) -> u64 {
-    a.apply(
-        &Build::new(BASE_US + index as i64 * 1_000, pid, index * 100)
-            .cmd(vec![Effect::PartitionCreate {
-                pid,
-                uuid: uuid(pid),
-                tenant: TENANT.into(),
-                queue: QUEUE.into(),
-                partition: format!("p{pid}"),
-                created_at_us: BASE_US + index as i64 * 1_000,
-            }])
-            .at(index, 1),
-    )
-    .expect("apply");
-    index += 1;
-    let mut effects = Vec::new();
-    for n in 0..appends {
-        effects.push(Effect::Append {
-            pid,
-            bucket,
-            base_offset: n,
-            count: 1,
-            created_at_us: BASE_US + index as i64 * 1_000 + n as i64,
-            hashes: hashes(pid * 977 + n, 1),
-            blob: vec![9; 700],
-        });
-    }
-    a.apply(
-        &Build::new(BASE_US + index as i64 * 1_000, pid + 1, index * 100)
-            .cmd(effects)
-            .at(index, 1),
-    )
-    .expect("apply");
-    index + 1
-}
-
-/// Retention and the txns purge past everything one partition holds: its
-/// sealed files die, its bucket's active file does not.
-fn kill_a_partition<S: Store>(
-    a: &mut Applier<'_, S>,
-    pid: Pid,
-    appends: u64,
-    next_pid: u64,
-    index: u64,
-) -> u64 {
-    a.apply(
-        &Build::new(BASE_US + index as i64 * 1_000, next_pid, index * 100)
-            .cmd(vec![Effect::Watermark {
-                pid,
-                log_start: appends,
-                txns_start: appends,
-                rows: None,
-            }])
-            .at(index, 1),
-    )
-    .expect("apply");
-    index + 1
-}
-
-#[test]
-fn finding_files_to_collect_costs_the_dead_files_not_the_files_held() {
-    // I8: "no periodic work proportional to stored data". `gc_pass` runs after
-    // every applied entry and on every 2 ms idle tick, and the first cut
-    // answered it by locking the pins, walking the WHOLE file table and
-    // allocating a vector of every dead file, before throwing all but
-    // `gc_per_pass` of them away. That cost grows with retained bytes /
-    // `QUEEN_RAFT_SEGMENT_BYTES` — it is the shape §13.6's flatness test
-    // measures, paid once per entry.
-    let node = Node::new("gc-cost");
-    let (mut a, _) = open_at(&node);
-    let mut index = 1u64;
-    let mut pid = 1u64;
-    // Eight buckets, each with a live partition: sealed files nothing wants to
-    // collect, which the walk used to pay for on every turn.
-    for bucket in 1..=8u16 {
-        index = fill_a_bucket(&mut a, pid, bucket, 24, index);
-        pid += 1;
-    }
-    let held = a.segments_mut().files().len();
-    assert!(
-        held >= 24,
-        "the fixture must hold enough files for the difference to show: {held}"
-    );
-
-    // An idle node with all those files pays NOTHING per turn.
-    let before = a.segments_mut().gc_examined();
-    for _ in 0..20 {
-        a.gc_pass().expect("gc");
-    }
-    let idle = a.segments_mut().gc_examined() - before;
-    assert_eq!(
-        idle, 0,
-        "20 turns over {held} files, none of them dead, examined {idle} entries"
-    );
-
-    // Now one partition's files die. The pass pays for THEM, not for the table.
-    index = kill_a_partition(&mut a, 1, 24, pid, index);
-    let _ = index;
-    let dead = a
-        .segments_mut()
-        .files()
-        .iter()
-        .filter(|(_, _, m)| m.is_dead())
-        .count();
-    assert!(dead > 0, "the watermark must have killed a file");
-    let before = a.segments_mut().gc_examined();
-    a.gc_pass().expect("gc");
-    let spent = a.segments_mut().gc_examined() - before;
-    assert!(
-        spent <= dead as u64,
-        "one pass examined {spent} file table entries for {dead} dead files out of {held}"
-    );
-}
-
-#[test]
-fn a_durable_point_costs_the_files_that_grew_not_the_files_held() {
-    // §11.4: "Cost is proportional to what changed". A durable point advances
-    // every file's durable length — the floor recovery verifies from (§11.5
-    // step 3) — and the first cut found the files to advance by walking the
-    // whole file table, once a second, for the life of the process. That is
-    // the same shape as the GC walk above, at a different cadence.
-    let node = Node::new("point-cost");
-    let (mut a, _) = open_at(&node);
-    let mut index = 1u64;
-    let mut pid = 1u64;
-    for bucket in 1..=6u16 {
-        index = fill_a_bucket(&mut a, pid, bucket, 16, index);
-        pid += 1;
-    }
-    a.durable_point().expect("durable point");
-    let held = a.segments_mut().files().len();
-    assert!(held >= 18, "{held}");
-
-    // One more frame, in one bucket. The point that follows advances ONE file.
-    let before = a.segments_mut().durable_examined();
-    a.apply(
-        &Build::new(BASE_US + index as i64 * 1_000, pid, index * 100)
-            .cmd(vec![Effect::Append {
-                pid: 1,
-                bucket: 1,
-                base_offset: 16,
-                count: 1,
-                created_at_us: BASE_US + index as i64 * 1_000,
-                hashes: hashes(1, 1),
-                blob: vec![4; 700],
-            }])
-            .at(index, 1),
-    )
-    .expect("apply");
-    a.durable_point().expect("durable point");
-    assert_eq!(
-        a.segments_mut().durable_examined() - before,
-        1,
-        "one frame was written and the point examined more than one file of {held}",
-    );
-
-    // And a point with nothing written at all costs nothing.
-    let before = a.segments_mut().durable_examined();
-    a.apply(
-        &Build::new(BASE_US + (index + 1) as i64 * 1_000, pid, (index + 1) * 100)
-            .cmd(vec![Effect::Noop])
-            .at(index + 1, 1),
-    )
-    .expect("apply");
-    a.durable_point().expect("durable point");
-    assert_eq!(a.segments_mut().durable_examined() - before, 0);
-}
-
-#[test]
-fn a_plain_commit_records_no_unbarriered_tail() {
-    // §11.5 step 3 verifies the frames between a file's durable length and its
-    // recorded length — bytes a plain store commit recorded and NO fsync has
-    // ever covered (§11.3). Recovery accepted them and the next durable point
-    // called them durable, without a barrier of its own: a process crash
-    // followed by a power loss inside the writeback window would lose exactly
-    // those bytes, and the boot after it would not re-verify them, because the
-    // row would say they had been durable all along.
-    let dir = tmp_dir("tail-barrier");
-    let mut node = Node::at(dir.clone());
-    {
-        let (mut a, rec) = open_at(&node);
-        assert_eq!(rec.segments.synced, 0, "a fresh node owes no barrier");
-        let mut index = fill_a_bucket(&mut a, 1, 6, 24, 1);
-        a.durable_point().expect("durable point");
-        // More frames, then an ordinary NON-durable store commit: the rows now
-        // record bytes above the durable length.
-        index = fill_a_bucket(&mut a, 2, 7, 24, index);
-        let _ = index;
-        a.commit().expect("commit");
-        let gap = a
-            .segments_mut()
-            .files()
-            .into_iter()
-            .filter(|(_, _, m)| m.durable_bytes < m.bytes)
-            .count();
-        assert!(gap > 0, "the fixture must leave unbarriered bytes");
-    }
-    node.close();
-
-    // Phase C: a plain store commit records NOTHING durable (every keyspace
-    // reopens exactly at the durable checkpoint), so the unbarriered bytes are
-    // referenced by no recovered row. The old hazard — recovery accepting them
-    // and the next durable point calling them durable without a barrier —
-    // cannot arise: recovery CUTS them (the WAL replay re-appends what was
-    // acked), verifies nothing above the checkpoint, and owes no barrier.
-    let mut node = Node::at(dir.clone());
-    {
-        let (mut a, rec) = open_at(&node);
-        assert_eq!(
-            rec.segments.synced, 0,
-            "nothing above the checkpoint is kept: {rec:?}"
-        );
-        assert!(
-            rec.segments.verified.is_empty(),
-            "nothing is verified-and-kept: {rec:?}"
-        );
-        assert!(
-            !rec.segments.truncated.is_empty() || !rec.segments.deleted.is_empty(),
-            "the unbarriered tail must be cut: {rec:?}"
-        );
-        a.commit().expect("commit");
-    }
-    node.close();
-    // And the boot after that has nothing to cut, verify or sync (I8).
-    let node = Node::at(dir);
-    let (_a, rec) = open_at(&node);
-    assert_eq!(
-        (
-            rec.segments.synced,
-            rec.segments.verified.len(),
-            rec.segments.truncated.len()
-        ),
-        (0, 0, 0),
-        "a second boot repeated recovery work: {rec:?}",
-    );
-}
-
-#[test]
-fn a_pinned_file_does_not_fill_the_pass_and_stop_every_other_file() {
-    // §11.7 with I4 on top: a staged file whose unlink a claim pin refuses is
-    // re-staged at every durable point. Counting those against `gc_per_pass`
-    // meant that `gc_per_pass` long-held claims stopped file GC for the WHOLE
-    // node — the disk fills while retention says it has run.
-    let dir = tmp_dir("gc-block");
-    let mut node = Node::at(dir.clone());
-    let (mut a, _) = Applier::open(
-        node.store(),
-        &node.seg_dir(),
-        seg_opts(),
-        ApplyConfig {
-            // Two, so the test is small; the shape is the same at 32.
-            gc_per_pass: 2,
-            ..cfg()
-        },
-        Arc::new(crate::rsm::apply::NoNotify),
-    )
-    .expect("open");
-
-    let mut index = 1u64;
-    for (pid, bucket) in [(1u64, 1u16), (2, 2), (3, 3)] {
-        index = fill_a_bucket(&mut a, pid, bucket, 12, index);
-    }
-    // Two partitions die: exactly `gc_per_pass` files to stage.
-    index = kill_a_partition(&mut a, 1, 12, 4, index);
-    index = kill_a_partition(&mut a, 2, 12, 4, index);
-    a.gc_pass().expect("gc");
-
-    // Their claims are read only now — a committed pop whose payloads the
-    // receiver has not fetched yet (I4). The unlink must wait.
-    let doomed: Vec<(u16, u32)> = a
-        .segments_mut()
-        .files()
-        .into_iter()
-        .filter(|(_, _, m)| m.is_dead())
-        .map(|(b, id, _)| (b, id))
-        .collect();
-    assert_eq!(doomed.len(), 2, "{doomed:?}");
-    let reader = a.reader();
-    let pins: Vec<_> = doomed
-        .iter()
-        .map(|(b, id)| reader.pin(*b, *id).expect("a pin for a staged file"))
-        .collect();
-    a.durable_point().expect("durable point");
-    assert_eq!(a.stats().files_unlinked, 0, "both unlinks were deferred");
-    assert_eq!(a.stats().gc_deferred, 2);
-
-    // A third partition dies while those two pins are still held.
-    let _ = kill_a_partition(&mut a, 3, 12, 4, index);
-    let third: Vec<(u16, u32)> = a
-        .segments_mut()
-        .files()
-        .into_iter()
-        .filter(|(b, id, m)| m.is_dead() && !doomed.contains(&(*b, *id)))
-        .map(|(b, id, _)| (b, id))
-        .collect();
-    assert_eq!(third.len(), 1, "{third:?}");
-    a.gc_pass().expect("gc");
-    a.durable_point().expect("durable point");
-    assert!(
-        a.segments_mut().file_meta(third[0].0, third[0].1).is_none(),
-        "a file nothing holds waited behind two pinned ones",
-    );
-    assert_eq!(a.stats().files_unlinked, 1);
-    for (b, id) in &doomed {
-        assert!(
-            a.segments_mut().file_meta(*b, *id).is_some(),
-            "and the pinned ones are still here, as I4 says",
-        );
-    }
-
-    // When the claims are read, they go too — and the node reopens.
-    drop(pins);
-    drop(reader);
-    settle(&mut a);
-    for (b, id) in &doomed {
-        assert!(a.segments_mut().file_meta(*b, *id).is_none());
-    }
-    assert_eq!(a.segments_mut().saturated_releases(), 0);
-    let local = node.local_digest();
-    drop(a);
-    node.close();
-    let node = Node::at(dir);
-    let (_a, rec) = open_at(&node);
-    assert!(
-        rec.segments.deleted.is_empty() && rec.segments.truncated.is_empty(),
-        "recovery had to reconcile nothing: {rec:?}"
-    );
-    assert_eq!(
-        node.local_digest().whole,
-        local.whole,
-        "the file table came back exactly as the GC left it"
-    );
-}
-
-// ---------------------------------------------------------------------------
 // A refusal in the middle of an entry
 // ---------------------------------------------------------------------------
 
 #[test]
 fn an_entry_that_fails_half_way_stops_this_applier_and_lands_nothing() {
     // Apply is not a transaction: the effects before the one that refused are
-    // already in the open store transaction, in the segment file and in the
-    // derived RAM, and there is no undo. So the applier refuses everything
-    // afterwards and the open transaction is never committed — the entry's
-    // prefix reaches the disk only if the node applies the entry AGAIN, which
-    // would give it two frames at one `(pid, base_offset)`, two sets of dedup
+    // already in the open store transaction and in the derived RAM, and there
+    // is no undo. So the applier refuses everything afterwards and the open
+    // transaction is never committed — the entry's prefix reaches the disk only
+    // if the node applies the entry AGAIN, which would give it two sets of dedup
     // occurrences and double counters. Recovery replays from the last durable
     // point instead (§11.5).
     let dir = tmp_dir("poison");
     let mut node = Node::at(dir.clone());
     {
-        // PERF-C: pin the INLINE write path, the mechanism this test documents
-        // and asserts — the refused entry's prefix reaches the segment FILE and
-        // recovery truncates it. With buffering the prefix is buffered and
-        // never written, so there is nothing to truncate; that path is covered
-        // by `a_buffered_half_entry_leaves_nothing_on_the_disk` and by the
-        // mode-independent end-state asserts below.
-        let inline = ApplyConfig {
-            seg_buffered: false,
-            ..cfg()
-        };
-        let (mut a, _) = Applier::open(
-            node.store(),
-            &node.seg_dir(),
-            seg_opts(),
-            inline,
-            Arc::new(crate::rsm::apply::NoNotify),
-        )
-        .expect("open");
+        let (mut a, _) = open_at(&node);
         a.apply(
             &Build::new(BASE_US, 1, 0)
                 .cmd(vec![
@@ -4457,7 +3325,6 @@ fn an_entry_that_fails_half_way_stops_this_applier_and_lands_nothing() {
             a.commit().expect_err("poisoned"),
             a.durable_point().map(|_| ()).expect_err("poisoned"),
             a.flush().expect_err("poisoned"),
-            a.gc_pass().expect_err("poisoned"),
         ] {
             assert!(matches!(e, ApplyError::Poisoned { .. }), "{e}");
         }
@@ -4465,8 +3332,7 @@ fn an_entry_that_fails_half_way_stops_this_applier_and_lands_nothing() {
     node.close();
 
     // The state on disk is the one before the failed entry: its prefix was
-    // never committed, and the bytes it appended are truncated away by the
-    // recorded length (I11).
+    // never committed (I11).
     let node = Node::at(dir);
     let (_a, rec) = open_at(&node);
     assert_eq!(
@@ -4481,527 +3347,11 @@ fn an_entry_that_fails_half_way_stops_this_applier_and_lands_nothing() {
         p.last_offset, 0,
         "the half entry's append is not in the state"
     );
-    let seg_rows = node
+    let rows = node
         .store()
-        .read(|r| {
-            let mut n = 0;
-            r.scan_seg_loc(1, 0, usize::MAX, &mut |_b, _row| {
-                n += 1;
-                true
-            })?;
-            Ok(n)
-        })
+        .read(|r| r.count(Keyspace::Txns))
         .expect("read");
-    assert_eq!(seg_rows, 1, "one frame, not two");
-    assert!(
-        rec.segments.truncated.len() == 1,
-        "the bytes the failed entry appended are truncated away: {:?}",
-        rec.segments.truncated
-    );
-}
-
-// ---------------------------------------------------------------------------
-// PERF-C: write coalescing and the write pool
-// ---------------------------------------------------------------------------
-
-#[test]
-fn a_buffered_entry_coalesces_writes_per_file_and_reads_back() {
-    // One entry that appends four frames across three buckets costs ONE `write`
-    // per touched file (PERF-C), not one per message, and every frame is
-    // readable through the position the store recorded — bytes and offsets are
-    // identical to the inline path. Run with the write pool on, so the pooled
-    // write plus the apply-thread record publish is exercised, and reopened, so
-    // the coalesced bytes are shown durable.
-    let dir = tmp_dir("perfc-coalesce");
-    {
-        let mut node = Node::at(dir.clone());
-        let with_pool = ApplyConfig {
-            seg_buffered: true,
-            apply_writers: 2,
-            ..cfg()
-        };
-        let blobs: Vec<Vec<u8>> = (0..4u8).map(|i| vec![i + 1; 40]).collect();
-        {
-            let (mut a, _) = Applier::open(
-                node.store(),
-                &node.seg_dir(),
-                seg_opts(),
-                with_pool,
-                Arc::new(crate::rsm::apply::NoNotify),
-            )
-            .expect("open");
-
-            a.apply(
-                &Build::new(BASE_US, 1, 0)
-                    .cmd(vec![
-                        Effect::QueueUpsert {
-                            tenant: TENANT.into(),
-                            queue: QUEUE.into(),
-                            cfg: queue_config(BASE_US),
-                        },
-                        Effect::PartitionCreate {
-                            pid: 1,
-                            uuid: uuid(1),
-                            tenant: TENANT.into(),
-                            queue: QUEUE.into(),
-                            partition: "p1".into(),
-                            created_at_us: BASE_US,
-                        },
-                        Effect::PartitionCreate {
-                            pid: 2,
-                            uuid: uuid(2),
-                            tenant: TENANT.into(),
-                            queue: QUEUE.into(),
-                            partition: "p2".into(),
-                            created_at_us: BASE_US,
-                        },
-                        Effect::PartitionCreate {
-                            pid: 3,
-                            uuid: uuid(3),
-                            tenant: TENANT.into(),
-                            queue: QUEUE.into(),
-                            partition: "p3".into(),
-                            created_at_us: BASE_US,
-                        },
-                    ])
-                    .at(1, 1),
-            )
-            .expect("setup");
-            let writes_before = a.segments().segment_writes();
-
-            // Two appends to bucket 1, one each to buckets 2 and 3 — one entry.
-            // pid_base is 4: entry 1 assigned pids 1..=3, so `next_pid` is 4.
-            a.apply(
-                &Build::new(BASE_US + 10, 4, 10)
-                    .cmd(vec![
-                        Effect::Append {
-                            pid: 1,
-                            bucket: 1,
-                            base_offset: 0,
-                            count: 1,
-                            created_at_us: BASE_US + 10,
-                            hashes: hashes(10, 1),
-                            blob: blobs[0].clone(),
-                        },
-                        Effect::Append {
-                            pid: 1,
-                            bucket: 1,
-                            base_offset: 1,
-                            count: 1,
-                            created_at_us: BASE_US + 11,
-                            hashes: hashes(11, 1),
-                            blob: blobs[1].clone(),
-                        },
-                        Effect::Append {
-                            pid: 2,
-                            bucket: 2,
-                            base_offset: 0,
-                            count: 1,
-                            created_at_us: BASE_US + 12,
-                            hashes: hashes(12, 1),
-                            blob: blobs[2].clone(),
-                        },
-                        Effect::Append {
-                            pid: 3,
-                            bucket: 3,
-                            base_offset: 0,
-                            count: 1,
-                            created_at_us: BASE_US + 13,
-                            hashes: hashes(13, 1),
-                            blob: blobs[3].clone(),
-                        },
-                    ])
-                    .at(2, 1),
-            )
-            .expect("append");
-
-            let writes = a.segments().segment_writes() - writes_before;
-            assert_eq!(
-                writes, 3,
-                "one write per touched file (3), not one per message (4)"
-            );
-
-            a.commit().expect("commit");
-
-            // Every frame reads back through the position the store recorded.
-            for (pid, off, blob) in [
-                (1u64, 0u64, &blobs[0]),
-                (1, 1, &blobs[1]),
-                (2, 0, &blobs[2]),
-                (3, 0, &blobs[3]),
-            ] {
-                let pos = node
-                    .store()
-                    .read(|r| r.seg_loc(pid, off))
-                    .expect("read")
-                    .expect("a seg_loc row");
-                let frame = a
-                    .reader()
-                    .read(segments::Position {
-                        bucket: pos.bucket,
-                        file_id: pos.file_id,
-                        offset: pos.offset,
-                        len: pos.len,
-                    })
-                    .expect("read frame");
-                assert_eq!(&frame.blob, blob, "pid {pid} off {off} reads back");
-            }
-            a.durable_point().expect("durable point");
-        }
-        node.keep();
-        node.close();
-    }
-
-    // Reopen: the coalesced bytes are on the platter, nothing is truncated, and
-    // the tails are whole.
-    let node = Node::at(dir);
-    let (a, rec) = Applier::open(
-        node.store(),
-        &node.seg_dir(),
-        seg_opts(),
-        cfg(),
-        Arc::new(crate::rsm::apply::NoNotify),
-    )
-    .expect("reopen");
-    assert_eq!(rec.applied_index, 2, "both entries are durable");
-    assert!(
-        rec.segments.truncated.is_empty(),
-        "the coalesced writes were on the fd before the point recorded them: {:?}",
-        rec.segments.truncated
-    );
-    for (pid, last) in [(1u64, 1i64), (2, 0), (3, 0)] {
-        let p = node
-            .store()
-            .read(|r| Ok(r.partition(pid)?.expect("partition")))
-            .expect("read");
-        assert_eq!(p.last_offset, last, "pid {pid} tail survives the reopen");
-    }
-    // A frame still reads back after recovery.
-    let pos = node
-        .store()
-        .read(|r| r.seg_loc(1, 1))
-        .expect("read")
-        .expect("seg_loc");
-    let frame = a
-        .reader()
-        .read(segments::Position {
-            bucket: pos.bucket,
-            file_id: pos.file_id,
-            offset: pos.offset,
-            len: pos.len,
-        })
-        .expect("read frame after reopen");
-    assert_eq!(frame.blob, vec![2u8; 40]);
-}
-
-#[test]
-fn a_buffered_half_entry_leaves_nothing_on_the_disk() {
-    // The buffered counterpart of the poison test: a refused entry's valid
-    // prefix is BUFFERED, so the failure (before the end-of-entry flush) means
-    // its bytes never reach the fd at all — nothing is written, nothing is
-    // truncated, and the committed state is the one before the entry.
-    let dir = tmp_dir("perfc-halfentry");
-    {
-        let mut node = Node::at(dir.clone());
-        {
-            // Buffering on, pool off: the prefix is held in RAM and discarded.
-            let (mut a, _) = Applier::open(
-                node.store(),
-                &node.seg_dir(),
-                seg_opts(),
-                cfg(),
-                Arc::new(crate::rsm::apply::NoNotify),
-            )
-            .expect("open");
-            a.apply(
-                &Build::new(BASE_US, 1, 0)
-                    .cmd(vec![
-                        Effect::PartitionCreate {
-                            pid: 1,
-                            uuid: uuid(1),
-                            tenant: TENANT.into(),
-                            queue: QUEUE.into(),
-                            partition: "p0".into(),
-                            created_at_us: BASE_US,
-                        },
-                        Effect::Append {
-                            pid: 1,
-                            bucket: 5,
-                            base_offset: 0,
-                            count: 1,
-                            created_at_us: BASE_US,
-                            hashes: hashes(1, 1),
-                            blob: vec![1; 64],
-                        },
-                    ])
-                    .at(1, 1),
-            )
-            .expect("apply");
-            a.durable_point().expect("durable point");
-
-            let err = a
-                .apply(
-                    &Build::new(BASE_US + 10, 2, 100)
-                        .cmd(vec![
-                            Effect::Append {
-                                pid: 1,
-                                bucket: 5,
-                                base_offset: 1,
-                                count: 1,
-                                created_at_us: BASE_US + 10,
-                                hashes: hashes(2, 1),
-                                blob: vec![2; 64],
-                            },
-                            Effect::Append {
-                                pid: 99,
-                                bucket: 5,
-                                base_offset: 0,
-                                count: 1,
-                                created_at_us: BASE_US + 10,
-                                hashes: hashes(3, 1),
-                                blob: vec![3; 64],
-                            },
-                        ])
-                        .at(2, 1),
-                )
-                .expect_err("the second effect must refuse");
-            assert!(matches!(err, ApplyError::Inconsistent { .. }), "{err}");
-        }
-        node.keep();
-        node.close();
-    }
-
-    let node = Node::at(dir);
-    let (_a, rec) = Applier::open(
-        node.store(),
-        &node.seg_dir(),
-        seg_opts(),
-        cfg(),
-        Arc::new(crate::rsm::apply::NoNotify),
-    )
-    .expect("reopen");
-    assert_eq!(
-        rec.applied_index, 1,
-        "the failed entry left no applied index"
-    );
-    assert!(
-        rec.segments.truncated.is_empty(),
-        "the buffered prefix never reached the fd, so there is nothing to truncate: {:?}",
-        rec.segments.truncated
-    );
-    let p = node
-        .store()
-        .read(|r| Ok(r.partition(1)?.expect("partition")))
-        .expect("read");
-    assert_eq!(
-        p.last_offset, 0,
-        "the half entry's append is not in the state"
-    );
-}
-
-#[test]
-fn a_tail_above_the_last_durable_point_is_dropped_not_trusted() {
-    // §11.5 step 3: "verify the checksums of every frame the state references
-    // past the last durable point". A SEALED file was exempt from that: its
-    // `.qidx` is written at the seal and normally opens fine, and recovery
-    // scanned only when the index did NOT open. A file sealed after the last
-    // durable point therefore had its frames accepted unverified — the exact
-    // frames no barrier has covered.
-    let dir = tmp_dir("damaged-tail");
-    let mut node = Node::at(dir.clone());
-    let (bucket, file_id, from, to) = {
-        let (mut a, _) = open_at(&node);
-        a.apply(
-            &Build::new(BASE_US, 1, 0)
-                .cmd(vec![Effect::PartitionCreate {
-                    pid: 1,
-                    uuid: uuid(1),
-                    tenant: TENANT.into(),
-                    queue: QUEUE.into(),
-                    partition: "p0".into(),
-                    created_at_us: BASE_US,
-                }])
-                .at(1, 1),
-        )
-        .expect("apply");
-        let mut index = 2u64;
-        let mut append = |a: &mut Applier<'_, HeedStore>, n: u64| {
-            a.apply(
-                &Build::new(BASE_US + 10 + n as i64, 2, 100 + n * 10)
-                    .cmd(vec![Effect::Append {
-                        pid: 1,
-                        bucket: 6,
-                        base_offset: n,
-                        count: 1,
-                        created_at_us: BASE_US + 10 + n as i64,
-                        hashes: hashes(500 + n, 1),
-                        blob: vec![9; 700],
-                    }])
-                    .at(index, 1),
-            )
-            .expect("apply");
-            index += 1;
-        };
-        // A durable point with the file part written, then enough appends to
-        // SEAL it, then an ordinary (non-durable) store commit: the file now
-        // has frames above its durable length and a valid `.qidx`.
-        for n in 0..3 {
-            append(&mut a, n);
-        }
-        a.durable_point().expect("durable point");
-        for n in 3..24 {
-            append(&mut a, n);
-        }
-        a.commit().expect("commit");
-        let sealed: Vec<(u16, u32, u64, u64)> = a
-            .segments_mut()
-            .files()
-            .into_iter()
-            .filter(|(_, _, m)| m.sealed && m.durable_bytes < m.bytes)
-            .map(|(b, id, m)| (b, id, m.durable_bytes, m.bytes))
-            .collect();
-        assert!(
-            !sealed.is_empty(),
-            "a file must have sealed above the durable point"
-        );
-        sealed[0]
-    };
-    node.close();
-
-    // Phase C: a plain store commit records NOTHING durable — every keyspace
-    // reopens exactly at the last durable checkpoint — so the frames above the
-    // durable length are referenced by NO recovered row. They are not trusted
-    // and not verified: recovery drops them (the WAL replay re-appends what was
-    // acked). Damage one first; the reopen must neither refuse nor serve it.
-    let path = node
-        .seg_dir()
-        .join(format!("b{bucket:03}"))
-        .join(format!("f{file_id:010}.seg"));
-    let mut bytes = std::fs::read(&path).expect("the segment file");
-    let at = (from + 40) as usize;
-    assert!(
-        at < to as usize,
-        "a frame above the durable point to damage"
-    );
-    bytes[at] ^= 0xFF;
-    std::fs::write(&path, &bytes).expect("damage the frame");
-
-    let node = Node::at(dir);
-    let (_a, rec) = open_at(&node);
-    assert!(
-        rec.segments
-            .verified
-            .iter()
-            .all(|(b, id, _, _)| (*b, *id) != (bucket, file_id)),
-        "nothing above the durable point may be verified-and-kept: {:?}",
-        rec.segments.verified
-    );
-    assert!(
-        rec.segments
-            .truncated
-            .iter()
-            .any(|&(b, id, was, now)| (b, id) == (bucket, file_id) && was == to && now == from),
-        "b{bucket:03}/f{file_id} must be cut back to its durable length {from}: {:?}",
-        rec.segments.truncated
-    );
-    let len = std::fs::metadata(&path).expect("the segment file").len();
-    assert_eq!(len, from, "the damaged tail is gone from the file");
-}
-
-#[test]
-fn a_delete_releases_each_frame_claim_exactly_once() {
-    // §11.7 counts two claims per frame: retention retires the payload, the
-    // txns purge retires the hash list, and only the second lets the file die
-    // (D10). A partition delete retired BOTH for every row it found, including
-    // rows whose payload retention had already released — `Segments::release`
-    // saturates, so the loss was silent and the file table ended up recording
-    // FEWER retained frames and bytes than the file really holds. Liveness
-    // survived it (the window count is exact); §11.7's compaction, which
-    // chooses files by exactly those figures, would not.
-    let node = Node::new("claims");
-    let (mut a, _) = open_at(&node);
-    let mut effects = Vec::new();
-    for pid in 1..=2u64 {
-        effects.push(Effect::PartitionCreate {
-            pid,
-            uuid: uuid(pid),
-            tenant: TENANT.into(),
-            queue: QUEUE.into(),
-            partition: format!("p{pid}"),
-            created_at_us: BASE_US,
-        });
-    }
-    a.apply(&Build::new(BASE_US, 1, 0).cmd(effects).at(1, 1))
-        .expect("apply");
-
-    // Both partitions write into ONE file, so what one of them loses is
-    // visible in what the file still claims for the other.
-    let mut index = 2u64;
-    for pid in 1..=2u64 {
-        for n in 0..4u64 {
-            a.apply(
-                &Build::new(BASE_US + index as i64, 3, index * 10)
-                    .cmd(vec![Effect::Append {
-                        pid,
-                        bucket: 7,
-                        base_offset: n,
-                        count: 1,
-                        created_at_us: BASE_US + index as i64,
-                        hashes: hashes(pid * 77 + n, 1),
-                        blob: vec![4; 64],
-                    }])
-                    .at(index, 1),
-            )
-            .expect("apply");
-            index += 1;
-        }
-    }
-    let file = a.segments_mut().active_file(7).expect("one active file");
-    let before = a.segments_mut().file_meta(7, file).expect("file meta");
-    assert_eq!(before.retained_frames, 8);
-    assert_eq!(before.window_frames, 8);
-
-    // Retention takes two of partition 1's frames; their `seg_loc` rows stay,
-    // because the hash lists are still inside the txns window (D10).
-    a.apply(
-        &Build::new(BASE_US + 500, 3, 5_000)
-            .cmd(vec![Effect::Watermark {
-                pid: 1,
-                log_start: 2,
-                txns_start: 0,
-                rows: None,
-            }])
-            .at(index, 1),
-    )
-    .expect("apply");
-    index += 1;
-    let mid = a.segments_mut().file_meta(7, file).expect("file meta");
-    assert_eq!(mid.retained_frames, 6, "two payloads went, six are live");
-    assert_eq!(mid.window_frames, 8, "no hash list has expired yet");
-
-    // Now the partition goes. It must retire what it still holds: two
-    // payloads and four hash lists.
-    a.apply(
-        &Build::new(BASE_US + 600, 3, 6_000)
-            .cmd(vec![Effect::PartitionDelete { pid: 1 }])
-            .at(index, 1),
-    )
-    .expect("apply");
-    let after = a.segments_mut().file_meta(7, file).expect("file meta");
-    assert_eq!(
-        a.segments_mut().saturated_releases(),
-        0,
-        "a claim was released twice"
-    );
-    assert_eq!(
-        after.retained_frames, 4,
-        "partition 2's four frames are still retained"
-    );
-    assert_eq!(
-        after.retained_bytes,
-        mid.retained_bytes - 2 * (before.retained_bytes / 8)
-    );
-    assert_eq!(after.window_frames, 4);
+    assert_eq!(rows, 1, "one append, not two");
 }
 
 #[test]
@@ -5104,114 +3454,6 @@ fn two_dead_letters_at_one_position_both_go_with_their_partition() {
 }
 
 #[test]
-fn a_file_that_dies_before_its_seal_is_recorded_leaves_no_rows() {
-    // The window between a seal and the commit that records it (§6.1's G0
-    // amendment writes `partition_files` once per seal, not per append).
-    // Retention can empty a file INSIDE that window — one entry rolls the file
-    // and the next moves both watermarks past everything in it — and then the
-    // same commit that GC phase one wrote its deletions into would ALSO write
-    // the seal's rows, for a file the durable point is about to unlink. The
-    // store would come back naming files that are not there, which is the I11
-    // disagreement (and the shape of the blocker this WP was refuted on).
-    let dir = tmp_dir("dead-before-seal");
-    let mut node = Node::at(dir.clone());
-    {
-        let (mut a, _) = open_at(&node);
-        // No durable point and no commit anywhere in here: the seals stay
-        // unrecorded until after the retention below.
-        retention_cycle_uncommitted(&mut a, 3, 24, 700);
-        a.gc_pass().expect("gc");
-        a.commit().expect("commit");
-        a.durable_point().expect("durable point");
-        assert!(
-            a.stats().files_unlinked > 0,
-            "the dead files must have been collected"
-        );
-    }
-    let rows = node
-        .store()
-        .read(|r| {
-            let mut v = Vec::new();
-            r.scan_partition_files(1, usize::MAX, &mut |id| {
-                v.push(id);
-                true
-            })?;
-            let mut files = Vec::new();
-            r.scan_files(usize::MAX, &mut |b, id, _row| {
-                files.push((b, id));
-                true
-            })?;
-            Ok((v, files))
-        })
-        .expect("read");
-    assert!(
-        rows.0.is_empty(),
-        "partition_files rows were written for files that were collected: {:?}",
-        rows.0
-    );
-    node.close();
-    let node = Node::at(dir);
-    let (_a, rec) = open_at(&node);
-    assert!(
-        rec.segments.deleted.is_empty(),
-        "the store and the disk agreed: {:?}",
-        rec.segments.deleted
-    );
-}
-
-/// [`retention_cycle`] without the durable point between the appends and the
-/// watermark, so the seals are still unrecorded when the files die.
-fn retention_cycle_uncommitted<S: Store>(
-    a: &mut Applier<'_, S>,
-    bucket: u16,
-    appends: u64,
-    bytes: usize,
-) {
-    a.apply(
-        &Build::new(BASE_US, 1, 0)
-            .cmd(vec![Effect::PartitionCreate {
-                pid: 1,
-                uuid: uuid(1),
-                tenant: TENANT.into(),
-                queue: QUEUE.into(),
-                partition: "p0".into(),
-                created_at_us: BASE_US,
-            }])
-            .at(1, 1),
-    )
-    .expect("apply");
-    let mut index = 2u64;
-    for n in 0..appends {
-        a.apply(
-            &Build::new(BASE_US + 10 + n as i64, 2, 100 + n * 10)
-                .cmd(vec![Effect::Append {
-                    pid: 1,
-                    bucket,
-                    base_offset: n,
-                    count: 1,
-                    created_at_us: BASE_US + 10 + n as i64,
-                    hashes: hashes(500 + n, 1),
-                    blob: vec![9; bytes],
-                }])
-                .at(index, 1),
-        )
-        .expect("apply");
-        index += 1;
-    }
-    a.apply(
-        &Build::new(BASE_US + 1_000_000, 2, 900_000)
-            .cmd(vec![Effect::Watermark {
-                pid: 1,
-                log_start: appends,
-                txns_start: appends,
-                rows: None,
-            }])
-            .at(index, 1),
-    )
-    .expect("apply");
-}
-
-#[test]
 fn a_group_registered_after_the_messages_inherits_every_partitions_backlog() {
     // Push-then-consume: partitions that hold frames BEFORE the group exists
     // counted nothing for it. Registering an `all` group seeds it at the
@@ -5220,8 +3462,7 @@ fn a_group_registered_after_the_messages_inherits_every_partitions_backlog() {
     let node = Node::new("group-after-push");
     let (mut a, _) = Applier::open(
         node.store(),
-        &node.seg_dir(),
-        seg_opts(),
+        node.path(),
         cfg(),
         Arc::new(crate::rsm::apply::NoNotify),
     )
@@ -5304,13 +3545,13 @@ fn setup_entry(parts: u64, groups: &[&str], qc: QueueConfig) -> Committed {
 }
 
 // ---------------------------------------------------------------------------
-// The async durable point (QUEEN_RAFT_CHECKPOINT_ASYNC): apply takes the cut,
+// The async durable point: apply takes the cut,
 // another thread writes it, and only the written cut is durable
 // ---------------------------------------------------------------------------
 
 /// Roll enough 8 KiB files on pid 1 that retention can free sealed ones, and
 /// return the next index.
-fn roll_files(a: &mut Applier<'_, HeedStore>) -> u64 {
+fn some_appends(a: &mut Applier<'_, HeedStore>) -> u64 {
     a.apply(
         &Build::new(BASE_US, 1, 0)
             .cmd(vec![Effect::PartitionCreate {
@@ -5346,16 +3587,16 @@ fn roll_files(a: &mut Applier<'_, HeedStore>) -> u64 {
 }
 
 #[test]
-fn an_async_point_is_durable_and_unlinks_only_once_its_cut_is_written() {
+fn an_async_point_is_durable_only_once_its_cut_is_written() {
     use crate::rsm::apply::PointStart;
     let dir = tmp_dir("ckpt-async");
     let mut node = Node::at(dir.clone());
     let (mut a, _) = open_at(&node);
-    let mut index = roll_files(&mut a);
+    let mut index = some_appends(&mut a);
     a.durable_point().expect("durable point");
     let durable_before = a.durable_index();
 
-    // Retention frees every sealed file; GC phase one takes their rows.
+    // Retention takes every message.
     a.apply(
         &Build::new(BASE_US + 1000, 2, 9000)
             .cmd(vec![Effect::Watermark {
@@ -5368,17 +3609,8 @@ fn an_async_point_is_durable_and_unlinks_only_once_its_cut_is_written() {
     )
     .expect("apply");
     index += 1;
-    a.gc_pass().expect("gc");
-    let sealed_before = a
-        .segments_mut()
-        .files()
-        .into_iter()
-        .filter(|(_, _, m)| m.sealed)
-        .count();
-    assert!(sealed_before > 0, "the appends must have rolled files");
-    let unlinked_before = a.stats().files_unlinked;
 
-    // First half: the cut. Nothing is durable yet and nothing is unlinked.
+    // First half: the cut. Nothing is durable yet.
     let (mut cut, at) = match a.begin_checkpoint().expect("begin") {
         PointStart::Cut(cut, at) => (cut, at),
         PointStart::Inline(_) => panic!("an all-RAM store cuts"),
@@ -5386,7 +3618,6 @@ fn an_async_point_is_durable_and_unlinks_only_once_its_cut_is_written() {
     assert_eq!(at, index - 1);
     assert!(a.checkpoint_in_flight());
     assert_eq!(a.durable_index(), durable_before);
-    assert_eq!(a.stats().files_unlinked, unlinked_before);
 
     // Apply carries on while the cut is written.
     a.apply(
@@ -5411,10 +3642,6 @@ fn an_async_point_is_durable_and_unlinks_only_once_its_cut_is_written() {
     a.checkpoint_done(at, Ok(())).expect("done");
     assert!(!a.checkpoint_in_flight());
     assert_eq!(a.durable_index(), at);
-    assert!(
-        a.stats().files_unlinked > unlinked_before,
-        "the freed files go once the cut that stopped naming them is durable"
-    );
 
     // A crash now: the node reopens AT the cut (the entry applied after it is
     // not in the checkpoint), and replaying that entry brings it back level.
@@ -5451,7 +3678,7 @@ fn an_async_point_whose_cut_fails_reports_nothing_and_stops_the_node() {
     use crate::rsm::apply::PointStart;
     let node = Node::new("ckpt-async-fail");
     let (mut a, _) = open_at(&node);
-    let index = roll_files(&mut a);
+    let index = some_appends(&mut a);
     let durable_before = a.durable_index();
     let (mut cut, at) = match a.begin_checkpoint().expect("begin") {
         PointStart::Cut(cut, at) => (cut, at),
@@ -5489,13 +3716,13 @@ fn an_async_point_whose_cut_fails_reports_nothing_and_stops_the_node() {
 }
 
 // ---------------------------------------------------------------------------
-// B07: on the queue-log path the retained length rides on the txns row
+// B07: the retained length rides on the txns row
 // ---------------------------------------------------------------------------
 
-/// Setup and appends for [`the_queue_log_path_keeps_the_retained_length_on_the_txns_row`]:
+/// Setup and appends for [`the_retained_length_is_kept_on_the_txns_row`]:
 /// one queue, one group, two partitions, `frames` appends of 1-3 messages
-/// each. `payload_free` hands the append its 4-byte frame length (what the
-/// queue-log writer gives apply live and on replay), else the payload itself.
+/// each. `payload_free` hands the append its 4-byte retained length (what the
+/// log writer gives apply live and on replay), else the payload itself.
 fn b07_entries(frames: u64, payload_free: bool) -> Vec<Committed> {
     let mut out = vec![Build::new(BASE_US, 1, 0)
         .cmd(vec![
@@ -5534,7 +3761,7 @@ fn b07_entries(frames: u64, payload_free: bool) -> Vec<Committed> {
         let count = 1 + (i % 3) as u32;
         let payload = vec![0x5Au8; 30 + i as usize];
         let blob = if payload_free {
-            (crate::rsm::segments::frame::encoded_len(count, payload.len()) as u32)
+            (retained_len(count, payload.len()) as u32)
                 .to_le_bytes()
                 .to_vec()
         } else {
@@ -5596,34 +3823,27 @@ fn retained(node: &Node) -> (i64, i64, i64, i64) {
 }
 
 #[test]
-fn the_queue_log_path_keeps_the_retained_length_on_the_txns_row() {
-    let live = ApplyConfig {
-        qlog: true,
-        qlog_writer_external: true,
-        ..cfg()
-    };
+fn the_retained_length_is_kept_on_the_txns_row() {
     let frames = 40u64;
     let entries = b07_entries(frames, true);
     let (appends, retention) = entries.split_at(entries.len() - 2);
 
-    // The queue-log path.
+    // The entries as the log writer hands them over: lengths, no payloads.
     let node = Node::new("b07-live");
-    // The segment path, same entries with their payloads: the reference.
-    let seg = Node::new("b07-seg");
-    let seg_entries = b07_entries(frames, false);
+    // The same entries with their payloads in them: the same bytes count.
+    let whole = Node::new("b07-whole");
+    let whole_entries = b07_entries(frames, false);
     {
         let (mut a, _) = Applier::open(
             node.store(),
-            &node.seg_dir(),
-            seg_opts(),
-            live,
+            node.path(),
+            cfg(),
             Arc::new(crate::rsm::apply::NoNotify),
         )
         .expect("open");
         let (mut b, _) = Applier::open(
-            seg.store(),
-            &seg.seg_dir(),
-            seg_opts(),
+            whole.store(),
+            whole.path(),
             cfg(),
             Arc::new(crate::rsm::apply::NoNotify),
         )
@@ -5631,14 +3851,14 @@ fn the_queue_log_path_keeps_the_retained_length_on_the_txns_row() {
         for c in appends {
             a.apply(c).expect("apply");
         }
-        for c in &seg_entries[..appends.len()] {
+        for c in &whole_entries[..appends.len()] {
             b.apply(c).expect("apply");
         }
         a.commit().expect("commit");
         b.commit().expect("commit");
 
-        // No `seg_loc` row on the queue-log path; every append's length is on
-        // its txns row, and it is what `RetainedBytes` counted.
+        // No `seg_loc` row; every append's length is on its txns row, and it is
+        // what `RetainedBytes` counted.
         node.store()
             .read(|r| {
                 assert_eq!(r.count(Keyspace::SegLoc)?, 0, "no seg_loc rows");
@@ -5657,17 +3877,17 @@ fn the_queue_log_path_keeps_the_retained_length_on_the_txns_row() {
             .expect("read");
         assert_eq!(
             retained(&node),
-            retained(&seg),
-            "RetainedBytes is the segment path's"
+            retained(&whole),
+            "a payload and its length count the same"
         );
         assert!(retained(&node).2 > 0);
 
-        for (c, d) in retention.iter().zip(&seg_entries[appends.len()..]) {
+        for (c, d) in retention.iter().zip(&whole_entries[appends.len()..]) {
             a.apply(c).expect("apply");
             b.apply(d).expect("apply");
             a.commit().expect("commit");
             b.commit().expect("commit");
-            assert_eq!(retained(&node), retained(&seg), "after a watermark");
+            assert_eq!(retained(&node), retained(&whole), "after a watermark");
         }
         settle(&mut a);
         settle(&mut b);
@@ -5684,35 +3904,28 @@ fn the_queue_log_path_keeps_the_retained_length_on_the_txns_row() {
             Ok(())
         })
         .expect("read");
-    // The replicated state is the segment path's: the same counters and the
-    // same (v2) txns rows; `seg_loc` is node-local.
+    // The same counters and the same (v2) txns rows.
     assert_eq!(
         node.digest(),
-        seg.digest(),
+        whole.digest(),
         "first at {:?}",
-        node.digest().first_difference(&seg.digest())
+        node.digest().first_difference(&whole.digest())
     );
 }
 
 #[test]
 fn a_frame_an_older_build_wrote_gives_its_bytes_back_from_seg_loc() {
-    // An older build wrote a v1 txns row and a sentinel `seg_loc` row per
-    // append on the queue-log path. Rewrite this node's rows to that shape,
-    // then let retention pass them: the length comes from `seg_loc`.
-    let live = ApplyConfig {
-        qlog: true,
-        qlog_writer_external: true,
-        ..cfg()
-    };
+    // An older build wrote a v1 txns row and a `seg_loc` row holding only the
+    // length per append. Rewrite this node's rows to that shape, then let
+    // retention pass them: the length comes from `seg_loc`.
     let entries = b07_entries(12, true);
     let (appends, retention) = entries.split_at(entries.len() - 2);
     let node = Node::new("b07-old");
     {
         let (mut a, _) = Applier::open(
             node.store(),
-            &node.seg_dir(),
-            seg_opts(),
-            live,
+            node.path(),
+            cfg(),
             Arc::new(crate::rsm::apply::NoNotify),
         )
         .expect("open");
@@ -5762,9 +3975,8 @@ fn a_frame_an_older_build_wrote_gives_its_bytes_back_from_seg_loc() {
     {
         let (mut a, _) = Applier::open(
             node.store(),
-            &node.seg_dir(),
-            seg_opts(),
-            live,
+            node.path(),
+            cfg(),
             Arc::new(crate::rsm::apply::NoNotify),
         )
         .expect("reopen");

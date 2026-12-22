@@ -26,9 +26,7 @@ const ANSWER_MARGIN: Duration = Duration::from_millis(100);
 
 /// `QUEEN_QUEUE_DELETE_EXTRA_PAGES` ([`deleting::EXTRA_PAGES_DEFAULT`]).
 pub(in crate::rsm::facade) fn extra_pages() -> u64 {
-    std::env::var("QUEEN_QUEUE_DELETE_EXTRA_PAGES")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
+    crate::config::env_u64("QUEEN_QUEUE_DELETE_EXTRA_PAGES")
         .unwrap_or(deleting::EXTRA_PAGES_DEFAULT)
 }
 

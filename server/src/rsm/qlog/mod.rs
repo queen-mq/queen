@@ -3,53 +3,28 @@
 //!
 //! A queue's messages live ONCE, appended in the leader's order, in that
 //! queue's own rolling log files (`<root>/q<queue_id>/rNNNNNNNN.qlog`). The log
-//! IS the write-ahead log and the byte store: there is no separate consensus
-//! log holding payloads and no `.seg` re-materialization, so the payload
-//! double-write of the raft class is gone (§0). This module is that store,
-//! built from the three pieces the raft class already got right:
+//! IS the write-ahead log and the byte store: nothing writes a payload a second
+//! time. This module is that store, in three pieces:
 //!
-//! - the record ([`record`]) extends `segments/frame.rs` — `len` and the
-//!   checksum each cover every byte after themselves, so the file is
-//!   self-describing and a torn tail is caught by the checksum;
-//! - the sparse index ([`index`]) is the `.qidx` of `segments/index.rs` —
-//!   active file in RAM, sealed files' index immutable beside them and
-//!   rebuildable by scanning;
-//! - the writer ([`QLog`]) is the rolling-file, group-commit, one-fsync-per-
-//!   group, torn-tail-truncating writer of `replicator/log.rs`, MINUS the
-//!   truncate-below-the-durable-point (§5: the log is the store; it is
-//!   reclaimed only by retention).
+//! - the record ([`record`]): `len` and the checksum each cover every byte
+//!   after themselves, so the file is self-describing and a torn tail is caught
+//!   by the checksum;
+//! - the sparse index ([`index`]): the active file's in RAM, a sealed file's
+//!   immutable beside it (`.qidx`) and rebuildable by scanning;
+//! - the writer ([`QLog`]): rolling files, group commit, one fsync per group, a
+//!   torn tail truncated at open. It is reclaimed only by retention.
 //!
-//! # Read-authoritative when `QUEEN_RAFT_QLOG` is on (Phase A2)
+//! # Who reads it
 //!
-//! A0 built this store; A1 wired the SHADOW write ([`set`]); A2 switches the
-//! READS over: with the knob on, pop reads the payload from the queue log
-//! ([`QLog::read_owned`]) and the `DEDUP_INDEX=segment` dedup authority reads the
-//! per-append hashes from it ([`QLog::committed_frames`] / [`QLog::claim_walk`]),
-//! instead of the `.seg` files and the `txns`/`dedup` keyspaces. The knob is
-//! still OFF by default (segments/LMDB authoritative), and the segments and the
-//! raft-log blob are still written (removed in A3), so off-vs-on is behaviourally
-//! identical. The transaction fields are in the record format ([`record`]) but
-//! transactions are NOT implemented (Phase B): a `txn_kind == 1` record
-//! round-trips, and nothing acts on it.
+//! A pop reads the payload from the queue log ([`QLog::read_owned`]), and the
+//! dedup authority reads the hashes of each append from it
+//! ([`QLog::committed_frames`] / [`QLog::claim_walk`]). Those reads run on
+//! OTHER threads than the log writer (a pop's on the blocking pool, a probe on
+//! the planner), so the writer owns each queue's [`QLog`] behind an `RwLock` and
+//! hands out a cloneable reader ([`set::QLogReader`]); see [`set`].
 //!
-//! The reads run on OTHER threads than the applier's single writer (the pop
-//! render on the blocking pool, the dedup probe on the batcher), so the applier
-//! owns each queue's [`QLog`] behind an `RwLock` and hands the facade + planner a
-//! cloneable reader ([`set::QLogReader`]); see [`set`].
-//!
-//! ## Recovery note — the A2 shadow's replay duplicates are benign for reads
-//!
-//! The qlog is fsynced at the store-commit cadence but is NOT truncated below the
-//! store's durable point on reopen (it is a shadow; the segments/store are still
-//! authoritative in A2). So after a crash the qlog can hold records for entries
-//! the store rolled back and the replayed log re-appends, leaving a SECOND record
-//! for a `(pid, base_offset)` already present. This does not corrupt a read: the
-//! index is keyed by `(pid, base_offset)` and the newer append overwrites the
-//! active-index entry (a sealed twin is shadowed because [`QLog::locate_record`]
-//! checks the active file first), and the replayed bytes are byte-identical to
-//! the originals, so `locate`/`read` resolve to a correct record and the dead
-//! copy is only wasted space (reclaimed by A3's compaction). The residue is
-//! flagged for the coordinator's crash matrix.
+//! The transaction fields are in the record format ([`record`]), but nothing
+//! acts on them: a `txn_kind == 1` record round-trips.
 //!
 //! # Determinism (I2)
 //!
@@ -70,10 +45,9 @@
 //!
 //! # Phase C: the queue logs are the ONLY write-ahead log
 //!
-//! With `QUEEN_RAFT_QLOG` on, the `LocalReplicator`'s writer no longer writes
-//! the raft log. For every entry of a group it writes, into EVERY queue log the
-//! entry's effects touch, the entry's `Append` payload records (indexed, as
-//! before) followed by ONE payload-free ENTRY record ([`record::REC_ENTRY`]:
+//! For every entry of a group the log writer writes, into EVERY queue log the
+//! entry's effects touch, the entry's `Append` payload records (indexed)
+//! followed by ONE payload-free ENTRY record ([`record::REC_ENTRY`]:
 //! `seq` = the entry index, `created_at` = the entry's `now_us`, the `pid` slot
 //! = `copies`, the number of logs that got the same record, and the exact
 //! `encode_entry_payload_free` bytes as its payload). An entry that touches no
@@ -102,17 +76,6 @@
 //! length). `copies` still counts every touched log and recovery still needs
 //! every part, so the durability rule is the one above; only the bytes change.
 //! The readers accept both layouts, mixed in one directory.
-//!
-//! # Not this phase
-//!
-//! - transactions / present-in-all (Phase B) — the fields exist, the machinery
-//!   does not;
-//! - removing the segments / the raft-log blob (A3) — both still written and the
-//!   fallback when the knob is off;
-//! - parallel per-queue writers (Phase E) — one writer per queue is fine;
-//! - read deadlines — I15 deadlines are a later concern. (Read fds ARE cached
-//!   per log, and committed hash blocks too — PLAN_RAFT_DRAIN_FIX P3, see
-//!   [`ReadCache`].)
 
 pub mod codec;
 pub mod dirx;
@@ -161,16 +124,11 @@ const FIRST_FILE_ID: u64 = 1;
 /// The `first_seq` of a file created AHEAD of its roll ([`QLog::roll`]) and
 /// not taken yet: the roll writes the real one. A newest file still carrying
 /// it never held an acknowledged record, and [`QLog::open`] removes it.
+///
+/// Each log's next file is created in the background once the active one is
+/// half full, so the roll only writes the new file's `first_seq` instead of
+/// creating it and fsyncing it and its directory on the log writer.
 const PRECREATED: u64 = u64::MAX;
-
-/// `QUEEN_QLOG_PRECREATE` (default on): create each log's next file in the
-/// background once the active one is half full, so the roll only writes the
-/// new file's `first_seq` instead of creating it and fsyncing it and its
-/// directory on the log writer. Off: the roll creates it, as before.
-fn precreate_from_env() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::config::env_bool("QUEEN_QLOG_PRECREATE", true))
-}
 
 /// The default roll size for a `.qlog` file. The log is the store, so a file is
 /// reclaimed only by retention (§5); this bounds how much one file mixes, which
@@ -180,6 +138,9 @@ pub const DEFAULT_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
 /// Below this a "segment" is not a segment; a typo must not turn every record
 /// into its own file.
 const MIN_SEGMENT_BYTES: u64 = FILE_HEADER_LEN + 1;
+
+/// The same bound for `QUEEN_RAFT_SEGMENT_BYTES`; below it only tests roll.
+const MIN_SEGMENT_BYTES_ENV: u64 = 1024;
 
 /// Zero-filled preallocation ahead of the active file's logical end. On
 /// ext4/xfs an `fdatasync` that grows the file (new size, newly allocated
@@ -199,10 +160,7 @@ const PREALLOC_CHUNK: u64 = 1024 * 1024;
 fn prealloc_chunk() -> u64 {
     static CHUNK: OnceLock<u64> = OnceLock::new();
     *CHUNK.get_or_init(|| {
-        std::env::var("QUEEN_RAFT_QLOG_PREALLOC_KB")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(PREALLOC_CHUNK, |kb| kb * 1024)
+        crate::config::env_u64("QUEEN_RAFT_QLOG_PREALLOC_KB").map_or(PREALLOC_CHUNK, |kb| kb * 1024)
     })
 }
 /// Preallocate only while the log's bytes-per-sync estimate is below this.
@@ -225,10 +183,7 @@ const PREALLOC_MIN_SYNCS: u64 = 64;
 fn prealloc_min_syncs() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
     *N.get_or_init(|| {
-        std::env::var("QUEEN_RAFT_QLOG_PREALLOC_MIN_SYNCS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(PREALLOC_MIN_SYNCS)
+        crate::config::env_u64("QUEEN_RAFT_QLOG_PREALLOC_MIN_SYNCS").unwrap_or(PREALLOC_MIN_SYNCS)
     })
 }
 
@@ -257,9 +212,7 @@ fn prealloc_run(chunk: u64, min_syncs: u64, syncs: u64, bytes_per_sync: u64) -> 
     )
 }
 
-/// How the group fsync reaches the platter. Mirrors
-/// [`crate::rsm::replicator::log::Fsync`] and
-/// [`crate::rsm::segments::FsyncMode`], with a test-only `Off`.
+/// How the group fsync reaches the platter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fsync {
     /// `F_FULLFSYNC` on macOS, `fdatasync` elsewhere: the barrier a real
@@ -292,6 +245,15 @@ impl Default for QLogOptions {
 }
 
 impl QLogOptions {
+    /// Resolve from the environment (`QUEEN_RAFT_SEGMENT_BYTES`). Boot only.
+    pub fn from_env() -> QLogOptions {
+        let mut o = QLogOptions::default();
+        if let Some(v) = crate::config::env_u64("QUEEN_RAFT_SEGMENT_BYTES") {
+            o.segment_bytes = v.max(MIN_SEGMENT_BYTES_ENV);
+        }
+        o
+    }
+
     /// Small files and a cheap barrier: a handful of appends rolls a file and
     /// exercises the seal, the drop and the recovery scan. No env, no clock.
     pub fn testing(segment_bytes: u64) -> QLogOptions {
@@ -515,10 +477,8 @@ pub struct Located {
 }
 
 /// One append's committed dedup facts, served from the queue log for the
-/// `DEDUP_INDEX=segment` read path when `QUEEN_RAFT_QLOG` is on (Phase A2). The
-/// qlog twin of [`crate::rsm::segments::DedupFrame`]: `(base_offset) -> (end,
-/// created_at, hashes)`, with `end` EXCLUSIVE (`base_offset + count`), exactly
-/// the stored-`txns`-row / `.qidx` shape every dedup reader expects. Produced by
+/// `DEDUP_INDEX=segment` read path: `(base_offset) -> (end, created_at,
+/// hashes)`, with `end` EXCLUSIVE (`base_offset + count`). Produced by
 /// [`QLog::committed_frames`] / [`QLog::claim_walk`], already bounded to the
 /// committed tail (`end <= committed_end`) so an applied-but-uncommitted record
 /// never appears — the exactly-once invariant (lever 1, `ALICE_PGLESS_NEWARCH.md`
@@ -849,7 +809,7 @@ pub struct QLog {
     /// there instead of at the file's first byte ([`QLog::entry_parts_between`]).
     /// Behind a mutex: a read under the READ lock fills in a file it scanned.
     seq_points: Mutex<SeqPoints>,
-    /// The next file, created ahead of its roll (`QUEEN_QLOG_PRECREATE`):
+    /// The next file, created ahead of its roll ([`PRECREATED`]):
     /// `(id, handle)` once its header and directory entry are durable.
     next_file: Arc<Mutex<Option<(u64, File)>>>,
     /// The background creation of the next file, while it runs.
@@ -966,10 +926,7 @@ pub(crate) fn wall_now_us() -> i64 {
 /// `QUEEN_QLOG_COMPACT_MIN_DEAD_PCT` (0-100), when set: overrides the rewrite
 /// threshold of every log ([`QLog::set_compact_min_dead_pct`]).
 pub fn compact_min_dead_pct_from_env() -> Option<u8> {
-    std::env::var("QUEEN_QLOG_COMPACT_MIN_DEAD_PCT")
-        .ok()
-        .and_then(|v| v.trim().parse::<u8>().ok())
-        .map(|p| p.min(100))
+    crate::config::env_u64("QUEEN_QLOG_COMPACT_MIN_DEAD_PCT").map(|p| p.min(100) as u8)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1383,12 +1340,8 @@ impl QLog {
     }
 
     /// Append one group of records (one `write_all`) and fsync ONCE. Returns each
-    /// record's `(file_id, byte_offset)` in order. This is the durable
-    /// convenience wrapper — [`QLog::write_group`] then [`QLog::sync`] — kept for
-    /// direct callers and the A0 tests. The A2 apply path instead calls
-    /// `write_group` PER ENTRY (so the record is page-cache readable before the
-    /// leader answers, exactly as `segments.flush_writes`) and `sync` at the
-    /// durable point (so the fsync stays batched).
+    /// record's `(file_id, byte_offset)` in order: [`QLog::write_group`] then
+    /// [`QLog::sync`], for the tests.
     pub fn append_group(&mut self, records: &[RecordInput<'_>]) -> io::Result<Vec<Loc>> {
         let locs = self.write_group(records)?;
         self.sync()?;
@@ -1397,12 +1350,9 @@ impl QLog {
 
     /// Append one group of records with ONE `write_all` and NO fsync: the bytes
     /// reach the page cache and the RAM index at once, so a reader sees the
-    /// record immediately, but it is not durable until [`QLog::sync`]. This is
-    /// the A2 write path — the leader answers a pop right after apply, before the
-    /// commit that fsyncs, so the payload MUST be readable without waiting for the
-    /// barrier (the segment path does the same: `flush_writes` per entry, fsync
-    /// per durable point). A crash before the sync leaves an un-fsync'd tail that
-    /// [`QLog::open`] truncates; the record was never acknowledged durable.
+    /// record immediately, but it is not durable until [`QLog::sync`]. A crash
+    /// before the sync leaves an un-fsync'd tail that [`QLog::open`] truncates;
+    /// the record was never acknowledged durable.
     pub fn write_group(&mut self, records: &[RecordInput<'_>]) -> io::Result<Vec<Loc>> {
         let mixed: Vec<WriteRecord<'_>> = records.iter().map(|r| WriteRecord::Msg(*r)).collect();
         self.write_mixed(&mixed)
@@ -1593,8 +1543,7 @@ impl QLog {
     /// — [`QLog::sync`]). Recovery rebuilds the real valid length from the bytes
     /// on disk, so if a crash lands before the sync, the un-fsync'd tail is
     /// truncated and the records are simply unanswered (their propose never
-    /// returned, or the authoritative segment/store the A2 shadow rides did not
-    /// commit them).
+    /// returned).
     pub(crate) fn publish_write(&mut self, base: u64, group: EncodedGroup) -> io::Result<Vec<Loc>> {
         let added = group.buf.len() as u64;
         self.prealloc_after_write(base + added, added)?;
@@ -1624,7 +1573,7 @@ impl QLog {
     /// Once the active file is half full, create the next one in the
     /// background (see [`PRECREATED`]).
     fn maybe_precreate(&mut self) {
-        if !precreate_from_env() || self.next_job.is_some() {
+        if self.next_job.is_some() {
             return;
         }
         let Some(meta) = self.files.last() else {
@@ -2254,10 +2203,10 @@ impl QLog {
     }
 
     /// The whole record holding `(pid, offset)`, checksum-verified with the
-    /// `len`-match guard — what the pop payload read reads (Phase A2). `None` if
-    /// no live file holds it. Unlike [`QLog::read_payload`] it returns the
-    /// header too (`base_offset`, `count`, `created_at_us`), which the pop render
-    /// needs to unpack and stamp the frame exactly as the segment read did.
+    /// `len`-match guard — what the pop payload read reads. `None` if no live
+    /// file holds it. Unlike [`QLog::read_payload`] it returns the header too
+    /// (`base_offset`, `count`, `created_at_us`), which the pop render needs to
+    /// unpack and stamp the frame.
     /// [`QLog::read_owned`] without the decode: the payload as stored.
     pub fn read_stored(&self, pid: u64, offset: u64) -> io::Result<Option<StoredRecord>> {
         let Some(loc) = self.locate(pid, offset) else {
@@ -2899,8 +2848,7 @@ impl QLog {
     /// Walk partition `pid`'s committed records FORWARD from `from_offset`, in
     /// offset order, invoking `cb(base, end_inclusive, created_at, hashes)` for
     /// each until it returns `false` (the pop budget) or the committed tail is
-    /// reached — the O(claimed) delivered-set / claim walk, the qlog twin of
-    /// [`crate::rsm::segments::Reader::claim_frames`] for `DEDUP_INDEX=segment`.
+    /// reached — the O(claimed) delivered-set / claim walk.
     ///
     /// It reads (and, when `want_hashes`, `pread`s) only the records the claim
     /// actually consumes (≤ budget), NEVER the whole cursor→tail span: each step
@@ -2971,9 +2919,8 @@ impl QLog {
     }
 
     /// Every committed record of `pid` whose span reaches above `from_base`, in
-    /// base-offset order, with its hash list (when `with_hashes`) — the qlog twin
-    /// of [`crate::rsm::segments::Reader::committed_dedup_rows`] /
-    /// `committed_dedup_shape` for the dedup probe / resolve / seed authority.
+    /// base-offset order, with its hash list (when `with_hashes`) — the dedup
+    /// probe / resolve / seed authority.
     /// Bounded to the committed tail (`end <= committed_end`), the exactly-once
     /// invariant. `from_base = 0` is the whole committed window (bloom-gated, so
     /// its O(window) hash reads are acceptable there); a positive `from_base`
@@ -2981,11 +2928,9 @@ impl QLog {
     ///
     /// Unlike [`QLog::claim_walk`] this gathers the candidate records from the
     /// index directly (active file, then the sealed files) rather than a
-    /// contiguous forward walk, so it is robust to a future interior hole exactly
-    /// as the segment `committed_dedup_frames` is. A `(pid, base_offset)` present
-    /// in both the active and a sealed file (only after a crash-and-replay, which
-    /// re-appends an identical record — see the module recovery note) is taken
-    /// from the ACTIVE file, first-source-wins, matching the segment path.
+    /// contiguous forward walk, so it is robust to an interior hole. A
+    /// `(pid, base_offset)` present in both the active and a sealed file is taken
+    /// from the ACTIVE file, first-source-wins.
     pub fn committed_frames(
         &self,
         pid: u64,
@@ -4886,24 +4831,20 @@ const HASH_CACHE_ENTRY_OVERHEAD: usize = 80;
 /// cleanly purge only their own entries on retention/drop.
 static NEXT_READ_CACHE_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Read-side knobs: they bound fds and RAM, never a byte on disk (I2 is the
-/// writer's, and the writer still reads no environment). Read once.
-#[allow(clippy::disallowed_methods)]
-fn env_usize(name: &str) -> Option<usize> {
-    std::env::var(name)
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-}
+// Read-side knobs: they bound fds and RAM, never a byte on disk (I2 is the
+// writer's, and the writer still reads no environment). Read once.
 
 fn fd_cache_cap() -> usize {
     static V: OnceLock<usize> = OnceLock::new();
-    *V.get_or_init(|| env_usize("QUEEN_RAFT_QLOG_FD_CACHE").unwrap_or(FD_CACHE_DEFAULT))
+    *V.get_or_init(|| {
+        crate::config::env_usize("QUEEN_RAFT_QLOG_FD_CACHE").unwrap_or(FD_CACHE_DEFAULT)
+    })
 }
 
 fn hash_cache_cap() -> usize {
     static V: OnceLock<usize> = OnceLock::new();
     *V.get_or_init(|| {
-        env_usize("QUEEN_RAFT_QLOG_HASH_CACHE_MB")
+        crate::config::env_usize("QUEEN_RAFT_QLOG_HASH_CACHE_MB")
             .unwrap_or(HASH_CACHE_DEFAULT_MB)
             .saturating_mul(1 << 20)
     })
@@ -6310,7 +6251,8 @@ const DROP_BEHIND_DEFAULT_MB: usize = 256;
 pub fn drop_behind_bytes() -> u64 {
     static V: OnceLock<u64> = OnceLock::new();
     *V.get_or_init(|| {
-        (env_usize("QUEEN_QLOG_DROP_BEHIND_MB").unwrap_or(DROP_BEHIND_DEFAULT_MB) as u64)
+        (crate::config::env_usize("QUEEN_QLOG_DROP_BEHIND_MB").unwrap_or(DROP_BEHIND_DEFAULT_MB)
+            as u64)
             .saturating_mul(1 << 20)
     })
 }
@@ -6335,7 +6277,8 @@ pub fn hashside_hold_bytes() -> u64 {
         if !hashside::enabled() {
             return 0;
         }
-        (env_usize("QUEEN_QLOG_HASH_SIDECARS_HOLD_MB").unwrap_or(HASHSIDE_HOLD_DEFAULT_MB) as u64)
+        (crate::config::env_usize("QUEEN_QLOG_HASH_SIDECARS_HOLD_MB")
+            .unwrap_or(HASHSIDE_HOLD_DEFAULT_MB) as u64)
             .saturating_mul(1 << 20)
     })
 }
@@ -6356,7 +6299,8 @@ const READ_AHEAD_DEFAULT_MB: usize = 1;
 pub fn read_ahead_bytes() -> u64 {
     static V: OnceLock<u64> = OnceLock::new();
     *V.get_or_init(|| {
-        (env_usize("QUEEN_QLOG_READ_AHEAD_MB").unwrap_or(READ_AHEAD_DEFAULT_MB) as u64)
+        (crate::config::env_usize("QUEEN_QLOG_READ_AHEAD_MB").unwrap_or(READ_AHEAD_DEFAULT_MB)
+            as u64)
             .saturating_mul(1 << 20)
     })
 }

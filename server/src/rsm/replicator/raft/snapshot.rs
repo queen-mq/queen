@@ -8,9 +8,10 @@
 //! - `store/data.mdb`: a consistent copy of the store's committed image
 //!   ([`crate::rsm::store::Store::copy_checkpoint`]), which reopens at its
 //!   checkpoint `applied` index;
-//! - `qlog/…` and `seg/…`: every queue-log and segment file, hard-linked at
-//!   send time (retention paused meanwhile), so every payload the store names
-//!   and every entry above the checkpoint is there.
+//! - `qlog/…`: every queue-log file, hard-linked at send time (retention paused
+//!   meanwhile), so every payload the store names and every entry above the
+//!   checkpoint is there. (A node up to 2.12 also sends its `seg/…`, which is
+//!   empty: taken in and dropped.)
 //!
 //! # A delta
 //!
@@ -104,10 +105,7 @@ const CHUNK: usize = 1 << 20;
 /// and network while it serves (replacing a node of a big sub-cluster); the
 /// cost is a longer transfer, during which the member is not a voter yet.
 pub(crate) fn send_limit_from_env() -> u64 {
-    std::env::var("QUEEN_RAFT_SNAPSHOT_BYTES_PER_S")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(0)
+    crate::config::env_u64("QUEEN_RAFT_SNAPSHOT_BYTES_PER_S").unwrap_or(0)
 }
 
 /// Keeps a sender at `limit` bytes a second (`0`: no limit): after each
@@ -480,12 +478,6 @@ fn materialize(
         Some(after) => materialize_runs(ctx, dir, after, applied, &mut files)?,
         None => link_tree(ctx.qlog.root(), &dir.join("qlog"), "qlog", &mut files)?,
     }
-    link_tree(
-        &ctx.data_dir.join("seg"),
-        &dir.join("seg"),
-        "seg",
-        &mut files,
-    )?;
     Ok((applied, term, files, basis))
 }
 
@@ -726,11 +718,11 @@ fn xxh3_of(path: &Path, len: u64) -> io::Result<u64> {
 /// Mark the files of a whole-state snapshot staged under `dir` that the
 /// member kept from a stream that broke: the same path and length, and the
 /// same xxh3 read off this node's copy (the store is copied anew each time,
-/// so only queue-log and segment files can match). Returns the bytes spared.
+/// so only queue-log files can match). Returns the bytes spared.
 fn mark_kept(dir: &Path, files: &mut [FileEntry], kept: &[Kept]) -> io::Result<u64> {
     let mut spared = 0;
     for f in files.iter_mut() {
-        if f.source.is_some() || !(f.path.starts_with("qlog/") || f.path.starts_with("seg/")) {
+        if f.source.is_some() || !f.path.starts_with("qlog/") {
             continue;
         }
         let Some(k) = kept.iter().find(|k| k.path == f.path && k.len == f.len) else {
@@ -883,7 +875,7 @@ pub(crate) async fn send(
 /// This node's snapshot as a stream, for a caller that is not a follower: a
 /// standby cluster's seed ([`crate::rsm::link::seed`]). The same stream a
 /// follower receives — the store's checkpoint as it is now, every queue-log
-/// and segment file, the checksum — built the same way ([`materialize`]). The
+/// file, the checksum — built the same way ([`materialize`]). The
 /// header's vote says nothing (the receiver starts a cluster of its own) and
 /// its membership is this cluster's, which the receiver replaces.
 ///
@@ -961,7 +953,7 @@ pub(crate) async fn stream_checkpoint(ctx: &Arc<SendCtx>, held: Option<Held>) ->
 }
 
 /// A sender's staging directory (an LMDB copy, hard links to every queue-log
-/// and segment file), removed when dropped: on success, on error, and when
+/// file), removed when dropped: on success, on error, and when
 /// openraft cancels the send, which drops the future wherever it stands. The
 /// links pin the linked files' blocks after retention unlinks them, so a left
 /// directory is disk that nothing frees until a restart.
@@ -1639,7 +1631,7 @@ pub fn apply_pending(data_dir: &Path, qopts: QLogOptions) -> io::Result<bool> {
         }
         fs::rename(&traces_dir, &old)?;
     }
-    for comp in ["store", "qlog", "seg", crate::rsm::traces::DIR] {
+    for comp in ["store", "qlog", crate::rsm::traces::DIR] {
         let src = staged.join(comp);
         if !src.exists() {
             continue;
@@ -1909,7 +1901,7 @@ mod tests {
             ("store/data.mdb", CHUNK, 1),
             ("qlog/l0/f1", 2 * CHUNK + 7, 2),
             ("qlog/l0/f2", 2 * CHUNK, 3),
-            ("seg/s1", CHUNK / 2, 4),
+            ("qlog/l1/f1", CHUNK / 2, 4),
         ];
         for (path, len, b) in parts {
             let at = src.join(path);

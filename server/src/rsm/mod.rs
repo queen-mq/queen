@@ -3,7 +3,7 @@
 //!
 //! One leader turns client commands into log entries of EFFECTS; every node
 //! applies committed entries, in order, to its own full copy of the state
-//! (payload segment files plus an embedded ordered store). This module is the
+//! (per-queue logs plus an embedded ordered store). This module is the
 //! whole of that machinery; nothing outside it may write committed state.
 //!
 //! # The module map (§3.4)
@@ -30,7 +30,7 @@
 //! | `apply` | the only mutator of committed state (I1) | WP-1.4 |
 //! | `state` | committed view: what the planner reads of the store | WP-1.2 |
 //! | `store` | ordered store adapter (heed, D9) and keyspaces (§6.1) | WP-1.2 |
-//! | `segments` | payload segment files (§11.2) | WP-1.3 |
+//! | `qlog` | the queue logs: the write-ahead log and the payloads (§11.2) | done |
 //! | `dedup` | the dedup index, option (a) lean encoding (D10) | WP-1.2 |
 //! | `batcher` | cycle driver: drain, plan, propose, await apply (§7.1) | WP-1.6 |
 //! | `replicator` | the consensus seam: trait + `local` + `raft` (§12.1) | WP-1.6, WP-3.1 |
@@ -87,9 +87,9 @@ pub mod command {}
 /// atomic unit of §8. Owners: WP-1.5 (push, pop, ack), phase 2 (the rest).
 pub mod planner;
 
-/// The apply thread: the ONLY mutator of the store and the segment files (I1),
-/// deterministic (I2), plus counters, wakes, waiters, durable points (§11.4),
-/// recovery (§11.5) and local file GC (§11.7). Owner: WP-1.4.
+/// The apply thread: the ONLY mutator of the store (I1), deterministic (I2),
+/// plus counters, wakes, waiters, durable points (§11.4) and recovery (§11.5).
+/// Owner: WP-1.4.
 pub mod apply;
 
 /// Push admission: the byte budget that holds, then refuses, storage-growing
@@ -116,22 +116,15 @@ pub mod repack;
 /// The store's node-local background scrub, paced by `QUEEN_STORE_SCRUB_*`.
 pub mod scrub;
 
-/// Payload segment files (§11.2): per-bucket, append-only, rolling at
-/// `QUEEN_RAFT_SEGMENT_BYTES`, sealed files immutable, the index of a sealed
-/// file in its own `.qidx` beside it (§6.1 amendment). Owner: WP-1.3.
-pub mod segments;
-
-/// The per-queue append-only log store of `ALICE_PGLESS_NEWARCH.md` §3
-/// (Phase A). ISOLATED: dead code, wired into nothing, changing no live
-/// behaviour until a later phase swaps the byte store over to it. Record codec
-/// (extends `segments/frame.rs`, with the leader `seq` and the Phase-B txn
-/// envelope), per-queue writer with group commit, sparse `.qidx` index,
-/// read/scan, recovery with torn-tail truncation, and unlink-dead retention.
+/// The queue logs (`ALICE_PGLESS_NEWARCH.md` §3): one append-only log per
+/// queue, the ONLY write-ahead log and the only copy of the payloads. Record
+/// codec, per-queue writer with group commit, sparse `.qidx` index, read/scan,
+/// recovery with torn-tail truncation, and retention.
 pub mod qlog;
 
 /// Dedup, option (a) in the lean encoding (D10): a store index per hash
 /// `(pid, hash) → (offset, created_at)`, pruned by the txns window, whose hash
-/// lists outlive the segments retention deletes. Owner: WP-1.2.
+/// lists outlive the messages retention deletes. Owner: WP-1.2.
 pub mod dedup;
 /// The boot's refill of the `txns` rows' hash lists from the queue logs
 /// (the checkpoint keeps them there, [`dedup::txns_without_hashes`]).

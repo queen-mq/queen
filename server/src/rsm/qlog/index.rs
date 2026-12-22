@@ -1,7 +1,6 @@
 //! The per-queue-log sparse index (`ALICE_PGLESS_NEWARCH.md` §3.2) — one
 //! `.qidx` file beside each SEALED `.qlog` file, and the ACTIVE file's index in
-//! RAM. Modelled on `segments/index.rs`, which does the same for the raft-class
-//! segment files.
+//! RAM.
 //!
 //! A queue log holds many partitions interleaved in append order; the index
 //! turns "where is `(pid, offset)`?" into a binary search instead of a scan. It
@@ -624,9 +623,8 @@ impl View {
 
 /// The index of the ACTIVE `.qlog` file, with the id of the file it indexes.
 ///
-/// One queue = one active file, so this is a single map (not the per-bucket
-/// array the raft-class segments keep). The file id lives HERE, beside the
-/// records, so [`ActiveIndex::probe`] returns the two together: a reader that
+/// One queue = one active file, so this is a single map. The file id lives HERE,
+/// beside the records, so [`ActiveIndex::probe`] returns the two together: a reader that
 /// took a record and then asked elsewhere which file is active could be
 /// answered by a file a roll had just created and read new bytes at an old
 /// offset. The two facts move as one.

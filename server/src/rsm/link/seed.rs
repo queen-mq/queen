@@ -5,7 +5,7 @@
 //! holds its whole log — a source that has run for a while purged the
 //! beginning long ago. So a standby of such a source starts from the source's
 //! SNAPSHOT instead: the stream a follower that is too far behind receives
-//! (the store's checkpoint, every queue-log and segment file), asked of any
+//! (the store's checkpoint, every queue-log file), asked of any
 //! source node with the link's token and staged on ONE node of the standby as
 //! the first state of a new cluster of which that node is the only voter
 //! ([`crate::rsm::replicator::raft::snapshot::stage_seed`]). The other nodes
@@ -138,10 +138,10 @@ fn write(dir: &Path, rec: &SeedRecord) -> io::Result<()> {
     )
 }
 
-/// Whether `dir` holds a node's data: a store, queue logs, segments or a raft
-/// state. A snapshot area left by a transfer that never finished is not data.
+/// Whether `dir` holds a node's data: a store, queue logs or a raft state. A
+/// snapshot area left by a transfer that never finished is not data.
 fn holds_data(dir: &Path) -> bool {
-    ["store", "qlog", "seg", "raft"].iter().any(|name| {
+    ["store", "qlog", "raft"].iter().any(|name| {
         std::fs::read_dir(dir.join(name)).is_ok_and(|mut entries| entries.next().is_some())
     })
 }

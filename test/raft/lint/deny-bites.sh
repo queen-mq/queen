@@ -49,6 +49,14 @@ fn i2_canary() -> u64 {
     let _ = std::env::var("QUEEN_RAFT_DIR");
     let _ = std::env::var_os("QUEEN_RAFT_DIR");
     let _ = std::env::vars().count();
+    let _ = crate::config::env_bool("X", false);
+    let _ = crate::config::env_u64("X");
+    let _ = crate::config::env_usize("X");
+    let _ = crate::config::env_positive("X", 1_u64);
+    let _ = crate::config::env_u64_or_off("X");
+    let _ = crate::config::env_int("X", 1);
+    let _ = crate::config::env_f64("X");
+    let _ = crate::config::env_pct("X", 1.0);
     let _ = rand::thread_rng();
     rand::random::<u64>()
 }
@@ -62,6 +70,14 @@ for m in \
     'std::env::var' \
     'std::env::var_os' \
     'std::env::vars' \
+    'queen::config::env_bool' \
+    'queen::config::env_u64' \
+    'queen::config::env_usize' \
+    'queen::config::env_positive' \
+    'queen::config::env_u64_or_off' \
+    'queen::config::env_int' \
+    'queen::config::env_f64' \
+    'queen::config::env_pct' \
     'rand::rngs::thread::thread_rng' \
     'rand::random'
 do
@@ -80,6 +96,6 @@ if printf '%s\n' "$out" | grep -q 'does not refer to a reachable'; then
 fi
 
 if [ "$status" -eq 0 ]; then
-    echo "the I2 pin bites: 7 methods refused inside rsm/apply.rs"
+    echo "the I2 pin bites: every method listed is refused inside rsm/apply.rs"
 fi
 exit "$status"

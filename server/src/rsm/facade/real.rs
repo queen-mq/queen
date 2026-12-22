@@ -6,9 +6,9 @@
 //! [`RaftFacade`] owns the whole single-node RSM through phase 2:
 //!
 //! - a [`HeedStore`] (D9), opened at `<data_dir>/store`;
-//! - a [`LocalReplicator`] (§12.2) over `<data_dir>/log` and `<data_dir>/seg`,
-//!   which spawns WP-1.4's apply thread (the only writer, I1) and publishes the
-//!   segment [`segments::Reader`] the payload reads use (§7.5, D7);
+//! - a [`LocalReplicator`] (§12.2) over the queue logs in `<data_dir>/qlog`,
+//!   which spawns WP-1.4's apply thread (the only writer of the store, I1) and
+//!   hands out the [`QLogReader`] the payload reads use (§7.5, D7);
 //! - a [`Batcher`] (§7.1), spawned as one tokio task, that drains commands,
 //!   plans, proposes and answers each receiver once its entry is committed AND
 //!   applied on this node (I4);
@@ -54,9 +54,7 @@ use queen_protocol::scope::{Ask, Keys};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-use crate::frames::{
-    pack_frames, unpack_frames_ref, uuid_bytes_to_string, uuid_string_to_bytes, FrameIn,
-};
+use crate::frames::{pack_frames, unpack_frames_ref, uuid_bytes_to_string, FrameIn};
 use crate::notify::Notifier;
 use crate::obs::panic_policy::RwLockExt;
 use crate::rsm::apply::SystemClock;
@@ -70,17 +68,17 @@ use crate::rsm::planner::timers::{
     list_limit, list_row_json, parse_timer_ops, peek_json, timers_results, TimerOp, TimersCommand,
 };
 use crate::rsm::planner::{
-    bucket_of, AckCommand, AckItem, AckStatus, AckTarget, DlqSnapshot, Links, PopCommand,
-    PushCommand, PushItem, RenewCommand, SubIntent,
+    AckCommand, AckItem, AckStatus, AckTarget, DlqSnapshot, Links, PopCommand, PushCommand,
+    PushItem, RenewCommand, SubIntent,
 };
 use crate::rsm::qlog::set::QLogReader;
 use crate::rsm::replicator::local::{OpenConfig, Waker};
 use crate::rsm::replicator::node::{NodeReplicator, ReplicatorKind};
 use crate::rsm::replicator::Replicator;
-use crate::rsm::segments;
 use crate::rsm::store::{rows, HeedStore, Reads, Store, StoreOpts, TypedReads};
 use crate::util::{txn_hash128, unix_ms, uuidv7_bytes, uuidv7_bytes_at};
 
+use super::txn_body::{frame_groups, take, take_u32, FrameGroup};
 use super::{
     AckOut, AckReq, ApiOut, ApiReq, DepthOut, DepthReq, DlqHeadOut, DlqHeadReq, KvFailure,
     KvListReq, KvOut, KvReq, PendingReq, PopDiscoverReq, PopOptions, PopOut, PopPinnedReq, PopReq,
@@ -106,6 +104,8 @@ mod pop_pieces_tests;
 mod route;
 #[cfg(test)]
 mod state_sizes_tests;
+/// `POST /api/v1/transaction`: its riders, its command and its answer.
+mod txn;
 
 /// The single-node node id of raft1 / embedded (D2). Membership and identity
 /// are WP-4.3's; phase 1 is one voter.
@@ -313,12 +313,7 @@ const UNHELD_REPOLL: Duration = Duration::from_millis(250);
 /// (`QUEEN_RAFT_POP_SUBMIT_MIN_MS`, default 100 ms). Below it the pop answers
 /// empty: submitting would claim for a waiter that is about to time out.
 static POP_SUBMIT_MIN: std::sync::LazyLock<Duration> = std::sync::LazyLock::new(|| {
-    Duration::from_millis(
-        std::env::var("QUEEN_RAFT_POP_SUBMIT_MIN_MS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(100),
-    )
+    Duration::from_millis(crate::config::env_u64("QUEEN_RAFT_POP_SUBMIT_MIN_MS").unwrap_or(100))
 });
 
 // ---------------------------------------------------------------------------
@@ -334,13 +329,8 @@ pub struct RaftFacade {
     /// `metrics` and `applied_index`; also the sole owner of the apply/writer
     /// threads, joined when the facade drops.
     repl: Arc<NodeReplicator<HeedStore>>,
-    /// The segment reader for pop payloads (§7.5), off the live file set.
-    reader: segments::Reader,
-    /// The per-queue-log reader for pop payloads (Phase A2, `QUEEN_RAFT_QLOG`),
-    /// `Some` only when the knob is on. When present the pop render reads the
-    /// payload from the queue log instead of the segments; the segments are still
-    /// written (removed in A3), so off-vs-on is byte-identical.
-    qlog_reader: Option<QLogReader>,
+    /// Reads payloads from this node's live queue logs (§7.5).
+    reader: QLogReader,
     /// Persistent node-local metrics/history (`<data_dir>/local.db`, D17).
     local_metrics: Arc<crate::rsm::local_metrics::LocalMetrics>,
     /// The trace environment (`<data_dir>/traces`, `rsm/traces.rs`): the
@@ -430,10 +420,7 @@ struct LeaderCommit {
 /// `/health` (the slack of ordinary replication and a sampled commit index).
 fn ready_lag_entries() -> u64 {
     static N: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
-        std::env::var("QUEEN_RAFT_READY_LAG_ENTRIES")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(1000)
+        crate::config::env_u64("QUEEN_RAFT_READY_LAG_ENTRIES").unwrap_or(1000)
     });
     *N
 }
@@ -1060,7 +1047,7 @@ impl RaftFacade {
         let ocfg = {
             let mut o = ocfg;
             if let Some(bytes) = TEST_SEGMENT_BYTES.with(|c| c.get()) {
-                o.seg_opts.segment_bytes = bytes;
+                o.qopts.segment_bytes = bytes;
             }
             o
         };
@@ -1114,11 +1101,8 @@ impl RaftFacade {
         if kind == ReplicatorKind::Raft {
             // A snapshot received before the last exit replaces the store and
             // the queue logs now, before either is opened.
-            crate::rsm::replicator::raft::snapshot::apply_pending(
-                &dir,
-                crate::rsm::replicator::raft::qlog_options(&ocfg),
-            )
-            .map_err(|e| format!("install the received snapshot in {}: {e}", dir.display()))?;
+            crate::rsm::replicator::raft::snapshot::apply_pending(&dir, ocfg.qopts)
+                .map_err(|e| format!("install the received snapshot in {}: {e}", dir.display()))?;
         }
 
         // A namespace group numbers its partitions in its own range from its
@@ -1204,10 +1188,7 @@ impl RaftFacade {
                 )
             })?,
         );
-        let reader = repl.reader();
-        // Phase A2: the per-queue-log reader (or `None` when `QUEEN_RAFT_QLOG` is
-        // off), published by the apply thread alongside the segment reader.
-        let qlog_reader = repl.qlog_reader();
+        let reader = repl.qlog_reader();
         let local_metrics = crate::rsm::local_metrics::open(dir.join("local.db"))
             .map_err(|e| format!("open local metrics at {}/local.db: {e}", dir.display()))?;
         // The trace environment the apply thread opened (or opens) under the
@@ -1271,20 +1252,14 @@ impl RaftFacade {
                 // Each consumer group's lag, for /metrics/prometheus: the
                 // leader's walk of every cursor, within the collector's budget.
                 let (repl_g, store_g) = (Arc::downgrade(&repl), Arc::downgrade(&store));
-                let (reader_g, qlog_g) = (reader.clone(), qlog_reader.clone());
+                let reader_g = reader.clone();
                 crate::rsm::dashboard::collector::register_group_lag_sampler(Arc::new(
                     move |now_us, budget| {
                         let (repl, store) = (repl_g.upgrade()?, store_g.upgrade()?);
                         if !repl.role().is_leader() {
                             return None;
                         }
-                        let walked = phase2::group_lags_of(
-                            &store,
-                            qlog_g.as_ref(),
-                            &reader_g,
-                            now_us,
-                            budget,
-                        );
+                        let walked = phase2::group_lags_of(&store, &reader_g, now_us, budget);
                         let counted = phase2::group_pending_counters_of(&store);
                         match walked.and_then(|(read, n)| Ok((read, counted?, n))) {
                             Ok(v) => Some(v),
@@ -1304,11 +1279,6 @@ impl RaftFacade {
             ),
         }
 
-        // PERF-E `DEDUP_INDEX=segment`: the planner serves the committed dedup
-        // authority from the segments, so hand the batcher a cloned segment
-        // reader (the default modes never read it). Phase A2: also hand it the
-        // qlog reader, so with the knob on the planner reads that authority from
-        // the queue log instead.
         // A membership change pauses the batcher around openraft's own config
         // entries (batcher::QuiesceReq).
         let (quiesce_tx, quiesce_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1321,9 +1291,7 @@ impl RaftFacade {
                 repl_w.upgrade().and_then(|r| r.quorum_ack_age())
             }));
         }
-        // The segment-authority readers (`QUEEN_RAFT_DEDUP_INDEX=segment`): the
-        // engine resolves claims and acks through the frames there.
-        engine.set_segment_readers(reader.clone(), qlog_reader.clone());
+        engine.set_log_reader(reader.clone());
         // A pop the engine did not hold parks here on its group's gate: the
         // engine wakes it when a partition of the group becomes claimable.
         {
@@ -1341,7 +1309,8 @@ impl RaftFacade {
         // from this node's store (its watermarks and its queue's window) and
         // queue log (its committed ids from `txns_start`, below which they are
         // gone).
-        if let Some(reader) = qlog_reader.clone() {
+        {
+            let reader = reader.clone();
             // Weak: the front outlives the facade's own store handle in a
             // shutdown, which closes the store only once every handle is gone.
             let store = Arc::downgrade(&store);
@@ -1396,7 +1365,6 @@ impl RaftFacade {
         let batcher = Batcher::new(store.clone(), repl.clone(), batcher_cfg)
             .with_front(front.clone())
             .with_reader(reader.clone())
-            .with_qlog_reader(qlog_reader.clone())
             .with_quiesce(quiesce_rx)
             .with_engine(engine.clone())
             .with_link(link_rx, link_boot);
@@ -1431,10 +1399,7 @@ impl RaftFacade {
         let gate = Arc::new(super::gate::WriteGate::for_node(
             super::gate::DiskCfg {
                 enabled: storage_pressure_enabled,
-                interval_us: std::env::var("QUEEN_RAFT_DISK_CHECK_MS")
-                    .ok()
-                    .and_then(|v| v.parse::<i64>().ok())
-                    .unwrap_or(100)
+                interval_us: crate::config::env_int("QUEEN_RAFT_DISK_CHECK_MS", 100)
                     .clamp(10, 60_000)
                     .saturating_mul(1_000),
                 high_pct: ctx.disk_high_pct,
@@ -1509,7 +1474,6 @@ impl RaftFacade {
             store,
             repl,
             reader,
-            qlog_reader,
             local_metrics,
             traces,
             encryption: crate::encryption::Encryption::from_env(),
@@ -1518,9 +1482,7 @@ impl RaftFacade {
             gates,
             batcher_join,
             pop_park_recheck: Duration::from_millis(
-                std::env::var("QUEEN_RAFT_POP_PARK_RECHECK_MS")
-                    .ok()
-                    .and_then(|v| v.trim().parse::<u64>().ok())
+                crate::config::env_u64("QUEEN_RAFT_POP_PARK_RECHECK_MS")
                     .unwrap_or(5_000)
                     .clamp(10, 60_000),
             ),
@@ -1551,7 +1513,6 @@ impl RaftFacade {
             store,
             repl,
             reader,
-            qlog_reader,
             local_metrics: _,
             traces,
             encryption: _,
@@ -1587,8 +1548,7 @@ impl RaftFacade {
                                     // facade's share goes now, apply's when its thread is joined below.
         drop(front);
         drop(engine); // it holds the store too (its ticker's and the replicator's go with them)
-        drop(reader); // the segment Shared reference the facade held
-        drop(qlog_reader); // the qlog Shared reference the facade held
+        drop(reader); // the queue logs' reference the facade held
 
         // A stray reference can outlive the batcher by a moment: a propose
         // forwarding task still owns its `repl` clone after the driver already
@@ -2070,7 +2030,6 @@ impl RaftFacade {
     ) -> Result<(AckResolution, Vec<AckFlat>), RsmError> {
         let store = self.store.clone();
         let reader = self.reader.clone();
-        let qlog_reader = self.qlog_reader.clone();
         let encryption = self.encryption.clone();
         let tenant = ctx.tenant.clone();
         let group = group.to_string();
@@ -2079,7 +2038,6 @@ impl RaftFacade {
             let resolved = resolve_ack_targets(
                 &store,
                 &reader,
-                qlog_reader.as_ref(),
                 &encryption,
                 &tenant,
                 &group,
@@ -2137,14 +2095,8 @@ impl RaftFacade {
         Option<crate::rsm::dashboard::collector::GroupLagRead>,
         usize,
     ) {
-        phase2::group_lags_of(
-            &self.store,
-            self.qlog_reader.as_ref(),
-            &self.reader,
-            wall_micros(),
-            budget,
-        )
-        .expect("read group lags")
+        phase2::group_lags_of(&self.store, &self.reader, wall_micros(), budget)
+            .expect("read group lags")
     }
 
     /// Test-only: every group's pending count from its counter.
@@ -2372,9 +2324,6 @@ fn reply_error(reply: Reply) -> RsmError {
     }
 }
 
-/// `QUEEN_RAFT_MULTIPUSH` (default on): a push naming several partitions is
-/// submitted as ONE [`Command::MultiPush`] instead of one command per
-/// partition. `0` restores one command per (queue, partition) group.
 /// Answers an [`super::OrderedPush`]'s receiver `false` if nothing answered it
 /// `true` first: the push ended without every command proposed.
 struct SettleOnDrop(std::sync::Arc<super::OrderedPush>);
@@ -2395,8 +2344,12 @@ fn ordered_ctx(ctx: &ReqCtx, group: Option<std::sync::Arc<super::OrderedGroup>>)
     })
 }
 
-static MULTIPUSH: std::sync::LazyLock<bool> =
-    std::sync::LazyLock::new(|| crate::config::env_bool("QUEEN_RAFT_MULTIPUSH", true));
+/// The receiver of a reply that is already here.
+fn answered(reply: Reply) -> tokio::sync::oneshot::Receiver<Reply> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let _ = tx.send(reply);
+    rx
+}
 
 /// The ordinal a multi-push's own request id is derived with, and the ones
 /// just below it for what of it is sent again
@@ -2488,8 +2441,8 @@ thread_local! {
     pub(crate) static TEST_TXNS_WITHOUT_HASHES: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
 
-    /// TEST ONLY: the roll size of the queue logs (and segment files) of the
-    /// facades opened ON THIS THREAD, instead of `QUEEN_RAFT_SEGMENT_BYTES`:
+    /// TEST ONLY: the roll size of the queue logs of the facades opened ON
+    /// THIS THREAD, instead of `QUEEN_RAFT_SEGMENT_BYTES`:
     /// small, so a test seals files with a few pushes, without moving the
     /// size every other test of the process opens with.
     pub(crate) static TEST_SEGMENT_BYTES: std::cell::Cell<Option<u64>> =
@@ -2513,17 +2466,12 @@ fn store_opts_from_env() -> StoreOpts {
     {
         o.txns_without_hashes = TEST_TXNS_WITHOUT_HASHES.with(|c| c.get());
     }
-    if let Some(v) = std::env::var("QUEEN_RAFT_MAP_BYTES")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|v| *v > 0)
-    {
+    if let Some(v) = crate::config::env_usize("QUEEN_RAFT_MAP_BYTES").filter(|v| *v > 0) {
         o.map_bytes = Some(v);
     }
-    // The queue logs hold every `txns` row's hashes (`QUEEN_RAFT_QLOG`, the
-    // same default `ApplyConfig::from_env` reads): the checkpoint may leave
+    // The queue logs hold every `txns` row's hashes: the checkpoint may leave
     // them out, the boot refills them.
-    o.qlog_holds_hashes = crate::config::env_bool("QUEEN_RAFT_QLOG", true);
+    o.qlog_holds_hashes = true;
     o.verify_at_open = crate::config::env_bool("QUEEN_STORE_VERIFY", false);
     o.verify_reads = crate::config::env_bool("QUEEN_STORE_VERIFY_READS", false);
     o.migrate_legacy = crate::config::env_bool("QUEEN_STORE_MIGRATE", true);
@@ -2531,9 +2479,7 @@ fn store_opts_from_env() -> StoreOpts {
     // in the memory plan's share for them (`crate::membudget`), or exactly
     // `QUEEN_STORE_CACHE_BYTES`.
     o.cache = crate::config::env_bool("QUEEN_STORE_CACHE", true);
-    o.cache_bytes = std::env::var("QUEEN_STORE_CACHE_BYTES")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
+    o.cache_bytes = crate::config::env_u64("QUEEN_STORE_CACHE_BYTES")
         .unwrap_or_else(crate::membudget::store_cache_cap_bytes);
     #[cfg(test)]
     if let Some((cache, bytes)) = TEST_CACHE.with(|c| c.get()) {
@@ -2548,1271 +2494,6 @@ fn store_opts_from_env() -> StoreOpts {
         crate::obs::fatal(format!("raft store: {e}"))
     }));
     o
-}
-
-// ---------------------------------------------------------------------------
-// Transaction (Phase B)
-// ---------------------------------------------------------------------------
-
-#[derive(Deserialize)]
-struct TxnBodyIn<'a> {
-    #[serde(borrow, default)]
-    operations: Option<Vec<TxnOpIn<'a>>>,
-    #[serde(default, rename = "requiredLeases")]
-    required_leases: Option<Vec<String>>,
-    #[serde(borrow, default)]
-    kv: Option<Vec<&'a RawValue>>,
-    #[serde(borrow, default)]
-    timers: Option<Vec<&'a RawValue>>,
-    /// The positions rider (`planner::positions`): consumer-group positions set
-    /// or forgotten with the bundle.
-    #[serde(default)]
-    positions: Option<Vec<serde_json::Value>>,
-}
-
-/// One `operations` element: a push (with `items`, or one item inline) or an ack.
-#[derive(Deserialize)]
-struct TxnOpIn<'a> {
-    #[serde(default, rename = "type")]
-    ty: String,
-    #[serde(borrow, default)]
-    items: Option<Vec<PushItemIn<'a>>>,
-    #[serde(borrow, default)]
-    queue: Option<std::borrow::Cow<'a, str>>,
-    #[serde(borrow, default)]
-    partition: Option<std::borrow::Cow<'a, str>>,
-    #[serde(borrow, default)]
-    payload: Option<&'a RawValue>,
-    #[serde(default, rename = "transactionId")]
-    transaction_id: Option<String>,
-    #[serde(borrow, default, rename = "traceId")]
-    trace_id: Option<std::borrow::Cow<'a, str>>,
-    #[serde(default, rename = "partitionId")]
-    partition_id: Option<String>,
-    #[serde(default, rename = "consumerGroup")]
-    consumer_group: Option<String>,
-    #[serde(default)]
-    status: Option<String>,
-    #[serde(default)]
-    error: Option<String>,
-    #[serde(default, rename = "leaseId")]
-    lease_id: Option<String>,
-    /// A push's (or a link's) headers (catalogue version 8).
-    #[serde(default)]
-    headers: Option<serde_json::Value>,
-    /// A `link`'s source: the message as a pop returned it.
-    #[serde(default)]
-    from: Option<LinkFromIn>,
-}
-
-/// Where a `link` operation's message is: its partition id, offset and
-/// transaction id, as a pop returned them. The offset finds it; the
-/// transaction id proves it is the one meant.
-#[derive(Deserialize)]
-struct LinkFromIn {
-    /// The partition's id as a pop returns it; or name it with `queue` and
-    /// `partition` (a feed entry's).
-    #[serde(rename = "partitionId", default)]
-    partition_id: Option<String>,
-    #[serde(default)]
-    queue: Option<String>,
-    #[serde(default)]
-    partition: Option<String>,
-    offset: u64,
-    #[serde(rename = "transactionId")]
-    transaction_id: String,
-    /// The group the caller popped it with: a scoped credential must be
-    /// allowed to consume the source with it (queue mode when absent).
-    #[serde(rename = "consumerGroup", default)]
-    consumer_group: Option<String>,
-}
-
-/// A `link`'s source, resolved: the address the link frame holds, and the
-/// message's id and transaction id, which the link takes.
-struct LinkSource {
-    link: crate::frames::LinkRef,
-    message_id: [u8; 16],
-    txn: String,
-    /// The source's queue and partition names, for the caller's scope.
-    queue: String,
-    partition: String,
-}
-
-/// Resolve a `link` source on the store and the queue log: a partition of
-/// this tenant, an offset still retained, a frame whose transaction id is the
-/// one named. A link to a link points at what that link points at.
-fn resolve_link_source(
-    store: &HeedStore,
-    qlog: &QLogReader,
-    tenant: &str,
-    from: &LinkFromIn,
-) -> Result<LinkSource, String> {
-    let pid: u64 = match (&from.partition_id, &from.queue, &from.partition) {
-        (Some(id), _, _) => id
-            .parse()
-            .map_err(|_| "from.partitionId is not a partition id (a pop's partitionId; or give queue and partition)".to_string())?,
-        (None, Some(q), Some(p)) => store
-            .read(|r| r.pid_of(tenant, q, p))
-            .map_err(|e| format!("link source read: {e}"))?
-            .ok_or_else(|| format!("source_gone: no partition {p} in {q}"))?,
-        _ => return Err("from needs partitionId, or queue and partition".into()),
-    };
-    let part = store
-        .read(|r| r.partition(pid))
-        .map_err(|e| format!("link source read: {e}"))?
-        .filter(|p| p.tenant == tenant)
-        .ok_or_else(|| format!("source_gone: no partition {pid}"))?;
-    if from.offset < part.log_start || (from.offset as i64) > part.last_offset {
-        return Err(format!(
-            "source_gone: offset {} of {} is not retained",
-            from.offset, part.queue
-        ));
-    }
-    let qid = QLogReader::queue_id_of(tenant, &part.queue);
-    let rec = qlog
-        .read_owned(qid, pid, from.offset)
-        .map_err(|e| format!("link source read: {e}"))?
-        .ok_or_else(|| {
-            format!(
-                "source_gone: offset {} of {} is not readable",
-                from.offset, part.queue
-            )
-        })?;
-    let frames = unpack_frames_ref(&rec.payload).ok_or("link source: a record does not decode")?;
-    let f = frames
-        .get((from.offset - rec.base_offset) as usize)
-        .ok_or("link source: the offset is not in its record")?;
-    if f.txn != from.transaction_id {
-        return Err(format!(
-            "source_mismatch: offset {} holds transaction {:?}, not {:?}",
-            from.offset, f.txn, from.transaction_id
-        ));
-    }
-    let link = match f.link {
-        Some(l) => l,
-        None => crate::frames::LinkRef {
-            qid,
-            pid,
-            offset: from.offset,
-        },
-    };
-    Ok(LinkSource {
-        link,
-        message_id: f.message_id,
-        txn: f.txn.to_string(),
-        queue: part.queue.clone(),
-        partition: part.partition.clone(),
-    })
-}
-
-impl RaftFacade {
-    /// `POST /api/v1/transaction`: every push and ack of the bundle in ONE
-    /// `Transaction` command → ONE entry, all-or-nothing (planner/txn.rs), crash-
-    /// atomic across queue logs by Phase C's present-in-all replay. The wire
-    /// contract is the SQL wire transaction's: HTTP 200, `success` + a flat
-    /// `results` array on commit; `success:false` + `reason` on a rollback.
-    async fn txn_impl(
-        &self,
-        mut ctx: ReqCtx,
-        req: super::TxnReq,
-    ) -> Result<super::TxnOut, RsmError> {
-        let txn_id = uuid_bytes_to_string(&uuidv7_bytes());
-        // A rollback VERDICT answers 200 + `success:false`; a body the wire
-        // refuses (wrong shape, server-owned field) answers a named 4xx.
-        let answer = |status: u16, reason: &str, err: &str| super::TxnOut {
-            status,
-            committed: false,
-            body: serde_json::json!({
-                "transactionId": txn_id,
-                "success": false,
-                "reason": reason,
-                "error": err,
-                "results": [],
-            })
-            .to_string(),
-        };
-        let fail = |reason: &str, err: &str| answer(200, reason, err);
-        let refuse = |reason: &str, err: &str| answer(400, reason, err);
-        // The binary body ([`TXN_BINARY_MAGIC`]): the JSON body without its
-        // pushes (the head), then the pushes as the client's own frames,
-        // compressed by the client group by group, as a framed push carries
-        // them ([`frame_groups`]):
-        //
-        //   "QTB1" | u8 flags | u32 len, head | u32 groups | the groups
-        //
-        // The head's operations keep the first flat ordinals and the groups'
-        // messages take the next ones, in the order they are written; the
-        // riders follow, as in the JSON body.
-        let binary = req.raw.starts_with(TXN_BINARY_MAGIC);
-        let (head, short, bin_groups, bin_blobs) = if binary {
-            let b = &req.raw[TXN_BINARY_MAGIC.len()..];
-            let mut at = 0usize;
-            let parsed = (|| -> Result<_, String> {
-                let flags = wire_take(b, &mut at, 1)?[0];
-                if flags & !TXN_BINARY_SHORT != 0 {
-                    return Err("unknown flags".into());
-                }
-                let n = wire_u32(b, &mut at)?;
-                let head = wire_take(b, &mut at, n)?;
-                let (groups, blobs, _) = frame_groups(b, &mut at)?;
-                if at != b.len() {
-                    return Err("bytes after the last group".into());
-                }
-                Ok((head, flags & TXN_BINARY_SHORT != 0, groups, blobs))
-            })();
-            match parsed {
-                Ok((head, short, groups, blobs)) => {
-                    let head: &[u8] = if head.is_empty() { b"{}" } else { head };
-                    (head, short, groups, blobs)
-                }
-                Err(m) => return Ok(refuse("bad_request", &format!("bad transaction body: {m}"))),
-            }
-        } else {
-            (&req.raw[..], false, Vec::new(), Vec::new())
-        };
-        let mut bin_frames: Vec<Vec<ClientFrame<'_>>> = Vec::with_capacity(bin_groups.len());
-        for (g, blob) in bin_groups.iter().zip(&bin_blobs) {
-            match client_frames(blob, g.count) {
-                Ok(frames) => bin_frames.push(frames),
-                Err(m) => return Ok(refuse("bad_request", &format!("bad transaction body: {m}"))),
-            }
-        }
-        let body: TxnBodyIn = match serde_json::from_slice(head) {
-            Ok(b) => b,
-            Err(e) => {
-                // A rider that is not an array is the common wrong shape: name it.
-                let rider = serde_json::from_slice::<serde_json::Value>(head)
-                    .ok()
-                    .and_then(|v| {
-                        ["operations", "kv", "timers", "positions", "requiredLeases"]
-                            .into_iter()
-                            .find(|k| v.get(*k).is_some_and(|x| !x.is_array() && !x.is_null()))
-                    });
-                let msg = match rider {
-                    Some(k) => {
-                        format!("`{k}` must be an array at the TOP LEVEL of the transaction body")
-                    }
-                    None => format!("bad body: {e}"),
-                };
-                return Ok(refuse("bad_request", &msg));
-            }
-        };
-        // The timers rider: schedules and cancels in one array, as on the
-        // POST /timers route, validated by the timers port.
-        let timer_values: Vec<serde_json::Value> = body
-            .timers
-            .as_deref()
-            .unwrap_or(&[])
-            .iter()
-            .map(|r| serde_json::from_str(r.get()).unwrap_or(serde_json::Value::Null))
-            .collect();
-        // Provenance is the broker's: `producerSub` and every underscore field
-        // (`_messageId`, `_tenant`, ...) are set by the broker, never by a client.
-        for (i, v) in timer_values.iter().enumerate() {
-            if let Some(k) = v.as_object().and_then(|o| {
-                o.keys()
-                    .find(|k| k.starts_with('_') || k.as_str() == "producerSub")
-            }) {
-                return Ok(refuse(
-                    "timers_server_owned_field",
-                    &format!("timers[{i}]: `{k}` is set by the broker and cannot be supplied"),
-                ));
-            }
-        }
-        let mut timer_ops = match crate::rsm::planner::timers::parse_timer_ops(
-            &timer_values,
-            ctx.producer_sub.as_deref(),
-        ) {
-            Ok(o) => o,
-            Err(e) => return Ok(refuse("bad_request", &e.message)),
-        };
-        if crate::rsm::planner::timers::any_headers(&timer_ops)
-            && !self.cluster_allows(crate::rsm::effect::VERSION_8)
-        {
-            return Ok(refuse(
-                "cluster_version",
-                "headers need every node on a broker that reads catalogue version 8",
-            ));
-        }
-        // The rider gets the checks POST /timers makes (handlers/timers.rs and
-        // `Self::timers`): at most 256 ops, names that fit the store with the
-        // route's slack (a schedule's partition becomes a key at the fire),
-        // the horizon, and the payload ceiling. Without them a transaction
-        // could schedule what the route refuses, and a key that does not fit
-        // stops every node in apply.
-        if timer_ops.len() > 256 {
-            return Ok(refuse(
-                "timers_too_many_ops",
-                &format!(
-                    "{} timer ops in one transaction, at most 256",
-                    timer_ops.len()
-                ),
-            ));
-        }
-        {
-            static HORIZON_US: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
-            static MAX_FRAME: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-            let horizon_us = *HORIZON_US.get_or_init(|| {
-                std::env::var("QUEEN_TIMERS_MAX_HORIZON_S")
-                    .ok()
-                    .and_then(|v| v.trim().parse::<i64>().ok())
-                    .filter(|n| *n > 0)
-                    .unwrap_or(7_776_000)
-                    .saturating_mul(1_000_000)
-            });
-            // The payload ceiling plus room for the frame's own fields.
-            let max_frame = *MAX_FRAME.get_or_init(|| {
-                std::env::var("QUEEN_TIMERS_MAX_PAYLOAD_BYTES")
-                    .ok()
-                    .and_then(|v| v.trim().parse::<usize>().ok())
-                    .filter(|n| *n > 0)
-                    .unwrap_or(1024 * 1024)
-                    .saturating_add(64 * 1024)
-            });
-            for (i, op) in timer_ops.iter().enumerate() {
-                super::check_message_key_names(&ctx.tenant, op.queue(), None, Some(op.key()))?;
-                if let crate::rsm::planner::timers::TimerOp::Schedule(s) = op {
-                    super::check_message_key_names(
-                        &ctx.tenant,
-                        &s.queue,
-                        None,
-                        Some(&s.partition),
-                    )?;
-                    if s.delay_us > horizon_us {
-                        return Ok(refuse(
-                            "timer_horizon_exceeded",
-                            &format!(
-                                "timers[{i}]: the delay is beyond the {} s horizon in force here",
-                                horizon_us / 1_000_000
-                            ),
-                        ));
-                    }
-                    if s.frame.len() > max_frame {
-                        return Ok(refuse(
-                            "timers_payload_too_large",
-                            &format!(
-                                "timers[{i}]: the payload is {} bytes, above the timer payload \
-                                 ceiling",
-                                s.frame.len()
-                            ),
-                        ));
-                    }
-                }
-            }
-        }
-        check_timer_scope(&ctx, &timer_ops)?;
-        // The KV rider, validated with the WIRE's limits (024: fewer ops, no
-        // getPrefix inside a transaction).
-        let kv_values: Vec<serde_json::Value> = body
-            .kv
-            .as_deref()
-            .unwrap_or(&[])
-            .iter()
-            .map(|r| serde_json::from_str(r.get()).unwrap_or(serde_json::Value::Null))
-            .collect();
-        let kv_ops = match crate::rsm::planner::kv::parse_ops(
-            &kv_values,
-            &ctx.tenant,
-            true,
-            self.store.max_key_len(),
-            crate::rsm::planner::kv::max_value_bytes(),
-        ) {
-            Ok(o) => o,
-            Err(e) => return Ok(answer(e.status, e.reason, &e.detail)),
-        };
-        check_kv_scope(&ctx, &kv_ops)?;
-        // D20: a `check` goes to the leader only once every member decodes it
-        // (the KV route's own gate, `kv_ops_admitted`). Nothing ran; retryable.
-        if let Err(super::KvFailure::NotYet { reason, detail }) = self.kv_ops_admitted(&kv_ops) {
-            return Ok(answer(503, &reason, &detail));
-        }
-        // The positions rider, validated here (names, offsets, metadata) and
-        // planned inside the same command.
-        let position_ops = match crate::rsm::planner::positions::parse_position_ops(
-            body.positions.as_deref().unwrap_or(&[]),
-            &ctx.tenant,
-        ) {
-            Ok(o) => o,
-            Err(e) => return Ok(fail(e.reason, &e.detail)),
-        };
-        // A position is a consumer group's cursor, set by name: no grant
-        // covers it, so a scoped caller cannot set one.
-        if ctx.scope.is_some() && !position_ops.is_empty() {
-            return Err(RsmError::Forbidden {
-                code: "scope_denied",
-                message: "this credential may not set consumer-group positions".into(),
-            });
-        }
-        let ops = body.operations.unwrap_or_default();
-        if ops.is_empty()
-            && bin_frames.iter().all(|f| f.is_empty())
-            && kv_ops.is_empty()
-            && timer_ops.is_empty()
-            && position_ops.is_empty()
-        {
-            return Ok(fail(
-                "bad_request",
-                "transaction requires an operations array (or a top-level kv/timers/positions \
-                 array)",
-            ));
-        }
-        let mut queue_names = std::collections::BTreeSet::new();
-        for op in &ops {
-            if let Some(queue) = op.queue.as_deref() {
-                queue_names.insert(queue.to_string());
-            }
-            for item in op.items.as_deref().unwrap_or_default() {
-                queue_names.insert(item.queue.as_ref().to_string());
-            }
-        }
-        for op in &timer_ops {
-            queue_names.insert(op.queue().to_string());
-        }
-        for g in &bin_groups {
-            queue_names.insert(g.queue.to_string());
-        }
-        let encrypted_queues = self.encrypted_queues(&ctx.tenant, queue_names).await?;
-        if let Err(error) = self.encrypt_timer_ops(&mut timer_ops, &encrypted_queues) {
-            return Ok(fail("bad_request", &error));
-        }
-        let mut hints: Vec<String> = body
-            .required_leases
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect();
-
-        // 1. Flatten. Pushes resolve exactly like `push_impl` (minted id, txn,
-        //    default partition, intra-bundle same-txn collapse); acks are kept
-        //    per consumer group for target resolution.
-        struct TxnPush {
-            flat: usize,
-            message_id: String,
-            txn: String,
-            queue: String,
-            follower_of: Option<usize>, // index into `pushes`
-            hash: [u8; 16],
-            frame: bytes::Bytes,
-        }
-        let mut pushes: Vec<TxnPush> = Vec::new();
-        let mut seen: std::collections::HashMap<(String, String, String), usize> =
-            std::collections::HashMap::new();
-        let mut groups: indexed_groups::Groups = indexed_groups::Groups::new();
-        // consumer group → its ack flats
-        let mut acks_by_group: std::collections::BTreeMap<String, Vec<AckFlat>> =
-            std::collections::BTreeMap::new();
-        let mut ack_txn: Vec<(usize, String, AckStatus)> = Vec::new();
-        let mut flat = 0usize;
-
-        // `prebuilt`: the message's id and frame as the client built them (the
-        // binary body); the frame is used as it is when nothing has to be added
-        // to it, and built here around the client's id otherwise.
-        // `headers`: the message's checked block. `link`: a link frame, which
-        // goes into the log as it is (a link is never encrypted and names no
-        // producer: it stands for a message that already has both).
-        #[allow(clippy::too_many_arguments)]
-        let mut add_push = |queue: &str,
-                            partition: Option<&str>,
-                            payload: &[u8],
-                            txn_in: Option<&str>,
-                            trace_id: Option<&str>,
-                            prebuilt: Option<([u8; 16], bytes::Bytes)>,
-                            headers: Option<&[u8]>,
-                            link: Option<([u8; 16], bytes::Bytes)>,
-                            flat: usize,
-                            pushes: &mut Vec<TxnPush>|
-         -> Result<(), RsmError> {
-            if txn_too_long(txn_in) {
-                return Err(RsmError::Rejected {
-                    code: "bad_request".into(),
-                    message: format!("transactionId exceeds the {MAX_TXN_BYTES}-byte limit"),
-                });
-            }
-            let mid = match (&link, &prebuilt) {
-                (Some((id, _)), _) | (None, Some((id, _))) => *id,
-                (None, None) => uuidv7_bytes(),
-            };
-            let mid_str = uuid_bytes_to_string(&mid);
-            let txn = txn_in
-                .map(str::to_string)
-                .unwrap_or_else(|| mid_str.clone());
-            let partition = partition
-                .filter(|p| !p.is_empty())
-                .unwrap_or("Default")
-                .to_string();
-            super::check_message_key_names(&ctx.tenant, queue, None, Some(&partition))?;
-            super::check_scope(
-                &ctx,
-                Ask::Produce {
-                    queue,
-                    partition: &partition,
-                },
-            )?;
-            let key = (queue.to_string(), partition.clone(), txn.clone());
-            let follower_of = seen.get(&key).copied();
-            let idx = pushes.len();
-            let frame = if follower_of.is_none() {
-                seen.insert(key, idx);
-                groups.push(queue, &partition, idx);
-                let encrypt = encrypted_queues.contains(queue);
-                match (link, prebuilt) {
-                    (Some((_, frame)), _) => frame,
-                    (None, Some((_, frame))) if !encrypt && ctx.producer_sub.is_none() => frame,
-                    _ => {
-                        let (payload, encrypted) = self.encode_payload(encrypt, payload, queue);
-                        pack_frames(&[FrameIn {
-                            message_id: mid,
-                            txn: &txn,
-                            // Invalid trace ids are deliberately ignored, matching the
-                            // permissive transaction wire contract.
-                            trace_id: trace_id.and_then(uuid_string_to_bytes),
-                            producer_sub: ctx.producer_sub.as_deref(),
-                            payload: &payload,
-                            encrypted,
-                            headers,
-                            link: None,
-                        }])
-                        .into()
-                    }
-                }
-            } else {
-                bytes::Bytes::new()
-            };
-            pushes.push(TxnPush {
-                flat,
-                message_id: mid_str,
-                hash: txn_hash128(&txn),
-                txn,
-                queue: queue.to_string(),
-                follower_of,
-                frame,
-            });
-            Ok(())
-        };
-
-        for op in &ops {
-            match op.ty.as_str() {
-                "push" => {
-                    if let Some(items) = &op.items {
-                        for it in items {
-                            let block = match txn_headers(it.headers.as_ref(), self) {
-                                Ok(b) => b,
-                                Err(e) => return Ok(fail("bad_request", &e)),
-                            };
-                            add_push(
-                                it.queue.as_ref(),
-                                it.partition.as_deref(),
-                                it.payload.get().as_bytes(),
-                                it.transaction_id.as_deref(),
-                                it.trace_id.as_deref(),
-                                None,
-                                block.as_deref(),
-                                None,
-                                flat,
-                                &mut pushes,
-                            )?;
-                            flat += 1;
-                        }
-                    } else {
-                        let (Some(q), Some(pl)) = (op.queue.as_deref(), op.payload) else {
-                            return Ok(fail(
-                                "bad_request",
-                                "a push operation needs queue and payload",
-                            ));
-                        };
-                        let block = match txn_headers(op.headers.as_ref(), self) {
-                            Ok(b) => b,
-                            Err(e) => return Ok(fail("bad_request", &e)),
-                        };
-                        add_push(
-                            q,
-                            op.partition.as_deref(),
-                            pl.get().as_bytes(),
-                            op.transaction_id.as_deref(),
-                            op.trace_id.as_deref(),
-                            None,
-                            block.as_deref(),
-                            None,
-                            flat,
-                            &mut pushes,
-                        )?;
-                        flat += 1;
-                    }
-                }
-                "link" => {
-                    if !self.cluster_allows(crate::rsm::effect::VERSION_8) {
-                        return Ok(fail(
-                            "cluster_version",
-                            "link needs every node on a broker that reads catalogue version 8",
-                        ));
-                    }
-                    let (Some(q), Some(from)) = (op.queue.as_deref(), op.from.as_ref()) else {
-                        return Ok(fail(
-                            "bad_request",
-                            "a link operation needs queue and from {partitionId, offset, transactionId}",
-                        ));
-                    };
-                    let Some(ql) = self.qlog_reader.clone() else {
-                        return Ok(fail(
-                            "bad_request",
-                            "link needs the queue log (QUEEN_RAFT_QLOG)",
-                        ));
-                    };
-                    let block = match txn_headers(op.headers.as_ref(), self) {
-                        Ok(b) => b,
-                        Err(e) => return Ok(fail("bad_request", &e)),
-                    };
-                    let store = self.store.clone();
-                    let tenant = ctx.tenant.clone();
-                    let from = LinkFromIn {
-                        partition_id: from.partition_id.clone(),
-                        queue: from.queue.clone(),
-                        partition: from.partition.clone(),
-                        offset: from.offset,
-                        transaction_id: from.transaction_id.clone(),
-                        consumer_group: from.consumer_group.clone(),
-                    };
-                    let from_group = from
-                        .consumer_group
-                        .clone()
-                        .filter(|g| !g.is_empty())
-                        .unwrap_or_else(|| QUEUE_MODE_GROUP.to_string());
-                    let resolved = tokio::task::spawn_blocking(move || {
-                        resolve_link_source(&store, &ql, &tenant, &from)
-                    })
-                    .await
-                    .map_err(|e| RsmError::Internal(format!("link source task: {e}")))?;
-                    let src = match resolved {
-                        Ok(src) => src,
-                        Err(e) => {
-                            let reason = if e.starts_with("source_gone") {
-                                "source_gone"
-                            } else if e.starts_with("source_mismatch") {
-                                "source_mismatch"
-                            } else {
-                                "bad_request"
-                            };
-                            return Ok(fail(reason, &e));
-                        }
-                    };
-                    // A credential that may write the target forwards only what
-                    // it may read at the source.
-                    if super::check_scope(
-                        &ctx,
-                        Ask::Consume {
-                            queue: crate::rsm::route::shown_name(&src.queue),
-                            partition: Some(&src.partition),
-                            group: &from_group,
-                        },
-                    )
-                    .is_err()
-                    {
-                        return Ok(fail(
-                            "scope_denied",
-                            &format!("this credential may not read {}", src.queue),
-                        ));
-                    }
-                    let target_cfg = self.queue_config_of(&ctx.tenant, q).await?;
-                    if target_cfg.as_ref().is_some_and(|c| c.is_reader()) {
-                        return Ok(fail(
-                            "reading_queue",
-                            &format!("{q} reads other queues: link into an ordinary queue"),
-                        ));
-                    }
-                    let frame: bytes::Bytes = pack_frames(&[FrameIn {
-                        message_id: src.message_id,
-                        txn: &src.txn,
-                        trace_id: None,
-                        producer_sub: None,
-                        payload: &[],
-                        encrypted: false,
-                        headers: block.as_deref(),
-                        link: Some(src.link),
-                    }])
-                    .into();
-                    add_push(
-                        q,
-                        op.partition.as_deref(),
-                        &[],
-                        Some(&src.txn),
-                        None,
-                        None,
-                        None,
-                        Some((src.message_id, frame)),
-                        flat,
-                        &mut pushes,
-                    )?;
-                    flat += 1;
-                }
-                "ack" => {
-                    let txn = op.transaction_id.clone().unwrap_or_default();
-                    let group = op
-                        .consumer_group
-                        .clone()
-                        .filter(|g| !g.is_empty())
-                        .unwrap_or_else(|| QUEUE_MODE_GROUP.to_string());
-                    let status = ack_status_of(op.status.as_deref());
-                    let lease = op.lease_id.clone().filter(|l| !l.is_empty());
-                    if let Some(l) = &lease {
-                        hints.push(l.clone());
-                    }
-                    let pid = match op.partition_id.as_deref().unwrap_or("").parse::<u64>() {
-                        Ok(p) => p,
-                        Err(_) => {
-                            return Ok(fail("bad_request", "partitionId is not a partition id"))
-                        }
-                    };
-                    acks_by_group.entry(group).or_default().push(AckFlat {
-                        index: flat,
-                        txn: txn.clone(),
-                        pid,
-                        worker: lease.unwrap_or_default(),
-                        status,
-                        error: op.error.clone(),
-                    });
-                    ack_txn.push((flat, txn, status));
-                    flat += 1;
-                }
-                "kv" | "timer" | "timers" => {
-                    return Ok(refuse(
-                        "bad_request",
-                        "kv and timer operations are TOP-LEVEL arrays of the request \
-                         (\"kv\":[...], \"timers\":[...]), never elements of `operations`",
-                    ))
-                }
-                "" => {
-                    return Ok(refuse(
-                        "bad_request",
-                        "every transaction operation needs a `type` of push, link or ack",
-                    ))
-                }
-                other => {
-                    return Ok(refuse(
-                        "bad_request",
-                        &format!(
-                        "transaction supports only push, link and ack operations, got `{other}`; \
-                             kv and timer operations go in the TOP LEVEL `kv` / `timers` arrays"
-                    ),
-                    ))
-                }
-            }
-        }
-
-        // The binary body's messages take the flat ordinals after the head's
-        // operations. `bin_spans`: where each group's messages lie in `pushes`.
-        let mut bin_spans: Vec<(usize, usize)> = Vec::with_capacity(bin_groups.len());
-        for ((g, blob), frames) in bin_groups.iter().zip(&bin_blobs).zip(&bin_frames) {
-            let start = pushes.len();
-            for f in frames {
-                add_push(
-                    g.queue,
-                    Some(g.partition),
-                    f.payload,
-                    Some(f.txn),
-                    None,
-                    Some((f.id, blob.slice(f.at.clone()))),
-                    f.headers,
-                    None,
-                    flat,
-                    &mut pushes,
-                )?;
-                flat += 1;
-            }
-            bin_spans.push((start, pushes.len()));
-        }
-
-        // The riders take the flat ordinals after the operations (the SQL wire's
-        // layout: operations keep their indices, the riders append).
-        let kv_base = flat;
-        flat += kv_ops.len();
-        let timers_base = flat;
-        flat += timer_ops.len();
-        let positions_base = flat;
-        let positions_len = position_ops.len();
-        flat += positions_len;
-
-        // The single unambiguous lease hint is every lease-less ack's worker
-        // (the JS/Go builders put the pop's leaseId in `requiredLeases`).
-        let unique_hint: Option<String> = {
-            let mut it = hints.iter();
-            match it.next() {
-                Some(first) if it.all(|h| h == first) => Some(first.clone()),
-                _ => None,
-            }
-        };
-
-        // 2. The command: one PushCommand per (queue, partition), one ack
-        //    target per (pid, group, worker).
-        let mut push_cmds: Vec<PushCommand> = Vec::with_capacity(groups.len());
-        let mut push_members: Vec<Vec<usize>> = Vec::with_capacity(groups.len());
-        for (ordinal, g) in groups.iter().enumerate() {
-            let items: Vec<PushItem> = g
-                .members
-                .iter()
-                .map(|&i| PushItem {
-                    hash: pushes[i].hash,
-                    frame: pushes[i].frame.clone(),
-                })
-                .collect();
-            // Read here, where the frames were just built, not on the cycle
-            // thread.
-            let links = Links::of(&items);
-            push_cmds.push(PushCommand {
-                request_id: derived_request_id(ctx.request_id, ordinal as u32),
-                tenant: ctx.tenant.clone(),
-                queue: g.queue.clone(),
-                partition: g.partition.clone(),
-                items,
-                create_cfg: default_queue_config(&g.queue),
-                links,
-            });
-            push_members.push(g.members.clone());
-        }
-        // The client's compressed bytes as a partition's stored form, as a
-        // framed push does it: when the group is the whole of what this bundle
-        // appends to its partition, in order, and its frames go into the log
-        // exactly as they came (no producer identity, not a queue that
-        // encrypts, no transaction id twice). Anything else is compressed here
-        // as before.
-        if binary && ctx.producer_sub.is_none() && crate::rsm::qlog::codec::level() > 0 {
-            use crate::rsm::qlog::codec;
-            let whole = |&(start, end): &(usize, usize)| {
-                end > start
-                    && push_members
-                        .iter()
-                        .any(|m| m.len() == end - start && m.iter().copied().eq(start..end))
-            };
-            let as_sent = bin_groups
-                .iter()
-                .zip(&bin_blobs)
-                .zip(&bin_spans)
-                .filter(|((g, _), span)| whole(span) && !encrypted_queues.contains(g.queue))
-                .map(|(pair, _)| pair);
-            if self.early_codec() {
-                for (g, raw) in as_sent {
-                    codec::preseed(raw, g.z.to_vec());
-                }
-            } else if self.offload && *FORWARD_STORED_FORMS {
-                // Another node leads: the stored forms travel beside the
-                // forwarded command, and the leader files them the same way.
-                let forms: Vec<super::StoredForm> = as_sent
-                    .map(|(g, raw)| super::StoredForm {
-                        key: codec::early_key(raw),
-                        raw_len: raw.len() as u32,
-                        z: bytes::Bytes::copy_from_slice(g.z),
-                    })
-                    .collect();
-                if !forms.is_empty() {
-                    ctx.stored_forms = Some(Arc::new(forms));
-                }
-            }
-        }
-        let mut targets: Vec<AckTarget> = Vec::new();
-        // A step's finish writes the rows its prepare's engine computed for
-        // its acks (`planner/cross.rs`): they are not resolved again (their
-        // leases are the step's since its prepare, released by this finish).
-        let finishing = matches!(ctx.cross, Some(super::CrossRole::Finish { .. }));
-        for (group, mut flats) in acks_by_group.into_iter().filter(|_| !finishing) {
-            if let Some(h) = &unique_hint {
-                for f in flats.iter_mut().filter(|f| f.worker.is_empty()) {
-                    f.worker = h.clone();
-                }
-            }
-            let resolved = self.resolve_acks(&ctx, &group, flats).await?;
-            let (t, _per_item, bad) = resolved.map_err(RsmError::Internal)?;
-            if let Some(denied) = scope_denial(&bad) {
-                return Err(denied);
-            }
-            if let Some((_, why)) = bad.first() {
-                return Ok(fail(
-                    "rejected_ack",
-                    &format!("QTXN {why}; the transaction rolled back"),
-                ));
-            }
-            targets.extend(t);
-        }
-        // Dashboard tallies per ack target, taken before the targets move into
-        // the command: (queue, ok items, failed items), as the ack path counts.
-        let ack_tallies: Vec<(String, u64, u64)> = targets
-            .iter()
-            .map(|t| {
-                let ok = t.items.iter().filter(|i| i.status == AckStatus::Ok).count() as u64;
-                (t.queue.clone(), ok, t.items.len() as u64 - ok)
-            })
-            .collect();
-
-        // A transaction whose KV rider reads is answered at its own position
-        // in the log, as a KV call is ([`crate::rsm::kv_reads`]): registered
-        // before it is submitted, rendered by apply right after its last
-        // effect, the no-op every such transaction logs (`TxnCommand::reads`).
-        let reads_kv = kv_ops.iter().any(crate::rsm::planner::kv::KvOp::is_read);
-        let kv_registered = reads_kv
-            .then(|| {
-                crate::rsm::kv_reads::global().register(ctx.request_id, &ctx.tenant, &kv_ops, false)
-            })
-            .flatten();
-        let cmd = Command::Transaction(crate::rsm::batcher::TxnCommand {
-            request_id: ctx.request_id,
-            tenant: ctx.tenant.clone(),
-            pushes: push_cmds,
-            acks: targets,
-            positional_acks: Vec::new(),
-            kv: kv_ops.clone(),
-            timers: timer_ops,
-            extra_effects: Vec::new(),
-            allow_duplicate: false,
-            positions: position_ops,
-            engine_acks: Default::default(),
-        });
-        // One group's part of a step across namespaces (`planner/cross.rs`):
-        // the transaction travels inside the step's own command.
-        let reply = match ctx.cross.clone() {
-            None => self.submit(&ctx, cmd).await?,
-            Some(role) => {
-                let Command::Transaction(t) = &cmd else {
-                    return Err(RsmError::Internal("a step's part is a transaction".into()));
-                };
-                let bytes = postcard::to_allocvec(t)
-                    .map_err(|e| RsmError::Internal(format!("a step's part: {e}")))?;
-                use crate::rsm::planner::catalog::{CatalogCommand, CatalogOp};
-                let (op, prepare, commit) = match role {
-                    super::CrossRole::Prepare {
-                        step,
-                        deadline_us,
-                        groups,
-                        decider,
-                    } => {
-                        // Store JSON parts verbatim (wire-compatible with
-                        // older nodes) and non-UTF-8 / binary `QTB1` parts as
-                        // lossless `"b64:<standard-base64>"` so the resolver
-                        // can replay binary cross-steps without U+FFFD
-                        // corruption.
-                        let body = if req.raw.starts_with(TXN_BINARY_MAGIC)
-                            || std::str::from_utf8(&req.raw).is_err()
-                        {
-                            use base64::Engine as _;
-                            format!(
-                                "b64:{}",
-                                base64::engine::general_purpose::STANDARD.encode(&req.raw)
-                            )
-                        } else {
-                            String::from_utf8_lossy(&req.raw).into_owned()
-                        };
-                        (
-                            CatalogOp::CrossPrepare {
-                                step,
-                                body,
-                                cmd: bytes,
-                                deadline_us,
-                                groups,
-                                decider,
-                            },
-                            true,
-                            false,
-                        )
-                    }
-                    super::CrossRole::Finish { step, commit } => (
-                        CatalogOp::CrossFinish {
-                            step,
-                            commit,
-                            cmd: bytes,
-                        },
-                        false,
-                        commit,
-                    ),
-                };
-                let step_cmd = Command::Catalog(CatalogCommand {
-                    request_id: ctx.request_id,
-                    tenant: ctx.tenant.clone(),
-                    op,
-                });
-                let reply = self.submit(&ctx, step_cmd).await?;
-                if prepare {
-                    let vote = match reply {
-                        Reply::Done { .. } => serde_json::json!({"vote": "yes"}),
-                        Reply::Refused(r) if !r.retryable => serde_json::json!({
-                            "vote": "no",
-                            "reason": r.code,
-                            "error": r.message,
-                        }),
-                        other => return Err(reply_error(other)),
-                    };
-                    return Ok(super::TxnOut {
-                        status: 200,
-                        committed: false,
-                        body: vote.to_string(),
-                    });
-                }
-                match reply {
-                    // Nothing was prepared here, or it finished already.
-                    Reply::Done {
-                        outcome: crate::rsm::entry::Outcome::Empty,
-                        ..
-                    } => {
-                        return Ok(super::TxnOut {
-                            status: 200,
-                            committed: commit,
-                            body: serde_json::json!({
-                                "transactionId": txn_id,
-                                "success": commit,
-                                "finished": true,
-                                "results": [],
-                            })
-                            .to_string(),
-                        })
-                    }
-                    other => other,
-                }
-            }
-        };
-        let out = match reply {
-            Reply::Done { outcome, .. } => crate::rsm::batcher::TxnOutcome::from_outcome(&outcome)
-                .ok_or_else(|| {
-                    RsmError::Internal("transaction got a non-transaction outcome".into())
-                })?,
-            // A standby takes no transaction: the client retries it, whole,
-            // rather than reading a failed one.
-            Reply::Refused(r) if r.code == crate::rsm::link::STANDBY_CODE => {
-                return Err(RsmError::Standby)
-            }
-            Reply::Refused(r) => return Ok(fail(&r.code, &r.message)),
-            other => return Err(reply_error(other)),
-        };
-
-        // A lost `required` KV precondition rolled the whole bundle back: 024's
-        // precondition body (failedIndex in the FLAT space, kvReason, version,
-        // value), HTTP 200.
-        if let Some(f) = &out.kv.failed {
-            let detail = crate::rsm::planner::kv::precondition_detail(&kv_ops, f);
-            let mut body = serde_json::json!({
-                "transactionId": txn_id,
-                "success": false,
-                "reason": "kv_precondition",
-                "error": "QKV a required KV precondition failed; the transaction rolled back",
-                "results": [],
-                "ok": false,
-            });
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&detail) {
-                body["failedIndex"] = v
-                    .get("index")
-                    .and_then(|x| x.as_u64())
-                    .map(|n| serde_json::Value::from(kv_base + n as usize))
-                    .unwrap_or(serde_json::Value::Null);
-                body["kvReason"] = v.get("reason").cloned().unwrap_or(serde_json::Value::Null);
-                body["version"] = v.get("version").cloned().unwrap_or(serde_json::Value::Null);
-                body["value"] = v.get("value").cloned().unwrap_or(serde_json::Value::Null);
-            }
-            return Ok(super::TxnOut {
-                status: 200,
-                body: body.to_string(),
-                committed: false,
-            });
-        }
-
-        // 3. Render: one result per flat ordinal, the SQL wire's shapes.
-        let mut results: Vec<serde_json::Value> = vec![serde_json::Value::Null; flat];
-        if !kv_ops.is_empty() {
-            let vals = if reads_kv {
-                // Rendered by apply at the transaction's own position, never
-                // read off this node's state as it is now: that can hold a
-                // later command's write (Jepsen W32, G1c). Registered ids are
-                // unique (minted here per call, D6).
-                let Some(reg) = &kv_registered else {
-                    return Err(RsmError::Internal(
-                        "txn kv read: the transaction's id was already registered".into(),
-                    ));
-                };
-                match kv::rendered(reg, &ctx).await {
-                    Some(answer) => {
-                        answer.map_err(|e| RsmError::Internal(format!("txn kv render: {e}")))?
-                    }
-                    // Committed, but its answer is gone: the outcome is unknown
-                    // to the client, never answered from later state.
-                    None => return Err(RsmError::Timeout),
-                }
-            } else {
-                // No read: the verdicts alone (024 §6.4).
-                let store = self.store.clone();
-                let tenant = ctx.tenant.clone();
-                let ops2 = kv_ops.clone();
-                let pre = out.kv.results.clone();
-                let now = wall_micros();
-                tokio::task::spawn_blocking(move || {
-                    store.read(|r| {
-                        crate::rsm::planner::kv::render_call(r, &tenant, &ops2, &pre, now)
-                    })
-                })
-                .await
-                .map_err(|e| RsmError::Internal(format!("txn kv render: {e}")))?
-                .map_err(|e| RsmError::Internal(format!("txn kv render: {e}")))?
-            };
-            for (i, v) in vals.into_iter().enumerate() {
-                let mut obj = match v {
-                    serde_json::Value::Object(m) => m,
-                    other => {
-                        let mut m = serde_json::Map::new();
-                        m.insert("result".to_string(), other);
-                        m
-                    }
-                };
-                obj.insert("opIndex".to_string(), serde_json::Value::from(i));
-                obj.insert("index".to_string(), serde_json::Value::from(kv_base + i));
-                obj.insert("type".to_string(), serde_json::Value::String("kv".into()));
-                results[kv_base + i] = serde_json::Value::Object(obj);
-            }
-        }
-        // With `short` (the binary body's flag) the pushes' and the acks'
-        // results are counted, not rendered: the client built the messages and
-        // their ids itself, and a committed bundle settled every ack.
-        let mut verdict_mid: Vec<Option<String>> = vec![None; pushes.len()];
-        let mut stored = 0usize;
-        for (g, members) in push_members.iter().enumerate() {
-            for (k, &i) in members.iter().enumerate() {
-                let created = matches!(
-                    out.pushes.get(g).and_then(|o| o.items.get(k)),
-                    Some(PushVerdict::Created { .. })
-                );
-                stored += created as usize;
-                if short {
-                    continue;
-                }
-                verdict_mid[i] = Some(pushes[i].message_id.clone());
-                // A committed bundle's only duplicate is a link the partition
-                // already held: done, as asked.
-                let link = crate::frames::all_links(&pushes[i].frame);
-                let mut r = serde_json::json!({
-                    "index": pushes[i].flat,
-                    "type": if link { "link" } else { "push" },
-                    "success": created || link,
-                    "transactionId": pushes[i].txn,
-                    "messageId": pushes[i].message_id,
-                    "queueName": pushes[i].queue,
-                });
-                if link && !created {
-                    r["duplicate"] = serde_json::Value::Bool(true);
-                }
-                results[pushes[i].flat] = r;
-            }
-        }
-        for p in pushes.iter().filter(|_| !short) {
-            if let Some(leader) = p.follower_of {
-                results[p.flat] = serde_json::json!({
-                    "index": p.flat,
-                    "type": "push",
-                    "success": true,
-                    "transactionId": p.txn,
-                    "messageId": verdict_mid[leader].clone().unwrap_or_default(),
-                    "queueName": p.queue,
-                    "duplicate": true,
-                });
-            }
-        }
-        for (i, v) in out.timers.iter().enumerate() {
-            let mut obj = match v.clone() {
-                serde_json::Value::Object(m) => m,
-                other => {
-                    let mut m = serde_json::Map::new();
-                    m.insert("result".to_string(), other);
-                    m
-                }
-            };
-            obj.insert("opIndex".to_string(), serde_json::Value::from(i));
-            obj.insert(
-                "index".to_string(),
-                serde_json::Value::from(timers_base + i),
-            );
-            obj.insert(
-                "type".to_string(),
-                serde_json::Value::String("timer".into()),
-            );
-            if timers_base + i < results.len() {
-                results[timers_base + i] = serde_json::Value::Object(obj);
-            }
-        }
-        let txn_dlq = ack_txn
-            .iter()
-            .filter(|(_, _, st)| matches!(st, AckStatus::Dlq))
-            .count() as u64;
-        let acked = ack_txn.len();
-        for (i, txn, status) in ack_txn.into_iter().filter(|_| !short) {
-            results[i] = serde_json::json!({
-                "index": i,
-                "type": "ack",
-                "success": true,
-                "transactionId": txn,
-                "error": serde_json::Value::Null,
-                "dlq": matches!(status, AckStatus::Dlq),
-            });
-        }
-        for i in 0..positions_len {
-            results[positions_base + i] = serde_json::json!({
-                "index": positions_base + i,
-                "opIndex": i,
-                "type": "position",
-                "success": true,
-            });
-        }
-        // Dashboard counters (data.rs ≈6090): one transaction, and one per
-        // distinct queue it pushed to; its DLQ filings. And per queue what it
-        // stored and settled, which a push or an ack call would have counted:
-        // without them a pipeline that acks and forwards in one transaction
-        // shows pops never acked upstream and acks never pushed downstream.
-        if let Some(m) = crate::metrics::global() {
-            m.transactions
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
-            for p in &pushes {
-                if seen.insert(p.queue.as_str()) {
-                    m.per_queue.add_transaction(&ctx.tenant, &p.queue);
-                }
-            }
-            for (g, members) in push_members.iter().enumerate() {
-                let stored = members
-                    .iter()
-                    .enumerate()
-                    .filter(|&(k, _)| {
-                        matches!(
-                            out.pushes.get(g).and_then(|o| o.items.get(k)),
-                            Some(PushVerdict::Created { .. })
-                        )
-                    })
-                    .count() as u64;
-                if let Some(&first) = members.first() {
-                    m.per_queue
-                        .add_pushed(&ctx.tenant, &pushes[first].queue, stored);
-                }
-            }
-            for (q, ok, failed) in &ack_tallies {
-                m.per_queue.add_settled(&ctx.tenant, q, *ok, *failed);
-            }
-            if txn_dlq > 0 {
-                m.dlq_moved
-                    .fetch_add(txn_dlq, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
-        let body = if short {
-            results.retain(|r| !r.is_null());
-            serde_json::json!({
-                "transactionId": txn_id,
-                "success": true,
-                "results": results,
-                "pushed": stored,
-                "duplicate": pushes.len() - stored,
-                "acked": acked,
-            })
-        } else {
-            serde_json::json!({
-                "transactionId": txn_id,
-                "success": true,
-                "results": results,
-            })
-        };
-        Ok(super::TxnOut {
-            status: 200,
-            body: body.to_string(),
-            committed: true,
-        })
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3846,20 +2527,6 @@ static FORWARD_STORED_FORMS: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| crate::config::env_bool("QUEEN_PUSH_FORWARD_STORED", true));
 /// Largest uncompressed binary push body accepted.
 const PUSH_BINARY_MAX_RAW: usize = 256 * 1024 * 1024;
-/// First bytes of a binary transaction body ([`RaftFacade::txn_impl`]).
-pub(crate) const TXN_BINARY_MAGIC: &[u8] = b"QTB1";
-/// Binary transaction flag: the answer leaves out the pushes' and the acks'
-/// results and counts them; the riders' results stay, with their flat indices.
-pub(crate) const TXN_BINARY_SHORT: u8 = 2;
-
-/// One group of a body made of client-built frames ([`frame_groups`]).
-struct FrameGroup<'a> {
-    queue: &'a str,
-    partition: &'a str,
-    count: usize,
-    /// The group's frames as the client compressed them: one zstd frame.
-    z: &'a [u8],
-}
 
 /// One frame of a decompressed group ([`client_frames`]).
 struct ClientFrame<'a> {
@@ -3872,51 +2539,12 @@ struct ClientFrame<'a> {
     at: std::ops::Range<usize>,
 }
 
-fn wire_take<'a>(b: &'a [u8], p: &mut usize, n: usize) -> Result<&'a [u8], String> {
-    let end = p.checked_add(n).ok_or_else(|| "truncated".to_string())?;
-    let s = b.get(*p..end).ok_or_else(|| "truncated".to_string())?;
-    *p = end;
-    Ok(s)
-}
-
-fn wire_u16(b: &[u8], p: &mut usize) -> Result<usize, String> {
-    Ok(u16::from_le_bytes(wire_take(b, p, 2)?.try_into().expect("2 bytes")) as usize)
-}
-
-fn wire_u32(b: &[u8], p: &mut usize) -> Result<usize, String> {
-    Ok(u32::from_le_bytes(wire_take(b, p, 4)?.try_into().expect("4 bytes")) as usize)
-}
-
-/// The groups of client-built frames that a binary push
-/// ([`PUSH_BINARY_FRAMES`]) and a binary transaction ([`TXN_BINARY_MAGIC`])
-/// carry, read from `body` at `*p`:
-///
-/// ```text
-/// u32 groups | per group: u16 len, queue | u16 len, partition | u32 n | u32 z_len | z
-/// ```
-///
-/// `z` is ONE zstd frame of the group's `n` frames. Each group is decompressed
-/// by the codec's own decoder, the one every later read of it uses. Returns
-/// the groups, their decompressed bytes, and what those weigh.
-#[allow(clippy::type_complexity)]
-fn frame_groups<'a>(
-    body: &'a [u8],
-    p: &mut usize,
-) -> Result<(Vec<FrameGroup<'a>>, Vec<bytes::Bytes>, usize), String> {
-    use crate::rsm::qlog::codec;
-    let n_groups = wire_u32(body, p)?;
-    let mut groups: Vec<FrameGroup<'a>> = Vec::with_capacity(n_groups.min(1024));
-    let mut blobs: Vec<bytes::Bytes> = Vec::with_capacity(n_groups.min(1024));
+/// The frames of a framed body's groups (`super::txn_body`), inflated: each by
+/// the codec's own decoder, the one every later read of it uses.
+fn inflate_groups(groups: &[FrameGroup<'_>]) -> Result<Vec<bytes::Bytes>, String> {
+    let mut blobs = Vec::with_capacity(groups.len());
     let mut weight = 2usize;
-    for _ in 0..n_groups {
-        let n = wire_u16(body, p)?;
-        let queue = std::str::from_utf8(wire_take(body, p, n)?).map_err(|_| "queue".to_string())?;
-        let n = wire_u16(body, p)?;
-        let partition =
-            std::str::from_utf8(wire_take(body, p, n)?).map_err(|_| "partition".to_string())?;
-        let count = wire_u32(body, p)?;
-        let n = wire_u32(body, p)?;
-        let z = wire_take(body, p, n)?;
+    for z in groups.iter().map(|g| g.z) {
         if zstd::zstd_safe::find_frame_compressed_size(z).ok() != Some(z.len()) {
             return Err("a group is not exactly one zstd frame".into());
         }
@@ -3926,38 +2554,23 @@ fn frame_groups<'a>(
                 return Err("the uncompressed body is too large".into());
             }
         }
-        let raw = codec::decompress(z).map_err(|e| format!("zstd: {e}"))?;
+        let raw = crate::rsm::qlog::codec::decompress(z).map_err(|e| format!("zstd: {e}"))?;
         weight = weight.saturating_add(raw.len());
         if weight > PUSH_BINARY_MAX_RAW {
             return Err("the uncompressed body is too large".into());
         }
-        groups.push(FrameGroup {
-            queue,
-            partition,
-            count,
-            z,
-        });
         blobs.push(bytes::Bytes::from(raw));
     }
-    Ok((groups, blobs, weight))
+    Ok(blobs)
 }
 
 /// What the groups of a framed body declare they inflate to (each zstd
-/// frame's content size, which the codec's decoder requires), read from
-/// `p` without inflating anything: what admission charges up front.
-fn frame_groups_declared(body: &[u8], mut p: usize) -> Result<usize, String> {
-    let p = &mut p;
-    let n_groups = wire_u32(body, p)?;
+/// frame's content size, which the codec's decoder requires), without
+/// inflating anything: what admission charges up front.
+fn declared_bytes(groups: &[FrameGroup<'_>]) -> Result<usize, String> {
     let mut total = 2usize;
-    for _ in 0..n_groups {
-        let n = wire_u16(body, p)?;
-        wire_take(body, p, n)?;
-        let n = wire_u16(body, p)?;
-        wire_take(body, p, n)?;
-        wire_u32(body, p)?;
-        let n = wire_u32(body, p)?;
-        let z = wire_take(body, p, n)?;
-        let declared = match zstd::zstd_safe::get_frame_content_size(z) {
+    for g in groups {
+        let declared = match zstd::zstd_safe::get_frame_content_size(g.z) {
             Ok(Some(d)) => d.min(usize::MAX as u64) as usize,
             _ => return Err("a group's zstd frame does not declare its size".into()),
         };
@@ -3977,8 +2590,8 @@ fn client_frames(raw: &[u8], count: usize) -> Result<Vec<ClientFrame<'_>>, Strin
     let mut p = 0usize;
     for _ in 0..count {
         let start = p;
-        let n = wire_u32(raw, &mut p)?;
-        let b = wire_take(raw, &mut p, n)?;
+        let n = take_u32(raw, &mut p)?;
+        let b = take(raw, &mut p, n)?;
         // No flag but the headers one (catalogue version 8): a client never
         // sends a trace id, a producer, an encrypted payload or a link.
         if b.len() < 19 || (b[0] & !FRAME_FLAG_HEADERS) != 0 {
@@ -4130,13 +2743,7 @@ struct PushResolved {
 /// 10,000); more is refused `too_many_items` (400).
 fn push_max_items() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| {
-        std::env::var("QUEEN_PUSH_MAX_ITEMS")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|n| *n > 0)
-            .unwrap_or(10_000)
-    })
+    *V.get_or_init(|| crate::config::env_positive("QUEEN_PUSH_MAX_ITEMS", 10_000))
 }
 
 /// One push item as its parser left it: borrowed from the JSON body of the
@@ -4578,7 +3185,9 @@ impl RaftFacade {
         // is inflated: the edge charged only the compressed body
         // (`pre_admitted`), so the growth is taken here; without an edge
         // charge, all of it.
-        let declared = frame_groups_declared(body, 0).map_err(|m| bad(&m))?;
+        // (Bytes after the last group are ignored, as in the other form.)
+        let (groups, _) = frame_groups(body).map_err(|m| bad(&m))?;
+        let declared = declared_bytes(&groups).map_err(|m| bad(&m))?;
         let _admitted = match self.admit {
             Some(gate) => {
                 let extra = if crate::rsm::admit::pre_admitted() {
@@ -4596,9 +3205,8 @@ impl RaftFacade {
             }
             None => None,
         };
-        // 1. The groups: names, counts, and each one's frames decompressed.
-        let mut p = 0usize;
-        let (groups, blobs, _weight) = frame_groups(body, &mut p).map_err(|m| bad(&m))?;
+        // 1. Each group's frames, decompressed.
+        let blobs = inflate_groups(&groups).map_err(|m| bad(&m))?;
         let t_prep = crate::rsm::timing::stamp();
         // 2. Every frame, checked.
         let mut inputs: Vec<PushInput<'_>> = Vec::new();
@@ -4918,8 +3526,7 @@ impl RaftFacade {
     /// survives dedup — starts compressing now, while the command waits for
     /// its planning cycle; the log writer then finds it done (qlog::codec).
     fn early_codec(&self) -> bool {
-        self.qlog_reader.is_some()
-            && crate::rsm::qlog::codec::level() > 0
+        crate::rsm::qlog::codec::level() > 0
             && (!self.offload
                 || matches!(
                     self.repl.role(),
@@ -4967,12 +3574,12 @@ impl RaftFacade {
         }
     }
 
-    /// The groups as ONE command: a multi-push when there are several and
-    /// `QUEEN_RAFT_MULTIPUSH` is on — one channel slot, one forward, one request
-    /// id and one outcome row instead of one per partition, the per-command
-    /// costs that the one-key-per-message workload pays per message. Each
-    /// group's verdicts come back in the outcome in group order.
-    fn multi_command(
+    /// A push as ONE command, whatever partitions it names: a multi-push when
+    /// there are several, so one channel slot, one forward, one request id and
+    /// one outcome row instead of one per partition, the per-command costs that
+    /// the one-key-per-message workload would pay per message. Each group's
+    /// verdicts come back in the outcome in group order.
+    fn one_command(
         &self,
         ctx: &ReqCtx,
         groups: &indexed_groups::Groups,
@@ -4992,6 +3599,28 @@ impl RaftFacade {
             request_id: derived_request_id(ctx.request_id, MULTIPUSH_ORDINAL),
             pushes,
         })
+    }
+
+    /// Hand a push's command to this node's batcher; its reply comes on the
+    /// receiver. `submit_ns` takes the wait for a place in the channel.
+    async fn send_push(
+        &self,
+        ctx: &ReqCtx,
+        cmd: Command,
+        submit_ns: &mut u64,
+    ) -> Result<tokio::sync::oneshot::Receiver<Reply>, RsmError> {
+        let (mut sub, rx) = Submission::new(cmd);
+        sub.proposed = ctx.ordered_group.as_ref().map(|g| g.hook());
+        let t_send = crate::rsm::timing::stamp();
+        let sent = tokio::time::timeout(ctx.deadline.remaining(), self.cmd_tx.send(sub)).await;
+        if let Some(t) = t_send {
+            *submit_ns = submit_ns.saturating_add(t.elapsed().as_nanos() as u64);
+        }
+        match sent {
+            Ok(Ok(())) => Ok(rx),
+            Ok(Err(_)) => Err(RsmError::Internal("planner channel closed".into())),
+            Err(_) => Err(RsmError::Timeout),
+        }
     }
 
     /// Sends again the partitions of the multi-push `cmd` its leader refused
@@ -5062,15 +3691,6 @@ impl RaftFacade {
         Ok(())
     }
 
-    /// What collecting a push's verdicts reads besides the replies.
-    fn collect_deps(&self) -> CollectDeps {
-        CollectDeps {
-            store: self.store.clone(),
-            reader: self.reader.clone(),
-            qlog: self.qlog_reader.clone(),
-        }
-    }
-
     /// One push, whoever parsed it: resolve every item, submit one command per
     /// (queue, partition) group (or one multi-push), collect the verdicts.
     /// Answers each item's resolution beside its verdict, in input order.
@@ -5084,11 +3704,12 @@ impl RaftFacade {
         // The inputs' encrypted queues, when the caller has read them already.
         known_encrypted: Option<std::collections::BTreeSet<String>>,
     ) -> Result<(Vec<PushResolved>, Vec<PushVerdictOut>), RsmError> {
-        let mut _submit_ns: u64 = 0;
+        let mut submit_ns: u64 = 0;
         let (mut resolved, groups) = self.push_resolve(ctx, inputs, known_encrypted).await?;
 
-        // 2. One PushCommand per (queue, partition) group, its items the group's
-        //    survivors in order. Submit them all, then await every reply.
+        // 2. One command for the whole push ([`Self::one_command`]), each
+        //    (queue, partition) group's items its survivors in order. Submit
+        //    it, then await the replies.
         // PERF-J: record the pre-submit leg now (parse + resolve + pack done).
         if let Some(t) = _t_prep {
             crate::rsm::timing::metrics()
@@ -5097,121 +3718,64 @@ impl RaftFacade {
         }
         let mut rxs = Vec::with_capacity(groups.len());
         let early_codec = self.early_codec() && !preseeded;
-        let multi = *MULTIPUSH && groups.len() > 1;
-        // The Kafka facade's pipelined produce ([`super::OrderedPush`]): one
-        // group per command submitted below; the caller's receiver is answered
+        // The Kafka facade's pipelined produce ([`super::OrderedPush`]): the
+        // one command submitted below; the caller's receiver is answered
         // however this returns.
         let _settle = ctx.ordered.clone().map(SettleOnDrop);
-        let mut ordered: std::collections::VecDeque<std::sync::Arc<super::OrderedGroup>> =
-            match &ctx.ordered {
-                Some(o) => o.arm(if multi { 1 } else { groups.len() }).into(),
-                None => std::collections::VecDeque::new(),
-            };
-        if multi {
-            let cmd = self.multi_command(ctx, &groups, &mut resolved, early_codec);
-            let gctx = ordered_ctx(ctx, ordered.pop_front());
-            let ctx = gctx.as_ref().unwrap_or(ctx);
-            let sizes: Vec<usize> = groups.iter().map(|g| g.members.len()).collect();
-            let replies = if self.offload {
-                let reply = self.submit_offloaded(ctx, &cmd).await?;
-                let mut replies = split_multi_reply(reply, &sizes)?;
-                self.push_refused_again(ctx, cmd, &mut replies).await?;
-                replies
-            } else {
-                let (mut sub, rx) = Submission::new(cmd);
-                sub.proposed = ctx.ordered_group.as_ref().map(|g| g.hook());
-                let _t_send = crate::rsm::timing::stamp();
-                let sent =
-                    tokio::time::timeout(ctx.deadline.remaining(), self.cmd_tx.send(sub)).await;
-                if let Some(t) = _t_send {
-                    _submit_ns = _submit_ns.saturating_add(t.elapsed().as_nanos() as u64);
-                }
-                match sent {
-                    Ok(Ok(())) => {}
-                    Ok(Err(_)) => return Err(RsmError::Internal("planner channel closed".into())),
-                    Err(_) => return Err(RsmError::Timeout),
-                }
-                match tokio::time::timeout(ctx.deadline.remaining(), rx).await {
-                    Ok(Ok(r)) => split_multi_reply(r, &sizes)?,
-                    Ok(Err(_)) => {
-                        return Err(RsmError::Internal("planner dropped the reply".into()))
-                    }
-                    Err(_) => return Err(RsmError::Timeout),
-                }
-            };
-            for (g, reply) in groups.iter().zip(replies) {
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                let _ = tx.send(reply);
+        let gctx = ctx
+            .ordered
+            .as_ref()
+            .and_then(|o| ordered_ctx(ctx, o.arm(groups.len().min(1)).pop()));
+        let ctx = gctx.as_ref().unwrap_or(ctx);
+        match groups.len() {
+            // Every item was answered without the log.
+            0 => {}
+            1 => {
+                let cmd = self.one_command(ctx, &groups, &mut resolved, early_codec);
+                // A cluster node submits through the offload path (to the
+                // leader when another node leads); the answer arrives once
+                // this node has applied it.
+                let rx = if self.offload {
+                    answered(self.submit_offloaded(ctx, &cmd).await?)
+                } else {
+                    self.send_push(ctx, cmd, &mut submit_ns).await?
+                };
+                let g = groups.iter().next().expect("one group");
                 rxs.push((g.members.clone(), rx));
             }
-        }
-        if self.offload && !multi {
-            // A cluster node: every group goes through the offload path (to the
-            // leader when another node leads), all in flight together; each
-            // answer arrives once this node has applied it.
-            let cmds: Vec<(Vec<usize>, Command, Option<ReqCtx>)> = groups
-                .iter()
-                .enumerate()
-                .map(|(ordinal, g)| {
-                    (
-                        g.members.clone(),
-                        Command::Push(Self::push_command(
-                            ctx,
-                            ordinal,
-                            g,
-                            &mut resolved,
-                            early_codec,
-                        )),
-                        ordered_ctx(ctx, ordered.pop_front()),
-                    )
-                })
-                .collect();
-            let futs = cmds.into_iter().map(|(members, cmd, gctx)| async move {
-                let ctx = gctx.as_ref().unwrap_or(ctx);
-                (members, self.submit_offloaded(ctx, &cmd).await)
-            });
-            for (members, res) in futures_util::future::join_all(futs).await {
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                let _ = tx.send(res?);
-                rxs.push((members, rx));
+            _ => {
+                let cmd = self.one_command(ctx, &groups, &mut resolved, early_codec);
+                let sizes: Vec<usize> = groups.iter().map(|g| g.members.len()).collect();
+                let replies = if self.offload {
+                    let reply = self.submit_offloaded(ctx, &cmd).await?;
+                    let mut replies = split_multi_reply(reply, &sizes)?;
+                    self.push_refused_again(ctx, cmd, &mut replies).await?;
+                    replies
+                } else {
+                    let rx = self.send_push(ctx, cmd, &mut submit_ns).await?;
+                    match tokio::time::timeout(ctx.deadline.remaining(), rx).await {
+                        Ok(Ok(r)) => split_multi_reply(r, &sizes)?,
+                        Ok(Err(_)) => {
+                            return Err(RsmError::Internal("planner dropped the reply".into()))
+                        }
+                        Err(_) => return Err(RsmError::Timeout),
+                    }
+                };
+                for (g, reply) in groups.iter().zip(replies) {
+                    rxs.push((g.members.clone(), answered(reply)));
+                }
             }
         }
-        for (ordinal, g) in groups.iter().enumerate() {
-            if self.offload || multi {
-                break;
-            }
-            let cmd = Command::Push(Self::push_command(
-                ctx,
-                ordinal,
-                g,
-                &mut resolved,
-                early_codec,
-            ));
-            let (mut sub, rx) = Submission::new(cmd);
-            if let Some(g) = ordered.pop_front() {
-                sub.proposed = Some(g.hook());
-            }
-            let _t_send = crate::rsm::timing::stamp();
-            let sent = tokio::time::timeout(ctx.deadline.remaining(), self.cmd_tx.send(sub)).await;
-            if let Some(t) = _t_send {
-                _submit_ns = _submit_ns.saturating_add(t.elapsed().as_nanos() as u64);
-            }
-            match sent {
-                Ok(Ok(())) => rxs.push((g.members.clone(), rx)),
-                Ok(Err(_)) => return Err(RsmError::Internal("planner channel closed".into())),
-                Err(_) => return Err(RsmError::Timeout),
-            }
-        }
-        // PERF-J: the accumulated channel-enqueue wait (all groups), and open
+        // PERF-J: the channel-enqueue wait, and open
         // the reply-wait leg (propose+commit+apply+answer), push-only.
         let t_await = crate::rsm::timing::stamp();
         if t_await.is_some() {
             crate::rsm::timing::metrics()
                 .push_h_submit
-                .record(_submit_ns);
+                .record(submit_ns);
         }
         collect_push(
-            self.collect_deps(),
+            self.reader.clone(),
             ctx.deadline,
             &ctx.tenant,
             resolved,
@@ -5222,39 +3786,20 @@ impl RaftFacade {
     }
 }
 
-type DuplicateIdLookup = (usize, Pid, u64, String, String);
+/// `(item, pid, offset, queue)`.
+type DuplicateIdLookup = (usize, Pid, u64, String);
 
 fn resolve_duplicate_message_ids(
-    store: &HeedStore,
-    reader: &segments::Reader,
-    qlog: Option<&QLogReader>,
+    reader: &QLogReader,
     tenant: &str,
     lookups: &[DuplicateIdLookup],
 ) -> Result<Vec<(usize, String)>, RsmError> {
     let mut out = Vec::with_capacity(lookups.len());
-    for (flat, pid, offset, queue, partition) in lookups {
-        let blob = match qlog {
-            Some(qlog) => qlog
-                .read_owned(QLogReader::queue_id_of(tenant, queue), *pid, *offset)
-                .map_err(|e| RsmError::Internal(format!("duplicate qlog read: {e}")))?
-                .map(|r| (r.base_offset, r.payload)),
-            None => {
-                let sealed = store
-                    .read(|r| {
-                        let mut files = Vec::new();
-                        r.scan_partition_files(*pid, usize::MAX, &mut |file| {
-                            files.push(file);
-                            true
-                        })?;
-                        Ok(files)
-                    })
-                    .map_err(|e| RsmError::Internal(format!("duplicate file read: {e}")))?;
-                reader
-                    .read_at(bucket_of(tenant, queue, partition), *pid, *offset, &sealed)
-                    .map_err(|e| RsmError::Internal(format!("duplicate segment read: {e}")))?
-                    .map(|r| (r.base_offset, r.blob))
-            }
-        };
+    for (flat, pid, offset, queue) in lookups {
+        let blob = reader
+            .read_owned(QLogReader::queue_id_of(tenant, queue), *pid, *offset)
+            .map_err(|e| RsmError::Internal(format!("duplicate qlog read: {e}")))?
+            .map(|r| (r.base_offset, r.payload));
         let Some((base, blob)) = blob else {
             return Err(RsmError::Internal(format!(
                 "duplicate payload is missing at pid {pid} offset {offset}"
@@ -5277,22 +3822,15 @@ fn resolve_duplicate_message_ids(
     Ok(out)
 }
 
-/// What [`collect_push`] reads besides the replies: the stores a duplicate's
-/// original message id is resolved from.
-struct CollectDeps {
-    store: Arc<HeedStore>,
-    reader: segments::Reader,
-    qlog: Option<QLogReader>,
-}
-
 /// Step 3 of a push: every group's reply into each item's verdict, in input
 /// order. A group to be sent again fails the whole push, with what a push to
 /// that partition alone answers (`503`, or `429` when the node is short of
 /// memory for it): the SDK sends the push again and the items already written
 /// answer `duplicate`. A final refusal marks that group's items "error" (a push
-/// answers 201 with per-item statuses).
+/// answers 201 with per-item statuses). `reader`: where a duplicate's original
+/// message id is read.
 async fn collect_push(
-    deps: CollectDeps,
+    reader: QLogReader,
     deadline: super::Deadline,
     tenant: &str,
     resolved: Vec<PushResolved>,
@@ -5374,22 +3912,13 @@ async fn collect_push(
     // this rejected attempt. The replicated verdict carries its original
     // offset; resolve the immutable frame locally after apply (D7).
     if !duplicate_ids.is_empty() {
-        let (store, reader, qlog) = (deps.store.clone(), deps.reader.clone(), deps.qlog.clone());
         let tenant = tenant.to_string();
         let lookup: Vec<_> = duplicate_ids
             .iter()
-            .map(|(flat, pid, offset)| {
-                (
-                    *flat,
-                    *pid,
-                    *offset,
-                    resolved[*flat].queue.to_string(),
-                    resolved[*flat].partition.to_string(),
-                )
-            })
+            .map(|(flat, pid, offset)| (*flat, *pid, *offset, resolved[*flat].queue.to_string()))
             .collect();
         let ids = tokio::task::spawn_blocking(move || {
-            resolve_duplicate_message_ids(&store, &reader, qlog.as_ref(), &tenant, &lookup)
+            resolve_duplicate_message_ids(&reader, &tenant, &lookup)
         })
         .await
         .map_err(|e| RsmError::Internal(format!("duplicate id task: {e}")))??;
@@ -5961,7 +4490,6 @@ impl RaftFacade {
     ) -> Result<PopOut, RsmError> {
         let store = self.store.clone();
         let reader = self.reader.clone();
-        let qlog_reader = self.qlog_reader.clone();
         let encryption = self.encryption.clone();
         let repl = self.repl.clone();
         let tenant = ctx.tenant.clone();
@@ -6009,14 +4537,13 @@ impl RaftFacade {
                 }
             };
             sink.flags = echo.flags();
-            // PERF-1: pop payload read latency — the blocking segment render.
+            // PERF-1: pop payload read latency — the blocking render.
             // The clock read is gated on the knob (`stamp` is `None` when
             // metrics are off) so the ablation prices it, not just the record.
             let r0 = crate::rsm::timing::stamp();
             let out = render_pop_blocking(
                 &store,
                 &reader,
-                qlog_reader.as_ref(),
                 &encryption,
                 &tenant,
                 &queue,
@@ -6024,7 +4551,6 @@ impl RaftFacade {
                 &worker,
                 auto_ack,
                 &claims,
-                deadline,
                 frames,
                 route_frames,
                 &echo,
@@ -6058,20 +4584,17 @@ impl RaftFacade {
 struct PartInfo {
     name: String,
     queue: String,
-    bucket: u16,
-    sealed: Vec<u32>,
     /// The retention watermark when the render read the row: an offset below
     /// it is gone by policy.
     log_start: u64,
 }
 
-/// The blocking render: one store read for every claimed partition's name and
-/// sealed-file list, then a segment read per claimed segment.
+/// The blocking render: one store read for every claimed partition's names,
+/// then a queue-log read per claimed record.
 #[allow(clippy::too_many_arguments)]
 fn render_pop_blocking(
     store: &HeedStore,
-    reader: &segments::Reader,
-    qlog_reader: Option<&QLogReader>,
+    reader: &QLogReader,
     encryption: &crate::encryption::Encryption,
     tenant: &str,
     top_queue: &str,
@@ -6079,13 +4602,12 @@ fn render_pop_blocking(
     worker: &str,
     auto_ack: bool,
     claims: &[PopClaim],
-    deadline: super::Deadline,
     frames: bool,
     route_frames: bool,
     echo: &PopEcho,
     sink: &mut super::pop_stream::Sink,
 ) -> Result<PopOut, String> {
-    // Resolve every claimed pid's partition row + sealed files in one read txn.
+    // Resolve every claimed pid's partition row in one read txn.
     //
     // PLAN_RAFT_DRAIN_FIX P1.4: the pop is answered right after APPLY, which can
     // precede the store commit by a few ms (I4: the payload is in the files, the
@@ -6100,7 +4622,7 @@ fn render_pop_blocking(
             crate::rsm::dbgctr::inc(&crate::rsm::dbgctr::C.render_part_retry, 1);
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        render_part_infos(store, tenant, claims, &mut infos)?;
+        render_part_infos(store, claims, &mut infos)?;
         if claims.iter().all(|c| infos.contains_key(&c.pid)) {
             break;
         }
@@ -6118,48 +4640,33 @@ fn render_pop_blocking(
     // the key encrypted, leaves the whole answer to the JSON render, which
     // waits for it and stops before a gap.
     if frames && !claims.iter().any(|c| c.conflated) {
-        if let Some(ql) = qlog_reader {
-            if let Some(out) = render_pop_frames(
-                ql,
-                encryption.is_enabled(),
-                route_frames,
-                tenant,
-                top_queue,
-                group,
-                worker,
-                auto_ack,
-                claims,
-                &infos,
-                echo,
-                sink,
-            )? {
-                return Ok(out);
-            }
+        if let Some(out) = render_pop_frames(
+            reader,
+            encryption.is_enabled(),
+            route_frames,
+            tenant,
+            top_queue,
+            group,
+            worker,
+            auto_ack,
+            claims,
+            &infos,
+            echo,
+            sink,
+        )? {
+            return Ok(out);
         }
     }
     render_pop_body(
-        store,
-        qlog_reader,
-        reader,
-        encryption,
-        tenant,
-        top_queue,
-        group,
-        worker,
-        auto_ack,
-        claims,
-        deadline,
-        &infos,
-        echo,
-        sink,
+        store, reader, encryption, tenant, top_queue, group, worker, auto_ack, claims, &infos,
+        echo, sink,
     )
 }
 
-/// Fill `infos` with the committed partition row + sealed files of every claim
-/// not resolved yet (one read txn).
+/// Fill `infos` with the committed partition row of every claim not resolved
+/// yet (one read txn).
 fn render_part_infos(
     store: &HeedStore,
-    tenant: &str,
     claims: &[PopClaim],
     infos: &mut std::collections::HashMap<Pid, PartInfo>,
 ) -> Result<(), String> {
@@ -6172,19 +4679,11 @@ fn render_part_infos(
                 let Some(part) = r.partition(c.pid)? else {
                     continue;
                 };
-                let bucket = bucket_of(tenant, &part.queue, &part.partition);
-                let mut sealed = Vec::new();
-                r.scan_partition_files(c.pid, usize::MAX, &mut |f| {
-                    sealed.push(f);
-                    true
-                })?;
                 infos.insert(
                     c.pid,
                     PartInfo {
                         name: part.partition,
                         queue: part.queue,
-                        bucket,
-                        sealed,
                         log_start: part.log_start,
                     },
                 );
@@ -6212,8 +4711,7 @@ const LINK_WINDOW_BYTES: usize = 1 << 20;
 #[allow(clippy::too_many_arguments)]
 fn render_pop_body(
     store: &HeedStore,
-    qlog_reader: Option<&QLogReader>,
-    reader: &segments::Reader,
+    reader: &QLogReader,
     encryption: &crate::encryption::Encryption,
     tenant: &str,
     top_queue: &str,
@@ -6221,7 +4719,6 @@ fn render_pop_body(
     worker: &str,
     auto_ack: bool,
     claims: &[PopClaim],
-    deadline: super::Deadline,
     infos: &std::collections::HashMap<Pid, PartInfo>,
     echo: &PopEcho,
     sink: &mut super::pop_stream::Sink,
@@ -6259,7 +4756,6 @@ fn render_pop_body(
     crate::util::json_escape_into(&mut out, group);
     out.push_str("\",\"messages\":[");
 
-    let dl = Some(deadline.instant());
     let mut count = 0usize;
     // Dashboard: per queue (messages, Σ lag ms, max lag ms), lag = delivery −
     // creation.
@@ -6280,12 +4776,10 @@ fn render_pop_body(
         };
         let attempt = claim.delivery_attempt.max(1);
         let partition_id = claim.pid.to_string();
-        // Phase A2: the queue-log id for this partition's queue, when the qlog
-        // read path is on. The claimed offsets are all committed (the claim came
-        // from a committed plan), and the qlog is flushed BEFORE the store commit
-        // that made them committed, so the record is always present — a `None`
-        // here is a genuine gap, exactly as a segment miss.
-        let qlog_qid = qlog_reader.map(|_| QLogReader::queue_id_of(tenant, &info.queue));
+        // The claimed offsets are all committed (the claim came from a committed
+        // plan), and their records are written BEFORE the store commit that made
+        // them committed: a `None` below is a genuine gap.
+        let qid = QLogReader::queue_id_of(tenant, &info.queue);
         let mut off = claim.start_offset;
         // DIAG (render gaps): one bounded wait per claim for a missing record.
         let mut waited = false;
@@ -6293,10 +4787,6 @@ fn render_pop_body(
         // is looked for there first.
         let mut file_hint: Option<u64> = None;
         while off <= claim.end_offset {
-            // The payload bytes: from the QUEUE LOG when the knob is on (Phase
-            // A2), else the segment files. Both return the same `(base_offset,
-            // created_at, count, blob)` for a committed offset, so the rendered
-            // wire body is byte-identical.
             // Tests: a read that fails on a chosen record (a later piece's).
             #[cfg(test)]
             if let Some((q, at)) = FAIL_READ_AT.lock().unwrap().as_ref() {
@@ -6304,69 +4794,51 @@ fn render_pop_body(
                     return Err(format!("injected read error at {off}"));
                 }
             }
-            let popped: Option<(u64, i64, u32, Vec<u8>)> = match (qlog_reader, qlog_qid) {
-                (Some(ql), Some(qid)) => {
-                    match ql.read_owned_hinted(qid, claim.pid, off, &mut file_hint) {
-                        Ok(Some(r)) => Some((r.base_offset, r.created_at_us, r.count, r.payload)),
-                        Ok(None) if !waited => {
-                            waited = true;
-                            use crate::rsm::dbgctr::{inc, C};
-                            inc(&C.render_gap_claims, 1);
-                            let before = ql.describe(qid, claim.pid, off);
-                            let mut got = None;
-                            for _ in 0..50 {
-                                std::thread::sleep(std::time::Duration::from_millis(1));
-                                if let Ok(Some(r)) = ql.read_owned(qid, claim.pid, off) {
-                                    got = Some(r);
-                                    break;
-                                }
-                            }
-                            static LOGGED: std::sync::atomic::AtomicU64 =
-                                std::sync::atomic::AtomicU64::new(0);
-                            if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40 {
-                                // Through the logger, not `eprintln!`: that
-                                // macro panics when stderr cannot be written.
-                                tracing::warn!(
-                                    target: "pop",
-                                    "RENDER_GAP pid={} off={off} claim={}..={} attempt={} recovered={} | {before} || after: {}",
-                                    claim.pid,
-                                    claim.start_offset,
-                                    claim.end_offset,
-                                    claim.delivery_attempt,
-                                    got.is_some(),
-                                    ql.describe(qid, claim.pid, off)
-                                );
-                            }
-                            match got {
-                                Some(r) => {
-                                    inc(&C.render_gap_recovered, 1);
-                                    Some((r.base_offset, r.created_at_us, r.count, r.payload))
-                                }
-                                None => None,
-                            }
-                        }
-                        Ok(None) => None,
-                        Err(e) => {
-                            return Err(format!(
-                                "read pop payload (qlog) at pid {} off {off}: {e}",
-                                claim.pid
-                            ))
+            let popped = match reader.read_owned_hinted(qid, claim.pid, off, &mut file_hint) {
+                Ok(None) if !waited => {
+                    waited = true;
+                    use crate::rsm::dbgctr::{inc, C};
+                    inc(&C.render_gap_claims, 1);
+                    let before = reader.describe(qid, claim.pid, off);
+                    let mut got = None;
+                    for _ in 0..50 {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                        if let Ok(Some(r)) = reader.read_owned(qid, claim.pid, off) {
+                            got = Some(r);
+                            break;
                         }
                     }
+                    static LOGGED: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(0);
+                    if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40 {
+                        // Through the logger, not `eprintln!`: that
+                        // macro panics when stderr cannot be written.
+                        tracing::warn!(
+                            target: "pop",
+                            "RENDER_GAP pid={} off={off} claim={}..={} attempt={} recovered={} | {before} || after: {}",
+                            claim.pid,
+                            claim.start_offset,
+                            claim.end_offset,
+                            claim.delivery_attempt,
+                            got.is_some(),
+                            reader.describe(qid, claim.pid, off)
+                        );
+                    }
+                    if got.is_some() {
+                        inc(&C.render_gap_recovered, 1);
+                    }
+                    got
                 }
-                _ => match reader.read_at_within(info.bucket, claim.pid, off, &info.sealed, dl) {
-                    Ok(Some(f)) => Some((f.base_offset, f.created_at_us, f.count, f.blob)),
-                    Ok(None) => None,
-                    Err(e) => {
-                        return Err(format!(
-                            "read pop payload at pid {} off {off}: {e}",
-                            claim.pid
-                        ))
-                    }
-                },
+                Ok(r) => r,
+                Err(e) => {
+                    return Err(format!(
+                        "read pop payload (qlog) at pid {} off {off}: {e}",
+                        claim.pid
+                    ))
+                }
             };
             let (base, created_at_us, frame_count, blob) = match popped {
-                Some(t) => t,
+                Some(r) => (r.base_offset, r.created_at_us, r.count, r.payload),
                 // Retention removed it after the claim (gone by policy), or
                 // the claim is an auto-ack one: its cursor already moved past
                 // the whole claim and no lease brings anything back, so
@@ -6404,7 +4876,7 @@ fn render_pop_body(
             // A reading queue's links, read through to their messages. 2.12:
             // a window of about one piece at a time (`resolve_window`), so a
             // record of many links to large messages is never rebuilt whole.
-            let links = qlog_reader.filter(|_| crate::frames::any_link(&blob));
+            let links = crate::frames::any_link(&blob).then_some(reader);
             let mut window_from = 0usize;
             let mut blob = Some(blob);
             loop {
@@ -7103,10 +5575,8 @@ struct AckSnapshotWork {
     item: usize,
     pid: Pid,
     queue: String,
-    partition: String,
     from: u64,
     to: u64,
-    sealed: Vec<u32>,
     hash: [u8; 16],
     txn: String,
 }
@@ -7210,8 +5680,7 @@ fn check_timer_scope(ctx: &ReqCtx, ops: &[TimerOp]) -> Result<(), RsmError> {
 #[allow(clippy::too_many_arguments)]
 fn resolve_ack_targets(
     store: &HeedStore,
-    reader: &segments::Reader,
-    qlog_reader: Option<&QLogReader>,
+    reader: &QLogReader,
     encryption: &crate::encryption::Encryption,
     tenant: &str,
     group: &str,
@@ -7336,11 +5805,6 @@ fn resolve_ack_targets(
                     if let Some(cur) = r.cursor(f.pid, group)? {
                         if let Some(to) = cur.batch_end {
                             let from = (cur.committed + 1).max(part.log_start as i64).max(0) as u64;
-                            let mut sealed = Vec::new();
-                            r.scan_partition_files(f.pid, usize::MAX, &mut |file| {
-                                sealed.push(file);
-                                true
-                            })?;
                             snapshot_work.push(AckSnapshotWork {
                                 input: f.index,
                                 per_item: per_item.len(),
@@ -7348,10 +5812,8 @@ fn resolve_ack_targets(
                                 item,
                                 pid: f.pid,
                                 queue: part.queue.clone(),
-                                partition: part.partition.clone(),
                                 from,
                                 to,
-                                sealed,
                                 hash,
                                 txn: f.txn.clone(),
                             });
@@ -7375,7 +5837,7 @@ fn resolve_ack_targets(
     }
 
     for work in snapshot_work {
-        match read_dlq_snapshot(reader, qlog_reader, encryption, tenant, &work) {
+        match read_dlq_snapshot(reader, encryption, tenant, &work) {
             Ok(Some((snapshot, offset))) => {
                 targets[work.target].items[work.item].snapshot = Some(snapshot);
                 per_item[work.per_item].offset = Some(offset as i64);
@@ -7394,41 +5856,24 @@ fn resolve_ack_targets(
 }
 
 fn read_dlq_snapshot(
-    reader: &segments::Reader,
-    qlog_reader: Option<&QLogReader>,
+    reader: &QLogReader,
     encryption: &crate::encryption::Encryption,
     tenant: &str,
     work: &AckSnapshotWork,
 ) -> Result<Option<(DlqSnapshot, u64)>, String> {
     let mut off = work.from;
     while off <= work.to {
-        let record = match qlog_reader {
-            Some(qlog) => {
-                let qid = QLogReader::queue_id_of(tenant, &work.queue);
-                qlog.read_owned(qid, work.pid, off)
-                    .map_err(|e| format!("qlog read pid {} offset {off}: {e}", work.pid))?
-                    .map(|r| (r.base_offset, r.count, r.payload))
-            }
-            None => reader
-                .read_at(
-                    bucket_of(tenant, &work.queue, &work.partition),
-                    work.pid,
-                    off,
-                    &work.sealed,
-                )
-                .map_err(|e| format!("segment read pid {} offset {off}: {e}", work.pid))?
-                .map(|r| (r.base_offset, r.count, r.blob)),
-        };
-        let Some((base, count, blob)) = record else {
+        let record = reader
+            .read_owned(QLogReader::queue_id_of(tenant, &work.queue), work.pid, off)
+            .map_err(|e| format!("qlog read pid {} offset {off}: {e}", work.pid))?;
+        let Some(record) = record else {
             return Ok(None);
         };
+        let (base, count) = (record.base_offset, record.count);
         // A dead letter outlives its source (effect.rs, `DlqInsert`): a
         // reading queue's link is read through and the message itself filed.
         // One whose message is gone files the link's id with no payload.
-        let blob = match qlog_reader {
-            Some(ql) => crate::rsm::route::link::resolve(ql, blob, &mut |_| Some(0)),
-            None => blob,
-        };
+        let blob = crate::rsm::route::link::resolve(reader, record.payload, &mut |_| Some(0));
         let frames = unpack_frames_ref(&blob)
             .ok_or_else(|| format!("invalid packed frames at pid {} offset {base}", work.pid))?;
         for (i, frame) in frames.iter().enumerate() {
@@ -8396,8 +6841,8 @@ impl Rsm for RaftFacade {
             crate::rsm::qlog::index::max_map_count().unwrap_or(0),
             crate::rsm::qlog::index::refused_maps()
         ));
-        if let Some(q) = self.qlog_reader.as_ref() {
-            let (runs, uncovered) = q.dirx_totals();
+        {
+            let (runs, uncovered) = self.reader.dirx_totals();
             out.push_str("# HELP queen_raft_qlog_dirx The queue logs' cross-file directory: runs on disk, and sealed files no run covers yet (a lookup probes those one by one)\n# TYPE queen_raft_qlog_dirx gauge\n");
             out.push_str(&format!(
                 "queen_raft_qlog_dirx{{kind=\"runs\"}} {runs}\nqueen_raft_qlog_dirx{{kind=\"uncovered_files\"}} {uncovered}\n"

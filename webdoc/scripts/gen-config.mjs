@@ -7,8 +7,8 @@
  * "Other" table by default.
  *
  * The raft engine, the embedded proxy switch and a few request ceilings read
- * their variables where they are used (`std::env::var` in the rsm modules and
- * handlers) rather than through config.rs. Those are listed in EXTRA_VARS,
+ * their variables where they are used (config.rs's readers called from the rsm
+ * modules and handlers) rather than in config.rs. Those are listed in EXTRA_VARS,
  * each with the file that reads it and the default that file applies, and
  * `verifyExtraSources` fails the generator when a listed file no longer names
  * the variable, so the curated list cannot outlive the code.
@@ -189,7 +189,7 @@ const EXTRA_VARS = [
     type: "integer",
     def: "67108864 (64 MiB)",
     aliases: [],
-    source: "server/src/handlers/raft.rs", // the router's DefaultBodyLimit
+    source: CONFIG, // max_body_bytes, for the router and the nodes' own RPCs
   },
   // --- Standby cluster: server/src/rsm/link and the source side in raft/
   {

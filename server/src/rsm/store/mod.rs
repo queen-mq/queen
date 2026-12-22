@@ -1,10 +1,10 @@
 //! The ordered store: the adapter, its keyspaces and the four ratified pins
 //! (PLAN_RAFT.md §6.1, §6.2, §11.3, §11.8, D9).
 //!
-//! Everything that is not a payload lives here. Payload bytes go to the
-//! segment files (§11.2, WP-1.3) and the index of a sealed segment file to its
-//! own `.qidx` beside it (the §6.1 G0 amendment), so this store holds the rows
-//! whose *shape* is a key-value one: queues, groups, partitions and their name
+//! Everything that is not a payload lives here. Payload bytes, and the index
+//! that finds them, are the queue logs' ([`crate::rsm::qlog`]), so this store
+//! holds the rows whose *shape* is a key-value one: queues, groups, partitions
+//! and their name
 //! indexes, cursors and the two indexes derived from them, the dedup index,
 //! dead letters, request ids, counters and `meta`.
 //!
@@ -82,11 +82,9 @@
 //!
 //! # One environment, two scopes
 //!
-//! Replicated keyspaces (§6.1) and node-local ones (§6.2, `seg_loc` and
-//! `files`) live in the SAME environment. They have to: I11 says every apply
-//! commit records the applied index AND the lengths of the segment files it
-//! touched ATOMICALLY, and the file lengths are node-local. Two environments
-//! would mean two commits and a window in which they disagree.
+//! Replicated keyspaces (§6.1) and the node-local one (§6.2, `seg_loc`) live in
+//! the SAME environment, so one commit carries what an entry did to both. Two
+//! environments would mean two commits and a window in which they disagree.
 //!
 //! The price is that a raw file copy of the store (`mdb_env_copy`, §11.6
 //! step 3) carries this node's positions with it, which D8 and I7 forbid
@@ -97,27 +95,12 @@
 //! WP-4.7 own those paths; this module owns the label that makes them
 //! possible.
 //!
-//! ## `partition_files` is NODE-LOCAL, and the plan is not consistent here
+//! ## `files` and `partition_files` are retired
 //!
-//! PLAN_RAFT.md lists `partition_files (pid, file_id)` in §6.1's REPLICATED
-//! table, and everything else the plan says makes its key node-local: §6.2
-//! puts `files (bucket, file_id)` and `seg_loc` among the node-local state,
-//! §11.7 has each node compact live segments into a NEW LOCAL file of its own
-//! choosing, D8 says positions never appear in an entry or a digest, and I7's
-//! test is a snapshot install onto a node whose file boundaries differ. Two
-//! correct nodes therefore hold DIFFERENT `(pid, file_id)` rows, so:
-//!
-//! - as replicated state the keyspace would make the §12.9 digest report
-//!   divergence between two nodes that agree on every message; and
-//! - [`Writes::clear_node_local`] would leave a receiver holding rows that
-//!   name the SENDER's files after an install — the pgless failure D8 was
-//!   written against.
-//!
-//! This module takes the node-local reading, which is the only one that keeps
-//! D8 and I7. **PLAN_RAFT.md §6.1 needs the corresponding edit**, which is not
-//! this WP's to make (§0.3: a ratified decision changes only with Alice).
-//! Nothing consumes the keyspace yet, so the label is free to fix today and
-//! expensive at WP-4.6/4.7.
+//! They named this node's segment files, the storage before the queue logs. No
+//! row is written any more, and apply deletes the ones it finds when it opens
+//! ([`crate::rsm::apply::Applier::open`]). The keyspaces stay: their NUMBER is
+//! in the log and in the rows a move carries ([`Keyspace::slot`]).
 //!
 //! # Keys
 //!
@@ -239,13 +222,7 @@ pub enum Keyspace {
     PartitionsByKey,
     /// `(tenant, queue, pid) → ()`. The scan index for wildcard pops and admin.
     QueuePartitions,
-    /// NODE-LOCAL. `(pid, file_id) → ()`: which sealed segment files hold data
-    /// of this partition, written once per file seal (the §6.1 G0 amendment).
-    /// The per-segment rows are NOT in the store.
-    ///
-    /// The plan lists this row in §6.1's replicated table and its key in
-    /// §6.2's node-local one; see the module header for why the node-local
-    /// reading is the only consistent one.
+    /// RETIRED (module header): NODE-LOCAL, always empty.
     PartitionFiles,
     /// `(pid, group) → CursorRow`.
     Cursors,
@@ -494,12 +471,12 @@ pub mod meta {
     pub const APPLIED_INDEX: &[u8] = b"applied_index";
     /// `u64`: the term of that entry.
     pub const APPLIED_TERM: &[u8] = b"applied_term";
-    /// `u64`: the index the last DURABLE point (§11.4) covered. Recovery
-    /// reads it to know how far the segment file lengths below are trusted.
+    /// `u64`: the index the last DURABLE point (§11.4) covered: recovery
+    /// replays the queue logs after it.
     pub const DURABLE_INDEX: &[u8] = b"durable_index";
     /// `u64`: the highest record `seq` the per-queue qlog was fsync'd through as
-    /// of the store commit that carries this key (`QUEEN_RAFT_QLOG`,
-    /// `ALICE_PGLESS_NEWARCH.md` §5, Phase A3a). NODE-LOCAL, like
+    /// of the store commit that carries this key (`ALICE_PGLESS_NEWARCH.md`
+    /// §5, Phase A3a). NODE-LOCAL, like
     /// [`DURABLE_INDEX`]: it names this node's qlog platter, not cluster state,
     /// so it is kept OUT of the §12.9 digest. Recovery reconciles the reopened
     /// qlog's durable tail against it — the qlog must be AHEAD of or EQUAL to it,
@@ -863,11 +840,10 @@ pub struct StoreOpts {
     /// Called once with the first corrupt value found at runtime
     /// ([`integrity::CorruptHook`]). The binary's ends the process.
     pub on_corrupt: Option<integrity::CorruptHook>,
-    /// The queue logs are this node's store of record (`QUEEN_RAFT_QLOG`, on by
-    /// default), so every `txns` row's hash list is in a message record and
-    /// the boot refills it ([`crate::rsm::txns_refill`]): the checkpoint may
-    /// leave the lists out. Off (a store opened by a tool, or the segment
-    /// path), rows are checkpointed whole.
+    /// This store belongs to a node, whose queue logs hold every `txns` row's
+    /// hash list in a message record, and the boot refills it
+    /// ([`crate::rsm::txns_refill`]): the checkpoint may leave the lists out.
+    /// Off (a store opened by a tool or a test), rows are checkpointed whole.
     pub qlog_holds_hashes: bool,
     /// The first partition id of a store whose counter was never written
     /// ([`TypedReads::next_pid`]): 1, as every store began; a namespace
@@ -924,10 +900,7 @@ impl Default for StoreOpts {
             // environment otherwise (I2 holds for the production default).
             #[cfg(test)]
             #[allow(clippy::disallowed_methods)]
-            cache_bytes: std::env::var("QUEEN_STORE_CACHE_BYTES")
-                .ok()
-                .and_then(|v| v.trim().parse().ok())
-                .unwrap_or(0),
+            cache_bytes: crate::config::env_u64("QUEEN_STORE_CACHE_BYTES").unwrap_or(0),
             #[cfg(not(test))]
             cache_bytes: 0,
             #[cfg(test)]
@@ -1270,7 +1243,7 @@ pub trait Writes: Reads {
     /// LMDB image of them is consistent as of this call.
     fn durable_commit(&mut self) -> Result<()>;
 
-    /// The durable point split in two (`QUEEN_RAFT_CHECKPOINT_ASYNC`): take
+    /// The durable point split in two: take
     /// the checkpoint CUT here — every RAM row changed since the last
     /// checkpoint, with its value as of this call — and leave writing it to
     /// [`Store::write_cut`], on another thread, while the writer carries on.
@@ -1611,8 +1584,6 @@ mod map_rule_tests {
         // D8/I7: a `file_id` or a position is this node's, so a keyspace whose
         // KEY or VALUE carries one is never replicated — it would be shipped
         // in an export, compared in a digest, and left behind by an install.
-        // `partition_files` is keyed `(pid, file_id)`; PLAN_RAFT.md §6.1 lists
-        // it in the replicated table, which the module header answers.
         let node_local = [Keyspace::SegLoc, Keyspace::Files, Keyspace::PartitionFiles];
         for ks in Keyspace::ALL {
             let want = if node_local.contains(&ks) {

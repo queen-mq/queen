@@ -49,10 +49,9 @@ use bytes::Bytes;
 
 use crate::rsm::apply::{state_digest, StateDigest, SystemClock};
 use crate::rsm::entry::encode_entry;
+use crate::rsm::qlog::{Fsync, QLogOptions};
 use crate::rsm::replicator::local::{LocalReplicator, NoWaker, OpenConfig};
-use crate::rsm::replicator::log::{Fsync, LogOptions};
 use crate::rsm::replicator::Replicator;
-use crate::rsm::segments;
 use crate::rsm::store::{HeedStore, Store};
 
 use super::apply::{run_workload, store_opts, Node, Workload};
@@ -85,24 +84,12 @@ static REF_SEQ: AtomicU64 = AtomicU64::new(0);
 fn child_config(dir: &Path) -> OpenConfig {
     OpenConfig {
         node_id: 1,
-        log_dir: dir.join("log"),
-        // Small log files, so the crash also crosses rolls; a page-cache-safe
-        // barrier (kill -9 keeps the cache anyway, see the header).
-        log_opts: LogOptions {
-            segment_bytes: 64 << 10,
-            fsync: Fsync::Off,
-        },
-        seg_root: dir.join("seg"),
-        seg_opts: segments::Options {
-            segment_bytes: 32 << 10,
-            fsync: segments::FsyncMode::Data,
-            fsync_threads: 1,
-            nbuckets: segments::NBUCKETS,
-        },
+        data_dir: dir.to_path_buf(),
+        // Small log files, so the crash also crosses rolls.
+        qopts: QLogOptions::testing_durable(32 << 10, Fsync::Data),
         apply_cfg: crate::rsm::apply::ApplyConfig::default(),
         apply_channel_capacity: 128,
         replay_deadline: Duration::from_secs(60),
-        writer_pipeline: crate::rsm::replicator::local::writer_pipeline_from_env(),
     }
 }
 

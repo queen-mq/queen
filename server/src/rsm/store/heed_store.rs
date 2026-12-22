@@ -290,12 +290,10 @@ fn arena_slice(_arena: &RefCell<Arena>, p: *const [u8]) -> &[u8] {
 /// 41.5 to 18.7 ms; with steps of 32 MB the p99 was 46 ms. The walk covers the
 /// whole file, so it costs one call for every 8 MB of `data.mdb` at each
 /// checkpoint, written or not.
+// Read once, and node-local: how a checkpoint is flushed (I2).
+#[allow(clippy::disallowed_methods)]
 static CKPT_FLUSH_STEP: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
-    std::env::var("QUEEN_RAFT_CHECKPOINT_FLUSH_STEP_MB")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(8)
-        << 20
+    crate::config::env_u64("QUEEN_RAFT_CHECKPOINT_FLUSH_STEP_MB").unwrap_or(8) << 20
 });
 
 /// `QUEEN_RAFT_CHECKPOINT_TXNS` (default `log`): `whole` writes the `txns`
@@ -303,6 +301,8 @@ static CKPT_FLUSH_STEP: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
 /// anything else leaves the hashes in the queue log, where every message
 /// record holds them already, and the boot refills them
 /// ([`HeedStore::txns_without_hashes_in_checkpoint`]).
+// Read once, and node-local: what a checkpoint leaves to the queue log (I2).
+#[allow(clippy::disallowed_methods)]
 static CKPT_TXNS_WITHOUT_HASHES: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
     !matches!(
         std::env::var("QUEEN_RAFT_CHECKPOINT_TXNS")

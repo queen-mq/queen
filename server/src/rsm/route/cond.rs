@@ -81,19 +81,11 @@ impl Rules {
     /// (16) and `QUEEN_WHERE_MAX_IN` (64) by default, no feed-only field.
     pub fn route() -> Rules {
         Rules {
-            max_conditions: env_usize("QUEEN_WHERE_MAX_CONDITIONS", 16),
-            max_in: env_usize("QUEEN_WHERE_MAX_IN", 64),
+            max_conditions: crate::config::env_positive("QUEEN_WHERE_MAX_CONDITIONS", 16),
+            max_in: crate::config::env_positive("QUEEN_WHERE_MAX_IN", 64),
             positions: false,
         }
     }
-}
-
-fn env_usize(name: &str, default: usize) -> usize {
-    std::env::var(name)
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or(default)
 }
 
 /// What a condition is checked against.

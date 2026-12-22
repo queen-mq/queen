@@ -456,10 +456,7 @@ type Written = Arc<tokio::sync::watch::Sender<u64>>;
 /// node's memory and at least 64 MiB, [`default_cache_cap`]): see
 /// [`Inner::cache_cap`].
 pub(crate) fn cache_cap_from_env() -> usize {
-    match std::env::var("QUEEN_RAFT_LOG_CACHE_MB")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-    {
+    match crate::config::env_usize("QUEEN_RAFT_LOG_CACHE_MB") {
         Some(mb) => mb.max(1) * 1024 * 1024,
         None => default_cache_cap(crate::membudget::plan_limit_bytes()) as usize,
     }
@@ -655,22 +652,16 @@ impl LogStore {
             last_log_id.map_or(0, |l| rsm_index(l.index)),
         ));
         let (tx, rx) = std::sync::mpsc::channel::<Cmd>();
-        let (sync_tx, syncer, committed_file) =
-            if crate::rsm::replicator::local::writer_pipeline_from_env() {
-                let (stx, srx) = std::sync::mpsc::sync_channel::<SyncMsg>(sync_ahead_from_env());
-                let syncer = Syncer {
-                    syncer: set.syncer(),
-                    committed_file,
-                    poison: cfg.poison.clone(),
-                };
-                let join = std::thread::Builder::new()
-                    .name("queen-raft-sync".into())
-                    .spawn(move || syncer.run(srx))
-                    .map_err(|e| io::Error::other(format!("spawn the raft log syncer: {e}")))?;
-                (Some(stx), Some(join), None)
-            } else {
-                (None, None, Some(committed_file))
-            };
+        let (sync_tx, sync_rx) = std::sync::mpsc::sync_channel::<SyncMsg>(sync_ahead_from_env());
+        let syncer = Syncer {
+            syncer: set.syncer(),
+            committed_file,
+            poison: cfg.poison.clone(),
+        };
+        let syncer = std::thread::Builder::new()
+            .name("queen-raft-sync".into())
+            .spawn(move || syncer.run(sync_rx))
+            .map_err(|e| io::Error::other(format!("spawn the raft log syncer: {e}")))?;
         let state_dir_for_purger = cfg.state_dir.clone();
         let writer = Writer {
             q: QlogWrite {
@@ -684,7 +675,6 @@ impl LogStore {
                 },
             },
             state_dir: cfg.state_dir,
-            committed_file,
             poison: cfg.poison.clone(),
             sync_tx,
             syncer,
@@ -1504,18 +1494,15 @@ fn entry_size(e: &REntry) -> usize {
 struct Writer {
     q: QlogWrite,
     state_dir: PathBuf,
-    /// Written here only when there is no syncer; otherwise the syncer owns it.
-    committed_file: Option<File>,
     poison: Poison,
-    /// The fsync half (`QUEEN_RAFT_WRITER_PIPELINE`, default on): this thread
-    /// keeps writing groups while the syncer fsyncs the earlier ones and
-    /// answers openraft. Bounded to `QUEEN_RAFT_SYNC_AHEAD` groups: a slow
+    /// The fsync half: this thread keeps writing groups while the syncer
+    /// fsyncs the earlier ones and answers openraft. Bounded to `QUEEN_RAFT_SYNC_AHEAD` groups: a slow
     /// fsync must not stop the WRITES, because apply waits for them
     /// ([`Written`]) — with a rendezvous here one 100 ms fsync on the leader
     /// held every apply behind it (measured: push p99 684 ms for 10 s at 450k
     /// msg/s). The syncer fsyncs every group waiting for it at once.
-    sync_tx: Option<std::sync::mpsc::SyncSender<SyncMsg>>,
-    syncer: Option<JoinHandle<()>>,
+    sync_tx: std::sync::mpsc::SyncSender<SyncMsg>,
+    syncer: JoinHandle<()>,
     /// See [`Written`]: raised after each group's write.
     written: Written,
 }
@@ -1633,10 +1620,7 @@ const SYNC_BATCH_MAX: usize = 256;
 /// `QUEEN_RAFT_SYNC_AHEAD` (default 16): how many written groups may wait for
 /// the syncer before the writer blocks (see [`Writer::sync_tx`]).
 fn sync_ahead_from_env() -> usize {
-    std::env::var("QUEEN_RAFT_SYNC_AHEAD")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(16)
+    crate::config::env_usize("QUEEN_RAFT_SYNC_AHEAD").unwrap_or(16)
 }
 
 /// A group is durable: answer openraft, in order.
@@ -1750,19 +1734,15 @@ impl Writer {
             }
         }
         // Let the syncer drain what it holds, then stop it.
-        self.sync_tx.take();
-        if let Some(j) = self.syncer.take() {
-            let _ = j.join();
-        }
+        drop(self.sync_tx);
+        let _ = self.syncer.join();
     }
 
     /// Wait until the syncer has finished every group handed to it.
     fn drain_syncer(&self) {
-        if let Some(tx) = &self.sync_tx {
-            let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
-            if tx.send(SyncMsg::Barrier(done_tx)).is_ok() {
-                let _ = done_rx.recv();
-            }
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        if self.sync_tx.send(SyncMsg::Barrier(done_tx)).is_ok() {
+            let _ = done_rx.recv();
         }
     }
 
@@ -1774,7 +1754,9 @@ impl Writer {
         set_poison(&self.poison, why);
     }
 
-    /// Write and fsync the pending appends as ONE group, then answer openraft.
+    /// Write the pending appends as ONE group and hand it to the syncer, which
+    /// fsyncs it and answers openraft (blocking while the syncer is
+    /// `QUEEN_RAFT_SYNC_AHEAD` groups behind).
     fn flush(&mut self, group: &mut Vec<(Vec<REntry>, IOFlushed<TypeConfig>)>) {
         if group.is_empty() {
             return;
@@ -1903,48 +1885,32 @@ impl Writer {
         if let Some(why) = failed {
             return self.fail_group(why, callbacks);
         }
-        // Pipelined: write, then hand the fsync and the answers to the syncer
-        // (blocking until it is done with the previous group). Otherwise write
-        // and fsync here.
-        if let Some(tx) = &self.sync_tx {
-            let tw = std::time::Instant::now();
-            match self.q.write_group_nosync(&mut items) {
-                Ok(ticket) => {
-                    crate::rsm::dbgctr::max(
-                        &crate::rsm::dbgctr::C.writer_write_max_us,
-                        tw.elapsed().as_micros() as u64,
-                    );
-                    record_payload_free(&items, &apps);
-                    self.note_written(max_seq);
-                    let msg = SyncMsg::Group {
-                        ticket,
-                        items,
-                        callbacks,
-                    };
-                    let th = std::time::Instant::now();
-                    let sent = tx.send(msg);
-                    crate::rsm::dbgctr::max(
-                        &crate::rsm::dbgctr::C.writer_handoff_max_us,
-                        th.elapsed().as_micros() as u64,
-                    );
-                    if let Err(std::sync::mpsc::SendError(msg)) = sent {
-                        let SyncMsg::Group { callbacks, .. } = msg else {
-                            unreachable!()
-                        };
-                        self.fail_group("the raft log syncer stopped".into(), callbacks);
-                    }
-                }
-                Err(e) => self.fail_group(format!("raft log write failed: {e}"), callbacks),
-            }
-            return;
-        }
-        match self.q.write_group(&mut items) {
-            Ok(()) => {
-                record_payload_free(&items, &apps);
-                self.note_written(max_seq);
-                finish_group(&items, callbacks)
-            }
-            Err(e) => self.fail_group(format!("raft log write failed: {e}"), callbacks),
+        let tw = std::time::Instant::now();
+        let ticket = match self.q.write_group_nosync(&mut items) {
+            Ok(t) => t,
+            Err(e) => return self.fail_group(format!("raft log write failed: {e}"), callbacks),
+        };
+        crate::rsm::dbgctr::max(
+            &crate::rsm::dbgctr::C.writer_write_max_us,
+            tw.elapsed().as_micros() as u64,
+        );
+        record_payload_free(&items, &apps);
+        self.note_written(max_seq);
+        let th = std::time::Instant::now();
+        let sent = self.sync_tx.send(SyncMsg::Group {
+            ticket,
+            items,
+            callbacks,
+        });
+        crate::rsm::dbgctr::max(
+            &crate::rsm::dbgctr::C.writer_handoff_max_us,
+            th.elapsed().as_micros() as u64,
+        );
+        if let Err(std::sync::mpsc::SendError(msg)) = sent {
+            let SyncMsg::Group { callbacks, .. } = msg else {
+                unreachable!()
+            };
+            self.fail_group("the raft log syncer stopped".into(), callbacks);
         }
     }
 
@@ -2031,13 +1997,7 @@ impl Writer {
         if self.poisoned().is_some() {
             return;
         }
-        match (&self.sync_tx, self.committed_file.as_mut()) {
-            (Some(tx), _) => {
-                let _ = tx.send(SyncMsg::Committed(committed));
-            }
-            (None, Some(f)) => write_committed_to(f, committed),
-            (None, None) => {}
-        }
+        let _ = self.sync_tx.send(SyncMsg::Committed(committed));
     }
 }
 

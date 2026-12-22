@@ -496,11 +496,7 @@ pub fn parse_timer_ops(ops: &[Value], producer_sub: Option<&str>) -> Result<Vec<
         let payload = if zstd {
             static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
             let cap = *CAP.get_or_init(|| {
-                std::env::var("QUEEN_TIMERS_MAX_PAYLOAD_BYTES")
-                    .ok()
-                    .and_then(|v| v.trim().parse::<usize>().ok())
-                    .filter(|n| *n > 0)
-                    .unwrap_or(1024 * 1024)
+                crate::config::env_positive("QUEEN_TIMERS_MAX_PAYLOAD_BYTES", 1024 * 1024)
             });
             match crate::frames::zstd_decompress_bounded(&raw, cap) {
                 Ok(p) => p,
@@ -620,22 +616,20 @@ impl Default for TimerFireConfig {
 impl TimerFireConfig {
     /// Resolve from the environment, ONCE at boot.
     pub fn from_env() -> TimerFireConfig {
-        fn num(name: &str, cur: i64) -> i64 {
-            std::env::var(name)
-                .ok()
-                .and_then(|v| v.trim().parse::<i64>().ok())
-                .filter(|v| *v > 0)
-                .unwrap_or(cur)
-        }
+        use crate::config::env_positive;
         let d = TimerFireConfig::default();
         TimerFireConfig {
-            batch: num("QUEEN_RAFT_TIMER_FIRE_BATCH", d.batch as i64) as usize,
-            max_bytes: num("QUEEN_RAFT_TIMER_FIRE_MAX_BYTES", d.max_bytes as i64) as usize,
+            batch: env_positive("QUEEN_RAFT_TIMER_FIRE_BATCH", d.batch),
+            max_bytes: env_positive("QUEEN_RAFT_TIMER_FIRE_MAX_BYTES", d.max_bytes),
             scan_limit: d.scan_limit,
-            backoff_min_ms: num("QUEEN_SWEEPER_BACKOFF_MIN_MS", d.backoff_min_ms),
-            backoff_max_ms: num("QUEEN_SWEEPER_BACKOFF_MAX_MS", d.backoff_max_ms),
-            transient_backoff_ms: num("QUEEN_SWEEPER_TRANSIENT_BACKOFF_MS", d.transient_backoff_ms),
-            max_attempts: num("QUEEN_SWEEPER_MAX_ATTEMPTS", d.max_attempts as i64) as i32,
+            backoff_min_ms: env_positive("QUEEN_SWEEPER_BACKOFF_MIN_MS", d.backoff_min_ms),
+            backoff_max_ms: env_positive("QUEEN_SWEEPER_BACKOFF_MAX_MS", d.backoff_max_ms),
+            transient_backoff_ms: env_positive(
+                "QUEEN_SWEEPER_TRANSIENT_BACKOFF_MS",
+                d.transient_backoff_ms,
+            ),
+            max_attempts: env_positive("QUEEN_SWEEPER_MAX_ATTEMPTS", i64::from(d.max_attempts))
+                .min(i32::MAX.into()) as i32,
             #[cfg(test)]
             fail_queue: None,
             #[cfg(test)]

@@ -2,9 +2,9 @@
 //! backlog chart, at any partition count.
 //!
 //! Each is a sum over a queue's partitions: its row (the messages it holds),
-//! its cursors (what the slowest group has not consumed, what is leased), its
-//! segment files, and for the overview's lag the oldest message each pending
-//! cursor has not consumed. Those reads walked every partition of the tenant
+//! its cursors (what the slowest group has not consumed, what is leased), and
+//! for the overview's lag the oldest message each pending cursor has not
+//! consumed. Those reads walked every partition of the tenant
 //! on every read of the list or the overview, and the backlog chart's sampler
 //! walked every partition of every tenant once a minute: ~16 s of reads at
 //! 10M partitions (2026-09-30).
@@ -27,6 +27,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
+use crate::config::{env_positive, env_u64};
 use crate::rsm::effect::{Pid, QueueConfig};
 use crate::rsm::qlog::set::QLogReader;
 use crate::rsm::route::{self, cond};
@@ -56,15 +57,7 @@ pub(super) fn exact_budget() -> u64 {
 /// second.
 fn sample_rate() -> u64 {
     static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *N.get_or_init(|| {
-        env_u64("QUEEN_DASH_SAMPLE_PER_S")
-            .filter(|v| *v > 0)
-            .unwrap_or(20_000)
-    })
-}
-
-fn env_u64(k: &str) -> Option<u64> {
-    std::env::var(k).ok().and_then(|v| v.trim().parse().ok())
+    *N.get_or_init(|| env_positive("QUEEN_DASH_SAMPLE_PER_S", 20_000))
 }
 
 fn wall_us() -> i64 {
@@ -93,7 +86,7 @@ pub(super) struct Figures {
     pub consumed: u64,
     /// The most one cursor has pending, and the age in seconds of the oldest
     /// message one cursor has not consumed: the overview's lag inputs (zero
-    /// when walked without [`LagReads`]).
+    /// when walked without a queue-log reader).
     pub lag_pending: u64,
     pub lag_age_s: i64,
     /// When they were read (wall micros); 0 for an estimate.
@@ -276,14 +269,6 @@ pub(super) fn fold(
     (own.max(share.pending).max(unread), unread)
 }
 
-/// What the lag figures read besides the store: the stamps of the oldest
-/// unconsumed messages.
-#[derive(Clone)]
-pub(super) struct LagReads {
-    pub qlog: Option<QLogReader>,
-    pub reader: crate::rsm::segments::Reader,
-}
-
 /// One queue's line of a tenant's figures.
 pub(super) struct QueueStat {
     pub name: String,
@@ -297,16 +282,13 @@ pub(super) struct QueueStat {
 
 /// The age in seconds of the oldest message a cursor at `committed` has not
 /// consumed on `pid`, into the overview's lag inputs.
-#[allow(clippy::too_many_arguments)]
-fn add_lag<R: TypedReads + ?Sized>(
+fn add_lag(
     f: &mut Figures,
-    r: &R,
-    l: &LagReads,
+    reader: &QLogReader,
     tenant: &str,
     pid: Pid,
     p: &PartitionRow,
     committed: i64,
-    sealed: &mut Option<Vec<u32>>,
     now: i64,
 ) {
     let pending = p.pending_from(committed);
@@ -314,30 +296,7 @@ fn add_lag<R: TypedReads + ?Sized>(
     if pending == 0 {
         return;
     }
-    // The segment path needs the partition's sealed files; the queue log
-    // answers from its index.
-    let files = match &l.qlog {
-        Some(_) => Vec::new(),
-        None => sealed
-            .get_or_insert_with(|| {
-                let mut v = Vec::new();
-                let _ = r.scan_partition_files(pid, usize::MAX, &mut |x| {
-                    v.push(x);
-                    true
-                });
-                v
-            })
-            .clone(),
-    };
-    if let Some(t) = super::reads::oldest_unconsumed_us(
-        l.qlog.as_ref(),
-        &l.reader,
-        tenant,
-        pid,
-        p,
-        &|| files.clone(),
-        committed,
-    ) {
+    if let Some(t) = super::reads::oldest_unconsumed_us(reader, tenant, pid, p, committed) {
         let age = ((now - t) as f64 / 1_000_000.0).round() as i64;
         f.lag_age_s = f.lag_age_s.max(age);
     }
@@ -355,7 +314,7 @@ fn add_partition<R: TypedReads + ?Sized>(
     pid: Pid,
     p: &PartitionRow,
     now: i64,
-    lag: Option<&LagReads>,
+    lag: Option<&QLogReader>,
 ) {
     f.parts += 1;
     f.total += (p.last_offset - p.log_start as i64 + 1).max(0);
@@ -367,7 +326,6 @@ fn add_partition<R: TypedReads + ?Sized>(
     let mut named_min: Option<i64> = None;
     let mut queue_mode: Option<i64> = None;
     let mut processing = 0i64;
-    let mut sealed: Option<Vec<u32>> = None;
     for (qm, c) in &cursors {
         f.consumed = f.consumed.saturating_add(c.total_consumed);
         let slot = if *qm { &mut queue_mode } else { &mut named_min };
@@ -379,13 +337,13 @@ fn add_partition<R: TypedReads + ?Sized>(
                 .unwrap_or(0);
         }
         if let Some(l) = lag {
-            add_lag(f, r, l, tenant, pid, p, c.committed, &mut sealed, now);
+            add_lag(f, l, tenant, pid, p, c.committed, now);
         }
     }
     let share = readers.share(r, tenant, &p.partition, now);
     if let Some(l) = lag {
         for (hpid, hp, committed) in &share.behind {
-            add_lag(f, r, l, tenant, *hpid, hp, *committed, &mut None, now);
+            add_lag(f, l, tenant, *hpid, hp, *committed, now);
         }
     }
     let (pending, unread) = fold(p, queue, named_min.or(queue_mode), readers, &share);
@@ -395,20 +353,8 @@ fn add_partition<R: TypedReads + ?Sized>(
     f.processing += (processing + share.processing).min(pending);
     f.consumed = f.consumed.saturating_add(share.consumed);
     f.cost += 1 + share.reads;
-    let sealed_n = match &sealed {
-        Some(v) => v.len() as i64,
-        None => {
-            let mut n = 0i64;
-            let _ = r.scan_partition_files(pid, usize::MAX, &mut |_| {
-                n += 1;
-                true
-            });
-            n
-        }
-    };
-    // The open tail is not in PartitionFiles yet, but it is a live segment
-    // from the API's perspective.
-    f.segments += sealed_n + i64::from(p.last_offset >= p.log_start as i64);
+    // The API's `segments`: one for a partition with messages.
+    f.segments += i64::from(p.last_offset >= p.log_start as i64);
 }
 
 /// One queue's figures, walking at most `budget` partition rows (its own and
@@ -420,7 +366,7 @@ pub(super) fn walk_queue<R: TypedReads + ?Sized>(
     queue: &str,
     now: i64,
     budget: u64,
-    lag: Option<&LagReads>,
+    lag: Option<&QLogReader>,
 ) -> Result<Option<Figures>, StoreError> {
     let readers = Consumers::of(r, tenant, queue)?;
     let cap = usize::try_from(budget).unwrap_or(usize::MAX) / readers.weight();
@@ -482,7 +428,7 @@ pub(super) fn tenant_stats<R: TypedReads + ?Sized>(
     tenant: &str,
     now: i64,
     budget: u64,
-    lag: Option<&LagReads>,
+    lag: Option<&QLogReader>,
     known: Option<&StoreStats>,
 ) -> Result<Vec<QueueStat>, StoreError> {
     let mut queues = Vec::new();
@@ -654,7 +600,7 @@ pub(super) struct StoreStats {
     /// Wall seconds of the last read that used these figures.
     last_read: AtomicI64,
     running: AtomicBool,
-    lag: Mutex<Option<LagReads>>,
+    lag: Mutex<Option<QLogReader>>,
 }
 
 impl StoreStats {
@@ -679,7 +625,7 @@ impl StoreStats {
     }
 
     /// A read used these figures: keep (or start) the sampler.
-    pub(super) fn wake(self: &Arc<Self>, lag: Option<LagReads>) {
+    pub(super) fn wake(self: &Arc<Self>, lag: Option<QLogReader>) {
         self.last_read
             .store(wall_us() / 1_000_000, Ordering::Relaxed);
         if let Some(l) = lag {

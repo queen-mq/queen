@@ -399,9 +399,7 @@ static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
 pub fn disk_critical_pct() -> f64 {
     static V: OnceLock<f64> = OnceLock::new();
     *V.get_or_init(|| {
-        std::env::var("QUEEN_RAFT_DISK_CRITICAL_PCT")
-            .ok()
-            .and_then(|v| v.trim().parse::<f64>().ok())
+        crate::config::env_f64("QUEEN_RAFT_DISK_CRITICAL_PCT")
             .filter(|v| *v > 0.0 && *v <= 100.0)
             .unwrap_or(95.0)
     })
@@ -462,10 +460,7 @@ pub fn quorum_verdict(
 /// leader asks its voters for their [`StorageReport`]. Costs one small HTTP
 /// call per voter per period on the Raft port.
 fn member_health_every() -> Option<std::time::Duration> {
-    let ms = std::env::var("QUEEN_RAFT_MEMBER_HEALTH_MS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(1000);
+    let ms = crate::config::env_u64("QUEEN_RAFT_MEMBER_HEALTH_MS").unwrap_or(1000);
     (ms > 0).then(|| std::time::Duration::from_millis(ms.max(100)))
 }
 

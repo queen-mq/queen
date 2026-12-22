@@ -93,6 +93,7 @@ fn timestamp_ms(v: &Value) -> Option<i64> {
 }
 
 use crate::rsm::dedup::first_appended_at_or_after;
+use crate::rsm::qlog::set::QLogReader;
 
 impl RaftFacade {
     pub(super) async fn api_fetch_offsets(
@@ -123,7 +124,6 @@ impl RaftFacade {
 
         let store = self.store.clone();
         let tenant = ctx.tenant.clone();
-        let qlog = self.qlog_reader.clone();
         let reader = self.reader.clone();
         let indexed = crate::rsm::dedup::txns_carry_len();
         let lookups = asks.clone();
@@ -132,7 +132,6 @@ impl RaftFacade {
             // from ONE store transaction; the walk of a broker without them
             // after it, from the queue log, the way a fetch reads.
             let mut walks: Vec<(usize, Part, i64)> = Vec::new();
-            let list_sealed = qlog.is_none();
             let mut found = store
                 .read(|r| {
                     let mut out = Vec::with_capacity(lookups.len());
@@ -164,18 +163,14 @@ impl RaftFacade {
                             let below = rows_at.min(high);
                             let mut at = None;
                             if log_start < below {
-                                if let Some(q) = qlog.as_ref() {
-                                    let qid = crate::rsm::qlog::set::QLogReader::queue_id_of(
-                                        &tenant, queue,
-                                    );
-                                    let first = q
-                                        .record_before(qid, pid, below, at_us)
-                                        .map_or(log_start, |rec| rec.end.max(log_start));
-                                    if first < below {
-                                        at = q
-                                            .record_before(qid, pid, first + 1, i64::MAX)
-                                            .map(|rec| (first, rec.created_at_us));
-                                    }
+                                let qid = QLogReader::queue_id_of(&tenant, queue);
+                                let first = reader
+                                    .record_before(qid, pid, below, at_us)
+                                    .map_or(log_start, |rec| rec.end.max(log_start));
+                                if first < below {
+                                    at = reader
+                                        .record_before(qid, pid, first + 1, i64::MAX)
+                                        .map(|rec| (first, rec.created_at_us));
                                 }
                             }
                             let rows_from = log_start.max(rows_at);
@@ -184,14 +179,7 @@ impl RaftFacade {
                             }
                             at
                         } else {
-                            let mut sealed = Vec::new();
-                            if list_sealed {
-                                r.scan_partition_files(pid, usize::MAX, &mut |f| {
-                                    sealed.push(f);
-                                    true
-                                })?;
-                            }
-                            walks.push((i, Part { pid, row, sealed }, at_us));
+                            walks.push((i, Part { pid, row }, at_us));
                             None
                         };
                         out.push(Found {
@@ -210,7 +198,6 @@ impl RaftFacade {
                 let mut at = None;
                 walk_payloads(
                     &reader,
-                    qlog.as_ref(),
                     None,
                     &tenant,
                     &queue,

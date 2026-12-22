@@ -181,7 +181,7 @@ pub(super) fn indexed_page(
 mod tests {
     use super::*;
     use crate::frames::{pack_frames, FrameIn};
-    use crate::rsm::qlog::{set::QLogSet, QLogOptions};
+    use crate::rsm::qlog::{set::QLogSet, QLogOptions, RecordInput};
     use crate::rsm::store::rows::PartitionRow;
     use std::path::PathBuf;
 
@@ -222,7 +222,6 @@ mod tests {
                                 &pid.to_string(),
                                 0,
                             ),
-                            sealed: Vec::new(),
                         },
                         cursors: Vec::new(),
                         dlq: Default::default(),
@@ -251,18 +250,24 @@ mod tests {
                 })
                 .collect();
             self.seq += 1;
-            self.logs.buffer(
-                "tenant",
-                "orders",
-                self.seq,
-                pid,
-                base,
-                count,
-                stamp,
-                &vec![0; count as usize * 16],
-                &pack_frames(&frames),
-            );
-            self.logs.flush().unwrap();
+            let log = self
+                .logs
+                .log_id_for(QLogSet::queue_id_of("tenant", "orders"), pid);
+            self.logs
+                .write_group_for_qid(
+                    log,
+                    &[RecordInput {
+                        seq: self.seq,
+                        pid,
+                        base_offset: base,
+                        count,
+                        created_at_us: stamp,
+                        txn: None,
+                        hashes: &vec![0; count as usize * 16],
+                        payload: &pack_frames(&frames),
+                    }],
+                )
+                .unwrap();
             part.row.last_offset += count as i64;
             part.row.last_created_at_us = stamp;
             part.row.last_write_at_us = stamp;

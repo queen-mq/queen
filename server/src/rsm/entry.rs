@@ -1218,7 +1218,8 @@ impl Entry {
         for eff in &self.effects {
             eff.check()?;
             match eff.assigns() {
-                Assigns::Nothing => {}
+                // A raise is of the next entry's base, not of this one's.
+                Assigns::KvRaise(_) | Assigns::Nothing => {}
                 Assigns::Pid(pid) => created.push(pid),
                 Assigns::KvVersion(version) => {
                     if version != next_kv_version {

@@ -690,8 +690,8 @@ impl RaftFacade {
     /// LIVE lane count, and nothing else.
     ///
     /// The default list renders the dashboard's statistics, and those cost a
-    /// pass over every partition of the tenant — its row, its cursors, its
-    /// retained bytes and its segment files — plus a scan of every KV row for
+    /// pass over every partition of the tenant — its row, its cursors and its
+    /// retained bytes — plus a scan of every KV row for
     /// the byte totals: seconds of reads at 500k partitions. A client that only
     /// needs to know which queues exist and how many lanes each has (the Kafka
     /// facade re-reads this every few seconds, `HttpQueen::list_queues` in
@@ -777,7 +777,7 @@ impl RaftFacade {
     /// `GET /api/v1/resources/queues/:queue/sizes`: the retained bytes of each
     /// partition, by partition name — one counter per partition, where the
     /// queue detail renders a dozen fields and scans every partition's cursors
-    /// and segment files (hundreds of MB of JSON at 500k partitions). At most
+    /// (hundreds of MB of JSON at 500k partitions). At most
     /// `QUEEN_DASH_SIZES_MAX` (100,000) partitions, in partition-id order;
     /// `"truncated": true` when the queue has more.
     async fn api_queue_sizes(&self, ctx: ReqCtx, queue: &str) -> Result<ApiOut, RsmError> {
@@ -823,24 +823,12 @@ impl RaftFacade {
             .unwrap_or(610)
             .clamp(1, 5000);
         let store = self.store.clone();
-        let qlog = self.qlog_reader.clone();
         let reader = self.reader.clone();
         let tenant = ctx.tenant.clone();
         let now = super::wall_micros();
         let max = sizes_max();
         let answer = tokio::task::spawn_blocking(move || {
-            store.read(|r| {
-                top_partitions(
-                    r,
-                    qlog.as_ref(),
-                    &reader,
-                    &tenant,
-                    queue.as_deref(),
-                    limit,
-                    max,
-                    now,
-                )
-            })
+            store.read(|r| top_partitions(r, &reader, &tenant, queue.as_deref(), limit, max, now))
         })
         .await
         .map_err(|e| RsmError::Internal(format!("partitions read: {e}")))?
@@ -1069,19 +1057,16 @@ impl RaftFacade {
     ) -> Result<Vec<stats::QueueStat>, RsmError> {
         let store = self.store.clone();
         let tenant = tenant.to_string();
-        let lag_reads = stats::LagReads {
-            qlog: self.qlog_reader.clone(),
-            reader: self.reader.clone(),
-        };
+        let reader = self.reader.clone();
         let known = stats::stats_for(&self.store);
         tokio::task::spawn_blocking(move || {
             let now = super::wall_micros();
-            let lag = lag.then_some(&lag_reads);
+            let lag = lag.then_some(&reader);
             let mut out = store.read(|r| {
                 stats::tenant_stats(r, &tenant, now, stats::exact_budget(), lag, Some(&known))
             })?;
             if out.iter().any(|s| !s.exact) {
-                known.wake(Some(lag_reads.clone()));
+                known.wake(Some(reader.clone()));
             }
             out.sort_by(|a, b| b.cfg.created_at_us.cmp(&a.cfg.created_at_us));
             Ok::<_, StoreError>(out)
@@ -1755,14 +1740,7 @@ fn configured_defaults(now: i64) -> QueueConfig {
 /// `QUEEN_MAX_DEDUP_WINDOW_S`: the longest dedup window a queue may have, in
 /// seconds (default 604,800 = 7 days).
 fn max_dedup_window_seconds() -> i32 {
-    static V: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
-    *V.get_or_init(|| {
-        std::env::var("QUEEN_MAX_DEDUP_WINDOW_S")
-            .ok()
-            .and_then(|v| v.trim().parse::<i32>().ok())
-            .filter(|n| *n > 0)
-            .unwrap_or(604_800)
-    })
+    i32::try_from(crate::rsm::maintenance::max_dedup_window_s()).unwrap_or(i32::MAX)
 }
 
 fn apply_config_options(cfg: &mut QueueConfig, o: &Map<String, Value>) -> Result<(), RsmError> {
@@ -2236,8 +2214,7 @@ pub(crate) fn tenant_backlogs<R: TypedReads + ?Sized>(
 /// the collector samples for `/metrics/prometheus`.
 pub(crate) fn group_lags_of(
     store: &std::sync::Arc<crate::rsm::store::heed_store::HeedStore>,
-    qlog: Option<&crate::rsm::qlog::set::QLogReader>,
-    reader: &crate::rsm::segments::Reader,
+    reader: &crate::rsm::qlog::set::QLogReader,
     now: i64,
     budget: usize,
 ) -> Result<
@@ -2247,7 +2224,7 @@ pub(crate) fn group_lags_of(
     ),
     StoreError,
 > {
-    store.read(|r| reads::group_lags(r, qlog, reader, now, budget))
+    store.read(|r| reads::group_lags(r, reader, now, budget))
 }
 
 /// Every consumer group's pending count from its group counter
@@ -2389,14 +2366,8 @@ fn queue_detail<R: TypedReads + ?Sized>(
         consumed_total = consumed_total.saturating_add(consumed);
         let partition_bytes = r.partition_counter(pid, Counter::RetainedBytes).unwrap_or(0);
         retained += partition_bytes;
-        let mut sealed = 0i64;
-        let _ = r.scan_partition_files(pid, usize::MAX, &mut |_| {
-            sealed += 1;
-            true
-        });
-        // The current open tail is a live API segment even though it
-        // has not been sealed into PartitionFiles yet.
-        segments += sealed + i64::from(p.last_offset >= p.log_start as i64);
+        // A partition with messages counts one segment (`stats::add_partition`).
+        segments += i64::from(p.last_offset >= p.log_start as i64);
         partitions.push(json!({
             "id":uuid_bytes_to_string(&p.uuid),
             "name":p.partition,
@@ -2507,11 +2478,9 @@ fn backlog<R: TypedReads + ?Sized>(r: &R, pid: crate::rsm::effect::Pid, now: i64
 /// (of `queue`, when given) holding the most pending, pending counted as the
 /// queue detail counts it. Only the rows answered pay for their lag. The walk
 /// stops after `max` partitions and says so; `None` for no such queue.
-#[allow(clippy::too_many_arguments)]
 fn top_partitions<R: TypedReads + ?Sized>(
     r: &R,
-    qlog: Option<&crate::rsm::qlog::set::QLogReader>,
-    reader: &crate::rsm::segments::Reader,
+    reader: &crate::rsm::qlog::set::QLogReader,
     tenant: &str,
     queue: Option<&str>,
     limit: usize,
@@ -2591,15 +2560,7 @@ fn top_partitions<R: TypedReads + ?Sized>(
                 lag_at
                     .iter()
                     .filter_map(|(pid, p, floor)| {
-                        let sealed = || {
-                            let mut files = Vec::new();
-                            let _ = r.scan_partition_files(*pid, usize::MAX, &mut |f| {
-                                files.push(f);
-                                true
-                            });
-                            files
-                        };
-                        reads::oldest_unconsumed_us(qlog, reader, tenant, *pid, p, &sealed, *floor)
+                        reads::oldest_unconsumed_us(reader, tenant, *pid, p, *floor)
                     })
                     .min()
             } else {
@@ -2667,13 +2628,7 @@ const CAUGHT_UP_GRACE: std::time::Duration = std::time::Duration::from_millis(20
 /// `/sizes` answer lists.
 fn sizes_max() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| {
-        std::env::var("QUEEN_DASH_SIZES_MAX")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|v| *v > 0)
-            .unwrap_or(100_000)
-    })
+    *N.get_or_init(|| crate::config::env_positive("QUEEN_DASH_SIZES_MAX", 100_000))
 }
 
 fn query_value(query: Option<&str>, key: &str) -> Option<String> {

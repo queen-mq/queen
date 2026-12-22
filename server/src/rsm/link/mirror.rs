@@ -11,7 +11,43 @@ pub fn is_cluster_local(e: &Effect) -> bool {
     match e {
         Effect::MembershipNote { .. } => true,
         Effect::FlagSet { key, .. } => is_link_flag(key),
-        _ => false,
+        Effect::Noop
+        | Effect::QueueUpsert { .. }
+        | Effect::QueueDelete { .. }
+        | Effect::GroupUpsert { .. }
+        | Effect::GroupDelete { .. }
+        | Effect::PartitionCreate { .. }
+        | Effect::PartitionDelete { .. }
+        | Effect::Append { .. }
+        | Effect::CursorSet { .. }
+        | Effect::CursorDelete { .. }
+        | Effect::DlqInsert { .. }
+        | Effect::DlqDelete { .. }
+        | Effect::Watermark { .. }
+        | Effect::KvPut { .. }
+        | Effect::KvDelete { .. }
+        | Effect::TimerUpsert { .. }
+        | Effect::TimerDelete { .. }
+        | Effect::TimerBackoff { .. }
+        | Effect::StreamsQueryUpsert { .. }
+        | Effect::StreamsStatePut { .. }
+        | Effect::StreamsStateDelete { .. }
+        | Effect::TraceAppend { .. }
+        | Effect::TraceExpire { .. }
+        | Effect::QuotaSet { .. }
+        | Effect::EphemeralConfigSet { .. }
+        | Effect::EphemeralConfigDelete { .. }
+        | Effect::GarbageAdd { .. }
+        | Effect::DeleteChunk { .. }
+        | Effect::RequestIdsExpire { .. }
+        | Effect::ClusterVersionSet { .. }
+        | Effect::TenantPurge { .. }
+        | Effect::TraceRecord { .. }
+        | Effect::TraceTrim { .. }
+        | Effect::ImportRows { .. }
+        | Effect::CountersRaise { .. }
+        | Effect::MoveUnindex { .. }
+        | Effect::MoveDrop { .. } => false,
     }
 }
 

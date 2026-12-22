@@ -224,17 +224,13 @@ fn stream_state_keeps_its_partition_whatever_the_query() {
 fn the_cleanup_age_reads_seconds_first_then_days() {
     use maintenance::cleanup_age_s as age;
     assert_eq!(age(None, None), 30 * 86_400, "the default");
-    assert_eq!(age(None, Some("1")), 86_400);
-    assert_eq!(age(Some("3600"), Some("1")), 3_600, "seconds win");
-    assert_eq!(age(Some(" 900 "), None), 900);
-    assert_eq!(age(Some("5"), None), 60, "at least a minute");
-    assert_eq!(age(Some("0"), Some("2")), 2 * 86_400, "0 is unset");
-    assert_eq!(
-        age(Some("soon"), None),
-        30 * 86_400,
-        "not a number is unset"
-    );
-    assert_eq!(age(None, Some("-3")), 30 * 86_400);
+    assert_eq!(age(None, Some(1)), 86_400);
+    assert_eq!(age(Some(3_600), Some(1)), 3_600, "seconds win");
+    assert_eq!(age(Some(900), None), 900);
+    assert_eq!(age(Some(5), None), 60, "at least a minute");
+    assert_eq!(age(Some(0), Some(2)), 2 * 86_400, "0 is unset");
+    assert_eq!(age(None, Some(0)), 30 * 86_400, "0 is unset");
+    assert_eq!(age(None, Some(u64::MAX)), 30 * 86_400, "no wrap below zero");
     // The age never goes under the dedup window's cutoff, nor under a minute.
     assert_eq!(
         maintenance::idle_cutoff(NOW, 600, NOW - 3_600 * 1_000_000),

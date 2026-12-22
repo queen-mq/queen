@@ -645,9 +645,7 @@ fn os_hostname() -> Option<String> {
 fn worker_threads() -> usize {
     let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
     let default = (cores / 4).clamp(1, 2);
-    std::env::var("QUEEN_S3_THREADS")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
+    crate::config::env_usize("QUEEN_S3_THREADS")
         .filter(|n| (1..=64).contains(n))
         .unwrap_or(default)
 }

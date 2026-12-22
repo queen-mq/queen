@@ -121,10 +121,7 @@ pub fn register_group_lag_sampler(f: GroupLagSampler) {
 /// The most cursors one flush walks for the group lag and partition gauges,
 /// `QUEEN_METRICS_GROUP_LAG_MAX_CURSORS` (default 200,000; 0 turns them off).
 fn group_lag_budget() -> usize {
-    std::env::var("QUEEN_METRICS_GROUP_LAG_MAX_CURSORS")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(200_000)
+    crate::config::env_usize("QUEEN_METRICS_GROUP_LAG_MAX_CURSORS").unwrap_or(200_000)
 }
 
 /// Read every facade's group lag into [`LAST_GROUP_LAG`]; a node that reads
@@ -263,9 +260,7 @@ pub fn spawn_once(store: Arc<DashStore>, node_id: u64, gauges: RaftGauges) {
         return;
     }
     let interval = Duration::from_millis(
-        std::env::var("METRICS_FLUSH_MS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
+        crate::config::env_u64("METRICS_FLUSH_MS")
             .filter(|v| *v >= 1000)
             .unwrap_or(60_000),
     );

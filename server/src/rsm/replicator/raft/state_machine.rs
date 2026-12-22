@@ -6,13 +6,12 @@
 //! with the log (an `Arc`, never copied), openraft's own entries as
 //! [`Entry::noop`] — handed over by whichever of two comes first:
 //!
-//! - the **feeder** ([`Feeder`], `QUEEN_RAFT_APPLY_AHEAD`, default on): openraft
+//! - the **feeder** ([`Feeder`]): openraft
 //!   saves the commit point ([`LogStore`]'s `save_committed`) the moment it
 //!   advances, before it queues the apply; that wakes a task which hands the
 //!   newly committed entries over at once;
 //! - [`QueenSm::apply`] itself, for every entry the feeder has not handed over
-//!   yet (the entries openraft re-applies at startup, or all of them with the
-//!   feeder off).
+//!   yet (the entries openraft re-applies at startup).
 //!
 //! [`QueenSm::apply`] still returns only once the apply thread has applied the
 //! last entry openraft gave it, and answers each entry's responder once THAT
@@ -80,14 +79,6 @@ const MEMBERSHIP_HISTORY: usize = 64;
 /// it, `None` when the history no longer reaches back that far.
 pub(crate) type MembershipAt =
     Box<dyn Fn(&Option<LogId>) -> Option<StoredMembership> + Send + Sync>;
-
-/// `QUEEN_RAFT_APPLY_AHEAD` (default on): hand committed entries to the apply
-/// thread the moment openraft commits them ([`Feeder`]). Off: only when
-/// openraft calls [`QueenSm::apply`] — the behaviour before the feeder, kept
-/// for an A/B.
-pub(crate) fn apply_ahead_from_env() -> bool {
-    crate::config::env_bool("QUEEN_RAFT_APPLY_AHEAD", true)
-}
 
 /// The applied memberships, durable in `raft/membership.json` (the latest).
 struct Memberships {
@@ -535,7 +526,7 @@ impl<S: Store + 'static> QueenSm<S> {
         })
     }
 
-    /// Start the feeder task on openraft's runtime ([`apply_ahead_from_env`]).
+    /// Start the feeder task on openraft's runtime.
     pub(crate) fn start_apply_ahead(&mut self, rt: &tokio::runtime::Handle) {
         if self.ahead.is_some() {
             return;

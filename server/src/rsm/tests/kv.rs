@@ -15,8 +15,8 @@ use crate::rsm::entry::{
     KvWrite, Outcome,
 };
 use crate::rsm::planner::kv::{
-    namespaces_of, page_of, parse_ops, precondition_detail, render_call, ts_jsonb, ts_list,
-    value_ceiling, KvInvalid, MAX_READ_BYTES, MAX_VALUE_BYTES_DEFAULT,
+    max_value_bytes, namespaces_of, page_of, parse_ops, precondition_detail, render_call, ts_jsonb,
+    ts_list, KvInvalid, MAX_READ_BYTES, MAX_VALUE_BYTES_DEFAULT,
 };
 use crate::rsm::planner::{KvCommand, KvOp, Plan};
 use crate::rsm::store::rows::KvRow;
@@ -1468,13 +1468,9 @@ fn pass_one_refuses_what_024_refuses() {
 
 #[test]
 fn the_value_ceiling_is_the_setting_on_the_compact_json() {
-    // QUEEN_KV_MAX_VALUE_BYTES: a positive byte count; anything else is the
-    // default, never a ceiling of zero.
-    assert_eq!(value_ceiling(None), MAX_VALUE_BYTES_DEFAULT);
-    assert_eq!(value_ceiling(Some(" 1048576 ")), 1_048_576);
-    for bad in ["", "0", "-5", "64k", "1.5"] {
-        assert_eq!(value_ceiling(Some(bad)), MAX_VALUE_BYTES_DEFAULT, "{bad:?}");
-    }
+    // QUEEN_KV_MAX_VALUE_BYTES, unset. What it takes is `config.rs`'s to test:
+    // a positive byte count, never a ceiling of zero, and "64k" stops the boot.
+    assert_eq!(max_value_bytes(), MAX_VALUE_BYTES_DEFAULT);
 
     // A 1 MiB value: refused at the default, accepted once the ceiling is
     // raised, in a plain call and in the transaction wire alike.
@@ -2222,7 +2218,7 @@ fn a_read_at_the_entry_gate_never_sees_half_a_batch() {
 
     use crate::rsm::apply::{Applier, Committed as ApplyCommitted, NoNotify};
 
-    use super::apply::{cfg, seg_opts};
+    use super::apply::cfg;
 
     let batch = |v: &str| {
         json!([
@@ -2237,14 +2233,8 @@ fn a_read_at_the_entry_gate_never_sees_half_a_batch() {
         .expect("the second batch writes");
     assert!(entry.effects.len() >= 2, "two puts: {:?}", entry.effects);
     let store = c.node.store();
-    let (mut a, _) = Applier::open(
-        store,
-        &c.node.seg_dir(),
-        seg_opts(),
-        cfg(),
-        std::sync::Arc::new(NoNotify),
-    )
-    .expect("open applier");
+    let (mut a, _) = Applier::open(store, c.node.path(), cfg(), std::sync::Arc::new(NoNotify))
+        .expect("open applier");
 
     let (go, started) = std::sync::mpsc::channel::<()>();
     let (seen_tx, seen) = std::sync::mpsc::channel();

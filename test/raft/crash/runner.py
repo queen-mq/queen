@@ -3,10 +3,8 @@
 `crashdrv.py` owns the catalogue, the plan and the dry run; this module is what
 `--run` calls once a scenario is `implemented`. It:
 
-  1. starts a raft1 broker (`QUEEN_STORAGE=raft`, NO Postgres, and — for Phase
-     A3a — `QUEEN_RAFT_QLOG=1` so the per-queue qlog is a WAL: fsynced at each
-     store commit, read by pop) with one crash point armed through
-     `QUEEN_TEST_FAULTS` (rsm/faults.rs);
+  1. starts a raft1 broker (`QUEEN_STORAGE=raft`, NO Postgres) with one crash
+     point armed through `QUEEN_TEST_FAULTS` (rsm/faults.rs);
   2. drives a workload over the HTTP wire that RECORDS what it sent and what it
      was answered into a run log (test/raft/checker's JSONL, so the shared Go
      checker judges this harness too — the §13.6 lesson: console output cannot
@@ -78,12 +76,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[3]
 CHECKER_DIR = REPO_ROOT / "test" / "raft" / "checker"
 
-# The 11 phase-1 points a push/pop/ack workload actually reaches. The other two
-# §13.5 phase-1 points, `gc.before_unlink` / `gc.after_unlink`, need a file to
-# become collectable — which in phase 1 means retention or a delete, and neither
-# has an HTTP route yet (§10.3, retention is WP-2.7). They are wired in
-# rsm/faults.rs and proven to fire by the Rust apply-crash fault test; the
-# gc-compaction scenario (WP-2.7) drives them over the wire. See RESULTS.md.
+# The points a push/pop/ack workload reaches: every phase-1 point.
 PUSHACK_REACHABLE = {
     "batcher.drained",
     "planner.planned",
@@ -92,28 +85,16 @@ PUSHACK_REACHABLE = {
     "log.flushed",
     "commit.before_apply",
     "apply.mid_entry",
-    "apply.segment_written",
     "apply.store_committed",
     "durable.files_synced",
     "durable.store_committed",
-    # ALICE_PGLESS_NEWARCH.md §5 / A3b (the double-write kill): the qlog WAL
-    # durability cells. They fire on the LOG WRITER — it writes each push's
-    # payload to the qlog and fsyncs it BEFORE the raft-log entry — so every push
-    # round crosses them with QUEEN_RAFT_QLOG on (see QLOG_KNOB below). A kill at
-    # either loses the unacked op cleanly; a kill after the group fsync recovers
-    # the op with its payload (proven across the restart).
+    # The log writer's: it writes each push's payload and entry to the queue logs
+    # and fsyncs them, so every push round crosses both. A kill before the group
+    # fsync loses the unanswered op cleanly; one after it recovers the op with
+    # its payload (proven across the restart).
     "qlog.record_written",
     "qlog.record_fsynced",
 }
-
-# ALICE_PGLESS_NEWARCH.md §5 (Phase A3a): the crash matrix runs with the per-queue
-# qlog ON, so (a) the two `qlog.*` cells have a qlog to crash, and (b) every
-# EXISTING §13.5 cell is proven to still recover with the knob on (the raft log is
-# still the WAL in A3a; the qlog is ADDED durability, nothing is removed). With the
-# knob on, pop reads the payload FROM the qlog (facade `read_owned`), so the cells
-# also exercise "the acked records are readable from the qlog" across the crash.
-# Overridable from the harness environment for a knob-off control run.
-QLOG_KNOB = os.environ.get("QUEEN_RAFT_QLOG", "1")
 
 # The default consumer group a plain queue pop uses (handlers/data.rs).
 QUEUE_MODE_GROUP = "__QUEUE_MODE__"
@@ -277,10 +258,6 @@ class Broker:
         # points are reached in under a second, and so a kill lands at every
         # periodic boundary (§13.6). Node-local timing only (Appendix H).
         env["QUEEN_RAFT_DURABLE_EVERY_MS"] = "150"
-        # ALICE_PGLESS_NEWARCH.md §5 (Phase A3a): run with the per-queue qlog on,
-        # so the qlog.* cells have a qlog to crash and every existing cell is
-        # proven to still recover with the knob on (default "1"; see QLOG_KNOB).
-        env["QUEEN_RAFT_QLOG"] = QLOG_KNOB
         # Keep the log buffers out of /var/lib (a benign WARN otherwise, but it
         # keeps the error scan's input clean).
         env["FILE_BUFFER_DIR"] = str(self.log_dir / "buffers")
@@ -493,41 +470,8 @@ def run_push_ack(broker_path, point, nth, run_dir, topology, out=sys.stdout) -> 
         return res
     if point not in PUSHACK_REACHABLE:
         res.verdict = "N/A"
-        res.reasons.append(
-            "not reachable by a phase-1 push/pop/ack workload "
-            "(no retention or delete route yet; §10.3, WP-2.7)"
-        )
+        res.reasons.append("not reachable by a push/pop/ack workload")
         return res
-    # ALICE_PGLESS_NEWARCH.md A3b (the double-write kill): with the qlog knob ON
-    # the payload is written ONCE, by the LOG WRITER to the qlog, BEFORE the
-    # raft-log entry — never by apply into a segment. So `apply.segment_written`
-    # is not a state the broker ever reaches with the knob on; the payload-durable
-    # crossing point moved to `qlog.record_written`/`qlog.record_fsynced` on the
-    # writer. Marking it N/A here (rather than arming a point that can never fire
-    # and timing out) is the A3b twin of the reachability gate above. A knob-off
-    # control run (QUEEN_RAFT_QLOG=0) still arms and crashes it exactly as today.
-    if point == "apply.segment_written" and QLOG_KNOB != "0":
-        res.verdict = "N/A"
-        res.reasons.append(
-            "A3b: the payload is written to the qlog by the log writer (before the "
-            "entry), not into a segment by apply — this state does not occur with "
-            "QUEEN_RAFT_QLOG on; the durable-payload crossing is qlog.record_written / "
-            "qlog.record_fsynced on the writer (QUEEN_RAFT_QLOG=0 arms it as today)"
-        )
-        return res
-    # The mirror of the above for a knob-OFF control run: the writer's qlog is
-    # `None` with the knob off, so `qlog.record_written` / `qlog.record_fsynced`
-    # are never reached — the payload lives in the raft-log entry and a segment,
-    # and `apply.segment_written` is the payload point. Mark the qlog cells N/A.
-    if point in ("qlog.record_written", "qlog.record_fsynced") and QLOG_KNOB == "0":
-        res.verdict = "N/A"
-        res.reasons.append(
-            "QUEEN_RAFT_QLOG=0: the writer keeps no qlog, so this A3b writer crash "
-            "point is never reached (the payload is in the raft-log entry + a segment; "
-            "apply.segment_written is the payload point on this control run)"
-        )
-        return res
-
     cell_dir = Path(run_dir) / cell
     data_dir = cell_dir / "data"
     for d in (cell_dir, data_dir):

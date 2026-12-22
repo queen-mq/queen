@@ -75,26 +75,18 @@ pub fn scan_visible<R: crate::rsm::store::TypedReads + ?Sized>(
 /// each costs an evaluation of its `where` on every push.
 pub fn max_readers_per_queue() -> usize {
     static V: OnceLock<usize> = OnceLock::new();
-    *V.get_or_init(|| env_usize("QUEEN_MAX_READERS_PER_QUEUE", 64))
+    *V.get_or_init(|| crate::config::env_positive("QUEEN_MAX_READERS_PER_QUEUE", 64))
 }
 
 /// The most sources one reading queue reads, by default (`QUEEN_MAX_SOURCES_PER_QUEUE`).
 pub fn max_sources_per_queue() -> usize {
     static V: OnceLock<usize> = OnceLock::new();
-    *V.get_or_init(|| env_usize("QUEEN_MAX_SOURCES_PER_QUEUE", 16))
+    *V.get_or_init(|| crate::config::env_positive("QUEEN_MAX_SOURCES_PER_QUEUE", 16))
 }
 
 /// The deepest chain of readers (a reader read by a reader...). Loops are
 /// refused when a reader is configured; this bounds the planner anyway.
 pub const MAX_CHAIN_DEPTH: usize = 8;
-
-fn env_usize(name: &str, default: usize) -> usize {
-    std::env::var(name)
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or(default)
-}
 
 /// A reader's conditions on one source, compiled from the catalogue's list
 /// once and shared (a reader is evaluated on every push to its source).

@@ -851,7 +851,7 @@ fn live_readers_reentering_a_scan_never_block_the_writer() {
 
 // ---------------------------------------------------------------------------
 // The async durable point: a cut taken by the writer, written on another
-// thread (QUEEN_RAFT_CHECKPOINT_ASYNC)
+// thread
 // ---------------------------------------------------------------------------
 
 #[test]

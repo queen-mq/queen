@@ -374,9 +374,7 @@ pub(super) async fn to_batcher(
 /// the engine answered since the last one rides the next.
 pub(crate) fn checkpoint_period() -> Duration {
     static MS: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
-        std::env::var("QUEEN_CONSUME_CHECKPOINT_MS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
+        crate::config::env_u64("QUEEN_CONSUME_CHECKPOINT_MS")
             .unwrap_or(5)
             .clamp(1, 60_000)
     });

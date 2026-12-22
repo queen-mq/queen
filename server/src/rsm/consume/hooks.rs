@@ -489,7 +489,37 @@ impl Engine {
                     self.step_finished(step, commit);
                 }
             }
-            _ => {}
+            // Told by `Engine::hook_append`.
+            Effect::Append { .. } => {}
+            // A namespace that changes hands: apply makes the engine forget it
+            // at its flag (`Engine::forget_namespace`), and its rows come while
+            // nothing serves it here, before its first pop loads them.
+            Effect::FlagSet { .. } | Effect::ImportRows { .. } => {}
+            // Nothing the engine holds a copy of.
+            Effect::Noop
+            | Effect::DlqInsert { .. }
+            | Effect::DlqDelete { .. }
+            | Effect::KvPut { .. }
+            | Effect::KvDelete { .. }
+            | Effect::TimerUpsert { .. }
+            | Effect::TimerDelete { .. }
+            | Effect::TimerBackoff { .. }
+            | Effect::StreamsQueryUpsert { .. }
+            | Effect::StreamsStatePut { .. }
+            | Effect::StreamsStateDelete { .. }
+            | Effect::TraceAppend { .. }
+            | Effect::TraceExpire { .. }
+            | Effect::QuotaSet { .. }
+            | Effect::EphemeralConfigSet { .. }
+            | Effect::EphemeralConfigDelete { .. }
+            | Effect::RequestIdsExpire { .. }
+            | Effect::ClusterVersionSet { .. }
+            | Effect::MembershipNote { .. }
+            | Effect::TraceRecord { .. }
+            | Effect::TraceTrim { .. }
+            | Effect::CountersRaise { .. }
+            | Effect::MoveUnindex { .. }
+            | Effect::MoveDrop { .. } => {}
         }
     }
 

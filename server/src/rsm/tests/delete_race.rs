@@ -61,7 +61,7 @@ use crate::rsm::replicator::{
 };
 use crate::rsm::store::{HeedStore, Store, TypedReads};
 
-use super::apply::{cfg as apply_cfg, seg_opts, store_opts, Node as ApplyNode};
+use super::apply::{cfg as apply_cfg, store_opts, Node as ApplyNode};
 use super::planner_harness::{item, qcfg, rid, BASE_US, TENANT};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -310,9 +310,8 @@ impl Fx {
         .await
         .expect("the node became leader");
         let gate = Gate::new(repl.clone());
-        let batcher = Batcher::new(store.clone(), gate.clone(), cfg)
-            .with_reader(repl.reader())
-            .with_qlog_reader(repl.qlog_reader());
+        let batcher =
+            Batcher::new(store.clone(), gate.clone(), cfg).with_reader(repl.qlog_reader());
         let (tx, handle) = batcher.spawn();
         Fx {
             dir,
@@ -1376,7 +1375,6 @@ impl Cycles {
         fire: Option<TimerFireConfig>,
     ) -> Option<Arc<Entry>> {
         let keep = KeepCfg {
-            enabled: true,
             epoch: 0,
             verify: true,
             reset_every: 0,
@@ -1387,7 +1385,6 @@ impl Cycles {
             &mut self.state,
             keep,
             self.threads,
-            None,
             None,
             self.inflight.clone(),
             batch,
@@ -1420,8 +1417,7 @@ impl Cycles {
     fn land(&mut self) {
         let (mut a, _) = Applier::open(
             self.node.store(),
-            &self.node.seg_dir(),
-            seg_opts(),
+            self.node.path(),
             apply_cfg(),
             Arc::new(NoNotify),
         )

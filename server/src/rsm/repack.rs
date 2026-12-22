@@ -53,20 +53,20 @@ impl Default for Config {
 }
 
 impl Config {
-    /// `QUEEN_STORE_REPACK_EVERY_S` and `QUEEN_STORE_REPACK_ROWS_PER_S`; a value
-    /// that does not parse keeps the default.
+    /// `QUEEN_STORE_REPACK_EVERY_S` and `QUEEN_STORE_REPACK_ROWS_PER_S`.
     pub fn from_env() -> Config {
-        Config::from_vars(|k| std::env::var(k).ok())
+        Config::from_settings(
+            crate::config::env_u64("QUEEN_STORE_REPACK_EVERY_S"),
+            crate::config::env_u64("QUEEN_STORE_REPACK_ROWS_PER_S"),
+        )
     }
 
-    pub(crate) fn from_vars(var: impl Fn(&str) -> Option<String>) -> Config {
+    /// `every_s` 0 is off; a pace of 0 keeps the default.
+    pub(crate) fn from_settings(every_s: Option<u64>, rows_per_s: Option<u64>) -> Config {
         let d = Config::default();
-        let num = |k: &str| var(k).and_then(|v| v.trim().parse::<u64>().ok());
         Config {
-            every: num("QUEEN_STORE_REPACK_EVERY_S").map_or(d.every, Duration::from_secs),
-            rows_per_s: num("QUEEN_STORE_REPACK_ROWS_PER_S")
-                .filter(|n| *n > 0)
-                .unwrap_or(d.rows_per_s),
+            every: every_s.map_or(d.every, Duration::from_secs),
+            rows_per_s: rows_per_s.filter(|n| *n > 0).unwrap_or(d.rows_per_s),
         }
     }
 }
@@ -184,23 +184,16 @@ mod tests {
 
     #[test]
     fn a_pass_runs_every_ten_minutes_unless_told_otherwise() {
-        assert_eq!(Config::from_vars(|_| None), Config::default());
+        assert_eq!(Config::from_settings(None, None), Config::default());
         assert_eq!(Config::default().every, Duration::from_secs(600));
         // Zero turns it off.
-        let off = Config::from_vars(|k| (k == "QUEEN_STORE_REPACK_EVERY_S").then(|| "0".into()));
+        let off = Config::from_settings(Some(0), None);
         assert!(off.every.is_zero());
-        let c = Config::from_vars(|k| match k {
-            "QUEEN_STORE_REPACK_EVERY_S" => Some("3600".into()),
-            "QUEEN_STORE_REPACK_ROWS_PER_S" => Some(" 50000 ".into()),
-            _ => None,
-        });
+        let c = Config::from_settings(Some(3600), Some(50_000));
         assert_eq!(c.every, Duration::from_secs(3600));
         assert_eq!(c.rows_per_s, 50_000);
-        // A pace of zero or one that does not parse keeps the default.
-        let c = Config::from_vars(|k| match k {
-            "QUEEN_STORE_REPACK_ROWS_PER_S" => Some("0".into()),
-            _ => None,
-        });
+        // A pace of zero keeps the default.
+        let c = Config::from_settings(None, Some(0));
         assert_eq!(c.rows_per_s, Config::default().rows_per_s);
     }
 }

@@ -18,17 +18,20 @@
 //! - [`store`] the store against a real LMDB environment (WP-1.2): CRUD and
 //!   range scans per keyspace, read isolation, the four pins of D9, the dedup
 //!   index of D10 and the derived indexes of §6.3.
-//! - [`apply`] the apply thread against a real store and real segment files
-//!   (WP-1.4): the gates on an entry (I16, I18, I5, the log's own order), the
-//!   message path, the counters of §6.4 recomputed from the rows, I2's
-//!   determinism property, the idempotence §11.5's repair rests on, the
-//!   durable point that did not happen, and the claim pin against file GC.
+//! - [`apply`] the apply thread against a real store (WP-1.4): the gates on an
+//!   entry (I16, I18, I5, the log's own order), the message path, the counters
+//!   of §6.4 recomputed from the rows, I2's determinism property, the
+//!   idempotence §11.5's repair rests on, and the durable point that did not
+//!   happen.
 //! - [`apply_crash`] `kill -9` of a child process mid-apply, then re-apply
 //!   from the durable index and compare the digest with an uninterrupted run:
 //!   the crash half of the idempotence above.
 //! - [`apply_shards`] sharded apply (`QUEEN_RAFT_APPLY_SHARDS`) against the
 //!   one-thread path: the same entries at several shard counts leave the same
-//!   rows, files, qlog bytes, notifications, counts and refusal reports.
+//!   rows, notifications, counts and refusal reports.
+//! - [`qlog_read`] what a queue log gives back is what the entries carried.
+//! - [`qlog_wal`] the queue logs as the write-ahead log: what a store commit
+//!   records about them, and what a boot makes of it.
 //! - [`store_crash`] `kill -9` of a child process while it commits, and inside
 //!   an uncommitted transaction, then a reopen: the check G0 made WP-1.2 owe
 //!   for D9 — minus its durability leg, which only dropped unflushed writes on
@@ -47,6 +50,8 @@
 //!   checkpoint holds waits on the leader until its deadline, and commits
 //!   once the hold ends; held to the deadline, it is refused `reserved`
 //!   with nothing written; sent to a follower, it waits the same way.
+//! - [`effect_kinds`] a change type added later is met everywhere: every size
+//!   counts what it holds, and a `match` that tells types apart names them all.
 //! - [`traces`] traces on disk (`PLAN_TRACES_ON_DISK.md`): apply into the
 //!   trace environment, exactly once across a crash replay, bounded trims,
 //!   the tenant purge, two nodes to one digest, a snapshot's catch-up, the
@@ -57,7 +62,7 @@
 //! - [`ports`] the ports of the tests' nodes: none that the system or another
 //!   test takes before the node binds it.
 
-mod apply;
+pub(crate) mod apply;
 mod apply_crash;
 mod apply_shards;
 mod batcher;
@@ -70,6 +75,7 @@ mod delete_facade;
 mod delete_race;
 mod dlq_caps;
 mod edge;
+mod effect_kinds;
 mod facade;
 mod facade_kv;
 mod facade_locks;
@@ -102,7 +108,6 @@ pub(crate) mod ports;
 mod positions;
 mod push_runs;
 mod qlog_read;
-mod qlog_shadow;
 mod qlog_wal;
 mod raft;
 mod raft_apply_ahead;

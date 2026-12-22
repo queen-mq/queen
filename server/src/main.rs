@@ -582,9 +582,7 @@ async fn run_raft(cfg: config::Config) {
 /// above the guard's hard level holds). Each open connection costs about
 /// 16 kB, about 46 kB while a pop waits on it.
 fn port_max_connections() -> usize {
-    std::env::var("QUEEN_MAX_CONNECTIONS")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
+    crate::config::env_usize("QUEEN_MAX_CONNECTIONS")
         .filter(|n| *n > 0)
         .unwrap_or_else(membudget::default_max_connections)
         .min(u32::MAX as usize)
@@ -594,13 +592,10 @@ fn port_max_connections() -> usize {
 /// connection on PORT may take to send a request's head. It also closes a
 /// keep-alive connection that sends nothing for that long.
 fn port_header_read_timeout() -> std::time::Duration {
-    std::time::Duration::from_millis(
-        std::env::var("QUEEN_HTTP_HEADER_READ_TIMEOUT_MS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|n| *n > 0)
-            .unwrap_or(120_000),
-    )
+    std::time::Duration::from_millis(crate::config::env_positive(
+        "QUEEN_HTTP_HEADER_READ_TIMEOUT_MS",
+        120_000,
+    ))
 }
 
 /// Serve the broker router on PORT, where every in-cluster client connects.

@@ -7,6 +7,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 use serde_json::{json, Value};
 
+use super::super::txn;
 use super::{ApiOut, Effect, RaftFacade, Reply, ReqCtx, RsmError};
 use crate::frames::{pack_frames, uuid_bytes_to_string, uuid_string_to_bytes, FrameIn};
 use crate::rsm::batcher::Command;
@@ -601,23 +602,17 @@ impl RaftFacade {
         pid: u64,
         target: &str,
         link: &Value,
-    ) -> Result<Result<super::super::LinkSource, (&'static str, String)>, RsmError> {
+    ) -> Result<Result<txn::LinkSource, (&'static str, String)>, RsmError> {
         if !self.cluster_allows(crate::rsm::effect::VERSION_8) {
             return Err(super::super::headers_need_version_8());
         }
-        let Some(ql) = self.qlog_reader.clone() else {
-            return Err(super::reject(
+        let ql = self.reader.clone();
+        let mut from: txn::LinkFromIn = serde_json::from_value(link.clone()).map_err(|e| {
+            super::reject(
                 "bad_request",
-                "link needs the queue log (QUEEN_RAFT_QLOG)",
-            ));
-        };
-        let mut from: super::super::LinkFromIn =
-            serde_json::from_value(link.clone()).map_err(|e| {
-                super::reject(
-                    "bad_request",
-                    format!("a link names {{offset, transactionId}} of a message: {e}"),
-                )
-            })?;
+                format!("a link names {{offset, transactionId}} of a message: {e}"),
+            )
+        })?;
         if from.partition_id.is_none() && from.queue.is_none() {
             from.partition_id = Some(pid.to_string());
         }
@@ -634,20 +629,11 @@ impl RaftFacade {
         let store = self.store.clone();
         let tenant = ctx.tenant.clone();
         let resolved = tokio::task::spawn_blocking(move || {
-            super::super::resolve_link_source(&store, &ql, &tenant, &from)
+            txn::resolve_link_source(&store, &ql, &tenant, &from)
         })
         .await
         .map_err(|e| RsmError::Internal(format!("link source task: {e}")))?;
-        Ok(resolved.map_err(|e| {
-            let reason = if e.starts_with("source_gone") {
-                "source_gone"
-            } else if e.starts_with("source_mismatch") {
-                "source_mismatch"
-            } else {
-                "bad_request"
-            };
-            (reason, e)
-        }))
+        Ok(resolved.map_err(|e| (txn::link_reason(&e), e)))
     }
 }
 

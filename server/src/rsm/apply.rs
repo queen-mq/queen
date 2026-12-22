@@ -2,11 +2,12 @@
 //! §7, §11.3–§11.5, §11.7; I1, I2, I4, I8, I10, I11, I18).
 //!
 //! One `std` thread per node consumes committed entries from a bounded channel
-//! IN INDEX ORDER and executes their effects against two things and nothing
-//! else: the ordered store (`rsm/store`, WP-1.2) and the payload segment files
-//! (`rsm/segments`, WP-1.3). It is the only writer of both. The planner
-//! produces effects and never touches state (I1); apply executes effects and
-//! knows no semantics (D3).
+//! IN INDEX ORDER and executes their effects against the ordered store
+//! (`rsm/store`, WP-1.2), of which it is the only writer. The payloads are not
+//! apply's: the log writer put them in the queue logs (`rsm/qlog`) and fsynced
+//! them before the entry got here, and the entry carries only their lengths.
+//! The planner produces effects and never touches state (I1); apply executes
+//! effects and knows no semantics (D3).
 //!
 //! # Determinism (I2) — what makes it true, and what enforces it
 //!
@@ -27,7 +28,7 @@
 //!   with different values would hold different `request_ids` keyspaces and
 //!   the §12.9 digest would diverge. Everything in [`ApplyConfig`] is
 //!   node-local by construction: it decides WHEN bytes move (commit cadence,
-//!   durable-point cadence, GC batch), never WHAT they are.
+//!   durable-point cadence), never WHAT they are.
 //! - **Enforcement**: `clippy.toml` lists `SystemTime::now`, `Instant::now`,
 //!   `std::env::var*` and `rand::{random,thread_rng}`; `[lints.clippy]` in
 //!   Cargo.toml allows the lint for the rest of the package and this file,
@@ -63,27 +64,15 @@
 //! - **Store commit**, non-durable, every `QUEEN_RAFT_STORE_COMMIT_MS` (4) or
 //!   `QUEEN_RAFT_STORE_COMMIT_ENTRIES` (256). The write transaction stays open
 //!   across entries; the Raft log is the write-ahead log, so nothing is lost
-//!   between commits. Every such commit records the applied index AND the
-//!   lengths and liveness of every segment file the entries touched, in one
-//!   transaction — that is I11, and it is what lets recovery truncate files to
-//!   the recorded lengths and trust every `seg_loc` row it finds.
-//! - **Durable point**, every `QUEEN_RAFT_DURABLE_EVERY_MS` (250) or
-//!   `QUEEN_RAFT_DURABLE_EVERY_BYTES` (256 MiB): fsync the segment files
-//!   written since the last one and their directories, then a DURABLE store
+//!   between commits. Every such commit records the applied index in the same
+//!   transaction as what the entries changed (I11).
+//! - **Durable point**, every `QUEEN_RAFT_DURABLE_EVERY_MS` (250): wait until
+//!   the log writer's fsync covers every applied entry, then a DURABLE store
 //!   commit carrying `meta.durable_index`, and only then report the durable
 //!   index to the replicator. A failed durable commit reports NOTHING
 //!   ([`StoreError::lost_durable_point`]): a durable index that never reached
 //!   the platter would let a log be truncated behind acknowledged effects
 //!   nothing can replay (I4, I11).
-//!
-//! # File GC (§11.7, I10)
-//!
-//! Two phases, one durable point apart. A dead file's node-local rows (`files`,
-//! `partition_files`) are removed in a commit; the file itself is unlinked only
-//! after the NEXT durable point, when no durable commit references it any
-//! more. A pin held by a reader (a committed pop claim whose payloads have not
-//! been read, I4) blocks both phases: `gc_candidates` skips pinned files and
-//! `unlink` re-checks under the same lock.
 //!
 //! # What this work package does NOT apply
 //!
@@ -102,20 +91,18 @@
 // integration test, and this is where it is switched back on.
 #![deny(clippy::disallowed_methods)]
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::AtomicU32;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::rsm::dedup;
 use crate::rsm::effect::{Assigns, CodecError, Effect, GarbageScope, Kind, Pid};
 use crate::rsm::entry::{CommandRecord, Entry, Outcome, RequestId};
-use crate::rsm::qlog::set::QLogSet;
-use crate::rsm::segments::{self, FileState, Position, Release, SegError, Segments};
+use crate::rsm::qlog::set::QlogTails;
 use crate::rsm::store::keys::{self, Counter};
-use crate::rsm::store::rows::{self, FileRow, GarbageRow, GroupRow, SegLocRow};
+use crate::rsm::store::rows::{self, GarbageRow, GroupRow};
 use crate::rsm::store::{
     meta, CheckpointCut, Keyspace, Reads, Store, StoreError, TypedReads, TypedWrites, Writes,
 };
@@ -175,8 +162,6 @@ pub enum ApplyError {
     /// ([`StoreError::fatal`], [`StoreError::retryable`],
     /// [`StoreError::lost_durable_point`]).
     Store(StoreError),
-    /// The segment files said no.
-    Segments(SegError),
     /// The entry did not decode or did not pass [`Entry::validate`] — an
     /// unknown kind, an unknown catalogue version, a span that does not cover
     /// the effects, a counter that is not its base plus its ordinal. I16: the
@@ -206,27 +191,15 @@ pub enum ApplyError {
     Inconsistent { what: &'static str, detail: String },
     /// A refusal already happened, so this applier will do nothing else. Every
     /// other variant leaves the entry it failed on HALF EXECUTED in the open
-    /// store transaction, in the segment files and in the derived RAM, and
-    /// apply is not a transaction: there is no partial undo. Carrying on —
-    /// re-delivering the entry, committing what is open — would double the
-    /// prefix: a second frame for the same `(pid, base_offset)`, a second set
+    /// store transaction and in the derived RAM, and apply is not a
+    /// transaction: there is no partial undo. Carrying on — re-delivering the
+    /// entry, committing what is open — would double the prefix: a second set
     /// of dedup occurrences, counters counted twice. The node stops instead,
     /// and recovery replays from the last durable point (§11.5), which is the
     /// only state the prefix never reached.
     Poisoned { after: String },
-    /// I11: the store and the segment files disagree — a file shorter than the
-    /// length a committed transaction recorded, a missing file, or a frame
-    /// below that length that does not verify. §11.5 answers it with a
-    /// snapshot install (raft3) or a repair from this node's own newest
-    /// snapshot (raft1); neither exists before WP-4.6, so phase 1 refuses to
-    /// start rather than serving a partition whose tail is gone.
-    Disagreement { detail: String },
-    /// The SHADOW per-queue log (`QUEEN_RAFT_QLOG`, Phase A1) could not be
-    /// written or fsynced. The shadow is not authoritative in A1, but a failure
-    /// on the write path this phase exists to prove must surface LOUDLY rather
-    /// than silently diverging what A2 will read — so, like a segment I/O error,
-    /// it is fatal for the node (the authoritative store/segments already
-    /// committed; the node stops and replays from its durable point).
+    /// The log writer's fsync of the queue logs did not come (it failed), so a
+    /// durable point that would cover what it owes cannot be taken.
     Qlog(std::io::Error),
     /// The node-local observability journal could not be opened. Queue state is
     /// untouched, but Phase 2 requires this store for retention/dashboard data.
@@ -238,11 +211,11 @@ impl ApplyError {
     ///
     /// It does not depend on [`StoreError::retryable`], and that is the point:
     /// a store error is retryable against a store, not against apply. The
-    /// entry that raised it is half executed in the open transaction and in
-    /// the segment files ([`ApplyError::Poisoned`]), so "retry" here means
-    /// "apply its prefix twice". The applier refuses everything afterwards;
-    /// the caller stops the Raft instance (§12.1 `Fatal`) and the node repairs
-    /// from its last durable point.
+    /// entry that raised it is half executed in the open transaction
+    /// ([`ApplyError::Poisoned`]), so "retry" here means "apply its prefix
+    /// twice". The applier refuses everything afterwards; the caller stops the
+    /// Raft instance (§12.1 `Fatal`) and the node repairs from its last
+    /// durable point.
     pub fn fatal(&self) -> bool {
         true
     }
@@ -282,7 +255,6 @@ impl ApplyError {
             ApplyError::Store(StoreError::CommitFailed { .. }) => true,
             ApplyError::Store(StoreError::Io(s) | StoreError::Mdb(s)) => text_environmental(s),
             ApplyError::Qlog(e) | ApplyError::LocalMetrics(e) => io_environmental(e),
-            ApplyError::Segments(e) => text_environmental(&e.to_string()),
             _ => false,
         }
     }
@@ -296,9 +268,7 @@ impl ApplyError {
             | ApplyError::Inconsistent { .. } => true,
             ApplyError::Store(e) => matches!(e, StoreError::KeyTooLong { .. }),
             ApplyError::Gap { .. }
-            | ApplyError::Segments(_)
             | ApplyError::Poisoned { .. }
-            | ApplyError::Disagreement { .. }
             | ApplyError::Qlog(_)
             | ApplyError::LocalMetrics(_) => false,
         }
@@ -309,7 +279,6 @@ impl std::fmt::Display for ApplyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ApplyError::Store(e) => write!(f, "apply: {e}"),
-            ApplyError::Segments(e) => write!(f, "apply: segments: {e}"),
             ApplyError::Entry(e) => write!(f, "apply: entry: {e}"),
             ApplyError::Gap { expected, got } => write!(
                 f,
@@ -340,11 +309,7 @@ impl std::fmt::Display for ApplyError {
                 "apply: this node stopped applying at an earlier refusal ({after}), \
                  and an entry left half executed is never resumed"
             ),
-            ApplyError::Disagreement { detail } => write!(
-                f,
-                "apply: I11: the store and the segment files disagree: {detail}"
-            ),
-            ApplyError::Qlog(e) => write!(f, "apply: qlog (shadow): {e}"),
+            ApplyError::Qlog(e) => write!(f, "apply: queue logs: {e}"),
             ApplyError::LocalMetrics(e) => write!(f, "apply: local metrics: {e}"),
         }
     }
@@ -355,17 +320,6 @@ impl std::error::Error for ApplyError {}
 impl From<StoreError> for ApplyError {
     fn from(e: StoreError) -> ApplyError {
         ApplyError::Store(e)
-    }
-}
-
-impl From<SegError> for ApplyError {
-    fn from(e: SegError) -> ApplyError {
-        if e.is_disagreement() {
-            return ApplyError::Disagreement {
-                detail: e.to_string(),
-            };
-        }
-        ApplyError::Segments(e)
     }
 }
 
@@ -405,8 +359,7 @@ pub struct SystemClock;
 impl Clock for SystemClock {
     // The ONE clock read on this side of the I2 line, and it is node-local by
     // construction: its value decides when bytes are flushed, never what the
-    // store or the segment files contain. Every state-bearing time comes from
-    // `entry.now_us` (D5).
+    // store contains. Every state-bearing time comes from `entry.now_us` (D5).
     #[allow(clippy::disallowed_methods)]
     fn now(&self) -> Instant {
         Instant::now()
@@ -632,10 +585,8 @@ pub fn skip_marker_of(e: &Entry) -> Entry {
         match eff.assigns() {
             Assigns::Pid(_) => pids += 1,
             Assigns::KvVersion(_) => kvs += 1,
+            Assigns::KvRaise(next) => kv_raise = kv_raise.max(next),
             Assigns::Nothing => {}
-        }
-        if let Effect::CountersRaise { kv_version_next } = eff {
-            kv_raise = kv_raise.max(*kv_version_next);
         }
     }
     Entry::new(
@@ -659,7 +610,7 @@ impl Notify for NoNotify {
 // Configuration
 // ---------------------------------------------------------------------------
 
-/// The node-local cadences of §11.3, §11.4 and §11.7.
+/// The node-local cadences of §11.3 and §11.4.
 ///
 /// Every field decides WHEN this node moves bytes. None of them can change
 /// what the state holds, which is why they may be knobs at all (I2): a bound
@@ -676,8 +627,6 @@ pub struct ApplyConfig {
     /// (2026-10-12): push p99 11.8 ms at 250, 21 to 28 ms at 1000, 68.6 ms at
     /// 5000.
     pub durable_every_ms: u64,
-    /// `QUEEN_RAFT_DURABLE_EVERY_BYTES` (§11.4).
-    pub durable_every_bytes: u64,
     /// `QUEEN_RAFT_DURABLE_PHASE_MS`: where in every `durable_every_ms` of
     /// wall-clock time this node takes its time-driven durable point. A point
     /// ends in the checkpoint's `fdatasync` of the store, and while that runs
@@ -689,91 +638,10 @@ pub struct ApplyConfig {
     /// point is due `durable_every_ms` after the last one, wherever that falls
     /// (a single node, and every test).
     pub durable_phase_ms: Option<u64>,
-    /// Files unlinked per maintenance pass (§11.7).
-    pub gc_per_pass: usize,
     /// How long the loop parks on an empty channel before running the
     /// maintenance step. Never longer than the store-commit cadence, or an
     /// idle node would hold the last entry uncommitted.
     pub idle_tick_ms: u64,
-    /// `QUEEN_RAFT_DURABLE_ASYNC` (§11.4). On (default): a helper thread pushes
-    /// the segment files' dirty pages to the device between durable points, so
-    /// the point on the apply thread has little left to flush and blocks the
-    /// pipeline for less. Off: the durable point flushes everything inline, the
-    /// pre-WP behaviour. It is a pure pre-flush warm-up — it changes neither what
-    /// a durable point records nor recovery (I11) — so toggling it is safe on a
-    /// live node and never affects correctness, only the tail.
-    pub durable_async: bool,
-    /// `QUEEN_RAFT_CHECKPOINT_ASYNC` (§11.4, Phase C). On (default): the store
-    /// half of a durable point runs on a checkpoint thread. Apply prepares the
-    /// point as always and takes the store's CUT (every RAM row changed since
-    /// the last point, one reference count each) and carries on; the thread
-    /// writes the cut into LMDB, commits and syncs it, and only THEN is the
-    /// point's index reported durable (step 3) and are the files it stopped
-    /// naming unlinked (I10). One point in flight at a time. Off: the whole
-    /// point runs inline on the apply thread — measured at 46-75 ms once a
-    /// second at 300k msg/s, during which nothing is applied. LMDB holds one
-    /// consistent checkpoint per point either way, and recovery is unchanged
-    /// (it reopens at the last point that completed), so toggling it is safe on
-    /// a live node.
-    pub checkpoint_async: bool,
-    /// `QUEEN_RAFT_SEG_BUFFERED` (PERF-C, §11.3). On (default): the apply thread
-    /// buffers an entry's frames per file and writes each file's whole run with
-    /// ONE `write` at the end of the entry, instead of one `write` per message.
-    /// Off: the pre-PERF-C path, one `write` per append. Positions, bytes and
-    /// recorded lengths are byte-identical either way (I2/I11); only the number
-    /// of `write` syscalls changes, so toggling it is safe on a live node.
-    pub seg_buffered: bool,
-    /// `QUEEN_RAFT_APPLY_WRITERS` (PERF-C, §11.3). The size of the segment-write
-    /// pool that flushes those per-file runs off the apply thread (each bucket
-    /// owned by one writer). 0 = the apply thread writes them itself. Implies
-    /// `seg_buffered`. Default `min(4, cores/2)`.
-    pub apply_writers: usize,
-    /// `QUEEN_RAFT_BATCH_COUNTERS` (PERF-D, §6.4/D16). On (default): every
-    /// counter bump and stamp an entry makes is accumulated in a per-transaction
-    /// RAM map and written to the store ONCE per key at commit (and before a
-    /// durable point, a digest, or any counter read through the store), instead
-    /// of a read-modify-write per bump. It is TRANSPARENT (I2): the committed
-    /// counter rows after any entry boundary are identical to the per-bump path
-    /// — additive counters fold by sum, stamps by max — so the digest is
-    /// unchanged and toggling it is safe on a live node. Off: today's per-bump
-    /// read-modify-write. Also gates the per-transaction group-list cache that
-    /// serves the append path's `scan_groups` (same lifetime, same transparency).
-    pub batch_counters: bool,
-    /// `QUEEN_RAFT_QLOG` (`ALICE_PGLESS_NEWARCH.md` Phase A1 write / A2 read).
-    /// OFF (default): exactly today's behaviour — apply keeps no per-queue log
-    /// and touches no `qlog/` directory. ON: apply writes every `Append` into its
-    /// queue's log (`rsm/qlog`), fsynced at each store commit and durable point
-    /// (A2 flushes it BEFORE the store commit, so a committed offset is always
-    /// already in the qlog); AND the pop payload read and the
-    /// `DEDUP_INDEX=segment` dedup authority read FROM the qlog instead of the
-    /// `.seg` files and the LMDB `txns`/`dedup` keyspaces (`Applier::qlog_reader`,
-    /// threaded to the facade + planner). The segments and the raft-log blob are
-    /// STILL written (removed in A3), so turning it on changes nothing the
-    /// replicated digest can see (it only adds files under `qlog/`) and off-vs-on
-    /// is behaviourally identical — the segment/txns read and the qlog read
-    /// return byte-identical bytes and verdicts (the read-match test).
-    ///
-    /// A3b (`ALICE_PGLESS_NEWARCH.md` §5): with the knob on, apply no longer
-    /// files the payload into a `.seg` (the double-write is gone); it does the
-    /// message METADATA only and reads the payload from the qlog. WHO writes the
-    /// qlog then depends on [`ApplyConfig::qlog_writer_external`].
-    pub qlog: bool,
-    /// A3b: `true` when an EXTERNAL writer (the `LocalReplicator` log writer)
-    /// owns the qlog — it writes each payload and fsyncs it BEFORE the referencing
-    /// raft-log entry, the durability ordering apply itself cannot provide
-    /// (apply runs AFTER the entry is durable). Then `Applier::open` opens no
-    /// qlog of its own and apply's `append`/`execute`/commit qlog sites are all
-    /// skipped; apply still records `meta::QLOG_DURABLE_INDEX` (from the highest
-    /// applied `Append` index) so recovery reconciles against it.
-    ///
-    /// `false` (the default) keeps the A1/A2/A3a behaviour: apply opens and
-    /// writes the qlog itself (fsync at the store-commit cadence). This is what
-    /// the unit tests drive — they build entries and apply them without a
-    /// replicator writer — and it exercises the SAME record format and read path
-    /// the external writer produces. The live single-node path (the
-    /// `LocalReplicator`) sets this `true`; the external writer's ordering is
-    /// proven by the crash matrix, not the unit apply loop.
-    pub qlog_writer_external: bool,
     /// `QUEEN_RAFT_APPLY_SHARDS`: how many shards execute an entry's
     /// PID-KEYED effects (appends, cursors, watermarks, fresh dead letters,
     /// partition creates, stream state) — `pid % shards` picks one, and every
@@ -803,28 +671,8 @@ impl Default for ApplyConfig {
             store_commit_ms: 4,
             store_commit_entries: 256,
             durable_every_ms: 250,
-            durable_every_bytes: 256 << 20,
             durable_phase_ms: None,
-            gc_per_pass: 32,
             idle_tick_ms: 2,
-            durable_async: true,
-            checkpoint_async: true,
-            // Buffering is the safe, high-value half of PERF-C and is on by
-            // default; the pool is off in the programmatic default so unit tests
-            // spawn no writer threads. `from_env` (the shipped binary) turns the
-            // pool on.
-            seg_buffered: true,
-            apply_writers: 0,
-            // PERF-D: counter batching is transparent, so it is on everywhere
-            // (unit tests included) — a test that reads a counter after a commit
-            // sees the same value either way.
-            batch_counters: true,
-            // Phase C: the per-queue logs ARE the WAL — on by default
-            // (`QUEEN_RAFT_QLOG=0` keeps the pre-qlog raft-log path).
-            qlog: true,
-            // A3b: apply owns the qlog by default (the unit-test path); the
-            // `LocalReplicator` sets this true so the WRITER owns it.
-            qlog_writer_external: false,
             // One shard: unit tests take the one-thread path unless they ask;
             // `from_env` (the shipped binary) defaults to four.
             apply_shards: 1,
@@ -841,21 +689,7 @@ impl ApplyConfig {
     // handed the resolved value and reads nothing (I2).
     #[allow(clippy::disallowed_methods)]
     pub fn from_env() -> ApplyConfig {
-        fn num(name: &str, cur: u64) -> u64 {
-            std::env::var(name)
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .filter(|v| *v > 0)
-                .unwrap_or(cur)
-        }
-        // The pool default: min(4, cores/2). A boot-time read of the machine's
-        // parallelism (node-local, not apply state — I2).
-        fn default_apply_writers() -> usize {
-            let cores = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1);
-            (cores / 2).min(4)
-        }
+        use crate::config::env_positive;
         // The durable point's place in its period (see the field). A number
         // of milliseconds is taken as given and "off" keeps the node on its
         // own timer. Unset, a node with a raft id takes the golden-ratio
@@ -864,14 +698,8 @@ impl ApplyConfig {
         // knowing how many the others are.
         fn durable_phase(period_ms: u64) -> Option<u64> {
             let period_ms = period_ms.max(1);
-            match std::env::var("QUEEN_RAFT_DURABLE_PHASE_MS") {
-                Ok(v) if v.trim() == "off" => return None,
-                Ok(v) => {
-                    if let Ok(ms) = v.trim().parse::<u64>() {
-                        return Some(ms % period_ms);
-                    }
-                }
-                Err(_) => {}
+            if let Some(set) = crate::config::env_u64_or_off("QUEEN_RAFT_DURABLE_PHASE_MS") {
+                return set.map(|ms| ms % period_ms);
             }
             let id = std::env::var("QUEEN_RAFT_NODE_ID")
                 .ok()?
@@ -880,39 +708,22 @@ impl ApplyConfig {
                 .ok()?;
             Some(golden_phase(id, period_ms))
         }
-        use crate::config::env_bool;
         let d = ApplyConfig::default();
-        let durable_every_ms = num("QUEEN_RAFT_DURABLE_EVERY_MS", d.durable_every_ms);
+        let durable_every_ms = env_positive("QUEEN_RAFT_DURABLE_EVERY_MS", d.durable_every_ms);
         ApplyConfig {
-            store_commit_ms: num("QUEEN_RAFT_STORE_COMMIT_MS", d.store_commit_ms),
-            store_commit_entries: num("QUEEN_RAFT_STORE_COMMIT_ENTRIES", d.store_commit_entries),
+            store_commit_ms: env_positive("QUEEN_RAFT_STORE_COMMIT_MS", d.store_commit_ms),
+            store_commit_entries: env_positive(
+                "QUEEN_RAFT_STORE_COMMIT_ENTRIES",
+                d.store_commit_entries,
+            ),
             durable_every_ms,
-            durable_every_bytes: num("QUEEN_RAFT_DURABLE_EVERY_BYTES", d.durable_every_bytes),
             durable_phase_ms: durable_phase(durable_every_ms),
-            gc_per_pass: d.gc_per_pass,
             idle_tick_ms: d.idle_tick_ms,
-            durable_async: env_bool("QUEEN_RAFT_DURABLE_ASYNC", d.durable_async),
-            checkpoint_async: env_bool("QUEEN_RAFT_CHECKPOINT_ASYNC", d.checkpoint_async),
-            seg_buffered: env_bool("QUEEN_RAFT_SEG_BUFFERED", d.seg_buffered),
-            apply_writers: std::env::var("QUEEN_RAFT_APPLY_WRITERS")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or_else(default_apply_writers),
-            batch_counters: env_bool("QUEEN_RAFT_BATCH_COUNTERS", d.batch_counters),
-            qlog: env_bool("QUEEN_RAFT_QLOG", d.qlog),
-            // Set by the `LocalReplicator` boot, never from the environment: the
-            // storage seam decides who owns the qlog, not a knob.
-            qlog_writer_external: d.qlog_writer_external,
             // Four shards unless told otherwise; capped at 64 (a shard is a
             // thread and a counter overlay, and past the cores it only adds
             // hand-offs).
-            apply_shards: std::env::var("QUEEN_RAFT_APPLY_SHARDS")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-                .filter(|v| *v > 0)
-                .unwrap_or(4)
-                .min(64),
-            apply_shard_min: num("QUEEN_RAFT_APPLY_SHARD_MIN", d.apply_shard_min as u64) as usize,
+            apply_shards: env_positive("QUEEN_RAFT_APPLY_SHARDS", 4_usize).min(64),
+            apply_shard_min: env_positive("QUEEN_RAFT_APPLY_SHARD_MIN", d.apply_shard_min),
             traces: crate::rsm::traces::TraceOpts::from_env(),
         }
     }
@@ -961,9 +772,6 @@ pub struct ApplyStats {
     pub durable_points_failed: u64,
     pub outcomes_recorded: u64,
     pub wakes: u64,
-    pub files_unlinked: u64,
-    /// Unlinks a pin deferred to a later durable point (§11.7, I4).
-    pub gc_deferred: u64,
     pub rows_swept: u64,
     /// Effects that named a row that was not there and were therefore a
     /// no-op: a delete of something already deleted. Counted rather than
@@ -996,8 +804,6 @@ impl ApplyStats {
         self.durable_points_failed += o.durable_points_failed;
         self.outcomes_recorded += o.outcomes_recorded;
         self.wakes += o.wakes;
-        self.files_unlinked += o.files_unlinked;
-        self.gc_deferred += o.gc_deferred;
         self.rows_swept += o.rows_swept;
         self.missing_rows += o.missing_rows;
         self.skipped_by_operator += o.skipped_by_operator;
@@ -1024,8 +830,6 @@ pub struct Recovered {
     /// A replicator that can only replay after `applied_index` is equally
     /// correct.
     pub replay_after: u64,
-    /// What the segment tree did: truncations, deletions, rebuilt indexes.
-    pub segments: segments::Recovery,
 }
 
 // ---------------------------------------------------------------------------
@@ -1036,22 +840,21 @@ pub struct Recovered {
 ///
 /// Apply makes many counter bumps per entry — an `Append` alone touches the
 /// partition, queue and tenant `pushed` and `retained_bytes`, the per-group
-/// `pending`, and the push stamp — and today each one is a read-modify-write of
-/// the store. Because the write transaction stays open ACROSS entries (§11.3),
-/// those bumps re-read and re-write the same handful of counter rows over and
-/// over inside one transaction. This overlay accumulates them in RAM and writes
+/// `pending`, and the push stamp. Written one by one, each is a
+/// read-modify-write of the store, and because the write transaction stays open
+/// ACROSS entries (§11.3) they re-read and re-write the same handful of counter
+/// rows over and over inside one transaction. This overlay accumulates them in RAM and writes
 /// each key ONCE, at [`CounterCache::flush`], which apply calls before every
 /// commit and every durable point; a read in between folds the pending delta in
 /// ([`CounterCache::fold`]), and a sweep drops it ([`CounterCache::forget_prefix`]).
 ///
 /// I2 holds because the fold is EXACT: additive counters accumulate by sum,
 /// stamps ("last time") by max, and a given key is only ever one or the other,
-/// so the committed value after any entry boundary equals the per-bump path's,
-/// whatever the commit cadence or the (irrelevant) hash-map flush order. With
-/// `enabled == false` every call is the per-bump store path, unchanged.
+/// so the committed value after any entry boundary equals what writing each bump
+/// at once would leave, whatever the commit cadence or the (irrelevant)
+/// hash-map flush order.
 #[derive(Debug, Default)]
 struct CounterCache {
-    enabled: bool,
     /// Additive deltas since the last flush, by counter key.
     adds: HashMap<Box<[u8]>, i64, crate::rsm::fasthash::FxBuild>,
     /// Stamp maxima since the last flush, by counter key.
@@ -1160,16 +963,7 @@ fn check_counter_key<W: Writes + ?Sized>(writes: &W, key: &[u8]) -> crate::rsm::
 }
 
 impl CounterCache {
-    fn new(enabled: bool) -> CounterCache {
-        CounterCache {
-            enabled,
-            adds: HashMap::default(),
-            stamps: HashMap::default(),
-        }
-    }
-
-    /// Add `delta` to a counter: RAM when enabled, a store read-modify-write
-    /// otherwise. A zero delta is a no-op either way (as `Applier::bump` was).
+    /// Add `delta` to a counter. A zero delta is a no-op.
     fn add<W: Writes + ?Sized>(
         &mut self,
         writes: &mut W,
@@ -1179,52 +973,40 @@ impl CounterCache {
         if delta == 0 {
             return Ok(());
         }
-        if self.enabled {
-            // The flush writes this key at the commit, where a key the store
-            // refuses would fail with no entry to name: checked here, inside
-            // the effect that made it, so the failure reports its entry.
-            check_counter_key(writes, key)?;
-            // Look up by the borrowed key first: a key bumped again in the
-            // same window (the common case) costs no allocation.
-            match self.adds.get_mut(key) {
-                Some(v) => *v += delta,
-                None => {
-                    self.adds.insert(Box::from(key), delta);
-                }
+        // The flush writes this key at the commit, where a key the store
+        // refuses would fail with no entry to name: checked here, inside
+        // the effect that made it, so the failure reports its entry.
+        check_counter_key(writes, key)?;
+        // Look up by the borrowed key first: a key bumped again in the
+        // same window (the common case) costs no allocation.
+        match self.adds.get_mut(key) {
+            Some(v) => *v += delta,
+            None => {
+                self.adds.insert(Box::from(key), delta);
             }
-            Ok(())
-        } else {
-            writes.add_counter(key, delta).map(|_| ())
         }
+        Ok(())
     }
 
-    /// Move a "latest time" stamp up to `at`: RAM max when enabled, the store
-    /// read-compare-set otherwise. Monotone either way (D16, §6.4).
+    /// Move a "latest time" stamp up to `at`, never back (D16, §6.4).
     fn stamp<W: Writes + ?Sized>(
         &mut self,
         writes: &mut W,
         key: &[u8],
         at: i64,
     ) -> crate::rsm::store::Result<()> {
-        if self.enabled {
-            check_counter_key(writes, key)?;
-            match self.stamps.get_mut(key) {
-                Some(e) => {
-                    if at > *e {
-                        *e = at;
-                    }
-                }
-                None => {
-                    self.stamps.insert(Box::from(key), at);
+        check_counter_key(writes, key)?;
+        match self.stamps.get_mut(key) {
+            Some(e) => {
+                if at > *e {
+                    *e = at;
                 }
             }
-            Ok(())
-        } else {
-            if writes.counter_at(key)? < at {
-                writes.set_counter(key, at)?;
+            None => {
+                self.stamps.insert(Box::from(key), at);
             }
-            Ok(())
         }
+        Ok(())
     }
 
     /// `base` (the committed row, or what other overlays already folded into
@@ -1233,9 +1015,6 @@ impl CounterCache {
     /// several overlays in any order gives the one value a single overlay
     /// would (sharded apply keeps one per shard).
     fn fold(&self, base: i64, key: &[u8]) -> i64 {
-        if !self.enabled {
-            return base;
-        }
         if let Some(s) = self.stamps.get(key) {
             return base.max(*s);
         }
@@ -1247,9 +1026,6 @@ impl CounterCache {
     /// delete), and a later flush must not recreate them — including a counter
     /// bumped this window that was never committed.
     fn forget_prefix(&mut self, prefix: &[u8]) {
-        if !self.enabled {
-            return;
-        }
         self.adds.retain(|k, _| !k.starts_with(prefix));
         self.stamps.retain(|k, _| !k.starts_with(prefix));
     }
@@ -1260,15 +1036,11 @@ impl CounterCache {
     /// affect the committed value, so the hash-map iteration order is immaterial
     /// (I2).
     fn flush<W: Writes + ?Sized>(&mut self, writes: &mut W) -> crate::rsm::store::Result<()> {
-        if !self.enabled {
-            return Ok(());
-        }
         // Every key the overlay holds got at least one non-zero bump (`add`
-        // skips a zero one before it ever inserts), so the per-bump path had
-        // WRITTEN it — creating the row on the first bump — even when the bumps
-        // since cancel to a net zero. Writing it here too keeps the committed
-        // ROWS identical (a `0` row is not an absent one to the §12.9 digest),
-        // which is what I2 asks of the batched path.
+        // skips a zero one before it ever inserts), and its row is written
+        // even when the bumps since cancel to a net zero: a `0` row is not an
+        // absent one to the §12.9 digest, so whether it exists may not depend
+        // on where the commits fell (I2).
         for (key, delta) in self.adds.drain() {
             writes.add_counter(&key, delta)?;
         }
@@ -1296,9 +1068,6 @@ impl CounterCache {
         shard: usize,
         shards: usize,
     ) -> crate::rsm::store::Result<()> {
-        if !self.enabled {
-            return Ok(());
-        }
         let ours = |k: &[u8]| {
             k.first() == Some(&(keys::CounterScope::Partition as u8))
                 && k.get(1..9)
@@ -1348,18 +1117,11 @@ impl CounterCache {
 // The applier
 // ---------------------------------------------------------------------------
 
-/// The state machine. Owns the write transaction and the segment writer; holds
-/// the store by reference, because the write handle borrows it.
+/// The state machine. Owns the write transaction; holds the store by
+/// reference, because the write handle borrows it.
 pub struct Applier<'s, S: Store> {
     store: &'s S,
     writes: S::Write<'s>,
-    segments: Segments,
-    /// The SHADOW per-queue logs (`QUEEN_RAFT_QLOG`, Phase A1). `Some` only when
-    /// the knob is on; `None` is today's path, and every qlog site below is
-    /// then a single `is_some` check that does nothing. The applier owns it like
-    /// it owns [`Applier::segments`]; it holds no threads, so dropping it (on
-    /// shutdown, or when the applier is dropped) just closes the file handles.
-    qlog: Option<QLogSet>,
     /// Node-local D17 history, shared with the facade for dashboard reads.
     local_metrics: Arc<crate::rsm::local_metrics::LocalMetrics>,
     /// The trace environment (`<data_dir>/traces`, `rsm/traces.rs`): where the
@@ -1395,15 +1157,10 @@ pub struct Applier<'s, S: Store> {
     /// (sharded apply only; empty with one shard).
     run: shard::Run,
     /// The shard threads (`shards - 1` of them: the apply thread runs one
-    /// shard of each run itself). `None` with one shard, and when the counter
-    /// overlay is off (`QUEEN_RAFT_BATCH_COUNTERS=0`): then a shard would
-    /// read-modify-write queue and tenant counters another shard shares, which
-    /// the store's shard writers do not allow, so the runs execute one shard
-    /// after another on the apply thread.
+    /// shard of each run itself). `None` with one shard, over a store that
+    /// hands out no shard writers, and when the threads could not be started:
+    /// the runs then execute one shard after another on the apply thread.
     pool: Option<shard::Pool>,
-    /// The segment positions a run's pre-pass gave its `Append`s, by effect
-    /// ordinal (reused).
-    positions: Vec<Option<Position>>,
     /// Scratch: a counter key for the apply thread's own bumps.
     key: Vec<u8>,
     /// Scratch: one `request_ids` row (B08).
@@ -1419,18 +1176,9 @@ pub struct Applier<'s, S: Store> {
     kv_raise: u64,
     last_now_us: i64,
     max_created_at_us: i64,
-    /// A3b (`ALICE_PGLESS_NEWARCH.md` §5): the highest entry index that carried an
-    /// `Append`. Recorded into `meta::QLOG_DURABLE_INDEX` at every commit /
-    /// durable point when the qlog knob is on, so recovery reconciles the
-    /// reopened qlog's durable tail against it (NA-QLOG-I1). With an external
-    /// writer the qlog record of every applied `Append` is fsync'd BEFORE the
-    /// entry reached apply, so it is durable by the time this index names it —
-    /// which is exactly what the reconciliation needs. Seeded at open from the
-    /// stored value so it never regresses over a reopened tail.
-    last_append_index: u64,
     /// The writer's fsync'd queue-log tails, recorded per log at every durable
-    /// point (`meta::qlog_tail_key`); `None` when apply owns the qlog (tests).
-    qlog_tails: Option<Arc<crate::rsm::qlog::set::QlogTails>>,
+    /// point (`meta::qlog_tail_key`); `None` in tests that write no queue log.
+    qlog_tails: Option<Arc<QlogTails>>,
 
     /// Entries executed since the last store commit (§11.3's second trigger).
     entries_since_commit: u64,
@@ -1443,36 +1191,14 @@ pub struct Applier<'s, S: Store> {
     /// report ([`ApplyFailure`]).
     failed_effect: Option<u32>,
 
-    /// Sealed files whose `partition_files` rows are already committed.
-    /// Bounded by the files sealed since the last commit, not by the files
-    /// this node holds: the pids themselves come from the file's own index
-    /// ([`Segments::pids_in`]), never from a map this process built, so a file
-    /// that sealed before a restart still loses its rows when it is collected.
-    recorded_seals: BTreeSet<(u16, u32)>,
-    /// Phase one of GC done (rows removed in a commit); the unlink waits for
-    /// the next durable point (I10). Bounded by `cfg.gc_per_pass`.
-    gc_staged: BTreeSet<(u16, u32)>,
-    /// Staged files whose unlink a PIN refused (I4 beats I10, §11.7): their
-    /// rows are gone and must stay gone, and every durable point tries again.
-    ///
-    /// Kept apart from [`Applier::gc_staged`] because the pass bound is a bound
-    /// on WORK, and a deferred file is not work: re-staging it into the same 32
-    /// slots at every durable point is how a handful of long-held claim pins
-    /// stopped GC for every other file on the node. This list is bounded by the
-    /// claims in flight — outstanding work, never retained volume (I8).
-    gc_deferred: BTreeSet<(u16, u32)>,
-    /// The async durable point (`ApplyConfig::checkpoint_async`): the index
+    /// The async durable point ([`Checkpointer`]): the index
     /// whose cut the checkpoint thread is writing, `None` when none is. At most
     /// one: the next point waits for it.
     ckpt_inflight: Option<u64>,
-    /// GC phase two owed to the in-flight cut: the files staged or deferred
-    /// when it was taken. Their rows are gone from that cut, so they are
-    /// unlinked once it is durable and not before (I10).
-    gc_inflight: BTreeSet<(u16, u32)>,
 
     stats: ApplyStats,
     /// Runs executed on the shard threads, and runs executed here one shard
-    /// after another (too small, no pool, or a pre-pass refusal).
+    /// after another (too small, or no pool).
     runs: [u64; 2],
 }
 
@@ -1507,28 +1233,17 @@ impl<'s, S: Store> Applier<'s, S> {
     /// 2. reads the applied position the REOPENED state reports — never an
     ///    assumption about which commit the engine came back at, because with
     ///    `MDB_NOSYNC` it legitimately reopens PAST the last durable point;
-    /// 3. hands the recorded file table to the segment tree, which truncates
-    ///    every file to its recorded length, deletes files the state does not
-    ///    know, and VERIFIES checksums. Exactly what is verified, because the
-    ///    claim is load-bearing: every frame of an active file (it is
-    ///    rescanned to rebuild its RAM index anyway); every frame of a sealed
-    ///    file whose `.qidx` is missing, stale or damaged (it is rebuilt by
-    ///    scanning); and, for a sealed file whose `.qidx` opens, the frames
-    ///    between its last DURABLE length and its recorded length — the ones
-    ///    §11.5 step 3 names, and the only ones no barrier has covered. Frames
-    ///    below a durable point are NOT re-read, which is what keeps the cost
-    ///    proportional to the change (I8). A file shorter than the record, a
-    ///    missing file or a damaged frame is the I11 disagreement and comes
-    ///    back as [`ApplyError::Disagreement`];
-    /// 4. rebuilds the RAM derived structures of §6.3;
-    /// 5. reports the index the replicator replays after.
+    /// 3. rebuilds the RAM derived structures of §6.3;
+    /// 4. reports the index the replicator replays after.
+    ///
+    /// The queue logs are the caller's: it reopened them and checked their
+    /// tails against `meta::QLOG_DURABLE_INDEX` before this call.
     ///
     /// Repeating it after a crash at any step is safe: every step reads state
     /// and writes only what it recomputes.
     pub fn open(
         store: &'s S,
-        seg_root: &Path,
-        seg_opts: segments::Options,
+        data_dir: &Path,
         cfg: ApplyConfig,
         notify: Arc<dyn Notify>,
     ) -> Result<(Applier<'s, S>, Recovered)> {
@@ -1540,25 +1255,7 @@ impl<'s, S: Store> Applier<'s, S> {
             kv_version_next,
             last_now_us,
             max_created_at_us,
-            qlog_durable_index,
-            recorded,
         ) = store.read(|r| {
-            let mut recorded: Vec<FileState> = Vec::new();
-            r.scan_files(usize::MAX, &mut |bucket, file_id, row| {
-                recorded.push(FileState {
-                    bucket,
-                    file_id,
-                    len: row.len,
-                    durable_len: row.durable_len,
-                    sealed: row.sealed,
-                    frames: row.frames,
-                    retained_frames: row.retained_frames,
-                    retained_bytes: row.retained_bytes,
-                    window_frames: row.window_frames,
-                    snapshot_refs: row.snapshot_refs,
-                });
-                true
-            })?;
             Ok((
                 r.applied_index()?,
                 r.applied_term()?,
@@ -1567,93 +1264,9 @@ impl<'s, S: Store> Applier<'s, S> {
                 r.kv_version_next()?,
                 r.last_now_us()?,
                 r.max_created_at_us()?,
-                // A3a: the qlog-durable index the last commit recorded (0 when a
-                // node never ran with `QUEEN_RAFT_QLOG` on). Node-local.
-                r.meta_u64(meta::QLOG_DURABLE_INDEX)?.unwrap_or(0),
-                recorded,
             ))
         })?;
 
-        // Phase A1/A2: mirror the segment writer's roll size and fsync mode into
-        // the qlog options (built BEFORE `seg_opts` is moved into
-        // `Segments::open`), so the shadow rolls and fsyncs on the same terms as
-        // the authoritative store. `None` unless `QUEEN_RAFT_QLOG` is on. A2:
-        // REOPEN every existing `q<id>/` directory now (torn-tail truncate +
-        // `.qidx` rebuild), so a reopened node serves reads from the qlog
-        // immediately, before any new append — and so the lazy open on the first
-        // flush is only ever a genuinely new queue, never a `create_new`
-        // collision with a directory a previous run left.
-        // A3b: with an EXTERNAL writer (the `LocalReplicator` log writer) the qlog
-        // is opened + reconciled + owned by the BOOT thread, and the writer writes
-        // it BEFORE the raft-log entry — so apply opens NO qlog of its own here
-        // (a second `QLogSet` on the same directory would double-open it). The
-        // A1/A2/A3a path (`qlog_writer_external == false`, the unit tests) still
-        // opens + reconciles + writes it below.
-        let qlog = if cfg.qlog && !cfg.qlog_writer_external {
-            let opts = crate::rsm::qlog::QLogOptions {
-                segment_bytes: seg_opts.segment_bytes,
-                fsync: match seg_opts.fsync {
-                    segments::FsyncMode::Full => crate::rsm::qlog::Fsync::Full,
-                    segments::FsyncMode::Data => crate::rsm::qlog::Fsync::Data,
-                },
-            };
-            // `<data_dir>/qlog`, sibling to `seg/`, `log/`, `store/`. `seg_root`
-            // is `<data_dir>/seg`, so its parent is the data dir.
-            let data_dir = seg_root
-                .parent()
-                .unwrap_or_else(|| std::path::Path::new("."));
-            let mut set = QLogSet::new(data_dir.join("qlog"), opts);
-            let qlog_tail = set.reopen_all().map_err(ApplyError::Qlog)?;
-            // A3a recovery cross-check (NA-QLOG-I1, `ALICE_PGLESS_NEWARCH.md`
-            // §5). The qlog is fsync'd BEFORE each store commit records
-            // `QLOG_DURABLE_INDEX` (`commit_inner`/`durable_point_inner`), so
-            // every record the store counts as qlog-durable was on the platter
-            // before that commit and MUST be present now. The reopened qlog's
-            // durable tail is therefore AHEAD of or EQUAL to what the store
-            // recorded — never behind. Behind means a committed record is missing
-            // from the qlog: silent data loss once A3b makes the qlog the sole
-            // payload store, so refuse to start rather than serve a hole. (The
-            // qlog may be AHEAD — records for entries the store rolled back and
-            // the raft log will replay, or an un-fsync'd tail a SIGKILL left in
-            // the page cache; both are benign, see the `qlog/mod.rs` recovery
-            // note.) This is a watermark check, not a per-record scan: the exact
-            // per-record proof is the coordinator's VM difffuzz.
-            if qlog_tail < qlog_durable_index {
-                return Err(ApplyError::Disagreement {
-                    detail: format!(
-                        "qlog durable tail seq {qlog_tail} is BEHIND the store's \
-                         recorded qlog-durable index {qlog_durable_index}: a committed \
-                         record is missing from the qlog (NA-QLOG-I1)"
-                    ),
-                });
-            }
-            tracing::info!(
-                target: "rsm",
-                qlog_tail,
-                qlog_durable_index,
-                "rsm qlog recovery reconciled (tail ≥ store's qlog-durable index)",
-            );
-            Some(set)
-        } else {
-            None
-        };
-        let (mut segments, seg_recovery) = Segments::open(seg_root, seg_opts, &recorded)?;
-        // PERF-C: turn on write coalescing and the write pool for this node.
-        // Boot-only and node-local (I2); the pool's threads live and die with
-        // the segment writer, which the apply thread owns.
-        segments.configure_writes(cfg.seg_buffered, cfg.apply_writers);
-        // STORAGE_V2 Lever 2: when this node serves the committed dedup authority
-        // from the segments (`DEDUP_INDEX=segment`), keep each active frame's
-        // hash list in the active index's RAM so the planner's committed dedup
-        // scan reads it without a disk hit. The mode is pinned by the boot seam
-        // (`real_builder`) before this open, so `record_index_mode()` is
-        // authoritative here; the default modes leave it off (no RAM cost).
-        if dedup::record_index_mode() == dedup::IndexMode::Segment {
-            segments.retain_active_hashes(true);
-        }
-        let data_dir = seg_root
-            .parent()
-            .unwrap_or_else(|| std::path::Path::new("."));
         let local_metrics = crate::rsm::local_metrics::open(data_dir.join("local.db"))
             .map_err(ApplyError::LocalMetrics)?;
         // Traces on disk: the trace environment and the index of the last
@@ -1662,7 +1275,7 @@ impl<'s, S: Store> Applier<'s, S> {
         let traces = crate::rsm::traces::open(&data_dir.join(crate::rsm::traces::DIR), cfg.traces)?;
         let nshards = cfg.apply_shards.max(1);
         let shards: Vec<Shard> = (0..nshards)
-            .map(|_| Shard::new(cfg.batch_counters, max_created_at_us))
+            .map(|_| Shard::new(max_created_at_us))
             .collect();
         // A store that cannot hand out shard writers (one with a keyspace
         // outside RAM) runs every run on this thread; probed once here, so a
@@ -1683,7 +1296,7 @@ impl<'s, S: Store> Applier<'s, S> {
                 false
             }
         };
-        let pool = if nshards > 1 && cfg.batch_counters && writers_ok {
+        let pool = if nshards > 1 && writers_ok {
             match shard::Pool::new(nshards - 1) {
                 Ok(p) => Some(p),
                 Err(e) => {
@@ -1701,21 +1314,35 @@ impl<'s, S: Store> Applier<'s, S> {
         } else {
             None
         };
-        let writes = store.write()?;
+        let mut writes = store.write()?;
+        // Rows about segment files, which a node up to 2.12 kept: left here,
+        // they would name files this build neither has nor sends with a
+        // snapshot, and an older node refuses to start on such rows.
+        let mut retired = 0;
+        for ks in [Keyspace::Files, Keyspace::PartitionFiles] {
+            loop {
+                let (n, more) = writes.delete_range(ks, &[], &[], 4096)?;
+                retired += n;
+                if more.is_none() {
+                    break;
+                }
+            }
+        }
+        if retired > 0 {
+            // On disk at once: a snapshot copies what is there.
+            writes.durable_commit()?;
+        }
 
         let applier = Applier {
             store,
             writes,
-            segments,
-            qlog,
             local_metrics,
             traces,
             trace_ops: Vec::new(),
-            counters: CounterCache::new(cfg.batch_counters),
+            counters: CounterCache::default(),
             shards,
             run: shard::Run::new(nshards),
             pool,
-            positions: Vec::new(),
             key: Vec::with_capacity(64),
             req_row: Vec::with_capacity(256),
             cfg,
@@ -1730,17 +1357,12 @@ impl<'s, S: Store> Applier<'s, S> {
             kv_raise: 0,
             last_now_us,
             max_created_at_us,
-            last_append_index: qlog_durable_index,
             qlog_tails: None,
             entries_since_commit: 0,
             dirty: false,
             poisoned: None,
             failed_effect: None,
-            recorded_seals: BTreeSet::new(),
-            gc_staged: BTreeSet::new(),
-            gc_deferred: BTreeSet::new(),
             ckpt_inflight: None,
-            gc_inflight: BTreeSet::new(),
             stats: ApplyStats::default(),
             runs: [0; 2],
         };
@@ -1749,19 +1371,12 @@ impl<'s, S: Store> Applier<'s, S> {
             applied_term,
             durable_index,
             replay_after: durable_index,
-            segments: seg_recovery,
         };
         tracing::info!(
             target: "rsm",
             applied = applied_index,
             term = applied_term,
             durable = durable_index,
-            truncated = rec.segments.truncated.len(),
-            deleted = rec.segments.deleted.len(),
-            rebuilt = rec.segments.rebuilt.len(),
-            rescanned = rec.segments.rescanned.len(),
-            verified = rec.segments.verified.len(),
-            scanned_frames = rec.segments.scanned_frames,
             shards = applier.shards.len(),
             shard_threads = applier.pool.as_ref().map_or(0, |p| p.workers()),
             traces_applied = applier.traces.applied_index(),
@@ -1798,44 +1413,9 @@ impl<'s, S: Store> Applier<'s, S> {
         (self.runs[0], self.runs[1])
     }
 
-    /// The read side of the segment files, for the blocking pool (§9.4). A
-    /// reader is cloneable and holds no write state.
-    pub fn reader(&self) -> segments::Reader {
-        self.segments.reader()
-    }
-
-    /// The read side of the per-queue logs (`QUEEN_RAFT_QLOG`, Phase A2), for the
-    /// facade's pop payload read and the planner's `DEDUP_INDEX=segment` dedup
-    /// read. `None` when the knob is off (today's path). Cloneable and holds no
-    /// write state; it shares the applier's live logs, so it sees every append
-    /// the moment [`QLogSet::flush`] lands it.
-    pub fn qlog_reader(&self) -> Option<crate::rsm::qlog::set::QLogReader> {
-        self.qlog.as_ref().map(|s| s.reader())
-    }
-
     /// The trace environment this applier writes (`rsm/traces.rs`).
     pub fn trace_store(&self) -> Arc<crate::rsm::traces::TraceStore> {
         self.traces.clone()
-    }
-
-    /// The segment writer, for a caller that owns a step apply does not: a
-    /// snapshot build sealing every bucket (§11.6), the crash matrix.
-    pub fn segments_mut(&mut self) -> &mut Segments {
-        &mut self.segments
-    }
-
-    /// The segment tree, read-only. The apply loop reads it to drive the async
-    /// durable-point pre-flush (§11.4); it mutates nothing.
-    pub fn segments(&self) -> &Segments {
-        &self.segments
-    }
-
-    /// The SHADOW per-queue logs (`QUEEN_RAFT_QLOG`, Phase A1), for the A1 match
-    /// test to read a record back. `None` unless the knob is on. Test-only: no
-    /// product code reads the shadow set until A2.
-    #[cfg(test)]
-    pub(crate) fn qlog(&self) -> Option<&QLogSet> {
-        self.qlog.as_ref()
     }
 
     // -- the entry ---------------------------------------------------------
@@ -1850,10 +1430,10 @@ impl<'s, S: Store> Applier<'s, S> {
     /// # On failure
     ///
     /// There is NO partial undo. An entry that fails half way leaves its
-    /// prefix in the open store transaction, in the segment files and in the
-    /// derived RAM, so this applier poisons itself: every later `apply`,
-    /// `commit`, `durable_point`, `gc_pass` and `flush` answers
-    /// [`ApplyError::Poisoned`] and the open transaction is never committed.
+    /// prefix in the open store transaction and in the derived RAM, so this
+    /// applier poisons itself: every later `apply`, `commit`, `durable_point`
+    /// and `flush` answers [`ApplyError::Poisoned`] and the open transaction is
+    /// never committed.
     /// Dropping the applier aborts it, and the node repairs by replaying its
     /// log from the last durable point (§11.5) — the only state the prefix
     /// never reached. Every refusal is fatal ([`ApplyError::fatal`]); nothing
@@ -2178,7 +1758,8 @@ impl<'s, S: Store> Applier<'s, S> {
             match e.assigns() {
                 Assigns::Pid(_) => pids_assigned += 1,
                 Assigns::KvVersion(_) => kv_versions_assigned += 1,
-                Assigns::Nothing => {}
+                // Kept by the effect's own arm (`Applier::kv_raise`).
+                Assigns::KvRaise(_) | Assigns::Nothing => {}
             }
             let o = ord as u32;
             if self
@@ -2249,44 +1830,6 @@ impl<'s, S: Store> Applier<'s, S> {
         self.stats.effects += effects.len() as u64;
         for s in &self.shards {
             self.max_created_at_us = self.max_created_at_us.max(s.max_created_at_us);
-        }
-
-        // PERF-C: flush this entry's buffered segment writes — one `write` per
-        // touched file, on the pool when configured — and publish their index
-        // records. It runs BEFORE the leader answers (I4: a pop's payload bytes
-        // are in this node's files by the time `notify.applied` fires below) and
-        // BEFORE any store commit records the new file lengths (I11): the run
-        // loop only commits after `apply` returns, so this is the boundary that
-        // keeps every recorded length backed by bytes already on the fd. A
-        // no-op when buffering is off.
-        self.segments.flush_writes()?;
-
-        // Write this entry's buffered qlog records to the file + RAM index (one
-        // `write` per touched queue, NO fsync). `Some` ONLY on the unit-test /
-        // A1-A2-A3a path; on the LIVE A3b path the external writer already wrote
-        // AND fsync'd them before the entry reached apply, so this is `None`.
-        // Where it runs it does so at the boundary the payload becomes readable,
-        // before the leader answers — the A2 read invariant.
-        if let Some(qlog) = self.qlog.as_mut() {
-            qlog.flush().map_err(ApplyError::Qlog)?;
-        }
-        // A3b: the highest applied `Append` index, recorded into
-        // `meta::QLOG_DURABLE_INDEX` at the next commit / durable point so
-        // recovery reconciles the reopened qlog's durable tail against it
-        // (NA-QLOG-I1). On the live path the external writer fsync'd this entry's
-        // qlog record BEFORE the entry reached apply, so it is durable by the time
-        // this index names it. Only when the qlog knob is on (else no qlog).
-        // Phase C: with the WRITER owning the queue logs, EVERY entry is in them
-        // (a `REC_ENTRY` record in each queue log it touches, fsync'd before
-        // apply), so the qlog-durable index names every entry, not only appends.
-        if self.cfg.qlog
-            && (self.cfg.qlog_writer_external
-                || c.entry
-                    .effects
-                    .iter()
-                    .any(|e| matches!(e, Effect::Append { .. })))
-        {
-            self.last_append_index = self.last_append_index.max(c.index);
         }
 
         // §5.4: every LOGGED command's outcome is recorded, so a retry of a
@@ -2503,11 +2046,10 @@ impl<'s, S: Store> Applier<'s, S> {
         }
     }
 
-    /// Execute the pending run: the frames of its `Append`s first, in entry
-    /// order, on this thread (the pre-pass); then every shard's effects, each
-    /// shard in entry order; then the releases and journal records the shards
-    /// kept, in entry order again. A refusal is the lowest failing ordinal —
-    /// the effect a single thread would have stopped at.
+    /// Execute the pending run: every shard's effects, each shard in entry
+    /// order; then the journal records the shards kept, in entry order again.
+    /// A refusal is the lowest failing ordinal — the effect a single thread
+    /// would have stopped at.
     fn flush_run(&mut self, c: &Committed, ecx: &EntryCx) -> Result<()> {
         if self.run.is_empty() {
             return Ok(());
@@ -2517,7 +2059,6 @@ impl<'s, S: Store> Applier<'s, S> {
         // applied; it is dropped all the same, and the run starts empty.
         if r.is_err() {
             for s in &mut self.shards {
-                s.releases.clear();
                 s.retention.clear();
                 s.churn.clear();
                 s.failed = None;
@@ -2530,103 +2071,16 @@ impl<'s, S: Store> Applier<'s, S> {
     fn execute_run(&mut self, c: &Committed, ecx: &EntryCx) -> Result<()> {
         let effects = &c.entry.effects;
         let first_fail = AtomicU32::new(u32::MAX);
-        // 1. The pre-pass. Node-local bytes whose ORDER is in the files and the
-        //    qlog, so they are written here, in entry order, exactly as the
-        //    one-thread path writes them. None on the live path.
-        let mut prepass_err: Option<(u32, ApplyError)> = None;
-        if !(self.cfg.qlog && self.cfg.qlog_writer_external) {
-            self.positions.clear();
-            self.positions.resize(effects.len(), None);
-            for &ord in &self.run.all {
-                let Effect::Append {
-                    pid,
-                    bucket,
-                    base_offset,
-                    count,
-                    created_at_us,
-                    hashes,
-                    blob,
-                } = &effects[ord as usize]
-                else {
-                    continue;
-                };
-                let pos = match self.segments.append(
-                    *bucket,
-                    *pid,
-                    *base_offset,
-                    *count,
-                    *created_at_us,
-                    hashes,
-                    blob,
-                ) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        // The effects before it still run, so a refusal among
-                        // them is reported first, as on one thread.
-                        first_fail.store(ord, std::sync::atomic::Ordering::Relaxed);
-                        prepass_err = Some((ord, e.into()));
-                        break;
-                    }
-                };
-                // §13.5 `apply.segment_written`, as on the one-thread path: the
-                // frame is in the file, nothing that records it is committed.
-                crate::rsm::faults::hit("apply.segment_written");
-                self.positions[ord as usize] = Some(pos);
-                if let Some(qlog) = self.qlog.as_mut() {
-                    // The qlog record names the partition's queue: from its
-                    // row, or from a create earlier in this run. Neither means
-                    // the shard refuses the append ("no partition row").
-                    let names = match self.writes.partition(*pid) {
-                        Err(e) => {
-                            first_fail.store(ord, std::sync::atomic::Ordering::Relaxed);
-                            prepass_err = Some((ord, e.into()));
-                            break;
-                        }
-                        Ok(Some(p)) => Some((p.tenant, p.queue)),
-                        Ok(None) => self
-                            .run
-                            .all
-                            .iter()
-                            .find_map(|&o| match &effects[o as usize] {
-                                Effect::PartitionCreate {
-                                    pid: created,
-                                    tenant,
-                                    queue,
-                                    ..
-                                } if o < ord && created == pid => {
-                                    Some((tenant.clone(), queue.clone()))
-                                }
-                                _ => None,
-                            }),
-                    };
-                    if let Some((tenant, queue)) = names {
-                        qlog.buffer(
-                            &tenant,
-                            &queue,
-                            ecx.index,
-                            *pid,
-                            *base_offset,
-                            *count,
-                            *created_at_us,
-                            hashes,
-                            blob,
-                        );
-                    }
-                }
-            }
-        }
-        // 2. The shards: on their threads when there is a pool, more than one
+        // 1. The shards: on their threads when there is a pool, more than one
         //    shard has work and the run is big enough; else one after another
         //    here. Same effects, same state either way (module header of
         //    `apply_shard.rs`).
         {
             let cx = shard::Cx {
-                cfg: &self.cfg,
                 index: ecx.index,
                 now_us: ecx.now_us,
                 wants_appended: ecx.wants_appended,
                 wants_append_wakes: ecx.wants_append_wakes,
-                positions: &self.positions,
                 engine: self.engine.as_ref(),
                 term: ecx.term,
                 front: self.front.as_ref(),
@@ -2635,7 +2089,7 @@ impl<'s, S: Store> Applier<'s, S> {
             let busy = ords.iter().filter(|o| !o.is_empty()).count();
             let parallel = busy > 1 && self.run.all.len() >= self.cfg.apply_shard_min.max(1);
             match self.pool.as_mut() {
-                Some(pool) if parallel && prepass_err.is_none() => {
+                Some(pool) if parallel => {
                     // This thread runs the last busy shard itself, on the write
                     // handle; every other busy shard gets a pool thread and a
                     // shard writer of its own, dropped before this returns (the
@@ -2681,8 +2135,8 @@ impl<'s, S: Store> Applier<'s, S> {
                 }
             }
         }
-        // 3. The refusal a single thread stops at: the lowest ordinal.
-        let mut failed = prepass_err;
+        // 2. The refusal a single thread stops at: the lowest ordinal.
+        let mut failed: Option<(u32, ApplyError)> = None;
         for s in &mut self.shards {
             if let Some((ord, e)) = s.failed.take() {
                 if failed.as_ref().is_none_or(|(f, _)| ord < *f) {
@@ -2694,19 +2148,13 @@ impl<'s, S: Store> Applier<'s, S> {
             self.failed_effect = Some(ord);
             return Err(e);
         }
-        // 4. What the shards kept, in entry order: segment releases, retention
-        //    journal records, partition churn.
-        let mut releases: Vec<(u32, Position, Release)> = Vec::new();
+        // 3. What the shards kept, in entry order: retention journal records,
+        //    partition churn.
         let mut retention: Vec<(u32, shard::RetentionRec)> = Vec::new();
         let mut churn: Vec<u32> = Vec::new();
         for s in &mut self.shards {
-            releases.append(&mut s.releases);
             retention.append(&mut s.retention);
             churn.append(&mut s.churn);
-        }
-        releases.sort_by_key(|r| r.0);
-        for (_, pos, what) in releases {
-            self.segments.release(pos, what);
         }
         retention.sort_by_key(|r| r.0);
         for (_, r) in retention {
@@ -2733,26 +2181,20 @@ impl<'s, S: Store> Applier<'s, S> {
 
     /// A pid-keyed effect executed on this thread: every effect with one
     /// shard, and with more, one that stays out of a run. Its shard's state,
-    /// its side effects inline — the one-thread path.
+    /// its journal records written at once — the one-thread path.
     fn pid_effect_inline(&mut self, ecx: &EntryCx, ord: u32, pid: Pid, e: &Effect) -> Result<()> {
         let s = shard_of(pid, self.shards.len());
         let cx = shard::Cx {
-            cfg: &self.cfg,
             index: ecx.index,
             now_us: ecx.now_us,
             wants_appended: ecx.wants_appended,
             wants_append_wakes: ecx.wants_append_wakes,
-            positions: &[],
             engine: self.engine.as_ref(),
             term: ecx.term,
             front: self.front.as_ref(),
         };
-        let mut side = shard::Side::Inline {
-            segments: &mut self.segments,
-            qlog: self.qlog.as_mut(),
-            metrics: &self.local_metrics,
-        };
-        self.shards[s].effect(&mut self.writes, &cx, &mut side, ord, e)
+        let side = shard::Side::Inline(&self.local_metrics);
+        self.shards[s].effect(&mut self.writes, &cx, side, ord, e)
     }
 
     /// [`Entry::noop`]: the applied index and term move, in the same store
@@ -2760,11 +2202,6 @@ impl<'s, S: Store> Applier<'s, S> {
     /// and the waiter on this index is answered. No clock moves — `last_now_us`
     /// stays what the last real entry set, so the next one is judged against it.
     fn execute_noop(&mut self, c: &Committed) -> Result<Applied> {
-        // The writer put this entry's record into the system log before apply
-        // saw it, so the qlog-durable index may name it (Phase C).
-        if self.cfg.qlog && self.cfg.qlog_writer_external {
-            self.last_append_index = self.last_append_index.max(c.index);
-        }
         if is_skip_marker(&c.entry) {
             self.execute_skip_marker(c)?;
         }
@@ -3403,27 +2840,6 @@ impl<'s, S: Store> Applier<'s, S> {
         Ok(())
     }
 
-    /// Retire one `seg_loc` row's claim on its segment file (§11.7).
-    ///
-    /// A row the qlog path filed (`file_id` 0, offset 0: the payload lives
-    /// once, in the qlog) holds no claim. File 0 is nonetheless a real file of
-    /// its bucket, so releasing against it would drive that file's counters
-    /// below the truth ("a segment claim was released twice").
-    fn release_seg_loc(&mut self, row: &SegLocRow, what: Release) {
-        if self.cfg.qlog && self.cfg.qlog_writer_external && row.file_id == 0 && row.offset == 0 {
-            return;
-        }
-        self.segments.release(
-            Position {
-                bucket: row.bucket,
-                file_id: row.file_id,
-                offset: row.offset,
-                len: row.len,
-            },
-            what,
-        );
-    }
-
     // -- deletes -----------------------------------------------------------
 
     /// Remove every name-keyed resource owned by a tenant in this store
@@ -3594,12 +3010,6 @@ impl<'s, S: Store> Applier<'s, S> {
         self.sweep(Keyspace::PartitionsByKey, &prefix)?;
         let prefix = keys::queue_partitions_prefix(tenant, queue);
         self.sweep(Keyspace::QueuePartitions, &prefix)?;
-        // Phase A1 SHADOW: drop the deleted queue's log handle and any records
-        // still buffered for it (§NA-I5). On-disk cleanup of `qlog/q<id>/` is
-        // retention, a later phase; the shadow is never read in A1.
-        if let Some(qlog) = self.qlog.as_mut() {
-            qlog.remove(tenant, queue);
-        }
         Ok(())
     }
 
@@ -3663,13 +3073,9 @@ impl<'s, S: Store> Applier<'s, S> {
         self.settle_dlq(pid, &tenant, &queue, gone)?;
         self.sweep(Keyspace::DlqByPos, &prefix)?;
 
-        // payload positions: the files lose whatever claims these frames still
-        // hold (§11.7)
-        self.release_all_segments(pid, p.log_start)?;
-
+        self.sweep(Keyspace::SegLoc, &keys::seg_loc_prefix(pid))?;
         self.sweep(Keyspace::Dedup, &keys::dedup_prefix(pid))?;
         self.sweep(Keyspace::Txns, &keys::txns_prefix(pid))?;
-        self.sweep(Keyspace::PartitionFiles, &keys::partition_files_prefix(pid))?;
         self.ctr_sweep(&keys::counter_partition_prefix(pid))?;
 
         // While the QUEUE still exists, its retained bytes and the tenant's
@@ -3692,28 +3098,6 @@ impl<'s, S: Store> Applier<'s, S> {
 
         self.writes.del_partition(pid, &p)?;
         self.writes.del_garbage(pid)?;
-        Ok(())
-    }
-
-    /// Release every frame of a partition and forget where they were.
-    ///
-    /// `log_start` decides WHICH claims each frame still holds: retention
-    /// released the payload of everything below it ([`Applier::watermark`]
-    /// step 1) while its `seg_loc` row stayed for the txns window (D10).
-    /// Releasing those twice is not harmless — [`Segments::release`] saturates,
-    /// so the file table's `retained_frames`/`retained_bytes` end up BELOW the
-    /// truth and §11.7's compaction would read them.
-    fn release_all_segments(&mut self, pid: Pid, log_start: u64) -> Result<()> {
-        let mut rows: Vec<(u64, SegLocRow)> = Vec::new();
-        self.writes
-            .scan_seg_loc(pid, 0, usize::MAX, &mut |base, row| {
-                rows.push((base, row));
-                true
-            })?;
-        for (base, row) in &rows {
-            self.release_seg_loc(row, release_for(*base, log_start));
-            self.writes.del_seg_loc(pid, *base)?;
-        }
         Ok(())
     }
 
@@ -3840,7 +3224,9 @@ impl<'s, S: Store> Applier<'s, S> {
         const SEGLOC: u8 = 2;
         const DEDUP: u8 = 3;
         const TXNS: u8 = 4;
-        const PARTITION_FILES: u8 = 5;
+        /// The partition's rows about segment files, which no node keeps any
+        /// more: nothing to sweep.
+        const RETIRED: u8 = 5;
         const COUNTERS: u8 = 6;
         const DONE: u8 = 7;
 
@@ -3854,7 +3240,10 @@ impl<'s, S: Store> Applier<'s, S> {
             let (n, next) = match stage {
                 CURSORS => self.sweep_cursors(pid, &from, left)?,
                 DLQ => self.sweep_dlq(pid, &from, left)?,
-                SEGLOC => self.sweep_seg_loc(pid, &from, left)?,
+                SEGLOC => {
+                    let prefix = keys::seg_loc_prefix(pid);
+                    self.sweep_step(Keyspace::SegLoc, &prefix, &from, left)?
+                }
                 DEDUP => {
                     let prefix = keys::dedup_prefix(pid);
                     self.sweep_step(Keyspace::Dedup, &prefix, &from, left)?
@@ -3863,10 +3252,7 @@ impl<'s, S: Store> Applier<'s, S> {
                     let prefix = keys::txns_prefix(pid);
                     self.sweep_step(Keyspace::Txns, &prefix, &from, left)?
                 }
-                PARTITION_FILES => {
-                    let prefix = keys::partition_files_prefix(pid);
-                    self.sweep_step(Keyspace::PartitionFiles, &prefix, &from, left)?
-                }
+                RETIRED => (0, None),
                 COUNTERS => {
                     let prefix = keys::counter_partition_prefix(pid);
                     // PERF-D: drop any pending counter delta of this partition
@@ -3997,66 +3383,6 @@ impl<'s, S: Store> Applier<'s, S> {
             .writes
             .delete_range(Keyspace::DlqByPos, &start, &prefix, limit)?;
         Ok((n, next))
-    }
-
-    /// Payload positions: every row releases its frame's two claims before it
-    /// goes, or the file would never die (§11.7).
-    fn sweep_seg_loc(
-        &mut self,
-        pid: Pid,
-        from: &[u8],
-        limit: usize,
-    ) -> Result<(usize, Option<Vec<u8>>)> {
-        let prefix = keys::seg_loc_prefix(pid);
-        let start = if from.is_empty() {
-            prefix.clone()
-        } else {
-            from.to_vec()
-        };
-        // The watermark tells each row which claims it still holds; a
-        // partition whose row is already gone can only be one whose frames
-        // hold both (nothing moved its watermarks after it).
-        let log_start = self
-            .writes
-            .partition(pid)?
-            .map(|p| p.log_start)
-            .unwrap_or(0);
-        let mut rows: Vec<(u64, SegLocRow)> = Vec::new();
-        let mut bad = false;
-        self.writes.scan_raw(
-            Keyspace::SegLoc,
-            &start,
-            &prefix,
-            limit,
-            &mut |k, v| match (keys::seg_loc_base_of(k), rows::seg_loc_decode(v)) {
-                (Some(base), Ok(row)) => {
-                    rows.push((base, row));
-                    true
-                }
-                _ => {
-                    bad = true;
-                    false
-                }
-            },
-        )?;
-        if bad {
-            return Err(StoreError::corrupt(Keyspace::SegLoc, "seg_loc row").into());
-        }
-        for (base, row) in &rows {
-            self.release_seg_loc(row, release_for(*base, log_start));
-            self.writes.del_seg_loc(pid, *base)?;
-        }
-        let next = if rows.len() == limit {
-            rows.last().and_then(|(base, _)| {
-                crate::rsm::store::resume_after(
-                    &keys::seg_loc(pid, *base),
-                    self.store.max_key_len(),
-                )
-            })
-        } else {
-            None
-        };
-        Ok((rows.len(), next))
     }
 
     /// Delete every row under a prefix, in bounded chunks. The chunk is a
@@ -4584,19 +3910,15 @@ impl<'s, S: Store> Applier<'s, S> {
     /// Is a durable point due (§11.4)?
     pub fn durable_due(&self, since_last: Duration) -> bool {
         self.applied_index > self.durable_index
-            && (self.segments.unsynced_bytes() >= self.cfg.durable_every_bytes
-                || since_last >= Duration::from_millis(self.cfg.durable_every_ms))
+            && since_last >= Duration::from_millis(self.cfg.durable_every_ms)
     }
 
     /// End the open transaction and start the next one (§11.3). NON-DURABLE:
     /// the Raft log is the write-ahead log, so nothing is lost between
     /// commits.
     ///
-    /// I11 lives here: the applied index was written by [`Applier::apply`] and
-    /// the lengths and liveness of every file the entries touched are written
-    /// NOW, in the same transaction. A commit that recorded one without the
-    /// other would let recovery truncate a file below a `seg_loc` row that
-    /// survived.
+    /// I11 lives here: the applied index was written by [`Applier::apply`], in
+    /// the transaction this commits.
     pub fn commit(&mut self) -> Result<()> {
         self.usable()?;
         match self.commit_inner() {
@@ -4606,8 +3928,6 @@ impl<'s, S: Store> Applier<'s, S> {
     }
 
     fn commit_inner(&mut self) -> Result<()> {
-        self.record_files()?;
-        let seals = self.record_seals()?;
         // PERF-D: fold the transaction's accumulated counter deltas — every
         // overlay's — into the store before it commits, so the committed rows
         // (and the digest a reader takes after) are exactly the per-bump
@@ -4615,50 +3935,28 @@ impl<'s, S: Store> Applier<'s, S> {
         // invalidates what it changed, so they are not the transaction's.
         self.flush_counters()?;
         self.trim_caches();
-        // The qlog is a WAL. On the LIVE A3b path the EXTERNAL writer already
-        // fsync'd every `Append`'s record BEFORE its raft-log entry was made
-        // durable — the record of any applied entry is on the platter, and the
-        // `qlog.record_written`/`qlog.record_fsynced` crash points fire THERE (on
-        // the writer), not here. So apply does not sync the qlog on this path. On
-        // the unit-test / A1-A2-A3a path (`Some`) apply owns the qlog and fsyncs
-        // it now, before the store commit records the applied index.
-        if let Some(qlog) = self.qlog.as_mut() {
-            qlog.sync().map_err(ApplyError::Qlog)?;
-        }
-        // Record the qlog-durable index from the highest applied `Append` index
-        // (NA-QLOG-I1). It is durable on both paths — fsync'd by the external
-        // writer before the entry, or by the `sync` just above — so recovery may
-        // reconcile the reopened qlog's tail against it. Gated on the knob (else
-        // there is no qlog at all).
-        if self.cfg.qlog {
-            self.writes
-                .set_meta_u64(meta::QLOG_DURABLE_INDEX, self.last_append_index)?;
-        }
+        // The log writer put every applied entry in the queue logs before it got
+        // here, so recovery refuses queue logs whose tail is behind this index
+        // (NA-QLOG-I1).
+        self.writes
+            .set_meta_u64(meta::QLOG_DURABLE_INDEX, self.applied_index)?;
         self.writes.commit()?;
         // §13.5 `apply.store_committed`: the (non-durable) store commit that
-        // carries the applied index and the segment file lengths has landed;
-        // the files themselves are NOT fsynced. A `kill -9` here keeps the page
-        // cache, so the store reopens AT this applied index and recovery
-        // truncates the files to the recorded lengths (I11). A power loss
+        // carries the applied index has landed. A `kill -9` here keeps the page
+        // cache, so the store reopens AT this applied index. A power loss
         // returns to the last DURABLE commit instead, and the log replays.
         crate::rsm::faults::hit("apply.store_committed");
         self.stats.commits += 1;
         self.entries_since_commit = 0;
         self.dirty = false;
-        // The caller's commit has landed, so the sealed files' RAM indexes are
-        // no longer the only place their frames can be found.
-        for (b, id) in seals {
-            self.segments.forget_sealed(b, id);
-        }
         Ok(())
     }
 
     /// The durable point of §11.4, in the order the plan gives:
     ///
-    /// 1. fsync every segment file written since the last point (sealed files
-    ///    once) and their directories;
-    /// 2. a DURABLE store commit carrying `meta.applied_index/term` and the
-    ///    file lengths — the atomic half of I11;
+    /// 1. wait until the log writer's fsync of the queue logs covers every
+    ///    applied entry;
+    /// 2. a DURABLE store commit carrying `meta.applied_index/term` (I11);
     /// 3. report the durable index.
     ///
     /// Step 3 happens only if step 2 returned: a durable index that never
@@ -4681,45 +3979,31 @@ impl<'s, S: Store> Applier<'s, S> {
                 detail: format!("the checkpoint of {i} is still being written"),
             });
         }
-        let seals = self.prepare_point()?;
-        self.commit_point_inline(seals)
+        self.prepare_point()?;
+        self.commit_point_inline()
     }
 
     /// Steps 1 and 2's preparation (§11.4), shared by the inline point and the
-    /// async cut: fsync the segment files written since the last point and
-    /// write every row the point records — file lengths, seals, counters, the
-    /// durable and applied indexes. Returns the sealed files whose rows are now
-    /// written.
-    fn prepare_point(&mut self) -> Result<Vec<(u16, u32)>> {
-        let point = self.segments.durable_point()?;
-        // Fsync the qlog alongside the segment files ONLY on the unit-test /
-        // A1-A2-A3a path (`Some`). On the LIVE path the external writer owns the
-        // queue logs and fsyncs them — but on a cluster an entry applies once it
-        // is WRITTEN (`log_store::Written`: a quorum of other nodes may commit it
-        // first), possibly before this node's fsync. The point below records the
-        // image of every entry through `applied_index`, so it waits for the
-        // writer's fsync to pass them: an image ahead of the log on the platter
-        // is a node that a power loss leaves unable to boot.
-        if let Some(qlog) = self.qlog.as_mut() {
-            qlog.sync().map_err(ApplyError::Qlog)?;
-        }
+    /// async cut: wait for the queue logs, then write every row the point
+    /// records — counters, the durable and applied indexes, each queue log's
+    /// tail.
+    fn prepare_point(&mut self) -> Result<()> {
+        // On a cluster an entry applies once it is WRITTEN
+        // (`log_store::Written`: a quorum of other nodes may commit it first),
+        // possibly before this node's fsync. The point below records the image
+        // of every entry through `applied_index`, so it waits for the writer's
+        // fsync to pass them: an image ahead of the log on the platter is a
+        // node that a power loss leaves unable to boot.
         if let Some(tails) = &self.qlog_tails {
             tails
                 .wait_synced(self.applied_index)
                 .map_err(ApplyError::Qlog)?;
         }
-        // §13.5 `durable.files_synced`: every segment file written since the
-        // last point is fsynced (step 1, §11.4), the durable store commit that
-        // records their lengths (step 2) has NOT landed. A crash here reopens
-        // at the last durable store commit (the previous point); the files are
-        // safe on disk but longer than the store records, and recovery
-        // truncates them back and replays the log tail (I11).
+        // §13.5 `durable.files_synced`: the queue logs are fsynced through the
+        // applied index (step 1, §11.4), the durable store commit (step 2) has
+        // NOT landed. A crash here reopens at the last durable store commit
+        // (the previous point) and replays the log tail.
         crate::rsm::faults::hit("durable.files_synced");
-        for f in &point.files {
-            self.put_file_state(f)?;
-        }
-        self.record_files()?;
-        let seals = self.record_seals()?;
         // PERF-D: the durable point must carry every counter delta on the
         // platter — a reader (and the digest) takes committed state after it —
         // so fold every overlay in before the durable commit.
@@ -4727,27 +4011,24 @@ impl<'s, S: Store> Applier<'s, S> {
         self.trim_caches();
         self.writes
             .set_meta_u64(meta::DURABLE_INDEX, self.applied_index)?;
-        // NA-QLOG-I1: record the qlog-durable index from the highest applied
-        // `Append` index (durable on both paths — see `commit_inner`).
-        if self.cfg.qlog {
-            self.writes
-                .set_meta_u64(meta::QLOG_DURABLE_INDEX, self.last_append_index)?;
-        }
+        // NA-QLOG-I1, as in `commit_inner`.
+        self.writes
+            .set_meta_u64(meta::QLOG_DURABLE_INDEX, self.applied_index)?;
         // Each queue log's own fsync'd, applied tail: a reopen refuses a log
         // that comes back shorter (QLogSet::check_tails).
         if let Some(tails) = &self.qlog_tails {
-            for (log, seq) in tails.take_committed(self.last_append_index) {
+            for (log, seq) in tails.take_committed(self.applied_index) {
                 self.writes.set_meta_u64(&meta::qlog_tail_key(log), seq)?;
             }
         }
         self.writes
             .set_applied(self.applied_index, self.applied_term)?;
-        Ok(seals)
+        Ok(())
     }
 
     /// Step 2's commit and step 3, inline: the durable store commit, then the
-    /// durable index reported and GC phase two.
-    fn commit_point_inline(&mut self, seals: Vec<(u16, u32)>) -> Result<u64> {
+    /// durable index reported.
+    fn commit_point_inline(&mut self) -> Result<u64> {
         // Step 1 for the trace environment: every trace committed for an
         // entry at or below this point reaches the platter before the store
         // records the point (a no-op when no trace was written since the last
@@ -4774,18 +4055,11 @@ impl<'s, S: Store> Applier<'s, S> {
         self.durable_index = self.applied_index;
         self.stats.commits += 1;
         self.stats.durable_points += 1;
-        // §13.5 `durable.store_committed`: the durable point is complete (files
-        // fsynced AND the durable store commit landed); the entries after this
-        // index are not durable yet. A crash here reopens exactly here; nothing
-        // owed to this point is lost, and phase two of GC below simply runs
-        // again on the next point (I10, I11).
+        // §13.5 `durable.store_committed`: the durable point is complete (the
+        // queue logs fsynced AND the durable store commit landed); the entries
+        // after this index are not durable yet. A crash here reopens exactly
+        // here (I11).
         crate::rsm::faults::hit("durable.store_committed");
-        for (b, id) in seals {
-            self.segments.forget_sealed(b, id);
-        }
-        // Phase two of GC: the durable commit above no longer names these
-        // files, so their bytes may go (I10).
-        self.unlink_staged()?;
         self.notify.durable(self.durable_index);
         Ok(self.durable_index)
     }
@@ -4795,15 +4069,14 @@ impl<'s, S: Store> Applier<'s, S> {
         self.ckpt_inflight.is_some()
     }
 
-    /// The async durable point (`ApplyConfig::checkpoint_async`), first half:
+    /// The async durable point ([`Checkpointer`]), first half:
     /// prepare the point exactly as the inline one does, then take the store's
     /// CUT instead of committing it here. Returns the cut and the index it
     /// covers, for the checkpoint thread — or, when the store cannot cut, runs
     /// the whole point inline and returns its durable index.
     ///
     /// Until [`Applier::checkpoint_done`] reports the cut written: no durable
-    /// index is reported (step 3), the files the cut stopped naming stay on
-    /// disk (I10), and no other point starts.
+    /// index is reported (step 3), and no other point starts.
     pub fn begin_checkpoint(&mut self) -> Result<PointStart> {
         self.usable()?;
         if !self.writes.can_cut() {
@@ -4822,36 +4095,24 @@ impl<'s, S: Store> Applier<'s, S> {
                 detail: format!("the checkpoint of {i} is still being written"),
             });
         }
-        let seals = self.prepare_point()?;
+        self.prepare_point()?;
         let Some(cut) = self.writes.take_cut()? else {
             // `can_cut` said yes a moment ago; finish this point inline rather
             // than leave it prepared and uncommitted.
-            return self.commit_point_inline(seals).map(PointStart::Inline);
+            return self.commit_point_inline().map(PointStart::Inline);
         };
         // The cut carries everything a plain commit would: its cadence restarts.
         self.entries_since_commit = 0;
         self.dirty = false;
         self.stats.commits += 1;
-        // Every row is RAM and read live, so the sealed files' rows are already
-        // where a reader looks: their RAM indexes go now, as after a plain
-        // commit.
-        for (b, id) in seals {
-            self.segments.forget_sealed(b, id);
-        }
-        // GC phase two waits for THIS cut to be durable: the files staged or
-        // deferred so far lost their rows in it (I10).
-        let mut owed = std::mem::take(&mut self.gc_staged);
-        owed.append(&mut self.gc_deferred);
-        self.gc_inflight = owed;
         self.ckpt_inflight = Some(self.applied_index);
         Ok(PointStart::Cut(cut, self.applied_index))
     }
 
     /// The async durable point, second half: the checkpoint thread wrote and
     /// synced the cut of `index` (or failed to). Success is step 3 of §11.4 —
-    /// `index` is reported durable — and GC phase two for the files the cut
-    /// stopped naming. A failure is a durable point that did not happen: no
-    /// durable index, and the node stops, as on the inline path.
+    /// `index` is reported durable. A failure is a durable point that did not
+    /// happen: no durable index, and the node stops, as on the inline path.
     pub fn checkpoint_done(
         &mut self,
         index: u64,
@@ -4883,212 +4144,7 @@ impl<'s, S: Store> Applier<'s, S> {
         self.stats.durable_points += 1;
         // §13.5 `durable.store_committed`, as on the inline path.
         crate::rsm::faults::hit("durable.store_committed");
-        let owed = std::mem::take(&mut self.gc_inflight);
-        if let Err(e) = self.unlink_set(owed) {
-            return Err(self.poison(e));
-        }
         self.notify.durable(index);
-        Ok(())
-    }
-
-    /// Everything the maintenance tick does between entries: the durable
-    /// point when it is due, then one pass of file GC (§11.7).
-    pub fn maintenance(&mut self, since_commit: Duration, since_durable: Duration) -> Result<()> {
-        if self.durable_due(since_durable) {
-            self.durable_point()?;
-        } else if self.commit_due(since_commit) {
-            self.commit()?;
-        }
-        self.gc_pass()?;
-        Ok(())
-    }
-
-    /// Write the file table rows for every file whose length or liveness
-    /// changed since the last commit (I11).
-    fn record_files(&mut self) -> Result<()> {
-        for f in self.segments.take_touched() {
-            self.put_file_state(&f)?;
-        }
-        Ok(())
-    }
-
-    fn put_file_state(&mut self, f: &FileState) -> Result<()> {
-        // A file GC has already staged is one the store must stop naming
-        // (I10). Its row was deleted in phase one and its bytes go at the next
-        // durable point; writing it back here — from a `release` that emptied
-        // it, in the very commit that is supposed to free it — is what once
-        // left a `files` row pointing at a file this same durable point had
-        // just unlinked, and a node that refused to start after an ordinary
-        // retention cycle.
-        if self.gc_holds(f.bucket, f.file_id) {
-            return Ok(());
-        }
-        self.writes.put_file(
-            f.bucket,
-            f.file_id,
-            &FileRow {
-                len: f.len,
-                durable_len: f.durable_len,
-                sealed: f.sealed,
-                frames: f.frames,
-                retained_frames: f.retained_frames,
-                retained_bytes: f.retained_bytes,
-                window_frames: f.window_frames,
-                snapshot_refs: f.snapshot_refs,
-            },
-        )?;
-        Ok(())
-    }
-
-    /// Write the `partition_files` rows of every file that has sealed since
-    /// the last commit: one row per partition inside it, written once (§6.1's
-    /// G0 amendment), instead of one row per append.
-    ///
-    /// Returns the files whose rows are now in the transaction, so the caller
-    /// can retire their RAM indexes AFTER the commit lands — not before: until
-    /// then the RAM copy is the only place a reader can find those frames.
-    fn record_seals(&mut self) -> Result<Vec<(u16, u32)>> {
-        let mut done = Vec::new();
-        for (b, id) in self.segments.unrecorded_seals() {
-            if self.recorded_seals.contains(&(b, id)) {
-                done.push((b, id));
-                continue;
-            }
-            // A file can die before the commit that records its seal: one
-            // entry rolls it and the next moves both watermarks past
-            // everything in it, and GC phase one then stages it. Writing its
-            // rows now would put them in the very commit that deleted them,
-            // for a file the durable point is about to unlink. It keeps its
-            // RAM index (nothing calls `forget_sealed` for it) until the
-            // unlink drops it.
-            if self.gc_holds(b, id) {
-                continue;
-            }
-            for pid in self.segments.pids_in(b, id)? {
-                self.writes.put_partition_file(pid, id)?;
-            }
-            self.recorded_seals.insert((b, id));
-            done.push((b, id));
-        }
-        Ok(done)
-    }
-
-    // -- file GC (§11.7, I10) ----------------------------------------------
-
-    /// GC phase one has taken this file's rows out and the store must not name
-    /// it again — whether its unlink is still owed to the next durable point
-    /// or a pin has already deferred it once.
-    fn gc_holds(&self, bucket: u16, file_id: u32) -> bool {
-        self.gc_staged.contains(&(bucket, file_id))
-            || self.gc_deferred.contains(&(bucket, file_id))
-            || self.gc_inflight.contains(&(bucket, file_id))
-    }
-
-    /// Phase one: a dead, unpinned file loses its node-local rows. The file
-    /// itself is unlinked at the next durable point, when no durable commit
-    /// references it any more.
-    ///
-    /// Public because §11.7 runs it BETWEEN entries: the loop calls it on
-    /// every turn, and a caller driving apply by hand (the crash matrix, a
-    /// test) has to be able to do the same.
-    pub fn gc_pass(&mut self) -> Result<()> {
-        self.usable()?;
-        // Only the files waiting for their FIRST unlink count against the pass
-        // bound. A file the last durable point could not unlink because a claim
-        // pin holds it is in `gc_deferred` instead: it needs no room here, and
-        // counting it would let `gc_per_pass` long-held pins stop GC for the
-        // whole node.
-        let Some(room) = self.cfg.gc_per_pass.checked_sub(self.gc_staged.len()) else {
-            return Ok(());
-        };
-        if room == 0 {
-            return Ok(());
-        }
-        // The walk costs the candidates it returns, not the files this node
-        // holds: `Segments::gc_candidates` takes the bound (I8, §11.7).
-        let candidates = self.segments.gc_candidates(room);
-        for (b, id) in candidates {
-            if self.gc_holds(b, id) {
-                continue;
-            }
-            // Read from the file's own index, so a file that sealed before a
-            // restart loses its rows too (a RAM map rebuilt empty by
-            // [`Applier::open`] left one `partition_files` row per partition
-            // behind, for ever, on every file collected after a restart).
-            for pid in self.segments.pids_in(b, id)? {
-                self.writes.del_partition_file(pid, id)?;
-            }
-            self.writes.del_file(b, id)?;
-            // From here this file owes the store nothing: whatever put it in
-            // the writer's touched set, the next commit must not record it
-            // again (see [`Segments::untouch`] and [`Applier::put_file_state`]).
-            self.segments.untouch(b, id);
-            self.gc_staged.insert((b, id));
-            self.dirty = true;
-        }
-        Ok(())
-    }
-
-    /// Phase two: unlink what the last durable commit no longer references.
-    /// `unlink` re-checks the file's liveness and its pins, so a claim pinned
-    /// between the two phases still wins (I4).
-    fn unlink_staged(&mut self) -> Result<()> {
-        // Both lists: the files staged since the last point and the ones a pin
-        // held back at it. A deferred file has no rows left either, so it is
-        // tried again here and nowhere else.
-        let mut staged = std::mem::take(&mut self.gc_staged);
-        staged.append(&mut self.gc_deferred);
-        self.unlink_set(staged)
-    }
-
-    /// GC phase two over `staged`: files whose rows a DURABLE point no longer
-    /// holds (the inline point's, or the async cut's once it is written).
-    fn unlink_set(&mut self, staged: BTreeSet<(u16, u32)>) -> Result<()> {
-        for (b, id) in staged {
-            // §13.5 `gc.before_unlink`: a durable store commit no longer
-            // references this file (its rows are gone); the file is still on
-            // disk. A crash here leaves an orphan file that recovery sweeps
-            // because no row names it (I10) — never a referenced file gone.
-            crate::rsm::faults::hit("gc.before_unlink");
-            match self.segments.unlink(b, id) {
-                Ok(true) => {
-                    // §13.5 `gc.after_unlink`: the file is unlinked. Its rows
-                    // were already removed in a durable commit, so a crash here
-                    // is indistinguishable from a clean unlink: nothing points
-                    // at it (I10).
-                    crate::rsm::faults::hit("gc.after_unlink");
-                    self.recorded_seals.remove(&(b, id));
-                    self.stats.files_unlinked += 1;
-                }
-                Ok(false) => match self.segments.file_meta(b, id) {
-                    // Still dead, so something holds it: a claim pin taken
-                    // between the two phases (I4 beats I10, §11.7). It stays
-                    // STAGED — its rows are gone and must stay gone — and the
-                    // next durable point tries again. Dropping it here would
-                    // leave a file on disk that no row names until the next
-                    // boot deletes it.
-                    Some(m) if m.is_dead() => {
-                        self.gc_deferred.insert((b, id));
-                        self.stats.gc_deferred += 1;
-                    }
-                    // Alive again (a snapshot manifest took a reference): it
-                    // needs its row back, in the next commit, or recovery
-                    // would delete a file the manifest hard-links.
-                    Some(m) => {
-                        let state = FileState::of(b, id, &m);
-                        self.put_file_state(&state)?;
-                        for pid in self.segments.pids_in(b, id)? {
-                            self.writes.put_partition_file(pid, id)?;
-                        }
-                        self.dirty = true;
-                    }
-                    // Gone from the table without this call unlinking it:
-                    // nothing left to say about it.
-                    None => {}
-                },
-                Err(e) => return Err(e.into()),
-            }
-        }
         Ok(())
     }
 
@@ -5106,77 +4162,7 @@ impl<'s, S: Store> Applier<'s, S> {
 }
 
 // ---------------------------------------------------------------------------
-// The async durable-point pre-flush helper (§11.4, QUEEN_RAFT_DURABLE_ASYNC)
-// ---------------------------------------------------------------------------
-
-/// A helper thread that pushes the segment files' dirty pages to the device
-/// between durable points, so the point on the apply thread finds little left
-/// to flush and stalls the pipeline for less (PERF-A, §11.4).
-///
-/// It is a page-cache writeback warm-up and NOTHING else: it never records a
-/// durable index, never advances the segment tree's bookkeeping, and never
-/// touches the store. The durable point on the apply thread remains the only
-/// recorded flush and re-fsyncs every file itself, so a crash between a
-/// pre-flush and a point behaves exactly as if the helper never ran (I11). This
-/// is why the helper needs no error channel back to apply: a failed warm-up
-/// costs only a slower point, never correctness.
-pub(crate) struct Preflusher {
-    tx: SyncSender<PreflushMsg>,
-    join: Option<std::thread::JoinHandle<()>>,
-}
-
-enum PreflushMsg {
-    Batch(segments::PreflushBatch),
-    Stop,
-}
-
-impl Preflusher {
-    fn spawn() -> Preflusher {
-        // A small bounded queue: submissions are best-effort, so when the
-        // helper falls behind the apply thread drops the warm-up (`try_send`)
-        // rather than blocking — the durable point still flushes everything.
-        let (tx, rx) = std::sync::mpsc::sync_channel::<PreflushMsg>(4);
-        let join = std::thread::Builder::new()
-            .name("queen-rsm-preflush".into())
-            .spawn(move || {
-                while let Ok(msg) = rx.recv() {
-                    match msg {
-                        PreflushMsg::Batch(b) => b.sync(),
-                        PreflushMsg::Stop => break,
-                    }
-                }
-            })
-            .expect("spawn the durable pre-flush thread");
-        Preflusher {
-            tx,
-            join: Some(join),
-        }
-    }
-
-    /// Hand the helper a snapshot of the dirty segment handles. Dropped on the
-    /// floor if the helper is still busy with the last one (best-effort).
-    fn submit(&self, batch: segments::PreflushBatch) {
-        if batch.is_empty() {
-            return;
-        }
-        let _ = self.tx.try_send(PreflushMsg::Batch(batch));
-    }
-}
-
-impl Drop for Preflusher {
-    fn drop(&mut self) {
-        // A blocking send: the queue is tiny and the helper only ever fsyncs,
-        // so Stop lands promptly. Joining keeps the thread from outliving the
-        // store whose files it holds dup'd handles to.
-        let _ = self.tx.send(PreflushMsg::Stop);
-        if let Some(j) = self.join.take() {
-            let _ = j.join();
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// The async durable point's checkpoint thread (§11.4, QUEEN_RAFT_CHECKPOINT_ASYNC)
+// The async durable point's checkpoint thread (§11.4)
 // ---------------------------------------------------------------------------
 
 /// The thread that writes a durable point's store half — the cut apply took
@@ -5184,6 +4170,11 @@ impl Drop for Preflusher {
 /// reports back ([`Applier::checkpoint_done`]). One cut at a time, in the
 /// order they were taken: apply starts the next point only after the last one
 /// reported.
+///
+/// Why a thread: with the whole point inline on the apply thread, 46 to 75 ms
+/// went by once a second at 300k msg/s with nothing applied. LMDB holds one
+/// consistent checkpoint per point either way, and recovery reopens at the last
+/// point that completed.
 ///
 /// The cut's values are shared with the live tables, so it is freed here, off
 /// the apply thread; a cut that failed goes back to the dirty sets
@@ -5270,8 +4261,7 @@ impl Checkpointer {
         }
     }
 
-    /// Hand a finished cut's report to apply: the durable index, GC phase two,
-    /// the timings.
+    /// Hand a finished cut's report to apply: the durable index, the timings.
     fn settle<S: Store>(applier: &mut Applier<'_, S>, d: CkptDone) -> Result<()> {
         if crate::rsm::timing::enabled() {
             let tm = crate::rsm::timing::metrics();
@@ -5322,15 +4312,6 @@ impl Drop for Checkpointer {
 // The thread
 // ---------------------------------------------------------------------------
 
-/// Run the apply loop until the channel closes.
-///
-/// It blocks — on the channel, on the store, on fsync — and that is correct:
-/// this is a `std` thread of its own, never a tokio worker (I15). The park is
-/// bounded by `idle_tick_ms` so the cadences run on an idle node too.
-///
-/// `preflush` is the async durable-point helper (§11.4); `None` runs every
-/// durable point fully inline (`QUEEN_RAFT_DURABLE_ASYNC=0`, and the crash
-/// matrix, which drives points by hand).
 /// The place of node `id` in a period of `period_ms`: the fractional part of
 /// `id` times the golden ratio's, so consecutive ids never land close together
 /// however many they are.
@@ -5357,12 +4338,16 @@ fn durable_grid(
     now.checked_sub(Duration::from_millis(since))
 }
 
+/// Run the apply loop until the channel closes.
+///
+/// It blocks — on the channel, on the store, on fsync — and that is correct:
+/// this is a `std` thread of its own, never a tokio worker (I15). The park is
+/// bounded by `idle_tick_ms` so the cadences run on an idle node too.
 pub(crate) fn run<S: Store>(
     applier: &mut Applier<'_, S>,
     rx: &Receiver<Committed>,
     clock: &dyn Clock,
-    preflush: Option<&Preflusher>,
-    ckpt: Option<&Checkpointer>,
+    ckpt: &Checkpointer,
 ) -> Result<()> {
     let mut last_commit = clock.now();
     let durable_period_ms = applier.cfg.durable_every_ms;
@@ -5378,98 +4363,56 @@ pub(crate) fn run<S: Store>(
         );
     }
     let mut last_timing = last_commit;
-    let mut last_preflush = last_commit;
     let timing_interval = crate::rsm::timing::timing_log_interval();
     let tick = Duration::from_millis(applier.cfg.idle_tick_ms.max(1));
-    // The async warm-up (§11.4) fires on whichever comes first: every
-    // `preflush_step` bytes (so a point due by BYTES — a fat push run — still
-    // meets flushed files) or every `preflush_interval` (so a point due by TIME
-    // does too, at any throughput). Both are a fraction of the durable triggers,
-    // so each point finds most of its bytes already on the device. It is only a
-    // warm-up: the point still fsyncs everything, so the cadence is a tuning
-    // knob, never a correctness one.
-    let preflush_step = (applier.cfg.durable_every_bytes / 16).clamp(1 << 20, 8 << 20);
-    let preflush_interval = Duration::from_millis((applier.cfg.durable_every_ms / 8).max(20));
-    let mut next_preflush = preflush_step;
     loop {
         match rx.recv_timeout(tick) {
             Ok(c) => {
                 // PERF-1: the apply-channel depth at receive, then the per-entry
-                // apply duration split into its segment `write_all` portion and
-                // the rest — all timed through the INJECTED clock, because
+                // apply duration — timed through the INJECTED clock, because
                 // apply.rs holds no clock of its own (I2). The knob gates the
-                // clock reads THEMSELVES (`probe` is `None` when metrics are off),
+                // clock reads THEMSELVES (`t0` is `None` when metrics are off),
                 // not just the histogram write, so `QUEEN_RAFT_METRICS=0` pays
-                // for neither `clock.now()` here nor the depth/segment gauges.
-                let probe = crate::rsm::timing::enabled().then(|| {
+                // for neither `clock.now()` here nor the depth gauge.
+                let t0 = crate::rsm::timing::enabled().then(|| {
                     crate::rsm::timing::apply_channel_recv();
-                    (crate::rsm::timing::segment_write_ns_total(), clock.now())
+                    clock.now()
                 });
                 applier.apply(&c)?;
-                if let Some((seg_before, t0)) = probe {
-                    let total = clock.now().duration_since(t0);
-                    let total_ns = total.as_nanos().min(u64::MAX as u128) as u64;
-                    let seg =
-                        crate::rsm::timing::segment_write_ns_total().saturating_sub(seg_before);
-                    let tm = crate::rsm::timing::metrics();
-                    tm.apply_entry.record_dur(total);
-                    tm.apply_other.record(total_ns.saturating_sub(seg));
+                if let Some(t0) = t0 {
+                    crate::rsm::timing::metrics()
+                        .apply_entry
+                        .record_dur(clock.now().duration_since(t0));
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
                 // The final point is inline, after the cut in flight landed:
                 // two checkpoints are never written at once.
-                if let Some(c) = ckpt {
-                    c.drain(applier)?;
-                }
+                ckpt.drain(applier)?;
                 applier.flush()?;
                 return Ok(());
             }
         }
         // A cut the checkpoint thread finished since the last turn: its point
-        // is durable now (step 3), and its GC phase two runs.
-        if let Some(c) = ckpt {
-            c.poll(applier)?;
-        }
+        // is durable now (step 3).
+        ckpt.poll(applier)?;
         // `now` drives the commit/durable/timing CADENCE (load-bearing); the
         // extra `clock.now()` around each stage is metrics-only, so it is gated
         // on the knob (`t0` is `None` when metrics are off).
         let now = clock.now();
-        // Between points, push what has been written so far to the device on the
-        // helper thread, so the point below has little left to flush. Checked
-        // AFTER apply and BEFORE the point, so the last chunk of an interval is
-        // warmed too; `unsynced_bytes` resets to 0 at the point, and both
-        // thresholds follow it back down there.
-        if let Some(pf) = preflush {
-            let unsynced = applier.segments().unsynced_bytes();
-            let by_bytes = unsynced >= next_preflush;
-            let by_time = unsynced > 0 && now.duration_since(last_preflush) >= preflush_interval;
-            if by_bytes || by_time {
-                pf.submit(applier.segments().preflush_batch());
-                next_preflush = unsynced.saturating_add(preflush_step);
-                last_preflush = now;
-            }
-        }
         if applier.durable_due(now.duration_since(last_durable)) && !applier.checkpoint_in_flight()
         {
             let t0 = crate::rsm::timing::enabled().then(|| clock.now());
-            match ckpt {
-                Some(c) => match applier.begin_checkpoint()? {
-                    PointStart::Cut(cut, index) => c.submit(cut, index)?,
-                    PointStart::Inline(_) => {}
-                },
-                None => {
-                    applier.durable_point()?;
-                }
+            match applier.begin_checkpoint()? {
+                PointStart::Cut(cut, index) => ckpt.submit(cut, index)?,
+                PointStart::Inline(_) => {}
             }
             if let Some(t0) = t0 {
                 crate::rsm::timing::metrics()
                     .durable_point
                     .record_dur(clock.now().duration_since(t0));
             }
-            // The point cleared `unsynced_bytes`; the warm-up threshold follows.
-            next_preflush = preflush_step;
             last_durable =
                 durable_grid(clock, now, durable_period_ms, durable_phase_ms).unwrap_or(now);
             last_commit = now;
@@ -5483,7 +4426,6 @@ pub(crate) fn run<S: Store>(
             }
             last_commit = now;
         }
-        applier.gc_pass()?;
         if !timing_interval.is_zero() && now.duration_since(last_timing) >= timing_interval {
             crate::rsm::timing::emit_timing_log(&applier.stats());
             last_timing = now;
@@ -5493,88 +4435,51 @@ pub(crate) fn run<S: Store>(
 
 /// Start the apply thread on its own `std` thread, owning the store.
 ///
-/// The handle resolves when the channel closes (a clean shutdown) or when
-/// apply refuses: a refusal is fatal for this node (§12.1 `Fatal`), and the
-/// caller stops the Raft instance rather than carrying on.
+/// Returns once the applier has recovered ([`Applier::open`]), or with the
+/// refusal that stopped it. The handle resolves when the channel closes (a clean
+/// shutdown) or when apply refuses: a refusal is fatal for this node (§12.1
+/// `Fatal`), and the caller stops the Raft instance rather than carrying on.
 pub fn spawn<S: Store + 'static>(
     store: Arc<S>,
-    seg_root: std::path::PathBuf,
-    seg_opts: segments::Options,
+    data_dir: std::path::PathBuf,
     cfg: ApplyConfig,
     notify: Arc<dyn Notify>,
     clock: Arc<dyn Clock>,
     rx: Receiver<Committed>,
-) -> std::thread::JoinHandle<Result<ApplyStats>> {
-    spawn_with_reader(
-        store, seg_root, seg_opts, cfg, notify, clock, rx, None, None,
-    )
-}
-
-/// [`spawn`], plus a one-shot sink the thread publishes the segment
-/// [`segments::Reader`] into once it has opened the applier (WP-1.7c).
-///
-/// The apply thread is the only owner of the [`Segments`] writer, and the
-/// facade (`rsm/facade`) must read pop payloads from the very same file set the
-/// writer keeps appending to — its RAM active index and sealed `.qidx` files —
-/// so a second, independently opened reader (which would rescan its own copy
-/// and never see live appends) will not do (§7.5, D7). The reader shares the
-/// writer's `Arc<Shared>`, so it is published HERE, right after `Applier::open`
-/// (before any entry replays), and the caller ([`LocalReplicator::open`]) takes
-/// it out of the sink and hands it to the facade. `None` is the pre-WP-1.7c
-/// path and every test that does not read payloads back.
-#[allow(clippy::too_many_arguments)]
-pub fn spawn_with_reader<S: Store + 'static>(
-    store: Arc<S>,
-    seg_root: std::path::PathBuf,
-    seg_opts: segments::Options,
-    cfg: ApplyConfig,
-    notify: Arc<dyn Notify>,
-    clock: Arc<dyn Clock>,
-    rx: Receiver<Committed>,
-    reader_sink: Option<Arc<std::sync::OnceLock<segments::Reader>>>,
-    qlog_tails: Option<Arc<crate::rsm::qlog::set::QlogTails>>,
-) -> std::thread::JoinHandle<Result<ApplyStats>> {
-    std::thread::Builder::new()
+    qlog_tails: Option<Arc<QlogTails>>,
+) -> Result<std::thread::JoinHandle<Result<ApplyStats>>> {
+    let (opened_tx, opened_rx) = std::sync::mpsc::channel::<()>();
+    let join = std::thread::Builder::new()
         .name("queen-rsm-apply".into())
         .spawn(move || {
-            let (mut applier, rec) = Applier::open(&*store, &seg_root, seg_opts, cfg, notify)?;
+            let (mut applier, rec) = Applier::open(&*store, &data_dir, cfg, notify)?;
             applier.qlog_tails = qlog_tails;
-            if let Some(sink) = &reader_sink {
-                // First-write-wins; there is only ever one apply thread per
-                // replicator, so this sets exactly once.
-                let _ = sink.set(applier.reader());
-            }
-            // A3b: the qlog reader is published by the BOOT thread from the
-            // writer-owned qlog, not here — the applier no longer owns the qlog
-            // on the live path.
-            // The async durable-point helper (§11.4). Spawned per apply thread,
-            // dropped (Stop + join) when `run` returns, so it never outlives the
-            // segment handles it holds dup'd copies of.
-            let preflush = cfg.durable_async.then(Preflusher::spawn);
+            let _ = opened_tx.send(());
             // The async durable point's store half (§11.4). Declared after the
             // applier, so it is dropped (Stop + join) first when `run` returns:
             // no cut outlives the thread, and the store is released with it.
-            let ckpt = cfg
-                .checkpoint_async
-                .then(|| Checkpointer::spawn(store.clone(), applier.trace_store(), clock.clone()));
+            let ckpt = Checkpointer::spawn(store.clone(), applier.trace_store(), clock.clone());
             tracing::info!(
                 target: "rsm",
                 replay_after = rec.replay_after,
                 applied = rec.applied_index,
-                durable_async = cfg.durable_async,
-                checkpoint_async = cfg.checkpoint_async,
                 "rsm apply thread started",
             );
-            run(
-                &mut applier,
-                &rx,
-                clock.as_ref(),
-                preflush.as_ref(),
-                ckpt.as_ref(),
-            )?;
+            run(&mut applier, &rx, clock.as_ref(), &ckpt)?;
             Ok(applier.stats())
         })
-        .expect("spawn the apply thread")
+        .expect("spawn the apply thread");
+    if opened_rx.recv().is_err() {
+        // The sender went without a word: the open refused, or panicked.
+        return Err(match join.join() {
+            Ok(Err(e)) => e,
+            _ => ApplyError::Inconsistent {
+                what: "apply thread",
+                detail: "it ended before it recovered".into(),
+            },
+        });
+    }
+    Ok(join)
 }
 
 /// A command's outcome kind, for the failure report.
@@ -5594,19 +4499,6 @@ fn outcome_name(o: &crate::rsm::entry::Outcome) -> &'static str {
 
 /// The most dead letters one watermark retires ([`Applier::trim_dlq`]).
 const DLQ_TRIM_PER_WATERMARK: usize = 2048;
-
-/// What a frame at `base` still holds when its partition is deleted.
-///
-/// Retention releases the payload of everything below `log_start` and leaves
-/// the `seg_loc` row for the txns window (D10, §11.7), so only the hash-list
-/// claim is left on those; everything at or above it still holds both.
-fn release_for(base: u64, log_start: u64) -> Release {
-    if base < log_start {
-        Release::Window
-    } else {
-        Release::Both
-    }
-}
 
 /// Every counter of one queue (the queue-scope rows a queue delete takes).
 /// Whether a counter is kept at PARTITION scope too. Only the two a reader
@@ -5708,8 +4600,8 @@ fn counter_group_prefix(tenant: &str, queue: &str) -> Vec<u8> {
 /// A digest of the REPLICATED state, keyspace by keyspace, in key order.
 ///
 /// This is the I2 instrument: two nodes that applied the same entries hold the
-/// same bytes under the same keys, whatever their hash seeds, their file
-/// boundaries or their durable points were. It is deliberately NOT the digest
+/// same bytes under the same keys, whatever their hash seeds or their durable
+/// points were. It is deliberately NOT the digest
 /// chain of §12.9 (WP-4.7 owns that, and it is incremental); it is a full
 /// scan, for tests and for a divergence report.
 ///
@@ -5740,15 +4632,10 @@ pub fn state_digest<R: Reads + ?Sized>(reads: &R) -> std::result::Result<StateDi
     digest_of(reads, crate::rsm::store::Scope::Replicated)
 }
 
-/// The same, over the NODE-LOCAL keyspaces: `seg_loc`, `files`,
-/// `partition_files` (§6.2).
-///
-/// Never comparable BETWEEN nodes — that is what node-local means (D8, I7) —
-/// and deliberately not part of [`state_digest`]. Comparable on ONE node
-/// across a restart, which is the only instrument that can say whether a
-/// repaired node put its files, their recorded lengths and their liveness back
-/// exactly where an uninterrupted run had them. Without it a crash test
-/// compares the replicated rows and calls the file table proven.
+/// The same, over the NODE-LOCAL keyspaces (§6.2). Never comparable BETWEEN
+/// nodes — that is what node-local means (D8, I7) — but on ONE node across a
+/// restart.
+#[cfg(test)]
 pub fn local_digest<R: Reads + ?Sized>(reads: &R) -> std::result::Result<StateDigest, StoreError> {
     digest_of(reads, crate::rsm::store::Scope::NodeLocal)
 }
@@ -5818,7 +4705,7 @@ mod counter_flush_tests {
         .expect("store");
         {
             let mut w = store.write().expect("write");
-            let mut c = CounterCache::new(true);
+            let mut c = CounterCache::default();
             for pid in 1..=8u64 {
                 c.add(&mut w, &keys::counter_partition(pid, Counter::DlqCount), 1)
                     .expect("add");

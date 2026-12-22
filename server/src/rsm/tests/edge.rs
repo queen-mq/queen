@@ -23,15 +23,13 @@ use crate::rsm::batcher::{Command, Reply};
 use crate::rsm::entry::{encode_entry, AckOutcome, Outcome, PopOutcome, PushOutcome, PushVerdict};
 use crate::rsm::facade::real::RaftFacade;
 use crate::rsm::facade::{AckReq, Deadline, PopReq, PushReq, ReqCtx, Rsm};
+use crate::rsm::qlog::{Fsync, QLogOptions};
 use crate::rsm::replicator::local::{NoWaker, OpenConfig};
-use crate::rsm::replicator::log::{Fsync, LogOptions};
-use crate::rsm::replicator::raft::{
-    qlog_options, snapshot, ClusterConfig, Landed, RaftOpts, RaftReplicator,
-};
+use crate::rsm::replicator::raft::{snapshot, ClusterConfig, Landed, RaftOpts, RaftReplicator};
 use crate::rsm::replicator::{AppliedAt, Replicator, Role};
 use crate::rsm::store::HeedStore;
 
-use super::apply::{cfg, seg_opts, store_opts, Workload};
+use super::apply::{cfg, store_opts, Workload};
 use super::ports::free_ports;
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -53,23 +51,11 @@ fn scratch(tag: &str) -> PathBuf {
 fn node_config(dir: &Path, id: u64) -> OpenConfig {
     OpenConfig {
         node_id: id,
-        log_dir: dir.join("log"),
-        log_opts: LogOptions {
-            segment_bytes: 64 << 10,
-            fsync: Fsync::Off,
-        },
-        seg_root: dir.join("seg"),
-        seg_opts: crate::rsm::segments::Options {
-            segment_bytes: 64 << 10,
-            ..seg_opts()
-        },
-        apply_cfg: crate::rsm::apply::ApplyConfig {
-            qlog: true,
-            ..cfg()
-        },
+        data_dir: dir.to_path_buf(),
+        qopts: QLogOptions::testing_durable(64 << 10, Fsync::Data),
+        apply_cfg: cfg(),
         apply_channel_capacity: 64,
         replay_deadline: Duration::from_secs(60),
-        writer_pipeline: false,
     }
 }
 
@@ -112,7 +98,7 @@ fn test_opts() -> RaftOpts {
 
 fn open_node(dir: &Path, id: u64, ports: &[u16]) -> RaftReplicator<HeedStore> {
     let cfg = node_config(dir, id);
-    snapshot::apply_pending(dir, qlog_options(&cfg)).expect("apply a pending snapshot");
+    snapshot::apply_pending(dir, cfg.qopts).expect("apply a pending snapshot");
     let store = Arc::new(HeedStore::open(&dir.join("store"), &store_opts()).expect("store"));
     RaftReplicator::open_with(
         store,

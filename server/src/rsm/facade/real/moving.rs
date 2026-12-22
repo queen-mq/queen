@@ -269,12 +269,6 @@ impl RaftFacade {
         upto: u64,
         max_bytes: usize,
     ) -> Result<MoveOut, RsmError> {
-        let Some(reader) = self.qlog_reader.as_ref() else {
-            return Err(RsmError::Rejected {
-                code: "move_needs_queue_logs".into(),
-                message: "a move copies messages from the queue logs (QUEEN_RAFT_QLOG)".into(),
-            });
-        };
         let part = self
             .store
             .read(|r| r.partition(pid))
@@ -291,7 +285,8 @@ impl RaftFacade {
         let mut appends: Vec<ImportAppend> = Vec::new();
         let mut bytes = 0usize;
         while off <= upto && last > 0 {
-            let rec = reader
+            let rec = self
+                .reader
                 .read_owned(qid, pid, off)
                 .map_err(|e| RsmError::Internal(format!("queue log read: {e}")))?;
             let Some(rec) = rec else {

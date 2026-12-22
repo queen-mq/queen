@@ -14,8 +14,8 @@
 //! trait. WP-1.4's apply thread (`rsm::apply`) is already a `std` thread that
 //! consumes committed entries from a channel and reports back through
 //! `apply::Notify` (applied / wake / durable), and that channel-and-notify seam
-//! is what resolves a `propose` after LOCAL apply (I4) and what tells the log
-//! when it may drop files behind a durable point (§11.4). [`StateMachine`] is
+//! is what resolves a `propose` after LOCAL apply (I4) and what tells the queue
+//! logs when they may drop files behind a durable point (§11.4). [`StateMachine`] is
 //! carried here as the documented seam the openraft adapter (WP-3.3) will
 //! implement — its `SnapshotHandle` / `StagedSnapshot` are WP-4.6's — so the
 //! shape is fixed now and phase 3 does not reshape the trait the batcher was
@@ -46,7 +46,8 @@
 //! - [`ProposeError::Refused`] / [`ProposeError::Fatal`] — a malformed
 //!   proposal, or a log/apply failure that stops this node (§12.1 `Fatal`).
 
-use std::io;
+use std::io::{self, Read, Seek};
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use async_trait::async_trait;
@@ -54,7 +55,6 @@ use bytes::Bytes;
 
 pub mod fake;
 pub mod local;
-pub mod log;
 pub mod node;
 
 /// The openraft replicator: openraft's protocol over the queue logs and the
@@ -62,10 +62,10 @@ pub mod node;
 pub mod raft;
 
 // Callers reach the concrete types by their module path, the way the rest of
-// `rsm` does (`rsm::apply::Applier`, `rsm::store::HeedStore`): `local`, `fake`
-// and `log` are public, so `rsm::replicator::local::LocalReplicator`,
-// `fake::FakeReplicator` and `log::LogStore` are the addresses WP-1.6b's
-// batcher and WP-1.7's seam use. No blanket re-export here.
+// `rsm` does (`rsm::apply::Applier`, `rsm::store::HeedStore`): `local` and
+// `fake` are public, so `rsm::replicator::local::LocalReplicator` and
+// `fake::FakeReplicator` are the addresses WP-1.6b's batcher and WP-1.7's seam
+// use. No blanket re-export here.
 
 /// A Raft node id (§12.3 TypeConfig: `NodeId = u64`).
 pub type NodeId = u64;
@@ -90,6 +90,76 @@ pub(crate) fn check_cluster_version(node: NodeId, cluster: u32, reads: u32) -> i
          to writes version {cluster} (§12.8): run a release that reads it (the one the other \
          nodes run), never an older one"
     )))
+}
+
+/// The storage the queue logs replaced: messages in `seg/b*/f*.seg` and a log
+/// in `log/r*.qlog`. Up to 2.12 a node wrote them with `QUEEN_RAFT_QLOG=0`;
+/// this build reads neither. A directory that still holds messages there, or
+/// entries its store does not durably hold (`store_durable`), is refused, never
+/// served without them. The empty files every older node left behind are not.
+pub(crate) fn refuse_old_storage(data_dir: &Path, store_durable: u64) -> io::Result<()> {
+    let mut held = None;
+    for bucket in dir_entries(&data_dir.join("seg"))? {
+        for f in dir_entries(&bucket)? {
+            if f.extension().is_some_and(|x| x == "seg") && std::fs::metadata(&f)?.len() > 0 {
+                held = Some(f);
+            }
+        }
+    }
+    for f in dir_entries(&data_dir.join("log"))? {
+        if f.extension().is_some_and(|x| x == "qlog") && last_old_index(&f)? > store_durable {
+            held = Some(f);
+        }
+    }
+    let Some(f) = held else {
+        return Ok(());
+    };
+    let why = format!(
+        "{} holds data written with QUEEN_RAFT_QLOG=0, a storage this version no longer reads: \
+         start this directory with version 2.12 and QUEEN_RAFT_QLOG=0, move its queues to \
+         another broker, then start this version on an empty directory",
+        f.display()
+    );
+    tracing::error!(target: "rsm", why, "rsm: refusing to start");
+    Err(io::Error::other(why))
+}
+
+/// What a directory holds; nothing when it is not there (or is a file).
+fn dir_entries(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    match std::fs::read_dir(dir) {
+        Ok(rd) => rd.map(|e| e.map(|e| e.path())).collect(),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(Vec::new())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// The last index of an old log file: a 32-byte header, then frames of
+/// `len:u32 | xxh3:u64 | index:u64 | term:u64 | bytes[len]`. `0` when it holds
+/// no whole frame.
+fn last_old_index(path: &Path) -> io::Result<u64> {
+    let size = std::fs::metadata(path)?.len();
+    let mut f = io::BufReader::new(std::fs::File::open(path)?);
+    let (mut at, mut last) = (32u64, 0u64);
+    f.seek(io::SeekFrom::Start(at))?;
+    while at + 28 <= size {
+        let mut head = [0u8; 28];
+        f.read_exact(&mut head)?;
+        let len = u32::from_le_bytes(head[..4].try_into().expect("4 bytes"));
+        at += 28 + u64::from(len);
+        if at > size {
+            break;
+        }
+        last = u64::from_le_bytes(head[12..20].try_into().expect("8 bytes"));
+        f.seek_relative(i64::from(len))?;
+    }
+    Ok(last)
 }
 
 /// The role this node plays. A single-node [`LocalReplicator`] is always
@@ -480,8 +550,8 @@ pub trait Replicator: Send + Sync + 'static {
 
     /// Whether [`Replicator::propose_entry`] needs the encoded bytes. `false`
     /// lets the batcher skip encoding the entry on its serial task (it runs
-    /// `Entry::validate` instead): the local replicator on the queue-log path
-    /// takes the planned entry itself and never writes the encoded form.
+    /// `Entry::validate` instead): both real backends take the planned entry
+    /// itself and never write the encoded form.
     fn wants_bytes(&self) -> bool {
         true
     }
@@ -504,7 +574,7 @@ pub trait Replicator: Send + Sync + 'static {
     fn watch_role(&self) -> tokio::sync::watch::Receiver<Role>;
 
     /// A notification pulsed whenever this node's applied index advances
-    /// (PERF-G, `QUEEN_RAFT_DRIVER_NOTIFY`). A driver in driver-notify mode
+    /// (PERF-G). The driver
     /// wakes on it and resolves every in-flight entry whose index the applied
     /// index has now passed — the freed pipeline slot is reused on ONE
     /// cross-thread wake (the apply thread → the driver), instead of the

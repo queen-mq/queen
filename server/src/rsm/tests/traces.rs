@@ -128,19 +128,6 @@ fn reference() -> (StateDigest, u128) {
     (node.digest(), t)
 }
 
-/// Copy every file under `src` to `dst` (what a snapshot ships of `seg/`).
-fn copy_tree(src: &Path, dst: &Path) {
-    std::fs::create_dir_all(dst).expect("mkdir");
-    for e in std::fs::read_dir(src).expect("read dir").flatten() {
-        let to = dst.join(e.file_name());
-        if e.file_type().expect("type").is_dir() {
-            copy_tree(&e.path(), &to);
-        } else {
-            std::fs::copy(e.path(), &to).expect("copy");
-        }
-    }
-}
-
 fn assert_same(got: &StateDigest, want: &StateDigest) {
     assert_eq!(
         got.whole,
@@ -279,8 +266,7 @@ fn two_nodes_reach_one_digest_and_a_snapshot_catches_a_third_up() {
     assert_eq!(trace_digest(&a), want_traces);
 
     // A lagging node built from what a snapshot carries: the store's
-    // checkpoint (at 30), then the trace environment (at 40), then the
-    // segment files.
+    // checkpoint (at 30), then the trace environment (at 40).
     let third = tmp_dir("traces-snap");
     let (applied, _) = node
         .store()
@@ -290,7 +276,6 @@ fn two_nodes_reach_one_digest_and_a_snapshot_catches_a_third_up() {
     a.trace_store()
         .copy_to(&third.join(crate::rsm::traces::DIR))
         .expect("copy the traces");
-    copy_tree(&node.seg_dir(), &third.join("seg"));
     a.flush().expect("flush");
     drop(a);
     assert_same(&node.digest(), &want_state);
@@ -460,8 +445,7 @@ fn trace_apply_and_expiry_bench() {
         .expect("store");
         let (mut a, _) = Applier::open(
             &store,
-            &dir.join("seg"),
-            super::apply::seg_opts(),
+            &dir,
             super::apply::cfg(),
             std::sync::Arc::new(crate::rsm::apply::NoNotify),
         )

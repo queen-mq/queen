@@ -34,8 +34,8 @@
 //! - An ephemeral queue's configuration carries its namespace label (default
 //!   namespace when omitted) and moves with it.
 //! - Request ids, flags, meta, quotas, traces and a tenant's totals are the
-//!   group's: they stay where they were written. Partition files, segment
-//!   locations and the file table are the node's.
+//!   group's: they stay where they were written. Segment locations are the
+//!   node's, and so were the rows about segment files.
 
 use crate::namespaces::{self, CATALOG_KV_NS, CROSS_KV_NS};
 use crate::rsm::effect::{Effect, Pid, QueueConfig};

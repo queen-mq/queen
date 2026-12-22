@@ -1,37 +1,33 @@
-//! Phase A2: the qlog READ path (`QUEEN_RAFT_QLOG`), against the real applier, a
-//! real store and real segment files.
+//! The READ side of the queue logs, against the real log writer, a real applier
+//! and a real store.
 //!
-//! A1 proved the WRITE byte-faithful (`qlog_shadow.rs`). A2 switches the READS
-//! over — pop reads the payload from the queue log, and the
-//! `DEDUP_INDEX=segment` dedup authority reads the per-append hashes from it —
-//! and the gate is BEHAVIOURAL IDENTITY: with the knob on, the qlog read returns
-//! exactly what the still-written segment/txns read would. Three properties:
+//! A pop reads its payloads from the queue log, and under `DEDUP_INDEX=segment`
+//! the dedup authority reads each append's hashes from it. What a read gives
+//! back must be exactly what the entry carried. Four properties:
 //!
-//! - **read-match** — [`qlog_pop_and_dedup_reads_match_the_segment_path`]: over a
-//!   workload with duplicate hashes, across a rolled file, the qlog pop bytes and
-//!   the qlog committed-dedup frames + O(claimed) claim walk equal the segment
-//!   reader's, frame for frame and byte for byte.
-//! - **reopen** — [`a_reopened_qlog_serves_the_same_reads`]: write, drop the
-//!   applier, close the store, reopen with the knob on — the qlog map is rebuilt
-//!   at `Applier::open` and the pop + dedup reads still match the (also reopened)
-//!   segment reader.
-//! - **O(claimed)** — [`the_qlog_claim_walk_is_bounded_and_committed`]: a lagging
+//! - **read-match** — [`pop_and_dedup_reads_give_back_what_the_entries_carried`]:
+//!   over a workload with duplicate hashes, across a rolled file, the pop's
+//!   record, the committed dedup frames and the O(claimed) claim walk equal the
+//!   effects, frame for frame and byte for byte.
+//! - **reopen** — [`a_reopened_log_serves_the_same_reads`]: write, close
+//!   everything, reopen the directory: the logs are rebuilt before any write and
+//!   the reads still match.
+//! - **in flight** — [`an_append_reads_back_before_any_store_commit`].
+//! - **O(claimed)** — [`the_claim_walk_is_bounded_and_committed`]: a lagging
 //!   cursor's claim walk reads only the ≤ budget frames it consumes (not the
 //!   whole window), and never a record past the committed tail (the exactly-once
 //!   invariant).
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use super::apply::{
-    cfg, group_meta, hashes as gen_hashes, queue_config, seg_opts, uuid, Build, Node, BASE_US,
+    group_meta, hashes as gen_hashes, open_at, queue_config, uuid, Build, LogWriter, Node, BASE_US,
     TENANT,
 };
-use crate::rsm::apply::{Applier, ApplyConfig, Committed, NoNotify};
+use crate::rsm::apply::{Applier, Committed};
 use crate::rsm::effect::Effect;
 use crate::rsm::planner::bucket_of;
 use crate::rsm::qlog::set::{QLogReader, QLogSet};
-use crate::rsm::segments::Reader as SegReader;
 use crate::rsm::store::{HeedStore, Store, TypedReads};
 
 /// Two queues under one tenant, so more than one log is open.
@@ -52,6 +48,8 @@ struct Expected {
     created_at_us: i64,
     hashes: Vec<u8>,
     blob: Vec<u8>,
+    /// The index of the entry the append was in: the record's `seq`.
+    seq: u64,
 }
 
 /// A deterministic append workload across two queues and four partitions, big
@@ -146,10 +144,6 @@ fn build_workload() -> (Vec<Committed>, Vec<Expected>) {
                 gen_hashes(i * 131 + k as u64 * 17 + 1, count)
             };
             let blob = vec![((i + k as u64) & 0xFF) as u8; 200 + 16 * count as usize];
-            // The REAL bucket the leader would carry (`bucket_of`), so the
-            // segment read (which folds this same logical bucket) finds the frame
-            // — the read-match compares the two byte stores, so both must file
-            // under the same bucket.
             effects.push(Effect::Append {
                 pid,
                 bucket: bucket_of(TENANT, q, name_of(pid)),
@@ -167,6 +161,7 @@ fn build_workload() -> (Vec<Committed>, Vec<Expected>) {
                 created_at_us: now,
                 hashes: h,
                 blob,
+                seq: idx,
             });
         }
         b = b.cmd(effects);
@@ -177,31 +172,24 @@ fn build_workload() -> (Vec<Committed>, Vec<Expected>) {
     (entries, expected)
 }
 
-/// Open an applier on `node` with the shadow knob set as asked; everything else
-/// is the shared apply-suite config.
-fn open_applier(node: &Node, qlog_on: bool) -> Applier<'_, HeedStore> {
-    let cfg = ApplyConfig {
-        qlog: qlog_on,
-        ..cfg()
-    };
-    let (a, _rec) = Applier::open(
-        node.store(),
-        &node.seg_dir(),
-        seg_opts(),
-        cfg,
-        Arc::new(NoNotify),
-    )
-    .expect("open applier");
-    a
+/// Write one entry to the queue logs, then apply it.
+fn write_and_apply(w: &mut LogWriter, a: &mut Applier<'_, HeedStore>, c: &Committed) {
+    let c = w.write(c);
+    a.apply(&c).expect("apply");
 }
 
-/// The committed read context of a partition, read from the store: the segment
-/// bucket + sealed-file list (for the segment reader) and the committed offset
-/// bound + queue id (shared by both readers).
+/// Fix the node at one queue-log lane before anything opens it, whatever
+/// `QUEEN_QLOG_LANES` says: the workloads are sized to roll a file of ONE log.
+fn one_lane(node: &Node) {
+    let root = node.path().join("qlog");
+    std::fs::create_dir_all(&root).expect("qlog dir");
+    std::fs::write(root.join(crate::rsm::qlog::set::LANES_FILE), b"1\n").expect("LANES");
+}
+
+/// The committed read context of a partition, read from the store: its queue
+/// and one past its last committed offset.
 struct PartCtx {
-    bucket: u16,
     committed_end: u64,
-    sealed: Vec<u32>,
     queue_id: u64,
 }
 
@@ -209,70 +197,48 @@ fn part_ctx(store: &HeedStore, pid: u64) -> PartCtx {
     store
         .read(|r| {
             let p = r.partition(pid)?.expect("partition row");
-            let bucket = bucket_of(&p.tenant, &p.queue, &p.partition);
-            let queue_id = QLogSet::queue_id_of(&p.tenant, &p.queue);
-            let committed_end = (p.last_offset + 1).max(0) as u64;
-            let mut sealed = Vec::new();
-            r.scan_partition_files(pid, usize::MAX, &mut |f| {
-                sealed.push(f);
-                true
-            })?;
             Ok(PartCtx {
-                bucket,
-                committed_end,
-                sealed,
-                queue_id,
+                committed_end: (p.last_offset + 1).max(0) as u64,
+                queue_id: QLogSet::queue_id_of(&p.tenant, &p.queue),
             })
         })
         .expect("read part ctx")
 }
 
-/// The committed dedup frames as `(base, end_exclusive, created, hashes)`, from
-/// the segment reader.
-fn seg_committed(seg: &SegReader, ctx: &PartCtx, pid: u64) -> Vec<(u64, u64, i64, Vec<u8>)> {
-    seg.committed_dedup_rows(ctx.bucket, pid, 0, ctx.committed_end, &ctx.sealed)
-        .expect("segment committed rows")
-        .into_iter()
-        .map(|f| (f.base_offset, f.end, f.created_at_us, f.hashes))
+/// How many files hold the records of queue `queue_id`.
+fn file_count(w: &LogWriter, queue_id: u64) -> usize {
+    let log = w.set().log(queue_id).expect("the queue's log is open");
+    let n = log.read().expect("qlog lock").file_count();
+    n
+}
+
+/// One frame as the reads give it: `(base, end, created_at, hashes)`.
+type Frame = (u64, u64, i64, Vec<u8>);
+
+/// The frames of `pid` as its entries carried them, `end` exclusive.
+fn carried(expected: &[Expected], pid: u64) -> Vec<Frame> {
+    expected
+        .iter()
+        .filter(|e| e.pid == pid)
+        .map(|e| {
+            let end = e.base_offset + e.count as u64;
+            (e.base_offset, end, e.created_at_us, e.hashes.clone())
+        })
         .collect()
 }
 
-/// The same, from the qlog reader.
-fn qlog_committed(ql: &QLogReader, ctx: &PartCtx, pid: u64) -> Vec<(u64, u64, i64, Vec<u8>)> {
+/// The committed dedup frames of `pid`, `end` exclusive.
+fn committed(ql: &QLogReader, ctx: &PartCtx, pid: u64) -> Vec<Frame> {
     ql.committed_frames(ctx.queue_id, pid, 0, ctx.committed_end, true)
-        .expect("qlog committed frames")
+        .expect("committed frames")
         .into_iter()
         .map(|f| (f.base_offset, f.end, f.created_at_us, f.hashes))
         .collect()
 }
 
-/// The claim walk of `pid` from `from`, as `(base, end_incl, created, hashes)`,
-/// from the segment reader (cb always continues).
-fn seg_claim(seg: &SegReader, ctx: &PartCtx, pid: u64, from: u64) -> Vec<(u64, u64, i64, Vec<u8>)> {
-    let mut out = Vec::new();
-    seg.claim_frames(
-        ctx.bucket,
-        pid,
-        from,
-        ctx.committed_end,
-        &ctx.sealed,
-        true,
-        &mut |base, end_incl, created, hashes| {
-            out.push((base, end_incl, created, hashes.unwrap_or_default()));
-            true
-        },
-    )
-    .expect("segment claim walk");
-    out
-}
-
-/// The same, from the qlog reader.
-fn qlog_claim(
-    ql: &QLogReader,
-    ctx: &PartCtx,
-    pid: u64,
-    from: u64,
-) -> Vec<(u64, u64, i64, Vec<u8>)> {
+/// The claim walk of `pid` from `from`, never stopped by the caller, with
+/// `end` made exclusive.
+fn claimed(ql: &QLogReader, ctx: &PartCtx, pid: u64, from: u64) -> Vec<Frame> {
     let mut out = Vec::new();
     ql.claim_frames(
         ctx.queue_id,
@@ -281,324 +247,141 @@ fn qlog_claim(
         ctx.committed_end,
         true,
         &mut |base, end_incl, created, hashes| {
-            out.push((base, end_incl, created, hashes.unwrap_or_default()));
+            out.push((base, end_incl + 1, created, hashes.unwrap_or_default()));
             true
         },
     )
-    .expect("qlog claim walk");
+    .expect("claim walk");
     out
 }
 
-#[test]
-fn qlog_pop_and_dedup_reads_match_the_segment_path() {
-    let (entries, expected) = build_workload();
-    let node = Node::new("qlog-read-match");
-
-    // Apply everything, then flush + fsync the whole thing (durable point), so
-    // every append is committed in BOTH the segments and the qlog. The applier
-    // stays alive (idle) while we read through its cloned reader handles, off the
-    // same live file set + logs — the facade's arrangement, minus the threads.
-    let mut a = open_applier(&node, true);
-    for (i, c) in entries.iter().enumerate() {
-        a.apply(c).expect("apply");
-        if i % 10 == 4 {
-            a.commit().expect("commit");
-        }
-    }
-    a.durable_point().expect("durable point");
-    let seg = a.reader();
-    let ql = a.qlog_reader().expect("qlog reader is on");
-
-    // Per-pid committed context, read once from the committed store.
-    let pids: Vec<u64> = {
-        let mut v: Vec<u64> = expected.iter().map(|e| e.pid).collect();
-        v.sort_unstable();
-        v.dedup();
-        v
-    };
-    let ctxs: HashMap<u64, PartCtx> = pids
-        .iter()
-        .map(|&pid| (pid, part_ctx(node.store(), pid)))
-        .collect();
-
-    // A roll actually happened (the reads cross sealed + active), or the test is
-    // vacuous. Both a qlog file and a segment run rolled under the 8 KiB options.
-    let rolled = pids.iter().any(|pid| !ctxs[pid].sealed.is_empty());
-    assert!(
-        rolled,
-        "no partition rolled a sealed file; the reads never left the active index"
-    );
-
-    // 1. POP BYTES: the qlog record equals the segment frame, byte for byte.
-    for e in &expected {
-        let ctx = &ctxs[&e.pid];
-        let seg_frame = seg
-            .read_at_within(ctx.bucket, e.pid, e.base_offset, &ctx.sealed, None)
-            .expect("segment read")
-            .expect("segment frame present");
-        let qrec = ql
+/// Every read of every append gives back what its entry carried.
+fn assert_reads(store: &HeedStore, ql: &QLogReader, expected: &[Expected]) {
+    // 1. The pop's record, byte for byte.
+    for e in expected {
+        let at = format!("pid {} base {}", e.pid, e.base_offset);
+        let ctx = part_ctx(store, e.pid);
+        assert_eq!(ctx.queue_id, QLogSet::queue_id_of(TENANT, e.queue), "{at}");
+        let rec = ql
             .read_owned(ctx.queue_id, e.pid, e.base_offset)
-            .expect("qlog read")
-            .expect("qlog record present");
+            .expect("read")
+            .unwrap_or_else(|| panic!("no record ({at})"));
         assert_eq!(
-            qrec.base_offset, seg_frame.base_offset,
-            "base (pid {})",
-            e.pid
+            (rec.pid, rec.base_offset, rec.count, rec.created_at_us),
+            (e.pid, e.base_offset, e.count, e.created_at_us),
+            "{at}"
         );
-        assert_eq!(
-            qrec.count, seg_frame.count,
-            "count (pid {} base {})",
-            e.pid, e.base_offset
-        );
-        assert_eq!(
-            qrec.created_at_us, seg_frame.created_at_us,
-            "created (pid {} base {})",
-            e.pid, e.base_offset
-        );
-        // The payload IS the segment blob, and both equal the effect's blob.
-        assert_eq!(
-            qrec.payload, seg_frame.blob,
-            "payload==blob (pid {} base {})",
-            e.pid, e.base_offset
-        );
-        assert_eq!(
-            qrec.payload, e.blob,
-            "payload==effect (pid {} base {})",
-            e.pid, e.base_offset
-        );
-        // The dedup hashes of the record match the segment frame's, and the
-        // effect's — including the duplicate seed's recurring value.
-        assert_eq!(
-            qrec.hashes, seg_frame.hashes,
-            "hashes==segment (pid {} base {})",
-            e.pid, e.base_offset
-        );
-        assert_eq!(
-            qrec.hashes, e.hashes,
-            "hashes==effect (pid {} base {})",
-            e.pid, e.base_offset
-        );
+        assert_eq!(rec.payload, e.blob, "payload ({at})");
+        assert_eq!(rec.hashes, e.hashes, "hashes ({at})");
+        assert_eq!(rec.seq, e.seq, "seq is the entry index ({at})");
+        assert_eq!(rec.txn, None, "{at}");
     }
-
-    // 2. DEDUP WHOLE-WINDOW: the committed dedup frames match, frame for frame.
-    for &pid in &pids {
-        let ctx = &ctxs[&pid];
-        assert_eq!(
-            qlog_committed(&ql, ctx, pid),
-            seg_committed(&seg, ctx, pid),
-            "committed dedup frames differ for pid {pid}"
-        );
-    }
-
-    // 3. DEDUP CLAIM WALK: the O(claimed) forward walk matches over a sub-range
-    //    (a lagging cursor), across the roll and including duplicate hashes.
-    for &pid in &pids {
-        let ctx = &ctxs[&pid];
+    let mut pids: Vec<u64> = expected.iter().map(|e| e.pid).collect();
+    pids.sort_unstable();
+    pids.dedup();
+    for pid in pids {
+        let ctx = part_ctx(store, pid);
+        let all = carried(expected, pid);
+        assert_eq!(all.last().map(|f| f.1), Some(ctx.committed_end));
+        // 2. The whole committed window, frame for frame.
+        assert_eq!(committed(ql, &ctx, pid), all, "dedup frames of pid {pid}");
+        // 3. The claim walk of a lagging cursor: from the frame that holds it.
         for from in [0u64, 1, ctx.committed_end / 2] {
-            if from > ctx.committed_end {
-                continue;
-            }
+            let want: Vec<Frame> = all.iter().filter(|f| f.1 > from).cloned().collect();
             assert_eq!(
-                qlog_claim(&ql, ctx, pid, from),
-                seg_claim(&seg, ctx, pid, from),
-                "claim walk differs for pid {pid} from {from}"
+                claimed(ql, &ctx, pid, from),
+                want,
+                "claim walk of pid {pid} from {from}"
             );
         }
     }
 }
 
 #[test]
-fn a_reopened_qlog_serves_the_same_reads() {
+fn pop_and_dedup_reads_give_back_what_the_entries_carried() {
+    let (entries, expected) = build_workload();
+    let node = Node::new("qlog-read-match");
+    one_lane(&node);
+    let mut w = LogWriter::open(node.path());
+    let (mut a, _) = open_at(&node);
+    for (i, c) in entries.iter().enumerate() {
+        write_and_apply(&mut w, &mut a, c);
+        if i % 10 == 4 {
+            a.commit().expect("commit");
+        }
+    }
+    a.durable_point().expect("durable point");
+    // A roll actually happened (the reads cross sealed + active files), or the
+    // test is vacuous.
+    assert!(
+        [Q1, Q2]
+            .iter()
+            .any(|q| file_count(&w, QLogSet::queue_id_of(TENANT, q)) > 1),
+        "no log rolled a file; the reads never left the active index"
+    );
+    assert_reads(node.store(), &w.set().reader(), &expected);
+}
+
+#[test]
+fn a_reopened_log_serves_the_same_reads() {
     let (entries, expected) = build_workload();
     let dir = super::apply::tmp_dir("qlog-read-reopen");
 
-    // First life: apply everything, durable point, then close.
+    // First life: write and apply everything, a durable point, then close.
     {
         let mut node = Node::at(dir.clone());
         node.keep();
+        one_lane(&node);
         {
-            let mut a = open_applier(&node, true);
+            let mut w = LogWriter::open(node.path());
+            let (mut a, _) = open_at(&node);
             for c in &entries {
-                a.apply(c).expect("apply");
+                write_and_apply(&mut w, &mut a, c);
             }
             a.durable_point().expect("durable point");
         }
         node.close();
     }
 
-    // Second life: reopen the SAME directory with the knob on. `Applier::open`
-    // reopens every existing `q<id>/` (torn-tail truncate + `.qidx` rebuild)
-    // before it serves a read.
+    // Second life: the same directory. Opening the logs cuts a torn tail and
+    // rebuilds the active index, before anything is written.
     let node = Node::at(dir);
-    let a = open_applier(&node, true);
-    let seg = a.reader();
-    let ql = a.qlog_reader().expect("qlog reader is on");
-
-    let pids: Vec<u64> = {
-        let mut v: Vec<u64> = expected.iter().map(|e| e.pid).collect();
-        v.sort_unstable();
-        v.dedup();
-        v
-    };
-
-    // The map was rebuilt at open, before any new write.
-    for &pid in &pids {
-        let qid = ql.log_id_for(part_ctx(node.store(), pid).queue_id, pid);
-        assert!(
-            ql.has_queue(qid),
-            "queue log {qid} not reopened for pid {pid}"
-        );
-    }
-
-    // The reads still match the segment reader after the restart: the active
-    // index was rebuilt by scanning, and the sealed `.qidx` were remapped.
-    for e in &expected {
-        let ctx = part_ctx(node.store(), e.pid);
-        let seg_frame = seg
-            .read_at_within(ctx.bucket, e.pid, e.base_offset, &ctx.sealed, None)
-            .expect("segment read")
-            .expect("segment frame present");
-        let qrec = ql
-            .read_owned(ctx.queue_id, e.pid, e.base_offset)
-            .expect("qlog read")
-            .expect("qlog record present after reopen");
-        assert_eq!(
-            qrec.payload, seg_frame.blob,
-            "reopen payload (pid {} base {})",
-            e.pid, e.base_offset
-        );
-        assert_eq!(
-            qrec.hashes, seg_frame.hashes,
-            "reopen hashes (pid {} base {})",
-            e.pid, e.base_offset
-        );
-        assert_eq!(
-            qrec.payload, e.blob,
-            "reopen payload==effect (pid {} base {})",
-            e.pid, e.base_offset
-        );
-    }
-    for &pid in &pids {
-        let ctx = part_ctx(node.store(), pid);
-        assert_eq!(
-            qlog_committed(&ql, &ctx, pid),
-            seg_committed(&seg, &ctx, pid),
-            "reopened committed dedup frames differ for pid {pid}"
-        );
-    }
+    let w = LogWriter::open(node.path());
+    assert_reads(node.store(), &w.set().reader(), &expected);
 }
 
 #[test]
-fn an_applied_but_uncommitted_append_reads_from_the_qlog_like_the_segment() {
-    // THE difffuzz bug (qlog off vs on, `$.messages.length`): a pop is rendered
-    // right after apply, BEFORE the store commit, and it can claim (through the
-    // planner's overlay) an offset an in-flight push appended in the SAME
-    // not-yet-committed commit window. The segment payload is written PER ENTRY
-    // (`segments.flush_writes`, before the leader answers), so the segment pop
-    // render serves it — but the qlog was only written at commit, so the qlog
-    // pop render read `None` for that offset and dropped one message (5 vs 4).
-    //
-    // This drives that exact boundary at the read level the render depends on:
-    // apply appends and take NO commit/durable at all, so every append is
-    // applied-but-uncommitted (the in-flight case), then assert every one reads
-    // IDENTICALLY from the qlog (`read_owned`, the pop payload read) and the
-    // segments (`read_at_within`). It FAILS before the fix (the qlog was never
-    // written without a commit) and PASSES after (written per entry).
-    let now0 = BASE_US + 1_000;
-    let setup = vec![
-        Effect::QueueUpsert {
-            tenant: TENANT.into(),
-            queue: Q1.into(),
-            cfg: queue_config(now0),
-        },
-        Effect::GroupUpsert {
-            tenant: TENANT.into(),
-            queue: Q1.into(),
-            group: "g1".into(),
-            meta: group_meta(1, now0),
-        },
-        Effect::PartitionCreate {
-            pid: 1,
-            uuid: uuid(1),
-            tenant: TENANT.into(),
-            queue: Q1.into(),
-            partition: "p0".into(),
-            created_at_us: now0,
-        },
-    ];
-    let bucket = bucket_of(TENANT, Q1, "p0");
-    let qid = QLogSet::queue_id_of(TENANT, Q1);
-
+fn an_append_reads_back_before_any_store_commit() {
+    // THE difffuzz bug (`$.messages.length`): a pop is rendered right after
+    // apply, BEFORE the store commit, and it can claim (through the planner's
+    // overlay) an offset an in-flight push appended in the SAME not-yet-committed
+    // commit window. A log written only at the store commit read `None` there and
+    // dropped one message (5 vs 4). So: write and apply appends, take NO commit
+    // and no durable point, and every one must read back.
+    let (entries, expected) = build_workload();
     let node = Node::new("qlog-read-inflight");
-    let mut a = open_applier(&node, true);
-    a.apply(&Build::new(now0, 1, 0).cmd(setup).at(1, 1))
-        .expect("apply setup");
-
-    // A handful of small appends (no roll, so the committed `partition_files`
-    // list is irrelevant and both readers serve from their ACTIVE index), and
-    // NO commit or durable point after any of them — the whole run stays in the
-    // open store transaction, exactly the window a pop renders in.
-    let mut expected: Vec<(u64, u32, Vec<u8>, Vec<u8>)> = Vec::new(); // (base, count, hashes, blob)
-    let mut base = 0u64;
-    for i in 0..6u64 {
-        let idx = 2 + i;
-        let now = BASE_US + idx as i64 * 1_000;
-        let count = 1 + (i % 3) as u32;
-        let h = gen_hashes(i + 1, count);
-        let blob = vec![(i & 0xFF) as u8; 64 + 16 * count as usize];
-        let eff = Effect::Append {
-            pid: 1,
-            bucket,
-            base_offset: base,
-            count,
-            created_at_us: now,
-            hashes: h.clone(),
-            blob: blob.clone(),
-        };
-        a.apply(&Build::new(now, 2, i + 1).cmd(vec![eff]).at(idx, 1))
-            .expect("apply append");
-        expected.push((base, count, h, blob));
-        base += count as u64;
+    let mut w = LogWriter::open(node.path());
+    let (mut a, _) = open_at(&node);
+    let ql = w.set().reader();
+    for c in entries.iter().take(12) {
+        write_and_apply(&mut w, &mut a, c);
     }
-    // Deliberately NO a.commit() / a.durable_point(): everything is applied but
-    // uncommitted, the in-flight window a pop is answered in.
-
-    let seg = a.reader();
-    let ql = a.qlog_reader().expect("qlog reader is on");
-
-    for (base, count, hashes, blob) in &expected {
-        // The segment pop read (no committed bound; the claim guarantees the
-        // offset). `sealed` is empty — nothing rolled — so the active index
-        // serves it, exactly as it does for the render right after apply.
-        let seg_frame = seg
-            .read_at_within(bucket, 1, *base, &[], None)
-            .expect("segment read")
-            .expect("segment frame present (flush_writes wrote it per entry)");
-        // The qlog pop read MUST also serve it, though nothing was committed.
-        let qrec = ql
-            .read_owned(qid, 1, *base)
-            .expect("qlog read")
-            .expect("qlog record present for an applied-but-uncommitted append");
-        assert_eq!(qrec.count, *count, "count (base {base})");
-        assert_eq!(
-            qrec.count, seg_frame.count,
-            "count vs segment (base {base})"
-        );
-        assert_eq!(qrec.payload, *blob, "payload (base {base})");
-        assert_eq!(
-            qrec.payload, seg_frame.blob,
-            "payload vs segment (base {base})"
-        );
-        assert_eq!(qrec.hashes, *hashes, "hashes (base {base})");
-        assert_eq!(
-            qrec.hashes, seg_frame.hashes,
-            "hashes vs segment (base {base})"
-        );
+    let mut seen = 0;
+    for e in expected.iter().filter(|e| e.seq <= 12) {
+        let rec = ql
+            .read_owned(QLogSet::queue_id_of(TENANT, e.queue), e.pid, e.base_offset)
+            .expect("read")
+            .expect("an applied-but-uncommitted append is in its queue's log");
+        assert_eq!((rec.count, rec.seq), (e.count, e.seq));
+        assert_eq!(rec.payload, e.blob, "payload (base {})", e.base_offset);
+        assert_eq!(rec.hashes, e.hashes, "hashes (base {})", e.base_offset);
+        seen += 1;
     }
+    assert!(seen >= 11, "{seen} appends were read");
 }
 
 #[test]
-fn the_qlog_claim_walk_is_bounded_and_committed() {
+fn the_claim_walk_is_bounded_and_committed() {
     // One partition, many single-message appends, so the window is wide and each
     // frame is one offset — easy to count.
     let mut entries: Vec<Committed> = Vec::new();
@@ -648,16 +431,18 @@ fn the_qlog_claim_walk_is_bounded_and_committed() {
     }
 
     let node = Node::new("qlog-claim-bounded");
-    let mut a = open_applier(&node, true);
+    one_lane(&node);
+    let mut w = LogWriter::open(node.path());
+    let (mut a, _) = open_at(&node);
     for c in &entries {
-        a.apply(c).expect("apply");
+        write_and_apply(&mut w, &mut a, c);
     }
     a.durable_point().expect("durable point");
-    let ql = a.qlog_reader().expect("qlog reader is on");
+    let ql = w.set().reader();
     let ctx = part_ctx(node.store(), 1);
     assert_eq!(ctx.committed_end, n, "all {n} offsets committed");
     assert!(
-        !ctx.sealed.is_empty(),
+        file_count(&w, ctx.queue_id) > 1,
         "the window rolled at least one sealed file"
     );
 

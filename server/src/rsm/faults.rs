@@ -40,45 +40,27 @@
 //! | `log.flushed` | [`replicator`] the group is fsynced in the log | I4 |
 //! | `commit.before_apply` | [`replicator`] committed, not yet applied here | I4, I13 |
 //! | `apply.mid_entry` | [`apply`] some effects applied, the rest not | I1, I11 |
-//! | `apply.segment_written` | [`apply`] payload bytes in a file, store not committed (knob OFF only) | I11 |
-//! | `qlog.record_written` | [`replicator`] writer wrote the payload to the qlog page cache, pre-fsync | NA-QLOG-I1 |
-//! | `qlog.record_fsynced` | [`replicator`] writer fsynced the qlog payload, entry NOT yet written | NA-QLOG-I1 |
+//! | `qlog.record_written` | [`replicator`] the writer wrote the group's records to the queue logs, pre-fsync | NA-QLOG-I1 |
+//! | `qlog.record_fsynced` | [`replicator`] the syncer fsynced them, nothing committed yet | NA-QLOG-I1 |
 //! | `apply.store_committed` | [`apply`] the store commit landed, files unsynced | I11 |
 //! | `durable.files_synced` | [`apply`] files fsynced, durable commit not landed | I11 |
 //! | `durable.store_committed` | [`apply`] the durable point is complete | I11 |
-//! | `gc.before_unlink` | [`apply`] a file is unreferenced, still on disk | I10 |
-//! | `gc.after_unlink` | [`apply`] the file is unlinked | I10 |
 //! | `compaction.copied` | live qlog records and index copied, old qlog still authoritative | I7, I10 |
 //! | `compaction.loc_committed` | compacted qlog published, old bytes not yet directory-synced | I7, I10 |
 //!
 //! The two `qlog.*` points are NOT §13.5: they are the `ALICE_PGLESS_NEWARCH.md`
-//! §5 crash cells that prove the double-write kill (A3b) is durable. They now
-//! fire on the LOG WRITER (`replicator/local.rs` `write_qlog_group`), which
-//! writes each `Append`'s payload to the qlog and fsyncs it BEFORE the raft-log
-//! entry that references it: `qlog.record_written` fires with the payload on the
-//! qlog page cache and the entry not yet written; `qlog.record_fsynced` fires
-//! with the payload DURABLE and the entry still not written. They fire only when
-//! `QUEEN_RAFT_QLOG` is on (the writer's qlog is `None` otherwise). A kill at
-//! either loses the unacked op cleanly (no committed entry ever points at a
-//! missing payload — the ordering the crash matrix proves). In A3b
-//! `apply.segment_written` no longer fires with the knob on (apply writes no
-//! segment); it is the knob-OFF payload point.
-//!
-//! Two extra points serve the segment layer's own roll tests (R-107), so a
-//! `kill` around a roll is deterministic instead of timing-driven; they are not
-//! part of the §13.5 crash matrix (there is no HTTP scenario that isolates a
-//! roll in phase 1):
-//!
-//! | `seg.rolled` | a bucket rolled to a fresh active file | I11 |
-//! | `seg.qidx_written` | the sealed file's `.qidx` is written | I11 |
+//! §5 crash cells. The queue logs are the write-ahead log and the only copy of
+//! a payload, so `qlog.record_written` fires beside `log.appended` and
+//! `qlog.record_fsynced` beside `log.flushed`: a kill at either loses the
+//! unacked op cleanly or recovers it whole, payload included.
 //!
 //! The steps of a move between sub-clusters (PLAN_GROUPS_AND_MOVES.md part 4),
 //! each where a member APPLIES the step's record, after its write and before
 //! the entry's commit: every member of the group hits it, so arming a point on
 //! one node kills that node at that step of every move it takes part in (a
 //! source's leader or follower, a target's, as the Jepsen move tests choose
-//! with `--crash-points`). Like the two segment points, they are not part of
-//! the §13.5 crash matrix, so `points.py` does not list them:
+//! with `--crash-points`). They are not part of the §13.5 crash matrix, so
+//! `points.py` does not list them:
 //!
 //! | `move.apply_arriving` | the target marks the namespace arriving |
 //! | `move.apply_frozen` | the source froze it (cross steps resolved, engine quiet) |
@@ -110,22 +92,16 @@ pub const POINTS: &[&str] = &[
     "log.flushed",
     "commit.before_apply",
     "apply.mid_entry",
-    "apply.segment_written",
-    // qlog WAL durability (ALICE_PGLESS_NEWARCH.md §5, Phase A3a; QUEEN_RAFT_QLOG)
+    // qlog WAL durability (ALICE_PGLESS_NEWARCH.md §5, Phase A3a)
     "qlog.record_written",
     "qlog.record_fsynced",
     "apply.store_committed",
     // durable points
     "durable.files_synced",
     "durable.store_committed",
-    // GC
-    "gc.before_unlink",
-    "gc.after_unlink",
+    // compaction
     "compaction.copied",
     "compaction.loc_committed",
-    // segment-layer roll tests (R-107; not in the §13.5 HTTP matrix)
-    "seg.rolled",
-    "seg.qidx_written",
     // moves between sub-clusters: a member applying a step of a move
     "move.apply_arriving",
     "move.apply_frozen",
@@ -517,8 +493,7 @@ mod tests {
 
     #[test]
     fn the_thirteen_phase_one_matrix_points_are_registered() {
-        // The §13.5 phase-1 set the crash matrix drives (test/raft/crash). The
-        // two seg.* points are extra (R-107) and deliberately NOT in this list.
+        // The §13.5 phase-1 set the crash matrix drives (test/raft/crash).
         let matrix = [
             "batcher.drained",
             "planner.planned",
@@ -527,24 +502,21 @@ mod tests {
             "log.flushed",
             "commit.before_apply",
             "apply.mid_entry",
-            "apply.segment_written",
             "apply.store_committed",
             "durable.files_synced",
             "durable.store_committed",
-            "gc.before_unlink",
-            "gc.after_unlink",
         ];
         for m in matrix {
             assert!(POINTS.contains(&m), "matrix point {m} is not registered");
         }
-        assert_eq!(matrix.len(), 13);
+        assert_eq!(matrix.len(), 10);
     }
 
     #[test]
     fn the_two_qlog_wal_points_are_registered() {
         // ALICE_PGLESS_NEWARCH.md §5 (Phase A3a): the qlog WAL durability cells.
-        // Not §13.5; they fire only with QUEEN_RAFT_QLOG on. The harness's
-        // `points.py` MUST list the same two names (the catalogue contract).
+        // Not §13.5. The harness's `points.py` MUST list the same two names
+        // (the catalogue contract).
         for p in ["qlog.record_written", "qlog.record_fsynced"] {
             assert!(POINTS.contains(&p), "qlog point {p} is not registered");
         }
@@ -563,7 +535,7 @@ mod tests {
     #[test]
     fn hit_is_a_noop_when_nothing_is_armed() {
         // ENABLED starts false in a fresh test process; this must not abort.
-        hit("apply.segment_written");
+        hit("apply.mid_entry");
         hit("no.such.point");
         assert!(!armed());
     }

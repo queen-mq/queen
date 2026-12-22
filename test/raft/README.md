@@ -93,12 +93,12 @@ the data path are Go).
 ```sh
 python3 test/raft/crash/crashdrv.py --list-points --topology raft3
 python3 test/raft/crash/crashdrv.py --list-scenarios
-python3 test/raft/crash/crashdrv.py --dry-run --scenario push-ack --point apply.segment_written --nth 2
+python3 test/raft/crash/crashdrv.py --dry-run --scenario push-ack --point apply.mid_entry --nth 2
 python3 test/raft/crash/crashdrv.py --dry-run --matrix --topology raft3
 ```
 
 `points.py` is the spec side of the `QUEEN_TEST_FAULTS="point[:nth],…"`
-contract: all 24 points of §13.5, each with the state of the world when it
+contract: every point of §13.5 and of the queue logs, each with the state of the world when it
 fires, the invariants it tests, and the topologies that can arm it. It exists
 before `rsm/faults.rs` does, and `test_crashdrv.py` pins the names, so a
 renamed point shows up in review instead of quietly ceasing to be tested.

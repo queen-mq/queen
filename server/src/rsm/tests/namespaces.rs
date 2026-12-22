@@ -954,6 +954,27 @@ async fn a_binary_push_over_two_groups_is_cut_by_its_groups() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A binary push of no message, in every form, is answered as one raft group
+/// answers it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_binary_push_of_nothing_is_answered_with_several_groups_too() {
+    let dir = scratch("binary-empty");
+    let groups = open_groups(&dir).await;
+    let r = router(&groups);
+    assert_eq!(place(&r, "billing", 1).await.0, 200);
+    for flags in [0u8, 2, 4, 8, 8 | 2] {
+        let raw = [b"QPB1", &[flags][..], &0u32.to_le_bytes()].concat();
+        let alone = groups[0].push(ctx(), PushReq { raw: raw.clone() }).await;
+        let routed = r.push(ctx(), PushReq { raw }).await;
+        assert_eq!(alone.expect("one group").body, "[]", "flags {flags}");
+        assert_eq!(routed.expect("the router").body, "[]", "flags {flags}");
+    }
+
+    drop(r);
+    close(groups).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_namespaces_locks_live_with_it_and_guard_its_steps() {
     let dir = scratch("locks");
@@ -2759,7 +2780,7 @@ async fn binary_transaction_qtb1_routes_single_and_cross_group() {
         "b1"
     );
 
-    // 3. Two-group QTB1 with TXN_BINARY_SHORT (flags = 2, counts only + riders).
+    // 3. Two-group QTB1 answered with counts (flags = 2, counts only + riders).
     let got2 = pop(&*groups[1], "bill-in").await;
     assert_eq!(got2["messages"][0]["transactionId"], "s2", "{got2}");
     let short_raw = qtb1(

@@ -178,10 +178,7 @@ impl Default for MoveOptions {
             freeze_max_ms: mv::freeze_max_ms(),
             steps_wait_ms: mv::steps_wait_ms(),
             drop_limit: 2_000,
-            max_skew_ms: std::env::var("QUEEN_RAFT_MAX_CLOCK_SKEW_MS")
-                .ok()
-                .and_then(|v| v.trim().parse().ok())
-                .unwrap_or(500),
+            max_skew_ms: crate::config::env_u64("QUEEN_RAFT_MAX_CLOCK_SKEW_MS").unwrap_or(500),
             die_after: None,
             stall_after_freeze: None,
             lose_changes_once: false,

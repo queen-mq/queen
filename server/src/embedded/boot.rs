@@ -25,14 +25,14 @@ pub(super) struct Booted {
 }
 
 pub(super) async fn boot(bc: &BrokerConfig) -> Result<Booted, StartError> {
-    // Refuse malformed boolean env BEFORE config::load(), whose own reads
-    // would exit the host process (env_bool -> obs::fatal). Numeric knobs
-    // silently default in config::load, so booleans are the only exit path.
-    config::check_bools().map_err(StartError::Config)?;
+    // Refuse a mistyped setting BEFORE config::load(), whose own reads would
+    // exit the host process (obs::fatal).
+    config::check_settings().map_err(StartError::Config)?;
 
     // Same env-driven defaults as the binary (QUEEN_* tuning knobs keep
     // working), with the BrokerConfig fields winning over env where set.
     let mut cfg = config::load();
+    config::warn_removed();
     // The data directory is required: the BrokerConfig field, else
     // QUEEN_RAFT_DIR. The binary's default (/var/lib/queen/raft) is not used
     // implicitly, because two embedded apps on one host must never share one.

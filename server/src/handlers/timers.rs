@@ -52,20 +52,13 @@ use crate::tenant::Tenant;
 // that "does not have timers". The rungs that survive — the operator's runtime
 // kill switch and the quota gate — are in `gated()`, which needs the tenant.
 // See the header of `switches.rs` for the gate/kill-switch distinction.
+//
+// Same seam, and the same caveat, as the block in kv.rs: `Config` already
+// carries `timers_max_payload_bytes`, `timers_max_horizon_s` and
+// `timers_max_ops_per_call`, and every default here is identical to its own, so
+// the HTTP broker cannot disagree with itself. The embedded broker can, until
+// these live on `AppState`.
 // ---------------------------------------------------------------------------
-
-/// Same seam, and the same caveat, as the block in kv.rs: `Config` already
-/// carries `timers_max_payload_bytes`, `timers_max_horizon_s` and
-/// `timers_max_ops_per_call`, and every default here is identical to its own, so
-/// the HTTP broker cannot disagree with itself. The embedded broker can, until
-/// these live on `AppState`.
-fn env_usize(key: &'static str, def: usize) -> usize {
-    std::env::var(key)
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or(def)
-}
 
 /// §9.7 assumes a cap of 256 ops per call, and the metering counts PER OP for
 /// exactly that reason. The planner has no ceiling of its own on the
@@ -73,7 +66,7 @@ fn env_usize(key: &'static str, def: usize) -> usize {
 /// than defensive.
 fn max_ops_per_call() -> usize {
     static V: OnceLock<usize> = OnceLock::new();
-    *V.get_or_init(|| env_usize("QUEEN_TIMERS_MAX_OPS_PER_CALL", 256))
+    *V.get_or_init(|| crate::config::env_positive("QUEEN_TIMERS_MAX_OPS_PER_CALL", 256))
 }
 
 /// `QUEEN_TIMERS_MAX_PAYLOAD_BYTES = min(1 MiB, plan.max_payload_bytes)` —
@@ -83,7 +76,7 @@ fn max_ops_per_call() -> usize {
 /// proxy; this is the absolute half.
 fn max_payload_bytes() -> usize {
     static V: OnceLock<usize> = OnceLock::new();
-    *V.get_or_init(|| env_usize("QUEEN_TIMERS_MAX_PAYLOAD_BYTES", 1024 * 1024))
+    *V.get_or_init(|| crate::config::env_positive("QUEEN_TIMERS_MAX_PAYLOAD_BYTES", 1024 * 1024))
 }
 
 /// FINITE by default (§9.2), 90 days — not "zero means unlimited". With an
@@ -92,7 +85,9 @@ fn max_payload_bytes() -> usize {
 /// worst case is computable, `rows <= schedule_rate * horizon`.
 fn max_horizon_ms() -> i64 {
     static V: OnceLock<i64> = OnceLock::new();
-    *V.get_or_init(|| env_usize("QUEEN_TIMERS_MAX_HORIZON_S", 7_776_000) as i64 * 1000)
+    *V.get_or_init(|| {
+        crate::config::env_positive("QUEEN_TIMERS_MAX_HORIZON_S", 7_776_000) as i64 * 1000
+    })
 }
 
 /// Exact timer counts are prefix-scoped so they remain index-driven. Bound the

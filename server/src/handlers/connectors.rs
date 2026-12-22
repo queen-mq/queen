@@ -420,13 +420,7 @@ pub async fn handle_connector_resync(
 /// hold, every tenant together.
 fn max_connectors() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| {
-        std::env::var("QUEEN_CONNECTORS_MAX")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|n| *n > 0)
-            .unwrap_or(256)
-    })
+    *V.get_or_init(|| crate::config::env_positive("QUEEN_CONNECTORS_MAX", 256))
 }
 
 /// The connector documents stored, every tenant, counted up to `stop_at`.

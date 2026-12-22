@@ -655,10 +655,10 @@
 
    [nil "--corrupt-node NODE" "The one node the corrupt nemesis damages (default: random)."]
 
-   [nil "--corrupt-classes CLASSES" "Comma-separated file classes the corrupt nemesis draws from (repeats weigh): qlog, store (data.mdb), state, seg."
+   [nil "--corrupt-classes CLASSES" "Comma-separated file classes the corrupt nemesis draws from (repeats weigh): qlog, store (data.mdb), state."
     :default qn/default-corrupt-classes
     :parse-fn parse-comma-kws
-    :validate [(partial every? #{:qlog :store :state :seg}) "qlog, store, state or seg"]]
+    :validate [(partial every? #{:qlog :store :state}) "qlog, store or state"]]
 
    [nil "--corrupt-remedy REMEDY" "What a node that refused its damage gets: restore (the copy taken before the damage), rejoin (removed, wiped, rejoins through the membership API) or mix."
     :default :mix

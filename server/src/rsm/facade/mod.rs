@@ -32,7 +32,7 @@ use crate::util::uuidv7_bytes;
 
 pub mod answer_permit;
 /// The real state machine (WP-1.7c): store + `LocalReplicator` + apply thread +
-/// batcher + segments, behind the [`Rsm`] trait. Registered through the builder
+/// batcher + queue logs, behind the [`Rsm`] trait. Registered through the builder
 /// hook ([`set_builder`]) by the boot paths; the [`NotReady`] stub is what a
 /// build with no builder installed (the WP-1.7a seam tests) still gets.
 mod autopilot;
@@ -43,6 +43,8 @@ mod intake;
 pub mod pop_stream;
 pub mod real;
 mod remote;
+/// The binary transaction body, read and written in one place.
+pub(crate) mod txn_body;
 mod warm;
 #[cfg(test)]
 pub(crate) use remote::fwd_faults;
@@ -140,29 +142,11 @@ pub const STREAMS_MAX_STATE_BYTES_DEFAULT: usize = 16 * 1024 * 1024;
 pub fn streams_max_state_bytes() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
-        let raw = std::env::var("QUEEN_STREAMS_MAX_STATE_BYTES").ok();
-        let n = streams_state_ceiling(raw.as_deref());
-        if raw
-            .as_deref()
-            .is_some_and(|r| r.trim().parse::<usize>().ok() != Some(n))
-        {
-            tracing::warn!(
-                target: "boot",
-                value = raw.as_deref().unwrap_or(""),
-                ceiling = n,
-                "QUEEN_STREAMS_MAX_STATE_BYTES is not a positive byte count; using the default"
-            );
-        }
-        n
+        crate::config::env_positive(
+            "QUEEN_STREAMS_MAX_STATE_BYTES",
+            STREAMS_MAX_STATE_BYTES_DEFAULT,
+        )
     })
-}
-
-/// [`streams_max_state_bytes`]'s parse: a positive byte count, anything else
-/// the default.
-pub fn streams_state_ceiling(raw: Option<&str>) -> usize {
-    raw.and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or(STREAMS_MAX_STATE_BYTES_DEFAULT)
 }
 
 /// The most state ops (upserts and deletes) one Streams cycle may carry:
@@ -171,13 +155,7 @@ pub fn streams_state_ceiling(raw: Option<&str>) -> usize {
 /// a 64 MiB body would hold apply for seconds.
 pub fn streams_max_state_ops() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| {
-        std::env::var("QUEEN_STREAMS_MAX_STATE_OPS")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|n| *n > 0)
-            .unwrap_or(10_000)
-    })
+    *V.get_or_init(|| crate::config::env_positive("QUEEN_STREAMS_MAX_STATE_OPS", 10_000))
 }
 
 /// The longest stream state key a cycle may write: its store key (query id,
@@ -212,7 +190,7 @@ impl Deadline {
     }
 
     /// The underlying instant, for a blocking-pool call that takes an
-    /// `Option<Instant>` budget (segment reads, §7.5).
+    /// `Option<Instant>` budget (§7.5).
     pub fn instant(&self) -> Instant {
         self.at
     }
@@ -770,8 +748,8 @@ pub struct RecordFetch {
     pub max_bytes: usize,
 }
 
-/// One stored record as [`Rsm::fetch_records`] reads it: its offset, when its
-/// segment was written, and its payload as stored (decrypted).
+/// One stored record as [`Rsm::fetch_records`] reads it: its offset, when it
+/// was written, and its payload as stored (decrypted).
 #[derive(Clone, Debug)]
 pub struct RecordRead {
     pub offset: u64,

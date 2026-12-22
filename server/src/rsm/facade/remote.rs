@@ -20,8 +20,8 @@
 //! The request and the reply travel as postcard (payload bytes as raw bytes),
 //! over the Raft RPC listener, with the cluster token: many to a write over the
 //! follower's streams (`/raft/v1/forward`, [`crate::rsm::replicator::raft`]'s
-//! `forward`), or one `/raft/v1/submit` call each (`QUEEN_RAFT_FWD_BATCH=0`, or
-//! a leader that predates the streams). A retried command keeps its request
+//! `forward`), or one `/raft/v1/submit` call each to a leader that predates the
+//! streams. A retried command keeps its request
 //! id, so a reply lost in transit and a retry never plan it twice (I6).
 //!
 //! # Shapes across releases (D20)

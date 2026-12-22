@@ -31,7 +31,7 @@
 //! # The differences from pgless, and why
 //!
 //! * **No `hw`.** pgless split "allocated" from "visible" because its live path
-//!   allocated an offset before the write confirmed. In the RSM a segment
+//!   allocated an offset before the write confirmed. In the RSM a message
 //!   exists only because apply executed a COMMITTED `Append`, so `last_offset`
 //!   IS the visible tail ([`crate::rsm::store::rows::PartitionRow`]). Every
 //!   `visible`/`hw` guard of the port collapses to "offset ≤ last_offset".
@@ -74,10 +74,9 @@ use crate::rsm::fasthash::FxBuild;
 use std::rc::Rc;
 
 use crate::rsm::dedup::{self, DedupFront, IndexMode, ProbeVerdict, Seed, SeedHash, TxnsRow};
-use crate::rsm::effect::{Effect, GroupMeta, Pid, QueueConfig, SubscriptionMode};
+use crate::rsm::effect::{Effect, GarbageScope, GroupMeta, Pid, QueueConfig, SubscriptionMode};
 use crate::rsm::entry::{Entry, Outcome, RequestId};
 use crate::rsm::qlog::set::{QLogReader, QLogSet};
-use crate::rsm::segments::{DedupFrame, Reader};
 use crate::rsm::state::Committed;
 use crate::rsm::store::rows::GroupRow;
 use crate::rsm::store::{keys, Keyspace, Reads, StoreError, TypedReads};
@@ -2312,9 +2311,11 @@ impl Overlay {
             }
             // A group delete keeps the partition: only its `(pid, group)` rows
             // go.
-            Effect::GarbageAdd { pids, scope, .. }
-                if !matches!(scope, crate::rsm::effect::GarbageScope::Group { .. }) =>
-            {
+            Effect::GarbageAdd {
+                pids,
+                scope: GarbageScope::Queue | GarbageScope::Tenant,
+                ..
+            } => {
                 for pid in pids {
                     put_logged(
                         &mut self.gone,
@@ -2616,11 +2617,37 @@ impl Overlay {
                     }
                 }
             }
-            // Everything else the planner neither emits nor needs to see through
-            // the overlay (a delete's chunks, cursors — the consumption
-            // engine's — streams, traces): a later phase folds what its
-            // planner reads.
-            _ => {}
+            // Read as committed, an entry in flight left out: a delete's
+            // chunks, cursors and dead letters (the consumption engine's),
+            // streams, traces, flags, quotas, an ephemeral queue's
+            // configuration. What a planner comes to read through the overlay
+            // is folded here and taken out in `Overlay::unfold_catalog`.
+            Effect::GarbageAdd {
+                scope: GarbageScope::Group { .. },
+                ..
+            }
+            | Effect::Noop
+            | Effect::CursorSet { .. }
+            | Effect::CursorDelete { .. }
+            | Effect::DlqInsert { .. }
+            | Effect::DlqDelete { .. }
+            | Effect::StreamsQueryUpsert { .. }
+            | Effect::StreamsStatePut { .. }
+            | Effect::StreamsStateDelete { .. }
+            | Effect::TraceAppend { .. }
+            | Effect::TraceExpire { .. }
+            | Effect::FlagSet { .. }
+            | Effect::QuotaSet { .. }
+            | Effect::EphemeralConfigSet { .. }
+            | Effect::EphemeralConfigDelete { .. }
+            | Effect::DeleteChunk { .. }
+            | Effect::RequestIdsExpire { .. }
+            | Effect::ClusterVersionSet { .. }
+            | Effect::MembershipNote { .. }
+            | Effect::TraceRecord { .. }
+            | Effect::TraceTrim { .. }
+            | Effect::MoveUnindex { .. }
+            | Effect::MoveDrop { .. } => {}
         }
     }
 
@@ -2867,29 +2894,21 @@ pub struct Planner<'a, R: Reads + ?Sized> {
     /// owns it across cycles. A [`DedupFront::disabled`] instance makes the
     /// planner probe exactly as the baseline does.
     front: &'a DedupFront,
-    /// PERF-E `DEDUP_INDEX=segment`: the segment read side, shared with the pop
-    /// payload path. `Some` in production (the facade hands the batcher a
-    /// cloned `Reader`); `None` for a planner built without segments — legal
-    /// only in the `txns`/`rows` modes, which never touch it.
-    reader: Option<Reader>,
-    /// Phase A2 (`QUEEN_RAFT_QLOG`): the per-queue-log read side. When `Some` AND
-    /// `index_mode == Segment`, the committed dedup authority (the probe, the
-    /// resolve, the seed, the delivered-set claim walk) reads the per-append
-    /// hashes from the queue log instead of the `.seg` files — SAME committed
-    /// bound (`SegCtx::committed_end`), SAME O(claimed) walk. `None` is today's
-    /// segment path.
-    qlog_reader: Option<QLogReader>,
-    /// PERF-E: the per-pid committed dedup rows reconstructed from the segments
+    /// This node's queue-log reader. `Some` in production; `None` for a planner
+    /// built without one. The routes read what a link stands for through it,
+    /// and under `DEDUP_INDEX=segment` the committed dedup authority (the probe
+    /// and the seed) comes from it, bounded to [`SegCtx::committed_end`].
+    reader: Option<QLogReader>,
+    /// PERF-E: the per-pid committed dedup rows read from the queue log
     /// (bounded to the committed `last_offset`), materialized once per pid per
     /// cycle and shared across every committed `Txns`-authority read of that pid
     /// this cycle. `TxnsRow::end` is INCLUSIVE, like a stored `txns` row. Empty
     /// / unused outside `segment` mode. The planner runs on one blocking thread
     /// per cycle, so the `RefCell` is never contended.
     seg_cache: RefCell<HashMap<Pid, Rc<CommittedTxnsRows>>>,
-    /// PERF-E: the per-pid committed segment context (bucket, committed bound,
-    /// sealed-file list), cached so every committed read of a pid this cycle
-    /// reuses one `partition_files` scan. `None` = no committed frames.
-    seg_ctx_cache: RefCell<HashMap<Pid, Option<Rc<SegCtx>>>>,
+    /// PERF-E: the per-pid committed bound and queue log, read once per cycle.
+    /// `None` = no committed frames.
+    seg_ctx_cache: RefCell<HashMap<Pid, Option<SegCtx>>>,
     /// The keys this planner's merged reads touched, when asked
     /// ([`Planner::record_touches`]): the footprint scheduler checks that no
     /// other group of the cycle wrote one of them.
@@ -3005,24 +3024,18 @@ enum CommittedPart {
     Head(crate::rsm::store::rows::PartitionHead),
 }
 
-/// A partition's committed dedup rows reconstructed from the segment files
-/// (PERF-E `DEDUP_INDEX=segment`), base-sorted, with `TxnsRow::end` INCLUSIVE
-/// (the stored-`txns`-row shape every reader expects).
+/// A partition's committed dedup rows read from its queue log (PERF-E
+/// `DEDUP_INDEX=segment`), base-sorted, with `TxnsRow::end` INCLUSIVE (the
+/// stored-`txns`-row shape every reader expects).
 type CommittedTxnsRows = Vec<(u64, TxnsRow)>;
 
-/// The committed segment context of a partition (PERF-E): its logical bucket,
-/// the committed offset bound (`committed last_offset + 1`, from the RoTxn), and
-/// its committed sealed-file list (`partition_files`). Cached per pid per
-/// cycle. `None` when the partition is unknown or has no committed
-/// frames.
+/// Where a partition's committed frames are and where they end (PERF-E), both
+/// from the COMMITTED partition row.
+#[derive(Clone, Copy)]
 struct SegCtx {
-    bucket: u16,
+    /// The committed `last_offset + 1`.
     committed_end: u64,
-    sealed: Vec<u32>,
-    /// Phase A2: the per-queue-log id (`xxh3(tenant ␟ queue)`), so the qlog dedup
-    /// read keys the same partition's records the segment read reaches by
-    /// `(bucket, sealed)`. Derived from the COMMITTED partition row, like every
-    /// other field here.
+    /// `xxh3(tenant ␟ queue)`.
     queue_id: u64,
 }
 
@@ -3032,7 +3045,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         now_us: i64,
         cfg: PlanConfig,
         front: &'a DedupFront,
-        reader: Option<Reader>,
+        reader: Option<QLogReader>,
     ) -> Planner<'a, R> {
         Planner {
             committed,
@@ -3040,7 +3053,6 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
             cfg,
             front,
             reader,
-            qlog_reader: None,
             seg_cache: RefCell::new(HashMap::new()),
             seg_ctx_cache: RefCell::new(HashMap::new()),
             touches: None,
@@ -3154,15 +3166,6 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                 )
             })
             .map_err(store_err)
-    }
-
-    /// Point the committed `DEDUP_INDEX=segment` dedup reads at the per-queue log
-    /// (Phase A2, `QUEEN_RAFT_QLOG`). `Some` reads the committed hashes from the
-    /// qlog (same committed bound, same O(claimed) walk); `None` keeps the
-    /// segment read path. The batcher sets it once per cycle from its handle.
-    pub fn set_qlog_reader(&mut self, reader: Option<QLogReader>) -> &mut Self {
-        self.qlog_reader = reader;
-        self
     }
 
     /// The dedup front the batcher threads through this cycle.
@@ -3316,7 +3319,42 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                             });
                     }
                 }
-                _ => {}
+                // No queue comes, goes or changes namespace with these.
+                Effect::Noop
+                | Effect::GroupUpsert { .. }
+                | Effect::GroupDelete { .. }
+                | Effect::PartitionCreate { .. }
+                | Effect::PartitionDelete { .. }
+                | Effect::Append { .. }
+                | Effect::CursorSet { .. }
+                | Effect::CursorDelete { .. }
+                | Effect::DlqInsert { .. }
+                | Effect::DlqDelete { .. }
+                | Effect::Watermark { .. }
+                | Effect::KvPut { .. }
+                | Effect::KvDelete { .. }
+                | Effect::TimerUpsert { .. }
+                | Effect::TimerDelete { .. }
+                | Effect::TimerBackoff { .. }
+                | Effect::StreamsQueryUpsert { .. }
+                | Effect::StreamsStatePut { .. }
+                | Effect::StreamsStateDelete { .. }
+                | Effect::TraceAppend { .. }
+                | Effect::TraceExpire { .. }
+                | Effect::FlagSet { .. }
+                | Effect::QuotaSet { .. }
+                | Effect::GarbageAdd { .. }
+                | Effect::DeleteChunk { .. }
+                | Effect::RequestIdsExpire { .. }
+                | Effect::ClusterVersionSet { .. }
+                | Effect::MembershipNote { .. }
+                | Effect::TenantPurge { .. }
+                | Effect::TraceRecord { .. }
+                | Effect::TraceTrim { .. }
+                | Effect::ImportRows { .. }
+                | Effect::CountersRaise { .. }
+                | Effect::MoveUnindex { .. }
+                | Effect::MoveDrop { .. } => {}
             }
         }
         // A delete's page names no partition a delete is sweeping already.
@@ -3660,14 +3698,14 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         Ok(got.unwrap_or(CommittedPart::None))
     }
 
-    // ---- the committed dedup authority from the SEGMENTS (PERF-E) ----------
+    // ---- the committed dedup authority from the QUEUE LOG (PERF-E) ---------
 
-    /// The committed dedup rows of `pid` reconstructed from the segment files
+    /// The committed dedup rows of `pid` read from its queue log
     /// (`DEDUP_INDEX=segment`), materialized ONCE per pid per cycle and shared
     /// across every committed `Txns`-authority read of that pid this cycle
     /// (the dedup probe and the front seed). Base-sorted, with
     /// `TxnsRow::end` INCLUSIVE (like a stored `txns` row); bounded to the
-    /// committed tail by [`segments::Reader::committed_dedup_rows`].
+    /// committed tail by [`QLogReader::committed_frames`].
     ///
     /// THE committed bound is read HERE, from the COMMITTED partition row via
     /// the RoTxn (never the overlay-merged `PartView`, whose `last_offset`
@@ -3691,7 +3729,10 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         let Some(ctx) = self.seg_ctx(pid)? else {
             return Ok(Vec::new());
         };
-        let frames = self.committed_frames_of(pid, &ctx)?;
+        let frames = self
+            .log_reader()?
+            .committed_frames(ctx.queue_id, pid, 0, ctx.committed_end, true)
+            .map_err(|e| Refusal::retry("unavailable", format!("qlog dedup read: {e}")))?;
         {
             use crate::rsm::dbgctr::{inc, C};
             inc(&C.push_dedup_build, 1);
@@ -3712,88 +3753,43 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
             .collect())
     }
 
-    /// Every committed dedup frame of `pid`, with its hashes, bounded to the
-    /// committed tail — from the QLOG when `QUEEN_RAFT_QLOG` is on (Phase A2),
-    /// else the segments (lever 1). Either source returns the SAME
-    /// `(base, end-exclusive, created_at, hashes)` shape and the SAME committed
-    /// bound (`ctx.committed_end`, the committed partition row's `last_offset + 1`
-    /// — the exactly-once invariant), so off-vs-on is byte-identical.
-    fn committed_frames_of(&self, pid: Pid, ctx: &SegCtx) -> Result<Vec<DedupFrame>, Refusal> {
-        if let Some(ql) = self.qlog_reader.as_ref() {
-            let frames = ql
-                .committed_frames(ctx.queue_id, pid, 0, ctx.committed_end, true)
-                .map_err(|e| Refusal::retry("unavailable", format!("qlog dedup read: {e}")))?;
-            return Ok(frames
-                .into_iter()
-                .map(|f| DedupFrame {
-                    base_offset: f.base_offset,
-                    end: f.end,
-                    created_at_us: f.created_at_us,
-                    hashes: f.hashes,
-                })
-                .collect());
-        }
-        let Some(reader) = self.reader.as_ref() else {
-            return Err(Refusal::retry(
+    fn log_reader(&self) -> Result<&QLogReader, Refusal> {
+        self.reader.as_ref().ok_or_else(|| {
+            Refusal::retry(
                 "unavailable",
-                "DEDUP_INDEX=segment planner has no segment reader",
-            ));
-        };
-        reader
-            .committed_dedup_rows(ctx.bucket, pid, 0, ctx.committed_end, &ctx.sealed)
-            .map_err(|e| Refusal::retry("unavailable", format!("segment dedup read: {e}")))
+                "a DEDUP_INDEX=segment planner needs a queue-log reader",
+            )
+        })
     }
 
-    /// The committed segment context for `pid` (bucket, committed offset bound,
-    /// sealed-file list), cached per pid per cycle. The committed bound is
-    /// derived HERE, ONCE, from the COMMITTED partition row via the RoTxn — NEVER
-    /// the overlay, which would include in-flight appends. `None` when the
-    /// partition is unknown or has no committed frames.
-    fn seg_ctx(&self, pid: Pid) -> Result<Option<Rc<SegCtx>>, Refusal> {
+    /// `pid`'s [`SegCtx`], cached per cycle. The committed bound is derived
+    /// HERE, ONCE, from the COMMITTED partition row via the RoTxn — NEVER the
+    /// overlay, which would include in-flight appends. `None` when the partition
+    /// is unknown or has no committed frames.
+    fn seg_ctx(&self, pid: Pid) -> Result<Option<SegCtx>, Refusal> {
         if let Some(hit) = self.seg_ctx_cache.borrow().get(&pid) {
-            return Ok(hit.clone());
+            return Ok(*hit);
         }
         let ctx = self.build_seg_ctx(pid)?;
-        self.seg_ctx_cache.borrow_mut().insert(pid, ctx.clone());
+        self.seg_ctx_cache.borrow_mut().insert(pid, ctx);
         Ok(ctx)
     }
 
-    fn build_seg_ctx(&self, pid: Pid) -> Result<Option<Rc<SegCtx>>, Refusal> {
+    fn build_seg_ctx(&self, pid: Pid) -> Result<Option<SegCtx>, Refusal> {
         // The committed row (`Committed::partition`: none for a garbage pid),
-        // read in place: its tail, and the bucket and queue log its names
-        // key, without copying the names.
+        // read in place: its tail, and the queue log its names key, without
+        // copying the names.
         let reads = self.reads();
         if reads.is_garbage(pid).map_err(store_err)? {
             return Ok(None);
         }
-        let Some((committed_end, bucket, queue_id)) = reads
-            .partition_with(pid, |p| {
-                (
-                    (p.head.last_offset + 1).max(0) as u64,
-                    bucket_of(p.tenant, p.queue, p.partition),
-                    QLogSet::queue_id_of(p.tenant, p.queue),
-                )
-            })
-            .map_err(store_err)?
-        else {
-            return Ok(None);
-        };
-        if committed_end == 0 {
-            return Ok(None);
-        }
-        let mut sealed: Vec<u32> = Vec::new();
-        self.reads()
-            .scan_partition_files(pid, usize::MAX, &mut |f| {
-                sealed.push(f);
-                true
+        let ctx = reads
+            .partition_with(pid, |p| SegCtx {
+                committed_end: (p.head.last_offset + 1).max(0) as u64,
+                queue_id: QLogSet::queue_id_of(p.tenant, p.queue),
             })
             .map_err(store_err)?;
-        Ok(Some(Rc::new(SegCtx {
-            bucket,
-            committed_end,
-            sealed,
-            queue_id,
-        })))
+        Ok(ctx.filter(|c| c.committed_end > 0))
     }
 
     // ---- dedup (committed txns + overlay) ---------------------------------
@@ -3895,7 +3891,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
     ) -> Result<Option<u64>, Refusal> {
         match (self.cfg.index_mode, verdict) {
             (_, ProbeVerdict::Skip) => Ok(None),
-            (IndexMode::Segment, ProbeVerdict::Ranges) if self.qlog_reader.is_some() => {
+            (IndexMode::Segment, ProbeVerdict::Ranges) => {
                 self.dedup_probe_qlog_bands(pid, hash, bands, window_floor_us)
             }
             (IndexMode::Segment, _) => {
@@ -4022,16 +4018,11 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         bands: &[(u64, u64)],
         window_floor_us: i64,
     ) -> Result<Option<u64>, Refusal> {
-        let Some(ql) = self.qlog_reader.as_ref() else {
-            return Err(Refusal::retry(
-                "unavailable",
-                "qlog band probe without a qlog reader",
-            ));
-        };
         let Some(ctx) = self.seg_ctx(pid)? else {
             return Ok(None); // no committed frames: nothing committed to probe
         };
-        let frames = ql
+        let frames = self
+            .log_reader()?
             .committed_hashes_in_bands(ctx.queue_id, pid, bands, ctx.committed_end)
             .map_err(|e| Refusal::retry("unavailable", format!("qlog dedup band read: {e}")))?;
         {
@@ -4217,11 +4208,10 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
 // bucket_of
 // ---------------------------------------------------------------------------
 
-/// `xxh3(tenant ␟ queue ␟ partition) % 256` (§0.4, §5.2): which of the 256
-/// segment-file groups an `Append`'s payload lands in. The LEADER computes it
-/// once and carries it in the effect; every node files the bytes the same way
-/// from the carried value (WP-1.3 `Effect::Append.bucket`), so this is the only
-/// definition and it does not need to match any node's local hashing.
+/// `xxh3(tenant ␟ queue ␟ partition) % 256` (§0.4, §5.2), which an `Append`
+/// carries (`Effect::Append.bucket`): the group of segment files its payload
+/// went to, before the queue logs. The LEADER computes it, so this is the only
+/// definition.
 ///
 /// The separator is the ASCII unit separator `0x1F`, which the glossary's "␟"
 /// denotes; it cannot occur in a `xxh3` of anything but the three names, so a

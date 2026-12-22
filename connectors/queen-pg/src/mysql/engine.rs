@@ -492,7 +492,7 @@ impl<'a> Engine<'a> {
         }
         // Sized by bytes, not count: shrink to fit the budget, grow back
         // (doubling, up to the document's size) while chunks stay small.
-        let budget = super::snapshot_chunk_max_bytes();
+        let budget = self.src.ctx.knobs.snapshot_chunk_max_bytes;
         if bytes > budget && !out.is_empty() {
             let per_row = (bytes / out.len()).max(1);
             self.chunk_rows = (budget / per_row).clamp(1, self.chunk_rows_max);

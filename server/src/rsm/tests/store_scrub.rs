@@ -166,34 +166,19 @@ fn a_healthy_store_is_scrubbed_pass_after_pass_and_the_scrub_ends_with_it() {
 }
 
 #[test]
-fn zero_turns_the_scrub_off_and_a_bad_value_keeps_the_default() {
-    let cfg = |vars: &[(&str, &str)]| {
-        Config::from_vars(|k| {
-            vars.iter()
-                .find(|(name, _)| *name == k)
-                .map(|(_, v)| v.to_string())
-        })
-    };
-    assert_eq!(cfg(&[]), Config::default());
+fn zero_turns_the_scrub_off_and_a_pace_of_zero_keeps_the_default() {
+    let cfg = Config::from_settings;
+    assert_eq!(cfg(None, None), Config::default());
     assert_eq!(Config::default().every, Duration::from_secs(21_600));
     assert_eq!(
-        cfg(&[
-            ("QUEEN_STORE_SCRUB_EVERY_S", "90"),
-            ("QUEEN_STORE_SCRUB_ROWS_PER_S", "50"),
-        ]),
+        cfg(Some(90), Some(50)),
         Config {
             every: Duration::from_secs(90),
             rows_per_s: 50,
         }
     );
-    assert_eq!(
-        cfg(&[
-            ("QUEEN_STORE_SCRUB_EVERY_S", "soon"),
-            ("QUEEN_STORE_SCRUB_ROWS_PER_S", "0"),
-        ]),
-        Config::default()
-    );
-    let off = cfg(&[("QUEEN_STORE_SCRUB_EVERY_S", "0")]);
+    assert_eq!(cfg(None, Some(0)), Config::default());
+    let off = cfg(Some(0), None);
     assert!(off.every.is_zero());
 
     let d = Dir::new("off");

@@ -21,9 +21,8 @@
 //!
 //! A node that predates kind 4 refuses it ("unknown kind": the append fails,
 //! nothing is misread). So a leader sends kind 4 only to a follower that said
-//! it reads it — the `x-queen-raft-wire` answer header ([`WIRE_HEADER`]) on
-//! its appends, or on the stream's handshake — and never with
-//! `QUEEN_RAFT_WIRE_ZSTD=0`. A mixed-version cluster keeps replicating in kind
+//! it reads it: the `x-queen-raft-wire` answer header ([`WIRE_HEADER`]) on
+//! its appends, or on the stream's handshake. A mixed-version cluster keeps replicating in kind
 //! 3 to the old nodes.
 
 use std::io;
@@ -57,17 +56,10 @@ pub fn reads_zstd(header: Option<&[u8]>) -> bool {
         .is_some_and(|v| v >= 2)
 }
 
-/// `QUEEN_RAFT_WIRE_ZSTD` (default on): compress each entry's wire bytes once
-/// (zstd level 1, kept when it saves a tenth) for the followers that read it.
-/// Off: every entry goes as kind 3, as before.
-pub fn zstd_from_env() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::config::env_bool("QUEEN_RAFT_WIRE_ZSTD", true))
-}
-
 /// Make the compressed wire form of every application entry of `req` (once
-/// per entry, shared: [`AppEntry::wire_zstd`]) so [`encode_append`] can send
-/// it.
+/// per entry, zstd level 1, kept when it saves a tenth, shared by every
+/// follower that reads it: [`AppEntry::wire_zstd`]) so [`encode_append`] can
+/// send it.
 pub async fn prepare_zstd(req: &AppendEntriesRequest<TypeConfig>) -> io::Result<()> {
     for e in &req.entries {
         if let EntryPayload::Normal(app) = &e.payload {

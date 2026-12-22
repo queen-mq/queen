@@ -1,4 +1,4 @@
-//! KEEP_OVERLAY (`QUEEN_RAFT_KEEP_OVERLAY`) — THE GATE.
+//! KEEP_OVERLAY — THE GATE.
 //!
 //! The planner thread keeps the overlay BETWEEN cycles and takes out, per
 //! landed entry, exactly what that entry put in
@@ -27,14 +27,15 @@
 //!    unapplied entries is applied (none, some, all), and an entry that landed
 //!    leaves the in-flight list only some cycles later — the driver drops an
 //!    entry once it is RESOLVED, which lags.
-//! 2. The same command stream planned with the knob ON and OFF proposes
+//! 2. The same command stream planned on the kept overlay and on one rebuilt
+//!    every cycle proposes
 //!    BYTE-IDENTICAL entries (uuids made deterministic for both runs), and the
 //!    two stores end on the same digest.
 //! 3. The safety valves: a new epoch drops the kept state, an entry planned
 //!    and never proposed is caught, and a cycle whose folds do not match its
 //!    entry (the DLQ-replay transaction that answers empty WITHOUT restoring
 //!    the overlay) is not kept — each followed by a cycle that plans from a
-//!    rebuild that matches. And the knob off keeps nothing; a periodic reset
+//!    rebuild that matches. And a rebuild every cycle keeps nothing; a periodic reset
 //!    rebuilds and still matches.
 //!
 //! The gate was checked against deliberate bugs in the kept path — a
@@ -61,7 +62,7 @@ use crate::rsm::planner::txn::TxnCommand;
 use crate::rsm::planner::{EffectsCommand, KvCommand, PlanConfig, PushCommand, PushItem};
 use crate::rsm::store::{keys, rows, Keyspace, Reads, Store, TypedReads};
 
-use super::apply::{cfg, seg_opts, Node};
+use super::apply::{cfg, Node};
 use super::planner_harness::{qcfg, BASE_US, TENANT};
 
 // ---------------------------------------------------------------------------
@@ -1082,10 +1083,9 @@ impl Rig {
                 .unwrap_or_else(|| panic!("cycle {}: position {i} planned twice", self.cycles));
             reordered.push(c);
             // A second copy of the command in this batch (a client's retry)
-            // stays right behind it, as it was in the batch: the scheduler
-            // answers it with the first copy's entry or sends it to the next
-            // cycle (S5), and the single planner plans it there to the same
-            // answer.
+            // stays right behind it, as it was in the batch: both planners
+            // answer it with the first copy's entry or send it to the next
+            // cycle (S5).
             for j in i + 1..left.len() {
                 if ids[j] == ids[i] {
                     if let Some(copy) = left[j].take() {
@@ -1099,19 +1099,13 @@ impl Rig {
         reordered.extend(left.into_iter().flatten());
         let front = Arc::new(DedupFront::disabled());
         let mut state = PlannerState::default();
-        let off = KeepCfg {
-            enabled: false,
-            epoch: 0,
-            verify: false,
-            reset_every: 0,
-        };
+        let off = KeepCfg::rebuild_every_cycle();
         let want = plan_cycle_blocking(
             self.node.store_arc(),
             &front,
             &mut state,
             off,
             1,
-            None,
             None,
             folded,
             reordered,
@@ -1177,7 +1171,6 @@ impl Rig {
             &mut self.state,
             self.keep,
             self.threads,
-            None,
             None,
             folded,
             batch,
@@ -1245,8 +1238,7 @@ impl Rig {
         }
         let (mut a, _) = Applier::open(
             self.node.store(),
-            &self.node.seg_dir(),
-            seg_opts(),
+            self.node.path(),
             cfg(),
             Arc::new(NoNotify),
         )
@@ -1284,10 +1276,9 @@ impl Rig {
     }
 }
 
-/// The verifying knob-on config: compare with a rebuild every cycle.
+/// The verifying config: compare with a rebuild every cycle.
 fn keep_verified() -> KeepCfg {
     KeepCfg {
-        enabled: true,
         epoch: 0,
         verify: true,
         reset_every: 0,
@@ -1566,7 +1557,7 @@ fn gate(seed: u64, front_on: bool, cycles: usize) {
     let plain = run(
         &format!("keep-off-{seed}"),
         seed,
-        KeepCfg::off(),
+        KeepCfg::rebuild_every_cycle(),
         front(),
         cycles,
         1,
@@ -1575,12 +1566,12 @@ fn gate(seed: u64, front_on: bool, cycles: usize) {
     assert_eq!(
         kept.log.len(),
         plain.log.len(),
-        "the knob changed how many entries were proposed"
+        "keeping the overlay changed how many entries were proposed"
     );
     for (i, (a, b)) in kept.log.iter().zip(plain.log.iter()).enumerate() {
         assert!(
             a == b,
-            "entry {} differs with the knob on and off ({} vs {} bytes)",
+            "entry {} differs with the overlay kept and rebuilt ({} vs {} bytes)",
             i + 1,
             a.len(),
             b.len()
@@ -2676,8 +2667,14 @@ fn a_rolled_back_replay_that_would_create_a_partition_does_not_send_its_run_back
 }
 
 #[test]
-fn the_knob_off_keeps_nothing() {
-    let mut rig = Rig::new("keep-off", KeepCfg::off(), DedupFront::disabled(), 6, 1);
+fn a_rebuild_every_cycle_keeps_nothing() {
+    let mut rig = Rig::new(
+        "keep-off",
+        KeepCfg::rebuild_every_cycle(),
+        DedupFront::disabled(),
+        6,
+        1,
+    );
     let s = no_steps();
     for i in 0..5 {
         rig.cycle(vec![push_cmd(i + 1, "q0", "p0", &[&format!("t{i}")])], &s);

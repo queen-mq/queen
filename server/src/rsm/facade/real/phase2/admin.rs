@@ -227,7 +227,6 @@ impl RaftFacade {
                 .to_string(),
             ));
         }
-        let qlog = self.qlog_reader.clone();
         let reader = self.reader.clone();
         let tenant = ctx.tenant.clone();
         let group_s = group.to_string();
@@ -251,7 +250,7 @@ impl RaftFacade {
             if !filtered {
                 for part in &parts {
                     let committed = match ts.filter(|_| !to_end) {
-                        Some(ts) => first_at(&reader, qlog.as_ref(), &tenant, part, ts)? as i64 - 1,
+                        Some(ts) => first_at(&reader, &tenant, part, ts)? as i64 - 1,
                         None => part.row.last_offset,
                     };
                     effects.push(cursor_at(part, committed)?);
@@ -268,12 +267,10 @@ impl RaftFacade {
                     Some(ts) => {
                         let from = match parts.iter().find(|p| p.row.partition == hp.row.partition)
                         {
-                            Some(sp) => {
-                                Some((sp.pid, first_at(&reader, qlog.as_ref(), &tenant, sp, ts)?))
-                            }
+                            Some(sp) => Some((sp.pid, first_at(&reader, &tenant, sp, ts)?)),
                             None => None,
                         };
-                        first_link_at(&reader, qlog.as_ref(), &tenant, hp, from)? as i64 - 1
+                        first_link_at(&reader, &tenant, hp, from)? as i64 - 1
                     }
                     None => hp.row.last_offset,
                 };
@@ -1277,8 +1274,7 @@ fn replace_dates(s: &str) -> String {
 /// The first offset of `part` stamped at or after `ts` (µs), or its head when
 /// nothing is: where a seek to `ts` reads on from.
 fn first_at(
-    reader: &crate::rsm::segments::Reader,
-    qlog: Option<&crate::rsm::qlog::set::QLogReader>,
+    reader: &crate::rsm::qlog::set::QLogReader,
     tenant: &str,
     part: &super::reads::Part,
     ts: i64,
@@ -1287,7 +1283,6 @@ fn first_at(
     let mut first = None;
     walk_records(
         reader,
-        qlog,
         None,
         tenant,
         part,
@@ -1313,8 +1308,7 @@ fn first_at(
 /// catch-up runs, `facade::real::route`); one to another partition id, a
 /// source partition deleted and made again, is older than any to this one.
 fn first_link_at(
-    reader: &crate::rsm::segments::Reader,
-    qlog: Option<&crate::rsm::qlog::set::QLogReader>,
+    reader: &crate::rsm::qlog::set::QLogReader,
     tenant: &str,
     part: &super::reads::Part,
     from: Option<(u64, u64)>,
@@ -1326,7 +1320,6 @@ fn first_link_at(
     let mut first = None;
     walk_records(
         reader,
-        qlog,
         None,
         tenant,
         part,

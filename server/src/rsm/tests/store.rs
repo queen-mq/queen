@@ -12,9 +12,7 @@ use crate::rsm::dedup;
 use crate::rsm::effect::{CursorRow, GarbageScope, GroupMeta, SubscriptionMode};
 use crate::rsm::store::integrity::ScrubCursor;
 use crate::rsm::store::keys::{self, Counter};
-use crate::rsm::store::rows::{
-    self, DlqRow, FileRow, GarbageRow, GroupRow, PartitionRow, SegLocRow,
-};
+use crate::rsm::store::rows::{self, DlqRow, GarbageRow, GroupRow, PartitionRow, SegLocRow};
 use crate::rsm::store::{
     HeedStore, Keyspace, MapUsage, Reads, Scope, Store, StoreError, StoreMetrics, StoreOpts,
     TypedReads, TypedWrites, Writes,
@@ -134,16 +132,6 @@ fn every_message_path_keyspace_round_trips_through_a_commit() {
         offset: 128,
         len: 64,
     };
-    let file = FileRow {
-        len: 4096,
-        durable_len: 4096,
-        sealed: false,
-        frames: 2,
-        retained_frames: 2,
-        retained_bytes: 4096,
-        window_frames: 2,
-        snapshot_refs: 0,
-    };
 
     {
         let mut w = s.write().unwrap();
@@ -155,7 +143,6 @@ fn every_message_path_keyspace_round_trips_through_a_commit() {
         w.put_queue("t1", "q1", &cfg).unwrap();
         w.put_group("t1", "q1", "g", &grp).unwrap();
         w.create_partition(1, &part).unwrap();
-        w.put_partition_file(1, 4).unwrap();
         w.put_cursor(1, "g", &cur).unwrap();
         w.put_lease("worker-1", 1, "g", 9_000).unwrap();
         w.put_dlq("t1", "q1", &samples::uuid(3), &dlq).unwrap();
@@ -174,7 +161,6 @@ fn every_message_path_keyspace_round_trips_through_a_commit() {
         )
         .unwrap();
         w.put_seg_loc(1, 0, &seg).unwrap();
-        w.put_file(3, 4, &file).unwrap();
         w.commit().unwrap();
     }
 
@@ -202,7 +188,6 @@ fn every_message_path_keyspace_round_trips_through_a_commit() {
         );
         assert!(r.garbage(9)?.is_some());
         assert_eq!(r.seg_loc(1, 0)?, Some(seg));
-        assert_eq!(r.file(3, 4)?, Some(file));
         Ok(())
     })
     .unwrap();
@@ -215,11 +200,9 @@ fn every_message_path_keyspace_round_trips_through_a_commit() {
         assert!(w.del_cursor(1, "g").unwrap());
         assert!(w.del_lease("worker-1", 1, "g").unwrap());
         assert!(w.del_dlq("t1", "q1", &samples::uuid(3), &dlq).unwrap());
-        assert!(w.del_partition_file(1, 4).unwrap());
         assert!(w.del_partition(1, &part).unwrap());
         assert!(w.del_garbage(9).unwrap());
         assert!(w.del_seg_loc(1, 0).unwrap());
-        assert!(w.del_file(3, 4).unwrap());
         assert!(w.del_request_id(&samples::uuid(5), 5_000).unwrap());
         // A partition's counters go by prefix sweep, as `PartitionDelete` and
         // a `DeleteChunk` do it.
@@ -549,7 +532,7 @@ fn delete_range_is_bounded_and_resumes_where_it_stopped() {
 fn an_install_clears_every_row_that_names_a_local_file() {
     // §11.6 / D8 / I7: the receiver of a snapshot keeps NO row naming the
     // sender's files. Every keyspace whose key or value carries a `file_id` or
-    // a position — `seg_loc`, `files` and `partition_files` — has to go, and
+    // a position — `seg_loc` — has to go, and
     // the replicated rows have to stay. `partition_files` is the one the plan
     // is ambiguous about (§6.1 lists it as replicated, §6.2/§11.7/I7 make its
     // key node-local); this test is what a wrong label breaks.
@@ -572,23 +555,6 @@ fn an_install_clears_every_row_that_names_a_local_file() {
             },
         )
         .unwrap();
-        w.put_file(
-            1,
-            1,
-            &FileRow {
-                len: 8,
-                durable_len: 8,
-                sealed: true,
-                frames: 1,
-                retained_frames: 1,
-                retained_bytes: 8,
-                window_frames: 1,
-                snapshot_refs: 0,
-            },
-        )
-        .unwrap();
-        // The sender's file id for this partition.
-        w.put_partition_file(1, 1).unwrap();
         w.commit().unwrap();
         // §11.6: an install clears this node's positions before rebuilding
         // them from its own files (D8, I7).
@@ -602,13 +568,6 @@ fn an_install_clears_every_row_that_names_a_local_file() {
                 assert_eq!(n, 0, "{} survived the clear", ks.name());
             }
         }
-        // Named explicitly, so that moving `partition_files` back to the
-        // replicated scope fails HERE and not at WP-4.6.
-        assert_eq!(
-            r.count(Keyspace::PartitionFiles)?,
-            0,
-            "the receiver still names the sender's files"
-        );
         assert_eq!(r.partition(1)?.as_ref(), Some(&part));
         assert_eq!(r.cursor(1, "g")?.as_ref(), Some(&cur));
         Ok(())
@@ -1832,7 +1791,6 @@ fn measure_write_amplification_and_commit_cost() {
             },
         )
         .unwrap();
-        w.set_file_len((pid % 256) as u16, 1, offset + 512).unwrap();
         w.add_counter(&keys::counter_partition(pid, Counter::Pushed), 8)
             .unwrap();
         w.put_request_outcome(&samples::uuid(e as u8), 1_000_000 + e as i64, b"ok")

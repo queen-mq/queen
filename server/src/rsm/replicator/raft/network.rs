@@ -125,9 +125,7 @@ pub(crate) type HttpClient =
 
 /// `QUEEN_RAFT_RPC_POOL`: idle connections kept per peer (default: no cap).
 fn rpc_pool_from_env() -> usize {
-    std::env::var("QUEEN_RAFT_RPC_POOL")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
+    crate::config::env_usize("QUEEN_RAFT_RPC_POOL")
         .unwrap_or(usize::MAX)
         .max(1)
 }
@@ -266,7 +264,7 @@ pub(crate) struct HttpPeer {
     snap: Arc<super::snapshot::SendCtx>,
     members: Arc<super::members::MembersState>,
     /// The peer said it reads compressed entries ([`wire::WIRE_HEADER`]): its
-    /// appends carry them from then on (`QUEEN_RAFT_WIRE_ZSTD`).
+    /// appends carry them from then on.
     reads_zstd: bool,
     /// The pipelined append stream to this peer ([`super::stream`]).
     stream: StreamPeer,
@@ -606,8 +604,7 @@ impl RaftNetworkV2<TypeConfig> for HttpPeer {
     /// Pipelined: every request of openraft's stream goes out on this peer's
     /// one append stream as soon as it is read, up to the in-flight budget,
     /// and the answers come back in order ([`super::stream`]). The unary route
-    /// (one append in flight) with `QUEEN_RAFT_STREAM_APPEND=0`, or for a
-    /// follower that does not serve the stream.
+    /// (one append in flight) for a follower that does not serve the stream.
     fn stream_append<'s, S>(
         &'s mut self,
         input: S,
@@ -673,7 +670,7 @@ impl RaftNetworkV2<TypeConfig> for HttpPeer {
         if self.heartbeat {
             self.log.heartbeat_gate().pass(self.target).await;
         }
-        let zstd = self.reads_zstd && wire::zstd_from_env() && !rpc.entries.is_empty();
+        let zstd = self.reads_zstd && !rpc.entries.is_empty();
         if zstd {
             wire::prepare_zstd(&rpc).await.map_err(|e| {
                 tracing::error!(target: "rsm", target_node = self.target, error = %e, "raft append does not compress");
@@ -966,10 +963,7 @@ mod server {
     /// client request (`QUEEN_MAX_BODY_BYTES`) and an append carries up to
     /// [`wire::MAX_APPEND_BYTES`], never fewer than one entry.
     fn entry_body_cap() -> usize {
-        let client = std::env::var("QUEEN_MAX_BODY_BYTES")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(64 * 1024 * 1024);
+        let client = crate::config::max_body_bytes();
         2 * client.max(wire::MAX_APPEND_BYTES) + (1 << 20)
     }
 

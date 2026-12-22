@@ -802,10 +802,10 @@ impl Engine {
         now: i64,
         sink: &mut Option<oneshot::Sender<Reply>>,
     ) -> std::result::Result<Option<Reply>, Refusal> {
-        let seg = self.seg_source();
+        let qlog = self.log_reader();
         let mut woken: Vec<Gid> = Vec::new();
         let res = self.store.read(|r| {
-            let fr = self.frames(r, &seg);
+            let fr = self.frames(r, &qlog);
             let mut deps = Deps {
                 exact: true,
                 ..Deps::default()
@@ -948,10 +948,10 @@ impl Engine {
         now: i64,
         sink: &mut Option<oneshot::Sender<Reply>>,
     ) -> std::result::Result<Option<Reply>, Refusal> {
-        let seg = self.seg_source();
+        let qlog = self.log_reader();
         let mut woken = None;
         let res = self.store.read(|r| {
-            let fr = self.frames(r, &seg);
+            let fr = self.frames(r, &qlog);
             let Some(g) = self.target_part(r, &fr, &c.tenant, &c.queue, &c.group, c.pid, now)?
             else {
                 return Ok(Ok((None, Deps::default())));
@@ -1012,10 +1012,10 @@ impl Engine {
         now: i64,
         sink: &mut Option<oneshot::Sender<Reply>>,
     ) -> std::result::Result<Option<Reply>, Refusal> {
-        let seg = self.seg_source();
+        let qlog = self.log_reader();
         let mut woken = None;
         let res = self.store.read(|r| {
-            let fr = self.frames(r, &seg);
+            let fr = self.frames(r, &qlog);
             let Some(g) = self.target_part(r, &fr, &c.tenant, &c.queue, &c.group, c.pid, now)?
             else {
                 return Ok(Ok((None, Deps::default())));
@@ -1101,11 +1101,11 @@ impl Engine {
         sink: &mut Option<oneshot::Sender<Reply>>,
     ) -> std::result::Result<Option<Reply>, Refusal> {
         let want = now + c.seconds.max(1) as i64 * SEC_US;
-        let seg = self.seg_source();
+        let qlog = self.log_reader();
         // A new leader holds only what it loaded: the worker's leases the
         // committed index names are loaded first.
         let _ = self.store.read(|r| {
-            let fr = self.frames(r, &seg);
+            let fr = self.frames(r, &qlog);
             let mut found: Vec<(Pid, String)> = Vec::new();
             r.scan_worker_leases(&c.worker, usize::MAX, &mut |pid, group, exp| {
                 if exp > now {
@@ -1183,10 +1183,10 @@ impl Engine {
         now: i64,
         sink: &mut Option<oneshot::Sender<Reply>>,
     ) -> std::result::Result<Option<Reply>, Refusal> {
-        let seg = self.seg_source();
+        let qlog = self.log_reader();
         let mut woken = None;
         let res = self.store.read(|r| {
-            let fr = self.frames(r, &seg);
+            let fr = self.frames(r, &qlog);
             let Some(g) = self.target_part(r, &fr, &c.tenant, &c.queue, &c.group, c.pid, now)?
             else {
                 return Ok(Ok((None, Deps::default())));
@@ -1285,13 +1285,13 @@ impl Engine {
         now: i64,
         sink: &mut Option<oneshot::Sender<Reply>>,
     ) -> std::result::Result<Option<Reply>, Refusal> {
-        let seg = self.seg_source();
+        let qlog = self.log_reader();
         let term = self
             .term_start_us
             .load(std::sync::atomic::Ordering::Acquire);
         let mut woken: Vec<Gid> = Vec::new();
         let res = self.store.read(|r| {
-            let fr = self.frames(r, &seg);
+            let fr = self.frames(r, &qlog);
             let mut deps = Deps::default();
             for e in &c.effects {
                 let Effect::CursorSet { pid, group, row } = e else {

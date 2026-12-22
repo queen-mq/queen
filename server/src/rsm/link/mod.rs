@@ -538,16 +538,11 @@ impl Cursor {
             match eff.assigns() {
                 Assigns::Pid(_) => self.next_pid += 1,
                 Assigns::KvVersion(_) => self.kv_version_next += 1,
+                Assigns::KvRaise(next) => kv_raise = kv_raise.max(next),
                 Assigns::Nothing => {}
             }
-            match eff {
-                Effect::ClusterVersionSet { version } => {
-                    self.cluster_version = self.cluster_version.max(*version);
-                }
-                Effect::CountersRaise { kv_version_next } => {
-                    kv_raise = kv_raise.max(*kv_version_next);
-                }
-                _ => {}
+            if let Effect::ClusterVersionSet { version } = eff {
+                self.cluster_version = self.cluster_version.max(*version);
             }
         }
         self.kv_version_next = self.kv_version_next.max(kv_raise);
