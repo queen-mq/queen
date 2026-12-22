@@ -518,6 +518,8 @@ pub(crate) struct Waiter {
     /// `Some(pid)` for a pinned pop.
     pub pinned: Option<Pid>,
     pub sink: oneshot::Sender<Reply>,
+    /// When it is answered empty; `None` for a pop without a deadline.
+    pub until_us: Option<i64>,
 }
 
 /// A command held until the group finished loading (or the leader's pause).

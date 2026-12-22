@@ -94,6 +94,29 @@ const STORED_FORMS_MAGIC: &[u8; 4] = b"QSF1";
 /// reads them, and an older one never does.
 const DLQ_HEADERS_MAGIC: &[u8; 4] = b"QDH1";
 
+/// First bytes of what follows a pop that stops waiting before its deadline
+/// ([`crate::rsm::planner::PopCommand::wait_us`], kept out of the serde
+/// shape). A leader that predates it lets the pop wait until its deadline.
+const POP_WAIT_MAGIC: &[u8; 4] = b"QPW1";
+
+fn pop_of(command: &mut Command) -> Option<&mut crate::rsm::planner::PopCommand> {
+    match command {
+        Command::PopPinned(c) | Command::PopWildcard(c) | Command::PopDiscover(c) => Some(c),
+        _ => None,
+    }
+}
+
+/// The leader side of [`POP_WAIT_MAGIC`].
+fn take_pop_wait(rest: &[u8], command: &mut Command) {
+    if let (Some(pop), Some(us)) = (
+        pop_of(command),
+        rest.strip_prefix(POP_WAIT_MAGIC.as_slice())
+            .and_then(|b| b.first_chunk::<8>()),
+    ) {
+        pop.wait_us = Some(i64::from_le_bytes(*us));
+    }
+}
+
 pub(super) fn encode_request(
     command: &Command,
     budget: Duration,
@@ -126,6 +149,12 @@ pub(super) fn encode_request(
         for s in snapshots {
             out.extend_from_slice(&(s.headers.len() as u32).to_le_bytes());
             out.extend_from_slice(&s.headers);
+        }
+    }
+    if let Command::PopPinned(c) | Command::PopWildcard(c) | Command::PopDiscover(c) = command {
+        if let Some(us) = c.wait_us {
+            out.extend_from_slice(POP_WAIT_MAGIC);
+            out.extend_from_slice(&us.to_le_bytes());
         }
     }
     Ok(out)
@@ -297,6 +326,7 @@ pub(super) async fn serve(
         Ok((mut req, rest)) => {
             let rest = take_stored_forms(rest);
             take_dlq_headers(rest, &mut req.command);
+            take_pop_wait(rest, &mut req.command);
             req.command.learn_links();
             req
         }
@@ -939,6 +969,46 @@ mod tests {
         match req.command {
             Command::DlqHead(c) => assert_eq!(c.snapshot.headers, block),
             other => panic!("{other:?}"),
+        }
+    }
+
+    /// How long a pop waits travels after the command, whose own bytes stay
+    /// what an older leader reads, and only when it ends before the deadline.
+    #[test]
+    fn a_forwarded_pop_keeps_how_long_it_waits() {
+        use crate::rsm::planner::PopCommand;
+        let cmd = |wait_us: Option<i64>| {
+            Command::PopWildcard(PopCommand {
+                request_id: [4; 16],
+                tenant: "t".into(),
+                queue: "q".into(),
+                partition: None,
+                group: "g".into(),
+                worker: "w".into(),
+                budget: 10,
+                max_parts: 1,
+                lease_seconds: 60,
+                auto_ack: false,
+                conflate: false,
+                sub: Default::default(),
+                skip_window_debounce: false,
+                namespace: String::new(),
+                task: String::new(),
+                create_cfg: None,
+                deadline_us: 7,
+                wait: true,
+                wait_us,
+                wait_until_us: None,
+            })
+        };
+        let plain = encode_request(&cmd(None), Duration::from_secs(1), &[]).unwrap();
+        for wait_us in [None, Some(0), Some(20_000)] {
+            let bytes = encode_request(&cmd(wait_us), Duration::from_secs(1), &[]).unwrap();
+            assert_eq!(&bytes[..plain.len()], &plain[..]);
+            assert_eq!(bytes.len() == plain.len(), wait_us.is_none());
+            let (mut req, rest) = postcard::take_from_bytes::<SubmitReq>(&bytes).expect("decode");
+            take_pop_wait(rest, &mut req.command);
+            assert_eq!(pop_of(&mut req.command).expect("a pop").wait_us, wait_us);
         }
     }
 }

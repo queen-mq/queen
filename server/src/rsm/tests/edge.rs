@@ -851,6 +851,90 @@ async fn a_follower_long_poll_is_held_on_the_leader_and_answered_promptly() {
     }
 }
 
+/// `timeout` is how long a pop waits for a message, not how long its answer
+/// may take: shorter than a commit, it still gets what is there, from the
+/// leader and through a follower, and finding nothing it comes back when its
+/// time is over. Until 2026-12-22 the answer had to fit in the timeout, so a
+/// pop with less than ~70 ms never looked: 200 consumers at `timeout=20` got
+/// none of 110,000 messages, each answered empty after 2 ms.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_pop_with_a_short_timeout_gets_what_is_there() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let (nodes, dirs, l) = three_facades("shortpoll").await;
+    let pop = |node: &Arc<RaftFacade>, timeout_ms: u64| {
+        let node = node.clone();
+        async move {
+            node.pop_wildcard(
+                ReqCtx::new(crate::config::DEFAULT_TENANT, Deadline::for_pop(timeout_ms)),
+                PopReq {
+                    queue: "short".into(),
+                    group: None,
+                    batch: 1,
+                    auto_ack: false,
+                    wait: true,
+                    timeout_ms,
+                    options: Default::default(),
+                },
+            )
+            .await
+            .unwrap_or_else(|e| panic!("timeout {timeout_ms}: {e:?}"))
+        }
+    };
+    let via = [
+        ("the leader", nodes[l].clone()),
+        ("a follower", nodes[(l + 1) % 3].clone()),
+    ];
+    let items: Vec<String> = (0..6)
+        .map(|p| format!(r#"{{"queue":"short","partition":"p{p}","payload":{{"n":{p}}}}}"#))
+        .collect();
+    nodes[l]
+        .push(
+            ReqCtx::new(
+                crate::config::DEFAULT_TENANT,
+                Deadline::after(Duration::from_secs(10)),
+            ),
+            PushReq {
+                raw: format!(r#"{{"items":[{}]}}"#, items.join(",")).into_bytes(),
+            },
+        )
+        .await
+        .expect("push");
+    for (who, node) in &via {
+        for timeout_ms in [1, 20, 60] {
+            let out = pop(node, timeout_ms).await;
+            assert!(!out.empty, "timeout {timeout_ms} through {who}: empty");
+        }
+    }
+    // All six are leased. The quickest of five: a busy machine may be late.
+    for (who, node) in &via {
+        for timeout_ms in [20, 200] {
+            let mut quickest = Duration::MAX;
+            for _ in 0..5 {
+                let t = Instant::now();
+                let out = pop(node, timeout_ms).await;
+                let took = t.elapsed();
+                assert!(out.empty, "all are leased: {}", out.body);
+                assert!(
+                    took >= Duration::from_millis(timeout_ms),
+                    "timeout {timeout_ms} through {who}: back after {took:?}"
+                );
+                quickest = quickest.min(took);
+            }
+            assert!(
+                quickest < Duration::from_millis(timeout_ms + 300),
+                "timeout {timeout_ms} through {who}: back after {quickest:?}"
+            );
+        }
+    }
+    drop(via);
+    for n in nodes {
+        close_facade(n).await;
+    }
+    for d in dirs {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
 /// Ack every message of a pop answer through `node`.
 async fn ack_all(node: &RaftFacade, pop: &Value) {
     let pid = pop["partitionId"]

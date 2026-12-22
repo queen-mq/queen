@@ -244,6 +244,50 @@ async fn a_read_right_behind_a_push_finds_it() {
     );
 }
 
+/// The second look goes on with the pop's wait, it does not start it again: a
+/// pop that finds nothing comes back when its time is over, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_pop_that_finds_nothing_waits_its_time_once() {
+    const TIMEOUT_MS: u64 = 400;
+    let _one = ONE_AT_A_TIME.lock().await;
+    let (nodes, dirs, l) = three_facades("once").await;
+    let f = nodes[l].clone();
+    let pop = |f: Arc<RaftFacade>| async move {
+        let req = PopReq {
+            queue: "once.q".into(),
+            group: None,
+            batch: 1,
+            auto_ack: true,
+            wait: true,
+            timeout_ms: TIMEOUT_MS,
+            options: PopOptions::default(),
+        };
+        let ctx = ReqCtx::new(crate::config::DEFAULT_TENANT, Deadline::for_pop(TIMEOUT_MS));
+        f.pop_wildcard(ctx, req).await.expect("pop")
+    };
+    push(&f, "once.q", 0).await;
+    assert!(!pop(f.clone()).await.empty, "the one message");
+    // The quickest of three: a busy machine may be late.
+    let mut quickest = Duration::MAX;
+    for n in 0..3 {
+        let held = ApplyHeld::new(&f);
+        push(&f, "other.q", n).await;
+        let asked = std::time::Instant::now();
+        let waiting = tokio::spawn(pop(f.clone()));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(held);
+        assert!(waiting.await.expect("the pop").empty);
+        quickest = quickest.min(asked.elapsed());
+    }
+    drop(f);
+    close_all(nodes, dirs).await;
+    let wait = Duration::from_millis(TIMEOUT_MS);
+    assert!(
+        (wait..wait + wait / 2).contains(&quickest),
+        "back after {quickest:?}"
+    );
+}
+
 /// The same through a follower: the leader answers the follower's push before
 /// it applies it, and then serves the follower's pop.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]

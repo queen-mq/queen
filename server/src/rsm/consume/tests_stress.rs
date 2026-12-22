@@ -112,6 +112,8 @@ impl Shared {
             task: String::new(),
             create_cfg: Some(qcfg()),
             deadline_us: if wait { wall_us() + 60_000 } else { 0 },
+            wait_us: None,
+            wait_until_us: None,
         }
     }
 

@@ -288,7 +288,7 @@ pub(crate) async fn dispatch_pop(
     if let Err(e) = facade::check_message_key_names(tenant, &queue, group.as_deref(), None) {
         return err_response(e);
     }
-    let mut ctx = ReqCtx::new(tenant, deadline_for(timeout_ms));
+    let mut ctx = ReqCtx::new(tenant, Deadline::for_pop(timeout_ms));
     ctx.pop_frames = frames;
     ctx.pop_pieces = true;
     // A conflict needs the names for its log line; only a request that named a
@@ -351,7 +351,7 @@ pub(crate) async fn dispatch_pop_partition(
     {
         return err_response(e);
     }
-    let mut ctx = ReqCtx::new(tenant, deadline_for(timeout_ms));
+    let mut ctx = ReqCtx::new(tenant, Deadline::for_pop(timeout_ms));
     ctx.pop_frames = frames;
     ctx.pop_pieces = true;
     let requested = options.conflate_requested;
@@ -401,7 +401,7 @@ pub(crate) async fn dispatch_pop_discover(
     if let Err(e) = facade::check_message_key_names(tenant, "", group.as_deref(), None) {
         return err_response(e);
     }
-    let mut ctx = ReqCtx::new(tenant, deadline_for(timeout_ms));
+    let mut ctx = ReqCtx::new(tenant, Deadline::for_pop(timeout_ms));
     ctx.pop_frames = frames;
     ctx.pop_pieces = true;
     // Discovery spans queues: the conflict is attributed to the namespace/task
@@ -4079,6 +4079,69 @@ mod tests {
         let (s, _, text) = pop_discover(&st, "emptyns", Some("g"), true, 600).await;
         assert_eq!(s, StatusCode::NO_CONTENT, "soft level, discover: {text}");
 
+        drop((st, rsm));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every HTTP pop shape gets what is there however short its `timeout`:
+    /// that is how long it waits for a message, not how long the answer may
+    /// take (`Deadline::for_pop`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn every_pop_route_with_a_short_timeout_gets_what_is_there() {
+        use std::time::Duration;
+
+        use crate::rsm::facade::{ApiReq, Deadline, PushReq, ReqCtx};
+
+        let dir = std::env::temp_dir().join(format!(
+            "queen-raft-pop-short-{}-{}",
+            std::process::id(),
+            crate::util::uuidv7_bytes()[15]
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::env::set_var("QUEEN_RAFT_MAP_BYTES", (256usize << 20).to_string());
+        let rsm: Arc<dyn crate::rsm::facade::Rsm> = Arc::new(
+            crate::rsm::facade::real::RaftFacade::open_with(
+                &crate::rsm::facade::RsmBuildCtx {
+                    data_dir: dir.display().to_string(),
+                    notifier: crate::notify::Notifier::new(false),
+                    disk_high_pct: 100.0,
+                    disk_low_pct: 100.0,
+                },
+                crate::rsm::batcher::BatcherConfig::from_env(),
+            )
+            .expect("open facade"),
+        );
+        let st =
+            super::build_raft_state_with(&raft_config(), Some(rsm.clone())).expect("raft state");
+        let ctx = || {
+            ReqCtx::new(
+                crate::config::DEFAULT_TENANT,
+                Deadline::after(Duration::from_secs(20)),
+            )
+        };
+        let configure = ApiReq {
+            method: "POST".into(),
+            path: "/api/v1/configure".into(),
+            query: None,
+            body: br#"{"queue":"short","namespace":"shortns"}"#.to_vec(),
+        };
+        let out = rsm.api(ctx(), configure).await.expect("configure");
+        assert_eq!(out.status, 200, "{}", out.body);
+        let raw = br#"{"items":[{"queue":"short","partition":"p1","payload":{"n":1}}]}"#;
+        rsm.push(ctx(), PushReq { raw: raw.to_vec() })
+            .await
+            .expect("push");
+        // One group each, so each finds the message.
+        for (group, wait) in [("waits", true), ("looks", false)] {
+            let named = |shape: &str| format!("{group}-{shape}");
+            let p = |shape: &str| params(Some(&named(shape)), wait, 1);
+            let (s, _, text) = pop_queue(&st, "short", p("queue")).await;
+            assert_eq!(s, StatusCode::OK, "{group}, by queue: {text}");
+            let (s, _, text) = pop_partition(&st, "short", "p1", p("partition")).await;
+            assert_eq!(s, StatusCode::OK, "{group}, by partition: {text}");
+            let (s, _, text) = pop_discover(&st, "shortns", Some(&named("ns")), wait, 1).await;
+            assert_eq!(s, StatusCode::OK, "{group}, by namespace: {text}");
+        }
         drop((st, rsm));
         let _ = std::fs::remove_dir_all(&dir);
     }

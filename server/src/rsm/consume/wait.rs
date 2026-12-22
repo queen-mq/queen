@@ -111,6 +111,12 @@ impl WakeQ {
     }
 }
 
+/// When a parked pop's group must be swept for it: when it is answered empty,
+/// or, for a pop without a deadline, a second on (its caller may leave).
+fn due_at(until_us: Option<i64>, now: i64) -> i64 {
+    until_us.unwrap_or_else(|| now.saturating_add(NO_DEADLINE_RECHECK_US))
+}
+
 impl Engine {
     /// Park a long-poll pop in its group.
     pub(crate) fn park(
@@ -141,7 +147,8 @@ impl Engine {
             return;
         }
         let seq = g.wake_seq.load(Ordering::Acquire);
-        let due = self.due_at(&cmd, now);
+        let until_us = self.waits_until(&cmd);
+        let due = due_at(until_us, now);
         {
             let mut st = lock(&g.st);
             if st.dropped {
@@ -149,7 +156,12 @@ impl Engine {
                 let _ = sink.send(Engine::empty_pop());
                 return;
             }
-            st.waiters.push_back(Waiter { cmd, pinned, sink });
+            st.waiters.push_back(Waiter {
+                cmd,
+                pinned,
+                sink,
+                until_us,
+            });
             g.waiting.fetch_add(1, Ordering::AcqRel);
         }
         self.waking.parked.fetch_add(1, Ordering::AcqRel);
@@ -237,15 +249,11 @@ impl Engine {
         }
     }
 
-    /// When a parked pop's group must be swept for it: the instant it
-    /// expires ([`super::pop::expired`]), or, for a pop without a deadline,
-    /// a recheck a second on (its caller may leave).
-    fn due_at(&self, cmd: &PopCommand, now: i64) -> i64 {
-        if cmd.deadline_us > 0 {
-            cmd.deadline_us.saturating_sub(self.k.margin_us)
-        } else {
-            now.saturating_add(NO_DEADLINE_RECHECK_US)
-        }
+    /// When a parked pop is answered empty: its wait is over, or a claim
+    /// could no longer be answered in time ([`super::pop::expired`]).
+    fn waits_until(&self, cmd: &PopCommand) -> Option<i64> {
+        let last = (cmd.deadline_us > 0).then(|| cmd.deadline_us.saturating_sub(self.k.margin_us));
+        cmd.wait_until_us.into_iter().chain(last).min()
     }
 
     /// Answer the waiters whose deadline came (or whose caller left), in the
@@ -281,11 +289,11 @@ impl Engine {
                 let mut keep = VecDeque::with_capacity(st.waiters.len());
                 let mut out = Vec::new();
                 for w in st.waiters.drain(..) {
-                    if w.sink.is_closed() || super::pop::expired(&w.cmd, now, self.k.margin_us) {
+                    if w.sink.is_closed() || w.until_us.is_some_and(|at| at <= now) {
                         out.push(w);
                     } else {
-                        if w.cmd.deadline_us <= 0 {
-                            again.push(Reverse((self.due_at(&w.cmd, now), g.id)));
+                        if w.until_us.is_none() {
+                            again.push(Reverse((due_at(None, now), g.id)));
                         }
                         keep.push_back(w);
                     }

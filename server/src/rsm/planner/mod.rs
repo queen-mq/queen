@@ -540,6 +540,15 @@ pub struct PopCommand {
     /// wait is re-planned with every partition in view (`batcher_lanes`).
     #[serde(default)]
     pub wait: bool,
+    /// How long a long-poll pop waits for a message, in µs, when that ends
+    /// before `deadline_us` does. Not in the encoded shape: it travels after
+    /// it (`facade/remote.rs`).
+    #[serde(skip)]
+    pub wait_us: Option<i64>,
+    /// When that is over on the engine's clock: set once, where the leader
+    /// takes the pop (`facade/intake.rs`), so a second look goes on waiting.
+    #[serde(skip)]
+    pub wait_until_us: Option<i64>,
 }
 
 /// The status an ack item carries. `Ok` covers

@@ -168,6 +168,16 @@ pub fn streams_state_key_fits(key: &str) -> bool {
 // Deadlines (I15) and the per-command context (§9.1, D6).
 // ---------------------------------------------------------------------------
 
+/// The longest a pop waits for a message, whatever its `timeout`.
+pub(crate) const POP_WAIT_MAX_MS: u64 = 60_000;
+
+/// The least time a pop's answer has. Its `timeout` says how long to wait for
+/// a message; messages found are handed out once the checkpoint holding their
+/// lease commits, and by a follower once it applied that. When all of it had
+/// to fit in the timeout, a pop with less than ~70 ms never looked, and one
+/// with a little more was answered 503 for messages it had claimed.
+pub(crate) const POP_ANSWER_MIN: Duration = Duration::from_secs(1);
+
 /// A wall-clock deadline every facade call carries (I15: every I/O, RPC and
 /// store call has a deadline). Computed by the receiver from the client
 /// request's own budget (§9.1 step 5).
@@ -182,6 +192,13 @@ impl Deadline {
         Deadline {
             at: Instant::now() + budget,
         }
+    }
+
+    /// The deadline of a pop that waits `timeout_ms` for a message: that
+    /// time, and [`POP_ANSWER_MIN`] at least.
+    pub fn for_pop(timeout_ms: u64) -> Self {
+        let wait = Duration::from_millis(timeout_ms.min(POP_WAIT_MAX_MS));
+        Deadline::after(wait.max(POP_ANSWER_MIN))
     }
 
     /// Remaining budget, or zero if already elapsed.
@@ -609,6 +626,7 @@ pub struct PopReq {
     pub batch: u32,
     pub auto_ack: bool,
     pub wait: bool,
+    /// How long it waits for a message ([`Deadline::for_pop`]).
     pub timeout_ms: u64,
     pub options: PopOptions,
 }

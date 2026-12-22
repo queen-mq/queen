@@ -4138,10 +4138,16 @@ impl RaftFacade {
         batch: u32,
         auto_ack: bool,
         wait: bool,
+        timeout_ms: u64,
         wildcard_create: bool,
         options: PopOptions,
         filtered: bool,
     ) -> Result<PopOut, RsmError> {
+        // When it stops waiting for a message. What it finds until then may
+        // be answered later, up to the call's deadline
+        // ([`super::POP_ANSWER_MIN`]).
+        let patience = Duration::from_millis(timeout_ms.min(super::POP_WAIT_MAX_MS));
+        let wait_until = std::time::Instant::now() + patience;
         let group = group_opt.unwrap_or_else(|| QUEUE_MODE_GROUP.to_string());
         // Queue mode always seeds `all`. Named groups carry the receiver's
         // normalized subscription intent and persist it on first contact.
@@ -4272,6 +4278,11 @@ impl RaftFacade {
                     None
                 },
                 deadline_us,
+                wait_us: (wait && wait_until < ctx.deadline.instant()).then(|| {
+                    let left = wait_until.saturating_duration_since(std::time::Instant::now());
+                    left.as_micros() as i64
+                }),
+                wait_until_us: None,
             };
             let command = match &partition {
                 Some(_) => Command::PopPinned(cmd),
@@ -4367,7 +4378,11 @@ impl RaftFacade {
             // until the engine wakes the group's gate, or a short re-poll.
             let held =
                 wall_micros().saturating_add(POP_SUBMIT_MIN.as_micros() as i64) >= deadline_us;
-            let remaining = ctx.deadline.remaining();
+            let remaining = ctx
+                .deadline
+                .instant()
+                .min(wait_until)
+                .saturating_duration_since(std::time::Instant::now());
             if held || remaining.is_zero() {
                 return self
                     .answer_pop(
@@ -6935,6 +6950,7 @@ impl Rsm for RaftFacade {
                 req.batch,
                 req.auto_ack,
                 req.wait,
+                req.timeout_ms,
                 true,
                 req.options,
                 filtered,
@@ -6959,6 +6975,7 @@ impl Rsm for RaftFacade {
                 req.batch,
                 req.auto_ack,
                 req.wait,
+                req.timeout_ms,
                 false,
                 req.options,
                 filtered,
@@ -6978,6 +6995,7 @@ impl Rsm for RaftFacade {
             req.batch,
             req.auto_ack,
             req.wait,
+            req.timeout_ms,
             false,
             req.options,
             false,

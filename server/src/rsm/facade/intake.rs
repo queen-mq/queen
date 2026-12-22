@@ -141,6 +141,7 @@ pub(super) async fn submit_here(
     if let Command::PopWildcard(c) | Command::PopPinned(c) | Command::PopDiscover(c) = &mut command
     {
         c.deadline_us = pop_deadline_us(engine, deadline);
+        c.wait_until_us = c.wait_us.map(|w| engine.now_us().saturating_add(w));
     }
     if command.is_consumption() || matches!(&command, Command::Effects(c) if writes_positions(c)) {
         if let Some(reply) = consume(engine, &command, deadline).await? {

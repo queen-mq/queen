@@ -602,6 +602,8 @@ impl H {
             task: String::new(),
             create_cfg: Some(qcfg()),
             deadline_us: 0,
+            wait_us: None,
+            wait_until_us: None,
         }
     }
 
@@ -1436,6 +1438,34 @@ fn a_parked_pop_is_answered_empty_at_its_deadline() {
     }
 }
 
+/// A pop stops waiting at its own time, long before the deadline its answer
+/// has, and is claimed for all the same when it comes ([`Deadline::for_pop`]).
+///
+/// [`Deadline::for_pop`]: crate::rsm::facade::Deadline::for_pop
+#[test]
+fn a_parked_pop_is_answered_empty_when_its_wait_ends() {
+    let mut h = H::new("park-wait");
+    h.queue("q", qcfg());
+    assert!(h.wildcard("q", "g", "w1").is_empty());
+    let mut c = h.pop_cmd("q", "g", "w1");
+    c.wait = true;
+    c.deadline_us = wall_us() + 30_000_000;
+    c.wait_until_us = Some(wall_us() + 80_000);
+    let start = std::time::Instant::now();
+    h.now = wall_us();
+    let rx = h.later(Command::PopWildcard(c));
+    match rx.blocking_recv().expect("answered") {
+        Reply::Done {
+            outcome: Outcome::Pop(p),
+            ..
+        } => assert!(p.claims.is_empty()),
+        other => panic!("{other:?}"),
+    }
+    let took = start.elapsed();
+    assert!(took >= std::time::Duration::from_millis(80), "{took:?}");
+    assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+}
+
 #[test]
 fn a_claim_nobody_receives_is_released() {
     let mut h = H::new("dropped-answer");
@@ -1736,6 +1766,8 @@ fn concurrent_consumers_get_every_message_exactly_once() {
                     task: String::new(),
                     create_cfg: None,
                     deadline_us: 0,
+                    wait_us: None,
+                    wait_until_us: None,
                 };
                 let reply = match e.serve(&Command::PopWildcard(c), wall_us()) {
                     Served::Now(r) => r,
