@@ -2128,7 +2128,7 @@ dependencies = [
 
 [[package]]
 name = "queen-engine"
-version = "3.0.0-smartness-alpha-0"
+version = "3.0.0-smartness-2"
 dependencies = [
  "aes-gcm",
  "arc-swap",
