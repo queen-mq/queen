@@ -211,6 +211,34 @@ fn conflation_refusal(
     None
 }
 
+/// Where a new group starts, from `subscriptionFrom`: a time (microseconds), or
+/// `now`. A text that is neither is refused, as on every other route: a group's
+/// start is fixed at its first pop, and it would start at the default, the end,
+/// and skip what its caller asked for.
+fn start_of(from: Option<&str>) -> Result<(Option<i64>, bool), Response> {
+    let Some(from) = from.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok((None, false));
+    };
+    if from.eq_ignore_ascii_case("now") {
+        return Ok((None, true));
+    }
+    // The second reads a date alone and a time without seconds, too.
+    let us = crate::util::parse_iso_ms(from)
+        .map(|ms| ms.saturating_mul(1_000))
+        .or_else(|| crate::rsm::dashboard::model::parse_ts_us(from));
+    if us.is_some() {
+        return Ok((us, false));
+    }
+    let error = format!(
+        "subscriptionFrom is not a time: {from:?} (send ISO 8601, such as \
+         2026-09-24T08:25:00Z, or `now`)"
+    );
+    Err(json(
+        StatusCode::BAD_REQUEST,
+        serde_json::json!({"success": false, "error": error, "messages": []}).to_string(),
+    ))
+}
+
 pub async fn handle_pop(
     State(st): State<Arc<AppState>>,
     Extension(tenant): Extension<crate::tenant::Tenant>,
@@ -231,7 +259,10 @@ pub async fn handle_pop(
     if let Some(r) = conflation_refusal(p.conflation, p.consumer_group.is_some(), commit) {
         return r;
     }
-    let from = p.subscription_from.as_deref();
+    let (from_us, from_now) = match start_of(p.subscription_from.as_deref()) {
+        Ok(start) => start,
+        Err(refused) => return refused,
+    };
     let conflate = p.conflation == Some(true) && p.consumer_group.is_some();
     // POP AUTOPILOT (rsm/facade/autopilot.rs): opt-in per dimension; a
     // conflating pop is exempt (its `partitions` is the message budget, not a
@@ -260,11 +291,8 @@ pub async fn handle_pop(
                 .as_deref()
                 .map(crate::config::normalize_subscription_mode)
                 .unwrap_or_else(|| st.default_subscription_mode.clone()),
-            subscription_from_us: from
-                .filter(|v| !v.eq_ignore_ascii_case("now"))
-                .and_then(crate::util::parse_iso_ms)
-                .map(|ms| ms.saturating_mul(1_000)),
-            subscription_from_now: from.is_some_and(|v| v.eq_ignore_ascii_case("now")),
+            subscription_from_us: from_us,
+            subscription_from_now: from_now,
             conflate,
             conflate_requested: p.conflation,
             where_filter: p.where_filter.clone(),
@@ -303,7 +331,10 @@ pub async fn handle_pop_partition(
     if let Some(r) = conflation_refusal(p.conflation, p.consumer_group.is_some(), commit) {
         return r;
     }
-    let from = p.subscription_from.as_deref();
+    let (from_us, from_now) = match start_of(p.subscription_from.as_deref()) {
+        Ok(start) => start,
+        Err(refused) => return refused,
+    };
     crate::handlers::raft::dispatch_pop_partition(
         &st,
         tenant.as_str(),
@@ -324,11 +355,8 @@ pub async fn handle_pop_partition(
                 .as_deref()
                 .map(crate::config::normalize_subscription_mode)
                 .unwrap_or_else(|| st.default_subscription_mode.clone()),
-            subscription_from_us: from
-                .filter(|v| !v.eq_ignore_ascii_case("now"))
-                .and_then(crate::util::parse_iso_ms)
-                .map(|ms| ms.saturating_mul(1_000)),
-            subscription_from_now: from.is_some_and(|v| v.eq_ignore_ascii_case("now")),
+            subscription_from_us: from_us,
+            subscription_from_now: from_now,
             conflate: p.conflation == Some(true) && p.consumer_group.is_some(),
             conflate_requested: p.conflation,
             where_filter: p.where_filter.clone(),
@@ -419,7 +447,10 @@ pub async fn handle_pop_discover(
     if let Some(r) = conflation_refusal(p.conflation, p.consumer_group.is_some(), commit) {
         return r;
     }
-    let from = p.subscription_from.as_deref();
+    let (from_us, from_now) = match start_of(p.subscription_from.as_deref()) {
+        Ok(start) => start,
+        Err(refused) => return refused,
+    };
     let conflate = p.conflation == Some(true) && p.consumer_group.is_some();
     crate::handlers::raft::dispatch_pop_discover(
         &st,
@@ -445,11 +476,8 @@ pub async fn handle_pop_discover(
                 .as_deref()
                 .map(crate::config::normalize_subscription_mode)
                 .unwrap_or_else(|| st.default_subscription_mode.clone()),
-            subscription_from_us: from
-                .filter(|v| !v.eq_ignore_ascii_case("now"))
-                .and_then(crate::util::parse_iso_ms)
-                .map(|ms| ms.saturating_mul(1_000)),
-            subscription_from_now: from.is_some_and(|v| v.eq_ignore_ascii_case("now")),
+            subscription_from_us: from_us,
+            subscription_from_now: from_now,
             conflate,
             conflate_requested: p.conflation,
             where_filter: None,

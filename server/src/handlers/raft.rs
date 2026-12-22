@@ -4146,6 +4146,83 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A `subscriptionFrom` that is no time is refused on every pop route, and
+    /// starts no group: ignored, the group started at the end and skipped what
+    /// it asked for. A date alone is one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn a_group_start_that_is_no_time_is_refused() {
+        use std::time::Duration;
+
+        use crate::rsm::facade::{ApiReq, Deadline, PushReq, ReqCtx};
+
+        let dir = std::env::temp_dir().join(format!(
+            "queen-raft-group-start-{}-{}",
+            std::process::id(),
+            crate::util::uuidv7_bytes()[15]
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::env::set_var("QUEEN_RAFT_MAP_BYTES", (256usize << 20).to_string());
+        let rsm: Arc<dyn crate::rsm::facade::Rsm> = Arc::new(
+            crate::rsm::facade::real::RaftFacade::open_with(
+                &crate::rsm::facade::RsmBuildCtx {
+                    data_dir: dir.display().to_string(),
+                    notifier: crate::notify::Notifier::new(false),
+                    disk_high_pct: 100.0,
+                    disk_low_pct: 100.0,
+                },
+                crate::rsm::batcher::BatcherConfig::from_env(),
+            )
+            .expect("open facade"),
+        );
+        let st =
+            super::build_raft_state_with(&raft_config(), Some(rsm.clone())).expect("raft state");
+        let ctx = || {
+            ReqCtx::new(
+                crate::config::DEFAULT_TENANT,
+                Deadline::after(Duration::from_secs(20)),
+            )
+        };
+        let configure = ApiReq {
+            method: "POST".into(),
+            path: "/api/v1/configure".into(),
+            query: None,
+            body: br#"{"queue":"starts","namespace":"startns"}"#.to_vec(),
+        };
+        let out = rsm.api(ctx(), configure).await.expect("configure");
+        assert_eq!(out.status, 200, "{}", out.body);
+        let raw = br#"{"items":[{"queue":"starts","partition":"p1","payload":{"n":1}}]}"#;
+        rsm.push(ctx(), PushReq { raw: raw.to_vec() })
+            .await
+            .expect("push");
+        let from = |group: &str, from: &str| {
+            serde_json::json!({"consumerGroup": group, "subscriptionFrom": from,
+                               "wait": false, "batch": 10})
+        };
+        for way in ["queue", "partition", "discover"] {
+            // The refused start left the group unborn: the second still sets it.
+            for (start, want) in [
+                ("yesterday", StatusCode::BAD_REQUEST),
+                ("1790238300000", StatusCode::BAD_REQUEST),
+                ("2026-09-24", StatusCode::OK),
+            ] {
+                let p = from(way, start);
+                let (s, _, text) = match way {
+                    "queue" => pop_queue(&st, "starts", p).await,
+                    "partition" => pop_partition(&st, "starts", "p1", p).await,
+                    _ => {
+                        let mut p = p;
+                        p["namespace"] = "startns".into();
+                        pop_discover_with(&st, p).await
+                    }
+                };
+                assert_eq!(s, want, "{way} from {start}: {text}");
+                assert!(s.is_success() || text.contains(start), "{text}");
+            }
+        }
+        drop((st, rsm));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A word that is no ack status is a nack, whichever way the ack comes:
     /// a misspelled `failed` must not retire its message.
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
@@ -4327,6 +4404,13 @@ mod tests {
     ) -> (StatusCode, Option<String>, String) {
         let mut p = params(group, wait, timeout_ms);
         p["namespace"] = namespace.into();
+        pop_discover_with(st, p).await
+    }
+
+    async fn pop_discover_with(
+        st: &Arc<AppState>,
+        p: serde_json::Value,
+    ) -> (StatusCode, Option<String>, String) {
         let p: super::super::PopDiscoverParams = serde_json::from_value(p).expect("params");
         answer(
             super::super::handle_pop_discover(
