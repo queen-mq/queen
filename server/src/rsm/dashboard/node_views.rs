@@ -29,7 +29,7 @@
 //! * **Range**: `from` / `to` default to `now - 1 h` / `now`, both bounds
 //!   inclusive. A value that does not parse (or a `workerId` that is not an
 //!   integer) answers `{"error": "<message>"}`: a caller maps a top-level
-//!   `error` key to 500.
+//!   `error` key to 400.
 //! * **Bucket width** from the range length in minutes (`EXTRACT(EPOCH ...) / 60`
 //!   assigned to an INTEGER, i.e. rounded half away from zero): `<= 60` gives 1,
 //!   `<= 360` gives 5, `<= 1440` gives 15, `<= 10080` gives 60, anything longer

@@ -169,10 +169,10 @@ fn window(f: &serde_json::Map<String, Value>, now: i64, pad_us: i64) -> (i64, i6
 }
 
 /// A view's answer: a top-level `error` means the input failed to parse,
-/// served as a 500.
+/// served as a 400.
 fn answer(v: Value) -> Result<ApiOut, RsmError> {
     if v.get("error").is_some() {
-        return Ok(ApiOut::json(500, v.to_string()));
+        return Ok(ApiOut::json(400, v.to_string()));
     }
     ok(v)
 }
@@ -646,9 +646,9 @@ mod tests {
         assert_eq!(body(complete)["nodesMissing"], serde_json::json!([]));
         let partial = answer_gathered(serde_json::json!({"series": []}), &[2, 3]).expect("200");
         assert_eq!(body(partial)["nodesMissing"], serde_json::json!([2, 3]));
-        // An error keeps its shape and its 500.
-        let bad = answer_gathered(serde_json::json!({"error": "nope"}), &[2]).expect("500");
-        assert_eq!(bad.status, 500);
+        // An error keeps its shape and its 400.
+        let bad = answer_gathered(serde_json::json!({"error": "nope"}), &[2]).expect("400");
+        assert_eq!(bad.status, 400);
         assert!(body(bad).get("nodesMissing").is_none());
         // A bare array has nowhere to carry it.
         let arr = answer_gathered(serde_json::json!([1]), &[2]).expect("200");

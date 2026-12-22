@@ -47,7 +47,7 @@
 //!
 //! An unparsable `from` / `to` makes these views return
 //! `{"error": "invalid input syntax for type timestamp with time zone: ..."}`,
-//! which a caller maps to the same 500.
+//! which a caller answers 400.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
