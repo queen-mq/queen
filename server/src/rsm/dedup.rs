@@ -1240,7 +1240,7 @@ impl FrontGen {
         let nblocks = gen_blocks(cap);
         let roll_at = gen_roll_at(cap, stagger);
         FrontGen {
-            words: vec![0u64; nblocks * 8].into_boxed_slice(),
+            words: resident_zeros(nblocks * 8),
             nblocks: nblocks as u64,
             len: 0,
             cap,
@@ -1343,6 +1343,31 @@ impl FrontGen {
     fn bytes(&self) -> usize {
         self.words.len() * 8 + FRONT_BYTES_PER_GEN
     }
+}
+
+/// `n` zeroed words whose pages are already this process's own.
+///
+/// Zeroed memory fresh from the system has no pages yet. A filter is probed
+/// before it is written ([`FrontGen::maybe`], then [`FrontGen::insert`]), and
+/// a read of such a page maps the kernel's shared zero page: the write that
+/// follows replaces it and interrupts every CPU that runs a thread of the
+/// broker, to drop the old mapping. A busy partition's largest filter is 5 MiB
+/// (1,280 pages), and equally busy partitions open theirs within seconds of
+/// each other, on the planning threads. Measured 2026-12-22 on 32 cores,
+/// 1,000 partitions at 4M msg/s: 5 GB of filters in 20 s, a planning cycle
+/// from 1.5 to 2.9 ms, and every client stalled for seconds. One write to each
+/// page here, before any read, takes the page with no interrupt.
+fn resident_zeros(n: usize) -> Box<[u64]> {
+    const WORDS_PER_PAGE: usize = 4096 / std::mem::size_of::<u64>();
+    let mut words = vec![0u64; n].into_boxed_slice();
+    if n > WORDS_PER_PAGE {
+        for page in words.chunks_mut(WORDS_PER_PAGE) {
+            // SAFETY: a valid, aligned, exclusive reference. Volatile, or the
+            // compiler drops a zero written over zeroed memory.
+            unsafe { std::ptr::write_volatile(&mut page[0], 0) };
+        }
+    }
+    words
 }
 
 /// Where a generation of `cap` hashes rolls: large ones (`cap >= 4096`) at a
@@ -3060,6 +3085,34 @@ impl DedupFront {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A filter has its pages before it is read (2026-12-22): a probe of
+    /// untouched memory maps the shared zero page, and the insert after it
+    /// then interrupts every CPU of the broker, once a page.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_new_filter_has_its_pages_before_it_is_read() {
+        fn faults() -> i64 {
+            // SAFETY: rusage is plain data and getrusage fills it.
+            unsafe {
+                let mut u: libc::rusage = std::mem::zeroed();
+                assert_eq!(libc::getrusage(libc::RUSAGE_THREAD, &mut u), 0);
+                u.ru_minflt as i64
+            }
+        }
+        let mut g = FrontGen::new(FRONT_GEN_CAP_MAX, 0);
+        let pages = (g.words.len() / 512) as i64;
+        assert!(pages > 1_000, "{pages} pages");
+        let before = faults();
+        for i in 0..20_000u64 {
+            let h = u128::from(i + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15_F39C_C060_5CED_C835);
+            assert!(!g.maybe(h) || g.len > 0);
+            g.insert(h, 0, i, 1);
+            assert!(g.maybe(h));
+        }
+        let took = faults() - before;
+        assert!(took < pages / 10, "{took} page faults for {pages} pages");
+    }
 
     /// Warm followers (2026-12-18): apply adds an append's ids to a partition
     /// the front holds, except the entries of the term this node plans in

@@ -863,14 +863,29 @@ pub struct QLog {
 }
 
 /// The files a log still owes a hash sidecar ([`QLog::hashside_todo`]).
-pub(crate) type HashsideTodo = Arc<Mutex<std::collections::VecDeque<u64>>>;
+pub(crate) type HashsideTodo = Arc<Mutex<HashsidesOwed>>;
+
+/// See [`HashsideTodo`].
+#[derive(Default)]
+pub(crate) struct HashsidesOwed {
+    /// Oldest first.
+    waiting: std::collections::VecDeque<u64>,
+    /// Being read now ([`HashsidePlan`] takes its file off when it ends).
+    building: Vec<u64>,
+}
+
+/// Whether none of file `id` was handed out for the page-cache drop yet
+/// (`mark`: [`QLog::drop_mark`]).
+fn still_cached(id: u64, mark: (u64, u64)) -> bool {
+    (id, 0) >= mark
+}
 
 /// At most this many files wait for a sidecar per log; past it the oldest is
 /// dropped (its refill reads the file, as without sidecars).
 const HASHSIDE_TODO_MAX: usize = 4096;
 
 fn hashside_push(todo: &HashsideTodo, id: u64) {
-    let mut q = todo.lock_unpoisoned();
+    let q = &mut todo.lock_unpoisoned().waiting;
     if q.contains(&id) {
         return;
     }
@@ -1306,7 +1321,7 @@ impl QLog {
             seq_points: Mutex::new(SeqPoints::default()),
             next_file: Arc::new(Mutex::new(None)),
             next_job: None,
-            hashside_todo: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            hashside_todo: HashsideTodo::default(),
         };
         tracing::info!(
             target: "rsm",
@@ -1732,23 +1747,26 @@ impl QLog {
     /// `hot` bytes — what pops of consumers near the head read — stay cached.
     /// A truncation or a reopen can only make a later call hand out bytes the
     /// kernel already dropped (harmless), never skip one still hot.
-    pub(crate) fn take_cold_ranges(&self, hot: u64) -> Vec<(u64, u64, u64)> {
-        // Walk back `hot` bytes from the end: the boundary below which every
-        // byte is cold.
-        let mut remaining = hot;
-        let mut boundary: Option<(u64, u64)> = None;
-        for m in self.files.iter().rev() {
-            if m.bytes <= remaining {
-                remaining -= m.bytes;
-                continue;
-            }
-            boundary = Some((m.id, m.bytes - remaining));
-            break;
-        }
-        let Some(b) = boundary else {
+    ///
+    /// A file that still owes its hash sidecar ([`QLog::hashside_todo`]) stays
+    /// too, with everything after it, for at most `hold` bytes more
+    /// ([`hashside_hold_bytes`]): the builder reads the whole file.
+    pub(crate) fn take_cold_ranges(&self, hot: u64, hold: u64) -> Vec<(u64, u64, u64)> {
+        let Some(mut b) = self.bytes_behind(hot) else {
             return Vec::new();
         };
         let mut mark = self.drop_mark.lock_unpoisoned();
+        if hold > 0 {
+            let owed = {
+                let todo = self.hashside_todo.lock_unpoisoned();
+                let ids = todo.waiting.iter().chain(&todo.building);
+                ids.copied().filter(|id| still_cached(*id, *mark)).min()
+            };
+            if let Some(id) = owed {
+                let least = self.bytes_behind(hot.saturating_add(hold));
+                b = b.min((id, 0).max(least.unwrap_or((0, 0))));
+            }
+        }
         if b <= *mark {
             return Vec::new();
         }
@@ -1767,6 +1785,19 @@ impl QLog {
         }
         *mark = b;
         out
+    }
+
+    /// The position `n` bytes before the log's end; `None`: the log is not
+    /// longer than that.
+    fn bytes_behind(&self, n: u64) -> Option<(u64, u64)> {
+        let mut remaining = n;
+        for m in self.files.iter().rev() {
+            if m.bytes > remaining {
+                return Some((m.id, m.bytes - remaining));
+            }
+            remaining -= m.bytes;
+        }
+        None
     }
 
     /// The shared read cache handle of this log (for off-lock committed hash
@@ -3071,9 +3102,16 @@ impl QLog {
     /// sidecar yet, planned for [`HashsidePlan::run`]. A file gone (reclaimed)
     /// or no longer sealed is skipped; one whose index the boot has not
     /// checked yet ([`QLog::check_index`]) waits for a later pass.
+    ///
+    /// Files still in the page cache go first: one that left it is read from
+    /// the disk, and taking those in order made every file after them leave
+    /// it too ([`hashside_hold_bytes`]).
     pub(crate) fn hashside_plan(&self) -> Option<HashsidePlan> {
+        let mark = *self.drop_mark.lock_unpoisoned();
         let mut todo = self.hashside_todo.lock_unpoisoned();
-        while let Some(id) = todo.pop_front() {
+        loop {
+            let cached = todo.waiting.iter().position(|id| still_cached(*id, mark));
+            let id = todo.waiting.remove(cached.unwrap_or(0))?;
             let Ok(i) = self.files.binary_search_by_key(&id, |m| m.id) else {
                 continue;
             };
@@ -3085,22 +3123,23 @@ impl QLog {
                 continue;
             };
             if !meta.checked {
-                todo.push_back(id);
+                todo.waiting.push_back(id);
                 return None;
             }
+            todo.building.push(id);
             return Some(HashsidePlan {
+                owed: self.hashside_todo.clone(),
                 dir: self.dir.clone(),
                 file_id: id,
                 file_bytes: meta.bytes,
                 view: view.clone(),
             });
         }
-        None
     }
 
     /// Files waiting for a hash sidecar (tests and the pass's log line).
     pub(crate) fn hashside_pending(&self) -> usize {
-        self.hashside_todo.lock_unpoisoned().len()
+        self.hashside_todo.lock_unpoisoned().waiting.len()
     }
 
     /// PLAN_RAFT_DRAIN_FIX P3.1: the committed records of `pid` that overlap ANY
@@ -4770,10 +4809,22 @@ impl FileReads {
 /// and its mapped index, taken under the log's READ lock in a few
 /// microseconds; everything else runs OUTSIDE the lock ([`HashsidePlan::run`]).
 pub(crate) struct HashsidePlan {
+    owed: HashsideTodo,
     dir: PathBuf,
     file_id: u64,
     file_bytes: u64,
     view: Arc<index::View>,
+}
+
+impl Drop for HashsidePlan {
+    /// Built or failed: the file is not held in the page cache any more
+    /// ([`QLog::take_cold_ranges`]).
+    fn drop(&mut self) {
+        let mut owed = self.owed.lock_unpoisoned();
+        if let Some(i) = owed.building.iter().position(|id| *id == self.file_id) {
+            owed.building.swap_remove(i);
+        }
+    }
 }
 
 impl HashsidePlan {
@@ -6260,6 +6311,31 @@ pub fn drop_behind_bytes() -> u64 {
     static V: OnceLock<u64> = OnceLock::new();
     *V.get_or_init(|| {
         (env_usize("QUEEN_QLOG_DROP_BEHIND_MB").unwrap_or(DROP_BEHIND_DEFAULT_MB) as u64)
+            .saturating_mul(1 << 20)
+    })
+}
+
+/// Default of [`hashside_hold_bytes`], in MiB.
+const HASHSIDE_HOLD_DEFAULT_MB: usize = 1024;
+
+/// `QUEEN_QLOG_HASH_SIDECARS_HOLD_MB` (default 1024; 0 = off): how much more of
+/// a log than its hot tail ([`drop_behind_bytes`]) may stay in the page cache
+/// while a sealed file waits for its hash sidecar ([`hashside`]). Clean pages
+/// the kernel can take back; a builder further behind reads from the disk.
+///
+/// Without it a file left the page cache once 256 MiB were written after it,
+/// about 0.8 s at 4M msg/s of 256 bytes, and the builder looks for work every
+/// half second. From the first file it met too late it read the log from the
+/// disk as fast as it was written, and never caught up: 0 MB/s read at 3M
+/// msg/s, 250 to 330 MB/s beside 600 MB/s of writes from 3.5M on, and pushes
+/// that stalled for seconds (three GCP nodes, 2026-12-22).
+pub fn hashside_hold_bytes() -> u64 {
+    static V: OnceLock<u64> = OnceLock::new();
+    *V.get_or_init(|| {
+        if !hashside::enabled() {
+            return 0;
+        }
+        (env_usize("QUEEN_QLOG_HASH_SIDECARS_HOLD_MB").unwrap_or(HASHSIDE_HOLD_DEFAULT_MB) as u64)
             .saturating_mul(1 << 20)
     })
 }

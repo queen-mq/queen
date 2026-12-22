@@ -2401,16 +2401,16 @@ fn drop_behind_hands_out_each_cold_byte_once_and_keeps_the_hot_tail() {
     fill(&mut q, 1, 4);
     let total: u64 = q.files().iter().map(|f| f.bytes).sum();
     assert!(total <= hot, "{total}");
-    assert!(q.take_cold_ranges(hot).is_empty());
+    assert!(q.take_cold_ranges(hot, 0).is_empty());
 
     // Grow it across several files, taking the cold ranges as a syncer
     // would after each group.
     let mut taken: Vec<(u64, u64, u64)> = Vec::new();
     for i in 4..60u64 {
         append_one(&mut q, i, 1, i, 1_000 + i as i64);
-        taken.extend(q.take_cold_ranges(hot));
+        taken.extend(q.take_cold_ranges(hot, 0));
         // Asked again with nothing new: nothing.
-        assert!(q.take_cold_ranges(hot).is_empty());
+        assert!(q.take_cold_ranges(hot, 0).is_empty());
     }
     assert!(q.file_count() >= 4, "{} files", q.file_count());
 
@@ -2453,6 +2453,72 @@ fn drop_behind_hands_out_each_cold_byte_once_and_keeps_the_hot_tail() {
     for i in 0..60u64 {
         assert_eq!(q.read_payload(1, i).unwrap(), Some(payload(i, 96)));
     }
+}
+
+/// 2026-12-22: a sealed file stays in the page cache until its hash sidecar is
+/// built, within a bound, and the builder takes the files still there first.
+/// Without it a builder that fell behind once read the log from the disk for
+/// good.
+#[test]
+fn drop_behind_waits_for_the_hash_sidecars_within_its_bound() {
+    let td = TmpDir::new("drop-behind-side");
+    let (mut q, _) = QLog::open(td.path(), 9, QLogOptions::testing(1024)).unwrap();
+    let (hot, hold) = (1500u64, 6000u64);
+    let len = |q: &QLog| q.files().iter().map(|f| f.bytes).sum::<u64>();
+    let mut n = 0u64;
+    let mut grow = |q: &mut QLog, to: u64| {
+        while len(q) < to {
+            append_one(q, n, 1, n, 1_000 + n as i64);
+            n += 1;
+        }
+    };
+
+    // Past the hot tail, every sealed file owes its sidecar: nothing goes.
+    grow(&mut q, hot + 3000);
+    let first = q.files()[0];
+    assert!(first.sealed);
+    assert!(q.take_cold_ranges(hot, hold).is_empty(), "dropped unread");
+
+    // Still nothing while the first is being read; it goes once that ends.
+    let plan = q.hashside_plan().expect("a file is owed");
+    assert!(
+        q.take_cold_ranges(hot, hold).is_empty(),
+        "dropped under its read"
+    );
+    plan.run().expect("sidecar");
+    drop(plan);
+    assert_eq!(
+        q.take_cold_ranges(hot, hold),
+        vec![(first.id, 0, first.bytes)]
+    );
+
+    // No builder: the hold ends `hold` bytes behind the hot tail.
+    grow(&mut q, hot + hold + 5000);
+    let gone: u64 = q
+        .take_cold_ranges(hot, hold)
+        .iter()
+        .map(|(_, from, to)| to - from)
+        .sum();
+    assert_eq!(first.bytes + gone, len(&q) - hot - hold);
+
+    // The next file built is one still in the page cache, not the oldest.
+    let mark = *q.drop_mark.lock().unwrap();
+    let next = q.hashside_plan().expect("files are owed").file_id;
+    assert!((next, 0) >= mark, "file {next}, dropped up to {mark:?}");
+
+    // Every one is built in the end, and the usual tail is all that stays.
+    while let Some(plan) = q.hashside_plan() {
+        plan.run().expect("sidecar");
+    }
+    q.take_cold_ranges(hot, hold);
+    let (id, at) = *q.drop_mark.lock().unwrap();
+    let kept: u64 = q
+        .files()
+        .iter()
+        .filter(|m| m.id >= id)
+        .map(|m| m.bytes)
+        .sum();
+    assert_eq!(kept - at, hot);
 }
 
 // ---------------------------------------------------------------------------
