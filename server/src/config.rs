@@ -1673,6 +1673,12 @@ fn ",
                 }
             }
             let mut by_hand = parsed_by_hand(source);
+            // Parsed as a number elsewhere, `ordinal` (every node of a
+            // StatefulSet) is no id at all.
+            assert!(
+                !by_hand.contains(&r#""QUEEN_RAFT_NODE_ID""#) || file.ends_with("raft/cluster.rs"),
+                "{file}: the node's id goes through node_id_from_env"
+            );
             by_hand.retain(|name| !OTHERS.contains(name));
             assert!(
                 by_hand.is_empty(),

@@ -120,10 +120,7 @@ pub fn public_router(
         kv: Arc::new(RsmKv::new(rsm)),
         broker: broker.clone(),
         node: crate::rsm::dashboard::node_label(
-            std::env::var("QUEEN_RAFT_NODE_ID")
-                .ok()
-                .and_then(|v| v.trim().parse().ok())
-                .unwrap_or(1),
+            crate::rsm::replicator::raft::cluster::node_id_from_env().unwrap_or(1),
         ),
         s3: s3_hooks(),
     })?;

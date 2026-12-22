@@ -701,11 +701,7 @@ impl ApplyConfig {
             if let Some(set) = crate::config::env_u64_or_off("QUEEN_RAFT_DURABLE_PHASE_MS") {
                 return set.map(|ms| ms % period_ms);
             }
-            let id = std::env::var("QUEEN_RAFT_NODE_ID")
-                .ok()?
-                .trim()
-                .parse::<u64>()
-                .ok()?;
+            let id = crate::rsm::replicator::raft::cluster::node_id_if_set()?;
             Some(golden_phase(id, period_ms))
         }
         let d = ApplyConfig::default();

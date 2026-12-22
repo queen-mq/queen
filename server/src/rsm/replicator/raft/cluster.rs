@@ -243,9 +243,19 @@ pub fn group_raft_addr(addr: &str, group: usize) -> Result<String, String> {
 /// trailing number of `HOSTNAME` plus one (`queen-0` is node 1).
 pub fn node_id_from_env() -> Result<NodeId, String> {
     let raw = std::env::var("QUEEN_RAFT_NODE_ID").unwrap_or_else(|_| "1".into());
+    node_id(&raw, &std::env::var("HOSTNAME").unwrap_or_default())
+}
+
+/// [`node_id_from_env`] when the id is set: `None` for a node that runs
+/// alone, and for an id the boot refuses.
+pub fn node_id_if_set() -> Option<NodeId> {
+    std::env::var_os("QUEEN_RAFT_NODE_ID")?;
+    node_id_from_env().ok()
+}
+
+fn node_id(raw: &str, host: &str) -> Result<NodeId, String> {
     let raw = raw.trim();
     if raw.eq_ignore_ascii_case("ordinal") {
-        let host = std::env::var("HOSTNAME").unwrap_or_default();
         let digits: String = host
             .chars()
             .rev()
@@ -283,6 +293,22 @@ mod tests {
         assert_eq!(c.members.len(), 3);
         assert_eq!(c.members[&2], QueenNode::new("b:7402", "b:6632"));
         assert_eq!(c.listen, "0.0.0.0:7402");
+    }
+
+    #[test]
+    fn a_node_is_named_by_a_number_or_by_its_place_in_a_stateful_set() {
+        assert_eq!(node_id(" 7 ", "queen-2"), Ok(7));
+        assert_eq!(node_id("ordinal", "queen-0"), Ok(1));
+        assert_eq!(node_id("Ordinal", "queen-sc4-12"), Ok(13));
+        for (raw, host) in [
+            ("0", "queen-0"),
+            ("", "queen-0"),
+            ("one", "queen-0"),
+            ("ordinal", "queen"),
+            ("ordinal", ""),
+        ] {
+            assert!(node_id(raw, host).is_err(), "{raw:?} on {host:?}");
+        }
     }
 
     #[test]
