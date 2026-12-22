@@ -323,6 +323,60 @@
       (is (seq (filter #(= :poll (:f %)) ops)))
       (is (every? :final? (filter #(= :poll (:f %)) ops))))))
 
+(defn- log-reader
+  "Answers final reads as a consumer of a log would: an :assign puts its keys
+  at offset 0, a poll returns the next 500 records (max.poll.records), key
+  after key, with the high watermark of every assigned key, a :crash forgets
+  the consumer. Every key holds `len` records; `ends` collects the keys a poll
+  read to their end."
+  [len ends]
+  (let [at (atom (sorted-map))]
+    (fn [op]
+      (case (:f op)
+        :crash  (do (reset! at (sorted-map))
+                    (assoc op :type :info))
+        :assign (do (reset! at (into (sorted-map) (map (fn [k] [k 0])) (:value op)))
+                    (assoc op :type :ok))
+        :poll   (let [reads (loop [left 500, ks (seq @at), reads (sorted-map)]
+                              (if (or (nil? ks) (zero? left))
+                                reads
+                                (let [[k o] (first ks)
+                                      m     (min left (- len o))]
+                                  (recur (- left m)
+                                         (next ks)
+                                         (cond-> reads
+                                           (pos? m) (assoc k (mapv (fn [i] [i i])
+                                                                   (range o (+ o m)))))))))]
+                  (swap! at #(reduce-kv (fn [a k rs] (assoc a k (inc (first (peek rs))))) % reads))
+                  (swap! ends into (for [[k rs] reads :when (= (dec len) (first (peek rs)))] k))
+                  (assoc op
+                         :type  :ok
+                         :value [[:poll reads]]
+                         :hwm   (into {} (map (fn [k] [k (dec len)])) (keys @at))))
+        (assoc op :type :ok)))))
+
+(deftest final-reads-reach-every-end
+  ; A 10 s cycle reads less than the whole log (campaign 13: ~9,500 records
+  ; of 27,000 to 36,000). While every cycle was assigned every key from its
+  ; start again, each read the same first keys and none the last ones: six
+  ; tests called acknowledged messages unseen.
+  (gen/init!)
+  (let [n    100
+        ends (atom #{})
+        ops  (run-one-thread
+               (gen/clients (gen/each-thread (w/final-polls (atom (zipmap (range n) (repeat -1))))))
+               (log-reader 1000 ends)
+               120)
+        assigned (->> ops (filter #(= :assign (:f %))) (map (comp count :value)))]
+    (testing "the log takes more than one cycle"
+      (is (< 1 (count assigned)) (pr-str assigned)))
+    (testing "every key is read to its end within the final time limit"
+      (is (= (set (range n)) @ends)))
+    (testing "and the thread stops there"
+      (is (< (/ (:time (last ops)) 1e9) 100)))
+    (testing "a cycle is assigned only the keys not read to their end yet"
+      (is (apply > assigned) (pr-str assigned)))))
+
 (deftest final-reads-are-plain-polls
   ; Under --txn a final read was a transaction: 12 threads committed one
   ; group's offsets on ~190 partitions at once, and the commits hung 30 s.

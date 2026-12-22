@@ -3,6 +3,8 @@
   and where test queues and KV keys live. No cluster."
   (:require [clojure.string :as str]
             [clojure.test :refer :all]
+            [clojure.tools.cli :as cli]
+            [jepsen.queen.core :as core]
             [jepsen.queen.kv :as kv]
             [jepsen.queen.namespaces :as nsm]
             [jepsen.queen.workload.register]))
@@ -39,6 +41,23 @@
   (testing "--raft-one-port: every group on the base raft port"
     (is (= "0" (get (nsm/db-env {:namespace-groups 2, :raft-one-port true} 5)
                     "QUEEN_RAFT_GROUP_PORTS")))))
+
+;; `--env` as the command line parses it: a map sorted by its (string) keys.
+;; Every Kafka test of campaign 13 that set one failed each of its operations
+;; on a keyword looked up in it (2026-12-22).
+(deftest kafka-buckets
+  (let [env   (fn [s] (:env (:options (cli/parse-opts ["--env" s] core/cli-opts))))
+        other (env "QUEEN_STORE_REPACK_EVERY_S=30")
+        subs  [["n1" "n2" "n3"] ["n4" "n5" "n6"]]]
+    (testing "--env without the bucket setting: the facade's default"
+      (is (= 0 (nsm/kafka-buckets {:env other, :extra-env other})))
+      (is (= 32 (nsm/kafka-buckets {:env other, :extra-env other, :sub-clusters subs}))))
+    (testing "--env with it"
+      (doseq [k ["QUEEN_KAFKA_BUCKETS" "KAFKA_BUCKETS"]]
+        (is (= 8 (nsm/kafka-buckets {:env (env (str "A=1," k "=8")), :sub-clusters subs})))))
+    (testing "no --env"
+      (is (= 0 (nsm/kafka-buckets {})))
+      (is (= 0 (nsm/kafka-buckets {:env {}, :extra-env nil}))))))
 
 (deftest placement
   (let [t {:namespace-groups 2, :queue-names ["jepsen-0" "jepsen-1" "jepsen-2" "jepsen-3"]}]

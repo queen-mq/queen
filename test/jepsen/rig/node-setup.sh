@@ -12,7 +12,12 @@ grep -qF "$CTL_KEY" /root/.ssh/authorized_keys 2>/dev/null || echo "$CTL_KEY" >>
 chmod 600 /root/.ssh/authorized_keys
 echo 'PermitRootLogin prohibit-password' > /etc/ssh/sshd_config.d/99-jepsen.conf
 systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true
-grep -q ' n1$' /etc/hosts || printf '%s\n' "$HOSTS" >> /etc/hosts
+# The rig's names, in place of the ones there: a node kept while its controller
+# was made new had the old one's address (campaign 13: no Postgres test reached
+# its database).
+grep -vE ' (ctl|n[0-9]+)$' /etc/hosts > /etc/hosts.new || true
+printf '%s\n' "$HOSTS" >> /etc/hosts.new
+cat /etc/hosts.new > /etc/hosts && rm /etc/hosts.new
 apt-get -qq update >/dev/null
 apt-get -qq install -y iptables iproute2 psmisc curl wget faketime netcat-openbsd fuse3 libfuse3-dev git \
   build-essential cmake pkg-config tar bzip2 unzip rsyslog logrotate ntpdate python3 >/dev/null 2>&1

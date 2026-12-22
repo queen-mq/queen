@@ -128,9 +128,10 @@
   "QUEEN_KAFKA_BUCKETS as the nodes have it: --env's, else the facade's
   default, 32 under --sub-clusters and 0 (no buckets) without."
   [test]
+  ; The keys are strings, and --env's map is sorted by them: looking a
+  ; keyword up in it throws.
   (let [env (merge (:env test) (:extra-env test))
-        v   (or (get env "QUEEN_KAFKA_BUCKETS") (get env "KAFKA_BUCKETS")
-                (get env :QUEEN_KAFKA_BUCKETS) (get env :KAFKA_BUCKETS))]
+        v   (or (get env "QUEEN_KAFKA_BUCKETS") (get env "KAFKA_BUCKETS"))]
     (cond v                         (parse-long (str v))
           (sub-cluster-mode? test)  32
           :else                     0)))

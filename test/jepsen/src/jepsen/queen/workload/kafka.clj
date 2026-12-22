@@ -673,14 +673,19 @@
 (defrecord FinalPolls [target-offsets gen]
   ; kafka/FinalPolls, except that a final poll reads each key to the high
   ; watermark it reports as well as to its target (sends of unknown offset
-  ; leave the target short of the end), and that a key whose target is -1
+  ; leave the target short of the end), that a key whose target is -1
   ; (written only by such sends) is satisfied by its high watermark alone:
-  ; there may be nothing to read.
+  ; there may be nothing to read, and that an :assign takes only the keys
+  ; still short of their end: a cycle (final-polls) reads less than the whole
+  ; log, and one assigned every key again would read the same first keys.
   gen/Generator
   (op [this test context]
     (when-not (empty? target-offsets)
       (when-let [[op gen'] (gen/op gen test context)]
-        [op (assoc this :gen gen')])))
+        [(if (and (map? op) (#{:assign :debug-topic-partitions} (:f op)))
+           (assoc op :value (keys target-offsets))
+           op)
+         (assoc this :gen gen')])))
 
   (update [this test context {:keys [type f] :as event}]
     (if (and (= :ok type) (= :poll f))
@@ -714,8 +719,10 @@
   partitions, every tracked key assigned from its start, and polls (with the
   high watermarks) until it has read up to every target. The cycle starts
   over every 10 s, so a client that was reopened, or whose :assign failed,
-  is assigned again. A final read (:final?) is a plain poll, also under
-  --txn: it commits nothing."
+  is assigned again, with the keys it has not read to their end yet
+  (FinalPolls): 10 s read about 9,500 records (polls of 500), and a test
+  writes several times that. A final read (:final?) is a plain poll, also
+  under --txn: it commits nothing."
   [offsets]
   (delay
     (let [offsets @offsets]
