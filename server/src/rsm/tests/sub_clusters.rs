@@ -2289,24 +2289,23 @@ async fn sub_cluster_ephemeral_controls_and_kafka_topology_and_buckets() {
 
     // 1. Sub-cluster 1 nodes expose `members()` (enabling local HRW ephemeral
     //    placement) and `ephemeral_control()`.
-    let m1 = sub1[0].router.members().expect("sub1 exposes members()");
-    assert_eq!(m1.node_id, sub1[0].id, "{m1:?}");
-    assert!(m1.leader.is_some(), "{m1:?}");
-    let leader_sc1 = sub1
+    let end = Instant::now() + Duration::from_secs(20);
+    loop {
+        let m1 = sub1[0].router.members().expect("sub1 exposes members()");
+        assert_eq!(m1.node_id, sub1[0].id, "{m1:?}");
+        // None for a moment while the leadership moves: a group hands it to
+        // its preferred node shortly after it starts.
+        if m1.leader.is_some() {
+            break;
+        }
+        assert!(Instant::now() < end, "no leader: {m1:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let view = sub1
         .iter()
-        .find(|n| n.router.members().and_then(|m| m.view).is_some())
+        .find_map(|n| n.router.members().and_then(|m| m.view))
         .expect("sub1 leader has MembersView");
-    assert_eq!(
-        leader_sc1
-            .router
-            .members()
-            .unwrap()
-            .view
-            .unwrap()
-            .members
-            .len(),
-        3
-    );
+    assert_eq!(view.members.len(), 3);
 
     // 2. Kill-switch and ephemeral quota grant written on sub-cluster 0 mirror
     //    via the catalog to sub-cluster 1's `ephemeral_control()`.

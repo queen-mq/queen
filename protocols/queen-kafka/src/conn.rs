@@ -795,10 +795,14 @@ mod tests {
             Compression, Record, RecordBatchEncoder, RecordEncodeOptions, TimestampType,
         };
 
+        /// A staged produce: transactional id, producer id and epoch, topic,
+        /// partition, number of records.
+        type Staged = (String, i64, i16, String, i32, usize);
+
         struct SubClusterMock {
             view: ClusterView,
             calls: Mutex<Vec<(String, String, Option<String>)>>,
-            staged: Mutex<Vec<(String, i64, i16, String, i32, usize)>>,
+            staged: Mutex<Vec<Staged>>,
             placed: Mutex<Vec<(String, u32)>>,
         }
 

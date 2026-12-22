@@ -1843,8 +1843,8 @@ mod tests {
         {
             let mut buffers = m.buffers.lock().unwrap();
             let buf = buffers.get_mut(&at).unwrap();
-            let items = buf.items.drain(..).collect();
-            let refusals = buf.refusals.drain(..).collect();
+            let items = std::mem::take(&mut buf.items);
+            let refusals = std::mem::take(&mut buf.refusals);
             drop(buffers);
             drop(InFlight {
                 manager: &m,
