@@ -4146,6 +4146,117 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A word that is no ack status is a nack, whichever way the ack comes:
+    /// a misspelled `failed` must not retire its message.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn a_misspelled_ack_status_retires_no_message() {
+        use std::time::Duration;
+
+        use serde_json::{json, Value};
+
+        use crate::rsm::facade::{AckReq, ApiReq, Deadline, PushReq, ReqCtx, TxnReq};
+
+        let dir = std::env::temp_dir().join(format!(
+            "queen-raft-ack-status-{}-{}",
+            std::process::id(),
+            crate::util::uuidv7_bytes()[15]
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::env::set_var("QUEEN_RAFT_MAP_BYTES", (256usize << 20).to_string());
+        let rsm: Arc<dyn crate::rsm::facade::Rsm> = Arc::new(
+            crate::rsm::facade::real::RaftFacade::open_with(
+                &crate::rsm::facade::RsmBuildCtx {
+                    data_dir: dir.display().to_string(),
+                    notifier: crate::notify::Notifier::new(false),
+                    disk_high_pct: 100.0,
+                    disk_low_pct: 100.0,
+                },
+                crate::rsm::batcher::BatcherConfig::from_env(),
+            )
+            .expect("open facade"),
+        );
+        let st =
+            super::build_raft_state_with(&raft_config(), Some(rsm.clone())).expect("raft state");
+        let ctx = || {
+            ReqCtx::new(
+                crate::config::DEFAULT_TENANT,
+                Deadline::after(Duration::from_secs(20)),
+            )
+        };
+        let configure = ApiReq {
+            method: "POST".into(),
+            path: "/api/v1/configure".into(),
+            query: None,
+            body: br#"{"queue":"typo","options":{"retryDelay":0,"retryLimit":5}}"#.to_vec(),
+        };
+        let out = rsm.api(ctx(), configure).await.expect("configure");
+        assert_eq!(out.status, 200, "{}", out.body);
+
+        let pop = |partition: String| {
+            let st = st.clone();
+            async move {
+                let (s, _, text) =
+                    pop_partition(&st, "typo", &partition, params(None, false, 1000)).await;
+                let got: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+                (s, got)
+            }
+        };
+        let words = [
+            ("fail", false),
+            ("done", false),
+            ("failed", false),
+            ("retry", false),
+            ("completed", true),
+            ("Success", true),
+            ("acked", true),
+            ("ok", true),
+            ("", true),
+        ];
+        for way in ["ack", "batch", "transaction"] {
+            for (word, retires) in words {
+                let partition = format!("{way}-{word}");
+                let raw =
+                    json!({"items": [{"queue": "typo", "partition": partition, "payload": 1}]});
+                let raw = raw.to_string().into_bytes();
+                rsm.push(ctx(), PushReq { raw }).await.expect("push");
+                let (s, got) = pop(partition.clone()).await;
+                assert_eq!(s, StatusCode::OK, "{partition}: {got}");
+                let mut ack = json!({
+                    "transactionId": got["messages"][0]["transactionId"],
+                    "partitionId": got["partitionId"],
+                    "leaseId": got["leaseId"],
+                    "status": word,
+                });
+                if way == "transaction" {
+                    ack["type"] = "ack".into();
+                    let raw = json!({"operations": [ack]}).to_string().into_bytes();
+                    rsm.transaction(ctx(), TxnReq { raw })
+                        .await
+                        .expect("transaction");
+                } else {
+                    let raw = match way {
+                        "ack" => ack,
+                        _ => json!({"acknowledgments": [ack]}),
+                    };
+                    let req = AckReq {
+                        queue: None,
+                        group: "__QUEUE_MODE__".into(),
+                        raw: raw.to_string().into_bytes(),
+                    };
+                    rsm.ack(ctx(), req).await.expect("ack");
+                }
+                let (s, again) = pop(partition.clone()).await;
+                let want = match retires {
+                    true => StatusCode::NO_CONTENT,
+                    false => StatusCode::OK,
+                };
+                assert_eq!(s, want, "after {way} with {word:?}: {again}");
+            }
+        }
+        drop((st, rsm));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// `PopParams` of a pop: its group (from the start), whether it waits,
     /// and for how long.
     fn params(group: Option<&str>, wait: bool, timeout_ms: u64) -> serde_json::Value {

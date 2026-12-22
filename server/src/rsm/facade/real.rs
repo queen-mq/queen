@@ -5409,12 +5409,15 @@ struct AckFlat {
     error: Option<String>,
 }
 
+/// An ack's `status`. None is a completion. A word that is none of these is a
+/// nack, as on ephemeral queues and in a stream's cycle: a misspelled `failed`
+/// must not retire its message.
 fn ack_status_of(s: Option<&str>) -> AckStatus {
     match s.map(|x| x.to_ascii_lowercase()).as_deref() {
-        Some("failed") => AckStatus::Failed,
+        None | Some("" | "completed" | "success" | "acked" | "ok") => AckStatus::Ok,
         Some("dlq") => AckStatus::Dlq,
         Some("retry") => AckStatus::Retry,
-        _ => AckStatus::Ok,
+        Some(_) => AckStatus::Failed,
     }
 }
 

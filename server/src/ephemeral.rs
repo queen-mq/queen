@@ -1781,9 +1781,9 @@ pub enum AckStatus {
 }
 
 impl AckStatus {
-    /// Absent status = completed, the durable wire's rule
-    /// (`handlers::normalize_ack_status`). Anything unrecognized is a nack, for
-    /// the same reason it is there: a typo must not silently retire a message.
+    /// Absent status = completed, the durable wire's rule (`ack_status_of` in
+    /// `rsm/facade/real.rs`). Anything unrecognized is a nack, for the same
+    /// reason it is there: a typo must not silently retire a message.
     pub fn parse(s: Option<&str>) -> AckStatus {
         match s {
             None => AckStatus::Completed,
