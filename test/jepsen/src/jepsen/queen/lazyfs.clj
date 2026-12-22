@@ -56,11 +56,13 @@
   (lazyfs/mount! lfs))
 
 (defn umount!
-  "Unmounts (if mounted) and removes the lazyfs directories."
+  "Unmounts lazyfs, if there is one, and removes its directories. It does not
+  ask `mounted?` first: when the lazyfs process has died its mount is still
+  there, `mountpoint` says no, and `rm -rf` cannot remove the directory. Every
+  later test on that node then failed in its setup (36 in a row, 2026-12-22)."
   [lfs]
   (c/su
-    (when (mounted? lfs)
-      (meh (c/exec :fusermount :-uz (:dir lfs))))
+    (meh (c/exec :fusermount :-uz (:dir lfs)))
     (c/exec :rm :-rf (:lazyfs-dir lfs))))
 
 (defn- log-count
