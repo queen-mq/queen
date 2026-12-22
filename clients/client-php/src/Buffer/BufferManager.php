@@ -5,6 +5,7 @@ namespace Queen\Buffer;
 use Queen\Http\HttpClient;
 use Queen\Http\RouteHint;
 use Queen\Support\Defaults;
+use Queen\Support\PushResults;
 
 class BufferManager
 {
@@ -12,10 +13,22 @@ class BufferManager
     /** @var array<string, MessageBuffer> */
     private array $buffers = [];
     private int $flushCount = 0;
+    private int $dropped = 0;
+    private ?\Closure $onError;
+    /** @var array<string, float> the reports made in the error log, each with when */
+    private array $said = [];
 
-    public function __construct(HttpClient $httpClient)
+    /**
+     * @param callable(list<array>, \Throwable): void|null $onError Called with
+     *   the messages the broker refused MessageBuffer::MAX_REFUSED_ATTEMPTS
+     *   times, which are dropped then, and why. What it throws ends the flush,
+     *   and the caller of that gets it. Null: they are reported in PHP's error
+     *   log.
+     */
+    public function __construct(HttpClient $httpClient, ?callable $onError = null)
     {
         $this->httpClient = $httpClient;
+        $this->onError = $onError === null ? null : $onError(...);
     }
 
     /**
@@ -96,6 +109,11 @@ class BufferManager
      *
      * The deadline bounds the retry loop and is checked BETWEEN attempts; a
      * single in-flight POST is bounded by the HTTP client's own timeoutMillis.
+     *
+     * A POST that succeeds can still refuse messages: the answer has a status
+     * for each (PushResults). Those go back to the front too and are sent
+     * again, until they are refused for the last time: then they are dropped
+     * and reported.
      */
     private function sendUntilDrained(
         string $queueAddress,
@@ -119,27 +137,76 @@ class BufferManager
                 break;
             }
 
+            $durable = $destination->sink->path === '/api/v1/push';
             try {
-                $route = $destination->sink->path === '/api/v1/push' ? RouteHint::forPush($messages) : null;
-                $this->httpClient->post($destination->sink->path, $destination->format($messages), route: $route);
+                $route = $durable ? RouteHint::forPush($messages) : null;
+                $answer = $this->httpClient->post($destination->sink->path, $destination->format($messages), route: $route);
                 $this->flushCount++;
+                $error = null;
             } catch (\Throwable $error) {
                 $buffer->restoreMessages($messages);
-
-                // Give up only when the next attempt could not start inside
-                // the deadline. The first attempt always happens, so a caller
-                // with a tiny maxWaitMillis still gets one real try before the
-                // raise rather than an unattempted failure.
-                if (microtime(true) + ($retryDelayMicros / 1000000) > $deadline) {
-                    throw $error;
-                }
-
-                usleep($retryDelayMicros);
             }
+
+            if ($error === null) {
+                $refused = $durable ? PushResults::refused(count($messages), $answer) : [];
+                $dropped = $buffer->takeBack($messages, $refused);
+                if ($dropped !== []) {
+                    $this->reportDropped($queueAddress, $dropped, reset($refused));
+                }
+                if (count($refused) === count($dropped)) {
+                    continue;
+                }
+                $error = new \RuntimeException(sprintf(
+                    '%d of %d buffered message(s) for %s refused by the broker, still in the buffer: %s',
+                    count($refused) - count($dropped),
+                    count($messages),
+                    $queueAddress,
+                    reset($refused)
+                ));
+            }
+
+            // Give up only when the next attempt could not start inside the
+            // deadline. The first attempt always happens, so a caller with a
+            // tiny maxWaitMillis still gets one real try before the raise
+            // rather than an unattempted failure.
+            if (microtime(true) + ($retryDelayMicros / 1000000) > $deadline) {
+                throw $error;
+            }
+
+            usleep($retryDelayMicros);
         }
 
         if ($retireWhenDrained && $buffer->getMessageCount() === 0) {
             unset($this->buffers[$queueAddress]);
+        }
+    }
+
+    /**
+     * Say that messages are lost: to the hook, else in the error log, the same
+     * report at most every 30 s.
+     *
+     * @param list<array> $messages
+     */
+    private function reportDropped(string $queueAddress, array $messages, string $why): void
+    {
+        $this->dropped += count($messages);
+        $error = new \RuntimeException(sprintf(
+            '%d buffered message(s) for %s refused by the broker %d times and dropped: %s',
+            count($messages),
+            $queueAddress,
+            MessageBuffer::MAX_REFUSED_ATTEMPTS,
+            $why
+        ));
+        if ($this->onError !== null) {
+            ($this->onError)($messages, $error);
+            return;
+        }
+
+        $report = $error->getMessage();
+        $now = microtime(true);
+        if ($now - ($this->said[$report] ?? 0.0) >= 30.0) {
+            $this->said[$report] = $now;
+            error_log("[queen buffer] {$report}");
         }
     }
 
@@ -221,25 +288,39 @@ class BufferManager
 
         $results = HttpClient::settleAll($promises);
 
-        // Collect the failures per address, keeping the batches in the order
-        // they were extracted. They have to be restored in ONE pass per
-        // address: restoring them one at a time as the results are walked
-        // unshifts each failed batch in front of the previous one, which
-        // reverses the stream for any buffer that failed more than one batch.
-        $failedByAddress = [];
+        // Collect per address what the broker does not have, keeping the
+        // batches in the order they were extracted: a batch whose request
+        // failed, and the messages refused inside an answer. They have to be
+        // put back in ONE pass per address: one at a time as the results are
+        // walked would unshift each failed batch in front of the previous one,
+        // which reverses the stream for any buffer that failed more than one.
+        $sentByAddress = [];
+        $notTakenByAddress = [];
+        ksort($results);
         foreach ($results as $i => $outcome) {
-            if ($outcome['state'] === 'fulfilled') {
-                $this->flushCount++;
+            [$messages, $address] = $batches[$i];
+            $first = count($sentByAddress[$address] ?? []);
+            foreach ($messages as $message) {
+                $sentByAddress[$address][] = $message;
+            }
+            if ($outcome['state'] !== 'fulfilled') {
+                foreach (array_keys($messages) as $at) {
+                    $notTakenByAddress[$address][$first + $at] = null;
+                }
                 continue;
             }
 
-            [$failedMessages, $failedAddress] = $batches[$i];
-            foreach ($failedMessages as $message) {
-                $failedByAddress[$failedAddress][] = $message;
+            $this->flushCount++;
+            $destination = $destinationByAddress[$address] ?? Destination::durable();
+            if ($destination->sink->path === '/api/v1/push') {
+                foreach (PushResults::refused(count($messages), $outcome['value'] ?? null) as $at => $why) {
+                    $notTakenByAddress[$address][$first + $at] = $why;
+                }
             }
         }
 
-        foreach ($failedByAddress as $address => $messages) {
+        $reports = [];
+        foreach ($sentByAddress as $address => $messages) {
             if (!isset($this->buffers[$address])) {
                 // Re-create with the buffer's OWN options. Re-creating it from
                 // Defaults::BUFFER_DEFAULTS silently retuned a caller's
@@ -257,15 +338,29 @@ class BufferManager
                     $destinationByAddress[$address] ?? null
                 );
             }
-            $this->buffers[$address]->restoreMessages($messages);
+            $notTaken = $notTakenByAddress[$address] ?? [];
+            $dropped = $this->buffers[$address]->takeBack($messages, $notTaken);
+            if ($dropped !== []) {
+                $why = array_filter($notTaken, is_string(...));
+                $reports[] = [(string) $address, $dropped, reset($why)];
+            }
+        }
+
+        // Every message is back in its buffer: a hook may throw now.
+        $retryErrors = [];
+        foreach ($reports as $report) {
+            try {
+                $this->reportDropped(...$report);
+            } catch (\Throwable $error) {
+                $retryErrors[] = $error;
+            }
         }
 
         // Retry what the concurrent pass could not deliver, one address at a
         // time, each under its own maxWaitMillis deadline. A transient failure
         // that the retry recovers from is a success, so it must not raise:
         // only messages still sitting in a buffer at the end are an error.
-        $retryErrors = [];
-        foreach (array_keys($failedByAddress) as $address) {
+        foreach (array_keys($notTakenByAddress) as $address) {
             $buffer = $this->buffers[$address] ?? null;
             if ($buffer === null || $buffer->getMessageCount() === 0) {
                 continue;
@@ -285,7 +380,7 @@ class BufferManager
             }
         }
 
-        // Throw first error if any batch is still undelivered
+        // Throw the first error: a batch still undelivered, or the hook's own
         if (!empty($retryErrors)) {
             throw $retryErrors[0];
         }
@@ -307,6 +402,7 @@ class BufferManager
             'totalBufferedMessages' => $totalBufferedMessages,
             'oldestBufferAge' => $oldestBufferAge,
             'flushesPerformed' => $this->flushCount,
+            'droppedMessages' => $this->dropped,
         ];
     }
 

@@ -4,6 +4,7 @@ package queen
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"time"
 )
 
@@ -149,6 +150,10 @@ type ClientConfig struct {
 	// NamespaceRouting tunes the "namespace" load-balancing strategy; nil
 	// keeps its defaults.
 	NamespaceRouting *NamespaceRoutingConfig
+	// OnBufferError gets the buffered messages the broker refused five times,
+	// which are dropped then, and why. It runs in the flush that dropped them.
+	// Without it they are reported on stderr.
+	OnBufferError func(items []PushItem, err error)
 }
 
 // NamespaceRoutingConfig tunes the "namespace" load-balancing strategy
@@ -469,6 +474,9 @@ type BufferStats struct {
 	TotalBufferedMessages int     `json:"totalBufferedMessages"`
 	OldestBufferAge       float64 `json:"oldestBufferAge"`
 	FlushesPerformed      int     `json:"flushesPerformed"`
+	// DroppedMessages counts the messages the broker kept refusing (see
+	// ClientConfig.OnBufferError).
+	DroppedMessages int `json:"droppedMessages"`
 }
 
 // DLQResponse is the response from a DLQ query.
@@ -539,10 +547,28 @@ type PushItem struct {
 }
 
 // PushResponse is the response for a single pushed item.
+//
+// A push succeeds as a request while the broker refuses items inside it: read
+// the Status of each. "queued" is stored, "duplicate" was stored before, and
+// "buffered" waits in this client's own buffer (a 1.x broker says it of its
+// failover file). Anything else is a refusal and nothing was stored: "error"
+// from a 2.x broker, "failed" from a 1.x one, with the reason in Error.
 type PushResponse struct {
-	Status        string `json:"status"` // "queued", "duplicate", "failed"
+	Status        string `json:"status"`
 	TransactionID string `json:"transactionId"`
 	Error         string `json:"error,omitempty"`
+}
+
+// refusal is why the broker did not take the item; "" when it has it.
+func (r PushResponse) refusal() string {
+	switch r.Status {
+	case "queued", "duplicate", "buffered":
+		return ""
+	}
+	if r.Error != "" {
+		return r.Error
+	}
+	return fmt.Sprintf("push rejected by the broker (item status: %q)", r.Status)
 }
 
 // MessageHandler is the function signature for handling a single message.

@@ -1,8 +1,8 @@
 package queen
 
 import (
-	"encoding/json"
 	"context"
+	"encoding/json"
 	"fmt"
 )
 
@@ -99,7 +99,7 @@ func (pb *PushBuilder) Execute(ctx context.Context) ([]PushResponse, error) {
 // buildItems builds the push items from payloads.
 func (pb *PushBuilder) buildItems() []PushItem {
 	items := make([]PushItem, len(pb.payloads))
-	
+
 	partition := pb.qb.partition
 	if partition == "" {
 		partition = DefaultPartition
@@ -167,10 +167,13 @@ func pushItemOf(payload interface{}) (PushItem, bool) {
 // executeBuffered adds items to the buffer.
 func (pb *PushBuilder) executeBuffered(ctx context.Context, items []PushItem) ([]PushResponse, error) {
 	key := pb.qb.getBufferKey()
-	
+
 	flushFn := func(ctx context.Context, items []PushItem) error {
-		_, err := pb.executeDirect(ctx, items)
-		return err
+		responses, err := pb.executeDirect(ctx, items)
+		if err != nil {
+			return err
+		}
+		return refusedIn(responses)
 	}
 
 	err := pb.qb.queen.bufferManager.Add(ctx, key, items, *pb.qb.bufferConfig, flushFn)
@@ -188,8 +191,8 @@ func (pb *PushBuilder) executeBuffered(ctx context.Context, items []PushItem) ([
 	}
 
 	logDebug("PushBuilder.executeBuffered", map[string]interface{}{
-		"queue":   pb.qb.queueName,
-		"count":   len(items),
+		"queue": pb.qb.queueName,
+		"count": len(items),
 	})
 
 	return responses, nil

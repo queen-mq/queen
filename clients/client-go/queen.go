@@ -63,9 +63,12 @@ func New(config interface{}) (*Queen, error) {
 		return nil, fmt.Errorf("failed to create HTTP client: %w", err)
 	}
 
+	bufferManager := NewBufferManager()
+	bufferManager.onError = clientConfig.OnBufferError
+
 	return &Queen{
 		httpClient:    httpClient,
-		bufferManager: NewBufferManager(),
+		bufferManager: bufferManager,
 		autopilotOff:  popAutopilotDisabledByEnv(),
 	}, nil
 }

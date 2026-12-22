@@ -4,8 +4,10 @@ Push builder for chaining callbacks
 
 from typing import Any, Callable, Dict, List, Optional
 
+from ..errors import PushRejectedError
 from ..http.namespace_router import push_route
 from ..utils import logger
+from ..utils.push_results import DUPLICATE, refusal_of
 
 
 class PushBuilder:
@@ -131,15 +133,31 @@ class PushBuilder:
                 duplicates = []
                 failed = []
 
-                for i, result in enumerate(results):
-                    original_item = self._formatted_items[i]
-
-                    if result.get("status") == "duplicate":
+                for original_item, result in zip(self._formatted_items, results):
+                    refusal = refusal_of(result)
+                    if refusal is not None:
+                        failed.append({**original_item, "result": result, "error": refusal})
+                    elif result["status"] == DUPLICATE:
                         duplicates.append({**original_item, "result": result})
-                    elif result.get("status") == "failed":
-                        failed.append({**original_item, "result": result, "error": result.get("error")})
-                    elif result.get("status") == "queued":
+                    else:
                         successful.append({**original_item, "result": result})
+
+                # One error for the whole call, the same for the callback and
+                # the raise. `results` is the broker's answer per item in input
+                # order: the items that did go through are in it too, which is
+                # what a caller needs to send only the rest again.
+                failure: Optional[PushRejectedError] = None
+                if failed:
+                    failure = PushRejectedError(failed, results)
+                    logger.error(
+                        "PushBuilder.execute",
+                        {
+                            "status": "failed",
+                            "count": len(failed),
+                            "total": len(results),
+                            "error": failed[0]["error"],
+                        },
+                    )
 
                 # Call appropriate callbacks
                 if duplicates and self._on_duplicate_callback:
@@ -147,17 +165,15 @@ class PushBuilder:
                         duplicates, Exception("Duplicate transaction IDs detected")
                     )
 
-                if failed and self._on_error_callback:
-                    error = Exception(failed[0].get("error") or "Push failed")
-                    await self._on_error_callback(failed, error)
+                if failure and self._on_error_callback:
+                    await self._on_error_callback(failed, failure)
 
                 if successful and self._on_success_callback:
                     await self._on_success_callback(successful)
 
                 # Only raise if no error callback is defined
-                if failed and not self._on_error_callback:
-                    logger.error("PushBuilder.execute", {"status": "failed", "count": len(failed)})
-                    raise Exception(failed[0].get("error") or "Push failed")
+                if failure and not self._on_error_callback:
+                    raise failure
 
                 logger.log(
                     "PushBuilder.execute",

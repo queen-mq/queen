@@ -6,8 +6,21 @@ use Queen\Support\Defaults;
 
 class MessageBuffer
 {
+    /**
+     * Attempts at a message the broker keeps refusing before it is dropped and
+     * reported.
+     */
+    public const MAX_REFUSED_ATTEMPTS = 5;
+
     private string $queueAddress;
     private array $messages = [];
+    /**
+     * How often each message at the front was refused, by its place; none for
+     * the places after the last one here.
+     *
+     * @var list<int>
+     */
+    private array $refusals = [];
     private array $options;
     private \Closure $flushCallback;
     private ?float $firstMessageTime = null;
@@ -223,6 +236,39 @@ class MessageBuffer
         $this->flushing = false;
     }
 
+    /**
+     * The broker answered a batch extracted from the front. What it did not
+     * take goes back there, in order. A message it refused MAX_REFUSED_ATTEMPTS
+     * times is returned instead, dropped.
+     *
+     * @param array<array> $sent every message extracted since the last call
+     * @param array<int, string|null> $notTaken by the place in $sent, ascending:
+     *   why the broker refused it, or null when its request failed
+     * @return list<array>
+     */
+    public function takeBack(array $sent, array $notTaken): array
+    {
+        $before = $this->refusals;
+        $this->refusals = [];
+        $back = [];
+        $dropped = [];
+        foreach ($notTaken as $at => $why) {
+            $refused = ($before[$at] ?? 0) + ($why === null ? 0 : 1);
+            if ($refused >= self::MAX_REFUSED_ATTEMPTS) {
+                $dropped[] = $sent[$at];
+                continue;
+            }
+            $back[] = $sent[$at];
+            $this->refusals[] = $refused;
+        }
+        array_push($this->refusals, ...array_slice($before, count($sent)));
+        if ($back !== []) {
+            $this->restoreMessages($back);
+        }
+
+        return $dropped;
+    }
+
     public function setFlushing(bool $value): void
     {
         $this->flushing = $value;
@@ -271,6 +317,7 @@ class MessageBuffer
     public function cleanup(): void
     {
         $this->messages = [];
+        $this->refusals = [];
         $this->firstMessageTime = null;
         $this->flushing = false;
     }

@@ -95,7 +95,7 @@ use std::time::Duration;
 
 pub use admin::Admin;
 pub use autopilot::ENV_POP_AUTOPILOT;
-pub use buffer::{BufferOptions, BufferStats};
+pub use buffer::{BufferOptions, BufferStats, OnBufferError};
 pub use config::{Config, HostHeader, Retry429, RetryKind};
 pub use consumer::{Cancel, ConsumeSummary, StopReason};
 pub use ephemeral::{Ephemeral, EphemeralBatch, EphemeralPushed};
@@ -155,8 +155,9 @@ impl Queen {
     /// Build a client. Validates the configuration and the TLS setup, but opens
     /// no connection — the first request does that.
     pub fn connect(config: Config) -> Result<Self> {
+        let on_buffer_error = config.on_buffer_error.clone();
         let http = HttpClient::new(config)?;
-        let buffers = BufferManager::new(Arc::clone(&http));
+        let buffers = BufferManager::new(Arc::clone(&http), on_buffer_error);
         // Pop autopilot: on unless the environment rolls it back. Read ONCE
         // here rather than on every pop — it is a deployment-level rollback, and
         // re-reading it per request would let a running process change wire

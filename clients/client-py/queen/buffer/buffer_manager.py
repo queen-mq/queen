@@ -9,29 +9,60 @@ message_buffer.py:
     process without limit, and
   - a batch that fails to POST goes back at the front of its buffer and is
     retried after retry_delay_millis; nothing is dropped on a failed flush.
+
+A POST that succeeds can still refuse items: the answer has a status for each.
+A refused item goes back at the front too, and after MAX_REFUSED_ATTEMPTS it is
+dropped and reported: to the client's ``on_buffer_error``, else on stderr. Until
+2026-12-22 the drain read only whether the POST raised, so a refused item
+vanished without a word.
 """
 
 import asyncio
-from typing import Any, Dict, List, Optional, Set
+import inspect
+import sys
+import time
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from ..errors import QueenError
 from ..http.namespace_router import push_route
 from ..utils import logger
+from ..utils.push_results import refused_items
 from .message_buffer import MessageBuffer
 from .sinks import Destination
+
+
+# Attempts at an item the broker keeps refusing before it is dropped and
+# reported.
+MAX_REFUSED_ATTEMPTS = 5
+
+# The same report on stderr at most this often.
+REPORT_EVERY_SECONDS = 30.0
 
 
 class BufferManager:
     """Buffer manager for client-side message buffering across queues"""
 
-    def __init__(self, http_client: Any):  # Type: HttpClient but avoiding circular import
+    def __init__(
+        self,
+        http_client: Any,  # Type: HttpClient but avoiding circular import
+        on_error: Optional[Callable[[List[Dict[str, Any]], Exception], Any]] = None,
+    ):
         """
         Initialize buffer manager
 
         Args:
             http_client: HttpClient instance
+            on_error: Called with the items the broker kept refusing, dropped
+                after MAX_REFUSED_ATTEMPTS, and why; plain or a coroutine
+                function. Without it they are reported on stderr.
         """
         self._http_client = http_client
+        self._on_error = on_error
+        # Refused items: how often each was sent, by the identity of its dict,
+        # which the buffer holds for as long as the entry is here.
+        self._attempts: Dict[int, int] = {}
+        self._dropped = 0
+        self._last_said: Dict[str, float] = {}
         self._buffers: Dict[str, MessageBuffer] = {}  # queueAddress -> MessageBuffer
         self._pending_flushes: Set["asyncio.Task[None]"] = set()
         self._flush_count = 0
@@ -163,9 +194,10 @@ class BufferManager:
                 if not batch:
                     return
 
+                durable = sink.path == "/api/v1/push"
                 try:
-                    route = push_route(batch) if sink.path == "/api/v1/push" else None
-                    await self._http_client.post(
+                    route = push_route(batch) if durable else None
+                    answer = await self._http_client.post(
                         sink.path,
                         sink.format(dest_queue, dest_partition, batch),
                         route=route,
@@ -196,19 +228,91 @@ class BufferManager:
                     continue
 
                 self._flush_count += 1
+                # What the broker refused inside the answer goes back to the
+                # front, in order, before anything here can be cancelled.
+                refused = refused_items(batch, answer) if durable else []
+                retry, dropped = self._judge_refused(batch, refused)
+                buffer.requeue_front(retry)
                 logger.log(
                     "BufferManager.flushBuffer",
                     {
                         "queue_address": queue_address,
                         "sink": sink.name,
-                        "status": "success",
-                        "messages_sent": len(batch),
+                        "status": "success" if not refused else "refused",
+                        "messages_sent": len(batch) - len(refused),
+                        "messages_refused": len(refused),
                     },
                 )
+                if dropped:
+                    await self._report_dropped(queue_address, dropped)
                 # Capacity freed: wake the producers parked on max_size.
                 await buffer.notify_drained()
+                if retry:
+                    if buffer.is_stopped:
+                        return
+                    await asyncio.sleep(buffer.retry_delay_seconds)
         finally:
             await buffer.end_flush()
+
+    def _judge_refused(
+        self, batch: List[Dict[str, Any]], refused: List[Tuple[Dict[str, Any], str]]
+    ) -> Tuple[List[Dict[str, Any]], List[Tuple[Dict[str, Any], str]]]:
+        """
+        Which refused items to send again, and which had their share.
+
+        Args:
+            batch: Every item of the POST the broker answered
+            refused: The ones it refused, each with why
+
+        Returns:
+            The items to send again, and those to drop, each with why
+        """
+        retry: List[Dict[str, Any]] = []
+        dropped: List[Tuple[Dict[str, Any], str]] = []
+        if not refused and not self._attempts:
+            return retry, dropped
+        tried: Dict[int, int] = {}
+        for item, why in refused:
+            attempts = self._attempts.get(id(item), 0) + 1
+            if attempts >= MAX_REFUSED_ATTEMPTS:
+                dropped.append((item, why))
+            else:
+                tried[id(item)] = attempts
+                retry.append(item)
+        # The others of the batch are the broker's now, or given up on: their
+        # dicts may be freed, and their identities used again.
+        for item in batch:
+            self._attempts.pop(id(item), None)
+        self._attempts.update(tried)
+        return retry, dropped
+
+    async def _report_dropped(
+        self, queue_address: str, dropped: List[Tuple[Dict[str, Any], str]]
+    ) -> None:
+        """Say that messages are lost: to the hook, else on stderr"""
+        self._dropped += len(dropped)
+        message = (
+            f"{len(dropped)} buffered message(s) for {queue_address} refused by the broker "
+            f"{MAX_REFUSED_ATTEMPTS} times and dropped: {dropped[0][1]}"
+        )
+        logger.error(
+            "BufferManager.flushBuffer",
+            {"queue_address": queue_address, "dropped": len(dropped), "error": dropped[0][1]},
+        )
+        if self._on_error is not None:
+            try:
+                said = self._on_error([item for item, _ in dropped], QueenError(message))
+                if inspect.isawaitable(said):
+                    await said
+            except Exception as error:  # noqa: BLE001 -- the hook's own
+                logger.error("BufferManager.onError", {"error": str(error)})
+            return
+        # No hook: say it, once per message every 30 s.
+        now = time.monotonic()
+        last = self._last_said.get(message)
+        if last is None or now - last >= REPORT_EVERY_SECONDS:
+            self._last_said[message] = now
+            print(f"[queen buffer] {message}", file=sys.stderr)
 
     async def flush_buffer(self, queue_address: str) -> None:
         """
@@ -297,6 +401,7 @@ class BufferManager:
             "totalBufferedMessages": total_buffered_messages,
             "oldestBufferAge": oldest_buffer_age,
             "flushesPerformed": self._flush_count,
+            "droppedMessages": self._dropped,
         }
 
         logger.log("BufferManager.getStats", stats)
@@ -316,6 +421,7 @@ class BufferManager:
 
         buffers: List[MessageBuffer] = list(self._buffers.values())
         self._buffers.clear()
+        self._attempts.clear()
         for buffer in buffers:
             await buffer.cleanup()
 

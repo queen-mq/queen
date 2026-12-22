@@ -24,6 +24,13 @@
 //!   dropped. Before this, the chunk was drained out before the POST and lost
 //!   on `?`, so up to `message_count` messages vanished per failed request.
 //!
+//! A request that succeeds can still refuse messages: the answer has a status
+//! for each. A refused one goes back to the front too, and after
+//! [`MAX_REFUSED_ATTEMPTS`] it is dropped and reported
+//! ([`crate::Config::on_buffer_error`], else stderr). Until 2026-12-22 the
+//! background flusher read only whether the request failed, and a refused
+//! message was gone without a word.
+//!
 //! Together they turn a broker outage into blocked producers with bounded
 //! memory instead of silent loss.
 //!
@@ -121,6 +128,30 @@ impl BufferOptions {
     }
 }
 
+/// Attempts at a message the broker keeps refusing before it is dropped and
+/// reported.
+const MAX_REFUSED_ATTEMPTS: u32 = 5;
+
+type BufferErrorHook = dyn Fn(&[PushItem], &Error) + Send + Sync;
+
+/// What is called with the buffered messages the broker refused
+/// five times, which are dropped then, and why
+/// ([`crate::Config::on_buffer_error`]).
+#[derive(Clone)]
+pub struct OnBufferError(Arc<BufferErrorHook>);
+
+impl OnBufferError {
+    pub fn new(f: impl Fn(&[PushItem], &Error) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(f))
+    }
+}
+
+impl std::fmt::Debug for OnBufferError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OnBufferError { .. }")
+    }
+}
+
 /// A snapshot of what is waiting to be sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct BufferStats {
@@ -129,6 +160,8 @@ pub struct BufferStats {
     /// Age of the oldest message still waiting.
     pub oldest_buffer_age: Duration,
     pub flushes_performed: u64,
+    /// Messages the broker kept refusing (see [`crate::Config::on_buffer_error`]).
+    pub dropped_messages: u64,
 }
 
 /// The ephemeral push body (EPHEMERAL_QUEUES.md §3.1), borrowing the same way.
@@ -243,6 +276,9 @@ pub(crate) const EPHEMERAL_PUSH_PATH: &str = "/api/v1/ephemeral/push";
 
 struct Buffer {
     items: Vec<PushItem>,
+    /// How often each message at the front of `items` was refused: the first
+    /// `refusals.len()` of them were, and wait there to be sent again.
+    refusals: Vec<u32>,
     opts: BufferOptions,
     first_at: Option<Instant>,
     /// Set while a timer task is armed for this address, so repeated adds do
@@ -285,6 +321,7 @@ impl Buffer {
         let opts = opts.normalized();
         Self {
             items: Vec::new(),
+            refusals: Vec::new(),
             first_at: None,
             timer_armed: false,
             flushing: false,
@@ -301,17 +338,28 @@ pub(crate) struct BufferManager {
     sink: Sink,
     buffers: Mutex<HashMap<String, Buffer>>,
     flush_count: AtomicU64,
+    dropped: AtomicU64,
+    on_error: Option<OnBufferError>,
+    /// The reports made on stderr, each with when.
+    said: Mutex<HashMap<String, Instant>>,
     stopped: AtomicBool,
 }
 
 impl BufferManager {
-    pub fn new(http: Arc<HttpClient>) -> Arc<Self> {
-        Arc::new(Self {
-            sink: Sink::Http(http),
+    pub fn new(http: Arc<HttpClient>, on_error: Option<OnBufferError>) -> Arc<Self> {
+        Arc::new(Self::over(Sink::Http(http), on_error))
+    }
+
+    fn over(sink: Sink, on_error: Option<OnBufferError>) -> Self {
+        Self {
+            sink,
             buffers: Mutex::new(HashMap::new()),
             flush_count: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+            on_error,
+            said: Mutex::new(HashMap::new()),
             stopped: AtomicBool::new(false),
-        })
+        }
     }
 
     /// Queue a message, waiting for room if the buffer is at its bound.
@@ -497,6 +545,9 @@ impl BufferManager {
     /// background flusher's job — a caller-facing flush that retried forever
     /// would turn a broker outage into a shutdown that never ends.
     ///
+    /// So does what the broker refuses of a batch it answered, except a message
+    /// refused for the last time, which is dropped and reported.
+    ///
     /// If another flush is already draining this address, this waits for it
     /// rather than interleaving batches with it.
     pub async fn flush(&self, address: &str) -> Result<Vec<PushResult>> {
@@ -511,7 +562,7 @@ impl BufferManager {
 
         let mut all = Vec::new();
         loop {
-            let (chunk, dest) = {
+            let (chunk, refusals, dest) = {
                 let mut buffers = self.buffers.lock().unwrap();
                 let Some(buf) = buffers.get_mut(address) else {
                     break;
@@ -524,10 +575,11 @@ impl BufferManager {
                 }
                 let n = buf.opts.message_count.min(buf.items.len()).max(1);
                 let chunk: Vec<PushItem> = buf.items.drain(..n).collect();
+                let refusals: Vec<u32> = buf.refusals.drain(..n.min(buf.refusals.len())).collect();
                 if buf.items.is_empty() {
                     buf.first_at = None;
                 }
-                (chunk, buf.dest.clone())
+                (chunk, refusals, buf.dest.clone())
             };
 
             // Owns the chunk until it is acknowledged. If the request fails —
@@ -537,6 +589,7 @@ impl BufferManager {
                 manager: self,
                 address,
                 items: Some(chunk),
+                refusals,
                 dest: dest.clone(),
             };
 
@@ -547,11 +600,25 @@ impl BufferManager {
 
             match result {
                 Ok(results) => {
-                    let sent = in_flight.sent();
+                    let sent = in_flight.len();
+                    let dropped = in_flight.answered(&results);
+                    let waiting = in_flight.len();
+                    // What it still holds goes back to the front.
+                    drop(in_flight);
                     self.flush_count.fetch_add(1, Ordering::Relaxed);
                     // Only now is the room genuinely free: returning the
                     // permits is what wakes producers parked on the bound.
-                    self.release_capacity(address, sent);
+                    self.release_capacity(address, sent - waiting);
+                    if !dropped.is_empty() {
+                        self.report_dropped(address, dropped);
+                    }
+                    if waiting > 0 {
+                        let why = results.iter().find_map(refusal_of).unwrap_or_default();
+                        return Err(Error::Invalid(format!(
+                            "{waiting} of {sent} buffered message(s) for {address} refused by \
+                             the broker, kept to be sent again: {why}"
+                        )));
+                    }
                     all.extend(results);
                 }
                 Err(e) => {
@@ -604,6 +671,32 @@ impl BufferManager {
         }
     }
 
+    /// Say that messages are lost: to the hook, else on stderr, the same report
+    /// at most every 30 s.
+    fn report_dropped(&self, address: &str, dropped: Vec<(PushItem, String)>) {
+        self.dropped
+            .fetch_add(dropped.len() as u64, Ordering::Relaxed);
+        let error = Error::Invalid(format!(
+            "{} buffered message(s) for {address} refused by the broker {MAX_REFUSED_ATTEMPTS} \
+             times and dropped: {}",
+            dropped.len(),
+            dropped[0].1
+        ));
+        tracing::error!(address = %address, dropped = dropped.len(), error = %error, "dropped");
+        if let Some(OnBufferError(hook)) = &self.on_error {
+            let items: Vec<PushItem> = dropped.into_iter().map(|(item, _)| item).collect();
+            hook(&items, &error);
+            return;
+        }
+        let report = error.to_string();
+        let mut said = self.said.lock().unwrap();
+        let recently = |t: &Instant| t.elapsed() < Duration::from_secs(30);
+        if !said.get(&report).is_some_and(recently) {
+            eprintln!("[queen buffer] {report}");
+            said.insert(report, Instant::now());
+        }
+    }
+
     /// Stop accepting messages, wake every parked add and end the retry loops.
     /// Returns how many messages were still buffered — anything counted here
     /// never reached the broker, and saying so out loud is the whole point of
@@ -638,6 +731,7 @@ impl BufferManager {
             total_buffered_messages: total,
             oldest_buffer_age: oldest,
             flushes_performed: self.flush_count.load(Ordering::Relaxed),
+            dropped_messages: self.dropped.load(Ordering::Relaxed),
         }
     }
 
@@ -666,6 +760,19 @@ impl BufferManager {
     }
 }
 
+/// Why the broker did not take the message of this result; `None` when it has it.
+fn refusal_of(result: &PushResult) -> Option<String> {
+    if result.status.accepted() {
+        return None;
+    }
+    Some(result.error.clone().unwrap_or_else(|| {
+        format!(
+            "push rejected by the broker (item status: {:?})",
+            result.status
+        )
+    }))
+}
+
 /// Puts an in-flight batch back at the front of its buffer unless it was
 /// acknowledged. A plain `?` in the send loop is what lost the chunk before;
 /// making the re-queue a `Drop` means it also survives the flush future being
@@ -674,6 +781,8 @@ struct InFlight<'a> {
     manager: &'a BufferManager,
     address: &'a str,
     items: Option<Vec<PushItem>>,
+    /// [`Buffer::refusals`] of the first of them.
+    refusals: Vec<u32>,
     /// Carried so the rebuild path below can restore the entry with the
     /// destination it had, rather than silently re-creating an ephemeral
     /// address as a durable one.
@@ -681,9 +790,32 @@ struct InFlight<'a> {
 }
 
 impl InFlight<'_> {
-    /// Disarm: the batch reached the broker. Returns how many messages that was.
-    fn sent(&mut self) -> usize {
-        self.items.take().map(|i| i.len()).unwrap_or(0)
+    fn len(&self) -> usize {
+        self.items.as_ref().map_or(0, Vec::len)
+    }
+
+    /// The broker answered the batch. Keeps what it refused, to go back to the
+    /// front, except the messages refused [`MAX_REFUSED_ATTEMPTS`] times: those
+    /// are returned, each with why.
+    fn answered(&mut self, results: &[PushResult]) -> Vec<(PushItem, String)> {
+        let items = self.items.take().unwrap_or_default();
+        let before = std::mem::take(&mut self.refusals);
+        let mut again = Vec::new();
+        let mut dropped = Vec::new();
+        for (i, item) in items.into_iter().enumerate() {
+            let Some(why) = results.get(i).and_then(refusal_of) else {
+                continue;
+            };
+            let refused = before.get(i).copied().unwrap_or(0) + 1;
+            if refused >= MAX_REFUSED_ATTEMPTS {
+                dropped.push((item, why));
+            } else {
+                again.push(item);
+                self.refusals.push(refused);
+            }
+        }
+        self.items = Some(again);
+        dropped
     }
 }
 
@@ -714,6 +846,7 @@ impl Drop for InFlight<'_> {
                 .forget();
             restored.first_at = Some(Instant::now());
             restored.items = items;
+            restored.refusals = std::mem::take(&mut self.refusals);
             buffers.insert(self.address.to_string(), restored);
             return;
         };
@@ -722,6 +855,8 @@ impl Drop for InFlight<'_> {
         let mut items = items;
         items.append(&mut buf.items);
         buf.items = items;
+        self.refusals.append(&mut buf.refusals);
+        buf.refusals = std::mem::take(&mut self.refusals);
         if buf.first_at.is_none() {
             buf.first_at = Some(Instant::now());
         }
@@ -813,7 +948,7 @@ mod tests {
 
     fn manager() -> Arc<BufferManager> {
         let http = HttpClient::new(Config::new("http://127.0.0.1:1")).unwrap();
-        BufferManager::new(http)
+        BufferManager::new(http, None)
     }
 
     /// Same unreachable port, but giving up after one attempt: the default three
@@ -822,7 +957,7 @@ mod tests {
     fn impatient_manager() -> Arc<BufferManager> {
         let config = Config::new("http://127.0.0.1:1").retry_attempts(1);
         let http = HttpClient::new(config).expect("one http:// URL is a valid configuration");
-        BufferManager::new(http)
+        BufferManager::new(http, None)
     }
 
     /// A manager whose sink is a closure instead of a broker. Everything this
@@ -833,12 +968,16 @@ mod tests {
         F: Fn(Vec<PushItem>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Vec<PushResult>>> + Send + 'static,
     {
-        Arc::new(BufferManager {
-            sink: Sink::Fake(Arc::new(move |items| Box::pin(f(items)))),
-            buffers: Mutex::new(HashMap::new()),
-            flush_count: AtomicU64::new(0),
-            stopped: AtomicBool::new(false),
-        })
+        fake_manager_with(f, None)
+    }
+
+    fn fake_manager_with<F, Fut>(f: F, on_error: Option<OnBufferError>) -> Arc<BufferManager>
+    where
+        F: Fn(Vec<PushItem>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Vec<PushResult>>> + Send + 'static,
+    {
+        let sink = Sink::Fake(Arc::new(move |items| Box::pin(f(items))));
+        Arc::new(BufferManager::over(sink, on_error))
     }
 
     /// The sink every parity test uses: records what actually went out, and
@@ -1520,5 +1659,203 @@ mod tests {
             "flush_all must try every address and keep what it could not send"
         );
         assert_eq!(m.stats().active_buffers, 3);
+    }
+
+    /// A broker that stores `n`, except that it refuses it as often as
+    /// `refusals` says.
+    fn refusing(
+        refusals: &[(u64, u32)],
+        on_error: Option<OnBufferError>,
+    ) -> (Arc<BufferManager>, Arc<Recorder>) {
+        let log = Arc::new(Recorder::default());
+        let left = Arc::new(Mutex::new(
+            refusals.iter().copied().collect::<HashMap<_, _>>(),
+        ));
+        let sink_log = Arc::clone(&log);
+        let sink = move |items: Vec<PushItem>| {
+            let mut left = left.lock().unwrap();
+            let results = items
+                .iter()
+                .enumerate()
+                .map(|(index, item)| {
+                    let refusals = left.entry(Recorder::n(item)).or_default();
+                    let refused = *refusals > 0;
+                    *refusals = refusals.saturating_sub(1);
+                    if !refused {
+                        sink_log.sent.lock().unwrap().push(Recorder::n(item));
+                    }
+                    serde_json::from_value(serde_json::json!({
+                        "index": index, "message_id": "m", "transaction_id": "t", "queueName": "orders",
+                        "status": if refused { "error" } else { "queued" },
+                        "error": refused.then_some("its partition is held"),
+                    }))
+                    .expect("the broker's answer")
+                })
+                .collect();
+            let ns = items.iter().map(Recorder::n).collect();
+            sink_log.batches.lock().unwrap().push(ns);
+            async move { Ok(results) }
+        };
+        (fake_manager_with(sink, on_error), log)
+    }
+
+    fn quick(message_count: usize) -> BufferOptions {
+        BufferOptions {
+            retry_delay: Duration::from_millis(1),
+            ..opts(message_count)
+        }
+    }
+
+    // The background flusher took any answer for "sent": what the broker
+    // refused inside it was gone, and nobody was told.
+    #[tokio::test]
+    async fn a_refused_message_goes_back_to_the_front_until_it_lands() {
+        let (m, log) = refusing(&[(1, 4), (2, 1)], None);
+        for n in 0..3 {
+            m.add(address("orders", "p"), item(n), quick(3))
+                .await
+                .unwrap();
+        }
+        until(|| log.sent().len() == 3, "every message stored").await;
+        assert_eq!(buffered_settles_at(&m, 0).await, 0);
+        assert_eq!(
+            *log.batches.lock().unwrap(),
+            [vec![0, 1, 2], vec![1, 2], vec![1], vec![1], vec![1]]
+        );
+        assert_eq!(m.stats().dropped_messages, 0);
+    }
+
+    #[tokio::test]
+    async fn a_message_the_broker_keeps_refusing_is_dropped_and_reported() {
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let hook = {
+            let told = Arc::clone(&told);
+            OnBufferError::new(move |items, error| {
+                let ns: Vec<u64> = items.iter().map(Recorder::n).collect();
+                told.lock().unwrap().push((ns, error.to_string()));
+            })
+        };
+        let (m, log) = refusing(&[(1, 1000)], Some(hook));
+        for n in 0..3 {
+            m.add(address("orders", "p"), item(n), quick(3))
+                .await
+                .unwrap();
+        }
+        until(|| m.stats().dropped_messages == 1, "the drop").await;
+        assert_eq!(buffered_settles_at(&m, 0).await, 0);
+        assert_eq!(log.sent(), [0, 2]);
+        let offered = log.batches.lock().unwrap().concat();
+        assert_eq!(offered.iter().filter(|n| **n == 1).count(), 5);
+        assert_eq!(
+            *told.lock().unwrap(),
+            [(
+                vec![1],
+                "1 buffered message(s) for orders/p refused by the broker 5 times and dropped: \
+                 its partition is held"
+                    .to_string()
+            )]
+        );
+        // Its room is free again: as many messages as the bound go in.
+        for n in 10..22 {
+            m.add(address("orders", "p"), item(n), quick(3))
+                .await
+                .unwrap();
+        }
+        until(|| log.sent().len() == 14, "the ones after it").await;
+    }
+
+    // A flush the caller asked for tries once, and says what is still here.
+    #[tokio::test]
+    async fn an_explicit_flush_says_what_was_refused_and_keeps_it() {
+        let (m, log) = refusing(&[(0, 2)], None);
+        let at = address("orders", "p");
+        seed(&m, &at, 2, quick(10));
+        let error = m.flush(&at).await.unwrap_err().to_string();
+        assert!(
+            error.contains("1 of 2 buffered message(s) for orders/p refused"),
+            "{error}"
+        );
+        assert_eq!(m.stats().total_buffered_messages, 1);
+        assert_eq!(log.sent(), [1]);
+        // close() goes on until everything landed.
+        let results = m.flush_all_retrying().await.unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(log.sent(), [1, 0]);
+        assert_eq!(log.batches.lock().unwrap().len(), 3);
+    }
+
+    // How often a message was refused is counted by its place at the front: it
+    // stays right when a batch takes only some of the refused ones, and when a
+    // request fails in between.
+    #[tokio::test]
+    async fn the_counts_follow_their_messages() {
+        let m = manager();
+        let at = address("orders", "p");
+        seed(&m, &at, 4, quick(10));
+        let counts = |m: &Arc<BufferManager>| {
+            let buffers = m.buffers.lock().unwrap();
+            let buf = &buffers[&at];
+            let ns: Vec<u64> = buf.items.iter().map(Recorder::n).collect();
+            (ns, buf.refusals.clone())
+        };
+        let refuse = |n: usize, refused: &[usize]| {
+            let (items, refusals) = {
+                let mut buffers = m.buffers.lock().unwrap();
+                let buf = buffers.get_mut(&at).unwrap();
+                let items = buf.items.drain(..n).collect::<Vec<_>>();
+                (
+                    items,
+                    buf.refusals
+                        .drain(..n.min(buf.refusals.len()))
+                        .collect::<Vec<_>>(),
+                )
+            };
+            let mut in_flight = InFlight {
+                manager: &m,
+                address: &at,
+                items: Some(items),
+                refusals,
+                dest: Destination::Durable,
+            };
+            let results: Vec<PushResult> = (0..n)
+                .map(|index| {
+                    let status = if refused.contains(&index) {
+                        "error"
+                    } else {
+                        "queued"
+                    };
+                    serde_json::from_value(serde_json::json!({
+                        "index": index, "message_id": "", "transaction_id": "", "queueName": "",
+                        "status": status,
+                    }))
+                    .unwrap()
+                })
+                .collect();
+            assert!(in_flight.answered(&results).is_empty());
+        };
+        refuse(3, &[0, 2]);
+        assert_eq!(counts(&m), (vec![0, 2, 3], vec![1, 1]));
+        refuse(1, &[0]);
+        assert_eq!(counts(&m), (vec![0, 2, 3], vec![2, 1]));
+        refuse(3, &[1, 2]);
+        assert_eq!(counts(&m), (vec![2, 3], vec![2, 1]));
+        // The request fails: the batch goes back as it was.
+        {
+            let mut buffers = m.buffers.lock().unwrap();
+            let buf = buffers.get_mut(&at).unwrap();
+            let items = buf.items.drain(..).collect();
+            let refusals = buf.refusals.drain(..).collect();
+            drop(buffers);
+            drop(InFlight {
+                manager: &m,
+                address: &at,
+                items: Some(items),
+                refusals,
+                dest: Destination::Durable,
+            });
+        }
+        assert_eq!(counts(&m), (vec![2, 3], vec![2, 1]));
+        refuse(2, &[]);
+        assert_eq!(counts(&m), (vec![], vec![]));
     }
 }

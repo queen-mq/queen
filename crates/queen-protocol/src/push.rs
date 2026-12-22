@@ -176,11 +176,26 @@ pub struct PushResult {
     /// a client that never reads it sees byte-identical bodies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offset: Option<i64>,
+
+    /// Why the broker refused the item ([`PushStatus::Error`]); absent on the
+    /// wire for every other status.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_item_says_why() {
+        let answer = r#"[{"index":0,"message_id":"m","transaction_id":"t","queueName":"q","status":"error","error":"held"},
+                         {"index":1,"message_id":"m","transaction_id":"t","queueName":"q","status":"queued","offset":7}]"#;
+        let results: Vec<PushResult> = serde_json::from_str(answer).unwrap();
+        assert!(!results[0].status.accepted());
+        assert_eq!(results[0].error.as_deref(), Some("held"));
+        assert!(results[1].status.accepted() && results[1].error.is_none());
+    }
 
     #[test]
     fn push_item_omits_absent_optionals() {

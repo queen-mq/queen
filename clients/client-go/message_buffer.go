@@ -2,9 +2,42 @@ package queen
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"sync"
 	"time"
 )
+
+// maxRefusedAttempts is how often a message the broker keeps refusing is sent
+// before it is dropped and reported.
+const maxRefusedAttempts = 5
+
+// refusedItems is the error of a batch the broker answered and refused part of:
+// the positions of those items, in order, and why each. The others are stored.
+type refusedItems struct {
+	at  []int
+	why []string
+}
+
+func (r *refusedItems) Error() string {
+	return fmt.Sprintf("%d pushed item(s) refused by the broker: %s", len(r.at), r.why[0])
+}
+
+// refusedIn is that error for the answers to a push; nil when the broker has
+// every item.
+func refusedIn(responses []PushResponse) error {
+	refused := &refusedItems{}
+	for i, r := range responses {
+		if why := r.refusal(); why != "" {
+			refused.at = append(refused.at, i)
+			refused.why = append(refused.why, why)
+		}
+	}
+	if len(refused.at) == 0 {
+		return nil
+	}
+	return refused
+}
 
 // MessageBuffer is a buffer for messages to a specific queue/partition.
 type MessageBuffer struct {
@@ -12,17 +45,22 @@ type MessageBuffer struct {
 	config          BufferConfig
 	flushFn         FlushFunc
 	onFlushComplete func()
+	// onDropped reports the messages the broker kept refusing.
+	onDropped func(key string, items []PushItem, why string)
 
-	mu              sync.Mutex
+	mu sync.Mutex
 	// notFull is signalled by the flusher every time it drains a batch, so
 	// Adds blocked on the MaxSize backpressure bound can re-check. It shares
 	// mu, which Wait releases while parked.
-	notFull         *sync.Cond
-	items           []PushItem
-	firstAddTime    time.Time
-	timer           *time.Timer
-	flushing        bool
-	stopped         bool
+	notFull *sync.Cond
+	items   []PushItem
+	// refusals counts how often each message at the head of items was refused:
+	// the first len(refusals) of them were, and wait there to be sent again.
+	refusals     []int
+	firstAddTime time.Time
+	timer        *time.Timer
+	flushing     bool
+	stopped      bool
 }
 
 // bufferStats contains internal buffer statistics.
@@ -96,7 +134,7 @@ func (mb *MessageBuffer) Add(ctx context.Context, items []PushItem) error {
 		// actually running (the timer may be far away) before parking.
 		if !mb.flushing {
 			go func() {
-				if err := mb.Flush(context.Background()); err != nil {
+				if err := mb.flush(context.Background(), false); err != nil {
 					logError("MessageBuffer.backpressureFlush", map[string]interface{}{
 						"key": mb.key, "error": err.Error(),
 					})
@@ -126,7 +164,7 @@ func (mb *MessageBuffer) Add(ctx context.Context, items []PushItem) error {
 	mb.mu.Unlock()
 
 	if shouldFlush {
-		return mb.Flush(ctx)
+		return mb.flush(ctx, false)
 	}
 
 	return nil
@@ -147,7 +185,7 @@ func (mb *MessageBuffer) startTimer(ctx context.Context) {
 		mb.mu.Unlock()
 
 		// Use background context for timer-triggered flush
-		if err := mb.Flush(context.Background()); err != nil {
+		if err := mb.flush(context.Background(), false); err != nil {
 			logError("MessageBuffer.timer", map[string]interface{}{
 				"key":   mb.key,
 				"error": err.Error(),
@@ -156,9 +194,31 @@ func (mb *MessageBuffer) startTimer(ctx context.Context) {
 	})
 }
 
-// Flush flushes all items in the buffer.
+// Flush flushes all items in the buffer. It waits for a flush that is already
+// running (the timer's, a producer's): that one may hold a batch, and a caller
+// that went on, as Close did, left it to the end of the process.
 func (mb *MessageBuffer) Flush(ctx context.Context) error {
+	stopWake := context.AfterFunc(ctx, func() {
+		mb.mu.Lock()
+		mb.mu.Unlock()
+		mb.notFull.Broadcast()
+	})
+	defer stopWake()
+	return mb.flush(ctx, true)
+}
+
+// flush sends what the buffer holds, unless a flush is already running: with
+// wait, after that one.
+func (mb *MessageBuffer) flush(ctx context.Context, wait bool) error {
 	mb.mu.Lock()
+
+	for wait && mb.flushing {
+		if err := ctx.Err(); err != nil {
+			mb.mu.Unlock()
+			return err
+		}
+		mb.notFull.Wait()
+	}
 
 	// Check if already flushing or empty
 	if mb.flushing || len(mb.items) == 0 {
@@ -167,7 +227,7 @@ func (mb *MessageBuffer) Flush(ctx context.Context) error {
 	}
 
 	mb.flushing = true
-	
+
 	// Stop timer
 	if mb.timer != nil {
 		mb.timer.Stop()
@@ -195,12 +255,17 @@ func (mb *MessageBuffer) Flush(ctx context.Context) error {
 		// Release lock during flush
 		mb.mu.Unlock()
 
-		if err := mb.flushFn(ctx, batch); err != nil {
+		err := mb.flushFn(ctx, batch)
+		var refused *refusedItems
+		if err != nil {
 			logError("MessageBuffer.Flush", map[string]interface{}{
 				"key":   mb.key,
 				"count": len(batch),
 				"error": err.Error(),
 			})
+		}
+		again := true
+		if err != nil && !errors.As(err, &refused) {
 			lastErr = err
 
 			// Put the batch back at the head (ordering preserved), then wait
@@ -209,7 +274,28 @@ func (mb *MessageBuffer) Flush(ctx context.Context) error {
 			mb.mu.Lock()
 			mb.items = append(batch, mb.items...)
 			mb.mu.Unlock()
+		} else {
+			// The broker has the batch, except what it refused.
+			mb.mu.Lock()
+			var dropped []PushItem
+			again, dropped = mb.takeBack(batch, refused)
+			mb.mu.Unlock()
 
+			logDebug("MessageBuffer.Flush", map[string]interface{}{
+				"key":   mb.key,
+				"count": len(batch),
+			})
+			if mb.onFlushComplete != nil {
+				mb.onFlushComplete()
+			}
+			// Capacity freed: wake producers parked on the MaxSize bound.
+			mb.notFull.Broadcast()
+			if len(dropped) > 0 && mb.onDropped != nil {
+				mb.onDropped(mb.key, dropped, refused.why[0])
+			}
+		}
+
+		if again {
 			select {
 			case <-ctx.Done():
 				mb.mu.Lock()
@@ -219,19 +305,7 @@ func (mb *MessageBuffer) Flush(ctx context.Context) error {
 				return ctx.Err()
 			case <-time.After(time.Duration(mb.config.RetryDelayMillis) * time.Millisecond):
 			}
-			mb.mu.Lock()
-			continue
 		}
-
-		logDebug("MessageBuffer.Flush", map[string]interface{}{
-			"key":   mb.key,
-			"count": len(batch),
-		})
-		if mb.onFlushComplete != nil {
-			mb.onFlushComplete()
-		}
-		// Capacity freed: wake producers parked on the MaxSize bound.
-		mb.notFull.Broadcast()
 
 		// Reacquire lock
 		mb.mu.Lock()
@@ -243,6 +317,37 @@ func (mb *MessageBuffer) Flush(ctx context.Context) error {
 	mb.notFull.Broadcast()
 
 	return lastErr
+}
+
+// takeBack puts what the broker refused of a batch back at the head, in order.
+// A message refused maxRefusedAttempts times is returned instead, dropped.
+// again: some of the batch is to be sent again. Called with mu held.
+func (mb *MessageBuffer) takeBack(batch []PushItem, refused *refusedItems) (again bool, dropped []PushItem) {
+	before := mb.refusals
+	mb.refusals = nil
+	var back []PushItem
+	if refused != nil {
+		for _, at := range refused.at {
+			n := 1
+			if at < len(before) {
+				n += before[at]
+			}
+			if n >= maxRefusedAttempts {
+				dropped = append(dropped, batch[at])
+				continue
+			}
+			back = append(back, batch[at])
+			mb.refusals = append(mb.refusals, n)
+		}
+	}
+	if len(before) > len(batch) {
+		mb.refusals = append(mb.refusals, before[len(batch):]...)
+	}
+	if len(back) == 0 {
+		return false, dropped
+	}
+	mb.items = append(back, mb.items...)
+	return true, dropped
 }
 
 // GetStats returns buffer statistics.

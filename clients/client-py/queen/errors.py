@@ -23,13 +23,32 @@ catches that keeps catching it, and nothing that inspects ``e.response`` breaks.
 
 from __future__ import annotations
 
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import httpx
 
 
 class QueenError(Exception):
     """Base class for errors this SDK raises on its own behalf."""
+
+
+class PushRejectedError(QueenError):
+    """The broker answered a push and refused some of its items.
+
+    ``failed`` are the refused items, each with its ``result`` and ``error``;
+    ``results`` is the whole answer, one result per item in input order: the
+    others are stored, so only ``failed`` is to be pushed again.
+    """
+
+    def __init__(self, failed: List[Dict[str, Any]], results: List[Any]):
+        first = failed[0]["error"]
+        super().__init__(
+            first
+            if len(failed) == 1
+            else f"{len(failed)} of {len(results)} pushed items rejected: {first}"
+        )
+        self.failed = failed
+        self.results = results
 
 
 class ConflationUnsupportedError(QueenError):

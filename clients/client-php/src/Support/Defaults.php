@@ -43,6 +43,11 @@ class Defaults
         // does not know the parameter answers JSON, which is read as always.
         // Needs the zstd extension.
         'framedPop' => false,
+        // Called with the buffered messages the broker refused five times,
+        // which are dropped then, and why: function (array $items,
+        // \Throwable $error): void. What it throws ends the flush, and the
+        // caller of that gets it. Null: they are reported in PHP's error log.
+        'onBufferError' => null,
     ];
 
     public const QUEUE_DEFAULTS = [

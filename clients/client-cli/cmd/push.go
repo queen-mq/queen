@@ -78,11 +78,15 @@ between brokers.`,
 		}
 
 		queued, dup, failed, err := pushNDJSON(ctx, c.Q, queueName, src, batch)
-		if err != nil {
+		var refused *refusedError
+		if err != nil && !errors.As(err, &refused) {
 			return err
 		}
 		if !quiet() {
 			fmt.Fprintf(stdout(), "queued=%d duplicate=%d failed=%d\n", queued, dup, failed)
+		}
+		if refused != nil {
+			return clierr.Server(refused)
 		}
 		// Empty (exit 4) only when there was nothing to push at all - i.e.
 		// stdin was empty / file had no records. Duplicate is a successful
@@ -116,7 +120,21 @@ type wrappedItem struct {
 	Data          any    `json:"data"`
 }
 
+// refusedError is the outcome of a push that went through while the broker
+// refused some of its messages: the others are stored.
+type refusedError struct {
+	refused, of int
+	why         string // the first one's
+}
+
+func (e *refusedError) Error() string {
+	return fmt.Sprintf("%d of %d messages refused by the broker: %s", e.refused, e.of, e.why)
+}
+
+// pushNDJSON pushes every line of in. Its error is a *refusedError when all of
+// them were sent and the broker refused some.
 func pushNDJSON(ctx context.Context, q *queen.Queen, queue string, in io.Reader, batchSize int) (queued, dup, failed int, err error) {
+	var why string
 	scanner := bufio.NewScanner(in)
 	scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
 
@@ -173,6 +191,11 @@ func pushNDJSON(ctx context.Context, q *queen.Queen, queue string, in io.Reader,
 				dup++
 			default:
 				failed++
+				if why == "" {
+					if why, _ = row["error"].(string); why == "" {
+						why = fmt.Sprintf("item status %q", status)
+					}
+				}
 			}
 		}
 		buf = buf[:0]
@@ -253,6 +276,9 @@ func pushNDJSON(ctx context.Context, q *queen.Queen, queue string, in io.Reader,
 		return queued, dup, failed, clierr.Server(err)
 	}
 	_ = time.Time{}
+	if failed > 0 {
+		return queued, dup, failed, &refusedError{refused: failed, of: queued + dup + failed, why: why}
+	}
 	return queued, dup, failed, nil
 }
 

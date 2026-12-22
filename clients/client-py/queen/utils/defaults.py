@@ -27,6 +27,9 @@ CLIENT_DEFAULTS: Dict[str, Any] = {
     "binary_push": False,  # A push goes out as the binary push body, not JSON
     "push_compression": False,  # With binary_push: batches framed and zstd-compressed here
     "framed_pop": False,  # Pops ask for the stored records (frames=true) and unpack them here
+    # Called with buffered messages the broker refused five times (they are
+    # dropped then) and why; None reports them on stderr
+    "on_buffer_error": None,
 }
 
 QUEUE_DEFAULTS: Dict[str, Any] = {

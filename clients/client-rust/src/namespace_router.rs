@@ -546,13 +546,15 @@ impl NamespaceRouter {
         } else {
             config.min_refresh_gap_ms
         };
-        let suspect_ms = config.suspect_ms.filter(|&ms| ms > 0).unwrap_or_else(|| {
-            if fallback_suspect_ms > 0 {
-                fallback_suspect_ms
-            } else {
-                DEFAULT_SUSPECT_MS
-            }
-        });
+        let suspect_ms =
+            config
+                .suspect_ms
+                .filter(|&ms| ms > 0)
+                .unwrap_or(if fallback_suspect_ms > 0 {
+                    fallback_suspect_ms
+                } else {
+                    DEFAULT_SUSPECT_MS
+                });
 
         let mut seeds = HashMap::with_capacity(urls.len());
         let mut scheme = "http".to_string();
@@ -875,7 +877,7 @@ impl NamespaceRouter {
         if cur.leader.get(&g) == Some(&id) {
             return;
         }
-        if !cur.node_url.get(&(g, id)).is_some_and(|u| !u.is_empty()) {
+        if cur.node_url.get(&(g, id)).is_none_or(|u| u.is_empty()) {
             return;
         }
         let mut next = (**cur).clone();
@@ -1405,7 +1407,7 @@ mod tests {
         assert_eq!(m.group_of(&RouteHint::default()), 7);
         assert_eq!(m.group_of(&RouteHint::queue("orders")), 7);
         assert_eq!(
-            m.group_of(&RouteHint::ack(&(2u64 << 40).to_string(), "untagged")),
+            m.group_of(&RouteHint::ack((2u64 << 40).to_string(), "untagged")),
             7
         );
         assert_eq!(m.group_of(&RouteHint::queue("invoices")), 2);
@@ -1952,18 +1954,17 @@ mod tests {
         let served_once = Arc::new(AtomicBool::new(false));
         let pid_c = pid_g1.clone();
         c.set_handler(4, move |hit| {
-            if hit.route().starts_with("/api/v1/pop/") {
-                if !served_once.swap(true, Ordering::SeqCst) {
-                    return MockAction::ok(
-                        json!({"success": true, "messages": [{
-                            "id": "m1", "transactionId": "t1", "data": {"n": 1},
-                            "createdAt": "2026-12-21T00:00:00Z", "partitionId": pid_c,
-                            "partition": "Default", "leaseId": "g1.consumer-lease",
-                            "consumerGroup": "g"
-                        }]})
-                        .to_string(),
-                    );
-                }
+            if hit.route().starts_with("/api/v1/pop/") && !served_once.swap(true, Ordering::SeqCst)
+            {
+                return MockAction::ok(
+                    json!({"success": true, "messages": [{
+                        "id": "m1", "transactionId": "t1", "data": {"n": 1},
+                        "createdAt": "2026-12-21T00:00:00Z", "partitionId": pid_c,
+                        "partition": "Default", "leaseId": "g1.consumer-lease",
+                        "consumerGroup": "g"
+                    }]})
+                    .to_string(),
+                );
             }
             default_broker_reply(hit)
         });

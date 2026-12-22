@@ -12,8 +12,10 @@ use Illuminate\Queue\InvalidPayloadException;
 use Illuminate\Queue\Queue as BaseQueue;
 use Illuminate\Queue\TimeoutExceededException;
 use JsonException;
+use Queen\Builders\PushBuilder;
 use Queen\Builders\QueueBuilder;
 use Queen\Exceptions\HttpException;
+use Queen\Exceptions\PushRejectedException;
 use Queen\Laravel\Concerns\TracksJobProgress;
 use Queen\Laravel\Monitoring\JobProgress;
 use Queen\Laravel\Contracts\QueenHeaders;
@@ -430,10 +432,9 @@ class QueenQueue extends BaseQueue implements QueueContract
             $transactionId = $manualRetry
                 ? (is_string($manualRetryId) ? $manualRetryId : Uuid::v7())
                 : $jobId;
-            $result = $this->queen->queue($queue)
+            $result = self::answerOf($this->queen->queue($queue)
                 ->partition($partition)
-                ->push([['data' => $decoded, 'transactionId' => $transactionId, 'headers' => $headers]])
-                ->execute();
+                ->push([['data' => $decoded, 'transactionId' => $transactionId, 'headers' => $headers]]));
 
             $this->assertPushAccepted($result);
         };
@@ -545,10 +546,9 @@ class QueenQueue extends BaseQueue implements QueueContract
             }
 
             $items = array_column($chunk, 'item');
-            $result = $this->queen->queue($queue)
+            $result = self::answerOf($this->queen->queue($queue)
                 ->partition($items[0]['partition'])
-                ->push($items)
-                ->execute();
+                ->push($items));
 
             $this->assertBulkPushAccepted($result, count($chunk));
 
@@ -1753,6 +1753,16 @@ class QueenQueue extends BaseQueue implements QueueContract
 
         if (!($item['success'] ?? false)) {
             throw new RuntimeException("Unable to {$operation}: " . ($item['error'] ?? 'Queen rejected the operation'));
+        }
+    }
+
+    /** The broker's answer to a push, one that refuses jobs too: the checks below say it in Laravel's words. */
+    private static function answerOf(PushBuilder $push): mixed
+    {
+        try {
+            return $push->execute();
+        } catch (PushRejectedException $rejected) {
+            return $rejected->results;
         }
     }
 

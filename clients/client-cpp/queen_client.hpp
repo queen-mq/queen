@@ -282,6 +282,14 @@ struct ClientConfig {
     bool framed_pop = false;
     /// Tunes the "namespace" load-balancing strategy.
     NamespaceRoutingConfig namespace_routing;
+    /**
+     * Called with the buffered messages the broker refused five times, which
+     * are dropped then, and why. Without it they are reported on stderr. It
+     * runs on the thread that sends the buffer, so it must not wait for that
+     * buffer: no flush_buffer() of the same queue in it. What it throws is
+     * ignored.
+     */
+    std::function<void(const std::vector<json>& items, const std::string& why)> on_buffer_error;
 };
 
 /**
@@ -758,6 +766,23 @@ public:
 };
 
 /**
+ * The broker answered a buffered batch and refused some of its messages. The
+ * others are stored: only these are to be sent again.
+ */
+class PushRefusedError : public Error {
+private:
+    std::map<size_t, std::string> refused_;
+
+public:
+    /** `refused`, never empty: why, by the place of each message in the batch. */
+    explicit PushRefusedError(std::map<size_t, std::string> refused)
+        : Error(refused.begin()->second), refused_(std::move(refused)) {
+    }
+
+    const std::map<size_t, std::string>& refused() const { return refused_; }
+};
+
+/**
  * Conflation was requested and the broker did not apply it
  * (PLAN_CONFLATION.md §4, the degrade-loudly rule).
  *
@@ -1219,15 +1244,17 @@ inline void log_error(const std::string& operation, const std::string& details) 
  * A warning that is NOT gated behind QUEEN_CLIENT_LOG.
  *
  * Reserved for facts an operator cannot act on if they never see them, and used
- * by exactly one thing today: the conflation declaration conflict
+ * by two things today: buffered messages the broker kept refusing, which are
+ * dropped (BufferManager), and the conflation declaration conflict
  * (PLAN_CONFLATION.md §3.3). That rule is the plan's deliberate improvement over
  * the precedent it found -- a second consumer declaring a different
  * subscriptionMode is dropped on the floor today with no log line, no counter
  * and no response field (M3) -- so routing its one warning through a channel
  * that is off by default would reproduce exactly the silence it replaces.
  *
- * Rate limiting is the caller's job. The one caller warns once per
- * (queue, group) per process, so this can never flood.
+ * Rate limiting is the caller's job. The buffer repeats a report at most every
+ * 30 s and conflation warns once per (queue, group) per process, so this can
+ * never flood.
  */
 inline void log_warn_always(const std::string& operation, const std::string& details) {
     std::cerr << "[" << get_iso_timestamp() << "] [WARN] [" << operation << "] "
@@ -5443,6 +5470,10 @@ public:
  *    messages vanished per failed request, with the caller long since told
  *    the push succeeded.
  *
+ *  - A message the broker refuses inside an answer goes back the same way,
+ *    without the ones it stored. Refused MAX_REFUSED_ATTEMPTS times it is
+ *    dropped, and reported: ClientConfig::on_buffer_error.
+ *
  * THREADING SHAPE: one flusher thread per buffer, owning ALL sends for its
  * address. That is the C++ spelling of the JS invariant "exactly one drain
  * loop per buffer" -- a single sender by construction, so batches can never
@@ -5459,13 +5490,21 @@ public:
 class MessageBuffer {
 public:
     using Clock = std::chrono::steady_clock;
-    /** POSTs one batch; throws when the broker did not accept it. */
+    /**
+     * POSTs one batch; throws when the broker did not accept it, a
+     * PushRefusedError when it stored a part of it.
+     */
     using Sender = std::function<void(const std::vector<json>&)>;
+    /** Gets the messages that are dropped, and why the broker refused them. */
+    using Dropped = std::function<void(const std::vector<json>&, const std::string&)>;
+    /** Attempts at a message the broker keeps refusing before it is dropped. */
+    static constexpr int MAX_REFUSED_ATTEMPTS = 5;
 
 private:
     std::string queue_address_;
     BufferOptions options_;                  // resolved: every field positive
     Sender sender_;
+    Dropped on_dropped_;
 
     mutable std::mutex mutex_;
     std::condition_variable not_full_;       // producers parked on the max_size bound
@@ -5473,6 +5512,10 @@ private:
     std::condition_variable drain_progress_; // flush_until() callers, between drain events
 
     std::deque<json> messages_;
+    // How often each message at the front was refused, by its place; none for
+    // the places after the last one here. Never more than a batch: what goes
+    // back is the start of the next one.
+    std::vector<int> refusals_;
     // The batch the flusher is sending, out of messages_ while its request runs.
     size_t in_flight_ = 0;
     Clock::time_point first_message_time_{};
@@ -5497,6 +5540,43 @@ private:
     Clock::time_point next_drain_at_ = Clock::time_point::min();
 
     std::thread flusher_;
+
+    /**
+     * The broker did not take a batch: all of it when `refused` is empty (its
+     * request failed), else the places in `refused`. Those go back to the
+     * FRONT, in order: they were queued before everything still in the buffer,
+     * and a retry must not reorder a partition's lane. This is the one place
+     * occupancy can exceed max_size, by at most one batch. A message refused
+     * for the last time is returned instead, dropped.
+     */
+    std::vector<json> take_back(std::vector<json>& batch,
+                                const std::map<size_t, std::string>& refused) {
+        const std::vector<int> before = std::move(refusals_);
+        refusals_.clear();
+        std::vector<json> back;
+        std::vector<json> dropped;
+        for (size_t at = 0; at < batch.size(); ++at) {
+            int count = at < before.size() ? before[at] : 0;
+            if (!refused.empty()) {
+                if (refused.count(at) == 0) continue; // stored
+                ++count;
+            }
+            if (count >= MAX_REFUSED_ATTEMPTS) {
+                dropped.push_back(std::move(batch[at]));
+                continue;
+            }
+            back.push_back(std::move(batch[at]));
+            refusals_.push_back(count);
+        }
+        messages_.insert(messages_.begin(),
+                         std::make_move_iterator(back.begin()),
+                         std::make_move_iterator(back.end()));
+        if (!messages_.empty() && !has_first_message_) {
+            first_message_time_ = Clock::now();
+            has_first_message_ = true;
+        }
+        return dropped;
+    }
 
     /**
      * Send until the buffer is empty, the buffer stops, or the deadline is
@@ -5524,16 +5604,33 @@ private:
             lock.unlock();
             bool sent = false;
             std::string error_text;
+            std::map<size_t, std::string> refused;
             try {
                 sender_(batch);
                 sent = true;
+            } catch (const PushRefusedError& e) {
+                error_text = e.what();
+                refused = e.refused();
             } catch (const std::exception& e) {
                 error_text = e.what();
             }
             lock.lock();
             in_flight_ = 0;
 
+            size_t requeued = 0;
             if (sent) {
+                refusals_.clear();
+            } else {
+                const std::vector<json> dropped = take_back(batch, refused);
+                requeued = refusals_.size();
+                if (!dropped.empty() && on_dropped_) {
+                    // Not under the lock: it is the caller's code.
+                    lock.unlock();
+                    on_dropped_(dropped, error_text);
+                    lock.lock();
+                }
+            }
+            if (requeued == 0) {
                 // Capacity is freed only when the batch is definitively gone.
                 // Waking at extraction instead would let producers refill
                 // against room that never freed if the POST then failed.
@@ -5542,20 +5639,9 @@ private:
                 continue;
             }
 
-            // NOT dropped: back at the FRONT, in order. These messages were
-            // queued before everything still in the buffer, and a retry must
-            // not reorder a partition's lane. This is the one place occupancy
-            // can exceed max_size, by at most one batch.
-            messages_.insert(messages_.begin(),
-                             std::make_move_iterator(batch.begin()),
-                             std::make_move_iterator(batch.end()));
-            if (!has_first_message_) {
-                first_message_time_ = Clock::now();
-                has_first_message_ = true;
-            }
             last_flush_error_ = error_text;
             util::log_error("MessageBuffer.flush", "push failed for " + queue_address_ +
-                ": " + error_text + " (" + std::to_string(batch_size) +
+                ": " + error_text + " (" + std::to_string(requeued) +
                 " message(s) requeued)");
 
             const auto now = Clock::now();
@@ -5632,9 +5718,9 @@ private:
 
 public:
     MessageBuffer(const std::string& queue_address, const BufferOptions& options,
-                  Sender sender)
+                  Sender sender, Dropped on_dropped = nullptr)
         : queue_address_(queue_address), options_(resolve_buffer_options(options)),
-          sender_(std::move(sender)) {
+          sender_(std::move(sender)), on_dropped_(std::move(on_dropped)) {
         flusher_ = std::thread([this] { flusher_loop(); });
     }
 
@@ -5919,6 +6005,56 @@ private:
     mutable std::mutex mutex_;
     std::atomic<int> flush_count_{0};
     std::atomic<bool> stopped_{false};
+    MessageBuffer::Dropped on_error_;
+    std::atomic<int> dropped_{0};
+    // The reports made on stderr, each with when: the same one at most every 30 s.
+    std::mutex said_mutex_;
+    std::map<std::string, MessageBuffer::Clock::time_point> said_;
+
+    /**
+     * What the broker refused of a batch it answered: why, by the place of
+     * each. An answer that names no status for a message says nothing against
+     * it: the request succeeded.
+     */
+    static std::map<size_t, std::string> refused_in(const json& answer, size_t sent) {
+        std::map<size_t, std::string> refused;
+        if (!answer.is_array()) return refused;
+        for (size_t at = 0; at < answer.size() && at < sent; ++at) {
+            const PushResult result = PushResult::from_json(answer[at], at);
+            if (result.ok() || result.status == PushStatus::Buffered || result.status_text.empty()) {
+                continue;
+            }
+            refused[at] = !result.error.empty()
+                ? result.error
+                : "push rejected by the broker (item status: " + result.status_text + ")";
+        }
+        return refused;
+    }
+
+    /** Say that messages are lost: to the hook, else on stderr. */
+    void report_dropped(const std::string& queue_address, const std::vector<json>& items,
+                        const std::string& why) {
+        dropped_ += static_cast<int>(items.size());
+        const std::string report = std::to_string(items.size()) + " buffered message(s) for " +
+            queue_address + " refused by the broker " +
+            std::to_string(MessageBuffer::MAX_REFUSED_ATTEMPTS) + " times and dropped: " + why;
+        if (on_error_) {
+            try {
+                on_error_(items, report);
+            } catch (const std::exception& e) {
+                util::log_error("BufferManager.on_buffer_error", e.what());
+            } catch (...) {
+                util::log_error("BufferManager.on_buffer_error", "unknown exception");
+            }
+            return;
+        }
+        const auto now = MessageBuffer::Clock::now();
+        std::lock_guard<std::mutex> lock(said_mutex_);
+        const auto last = said_.find(report);
+        if (last != said_.end() && now - last->second < std::chrono::seconds(30)) return;
+        said_[report] = now;
+        util::log_warn_always("queen buffer", report);
+    }
 
     std::shared_ptr<MessageBuffer> get_buffer(const std::string& queue_address) const {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -5933,8 +6069,9 @@ private:
     }
 
 public:
-    BufferManager(std::shared_ptr<HttpClient> http_client)
-        : http_client_(http_client) {
+    BufferManager(std::shared_ptr<HttpClient> http_client,
+                  MessageBuffer::Dropped on_error = nullptr)
+        : http_client_(http_client), on_error_(std::move(on_error)) {
     }
 
     ~BufferManager() {
@@ -5966,11 +6103,17 @@ public:
                         const std::string q = items[0]["queue"].get<std::string>();
                         if (!q.empty()) options.route = RouteHint::for_queue(q);
                     }
-                    http_client_->post("/api/v1/push", request, options);
+                    const json answer = http_client_->post("/api/v1/push", request, options);
                     flush_count_++;
+                    auto refused = refused_in(answer, items.size());
+                    if (!refused.empty()) throw PushRefusedError(std::move(refused));
                 };
-                it = buffers_.emplace(queue_address,
-                    std::make_shared<MessageBuffer>(queue_address, options, sender)).first;
+                auto dropped = [this, queue_address](const std::vector<json>& items,
+                                                     const std::string& why) {
+                    report_dropped(queue_address, items, why);
+                };
+                it = buffers_.emplace(queue_address, std::make_shared<MessageBuffer>(
+                    queue_address, options, sender, dropped)).first;
             }
             buffer = it->second;
         }
@@ -6040,7 +6183,8 @@ public:
             {"activeBuffers", buffers_.size()},
             {"totalBufferedMessages", total_buffered},
             {"oldestBufferAge", oldest_age},
-            {"flushesPerformed", flush_count_.load()}
+            {"flushesPerformed", flush_count_.load()},
+            {"droppedMessages", dropped_.load()}
         };
     }
 
@@ -9512,7 +9656,7 @@ private:
 
     void init() {
         http_client_ = std::make_shared<HttpClient>(config_);
-        buffer_manager_ = std::make_shared<BufferManager>(http_client_);
+        buffer_manager_ = std::make_shared<BufferManager>(http_client_, config_.on_buffer_error);
         if (config_.handle_signals) detail::install_signal_handlers();
     }
 

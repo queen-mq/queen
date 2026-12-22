@@ -5,6 +5,8 @@ namespace Queen\Builders;
 use Queen\Http\HttpClient;
 use Queen\Http\RouteHint;
 use Queen\Buffer\BufferManager;
+use Queen\Exceptions\PushRejectedException;
+use Queen\Support\PushResults;
 
 class PushBuilder
 {
@@ -114,30 +116,35 @@ class PushBuilder
 
                 foreach ($results as $i => $result) {
                     $originalItem = $this->formattedItems[$i] ?? null;
+                    $refusal = PushResults::refusalOf($result);
 
-                    if (($result['status'] ?? null) === 'duplicate') {
+                    if ($refusal !== null) {
+                        $failed[] = array_merge($originalItem ?? [], ['result' => $result, 'error' => $refusal]);
+                    } elseif ($result['status'] === 'duplicate') {
                         $duplicates[] = array_merge($originalItem ?? [], ['result' => $result]);
-                    } elseif (($result['status'] ?? null) === 'failed') {
-                        $failed[] = array_merge($originalItem ?? [], ['result' => $result, 'error' => $result['error'] ?? null]);
-                    } elseif (($result['status'] ?? null) === 'queued') {
+                    } else {
                         $successful[] = array_merge($originalItem ?? [], ['result' => $result]);
                     }
                 }
+
+                // One error for the whole call, the same for the callback and
+                // the throw.
+                $failure = $failed === [] ? null : new PushRejectedException($failed, $results);
 
                 if (!empty($duplicates) && $this->onDuplicateCallback !== null) {
                     ($this->onDuplicateCallback)($duplicates, new \RuntimeException('Duplicate transaction IDs detected'));
                 }
 
-                if (!empty($failed) && $this->onErrorCallback !== null) {
-                    ($this->onErrorCallback)($failed, new \RuntimeException($failed[0]['error'] ?? 'Push failed'));
+                if ($failure !== null && $this->onErrorCallback !== null) {
+                    ($this->onErrorCallback)($failed, $failure);
                 }
 
                 if (!empty($successful) && $this->onSuccessCallback !== null) {
                     ($this->onSuccessCallback)($successful);
                 }
 
-                if (!empty($failed) && $this->onErrorCallback === null) {
-                    throw new \RuntimeException($failed[0]['error'] ?? 'Push failed');
+                if ($failure !== null && $this->onErrorCallback === null) {
+                    throw $failure;
                 }
 
                 return $results;

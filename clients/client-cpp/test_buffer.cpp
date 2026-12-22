@@ -32,6 +32,8 @@
 #include <vector>
 #include <string>
 #include <numeric>
+#include <map>
+#include <sstream>
 
 using namespace queen;
 using json = nlohmann::json;
@@ -429,6 +431,192 @@ void test_nothing_lost_across_intermittent_failures() {
 }
 
 // ============================================================================
+// Messages the broker refuses inside a 201
+// ============================================================================
+
+/// A broker that stores each payload, except that it refuses it as often as
+/// `refusals` says, with `status`. `before` runs first, with the number of the
+/// request (from 0); answering false fails the request.
+class RefusingBroker {
+    std::mutex mutex_;
+    std::map<int, int> refusals_;
+    std::string status_;
+    std::function<bool(int)> before_;
+    std::vector<std::vector<int>> sent_;
+    std::vector<int> stored_;
+    int requests_ = 0;
+
+public:
+    explicit RefusingBroker(std::map<int, int> refusals, std::string status = "error",
+                            std::function<bool(int)> before = nullptr)
+        : refusals_(std::move(refusals)), status_(std::move(status)), before_(std::move(before)) {
+    }
+
+    void operator()(const httplib::Request& req, httplib::Response& res) {
+        int request;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            request = requests_++;
+        }
+        if (before_ && !before_(request)) return fail_responder(req, res);
+        std::lock_guard<std::mutex> lock(mutex_);
+        json answer = json::array();
+        std::vector<int> payloads;
+        const json body = json::parse(req.body);
+        for (const auto& item : body["items"]) {
+            const int payload = item["payload"].get<int>();
+            payloads.push_back(payload);
+            if (refusals_[payload] > 0) {
+                --refusals_[payload];
+                answer.push_back({{"status", status_}, {"error", "its partition is held"}});
+            } else {
+                stored_.push_back(payload);
+                answer.push_back({{"status", "queued"}});
+            }
+        }
+        sent_.push_back(payloads);
+        res.status = 201;
+        res.set_content(answer.dump(), "application/json");
+    }
+
+    std::vector<std::vector<int>> sent() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return sent_;
+    }
+
+    std::vector<int> stored() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return stored_;
+    }
+};
+
+/// A buffer that sends nothing before it is flushed.
+BufferOptions patient_buffer() {
+    BufferOptions opts;
+    opts.message_count = 100;
+    opts.time_millis = 60000;
+    opts.retry_delay_millis = 1;
+    return opts;
+}
+
+void test_refused_message_goes_back_until_it_lands() {
+    using Sent = std::vector<std::vector<int>>;
+    for (const std::string status : {"error", "failed", "something-new"}) {
+        RefusingBroker broker({{1, 4}, {2, 1}}, status);
+        CaptureServer server(std::ref(broker));
+        ClientConfig config = fast_config();
+        config.on_buffer_error = [&](const std::vector<json>&, const std::string& why) {
+            check(false, "nothing is dropped: " + why);
+        };
+        QueenClient client({server.url()}, config);
+        client.queue("orders").buffer(patient_buffer()).push_many(payloads(0, 4));
+        client.queue("orders").flush_buffer();
+
+        check(broker.sent() == Sent{{0, 1, 2, 3}, {1, 2}, {1}, {1}, {1}},
+              "only what was refused is sent again, in order (" + status + ")");
+        check(broker.stored() == std::vector<int>{0, 3, 2, 1}, "every message is stored once");
+        const json stats = client.get_buffer_stats();
+        check(stats["totalBufferedMessages"] == 0 && stats["droppedMessages"] == 0,
+              "nothing waits and nothing is lost: " + stats.dump());
+    }
+}
+
+void test_refused_message_stays_ahead_of_later_adds() {
+    std::atomic<bool> added{false};
+    RefusingBroker broker({{0, 1}}, "error", [&](int request) {
+        return request > 0 || eventually([&] { return added.load(); });
+    });
+    CaptureServer server(std::ref(broker));
+    QueenClient client({server.url()}, fast_config());
+    BufferOptions opts = patient_buffer();
+    opts.message_count = 2;
+    client.queue("orders").buffer(opts).push_many(payloads(0, 2)); // its request waits
+    check(eventually([&] {
+        return client.get_buffer_stats()["totalBufferedMessages"].get<int>() == 0;
+    }), "the first batch should be in flight");
+    client.queue("orders").buffer(opts).push_many(payloads(2, 2));
+    added = true;
+    client.queue("orders").flush_buffer();
+
+    check(broker.sent() == std::vector<std::vector<int>>{{0, 1}, {0, 2}, {3}},
+          "a refused message goes back to the FRONT: later adds must not overtake it");
+}
+
+void test_message_refused_five_times_is_dropped_and_reported() {
+    // The broker answers 500 between the refusals: a request that failed says
+    // nothing against a message, so 2 lands on its last attempt.
+    RefusingBroker broker({{1, 1000}, {2, 4}}, "error", [](int request) { return request % 2 == 0; });
+    CaptureServer server(std::ref(broker));
+    std::vector<std::vector<int>> lost;
+    std::string reason;
+    json at_the_hook;
+    ClientConfig config = fast_config();
+    QueenClient* self = nullptr;
+    config.on_buffer_error = [&](const std::vector<json>& items, const std::string& why) {
+        std::vector<int> payloads;
+        for (const auto& item : items) payloads.push_back(item["payload"].get<int>());
+        lost.push_back(payloads);
+        reason = why;
+        at_the_hook = self->get_buffer_stats(); // the client may be used in here
+        throw std::runtime_error("a hook that throws ends nothing");
+    };
+    QueenClient client({server.url()}, config);
+    self = &client;
+    client.queue("orders").buffer(patient_buffer()).push_many(payloads(0, 3));
+    client.queue("orders").flush_buffer();
+
+    check(broker.sent() == std::vector<std::vector<int>>{{0, 1, 2}, {1, 2}, {1, 2}, {1, 2}, {1, 2}},
+          "five attempts, those whose request failed not counted");
+    check(broker.stored() == std::vector<int>{0, 2}, "the others are stored");
+    check(lost == std::vector<std::vector<int>>{{1}}, "the hook gets the message, once");
+    check(reason == "1 buffered message(s) for orders/Default refused by the broker 5 times "
+                    "and dropped: its partition is held", "and why: " + reason);
+    check(at_the_hook["droppedMessages"] == 1, "counted before the hook runs");
+    client.queue("orders").buffer(patient_buffer()).push(json(7));
+    client.queue("orders").flush_buffer();
+    check(broker.stored() == std::vector<int>{0, 2, 7}, "the buffer goes on");
+}
+
+void test_a_loss_without_a_hook_is_on_stderr() {
+    RefusingBroker broker({{0, 1000}, {1, 1000}});
+    CaptureServer server(std::ref(broker));
+    std::ostringstream captured;
+    std::streambuf* saved = std::cerr.rdbuf(captured.rdbuf());
+    {
+        QueenClient client({server.url()}, fast_config());
+        for (int n : {0, 1}) {
+            client.queue("orders").buffer(patient_buffer()).push(json(n));
+            client.queue("orders").flush_buffer();
+        }
+    }
+    std::cerr.rdbuf(saved);
+    const std::string said = captured.str();
+    const std::string report = "[queen buffer] 1 buffered message(s) for orders/Default refused "
+                               "by the broker 5 times and dropped: its partition is held";
+    const size_t first = said.find(report);
+    check(first != std::string::npos, "the loss is on stderr; got '" + said + "'");
+    check(first == std::string::npos || said.find(report, first + 1) == std::string::npos,
+          "the same report comes at most every 30 s");
+}
+
+void test_flush_deadline_counts_the_refused_messages() {
+    RefusingBroker broker({{1, 1}});
+    CaptureServer server(std::ref(broker));
+    QueenClient client({server.url()}, fast_config());
+    client.queue("orders").buffer(patient_buffer()).push_many(payloads(0, 2));
+    try {
+        client.queue("orders").flush_buffer(0);
+        check(false, "one message is not stored: the flush must say so");
+    } catch (const BufferFlushError& e) {
+        check(e.unflushed_count() == 1, "one message waits, got " + std::to_string(e.unflushed_count()));
+        check(std::string(e.what()).find("its partition is held") != std::string::npos,
+              std::string("the error should say why: ") + e.what());
+    }
+    client.queue("orders").flush_buffer();
+    check(broker.stored() == iota_vector(2), "and the next flush sends it");
+}
+
+// ============================================================================
 // Backpressure
 // ============================================================================
 
@@ -678,6 +866,12 @@ int main() {
     run_test("a failed batch is requeued in order and retried", test_failed_batch_is_requeued_in_order_and_retried);
     run_test("a requeued batch stays ahead of later adds", test_requeued_batch_stays_ahead_of_later_adds);
     run_test("nothing is lost across intermittent failures", test_nothing_lost_across_intermittent_failures);
+
+    run_test("a refused message goes back until it lands", test_refused_message_goes_back_until_it_lands);
+    run_test("a refused message stays ahead of later adds", test_refused_message_stays_ahead_of_later_adds);
+    run_test("a message refused five times is dropped and reported", test_message_refused_five_times_is_dropped_and_reported);
+    run_test("a loss without a hook is on stderr", test_a_loss_without_a_hook_is_on_stderr);
+    run_test("a flush deadline counts the refused messages", test_flush_deadline_counts_the_refused_messages);
 
     run_test("an add at the bound blocks and resumes", test_backpressure_blocks_add_at_bound_and_resumes);
     run_test("a parked add fails loudly on cleanup", test_parked_add_fails_loudly_on_cleanup);

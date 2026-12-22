@@ -41,7 +41,7 @@ class Queen
         // shape halfway through. A per-builder ->autopilot(..) still outranks it.
         $this->autopilotOff = PopAutopilot::disabledByEnv();
         $this->httpClient = $this->createHttpClient();
-        $this->bufferManager = new BufferManager($this->httpClient);
+        $this->bufferManager = new BufferManager($this->httpClient, $this->config['onBufferError']);
     }
 
     /**

@@ -2,8 +2,11 @@ package queen
 
 import (
 	"context"
+	"fmt"
+	"os"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // BufferManager manages client-side message buffers.
@@ -11,6 +14,12 @@ type BufferManager struct {
 	buffers          map[string]*MessageBuffer
 	mu               sync.RWMutex
 	flushesPerformed int64
+
+	// onError is ClientConfig.OnBufferError.
+	onError func(items []PushItem, err error)
+	dropped int64
+	saidMu  sync.Mutex
+	said    map[string]time.Time
 }
 
 // NewBufferManager creates a new buffer manager.
@@ -20,7 +29,9 @@ func NewBufferManager() *BufferManager {
 	}
 }
 
-// FlushFunc is the function called to flush messages.
+// FlushFunc is the function called to flush messages. An error means that the
+// batch was not taken, and all of it is sent again; *refusedItems, that the
+// broker answered and refused only those.
 type FlushFunc func(ctx context.Context, items []PushItem) error
 
 // Add adds messages to a buffer, creating it if necessary.
@@ -30,6 +41,7 @@ func (bm *BufferManager) Add(ctx context.Context, key string, items []PushItem, 
 	buffer, exists := bm.buffers[key]
 	if !exists {
 		buffer = NewMessageBuffer(key, config, flushFn, bm.onFlushComplete)
+		buffer.onDropped = bm.onDropped
 		bm.buffers[key] = buffer
 	}
 	bm.mu.Unlock()
@@ -81,6 +93,7 @@ func (bm *BufferManager) GetStats() BufferStats {
 	stats := BufferStats{
 		ActiveBuffers:    len(bm.buffers),
 		FlushesPerformed: int(atomic.LoadInt64(&bm.flushesPerformed)),
+		DroppedMessages:  int(atomic.LoadInt64(&bm.dropped)),
 	}
 
 	var oldestAge float64
@@ -99,6 +112,31 @@ func (bm *BufferManager) GetStats() BufferStats {
 // onFlushComplete is called when a flush completes.
 func (bm *BufferManager) onFlushComplete() {
 	atomic.AddInt64(&bm.flushesPerformed, 1)
+}
+
+// onDropped says that messages are lost: to the hook, else on stderr, the same
+// report at most every 30 s.
+func (bm *BufferManager) onDropped(key string, items []PushItem, why string) {
+	atomic.AddInt64(&bm.dropped, int64(len(items)))
+	err := fmt.Errorf("%d buffered message(s) for %s refused by the broker %d times and dropped: %s",
+		len(items), key, maxRefusedAttempts, why)
+	logError("BufferManager.onDropped", map[string]interface{}{
+		"key": key, "dropped": len(items), "error": why,
+	})
+	if bm.onError != nil {
+		bm.onError(items, err)
+		return
+	}
+	bm.saidMu.Lock()
+	defer bm.saidMu.Unlock()
+	if last, ok := bm.said[err.Error()]; ok && time.Since(last) < 30*time.Second {
+		return
+	}
+	if bm.said == nil {
+		bm.said = make(map[string]time.Time)
+	}
+	bm.said[err.Error()] = time.Now()
+	fmt.Fprintf(os.Stderr, "[queen buffer] %s\n", err)
 }
 
 // GetBuffer returns a buffer by key (for testing).

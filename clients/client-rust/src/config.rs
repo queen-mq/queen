@@ -192,6 +192,10 @@ pub struct Config {
     /// not know the parameter answers JSON, which is read as always; off by
     /// default.
     pub framed_pop: bool,
+
+    /// Called with the buffered messages the broker refused five times, which
+    /// are dropped then, and why. `None`: they are reported on stderr.
+    pub on_buffer_error: Option<crate::OnBufferError>,
 }
 
 impl Default for Config {
@@ -217,6 +221,7 @@ impl Default for Config {
             binary_push: false,
             push_compression: false,
             framed_pop: false,
+            on_buffer_error: None,
         }
     }
 }
@@ -256,6 +261,13 @@ impl Config {
     /// see [`crate::TokenSource`].
     pub fn token_source(mut self, source: crate::tokens::TokenSource) -> Self {
         self.token_source = Some(source);
+        self
+    }
+
+    /// What to do with the buffered messages the broker kept refusing: see
+    /// [`Config`]'s field of the same name.
+    pub fn on_buffer_error(mut self, hook: crate::OnBufferError) -> Self {
+        self.on_buffer_error = Some(hook);
         self
     }
 

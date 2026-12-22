@@ -47,6 +47,7 @@ class BufferStats(TypedDict):
     totalBufferedMessages: int
     oldestBufferAge: float
     flushesPerformed: int
+    droppedMessages: int
 
 
 class DLQResponse(TypedDict):

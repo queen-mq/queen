@@ -6,7 +6,7 @@ Clean, fluent API with smart defaults
 import asyncio
 import signal
 import sys
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Callable, Dict, List, Optional, Union
 from urllib.parse import quote
 
 from . import job_progress
@@ -107,6 +107,7 @@ class Queen:
         binary_push: Optional[bool] = None,
         push_compression: Optional[bool] = None,
         framed_pop: Optional[bool] = None,
+        on_buffer_error: Optional[Callable[[List[Dict[str, Any]], Exception], Any]] = None,
     ):
         """
         Initialize Queen client
@@ -155,6 +156,9 @@ class Queen:
                 (queen/http/pop_frames.py). A broker that does not know the
                 parameter answers JSON, which is read as always; off by
                 default. Needs zstd (Python 3.14, or the ``zstd`` extra).
+            on_buffer_error: Called with the buffered messages the broker
+                refused five times, which are dropped then, and why; plain or a
+                coroutine function. Without it they are reported on stderr.
         """
         logger.log(
             "Queen.constructor",
@@ -187,6 +191,7 @@ class Queen:
             binary_push=binary_push,
             push_compression=push_compression,
             framed_pop=framed_pop,
+            on_buffer_error=on_buffer_error,
         )
 
         # Pop autopilot: on unless the environment rolls it back. Read ONCE here
@@ -204,7 +209,9 @@ class Queen:
         self._http_client = self._create_http_client()
 
         # Create buffer manager
-        self._buffer_manager = BufferManager(self._http_client)
+        self._buffer_manager = BufferManager(
+            self._http_client, on_error=self._config.get("on_buffer_error")
+        )
 
         # Admin API (lazily initialized)
         self._admin: Optional[Admin] = None
