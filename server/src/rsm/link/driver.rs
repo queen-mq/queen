@@ -209,12 +209,7 @@ pub struct LinkSetup {
 impl LinkSetup {
     pub fn from_env() -> Result<LinkSetup, String> {
         let source = LinkConfig::from_env()?;
-        let standby = std::env::var("QUEEN_LINK_STANDBY").is_ok_and(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "on" | "yes"
-            )
-        });
+        let standby = crate::config::env_bool("QUEEN_LINK_STANDBY", false);
         if standby && source.is_none() {
             return Err(
                 "QUEEN_LINK_STANDBY needs QUEEN_LINK_SOURCE: a standby replays a source".into(),

@@ -2164,13 +2164,7 @@ impl DedupFront {
     /// the global cap; `QUEEN_RAFT_DEDUP_FRONT_QUIET_S` (default 60, `0` =
     /// never) forgets quiet partitions ([`DedupFront::set_quiet_us`]).
     pub fn from_env() -> DedupFront {
-        let enabled = match std::env::var("QUEEN_RAFT_DEDUP_FRONT") {
-            Ok(v) => {
-                let v = v.trim();
-                !(v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off"))
-            }
-            Err(_) => true,
-        };
+        let enabled = crate::config::env_bool("QUEEN_RAFT_DEDUP_FRONT", true);
         let mb = std::env::var("QUEEN_RAFT_DEDUP_FRONT_MB")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())

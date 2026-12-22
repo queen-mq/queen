@@ -222,6 +222,9 @@ struct FaultPlan {
     /// The group whose `CrossDecide` calls wait out their deadline and time
     /// out (a decision group without a quorum).
     decide_hang: Mutex<Option<usize>>,
+    /// The group whose pushes are answered this error before they reach it (a
+    /// sub-cluster without a leader, short of memory, out of time).
+    push_refused: Mutex<Option<(usize, RsmError)>>,
 }
 
 impl FaultPlan {
@@ -241,6 +244,7 @@ impl FaultPlan {
             forget_delay: Mutex::new(None),
             finish_answer_lost: Mutex::new(None),
             decide_hang: Mutex::new(None),
+            push_refused: Mutex::new(None),
         })
     }
 
@@ -262,6 +266,10 @@ impl FaultPlan {
 
     fn set_decide_hang(&self, group: Option<usize>) {
         *self.decide_hang.lock().unwrap() = group;
+    }
+
+    fn set_push_refused(&self, refused: Option<(usize, RsmError)>) {
+        *self.push_refused.lock().unwrap() = refused;
     }
 
     fn set_finish_answer_lost(&self, group: Option<usize>) {
@@ -350,7 +358,11 @@ impl Rsm for FaultyRsm {
         self.inner.feed_followers(tenant)
     }
     async fn push(&self, ctx: ReqCtx, req: PushReq) -> Result<PushOut, RsmError> {
-        self.inner.push(ctx, req).await
+        let refused = self.plan.push_refused.lock().unwrap().clone();
+        match refused {
+            Some((group, e)) if group == self.group => Err(e),
+            _ => self.inner.push(ctx, req).await,
+        }
     }
     async fn push_records(
         &self,
@@ -1918,6 +1930,143 @@ async fn a_plain_push_waits_for_the_step_that_holds_its_partition() {
         .map(|m| m["data"]["t"].as_str().unwrap_or("?").to_string())
         .collect();
     assert_eq!(order, ["A", "P"], "the push waited for the step's finish");
+    drop(faulty);
+    drop(clean);
+    close_groups(groups).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A push over several partitions, one of them held by a step, is told what a
+/// push to that partition alone is told (the test above): send it again, never
+/// that a message is refused, which a client takes as final. Until 2026-12-22
+/// it was answered `201` with the held partition's message as `error`, and
+/// that message was lost. Sent again, the free partition's message is there
+/// once, and the held one's after the step's.
+#[tokio::test]
+async fn a_push_of_several_partitions_is_sent_again_while_a_step_holds_one() {
+    let dir = scratch("multipush-waits");
+    let groups = open_groups(&dir, None).await;
+    let clean = Arc::new(clean_router(&groups));
+    place(&*clean, "billing", 1).await;
+    place(&*clean, "shipping", 2).await;
+    configure(&*clean, "bills", "billing").await;
+    configure(&*clean, "ships", "shipping").await;
+    let plan = FaultPlan::quiet(0x6073);
+    let gate = FinishPause::new(2);
+    plan.set_finish_pause(Some(gate.clone()));
+    let faulty = Arc::new(faulty_router(&groups, &plan));
+    let step = json!({"operations": [{"type": "push", "items": [
+        {"queue": "bills", "partition": "p", "payload": {"t": "A"}, "transactionId": "b-A"},
+        {"queue": "ships", "partition": "p", "payload": {"t": "A"}, "transactionId": "s-A"},
+    ]}]})
+    .to_string()
+    .into_bytes();
+    let r = faulty.clone();
+    let first = tokio::spawn(async move { r.transaction(ctx(), TxnReq { raw: step }).await });
+    gate.wait_arrived(Duration::from_secs(5)).await;
+    let raw = json!({"items": [
+        {"queue": "ships", "partition": "free", "payload": {"t": "F"}, "transactionId": "s-F"},
+        {"queue": "ships", "partition": "p", "payload": {"t": "H"}, "transactionId": "s-H"},
+    ]})
+    .to_string()
+    .into_bytes();
+    let held = clean.push(ctx_ms(500), PushReq { raw: raw.clone() }).await;
+    assert!(
+        matches!(&held, Err(e) if e.code() == "retry"),
+        "the push is to be sent again, as one to the held partition alone: {held:?}"
+    );
+    gate.release();
+    let first = first.await.expect("joined").expect("the step");
+    assert!(first.committed, "{}", first.body);
+    let again = clean
+        .push(ctx(), PushReq { raw })
+        .await
+        .expect("the push sent again");
+    let v = parse(&again.body);
+    assert_eq!(v[0]["status"], "duplicate", "written the first time: {v}");
+    assert_eq!(v[1]["status"], "queued", "{v}");
+    let mut by: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for m in pop_drain(&*clean, "ships").await {
+        by.entry(m["partition"].as_str().unwrap_or("?").to_string())
+            .or_default()
+            .push(m["data"]["t"].as_str().unwrap_or("?").to_string());
+    }
+    assert_eq!(by["free"], ["F"]);
+    assert_eq!(by["p"], ["A", "H"]);
+    drop(faulty);
+    drop(clean);
+    close_groups(groups).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A push over queues of two groups, one of which gives no answer: the whole
+/// push is told so, with what a push to that group's queue alone is told. Sent
+/// again, it writes what is missing and nothing twice. Until 2026-12-22 that
+/// group's messages were marked `error` under a `201`, which a client takes as
+/// final: they were lost whenever a sub-cluster had no leader for a moment.
+#[tokio::test]
+async fn a_push_over_two_groups_is_sent_again_when_one_gives_no_answer() {
+    let dir = scratch("push-two-groups");
+    let groups = open_groups(&dir, None).await;
+    let clean = clean_router(&groups);
+    place(&clean, "billing", 1).await;
+    place(&clean, "shipping", 2).await;
+    configure(&clean, "bills", "billing").await;
+    configure(&clean, "ships", "shipping").await;
+    let plan = FaultPlan::quiet(0x6074);
+    let faulty = faulty_router(&groups, &plan);
+    let raw = |n: usize| {
+        PushReq {
+        raw: json!({"items": [
+            {"queue": "bills", "partition": "p", "payload": {"n": n}, "transactionId": format!("b-{n}")},
+            {"queue": "ships", "partition": "p", "payload": {"n": n}, "transactionId": format!("s-{n}")},
+        ]})
+        .to_string()
+        .into_bytes(),
+    }
+    };
+    let none = [
+        RsmError::Retry { leader_hint: None },
+        RsmError::NoLeader,
+        RsmError::Overloaded { retry_after_s: 2 },
+        RsmError::StorageFull,
+        RsmError::Timeout,
+        RsmError::InDoubt,
+        RsmError::Internal("an answer nobody can read".into()),
+    ];
+    let rounds = none.len();
+    for (n, e) in none.into_iter().enumerate() {
+        plan.set_push_refused(Some((2, e.clone())));
+        match faulty.push(ctx(), raw(n)).await {
+            Err(got) => assert_eq!(got.code(), e.code()),
+            Ok(out) => panic!("{}: answered {}", e.code(), out.body),
+        }
+        plan.set_push_refused(None);
+        let v = parse(&faulty.push(ctx(), raw(n)).await.expect("sent again").body);
+        assert_eq!(v[0]["status"], "duplicate", "{}: {v}", e.code());
+        assert_eq!(v[1]["status"], "queued", "{}: {v}", e.code());
+    }
+    // What a group refuses for good stays that group's items' answer.
+    let never = RsmError::Rejected {
+        code: "bad_request".into(),
+        message: "never".into(),
+    };
+    plan.set_push_refused(Some((2, never)));
+    let out = faulty.push(ctx(), raw(rounds)).await.expect("answered");
+    let v = parse(&out.body);
+    assert_eq!(v[0]["status"], "queued", "{v}");
+    assert_eq!(v[1]["status"], "error", "{v}");
+    plan.set_push_refused(None);
+
+    for (queue, want) in [("bills", rounds + 1), ("ships", rounds)] {
+        let mut got: Vec<u64> = pop_drain(&clean, queue)
+            .await
+            .iter()
+            .map(|m| m["data"]["n"].as_u64().expect("n"))
+            .collect();
+        got.sort_unstable();
+        assert_eq!(got, (0..want as u64).collect::<Vec<_>>(), "{queue}");
+    }
     drop(faulty);
     drop(clean);
     close_groups(groups).await;

@@ -77,7 +77,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use super::{push_items, refused_items, Command, Reply, Slot};
+use super::{push_items, refused_items, Command, InEntry, Reply, Slot};
 use crate::rsm::dedup::DedupFront;
 use crate::rsm::effect::{Effect, QueueConfig};
 use crate::rsm::entry::{
@@ -1911,7 +1911,7 @@ pub(super) fn plan_commands<S: Store + 'static, R: Reads + ?Sized>(
     for (i, first) in dups {
         let Some(cmd) = cmds[i].take() else { continue };
         slots[i] = Some(match &slots[first] {
-            Some(Slot::Logged(id)) => Slot::SameCycle(*id),
+            Some(Slot::Logged(cmd)) => Slot::SameCycle(*cmd),
             _ => Slot::Deferred(Box::new(cmd)),
         });
     }
@@ -1979,7 +1979,7 @@ fn plan_serial<R: Reads + ?Sized>(
                         if cuts {
                             *cut = true;
                         }
-                        Slot::Logged(id)
+                        Slot::Logged(InEntry::last(entry))
                     }
                     Err(e) => Slot::Immediate(Reply::Refused(Refusal::retry(
                         "internal",
@@ -2385,7 +2385,7 @@ fn assemble<R: Reads + ?Sized>(
             .map(Command::request_id)
             .unwrap_or_default();
         match entry.add_command(id, outcome, effects) {
-            Ok(()) => Slot::Logged(id),
+            Ok(()) => Slot::Logged(InEntry::last(entry)),
             Err(e) => {
                 whole.set(false);
                 Slot::Immediate(Reply::Refused(Refusal::retry(

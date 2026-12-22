@@ -619,6 +619,41 @@ async fn a_message_a_reader_cannot_take_does_not_refuse_its_source() {
     assert_eq!(txns, vec!["t2", "t3"], "the long one is not routed");
 }
 
+/// The same message in the history a reader starts with: its catch-up passes
+/// over it, as the live route does, and ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_message_a_reader_cannot_take_does_not_stop_its_catch_up() {
+    let (facade, _dir) = open("reader-too-long-history").await;
+    configure(&facade, json!({"queue":"src","options":{}})).await;
+    let long = "k".repeat(4000);
+    push(
+        &facade,
+        json!([
+            {"queue":"src","partition":"p","transactionId":"t1","payload":{"k": long}},
+            {"queue":"src","partition":"p","transactionId":"t2","payload":{"k":"short"}}
+        ]),
+    )
+    .await;
+    let (s, body) = configure(
+        &facade,
+        json!({"queue":"by-key","options":{"from":"src","partitionBy":"data.k","start":"all"}}),
+    )
+    .await;
+    assert_eq!(s, 200, "{body}");
+    assert_eq!(body["catchingUp"], false, "{body}");
+    push(
+        &facade,
+        json!([{"queue":"src","partition":"p","transactionId":"t3","payload":{"k":"short"}}]),
+    )
+    .await;
+    let got = drain(&facade, "by-key").await;
+    let txns: Vec<&str> = got
+        .iter()
+        .map(|m| m["transactionId"].as_str().unwrap())
+        .collect();
+    assert_eq!(txns, vec!["t2", "t3"], "the long one is not routed");
+}
+
 /// A push to a NEW partition of a reading queue is refused alone: the router
 /// hands out no partition id for it (a lane-local create would leave that id
 /// unused, which refuses the whole cycle and every other command in it).

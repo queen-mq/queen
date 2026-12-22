@@ -126,6 +126,26 @@ async fn a_delete_past_its_deadline_answers_202_and_finishes_in_the_background()
         Err(e) => assert_eq!(e.code(), "retry", "refused with a retry: {e:?}"),
     }
 
+    // The same push with a message for another queue in it: told the same.
+    // Until 2026-12-22 the message for the queue being deleted was answered
+    // `error`, final, instead of "send it again".
+    let raw = br#"{"items":[
+        {"queue":"big","partition":"p2","payload":{"x":2},"transactionId":"late-2"},
+        {"queue":"other","partition":"p","payload":{"x":2},"transactionId":"other-2"}]}"#
+        .to_vec();
+    let both = facade
+        .push(ctx(Duration::from_secs(5)), PushReq { raw })
+        .await;
+    let still = facade.deletes_running() == 1;
+    match &both {
+        Ok(out) => assert!(
+            !still && !out.body.contains("\"error\""),
+            "a push into a queue being deleted and another one: {}",
+            out.body
+        ),
+        Err(e) => assert_eq!(e.code(), "retry", "refused with a retry: {e:?}"),
+    }
+
     let joined = facade.deletes_running() == 1;
     let (status, body) = delete(&facade, "big", Duration::from_secs(60)).await;
     assert_eq!(status, 200, "{body}");

@@ -19,22 +19,6 @@ use super::{BrokerConfig, StartError};
 use crate::config;
 use crate::handlers::AppState;
 
-/// Every boolean env knob the boot path reads (the `env_bool` call sites in
-/// config.rs plus its EXTERNAL_BOOL_KEYS). The binary exits the process on an
-/// unparseable value (`obs::fatal`); a library must not, so boot() pre-validates
-/// the same keys through `config::env_bool_checked` and returns
-/// `StartError::Config` BEFORE `config::load()` can reach its fatal path.
-/// KEEP IN SYNC with the `env_bool` call sites in config.rs.
-const BOOT_BOOL_KEYS: &[&str] = &[
-    "QUEEN_LOG_JSON",
-    "JWT_ENABLED",
-    "QUEEN_TENANCY_HEADER",
-    "QUEEN_KV_TRUSTED_PROXY",
-    "QUEEN_KAFKA_EMBEDDED",
-    "QUEEN_KV_REQUIRE_GRANT",
-    "QUEEN_EPHEMERAL_REQUIRE_GRANT",
-];
-
 pub(super) struct Booted {
     pub st: Arc<AppState>,
     pub tasks: Vec<tokio::task::JoinHandle<()>>,
@@ -44,9 +28,7 @@ pub(super) async fn boot(bc: &BrokerConfig) -> Result<Booted, StartError> {
     // Refuse malformed boolean env BEFORE config::load(), whose own reads
     // would exit the host process (env_bool -> obs::fatal). Numeric knobs
     // silently default in config::load, so booleans are the only exit path.
-    for k in BOOT_BOOL_KEYS {
-        config::env_bool_checked(k, false).map_err(StartError::Config)?;
-    }
+    config::check_bools().map_err(StartError::Config)?;
 
     // Same env-driven defaults as the binary (QUEEN_* tuning knobs keep
     // working), with the BrokerConfig fields winning over env where set.

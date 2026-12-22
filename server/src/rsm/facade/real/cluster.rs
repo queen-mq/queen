@@ -17,7 +17,7 @@ use super::{wall_micros, RaftFacade};
 /// in steps across namespaces (off by default: one disk would hold another
 /// sub-cluster's outcome).
 pub fn single_node_cross_steps() -> bool {
-    std::env::var("QUEEN_SINGLE_NODE_CROSS_STEPS").is_ok_and(|v| v.trim() == "1")
+    crate::config::env_bool("QUEEN_SINGLE_NODE_CROSS_STEPS", false)
 }
 
 /// A refusal of a node's report: its sub-cluster's number was retired.

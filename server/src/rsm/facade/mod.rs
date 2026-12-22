@@ -526,6 +526,18 @@ pub enum RsmError {
 }
 
 impl RsmError {
+    /// Whether the SDKs send the request again on this answer: all but what
+    /// the caller has to change first. The line the HTTP answer draws
+    /// (`handlers::raft::err_response`): `5xx` and `429`, or another `4xx`. A
+    /// call whose parts are answered separately never puts such an error in a
+    /// part's place under a success, where it would read as final.
+    pub fn retried_by_clients(&self) -> bool {
+        !matches!(
+            self,
+            RsmError::NameTooLong { .. } | RsmError::Rejected { .. } | RsmError::Forbidden { .. }
+        )
+    }
+
     /// The stable `code` string the wire body carries for this error.
     pub fn code(&self) -> &'static str {
         match self {

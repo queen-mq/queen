@@ -44,13 +44,7 @@ static ENABLED: LazyLock<bool> = LazyLock::new(|| {
     // timing.rs is not under the I2 `disallowed_methods` deny (that scope is
     // apply/state/store); a node-local knob read here is exactly what D17
     // allows. Resolved once and cached.
-    match std::env::var("QUEEN_RAFT_METRICS") {
-        Ok(v) => !matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "off" | "no"
-        ),
-        Err(_) => true,
-    }
+    crate::config::env_bool("QUEEN_RAFT_METRICS", true)
 });
 
 /// Is the instrumentation on? A cached bool; the ablation knob is
@@ -93,16 +87,9 @@ pub fn stamp() -> Option<Instant> {
 /// broker log regardless of the `RUST_LOG`/`LOG_LEVEL` filter, and never
 /// competes with the tracing subscriber's own formatting). It is a DIAGNOSTIC
 /// switch — high-frequency, one line per cycle — off in every measurement run;
-/// only the PERF-K trace-analysis run turns it on. Read once and cached; only
-/// "1"/"true"/"on"/"yes" turns it on.
+/// only the PERF-K trace-analysis run turns it on. Read once and cached.
 static CYCLE_TRACE: LazyLock<bool> =
-    LazyLock::new(|| match std::env::var("QUEEN_RAFT_CYCLE_TRACE") {
-        Ok(v) => matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "on" | "yes"
-        ),
-        Err(_) => false,
-    });
+    LazyLock::new(|| crate::config::env_bool("QUEEN_RAFT_CYCLE_TRACE", false));
 
 /// Is the PERF-K per-cycle/per-group trace on? A cached bool.
 #[inline(always)]
@@ -989,7 +976,7 @@ pub fn render_prometheus(out: &mut String) {
 fn render_mallinfo(out: &mut String) {
     use std::fmt::Write;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var("QUEEN_DEBUG_MALLINFO").is_ok_and(|v| v.trim() == "1")) {
+    if !*ON.get_or_init(|| crate::config::env_bool("QUEEN_DEBUG_MALLINFO", false)) {
         return;
     }
     // SAFETY: mallinfo2 takes no arguments and only reads allocator state.

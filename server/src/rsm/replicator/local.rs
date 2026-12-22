@@ -1553,13 +1553,7 @@ impl OpenConfig {
 /// a box where the trade-off flips.
 /// `pub(crate)` so the replicator tests build an `OpenConfig` honouring the knob.
 pub(crate) fn writer_pipeline_from_env() -> bool {
-    match std::env::var("QUEEN_RAFT_WRITER_PIPELINE") {
-        Ok(v) => !matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "off" | "no"
-        ),
-        Err(_) => true,
-    }
+    crate::config::env_bool("QUEEN_RAFT_WRITER_PIPELINE", true)
 }
 
 /// A single-node replicator over a local log and the WP-1.4 apply thread.
@@ -2221,12 +2215,7 @@ fn wait_until_applied(
 /// `0` restores the encode + decode path (an A/B switch).
 fn propose_entry_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("QUEEN_RAFT_PROPOSE_ENTRY").as_deref(),
-            Ok("0") | Ok("false") | Ok("off")
-        )
-    })
+    *ON.get_or_init(|| crate::config::env_bool("QUEEN_RAFT_PROPOSE_ENTRY", true))
 }
 
 impl<S: Store + 'static> LocalReplicator<S> {

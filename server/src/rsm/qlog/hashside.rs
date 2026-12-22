@@ -52,16 +52,7 @@ const FOOTER: usize = 6 * 8;
 #[allow(clippy::disallowed_methods)]
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("QUEEN_QLOG_HASH_SIDECARS")
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase()
-                .as_str(),
-            "0" | "false" | "off" | "no"
-        )
-    })
+    *ON.get_or_init(|| crate::config::env_bool("QUEEN_QLOG_HASH_SIDECARS", true))
 }
 
 /// The sidecar of file `id` in log directory `dir`.

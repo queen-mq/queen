@@ -553,14 +553,14 @@ fn resolve_bool(key: &str, raw: Option<&str>, def: bool) -> Result<bool, String>
     }
 }
 
-/// Env-reading form that reports a bad value instead of aborting — used by
-/// `validate_bools` to collect every mistake in one pass.
-pub(crate) fn env_bool_checked(k: &str, def: bool) -> Result<bool, String> {
+/// Env-reading form that reports a bad value instead of aborting.
+fn env_bool_checked(k: &str, def: bool) -> Result<bool, String> {
     resolve_bool(k, std::env::var(k).ok().as_deref(), def)
 }
 
 /// The call-site form: an unparseable value kills the process with a clear message
-/// rather than silently resolving to `def`.
+/// rather than silently resolving to `def`. [`check_bools`] has refused such a
+/// value at boot, so a reader that runs later never meets one.
 pub(crate) fn env_bool(k: &str, def: bool) -> bool {
     match env_bool_checked(k, def) {
         Ok(v) => v,
@@ -670,14 +670,92 @@ pub fn log_effective(cfg: &Config) {
     );
 }
 
-/// Boolean knobs read OUTSIDE this module (obs.rs reads `QUEEN_LOG_JSON` before
-/// the subscriber exists), validated eagerly here so EVERY boolean in the
-/// broker fails at the same moment, with the same message.
-const EXTERNAL_BOOL_KEYS: &[(&str, bool)] = &[("QUEEN_LOG_JSON", false)];
+/// Every boolean setting of the broker, here or where it is used: whatever
+/// reads it, and whenever, a value that is not a boolean stops the boot
+/// ([`check_bools`]). A new one goes through [`env_bool`] and into this list
+/// (`every_boolean_setting_is_checked_at_boot` below fails without).
+const BOOL_KEYS: &[&str] = &[
+    "JWT_ENABLED",
+    "QUEEN_CONSUME_CHECKPOINT_EAGER",
+    "QUEEN_CONSUME_FAST",
+    "QUEEN_DEBUG_MALLINFO",
+    "QUEEN_EPHEMERAL_REQUIRE_GRANT",
+    "QUEEN_EXIT_ON_STORAGE_ERROR",
+    "QUEEN_FEED_ON_LEADER",
+    "QUEEN_KAFKA_EMBEDDED",
+    "QUEEN_KV_REQUIRE_GRANT",
+    "QUEEN_KV_TRUSTED_PROXY",
+    "QUEEN_LINK_STANDBY",
+    "QUEEN_LOG_JSON",
+    "QUEEN_PARTITION_CLEANUP_ENABLED",
+    "QUEEN_PG_CONNECTORS",
+    "QUEEN_PROXY_EMBEDDED",
+    "QUEEN_PUSH_FORWARD_STORED",
+    "QUEEN_QLOG_DIRX",
+    "QUEEN_QLOG_HASH_SIDECARS",
+    "QUEEN_QLOG_PRECREATE",
+    "QUEEN_QLOG_RECLAIM",
+    "QUEEN_RAFT_ANSWER_AT_COMMIT",
+    "QUEEN_RAFT_APPLY_AHEAD",
+    "QUEEN_RAFT_BATCH_COUNTERS",
+    "QUEEN_RAFT_CHECKPOINT_ASYNC",
+    "QUEEN_RAFT_CLIENT_OFFLOAD",
+    "QUEEN_RAFT_CYCLE_TRACE",
+    "QUEEN_RAFT_DEDUP_FRONT",
+    "QUEEN_RAFT_DRAIN_GREEDY",
+    "QUEEN_RAFT_DRAIN_LANE",
+    "QUEEN_RAFT_DRIVER_NOTIFY",
+    "QUEEN_RAFT_DURABLE_ASYNC",
+    "QUEEN_RAFT_FOLLOWER_ANSWER_AT_DONE",
+    "QUEEN_RAFT_FWD_BATCH",
+    "QUEEN_RAFT_GROUP_PORTS",
+    "QUEEN_RAFT_JOIN",
+    "QUEEN_RAFT_KEEP_OVERLAY",
+    "QUEEN_RAFT_KEEP_OVERLAY_VERIFY",
+    "QUEEN_RAFT_METRICS",
+    "QUEEN_RAFT_MULTIPUSH",
+    "QUEEN_RAFT_PIPELINED_PLANNING",
+    "QUEEN_RAFT_PROPOSE_ENTRY",
+    "QUEEN_RAFT_PUSH_PRIORITY",
+    "QUEEN_RAFT_QLOG",
+    "QUEEN_RAFT_RETENTION_SCAN",
+    "QUEEN_RAFT_ROWS_WINDOW",
+    "QUEEN_RAFT_SEG_BUFFERED",
+    "QUEEN_RAFT_STREAM_APPEND",
+    "QUEEN_RAFT_WIRE_ZSTD",
+    "QUEEN_RAFT_WRITER_PIPELINE",
+    "QUEEN_RESTORED",
+    "QUEEN_S3_EMBEDDED",
+    "QUEEN_SINGLE_NODE_CROSS_STEPS",
+    "QUEEN_STORE_CACHE",
+    "QUEEN_STORE_MIGRATE",
+    "QUEEN_STORE_VERIFY",
+    "QUEEN_STORE_VERIFY_READS",
+    "QUEEN_TENANCY_HEADER",
+];
+
+/// The boolean settings whose value is not a boolean, all in one message. The
+/// binary exits on it ([`load`]); the embedded library, which must not end its
+/// host, answers `StartError::Config`.
+pub(crate) fn check_bools() -> Result<(), String> {
+    check_bools_of(|k| std::env::var(k).ok())
+}
+
+fn check_bools_of(value: impl Fn(&str) -> Option<String>) -> Result<(), String> {
+    let wrong: Vec<String> = BOOL_KEYS
+        .iter()
+        .filter_map(|k| resolve_bool(k, value(k).as_deref(), false).err())
+        .collect();
+    if wrong.is_empty() {
+        Ok(())
+    } else {
+        Err(wrong.join("; "))
+    }
+}
 
 pub fn load() -> Config {
-    for (k, def) in EXTERNAL_BOOL_KEYS {
-        let _ = env_bool(k, *def);
+    if let Err(wrong) = check_bools() {
+        crate::obs::fatal(wrong);
     }
 
     let tenancy_header = env_bool("QUEEN_TENANCY_HEADER", false);
@@ -870,6 +948,141 @@ mod tests {
         std::env::set_var(K, "banana");
         assert!(env_bool_checked(K, false).is_err());
         std::env::remove_var(K);
+    }
+
+    #[test]
+    fn every_wrong_boolean_is_named_at_once() {
+        let env = |k: &str| {
+            let v = match k {
+                "QUEEN_RAFT_QLOG" => "flase",
+                "QUEEN_RESTORED" => "ture",
+                "QUEEN_LOG_JSON" => "off",
+                "QUEEN_STORE_VERIFY" => "",
+                _ => return None,
+            };
+            Some(v.to_string())
+        };
+        assert_eq!(
+            check_bools_of(env),
+            Err(
+                "QUEEN_RAFT_QLOG=\"flase\" is not a boolean (expected true/false, 1/0, yes/no, \
+                 on/off); QUEEN_RESTORED=\"ture\" is not a boolean (expected true/false, 1/0, \
+                 yes/no, on/off)"
+                    .to_string()
+            )
+        );
+        assert_eq!(check_bools_of(|_| None), Ok(()));
+    }
+
+    /// The settings a source reads with `env_bool`, by name.
+    fn read_as_booleans(source: &str) -> Vec<&str> {
+        source
+            .split("env_bool(")
+            .skip(1)
+            .filter_map(|rest| rest.trim_start().strip_prefix('"')?.split('"').next())
+            .collect()
+    }
+
+    /// The settings a source reads by itself and holds against a boolean's
+    /// spelling: what `env::var` is given, a name or a variable.
+    fn read_by_hand(source: &str) -> Vec<&str> {
+        const SPELLED: [&str; 8] = [
+            r#""0""#,
+            r#""1""#,
+            r#""true""#,
+            r#""false""#,
+            r#""on""#,
+            r#""off""#,
+            r#""yes""#,
+            r#""no""#,
+        ];
+        source
+            .split("env::var(")
+            .skip(1)
+            .filter_map(|rest| {
+                let (name, after) = rest.split_once(')')?;
+                // The expression and no more: the rest of the statement, and
+                // never the function after this one.
+                let after = after.split("\nfn ").next()?;
+                let near: String = after.chars().take(260).collect();
+                SPELLED.iter().any(|s| near.contains(s)).then_some(name)
+            })
+            .collect()
+    }
+
+    fn sources(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
+        for entry in std::fs::read_dir(dir).expect("a source directory") {
+            let path = entry.expect("an entry").path();
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            if name.contains("tests") {
+                continue;
+            }
+            if path.is_dir() {
+                sources(&path, out);
+            } else if name.ends_with(".rs") {
+                let source = std::fs::read_to_string(&path).expect("a source");
+                out.push((path.display().to_string(), source));
+            }
+        }
+    }
+
+    /// The README's promise, for every boolean setting there is. Until
+    /// 2026-12-22 about forty of them were read by hand where they are used:
+    /// `flase` was on, `QUEEN_RESTORED=true` was off, and an empty value turned
+    /// on what is off by default.
+    #[test]
+    fn every_boolean_setting_is_checked_at_boot() {
+        // The scan sees the ways they were read.
+        for old in [
+            r#"std::env::var("X").map_or(true, |v| v != "0")"#,
+            r#"std::env::var("X").is_ok_and(|v| v.trim() == "1")"#,
+            r#"match std::env::var("X") { Ok(v) => !matches!(v.trim(), "0" | "false"), _ => true }"#,
+        ] {
+            assert_eq!(read_by_hand(old), [r#""X""#], "{old}");
+        }
+        // Not booleans of the broker: a setting of mimalloc's, which reads it
+        // too; `unwind` or a boolean; a number of milliseconds or `off`; a
+        // node's id, `1` by default.
+        const OTHERS: [&str; 4] = [
+            r#""MIMALLOC_ALLOW_THP""#,
+            r#""QUEEN_PANIC_POISON""#,
+            r#""QUEEN_RAFT_DURABLE_PHASE_MS""#,
+            r#""QUEEN_RAFT_NODE_ID""#,
+        ];
+        let mut files = Vec::new();
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        sources(&src, &mut files);
+        assert!(files.len() > 100, "{} sources", files.len());
+        let mut read = std::collections::BTreeSet::from(["QUEEN_LOG_JSON"]);
+        for (file, source) in &files {
+            // This module's own code, not the tests that spell the old ways.
+            let source = if file.ends_with("src/config.rs") {
+                source.split("mod tests {").next().expect("the module")
+            } else {
+                source
+            };
+            read.extend(read_as_booleans(source));
+            let mut by_hand = read_by_hand(source);
+            by_hand.retain(|name| !OTHERS.contains(name));
+            assert!(
+                by_hand.is_empty(),
+                "{file}: {by_hand:?} go through env_bool"
+            );
+        }
+        let listed: std::collections::BTreeSet<&str> = BOOL_KEYS.iter().copied().collect();
+        assert_eq!(listed.len(), BOOL_KEYS.len(), "each is listed once");
+        assert_eq!(read, listed, "read (left), checked at boot (right)");
+    }
+
+    /// The embedded proxy reads its own settings: the same spellings.
+    #[cfg(feature = "server")]
+    #[test]
+    fn the_proxy_takes_the_same_booleans() {
+        for v in [
+            "true", "TRUE", "1", "yes", " On ", "false", "0", "no", "off", "flase", "2", "", " ",
+        ] {
+            assert_eq!(queen_proxy::config::parse_bool(v), parse_bool(v), "{v:?}");
+        }
     }
 
     #[test]

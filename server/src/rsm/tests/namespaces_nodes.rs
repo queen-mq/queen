@@ -863,6 +863,350 @@ async fn prepare_part(
     assert_eq!(parse(&out.body)["vote"], "yes", "group {g}: {}", out.body);
 }
 
+/// The finish of [`prepare_part`]'s part, committed.
+async fn finish_part(nodes: &[Node], n: usize, g: usize, step: &str, body: Value) {
+    let f = nodes[n].local[g].as_ref().expect("the node runs the group");
+    f.transaction(
+        ReqCtx {
+            cross: Some(crate::rsm::facade::CrossRole::Finish {
+                step: step.to_string(),
+                commit: true,
+            }),
+            ..ctx()
+        },
+        TxnReq {
+            raw: body.to_string().into_bytes(),
+        },
+    )
+    .await
+    .expect("finish");
+}
+
+/// The records of `queue`'s `partition` as node `n` reads them in group `g`,
+/// in order: each one's payload field `m`.
+async fn marks_of(nodes: &[Node], n: usize, g: usize, queue: &str, partition: &str) -> Vec<String> {
+    let f = nodes[n].local[g].as_ref().expect("the node runs the group");
+    let got = f
+        .fetch_records(
+            ctx(),
+            vec![crate::rsm::facade::RecordFetch {
+                queue: queue.into(),
+                partition: partition.into(),
+                offset: 0,
+                max_bytes: 1 << 20,
+            }],
+            0,
+            1,
+        )
+        .await
+        .expect("fetch");
+    got.entries[0]
+        .records
+        .iter()
+        .map(|r| {
+            let v: Value = serde_json::from_slice(&r.payload).expect("json");
+            v["m"].as_str().expect("m").to_string()
+        })
+        .collect()
+}
+
+/// [`marks_of`] once the partition holds `n` records, or after 5 s: a push is
+/// answered when its entry is committed, and the node applies it a moment later.
+async fn marks_when(nodes: &[Node], leader: usize, partition: &str, n: usize) -> Vec<String> {
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        let got = marks_of(nodes, leader, 1, "billing.x", partition).await;
+        if got.len() >= n || Instant::now() > end {
+            return got;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Namespace `billing` in group 1 with queue `billing.x`: `(nodes, their
+/// directories, the node that leads group 1)`.
+async fn open_with_billing() -> (Vec<Node>, Vec<PathBuf>, usize) {
+    let (nodes, dirs) = open_cluster(false).await;
+    let out = nodes[0]
+        .router
+        .api(
+            ctx(),
+            ApiReq {
+                method: "PUT".into(),
+                path: "/api/v1/namespaces/billing".into(),
+                query: None,
+                body: json!({"group": 1}).to_string().into_bytes(),
+            },
+        )
+        .await
+        .expect("place");
+    assert_eq!(out.status, 200, "{}", out.body);
+    configure_through(
+        &nodes[3].router,
+        json!({"queue": "billing.x", "namespace": "billing"}),
+    )
+    .await;
+    let leader = leader_of(&nodes, 1).expect("group 1 has a leader");
+    (nodes, dirs, leader)
+}
+
+/// A push over several partitions, one of them held by a step, through the
+/// group's leader, a follower of it and a node that does not run it: the free
+/// partitions are written at once, the held one when the step ends there, and
+/// every message is answered `queued`. A push to the held partition alone does
+/// the same; until 2026-12-22 one that named others too was answered at once,
+/// with the held partition's messages as `error`, and they were lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_push_of_several_partitions_writes_the_held_one_when_its_step_ends() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let (nodes, dirs, leader) = open_with_billing().await;
+    let follower = (1..4)
+        .find(|n| *n != leader)
+        .expect("group 1 has followers");
+    for (round, n) in [leader, follower, 0].into_iter().enumerate() {
+        let step = format!("0193b1c2-0000-7000-8000-0000000b{round:04x}");
+        let body = json!({"operations": [{"type": "push", "items": [
+            {"queue": "billing.x", "partition": "held",
+             "payload": {"m": format!("step-{round}")}, "transactionId": format!("s-{round}")}]}]});
+        let hold = Duration::from_secs(60);
+        prepare_part(&nodes, leader, 1, &step, hold, vec![1], body.clone()).await;
+        let (free_a, free_b) = (format!("free-a-{round}"), format!("free-b-{round}"));
+        let msg = |partition: &str, m: String| {
+            json!({"queue": "billing.x", "partition": partition,
+                   "payload": {"m": m}, "transactionId": m})
+        };
+        let raw = json!({"items": [
+            msg(&free_a, format!("a-{round}")),
+            msg("held", format!("h1-{round}")),
+            msg("held", format!("h2-{round}")),
+            msg(&free_b, format!("b-{round}")),
+        ]})
+        .to_string()
+        .into_bytes();
+        let pushing = nodes[n].router.push(ctx(), PushReq { raw });
+        tokio::pin!(pushing);
+        tokio::select! {
+            out = &mut pushing => panic!("node {}: answered while the step holds one of its partitions: {out:?}", n + 1),
+            _ = tokio::time::sleep(Duration::from_millis(600)) => {}
+        }
+        for (p, m) in [(&free_a, "a"), (&free_b, "b")] {
+            assert_eq!(
+                marks_when(&nodes, leader, p, 1).await,
+                [format!("{m}-{round}")],
+                "node {}: a free partition does not wait for the held one",
+                n + 1
+            );
+        }
+        finish_part(&nodes, leader, 1, &step, body).await;
+        let out = pushing.await.expect("the push");
+        let v = parse(&out.body);
+        for i in 0..4 {
+            assert_eq!(v[i]["status"], "queued", "node {}, item {i}: {v}", n + 1);
+        }
+    }
+    let held = marks_when(&nodes, leader, "held", 9).await;
+    let want: Vec<String> = (0..3)
+        .flat_map(|r| [format!("step-{r}"), format!("h1-{r}"), format!("h2-{r}")])
+        .collect();
+    assert_eq!(held, want, "each once, after the step that held it");
+    close(nodes).await;
+    for d in dirs {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// The caller of a pipelined push (the Kafka facade's produce) sends its next
+/// one once this one is in the log: not while a partition of it, held by a
+/// step, is still to be sent again. Told earlier, its next push would be in
+/// the held partition before this one's messages.
+///
+/// The leader plans such a push or refuses it, and a busy machine can move the
+/// leader in the middle: a try counts when the leader stayed, and each has
+/// partitions of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_pipelined_push_is_in_the_log_once_its_held_partition_is() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let (nodes, dirs, _) = open_with_billing().await;
+    for n in 1.. {
+        let leader = loop {
+            if let Some(leader) = leader_of(&nodes, 1) {
+                break leader;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        let led = || {
+            let f = nodes[leader].local[1].as_ref().expect("runs group 1");
+            let health = Rsm::health(&**f);
+            (health.role, health.term)
+        };
+        let before = led();
+        let Err(why) = pipelined_push_with_a_held_partition(&nodes, leader, n).await else {
+            break;
+        };
+        assert!(n < 5 && led() != before, "try {n}, one leader: {why}");
+    }
+    close(nodes).await;
+    for d in dirs {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// One try of [`a_pipelined_push_is_in_the_log_once_its_held_partition_is`];
+/// the error says what went another way.
+async fn pipelined_push_with_a_held_partition(
+    nodes: &[Node],
+    leader: usize,
+    n: u32,
+) -> Result<(), String> {
+    use crate::rsm::facade::{OrderedPush, RecordPush};
+    let (held, free) = (format!("held-{n}"), format!("free-{n}"));
+    let step = format!("0193b1c2-0000-7000-8000-0000000c{n:04x}");
+    let body = json!({"operations": [{"type": "push", "items": [
+        {"queue": "billing.x", "partition": held,
+         "payload": {"m": "step"}, "transactionId": "step"}]}]});
+    let hold = Duration::from_secs(60);
+    prepare_part(nodes, leader, 1, &step, hold, vec![1], body.clone()).await;
+    let f = nodes[leader].local[1].as_ref().expect("runs group 1");
+    let batch = |m: &str| -> Vec<RecordPush> {
+        [&held, &free]
+            .iter()
+            .map(|p| RecordPush {
+                queue: "billing.x".into(),
+                partition: p.to_string(),
+                payload: json!({ "m": m }).to_string().into_bytes(),
+                txn: None,
+                headers: Vec::new(),
+            })
+            .collect()
+    };
+    let ordered = |ordered| ReqCtx {
+        ordered: Some(ordered),
+        ..ctx()
+    };
+    let (hook, mut in_log) = OrderedPush::new();
+    let first = f.push_records(ordered(hook), batch("1"));
+    tokio::pin!(first);
+    tokio::select! {
+        said = &mut in_log => return Err(format!("told to send its next push ({said:?}) while the step holds one of its partitions")),
+        out = &mut first => return Err(format!("answered while the step holds one of its partitions: {out:?}")),
+        _ = tokio::time::sleep(Duration::from_millis(600)) => {}
+    }
+    finish_part(nodes, leader, 1, &step, body).await;
+    // In the log: the next one is sent before this one is answered.
+    let second = async {
+        let told = in_log.await;
+        let (hook, _) = OrderedPush::new();
+        (told, f.push_records(ordered(hook), batch("2")).await)
+    };
+    let (first, (told, second)) = tokio::join!(first, second);
+    if !told.as_ref().is_ok_and(|in_log| *in_log) {
+        return Err(format!(
+            "both partitions are in the log, and it says {told:?}"
+        ));
+    }
+    for out in [first, second] {
+        let queued = |r: &crate::rsm::facade::RecordPushed| r.status == "queued";
+        if !out.as_ref().is_ok_and(|rs| rs.iter().all(queued)) {
+            return Err(format!("not every message is queued: {out:?}"));
+        }
+    }
+    for (partition, want) in [(&held, &["step", "1", "2"][..]), (&free, &["1", "2"][..])] {
+        let got = marks_when(nodes, leader, partition, want.len()).await;
+        if got != want {
+            return Err(format!("{partition} holds {got:?}, not {want:?}"));
+        }
+    }
+    Ok(())
+}
+
+/// The bad case of a push over many partitions: steps take some of them, others
+/// each moment, all the while, so there is hardly a moment when every partition
+/// is free. Each push still ends, with every message written once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_wide_push_ends_while_steps_keep_taking_its_partitions() {
+    use std::sync::atomic::AtomicBool;
+    const PARTITIONS: usize = 40;
+    const STEPPERS: usize = 4;
+    const PUSHES: usize = 15;
+    let _one = ONE_AT_A_TIME.lock().await;
+    let (nodes, dirs, leader) = open_with_billing().await;
+    let stop = AtomicBool::new(false);
+    // Each has ten partitions of its own and always holds three of them, so
+    // no step waits for another.
+    let stepper = |k: usize| {
+        let (nodes, stop) = (&nodes, &stop);
+        async move {
+            let mut n = 0usize;
+            while !stop.load(Ordering::Relaxed) {
+                let items: Vec<Value> = (0..3)
+                    .map(|j| {
+                        let p = k * 10 + (n * 3 + j) % 10;
+                        json!({"queue": "billing.x", "partition": format!("p{p}"),
+                               "payload": {"m": "step"}, "transactionId": format!("s-{k}-{n}-{j}")})
+                    })
+                    .collect();
+                let body = json!({"operations": [{"type": "push", "items": items}]});
+                let step = format!("0193b1c2-0000-7000-8000-000{k:01x}{n:08x}");
+                let hold = Duration::from_secs(60);
+                prepare_part(nodes, leader, 1, &step, hold, vec![1], body.clone()).await;
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                finish_part(nodes, leader, 1, &step, body).await;
+                n += 1;
+            }
+            n
+        }
+    };
+    let pusher = async {
+        let mut took = Vec::new();
+        for i in 0..PUSHES {
+            let items: Vec<Value> = (0..PARTITIONS)
+                .map(|p| {
+                    json!({"queue": "billing.x", "partition": format!("p{p}"),
+                           "payload": {"m": format!("w{i}")}, "transactionId": format!("w-{i}-{p}")})
+                })
+                .collect();
+            let raw = json!({ "items": items }).to_string().into_bytes();
+            let t = Instant::now();
+            let out = nodes[leader].router.push(ctx(), PushReq { raw }).await;
+            took.push(t.elapsed());
+            let v = parse(&out.expect("the push ends within its deadline").body);
+            for p in 0..PARTITIONS {
+                assert_eq!(v[p]["status"], "queued", "push {i}, partition {p}: {v}");
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        took
+    };
+    let (mut took, steps) = tokio::join!(
+        pusher,
+        futures_util::future::join_all((0..STEPPERS).map(stepper))
+    );
+    took.sort_unstable();
+    eprintln!(
+        "{PUSHES} pushes over {PARTITIONS} partitions, {} steps meanwhile: median {:?}, longest {:?}",
+        steps.iter().sum::<usize>(),
+        took[PUSHES / 2],
+        took[PUSHES - 1]
+    );
+    // How many steps wrote each partition.
+    let mut stepped = [0; PARTITIONS];
+    for (k, n) in steps.iter().enumerate() {
+        for i in 0..n * 3 {
+            stepped[k * 10 + i % 10] += 1;
+        }
+    }
+    let want: Vec<String> = (0..PUSHES).map(|i| format!("w{i}")).collect();
+    for p in 0..PARTITIONS {
+        let mut got = marks_when(&nodes, leader, &format!("p{p}"), PUSHES + stepped[p]).await;
+        got.retain(|m| m != "step");
+        assert_eq!(got, want, "p{p}: every push once, in order");
+    }
+    close(nodes).await;
+    for d in dirs {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
 /// Every node's resolver, until `done` holds (at most 20 s).
 async fn resolve_until<F, Fut>(nodes: &[Node], what: &str, done: F)
 where

@@ -49,8 +49,8 @@ use serde_json::json;
 
 use crate::rsm::apply::{Applier, Committed as ApplyCommitted, NoNotify};
 use crate::rsm::batcher::{
-    plan_cycle_blocking, Command, Forced, KeepCfg, KeepStats, PlanOutput, PlannedCounts,
-    PlannerState,
+    plan_cycle_blocking, Command, Forced, InEntry, KeepCfg, KeepStats, PlanOutput, PlannedCounts,
+    PlannerState, Slot,
 };
 use crate::rsm::dedup::DedupFront;
 use crate::rsm::effect::{CursorRow, Effect, GarbageScope, GroupMeta, Pid, QueueConfig};
@@ -995,6 +995,9 @@ struct Rig {
     /// Cycles checked against the single planner ([`Rig::check_reference`]):
     /// every cycle of a rig that plans on more than one thread.
     checked: usize,
+    /// Commands answered from the new entry: its own ones, and retries of one
+    /// in the same cycle.
+    answered: (usize, usize),
 }
 
 impl Rig {
@@ -1017,6 +1020,38 @@ impl Rig {
             overlapped: 0,
             lingering: 0,
             checked: 0,
+            answered: (0, 0),
+        }
+    }
+
+    /// Whoever waits on the new entry points at its own command there, one of
+    /// a home, a spread one or a retry in the same cycle alike.
+    fn check_waiters(&mut self, ids: &[RequestId], out: &PlanOutput) {
+        assert_eq!(ids.len(), out.slots.len(), "one slot per command");
+        for (id, slot) in ids.iter().zip(&out.slots) {
+            let cmd = match slot {
+                Slot::Logged(cmd) => {
+                    self.answered.0 += 1;
+                    cmd
+                }
+                Slot::SameCycle(cmd) => {
+                    self.answered.1 += 1;
+                    cmd
+                }
+                _ => continue,
+            };
+            let entry = out.entry.as_deref().expect("the entry it is in");
+            let at = entry.commands.iter().position(|c| c.request_id == *id);
+            assert!(
+                cmd.id == *id
+                    && at.is_some_and(|at| *cmd
+                        == InEntry {
+                            id: *id,
+                            at: at as u32
+                        }),
+                "cycle {}: {cmd:?} answers command {id:?}, at {at:?} in the entry",
+                self.cycles
+            );
         }
     }
 
@@ -1134,6 +1169,7 @@ impl Rig {
         }
         // For the oracle: the cycle's inputs, and the order it plans in.
         let reference = (self.threads > 1).then(|| (folded.clone(), batch.clone()));
+        let ids: Vec<RequestId> = batch.iter().map(|c| c.request_id()).collect();
         let _ = crate::rsm::batcher::take_planned_order();
         let out = plan_cycle_blocking(
             self.node.store_arc(),
@@ -1175,6 +1211,7 @@ impl Rig {
             out.store_applied, self.applied,
             "the planner read the applied index"
         );
+        self.check_waiters(&ids, &out);
         if let Some((folded, batch)) = reference {
             let order = crate::rsm::batcher::take_planned_order();
             self.check_reference(folded, batch, order, steps, out.entry.as_deref());
@@ -1412,6 +1449,12 @@ fn run_shaped(
         }
         rig.land_some();
     }
+    // A stream this long retries within a cycle more than once.
+    assert!(
+        cycles < 100 || (rig.answered.0 > cycles && rig.answered.1 > 0),
+        "answered from the new entry: {:?}",
+        rig.answered
+    );
     // Drain: everything lands, and a few quiet cycles plan over it.
     let all = rig.unapplied.len();
     rig.apply(all);
@@ -2415,6 +2458,121 @@ fn a_replay_whose_second_push_is_a_duplicate_folds_nothing() {
             .any(|x| matches!(x, Effect::PartitionCreate { partition, .. } if partition == "p1")),
         "the partition is created by the entry that is proposed"
     );
+}
+
+/// A push over many partitions, some of them held by a step, is planned on the
+/// lanes as any other: the held ones are refused for now, each on its own, and
+/// the rest written. One held partition must not refuse the push whole: the
+/// lanes' groups would then have to be planned again on one thread, and with
+/// steps about that is every cycle (2026-12-20, the planner stall).
+#[test]
+fn a_wide_push_with_held_partitions_stays_on_the_lanes() {
+    use crate::rsm::batcher::MultiPushCommand;
+    use crate::rsm::entry::PushVerdict;
+    use crate::rsm::planner::catalog::{CatalogCommand, CatalogOp};
+    const HELD: [usize; 3] = [2, 7, 19];
+    let mut rig = Rig::new(
+        "homes-wide-push-held",
+        keep_verified(),
+        DedupFront::disabled(),
+        7,
+        4,
+    );
+    let s = no_steps();
+    let up = Command::Effects(EffectsCommand {
+        request_id: rid_of(1),
+        tenant: TENANT.to_string(),
+        effects: vec![Effect::ClusterVersionSet {
+            version: u32::from(crate::rsm::effect::VERSION_10),
+        }],
+    });
+    rig.cycle(vec![up], &s);
+    rig.apply(1);
+    let push_of = |id: u64, p: usize, txn: &str| match push_cmd(id, "qd", &format!("w{p}"), &[txn])
+    {
+        Command::Push(p) => p,
+        _ => unreachable!(),
+    };
+    let wide = |id: u64, txn: &str| {
+        Command::MultiPush(MultiPushCommand {
+            request_id: rid_of(id),
+            pushes: (0..24)
+                .map(|p| push_of(id * 100 + p as u64, p, &format!("{txn}-{p}")))
+                .collect(),
+        })
+    };
+    // The partitions, then a step that holds three of them.
+    rig.cycle(vec![wide(2, "a")], &s);
+    let part = TxnCommand {
+        request_id: rid_of(3),
+        tenant: TENANT.to_string(),
+        pushes: HELD
+            .iter()
+            .map(|&p| push_of(300 + p as u64, p, &format!("step-{p}")))
+            .collect(),
+        acks: Vec::new(),
+        positional_acks: Vec::new(),
+        kv: Vec::new(),
+        timers: Vec::new(),
+        extra_effects: Vec::new(),
+        allow_duplicate: false,
+        positions: Vec::new(),
+        engine_acks: AckOutcome::default(),
+    };
+    let step = "01a29300-0000-7000-8000-000000000007".to_string();
+    rig.cycle(
+        vec![Command::Catalog(CatalogCommand {
+            request_id: rid_of(4),
+            tenant: TENANT.to_string(),
+            op: CatalogOp::CrossPrepare {
+                step,
+                body: "{}".into(),
+                cmd: postcard::to_allocvec(&part).expect("a part"),
+                deadline_us: BASE_US + 3_600_000_000,
+                groups: vec![0, 1],
+                decider: Some(0),
+            },
+        })],
+        &s,
+    );
+    for id in 5..15 {
+        let (parallel0, fallback0) = (rig.state.planned.parallel, rig.state.planned.fallback);
+        let e = rig
+            .cycle(vec![wide(id, &format!("m{id}"))], &s)
+            .entry
+            .expect("the free partitions are logged");
+        assert!(
+            rig.state.planned.parallel > parallel0,
+            "planned on the lanes: {:?}",
+            rig.state.planned
+        );
+        assert_eq!(
+            rig.state.planned.fallback, fallback0,
+            "planned again on one thread for a partition a step holds"
+        );
+        let c = e
+            .commands
+            .iter()
+            .find(|c| c.request_id == rid_of(id))
+            .expect("the push was logged");
+        let Outcome::Push(out) = &c.outcome else {
+            panic!("not a push: {:?}", c.outcome)
+        };
+        assert_eq!(out.items.len(), 24);
+        for (p, v) in out.items.iter().enumerate() {
+            match v {
+                PushVerdict::Refused { code, .. } if HELD.contains(&p) => {
+                    assert!(
+                        crate::rsm::planner::PUSH_AGAIN_CODES.contains(&code.as_str()),
+                        "w{p}: refused for now, not for good: {code}"
+                    );
+                }
+                PushVerdict::Created { .. } if !HELD.contains(&p) => {}
+                v => panic!("w{p}: {v:?}"),
+            }
+        }
+    }
+    assert_eq!(rig.state.stats.poisoned, 0);
 }
 
 /// The same replay under the homes. Its first push would create a partition,

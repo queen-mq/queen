@@ -96,12 +96,7 @@ impl ClusterConfig {
             .ok()
             .filter(|t| !t.trim().is_empty());
         let mut cluster = ClusterConfig::parse(node_id, &peers, listen.as_deref(), token)?;
-        cluster.group_ports = std::env::var("QUEEN_RAFT_GROUP_PORTS").map_or(true, |v| {
-            !matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "0" | "false" | "off" | "no"
-            )
-        });
+        cluster.group_ports = crate::config::env_bool("QUEEN_RAFT_GROUP_PORTS", true);
         cluster.link_token = std::env::var("QUEEN_LINK_TOKEN")
             .ok()
             .map(|t| t.trim().to_string())

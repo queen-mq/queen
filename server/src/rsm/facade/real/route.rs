@@ -361,12 +361,21 @@ impl RaftFacade {
                     txn: p.txn.as_str(),
                     frame: p.frame.clone(),
                     unique: false,
+                    link: true,
                 }),
                 headers: None,
             })
             .collect();
-        self.push_inputs(&c, &inputs, None, false, Some(Default::default()))
+        let (_, pushed) = self
+            .push_inputs(&c, &inputs, None, false, Some(Default::default()))
             .await?;
+        // Refused for good: messages the reader cannot take, passed over and
+        // counted as a live push passes over them (`planner::route`). A
+        // refusal for now is the error above: the reader is still catching
+        // up, and its next catch-up goes on from its marks.
+        let refused = pushed.iter().filter(|v| v.status == "error").count();
+        crate::rsm::planner::route::UNROUTED
+            .fetch_add(refused as u64, std::sync::atomic::Ordering::Relaxed);
         pending.clear();
         Ok(())
     }

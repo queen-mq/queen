@@ -279,24 +279,13 @@ fn env_u64(name: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
-fn env_flag(name: &str) -> bool {
-    matches!(
-        std::env::var(name)
-            .ok()
-            .map(|v| v.trim().to_ascii_lowercase())
-            .as_deref(),
-        Some("1" | "true" | "on" | "yes")
-    )
-}
-
 impl Knobs {
     pub fn from_env() -> Knobs {
         Knobs {
             lanes: env_u64("QUEEN_PLANNER_THREADS", env_u64("QUEEN_LANES", 8)).max(1),
             ckpt_ms: env_u64("QUEEN_CONSUME_CHECKPOINT_MS", 5).max(1),
-            fast: env_flag("QUEEN_CONSUME_FAST"),
-            eager: std::env::var("QUEEN_CONSUME_CHECKPOINT_EAGER")
-                .map_or(true, |v| v.trim() != "0"),
+            fast: crate::config::env_bool("QUEEN_CONSUME_FAST", false),
+            eager: crate::config::env_bool("QUEEN_CONSUME_CHECKPOINT_EAGER", true),
             lease_ms: env_u64("QUEEN_CONSUME_LEADER_LEASE_MS", 400),
             skew_us: std::env::var("QUEEN_RAFT_MAX_CLOCK_SKEW_MS")
                 .ok()

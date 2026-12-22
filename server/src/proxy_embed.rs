@@ -39,14 +39,7 @@ use crate::rsm::facade::{Deadline, KvFailure, KvReq, ReqCtx, Rsm};
 
 /// `QUEEN_PROXY_EMBEDDED`: run the proxy in this process (raft mode).
 pub fn enabled() -> bool {
-    matches!(
-        std::env::var("QUEEN_PROXY_EMBEDDED")
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str(),
-        "1" | "true" | "yes" | "on"
-    )
+    crate::config::env_bool("QUEEN_PROXY_EMBEDDED", false)
 }
 
 /// `QUEEN_PROXY_PORT`, when the proxy gets a port of its own: set and not

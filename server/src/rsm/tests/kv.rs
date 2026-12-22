@@ -1648,6 +1648,66 @@ fn the_same_calls_produce_the_same_state_on_two_nodes() {
 // Tenancy, the console reads
 // ---------------------------------------------------------------------------
 
+/// The rule `handlers/kv.rs` states: the tenant is part of the key. A tenant
+/// asking for another's namespace and keys by name finds them free, writes its
+/// own, and leaves the other's as they were.
+#[test]
+fn no_operation_reads_or_writes_another_tenants_keys() {
+    let mut c = Cell::new("kv-tenants");
+    let theirs = results(
+        &mut c,
+        1,
+        json!([
+            {"op":"put","ns":"a","key":"x","value":{"secret":1},"forever":true},
+            {"op":"incr","ns":"a","key":"n","delta":7,"forever":true},
+        ]),
+    );
+    let held = version(&theirs[0]);
+    let before = (row(&c, "a", "x"), row(&c, "a", "n"));
+    let mut other = |id: u64, op: Value| match call_as(&mut c, "t2", id, json!([op])) {
+        Answer::Results(mut r) => r.remove(0),
+        Answer::Precondition(d) => panic!("{d}"),
+    };
+
+    // Read: every way there is, the version of theirs included.
+    let get = other(2, json!({"op":"get","ns":"a","key":"x"}));
+    assert_eq!(get["value"], Value::Null, "{get}");
+    let many = other(3, json!({"op":"getMany","ns":"a","keys":["x","n"]}));
+    assert!(keys_of(&many["rows"]).is_empty(), "{many}");
+    let prefix = other(4, json!({"op":"getPrefix","ns":"a","prefix":"x"}));
+    assert!(keys_of(&prefix["rows"]).is_empty(), "{prefix}");
+    let check = other(5, json!({"op":"check","ns":"a","key":"x","expect":held}));
+    assert!(!applied(&check) && reason(&check) == "absent", "{check}");
+    assert_eq!(check["value"], Value::Null, "{check}");
+
+    // Write: nothing of theirs to change, and the names are free.
+    let cas = json!({"op":"put","ns":"a","key":"x","value":0,"expect":held,"forever":true});
+    let cas = other(6, cas);
+    assert!(!applied(&cas) && reason(&cas) == "absent", "{cas}");
+    let delete = other(7, json!({"op":"delete","ns":"a","key":"x"}));
+    assert!(!applied(&delete), "{delete}");
+    let first = json!({"op":"putIfAbsent","ns":"a","key":"x","value":"mine","forever":true});
+    assert!(applied(&other(8, first)), "the name is free");
+    let one_more = other(
+        9,
+        json!({"op":"incr","ns":"a","key":"n","delta":1,"forever":true}),
+    );
+    assert_eq!(
+        one_more["value"], 1,
+        "counted from its own zero: {one_more}"
+    );
+    assert!(applied(&other(
+        10,
+        json!({"op":"delete","ns":"a","key":"n"})
+    )));
+
+    assert_eq!(
+        before,
+        (row(&c, "a", "x"), row(&c, "a", "n")),
+        "theirs are as they were"
+    );
+}
+
 #[test]
 fn tenants_never_see_each_other_and_the_console_reads_count_every_row() {
     let mut c = Cell::new("kv-console");

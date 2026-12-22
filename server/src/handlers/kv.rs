@@ -12,16 +12,11 @@
 //! key and anyone scripting this must read the body. The in-house precedent is
 //! queue delete, which keeps 200 on `deleted:false` for exactly this reason.
 //!
-//! THE ISOLATION RULE (§13.1). Nothing in this file names a table or a stored
-//! procedure. `tenant_id` is not a filter applied to an id the caller handed us —
-//! it IS part of the primary key, and the only code allowed to bind it is the
-//! wrapper layer in `db.rs`. `tests/kv_handler_isolation.rs` makes that
-//! mechanical: it greps every source under `src/handlers/` for the two table
-//! names and fails the suite on a hit. The grep is deliberately dumb — it reads
-//! comments too, and the KV procedure's own name has the table name as a prefix,
-//! so not even prose here may spell either of them. The tenant comes from
-//! `Extension<Tenant>`, i.e. from the middleware that reads the trusted header,
-//! and never from a request body.
+//! THE ISOLATION RULE (§13.1). The tenant is not a filter applied to a key the
+//! caller handed us: it IS part of the key. It comes from `Extension<Tenant>`,
+//! i.e. from the middleware that reads the trusted header, and never from a
+//! request body. `no_operation_reads_or_writes_another_tenants_keys` in
+//! `rsm/tests/kv.rs` holds every operation to it.
 //!
 //! WHAT THIS FILE DELIBERATELY DOES NOT DO:
 //!   * NO arbiter lane, for reads OR writes (§8.4 point 2, which corrects the

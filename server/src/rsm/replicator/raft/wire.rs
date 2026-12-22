@@ -62,13 +62,7 @@ pub fn reads_zstd(header: Option<&[u8]>) -> bool {
 /// Off: every entry goes as kind 3, as before.
 pub fn zstd_from_env() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("QUEEN_RAFT_WIRE_ZSTD") {
-        Ok(v) => !matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "off" | "no"
-        ),
-        Err(_) => true,
-    })
+    *ON.get_or_init(|| crate::config::env_bool("QUEEN_RAFT_WIRE_ZSTD", true))
 }
 
 /// Make the compressed wire form of every application entry of `req` (once

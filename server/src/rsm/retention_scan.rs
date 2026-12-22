@@ -82,17 +82,9 @@ pub struct ScanConfig {
 }
 
 impl ScanConfig {
-    /// `None` when `QUEEN_RAFT_RETENTION_SCAN` is `0`/`false`/`off`/`no`.
+    /// `None` when `QUEEN_RAFT_RETENTION_SCAN` (default on) is off.
     pub fn from_env() -> Option<ScanConfig> {
-        let off = matches!(
-            std::env::var("QUEEN_RAFT_RETENTION_SCAN")
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase()
-                .as_str(),
-            "0" | "false" | "off" | "no"
-        );
-        if off {
+        if !crate::config::env_bool("QUEEN_RAFT_RETENTION_SCAN", true) {
             return None;
         }
         let per_s = std::env::var("QUEEN_RAFT_RETENTION_SCAN_PER_S")

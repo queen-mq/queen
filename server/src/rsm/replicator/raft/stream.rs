@@ -102,13 +102,7 @@ pub(crate) type Answer = Result<StreamAppendResult<TypeConfig>, String>;
 /// kept for an A/B).
 pub(crate) fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("QUEEN_RAFT_STREAM_APPEND") {
-        Ok(v) => !matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "off" | "no"
-        ),
-        Err(_) => true,
-    })
+    *ON.get_or_init(|| crate::config::env_bool("QUEEN_RAFT_STREAM_APPEND", true))
 }
 
 /// `QUEEN_RAFT_STREAM_INFLIGHT_MB` (default 64): unanswered frame bytes per

@@ -349,16 +349,7 @@ pub const TIMER_TICK_MS_DEFAULT: u64 = 50;
 /// exists to measure what the reclaim costs the pipeline.
 fn qlog_reclaim_from_env() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("QUEEN_QLOG_RECLAIM")
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase()
-                .as_str(),
-            "0" | "false" | "off" | "no"
-        )
-    })
+    *ON.get_or_init(|| crate::config::env_bool("QUEEN_QLOG_RECLAIM", true))
 }
 
 /// Say so, at most every ten minutes, while the sealed-file indexes this
@@ -400,16 +391,7 @@ fn warn_near_map_limit() {
 /// disk are still used).
 fn qlog_dirx_from_env() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("QUEEN_QLOG_DIRX")
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase()
-                .as_str(),
-            "0" | "false" | "off" | "no"
-        )
-    })
+    *ON.get_or_init(|| crate::config::env_bool("QUEEN_QLOG_DIRX", true))
 }
 
 /// The wall time one directory pass may take before it leaves the rest to
@@ -435,19 +417,7 @@ impl BatcherConfig {
         // from the same `QUEEN_RAFT_DEDUP_INDEX`, so they agree; in a facade
         // test the planner runs `txns` while `record` stays `rows` (writes both
         // keyspaces), which the txns reader handles correctly.
-        // A boolean knob: only "0"/"false"/"off"/"no" turns it off (an unset or
-        // malformed value keeps the default-on driver-notify path).
-        fn flag(name: &str, cur: bool) -> bool {
-            std::env::var(name)
-                .ok()
-                .map(|v| {
-                    !matches!(
-                        v.trim().to_ascii_lowercase().as_str(),
-                        "0" | "false" | "off" | "no"
-                    )
-                })
-                .unwrap_or(cur)
-        }
+        use crate::config::env_bool;
         let index_mode = crate::rsm::dedup::IndexMode::from_env();
         let d = BatcherConfig::default();
         BatcherConfig {
@@ -487,10 +457,10 @@ impl BatcherConfig {
                 ) as usize,
                 owners: Default::default(),
             },
-            driver_notify: flag("QUEEN_RAFT_DRIVER_NOTIFY", d.driver_notify),
-            push_priority: flag("QUEEN_RAFT_PUSH_PRIORITY", d.push_priority),
-            drain_greedy: flag("QUEEN_RAFT_DRAIN_GREEDY", d.drain_greedy),
-            drain_lane: flag("QUEEN_RAFT_DRAIN_LANE", d.drain_lane),
+            driver_notify: env_bool("QUEEN_RAFT_DRIVER_NOTIFY", d.driver_notify),
+            push_priority: env_bool("QUEEN_RAFT_PUSH_PRIORITY", d.push_priority),
+            drain_greedy: env_bool("QUEEN_RAFT_DRAIN_GREEDY", d.drain_greedy),
+            drain_lane: env_bool("QUEEN_RAFT_DRAIN_LANE", d.drain_lane),
             kv_sweep_every_ms: num("QUEEN_RAFT_KV_SWEEP_MS", d.kv_sweep_every_ms),
             kv_sweep_limit: num("QUEEN_RAFT_KV_SWEEP_LIMIT", d.kv_sweep_limit as u64) as usize,
             // `0` is honoured here (firing off), unlike the other numeric knobs.
@@ -510,7 +480,7 @@ impl BatcherConfig {
                     "QUEEN_RAFT_TRACE_RETENTION_S",
                     d.maintenance.trace_retention_s as u64,
                 ) as i64,
-                partition_cleanup_enabled: flag(
+                partition_cleanup_enabled: env_bool(
                     "QUEEN_PARTITION_CLEANUP_ENABLED",
                     d.maintenance.partition_cleanup_enabled,
                 ),
@@ -537,7 +507,7 @@ impl BatcherConfig {
                     "QUEEN_RAFT_TRACE_TRIM_LIMIT",
                     d.maintenance.trace_trim_limit as u64,
                 ) as usize,
-                rows_window: flag("QUEEN_RAFT_ROWS_WINDOW", d.maintenance.rows_window),
+                rows_window: env_bool("QUEEN_RAFT_ROWS_WINDOW", d.maintenance.rows_window),
                 // The driver hands over its queue-log reader when it starts.
                 qlog: None,
                 dlq: crate::rsm::maintenance::DlqCaps::from_env(),
@@ -545,7 +515,7 @@ impl BatcherConfig {
                 streams_state_ttl_s: crate::rsm::maintenance::streams_state_ttl_s(),
                 streams_walk: Default::default(),
             },
-            keep_overlay: flag("QUEEN_RAFT_KEEP_OVERLAY", d.keep_overlay),
+            keep_overlay: env_bool("QUEEN_RAFT_KEEP_OVERLAY", d.keep_overlay),
             planner_threads: std::env::var("QUEEN_PLANNER_THREADS")
                 .or_else(|_| std::env::var("QUEEN_LANES"))
                 .ok()
@@ -561,15 +531,7 @@ impl BatcherConfig {
                 .ok()
                 .and_then(|v| v.trim().parse::<u64>().ok())
                 .unwrap_or(1_000),
-            // Off unless explicitly turned on: only "1"/"true"/"on"/"yes".
-            keep_overlay_verify: std::env::var("QUEEN_RAFT_KEEP_OVERLAY_VERIFY")
-                .map(|v| {
-                    matches!(
-                        v.trim().to_ascii_lowercase().as_str(),
-                        "1" | "true" | "on" | "yes"
-                    )
-                })
-                .unwrap_or(false),
+            keep_overlay_verify: env_bool("QUEEN_RAFT_KEEP_OVERLAY_VERIFY", false),
         }
     }
 }
@@ -636,10 +598,11 @@ pub struct MultiPushCommand {
 impl MultiPushCommand {
     /// Plan every group against one overlay, in order, as ONE command: the
     /// single planner's reference for what the lanes produce in parallel.
-    /// A group refused with nothing planned for the request so far refuses the
-    /// whole command (a retryable refusal stays retryable); otherwise a
-    /// refused group answers its items with a per-item refusal, as a push
-    /// request does for an item it cannot take.
+    /// The only group's refusal is the command's; one of several answers its
+    /// items with a per-item refusal and the others are planned. Whether a
+    /// refused group is an answer or to be sent again is its code's to say
+    /// ([`crate::rsm::planner::PUSH_AGAIN_CODES`]): the push path sends it
+    /// again, alone, and the groups that were written stay written.
     pub(crate) fn plan<R: Reads + ?Sized>(&self, p: &Planner<'_, R>, ov: &mut Overlay) -> Planned {
         let mut effects: Vec<Effect> = Vec::new();
         let mut items: Vec<crate::rsm::entry::PushVerdict> = Vec::new();
@@ -686,8 +649,15 @@ pub(crate) fn push_items(outcome: Outcome, n: usize) -> Vec<crate::rsm::entry::P
     }
 }
 
-/// `n` per-item refusals carrying `refusal`'s code and message.
+/// `n` per-item refusals carrying `refusal`'s code and message. Whoever reads
+/// them tells from the code whether the items are to be sent again
+/// ([`crate::rsm::planner::PUSH_AGAIN_CODES`]).
 pub(crate) fn refused_items(refusal: &Refusal, n: usize) -> Vec<crate::rsm::entry::PushVerdict> {
+    debug_assert_eq!(
+        refusal.retryable,
+        Refusal::of_push_verdict(&refusal.code, &refusal.message).retryable,
+        "PUSH_AGAIN_CODES and the refusal {refusal:?} disagree"
+    );
     (0..n)
         .map(|_| crate::rsm::entry::PushVerdict::Refused {
             code: refusal.code.to_string(),
@@ -1088,7 +1058,9 @@ pub enum Reply {
 /// Fired once by the batcher when the entry carrying a submission's command
 /// is proposed: the command's place in the log is fixed, so anything submitted
 /// after it lands after it. A submission refused, answered at once, failed or
-/// dropped never fires it. The Kafka facade's pipelined produce uses it to send
+/// dropped never fires it, and neither does a push with a partition still to be
+/// sent again ([`crate::rsm::planner::PUSH_AGAIN_CODES`]): that partition's
+/// messages have no place yet. The Kafka facade's pipelined produce uses it to send
 /// a connection's next push before this one commits, in order
 /// ([`crate::rsm::facade::OrderedPush`]).
 #[derive(Clone)]
@@ -1165,13 +1137,52 @@ pub type CommandTx = mpsc::Sender<Submission>;
 // In-flight bookkeeping
 // ---------------------------------------------------------------------------
 
+/// A command of an entry: its request id and its place among the entry's
+/// commands. Whoever waits on it keeps the place, so answering an entry's
+/// waiters takes one step each. Looked up by id, each answer walked the entry:
+/// one of 4,096 commands took 48 times as long to answer (2026-12-22, a debug
+/// build: 88 ms against 1.8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct InEntry {
+    pub(crate) id: RequestId,
+    pub(crate) at: u32,
+}
+
+impl InEntry {
+    /// The command [`Entry::add_command`] just put in `entry`.
+    pub(crate) fn last(entry: &Entry) -> InEntry {
+        let at = entry.commands.len() - 1;
+        InEntry {
+            id: entry.commands[at].request_id,
+            at: at as u32,
+        }
+    }
+
+    /// The command of `entry` with this id, when it has one: a retry that
+    /// finds its command in flight. The one place that searches.
+    fn find(entry: &Entry, id: RequestId) -> Option<InEntry> {
+        let at = entry.commands.iter().position(|c| c.request_id == id)?;
+        Some(InEntry { id, at: at as u32 })
+    }
+
+    /// Its record in `entry`.
+    pub(crate) fn of<'e>(&self, entry: &'e Entry) -> Option<&'e crate::rsm::entry::CommandRecord> {
+        let c = entry
+            .commands
+            .get(self.at as usize)
+            .filter(|c| c.request_id == self.id);
+        debug_assert!(c.is_some(), "a command moved within its entry");
+        c
+    }
+}
+
 /// A waiter attached to an in-flight entry.
 enum Waiter {
-    /// Answer from the entry's own command outcome for this request id — a
-    /// logged command, a same-cycle duplicate of one, or a retry whose id is in
-    /// this in-flight entry (§5.4).
+    /// Answer from the entry's own command outcome — a logged command, a
+    /// same-cycle duplicate of one, or a retry whose id is in this in-flight
+    /// entry (§5.4).
     Command {
-        request_id: RequestId,
+        cmd: InEntry,
         reply: oneshot::Sender<Reply>,
     },
     /// Answer with this fixed outcome — an empty result whose overlay read
@@ -1224,23 +1235,17 @@ impl InFlightEntry {
         let waiters = std::mem::take(&mut self.waiters);
         for w in waiters {
             let (tx, msg) = match w {
-                Waiter::Command { request_id, reply } => {
-                    let outcome = self
-                        .entry
-                        .commands
-                        .iter()
-                        .find(|c| c.request_id == request_id)
-                        .map(|c| c.outcome.clone())
-                        // The id is in this entry by construction (a waiter is
-                        // only ever attached to the entry that carries it).
-                        .unwrap_or(Outcome::Empty);
-                    (
-                        reply,
-                        Reply::Done {
-                            outcome,
+                Waiter::Command { cmd, reply } => {
+                    // The command is in this entry by construction: a waiter
+                    // is only ever attached to the entry that carries it.
+                    let msg = match cmd.of(&self.entry) {
+                        Some(c) => Reply::Done {
+                            outcome: c.outcome.clone(),
                             at: Some(at),
                         },
-                    )
+                        None => Reply::Retry { hint: None },
+                    };
+                    (reply, msg)
                 }
                 Waiter::Fixed { outcome, reply } => (
                     reply,
@@ -1266,23 +1271,15 @@ impl InFlightEntry {
         let waiters = std::mem::take(&mut self.waiters);
         for w in waiters {
             match w {
-                Waiter::Command { request_id, reply } => {
-                    let outcome = self
-                        .entry
-                        .commands
-                        .iter()
-                        .find(|c| c.request_id == request_id)
-                        .map(|c| &c.outcome);
-                    match outcome {
-                        Some(o) if answerable_at_commit(o) || at_commit(&request_id) => {
-                            let _ = reply.send(Reply::Done {
-                                outcome: o.clone(),
-                                at: Some(at),
-                            });
-                        }
-                        _ => self.waiters.push(Waiter::Command { request_id, reply }),
+                Waiter::Command { cmd, reply } => match cmd.of(&self.entry).map(|c| &c.outcome) {
+                    Some(o) if answerable_at_commit(o) || at_commit(&cmd.id) => {
+                        let _ = reply.send(Reply::Done {
+                            outcome: o.clone(),
+                            at: Some(at),
+                        });
                     }
-                }
+                    _ => self.waiters.push(Waiter::Command { cmd, reply }),
+                },
                 Waiter::Fixed { outcome, reply } => {
                     if answerable_at_commit(&outcome) {
                         let _ = reply.send(Reply::Done {
@@ -1317,11 +1314,11 @@ impl InFlightEntry {
 pub(crate) enum Slot {
     /// Answer at once: a committed request-id hit or a whole-command refusal.
     Immediate(Reply),
-    /// Logged into the new entry under this id; answered when it applies.
-    Logged(RequestId),
+    /// Logged into the new entry, there; answered when it applies.
+    Logged(InEntry),
     /// A same-cycle duplicate of an already-logged id: attach a second waiter
-    /// to the new entry under that id (the entry carries the id once).
-    SameCycle(RequestId),
+    /// to that command of the new entry (the entry carries the id once).
+    SameCycle(InEntry),
     /// The id is in an entry still in flight (§5.4): wait on that entry.
     InFlightHit {
         request_id: RequestId,
@@ -1336,6 +1333,19 @@ pub(crate) enum Slot {
 }
 
 impl Slot {
+    /// Whether the command is a push with a partition its caller sends again
+    /// ([`crate::rsm::planner::asks_push_again`]); `entry` is the new entry.
+    fn asks_push_again(&self, entry: Option<&Entry>) -> bool {
+        let outcome = match self {
+            Slot::Logged(cmd) | Slot::SameCycle(cmd) => {
+                entry.and_then(|e| cmd.of(e)).map(|c| &c.outcome)
+            }
+            Slot::InFlightHit { outcome, .. } | Slot::Empty(outcome) => Some(outcome),
+            Slot::Immediate(_) | Slot::Deferred(_) => None,
+        };
+        outcome.is_some_and(crate::rsm::planner::asks_push_again)
+    }
+
     /// Does this drained command become a waiter on the entry proposed THIS
     /// cycle — i.e. is its answer gated on that entry committing? Only these get
     /// an `arrival_to_proposed` sample (PERF-1): a `Logged` command and a
@@ -2022,7 +2032,7 @@ fn plan_commands_serial<R: Reads + ?Sized>(
     // Ids already logged into THIS entry, so a same-cycle retry becomes a
     // second waiter rather than a second command (§5.4; `Entry::validate`
     // forbids two commands sharing an id).
-    let mut seen: HashMap<RequestId, ()> = HashMap::new();
+    let mut seen: HashMap<RequestId, InEntry> = HashMap::new();
     let batch_len = batch.len() as u64;
     let mut cut = false;
     for cmd in batch {
@@ -2031,8 +2041,8 @@ fn plan_commands_serial<R: Reads + ?Sized>(
             continue;
         }
         let id = cmd.request_id();
-        if seen.contains_key(&id) {
-            slots.push(Slot::SameCycle(id));
+        if let Some(first) = seen.get(&id) {
+            slots.push(Slot::SameCycle(*first));
             cut = start.elapsed() > budget;
             continue;
         }
@@ -2053,13 +2063,14 @@ fn plan_commands_serial<R: Reads + ?Sized>(
                 Ok(Plan::Logged { effects, outcome }) => {
                     match entry.add_command(id, outcome, effects) {
                         Ok(()) => {
-                            seen.insert(id, ());
+                            let logged = InEntry::last(entry);
+                            seen.insert(id, logged);
                             // A move's take ends its entry: the KV counter rises
                             // for the entries after it (`planner/moving.rs`).
                             if cuts {
                                 cut = true;
                             }
-                            Slot::Logged(id)
+                            Slot::Logged(logged)
                         }
                         Err(e) => Slot::Immediate(Reply::Refused(Refusal::retry(
                             "internal",
@@ -2166,14 +2177,8 @@ pub struct Batcher<S: Store, R: Replicator> {
 /// `QUEEN_RAFT_ANSWER_AT_COMMIT` (default on): free pipeline slots and answer
 /// pushes and acks when their entry commits, not when it applies here
 /// ([`Replicator::committed_watch`]).
-static ANSWER_AT_COMMIT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-    !matches!(
-        std::env::var("QUEEN_RAFT_ANSWER_AT_COMMIT")
-            .as_deref()
-            .map(str::trim),
-        Ok("0") | Ok("false") | Ok("off") | Ok("no")
-    )
-});
+static ANSWER_AT_COMMIT: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| crate::config::env_bool("QUEEN_RAFT_ANSWER_AT_COMMIT", true));
 
 /// `QUEEN_RAFT_COMMIT_LAG_MAX` (default 64): how many entries past the pipeline
 /// may be committed and not yet applied here before planning waits for apply.
@@ -2189,14 +2194,8 @@ static COMMIT_LAG_MAX: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| 
 /// `QUEEN_RAFT_PIPELINED_PLANNING` (default on): a cycle launches the next
 /// one as soon as its own entry is known good, before routing its answers and
 /// proposing it ([`RunState::prefetch`]).
-static PIPELINED_PLANNING: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-    !matches!(
-        std::env::var("QUEEN_RAFT_PIPELINED_PLANNING")
-            .as_deref()
-            .map(str::trim),
-        Ok("0") | Ok("false") | Ok("off") | Ok("no")
-    )
-});
+static PIPELINED_PLANNING: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| crate::config::env_bool("QUEEN_RAFT_PIPELINED_PLANNING", true));
 
 /// A cycle handed to the planner thread and not finished yet: everything
 /// the second half needs ([`RunState::finish`]).
@@ -3819,7 +3818,13 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
             .zip(received.into_iter())
             .zip(txn_ids.into_iter())
         {
-            let hook = hooks.next().flatten();
+            // A push with a partition to send again has no place in the log to
+            // keep yet: the push path sends that partition again with the same
+            // hook, and what the caller has behind this push waits for it.
+            let hook = hooks
+                .next()
+                .flatten()
+                .filter(|_| !slot.asks_push_again(out.entry.as_deref()));
             // A command planned to nothing writes nothing: there is no place
             // in the log to keep, so what follows it may go now.
             if matches!(slot, Slot::Empty(_)) {
@@ -3847,8 +3852,8 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
                     enqueued_at: crate::rsm::timing::stamp(),
                     proposed: hook,
                 }),
-                Slot::Logged(request_id) | Slot::SameCycle(request_id) => {
-                    waiters.push(Waiter::Command { request_id, reply });
+                Slot::Logged(cmd) | Slot::SameCycle(cmd) => {
+                    waiters.push(Waiter::Command { cmd, reply });
                     if let Some(h) = hook {
                         fire_after.push(h);
                     }
@@ -4091,11 +4096,11 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
         outcome: Outcome,
         reply: oneshot::Sender<Reply>,
     ) {
-        if let Some(e) = self
+        let hit = self
             .inflight
             .iter_mut()
-            .find(|e| e.entry.commands.iter().any(|c| c.request_id == request_id))
-        {
+            .find_map(|e| InEntry::find(&e.entry, request_id).map(|cmd| (e, cmd)));
+        if let Some((e, cmd)) = hit {
             match e.resolved {
                 Some(at) => {
                     let _ = reply.send(Reply::Done {
@@ -4103,7 +4108,7 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
                         at: Some(at),
                     });
                 }
-                None => e.waiters.push(Waiter::Command { request_id, reply }),
+                None => e.waiters.push(Waiter::Command { cmd, reply }),
             }
         } else {
             // It was dropped between planning and here (it applied and the
@@ -4870,6 +4875,142 @@ fn interleave_push_first(batch: Vec<Submission>) -> Vec<Submission> {
 }
 
 #[cfg(test)]
+mod waiter_tests {
+    //! Each waiter of an entry gets its own command's outcome, whatever the
+    //! order they wait in, and an entry of many commands is answered in the
+    //! time of its waiters, not of their square.
+    use super::{AppliedAt, Entry, InEntry, InFlightEntry, Outcome, Reply, Waiter};
+    use crate::rsm::effect::{Effect, VERSION_10};
+    use crate::rsm::entry::{PushOutcome, PushVerdict, RenewOutcome, RequestId};
+    use std::sync::Arc;
+    use tokio::sync::oneshot;
+
+    const COMMANDS: usize = 4096;
+    const AT: AppliedAt = AppliedAt { index: 7, term: 3 };
+
+    /// Command `n`: every third is a renew (answered once applied), the others
+    /// push one message at offset `n` (answered once committed).
+    fn outcome(n: usize) -> Outcome {
+        if n % 3 == 0 {
+            return Outcome::Renew(RenewOutcome {
+                renewed: n as u32,
+                min_expires_at_us: None,
+            });
+        }
+        Outcome::Push(PushOutcome {
+            items: vec![PushVerdict::Created {
+                pid: 1,
+                offset: n as u64,
+                created_at_us: 0,
+            }],
+            ..PushOutcome::default()
+        })
+    }
+
+    type Answer = (usize, oneshot::Receiver<Reply>);
+
+    /// The entry in flight, its waiters in an order that is not the log's, and
+    /// a second one (a retry) on every fifth command.
+    fn in_flight() -> (InFlightEntry, Vec<Answer>) {
+        let mut entry = Entry::new(0, 0, 0);
+        let mut cmds = Vec::new();
+        for n in 0..COMMANDS {
+            let mut id: RequestId = [0u8; 16];
+            id[..8].copy_from_slice(&(n as u64).to_be_bytes());
+            let effects = vec![Effect::ClusterVersionSet {
+                version: u32::from(VERSION_10),
+            }];
+            entry.add_command(id, outcome(n), effects).expect("logged");
+            cmds.push(InEntry::last(&entry));
+        }
+        let (mut waiters, mut answers) = (Vec::new(), Vec::new());
+        for k in 0..COMMANDS {
+            let n = k * 1021 % COMMANDS;
+            for _ in 0..1 + usize::from(n % 5 == 0) {
+                let (reply, rx) = oneshot::channel();
+                waiters.push(Waiter::Command {
+                    cmd: cmds[n],
+                    reply,
+                });
+                answers.push((n, rx));
+            }
+        }
+        let e = InFlightEntry {
+            seq: 1,
+            index: AT.index,
+            term: AT.term,
+            entry: Arc::new(entry),
+            waiters,
+            resolved: None,
+            timed_out: false,
+            committed: false,
+            proposed_at: None,
+        };
+        (e, answers)
+    }
+
+    /// Those answered so far, each checked; the others come back.
+    fn answered(answers: Vec<Answer>) -> (usize, Vec<Answer>) {
+        let (mut done, mut left) = (0, Vec::new());
+        for (n, mut rx) in answers {
+            match rx.try_recv() {
+                Ok(Reply::Done { outcome: got, at }) => {
+                    assert_eq!((got, at), (outcome(n), Some(AT)), "command {n}");
+                    done += 1;
+                }
+                Ok(other) => panic!("command {n}: {other:?}"),
+                Err(oneshot::error::TryRecvError::Empty) => left.push((n, rx)),
+                Err(e) => panic!("command {n} was dropped: {e}"),
+            }
+        }
+        (done, left)
+    }
+
+    #[test]
+    fn every_waiter_gets_its_own_commands_outcome() {
+        // Applied at once.
+        let (mut e, answers) = in_flight();
+        let all = answers.len();
+        e.resolve_ok(AT);
+        let (done, left) = answered(answers);
+        assert_eq!((done, left.len()), (all, 0));
+
+        // Committed first: the pushes, and what the caller names besides.
+        let (mut e, answers) = in_flight();
+        let renews = answers.iter().filter(|(n, _)| n % 3 == 0).count();
+        let named = answers.iter().filter(|(n, _)| *n == 3).count();
+        e.answer_committed(AT, &|id| id[7] == 3 && id[6] == 0);
+        let (done, left) = answered(answers);
+        assert_eq!((done, left.len()), (all - renews + named, renews - named));
+        // ...and the rest once applied.
+        e.resolve_ok(AT);
+        let (done, left) = answered(left);
+        assert_eq!((done, left.len()), (renews - named, 0));
+    }
+
+    /// `cargo test --release --lib waiter_tests -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a timing, read by a person"]
+    fn time_to_answer_an_entry_of_4096_commands() {
+        let mut us: Vec<u128> = (0..21)
+            .map(|_| {
+                let (mut e, answers) = in_flight();
+                let t = std::time::Instant::now();
+                e.resolve_ok(AT);
+                let us = t.elapsed().as_micros();
+                drop(answers);
+                us
+            })
+            .collect();
+        us.sort_unstable();
+        println!(
+            "{COMMANDS} commands answered in {} us (median of 21)",
+            us[10]
+        );
+    }
+}
+
+#[cfg(test)]
 mod perf1_arrival_tests {
     //! PERF-1 refutation: `arrival_to_proposed` must price only the commands
     //! actually proposed in the new entry, not every drained submission. This
@@ -4879,7 +5020,7 @@ mod perf1_arrival_tests {
     //! so an exact count on it is not observable), it exercises the selection
     //! directly. Reverting the selection to "every drained submission" makes the
     //! `assert_eq!`s below read 5 instead of 3 / 2, so the test fails.
-    use super::{proposed_arrivals, Command, Outcome, Reply, Slot, Submission};
+    use super::{proposed_arrivals, Command, InEntry, Outcome, Reply, Slot, Submission};
     use crate::rsm::planner::RenewCommand;
     use std::time::Instant;
 
@@ -4913,8 +5054,14 @@ mod perf1_arrival_tests {
         // entry), one duplicate answered at once, one hit on an OLDER in-flight
         // entry, and one empty read (its disposition depends on the barrier).
         vec![
-            Slot::Logged([1u8; 16]),
-            Slot::SameCycle([1u8; 16]),
+            Slot::Logged(InEntry {
+                id: [1u8; 16],
+                at: 0,
+            }),
+            Slot::SameCycle(InEntry {
+                id: [1u8; 16],
+                at: 0,
+            }),
             Slot::Immediate(Reply::Retry { hint: None }),
             Slot::InFlightHit {
                 request_id: [2u8; 16],
@@ -4954,8 +5101,12 @@ mod perf1_arrival_tests {
     #[test]
     fn waits_on_new_entry_classifies_every_slot() {
         let seq = 4u64;
-        assert!(Slot::Logged([0u8; 16]).waits_on_new_entry(seq, Some(seq)));
-        assert!(Slot::SameCycle([0u8; 16]).waits_on_new_entry(seq, Some(seq)));
+        let cmd = InEntry {
+            id: [0u8; 16],
+            at: 0,
+        };
+        assert!(Slot::Logged(cmd).waits_on_new_entry(seq, Some(seq)));
+        assert!(Slot::SameCycle(cmd).waits_on_new_entry(seq, Some(seq)));
         assert!(Slot::Empty(Outcome::Empty).waits_on_new_entry(seq, Some(seq)));
         // Not proposed in this entry:
         assert!(!Slot::Empty(Outcome::Empty).waits_on_new_entry(seq, Some(seq - 1)));

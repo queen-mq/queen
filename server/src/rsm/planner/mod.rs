@@ -260,6 +260,18 @@ impl Refusal {
         self.retryable && self.code == OVERLOADED_CODE
     }
 
+    /// The refusal a push's verdict carries
+    /// ([`PushVerdict::Refused`](crate::rsm::entry::PushVerdict::Refused)): a
+    /// verdict keeps the code and the message, and the code alone says whether
+    /// the push is to be sent again ([`PUSH_AGAIN_CODES`]).
+    pub fn of_push_verdict(code: &str, message: &str) -> Refusal {
+        Refusal {
+            code: code.to_string(),
+            message: message.to_string(),
+            retryable: PUSH_AGAIN_CODES.contains(&code),
+        }
+    }
+
     /// The store could not answer a read the planner needs. I14: refuse with a
     /// retryable error, never guess. A `KeyTooLong` is the one 4xx here (a name
     /// LMDB does not accept, R-108).
@@ -273,6 +285,32 @@ impl Refusal {
 
 fn store_err(e: StoreError) -> Refusal {
     Refusal::from_store(e)
+}
+
+/// The codes of the refusals that ask for a push again: every retryable one a
+/// push can meet. A push to several partitions answers a refused partition in
+/// its items' verdicts, which travel and are logged with a code and no
+/// [`Refusal::retryable`]; a verdict of these codes is not an answer, it is
+/// sent again (2026-12-22: it was answered as final under a `201`, and a
+/// partition a step across namespaces held lost its messages).
+/// [`crate::rsm::batcher::refused_items`] checks in debug builds that a
+/// refusal and its code agree.
+pub const PUSH_AGAIN_CODES: [&str; 5] = [
+    "unavailable",
+    OVERLOADED_CODE,
+    deleting::QUEUE_DELETING,
+    deleting::PARTITION_DELETING,
+    "internal",
+];
+
+/// Whether `outcome` is a push's with a partition to send again
+/// ([`PUSH_AGAIN_CODES`]).
+pub(crate) fn asks_push_again(outcome: &Outcome) -> bool {
+    matches!(outcome, Outcome::Push(p) if p.items.iter().any(|v| matches!(
+        v,
+        crate::rsm::entry::PushVerdict::Refused { code, .. }
+            if PUSH_AGAIN_CODES.contains(&code.as_str())
+    )))
 }
 
 /// What a `plan_*` decided (§5.4).

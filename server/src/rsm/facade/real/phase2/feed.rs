@@ -82,11 +82,7 @@ const SLOT_CACHE_BYTES: usize = 64 << 20;
 /// Whether `QUEEN_FEED_ON_LEADER` lets the leader serve the feed too.
 fn feed_on_leader_allowed() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| {
-        std::env::var("QUEEN_FEED_ON_LEADER")
-            .ok()
-            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"))
-    })
+    *V.get_or_init(|| crate::config::env_bool("QUEEN_FEED_ON_LEADER", false))
 }
 
 // ---------------------------------------------------------------- the request

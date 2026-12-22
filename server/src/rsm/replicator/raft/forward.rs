@@ -174,13 +174,7 @@ impl FwdConfig {
                     .and_then(|v| v.trim().parse::<u64>().ok())
                     .unwrap_or(d)
             };
-            let on = match std::env::var("QUEEN_RAFT_FWD_BATCH") {
-                Ok(v) => !matches!(
-                    v.trim().to_ascii_lowercase().as_str(),
-                    "0" | "false" | "off" | "no"
-                ),
-                Err(_) => true,
-            };
+            let on = crate::config::env_bool("QUEEN_RAFT_FWD_BATCH", true);
             FwdConfig {
                 on,
                 streams: num("QUEEN_RAFT_FWD_STREAMS", 4).clamp(1, 64) as usize,

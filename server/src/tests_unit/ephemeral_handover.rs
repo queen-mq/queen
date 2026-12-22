@@ -422,6 +422,7 @@ async fn when_every_peer_is_leaving_the_drain_does_not_wait_out_its_bound() {
 /// notice, over HTTP, is what opens that window on the receiving node.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_leaving_notice_keeps_a_new_ring_whole_for_the_groups_on_their_way() {
+    crate::peerclient::test_token();
     let (a, b) = (node(), node());
     let base_b = serve(&b).await;
     let now = crate::util::now_epoch_ms();

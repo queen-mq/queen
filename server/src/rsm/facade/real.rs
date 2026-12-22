@@ -659,20 +659,6 @@ fn wall_micros() -> i64 {
         .unwrap_or(0)
 }
 
-/// A boolean env knob: only `0`/`false`/`off`/`no` turns it off; unset or any
-/// other value keeps the default (matches [`BatcherConfig::from_env`]).
-fn env_flag(name: &str, default_on: bool) -> bool {
-    std::env::var(name)
-        .ok()
-        .map(|v| {
-            !matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "0" | "false" | "off" | "no"
-            )
-        })
-        .unwrap_or(default_on)
-}
-
 impl RaftFacade {
     /// The committed cluster version on this node (§12.8, D20): the highest
     /// effect catalogue version the leader writes, a node sends in a forwarded
@@ -1686,7 +1672,7 @@ impl RaftFacade {
                 _ => None,
             };
         if self.offload {
-            return self.submit_offloaded(ctx, command).await;
+            return self.submit_offloaded(ctx, &command).await;
         }
         self.submit_here(ctx, command).await
     }
@@ -1714,7 +1700,7 @@ impl RaftFacade {
     /// apply has got to. Leader changes, a lost answer, "not leader" replies
     /// and a batcher's `unavailable` refusals ([`RaftFacade::retries_refusal`])
     /// are retried (same request id) until the deadline.
-    async fn submit_offloaded(&self, ctx: &ReqCtx, command: Command) -> Result<Reply, RsmError> {
+    async fn submit_offloaded(&self, ctx: &ReqCtx, command: &Command) -> Result<Reply, RsmError> {
         use crate::rsm::replicator::raft::{Landed, RemoteError};
         use crate::rsm::replicator::Role;
         let answers_at_commit = Self::answers_at_commit;
@@ -1769,7 +1755,7 @@ impl RaftFacade {
                     Some(b) => b.clone(),
                     None => {
                         let b = bytes::Bytes::from(super::remote::encode_request(
-                            &command,
+                            command,
                             ctx.deadline.remaining(),
                             ctx.stored_forms.as_deref().map_or(&[], |v| v.as_slice()),
                         )?);
@@ -1783,8 +1769,7 @@ impl RaftFacade {
                 // consumption (2026-09-30: follower acks 0.55 s vs 0.1 s).
                 let drain = !command.grows_storage();
                 let forwarded = if pop {
-                    self.forward_pop(b, ctx.deadline.remaining(), &command)
-                        .await
+                    self.forward_pop(b, ctx.deadline.remaining(), command).await
                 } else {
                     self.repl
                         .forward_command(b, ctx.deadline.remaining(), drain)
@@ -1799,7 +1784,7 @@ impl RaftFacade {
                     Ok(answer) => match super::remote::decode_reply(&answer)? {
                         (Reply::Retry { .. }, _) => {}
                         (Reply::Refused(r), _) if Self::retries_refusal(&r) => {}
-                        (reply @ Reply::Done { .. }, _) if answers_at_commit(&command, &reply) => {
+                        (reply @ Reply::Done { .. }, _) if answers_at_commit(command, &reply) => {
                             match self.landed_here(&reply, ctx).await {
                                 Landed::Committed => return Ok(reply),
                                 // Unknown: ask whoever leads now, under the
@@ -1824,7 +1809,7 @@ impl RaftFacade {
                                     self.pop_floor
                                         .fetch_max(upto, std::sync::atomic::Ordering::AcqRel);
                                 }
-                                self.release_unanswered(&command, &reply);
+                                self.release_unanswered(command, &reply);
                                 return Err(RsmError::Timeout);
                             }
                             // The answer is for the leader's entry at `at`. A
@@ -1916,8 +1901,9 @@ impl RaftFacade {
     /// this node's queue log), and never a pop (its answer reads the claimed
     /// payloads from this node's own state).
     pub(crate) fn answers_at_commit(command: &Command, reply: &Reply) -> bool {
-        static ON: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| env_flag("QUEEN_RAFT_FOLLOWER_ANSWER_AT_DONE", true));
+        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            crate::config::env_bool("QUEEN_RAFT_FOLLOWER_ANSWER_AT_DONE", true)
+        });
         *ON && match (command, reply) {
             (
                 Command::Push(_) | Command::MultiPush(_),
@@ -2408,23 +2394,22 @@ fn ordered_ctx(ctx: &ReqCtx, group: Option<std::sync::Arc<super::OrderedGroup>>)
     })
 }
 
-static MULTIPUSH: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-    !matches!(
-        std::env::var("QUEEN_RAFT_MULTIPUSH")
-            .as_deref()
-            .map(str::trim),
-        Ok("0") | Ok("false") | Ok("off") | Ok("no")
-    )
-});
+static MULTIPUSH: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| crate::config::env_bool("QUEEN_RAFT_MULTIPUSH", true));
 
-/// The ordinal a multi-push's own request id is derived with: no group of a
-/// request reaches it (a request carries far fewer than 2^32 groups), so the
-/// id never collides with a per-group one of the same request.
+/// The ordinal a multi-push's own request id is derived with, and the ones
+/// just below it for what of it is sent again
+/// ([`RaftFacade::push_refused_again`]): no group of a request reaches them (a
+/// request carries far fewer than 2^32 groups), so the id never collides with
+/// a per-group one of the same request.
 const MULTIPUSH_ORDINAL: u32 = u32::MAX;
 
-/// A multi-push's reply as one reply per group, in group order: a push outcome
-/// is cut into each group's verdicts; any other reply (a retry, a refusal) is
-/// every group's.
+/// A multi-push's reply as one reply per group, in group order, each what a
+/// push to that partition alone would have got: a push outcome is cut into
+/// each group's verdicts, and a group refused for now
+/// ([`crate::rsm::planner::PUSH_AGAIN_CODES`]) gets that refusal, not verdicts
+/// a client would read as final. Any other reply (a retry, a refusal) is every
+/// group's.
 fn split_multi_reply(reply: Reply, sizes: &[usize]) -> Result<Vec<Reply>, RsmError> {
     match reply {
         Reply::Done {
@@ -2441,12 +2426,22 @@ fn split_multi_reply(reply: Reply, sizes: &[usize]) -> Result<Vec<Reply>, RsmErr
             let mut items = p.items.into_iter();
             Ok(sizes
                 .iter()
-                .map(|&n| Reply::Done {
-                    outcome: Outcome::Push(crate::rsm::entry::PushOutcome {
-                        items: items.by_ref().take(n).collect(),
-                        compact: p.compact,
-                    }),
-                    at,
+                .map(|&n| {
+                    let items: Vec<PushVerdict> = items.by_ref().take(n).collect();
+                    // A group is refused whole: its first item says it.
+                    if let Some(PushVerdict::Refused { code, message }) = items.first() {
+                        let refusal = crate::rsm::planner::Refusal::of_push_verdict(code, message);
+                        if refusal.retryable {
+                            return Reply::Refused(refusal);
+                        }
+                    }
+                    Reply::Done {
+                        outcome: Outcome::Push(crate::rsm::entry::PushOutcome {
+                            items,
+                            compact: p.compact,
+                        }),
+                        at,
+                    }
                 })
                 .collect())
         }
@@ -2527,14 +2522,14 @@ fn store_opts_from_env() -> StoreOpts {
     // The queue logs hold every `txns` row's hashes (`QUEEN_RAFT_QLOG`, the
     // same default `ApplyConfig::from_env` reads): the checkpoint may leave
     // them out, the boot refills them.
-    o.qlog_holds_hashes = env_flag("QUEEN_RAFT_QLOG", true);
-    o.verify_at_open = env_flag("QUEEN_STORE_VERIFY", false);
-    o.verify_reads = env_flag("QUEEN_STORE_VERIFY_READS", false);
-    o.migrate_legacy = env_flag("QUEEN_STORE_MIGRATE", true);
+    o.qlog_holds_hashes = crate::config::env_bool("QUEEN_RAFT_QLOG", true);
+    o.verify_at_open = crate::config::env_bool("QUEEN_STORE_VERIFY", false);
+    o.verify_reads = crate::config::env_bool("QUEEN_STORE_VERIFY_READS", false);
+    o.migrate_legacy = crate::config::env_bool("QUEEN_STORE_MIGRATE", true);
     // Phase 5: the per-partition and user-state keyspaces are caches of LMDB,
     // in the memory plan's share for them (`crate::membudget`), or exactly
     // `QUEEN_STORE_CACHE_BYTES`.
-    o.cache = env_flag("QUEEN_STORE_CACHE", true);
+    o.cache = crate::config::env_bool("QUEEN_STORE_CACHE", true);
     o.cache_bytes = std::env::var("QUEEN_STORE_CACHE_BYTES")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
@@ -3846,9 +3841,8 @@ pub(crate) const PUSH_BINARY_TXN: u8 = 4;
 pub(crate) const PUSH_BINARY_FRAMES: u8 = 8;
 /// `QUEEN_PUSH_FORWARD_STORED` (default on): a node that does not lead sends a
 /// framed push's compressed groups beside the command it forwards.
-static FORWARD_STORED_FORMS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-    std::env::var("QUEEN_PUSH_FORWARD_STORED").map_or(true, |v| v != "0")
-});
+static FORWARD_STORED_FORMS: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| crate::config::env_bool("QUEEN_PUSH_FORWARD_STORED", true));
 /// Largest uncompressed binary push body accepted.
 const PUSH_BINARY_MAX_RAW: usize = 256 * 1024 * 1024;
 /// First bytes of a binary transaction body ([`RaftFacade::txn_impl`]).
@@ -4168,6 +4162,9 @@ pub(crate) struct Prebuilt<'a> {
     pub(crate) frame: bytes::Bytes,
     /// No other item of the request carries this transaction id.
     pub(crate) unique: bool,
+    /// A link the broker made (a reader's catch-up): its names are left to
+    /// the planner, which judges them as it judges a live link's.
+    pub(crate) link: bool,
 }
 
 /// Whether `payload` is exactly one JSON document.
@@ -4623,6 +4620,7 @@ impl RaftFacade {
                         txn: f.txn,
                         frame: blob.slice(f.at),
                         unique: true,
+                        link: false,
                     }),
                 });
             }
@@ -4825,12 +4823,14 @@ impl RaftFacade {
                     (prev.queue.clone(), prev.partition.clone())
                 }
                 _ => {
-                    super::check_message_key_names(
-                        &ctx.tenant,
-                        it.queue,
-                        None,
-                        Some(partition_name),
-                    )?;
+                    if !it.prebuilt.as_ref().is_some_and(|p| p.link) {
+                        super::check_message_key_names(
+                            &ctx.tenant,
+                            it.queue,
+                            None,
+                            Some(partition_name),
+                        )?;
+                    }
                     // A scoped caller: one name outside its grants refuses the
                     // whole push, before anything is submitted.
                     super::check_scope(
@@ -4993,6 +4993,74 @@ impl RaftFacade {
         })
     }
 
+    /// Sends again the partitions of the multi-push `cmd` its leader refused
+    /// for now ([`RaftFacade::retries_refusal`]: held by a step across
+    /// namespaces, a store read that failed), as a push to one of them alone
+    /// is sent again: until each is written or answered otherwise, or the
+    /// deadline passes. `replies`, one per partition, takes each new answer; a
+    /// partition still refused at the end keeps its refusal.
+    ///
+    /// Only those partitions go again, together in one command. The others
+    /// are written: a push over many partitions never waits for a moment when
+    /// all of them are free.
+    async fn push_refused_again(
+        &self,
+        ctx: &ReqCtx,
+        cmd: Command,
+        replies: &mut [Reply],
+    ) -> Result<(), RsmError> {
+        let again =
+            |r: &Reply| matches!(r, Reply::Refused(refusal) if Self::retries_refusal(refusal));
+        if !replies.iter().any(again) {
+            return Ok(());
+        }
+        let Command::MultiPush(multi) = cmd else {
+            return Ok(());
+        };
+        // The stored forms are the whole push's: sent along, they would carry
+        // the written partitions' payloads to the leader once more.
+        let ctx = &ReqCtx {
+            stored_forms: None,
+            ..ctx.clone()
+        };
+        let mut left: Vec<(usize, PushCommand)> = multi
+            .pushes
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| again(&replies[*i]))
+            .collect();
+        let mut backoff = Duration::from_millis(5);
+        let mut round = 0u32;
+        while !left.is_empty() {
+            tokio::time::sleep(backoff.min(ctx.deadline.remaining())).await;
+            if ctx.deadline.expired() {
+                break;
+            }
+            backoff = (backoff * 2).min(Duration::from_millis(200));
+            round += 1;
+            let sizes: Vec<usize> = left.iter().map(|(_, p)| p.items.len()).collect();
+            let (at, pushes): (Vec<usize>, Vec<PushCommand>) = left.into_iter().unzip();
+            // An id of its own each time: the one before is recorded with its
+            // answer, the refusals included.
+            let cmd = Command::MultiPush(MultiPushCommand {
+                request_id: derived_request_id(ctx.request_id, MULTIPUSH_ORDINAL - round),
+                pushes,
+            });
+            let answers = split_multi_reply(self.submit_offloaded(ctx, &cmd).await?, &sizes)?;
+            let Command::MultiPush(multi) = cmd else {
+                return Ok(());
+            };
+            left = Vec::new();
+            for ((i, push), reply) in at.into_iter().zip(multi.pushes).zip(answers) {
+                if again(&reply) {
+                    left.push((i, push));
+                }
+                replies[i] = reply;
+            }
+        }
+        Ok(())
+    }
+
     /// What collecting a push's verdicts reads besides the replies.
     fn collect_deps(&self) -> CollectDeps {
         CollectDeps {
@@ -5042,8 +5110,12 @@ impl RaftFacade {
             let cmd = self.multi_command(ctx, &groups, &mut resolved, early_codec);
             let gctx = ordered_ctx(ctx, ordered.pop_front());
             let ctx = gctx.as_ref().unwrap_or(ctx);
-            let reply = if self.offload {
-                self.submit_offloaded(ctx, cmd).await?
+            let sizes: Vec<usize> = groups.iter().map(|g| g.members.len()).collect();
+            let replies = if self.offload {
+                let reply = self.submit_offloaded(ctx, &cmd).await?;
+                let mut replies = split_multi_reply(reply, &sizes)?;
+                self.push_refused_again(ctx, cmd, &mut replies).await?;
+                replies
             } else {
                 let (mut sub, rx) = Submission::new(cmd);
                 sub.proposed = ctx.ordered_group.as_ref().map(|g| g.hook());
@@ -5059,15 +5131,14 @@ impl RaftFacade {
                     Err(_) => return Err(RsmError::Timeout),
                 }
                 match tokio::time::timeout(ctx.deadline.remaining(), rx).await {
-                    Ok(Ok(r)) => r,
+                    Ok(Ok(r)) => split_multi_reply(r, &sizes)?,
                     Ok(Err(_)) => {
                         return Err(RsmError::Internal("planner dropped the reply".into()))
                     }
                     Err(_) => return Err(RsmError::Timeout),
                 }
             };
-            let sizes: Vec<usize> = groups.iter().map(|g| g.members.len()).collect();
-            for (g, reply) in groups.iter().zip(split_multi_reply(reply, &sizes)?) {
+            for (g, reply) in groups.iter().zip(replies) {
                 let (tx, rx) = tokio::sync::oneshot::channel();
                 let _ = tx.send(reply);
                 rxs.push((g.members.clone(), rx));
@@ -5096,7 +5167,7 @@ impl RaftFacade {
                 .collect();
             let futs = cmds.into_iter().map(|(members, cmd, gctx)| async move {
                 let ctx = gctx.as_ref().unwrap_or(ctx);
-                (members, self.submit_offloaded(ctx, cmd).await)
+                (members, self.submit_offloaded(ctx, &cmd).await)
             });
             for (members, res) in futures_util::future::join_all(futs).await {
                 let (tx, rx) = tokio::sync::oneshot::channel();
@@ -5214,9 +5285,11 @@ struct CollectDeps {
 }
 
 /// Step 3 of a push: every group's reply into each item's verdict, in input
-/// order. A whole-group Retry fails the whole push (the SDK retries with the
-/// same derived ids, deduped by request id); a non-retryable Rejected marks
-/// that group's items "error" (a push answers 201 with per-item statuses).
+/// order. A group to be sent again fails the whole push, with what a push to
+/// that partition alone answers (`503`, or `429` when the node is short of
+/// memory for it): the SDK sends the push again and the items already written
+/// answer `duplicate`. A final refusal marks that group's items "error" (a push
+/// answers 201 with per-item statuses).
 async fn collect_push(
     deps: CollectDeps,
     deadline: super::Deadline,
@@ -5266,22 +5339,15 @@ async fn collect_push(
                     });
                 }
             }
-            Reply::Retry { hint } => {
-                return Err(RsmError::Retry {
-                    leader_hint: hint.map(|n| n.to_string()),
-                })
-            }
-            Reply::Refused(refusal) if refusal.code == crate::rsm::link::STANDBY_CODE => {
-                return Err(RsmError::Standby);
-            }
-            Reply::Refused(refusal) if refusal.retryable => {
+            Reply::Retry { .. } => return Err(reply_error(reply)),
+            Reply::Refused(ref refusal) if refusal.retryable => {
                 tracing::debug!(
                     target: "rsm",
                     code = %refusal.code,
                     message = %refusal.message,
                     "push refused, retryable",
                 );
-                return Err(RsmError::Retry { leader_hint: None });
+                return Err(reply_error(reply));
             }
             Reply::Refused(refusal) => {
                 for &flat in &members {
@@ -9004,7 +9070,7 @@ pub fn real_builder(ctx: &RsmBuildCtx) -> Arc<dyn Rsm> {
 /// (`QUEEN_RESTORED=1`) or a forced recovery (`QUEEN_RAFT_FORCE_RECOVER`).
 fn restore_hold_from_env() -> bool {
     std::env::var("QUEEN_SUB_CLUSTER").is_ok()
-        && (std::env::var("QUEEN_RESTORED").is_ok_and(|v| v.trim() == "1")
+        && (crate::config::env_bool("QUEEN_RESTORED", false)
             || std::env::var("QUEEN_RAFT_FORCE_RECOVER").is_ok())
 }
 

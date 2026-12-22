@@ -169,13 +169,7 @@ const PRECREATED: u64 = u64::MAX;
 /// directory on the log writer. Off: the roll creates it, as before.
 fn precreate_from_env() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("QUEEN_QLOG_PRECREATE") {
-        Ok(v) => !matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "off" | "no"
-        ),
-        Err(_) => true,
-    })
+    *ON.get_or_init(|| crate::config::env_bool("QUEEN_QLOG_PRECREATE", true))
 }
 
 /// The default roll size for a `.qlog` file. The log is the store, so a file is

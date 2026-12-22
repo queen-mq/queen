@@ -258,13 +258,7 @@ pub enum RemoteError {
 /// renders the answer from its own state — instead of proxying the whole HTTP
 /// request to the leader.
 pub fn client_offload_from_env() -> bool {
-    match std::env::var("QUEEN_RAFT_CLIENT_OFFLOAD") {
-        Ok(v) => !matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "off" | "no"
-        ),
-        Err(_) => true,
-    }
+    crate::config::env_bool("QUEEN_RAFT_CLIENT_OFFLOAD", true)
 }
 
 /// `QUEEN_RAFT_FWD_INFLIGHT` (default 4096): calls from this node to the
@@ -972,12 +966,7 @@ impl RaftOpts {
         let apply_skip =
             repair::parse_apply_skip(&std::env::var("QUEEN_RAFT_APPLY_SKIP").unwrap_or_default())
                 .map_err(io::Error::other)?;
-        let join = std::env::var("QUEEN_RAFT_JOIN").is_ok_and(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "on" | "yes"
-            )
-        });
+        let join = crate::config::env_bool("QUEEN_RAFT_JOIN", false);
         Ok(RaftOpts {
             exit_on_restart,
             purge_hold: Duration::from_secs(env_u64("QUEEN_RAFT_PURGE_HOLD_S", 600)),

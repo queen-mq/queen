@@ -119,27 +119,13 @@ fn is_broker_binary() -> bool {
     BROKER_BINARY.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// The decision from `QUEEN_EXIT_ON_STORAGE_ERROR` (`env`) and the process
-/// kind: the variable wins both ways (`0`/`false`/`off`/`no` off, any other
-/// value on); unset, the broker binary exits and the embedded library does
-/// not.
-pub fn exit_decision(env: Option<&str>, broker_binary: bool) -> bool {
-    match env.map(|v| v.trim().to_ascii_lowercase()) {
-        Some(v) if v.is_empty() => broker_binary,
-        Some(v) => !matches!(v.as_str(), "0" | "false" | "off" | "no"),
-        None => broker_binary,
-    }
-}
-
 /// `QUEEN_EXIT_ON_STORAGE_ERROR` (default: on for the broker binary, off for
 /// the embedded library): whether an environmental storage error ends the
 /// process (exit 75) so that the supervisor starts it again. Off, the node
 /// stays up and stopped, as in 2.11, until someone restarts it (in an
 /// embedding host: until the host restarts the broker).
 pub fn exit_on_storage_error() -> bool {
-    static ENV: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    let env = ENV.get_or_init(|| std::env::var("QUEEN_EXIT_ON_STORAGE_ERROR").ok());
-    exit_decision(env.as_deref(), is_broker_binary())
+    crate::config::env_bool("QUEEN_EXIT_ON_STORAGE_ERROR", is_broker_binary())
 }
 
 /// What the operator frees, for the error line.
@@ -520,22 +506,15 @@ mod tests {
         let why = "raft log write failed: No space left on device (os error 28)";
         assert!(!storage_stopped("raft log", why, true));
         assert_eq!(take_exit_for_test(), None);
-        assert!(!exit_decision(None, false));
-        assert!(exit_decision(Some("1"), false), "the host opts in");
-        assert!(exit_decision(Some("true"), false));
+        assert!(!exit_on_storage_error());
     }
 
     /// The broker binary (`main.rs` marks it) exits 75 by default; the
     /// variable turns it off.
     #[test]
     fn the_broker_binary_exits_by_default() {
-        assert!(exit_decision(None, true));
-        assert!(exit_decision(Some(""), true));
-        assert!(!exit_decision(Some("0"), true));
-        assert!(!exit_decision(Some(" Off "), true));
-        assert!(!exit_decision(Some("no"), true));
         act_as_binary_for_test(true);
-        assert!(exit_on_storage_error() || std::env::var("QUEEN_EXIT_ON_STORAGE_ERROR").is_ok());
+        assert!(exit_on_storage_error());
     }
 
     #[test]

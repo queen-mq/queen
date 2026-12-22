@@ -12,11 +12,56 @@ pub fn env_opt(key: &str) -> Option<String> {
     env::var(key).ok().filter(|s| !s.is_empty())
 }
 
-pub fn env_bool(key: &str, default: bool) -> bool {
-    match env::var(key) {
-        Ok(v) => v == "true",
-        Err(_) => default,
+/// Every boolean setting of the proxy ([`check_bools`]).
+const BOOL_KEYS: [&str; 6] = [
+    "QUEEN_PROXY_AUTH_HOST",
+    "QUEEN_PROXY_DEV_INSECURE",
+    "QUEEN_PROXY_ENFORCE",
+    "QUEEN_PROXY_OPERATOR_ENABLED",
+    "QUEEN_PROXY_REVOCATION_STRICT",
+    "QUEEN_PROXY_TENANT_HEADER",
+];
+
+/// The broker's spellings of a boolean, so that `=1` means the same in both.
+/// Until 2026-12-22 only `true` was on here: `QUEEN_PROXY_ENFORCE=1` left the
+/// limits in shadow mode without a word.
+pub fn parse_bool(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Some(true),
+        "false" | "0" | "no" | "off" => Some(false),
+        _ => None,
     }
+}
+
+/// The boolean settings whose value is not a boolean, all in one message: the
+/// proxy is not built with one.
+pub fn check_bools() -> Result<(), String> {
+    check_bools_of(|k| env::var(k).ok())
+}
+
+fn check_bools_of(value: impl Fn(&str) -> Option<String>) -> Result<(), String> {
+    let wrong: Vec<String> = BOOL_KEYS
+        .iter()
+        .filter_map(|k| Some((k, value(k)?)))
+        .filter(|(_, v)| !v.trim().is_empty() && parse_bool(v).is_none())
+        .map(|(k, v)| {
+            format!("{k}=\"{v}\" is not a boolean (expected true/false, 1/0, yes/no, on/off)")
+        })
+        .collect();
+    if wrong.is_empty() {
+        Ok(())
+    } else {
+        Err(wrong.join("; "))
+    }
+}
+
+/// A boolean setting; unset or empty, `default`.
+pub fn env_bool(key: &str, default: bool) -> bool {
+    debug_assert!(BOOL_KEYS.contains(&key), "{key} is not checked at boot");
+    env::var(key)
+        .ok()
+        .and_then(|v| parse_bool(&v))
+        .unwrap_or(default)
 }
 
 pub fn env_u64(key: &str, default: u64) -> u64 {
@@ -741,6 +786,34 @@ pub(crate) fn test_config(hosts: &[&str]) -> Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_boolean_is_spelled_as_the_brokers_and_a_typo_is_refused() {
+        for on in ["true", "TRUE", "1", "yes", " On "] {
+            assert_eq!(parse_bool(on), Some(true), "{on:?}");
+        }
+        for off in ["false", "0", "no", "OFF"] {
+            assert_eq!(parse_bool(off), Some(false), "{off:?}");
+        }
+        let env = |k: &str| {
+            let v = match k {
+                "QUEEN_PROXY_ENFORCE" => "ture",
+                "QUEEN_PROXY_TENANT_HEADER" => "",
+                "QUEEN_PROXY_OPERATOR_ENABLED" => "1",
+                _ => return None,
+            };
+            Some(v.to_string())
+        };
+        assert_eq!(
+            check_bools_of(env),
+            Err(
+                "QUEEN_PROXY_ENFORCE=\"ture\" is not a boolean (expected true/false, 1/0, \
+                 yes/no, on/off)"
+                    .to_string()
+            )
+        );
+        assert_eq!(check_bools_of(|_| None), Ok(()));
+    }
 
     #[test]
     fn default_role_unset_is_viewer() {

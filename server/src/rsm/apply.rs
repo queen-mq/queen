@@ -848,11 +848,6 @@ impl ApplyConfig {
                 .filter(|v| *v > 0)
                 .unwrap_or(cur)
         }
-        // A boolean knob: only "0" turns it off, so an unset or malformed value
-        // keeps the default-on async pre-flush.
-        fn flag(name: &str, cur: bool) -> bool {
-            std::env::var(name).ok().map(|v| v != "0").unwrap_or(cur)
-        }
         // The pool default: min(4, cores/2). A boot-time read of the machine's
         // parallelism (node-local, not apply state — I2).
         fn default_apply_writers() -> usize {
@@ -885,6 +880,7 @@ impl ApplyConfig {
                 .ok()?;
             Some(golden_phase(id, period_ms))
         }
+        use crate::config::env_bool;
         let d = ApplyConfig::default();
         let durable_every_ms = num("QUEEN_RAFT_DURABLE_EVERY_MS", d.durable_every_ms);
         ApplyConfig {
@@ -895,15 +891,15 @@ impl ApplyConfig {
             durable_phase_ms: durable_phase(durable_every_ms),
             gc_per_pass: d.gc_per_pass,
             idle_tick_ms: d.idle_tick_ms,
-            durable_async: flag("QUEEN_RAFT_DURABLE_ASYNC", d.durable_async),
-            checkpoint_async: flag("QUEEN_RAFT_CHECKPOINT_ASYNC", d.checkpoint_async),
-            seg_buffered: flag("QUEEN_RAFT_SEG_BUFFERED", d.seg_buffered),
+            durable_async: env_bool("QUEEN_RAFT_DURABLE_ASYNC", d.durable_async),
+            checkpoint_async: env_bool("QUEEN_RAFT_CHECKPOINT_ASYNC", d.checkpoint_async),
+            seg_buffered: env_bool("QUEEN_RAFT_SEG_BUFFERED", d.seg_buffered),
             apply_writers: std::env::var("QUEEN_RAFT_APPLY_WRITERS")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or_else(default_apply_writers),
-            batch_counters: flag("QUEEN_RAFT_BATCH_COUNTERS", d.batch_counters),
-            qlog: flag("QUEEN_RAFT_QLOG", d.qlog),
+            batch_counters: env_bool("QUEEN_RAFT_BATCH_COUNTERS", d.batch_counters),
+            qlog: env_bool("QUEEN_RAFT_QLOG", d.qlog),
             // Set by the `LocalReplicator` boot, never from the environment: the
             // storage seam decides who owns the qlog, not a knob.
             qlog_writer_external: d.qlog_writer_external,

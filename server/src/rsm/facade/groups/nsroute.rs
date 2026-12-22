@@ -1327,9 +1327,14 @@ impl GroupRouter {
         }
 
         // Cut by group; send again what a group refused for living elsewhere.
+        // A part that got no answer (a sub-cluster without a leader, short of
+        // memory, a deadline) is the whole push's answer, as it would be of a
+        // push to that part alone: the SDK sends the push again and the items
+        // already written answer `duplicate`. Under a `201` its items would
+        // read as refused for good.
+        let mut again: Option<RsmError> = None;
         let mut slots: Vec<Option<Map<String, Value>>> = vec![None; total];
         let mut counts = (0u64, 0u64, 0u64); // queued, duplicate, error (short)
-        let mut short_done = vec![false; total];
         let mut pending: Vec<usize> = (0..units.len()).collect();
         let mut failure: Option<RsmError> = None;
         let mut answered_any = false;
@@ -1364,6 +1369,9 @@ impl GroupRouter {
                         if let Some(w) = wrong_of_rsm(&e) {
                             learned.push(w);
                             pending.extend(us);
+                        } else if e.retried_by_clients() {
+                            self.note(g);
+                            again.get_or_insert(e);
                         } else {
                             self.note(g);
                             failure.get_or_insert(e.clone());
@@ -1371,7 +1379,6 @@ impl GroupRouter {
                                 let unit = &units[u];
                                 for s in unit.first..unit.first + unit.slots {
                                     slots[s] = Some(error_item(s, &unit.queue, &e.to_string()));
-                                    short_done[s] = true;
                                 }
                             }
                             counts.2 += us.iter().map(|&u| units[u].slots as u64).sum::<u64>();
@@ -1434,40 +1441,30 @@ impl GroupRouter {
                         counts.0 += queued;
                         counts.1 += duplicate;
                         counts.2 += error - wrong.min(error);
-                        for &(u, s) in &positions {
-                            if !astray.contains(&u) {
-                                short_done[s] = true;
-                            }
-                        }
                         if astray.len() < us.len() {
                             self.note(g);
                         }
                         pending.extend(astray);
                     }
                     None => {
-                        // An answer this cannot read: its part is answered
-                        // as an error rather than sent twice.
+                        // An answer this cannot read: whether its part was
+                        // written is not known.
                         self.note(g);
-                        failure.get_or_insert(RsmError::Internal("push part answer".into()));
-                        for &(u, s) in &positions {
-                            slots[s] = Some(error_item(s, &units[u].queue, "unreadable answer"));
-                            short_done[s] = true;
-                        }
+                        again.get_or_insert(RsmError::Internal("push part answer".into()));
                     }
                 }
             }
             for w in &learned {
                 cat = self.learn(&ctx, w).await;
             }
-        }
-        // Still refused after every reroute: answered as such.
-        for &u in &pending {
-            let unit = &units[u];
-            for s in unit.first..unit.first + unit.slots {
-                slots[s] = Some(error_item(s, &unit.queue, &lost_its_way().to_string()));
-                short_done[s] = true;
+            if let Some(e) = again {
+                return Err(e);
             }
-            counts.2 += unit.slots as u64;
+        }
+        // Still refused after every reroute: to be sent again, once the
+        // catalog has settled.
+        if !pending.is_empty() {
+            return Err(lost_its_way());
         }
         if !answered_any {
             if let Some(e) = failure {

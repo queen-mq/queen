@@ -19,12 +19,21 @@
 //! correctness is that a pid's shard never changes, since its overlay rows sit
 //! in that shard's map. The name only decides who shares the shard.
 //!
+//! A pid's high bits are the raft group that minted it
+//! ([`crate::namespaces::PID_GROUP_SHIFT`]), and a group plans the partitions
+//! it minted and those moved to it, which keep their pids: the table has a part
+//! per minting group, made the first time one of its pids comes. Until
+//! 2026-12-22 it was one table of the first 2^28 pids, so in a sub-cluster's
+//! group (its pids begin at `group << 40`) no partition ever got its name's
+//! shard, and an entity's partitions sat on different threads.
+//!
 //! Reads and writes are one atomic byte each: no lock, and any thread may ask.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use super::PART_SHARDS;
+use crate::namespaces::{MAX_GROUPS, PID_GROUP_SHIFT};
 use crate::rsm::effect::Pid;
 use crate::rsm::fasthash::FxHasher;
 
@@ -34,15 +43,20 @@ const UNSET: u8 = u8::MAX;
 /// Pids a chunk of the table holds.
 const CHUNK: usize = 1 << 16;
 
-/// Chunks the table can hold: 2^28 pids. A pid past them is not in the table
-/// and takes `pid % PART_SHARDS` (a pure function, so it never changes either).
+/// Chunks a group's part of the table can hold: 2^28 pids. A pid past them is
+/// not in the table and takes `pid % PART_SHARDS` (a pure function, so it never
+/// changes either).
 const CHUNKS: usize = 1 << 12;
+
+/// One group's part: a byte per pid, in chunks made when a pid of theirs comes.
+type Part = Box<[OnceLock<Box<[AtomicU8]>>]>;
 
 const _: () = assert!(PART_SHARDS < UNSET as usize);
 
 /// `pid -> shard`, see the module header.
 pub(crate) struct Homes {
-    chunks: Box<[OnceLock<Box<[AtomicU8]>>]>,
+    /// By the group that minted the pid.
+    parts: Box<[OnceLock<Part>]>,
 }
 
 impl std::fmt::Debug for Homes {
@@ -54,14 +68,20 @@ impl std::fmt::Debug for Homes {
 impl Homes {
     pub(crate) fn new() -> Arc<Homes> {
         Arc::new(Homes {
-            chunks: (0..CHUNKS).map(|_| OnceLock::new()).collect(),
+            parts: (0..MAX_GROUPS).map(|_| OnceLock::new()).collect(),
         })
     }
 
     fn slot(&self, pid: Pid) -> Option<&AtomicU8> {
-        let chunk = self.chunks.get((pid / CHUNK as u64) as usize)?;
-        let cells = chunk.get_or_init(|| (0..CHUNK).map(|_| AtomicU8::new(UNSET)).collect());
-        cells.get((pid % CHUNK as u64) as usize)
+        let (group, n) = (pid >> PID_GROUP_SHIFT, pid & ((1 << PID_GROUP_SHIFT) - 1));
+        let part = self.parts.get(group as usize)?;
+        let chunk = (n / CHUNK as u64) as usize;
+        if chunk >= CHUNKS {
+            return None;
+        }
+        let part = part.get_or_init(|| (0..CHUNKS).map(|_| OnceLock::new()).collect());
+        let cells = part[chunk].get_or_init(|| (0..CHUNK).map(|_| AtomicU8::new(UNSET)).collect());
+        cells.get((n % CHUNK as u64) as usize)
     }
 
     /// The shard of a name: every partition called `partition` in `tenant`,
@@ -173,12 +193,46 @@ mod tests {
         assert_eq!(h.note_name(200, "t", "order-9"), d);
         assert_eq!(h.peek(200), Some(d));
         // Past the table: the pure default, still stable.
-        let far = (CHUNK * CHUNKS) as u64 + 5;
-        assert_eq!(h.shard_of(far), (far % PART_SHARDS as u64) as usize);
-        assert_eq!(
-            h.note_name(far, "t", "x"),
-            (far % PART_SHARDS as u64) as usize
-        );
+        let past = (CHUNK * CHUNKS) as u64 + 5;
+        let group = |g: u64| g << PID_GROUP_SHIFT;
+        for far in [
+            past,
+            group(3) + past,
+            group(MAX_GROUPS as u64) + 5,
+            u64::MAX,
+        ] {
+            assert_eq!(h.shard_of(far), (far % PART_SHARDS as u64) as usize);
+            assert_eq!(
+                h.note_name(far, "t", "x"),
+                (far % PART_SHARDS as u64) as usize
+            );
+            assert_eq!(h.peek(far), None);
+        }
+    }
+
+    /// An entity is a partition of its name in each of a few queues, and a key:
+    /// all on one thread, in every group and for partitions moved between
+    /// groups, which keep the pid their first group gave them.
+    #[test]
+    fn an_entity_has_one_home_in_every_group() {
+        const QUEUES: u64 = 3;
+        const ENTITIES: u64 = 2000;
+        let h = Homes::new();
+        let last = MAX_GROUPS as u64 - 1;
+        for group in [0, 1, 2, 63, last] {
+            let pid = |queue: u64, e: u64| (group << PID_GROUP_SHIFT) + 1 + e * QUEUES + queue;
+            let together = (0..ENTITIES)
+                .filter(|e| {
+                    let name = format!("order-{e}");
+                    let key = Homes::shard_of_key("t", &name);
+                    (0..QUEUES).all(|q| h.note_name(pid(q, *e), "t", &name) == key)
+                })
+                .count();
+            assert_eq!(together as u64, ENTITIES, "group {group}");
+            // The groups' pids do not share cells.
+            assert_eq!(h.peek(pid(0, 7)), Some(Homes::shard_of_key("t", "order-7")));
+            assert_eq!(h.peek(pid(0, ENTITIES)), None);
+        }
     }
 
     #[test]

@@ -86,13 +86,7 @@ pub(crate) type MembershipAt =
 /// openraft calls [`QueenSm::apply`] — the behaviour before the feeder, kept
 /// for an A/B.
 pub(crate) fn apply_ahead_from_env() -> bool {
-    match std::env::var("QUEEN_RAFT_APPLY_AHEAD") {
-        Ok(v) => !matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "off" | "no"
-        ),
-        Err(_) => true,
-    }
+    crate::config::env_bool("QUEEN_RAFT_APPLY_AHEAD", true)
 }
 
 /// The applied memberships, durable in `raft/membership.json` (the latest).
