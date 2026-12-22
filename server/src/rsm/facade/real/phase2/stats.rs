@@ -576,15 +576,13 @@ pub(super) fn all_queues<R: Reads + ?Sized>(r: &R) -> Result<Vec<(String, String
         }
         true
     })?;
-    let asleep = crate::rsm::moving::sleeping(r)?;
-    if !asleep.is_empty() {
-        let mut keep = Vec::with_capacity(queues.len());
-        for (t, q) in queues {
-            if !crate::rsm::moving::queue_sleeps(r, &asleep, &t, &q)? {
-                keep.push((t, q));
-            }
-        }
-        queues = keep;
+    let moving: std::collections::HashSet<String> = crate::rsm::moving::sleeping(r)?
+        .into_iter()
+        .map(|k| k.tenant)
+        .collect();
+    for tenant in &moving {
+        let asleep = crate::rsm::moving::sleeping_queues(r, tenant)?;
+        queues.retain(|(t, q)| t != tenant || !asleep.contains(q));
     }
     Ok(queues)
 }

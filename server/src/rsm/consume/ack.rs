@@ -1103,7 +1103,12 @@ impl Engine {
         let want = now + c.seconds.max(1) as i64 * SEC_US;
         let qlog = self.log_reader();
         // A new leader holds only what it loaded: the worker's leases the
-        // committed index names are loaded first.
+        // committed index names are loaded first. Not one of a namespace that
+        // moved: this group has it in the copy the move left, and it is
+        // renewed where the namespace went (`GroupRouter::ns_renew`). Until
+        // 2026-12-22 it was renewed in the copy, where nothing is written any
+        // more: the call waited for its checkpoint until its deadline.
+        let mut pausing = None;
         let _ = self.store.read(|r| {
             let fr = self.frames(r, &qlog);
             let mut found: Vec<(Pid, String)> = Vec::new();
@@ -1122,10 +1127,20 @@ impl Engine {
                 if c.tenant.as_deref().is_some_and(|x| x != t) {
                     continue;
                 }
-                let _ = self.target_part(r, &fr, &t, &q, &group, pid, now)?;
+                match self.queue_not_here(r, &t, &q)? {
+                    None => {
+                        let _ = self.target_part(r, &fr, &t, &q, &group, pid, now)?;
+                    }
+                    Some(no) if no.code == crate::namespaces::WRONG_GROUP => {}
+                    // Its move ends one way or the other, and the call runs then.
+                    Some(no) => pausing = Some(no),
+                }
             }
             Ok(())
         });
+        if let Some(no) = pausing {
+            return Err(no);
+        }
         let grace = self.grace();
         let mut deps = Deps::default();
         let mut renewed = 0u32;

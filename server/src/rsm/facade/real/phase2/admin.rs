@@ -356,7 +356,7 @@ impl RaftFacade {
         partition: &str,
         txn: &str,
     ) -> Result<ApiOut, RsmError> {
-        let Some(pid) = self.resolve_pid(&ctx.tenant, Some(partition)).await? else {
+        let Some(pid) = self.partition_served(&ctx, partition).await? else {
             return Ok(message_delete_miss(partition, txn));
         };
         let store = self.store.clone();
@@ -418,6 +418,9 @@ impl RaftFacade {
             ));
         }
 
+        if let Some((pid, _)) = address {
+            self.partition_served(&ctx, pid).await?;
+        }
         let store = self.store.clone();
         let tenant = ctx.tenant.clone();
         let idb = id.and_then(uuid_string_to_bytes);
@@ -450,6 +453,8 @@ impl RaftFacade {
                 json!({"success":false,"result":"gone","error":"Message not found"}).to_string(),
             ));
         };
+        // Sent again where its queue is, not from the copy a move left.
+        self.serves(&ctx, [source_queue.as_str()]).await?;
         // Filed without its body by the dead-letter budget: there is nothing
         // to replay (`consume::dlq_budget`).
         if crate::rsm::consume::dlq_budget::body_dropped(&row.payload, &row.error) {
@@ -1012,7 +1017,12 @@ impl RaftFacade {
         let tenant = ctx.tenant.clone();
         let q2 = queue.clone();
         let mut rows = tokio::task::spawn_blocking(move || {
-            store.read(|r| scan_dlq_rows(r, &tenant, Some(&q2), None))
+            store.read(
+                |r| match crate::rsm::moving::queue_sleeps(r, &tenant, &q2)? {
+                    true => Ok(Vec::new()),
+                    false => scan_dlq_rows(r, &tenant, Some(&q2), None),
+                },
+            )
         })
         .await
         .map_err(|e| RsmError::Internal(format!("dlq signatures: {e}")))?

@@ -150,6 +150,52 @@ struct FetchEntry {
     max_bytes: Option<i64>,
 }
 
+/// What a fetch's entries ask for. The same (queue, partition, offset) asked
+/// twice is read once: the first entry stays, with the larger of the two
+/// per-entry ceilings.
+fn fetch_asks(entries: Vec<FetchEntry>) -> Vec<crate::rsm::facade::RecordFetch> {
+    let mut asks: Vec<crate::rsm::facade::RecordFetch> = Vec::with_capacity(entries.len());
+    let mut seen: HashMap<(String, String, u64), usize> = HashMap::new();
+    for e in entries {
+        let ask = crate::rsm::facade::RecordFetch {
+            partition: fetch_partition_name(e.partition.as_ref()),
+            queue: e.queue,
+            offset: e.offset as u64,
+            max_bytes: e.max_bytes.unwrap_or(1 << 20).clamp(1, 8 << 20) as usize,
+        };
+        let key = (ask.queue.clone(), ask.partition.clone(), ask.offset);
+        match seen.get(&key) {
+            Some(&i) => asks[i].max_bytes = asks[i].max_bytes.max(ask.max_bytes),
+            None => {
+                seen.insert(key, asks.len());
+                asks.push(ask);
+            }
+        }
+    }
+    asks
+}
+
+/// The entries of a fetch's body as [`fetch_asks`] reads them, for a call the
+/// router cuts by group: a group answers one entry for each it is asked, and
+/// a repeated one once. Those of a body that a group refuses, as they are.
+pub(in crate::rsm::facade) fn distinct_fetch_entries(body: &Value) -> Vec<Value> {
+    let Some(raw) = body.get("entries").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    match Vec::<FetchEntry>::deserialize(&body["entries"]) {
+        Ok(entries) if entries.iter().all(|e| e.offset >= 0) => fetch_asks(entries)
+            .into_iter()
+            .map(|a| {
+                json!({
+                    "queue": a.queue, "partition": a.partition,
+                    "offset": a.offset, "maxBytes": a.max_bytes,
+                })
+            })
+            .collect(),
+        _ => raw.clone(),
+    }
+}
+
 /// Percent-decode one path segment (`%3A` → `:`, `%2F` → `/`) the way axum's
 /// `Path` decodes the segments of the routes the router names: a `%` decodes
 /// only before two hex digits and is otherwise kept as it stands, and `+`
@@ -326,27 +372,9 @@ impl RaftFacade {
             ),
             ..ctx
         };
-        // The same (queue, partition, offset) asked twice is read once: the
-        // first entry stays, with the larger of the two per-entry ceilings.
-        let mut asks: Vec<crate::rsm::facade::RecordFetch> =
-            Vec::with_capacity(request.entries.len());
-        let mut seen: HashMap<(String, String, u64), usize> = HashMap::new();
-        for e in request.entries {
-            let ask = crate::rsm::facade::RecordFetch {
-                partition: fetch_partition_name(e.partition.as_ref()),
-                queue: e.queue,
-                offset: e.offset as u64,
-                max_bytes: e.max_bytes.unwrap_or(1 << 20).clamp(1, 8 << 20) as usize,
-            };
-            let key = (ask.queue.clone(), ask.partition.clone(), ask.offset);
-            match seen.get(&key) {
-                Some(&i) => asks[i].max_bytes = asks[i].max_bytes.max(ask.max_bytes),
-                None => {
-                    seen.insert(key, asks.len());
-                    asks.push(ask);
-                }
-            }
-        }
+        let asks = fetch_asks(request.entries);
+        self.serves(&ctx, asks.iter().map(|a| a.queue.as_str()))
+            .await?;
         let read = self
             .fetch_wait(&ctx, &asks, max_wait, min_bytes, true, FetchRoom::ROUTE)
             .await?;
@@ -412,21 +440,8 @@ impl RaftFacade {
                 message: "too many entries".into(),
             });
         }
-        // A namespace this group does not serve is not read from what it
-        // holds of it (the copy a move left, or nothing).
-        if let Some(r) = self
-            .engine
-            .read_guard(&ctx.tenant, entries.iter().map(|e| e.queue.as_str()))
-        {
-            return Err(if r.retryable {
-                RsmError::Retry { leader_hint: None }
-            } else {
-                RsmError::Rejected {
-                    code: r.code,
-                    message: r.message,
-                }
-            });
-        }
+        self.serves(&ctx, entries.iter().map(|e| e.queue.as_str()))
+            .await?;
         self.fetch_wait(
             &ctx,
             &entries,
@@ -542,6 +557,14 @@ impl RaftFacade {
         // Whether any read of this call waited for room in the budget.
         let mut waited = false;
         loop {
+            // A move ended the wait: the next call reads where the queue went.
+            if last.is_some()
+                && self
+                    .serves_now(ctx, asks.iter().map(|a| a.queue.as_str()))
+                    .is_err()
+            {
+                return Ok(last.expect("read once"));
+            }
             // 2.12: a heavy-read slot around the read only, not the wait
             // (`heavy_slot`). The Kafka facade's fetches take one too.
             let Some(slot) = crate::rsm::facade::heavy_slot::for_read().await else {
@@ -927,10 +950,20 @@ impl RaftFacade {
         self.changed_read(&ctx, asks).await
     }
 
-    /// The read of a discovery call, the route's and the typed one alike: ONE
-    /// store read in one blocking task, `safeTime` first, then one page per
-    /// ask ([`changed_page`]).
+    /// The read of a discovery call, the route's and the typed one alike.
     async fn changed_read(
+        &self,
+        ctx: &ReqCtx,
+        asks: Vec<ChangedAsk>,
+    ) -> Result<PartitionsChanged, RsmError> {
+        self.serves(ctx, asks.iter().map(|a| a.queue.as_str()))
+            .await?;
+        self.changed_once(ctx, asks).await
+    }
+
+    /// ONE store read in one blocking task, `safeTime` first, then one page
+    /// per ask ([`changed_page`]).
+    async fn changed_once(
         &self,
         ctx: &ReqCtx,
         asks: Vec<ChangedAsk>,
@@ -1258,7 +1291,7 @@ impl RaftFacade {
         partition: &str,
         txn: &str,
     ) -> Result<ApiOut, RsmError> {
-        let Some((part, rec)) = self.find_message(&ctx.tenant, partition, txn).await? else {
+        let Some((part, rec)) = self.find_message(&ctx, partition, txn).await? else {
             return Ok(ApiOut::json(
                 404,
                 json!({"error":"Message not found"}).to_string(),
@@ -1645,7 +1678,10 @@ impl RaftFacade {
             ));
         };
         let pid_s = s(&v.partition_id, &v.partition_id_snake);
-        let pid = self.resolve_pid(&ctx.tenant, pid_s.as_deref()).await?;
+        let pid = match pid_s.as_deref() {
+            Some(id) => self.partition_served(&ctx, id).await?,
+            None => None,
+        };
         if pid_s.is_some() && pid.is_none() {
             // A pid outside the tenant answers with 404.
             return Ok(ApiOut::json(
@@ -1795,9 +1831,14 @@ impl RaftFacade {
             .get("offset")
             .and_then(|s| s.parse().ok())
             .unwrap_or(0usize);
-        let wanted_pid = self.resolve_pid(&ctx.tenant, pid).await?;
+        // A partition that moved away leaves its traces here, and they are
+        // the tenant's by their own key: a number is asked for as it stands.
+        let wanted_pid = match self.resolve_pid(&ctx.tenant, pid).await? {
+            None => pid.and_then(|id| id.parse().ok()),
+            here => here,
+        };
         if pid.is_some() && wanted_pid.is_none() {
-            // Not this tenant's partition: nothing, never "no pid filter".
+            // Not a partition: nothing, never "no pid filter".
             return Ok(ApiOut::json(
                 200,
                 json!({"traces":[],"events":[],"total":0,"pagination":{"limit":limit,"offset":offset}}).to_string(),
@@ -1933,7 +1974,7 @@ impl RaftFacade {
         Ok(out)
     }
 
-    pub(super) async fn resolve_pid(
+    pub(in crate::rsm::facade::real) async fn resolve_pid(
         &self,
         tenant: &str,
         id: Option<&str>,
@@ -2074,11 +2115,12 @@ impl RaftFacade {
 
     async fn find_message(
         &self,
-        tenant: &str,
+        ctx: &ReqCtx,
         partition: &str,
         txn: &str,
     ) -> Result<Option<(Part, Record)>, RsmError> {
-        let pid = self.resolve_pid(tenant, Some(partition)).await?;
+        let tenant = ctx.tenant.as_str();
+        let pid = self.partition_served(ctx, partition).await?;
         let Some(pid) = pid else { return Ok(None) };
         // That one partition's row, not every partition of the tenant.
         let store = self.store.clone();
@@ -2545,7 +2587,9 @@ pub(super) fn scan_dlq_heads<R: Reads + ?Sized>(
     Ok((out, capped))
 }
 
-/// [`scan_dlq_heads`], each row handed over as it is read.
+/// [`scan_dlq_heads`], each row handed over as it is read. The dead letters
+/// of a namespace whose rows sleep here (the copy a move left, or one that
+/// arrives) are its owner's to list: they were counted twice until 2026-12-22.
 pub(super) fn each_dlq_head<R: Reads + ?Sized>(
     r: &R,
     tenant: &str,
@@ -2554,6 +2598,7 @@ pub(super) fn each_dlq_head<R: Reads + ?Sized>(
     max_rows: usize,
     each: &mut dyn FnMut(DlqEntry),
 ) -> crate::rsm::store::Result<bool> {
+    let asleep = crate::rsm::moving::sleeping_queues(r, tenant)?;
     let prefix = keys::queues_prefix(tenant);
     let mut err = None;
     let mut seen = 0usize;
@@ -2566,7 +2611,9 @@ pub(super) fn each_dlq_head<R: Reads + ?Sized>(
         seen += 1;
         match (keys::dlq_parts(k), dlq_head_decode(v)) {
             (Some((t, q, id)), Some(row))
-                if queue.is_none_or(|x| x == q) && group.is_none_or(|x| x == row.group) =>
+                if queue.is_none_or(|x| x == q)
+                    && group.is_none_or(|x| x == row.group)
+                    && !asleep.contains(&q) =>
             {
                 each((t, q, id, row));
                 true

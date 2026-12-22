@@ -166,6 +166,14 @@ struct FeedAsk {
     shard: Option<Shard>,
 }
 
+impl FeedAsk {
+    /// The queues the call names exactly (no `*` or `?`).
+    fn named(&self) -> impl Iterator<Item = &str> {
+        let patterns = self.patterns.iter().flatten().map(String::as_str);
+        patterns.filter(|p| !p.contains(['*', '?']))
+    }
+}
+
 /// The most shards one query may split into.
 const MAX_SHARDS: u64 = 4096;
 
@@ -1216,6 +1224,15 @@ impl RaftFacade {
             .map_err(|e| RsmError::Internal(format!("feed read task: {e}")))?
     }
 
+    /// `Ok` when this group serves the namespace and the queues `ask` names.
+    /// A pattern names none: it selects among the queues that are here.
+    fn serves_feed(&self, ctx: &ReqCtx, ask: &FeedAsk) -> Result<(), RsmError> {
+        if let Some(ns) = ask.namespace.as_deref().filter(|ns| !ns.is_empty()) {
+            self.serves_namespace(ctx, ns)?;
+        }
+        self.serves_now(ctx, ask.named())
+    }
+
     /// `POST /api/v1/feed`.
     pub(super) async fn api_feed(&self, ctx: ReqCtx, body: &[u8]) -> Result<ApiOut, RsmError> {
         let bad = |msg: String| ApiOut::json(400, json!({ "error": msg }).to_string());
@@ -1237,6 +1254,10 @@ impl RaftFacade {
         // The last empty page: what a re-read that gets no slot answers.
         let mut last: Option<String> = None;
         loop {
+            if let Err(refused) = self.serves_feed(&ctx, &ask) {
+                // A move ended the wait: the next call reads where it went.
+                return last.map(|json| ApiOut::json(200, json)).ok_or(refused);
+            }
             // 2.12: a heavy-read slot around the read only, not the wait
             // (`heavy_slot`).
             let Some(slot) = crate::rsm::facade::heavy_slot::for_read().await else {
@@ -1304,12 +1325,8 @@ impl RaftFacade {
 /// first push to such a queue creates it, and wakes the read at once instead
 /// of at its next one-second re-read.
 fn watch_keys(tenant: &str, ask: &FeedAsk, selected: &[String]) -> Vec<String> {
-    let named = ask
-        .patterns
-        .iter()
-        .flatten()
-        .filter(|p| !p.contains(['*', '?']));
-    let queues: BTreeSet<&str> = selected.iter().chain(named).map(String::as_str).collect();
+    let selected = selected.iter().map(String::as_str);
+    let queues: BTreeSet<&str> = selected.chain(ask.named()).collect();
     queues
         .into_iter()
         .map(|q| crate::handlers::tenant_queue_key(tenant, q))

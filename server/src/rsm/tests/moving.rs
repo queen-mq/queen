@@ -1198,6 +1198,974 @@ async fn a_fetch_after_a_move_reads_where_the_namespace_went() {
     assert_eq!(log[0].records.len(), 3);
 }
 
+/// A router over `gs`, as a node with an empty catalog cache has it.
+fn router_of(gs: &[Arc<RaftFacade>]) -> crate::rsm::facade::groups::GroupRouter {
+    crate::rsm::facade::groups::GroupRouter::with_namespaces(
+        gs.iter().map(|f| f.clone() as Arc<dyn Rsm>).collect(),
+        TENANT_GROUPS,
+        HashMap::new(),
+    )
+}
+
+/// `n` nodes whose catalog is from now: each has read it, for one call each
+/// after a move (what one call learns must not help the next).
+async fn nodes_that_know(
+    gs: &[Arc<RaftFacade>],
+    n: usize,
+) -> std::vec::IntoIter<crate::rsm::facade::groups::GroupRouter> {
+    let mut nodes = Vec::new();
+    for _ in 0..n {
+        let r = router_of(gs);
+        let path = "/api/v1/resources/queues/billing.orders";
+        let (s, b) = api(&r, "GET", path, Value::Null).await;
+        assert_eq!(s, 200, "before the move: {b}");
+        nodes.push(r);
+    }
+    nodes.into_iter()
+}
+
+/// [`api`], with a refusal as its text, and without what differs between two
+/// reads of the same rows.
+async fn asked(r: &dyn Rsm, method: &str, path: &str, body: &Value) -> Result<Value, String> {
+    let (path, query) = match path.split_once('?') {
+        Some((p, q)) => (p, Some(q.to_string())),
+        None => (path, None),
+    };
+    let body = match body {
+        Value::Null => Vec::new(),
+        b => b.to_string().into_bytes(),
+    };
+    let req = ApiReq {
+        method: method.into(),
+        path: path.into(),
+        query,
+        body,
+    };
+    match r.api(ctx(), req).await {
+        Ok(out) if out.status < 300 => Ok(without_clocks(parse(&out.body))),
+        Ok(out) => Err(format!("{} {}", out.status, out.body)),
+        Err(e) => Err(format!("{e:?}")),
+    }
+}
+
+fn without_clocks(mut v: Value) -> Value {
+    match &mut v {
+        Value::Object(o) => {
+            for k in [
+                "statsAge",
+                "safeTime",
+                "lagSeconds",
+                "lag",
+                "next",
+                "resume",
+                "resolvedTs",
+                "applied",
+            ] {
+                o.remove(k);
+            }
+            for x in o.values_mut() {
+                *x = without_clocks(x.take());
+            }
+        }
+        Value::Array(a) => {
+            for x in a.iter_mut() {
+                *x = without_clocks(x.take());
+            }
+        }
+        _ => {}
+    }
+    v
+}
+
+/// One read that names queue `billing.orders`, or its partition p0.
+#[derive(Clone, Debug)]
+enum Read {
+    Api(&'static str, String, Value),
+    Fetch,
+    FetchLog,
+    Changed,
+    Depth,
+    TimerPeek,
+    TimersList,
+    TimersCount,
+}
+
+impl Read {
+    async fn of(&self, r: &dyn Rsm) -> Result<Value, String> {
+        use crate::rsm::facade as f;
+        let queue = || "billing.orders".to_string();
+        let p0 = || {
+            vec![f::RecordFetch {
+                queue: queue(),
+                partition: "p0".into(),
+                offset: 0,
+                max_bytes: 1 << 20,
+            }]
+        };
+        let e = |e: RsmError| format!("{e:?}");
+        let text = |t: String| Value::String(t);
+        match self {
+            Read::Api(method, path, body) => asked(r, method, path, body).await,
+            Read::Fetch => {
+                let got = r.fetch_records(ctx(), p0(), 0, 0).await.map_err(e)?;
+                Ok(text(format!("{:?}", got.entries)))
+            }
+            Read::FetchLog => {
+                let got = r.fetch_log(ctx(), p0(), 0, 0).await.map_err(e)?;
+                Ok(text(format!("{got:?}")))
+            }
+            Read::Changed => {
+                let ask = f::ChangedAsk {
+                    queue: queue(),
+                    since_us: None,
+                    after: None,
+                    limit: 100,
+                };
+                let got = r.partitions_changed(ctx(), vec![ask]).await.map_err(e)?;
+                Ok(text(format!("{:?}", got.entries)))
+            }
+            Read::Depth => {
+                let req = f::DepthReq {
+                    queue: queue(),
+                    group: Some("g".into()),
+                };
+                Ok(json!(r.depth(ctx(), req).await.map_err(e)?.pending))
+            }
+            Read::TimerPeek => {
+                let req = f::TimerPeekReq {
+                    queue: queue(),
+                    timer_key: "later".into(),
+                };
+                Ok(parse(&r.timer_peek(ctx(), req).await.map_err(e)?.body))
+            }
+            Read::TimersList => {
+                let req = f::TimersListReq {
+                    queue: queue(),
+                    after: None,
+                    limit: 100,
+                };
+                Ok(parse(&r.timers_list(ctx(), req).await.map_err(e)?.body))
+            }
+            Read::TimersCount => {
+                let req = f::TimersCountReq {
+                    queue: queue(),
+                    prefix: "l".into(),
+                };
+                Ok(parse(&r.timers_count(ctx(), req).await.map_err(e)?.body))
+            }
+        }
+    }
+
+    /// Every read that names a queue of `billing`, or one of its partitions:
+    /// in the path, in the query, in the body, in a typed call.
+    fn every(pid: u64, uuid: &str) -> Vec<Read> {
+        let q = "billing.orders";
+        let entry = |more: Value| {
+            let mut e = more;
+            e["queue"] = json!(q);
+            json!({ "entries": [e] })
+        };
+        let mut positions = entry(json!({"partition": "p0"}));
+        positions["consumerGroup"] = json!("g");
+        let post = |path: &str, body: Value| Read::Api("POST", path.into(), body);
+        let get = |path: String| Read::Api("GET", path, Value::Null);
+        vec![
+            post(
+                "/api/v1/fetch",
+                entry(json!({"partition": "p0", "offset": 0})),
+            ),
+            post(
+                "/api/v1/fetch/offsets",
+                entry(json!({"partition": "p0", "timestamp": 0})),
+            ),
+            post("/api/v1/partitions/changed", entry(json!({}))),
+            post("/api/v1/consumer-groups/positions", positions),
+            post("/api/v1/feed", json!({"queues": [q], "from": "earliest"})),
+            post(
+                "/api/v1/feed",
+                json!({"namespace": "billing", "from": "earliest"}),
+            ),
+            get(format!("/api/v1/messages?queue={q}&limit=1000")),
+            get(format!("/api/v1/dlq?queue={q}")),
+            get(format!("/api/v1/resources/partitions?queue={q}")),
+            get(format!("/api/v1/resources/queues/{q}")),
+            get(format!("/api/v1/resources/queues/{q}/depth?group=g")),
+            get(format!("/api/v1/resources/queues/{q}/sizes")),
+            get(format!("/api/v1/status/queues/{q}")),
+            get(format!("/api/v1/messages/{pid}/t-{q}-p0-0")),
+            get(format!("/api/v1/messages/{uuid}/t-{q}-p0-0")),
+            Read::Fetch,
+            Read::FetchLog,
+            Read::Changed,
+            Read::Depth,
+            Read::TimerPeek,
+            Read::TimersList,
+            Read::TimersCount,
+        ]
+    }
+}
+
+/// `billing.orders` in group `at`: twenty messages in each of two
+/// partitions, some of p0 consumed by group `g`, one of them a dead letter,
+/// and a timer.
+async fn orders_in(gs: &[Arc<RaftFacade>], at: usize) {
+    let r = router_of(gs);
+    if at != 0 {
+        let (s, b) = api(
+            &r,
+            "PUT",
+            "/api/v1/namespaces/billing",
+            json!({ "group": at }),
+        )
+        .await;
+        assert!(s < 300, "place billing in {at}: {s} {b}");
+    }
+    let (s, b) = api(
+        &r,
+        "POST",
+        "/api/v1/configure",
+        json!({"queue": "billing.orders", "namespace": "billing",
+               "options": {"retryLimit": 0, "dlqAfterMaxRetries": true}}),
+    )
+    .await;
+    assert!(s < 300, "configure: {s} {b}");
+    for p in ["p0", "p1"] {
+        let items = (0..20).map(|n| item("billing.orders", p, n)).collect();
+        push(&r, Value::Array(items)).await.expect("push");
+    }
+    more_orders(gs, at, &[]).await;
+}
+
+/// What goes on in `billing.orders` where it lives: `ns` pushed to p0, the
+/// timer `later` set again, then group `g` acks three messages and fails one,
+/// which is dead-lettered.
+async fn more_orders(gs: &[Arc<RaftFacade>], at: usize, ns: &[u64]) {
+    let g = &*gs[at];
+    if !ns.is_empty() {
+        let items = ns.iter().map(|n| item("billing.orders", "p0", *n));
+        push(g, Value::Array(items.collect())).await.expect("push");
+    }
+    let timer = |key: &str| {
+        json!({"op": "schedule", "queue": "billing.orders", "timerKey": key,
+               "delayMs": 600_000, "txn": format!("tm-{key}-{at}"), "payload": "aGk="})
+    };
+    let timers = crate::rsm::facade::TimersReq {
+        ops: vec![timer("later"), timer(&format!("later-{at}"))],
+        producer_sub: None,
+    };
+    g.timers_apply(ctx(), timers).await.expect("timers");
+    for (batch, status) in [(3, "completed"), (1, "failed")] {
+        let took = handle_as(g, "g", batch, status).await;
+        assert_eq!(took.len(), batch as usize, "{took:?}");
+    }
+}
+
+/// Group `group` takes `batch` messages of p0 of `billing.orders` through `g`
+/// and acks them as `status`: what it took.
+async fn handle_as(g: &dyn Rsm, group: &str, batch: u32, status: &str) -> Vec<Value> {
+    let popped = pop_p0(g, group, batch).await;
+    ack_all(g, &popped, group, status).await;
+    popped["messages"].as_array().cloned().unwrap_or_default()
+}
+
+/// What group `group` takes of p0 of `billing.orders`, from its first message
+/// on; `null` for nothing.
+async fn pop_p0(g: &dyn Rsm, group: &str, batch: u32) -> Value {
+    let out = g
+        .pop_pinned(
+            ctx(),
+            crate::rsm::facade::PopPinnedReq {
+                queue: "billing.orders".into(),
+                partition: "p0".into(),
+                group: Some(group.into()),
+                batch,
+                auto_ack: false,
+                wait: false,
+                timeout_ms: 1000,
+                options: crate::rsm::facade::PopOptions {
+                    subscription_mode: "all".into(),
+                    ..Default::default()
+                },
+            },
+        )
+        .await
+        .expect("pop");
+    if out.empty {
+        return Value::Null;
+    }
+    parse(&out.body)
+}
+
+/// How far the copy a move left is deleted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LeftCopy {
+    Whole,
+    /// Its partitions are gone, its queue is still listed.
+    NoPartitions,
+    Gone,
+}
+
+const LEFT_COPIES: [LeftCopy; 3] = [LeftCopy::Whole, LeftCopy::NoPartitions, LeftCopy::Gone];
+
+/// Delete the copy move `sp` left in its source until it is as `state`.
+async fn left_as(gs: &[Arc<RaftFacade>], sp: &MoveSpec, state: LeftCopy) {
+    let source = &gs[sp.from];
+    match state {
+        LeftCopy::Whole => {}
+        LeftCopy::NoPartitions => {
+            let there = || {
+                use crate::rsm::store::TypedReads;
+                source.with_store_for_test(|r| {
+                    let mut parts = 0;
+                    r.scan_queue_partitions(
+                        TENANT,
+                        "billing.orders",
+                        None,
+                        usize::MAX,
+                        &mut |_| {
+                            parts += 1;
+                            true
+                        },
+                    )?;
+                    Ok((parts, r.queue(TENANT, "billing.orders")?.is_some()))
+                })
+            };
+            let end = Instant::now() + Duration::from_secs(20);
+            while there().0 > 0 {
+                assert!(Instant::now() < end, "partitions still in the source");
+                let op = MoveOp::Cleanup {
+                    spec: sp.clone(),
+                    limit: 1,
+                };
+                let _ = write(&**source, op).await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(there(), (0, true), "half deleted");
+        }
+        LeftCopy::Gone => {
+            let done = mover::cleanup(&**source, sp, 1000).await;
+            assert!(done.expect("cleanup"), "the copy goes");
+        }
+    }
+}
+
+/// The start of an answer: enough to tell two apart.
+fn cut(r: &impl std::fmt::Debug) -> String {
+    format!("{r:?}").chars().take(300).collect()
+}
+
+/// Every read that names a queue is answered where the queue's namespace
+/// lives, by a node whose catalog is from before the move, however much of
+/// the copy the move left is deleted already. Until 2026-12-22 only the typed
+/// fetch asked where the namespace is: every other read was answered from
+/// that copy (Jepsen mv-txnmix-kill, 2026-12-22: the first two reads through
+/// one node found two partitions empty, 3,060 records that were all there).
+async fn reads_after_a_move(ns: &str, from: usize, to: usize) {
+    use crate::rsm::store::TypedReads;
+    let dir = scratch("moved-reads");
+    let gs = open_groups(&dir, 50).await;
+    orders_in(&gs, from).await;
+    let pid = gs[from]
+        .with_store_for_test(|r| r.pid_of(TENANT, "billing.orders", "p0"))
+        .expect("p0");
+    let uuid = gs[from]
+        .with_store_for_test(|r| Ok(r.partition(pid)?.map(|p| p.uuid)))
+        .map(|uuid| crate::frames::uuid_bytes_to_string(&uuid))
+        .expect("p0's uuid");
+    let reads = Read::every(pid, &uuid);
+    let mut nodes = nodes_that_know(&gs, LEFT_COPIES.len() * reads.len()).await;
+    let sp = moves_of(&gs, "m-reads", ns, from, to).await;
+    more_orders(&gs, to, &[100, 101, 102, 103, 104]).await;
+    let mut wrong = Vec::new();
+    for state in LEFT_COPIES {
+        left_as(&gs, &sp, state).await;
+        for read in &reads {
+            let node = nodes.next().expect("a node a call");
+            let want = read.of(&*gs[to]).await;
+            assert!(want.is_ok(), "{read:?} where it lives: {want:?}");
+            let got = read.of(&node).await;
+            if got != want {
+                wrong.push(format!(
+                    "{state:?} {read:?}\n    answered {}\n    lives at {}",
+                    cut(&got),
+                    cut(&want)
+                ));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} of {} reads were not answered where the namespace lives:\n{}",
+        wrong.len(),
+        LEFT_COPIES.len() * reads.len(),
+        wrong.join("\n")
+    );
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_read_follows_a_namespace_that_left_the_default_group() {
+    reads_after_a_move("billing", 0, 1).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_read_follows_a_namespace_that_left_another_group() {
+    reads_after_a_move("billing", 1, 2).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_read_follows_a_tenants_home() {
+    reads_after_a_move("", 0, 1).await;
+}
+
+/// A consumer is told "nothing" only by the group that has the queue: pops
+/// through a node whose catalog is from before the move take the messages
+/// where the namespace went, also once the copy it left is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pop_through_an_old_catalog_finds_the_messages() {
+    for (ns, from, to) in [("billing", 0, 1), ("billing", 1, 2), ("", 0, 1)] {
+        let dir = scratch("moved-pops");
+        let gs = open_groups(&dir, 50).await;
+        orders_in(&gs, from).await;
+        let mut nodes = nodes_that_know(&gs, 2 * LEFT_COPIES.len()).await;
+        let sp = moves_of(&gs, "m-pops", ns, from, to).await;
+        for (i, state) in LEFT_COPIES.into_iter().enumerate() {
+            left_as(&gs, &sp, state).await;
+            let node = nodes.next().expect("a node");
+            let got = pop_p0(&node, &format!("pinned-{i}"), 100).await;
+            let n = got["messages"].as_array().map_or(0, Vec::len);
+            assert_eq!(
+                n, 20,
+                "{ns:?} {from} to {to}, {state:?}: a pinned pop: {got}"
+            );
+            let node = nodes.next().expect("a node");
+            let mut req = pop_req("billing.orders", Some(&format!("any-{i}")), 100);
+            req.options.subscription_mode = "all".into();
+            req.options.max_parts = 2;
+            let out = node.pop_wildcard(ctx(), req).await.expect("pop");
+            assert!(
+                !out.empty,
+                "{ns:?} {from} to {to}, {state:?}: a pop of the queue"
+            );
+        }
+        close(gs).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The dead letters of `billing.orders` in group `at`: their ids, and the
+/// partition id and transaction id of each.
+async fn dead_in(gs: &[Arc<RaftFacade>], at: usize) -> Vec<(String, String, String)> {
+    let path = "/api/v1/dlq?queue=billing.orders";
+    let (s, b) = api(&*gs[at], "GET", path, Value::Null).await;
+    assert_eq!(s, 200, "{b}");
+    let text = |m: &Value, k: &str| m[k].as_str().unwrap_or_default().to_string();
+    b["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .map(|m| {
+            (
+                text(m, "id"),
+                text(m, "partitionId"),
+                text(m, "transactionId"),
+            )
+        })
+        .collect()
+}
+
+/// Every write of the API that names a queue, a partition or a dead letter
+/// has its effect where the namespace lives, through a node whose catalog is
+/// from before the move: a purge that answers "deleted: 0", or a replay that
+/// answers "wrong_group", did nothing.
+async fn writes_after_a_move(ns: &str, from: usize, to: usize) {
+    let dir = scratch("moved-writes");
+    let gs = open_groups(&dir, 50).await;
+    orders_in(&gs, from).await;
+    let mut nodes = nodes_that_know(&gs, 6 * LEFT_COPIES.len()).await;
+    let sp = moves_of(&gs, "m-writes", ns, from, to).await;
+    let q = "billing.orders";
+    let position = |g: String| {
+        let gs = gs.clone();
+        async move {
+            let body = json!({"consumerGroup": g, "entries": [{"queue": q, "partition": "p0"}]});
+            let path = "/api/v1/consumer-groups/positions";
+            let (_, b) = api(&*gs[to], "POST", path, body).await;
+            b["entries"][0]["offset"].clone()
+        }
+    };
+    let mut wrong = Vec::new();
+    for (i, state) in LEFT_COPIES.into_iter().enumerate() {
+        left_as(&gs, &sp, state).await;
+        // A consumer group of its own, which fails three messages.
+        let group = format!("w-{i}");
+        for _ in 0..3 {
+            let took = handle_as(&*gs[to], &group, 1, "failed").await;
+            assert_eq!(took.len(), 1, "{took:?}");
+        }
+        let mut check = |what: &str, right: bool, got: String| {
+            if !right {
+                wrong.push(format!("{state:?} {what}: {got}"));
+            }
+        };
+        // One dead letter is replayed by its id, one sent again by its
+        // message, one deleted by its message, the rest purged.
+        let dead = dead_in(&gs, to).await;
+        assert!(dead.len() >= 3, "{dead:?}");
+        let calls = [
+            ("POST", format!("/api/v1/dlq/{}/replay", dead[0].0)),
+            (
+                "POST",
+                format!("/api/v1/messages/{}/{}/retry", dead[1].1, dead[1].2),
+            ),
+            (
+                "DELETE",
+                format!("/api/v1/messages/{}/{}", dead[2].1, dead[2].2),
+            ),
+            ("DELETE", format!("/api/v1/dlq?queue={q}")),
+        ];
+        for (i, (method, path)) in calls.iter().enumerate() {
+            let node = nodes.next().expect("a node");
+            let got = asked(&node, method, path, &Value::Null).await;
+            let left = dead_in(&gs, to).await;
+            let right = match i {
+                3 => left.is_empty(),
+                _ => !left.contains(&dead[i]),
+            };
+            check(&format!("{method} {path}"), right && got.is_ok(), cut(&got));
+        }
+        // The group goes to the end, then goes away.
+        let node = nodes.next().expect("a node");
+        let path = format!("/api/v1/consumer-groups/{group}/queues/{q}/seek");
+        let got = asked(&node, "POST", &path, &json!({"toEnd": true})).await;
+        let end = position("nobody".into()).await;
+        assert_eq!(end, Value::Null, "a group nobody made has no position");
+        let at = position(group.clone()).await;
+        check(
+            &path,
+            at.as_u64().is_some_and(|o| o >= 20) && got.is_ok(),
+            format!("{} position {at}", cut(&got)),
+        );
+        let node = nodes.next().expect("a node");
+        let path = format!("/api/v1/consumer-groups/{group}/queues/{q}");
+        let got = asked(&node, "DELETE", &path, &Value::Null).await;
+        let at = position(group.clone()).await;
+        check(
+            &format!("DELETE {path}"),
+            at.is_null() && got.is_ok(),
+            format!("{} position {at}", cut(&got)),
+        );
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} writes had no effect where the namespace lives:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_write_follows_a_namespace_that_left_the_default_group() {
+    writes_after_a_move("billing", 0, 1).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_write_follows_a_namespace_that_left_another_group() {
+    writes_after_a_move("billing", 1, 2).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_write_follows_a_tenants_home() {
+    writes_after_a_move("", 0, 1).await;
+}
+
+/// A lease taken before a move is renewed after it, through any node: the
+/// move brought the lease, whose id still names the group it was taken in.
+/// Until 2026-12-22 the renew was sent there and answered `renewed: 0`, so a
+/// worker busy with a long message lost it to another one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lease_taken_before_a_move_is_renewed_after_it() {
+    for (ns, from, to) in [("billing", 0, 1), ("billing", 1, 2), ("", 0, 1)] {
+        let dir = scratch("moved-renew");
+        let gs = open_groups(&dir, 50).await;
+        orders_in(&gs, from).await;
+        let mut nodes = nodes_that_know(&gs, LEFT_COPIES.len()).await;
+        let took = pop_p0(&*gs[from], "slow", 1).await;
+        let lease = took["leaseId"].as_str().expect("a lease").to_string();
+        let sp = moves_of(&gs, "m-renew", ns, from, to).await;
+        let renew = |r: Arc<dyn Rsm>, lease: String| async move {
+            let req = crate::rsm::facade::RenewReq {
+                lease_id: lease,
+                seconds: 60,
+            };
+            parse(&r.renew(ctx(), req).await.expect("renew").body)["renewed"].clone()
+        };
+        for state in LEFT_COPIES {
+            left_as(&gs, &sp, state).await;
+            for node in [nodes.next().expect("a node"), router_of(&gs)] {
+                let node: Arc<dyn Rsm> = Arc::new(node);
+                let what = format!("{ns:?} {from} to {to}, {state:?}");
+                assert_eq!(renew(node.clone(), lease.clone()).await, 1, "{what}");
+                let none = renew(node, "0192-no-such-lease".into()).await;
+                assert_eq!(none, 0, "{what}: a lease nobody took");
+            }
+        }
+        close(gs).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A trace that names a partition is kept where the partition is, and found
+/// there: after a move, through any node, the traces written before it too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn traces_follow_their_partition() {
+    use crate::rsm::store::TypedReads;
+    let dir = scratch("moved-traces");
+    let gs = open_groups(&dir, 50).await;
+    orders_in(&gs, 1).await;
+    let pid = gs[1]
+        .with_store_for_test(|r| r.pid_of(TENANT, "billing.orders", "p0"))
+        .expect("p0");
+    let mut nodes = nodes_that_know(&gs, LEFT_COPIES.len() + 1).await;
+    let write = |node: crate::rsm::facade::groups::GroupRouter, n: usize| async move {
+        let body = json!({"transactionId": "t-traced", "partitionId": pid.to_string(),
+                          "traceNames": ["orders"], "data": {"n": n}});
+        let (s, b) = api(&node, "POST", "/api/v1/traces", body).await;
+        assert!(s < 300, "trace {n}: {s} {b}");
+    };
+    write(nodes.next().expect("a node"), 0).await;
+    let sp = moves(&gs, "m-traces", 1, 2).await;
+    for (i, state) in LEFT_COPIES.into_iter().enumerate() {
+        left_as(&gs, &sp, state).await;
+        write(nodes.next().expect("a node"), i + 1).await;
+        let path = format!("/api/v1/traces/{pid}/t-traced");
+        let end = Instant::now() + Duration::from_secs(10);
+        let ns = loop {
+            let (s, b) = api(&router_of(&gs), "GET", &path, Value::Null).await;
+            assert_eq!(s, 200, "{b}");
+            let traces = b["traces"].as_array().cloned().unwrap_or_default();
+            let mut ns: Vec<u64> = traces
+                .iter()
+                .filter_map(|t| t["data"]["n"].as_u64())
+                .collect();
+            ns.sort_unstable();
+            if ns.len() == i + 2 || Instant::now() > end {
+                break ns;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(ns, (0..=i as u64 + 1).collect::<Vec<_>>(), "{state:?}");
+    }
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A configure that names no namespace, through a node whose catalog is from
+/// before the move, finds the queue where it went: it does not take the
+/// queue's row out of the catalog for a queue its old group no longer has,
+/// which would free the name for a second queue.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_configure_through_an_old_catalog_keeps_the_queue_where_it_is() {
+    let dir = scratch("moved-configure");
+    let gs = open_groups(&dir, 50).await;
+    orders_in(&gs, 1).await;
+    let mut nodes = nodes_that_know(&gs, LEFT_COPIES.len()).await;
+    let sp = moves(&gs, "m-configure", 1, 2).await;
+    for state in LEFT_COPIES {
+        left_as(&gs, &sp, state).await;
+        let node = nodes.next().expect("a node");
+        let body = json!({"queue": "billing.orders", "options": {"leaseTime": 77}});
+        let got = asked(&node, "POST", "/api/v1/configure", &body).await;
+        let row = kv(
+            &*gs[0],
+            json!([{"op": "get", "ns": "queen-catalog", "key": "q/billing.orders"}]),
+        )
+        .await
+        .expect("the catalog");
+        assert_eq!(
+            row[0]["value"]["namespace"], "billing",
+            "{state:?}: the queue's row after {got:?}: {row:?}"
+        );
+        let path = "/api/v1/resources/queues/billing.orders";
+        let second = asked(&*gs[0], "GET", path, &Value::Null).await;
+        assert!(
+            second.is_err(),
+            "{state:?}: made again in group 0: {second:?}"
+        );
+        let (s, b) = api(&router_of(&gs), "GET", path, Value::Null).await;
+        assert_eq!(s, 200, "{state:?}: {b}");
+        assert_eq!(b["partitions"].as_array().map(Vec::len), Some(2), "{b}");
+    }
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// One call that names queues of two namespaces, of which one moved, through
+/// a node whose catalog is from before the move: every entry is answered
+/// where its queue lives, in the order asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_of_two_namespaces_follows_the_one_that_moved() {
+    let dir = scratch("moved-one-of-two");
+    let gs = open_groups(&dir, 50).await;
+    orders_in(&gs, 1).await;
+    let (s, b) = api(
+        &*gs[0],
+        "POST",
+        "/api/v1/configure",
+        json!({"queue": "plain"}),
+    )
+    .await;
+    assert!(s < 300, "configure plain: {b}");
+    push(
+        &*gs[0],
+        json!([item("plain", "p0", 0), item("plain", "p0", 1)]),
+    )
+    .await
+    .expect("push");
+    // Asked of plain, of billing.orders, and of plain again.
+    let entries = |what: &str, asks: [i64; 3]| {
+        let of = |q: &str, ask: i64| json!({"queue": q, "partition": "p0", what: ask});
+        json!({ "consumerGroup": "g",
+                "entries": [of("plain", asks[0]), of("billing.orders", asks[1]),
+                            of("plain", asks[2])] })
+    };
+    let calls = [
+        ("/api/v1/fetch", entries("offset", [1, 1, 0])),
+        ("/api/v1/fetch/offsets", entries("timestamp", [0, 0, 1])),
+        ("/api/v1/consumer-groups/positions", entries("x", [0, 0, 0])),
+    ];
+    let mut nodes = nodes_that_know(&gs, LEFT_COPIES.len() * (calls.len() + 2)).await;
+    let sp = moves(&gs, "m-two", 1, 2).await;
+    more_orders(&gs, 2, &[100, 101]).await;
+    for state in LEFT_COPIES {
+        left_as(&gs, &sp, state).await;
+        for (path, body) in &calls {
+            let one = |i: usize, g: usize| {
+                let mut b = body.clone();
+                b["entries"] = json!([body["entries"][i].clone()]);
+                let g = gs[g].clone();
+                async move { asked(&*g, "POST", path, &b).await.expect("direct")["entries"][0].clone() }
+            };
+            let want = json!([one(0, 0).await, one(1, 2).await, one(2, 0).await]);
+            let node = nodes.next().expect("a node");
+            let got = asked(&node, "POST", path, body).await;
+            let got = got.map(|v| v["entries"].clone());
+            assert_eq!(got, Ok(want), "{state:?} {path}");
+        }
+        // The same record asked for twice is answered once, as by one group.
+        let (path, _) = &calls[0];
+        let node = nodes.next().expect("a node");
+        let got = asked(&node, "POST", path, &entries("offset", [1, 1, 1])).await;
+        let got = got.map(|v| v["entries"].as_array().map(Vec::len));
+        assert_eq!(got, Ok(Some(2)), "{state:?}: a repeated entry");
+        let ask = |queue: &str| crate::rsm::facade::ChangedAsk {
+            queue: queue.into(),
+            since_us: None,
+            after: None,
+            limit: 10,
+        };
+        let node = nodes.next().expect("a node");
+        let asks = vec![ask("plain"), ask("billing.orders")];
+        let got = node.partitions_changed(ctx(), asks).await.expect("changed");
+        let plain = gs[0].partitions_changed(ctx(), vec![ask("plain")]).await;
+        let orders = gs[2]
+            .partitions_changed(ctx(), vec![ask("billing.orders")])
+            .await;
+        let want = vec![
+            plain.expect("plain").entries[0].clone(),
+            orders.expect("orders").entries[0].clone(),
+        ];
+        assert_eq!(got.entries, want, "{state:?}: changed partitions");
+    }
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A queue that is nowhere is answered as unknown, in the words of each
+/// call, wherever the catalog sends the call: a namespace's own group says
+/// so only once the tenant's catalog was read again, and does not send the
+/// call around until it is given up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_queue_that_is_nowhere_is_unknown_everywhere() {
+    use crate::rsm::store::TypedReads;
+    let dir = scratch("nowhere");
+    let gs = open_groups(&dir, 50).await;
+    orders_in(&gs, 1).await;
+    // A queue whose row stayed in the catalog as it was deleted in its group
+    // (the row's removal is a call of its own, and may fail).
+    let r = router_of(&gs);
+    let (s, b) = api(
+        &r,
+        "POST",
+        "/api/v1/configure",
+        json!({"queue": "billing.gone", "namespace": "billing"}),
+    )
+    .await;
+    assert!(s < 300, "configure: {b}");
+    let path = "/api/v1/resources/queues/billing.gone?force=true";
+    let (s, b) = api(&*gs[1], "DELETE", path, Value::Null).await;
+    assert!(s < 300, "delete in its group: {b}");
+    let end = Instant::now() + Duration::from_secs(10);
+    while gs[1].with_store_for_test(|r| Ok(r.queue(TENANT, "billing.gone")?.is_some())) {
+        assert!(Instant::now() < end, "the queue is still there");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    for q in ["billing.gone", "never-made"] {
+        for (what, r) in [("a node that knows", &r), ("a new node", &router_of(&gs))] {
+            for path in [
+                format!("/api/v1/resources/queues/{q}"),
+                format!("/api/v1/status/queues/{q}"),
+                format!("/api/v1/resources/queues/{q}/sizes"),
+            ] {
+                let (s, b) = api(r, "GET", &path, Value::Null).await;
+                assert_eq!(s, 404, "{what}: GET {path}: {b}");
+            }
+            let entry = json!({"queue": q, "partition": "p0", "offset": 0, "timestamp": 0});
+            let body = json!({"consumerGroup": "g", "entries": [entry]});
+            for path in ["/api/v1/fetch", "/api/v1/fetch/offsets"] {
+                let (s, b) = api(r, "POST", path, body.clone()).await;
+                let error = &b["entries"][0]["error"];
+                assert_eq!(
+                    (s, error.as_str()),
+                    (200, Some("UNKNOWN_TOPIC_OR_PARTITION")),
+                    "{what}: {path}: {b}"
+                );
+            }
+            let path = "/api/v1/consumer-groups/positions";
+            let (s, b) = api(r, "POST", path, body.clone()).await;
+            assert_eq!(s, 200, "{what}: {path}: {b}");
+            assert_eq!(b["entries"][0]["offset"], Value::Null, "{what}: {b}");
+            let path = format!("/api/v1/messages?queue={q}");
+            let (s, b) = api(r, "GET", &path, Value::Null).await;
+            assert_eq!((s, b["messages"].as_array().map(Vec::len)), (200, Some(0)));
+        }
+    }
+    // And a pop of the deleted one finds nothing, at once.
+    assert_eq!(
+        pop(&r, "billing.gone", Some("g"), 1).await.expect("pop"),
+        Value::Null
+    );
+    drop(r);
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What a tenant has is counted once while the copy a move left is kept: the
+/// lists and sums joined from every group are what they were before the move.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_tenant_has_is_counted_once_during_the_keep_time() {
+    counted_once("billing").await;
+}
+
+/// The same when its home moves, for a queue whose namespace no row places:
+/// it goes with the home. Until 2026-12-22 the group it went to counted every
+/// message of such a queue twice: as the counters' rows it was given, and as
+/// the messages it took in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_tenant_has_is_counted_once_when_its_home_moves() {
+    counted_once("").await;
+}
+
+/// `billing.orders` counted before and after namespace `ns` moves from group 0
+/// to 1.
+async fn counted_once(ns: &str) {
+    let dir = scratch("counted-once");
+    let gs = open_groups(&dir, 50).await;
+    orders_in(&gs, 0).await;
+    let paths = [
+        "/api/v1/dlq",
+        "/api/v1/messages?limit=1000",
+        "/api/v1/resources/queues",
+        "/api/v1/resources/partitions",
+        "/api/v1/resources/namespaces",
+        "/api/v1/resources/overview",
+        "/api/v1/status/queues",
+        "/api/v1/consumer-groups",
+        "/api/v1/consumer-groups/g",
+        "/api/v1/consumer-groups/lagging?minLagSeconds=0",
+        "/api/v1/status",
+        "/api/v1/status/analytics",
+        "/api/v1/analytics/dlq-signatures",
+        "/api/v1/analytics/dlq-signatures?queue=billing.orders",
+        "/api/v1/analytics/partition-liveness?queue=billing.orders",
+        "/api/v1/analytics/retention",
+    ];
+    // How many of each thing an answer has: the sizes of its lists, and its
+    // counts.
+    fn sizes(v: &Value, at: &str, out: &mut std::collections::BTreeMap<String, String>) {
+        match v {
+            Value::Array(a) => {
+                out.insert(format!("{at}[]"), a.len().to_string());
+                if let Some(first) = a.first() {
+                    sizes(first, &format!("{at}[0]"), out);
+                }
+            }
+            Value::Object(o) => {
+                for (k, v) in o {
+                    sizes(v, &format!("{at}.{k}"), out);
+                }
+            }
+            Value::Number(n) => {
+                out.insert(at.to_string(), n.to_string());
+            }
+            _ => {}
+        }
+    }
+    let read = || async {
+        let mut all = Vec::new();
+        for path in paths {
+            let mut m = std::collections::BTreeMap::new();
+            match asked(&router_of(&gs), "GET", path, &Value::Null).await {
+                Ok(v) => sizes(&v, "", &mut m),
+                Err(e) => {
+                    m.insert("error".into(), e);
+                }
+            }
+            all.push(m);
+        }
+        all
+    };
+    // A group lags once what it has not read is a second old.
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    let before = read().await;
+    moves_of(&gs, "m-once", ns, 0, 1).await;
+    // The catalog's own rows are new, and a time lag grows.
+    let not_the_tenants = |k: &str| {
+        let ends = [
+            ".kvRows",
+            ".kvBytes",
+            "maxTimeLag",
+            "timeLagSeconds",
+            "time_lag_seconds",
+        ];
+        ends.iter().any(|end| k.ends_with(end))
+    };
+    // Some figures are sampled: they follow the move a moment later.
+    let end = Instant::now() + Duration::from_secs(15);
+    let wrong = loop {
+        let after = read().await;
+        let mut wrong = Vec::new();
+        for (i, path) in paths.iter().enumerate() {
+            for (k, v) in &before[i] {
+                let now = after[i].get(k);
+                if now != Some(v) && !not_the_tenants(k) {
+                    wrong.push(format!("{path} {k}: {v} before the move, {now:?} after"));
+                }
+            }
+        }
+        if wrong.is_empty() || Instant::now() > end {
+            break wrong;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert!(wrong.is_empty(), "counted twice:\n{}", wrong.join("\n"));
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A lease taken just before its namespace moved is acked after the move, in
 /// a transaction and alone: the group the namespace left answers where it
 /// went, and the router sends the ack there, where the move brought the
@@ -2675,7 +3643,14 @@ async fn copy_goes(gs: &[Arc<RaftFacade>], g: usize, ns: &str) {
 
 /// Move `billing` as `id` from `from` to `to`, whole.
 async fn moves(gs: &[Arc<RaftFacade>], id: &str, from: usize, to: usize) -> MoveSpec {
-    let s = spec(id, "billing", from, to);
+    moves_of(gs, id, "billing", from, to).await
+}
+
+/// Move namespace `ns` as `id` from `from` to `to`, whole. `billing`, which
+/// no row places while it is in the default group, goes with its tenant's
+/// home (namespace "").
+async fn moves_of(gs: &[Arc<RaftFacade>], id: &str, ns: &str, from: usize, to: usize) -> MoveSpec {
+    let s = spec(id, ns, from, to);
     mover::run(
         &groups_of(gs, from, to),
         s.clone(),

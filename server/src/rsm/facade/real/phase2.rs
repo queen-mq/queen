@@ -24,7 +24,7 @@ mod json_out;
 mod link;
 mod offsets;
 mod positions;
-pub(in crate::rsm::facade) use reads::{iso_ms, kafka_groups};
+pub(in crate::rsm::facade) use reads::{distinct_fetch_entries, iso_ms, kafka_groups};
 mod reads;
 mod stats;
 mod streams;
@@ -82,6 +82,7 @@ pub(super) fn next_command(ctx: &ReqCtx) -> ReqCtx {
 
 impl RaftFacade {
     pub(super) async fn api_impl(&self, ctx: ReqCtx, req: ApiReq) -> Result<ApiOut, RsmError> {
+        self.serves_route(&ctx, &req).await?;
         match (req.method.as_str(), req.path.as_str()) {
             ("POST", "/api/v1/configure") => self.api_configure(ctx, &req.body).await,
             ("GET", "/api/v1/resources/queues") => {
@@ -905,6 +906,8 @@ impl RaftFacade {
         query: Option<&str>,
     ) -> Result<ApiOut, RsmError> {
         self.linearizable(&ctx).await?;
+        // Again: the barrier may have applied a move of it.
+        self.serves_now(&ctx, [queue])?;
         let group = query_value(query, "group");
         let limit = query_value(query, "limit")
             .and_then(|v| v.parse::<usize>().ok())
@@ -1678,7 +1681,7 @@ fn map_propose(e: ProposeError) -> RsmError {
     }
 }
 
-fn read_error(e: crate::rsm::store::StoreError) -> RsmError {
+pub(super) fn read_error(e: crate::rsm::store::StoreError) -> RsmError {
     RsmError::Internal(format!("state read: {e}"))
 }
 
@@ -2489,7 +2492,7 @@ fn top_partitions<R: TypedReads + ?Sized>(
 ) -> Result<Option<Value>, StoreError> {
     let queues = match queue {
         Some(q) => {
-            if r.queue(tenant, q)?.is_none() {
+            if r.queue(tenant, q)?.is_none() || crate::rsm::moving::queue_sleeps(r, tenant, q)? {
                 return Ok(None);
             }
             vec![q.to_string()]

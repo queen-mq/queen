@@ -121,6 +121,8 @@ impl RaftFacade {
             };
             asks.push((e.queue, fetch_partition_name(e.partition.as_ref()), ms));
         }
+        self.serves(&ctx, asks.iter().map(|(q, _, _)| q.as_str()))
+            .await?;
 
         let store = self.store.clone();
         let tenant = ctx.tenant.clone();

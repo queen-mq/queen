@@ -824,15 +824,22 @@ impl Shard {
         let importing = cx.engine.is_some_and(|en| {
             let owners = en.owners();
             owners.any_applied() && {
+                use crate::rsm::owner::{NsKey, OwnerReads, StoreOwner};
                 let label = w
                     .queue(&p.tenant, &p.queue)
                     .ok()
                     .flatten()
                     .and_then(|c| c.namespace);
-                owners.applied_state(&crate::rsm::owner::NsKey::new(
+                let k = NsKey::new(
                     &p.tenant,
                     label.as_deref().unwrap_or(crate::namespaces::DEFAULT),
-                )) == Some(crate::rsm::moving::OwnerState::Arriving)
+                );
+                let state = crate::rsm::moving::judged_by(
+                    k,
+                    |k| owners.applied_state(k),
+                    |k| StoreOwner(&*w).has_placement(&k.tenant, &k.namespace),
+                );
+                state.is_some_and(|(_, s)| s == crate::rsm::moving::OwnerState::Arriving)
             }
         });
 

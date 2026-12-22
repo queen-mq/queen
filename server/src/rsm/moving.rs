@@ -118,50 +118,74 @@ pub fn scan_awake_queues<R: Reads + ?Sized>(
     limit: usize,
     cb: &mut dyn FnMut(&str, crate::rsm::effect::QueueConfig) -> bool,
 ) -> StoreResult<usize> {
-    let asleep = sleeping(r)?;
-    if asleep.iter().all(|k| k.tenant != tenant) {
+    let asleep = Asleep::of(r, tenant)?;
+    if asleep.nothing() {
         return r.scan_queues(tenant, limit, cb);
     }
-    let home_asleep = asleep.contains(&NsKey::new(tenant, ""));
-    let placed = if home_asleep {
-        owner::placed_namespaces(r, tenant)?
-    } else {
-        HashSet::new()
-    };
     r.scan_queues(tenant, limit, &mut |q, cfg| {
-        let ns = owner::namespace_of_config(&cfg);
-        if asleep.contains(&NsKey::new(tenant, ns))
-            || (home_asleep && owner::is_unplaced(&placed, ns))
-        {
-            return true;
-        }
-        cb(q, cfg)
+        asleep.has(owner::namespace_of_config(&cfg)) || cb(q, cfg)
     })
 }
 
-/// Whether queue `queue` of `tenant` belongs to a namespace whose rows sleep
-/// here (`asleep`, from [`sleeping`]).
-pub fn queue_sleeps<R: Reads + ?Sized>(
-    r: &R,
-    asleep: &HashSet<NsKey>,
-    tenant: &str,
-    queue: &str,
-) -> StoreResult<bool> {
-    if asleep.iter().all(|k| k.tenant != tenant) {
-        return Ok(false);
+/// The queues of `tenant` whose rows sleep here: what a list of rows that
+/// carry a queue's name leaves out. Empty, and one probe of the flags, when
+/// nothing moves.
+pub fn sleeping_queues<R: Reads + ?Sized>(r: &R, tenant: &str) -> StoreResult<HashSet<String>> {
+    let mut out = HashSet::new();
+    let asleep = Asleep::of(r, tenant)?;
+    if !asleep.nothing() {
+        r.scan_queues(tenant, usize::MAX, &mut |q, cfg| {
+            if asleep.has(owner::namespace_of_config(&cfg)) {
+                out.insert(q.to_string());
+            }
+            true
+        })?;
     }
-    let Some(cfg) = r.queue(tenant, queue)? else {
-        return Ok(false);
-    };
-    let ns = owner::namespace_of_config(&cfg);
-    if asleep.contains(&NsKey::new(tenant, ns)) {
-        return Ok(true);
+    Ok(out)
+}
+
+/// Whether the rows of queue `queue` of `tenant` sleep here.
+pub fn queue_sleeps<R: Reads + ?Sized>(r: &R, tenant: &str, queue: &str) -> StoreResult<bool> {
+    let asleep = Asleep::of(r, tenant)?;
+    Ok(!asleep.nothing()
+        && r.queue(tenant, queue)?
+            .is_some_and(|cfg| asleep.has(owner::namespace_of_config(&cfg))))
+}
+
+/// The namespaces of one tenant whose rows sleep in this group
+/// ([`sleeping`]). A namespace with no placement of its own (a label alone)
+/// sleeps with the tenant's home.
+pub struct Asleep {
+    listed: HashSet<String>,
+    /// The namespaces with a placement of their own, while the home sleeps.
+    placed: Option<HashSet<String>>,
+}
+
+impl Asleep {
+    pub fn of<R: Reads + ?Sized>(r: &R, tenant: &str) -> StoreResult<Asleep> {
+        let listed: HashSet<String> = sleeping(r)?
+            .into_iter()
+            .filter(|k| k.tenant == tenant)
+            .map(|k| k.namespace)
+            .collect();
+        let placed = match listed.contains("") {
+            true => Some(owner::placed_namespaces(r, tenant)?),
+            false => None,
+        };
+        Ok(Asleep { listed, placed })
     }
-    if asleep.contains(&NsKey::new(tenant, "")) {
-        let placed = owner::placed_namespaces(r, tenant)?;
-        return Ok(owner::is_unplaced(&placed, ns));
+
+    pub fn nothing(&self) -> bool {
+        self.listed.is_empty()
     }
-    Ok(false)
+
+    pub fn has(&self, ns: &str) -> bool {
+        self.listed.contains(ns)
+            || self
+                .placed
+                .as_ref()
+                .is_some_and(|placed| owner::is_unplaced(placed, ns))
+    }
 }
 
 /// How long a sub-cluster keeps the rows of a namespace it gave away, so an
@@ -569,6 +593,26 @@ impl OwnerStates {
         v.sort();
         v
     }
+}
+
+/// The namespace whose state judges what a group has of namespace `k`, and
+/// that state: `k`'s own, or its tenant's home's (namespace "") when no row
+/// places `k`, which then goes where the home goes. `None` when neither is
+/// listed by `state_of`. `placed` says whether a row places a namespace.
+pub(crate) fn judged_by(
+    k: NsKey,
+    state_of: impl Fn(&NsKey) -> Option<OwnerState>,
+    placed: impl FnOnce(&NsKey) -> bool,
+) -> Option<(NsKey, OwnerState)> {
+    if let Some(state) = state_of(&k) {
+        return Some((k, state));
+    }
+    let home = NsKey::new(&k.tenant, crate::namespaces::DEFAULT);
+    if k == home {
+        return None;
+    }
+    let state = state_of(&home)?;
+    (!placed(&k)).then_some((home, state))
 }
 
 // ---------------------------------------------------------------------------

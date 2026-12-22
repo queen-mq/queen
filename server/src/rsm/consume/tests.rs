@@ -190,6 +190,30 @@ impl H {
         self.now += us;
     }
 
+    /// A row of the tenant's catalog places namespace `ns` in this group.
+    pub fn place(&mut self, ns: &str) {
+        let row = crate::rsm::store::rows::KvRow {
+            value: br#"{"group":0,"version":1}"#.to_vec(),
+            version: 1,
+            expires_at_us: None,
+            created_at_us: self.now,
+            updated_at_us: self.now,
+        };
+        let key = crate::namespaces::namespace_key(ns);
+        let mut w = self.store.write().expect("write");
+        w.put_kv(T, crate::namespaces::CATALOG_KV_NS, &key, &row)
+            .expect("placement");
+        w.commit().expect("commit");
+    }
+
+    /// Namespace `ns` is not active here any more (apply, at its flag): how
+    /// many groups the engine forgot.
+    pub fn forget(&self, ns: &str) -> usize {
+        let k = crate::rsm::owner::NsKey::new(T, ns);
+        let gone = self.store.read(|r| self.e.forget_namespace(r, &k));
+        gone.expect("read")
+    }
+
     /// Hand the next partition ids out `n` later: the ids of the partitions a
     /// busy queue created and deleted meanwhile (ids are never reused).
     pub fn skip_pids(&mut self, n: u64) {
@@ -1206,7 +1230,6 @@ fn a_step_down_answers_every_held_reply_retry() {
 /// (Jepsen mv-queue-step, mv-queue-move, 2026-12-20).
 #[test]
 fn a_namespace_that_leaves_ends_its_waiting_answers_unanswered() {
-    use crate::rsm::owner::NsKey;
     use crate::rsm::planner::{AckCommand, AckStatus};
     let mut h = H::new("leaves-waiting");
     let in_ns = |ns: &str| QueueConfig {
@@ -1222,7 +1245,7 @@ fn a_namespace_that_leaves_ends_its_waiting_answers_unanswered() {
         claim_rx.try_recv().is_err(),
         "nothing before the checkpoint"
     );
-    h.e.forget_namespace(&NsKey::new(T, "jns1"));
+    h.forget("jns1");
     match claim_rx.try_recv() {
         Ok(Reply::Retry { .. }) => {}
         other => panic!("a claim no checkpoint made durable answers retry: {other:?}"),
@@ -1250,10 +1273,41 @@ fn a_namespace_that_leaves_ends_its_waiting_answers_unanswered() {
         ack_rx.try_recv().is_err(),
         "a refused checkpoint answers nothing"
     );
-    h.e.forget_namespace(&NsKey::new(T, "jns2"));
+    h.forget("jns2");
     match ack_rx.try_recv() {
         Ok(Reply::Refused(r)) => assert_eq!(r.code, super::IN_DOUBT, "{r:?}"),
         other => panic!("an ack a checkpoint carried answers in doubt: {other:?}"),
+    }
+}
+
+/// A tenant's home that leaves takes the groups of every namespace no row
+/// places with it, and leaves those of a placed one. Until 2026-12-22 it took
+/// those of its own queues alone: an ack of a queue whose label a first push
+/// had made was answered done after the freeze refused its checkpoint.
+#[test]
+fn a_home_that_leaves_takes_the_namespaces_no_row_places() {
+    let mut h = H::new("home-leaves");
+    let in_ns = |ns: &str| QueueConfig {
+        namespace: Some(ns.to_string()),
+        ..qcfg()
+    };
+    h.queue("plain", qcfg());
+    h.queue("orders", in_ns("orders"));
+    h.queue("placed", in_ns("billing"));
+    h.place("billing");
+    let mut claims = Vec::new();
+    for q in ["plain", "orders", "placed"] {
+        h.push(q, "p0", &["a"]);
+        let c = h.pop_cmd(q, "g", "w1");
+        claims.push((q, h.later(Command::PopWildcard(c))));
+    }
+    assert_eq!(h.forget(""), 2);
+    for (q, rx) in &mut claims {
+        match (*q, rx.try_recv()) {
+            ("placed", Err(_)) => {}
+            ("plain" | "orders", Ok(Reply::Retry { .. })) => {}
+            (q, other) => panic!("the claim of {q}: {other:?}"),
+        }
     }
 }
 

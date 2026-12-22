@@ -302,6 +302,40 @@ struct Request {
     call: Call,
 }
 
+/// What follows a [`Request`] in its frame. A member of an older build reads
+/// the request and leaves the rest; a frame that ends with the request has
+/// the defaults.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+struct More {
+    /// [`ReqCtx::placed_here`].
+    placed_here: bool,
+}
+
+/// The frame of `call` for a member.
+fn frame_of(ctx: &ReqCtx, call: Call) -> Result<Vec<u8>, String> {
+    let request = Request {
+        ctx: WireCtx::of(ctx),
+        call,
+    };
+    let more = More {
+        placed_here: ctx.placed_here,
+    };
+    encode(&(request, more))
+}
+
+/// The call and its context off a frame.
+fn read_frame(frame: &[u8]) -> Result<(ReqCtx, Call), String> {
+    let (req, rest) =
+        postcard::take_from_bytes::<Request>(frame).map_err(|e| format!("decode: {e}"))?;
+    let more: More = match rest.is_empty() {
+        true => More::default(),
+        false => decode(rest)?,
+    };
+    let mut ctx = req.ctx.ctx()?;
+    ctx.placed_here = more.placed_here;
+    Ok((ctx, req.call))
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 enum WireErr {
     Unsupported,
@@ -556,9 +590,8 @@ fn decode<T: for<'de> Deserialize<'de>>(b: &[u8]) -> Result<T, String> {
 /// Answer one call of `group` (this node's facade of it): what
 /// `/raft/v1/call` runs. `Err`: a frame this build cannot read.
 pub(crate) async fn serve(group: &dyn Rsm, frame: &[u8]) -> Result<Vec<u8>, String> {
-    let req: Request = decode(frame)?;
-    let ctx = req.ctx.ctx()?;
-    let answer = run(group, ctx, req.call).await;
+    let (ctx, call) = read_frame(frame)?;
+    let answer = run(group, ctx, call).await;
     encode(&answer)
 }
 
@@ -1002,11 +1035,7 @@ impl RemoteGroup {
     /// one the last call reached.
     async fn send(&self, ctx: &ReqCtx, call: Call) -> Result<Answer, RsmError> {
         let runs_once = call.runs_once();
-        let frame = encode(&Request {
-            ctx: WireCtx::of(ctx),
-            call,
-        })
-        .map_err(RsmError::Internal)?;
+        let frame = frame_of(ctx, call).map_err(RsmError::Internal)?;
         let frame = bytes::Bytes::from(frame);
         if self.members.is_empty() {
             tracing::debug!(target: "rsm", sub_cluster = self.group, "groups: no node of this sub-cluster is known here yet: retry");
@@ -1630,6 +1659,35 @@ mod tests {
             Err(RsmError::Retry { .. }) => {}
             other => panic!("expected retry, got {other:?}"),
         }
+    }
+
+    /// During an upgrade a member of the build before reads the frames of a
+    /// newer one, and the other way round.
+    #[test]
+    fn a_frame_is_read_by_the_build_before_and_after() {
+        let call = || Call::Push {
+            raw: b"{\"items\":[]}".to_vec(),
+        };
+        for placed_here in [false, true] {
+            let mut ctx = ReqCtx::new("acme", Deadline::after(Duration::from_secs(3)));
+            ctx.placed_here = placed_here;
+            let frame = frame_of(&ctx, call()).unwrap();
+            let (back, got) = read_frame(&frame).unwrap();
+            assert_eq!(back.placed_here, placed_here);
+            assert_eq!(back.request_id, ctx.request_id);
+            assert!(matches!(got, Call::Push { raw } if raw == b"{\"items\":[]}"));
+            // The build before reads a request alone, and wrote one alone.
+            let before: Request = decode(&frame).unwrap();
+            assert_eq!(before.ctx.request_id, ctx.request_id);
+            assert!(matches!(before.call, Call::Push { raw } if raw == b"{\"items\":[]}"));
+            let alone = encode(&Request {
+                ctx: WireCtx::of(&ctx),
+                call: call(),
+            });
+            let (back, _) = read_frame(&alone.unwrap()).unwrap();
+            assert!(!back.placed_here);
+        }
+        assert!(read_frame(&[]).is_err());
     }
 
     #[test]

@@ -255,6 +255,12 @@ pub struct ReqCtx {
     /// (`planner/cross.rs`): what the group router asks of the group. Never
     /// set by the HTTP layer.
     pub cross: Option<CrossRole>,
+    /// The group router looked up where what this call names is, for this
+    /// call, and it is this group. The group first applies everything
+    /// committed so far; what it does not have then exists nowhere. Without
+    /// it a group says that it cannot tell (`real/here.rs`), as the router
+    /// may go by a catalog from before a move. Never set by the HTTP layer.
+    pub placed_here: bool,
 }
 
 /// What the group router asks of a group for a step across namespaces.
@@ -427,6 +433,7 @@ impl ReqCtx {
             scope: None,
             push_refusals: false,
             cross: None,
+            placed_here: false,
         }
     }
 

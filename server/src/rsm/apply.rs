@@ -896,19 +896,11 @@ pub(crate) fn backstop_judge_with(
     crate::rsm::owner::effect_owners(e, r, &mut found);
     for o in found {
         let listed: Vec<(crate::rsm::owner::NsKey, OwnerState)> = match o {
-            Owner::Namespace(k) => {
-                if let Some(s) = state_of(&k) {
-                    vec![(k, s)]
-                } else if !k.namespace.is_empty() {
-                    let home = crate::rsm::owner::NsKey::new(&k.tenant, "");
-                    match state_of(&home) {
-                        Some(s) if !r.has_placement(&k.tenant, &k.namespace) => vec![(home, s)],
-                        _ => Vec::new(),
-                    }
-                } else {
-                    Vec::new()
-                }
-            }
+            Owner::Namespace(k) => crate::rsm::moving::judged_by(k, &state_of, |k| {
+                r.has_placement(&k.tenant, &k.namespace)
+            })
+            .into_iter()
+            .collect(),
             Owner::Tenant(t) => of_tenant(&t),
             Owner::Group | Owner::Node => Vec::new(),
         };
@@ -2732,7 +2724,7 @@ impl<'s, S: Store> Applier<'s, S> {
                         en.owners().apply_flag(k.clone(), state);
                         // A leader's engine serves nothing of it from now on.
                         if state.is_some_and(|s| s != crate::rsm::moving::OwnerState::Active) {
-                            en.forget_namespace(&k);
+                            en.forget_namespace(&self.writes, &k)?;
                         }
                     }
                     // A move's step, applied on this member (QUEEN_TEST_FAULTS).

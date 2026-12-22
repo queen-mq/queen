@@ -68,6 +68,7 @@ impl RaftFacade {
             Some(_) => return Err(reject("bad_request", "entries is an array")),
         };
         self.linearizable(&ctx).await?;
+        self.serves_now(&ctx, asked.iter().flatten().map(|(q, _)| q.as_str()))?;
         let store = self.store.clone();
         let tenant = ctx.tenant.clone();
         let group_r = group.clone();

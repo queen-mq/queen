@@ -88,6 +88,7 @@ use super::{
 
 /// The catalog group's calls (PLAN_GROUPS_AND_MOVES.md, part 1).
 mod cluster;
+mod here;
 pub use cluster::single_node_cross_steps;
 #[cfg(test)]
 pub use cluster::{NODE_CHANGED_SUB_CLUSTER, SUB_CLUSTER_RETIRED};
@@ -97,7 +98,7 @@ pub use cluster::{NODE_CHANGED_SUB_CLUSTER, SUB_CLUSTER_RETIRED};
 mod kv;
 /// A namespace move's calls to this group (`crate::rsm::moving`).
 mod moving;
-pub(in crate::rsm::facade) use phase2::{iso_ms, kafka_groups};
+pub(in crate::rsm::facade) use phase2::{distinct_fetch_entries, iso_ms, kafka_groups};
 mod phase2;
 #[cfg(test)]
 mod pop_pieces_tests;
@@ -4288,6 +4289,11 @@ impl RaftFacade {
                         )))
                     }
                 },
+                // The engine does not have the queue and cannot tell whether
+                // it moved away. This call's router asked the catalog, which
+                // still sends it here: the queue is nowhere, and a pop of it
+                // finds nothing.
+                Reply::Refused(r) if ctx.placed_here && here::asks_the_home(&r) => Vec::new(),
                 other => return Err(reply_error(other)),
             };
 
@@ -6292,11 +6298,18 @@ impl RaftFacade {
     /// live, so a read after an answered schedule sees it. The read barrier
     /// first makes that hold across a cluster too: a schedule another node
     /// answered is applied here before the read.
-    async fn timer_read<F>(&self, ctx: &ReqCtx, f: F) -> Result<TimerReadOut, RsmError>
+    /// `queue`: the one the read names, which must be served here.
+    async fn timer_read<F>(
+        &self,
+        ctx: &ReqCtx,
+        queue: Option<&str>,
+        f: F,
+    ) -> Result<TimerReadOut, RsmError>
     where
         F: FnOnce(&HeedStore) -> Result<String, RsmError> + Send + 'static,
     {
         self.linearizable(ctx).await?;
+        self.serves_now(ctx, queue)?;
         let store = self.store.clone();
         let task = tokio::task::spawn_blocking(move || f(&store));
         match tokio::time::timeout(ctx.deadline.remaining(), task).await {
@@ -6328,7 +6341,8 @@ impl RaftFacade {
             },
         )?;
         let tenant = ctx.tenant.clone();
-        self.timer_read(&ctx, move |store| {
+        let queue = req.queue.clone();
+        self.timer_read(&ctx, Some(&queue), move |store| {
             store
                 .read(|r| {
                     let row = r.timer(&tenant, &req.queue, &req.timer_key)?;
@@ -6360,7 +6374,8 @@ impl RaftFacade {
         )?;
         let tenant = ctx.tenant.clone();
         let limit = list_limit(req.limit);
-        self.timer_read(&ctx, move |store| {
+        let queue = req.queue.clone();
+        self.timer_read(&ctx, Some(&queue), move |store| {
             store
                 .read(|r| {
                     // LIMIT n + 1: the probe row decides `truncated` without a
@@ -6408,7 +6423,7 @@ impl RaftFacade {
         let tenant = ctx.tenant.clone();
         let scope = ctx.scope.clone();
         let per_queue = list_limit(req.per_queue);
-        self.timer_read(&ctx, move |store| {
+        self.timer_read(&ctx, None, move |store| {
             // A queue the caller's scope does not cover is not shown at all.
             let allow = |queue: &str| {
                 scope.as_deref().is_none_or(|s| {
@@ -6451,7 +6466,8 @@ impl RaftFacade {
             },
         )?;
         let tenant = ctx.tenant.clone();
-        self.timer_read(&ctx, move |store| {
+        let queue = req.queue.clone();
+        self.timer_read(&ctx, Some(&queue), move |store| {
             store
                 .read(|r| {
                     let n = r.count_timers_with_prefix(&tenant, &req.queue, &req.prefix)?;
@@ -6993,6 +7009,7 @@ impl Rsm for RaftFacade {
     }
 
     async fn depth(&self, ctx: ReqCtx, req: DepthReq) -> Result<DepthOut, RsmError> {
+        self.serves(&ctx, [req.queue.as_str()]).await?;
         let store = self.store.clone();
         let tenant = ctx.tenant;
         let queue = req.queue.clone();

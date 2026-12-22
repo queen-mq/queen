@@ -1225,6 +1225,19 @@ fn committed_row<R: Reads + ?Sized>(
         .and_then(|row| serde_json::from_slice::<Value>(&row.value).ok()))
 }
 
+/// The refusal that sends a call to the group `w` names.
+fn refuse_to(w: &WrongGroup) -> Refusal {
+    Refusal::client(WRONG_GROUP, w.message())
+}
+
+/// The refusal of a call of `tenant`'s home while it moves.
+fn home_pauses(tenant: &str) -> Refusal {
+    Refusal::retry(
+        "unavailable",
+        format!("tenant {tenant:?}'s home is pausing while it moves to another sub-cluster"),
+    )
+}
+
 /// [`Planner::namespace_here`] on committed rows, for the consumption engine,
 /// which serves from committed state: `Ok(Err(refusal))` when namespace `ns`
 /// of `tenant` lives in another group.
@@ -1235,6 +1248,28 @@ pub(crate) fn namespace_here_committed<R: Reads + ?Sized>(
     ns: &str,
     queue: Option<&str>,
 ) -> crate::rsm::store::Result<Result<(), Refusal>> {
+    Ok(match namespace_at(r, place, tenant, ns, queue)? {
+        At::Here => Ok(()),
+        At::Pausing => Err(home_pauses(tenant)),
+        At::Elsewhere(w) => Err(refuse_to(&w)),
+    })
+}
+
+/// Where this group's committed rows put a namespace.
+enum At {
+    Here,
+    /// Here, in the tenant's home, which takes no write while it moves.
+    Pausing,
+    Elsewhere(WrongGroup),
+}
+
+fn namespace_at<R: Reads + ?Sized>(
+    r: &R,
+    place: &GroupPlace,
+    tenant: &str,
+    ns: &str,
+    queue: Option<&str>,
+) -> crate::rsm::store::Result<At> {
     if !ns.is_empty() {
         let row = committed_row(r, tenant, &namespaces::namespace_key(ns))?;
         if let Some(p) = row.as_ref().and_then(PlacementRow::from_json) {
@@ -1243,116 +1278,194 @@ pub(crate) fn namespace_here_committed<R: Reads + ?Sized>(
                 .and_then(crate::rsm::moving::OwnerRow::from_json)
                 .map(|o| o.version);
             return Ok(match place.judge(tenant, Some(p.group)) {
-                Placed::Here => Ok(()),
-                Placed::Elsewhere(to) => Err(Refusal::client(
-                    WRONG_GROUP,
-                    WrongGroup {
-                        group: to,
-                        namespace: Some(ns.to_string()),
-                        queue: queue.map(str::to_string),
-                        placed: true,
-                        version,
-                    }
-                    .message(),
-                )),
+                Placed::Here => At::Here,
+                Placed::Elsewhere(to) => At::Elsewhere(WrongGroup {
+                    group: to,
+                    namespace: Some(ns.to_string()),
+                    queue: queue.map(str::to_string),
+                    placed: true,
+                    version,
+                }),
             });
         }
     }
-    let home_row = committed_row(r, tenant, &namespaces::namespace_key(""))?;
-    if let Some(o) = home_row
-        .as_ref()
-        .and_then(crate::rsm::moving::OwnerRow::from_json)
-    {
-        return Ok(match o.here(place.group) {
-            crate::rsm::moving::Here::Active => Ok(()),
-            crate::rsm::moving::Here::Frozen { .. } => Err(Refusal::retry(
-                "unavailable",
-                format!(
-                    "tenant {tenant:?}'s home is pausing while it moves to another sub-cluster"
-                ),
-            )),
-            crate::rsm::moving::Here::Moved { to }
-            | crate::rsm::moving::Here::Arriving { from: to }
-            | crate::rsm::moving::Here::Elsewhere { group: to } => Err(Refusal::client(
-                WRONG_GROUP,
-                WrongGroup {
-                    group: to,
-                    namespace: Some(String::new()),
-                    queue: queue.map(str::to_string),
-                    placed: true,
-                    version: Some(o.version),
-                }
-                .message(),
-            )),
-        });
+    if let Some(at) = home_at(r, place, tenant, queue)? {
+        return Ok(at);
     }
     Ok(match place.judge(tenant, None) {
-        Placed::Here => Ok(()),
-        Placed::Elsewhere(to) => Err(Refusal::client(
-            WRONG_GROUP,
-            WrongGroup {
-                group: to,
-                namespace: (!ns.is_empty()).then(|| ns.to_string()),
-                queue: queue.map(str::to_string),
-                placed: false,
-                version: None,
-            }
-            .message(),
-        )),
+        Placed::Here => At::Here,
+        Placed::Elsewhere(to) => At::Elsewhere(WrongGroup {
+            group: to,
+            namespace: (!ns.is_empty()).then(|| ns.to_string()),
+            queue: queue.map(str::to_string),
+            placed: false,
+            version: None,
+        }),
     })
 }
 
+/// Where the tenant's home is, by the row of its home in this group; `None`
+/// when it has none here (the home never moved, or this group never had it).
+fn home_at<R: Reads + ?Sized>(
+    r: &R,
+    place: &GroupPlace,
+    tenant: &str,
+    queue: Option<&str>,
+) -> crate::rsm::store::Result<Option<At>> {
+    use crate::rsm::moving::Here;
+    let Some(o) = owner_row_committed(r, tenant, "")? else {
+        return Ok(None);
+    };
+    Ok(Some(match o.here(place.group) {
+        Here::Active => At::Here,
+        Here::Frozen { .. } => At::Pausing,
+        Here::Moved { to } | Here::Arriving { from: to } | Here::Elsewhere { group: to } => {
+            At::Elsewhere(WrongGroup {
+                group: to,
+                namespace: Some(String::new()),
+                queue: queue.map(str::to_string),
+                placed: true,
+                version: Some(o.version),
+            })
+        }
+    }))
+}
+
+/// Namespace `ns`'s owner row in committed state.
+pub(crate) fn owner_row_committed<R: Reads + ?Sized>(
+    r: &R,
+    tenant: &str,
+    ns: &str,
+) -> crate::rsm::store::Result<Option<crate::rsm::moving::OwnerRow>> {
+    Ok(committed_row(r, tenant, &namespaces::namespace_key(ns))?
+        .as_ref()
+        .and_then(crate::rsm::moving::OwnerRow::from_json))
+}
+
+/// What this group's committed rows say of a queue it does not have.
+pub(crate) enum AbsentQueue {
+    /// It exists nowhere: the tenant's whole catalog is here, and no row
+    /// names it. A first contact may make it.
+    Nowhere,
+    /// Its row in the catalog, which is here, gives it to this group, and it
+    /// is gone: the row outlived it.
+    Deleted,
+    /// It would be here, in the tenant's home, which takes no write while it
+    /// moves.
+    Pausing,
+    Elsewhere(WrongGroup),
+    /// This group cannot tell: it is not the tenant's home, whose catalog
+    /// says where a queue is (the group named). A group a namespace left
+    /// forgets it whole once the copy it kept is deleted.
+    Unknown(WrongGroup),
+}
+
+/// Where queue `queue` of `tenant`, which this group does not have, is.
+pub(crate) fn absent_queue_committed<R: Reads + ?Sized>(
+    r: &R,
+    place: &GroupPlace,
+    tenant: &str,
+    queue: &str,
+) -> crate::rsm::store::Result<AbsentQueue> {
+    let pausing = match home_at(r, place, tenant, Some(queue))? {
+        Some(At::Here) => false,
+        Some(At::Pausing) => true,
+        Some(At::Elsewhere(w)) => return Ok(AbsentQueue::Elsewhere(w)),
+        None if place.group != place.default_group(tenant) => {
+            return Ok(AbsentQueue::Unknown(WrongGroup {
+                group: place.default_group(tenant),
+                namespace: None,
+                queue: Some(queue.to_string()),
+                placed: false,
+                version: None,
+            }))
+        }
+        None => false,
+    };
+    let Some(row) = committed_row(r, tenant, &namespaces::queue_key(queue))?
+        .as_ref()
+        .and_then(QueueRow::from_json)
+    else {
+        return Ok(match pausing {
+            true => AbsentQueue::Pausing,
+            false => AbsentQueue::Nowhere,
+        });
+    };
+    Ok(
+        match namespace_at(r, place, tenant, &row.namespace, Some(queue))? {
+            At::Here => AbsentQueue::Deleted,
+            At::Pausing => AbsentQueue::Pausing,
+            At::Elsewhere(w) => AbsentQueue::Elsewhere(w),
+        },
+    )
+}
+
 /// A pop names queue `queue` of `tenant`, which does not exist in this
-/// group: `Ok(Err(refusal))` when its home lives in another group, where the
-/// pop belongs. (One that exists here is here.)
+/// group: whether its first contact may make it, or the refusal that sends
+/// the pop to the group that has it, or to the catalog that names that group
+/// (`RaftFacade::pop_run` knows whether it was asked already). One that
+/// exists here is here. Until 2026-12-22 a group that is not the tenant's
+/// home answered such a pop empty: a consumer whose node still had the
+/// catalog from before a move found nothing once the copy the move left was
+/// deleted, whatever the queue held where it went.
 pub(crate) fn absent_queue_here_committed<R: Reads + ?Sized>(
     r: &R,
     place: &GroupPlace,
     tenant: &str,
     queue: &str,
 ) -> crate::rsm::store::Result<Result<bool, Refusal>> {
-    let home_row = committed_row(r, tenant, &namespaces::namespace_key(""))?;
-    if let Some(o) = home_row
-        .as_ref()
-        .and_then(crate::rsm::moving::OwnerRow::from_json)
-    {
-        match o.here(place.group) {
-            crate::rsm::moving::Here::Active => {}
-            crate::rsm::moving::Here::Frozen { .. } => {
-                return Ok(Err(Refusal::retry(
-                    "unavailable",
-                    format!(
-                        "tenant {tenant:?}'s home is pausing while it moves to another sub-cluster"
-                    ),
-                )));
-            }
-            crate::rsm::moving::Here::Moved { to }
-            | crate::rsm::moving::Here::Arriving { from: to }
-            | crate::rsm::moving::Here::Elsewhere { group: to } => {
-                return Ok(Err(Refusal::client(
-                    WRONG_GROUP,
-                    WrongGroup {
-                        group: to,
-                        namespace: Some(String::new()),
-                        queue: Some(queue.to_string()),
-                        placed: true,
-                        version: Some(o.version),
-                    }
-                    .message(),
-                )));
-            }
-        }
-    } else if place.group != place.default_group(tenant) {
-        return Ok(Ok(false));
-    }
-    let home = committed_row(r, tenant, &namespaces::queue_key(queue))?
-        .as_ref()
-        .and_then(QueueRow::from_json)
-        .map(|q| q.namespace);
-    match home {
-        None => Ok(Ok(true)),
-        Some(home) => {
-            Ok(namespace_here_committed(r, place, tenant, &home, Some(queue))?.map(|()| false))
-        }
-    }
+    Ok(match absent_queue_committed(r, place, tenant, queue)? {
+        AbsentQueue::Nowhere => Ok(true),
+        AbsentQueue::Deleted => Ok(false),
+        AbsentQueue::Pausing => Err(home_pauses(tenant)),
+        AbsentQueue::Elsewhere(w) | AbsentQueue::Unknown(w) => Err(refuse_to(&w)),
+    })
+}
+
+/// Where namespace `ns` of `tenant` is read, when not here. A home that
+/// moves is read until it has moved.
+pub(crate) fn namespace_read_at<R: Reads + ?Sized>(
+    r: &R,
+    place: &GroupPlace,
+    tenant: &str,
+    ns: &str,
+) -> crate::rsm::store::Result<Option<WrongGroup>> {
+    Ok(match namespace_at(r, place, tenant, ns, None)? {
+        At::Here | At::Pausing => None,
+        At::Elsewhere(w) => Some(w),
+    })
+}
+
+/// Where the rows this group has of namespace `ns` are served from now, by
+/// its owner row, or by the home's for a namespace with none of its own:
+/// `None` for here. The rows of a namespace that is frozen are here: whole,
+/// and as they stay until it moves. So are those of a queue made here with
+/// the label of a namespace placed elsewhere.
+pub(crate) fn rows_served_at<R: Reads + ?Sized>(
+    r: &R,
+    place: &GroupPlace,
+    tenant: &str,
+    ns: &str,
+    queue: Option<&str>,
+) -> crate::rsm::store::Result<Option<WrongGroup>> {
+    use crate::rsm::moving::Here;
+    let (of, row) = match owner_row_committed(r, tenant, ns)? {
+        Some(row) => (ns, row),
+        None => match owner_row_committed(r, tenant, "")? {
+            Some(row) => ("", row),
+            None => return Ok(None),
+        },
+    };
+    let group = match row.here(place.group) {
+        Here::Moved { to } => to,
+        Here::Arriving { from } => from,
+        Here::Active | Here::Frozen { .. } | Here::Elsewhere { .. } => return Ok(None),
+    };
+    Ok(Some(WrongGroup {
+        group,
+        namespace: Some(of.to_string()),
+        queue: queue.map(str::to_string),
+        placed: true,
+        version: Some(row.version),
+    }))
 }

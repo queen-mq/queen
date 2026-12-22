@@ -695,9 +695,9 @@ impl Rsm for GroupRouter {
             return self
                 .routed(
                     &ctx,
-                    |r, cat| r.group_of_queue(cat, &tenant, &req.queue),
-                    |g| {
-                        let (ctx, req) = (ctx.clone(), req.clone());
+                    |r, cat| Ok(r.group_of_queue(cat, &tenant, &req.queue)),
+                    |g, ctx| {
+                        let req = req.clone();
                         async move { g.pop_wildcard(ctx, req).await }
                     },
                 )
@@ -711,9 +711,9 @@ impl Rsm for GroupRouter {
             return self
                 .routed(
                     &ctx,
-                    |r, cat| r.group_of_queue(cat, &tenant, &req.queue),
-                    |g| {
-                        let (ctx, req) = (ctx.clone(), req.clone());
+                    |r, cat| Ok(r.group_of_queue(cat, &tenant, &req.queue)),
+                    |g, ctx| {
+                        let req = req.clone();
                         async move { g.pop_pinned(ctx, req).await }
                     },
                 )
@@ -727,9 +727,9 @@ impl Rsm for GroupRouter {
             return self
                 .routed(
                     &ctx,
-                    |r, cat| r.group_of_ns(cat, &tenant, &req.namespace),
-                    |g| {
-                        let (ctx, req) = (ctx.clone(), req.clone());
+                    |r, cat| Ok(r.group_of_ns(cat, &tenant, &req.namespace)),
+                    |g, ctx| {
+                        let req = req.clone();
                         async move { g.pop_discover(ctx, req).await }
                     },
                 )
@@ -745,8 +745,7 @@ impl Rsm for GroupRouter {
     }
     async fn renew(&self, ctx: ReqCtx, req: RenewReq) -> Result<RenewOut, RsmError> {
         if self.namespaces_on() {
-            let g = self.group_of_lease_id(&ctx.tenant, &req.lease_id);
-            return self.serving(g).renew(ctx, req).await;
+            return self.ns_renew(ctx, req).await;
         }
         self.serve(&ctx.tenant).renew(ctx, req).await
     }
@@ -772,8 +771,17 @@ impl Rsm for GroupRouter {
     }
     async fn depth(&self, ctx: ReqCtx, req: DepthReq) -> Result<DepthOut, RsmError> {
         if self.namespaces_on() {
-            let g = self.queue_group(&ctx, &req.queue).await;
-            return self.serving(g).depth(ctx, req).await;
+            let tenant = ctx.tenant.clone();
+            return self
+                .routed(
+                    &ctx,
+                    |r, cat| Ok(r.group_of_queue(cat, &tenant, &req.queue)),
+                    |g, ctx| {
+                        let req = req.clone();
+                        async move { g.depth(ctx, req).await }
+                    },
+                )
+                .await;
         }
         self.serve(&ctx.tenant).depth(ctx, req).await
     }
@@ -809,15 +817,33 @@ impl Rsm for GroupRouter {
     }
     async fn timer_peek(&self, ctx: ReqCtx, req: TimerPeekReq) -> Result<TimerReadOut, RsmError> {
         if self.namespaces_on() {
-            let g = self.queue_group(&ctx, &req.queue).await;
-            return self.serving(g).timer_peek(ctx, req).await;
+            let tenant = ctx.tenant.clone();
+            return self
+                .routed(
+                    &ctx,
+                    |r, cat| Ok(r.group_of_queue(cat, &tenant, &req.queue)),
+                    |g, ctx| {
+                        let req = req.clone();
+                        async move { g.timer_peek(ctx, req).await }
+                    },
+                )
+                .await;
         }
         self.serve(&ctx.tenant).timer_peek(ctx, req).await
     }
     async fn timers_list(&self, ctx: ReqCtx, req: TimersListReq) -> Result<TimerReadOut, RsmError> {
         if self.namespaces_on() {
-            let g = self.queue_group(&ctx, &req.queue).await;
-            return self.serving(g).timers_list(ctx, req).await;
+            let tenant = ctx.tenant.clone();
+            return self
+                .routed(
+                    &ctx,
+                    |r, cat| Ok(r.group_of_queue(cat, &tenant, &req.queue)),
+                    |g, ctx| {
+                        let req = req.clone();
+                        async move { g.timers_list(ctx, req).await }
+                    },
+                )
+                .await;
         }
         self.serve(&ctx.tenant).timers_list(ctx, req).await
     }
@@ -827,8 +853,17 @@ impl Rsm for GroupRouter {
         req: TimersCountReq,
     ) -> Result<TimerReadOut, RsmError> {
         if self.namespaces_on() {
-            let g = self.queue_group(&ctx, &req.queue).await;
-            return self.serving(g).timers_count(ctx, req).await;
+            let tenant = ctx.tenant.clone();
+            return self
+                .routed(
+                    &ctx,
+                    |r, cat| Ok(r.group_of_queue(cat, &tenant, &req.queue)),
+                    |g, ctx| {
+                        let req = req.clone();
+                        async move { g.timers_count(ctx, req).await }
+                    },
+                )
+                .await;
         }
         self.serve(&ctx.tenant).timers_count(ctx, req).await
     }

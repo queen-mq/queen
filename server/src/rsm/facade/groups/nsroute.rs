@@ -20,14 +20,17 @@
 //!
 //! Namespace placements and queue rows are read from the tenant's catalog
 //! (in its default group) and kept here per tenant ([`Catalogs`]). A placement
-//! row is written once and never changes; a queue's row goes when the queue is
-//! deleted. So the cache is stale by a missing row (the default group refuses
-//! a call it should not serve, and says where to go: [`WrongGroup`]) or by a
-//! row of a deleted queue (its namespace group answers that queue empty, and
-//! makes nothing, until the cache is read again). The router learns from it and
-//! sends the call again ([`REROUTES`] times at most). A cache older than
-//! [`CATALOG_TTL`] is read again in the background, for the calls whose
-//! answer cannot say it went astray (a read of a key that is absent here).
+//! changes when its namespace moves, and a queue's row goes when the queue is
+//! deleted, so the cache can be old, by any age: it is used at once, and read
+//! again in the background once it is older than [`CATALOG_TTL`]. What keeps
+//! an answer true is the group: it serves what is there and refuses the rest
+//! (`real/here.rs`), naming the group to ask when it knows it
+//! ([`WrongGroup`]). The router learns from the refusal, or reads the catalog
+//! when the group could not tell, and sends the call again ([`Way`],
+//! [`REROUTES`] times at most).
+//!
+//! A thing no catalog names (a partition or a dead letter by its id, a lease)
+//! is looked for: each group is asked until one has it.
 //!
 //! # Several groups in one call
 //!
@@ -51,8 +54,8 @@ use crate::namespaces::{self, PlacementRow, QueueRow, WrongGroup, CATALOG_KV_NS,
 use crate::rsm::facade::{
     AckOut, AckReq, ApiOut, ApiReq, ChangedAsk, KvFailure, KvListReq, KvOut, KvReq,
     PartitionsChanged, PushOut, PushReq, RecordFetch, RecordPush, RecordPushed, RecordsFetched,
-    RecordsHeld, ReqCtx, Rsm, RsmError, TimerReadOut, TimersAllReq, TimersOut, TimersReq, TxnOut,
-    TxnReq,
+    RecordsHeld, RenewOut, RenewReq, ReqCtx, Rsm, RsmError, TimerReadOut, TimersAllReq, TimersOut,
+    TimersReq, TxnOut, TxnReq,
 };
 
 use super::super::real::{
@@ -310,7 +313,8 @@ struct Cached {
     /// Swapped whole when the catalog is read again or a refusal teaches it
     /// something.
     catalog: arc_swap::ArcSwap<Catalog>,
-    /// When it was last read off its group ([`now_ms`]).
+    /// When it was last read off its group ([`now_ms`]); [`NEVER_READ`] for
+    /// one made of what refusals taught.
     read_at: AtomicU64,
     refreshing: AtomicBool,
     /// When a call last used it ([`now_ms`], stored at most every
@@ -318,6 +322,9 @@ struct Cached {
     /// for [`CATALOG_IDLE`] is dropped ([`Catalogs::drop_idle`]).
     used: AtomicU64,
 }
+
+/// [`Cached::read_at`] of a catalog no group was asked for yet.
+const NEVER_READ: u64 = u64::MAX;
 
 impl Cached {
     fn new(catalog: Arc<Catalog>, now: u64) -> Cached {
@@ -394,8 +401,11 @@ impl Catalogs {
         if now.saturating_sub(c.used.load(Ordering::Relaxed)) >= USED_EVERY_MS {
             c.used.store(now, Ordering::Relaxed);
         }
-        let age = now.saturating_sub(c.read_at.load(Ordering::Relaxed));
-        Some((c.catalog.load_full(), Duration::from_millis(age)))
+        let age = match c.read_at.load(Ordering::Relaxed) {
+            NEVER_READ => Duration::MAX,
+            at => Duration::from_millis(now.saturating_sub(at)),
+        };
+        Some((c.catalog.load_full(), age))
     }
 
     /// Drop the tenants no call used for `idle`: a tenant seen once is not
@@ -471,7 +481,9 @@ impl Catalogs {
         let cached = match map.get(tenant) {
             Some(c) => c.clone(),
             None => {
+                // Made of this one row: due to be read whole.
                 let c = Arc::new(Cached::new(Arc::new(Catalog::default()), now_ms()));
+                c.read_at.store(NEVER_READ, Ordering::Relaxed);
                 let mut next = (**map).clone();
                 next.insert(tenant.to_string(), c.clone());
                 self.by_tenant.store(Arc::new(next));
@@ -553,6 +565,51 @@ pub(super) fn wrong_of_rsm(e: &RsmError) -> Option<WrongGroup> {
     }
 }
 
+/// An error that can say that the call's objects live in another group.
+pub(super) trait Elsewhere: From<RsmError> {
+    fn elsewhere(&self) -> Option<WrongGroup>;
+}
+
+impl Elsewhere for RsmError {
+    fn elsewhere(&self) -> Option<WrongGroup> {
+        wrong_of_rsm(self)
+    }
+}
+
+impl From<RsmError> for KvFailure {
+    fn from(e: RsmError) -> KvFailure {
+        KvFailure::Rsm(e)
+    }
+}
+
+impl Elsewhere for KvFailure {
+    fn elsewhere(&self) -> Option<WrongGroup> {
+        wrong_of_kv(self)
+    }
+}
+
+/// Why a call cut by group ends early: an error, or one group's answer that
+/// is not a success, which is then the call's.
+enum Stop {
+    Error(RsmError),
+    Answer(ApiOut),
+}
+
+impl From<RsmError> for Stop {
+    fn from(e: RsmError) -> Stop {
+        Stop::Error(e)
+    }
+}
+
+impl Elsewhere for Stop {
+    fn elsewhere(&self) -> Option<WrongGroup> {
+        match self {
+            Stop::Error(e) => wrong_of_rsm(e),
+            Stop::Answer(_) => None,
+        }
+    }
+}
+
 fn wrong_of_kv(e: &KvFailure) -> Option<WrongGroup> {
     match e {
         KvFailure::Invalid { reason, detail, .. } if reason == namespaces::WRONG_GROUP => {
@@ -583,6 +640,52 @@ fn lost_its_way() -> RsmError {
 // Routing
 // ---------------------------------------------------------------------------
 
+/// How long a call refused again waits before it is sent again (twice as long
+/// the next time): while a namespace changes hands, a member that has not
+/// applied it yet and the group the namespace left name each other.
+const REROUTE_PAUSE: Duration = Duration::from_millis(20);
+
+/// A call on its way to the group that serves it: what it goes by, and what
+/// the refusals it met taught it.
+struct Way<'r> {
+    router: &'r GroupRouter,
+    cat: Arc<Catalog>,
+    /// What it is sent with: [`ReqCtx::placed_here`] once the catalog was
+    /// read for it.
+    ctx: ReqCtx,
+    refused: usize,
+}
+
+impl Way<'_> {
+    /// Groups refused the call, or parts of it: the placements they named go
+    /// into its catalog. `true` when one of them could not tell, so the
+    /// catalog must be read ([`Way::look_up`]). An error after [`REROUTES`]
+    /// refusals.
+    async fn learn(&mut self, wrong: &[WrongGroup]) -> Result<bool, RsmError> {
+        self.refused += 1;
+        if self.refused == REROUTES {
+            return Err(lost_its_way());
+        }
+        if self.refused > 1 {
+            tokio::time::sleep(REROUTE_PAUSE * (self.refused as u32 - 1)).await;
+        }
+        self.ctx.placed_here = false;
+        for w in wrong.iter().filter(|w| w.placed) {
+            self.cat = self.router.catalogs.learn(&self.ctx.tenant, w);
+        }
+        Ok(wrong.iter().any(|w| !w.placed))
+    }
+
+    /// Read the catalog for this call: the group it names then is the one
+    /// that says what exists. One that cannot be read leaves what it had.
+    async fn look_up(&mut self) {
+        if let Some(cat) = self.router.read_home(&self.ctx).await {
+            self.cat = cat;
+            self.ctx.placed_here = true;
+        }
+    }
+}
+
 impl GroupRouter {
     /// Whether this node runs namespace groups: only then is a call placed by
     /// the objects it names rather than by its tenant.
@@ -612,11 +715,24 @@ impl GroupRouter {
         self.reload_catalog(ctx).await
     }
 
-    /// Read `ctx.tenant`'s catalog now, following any `ns/` home redirect to
-    /// the tenant's active home sub-cluster. A read that fails leaves what was
-    /// cached (or nothing: every call then goes to the default group, which
-    /// refuses with the right group what it does not hold).
+    /// [`GroupRouter::read_home`]; a read that fails leaves what was cached
+    /// (or nothing: every call then goes to the default group, which refuses
+    /// with the right group what it does not hold).
     pub(super) async fn reload_catalog(&self, ctx: &ReqCtx) -> Arc<Catalog> {
+        match self.read_home(ctx).await {
+            Some(cat) => cat,
+            None => self
+                .catalogs
+                .get(&ctx.tenant)
+                .map(|(c, _)| c)
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Read `ctx.tenant`'s catalog now, following any `ns/` home redirect to
+    /// the tenant's active home sub-cluster, and keep it. `None` when it
+    /// cannot be read.
+    async fn read_home(&self, ctx: &ReqCtx) -> Option<Arc<Catalog>> {
         let mut d = self.default_group(&ctx.tenant);
         for _ in 0..4 {
             match read_catalog(&*self.group(d), ctx).await {
@@ -631,22 +747,24 @@ impl GroupRouter {
                     }
                     let cat = Arc::new(cat);
                     self.catalogs.put(&ctx.tenant, cat.clone());
-                    return cat;
+                    return Some(cat);
                 }
                 Err(e) => {
                     tracing::debug!(target: "rsm", tenant = %ctx.tenant, error = %e, "namespaces: the catalog could not be read");
-                    return self
-                        .catalogs
-                        .get(&ctx.tenant)
-                        .map(|(c, _)| c)
-                        .unwrap_or_default();
+                    return None;
                 }
             }
         }
-        self.catalogs
-            .get(&ctx.tenant)
-            .map(|(c, _)| c)
-            .unwrap_or_default()
+        None
+    }
+
+    async fn way(&self, ctx: &ReqCtx) -> Way<'_> {
+        Way {
+            router: self,
+            cat: self.catalog(ctx).await,
+            ctx: ctx.clone(),
+            refused: 0,
+        }
     }
 
     /// What a [`WrongGroup`] refusal teaches, and the catalog to route with
@@ -702,77 +820,157 @@ impl GroupRouter {
             .unwrap_or_else(|| self.default_group(tenant))
     }
 
-    /// Send a call of one object to the group `route` names in the tenant's
-    /// catalog; one refused for living elsewhere is sent again where the
-    /// refusal points.
-    pub(super) async fn routed<T, F, Fut>(
+    /// Send a call to the one group `route` names in the tenant's catalog;
+    /// one refused for living elsewhere is sent again where the refusal
+    /// points.
+    pub(super) async fn routed<T, E, F, Fut>(
         &self,
         ctx: &ReqCtx,
-        route: impl Fn(&GroupRouter, &Catalog) -> usize,
+        route: impl Fn(&GroupRouter, &Catalog) -> Result<usize, E>,
         call: F,
-    ) -> Result<T, RsmError>
+    ) -> Result<T, E>
     where
-        F: Fn(Arc<dyn Rsm>) -> Fut,
-        Fut: std::future::Future<Output = Result<T, RsmError>>,
+        E: Elsewhere,
+        F: Fn(Arc<dyn Rsm>, ReqCtx) -> Fut,
+        Fut: std::future::Future<Output = Result<T, E>>,
     {
-        let mut cat = self.catalog(ctx).await;
-        for _ in 0..REROUTES {
-            let g = route(self, &cat);
-            match call(self.group(g)).await {
-                Err(e) => match wrong_of_rsm(&e) {
-                    Some(w) => cat = self.learn(ctx, &w).await,
-                    None => {
-                        self.note(g);
-                        return Err(e);
-                    }
-                },
-                ok => {
-                    self.note(g);
-                    return ok;
-                }
+        let mut way = self.way(ctx).await;
+        loop {
+            let g = route(self, &way.cat)?;
+            let out = call(self.group(g), way.ctx.clone()).await;
+            let Some(w) = out.as_ref().err().and_then(Elsewhere::elsewhere) else {
+                self.note(g);
+                return out;
+            };
+            // What the refusal taught may not change this call's route (an
+            // alias that gives its KV namespace to another namespace is new,
+            // another of its queues moved): the whole catalog, then.
+            if way.learn(&[w]).await? || route(self, &way.cat)? == g {
+                way.look_up().await;
             }
         }
-        Err(lost_its_way())
     }
 
-    /// [`GroupRouter::routed`] for a KV call's failure type.
-    async fn routed_kv<T, F, Fut>(
+    /// The one group of `queues`, and of namespace `ns`, or the refusal of a
+    /// call that names objects of several ([`CROSS_NAMESPACE`]). The default
+    /// group for a call that names nothing.
+    fn one_group(
         &self,
-        ctx: &ReqCtx,
-        route: impl Fn(&GroupRouter, &Catalog) -> Result<usize, KvFailure>,
-        call: F,
-    ) -> Result<T, KvFailure>
-    where
-        F: Fn(Arc<dyn Rsm>) -> Fut,
-        Fut: std::future::Future<Output = Result<T, KvFailure>>,
-    {
-        let mut cat = self.catalog(ctx).await;
-        for _ in 0..REROUTES {
-            let g = route(self, &cat)?;
-            match call(self.group(g)).await {
-                Err(e) => match wrong_of_kv(&e) {
-                    Some(w) => {
-                        cat = self.learn(ctx, &w).await;
-                        // What the refusal taught may not change this call's
-                        // route: an alias that gives the KV namespace (or a
-                        // lock) to another namespace is new. Read the whole
-                        // catalog again.
-                        if route(self, &cat)? == g {
-                            cat = self.reload_catalog(ctx).await;
-                        }
-                    }
-                    None => {
-                        self.note(g);
-                        return Err(e);
-                    }
-                },
-                ok => {
-                    self.note(g);
-                    return ok;
-                }
+        cat: &Catalog,
+        tenant: &str,
+        queues: &[String],
+        ns: Option<&str>,
+    ) -> Result<usize, RsmError> {
+        let mut groups: Vec<usize> = queues
+            .iter()
+            .map(|q| self.group_of_queue(cat, tenant, q))
+            .chain(ns.map(|ns| self.group_of_ns(cat, tenant, ns)))
+            .collect();
+        groups.sort_unstable();
+        groups.dedup();
+        match groups.as_slice() {
+            [] => Ok(self.default_group(tenant)),
+            [g] => Ok(*g),
+            _ => Err(RsmError::Rejected {
+                code: CROSS_NAMESPACE.to_string(),
+                message: format!(
+                    "this call names queues that live in different raft groups ({groups:?}): \
+                     send one call per namespace"
+                ),
+            }),
+        }
+    }
+
+    /// The entries `todo` (indexes into `queues`, each entry's queue) by the
+    /// group `cat` places each one's queue in, in entry order within each
+    /// group.
+    fn by_group(
+        &self,
+        cat: &Catalog,
+        tenant: &str,
+        queues: &[&str],
+        todo: &[usize],
+    ) -> Vec<(usize, Vec<usize>)> {
+        let mut by: Vec<(usize, Vec<usize>)> = Vec::new();
+        for &i in todo {
+            let g = self.group_of_queue(cat, tenant, queues[i]);
+            match by.iter_mut().find(|(h, _)| *h == g) {
+                Some((_, idx)) => idx.push(i),
+                None => by.push((g, vec![i])),
             }
         }
-        Err(KvFailure::Rsm(lost_its_way()))
+        by
+    }
+
+    /// A call of entries that stand alone, each about one queue (`queues`):
+    /// every entry to the group of its queue, all groups at once, and the
+    /// entries a group refuses again where its refusal points. `call` sends
+    /// the entries of the indexes it is given and gives one answer for each,
+    /// and what else the group said. The answers in entry order, and all that
+    /// else.
+    async fn each_to_its_group<A, X, E, F, Fut>(
+        &self,
+        ctx: &ReqCtx,
+        queues: &[&str],
+        call: F,
+    ) -> Result<(Vec<A>, Vec<X>), E>
+    where
+        E: Elsewhere,
+        F: Fn(Arc<dyn Rsm>, ReqCtx, &[usize]) -> Fut,
+        Fut: std::future::Future<Output = Result<(Vec<A>, X), E>>,
+    {
+        let mut way = self.way(ctx).await;
+        let mut todo: Vec<usize> = (0..queues.len()).collect();
+        let mut out: Vec<Option<A>> = queues.iter().map(|_| None).collect();
+        let mut rest = Vec::new();
+        loop {
+            let by = self.by_group(&way.cat, &ctx.tenant, queues, &todo);
+            let answers = futures_util::future::join_all(
+                by.iter()
+                    .map(|(g, idx)| call(self.group(*g), way.ctx.clone(), idx)),
+            )
+            .await;
+            let (mut refused, mut wrong) = (Vec::new(), Vec::new());
+            for ((g, idx), answer) in by.into_iter().zip(answers) {
+                match answer {
+                    Ok((entries, x)) => {
+                        if entries.len() != idx.len() {
+                            return Err(RsmError::Internal(format!(
+                                "group {g} answered {} entries for the {} asked",
+                                entries.len(),
+                                idx.len()
+                            ))
+                            .into());
+                        }
+                        for (i, e) in idx.into_iter().zip(entries) {
+                            out[i] = Some(e);
+                        }
+                        rest.push(x);
+                    }
+                    Err(e) => match e.elsewhere() {
+                        Some(w) => {
+                            refused.push((g, idx));
+                            wrong.push(w);
+                        }
+                        None => return Err(e),
+                    },
+                }
+            }
+            if refused.is_empty() {
+                return Ok((out.into_iter().flatten().collect(), rest));
+            }
+            let mut unknown = way.learn(&wrong).await?;
+            for (g, idx) in &refused {
+                unknown |= idx
+                    .iter()
+                    .any(|&i| self.group_of_queue(&way.cat, &ctx.tenant, queues[i]) == *g);
+            }
+            if unknown {
+                way.look_up().await;
+            }
+            todo = refused.into_iter().flat_map(|(_, idx)| idx).collect();
+            todo.sort_unstable();
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -809,11 +1007,11 @@ impl GroupRouter {
         raw: bool,
     ) -> Result<KvOut, KvFailure> {
         let tenant = ctx.tenant.clone();
-        self.routed_kv(
+        self.routed(
             &ctx,
             |r, cat| r.kv_group(cat, &tenant, &req.ops),
-            |g| {
-                let (ctx, req) = (ctx.clone(), req.clone());
+            |g, ctx| {
+                let req = req.clone();
                 async move {
                     if raw {
                         g.kv_raw(ctx, req).await
@@ -832,11 +1030,11 @@ impl GroupRouter {
         req: KvListReq,
     ) -> Result<String, KvFailure> {
         let tenant = ctx.tenant.clone();
-        self.routed_kv(
+        self.routed(
             &ctx,
             |r, cat| Ok(r.group_of_kv_ns(cat, &tenant, &req.namespace, Some(req.prefix.as_str()))),
-            |g| {
-                let (ctx, req) = (ctx.clone(), req.clone());
+            |g, ctx| {
+                let req = req.clone();
                 async move { g.kv_list(ctx, req).await }
             },
         )
@@ -892,18 +1090,12 @@ impl GroupRouter {
         ctx: ReqCtx,
         req: TimersReq,
     ) -> Result<TimersOut, RsmError> {
-        let cat = self.catalog(&ctx).await;
-        // A call over several groups is refused before anything is sent.
-        self.timers_group(&cat, &ctx.tenant, &req.ops)?;
         let tenant = ctx.tenant.clone();
         self.routed(
             &ctx,
-            |r, cat| {
-                r.timers_group(cat, &tenant, &req.ops)
-                    .unwrap_or_else(|_| r.default_group(&tenant))
-            },
-            |g| {
-                let (ctx, req) = (ctx.clone(), req.clone());
+            |r, cat| r.timers_group(cat, &tenant, &req.ops),
+            |g, ctx| {
+                let req = req.clone();
                 async move { g.timers_apply(ctx, req).await }
             },
         )
@@ -1757,12 +1949,28 @@ impl GroupRouter {
 // The admin routes
 // ---------------------------------------------------------------------------
 
-/// The value of `key` in a query string (`a=1&b=2`), percent-decoded.
+/// The value of `key` in a query string (`a=1&b=2`), percent-decoded, a `+`
+/// as the space it is there.
 fn query_value(query: Option<&str>, key: &str) -> Option<String> {
     query?.split('&').find_map(|pair| {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        (k == key).then(|| percent_decode(v))
+        (k == key).then(|| percent_decode(&v.replace('+', " ")))
     })
+}
+
+/// The queue a route names in its path or its query; `None` when it names
+/// none there. One in the body is read by the route's handler.
+pub(crate) fn queue_of_route(req: &ApiReq) -> Option<String> {
+    let segs: Vec<&str> = req.path.trim_matches('/').split('/').collect();
+    match (req.method.as_str(), segs.as_slice()) {
+        (_, ["api", "v1", "resources", "queues", q, ..])
+        | ("GET", ["api", "v1", "status", "queues", q])
+        | (_, ["api", "v1", "consumer-groups", _, "queues", q, ..]) => Some(percent_decode(q)),
+        ("GET", ["api", "v1", "messages"]) | (_, ["api", "v1", "dlq"]) => {
+            query_value(req.query.as_deref(), "queue").filter(|q| !q.is_empty())
+        }
+        _ => None,
+    }
 }
 
 /// `s` as one path segment: everything but unreserved characters escaped.
@@ -1778,6 +1986,7 @@ fn percent_encode(s: &str) -> String {
     out
 }
 
+/// One path segment, decoded: a `+` in a path is a plus.
 fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
@@ -1795,7 +2004,6 @@ fn percent_decode(s: &str) -> String {
                     None => out.push(b'%'),
                 }
             }
-            b'+' => out.push(b' '),
             c => out.push(c),
         }
         i += 1;
@@ -1807,10 +2015,14 @@ fn percent_decode(s: &str) -> String {
 enum Target {
     /// The queue's group.
     Queue(String),
-    /// The group of a partition id (a decimal string).
-    Pid(String),
-    /// The group of a namespace.
-    Namespace(String),
+    /// The one group of the queues, and of the namespace, its body names; the
+    /// tenant's default group when it names none.
+    Body(Vec<String>, Option<String>),
+    /// The body's `entries`, each of one of these queues and answered on its
+    /// own.
+    Entries(Vec<String>),
+    /// Whichever group has the partition of this id.
+    Partition(String),
     /// Every group: a list or an aggregate, joined.
     Read,
     /// Every group: a change of what may live in any of them.
@@ -1860,60 +2072,56 @@ fn body_namespace(body: &[u8]) -> Option<String> {
         .map(str::to_string)
 }
 
+/// The partition a trace's body names (`handlers`: `partitionId`, or
+/// `partition_id`), its `data` skipped over.
+fn body_partition(body: &[u8]) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Of {
+        #[serde(rename = "partitionId", default)]
+        camel: Option<Value>,
+        #[serde(rename = "partition_id", default)]
+        snake: Option<Value>,
+    }
+    let of: Of = serde_json::from_slice(body).ok()?;
+    let id = of.camel.or(of.snake)?;
+    id.as_str().filter(|s| !s.is_empty()).map(str::to_string)
+}
+
 fn target_of(req: &ApiReq) -> Target {
+    if let Some(queue) = queue_of_route(req) {
+        return Target::Queue(queue);
+    }
     let segs: Vec<&str> = req.path.trim_matches('/').split('/').collect();
-    let m = req.method.as_str();
-    let numeric = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
-    match (m, segs.as_slice()) {
-        // A queue in the path.
-        (_, ["api", "v1", "resources", "queues", q, ..]) => Target::Queue(percent_decode(q)),
-        ("GET", ["api", "v1", "status", "queues", q]) => Target::Queue(percent_decode(q)),
-        (_, ["api", "v1", "consumer-groups", _, "queues", q, ..]) => {
-            Target::Queue(percent_decode(q))
-        }
+    match (req.method.as_str(), segs.as_slice()) {
         // A partition id in the path.
-        (_, ["api", "v1", "messages", pid, _, ..]) if numeric(pid) => Target::Pid(pid.to_string()),
-        ("GET", ["api", "v1", "traces", pid, _]) if numeric(pid) => Target::Pid(pid.to_string()),
-        // A queue in the query.
-        ("GET", ["api", "v1", "messages"]) | (_, ["api", "v1", "dlq"]) => {
-            match query_value(req.query.as_deref(), "queue").filter(|q| !q.is_empty()) {
-                Some(q) => Target::Queue(q),
-                None => Target::Read,
-            }
-        }
-        // A feed read: routed by its `namespace` when named, else by its queues.
+        (_, ["api", "v1", "messages", pid, _, ..]) => Target::Partition(percent_decode(pid)),
+        // No queue in the query (`queue_of_route`): all of them.
+        ("GET", ["api", "v1", "messages"]) | (_, ["api", "v1", "dlq"]) => Target::Read,
+        // Queues in the body, a namespace too for a feed.
         ("POST", ["api", "v1", "feed"]) => {
-            if let Some(ns) = body_namespace(&req.body) {
-                Target::Namespace(ns)
-            } else {
-                let qs = body_queues(&req.body);
-                match qs.as_slice() {
-                    [q, ..] => Target::Queue(q.clone()),
-                    [] => Target::Default,
-                }
-            }
+            Target::Body(body_queues(&req.body), body_namespace(&req.body))
+        }
+        ("POST", ["api", "v1", "partitions", "changed"]) => {
+            Target::Body(body_queues(&req.body), None)
         }
         // Consumer-group positions: by queue when `entries` names queues;
         // across every sub-cluster when `entries` is absent (Kafka OffsetFetch
         // with topics = null).
-        ("POST", ["api", "v1", "consumer-groups", "positions"]) => {
-            let qs = body_queues(&req.body);
-            match qs.as_slice() {
-                [q, ..] => Target::Queue(q.clone()),
-                [] => Target::Read,
-            }
+        ("POST", ["api", "v1", "consumer-groups", "positions"]) => match body_queues(&req.body) {
+            queues if queues.is_empty() => Target::Read,
+            queues => Target::Entries(queues),
+        },
+        ("POST", ["api", "v1", "fetch"]) | ("POST", ["api", "v1", "fetch", "offsets"]) => {
+            Target::Entries(body_queues(&req.body))
         }
-        // A queue in the body.
-        ("POST", ["api", "v1", "fetch"])
-        | ("POST", ["api", "v1", "fetch", "offsets"])
-        | ("POST", ["api", "v1", "partitions", "changed"])
-        | ("POST", ["api", "v1", "traces"]) => {
-            let qs = body_queues(&req.body);
-            match qs.as_slice() {
-                [q, ..] => Target::Queue(q.clone()),
-                [] => Target::Default,
-            }
-        }
+        // A trace is kept where its partition is. The traces of one message
+        // may be in two groups: those written before its namespace moved stay
+        // where they were written.
+        ("POST", ["api", "v1", "traces"]) => match body_partition(&req.body) {
+            Some(pid) => Target::Partition(pid),
+            None => Target::Default,
+        },
+        ("GET", ["api", "v1", "traces", _, _]) => Target::Read,
         ("POST", ["api", "v1", "dlq", _, "replay"]) => Target::Search,
         // Lists and aggregates of the tenant.
         ("GET", ["api", "v1", "resources", "queues"])
@@ -1927,8 +2135,7 @@ fn target_of(req: &ApiReq) -> Target {
         | ("GET", ["api", "v1", "status", "queues"])
         | ("GET", ["api", "v1", "status", "analytics"])
         | ("GET", ["api", "v1", "analytics", ..])
-        | ("GET", ["api", "v1", "traces", "names"])
-        | ("GET", ["api", "v1", "traces", "by-name", _]) => Target::Read,
+        | ("GET", ["api", "v1", "traces", "names"]) => Target::Read,
         // Changes of everything the tenant has, wherever it lives.
         ("DELETE", ["api", "v1", "resources", "tenant"])
         | ("DELETE", ["api", "v1", "consumer-groups", _])
@@ -2010,25 +2217,34 @@ impl GroupRouter {
                 .trim_matches('/')
                 .strip_prefix("api/v1/ephemeral/queue/")
                 .filter(|q| !q.is_empty() && !q.contains('/'))
-                .map(percent_decode);
+                // The name itself (`handlers/ephemeral.rs`), not encoded.
+                .map(str::to_string);
             if let Some(q) = eph_q {
                 return self.ns_ephemeral_delete(ctx, req, &q).await;
             }
         }
-        if let Some(out) = self.body_queues_across_groups(&ctx, &req).await {
-            return out;
-        }
         let tenant = ctx.tenant.clone();
         match target_of(&req) {
             Target::Queue(q) => self.api_of_queue(ctx, req, &q).await,
-            Target::Pid(pid) => {
-                let g = self.group_of_pid_text(&tenant, &pid);
-                self.serving(g).api(ctx, req).await
+            Target::Body(queues, ns) => {
+                self.routed(
+                    &ctx,
+                    |r, cat| r.one_group(cat, &tenant, &queues, ns.as_deref()),
+                    |g, ctx| {
+                        let req = req.clone();
+                        async move { g.api(ctx, req).await }
+                    },
+                )
+                .await
             }
-            Target::Namespace(ns) => {
-                let cat = self.catalog(&ctx).await;
-                let g = self.group_of_ns(&cat, &tenant, &ns);
-                self.serving(g).api(ctx, req).await
+            Target::Entries(queues) => self.api_entries(ctx, req, &queues).await,
+            Target::Partition(id) => {
+                let first = self.group_of_pid_text(&tenant, &id);
+                self.api_where_found(ctx, req, first).await
+            }
+            Target::Search => {
+                let first = self.default_group(&tenant);
+                self.api_where_found(ctx, req, first).await
             }
             Target::Read => self.api_everywhere(ctx, req, false).await,
             Target::Write => {
@@ -2040,136 +2256,127 @@ impl GroupRouter {
                 }
                 out
             }
-            Target::Search => {
-                for g in self.group_order(&tenant) {
-                    let out = self.group(g).api(ctx.clone(), req.clone()).await?;
-                    if out.status != 404 {
-                        self.note(g);
-                        return Ok(out);
-                    }
-                }
-                self.serve(&tenant).api(ctx, req).await
-            }
             Target::Default => self.serve(&tenant).api(ctx, req).await,
         }
     }
 
-    /// A call with queues in its body ([`target_of`]'s "a queue in the body")
-    /// whose queues live in more than one group. A read answered entry by
-    /// entry (`POST /api/v1/fetch`, `/api/v1/fetch/offsets`) is cut by group
-    /// ([`GroupRouter::api_entries_by_group`]); any other such call is
-    /// refused with `cross_namespace`. Sent whole to its first queue's group,
-    /// as before, the other groups' queues were answered as unknown
-    /// (UNKNOWN_TOPIC_OR_PARTITION, no records) although they hold data.
-    /// `None`: not such a call, or its queues live in one group.
-    async fn body_queues_across_groups(
+    /// A call about one thing only its group can find: a partition, or a dead
+    /// letter, by its id. Each group is asked, `first` before the others,
+    /// until one has it. A group whose copy of it a move left there names the
+    /// group that has it now, asked next, which then answers for good
+    /// ([`ReqCtx::placed_here`]). Until 2026-12-22 a partition id went once to
+    /// the group that numbered it, so after a move its messages were read from
+    /// the copy, and not found once that was deleted.
+    async fn api_where_found(
         &self,
-        ctx: &ReqCtx,
-        req: &ApiReq,
-    ) -> Option<Result<ApiOut, RsmError>> {
-        let segs: Vec<&str> = req.path.trim_matches('/').split('/').collect();
-        let by_entry = match (req.method.as_str(), segs.as_slice()) {
-            ("POST", ["api", "v1", "fetch"])
-            | ("POST", ["api", "v1", "fetch", "offsets"])
-            | ("POST", ["api", "v1", "consumer-groups", "positions"]) => true,
-            ("POST", ["api", "v1", "feed"])
-            | ("POST", ["api", "v1", "partitions", "changed"])
-            | ("POST", ["api", "v1", "traces"]) => false,
-            _ => return None,
-        };
-        let queues = body_queues(&req.body);
-        let feed_ns = if segs.as_slice() == ["api", "v1", "feed"] {
-            body_namespace(&req.body)
-        } else {
-            None
-        };
-        if queues.len() < 2 && (feed_ns.is_none() || queues.is_empty()) {
-            return None;
-        }
-        let cat = self.catalog(ctx).await;
-        let mut groups: Vec<usize> = queues
-            .iter()
-            .map(|q| self.group_of_queue(&cat, &ctx.tenant, q))
+        ctx: ReqCtx,
+        req: ApiReq,
+        first: usize,
+    ) -> Result<ApiOut, RsmError> {
+        let others = self.group_order(&ctx.tenant);
+        let mut left: std::collections::VecDeque<usize> = std::iter::once(first)
+            .chain(others.into_iter().filter(|g| *g != first))
             .collect();
-        if let Some(ns) = &feed_ns {
-            groups.push(self.group_of_ns(&cat, &ctx.tenant, ns));
+        let mut way = Way {
+            router: self,
+            cat: Arc::default(),
+            ctx,
+            refused: 0,
+        };
+        let mut miss: Option<Result<ApiOut, RsmError>> = None;
+        while let Some(g) = left.pop_front() {
+            let out = self.group(g).api(way.ctx.clone(), req.clone()).await;
+            if let Some(w) = out.as_ref().err().and_then(wrong_of_rsm) {
+                way.learn(std::slice::from_ref(&w)).await?;
+                way.ctx.placed_here = true;
+                left.retain(|h| *h != w.group);
+                if w.group < self.group_count() {
+                    left.push_front(w.group);
+                }
+                continue;
+            }
+            match &out {
+                Ok(o) if o.status != 404 => {
+                    self.note(g);
+                    return out;
+                }
+                // An error outlives a "not found": the thing may be there.
+                Err(_) if !matches!(miss, Some(Err(_))) => miss = Some(out),
+                _ => {
+                    miss.get_or_insert(out);
+                }
+            }
         }
-        groups.sort_unstable();
-        groups.dedup();
-        if groups.len() < 2 {
-            return None;
-        }
-        if !by_entry {
-            return Some(Err(RsmError::Rejected {
-                code: CROSS_NAMESPACE.to_string(),
-                message: format!(
-                    "this call names queues that live in different raft groups ({groups:?}): \
-                     send one call per namespace"
-                ),
-            }));
-        }
-        Some(self.api_entries_by_group(ctx, req).await)
+        miss.unwrap_or_else(|| Err(lost_its_way()))
     }
 
-    /// A read whose body's `entries` name queues of several groups: each
-    /// group asked for its own entries (the rest of the body as sent), every
-    /// group at once; the answers' `entries`, one per entry asked, put back
-    /// in the order asked. The first group's answer that is not a success is
-    /// the answer.
-    async fn api_entries_by_group(&self, ctx: &ReqCtx, req: &ApiReq) -> Result<ApiOut, RsmError> {
-        let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
-        let entries: Vec<Value> = body
-            .get("entries")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let by = self
-            .by_group(
-                ctx,
-                entries
-                    .iter()
-                    .map(|e| e.get("queue").and_then(Value::as_str).unwrap_or("")),
-            )
-            .await;
-        let answers = futures_util::future::join_all(by.into_iter().map(|(g, idx)| {
-            let mut part = body.clone();
-            part["entries"] = Value::Array(idx.iter().map(|&i| entries[i].clone()).collect());
-            let sub = ApiReq {
-                body: part.to_string().into_bytes(),
-                ..req.clone()
+    /// A read answered entry by entry (`POST /api/v1/fetch`,
+    /// `/api/v1/fetch/offsets`, `/api/v1/consumer-groups/positions`), its
+    /// entries of `queues`: whole, as sent, to the one group they live in;
+    /// else each group is asked for its own entries, the rest of the body as
+    /// sent, and the answers' `entries` are put back in the order asked. The
+    /// first group's answer that is not a success is the answer.
+    async fn api_entries(
+        &self,
+        ctx: ReqCtx,
+        req: ApiReq,
+        queues: &[String],
+    ) -> Result<ApiOut, RsmError> {
+        let cat = self.catalog(&ctx).await;
+        if let Ok(g) = self.one_group(&cat, &ctx.tenant, queues, None) {
+            let out = self.group(g).api(ctx.clone(), req.clone()).await;
+            let Some(w) = out.as_ref().err().and_then(wrong_of_rsm) else {
+                self.note(g);
+                return out;
             };
-            let (group, ctx) = (self.group(g), ctx.clone());
-            async move { (g, idx, group.api(ctx, sub).await) }
-        }))
-        .await;
-        let mut out: Vec<Value> = vec![Value::Null; entries.len()];
-        let mut first: Option<Value> = None;
-        for (g, idx, answer) in answers {
-            let answer = answer?;
-            if !is_ok(answer.status) {
-                return Ok(answer);
+            if w.placed {
+                self.catalogs.learn(&ctx.tenant, &w);
             }
-            let v: Value = serde_json::from_str(&answer.body).unwrap_or(Value::Null);
-            let got = v
+        }
+        let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+        let entries = match req.path.trim_matches('/') {
+            "api/v1/fetch" => crate::rsm::facade::real::distinct_fetch_entries(&body),
+            _ => body
                 .get("entries")
                 .and_then(Value::as_array)
                 .cloned()
-                .unwrap_or_default();
-            if got.len() != idx.len() {
-                return Err(RsmError::Internal(format!(
-                    "group {g} answered {} entries for the {} asked",
-                    got.len(),
-                    idx.len()
-                )));
+                .unwrap_or_default(),
+        };
+        let of: Vec<&str> = entries
+            .iter()
+            .map(|e| e.get("queue").and_then(Value::as_str).unwrap_or(""))
+            .collect();
+        let answered = self
+            .each_to_its_group(&ctx, &of, |group, ctx, idx| {
+                let mut part = body.clone();
+                part["entries"] = idx.iter().map(|&i| entries[i].clone()).collect();
+                let sub = ApiReq {
+                    body: part.to_string().into_bytes(),
+                    ..req.clone()
+                };
+                async move {
+                    let out = group.api(ctx, sub).await?;
+                    if !is_ok(out.status) {
+                        return Err(Stop::Answer(out));
+                    }
+                    let mut v: Value = serde_json::from_str(&out.body).unwrap_or(Value::Null);
+                    let got = match v.get_mut("entries").map(Value::take) {
+                        Some(Value::Array(got)) => got,
+                        _ => Vec::new(),
+                    };
+                    Ok((got, v))
+                }
+            })
+            .await;
+        match answered {
+            Ok((entries, rest)) => {
+                let mut v = rest.into_iter().next().unwrap_or_else(|| json!({}));
+                v["entries"] = Value::Array(entries);
+                Ok(joined(200, v))
             }
-            for (k, e) in got.into_iter().enumerate() {
-                out[idx[k]] = e;
-            }
-            first.get_or_insert(v);
+            Err(Stop::Answer(out)) => Ok(out),
+            Err(Stop::Error(e)) => Err(e),
         }
-        let mut v = first.unwrap_or_else(|| json!({}));
-        v["entries"] = Value::Array(out);
-        Ok(joined(200, v))
     }
 
     /// The groups in the order a fan-out reads them: the tenant's default
@@ -2182,42 +2389,46 @@ impl GroupRouter {
             .collect()
     }
 
-    /// An admin route of one queue: to its group; again where a refusal
+    /// An admin route of one queue: to its group, again where a refusal
     /// points; and a `404` from a group the cached catalog chose is checked
-    /// against a fresh read of the catalog once.
+    /// against a fresh read of the catalog once (a member of the default group
+    /// that has not applied the queue's row yet says that too).
     async fn api_of_queue(
         &self,
         ctx: ReqCtx,
         req: ApiReq,
         queue: &str,
     ) -> Result<ApiOut, RsmError> {
-        let tenant = ctx.tenant.clone();
-        let out = self
-            .routed(
-                &ctx,
-                |r, cat| r.group_of_queue(cat, &tenant, queue),
-                |g| {
-                    let (ctx, req) = (ctx.clone(), req.clone());
-                    async move { g.api(ctx, req).await }
-                },
-            )
-            .await?;
+        let mut out = self.api_at_queue(&ctx, &req, queue).await?;
+        if out.status == 404 {
+            let before = self.queue_group(&ctx, queue).await;
+            let fresh = self.reload_catalog(&ctx).await;
+            if self.group_of_queue(&fresh, &ctx.tenant, queue) != before {
+                out = self.api_at_queue(&ctx, &req, queue).await?;
+            }
+        }
         if is_ok(out.status) && is_queue_delete(&req) {
             self.unassign_deleted(&ctx, queue).await;
         }
-        if out.status != 404 {
-            return Ok(out);
-        }
-        let before = {
-            let cat = self.catalog(&ctx).await;
-            self.group_of_queue(&cat, &tenant, queue)
-        };
-        let fresh = self.reload_catalog(&ctx).await;
-        let now = self.group_of_queue(&fresh, &tenant, queue);
-        if now == before {
-            return Ok(out);
-        }
-        self.serving(now).api(ctx, req).await
+        Ok(out)
+    }
+
+    /// `req` sent to the group of `queue`.
+    async fn api_at_queue(
+        &self,
+        ctx: &ReqCtx,
+        req: &ApiReq,
+        queue: &str,
+    ) -> Result<ApiOut, RsmError> {
+        self.routed(
+            ctx,
+            |r, cat| Ok(r.group_of_queue(cat, &ctx.tenant, queue)),
+            |g, ctx| {
+                let req = req.clone();
+                async move { g.api(ctx, req).await }
+            },
+        )
+        .await
     }
 
     /// `POST /api/v1/ephemeral/configure`: route to the namespace's sub-cluster
@@ -2300,9 +2511,9 @@ impl GroupRouter {
         let out = self
             .routed(
                 &ctx,
-                |r, cat| r.group_of_eph_queue(cat, &tenant, queue),
-                |g| {
-                    let (ctx, req) = (ctx.clone(), req.clone());
+                |r, cat| Ok(r.group_of_eph_queue(cat, &tenant, queue)),
+                |g, ctx| {
+                    let req = req.clone();
                     async move { g.api(ctx, req).await }
                 },
             )
@@ -2858,24 +3069,22 @@ impl GroupRouter {
         if let Some(old) = cat.queues.get(&queue).cloned() {
             // A row of a queue that is gone (its delete's row removal did not
             // happen): the name is free again.
-            if label.as_deref() != Some(old.as_str()) {
-                let og = self.group_of_ns(&cat, &tenant, &old);
-                if !self.queue_exists_in(&ctx, og, &queue).await? {
-                    let op = crate::rsm::planner::catalog::CatalogOp::UnassignQueue {
-                        queue: queue.clone(),
-                        namespace: old,
-                    };
-                    if let Err(e) = self.group(d).catalog_change(next_ctx(&ctx), op).await {
-                        return Ok(catalog_refused(&e));
-                    }
-                    self.catalogs.forget(&tenant);
+            if label.as_deref() != Some(old.as_str()) && !self.queue_exists(&ctx, &queue).await? {
+                let op = crate::rsm::planner::catalog::CatalogOp::UnassignQueue {
+                    queue: queue.clone(),
+                    namespace: old,
+                };
+                if let Err(e) = self.group(d).catalog_change(next_ctx(&ctx), op).await {
+                    return Ok(catalog_refused(&e));
                 }
+                self.catalogs.forget(&tenant);
             }
         }
-        let mut cat = self.catalog(&ctx).await;
-        for _ in 0..REROUTES {
+        let mut way = self.way(&ctx).await;
+        loop {
+            let cat = &mut way.cat;
             if let Some(home) = &label {
-                let g = self.group_of_ns(&cat, &tenant, home);
+                let g = self.group_of_ns(cat, &tenant, home);
                 if g != d && cat.queues.get(&queue) != Some(home) {
                     let op = crate::rsm::planner::catalog::CatalogOp::AssignQueue {
                         queue: queue.clone(),
@@ -2884,7 +3093,7 @@ impl GroupRouter {
                     if let Err(e) = self.group(d).catalog_change(next_ctx(&ctx), op).await {
                         return Ok(catalog_refused(&e));
                     }
-                    cat = self.catalogs.learn(
+                    *cat = self.catalogs.learn(
                         &tenant,
                         &WrongGroup {
                             group: g,
@@ -2896,24 +3105,20 @@ impl GroupRouter {
                     );
                 }
             }
-            let g = self
-                .configure_target(&cat, &tenant, &queue, label.as_deref())
-                .1;
-            match self.group(g).api(ctx.clone(), req.clone()).await {
-                Err(e) => match wrong_of_rsm(&e) {
-                    Some(w) => cat = self.learn(&ctx, &w).await,
-                    None => {
-                        self.note(g);
-                        return Err(e);
-                    }
-                },
-                ok => {
-                    self.note(g);
-                    return ok;
-                }
+            let to = |cat: &Catalog| {
+                self.configure_target(cat, &tenant, &queue, label.as_deref())
+                    .1
+            };
+            let g = to(cat);
+            let out = self.group(g).api(ctx.clone(), req.clone()).await;
+            let Some(w) = out.as_ref().err().and_then(wrong_of_rsm) else {
+                self.note(g);
+                return out;
+            };
+            if way.learn(&[w]).await? || to(&way.cat) == g {
+                way.look_up().await;
             }
         }
-        Err(lost_its_way())
     }
 
     /// A queue deleted in a namespace group: its catalog row on the default
@@ -2939,20 +3144,20 @@ impl GroupRouter {
         }
     }
 
-    /// Whether queue `queue` of `ctx.tenant` exists in group `g`.
-    async fn queue_exists_in(&self, ctx: &ReqCtx, g: usize, queue: &str) -> Result<bool, RsmError> {
-        let out = self
-            .group(g)
-            .api(
-                next_ctx(ctx),
-                ApiReq {
-                    method: "GET".into(),
-                    path: format!("/api/v1/resources/queues/{}", percent_encode(queue)),
-                    query: None,
-                    body: Vec::new(),
-                },
-            )
-            .await?;
+    /// Whether queue `queue` of `ctx.tenant` exists, asked where its catalog
+    /// row says it is. Until 2026-12-22 it was asked once where the cached
+    /// catalog said: after a move, once the copy the move left was deleted, a
+    /// configure through a node with the old catalog took the row of a queue
+    /// full of messages for a leftover, removed it, and made a second, empty
+    /// queue of that name in the default group.
+    async fn queue_exists(&self, ctx: &ReqCtx, queue: &str) -> Result<bool, RsmError> {
+        let req = ApiReq {
+            method: "GET".into(),
+            path: format!("/api/v1/resources/queues/{}", percent_encode(queue)),
+            query: None,
+            body: Vec::new(),
+        };
+        let out = self.api_at_queue(&next_ctx(ctx), &req, queue).await?;
         Ok(out.status != 404)
     }
 
@@ -3378,45 +3583,6 @@ fn catalog_refused(e: &RsmError) -> ApiOut {
 // ---------------------------------------------------------------------------
 
 impl GroupRouter {
-    /// The entries of a record read by group (`queues`: each entry's queue),
-    /// in entry order within each group.
-    async fn by_group<'q>(
-        &self,
-        ctx: &ReqCtx,
-        queues: impl Iterator<Item = &'q str>,
-    ) -> Vec<(usize, Vec<usize>)> {
-        let cat = self.catalog(ctx).await;
-        let mut by: Vec<(usize, Vec<usize>)> = Vec::new();
-        for (i, q) in queues.enumerate() {
-            let g = self.group_of_queue(&cat, &ctx.tenant, q);
-            match by.iter_mut().find(|(h, _)| *h == g) {
-                Some((_, idx)) => idx.push(i),
-                None => by.push((g, vec![i])),
-            }
-        }
-        by
-    }
-
-    /// The entries `todo` (indexes into `entries`) by the group `cat` places
-    /// each one's queue in, in entry order within each group.
-    fn by_group_in(
-        &self,
-        cat: &Catalog,
-        tenant: &str,
-        entries: &[RecordFetch],
-        todo: &[usize],
-    ) -> Vec<(usize, Vec<usize>)> {
-        let mut by: Vec<(usize, Vec<usize>)> = Vec::new();
-        for &i in todo {
-            let g = self.group_of_queue(cat, tenant, &entries[i].queue);
-            match by.iter_mut().find(|(h, _)| *h == g) {
-                Some((_, idx)) => idx.push(i),
-                None => by.push((g, vec![i])),
-            }
-        }
-        by
-    }
-
     /// A record read: each entry to the group its queue's namespace lives
     /// in; the entries a group refuses as living elsewhere go again where
     /// the refusal points. Until 2026-12-21 a fetch went once to the group
@@ -3446,9 +3612,11 @@ impl GroupRouter {
         }
         if max_wait_ms > 0 && min_bytes > 0 && entries.len() > 1 {
             let cat = self.catalog(&ctx).await;
-            let todo: Vec<usize> = (0..entries.len()).collect();
-            let by = self.by_group_in(&cat, &ctx.tenant, &entries, &todo);
-            if by.len() > 1 {
+            let g = self.group_of_queue(&cat, &ctx.tenant, &entries[0].queue);
+            if entries
+                .iter()
+                .any(|e| self.group_of_queue(&cat, &ctx.tenant, &e.queue) != g)
+            {
                 let first = self.ns_fetch_records_pass(&ctx, &entries, 0, 0).await?;
                 let first_bytes = Self::fetched_payload_bytes(&first.entries);
                 if first_bytes >= min_bytes {
@@ -3482,7 +3650,8 @@ impl GroupRouter {
         use futures_util::stream::{FuturesUnordered, StreamExt};
         let cat = self.catalog(ctx).await;
         let todo: Vec<usize> = (0..entries.len()).collect();
-        let by = self.by_group_in(&cat, &ctx.tenant, entries, &todo);
+        let queues: Vec<&str> = entries.iter().map(|e| e.queue.as_str()).collect();
+        let by = self.by_group(&cat, &ctx.tenant, &queues, &todo);
         if by.len() <= 1 {
             return self
                 .ns_fetch_records_pass(ctx, entries, max_wait_ms, min_bytes)
@@ -3521,9 +3690,9 @@ impl GroupRouter {
             let a = match res {
                 Ok(a) => a,
                 Err(e) => match wrong_of_rsm(&e) {
-                    Some(w) => {
+                    // Where it went is found by the pass.
+                    Some(_) => {
                         drop(futs);
-                        let _ = self.learn(ctx, &w).await;
                         return self.ns_fetch_records_pass(ctx, entries, 0, 0).await;
                     }
                     None => return Err(e),
@@ -3588,64 +3757,38 @@ impl GroupRouter {
         max_wait_ms: u64,
         min_bytes: usize,
     ) -> Result<RecordsHeld, RsmError> {
-        let mut cat = self.catalog(ctx).await;
-        let mut todo: Vec<usize> = (0..entries.len()).collect();
-        let mut out: Vec<Option<RecordsFetched>> = (0..entries.len()).map(|_| None).collect();
-        let mut held: Option<crate::membudget::Permit> = None;
-        let (mut waited, mut no_room) = (false, None::<Duration>);
-        for _ in 0..REROUTES {
-            let by = self.by_group_in(&cat, &ctx.tenant, entries, &todo);
-            let answers = futures_util::future::join_all(by.into_iter().map(|(g, idx)| {
+        let queues: Vec<&str> = entries.iter().map(|e| e.queue.as_str()).collect();
+        let (fetched, parts) = self
+            .each_to_its_group(ctx, &queues, |group, ctx, idx| {
                 let part: Vec<RecordFetch> = idx.iter().map(|&i| entries[i].clone()).collect();
-                let (group, ctx) = (self.group(g), ctx.clone());
                 async move {
-                    (
-                        idx,
-                        group.fetch_records(ctx, part, max_wait_ms, min_bytes).await,
-                    )
+                    let asked = part.len();
+                    let mut a = group
+                        .fetch_records(ctx, part, max_wait_ms, min_bytes)
+                        .await?;
+                    let mut got = std::mem::take(&mut a.entries);
+                    got.resize_with(asked, RecordsFetched::default);
+                    Ok::<_, RsmError>((got, a))
                 }
-            }))
-            .await;
-            let (mut again, mut wrong) = (Vec::new(), None::<WrongGroup>);
-            for (idx, a) in answers {
-                let a = match a {
-                    Ok(a) => a,
-                    Err(e) => match wrong_of_rsm(&e) {
-                        Some(w) => {
-                            again.extend(idx);
-                            wrong.get_or_insert(w);
-                            continue;
-                        }
-                        None => return Err(e),
-                    },
-                };
-                for (k, e) in a.entries.into_iter().enumerate() {
-                    if let Some(&i) = idx.get(k) {
-                        out[i] = Some(e);
-                    }
+            })
+            .await?;
+        let mut all = RecordsHeld {
+            entries: fetched,
+            held: None,
+            waited: false,
+            no_room: None,
+        };
+        for a in parts {
+            if let Some(p) = a.held {
+                match all.held.as_mut() {
+                    Some(h) => h.absorb(p),
+                    None => all.held = Some(p),
                 }
-                if let Some(p) = a.held {
-                    match held.as_mut() {
-                        Some(h) => h.absorb(p),
-                        None => held = Some(p),
-                    }
-                }
-                waited |= a.waited;
-                no_room = no_room.max(a.no_room);
             }
-            let Some(w) = wrong else {
-                return Ok(RecordsHeld {
-                    entries: out.into_iter().map(Option::unwrap_or_default).collect(),
-                    held,
-                    waited,
-                    no_room,
-                });
-            };
-            cat = self.learn(ctx, &w).await;
-            again.sort_unstable();
-            todo = again;
+            all.waited |= a.waited;
+            all.no_room = all.no_room.max(a.no_room);
         }
-        Err(lost_its_way())
+        Ok(all)
     }
 
     /// Total payload bytes across a slice of fetched entries.
@@ -3664,49 +3807,19 @@ impl GroupRouter {
         max_wait_ms: u64,
         min_bytes: usize,
     ) -> Result<Vec<RecordsFetched>, RsmError> {
-        let mut cat = self.catalog(&ctx).await;
-        let mut todo: Vec<usize> = (0..entries.len()).collect();
-        let mut out: Vec<Option<RecordsFetched>> = (0..entries.len()).map(|_| None).collect();
-        for _ in 0..REROUTES {
-            let by = self.by_group_in(&cat, &ctx.tenant, &entries, &todo);
-            let answers = futures_util::future::join_all(by.into_iter().map(|(g, idx)| {
+        let queues: Vec<&str> = entries.iter().map(|e| e.queue.as_str()).collect();
+        let (fetched, _) = self
+            .each_to_its_group(&ctx, &queues, |group, ctx, idx| {
                 let part: Vec<RecordFetch> = idx.iter().map(|&i| entries[i].clone()).collect();
-                let (group, ctx) = (self.group(g), ctx.clone());
                 async move {
-                    (
-                        idx,
-                        group.fetch_log(ctx, part, max_wait_ms, min_bytes).await,
-                    )
+                    let asked = part.len();
+                    let mut got = group.fetch_log(ctx, part, max_wait_ms, min_bytes).await?;
+                    got.resize_with(asked, RecordsFetched::default);
+                    Ok::<_, RsmError>((got, ()))
                 }
-            }))
-            .await;
-            let (mut again, mut wrong) = (Vec::new(), None::<WrongGroup>);
-            for (idx, a) in answers {
-                let a = match a {
-                    Ok(a) => a,
-                    Err(e) => match wrong_of_rsm(&e) {
-                        Some(w) => {
-                            again.extend(idx);
-                            wrong.get_or_insert(w);
-                            continue;
-                        }
-                        None => return Err(e),
-                    },
-                };
-                for (k, e) in a.into_iter().enumerate() {
-                    if let Some(&i) = idx.get(k) {
-                        out[i] = Some(e);
-                    }
-                }
-            }
-            let Some(w) = wrong else {
-                return Ok(out.into_iter().map(Option::unwrap_or_default).collect());
-            };
-            cat = self.learn(&ctx, &w).await;
-            again.sort_unstable();
-            todo = again;
-        }
-        Err(lost_its_way())
+            })
+            .await?;
+        Ok(fetched)
     }
 
     pub(super) async fn ns_partitions_changed(
@@ -3714,42 +3827,60 @@ impl GroupRouter {
         ctx: ReqCtx,
         asks: Vec<ChangedAsk>,
     ) -> Result<PartitionsChanged, RsmError> {
-        let by = self
-            .by_group(&ctx, asks.iter().map(|a| a.queue.as_str()))
-            .await;
-        if by.len() <= 1 {
-            let g = by
-                .first()
-                .map_or_else(|| self.default_group(&ctx.tenant), |b| b.0);
-            return self.group(g).partitions_changed(ctx, asks).await;
+        if asks.is_empty() {
+            return self.serve(&ctx.tenant).partitions_changed(ctx, asks).await;
         }
-        let answers = futures_util::future::join_all(by.into_iter().map(|(g, idx)| {
-            let part: Vec<ChangedAsk> = idx.iter().map(|&i| asks[i].clone()).collect();
-            let (group, ctx) = (self.group(g), ctx.clone());
-            async move { (idx, group.partitions_changed(ctx, part).await) }
-        }))
-        .await;
-        let mut out: Vec<Option<crate::rsm::facade::ChangedAnswer>> =
-            (0..asks.len()).map(|_| None).collect();
-        // A window is complete everywhere only up to the least of the
-        // groups' safe times.
-        let mut safe = i64::MAX;
-        for (idx, a) in answers {
-            let a = a?;
-            safe = safe.min(a.safe_time_us);
-            for (k, e) in a.entries.into_iter().enumerate() {
-                if let Some(&i) = idx.get(k) {
-                    out[i] = Some(e);
+        let queues: Vec<&str> = asks.iter().map(|a| a.queue.as_str()).collect();
+        let (entries, safe) = self
+            .each_to_its_group(&ctx, &queues, |group, ctx, idx| {
+                let part: Vec<ChangedAsk> = idx.iter().map(|&i| asks[i].clone()).collect();
+                async move {
+                    let a = group.partitions_changed(ctx, part).await?;
+                    Ok::<_, RsmError>((a.entries, a.safe_time_us))
                 }
-            }
-        }
-        let entries = out.into_iter().collect::<Option<Vec<_>>>().ok_or_else(|| {
-            RsmError::Internal("a group answered fewer partitions-changed entries".into())
-        })?;
+            })
+            .await?;
         Ok(PartitionsChanged {
-            safe_time_us: if safe == i64::MAX { 0 } else { safe },
+            // A window is complete everywhere only up to the least of the
+            // groups' safe times.
+            safe_time_us: safe.into_iter().min().unwrap_or(0),
             entries,
         })
+    }
+
+    /// A renew: the group whose tag the lease carries, then the others when
+    /// that one renewed nothing. A lease moves with its namespace and keeps
+    /// the id it was given where it was taken.
+    pub(super) async fn ns_renew(&self, ctx: ReqCtx, req: RenewReq) -> Result<RenewOut, RsmError> {
+        let renewed = |out: &RenewOut| {
+            serde_json::from_str::<Value>(&out.body)
+                .is_ok_and(|v| v["renewed"].as_u64().unwrap_or(0) > 0)
+        };
+        let tagged = self.group_of_lease_id(&ctx.tenant, &req.lease_id);
+        let first = self.serving(tagged).renew(ctx.clone(), req.clone()).await?;
+        if renewed(&first) {
+            return Ok(first);
+        }
+        let others = self.group_order(&ctx.tenant);
+        let others = others.into_iter().filter(|g| *g != tagged);
+        let answers = futures_util::future::join_all(others.map(|g| {
+            let (h, c, r) = (self.group(g), ctx.clone(), req.clone());
+            async move { (g, h.renew(c, r).await) }
+        }))
+        .await;
+        let mut failed = None;
+        for (g, answer) in answers {
+            match answer {
+                Ok(out) if renewed(&out) => {
+                    self.note(g);
+                    return Ok(out);
+                }
+                Ok(_) => {}
+                Err(e) => failed = Some(e),
+            }
+        }
+        // A group that did not answer may have it.
+        failed.map_or(Ok(first), Err)
     }
 
     /// Every queue's timers, from every group, joined.
@@ -3793,20 +3924,40 @@ fn error_item(index: usize, queue: &str, error: &str) -> Map<String, Value> {
 /// first group's (the tenant's default group comes first).
 pub(super) fn merge_json(a: Value, b: Value, key: &str) -> Value {
     match (a, b) {
+        // One point for each step of time, the same steps in every group.
+        (Value::Array(x), Value::Array(y)) if key == "dataPoints" && x.len() == y.len() => {
+            Value::Array(
+                x.into_iter()
+                    .zip(y)
+                    .map(|(p, q)| merge_json(p, q, ""))
+                    .collect(),
+            )
+        }
         (Value::Array(mut x), Value::Array(y)) => {
             x.extend(y);
             Value::Array(x)
         }
         (Value::Object(mut x), Value::Object(y)) => {
             for (k, v) in y {
+                // `requests` holds a count for each verb.
+                let of = if key == "requests" {
+                    "count"
+                } else {
+                    k.as_str()
+                };
                 let merged = match x.remove(&k) {
-                    Some(old) => merge_json(old, v, &k),
+                    Some(old) => merge_json(old, v, of),
                     None => v,
                 };
                 x.insert(k, merged);
             }
             Value::Object(x)
         }
+        // A list cut short in one group is cut short.
+        (Value::Bool(x), Value::Bool(y)) if key == "truncated" || key == "hasMore" => {
+            Value::Bool(x || y)
+        }
+        (Value::Bool(x), Value::Bool(y)) if key == "complete" => Value::Bool(x && y),
         (Value::Number(x), Value::Number(y)) if is_count_key(key) => {
             match (x.as_u64(), y.as_u64(), x.as_i64(), y.as_i64()) {
                 (Some(p), Some(q), _, _) => json!(p.saturating_add(q)),
@@ -3829,7 +3980,7 @@ pub(super) fn merge_json(a: Value, b: Value, key: &str) -> Value {
 /// A field of a fan-out answer that counts something, added across groups.
 fn is_count_key(key: &str) -> bool {
     let k = key.to_ascii_lowercase();
-    const COUNTS: [&str; 22] = [
+    const COUNTS: [&str; 30] = [
         "count",
         "total",
         "depth",
@@ -3852,17 +4003,36 @@ fn is_count_key(key: &str) -> bool {
         "rows",
         "keys",
         "timers",
+        "deadletter",
+        "unread",
+        "namespaces",
+        "walked",
+        "sample",
+        "errors",
+        "msgs",
+        "active",
     ];
     !is_max_key(key) && COUNTS.iter().any(|c| k.contains(c))
 }
 
 /// A field of a fan-out answer whose greatest value across groups is the
-/// answer: a lag, an age, a latest stamp.
+/// answer: a lag, an age, a latest stamp. Told by the whole words of its name:
+/// until 2026-12-22 every count of messages was taken for an age.
 fn is_max_key(key: &str) -> bool {
-    let k = key.to_ascii_lowercase();
+    let mut words = vec![String::new()];
+    let mut before = ' ';
+    for c in key.chars() {
+        if !c.is_ascii_alphanumeric() || (c.is_ascii_uppercase() && !before.is_ascii_uppercase()) {
+            words.push(String::new());
+        }
+        if c.is_ascii_alphanumeric() {
+            words.last_mut().expect("one").push(c.to_ascii_lowercase());
+        }
+        before = c;
+    }
     ["lag", "age", "oldest", "newest", "latest", "max", "last"]
         .iter()
-        .any(|c| k.contains(c))
+        .any(|w| words.iter().any(|x| x == w))
 }
 
 /// An [`ApiOut`] for an answer joined from every group's.
@@ -4186,6 +4356,115 @@ mod tests {
         assert_eq!(m["limit"], 100);
         assert_eq!(m["maxLagMs"], 9);
         assert_eq!(m["node"], "n1");
+        // The console's overview: what lives outside the tenant's default
+        // group counts too.
+        let a = json!({"namespaces": 1, "messages": {"total": 9, "deadLetter": 0, "unread": 2},
+                       "deadLetterQueue": {"currentMessages": 3, "oldestAgeSeconds": 5},
+                       "messages2": {"requests": {"push": 4}, "batchEfficiency": {"push": 2}},
+                       "stats_age": 7, "truncated": false, "complete": true});
+        let b = json!({"namespaces": 2, "messages": {"total": 1, "deadLetter": 6, "unread": 1},
+                       "deadLetterQueue": {"currentMessages": 2, "oldestAgeSeconds": 8},
+                       "messages2": {"requests": {"push": 5}, "batchEfficiency": {"push": 3}},
+                       "stats_age": 6, "truncated": true, "complete": false});
+        assert_eq!(
+            merge_json(a, b, ""),
+            json!({"namespaces": 3, "messages": {"total": 10, "deadLetter": 6, "unread": 3},
+                   "deadLetterQueue": {"currentMessages": 5, "oldestAgeSeconds": 8},
+                   "messages2": {"requests": {"push": 9}, "batchEfficiency": {"push": 2}},
+                   "stats_age": 7, "truncated": true, "complete": false})
+        );
+    }
+
+    #[test]
+    fn a_queue_in_a_path_keeps_its_plus_and_one_in_a_query_has_a_space() {
+        let of = |method: &str, path: &str, query: Option<&str>| {
+            queue_of_route(&ApiReq {
+                method: method.into(),
+                path: path.into(),
+                query: query.map(str::to_string),
+                body: Vec::new(),
+            })
+        };
+        let some = |s: &str| Some(s.to_string());
+        assert_eq!(
+            of("GET", "/api/v1/resources/queues/a+b%2Fc", None),
+            some("a+b/c")
+        );
+        assert_eq!(
+            of("DELETE", "/api/v1/resources/queues/q/depth", None),
+            some("q")
+        );
+        assert_eq!(of("GET", "/api/v1/status/queues/q", None), some("q"));
+        assert_eq!(
+            of(
+                "POST",
+                "/api/v1/consumer-groups/g/queues/q%20r/partitions/p/seek",
+                None
+            ),
+            some("q r")
+        );
+        assert_eq!(
+            of("GET", "/api/v1/messages", Some("limit=1&queue=a+b%2Bc")),
+            some("a b+c")
+        );
+        assert_eq!(of("DELETE", "/api/v1/dlq", Some("queue=q")), some("q"));
+        for (path, query) in [
+            ("/api/v1/messages", None),
+            ("/api/v1/messages", Some("queue=")),
+            ("/api/v1/resources/queues", None),
+            ("/api/v1/consumer-groups/g", Some("queue=q")),
+            ("/api/v1/messages/7/t1", Some("queue=q")),
+        ] {
+            assert_eq!(of("GET", path, query), None, "{path} {query:?}");
+        }
+    }
+
+    #[test]
+    fn a_catalog_made_of_one_refusal_is_read_whole_soon() {
+        let c = Catalogs::default();
+        let wrong = WrongGroup {
+            group: 2,
+            namespace: Some("billing".into()),
+            queue: Some("billing.orders".into()),
+            placed: true,
+            version: Some(3),
+        };
+        c.learn("acme", &wrong);
+        let (cat, age) = c.get("acme").expect("cached");
+        assert_eq!(cat.namespaces.get("billing"), Some(&2));
+        assert!(age >= CATALOG_TTL, "due to be read: {age:?}");
+        // One that was read keeps its age.
+        c.put("acme", Arc::new(Catalog::default()));
+        c.learn("acme", &wrong);
+        let (cat, age) = c.get("acme").expect("cached");
+        assert_eq!(cat.namespaces.get("billing"), Some(&2));
+        assert!(age < CATALOG_TTL, "{age:?}");
+    }
+
+    #[test]
+    fn a_trace_goes_where_its_partition_is() {
+        let of = |body: Value| match target_of(&ApiReq {
+            method: "POST".into(),
+            path: "/api/v1/traces".into(),
+            query: None,
+            body: body.to_string().into_bytes(),
+        }) {
+            Target::Partition(id) => Some(id),
+            _ => None,
+        };
+        let id = Some("1099511627777".to_string());
+        assert_eq!(
+            of(json!({"transactionId": "t", "partitionId": "1099511627777", "data": {}})),
+            id
+        );
+        assert_eq!(
+            of(json!({"transaction_id": "t", "partition_id": "1099511627777"})),
+            id
+        );
+        assert_eq!(
+            of(json!({"transactionId": "t", "data": {"partitionId": "7"}})),
+            None
+        );
     }
 
     #[test]
