@@ -1476,29 +1476,29 @@ impl Cmd {
     }
 }
 
-/// The payload bytes an entry brings to a group (the cap's estimate).
+/// The bytes an entry brings to a group (the cap's estimate).
 fn entry_size(e: &REntry) -> usize {
     match &e.payload {
-        EntryPayload::Normal(app) => {
-            if let Some(f) = app.full() {
-                f.effects
-                    .iter()
-                    .map(|eff| match eff {
-                        crate::rsm::effect::Effect::Append { blob, hashes, .. } => {
-                            blob.len() + hashes.len() + 64
-                        }
-                        _ => 64,
-                    })
-                    .sum()
-            } else if let Some((pf, pfb, payloads)) = app.stored_parts() {
-                pfb.len()
-                    + pf.effects.len() * 16
-                    + payloads.iter().map(|p| p.bytes.len()).sum::<usize>()
-            } else {
-                64
-            }
-        }
+        EntryPayload::Normal(app) => app_size(app),
         _ => 64,
+    }
+}
+
+pub(crate) fn app_size(app: &AppEntry) -> usize {
+    use crate::rsm::effect::Effect;
+    if let Some(f) = app.full() {
+        f.effects
+            .iter()
+            .map(|eff| match eff {
+                Effect::Append { blob, hashes, .. } => blob.len() + hashes.len() + 64,
+                // KV values, a page of a move's rows (2 MiB): what they write.
+                other => other.encoded_len() + 64,
+            })
+            .sum()
+    } else if let Some((pf, pfb, payloads)) = app.stored_parts() {
+        pfb.len() + pf.effects.len() * 16 + payloads.iter().map(|p| p.bytes.len()).sum::<usize>()
+    } else {
+        64
     }
 }
 

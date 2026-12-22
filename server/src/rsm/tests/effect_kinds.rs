@@ -15,6 +15,7 @@ use super::samples;
 use crate::rsm::effect::{Effect, ImportedRow};
 use crate::rsm::entry::Entry;
 use crate::rsm::link::wire::entry_weight;
+use crate::rsm::replicator::raft::log_store;
 use crate::rsm::replicator::raft::types::AppEntry;
 use crate::rsm::store::{keys, Keyspace};
 
@@ -49,6 +50,15 @@ fn a_page_of_a_moves_rows_counts_in_the_log_cache() {
     // The leader's own, with the encodings it is about to get.
     let held = AppEntry::proposed(page, Vec::new()).mem_bytes();
     assert!((4 * MIB..6 * MIB).contains(&held), "{held} B");
+}
+
+/// The log writer syncs at most 4 MiB of entries in one group, on the leader
+/// too: its own entries are not encoded yet when they are counted.
+#[test]
+fn a_page_of_a_moves_rows_counts_in_the_log_writers_group() {
+    let page = Arc::new(page_of_rows());
+    let bytes = log_store::app_size(&AppEntry::proposed(page, Vec::new()));
+    assert!((2 * MIB..3 * MIB).contains(&bytes), "{bytes} B");
 }
 
 /// A standby rebuilds at most 64 MiB of its source's entries ahead of apply.
