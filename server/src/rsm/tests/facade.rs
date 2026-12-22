@@ -3130,6 +3130,59 @@ async fn a_framed_push_compressed_again_as_a_whole_is_refused() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A binary push whose count of groups is smaller than what follows is
+/// refused in every form, and nothing of it is stored. Until 2026-12-22 the
+/// groups past the count were dropped and the push was answered as a success.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_binary_push_with_more_groups_than_it_counts_is_refused() {
+    let dir = scratch("push-more-groups");
+    let facade = RaftFacade::open(&build_ctx(&dir)).expect("open facade");
+    // u16 len, queue | u16 len, partition | u32 n | n x (u32 len, payload)
+    let plain = |queue: &str| {
+        let mut g = Vec::new();
+        for name in [queue, "Default"] {
+            g.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            g.extend_from_slice(name.as_bytes());
+        }
+        g.extend_from_slice(&1u32.to_le_bytes());
+        g.extend_from_slice(&1u32.to_le_bytes());
+        g.extend_from_slice(b"7");
+        g
+    };
+    let framed = |queue: &str| frames_group(queue, "Default", &[("f1", serde_json::json!(7))]).0;
+    let two = |group: &dyn Fn(&str) -> Vec<u8>| {
+        let mut body = 1u32.to_le_bytes().to_vec();
+        body.extend_from_slice(&group("counted"));
+        body.extend_from_slice(&group("dropped"));
+        body
+    };
+    let mut zstd_body = (two(&plain).len() as u32).to_le_bytes().to_vec();
+    zstd_body.extend_from_slice(&zstd::bulk::compress(&two(&plain), 1).expect("zstd"));
+    for (what, flags, body) in [
+        ("plain", 0u8, two(&plain)),
+        ("one zstd frame", 1, zstd_body),
+        ("client-built frames", 8, two(&framed)),
+    ] {
+        let mut raw = b"QPB1".to_vec();
+        raw.push(flags);
+        raw.extend_from_slice(&body);
+        let shown = match facade.push(ctx(), PushReq { raw }).await {
+            Ok(out) => panic!("{what}: answered {}", out.body),
+            Err(e) => format!("{e:?}"),
+        };
+        assert!(
+            shown.contains("bad_body") && shown.contains("bytes after the last group"),
+            "{what}: {shown}"
+        );
+    }
+    for queue in ["counted", "dropped"] {
+        assert_eq!(popped(&pop_q(&facade, queue).await).len(), 0, "{queue}");
+    }
+
+    facade.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---------------------------------------------------------------------------
 // A broker with an encryption key: the client's frames are kept, and answered
 // as they are, for every queue that does not encrypt

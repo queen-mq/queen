@@ -3143,6 +3143,10 @@ impl RaftFacade {
                 });
             }
         }
+        // Groups past the count: messages the answer would say nothing of.
+        if p != body.len() {
+            return Err(bad("bytes after the last group"));
+        }
         if inputs.is_empty() {
             return Ok(PushOut { body: "[]".into() });
         }
@@ -3189,8 +3193,10 @@ impl RaftFacade {
         // is inflated: the edge charged only the compressed body
         // (`pre_admitted`), so the growth is taken here; without an edge
         // charge, all of it.
-        // (Bytes after the last group are ignored, as in the other form.)
-        let (groups, _) = frame_groups(body).map_err(|m| bad(&m))?;
+        let (groups, rest) = frame_groups(body).map_err(|m| bad(&m))?;
+        if !rest.is_empty() {
+            return Err(bad("bytes after the last group"));
+        }
         let declared = declared_bytes(&groups).map_err(|m| bad(&m))?;
         let _admitted = match self.admit {
             Some(gate) => {
