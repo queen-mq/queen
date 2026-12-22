@@ -34,12 +34,10 @@ func (a *Admin) GetNamespaces(ctx context.Context) (map[string]interface{}, erro
 // PlaceNamespace places namespace ns in raft group group
 // (PUT /api/v1/namespaces/<ns>, {"group": g}): a namespace group of the
 // cluster, or the tenant's default group. A placement is written once:
-// another group is refused (409 namespace_conflict), and so is a namespace
-// the default group already holds data of (409 namespace_has_data) — which,
-// on brokers of 2026-12-17, includes placing it again in the same group once
-// a queue is configured into it: read it first (GetNamespace) when the call
-// may repeat. A queue is in the namespace only once its configure names it:
-// Queue(q).Namespace(ns).Create().
+// the same group again is fine, another one is refused (409
+// namespace_conflict), and so is a namespace the default group already holds
+// data of (409 namespace_has_data). A queue is in the namespace only once its
+// configure names it: Queue(q).Namespace(ns).Create().
 func (a *Admin) PlaceNamespace(ctx context.Context, ns string, group int) (map[string]interface{}, error) {
 	path := "/api/v1/namespaces/" + url.PathEscape(ns)
 	raw, err := a.httpClient.PutRaw(ctx, path, map[string]interface{}{"group": group})

@@ -687,6 +687,15 @@ async fn a_namespace_the_default_group_holds_is_not_placed_and_a_placement_is_wr
     let (status, out) = place(&r, "fresh", 2).await;
     assert_eq!(status, 409, "{out}");
     assert_eq!(out["code"], "namespace_conflict");
+    // And so it is once the namespace has queues: an app that places its
+    // namespace at every start is answered the same every time.
+    configure(&r, "fresh.q", "fresh").await;
+    push(&r, json!([item("fresh.q", 1, "f1")])).await;
+    let (status, out) = place(&r, "fresh", 1).await;
+    assert_eq!(status, 200, "{out}");
+    let (status, out) = place(&r, "fresh", 2).await;
+    assert_eq!(status, 409, "{out}");
+    assert_eq!(out["code"], "namespace_conflict");
     // Pinned to the tenant's default group: allowed, and it stays there.
     assert_eq!(place(&r, "home", 0).await.0, 200);
     // Not a group of this node, nor a name.

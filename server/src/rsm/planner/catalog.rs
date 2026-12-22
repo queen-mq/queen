@@ -796,13 +796,15 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                         ),
                     ));
                 }
-                if home && group != place.group {
+                let key = namespaces::namespace_key(namespace);
+                // A namespace that has its row is placed: the row answers
+                // below, the same again or a conflict. What the catalog holds
+                // of it is then its queues' rows, no data left behind.
+                let placed = self.catalog_row(ov, &c.tenant, &key)?.0.is_some();
+                if home && group != place.group && !placed {
                     self.check_namespace_empty_here(ov, &c.tenant, namespace)?;
                 }
-                (
-                    namespaces::namespace_key(namespace),
-                    PlacementRow { group }.to_json(),
-                )
+                (key, PlacementRow { group }.to_json())
             }
             CatalogOp::AssignQueue { queue, namespace } => {
                 if !home {
