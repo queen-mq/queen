@@ -2149,6 +2149,70 @@ async fn a_home_moves_to_where_a_called_off_move_left_a_namespace() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The copy of a home whose move was called off goes whole, with the rows of a
+/// namespace that left for elsewhere while the home was copied. The home's row
+/// of where it went came after them, and hid them from the drop for as long as
+/// it was here: until 2026-12-23 that was the end of the drop, and neither the
+/// home nor the namespace could come here any more (`namespace_has_data`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_called_off_home_leaves_nothing_of_a_namespace_that_went_elsewhere() {
+    use crate::rsm::moving::{OwnerRow, WireRow};
+    use crate::rsm::store::{keys, rows, Keyspace};
+    let dir = scratch("home-off-elsewhere");
+    let gs = open_groups(&dir, 50).await;
+    let g1: &dyn Rsm = &*gs[1];
+    let kv_row = |ns: &str, key: &str, value: Value| WireRow {
+        ks: Keyspace::Kv.slot() as u8,
+        key: keys::kv(TENANT, ns, key),
+        value: Some(serde_bytes::ByteBuf::from(rows::kv_encode(&rows::KvRow {
+            value: value.to_string().into_bytes(),
+            version: 1,
+            expires_at_us: None,
+            created_at_us: 1,
+            updated_at_us: 1,
+        }))),
+    };
+    let went = OwnerRow::active(2, 2).to_json();
+    let sp = spec("m-home", "", 0, 1);
+    let write = |op: MoveOp| g1.moving(ctx(), MoveReq::Write(op));
+    let arrive = |id: &str| MoveOp::Arrive {
+        spec: spec(id, "", 0, 1),
+        aliases: Vec::new(),
+    };
+    write(arrive("m-home")).await.expect("the home arrives");
+    for row in [
+        kv_row("rates", "eur", json!(1)),
+        kv_row(crate::namespaces::CATALOG_KV_NS, "ns/rates", went),
+    ] {
+        let import = MoveOp::Import {
+            spec: sp.clone(),
+            rows: vec![row],
+            appends: Vec::new(),
+        };
+        write(import).await.expect("a page of the home");
+    }
+    assert_eq!(rows_of(&gs[1], "rates").len(), 1, "a row of rates came");
+    let end = Instant::now() + Duration::from_secs(20);
+    while owner_row(g1, "").await.is_some() {
+        assert!(Instant::now() < end, "the drop ends");
+        let op = MoveOp::DropArrived {
+            spec: sp.clone(),
+            limit: 100,
+        };
+        match write(op).await {
+            Ok(_) | Err(RsmError::Retry { .. }) => {}
+            Err(e) => panic!("the drop: {e}"),
+        }
+    }
+    assert_eq!(rows_of(&gs[1], "rates"), HashMap::new(), "nothing of rates");
+    assert_eq!(owner_row(g1, "rates").await, None, "nor the word of it");
+    write(arrive("m-again"))
+        .await
+        .expect("the home comes again");
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A tenant's home and a namespace of it never come to one sub-cluster at the
 /// same time, whichever is first, and with the first one's command still on
 /// its way. The home's copy holds the rows of each namespace that no row

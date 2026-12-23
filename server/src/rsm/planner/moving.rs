@@ -414,12 +414,13 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
     /// and `alias/*` rows of the namespaces that are this group's own
     /// ([`Planner::is_own`]): one that lives here, and one of whose move this
     /// group is a side, whose copy here nobody could take, call off or clean
-    /// up without its row.
+    /// up without its row. `None`: no such row is committed here; no effects:
+    /// those that are, are on their way out.
     fn delete_foreign_home_catalog(
         &self,
         ov: &mut Overlay,
         tenant: &str,
-    ) -> Result<Vec<Effect>, Refusal> {
+    ) -> Result<Option<Vec<Effect>>, Refusal> {
         let mut own: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut all_keys: Vec<(String, serde_json::Value)> = Vec::new();
         self.reads()
@@ -471,11 +472,11 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
             }
         }
         if ops.is_empty() {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         let plan = self.plan_kv_writes(ov, tenant, &ops)?;
         self.fold(ov, &plan.effects)?;
-        Ok(plan.effects)
+        Ok(Some(plan.effects))
     }
 
     /// Whether this group holds data rows of namespace `k` (committed). For a
@@ -538,6 +539,10 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
                 }
             }
         }
+        // A home and a namespace of its tenant do not come here at the same
+        // time: the home's copy holds the rows of each namespace that no row
+        // places at its source, and would write them over the namespace's own,
+        // even once it is active here (2026-12-23: older values came back).
         if spec.namespace.is_empty() {
             self.no_other_moves_here(ov, &spec.tenant)?;
         } else if self.home_moves_here(ov, &spec.tenant)? {
@@ -1005,6 +1010,17 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
                 ..row
             };
             close = self.owner_put(ov, &k, Some(&closed))?;
+        } else if spec.namespace.is_empty() {
+            // What the home said of the tenant's other namespaces goes before
+            // the rows. One that left for elsewhere while the home was copied
+            // has rows here, which are the home's to drop only once no row
+            // places it (2026-12-23: they stayed, and neither the home nor the
+            // namespace could come here again).
+            match self.delete_foreign_home_catalog(ov, &spec.tenant)? {
+                None => {}
+                Some(gone) if gone.is_empty() => return Err(cleanup_waits()),
+                Some(gone) => return Ok(Plan::logged(gone, Outcome::Empty)),
+            }
         }
         match self.drop_next(&k, limit)? {
             DropNext::Effects(effects) => {
@@ -1018,35 +1034,15 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
                 // Nothing left of it here: the row goes back to what it was
                 // before the move. In the tenant's default group that is the
                 // placement naming the source; anywhere else, no row.
-                let saved = ov.save();
-                let res = (|| -> Planned {
-                    let mut effects = if spec.namespace.is_empty() {
-                        self.delete_foreign_home_catalog(ov, &spec.tenant)?
-                    } else {
-                        Vec::new()
-                    };
-                    let keep_back = if spec.namespace.is_empty() {
-                        self.is_home(&spec.tenant)
-                    } else {
-                        self.is_home_here(ov, &spec.tenant)?
-                    };
-                    let back = keep_back
-                        .then(|| OwnerRow::active(spec.from, spec.version.saturating_sub(1)));
-                    let owner = self.owner_effects(ov, &k, back.as_ref())?;
-                    self.fold(ov, &owner)?;
-                    effects.extend(owner);
-                    Ok(Plan::logged(effects, Outcome::Empty))
-                })();
-                match res {
-                    Ok(plan) => {
-                        ov.commit(saved);
-                        Ok(plan)
-                    }
-                    Err(e) => {
-                        ov.restore(saved);
-                        Err(e)
-                    }
-                }
+                let keep_back = if spec.namespace.is_empty() {
+                    self.is_home(&spec.tenant)
+                } else {
+                    self.is_home_here(ov, &spec.tenant)?
+                };
+                let back =
+                    keep_back.then(|| OwnerRow::active(spec.from, spec.version.saturating_sub(1)));
+                let effects = self.owner_effects(ov, &k, back.as_ref())?;
+                self.logged(ov, effects)
             }
         }
     }
@@ -1352,7 +1348,7 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
                     // all the keep time and takes the namespace only now.
                     if spec.namespace.is_empty() {
                         let cat_del = self.delete_foreign_home_catalog(ov, &spec.tenant)?;
-                        prefix.extend(cat_del);
+                        prefix.extend(cat_del.into_iter().flatten());
                     }
                     let r = row.expect("moved");
                     let mut kept = OwnerRow::active(r.group, r.version);
