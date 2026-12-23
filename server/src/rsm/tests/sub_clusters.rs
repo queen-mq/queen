@@ -1547,7 +1547,9 @@ async fn push_order(r: &GroupRouter, n: u64) -> bool {
 /// more. Until 2026-12-22 it took that for a no and dropped the target's copy,
 /// though the source had given the namespace away: then no sub-cluster served
 /// it. It drops nothing now, and says that the end is not known: the catalog
-/// ends the move from what the groups say, whichever it is.
+/// ends the move from what the groups say, whichever it is. It says so over a
+/// row of its own it does not know of, whose answer was lost: until 2026-12-23
+/// that row stayed, and the catalog waited a minute for the driver.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_move_whose_give_away_goes_unanswered_is_ended_by_the_catalog() {
     use crate::rsm::facade::groups::mover::MoveGroups;
@@ -1562,14 +1564,23 @@ async fn a_move_whose_give_away_goes_unanswered_is_ended_by_the_catalog() {
             orders += 1;
             assert!(push_order(&nodes[1].router, orders).await, "given: {given}");
         }
-        let driver = router_over(&nodes[4], &Way::new(|_| Fate::Lands)).await;
+        let far = |w: &CatalogWrite| beats(w) && move_in(w).is_some_and(|m| m.error.is_none());
+        let way = Way::new(move |w| match far(w) {
+            true => Fate::AnswerLost,
+            false => Fate::Lands,
+        });
+        let driver = router_over(&nodes[4], &way).await;
         let view = driver.cluster_view().expect("a view");
         *view.test_move_groups.lock().unwrap() = Some(Box::new(move |g: MoveGroups| {
             let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let way = way.clone();
             let source = through(&g.source, move |g, ctx, req| {
-                let gone = gone.clone();
+                let (gone, way) = (gone.clone(), way.clone());
                 Box::pin(async move {
                     let asked = matches!(req, MoveReq::Write(MoveOp::GiveAway { .. }));
+                    if asked {
+                        way.saw(1, far, "the driver says how far it is").await;
+                    }
                     if gone.fetch_or(asked, Ordering::SeqCst) || (asked && !given) {
                         return Err(RsmError::InDoubt);
                     }

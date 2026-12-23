@@ -1901,20 +1901,6 @@ impl GroupRouter {
                 advance(&mut row, &p);
             }
             let new_home = (home && out.is_ok()).then(|| groups.target.clone());
-            // Not over: the row stays open with what the driver last knew and
-            // why it stops, and `supervise_moves` ends it from what the groups
-            // say, without waiting for the row to go stale.
-            if let Err(e) = &out {
-                if e.open {
-                    tracing::warn!(target: "rsm", move_id = %row.id, step = %row.step, code = %e.code, error = %e.message, "moves: a move's driver stops before its end is known; the catalog ends it");
-                    row.error = Some(format!("{}: {}", e.code, e.message));
-                    row.updated_us = wall_us();
-                    if let Err(e) = put_move(&view, &row, over).await {
-                        tracing::warn!(target: "rsm", move_id = %row.id, error = %e, "moves: the catalog did not take why a move's driver stopped");
-                    }
-                    return;
-                }
-            }
             match out {
                 Ok(moved) => {
                     row.step = "keeping".into();
@@ -1924,20 +1910,29 @@ impl GroupRouter {
                         Some(wall_us() + crate::rsm::moving::keep_seconds() as i64 * 1_000_000);
                 }
                 Err(e) => {
-                    row.step = "calledOff".into();
                     row.error = Some(format!("{}: {}", e.code, e.message));
+                    // Not over: the row stays open with what the driver last
+                    // knew and why it stops, and `supervise_moves` ends it from
+                    // what the groups say, without waiting for it to go stale.
+                    if e.open {
+                        tracing::warn!(target: "rsm", move_id = %row.id, step = %row.step, code = %e.code, error = %e.message, "moves: a move's driver stops before its end is known; the catalog ends it");
+                    } else {
+                        row.step = "calledOff".into();
+                    }
                 }
             }
-            row.steps.push(StepAt {
-                step: row.step.clone(),
-                at_us: wall_us(),
-            });
+            if row.ended() {
+                row.steps.push(StepAt {
+                    step: row.step.clone(),
+                    at_us: wall_us(),
+                });
+            }
             row.updated_us = wall_us();
             catalogs.forget(&tenant_s);
-            // The end, until the catalog holds one: it may take no write now.
-            // The new home goes first: nobody looks at a move that is over. A
-            // node that closes meanwhile is not held open for it, and leaves
-            // the move to `supervise_moves`.
+            // The driver's last row, until the catalog holds it, or an end: it
+            // may take no write now. The new home goes first: nobody looks at
+            // a move that is over. A node that closes meanwhile is not held
+            // open for it, and leaves the move to `supervise_moves`.
             let weak = Arc::downgrade(&view);
             drop((view, groups));
             let mut warned = false;
@@ -1952,12 +1947,12 @@ impl GroupRouter {
                     // The driver saw the move through: a catalog that took it
                     // for gone and called the move off is wrong.
                     Ok((h, at)) if h.step == "calledOff" && row.step == "keeping" => over = at,
-                    Ok((h, _)) if h.ended() => break,
+                    Ok((h, _)) if h == row || h.ended() => break,
                     // A write of its progress whose answer was lost.
                     Ok((_, at)) => over = at,
                     Err(e) => {
                         if !std::mem::replace(&mut warned, true) {
-                            tracing::warn!(target: "rsm", move_id = %row.id, step = %row.step, error = %e, "moves: the catalog did not take how a move ended; sent again every second until it does");
+                            tracing::warn!(target: "rsm", move_id = %row.id, step = %row.step, error = %e, "moves: the catalog did not take the last row of a move's driver; sent again every second until it does");
                         }
                         drop(view);
                         tokio::time::sleep(Duration::from_secs(1)).await;
