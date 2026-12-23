@@ -1,0 +1,451 @@
+//! A namespace moves back and forth between three groups while clients use
+//! it, and the calls of its moves are lost, doubled or late, and their
+//! drivers die half way (`FaultyRsm` of [`super::cross_sim`]).
+//!
+//! What clients see at the end, whatever happened on the way:
+//! - every message answered as stored is there once, and in its order;
+//! - every increment answered as applied is in its counter, once;
+//! - a message whose ack was answered never comes back;
+//! - a step across namespaces is in both of them or in neither;
+//! - the namespace can always be moved again.
+//!
+//! A seed runs alone with `QUEEN_SIM_SEED=<hex-or-dec>`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+use super::cross_sim::{
+    ack_op, clean_router, close_groups, configure, ctx_ms, faulty_router, kv_get, kv_prefix,
+    open_groups_with, parse, place, pop_drain, push, scratch, seeds, settle_all_steps, FaultPlan,
+    FaultyRsm, Rng, TENANT,
+};
+use crate::rsm::facade::groups::mover::{self, MoveGroups, MoveOptions};
+use crate::rsm::facade::groups::GroupRouter;
+use crate::rsm::facade::real::RaftFacade;
+use crate::rsm::facade::{AckReq, KvReq, PopOptions, PopReq, PushReq, Rsm, TxnReq};
+use crate::rsm::moving::MoveSpec;
+
+const TASKS: u64 = 60;
+
+/// One message of `queue`, or none: an empty answer and a refusal alike (the
+/// namespace is on its way).
+async fn take(r: &GroupRouter, queue: &str, group: Option<&str>, batch: u32) -> Option<Value> {
+    let req = PopReq {
+        queue: queue.into(),
+        group: group.map(str::to_string),
+        batch,
+        auto_ack: false,
+        wait: false,
+        timeout_ms: 500,
+        options: PopOptions {
+            lease_seconds: 1,
+            subscription_mode: "all".into(),
+            ..Default::default()
+        },
+    };
+    let out = r.pop_wildcard(ctx_ms(2000), req).await.ok()?;
+    (!out.empty).then(|| parse(&out.body))
+}
+
+/// Pushes 0, 1, 2 … to partition `w` of `log`, each until it is answered as
+/// stored: how many are.
+async fn write_log(r: Arc<GroupRouter>, w: usize, stop: Arc<AtomicBool>) -> u64 {
+    let mut n = 0u64;
+    while !stop.load(Ordering::Relaxed) {
+        let items = json!([{"queue": "log", "partition": format!("w{w}"), "payload": {"n": n},
+                            "transactionId": format!("w{w}-{n}")}]);
+        let raw = json!({ "items": items }).to_string().into_bytes();
+        let said = match r.push(ctx_ms(2000), PushReq { raw }).await {
+            Ok(out) => parse(&out.body)[0]["status"]
+                .as_str()
+                .unwrap_or("")
+                .to_string(),
+            Err(_) => String::new(),
+        };
+        if said == "queued" || said == "duplicate" {
+            n += 1;
+        } else {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+    n
+}
+
+/// Adds one to counter `c`: how often it was answered as applied, and how
+/// often no answer says.
+async fn count(r: Arc<GroupRouter>, c: usize, stop: Arc<AtomicBool>) -> (u64, u64) {
+    let (mut sure, mut unsure) = (0, 0);
+    while !stop.load(Ordering::Relaxed) {
+        let op = json!({"op": "incr", "ns": "billing", "key": format!("c{c}"), "delta": 1,
+                        "forever": true});
+        match r.kv(ctx_ms(2000), KvReq { ops: vec![op] }).await {
+            Ok(out) if out.results[0]["applied"] == true => sure += 1,
+            _ => {
+                unsure += 1;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    }
+    (sure, unsure)
+}
+
+/// Reads `log` as group `audit` and acks: a message whose ack was answered
+/// comes back never. What was acked, by partition and number.
+async fn audit(r: Arc<GroupRouter>, stop: Arc<AtomicBool>) -> BTreeSet<(String, u64)> {
+    let mut acked = BTreeSet::new();
+    while !stop.load(Ordering::Relaxed) {
+        let Some(got) = take(&r, "log", Some("audit"), 5).await else {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            continue;
+        };
+        let msgs = got["messages"].as_array().cloned().unwrap_or_default();
+        let of = |m: &Value| {
+            let id = m["transactionId"].as_str().expect("id").to_string();
+            let (w, n) = id.split_once('-').expect("w-n");
+            (w.to_string(), n.parse::<u64>().expect("n"))
+        };
+        for m in &msgs {
+            assert!(
+                !acked.contains(&of(m)),
+                "{:?} was acked, and came back",
+                of(m)
+            );
+        }
+        let acks: Vec<Value> = msgs
+            .iter()
+            .map(|m| {
+                json!({"transactionId": m["transactionId"], "partitionId": got["partitionId"],
+                       "leaseId": got["leaseId"], "status": "completed"})
+            })
+            .collect();
+        let raw = json!({"consumerGroup": "audit", "acknowledgments": acks});
+        let req = AckReq {
+            queue: None,
+            group: String::new(),
+            raw: raw.to_string().into_bytes(),
+        };
+        if let Ok(out) = r.ack(ctx_ms(2000), req).await {
+            let said = parse(&out.body);
+            for (m, a) in msgs.iter().zip(said.as_array().into_iter().flatten()) {
+                if a["success"] == true {
+                    acked.insert(of(m));
+                }
+            }
+        }
+    }
+    acked
+}
+
+/// Takes tasks (an ack in `billing`), sends each on (a push in `core`) and
+/// writes who did it (a key in `billing`), as one step: what each try was
+/// answered.
+async fn work(r: Arc<GroupRouter>, w: u64, stop: Arc<AtomicBool>) -> Vec<(u64, u64, Option<bool>)> {
+    let mut said = Vec::new();
+    let mut k = 0;
+    while !stop.load(Ordering::Relaxed) {
+        let Some(got) = take(&r, "tasks", None, 1).await else {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            continue;
+        };
+        let msg = &got["messages"][0];
+        let n = msg["data"]["n"].as_u64().expect("n");
+        let by = w * 10_000 + k;
+        k += 1;
+        let body = json!({
+            "operations": [
+                ack_op(msg["transactionId"].as_str().expect("id"), &got),
+                {"type": "push", "items": [
+                    {"queue": "sent", "partition": format!("t{n}"), "payload": {"n": n, "by": by},
+                     "transactionId": format!("{n}-{by}")},
+                ]},
+            ],
+            "kv": [{"op": "put", "ns": "billing", "key": format!("done/{n:03}"), "value": by,
+                    "forever": true}],
+        });
+        let raw = body.to_string().into_bytes();
+        let out = r.transaction(ctx_ms(1500), TxnReq { raw }).await;
+        said.push((n, by, out.ok().map(|o| o.committed)));
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    said
+}
+
+/// The groups of a move, as its driver reaches them.
+fn through(gs: &[Arc<RaftFacade>], plan: &Arc<FaultPlan>, from: usize, to: usize) -> MoveGroups {
+    let at = |g: usize| FaultyRsm::wrap(g, gs[g].clone(), plan.clone());
+    MoveGroups {
+        source: at(from),
+        target: at(to),
+        home: at(0),
+    }
+}
+
+/// Moves `billing` from group 1 on, `moves` times, wherever the dice say:
+/// where it is at the end, and how each move ended.
+async fn move_about(
+    gs: Vec<Arc<RaftFacade>>,
+    plan: Arc<FaultPlan>,
+    seed: u64,
+    moves: usize,
+) -> (usize, BTreeMap<String, usize>) {
+    const DIES: [&str; 6] = [
+        "registered",
+        "copyingRows",
+        "following",
+        "frozen",
+        "givenAway",
+        "taken",
+    ];
+    let mut rng = Rng(seed ^ 0x30FE);
+    let mut at = 1usize;
+    let mut ends: BTreeMap<String, usize> = BTreeMap::new();
+    // The kept copies earlier moves left, by group.
+    let mut kept: BTreeMap<usize, MoveSpec> = BTreeMap::new();
+    let mut refused_since: Option<Instant> = None;
+    let mut done = 0;
+    let mut id = 0;
+    while done < moves {
+        let to = (at + 1 + rng.below(2)) % gs.len();
+        id += 1;
+        let spec = MoveSpec {
+            id: format!("m{id}"),
+            tenant: TENANT.into(),
+            namespace: "billing".into(),
+            from: at,
+            to,
+            version: 0,
+        };
+        // What an earlier move left there goes first; elsewhere it may stay.
+        for g in 0..gs.len() {
+            if g == to || rng.chance(400) {
+                if let Some(old) = kept.remove(&g) {
+                    let h = FaultyRsm::wrap(g, gs[g].clone(), plan.clone());
+                    let gone = mover::cleanup(&*h, &old, 1000).await;
+                    assert!(gone.is_ok_and(|d| d), "the copy of {} goes", old.id);
+                }
+            }
+        }
+        let opts = MoveOptions {
+            die_after: rng.chance(350).then(|| DIES[rng.below(DIES.len())]),
+            freeze_max_ms: 3000,
+            steps_wait_ms: 8000,
+            // A person cancels it after a while.
+            cancelled: rng.chance(200).then(|| {
+                let at = Instant::now() + Duration::from_millis(rng.below(900) as u64);
+                Arc::new(move || Instant::now() >= at) as Arc<dyn Fn() -> bool + Send + Sync>
+            }),
+            ..MoveOptions::default()
+        };
+        let g = through(&gs, &plan, at, to);
+        let (began, dies) = (Instant::now(), opts.die_after);
+        let end = match mover::run(&g, spec.clone(), opts, &|_| {}).await {
+            Ok(_) => "moved".to_string(),
+            Err(e) if e.open || e.code == mover::DRIVER_DIED => {
+                let end = Instant::now() + Duration::from_secs(30);
+                loop {
+                    match mover::settle(&g, &spec, 1000).await {
+                        Ok(mover::Settled::Moved) => break "settled as moved".into(),
+                        Ok(mover::Settled::CalledOff) => break "settled as off".into(),
+                        other => assert!(
+                            Instant::now() < end,
+                            "seed {seed:#x}: {} is not settled: {other:?}",
+                            spec.id
+                        ),
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+            Err(e) => e.code,
+        };
+        eprintln!(
+            "{} from {at} to {to}, dies {dies:?}: {end} in {} ms",
+            spec.id,
+            began.elapsed().as_millis()
+        );
+        let moved = end.contains("moved");
+        if moved || end.starts_with("settled") {
+            refused_since = None;
+        } else {
+            // Called off, or refused before it began: another try is due, and
+            // one of them goes.
+            let since = *refused_since.get_or_insert_with(Instant::now);
+            assert!(
+                since.elapsed() < Duration::from_secs(40),
+                "seed {seed:#x}: billing cannot leave group {at} for {to} any more: {end}"
+            );
+        }
+        *ends.entry(end).or_default() += 1;
+        if moved {
+            kept.insert(at, spec);
+            at = to;
+        }
+        done += 1;
+        tokio::time::sleep(Duration::from_millis(20 + rng.below(80) as u64)).await;
+    }
+    (at, ends)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sim_a_namespace_moves_under_traffic_and_faults() {
+    for seed in seeds(&[0x30FE_0001, 0x30FE_0002]) {
+        let dir = scratch(&format!("moves-{seed:x}"));
+        let groups = open_groups_with(&dir, None, 50).await;
+        let clean = Arc::new(clean_router(&groups));
+        place(&*clean, "billing", 1).await;
+        for (queue, ns) in [("tasks", "billing"), ("log", "billing"), ("sent", "core")] {
+            configure(&*clean, queue, ns).await;
+        }
+        let tasks: Vec<Value> = (0..TASKS)
+            .map(|n| {
+                json!({"queue": "tasks", "partition": format!("t{n}"), "payload": {"n": n},
+                       "transactionId": format!("t{n}")})
+            })
+            .collect();
+        push(&*clean, json!(tasks)).await;
+
+        // The moves' calls fail often and late, the steps' now and then.
+        let moves = FaultPlan::new(seed, 20, 20, 30);
+        moves.late_pm.store(50, Ordering::Relaxed);
+        moves.late_us.store(400_000, Ordering::Relaxed);
+        let steps = FaultPlan::new(seed ^ 1, 5, 5, 5);
+        steps.late_pm.store(10, Ordering::Relaxed);
+        let stop = Arc::new(AtomicBool::new(false));
+        // What every node runs beside: the watcher of the moves, and the
+        // resolver of the steps, its clock ahead: a step whose router lost an
+        // answer holds its namespace, and the freeze, a second and not seven.
+        let looks = {
+            let (r, stop) = (clean.clone(), stop.clone());
+            tokio::spawn(async move {
+                while !stop.load(Ordering::Relaxed) {
+                    r.watch_moves().await;
+                    let now_us = crate::util::unix_ms() as i64 * 1000;
+                    r.resolve_cross_steps_at(now_us + 5_500_000, 1000).await;
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+            })
+        };
+        let router = Arc::new(faulty_router(&groups, &steps));
+        let logs: Vec<_> = (0..3)
+            .map(|w| tokio::spawn(write_log(router.clone(), w, stop.clone())))
+            .collect();
+        let counts: Vec<_> = (0..2)
+            .map(|c| tokio::spawn(count(router.clone(), c, stop.clone())))
+            .collect();
+        let works: Vec<_> = (0..3)
+            .map(|w| tokio::spawn(work(router.clone(), w, stop.clone())))
+            .collect();
+        let audits = tokio::spawn(audit(router.clone(), stop.clone()));
+
+        let (at, ends) = move_about(groups.clone(), moves.clone(), seed, 12).await;
+        stop.store(true, Ordering::Relaxed);
+        let logs = futures_util::future::join_all(logs).await;
+        let counts = futures_util::future::join_all(counts).await;
+        let works = futures_util::future::join_all(works).await;
+        let acked = audits
+            .await
+            .unwrap_or_else(|e| panic!("seed {seed:#x}: {e}"));
+        looks.await.expect("the watchers");
+        moves.set_enabled(false);
+        steps.set_enabled(false);
+        // Every late call arrived, every step settled.
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        let later = crate::util::unix_ms() as i64 * 1000 + 60_000_000;
+        clean.resolve_cross_steps_at(later, 1000).await;
+        settle_all_steps(&groups, &clean, Duration::from_secs(12), false).await;
+        clean.watch_moves().await;
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        eprintln!(
+            "seed {seed:#x}: billing ends in {at}, {ends:?}; {:?}",
+            moves.stats()
+        );
+
+        // The log: each partition 0, 1, 2 … once, up to what was answered (and
+        // one more, whose answer the end cut off).
+        let mut log: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+        for m in pop_drain(&*clean, "log").await {
+            let id = m["transactionId"].as_str().expect("id").to_string();
+            let (w, n) = id.split_once('-').expect("w-n");
+            log.entry(w.to_string())
+                .or_default()
+                .push(n.parse().expect("n"));
+        }
+        let mut stored = 0;
+        for (w, sure) in logs.into_iter().enumerate() {
+            let sure = sure.expect("a writer");
+            let got = log.remove(&format!("w{w}")).unwrap_or_default();
+            let want: Vec<u64> = (0..got.len() as u64).collect();
+            assert!(
+                got == want && (sure..=sure + 1).contains(&(got.len() as u64)),
+                "seed {seed:#x}: partition w{w}: {sure} stored for sure, and it holds {got:?}"
+            );
+            stored += sure;
+        }
+        // The counters.
+        let mut counted = 0;
+        for (c, said) in counts.into_iter().enumerate() {
+            let (sure, unsure) = said.expect("a counter");
+            let v = kv_get(&*clean, "billing", &format!("c{c}")).await;
+            let v = v["value"].as_u64().unwrap_or(0);
+            assert!(
+                (sure..=sure + unsure).contains(&v),
+                "seed {seed:#x}: counter c{c} is {v}: {sure} surely applied, {unsure} unknown"
+            );
+            counted += sure;
+        }
+        // The steps.
+        let mut sent = BTreeMap::new();
+        for m in pop_drain(&*clean, "sent").await {
+            let (n, by) = (&m["data"]["n"], &m["data"]["by"]);
+            let (n, by) = (n.as_u64().expect("n"), by.as_u64().expect("by"));
+            assert_eq!(
+                sent.insert(n, by),
+                None,
+                "seed {seed:#x}: task {n} was done twice"
+            );
+        }
+        let done: BTreeMap<u64, u64> = kv_prefix(&*clean, "billing", "done/")
+            .await
+            .iter()
+            .map(|r| {
+                let n = r["key"].as_str().and_then(|k| k.strip_prefix("done/"));
+                let n = n.and_then(|n| n.parse().ok()).expect("a task's key");
+                (n, r["value"].as_u64().expect("by"))
+            })
+            .collect();
+        let left: BTreeSet<u64> = pop_drain(&*clean, "tasks")
+            .await
+            .iter()
+            .map(|m| m["data"]["n"].as_u64().expect("n"))
+            .collect();
+        assert_eq!(
+            sent, done,
+            "seed {seed:#x}: a step in one namespace and not in the other"
+        );
+        let taken: BTreeSet<u64> = (0..TASKS).filter(|n| !left.contains(n)).collect();
+        let sent_on: BTreeSet<u64> = sent.keys().copied().collect();
+        assert_eq!(
+            sent_on, taken,
+            "seed {seed:#x}: the tasks sent on are not the tasks taken"
+        );
+        for (n, by, answer) in works.into_iter().flat_map(|w| w.expect("a worker")) {
+            if let Some(committed) = answer {
+                let is = sent.get(&n) == Some(&by);
+                assert_eq!(is, committed, "seed {seed:#x}: task {n}, try {by}");
+            }
+        }
+        eprintln!(
+            "seed {seed:#x}: {stored} messages, {counted} increments, {} acks, {} tasks done",
+            acked.len(),
+            sent.len()
+        );
+        assert!(ends.keys().any(|e| e.contains("moved")) && stored > 0 && counted > 0);
+
+        drop((router, clean, moves, steps));
+        close_groups(groups).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

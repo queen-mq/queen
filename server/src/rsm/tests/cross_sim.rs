@@ -52,6 +52,7 @@ use crate::rsm::facade::{
     TimersListReq, TimersOut, TimersReq, TxnOut, TxnReq,
 };
 use crate::rsm::link::driver::LinkSetup;
+use crate::rsm::moving::{MoveOut, MoveReq};
 use crate::rsm::planner::catalog::CatalogOp;
 use crate::rsm::replicator::raft::cluster::group_raft_addr;
 use crate::rsm::replicator::raft::{ClusterConfig, RaftOpts};
@@ -60,7 +61,7 @@ use crate::rsm::store::{Store, StoreMetrics};
 
 use super::ports::free_port_runs;
 
-const TENANT: &str = "sim";
+pub(super) const TENANT: &str = "sim";
 const TENANT_GROUPS: usize = 1;
 const NS_GROUPS: usize = 2;
 
@@ -71,10 +72,10 @@ static SEQ: AtomicU64 = AtomicU64::new(0);
 // ---------------------------------------------------------------------------
 
 #[derive(Clone)]
-struct Rng(u64);
+pub(super) struct Rng(pub(super) u64);
 
 impl Rng {
-    fn next(&mut self) -> u64 {
+    pub(super) fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -82,7 +83,7 @@ impl Rng {
         z ^ (z >> 31)
     }
 
-    fn below(&mut self, n: usize) -> usize {
+    pub(super) fn below(&mut self, n: usize) -> usize {
         if n == 0 {
             0
         } else {
@@ -90,12 +91,12 @@ impl Rng {
         }
     }
 
-    fn chance(&mut self, per_thousand: u64) -> bool {
+    pub(super) fn chance(&mut self, per_thousand: u64) -> bool {
         (self.next() % 1000) < per_thousand
     }
 }
 
-fn seeds(default: &[u64]) -> Vec<u64> {
+pub(super) fn seeds(default: &[u64]) -> Vec<u64> {
     if let Ok(raw) = std::env::var("QUEEN_SIM_SEED") {
         let s = raw.trim();
         let parsed = if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
@@ -127,7 +128,7 @@ enum FaultAction {
 }
 
 #[derive(Default, Debug, Clone)]
-struct FaultStats {
+pub(super) struct FaultStats {
     prepares: u64,
     decides: u64,
     /// Decisions by the group they were sent to.
@@ -203,7 +204,7 @@ impl FinishPause {
 type AsyncHook =
     Arc<dyn Fn(usize, &str) -> futures_util::future::BoxFuture<'static, ()> + Send + Sync>;
 
-struct FaultPlan {
+pub(super) struct FaultPlan {
     rng: Mutex<Rng>,
     stats: Mutex<FaultStats>,
     /// Per-thousand probabilities for randomized faults on cross-step RPCs.
@@ -211,7 +212,9 @@ struct FaultPlan {
     drop_before_pm: u64,
     drop_after_pm: u64,
     dup_pm: u64,
-    late_pm: AtomicU64,
+    pub(super) late_pm: AtomicU64,
+    /// How long a late call is on its way, at most (µs).
+    pub(super) late_us: AtomicU64,
     /// The one group whose leader this node is, for a resolver of its own:
     /// `None` = all of them.
     leads_only: Mutex<Option<usize>>,
@@ -244,7 +247,12 @@ struct FaultPlan {
 }
 
 impl FaultPlan {
-    fn new(seed: u64, drop_before_pm: u64, drop_after_pm: u64, dup_pm: u64) -> Arc<Self> {
+    pub(super) fn new(
+        seed: u64,
+        drop_before_pm: u64,
+        drop_after_pm: u64,
+        dup_pm: u64,
+    ) -> Arc<Self> {
         Arc::new(Self {
             rng: Mutex::new(Rng(seed ^ 0xFA01_7000_1234_5678)),
             stats: Mutex::new(FaultStats::default()),
@@ -253,6 +261,7 @@ impl FaultPlan {
             drop_after_pm,
             dup_pm,
             late_pm: AtomicU64::new(0),
+            late_us: AtomicU64::new(30_000),
             leads_only: Mutex::new(None),
             finish_pause: Mutex::new(None),
             before_finish: Mutex::new(None),
@@ -271,7 +280,7 @@ impl FaultPlan {
         Self::new(seed, 0, 0, 0)
     }
 
-    fn set_enabled(&self, on: bool) {
+    pub(super) fn set_enabled(&self, on: bool) {
         *self.enabled.lock().unwrap() = on;
     }
 
@@ -323,7 +332,7 @@ impl FaultPlan {
         true
     }
 
-    fn stats(&self) -> FaultStats {
+    pub(super) fn stats(&self) -> FaultStats {
         self.stats.lock().unwrap().clone()
     }
 
@@ -358,26 +367,27 @@ impl FaultPlan {
         a
     }
 
-    /// Up to `max` microseconds, by the plan's own dice.
-    fn some_us(&self, max: usize) -> Duration {
+    /// How long the next late call is on its way.
+    fn late_by(&self) -> Duration {
+        let max = self.late_us.load(Ordering::Relaxed) as usize;
         Duration::from_micros(self.rng.lock().unwrap().below(max) as u64)
     }
 }
 
-struct FaultyRsm {
+pub(super) struct FaultyRsm {
     group: usize,
     inner: Arc<dyn Rsm>,
     plan: Arc<FaultPlan>,
 }
 
 impl FaultyRsm {
-    fn wrap(group: usize, inner: Arc<dyn Rsm>, plan: Arc<FaultPlan>) -> Arc<dyn Rsm> {
+    pub(super) fn wrap(group: usize, inner: Arc<dyn Rsm>, plan: Arc<FaultPlan>) -> Arc<dyn Rsm> {
         Arc::new(Self { group, inner, plan })
     }
 
-    /// `req` reaches the group within 30 ms, and no one waits for its answer.
+    /// `req` reaches the group later, and no one waits for its answer.
     fn send_late(&self, ctx: ReqCtx, req: TxnReq) {
-        let (inner, wait) = (self.inner.clone(), self.plan.some_us(30_000));
+        let (inner, wait) = (self.inner.clone(), self.plan.late_by());
         tokio::spawn(async move {
             tokio::time::sleep(wait).await;
             let _ = inner.transaction(ctx, req).await;
@@ -598,7 +608,7 @@ impl Rsm for FaultyRsm {
         match self.plan.pick() {
             FaultAction::DropBefore => Err(RsmError::Retry { leader_hint: None }),
             FaultAction::Late => {
-                let (inner, wait) = (self.inner.clone(), self.plan.some_us(30_000));
+                let (inner, wait) = (self.inner.clone(), self.plan.late_by());
                 tokio::spawn(async move {
                     tokio::time::sleep(wait).await;
                     let _ = inner.catalog_change(ctx, op).await;
@@ -618,6 +628,33 @@ impl Rsm for FaultyRsm {
                 self.inner.catalog_change(dup_ctx, op).await
             }
             FaultAction::Pass => self.inner.catalog_change(ctx, op).await,
+        }
+    }
+    async fn moving(&self, ctx: ReqCtx, req: MoveReq) -> Result<MoveOut, RsmError> {
+        let write = matches!(req, MoveReq::Write(_));
+        match self.plan.pick() {
+            FaultAction::DropBefore => Err(RsmError::Timeout),
+            FaultAction::Late if write => {
+                let (inner, wait) = (self.inner.clone(), self.plan.late_by());
+                tokio::spawn(async move {
+                    tokio::time::sleep(wait).await;
+                    let _ = inner.moving(ctx, req).await;
+                });
+                Err(RsmError::Timeout)
+            }
+            FaultAction::DropAfter => {
+                let _ = self.inner.moving(ctx, req).await;
+                Err(RsmError::Timeout)
+            }
+            FaultAction::Duplicate if write => {
+                let again = ReqCtx {
+                    request_id: crate::util::uuidv7_bytes(),
+                    ..ctx.clone()
+                };
+                let _ = self.inner.moving(ctx, req.clone()).await;
+                self.inner.moving(again, req).await
+            }
+            _ => self.inner.moving(ctx, req).await,
         }
     }
     async fn timers_apply(&self, ctx: ReqCtx, req: TimersReq) -> Result<TimersOut, RsmError> {
@@ -705,7 +742,7 @@ impl Rsm for FaultyRsm {
 // Test cluster & API helpers
 // ---------------------------------------------------------------------------
 
-fn scratch(tag: &str) -> PathBuf {
+pub(super) fn scratch(tag: &str) -> PathBuf {
     std::env::set_var("QUEEN_RAFT_MAP_BYTES", (256usize << 20).to_string());
     let dir = std::env::temp_dir().join(format!(
         "queen-rsm-cross-sim-{tag}-{}-{}",
@@ -726,7 +763,7 @@ fn build_ctx(dir: &Path) -> RsmBuildCtx {
     }
 }
 
-fn ctx_ms(ms: u64) -> ReqCtx {
+pub(super) fn ctx_ms(ms: u64) -> ReqCtx {
     ReqCtx::new(TENANT, Deadline::after(Duration::from_millis(ms)))
 }
 
@@ -734,12 +771,25 @@ fn ctx() -> ReqCtx {
     ctx_ms(10_000)
 }
 
-async fn open_groups(dir: &Path, cache_override: Option<(bool, u64)>) -> Vec<Arc<RaftFacade>> {
+pub(super) async fn open_groups(
+    dir: &Path,
+    cache_override: Option<(bool, u64)>,
+) -> Vec<Arc<RaftFacade>> {
+    open_groups_with(dir, cache_override, 0).await
+}
+
+/// [`open_groups`], their maintenance (which deletes, a chunk a turn, what a
+/// drop left) every `maintenance_ms`; 0: never.
+pub(super) async fn open_groups_with(
+    dir: &Path,
+    cache_override: Option<(bool, u64)>,
+    maintenance_ms: u64,
+) -> Vec<Arc<RaftFacade>> {
     let pins = Arc::new(HashMap::new());
     let mut groups = Vec::new();
     for g in 0..TENANT_GROUPS + NS_GROUPS {
         let batcher = BatcherConfig {
-            maintenance_every_ms: 0,
+            maintenance_every_ms: maintenance_ms,
             ..BatcherConfig::from_env()
         };
         let prev = TEST_CACHE.with(|c| c.replace(cache_override));
@@ -763,7 +813,7 @@ async fn open_groups(dir: &Path, cache_override: Option<(bool, u64)>) -> Vec<Arc
     groups
 }
 
-fn faulty_router(groups: &[Arc<RaftFacade>], plan: &Arc<FaultPlan>) -> GroupRouter {
+pub(super) fn faulty_router(groups: &[Arc<RaftFacade>], plan: &Arc<FaultPlan>) -> GroupRouter {
     GroupRouter::with_namespaces(
         groups
             .iter()
@@ -775,7 +825,7 @@ fn faulty_router(groups: &[Arc<RaftFacade>], plan: &Arc<FaultPlan>) -> GroupRout
     )
 }
 
-fn clean_router(groups: &[Arc<RaftFacade>]) -> GroupRouter {
+pub(super) fn clean_router(groups: &[Arc<RaftFacade>]) -> GroupRouter {
     GroupRouter::with_namespaces(
         groups.iter().map(|f| f.clone() as Arc<dyn Rsm>).collect(),
         TENANT_GROUPS,
@@ -783,7 +833,7 @@ fn clean_router(groups: &[Arc<RaftFacade>]) -> GroupRouter {
     )
 }
 
-async fn close_groups(groups: Vec<Arc<RaftFacade>>) {
+pub(super) async fn close_groups(groups: Vec<Arc<RaftFacade>>) {
     for f in groups {
         let mut f = f;
         let end = Instant::now() + Duration::from_secs(10);
@@ -804,7 +854,7 @@ async fn close_groups(groups: Vec<Arc<RaftFacade>>) {
     }
 }
 
-fn parse(s: &str) -> Value {
+pub(super) fn parse(s: &str) -> Value {
     serde_json::from_str(s).unwrap_or_else(|e| panic!("json {s}: {e}"))
 }
 
@@ -840,7 +890,7 @@ async fn api(r: &dyn Rsm, method: &str, path: &str, body: Value) -> (u16, Value)
     }
 }
 
-async fn place(r: &dyn Rsm, ns: &str, group: usize) {
+pub(super) async fn place(r: &dyn Rsm, ns: &str, group: usize) {
     let (st, body) = api(
         r,
         "PUT",
@@ -851,7 +901,7 @@ async fn place(r: &dyn Rsm, ns: &str, group: usize) {
     assert!(st < 300, "place {ns} in {group}: {st} {body}");
 }
 
-async fn configure(r: &dyn Rsm, queue: &str, ns: &str) {
+pub(super) async fn configure(r: &dyn Rsm, queue: &str, ns: &str) {
     let (st, body) = api(
         r,
         "POST",
@@ -875,7 +925,7 @@ async fn kv_put(r: &dyn Rsm, ns: &str, key: &str, value: Value) {
     assert_eq!(out.results[0]["applied"], true, "{:?}", out.results);
 }
 
-async fn kv_get(r: &dyn Rsm, ns: &str, key: &str) -> Value {
+pub(super) async fn kv_get(r: &dyn Rsm, ns: &str, key: &str) -> Value {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         match r
@@ -898,7 +948,7 @@ async fn kv_get(r: &dyn Rsm, ns: &str, key: &str) -> Value {
     }
 }
 
-async fn kv_prefix(r: &dyn Rsm, ns: &str, prefix: &str) -> Vec<Value> {
+pub(super) async fn kv_prefix(r: &dyn Rsm, ns: &str, prefix: &str) -> Vec<Value> {
     let out = r
         .kv(
             ctx(),
@@ -918,7 +968,7 @@ fn item(queue: &str, n: u64, txn: &str) -> Value {
     json!({"queue": queue, "partition": "p0", "payload": {"n": n}, "transactionId": txn})
 }
 
-async fn push(r: &dyn Rsm, items: Value) -> Vec<Value> {
+pub(super) async fn push(r: &dyn Rsm, items: Value) -> Vec<Value> {
     let deadline = Instant::now() + Duration::from_secs(10);
     let raw = json!({ "items": items }).to_string().into_bytes();
     loop {
@@ -970,7 +1020,7 @@ async fn pop(r: &dyn Rsm, queue: &str, lease_seconds: Option<i32>) -> Value {
 
 /// Drain every available message from `queue` using `auto_ack: true` so a
 /// single-partition queue doesn't stop after leasing its first message.
-async fn pop_drain(r: &dyn Rsm, queue: &str) -> Vec<Value> {
+pub(super) async fn pop_drain(r: &dyn Rsm, queue: &str) -> Vec<Value> {
     let mut all = Vec::new();
     loop {
         let out = r
@@ -1001,7 +1051,7 @@ async fn pop_drain(r: &dyn Rsm, queue: &str) -> Vec<Value> {
     all
 }
 
-fn ack_op(txn: &str, popped: &Value) -> Value {
+pub(super) fn ack_op(txn: &str, popped: &Value) -> Value {
     json!({
         "type": "ack",
         "transactionId": txn,
@@ -1059,7 +1109,7 @@ async fn cross_keys(g: &dyn Rsm, tenant: &str, prefix: &str) -> Vec<String> {
 /// (no dropped `CrossForget` / `CrossFinish` replies), also asserts zero
 /// lingering `d/*` decision rows (when `CrossForget` itself fails, `nsroute.rs`
 /// intentionally falls back to `d/*`'s 7-day expiry).
-async fn settle_all_steps(
+pub(super) async fn settle_all_steps(
     groups: &[Arc<RaftFacade>],
     resolver: &GroupRouter,
     wait: Duration,

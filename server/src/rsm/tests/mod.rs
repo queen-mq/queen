@@ -95,6 +95,7 @@ mod kv_crash;
 mod leader_lease;
 mod link;
 mod link_cluster;
+mod moves_sim;
 mod moving;
 mod multipush;
 mod namespaces;
