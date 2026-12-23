@@ -5090,6 +5090,88 @@ async fn changes_whose_answer_is_lost_are_given_again() {
     assert!(lost.load(Ordering::SeqCst) > 1, "given again");
 }
 
+/// Other clients keep both groups busy. A command with nothing to do is then
+/// answered at the place in the log of one of theirs, which the driver took
+/// for work that it did: it cleared an empty target for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_clear_a_drop_and_a_cleanup_end_in_a_busy_group() {
+    let dir = scratch("busy");
+    let gs = open_groups(&dir, 50).await;
+    billing_workload(&*gs[0]).await;
+    let there = json!({"group": 1});
+    let (s, b) = api(&router_of(&gs), "PUT", "/api/v1/namespaces/busy", there).await;
+    assert!(s < 300, "{b}");
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let clients: Vec<_> = (0..32)
+        .map(|n| {
+            let (g, stop) = (gs[n % 2].clone(), stop.clone());
+            let ns = ["core", "busy"][n % 2];
+            let op = json!([{"op": "put", "ns": ns, "key": format!("k{n}"), "value": 1,
+                             "forever": true}]);
+            tokio::spawn(async move {
+                while !stop.load(Ordering::SeqCst) {
+                    kv(&*g, op.clone()).await.expect("kv");
+                }
+            })
+        })
+        .collect();
+    let chunks = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let counted = |g: &Arc<RaftFacade>| {
+        let chunks = chunks.clone();
+        through(g, move |g, ctx, req| {
+            if let MoveReq::Write(
+                MoveOp::Clear { .. } | MoveOp::DropArrived { .. } | MoveOp::Cleanup { .. },
+            ) = req
+            {
+                chunks.fetch_add(1, Ordering::SeqCst);
+            }
+            Box::pin(async move { g.moving(ctx, req).await })
+        })
+    };
+    let g = MoveGroups {
+        source: counted(&gs[0]),
+        target: counted(&gs[1]),
+        ..groups_of(&gs, 0, 1)
+    };
+    // How many chunks it took: a handful, for the few rows there are.
+    let few = |what: &str| {
+        let n = chunks.swap(0, Ordering::SeqCst);
+        assert!((1..=20).contains(&n), "{what}: {n} chunks");
+    };
+    let within = Duration::from_secs(60);
+    let run = |id: &str, opts: MoveOptions| {
+        let (g, s) = (&g, spec(id, "billing", 0, 1));
+        async move { tokio::time::timeout(within, mover::run(g, s, opts, &|_p| {})).await }
+    };
+    // Cancelled once it clears: the target drops what came.
+    let cleared = chunks.clone();
+    let cancelled = MoveOptions {
+        cancelled: Some(Arc::new(move || cleared.load(Ordering::SeqCst) > 0)),
+        ..MoveOptions::default()
+    };
+    let out = run("m-off", cancelled).await.expect("it ends");
+    let e = out.expect_err("cancelled");
+    assert!(!e.open, "{}: {}", e.code, e.message);
+    assert_eq!(owner_row(&*gs[1], "billing").await, None);
+    few("a clear and a drop");
+    let out = run("m-on", MoveOptions::default()).await.expect("it ends");
+    out.unwrap_or_else(|e| panic!("{}: {}", e.code, e.message));
+    few("a clear");
+    let left = spec("m-on", "billing", 0, 1);
+    let gone = tokio::time::timeout(within, mover::cleanup(&*g.source, &left, 1000)).await;
+    let gone = gone.expect("it ends").map_err(|e| (e.code, e.message));
+    assert_eq!(gone, Ok(true), "the source drops its copy");
+    few("a cleanup");
+    stop.store(true, Ordering::SeqCst);
+    for c in clients {
+        c.await.expect("a client");
+    }
+    serves(&gs, 1, "after a move into a busy group").await;
+    drop(g);
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A node goes on following a move while its driver asks it for something, and
 /// no longer: the driver died, or asks the leader that came after this one.
 /// It followed until it was restarted, which showed it every write under a

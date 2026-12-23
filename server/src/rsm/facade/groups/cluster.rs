@@ -2038,8 +2038,13 @@ impl GroupRouter {
                 }
             }
         };
-        let not_held = || {
-            refusal(
+        let held = owner_in(groups.target.clone()).await?.is_some_and(|o| {
+            o.move_id.as_deref() == Some(m.id.as_str())
+                && o.state == Some(OwnerState::Frozen)
+                && o.deadline_us.is_none()
+        });
+        if !held {
+            return Ok(refusal(
                 409,
                 "not_held",
                 format!(
@@ -2047,15 +2052,7 @@ impl GroupRouter {
                     m.namespace, m.to
                 ),
                 Value::Null,
-            )
-        };
-        let held = owner_in(groups.target.clone()).await?.is_some_and(|o| {
-            o.move_id.as_deref() == Some(m.id.as_str())
-                && o.state == Some(OwnerState::Frozen)
-                && o.deadline_us.is_none()
-        });
-        if !held {
-            return Ok(not_held());
+            ));
         }
         // Released at the highest version the other groups know, the move's:
         // the source judges by it whether the target has the namespace, and
@@ -2075,15 +2072,12 @@ impl GroupRouter {
             version,
         };
         let req = MoveReq::Write(MoveOp::Thaw { spec });
-        match groups.target.moving(tctx(), req).await {
-            Ok(MoveOut::Written { index }) if index > 0 => Ok(ApiOut::json(
-                200,
-                &json!({"move": id, "namespace": m.namespace, "subCluster": m.to, "released": true})
-                    .to_string(),
-            )),
-            Ok(_) => Ok(not_held()),
-            Err(e) => Err(e),
-        }
+        groups.target.moving(tctx(), req).await?;
+        Ok(ApiOut::json(
+            200,
+            &json!({"move": id, "namespace": m.namespace, "subCluster": m.to, "released": true})
+                .to_string(),
+        ))
     }
 
     /// `POST /api/v1/cluster/moves/<id>/undo`: the move back, inside the

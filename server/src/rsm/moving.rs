@@ -855,7 +855,9 @@ pub enum MoveOut {
         queue_row: Option<serde_bytes::ByteBuf>,
     },
     Digest(Digest),
-    /// A command committed and applied on the node that answered, at `index`.
+    /// A command committed and applied on the node that answered, at `index`;
+    /// with nothing to do, the last entry it waited for (0: none), so `index`
+    /// does not say whether it did anything.
     Written {
         index: u64,
     },

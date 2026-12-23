@@ -230,27 +230,18 @@ fn ctx(tenant: &str) -> ReqCtx {
     ReqCtx::new(tenant, Deadline::after(Duration::from_secs(30)))
 }
 
-/// Whether this call drops a chunk, and answers whether there was one. Each
-/// time it is sent it is a call of its own: one sent again under the same id is
-/// answered from what the group remembers of the first, which does not say it.
-/// Landing twice, or late, it drops only what has to go.
-fn drops_a_chunk(req: &MoveReq) -> bool {
-    matches!(
-        req,
-        MoveReq::Write(MoveOp::Clear { .. } | MoveOp::DropArrived { .. } | MoveOp::Cleanup { .. })
-    )
-}
-
 /// One call of a move. A retryable answer (no leader yet, a leader change, a
 /// busy group) is sent again for a while, under the same id: the first one may
 /// still be on its way, and the group takes one of them. Landing late under an
 /// id of its own, an import put an older row back over a newer one.
 async fn call(g: &dyn Rsm, tenant: &str, req: MoveReq) -> Result<MoveOut, MoveFailed> {
     let end = Instant::now() + Duration::from_secs(30);
-    let id = (!drops_a_chunk(&req)).then(|| ctx(tenant).request_id);
+    let request_id = ctx(tenant).request_id;
     loop {
-        let mut ctx = ctx(tenant);
-        ctx.request_id = id.unwrap_or(ctx.request_id);
+        let ctx = ReqCtx {
+            request_id,
+            ..ctx(tenant)
+        };
         match g.moving(ctx, req.clone()).await {
             Ok(out) => return Ok(out),
             Err(e) if retryable(&e) && Instant::now() < end => {
@@ -261,14 +252,32 @@ async fn call(g: &dyn Rsm, tenant: &str, req: MoveReq) -> Result<MoveOut, MoveFa
     }
 }
 
-async fn write(g: &dyn Rsm, tenant: &str, op: MoveOp) -> Result<u64, MoveFailed> {
+async fn write(g: &dyn Rsm, tenant: &str, op: MoveOp) -> Result<(), MoveFailed> {
     match call(g, tenant, MoveReq::Write(op)).await? {
-        MoveOut::Written { index } => Ok(index),
+        MoveOut::Written { .. } => Ok(()),
         other => Err(MoveFailed::of(
             "internal",
             format!("a write answered {other:?}"),
         )),
     }
+}
+
+/// Send chunk `op` of a clear, a drop or a cleanup: whether none is left, as
+/// the owner row says it. The command's own answer does not: one with nothing
+/// to do is answered at the place in the log of whatever was on its way then
+/// (2026-12-23: a target that other clients kept busy was cleared for good).
+async fn chunk(g: &dyn Rsm, op: MoveOp) -> Result<bool, MoveFailed> {
+    let Some(spec) = op.spec().cloned() else {
+        return Err(MoveFailed::of("internal", "a chunk of no move"));
+    };
+    write(g, &spec.tenant, op.clone()).await?;
+    let row = owner_in(g, &spec).await?;
+    let ours = row.filter(|r| r.move_id.as_deref() == Some(spec.id.as_str()));
+    Ok(match op {
+        MoveOp::Clear { copy, .. } => ours.is_some_and(|r| r.copy >= copy),
+        MoveOp::DropArrived { .. } => !ours.is_some_and(|r| r.state == Some(OwnerState::Arriving)),
+        _ => !ours.is_some_and(|r| r.state == Some(OwnerState::Moved)),
+    })
 }
 
 async fn survey(g: &dyn Rsm, spec: &MoveSpec) -> Result<Survey, MoveFailed> {
@@ -582,21 +591,13 @@ impl Run<'_> {
     /// its partitions and their records.
     async fn clear(&mut self) -> Result<(), MoveFailed> {
         self.copies += 1;
-        loop {
-            let idx = write(
-                &*self.g.target,
-                &self.spec.tenant,
-                MoveOp::Clear {
-                    spec: self.spec.clone(),
-                    limit: self.opts.drop_limit,
-                    copy: self.copies,
-                },
-            )
-            .await?;
-            if idx == 0 {
-                return Ok(());
-            }
-        }
+        let clear = MoveOp::Clear {
+            spec: self.spec.clone(),
+            limit: self.opts.drop_limit,
+            copy: self.copies,
+        };
+        while !chunk(&*self.g.target, clear.clone()).await? {}
+        Ok(())
     }
 
     /// The rows that changed since the last call, as they are now; with
@@ -878,19 +879,14 @@ fn p_done(next: Option<u64>, upto: i64) -> bool {
 /// `true` then (bounded: a node that keeps refusing leaves it to the next try).
 pub async fn drop_arrived(target: &dyn Rsm, spec: &MoveSpec, limit: u32) -> bool {
     let end = Instant::now() + Duration::from_secs(120);
+    let drop = MoveOp::DropArrived {
+        spec: spec.clone(),
+        limit,
+    };
     while Instant::now() < end {
-        match write(
-            target,
-            &spec.tenant,
-            MoveOp::DropArrived {
-                spec: spec.clone(),
-                limit,
-            },
-        )
-        .await
-        {
-            Ok(0) => return true,
-            Ok(_) => {}
+        match chunk(target, drop.clone()).await {
+            Ok(true) => return true,
+            Ok(false) => {}
             Err(e) if waits(&e) => {
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
@@ -904,19 +900,14 @@ pub async fn drop_arrived(target: &dyn Rsm, spec: &MoveSpec, limit: u32) -> bool
 /// time, until nothing is left. `Ok(true)` once done.
 pub async fn cleanup(source: &dyn Rsm, spec: &MoveSpec, limit: u32) -> Result<bool, MoveFailed> {
     let end = Instant::now() + Duration::from_secs(300);
+    let clean = MoveOp::Cleanup {
+        spec: spec.clone(),
+        limit,
+    };
     while Instant::now() < end {
-        match write(
-            source,
-            &spec.tenant,
-            MoveOp::Cleanup {
-                spec: spec.clone(),
-                limit,
-            },
-        )
-        .await
-        {
-            Ok(0) => return Ok(true),
-            Ok(_) => {}
+        match chunk(source, clean.clone()).await {
+            Ok(true) => return Ok(true),
+            Ok(false) => {}
             Err(e) if waits(&e) => {
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
@@ -942,12 +933,12 @@ pub struct Watched {
     pub waiting: usize,
 }
 
-/// One chunk of a drop or a cleanup: `Ok(true)` once nothing is left.
-async fn one_chunk(g: &dyn Rsm, tenant: &str, op: MoveOp) -> Result<bool, MoveFailed> {
-    match write(g, tenant, op).await {
-        Ok(index) => Ok(index == 0),
+/// One [`chunk`], for who comes back for the next: one that has to wait is not
+/// the last.
+async fn one_chunk(g: &dyn Rsm, op: MoveOp) -> Result<bool, MoveFailed> {
+    match chunk(g, op).await {
         Err(e) if waits(&e) => Ok(false),
-        Err(e) => Err(e),
+        out => out,
     }
 }
 
@@ -1129,7 +1120,7 @@ pub async fn watch(
                         w.taken += 1;
                     }
                     Said::Off | Said::Open => {
-                        one_chunk(here, &l.tenant, MoveOp::DropArrived { spec, limit }).await?;
+                        one_chunk(here, MoveOp::DropArrived { spec, limit }).await?;
                         w.dropped += 1;
                     }
                 }
@@ -1160,7 +1151,7 @@ pub async fn watch(
                     w.waiting += 1;
                     continue;
                 }
-                one_chunk(here, &l.tenant, MoveOp::Cleanup { spec, limit }).await?;
+                one_chunk(here, MoveOp::Cleanup { spec, limit }).await?;
                 w.cleaned += 1;
             }
             _ => {}
@@ -1287,7 +1278,7 @@ pub async fn settle(g: &MoveGroups, spec: &MoveSpec, limit: u32) -> Result<Settl
                 spec: spec.clone(),
                 limit,
             };
-            Ok(match one_chunk(&*g.target, &spec.tenant, drop).await? {
+            Ok(match one_chunk(&*g.target, drop).await? {
                 true => Settled::CalledOff,
                 false => Settled::Pending,
             })
