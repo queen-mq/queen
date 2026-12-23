@@ -911,6 +911,7 @@ const NUMBER_KEYS: &[(&str, Number)] = &[
     ("QUEEN_ASK_BODY_BUDGET_MB", Number::Whole),
     ("QUEEN_BODY_FREE_KB", Number::Whole),
     ("QUEEN_BOOT_MIN_FREE_MB", Number::Whole),
+    ("QUEEN_BOOT_WAIT_S", Number::Whole),
     ("QUEEN_CATALOG_FOUND_WAIT_S", Number::Whole),
     ("QUEEN_CHUNKED_BODY_MAX_KB", Number::Whole),
     ("QUEEN_CONNECTORS_MAX", Number::Whole),

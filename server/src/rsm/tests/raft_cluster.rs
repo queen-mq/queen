@@ -36,6 +36,7 @@ use crate::rsm::store::{HeedStore, Store};
 
 use super::apply::{cfg, run_workload, store_opts, Node, Workload};
 use super::ports::free_ports;
+mod taken_port;
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 

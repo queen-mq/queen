@@ -40,6 +40,8 @@ async fn embedded_broker_runs_the_message_path_admin_dlq_and_observability() {
     // disk (the default 85% refused the first push on a 91%-full dev machine).
     std::env::set_var("QUEEN_RAFT_DISK_HIGH_PCT", "100");
     std::env::set_var("QUEEN_RAFT_DISK_LOW_PCT", "100");
+    // The second broker at the end is refused at once.
+    std::env::set_var("QUEEN_BOOT_WAIT_S", "0");
     // docs:start(embedded-start)
     let broker = Broker::start(BrokerConfig::new().raft(&dir))
         .await
@@ -221,6 +223,15 @@ async fn embedded_broker_runs_the_message_path_admin_dlq_and_observability() {
         .await
         .expect("delete grouped queue");
     assert!(grouped_deleted.deleted, "{grouped_deleted:?}");
+
+    // A second broker on the directory of a running one is refused. Until
+    // 2026-12-23 it ended the host's process: the store failed to open.
+    let refused = Broker::start(BrokerConfig::new().raft(&dir))
+        .await
+        .err()
+        .expect("two brokers in one data directory")
+        .to_string();
+    assert!(refused.contains("in use by another broker"), "{refused}");
 
     broker.shutdown().await;
     drop(broker);

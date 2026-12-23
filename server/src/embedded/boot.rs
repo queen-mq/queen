@@ -18,10 +18,12 @@ use std::sync::Arc;
 use super::{BrokerConfig, StartError};
 use crate::config;
 use crate::handlers::AppState;
+use crate::rsm::boot_wait::{boot_wait, lock_dir, DirLock};
 
 pub(super) struct Booted {
     pub st: Arc<AppState>,
     pub tasks: Vec<tokio::task::JoinHandle<()>>,
+    pub lock: DirLock,
 }
 
 pub(super) async fn boot(bc: &BrokerConfig) -> Result<Booted, StartError> {
@@ -106,10 +108,16 @@ pub(super) async fn boot(bc: &BrokerConfig) -> Result<Booted, StartError> {
     // Crash points (§13.5), off unless QUEEN_TEST_FAULTS is set. KEEP IN SYNC
     // with `run_raft`.
     crate::rsm::faults::init_from_env();
+    // One broker a data directory (KEEP IN SYNC with `run_raft`). Here the lock
+    // goes with the last handle on the broker, so that the host can start
+    // another one on the directory.
+    let lock = lock_dir(std::path::Path::new(&cfg.raft_dir), boot_wait())
+        .await
+        .map_err(|e| StartError::Config(e.to_string()))?;
     // Register the state-machine builder before `build_raft_state` builds the
     // facade (first-write-wins; KEEP IN SYNC with `run_raft`).
     crate::rsm::facade::set_builder(crate::rsm::facade::real::real_builder);
     let st = crate::handlers::raft::build_raft_state(&cfg).map_err(StartError::Config)?;
     let tasks = vec![crate::ephemeral::spawn_backstop(st.ephemeral.clone())];
-    Ok(Booted { st, tasks })
+    Ok(Booted { st, tasks, lock })
 }

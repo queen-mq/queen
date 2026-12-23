@@ -48,8 +48,9 @@
 //!
 //! * **Storage** is the broker's own: the replicated state machine on a
 //!   single node, durable in the data directory given to
-//!   [`BrokerConfig::raft`] (or `QUEEN_RAFT_DIR`). Never open one data
-//!   directory from two brokers at once.
+//!   [`BrokerConfig::raft`] (or `QUEEN_RAFT_DIR`). One data directory takes
+//!   one broker at a time: [`Broker::start`] waits `QUEEN_BOOT_WAIT_S` (30)
+//!   for another one that has it, then returns [`StartError::Config`].
 //! * **`shutdown`** hands leadership off (a no-op off a cluster) and stops the
 //!   loops this module spawned.
 //! * **Panics.** The broker's own doctrine (PLAN_SINGLE_BINARY.md W1) is
@@ -91,9 +92,10 @@ use crate::handlers::AppState;
 /// the library reports them.
 #[derive(Debug)]
 pub enum StartError {
-    /// A knob has an unusable value (e.g. an unparseable boolean env var, or no
-    /// data directory). The binary exits on these; the library refuses to start
-    /// instead — see the pre-validation in `embedded/boot.rs`.
+    /// A knob has an unusable value (e.g. an unparseable boolean env var, no
+    /// data directory, or one that another broker has). The binary exits on
+    /// these; the library refuses to start instead — see the pre-validation
+    /// in `embedded/boot.rs`.
     Config(String),
 }
 
@@ -258,6 +260,8 @@ pub struct Broker {
 struct Inner {
     st: Arc<AppState>,
     tasks: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// On the data directory. The last field: let go after the state machine.
+    _lock: crate::rsm::boot_wait::DirLock,
 }
 
 impl Broker {
@@ -270,6 +274,7 @@ impl Broker {
             inner: Arc::new(Inner {
                 st: booted.st,
                 tasks: std::sync::Mutex::new(booted.tasks),
+                _lock: booted.lock,
             }),
         })
     }

@@ -791,7 +791,7 @@ impl RaftNetworkV2<TypeConfig> for HttpPeer {
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "server")]
-pub(crate) use server::{bind, listen, router, serve_router, LinkRpc, RpcState};
+pub(crate) use server::{bind, listen, raft_port, router, serve_router, LinkRpc, RpcState};
 
 #[cfg(feature = "server")]
 mod server {
@@ -810,6 +810,7 @@ mod server {
     use super::super::snapshot::RecvCtx;
     use super::super::types::TypeConfig;
     use super::super::{wire, RaftHandle};
+    use crate::rsm::boot_wait::{port_remedy, Needed};
     use crate::rsm::store::Store;
 
     pub(crate) struct RpcState<S: Store + 'static> {
@@ -1452,10 +1453,13 @@ mod server {
     /// waited for its timeout — a leader that asked a starting member where
     /// its log stands got no answer and sent it the whole state (566 GB,
     /// 15 minutes, three GCP nodes, 2026-10-20).
+    ///
+    /// One try. The error keeps its kind: a port in use is waited for
+    /// ([`raft_port`]).
     pub(crate) fn bind(addr: &str) -> std::io::Result<tokio::net::TcpSocket> {
         use std::net::ToSocketAddrs;
         let failed = |e: std::io::Error| {
-            std::io::Error::other(format!("bind the raft listener on {addr}: {e}"))
+            std::io::Error::new(e.kind(), format!("bind the raft listener on {addr}: {e}"))
         };
         let at = addr
             .to_socket_addrs()
@@ -1475,17 +1479,31 @@ mod server {
         Ok(socket)
     }
 
+    /// What gives a node another raft port.
+    const PORT_SETTINGS: &str = "its raft address in QUEEN_RAFT_PEERS, or QUEEN_RAFT_LISTEN";
+
+    /// A raft port that a starting node waits for, `wait` at most, while
+    /// another process has it (`crate::rsm::boot_wait`).
+    pub(crate) fn raft_port(wait: std::time::Duration) -> Needed {
+        Needed::port("the raft port", PORT_SETTINGS, wait)
+    }
+
     /// Listen on the port [`bind`] reserved. A failure here fails the open:
     /// on Linux a second socket can bind a port that another socket bound
     /// with SO_REUSEADDR and has not listened on yet, and only the second
-    /// `listen` fails, so the port can turn out to be taken only here.
+    /// `listen` fails, so the port can turn out to be taken only here. There
+    /// is no wait for it: the other process starts too, it does not end.
     pub(crate) fn listen(
         socket: tokio::net::TcpSocket,
     ) -> std::io::Result<tokio::net::TcpListener> {
         let at = socket.local_addr();
-        socket.listen(1024).map_err(|e| match at {
-            Ok(a) => std::io::Error::other(format!("listen for raft RPCs on {a}: {e}")),
-            Err(_) => std::io::Error::other(format!("listen for raft RPCs: {e}")),
+        socket.listen(1024).map_err(|e| {
+            let on = at.map(|a| format!(" on {a}")).unwrap_or_default();
+            let todo = match e.kind() {
+                std::io::ErrorKind::AddrInUse => format!(". {}", port_remedy(PORT_SETTINGS)),
+                _ => String::new(),
+            };
+            std::io::Error::new(e.kind(), format!("listen for raft RPCs{on}: {e}{todo}"))
         })
     }
 
@@ -1682,7 +1700,29 @@ mod tests {
                 let _serving = listen(first).expect("the first listen");
                 let e = listen(second).expect_err("a second listen on the same port");
                 assert!(e.to_string().contains(&at), "{e}");
+                assert!(e.to_string().contains("QUEEN_RAFT_LISTEN"), "{e}");
             }
+        }
+    }
+
+    /// A second broker beside a running one: its raft port stays in use, and
+    /// the error names the port and what to do. Until 2026-12-23 it was
+    /// `Address already in use` alone.
+    #[cfg(feature = "server")]
+    #[test]
+    fn a_raft_port_that_stays_in_use_says_what_to_do() {
+        use crate::rsm::boot_wait::until_free;
+        let running = std::net::TcpListener::bind("127.0.0.1:0").expect("a running broker's");
+        let at = running.local_addr().expect("addr").to_string();
+        let said = until_free(raft_port(Duration::from_millis(300)), || bind(&at))
+            .expect_err("a second broker on the port")
+            .to_string();
+        for part in [
+            at.as_str(),
+            "still after 300ms (QUEEN_BOOT_WAIT_S)",
+            "QUEEN_RAFT_LISTEN",
+        ] {
+            assert!(said.contains(part), "`{part}` is missing: {said}");
         }
     }
 }

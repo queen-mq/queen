@@ -1594,7 +1594,8 @@ impl<S: Store + 'static> RaftReplicator<S> {
             )));
         }
 
-        // The Raft RPC ports first: a taken port fails the open, not a task.
+        // The Raft RPC ports first: a taken port fails the open, not a task,
+        // once it stayed taken for `QUEEN_BOOT_WAIT_S` (`rsm/boot_wait.rs`).
         // They listen only once openraft exists ([`network::listen`]): until
         // then a peer that connects is refused at once instead of waiting.
         // Every group of the node is served on the node's base port (group
@@ -1603,20 +1604,25 @@ impl<S: Store + 'static> RaftReplicator<S> {
         #[cfg(feature = "server")]
         let (listener, mut port_hold) = match &cluster {
             Some(c) => {
+                use crate::rsm::boot_wait::{boot_wait, until_free};
                 let base = shared_port::base_of(&c.listen, c.group).ok_or_else(|| {
                     io::Error::other(format!(
                         "raft group {}: its listen address {} is not the base port plus {}",
                         c.group, c.listen, c.group
                     ))
                 })?;
-                let hold = shared_port::serve::hold(
-                    &base,
-                    c.group,
-                    c.token.as_deref().map(Arc::from),
-                    c.group_ports,
-                )?;
+                let wait = boot_wait();
+                let hold = until_free(network::raft_port(wait), || {
+                    shared_port::serve::hold(
+                        &base,
+                        c.group,
+                        c.token.as_deref().map(Arc::from),
+                        c.group_ports,
+                    )
+                })?;
                 let own = if c.group != 0 && c.group_ports {
-                    Some(network::bind(&c.listen)?)
+                    let bind = || network::bind(&c.listen);
+                    Some(until_free(network::raft_port(wait), bind)?)
                 } else {
                     None
                 };

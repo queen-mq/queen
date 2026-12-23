@@ -170,6 +170,9 @@ pub mod identity {}
 /// Owner: WP-4.7.
 pub mod digest {}
 
+/// The data directory and the ports of a starting node while another process
+/// still has them: a lock, and a bounded wait.
+pub mod boot_wait;
 /// Crash points (§13.5), from the pgless `native/faults.rs`. Owner: WP-1.8.
 pub mod fasthash;
 /// A storage error that stops the node: restart (exit 75) or stay stopped

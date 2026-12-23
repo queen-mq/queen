@@ -129,6 +129,18 @@ async fn bind_listener(addr: &str) -> std::io::Result<tokio::net::TcpListener> {
     }))
 }
 
+/// [`bind_listener`], waiting up to `wait` while another process has the port,
+/// as the raft port is waited for (rsm/boot_wait.rs). `setting` gives this node
+/// another port.
+async fn bind_when_free(
+    addr: &str,
+    setting: &str,
+    wait: std::time::Duration,
+) -> std::io::Result<tokio::net::TcpListener> {
+    let port = rsm::boot_wait::Needed::port("the client port", setting, wait);
+    rsm::boot_wait::until_free_async(port, || bind_listener(addr)).await
+}
+
 #[tokio::main]
 async fn main() {
     #[cfg(target_os = "linux")]
@@ -229,6 +241,15 @@ async fn run_raft(cfg: config::Config) {
             error = %e,
             "could not create the raft data directory"
         );
+    }
+
+    // One broker a data directory: a second one would write to the files of
+    // the one that runs (rsm/boot_wait.rs). The lock is kept until the process
+    // ends, not until this function does: the raft groups' threads outlive it.
+    let boot_wait = rsm::boot_wait::boot_wait();
+    match rsm::boot_wait::lock_dir(std::path::Path::new(&cfg.raft_dir), boot_wait).await {
+        Ok(lock) => std::mem::forget(lock),
+        Err(e) => obs::fatal(e),
     }
 
     // A disk too full to open on: wait for room instead of failing the first
@@ -440,7 +461,7 @@ async fn run_raft(cfg: config::Config) {
     };
 
     let addr = config::host_port(&cfg.bind_addr, &cfg.port);
-    let listener = match bind_listener(&addr).await {
+    let listener = match bind_when_free(&addr, "PORT", boot_wait).await {
         Ok(l) => l,
         Err(e) => obs::fatal(format!("cannot bind {addr}: {e}")),
     };
@@ -449,7 +470,7 @@ async fn run_raft(cfg: config::Config) {
     let proxy_front = match proxy_front {
         Some((port, public)) => {
             let proxy_addr = config::host_port(&cfg.bind_addr, &port);
-            match bind_listener(&proxy_addr).await {
+            match bind_when_free(&proxy_addr, "QUEEN_PROXY_PORT", boot_wait).await {
                 Ok(l) => {
                     tracing::info!(
                         target: "boot",
@@ -706,3 +727,29 @@ async fn serve_port(
 /// leadership over (`Rsm::hand_off_leadership`); a transfer takes one round
 /// trip and a vote.
 const HAND_OFF_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// The client port is waited for as the raft port is. Until 2026-12-23 a
+    /// port that the last process still had for a moment ended the start.
+    #[tokio::test]
+    async fn the_client_port_is_waited_for_while_another_process_has_it() {
+        let at = format!("127.0.0.1:{}", rsm::tests::ports::free_ports(1)[0]);
+        let last = std::net::TcpListener::bind(&at).expect("the last process's port");
+        let said = bind_when_free(&at, "PORT", Duration::from_millis(300))
+            .await
+            .expect_err("the port stays in use")
+            .to_string();
+        for part in ["still after 300ms (QUEEN_BOOT_WAIT_S)", "(PORT)"] {
+            assert!(said.contains(part), "`{part}` is missing: {said}");
+        }
+        // `join!` starts with the first: it finds the port in use, and the
+        // second one lets it go.
+        let long = Duration::from_secs(60);
+        let (next, ()) = tokio::join!(bind_when_free(&at, "PORT", long), async { drop(last) });
+        next.expect("free once the last process is gone");
+    }
+}
