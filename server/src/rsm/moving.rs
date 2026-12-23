@@ -1576,8 +1576,9 @@ pub fn digest<R: Reads + ?Sized>(
 /// A row in the one form both sides hold it: a dedup row without its hash
 /// list (a checkpoint stores it so, and a restart reads the list back from
 /// the queue logs, `rsm/txns_refill.rs`), and of another namespace of a home's
-/// tenant (`others`: [`owner_rows`]) only where it lives, for the row of the
-/// group that has it stays that group's ([`told`]).
+/// tenant (`others`: [`owner_rows`]) only where it lives: the group that has
+/// it keeps its own row of it, and knows a later version than the home once a
+/// move from there was called off.
 fn canonical(ks: Keyspace, key: &[u8], v: &[u8], others: Option<&[u8]>) -> Vec<u8> {
     if ks == Keyspace::Txns {
         if let Some(bare) = crate::rsm::dedup::txns_without_hashes(v) {
@@ -1586,7 +1587,7 @@ fn canonical(ks: Keyspace, key: &[u8], v: &[u8], others: Option<&[u8]>) -> Vec<u
     }
     if others.is_some_and(|others| named(others, ks, key).is_some()) {
         if let Some((_, says)) = told(v) {
-            return says.to_json().to_string().into_bytes();
+            return says.group.to_le_bytes().to_vec();
         }
     }
     v.to_vec()

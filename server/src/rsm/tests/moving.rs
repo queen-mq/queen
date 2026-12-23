@@ -2116,6 +2116,39 @@ async fn the_old_homes_cleanup_keeps_the_rows_of_the_moves_it_is_a_side_of() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A tenant's home moves to where a namespace stayed whose own move was called
+/// off. The call-off uses the move's version up where the namespace lives, and
+/// the home is not told. Until 2026-12-23 the home's move compared the two
+/// versions, and failed (`copy_differs`) each time for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_home_moves_to_where_a_called_off_move_left_a_namespace() {
+    let dir = scratch("home-after-a-call-off");
+    let gs = open_groups(&dir, 50).await;
+    orders_in(&gs, 1).await;
+    let off = MoveSpec {
+        version: 2,
+        ..spec("m-off", "billing", 1, 2)
+    };
+    let freeze = MoveOp::Freeze {
+        spec: off.clone(),
+        max_ms: 60_000,
+    };
+    for op in [freeze, MoveOp::Thaw { spec: off }] {
+        let out = gs[1].moving(ctx(), MoveReq::Write(op)).await;
+        out.expect("a freeze and its call-off");
+    }
+    let told = owner_row(&*gs[0], "billing").await.expect("a placement");
+    let own = owner_row(&*gs[1], "billing").await.expect("its own row");
+    assert!(own.version > told.version, "home {told:?}, billing {own:?}");
+    moves_of(&gs, "m-home", "", 0, 1).await;
+    assert_eq!(owner_row(&*gs[1], "billing").await, Some(own));
+    let got = pop_p0(&router_of(&gs), "all", 1_000).await;
+    let n = got["messages"].as_array().map_or(0, Vec::len);
+    assert_eq!(n, 20, "billing's messages, beside the home now");
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A group accepts a namespace before its tenant's home places it there. One
 /// that the home then placed elsewhere (two nodes placed it at once) lives
 /// where the home says, also once the home moves to the group that accepted
