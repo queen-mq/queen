@@ -33,6 +33,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::RwLock;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -267,6 +268,14 @@ pub struct OwnerRow {
     /// ([`MoveOp::Close`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub closed: bool,
+    /// While `arriving`: the whole copy of its rows that comes in, the first
+    /// being 1 ([`MoveOp::Clear`]). 0: none yet.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub copy: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// What an owner row means for the group that holds it.
@@ -302,6 +311,7 @@ impl OwnerRow {
             kv_next: None,
             keep_until_us: None,
             closed: false,
+            copy: 0,
         }
     }
 
@@ -786,15 +796,18 @@ pub enum MoveReq {
     /// Either side: every namespace that is not active here, with its row.
     Listed,
     /// Source, its leader: follow the namespace's changes from now on, for
-    /// this move (part 4b).
+    /// whole copy number `copy` of this move (part 4b).
     Follow {
         tenant: String,
         namespace: String,
         move_id: String,
+        copy: u32,
     },
     /// Source, the node that follows: up to `max_rows` rows changed since the
     /// last call, as they are now. `partitions`: every partition row of the
-    /// namespace too (the last pass).
+    /// namespace too (the last pass). `got`: the last answer that arrived
+    /// ([`MoveOut::Changes`]), 0 for none; the source gives again what is in
+    /// one that did not.
     Changes {
         tenant: String,
         namespace: String,
@@ -802,6 +815,7 @@ pub enum MoveReq {
         max_rows: usize,
         partitions: bool,
         cut: Vec<(Pid, u64)>,
+        got: u64,
     },
     /// Source: stop following.
     Unfollow { move_id: String },
@@ -846,10 +860,12 @@ pub enum MoveOut {
         index: u64,
     },
     Owner(#[serde(with = "owner_json_opt")] Option<OwnerRow>),
-    /// Rows changed for a move, and how many changed keys are left.
+    /// Rows changed for a move, how many changed keys are left, and which
+    /// answer this is.
     Changes {
         rows: Vec<WireRow>,
         left: usize,
+        answer: u64,
     },
     /// A follow or an unfollow is done.
     Following,
@@ -880,10 +896,16 @@ pub enum MoveOp {
         rows: Vec<WireRow>,
         appends: Vec<ImportAppend>,
     },
-    /// Target, before the last pass of rows: every row of the arriving
-    /// namespace but its partitions and their records goes (what importing
-    /// the records left behind is the source's to say).
-    Clear { spec: MoveSpec, limit: u32 },
+    /// Target, before whole copy number `copy` of the rows: every row of the
+    /// arriving namespace but its partitions and their records goes (what
+    /// importing the records left behind is the source's to say). Once none is
+    /// left the owner row says that this copy comes in, and a clear of it, or
+    /// of one before it, drops nothing any more.
+    Clear {
+        spec: MoveSpec,
+        limit: u32,
+        copy: u32,
+    },
     /// Target: the namespace is active here, at the source's KV counter.
     Take { spec: MoveSpec, kv_next: u64 },
     /// Target, a move called off: what was copied goes, then the row.
@@ -1675,8 +1697,16 @@ type Aliases = std::cell::RefCell<HashMap<(&'static str, String, String), Option
 /// Partition rows are not noted: the last pass reads every one of them.
 pub struct MoveWatch {
     move_id: String,
+    /// The whole copy it follows for.
+    copy: u32,
     key: NsKey,
     changed: HashSet<(u8, Vec<u8>)>,
+    /// The last answer: when it was given (µs, no two the same), and the keys
+    /// in it, kept until the driver says that it has it.
+    given: (u64, Vec<(u8, Vec<u8>)>),
+    /// The driver's last call, and how long the watch stays without one.
+    asked: Instant,
+    stays: Duration,
     /// The owner function's lookups, kept as the rows they read change.
     labels: Labels,
     parts: Parts,
@@ -1753,12 +1783,21 @@ impl owner::OwnerReads for CachedOwner<'_> {
     }
 }
 
+/// How long a node follows a move whose driver asks it nothing: the driver
+/// died, or asks the leader that came after this one. A driver that still
+/// comes has its rows copied again ([`CHANGES_LOST`]).
+const WATCH_STAYS: Duration = Duration::from_secs(600);
+
 impl MoveWatch {
-    fn new(move_id: &str, key: NsKey) -> MoveWatch {
+    fn new(move_id: &str, copy: u32, key: NsKey, stays: Duration) -> MoveWatch {
         MoveWatch {
             move_id: move_id.to_string(),
+            copy,
             key,
             changed: HashSet::new(),
+            given: (0, Vec::new()),
+            asked: Instant::now(),
+            stays,
             labels: Default::default(),
             parts: Default::default(),
             aliases: Default::default(),
@@ -1773,6 +1812,10 @@ impl crate::rsm::store::watch::WriteWatch for MoveWatch {
 
     fn as_any(&mut self) -> &mut dyn std::any::Any {
         self
+    }
+
+    fn over(&self) -> bool {
+        self.asked.elapsed() > self.stays
     }
 
     fn note(&mut self, r: &dyn Reads, ks: Keyspace, key: &[u8], new: Option<&[u8]>) {
@@ -1861,10 +1904,49 @@ impl crate::rsm::store::watch::WriteWatch for MoveWatch {
     }
 }
 
-/// Start following the changes of namespace `k` for move `move_id` on this
-/// node (again from nothing, when it already did).
-pub fn follow(watches: &crate::rsm::store::watch::WriteWatches, move_id: &str, k: NsKey) {
-    watches.add(Box::new(MoveWatch::new(move_id, k)));
+/// Follow the changes of namespace `k` on this node for whole copy number
+/// `copy` of move `move_id`: from now on, or since a call for this copy that
+/// came before.
+pub fn follow(
+    watches: &crate::rsm::store::watch::WriteWatches,
+    move_id: &str,
+    copy: u32,
+    k: NsKey,
+) {
+    follow_for(watches, move_id, copy, k, WATCH_STAYS);
+}
+
+/// [`follow`], for `stays` without a call of the driver.
+pub(crate) fn follow_for(
+    watches: &crate::rsm::store::watch::WriteWatches,
+    move_id: &str,
+    copy: u32,
+    k: NsKey,
+    stays: Duration,
+) {
+    let does = watches.with(move_id, |any| match any.downcast_mut::<MoveWatch>() {
+        Some(w) if w.copy >= copy => {
+            w.asked = Instant::now();
+            true
+        }
+        _ => false,
+    });
+    if does != Some(true) {
+        watches.add(Box::new(MoveWatch::new(move_id, copy, k, stays)));
+    }
+}
+
+/// A move of `tenant` asked this node for something: its driver lives.
+pub fn asked(watches: &crate::rsm::store::watch::WriteWatches, tenant: &str) {
+    if watches.on() {
+        watches.each(|any| {
+            if let Some(w) = any.downcast_mut::<MoveWatch>() {
+                if w.key.tenant == tenant {
+                    w.asked = Instant::now();
+                }
+            }
+        });
+    }
 }
 
 /// Stop following move `move_id`.
@@ -1872,21 +1954,37 @@ pub fn unfollow(watches: &crate::rsm::store::watch::WriteWatches, move_id: &str)
     watches.remove(move_id);
 }
 
-/// Up to `max` keys of the rows that changed for move `move_id`, and how
-/// many are left; `None` when this node does not follow it.
+fn now_us() -> u64 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    since.map_or(0, |d| d.as_micros() as u64)
+}
+
+/// Keys of rows that changed, how many more did, and which answer this is.
+pub type ChangedKeys = (Vec<(u8, Vec<u8>)>, usize, u64);
+
+/// Up to `max` keys of the rows that changed for move `move_id`; `None` when
+/// this node does not follow it. `got`: the last answer the driver has.
 pub fn take_changes(
     watches: &crate::rsm::store::watch::WriteWatches,
     move_id: &str,
+    got: u64,
     max: usize,
-) -> Option<(Vec<(u8, Vec<u8>)>, usize)> {
+) -> Option<ChangedKeys> {
     watches
         .with(move_id, |any| {
             let w = any.downcast_mut::<MoveWatch>()?;
+            w.asked = Instant::now();
+            let (last, keys) = std::mem::take(&mut w.given);
+            if got != last {
+                w.changed.extend(keys);
+            }
             let taken: Vec<(u8, Vec<u8>)> = w.changed.iter().take(max).cloned().collect();
             for t in &taken {
                 w.changed.remove(t);
             }
-            Some((taken, w.changed.len()))
+            let answer = now_us().max(last + 1);
+            w.given = (answer, taken.clone());
+            Some((taken, w.changed.len(), answer))
         })
         .flatten()
 }

@@ -40,13 +40,11 @@ impl RaftFacade {
                 tenant,
                 namespace,
                 move_id,
+                copy,
             } => {
                 self.lead_for_move(&ctx).await?;
-                mv::follow(
-                    self.store.watches(),
-                    &move_id,
-                    NsKey::new(&tenant, &namespace),
-                );
+                let k = NsKey::new(&tenant, &namespace);
+                mv::follow(self.store.watches(), &move_id, copy, k);
                 Ok(MoveOut::Following)
             }
             MoveReq::Unfollow { move_id } => {
@@ -60,6 +58,7 @@ impl RaftFacade {
                 max_rows,
                 partitions,
                 cut,
+                got,
             } => {
                 self.lead_for_move(&ctx).await?;
                 let k = NsKey::new(&tenant, &namespace);
@@ -67,8 +66,8 @@ impl RaftFacade {
                 let out = self
                     .store
                     .read(|r| {
-                        let Some((mut at, left)) =
-                            mv::take_changes(&watches, &move_id, max_rows.max(1))
+                        let Some((mut at, left, answer)) =
+                            mv::take_changes(&watches, &move_id, got, max_rows.max(1))
                         else {
                             return Ok(None);
                         };
@@ -96,11 +95,11 @@ impl RaftFacade {
                                 }
                             }
                         }
-                        Ok(Some((rows, left)))
+                        Ok(Some((rows, left, answer)))
                     })
                     .map_err(store_err)?;
                 match out {
-                    Some((rows, left)) => Ok(MoveOut::Changes { rows, left }),
+                    Some((rows, left, answer)) => Ok(MoveOut::Changes { rows, left, answer }),
                     None => Err(RsmError::Rejected {
                         code: mv::CHANGES_LOST.into(),
                         message: format!(
@@ -144,6 +143,7 @@ impl RaftFacade {
                 tenant, namespace, ..
             } => {
                 self.lead_for_move(&ctx).await?;
+                mv::asked(self.store.watches(), &tenant);
                 let k = NsKey::new(&tenant, &namespace);
                 let mut s: Survey = self
                     .store
@@ -162,6 +162,7 @@ impl RaftFacade {
                 ..
             } => {
                 self.lead_for_move(&ctx).await?;
+                mv::asked(self.store.watches(), &tenant);
                 let k = NsKey::new(&tenant, &namespace);
                 let (rows, next, applied_index) = self
                     .store
@@ -187,6 +188,7 @@ impl RaftFacade {
                 ..
             } => {
                 self.lead_for_move(&ctx).await?;
+                mv::asked(self.store.watches(), &tenant);
                 self.records(&tenant, &queue, pid, from, upto, max_bytes)
             }
             MoveReq::Digest {

@@ -123,7 +123,7 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
                 rows,
                 appends,
             } => self.plan_import(ov, spec, rows, appends),
-            MoveOp::Clear { spec, limit } => self.plan_clear(ov, spec, *limit),
+            MoveOp::Clear { spec, limit, copy } => self.plan_clear(ov, spec, *limit, *copy),
             MoveOp::Take { spec, kv_next } => self.plan_take(ov, spec, *kv_next),
             MoveOp::DropArrived { spec, limit } => self.plan_drop_arrived(ov, spec, *limit),
             MoveOp::Freeze { spec, max_ms } => self.plan_freeze(
@@ -625,15 +625,17 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
         self.logged(ov, effects)
     }
 
-    /// The copy of an arriving namespace still takes rows and records.
-    fn copy_is_open(&self, ov: &Overlay, spec: &MoveSpec) -> Result<(), Refusal> {
-        if self.arriving(ov, spec)?.closed {
+    /// The owner row of an arriving namespace whose copy still takes rows and
+    /// records.
+    fn copy_is_open(&self, ov: &Overlay, spec: &MoveSpec) -> Result<OwnerRow, Refusal> {
+        let row = self.arriving(ov, spec)?;
+        if row.closed {
             return Err(refuse(
                 COPY_CLOSED,
                 "the copy of the namespace is whole and was compared: it takes nothing more",
             ));
         }
-        Ok(())
+        Ok(row)
     }
 
     fn plan_import(
@@ -755,11 +757,17 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
         ))
     }
 
-    fn plan_clear(&self, ov: &mut Overlay, spec: &MoveSpec, limit: u32) -> Planned {
+    /// A clear held on its way lands after the rows it was to come before
+    /// (the driver sent it again and went on): it drops none of them (Jepsen,
+    /// 2026-12-23: the target was empty, and the move ended `copy_differs`).
+    fn plan_clear(&self, ov: &mut Overlay, spec: &MoveSpec, limit: u32, copy: u32) -> Planned {
         use crate::rsm::store::Keyspace;
-        self.copy_is_open(ov, spec)?;
+        let row = self.copy_is_open(ov, spec)?;
+        if row.copy >= copy {
+            return Ok(Plan::Empty(Outcome::Empty));
+        }
         // Anything left but the partitions and the queues (which the import
-        // of the rows writes again)? Nothing: done.
+        // of the rows writes again)? Nothing: this copy may come in.
         let mut left = false;
         owner::move_for_each_row(self.reads(), &spec.key(), &[], false, &mut |ks, _k, _v| {
             if !matches!(ks, Keyspace::Partitions | Keyspace::Queues) {
@@ -769,14 +777,15 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
             true
         })
         .map_err(store_err)?;
-        if !left {
-            return Ok(Plan::Empty(Outcome::Empty));
-        }
-        let effects = vec![Effect::MoveDrop {
-            tenant: spec.tenant.clone(),
-            namespace: spec.namespace.clone(),
-            limit: limit.max(1),
-        }];
+        let effects = if left {
+            vec![Effect::MoveDrop {
+                tenant: spec.tenant.clone(),
+                namespace: spec.namespace.clone(),
+                limit: limit.max(1),
+            }]
+        } else {
+            self.owner_put(ov, &spec.key(), Some(&OwnerRow { copy, ..row }))?
+        };
         self.logged(ov, effects)
     }
 
@@ -875,16 +884,34 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
 
     fn plan_drop_arrived(&self, ov: &mut Overlay, spec: &MoveSpec, limit: u32) -> Planned {
         let k = spec.key();
-        let (row, _) = self.owner_row(ov, &spec.tenant, &spec.namespace)?;
-        let ours = row.as_ref().is_some_and(|r| {
+        let (row, committed) = self.owner_row(ov, &spec.tenant, &spec.namespace)?;
+        let ours = row.filter(|r| {
             r.state == Some(OwnerState::Arriving) && r.move_id.as_deref() == Some(spec.id.as_str())
         });
-        if !ours {
+        let Some(row) = ours else {
             return Ok(Plan::Empty(Outcome::Empty));
+        };
+        // The copy takes nothing more from here on. An import planned before
+        // this may still be on its way, and what is left to drop is read from
+        // what is committed: the row goes once its close is, for every import
+        // is by then (2026-12-23: rows landed after it, of a namespace that
+        // was not here, and the group refused it for good).
+        let mut close = Vec::new();
+        if !row.closed {
+            let closed = OwnerRow {
+                closed: true,
+                ..row
+            };
+            close = self.owner_put(ov, &k, Some(&closed))?;
         }
         match self.drop_next(&k, limit)? {
-            DropNext::Effects(effects) => self.logged(ov, effects),
+            DropNext::Effects(effects) => {
+                close.extend(effects);
+                self.logged(ov, close)
+            }
+            _ if !close.is_empty() => self.logged(ov, close),
             DropNext::Wait => Err(cleanup_waits()),
+            DropNext::Done if !committed => Err(cleanup_waits()),
             DropNext::Done => {
                 // Nothing left of it here: the row goes back to what it was
                 // before the move. In the tenant's default group that is the
@@ -1197,9 +1224,12 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
     fn plan_cleanup(&self, ov: &mut Overlay, spec: &MoveSpec, limit: u32) -> Planned {
         let k = spec.key();
         let (row, _) = self.owner_row(ov, &spec.tenant, &spec.namespace)?;
-        let moved = row
-            .as_ref()
-            .is_some_and(|r| r.state == Some(OwnerState::Moved) && r.group != self.me());
+        // The copy that this move left behind, and no later one's.
+        let moved = row.as_ref().is_some_and(|r| {
+            r.state == Some(OwnerState::Moved)
+                && r.group != self.me()
+                && r.move_id.as_deref() == Some(spec.id.as_str())
+        });
         if !moved {
             return Ok(Plan::Empty(Outcome::Empty));
         }

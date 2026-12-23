@@ -225,7 +225,7 @@ async fn kv(r: &dyn Rsm, ops: Value) -> Result<Vec<Value>, crate::rsm::facade::K
 }
 
 /// A namespace's rows in a group, counted by keyspace, its counters included.
-fn rows_of(f: &RaftFacade, ns: &str) -> HashMap<String, u64> {
+pub(super) fn rows_of(f: &RaftFacade, ns: &str) -> HashMap<String, u64> {
     f.counters_written_for_test();
     let k = NsKey::new(TENANT, ns);
     f.with_store_for_test(|r| {
@@ -2804,7 +2804,7 @@ async fn a_move_past_its_freeze_deadline_is_called_off_and_changes_nothing() {
 async fn watch(gs: &[Arc<RaftFacade>], g: usize) -> mover::Watched {
     let handles: Vec<Arc<dyn Rsm>> = gs.iter().map(|f| f.clone() as Arc<dyn Rsm>).collect();
     let group = move |n: usize| handles.get(n).cloned();
-    mover::watch(g, &*gs[g], &group, &|_| 0, 1000)
+    mover::watch(g, &*gs[g], &group, &|_| 0, &|_| false, 1000)
         .await
         .unwrap_or_else(|e| panic!("watch {g}: {} {}", e.code, e.message))
 }
@@ -2915,6 +2915,7 @@ async fn a_copy_takes_nothing_more_once_it_was_compared() {
     let clear = MoveOp::Clear {
         spec: s,
         limit: 2_000,
+        copy: 2,
     };
     let late = [
         write(&*gs[1], import).await.is_err(),
@@ -3688,7 +3689,7 @@ async fn watch_without(gs: &[Arc<RaftFacade>], g: usize, silent: &[usize]) -> mo
         })
         .collect();
     let group = move |n: usize| handles.get(n).cloned();
-    mover::watch(g, &*gs[g], &group, &|_| 0, 1000)
+    mover::watch(g, &*gs[g], &group, &|_| 0, &|_| false, 1000)
         .await
         .unwrap_or_else(|e| panic!("watch {g}: {} {}", e.code, e.message))
 }
@@ -4780,6 +4781,242 @@ async fn a_move_whose_arrival_goes_unanswered_leaves_nothing_behind() {
     }
 }
 
+/// How a group is reached ([`Through`]).
+type Way = Box<dyn Fn(Arc<RaftFacade>, ReqCtx, MoveReq) -> Reached + Send + Sync>;
+
+fn straight() -> Way {
+    Box::new(|g, ctx, req| Box::pin(async move { g.moving(ctx, req).await }))
+}
+
+/// The namespace moves with its calls to the source and to the target going
+/// `source` and `target`, and a row changes right before the freeze: the move
+/// goes through, and the target holds what the source did.
+async fn a_move_goes_through(dir: &str, source: Way, target: Way) {
+    let dir = scratch(dir);
+    let gs = open_groups(&dir, 50).await;
+    let g0: &dyn Rsm = &*gs[0];
+    billing_workload(g0).await;
+    let g = MoveGroups {
+        source: through(&gs[0], source),
+        target: through(&gs[1], target),
+        ..groups_of(&gs, 0, 1)
+    };
+    let hook = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+    let opts = MoveOptions {
+        before_freeze: Some(hook.clone()),
+        ..MoveOptions::default()
+    };
+    let mv = tokio::spawn(async move {
+        mover::run(&g, spec("m-way", "billing", 0, 1), opts, &|_p| {}).await
+    });
+    hook.0.notified().await;
+    let ops = json!([
+        {"op": "put", "ns": "billing", "key": "rate", "value": {"v": 3}, "forever": true},
+        {"op": "delete", "ns": "billing", "key": "session"}
+    ]);
+    kv(g0, ops).await.expect("kv");
+    let before = rows_of(&gs[0], "billing");
+    hook.1.notify_one();
+    let end = mv.await.expect("join");
+    let end = end.map(|_| ()).map_err(|e| (e.code, e.message));
+    assert_eq!(end, Ok(()), "the move goes through");
+    let ask = json!([{"op": "get", "ns": "billing", "key": "rate"}]);
+    let r = kv(&*gs[1], ask).await.expect("the target serves it");
+    assert_eq!(r[0]["value"], json!({"v": 3}), "the last value: {r:?}");
+    assert_eq!(rows_of(&gs[1], "billing"), before, "every row is there");
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The way to a group on which the first call that `held` names stays: the
+/// driver hears nothing, and sends it again. It lands right before the first
+/// call that `before` names.
+fn first_try_lands_late(
+    held: fn(&MoveReq) -> bool,
+    before: fn(&MoveReq) -> bool,
+    lands: impl Fn(Arc<RaftFacade>) -> Reached + Send + Sync + 'static,
+) -> Way {
+    let late: Arc<std::sync::Mutex<Option<(ReqCtx, MoveReq)>>> = Default::default();
+    let caught = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let lands = Arc::new(lands);
+    Box::new(move |g, ctx, req| {
+        let (late, caught, lands) = (late.clone(), caught.clone(), lands.clone());
+        Box::pin(async move {
+            if held(&req) && !caught.swap(true, Ordering::SeqCst) {
+                *late.lock().unwrap() = Some((ctx, req));
+                return Err(RsmError::Retry { leader_hint: None });
+            }
+            if before(&req) {
+                let sent = late.lock().unwrap().take();
+                if let Some((ctx, req)) = sent {
+                    let _ = lands(g.clone()).await;
+                    let _ = g.moving(ctx, req).await;
+                }
+            }
+            g.moving(ctx, req).await
+        })
+    })
+}
+
+fn nothing_more(_: Arc<RaftFacade>) -> Reached {
+    Box::pin(async { Ok(MoveOut::Following) })
+}
+
+fn closes(req: &MoveReq) -> bool {
+    matches!(req, MoveReq::Write(MoveOp::Close { .. }))
+}
+
+/// Jepsen, 2026-12-23: a member cut off from the others held a clear, which
+/// landed when they met again, after the rows it was to come before. The
+/// target was empty, and the move ended `copy_differs`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_clear_that_lands_after_the_rows_it_comes_before_drops_none() {
+    let clear = |r: &MoveReq| matches!(r, MoveReq::Write(MoveOp::Clear { .. }));
+    let target = first_try_lands_late(clear, closes, nothing_more);
+    a_move_goes_through("late-clear", straight(), target).await;
+}
+
+/// A late import put back the rows as they were when it was first sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_import_that_lands_after_a_newer_one_puts_nothing_back() {
+    let import = |r: &MoveReq| {
+        let kv = crate::rsm::store::Keyspace::Kv.slot() as u8;
+        matches!(r, MoveReq::Write(MoveOp::Import { rows, .. }) if rows.iter().any(|r| r.ks == kv))
+    };
+    let target = first_try_lands_late(import, closes, nothing_more);
+    a_move_goes_through("late-import", straight(), target).await;
+}
+
+/// The source starts to follow the changes once for each whole copy. A call to
+/// follow that landed twice made it begin again, and forget what had changed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follow_that_lands_twice_forgets_no_change() {
+    let follow = |r: &MoveReq| matches!(r, MoveReq::Follow { .. });
+    let changes = |r: &MoveReq| matches!(r, MoveReq::Changes { .. });
+    let source = first_try_lands_late(follow, changes, |g| {
+        Box::pin(async move {
+            let op =
+                json!([{"op": "put", "ns": "billing", "key": "new", "value": 1, "forever": true}]);
+            kv(&*g, op).await.expect("kv");
+            Ok(MoveOut::Following)
+        })
+    });
+    a_move_goes_through("late-follow", source, straight()).await;
+}
+
+/// The source gives the changes it noted, and its answer is lost: it gives
+/// them again. They were off its list, and the target never had them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn changes_whose_answer_is_lost_are_given_again() {
+    let lost = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let n = lost.clone();
+    let source: Way = Box::new(move |g, ctx, req| {
+        let n = n.clone();
+        Box::pin(async move {
+            let out = g.moving(ctx, req).await;
+            let some = matches!(&out, Ok(MoveOut::Changes { rows, .. }) if !rows.is_empty());
+            match some && n.fetch_add(1, Ordering::SeqCst) == 0 {
+                true => Err(RsmError::Retry { leader_hint: None }),
+                false => out,
+            }
+        })
+    });
+    a_move_goes_through("lost-changes", source, straight()).await;
+    assert!(lost.load(Ordering::SeqCst) > 1, "given again");
+}
+
+/// A node goes on following a move while its driver asks it for something, and
+/// no longer: the driver died, or asks the leader that came after this one.
+/// It followed until it was restarted, which showed it every write under a
+/// lock, and noted each key that changed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_stops_following_a_move_nobody_asks_about() {
+    use crate::rsm::moving as mv;
+    let dir = scratch("watch-ends");
+    let gs = open_groups(&dir, 50).await;
+    let g0: &dyn Rsm = &*gs[0];
+    billing_workload(g0).await;
+    let watches = gs[0].store_for_test().watches().clone();
+    let k = NsKey::new(TENANT, "billing");
+    mv::follow_for(&watches, "m-gone", 1, k, Duration::from_secs(1));
+    let put = |v: i64| {
+        let op =
+            json!([{"op": "put", "ns": "billing", "key": "rate", "value": v, "forever": true}]);
+        async move { kv(g0, op).await.map(|_| ()) }
+    };
+    let end = Instant::now() + Duration::from_millis(1_500);
+    while Instant::now() < end {
+        mv::asked(&watches, TENANT);
+        put(1).await.expect("kv");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(watches.on(), "its driver asks: it follows");
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    put(2).await.expect("kv");
+    assert!(!watches.on(), "nobody asked for a second");
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The source loses the changes it follows while the namespace is frozen (a
+/// new leader): every row is copied again, and one that was deleted since the
+/// first copy is not at the target any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_source_that_loses_its_changes_in_the_pause_is_copied_whole_again() {
+    let dir = scratch("lost-frozen");
+    let gs = open_groups(&dir, 50).await;
+    let g0: &dyn Rsm = &*gs[0];
+    billing_workload(g0).await;
+    let frozen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let lost = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let (is, n) = (frozen.clone(), lost.clone());
+    let g = MoveGroups {
+        source: through(&gs[0], move |g, ctx, req| {
+            if matches!(req, MoveReq::Write(MoveOp::Freeze { .. })) {
+                is.store(true, Ordering::SeqCst);
+            }
+            let gone = matches!(req, MoveReq::Changes { .. }) && is.load(Ordering::SeqCst);
+            if gone {
+                n.fetch_add(1, Ordering::SeqCst);
+            }
+            Box::pin(async move {
+                match gone {
+                    true => Err(RsmError::Rejected {
+                        code: crate::rsm::moving::CHANGES_LOST.into(),
+                        message: "a new leader".into(),
+                    }),
+                    false => g.moving(ctx, req).await,
+                }
+            })
+        }),
+        ..groups_of(&gs, 0, 1)
+    };
+    let hook = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+    let opts = MoveOptions {
+        before_freeze: Some(hook.clone()),
+        ..MoveOptions::default()
+    };
+    let mv = tokio::spawn(async move {
+        mover::run(&g, spec("m-lost", "billing", 0, 1), opts, &|_p| {}).await
+    });
+    hook.0.notified().await;
+    kv(
+        g0,
+        json!([{"op": "delete", "ns": "billing", "key": "session"}]),
+    )
+    .await
+    .expect("kv");
+    let before = rows_of(&gs[0], "billing");
+    hook.1.notify_one();
+    let end = mv.await.expect("join");
+    let end = end.map(|_| ()).map_err(|e| (e.code, e.message));
+    assert_eq!(end, Ok(()), "the move goes through");
+    assert_eq!(lost.load(Ordering::SeqCst), 1, "the changes were lost once");
+    assert_eq!(rows_of(&gs[1], "billing"), before, "the rows it had last");
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A frozen namespace past its deadline is given back at once, though another
 /// namespace arrives from a group that does not answer. The watcher went over
 /// them in the order of their names, and asked the silent group for 30 s
@@ -4825,7 +5062,7 @@ async fn a_frozen_namespace_is_given_back_though_another_group_is_silent() {
     let here = gs[1].clone();
     let look = tokio::spawn(async move {
         let group = move |_: usize| Some(silent.clone());
-        mover::watch(1, &*here, &group, &|_| 0, 1000).await
+        mover::watch(1, &*here, &group, &|_| 0, &|_| false, 1000).await
     });
     tokio::time::sleep(Duration::from_secs(2)).await;
     let at = owner_row(&*gs[1], "billing").await.expect("a row");
@@ -6393,6 +6630,160 @@ fn import_rows_in_flight_is_seen_by_the_guard_and_matches_kept_overlay_rebuild()
         None,
         "unfold_catalog of ImportRows must match fresh rebuild"
     );
+}
+
+/// A call of a move that gave up may still land, and just before the drop of
+/// the copy: the drop reads what is committed, and found nothing left while
+/// the import's rows were on their way. The target's row went, the rows stayed
+/// (2026-12-23), and the group refused the namespace from then on
+/// (`namespace_has_data`). The drop closes the copy first, and the row goes
+/// once that is committed: nothing of the copy is on its way then.
+#[test]
+fn a_drop_of_a_copy_takes_what_was_on_its_way() {
+    use crate::namespaces::GroupPlace;
+    use crate::rsm::apply::{Applier, Committed as ApplyCommitted, NoNotify};
+    use crate::rsm::batcher::{plan_cycle_blocking, Command, KeepCfg, PlannerState, Slot};
+    use crate::rsm::dedup::DedupFront;
+    use crate::rsm::effect::QueueConfig;
+    use crate::rsm::moving::{OwnerRow, OwnerStates, WireRow};
+    use crate::rsm::planner::catalog::{CatalogCommand, CatalogOp};
+    use crate::rsm::planner::PlanConfig;
+    use crate::rsm::store::{keys, meta, rows, Keyspace, Store, TypedReads, TypedWrites, Writes};
+    use crate::rsm::tests::planner_harness as h;
+
+    // Group 0 is the tenant's default group; the namespace lives in group 1.
+    let cell = h::Cell::new("drop-in-flight");
+    let v10 = u32::from(crate::rsm::effect::VERSION_10);
+    let ns_key = crate::namespaces::namespace_key("jns2");
+    let lives = OwnerRow::active(1, 2);
+    {
+        let mut w = cell.node.store().write().expect("write");
+        w.set_meta_u32(meta::CLUSTER_VERSION, v10).expect("version");
+        let row = rows::KvRow {
+            value: serde_json::to_vec(&lives.to_json()).expect("json"),
+            version: 1,
+            expires_at_us: None,
+            created_at_us: 1,
+            updated_at_us: 1,
+        };
+        w.put_kv(TENANT, crate::namespaces::CATALOG_KV_NS, &ns_key, &row)
+            .expect("the namespace's row");
+        w.set_meta_u64(meta::KV_VERSION_NEXT, 2).expect("kv next");
+        w.commit().expect("commit");
+    }
+    let front = Arc::new(DedupFront::disabled());
+    let mut state = PlannerState::default();
+    let cfg = PlanConfig {
+        place: GroupPlace {
+            group: 0,
+            tenant_groups: 1,
+            pins: Arc::new(HashMap::new()),
+        },
+        owners: Arc::new(OwnerStates::new()),
+        cycle_cluster_version: Some(v10),
+        ..PlanConfig::default()
+    };
+    let keep = KeepCfg {
+        epoch: 1,
+        verify: true,
+        reset_every: 0,
+    };
+    // One cycle: its commands planned over committed state, each over what the
+    // ones before it bring, then applied. Whether it logged anything.
+    let mut index = 0u64;
+    let mut cycle = |ops: Vec<MoveOp>| -> bool {
+        let cmds = ops.into_iter().enumerate().map(|(i, op)| {
+            Command::Catalog(CatalogCommand {
+                request_id: h::rid(index * 10 + i as u64 + 1),
+                tenant: TENANT.into(),
+                op: CatalogOp::Move(op),
+            })
+        });
+        let out = plan_cycle_blocking(
+            cell.node.store_arc(),
+            &front,
+            &mut state,
+            keep,
+            1,
+            None,
+            Vec::new(),
+            cmds.collect(),
+            cfg.clone(),
+            1_000_000 + index as i64,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("cycle");
+        for s in &out.slots {
+            assert!(!matches!(s, Slot::Immediate(_)), "refused");
+        }
+        let Some(entry) = out.entry else { return false };
+        index += 1;
+        let (mut a, _) = Applier::open(
+            cell.node.store(),
+            cell.node.path(),
+            crate::rsm::tests::apply::cfg(),
+            Arc::new(NoNotify),
+        )
+        .expect("open applier");
+        let committed = ApplyCommitted {
+            index,
+            term: 1,
+            entry,
+        };
+        a.apply(&committed).expect("it applies");
+        a.durable_point().expect("durable point");
+        true
+    };
+    let spec = MoveSpec {
+        version: 3,
+        ..spec("m-late", "jns2", 1, 0)
+    };
+    let queue = QueueConfig {
+        namespace: Some("jns2".into()),
+        ..h::qcfg()
+    };
+    let import = MoveOp::Import {
+        spec: spec.clone(),
+        rows: vec![WireRow {
+            ks: Keyspace::Queues.slot() as u8,
+            key: keys::queues(TENANT, "jepsen-1"),
+            value: Some(serde_bytes::ByteBuf::from(rows::queue_encode(&queue))),
+        }],
+        appends: Vec::new(),
+    };
+    let drop_it = MoveOp::DropArrived {
+        spec: spec.clone(),
+        limit: 1000,
+    };
+    assert!(cycle(vec![MoveOp::Arrive {
+        spec,
+        aliases: Vec::new(),
+    }]));
+    let mut said = cycle(vec![import, drop_it.clone()]);
+    for _ in 0..10 {
+        if !said {
+            break;
+        }
+        said = cycle(vec![drop_it.clone()]);
+    }
+    assert!(!said, "the drop ends");
+    let left = cell.node.store().read(|r| {
+        let mut left = Vec::new();
+        for_each_row(r, &NsKey::new(TENANT, "jns2"), &[], &mut |ks, _k, _v| {
+            left.push(ks);
+            true
+        })?;
+        let row = r.kv(TENANT, crate::namespaces::CATALOG_KV_NS, &ns_key)?;
+        Ok((left, row.map(|r| r.value)))
+    });
+    let (left, row) = left.expect("read");
+    assert_eq!(left, Vec::new(), "rows of a namespace that is not here");
+    let row = serde_json::from_slice(&row.expect("a row")).expect("json");
+    assert_eq!(OwnerRow::from_json(&row), Some(lives));
 }
 
 /// A move's import whose records do not follow what their partition holds in

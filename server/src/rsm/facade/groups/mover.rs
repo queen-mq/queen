@@ -230,12 +230,28 @@ fn ctx(tenant: &str) -> ReqCtx {
     ReqCtx::new(tenant, Deadline::after(Duration::from_secs(30)))
 }
 
+/// Whether this call drops a chunk, and answers whether there was one. Each
+/// time it is sent it is a call of its own: one sent again under the same id is
+/// answered from what the group remembers of the first, which does not say it.
+/// Landing twice, or late, it drops only what has to go.
+fn drops_a_chunk(req: &MoveReq) -> bool {
+    matches!(
+        req,
+        MoveReq::Write(MoveOp::Clear { .. } | MoveOp::DropArrived { .. } | MoveOp::Cleanup { .. })
+    )
+}
+
+/// One call of a move. A retryable answer (no leader yet, a leader change, a
+/// busy group) is sent again for a while, under the same id: the first one may
+/// still be on its way, and the group takes one of them. Landing late under an
+/// id of its own, an import put an older row back over a newer one.
 async fn call(g: &dyn Rsm, tenant: &str, req: MoveReq) -> Result<MoveOut, MoveFailed> {
-    // A retryable answer (no leader yet, a leader change, a busy group) is
-    // sent again for a while: the move's steps are idempotent.
     let end = Instant::now() + Duration::from_secs(30);
+    let id = (!drops_a_chunk(&req)).then(|| ctx(tenant).request_id);
     loop {
-        match g.moving(ctx(tenant), req.clone()).await {
+        let mut ctx = ctx(tenant);
+        ctx.request_id = id.unwrap_or(ctx.request_id);
+        match g.moving(ctx, req.clone()).await {
             Ok(out) => return Ok(out),
             Err(e) if retryable(&e) && Instant::now() < end => {
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -348,8 +364,11 @@ struct Run<'a> {
     /// When this driver last asked the source to freeze; `None`: it never
     /// did, and no one else does for its move.
     frozen_at: Option<Instant>,
-    /// Whole copies of the rows started again.
+    /// Whole copies of the rows started, and how many of them again.
+    copies: u32,
     restarts: u32,
+    /// The last of the source's answers with changes that arrived.
+    got: u64,
     report: &'a (dyn Fn(&Progress) + Send + Sync),
 }
 
@@ -522,9 +541,9 @@ impl Run<'_> {
         }
     }
 
-    /// The source follows the namespace's changes from here (again from
-    /// nothing when it did).
-    async fn follow(&self) -> Result<(), MoveFailed> {
+    /// The source follows the namespace's changes from here, for the whole
+    /// copy that comes next (again from nothing when it did for another).
+    async fn follow(&mut self) -> Result<(), MoveFailed> {
         let out = call(
             &*self.g.source,
             &self.spec.tenant,
@@ -532,9 +551,11 @@ impl Run<'_> {
                 tenant: self.spec.tenant.clone(),
                 namespace: self.spec.namespace.clone(),
                 move_id: self.spec.id.clone(),
+                copy: self.copies + 1,
             },
         )
         .await?;
+        self.got = 0;
         match out {
             MoveOut::Following => Ok(()),
             other => Err(MoveFailed::of(
@@ -557,9 +578,10 @@ impl Run<'_> {
         .await;
     }
 
-    /// The target keeps of the namespace only its partitions and their
-    /// records.
-    async fn clear(&self) -> Result<(), MoveFailed> {
+    /// Before a whole copy of the rows: the target keeps of the namespace only
+    /// its partitions and their records.
+    async fn clear(&mut self) -> Result<(), MoveFailed> {
+        self.copies += 1;
         loop {
             let idx = write(
                 &*self.g.target,
@@ -567,6 +589,7 @@ impl Run<'_> {
                 MoveOp::Clear {
                     spec: self.spec.clone(),
                     limit: self.opts.drop_limit,
+                    copy: self.copies,
                 },
             )
             .await?;
@@ -592,16 +615,18 @@ impl Run<'_> {
                     max_rows: CHANGES_PAGE,
                     partitions: partitions && first,
                     cut: self.cut(),
+                    got: self.got,
                 },
             )
             .await?;
             first = false;
-            let MoveOut::Changes { rows, left } = out else {
+            let MoveOut::Changes { rows, left, answer } = out else {
                 return Err(MoveFailed::of(
                     "internal",
                     "changes answered something else",
                 ));
             };
+            self.got = answer;
             n += rows.len() as u64;
             if !rows.is_empty() {
                 write(
@@ -1025,8 +1050,8 @@ async fn owner_after(
 /// - Frozen past its deadline: the move is off, the namespace active again.
 /// - Arriving: the source says. Given away to here by this move (its copy
 ///   still kept or not): take it. Off for good: the copy goes. Neither yet:
-///   wait for the give-away, the deadline, its driver, or the catalog's
-///   register of moves.
+///   the copy goes once the catalog's register of moves says that this one was
+///   called off, and else waits for the give-away, the deadline or its driver.
 /// - Given away, past the keep time: once the new owner says that it has the
 ///   namespace, and the tenant's default group names it, the kept rows go, a
 ///   chunk a look. Until then they stay: they may be the only copy, and this
@@ -1036,12 +1061,14 @@ async fn owner_after(
 /// catalog's moves: its rows say what was so before.
 ///
 /// `group` gives the handle of another group, local or remote; `home` the
-/// default group of a tenant.
+/// default group of a tenant; `called_off` whether the register says that a
+/// move is over and was called off.
 pub async fn watch(
     me: usize,
     here: &dyn Rsm,
     group: &(dyn Fn(usize) -> Option<Arc<dyn Rsm>> + Send + Sync),
     home: &(dyn Fn(&str) -> usize + Send + Sync),
+    called_off: &(dyn Fn(&str) -> bool + Send + Sync),
     limit: u32,
 ) -> Result<Watched, MoveFailed> {
     let mut w = Watched::default();
@@ -1093,15 +1120,18 @@ pub async fn watch(
                     None => continue,
                 };
                 match said {
+                    // Its driver tells the source nothing of a move that never
+                    // froze the namespace ([`run`]). This copy came after its
+                    // end, or came back with a restore.
+                    Said::Open if !called_off(id) => {}
                     Said::Gave { kv_next, .. } => {
                         write(here, &l.tenant, MoveOp::Take { spec, kv_next }).await?;
                         w.taken += 1;
                     }
-                    Said::Off => {
+                    Said::Off | Said::Open => {
                         one_chunk(here, &l.tenant, MoveOp::DropArrived { spec, limit }).await?;
                         w.dropped += 1;
                     }
-                    Said::Open => {}
                 }
             }
             Some(OwnerState::Moved) if r.keep_until_us.is_some_and(|k| now_us >= k) => {
@@ -1535,7 +1565,9 @@ pub async fn run(
             paused_ms: None,
         },
         frozen_at: None,
+        copies: 0,
         restarts: 0,
+        got: 0,
         report,
     };
     run.step("registered");

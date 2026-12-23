@@ -5624,11 +5624,12 @@ impl GroupRouter {
         let table = self.table_owned();
         let group = move |g: usize| table.groups.get(g).cloned();
         let home = |tenant: &str| self.default_group(tenant);
+        let called_off = |id: &str| self.cluster.as_ref().is_some_and(|v| v.called_off(id));
         for (g, h) in self.table_owned().groups.iter().enumerate() {
             if !self.is_local(g) || !h.leads("") || h.is_standby() {
                 continue;
             }
-            match super::mover::watch(g, &**h, &group, &home, 2_000).await {
+            match super::mover::watch(g, &**h, &group, &home, &called_off, 2_000).await {
                 Ok(w) => {
                     all.thawed += w.thawed;
                     all.taken += w.taken;

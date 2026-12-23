@@ -20,6 +20,8 @@ pub trait WriteWatch: Send {
     /// `None` for a delete. `r` reads the store as it is before this write
     /// (after it, for a read-modify-write).
     fn note(&mut self, r: &dyn Reads, ks: Keyspace, key: &[u8], new: Option<&[u8]>);
+    /// Whether nobody reads it any more: the next write takes it off the list.
+    fn over(&self) -> bool;
     /// The watch itself, for its owner to read what it collected.
     fn as_any(&mut self) -> &mut dyn std::any::Any;
 }
@@ -44,7 +46,12 @@ impl WriteWatches {
 
     /// Show a write to every watch.
     pub fn note(&self, r: &dyn Reads, ks: Keyspace, key: &[u8], new: Option<&[u8]>) {
-        for w in self.list().iter_mut() {
+        let mut l = self.list();
+        if l.iter().any(|w| w.over()) {
+            l.retain(|w| !w.over());
+            self.on.store(!l.is_empty(), Ordering::Release);
+        }
+        for w in l.iter_mut() {
             w.note(r, ks, key, new);
         }
     }
@@ -64,6 +71,13 @@ impl WriteWatches {
         l.retain(|x| x.id() != id);
         self.on.store(!l.is_empty(), Ordering::Release);
         l.len() != before
+    }
+
+    /// Run `f` on every watch.
+    pub fn each(&self, mut f: impl FnMut(&mut dyn std::any::Any)) {
+        for w in self.list().iter_mut() {
+            f(w.as_any());
+        }
     }
 
     /// Run `f` on watch `id`; `None` when no such watch is registered.

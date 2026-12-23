@@ -1632,6 +1632,90 @@ async fn a_move_whose_give_away_goes_unanswered_is_ended_by_the_catalog() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A call of a move is sent again when its answer is lost, and the first one
+/// may land much later. A driver that stops before the freeze tells the source
+/// nothing (`a_move_that_never_froze_is_off_though_its_source_is_silent`), so
+/// an arrival that lands after that finds a source that has decided nothing:
+/// the target kept its mark for good (2026-12-23), and refused every later
+/// move of the namespace. The catalog says that the move is over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_arrival_that_lands_after_its_move_was_called_off_goes() {
+    use crate::rsm::facade::groups::mover::MoveGroups;
+    use crate::rsm::moving::{MoveOp, MoveOut, MoveReq};
+    use tokio::sync::Notify;
+    let (root, nodes) = two_sub_clusters("late-arrival").await;
+    billing_at_home(&nodes).await;
+    let driver = router_over(&nodes[4], &Way::new(|_| Fate::Lands)).await;
+    let view = driver.cluster_view().expect("a view");
+    let (go, landed) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let (word, there) = (go.clone(), landed.clone());
+    *view.test_move_groups.lock().unwrap() = Some(Box::new(move |g: MoveGroups| {
+        let (word, there) = (word.clone(), there.clone());
+        MoveGroups {
+            target: through(&g.target, move |g, ctx, req| {
+                let (word, there) = (word.clone(), there.clone());
+                Box::pin(async move {
+                    if matches!(req, MoveReq::Write(MoveOp::Arrive { .. })) {
+                        let (g, req) = (g.clone(), req.clone());
+                        tokio::spawn(async move {
+                            word.notified().await;
+                            let out = g.moving(self::ctx(), req).await;
+                            assert!(out.is_ok(), "it lands: {out:?}");
+                            there.notify_one();
+                        });
+                    }
+                    g.moving(ctx, req).await
+                })
+            }),
+            // The copy fails, before any freeze.
+            source: through(&g.source, |g, ctx, req| {
+                Box::pin(async move {
+                    match req {
+                        MoveReq::Rows { .. } => Err(RsmError::InDoubt),
+                        _ => g.moving(ctx, req).await,
+                    }
+                })
+            }),
+            ..g
+        }
+    }));
+    let id = start_billing(&driver).await;
+    let row = move_row(&nodes, &id, cat::MoveRow::ended).await;
+    assert_eq!(row.step, "calledOff", "{row:?}");
+    go.notify_one();
+    landed.notified().await;
+    let there = || async {
+        let req = MoveReq::Owner {
+            tenant: TENANT.into(),
+            namespace: "billing".into(),
+        };
+        match group_through(&nodes, 1).moving(ctx(), req).await {
+            Ok(MoveOut::Owner(o)) => o,
+            other => panic!("an owner row, not {other:?}"),
+        }
+    };
+    assert_eq!(
+        there().await.and_then(|o| o.move_id),
+        Some(id),
+        "it arrives"
+    );
+    report_all(&nodes.iter().collect::<Vec<_>>()).await;
+    let end = Instant::now() + Duration::from_secs(10);
+    while let Some(row) = there().await {
+        assert!(Instant::now() < end, "the target keeps it: {row:?}");
+        for n in &nodes {
+            n.router.watch_moves().await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let again = start_billing(&nodes[4].router).await;
+    let row = move_row(&nodes, &again, cat::MoveRow::ended).await;
+    assert_eq!(row.step, "keeping", "{row:?}");
+    drop(driver);
+    close(nodes).await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// A sub-cluster restored from before it took a namespace holds it frozen
 /// until a person releases it. Released, it has the version of the move that
 /// brought it: at the one the backup knew, no later move of it would be

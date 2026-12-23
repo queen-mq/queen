@@ -7,7 +7,8 @@
 //! - every increment answered as applied is in its counter, once;
 //! - a message whose ack was answered never comes back;
 //! - a step across namespaces is in both of them or in neither;
-//! - the namespace can always be moved again.
+//! - no such call costs a move its copy, and the namespace can still be moved,
+//!   to every group.
 //!
 //! A seed runs alone with `QUEEN_SIM_SEED=<hex-or-dec>`.
 
@@ -23,6 +24,7 @@ use super::cross_sim::{
     open_groups_with, parse, place, pop_drain, push, scratch, seeds, settle_all_steps, FaultPlan,
     FaultyRsm, Rng, TENANT,
 };
+use super::moving::rows_of;
 use crate::rsm::facade::groups::mover::{self, MoveGroups, MoveOptions};
 use crate::rsm::facade::groups::GroupRouter;
 use crate::rsm::facade::real::RaftFacade;
@@ -30,6 +32,9 @@ use crate::rsm::facade::{AckReq, KvReq, PopOptions, PopReq, PushReq, Rsm, TxnReq
 use crate::rsm::moving::MoveSpec;
 
 const TASKS: u64 = 60;
+
+/// How long a late call of a move is on its way, at most.
+const LATE: Duration = Duration::from_millis(400);
 
 /// One message of `queue`, or none: an empty answer and a refusal alike (the
 /// namespace is on its way).
@@ -184,8 +189,9 @@ fn through(gs: &[Arc<RaftFacade>], plan: &Arc<FaultPlan>, from: usize, to: usize
     }
 }
 
-/// Moves `billing` from group 1 on, `moves` times, wherever the dice say:
-/// where it is at the end, and how each move ended.
+/// Moves `billing` from group 1 on, `moves` times, wherever the dice say, and
+/// then once more to every group: where it is at the end, and how each move
+/// ended.
 async fn move_about(
     gs: Vec<Arc<RaftFacade>>,
     plan: Arc<FaultPlan>,
@@ -206,10 +212,24 @@ async fn move_about(
     // The kept copies earlier moves left, by group.
     let mut kept: BTreeMap<usize, MoveSpec> = BTreeMap::new();
     let mut refused_since: Option<Instant> = None;
-    let mut done = 0;
     let mut id = 0;
-    while done < moves {
-        let to = (at + 1 + rng.below(2)) % gs.len();
+    // The groups it has to reach once the faults are over.
+    let mut last: Option<Vec<usize>> = None;
+    loop {
+        if id == moves {
+            plan.set_enabled(false);
+            // The calls still on their way arrive.
+            tokio::time::sleep(LATE + Duration::from_millis(50)).await;
+            last = Some((0..gs.len()).filter(|g| *g != at).collect());
+        }
+        let to = match &last {
+            None => (at + 1 + rng.below(2)) % gs.len(),
+            Some(left) => match left.first() {
+                Some(to) => *to,
+                None => return (at, ends),
+            },
+        };
+        let faults = last.is_none();
         id += 1;
         let spec = MoveSpec {
             id: format!("m{id}"),
@@ -230,11 +250,11 @@ async fn move_about(
             }
         }
         let opts = MoveOptions {
-            die_after: rng.chance(350).then(|| DIES[rng.below(DIES.len())]),
+            die_after: (faults && rng.chance(350)).then(|| DIES[rng.below(DIES.len())]),
             freeze_max_ms: 3000,
             steps_wait_ms: 8000,
             // A person cancels it after a while.
-            cancelled: rng.chance(200).then(|| {
+            cancelled: (faults && rng.chance(200)).then(|| {
                 let at = Instant::now() + Duration::from_millis(rng.below(900) as u64);
                 Arc::new(move || Instant::now() >= at) as Arc<dyn Fn() -> bool + Send + Sync>
             }),
@@ -266,27 +286,37 @@ async fn move_about(
             spec.id,
             began.elapsed().as_millis()
         );
+        // A lost, doubled or late call costs a move time, and not its copy, and
+        // leaves nothing in a group for a later move to trip on.
+        assert!(
+            !["copy_differs", "namespace_has_data"].contains(&end.as_str()),
+            "seed {seed:#x}: m{id} from {at} to {to}: {end}"
+        );
         let moved = end.contains("moved");
-        if moved || end.starts_with("settled") {
+        if faults || moved {
             refused_since = None;
         } else {
-            // Called off, or refused before it began: another try is due, and
-            // one of them goes.
+            // Another try is due, and one of them goes.
             let since = *refused_since.get_or_insert_with(Instant::now);
             assert!(
-                since.elapsed() < Duration::from_secs(40),
-                "seed {seed:#x}: billing cannot leave group {at} for {to} any more: {end}"
+                since.elapsed() < Duration::from_secs(15),
+                "seed {seed:#x}: billing cannot go from group {at} to {to} any more: {end}; group {to} \
+                 holds {:?} of it",
+                rows_of(&gs[to], "billing")
             );
         }
-        *ends.entry(end).or_default() += 1;
+        if faults {
+            *ends.entry(end).or_default() += 1;
+        }
         if moved {
             kept.insert(at, spec);
             at = to;
+            if let Some(left) = &mut last {
+                left.remove(0);
+            }
         }
-        done += 1;
         tokio::time::sleep(Duration::from_millis(20 + rng.below(80) as u64)).await;
     }
-    (at, ends)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -310,7 +340,9 @@ async fn sim_a_namespace_moves_under_traffic_and_faults() {
         // The moves' calls fail often and late, the steps' now and then.
         let moves = FaultPlan::new(seed, 20, 20, 30);
         moves.late_pm.store(50, Ordering::Relaxed);
-        moves.late_us.store(400_000, Ordering::Relaxed);
+        moves
+            .late_us
+            .store(LATE.as_micros() as u64, Ordering::Relaxed);
         let steps = FaultPlan::new(seed ^ 1, 5, 5, 5);
         steps.late_pm.store(10, Ordering::Relaxed);
         let stop = Arc::new(AtomicBool::new(false));
@@ -349,10 +381,9 @@ async fn sim_a_namespace_moves_under_traffic_and_faults() {
             .await
             .unwrap_or_else(|e| panic!("seed {seed:#x}: {e}"));
         looks.await.expect("the watchers");
-        moves.set_enabled(false);
         steps.set_enabled(false);
-        // Every late call arrived, every step settled.
-        tokio::time::sleep(Duration::from_millis(450)).await;
+        // Every step settled.
+        tokio::time::sleep(Duration::from_millis(50)).await;
         let later = crate::util::unix_ms() as i64 * 1000 + 60_000_000;
         clean.resolve_cross_steps_at(later, 1000).await;
         settle_all_steps(&groups, &clean, Duration::from_secs(12), false).await;

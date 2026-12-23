@@ -121,6 +121,13 @@ impl ClusterView {
         self.copy.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// Whether the catalog, as this node holds it, says that move `id` is over
+    /// and was called off.
+    pub(super) fn called_off(&self, id: &str) -> bool {
+        let copy = self.copy.read().unwrap_or_else(|e| e.into_inner());
+        copy.moves.get(id).is_some_and(|m| m.step == "calledOff")
+    }
+
     /// `tenant`'s home as this node's catalog copy records it (its `homes`
     /// row, else `default_home` at version 0). The router asks it for nearly
     /// every request: it reads the copy's home index, a snapshot swapped whole
