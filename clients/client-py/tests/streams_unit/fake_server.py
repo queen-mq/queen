@@ -173,7 +173,10 @@ class FakeStreamsServer:
                 ),
             })
 
-        return httpx.Response(404, json={"error": "not found"})
+        # A route this broker does not have: every broker since 1.0 says so in
+        # the code.
+        missing = {"error": "not found", "code": "no_such_route", "path": path}
+        return httpx.Response(404, json=missing)
 
 
 async def create_fake_streams_server(state_seeds: Optional[Any] = None) -> FakeStreamsServer:

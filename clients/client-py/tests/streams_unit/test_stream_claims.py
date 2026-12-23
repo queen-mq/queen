@@ -167,19 +167,36 @@ class TestNextClose:
 
 class FakeClaimServer(FakeStreamsServer):
     """The fake streams server plus POST /streams/v1/claim and
-    /streams/v1/state/partitions."""
+    /streams/v1/state/partitions. The first ``not_found`` calls of each answer
+    404 as a broker that has the route and does not find the query now: no
+    code in it."""
 
-    def __init__(self, now_ms: int, statuses: Optional[dict] = None, names: Optional[dict] = None):
+    def __init__(
+        self,
+        now_ms: int,
+        statuses: Optional[dict] = None,
+        names: Optional[dict] = None,
+        not_found: int = 0,
+    ):
         super().__init__()
         self.now_ms = now_ms
         self.statuses = statuses or {}
         self.names = names or {}
         self.recorded["claims"] = []
         self.recorded["sweeps"] = []
+        self.recorded["notFound"] = []
+        self._not_found = {
+            "/streams/v1/state/partitions": not_found,
+            "/streams/v1/claim": not_found,
+        }
 
     def _handler(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
         body = json.loads(request.content) if request.content else {}
+        if self._not_found.get(path, 0) > 0:
+            self._not_found[path] -= 1
+            self.recorded["notFound"].append(path)
+            return httpx.Response(404, json={"error": "not found"})
         if path == "/streams/v1/state/partitions":
             self.recorded["sweeps"].append(body)
             prefix = f"{body.get('query_id')}|"
@@ -357,6 +374,46 @@ class TestRunnerClaims:
         # pop delivers its messages, nothing to track.
         assert len(server.recorded["claims"]) == 1
         assert "pid-1" in handle._due and "pid-2" not in handle._due
+
+    @pytest.mark.asyncio
+    async def test_a_404_for_the_query_is_asked_again_and_the_claims_stay_on(self):
+        # A broker with the claim routes answers 404 for a query it does not
+        # find now, as while its namespace moves to another sub-cluster. Until
+        # 2026-12-23 the runner took that for a broker without the routes:
+        # claims off for good, the open windows forgotten.
+        server = FakeClaimServer(now_ms=10_000, names={"pid-1": "trace-a"}, not_found=2)
+        stream = _session_stream(create_fake_source("src", []))
+        handle = await _start_with_state(
+            server,
+            stream,
+            "claims.passing404",
+            {
+                "pid-1|sess:2\u001fopen\u001fpid-1": {
+                    "acc": {"count": 2},
+                    "sessionStart": 1_000,
+                    "lastEventTime": 2_000,
+                },
+            },
+        )
+        try:
+            await _wait(lambda: len(server.recorded["cycles"]) >= 1, timeout_s=15.0)
+        finally:
+            await handle.stop()
+            await server.close()
+
+        assert server.recorded["notFound"] == [
+            "/streams/v1/state/partitions",
+            "/streams/v1/state/partitions",
+            "/streams/v1/claim",
+            "/streams/v1/claim",
+        ]
+        # The first sweep to be answered still takes every partition.
+        assert "untouched_for_ms" not in server.recorded["sweeps"][0]
+        cycles = server.recorded["cycles"]
+        assert [c["ack"]["count"] for c in cycles] == [0], "closed once, under a claim"
+        assert cycles[0]["push_items"][0]["payload"] == {"count": 2}
+        assert handle._claims == "yes"
+        assert handle.metrics()["errorsTotal"] == 4, "each 404 is reported"
 
     @pytest.mark.asyncio
     async def test_an_old_broker_falls_back_to_the_flush_of_recent_partitions(self):

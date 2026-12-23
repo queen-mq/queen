@@ -156,8 +156,9 @@ func TestCloseDueClosesAClaimedSessionUnderItsLease(t *testing.T) {
 }
 
 func TestCloseDueFallsBackToTheOldFlushOnABrokerWithoutClaims(t *testing.T) {
-	f, url := newFakeBroker(t, func(string, map[string]interface{}) (int, interface{}) {
-		return 404, map[string]interface{}{"error": "not found"}
+	// What every broker since 1.0 answers on a route it does not have.
+	f, url := newFakeBroker(t, func(path string, _ map[string]interface{}) (int, interface{}) {
+		return 404, map[string]interface{}{"error": "not found", "code": "no_such_route", "path": path}
 	})
 	now := int64(1_700_000_000_000)
 	r := newSessionRunner(url, &now)
@@ -173,6 +174,110 @@ func TestCloseDueFallsBackToTheOldFlushOnABrokerWithoutClaims(t *testing.T) {
 	}
 	if r.Metrics().ErrorsTotal != 0 {
 		t.Errorf("an older broker is not an error")
+	}
+}
+
+// A broker with the claim routes answers 404 for a query it does not find now,
+// as while its namespace moves to another sub-cluster. Until 2026-12-23 the
+// runner took that for a broker without the routes: claims off for good, the
+// open windows forgotten.
+func TestA404ForTheQueryKeepsTheClaims(t *testing.T) {
+	_, url := newFakeBroker(t, func(string, map[string]interface{}) (int, interface{}) {
+		return 404, map[string]interface{}{"error": "not found"}
+	})
+	now := int64(1_700_000_000_000)
+	r := newSessionRunner(url, &now)
+	r.due["1"] = dueEntry{name: "trace-a", atMs: now}
+
+	r.closeDue(context.Background(), context.Background())
+
+	if r.claims.Load() != claimsUnknown {
+		t.Errorf("a 404 for the query says nothing about the route")
+	}
+	if d, ok := r.due["1"]; !ok || d.atMs != now+claimRetryMs {
+		t.Errorf("expected another claim in 1 s, got %+v (tracked=%v)", d, ok)
+	}
+	if r.sweep(context.Background(), context.Background(), 0) {
+		t.Errorf("a sweep that got no answer is to be made again")
+	}
+	if r.claims.Load() != claimsUnknown {
+		t.Errorf("neither does one on the sweep")
+	}
+	if n := r.Metrics().ErrorsTotal; n != 2 {
+		t.Errorf("each 404 is reported, got %d errors", n)
+	}
+}
+
+// The first sweep and the first claim of a runner get such a 404. The window
+// that a runner before it left open still closes, under a claim and within
+// seconds: the sweep is made again for every partition, not only for those
+// untouched for 30 s.
+func TestAWindowClosesAfterA404ForTheQuery(t *testing.T) {
+	var mu sync.Mutex
+	missed := map[string]bool{}
+	closed := make(chan struct{})
+	var once sync.Once
+	f, url := newFakeBroker(t, func(path string, _ map[string]interface{}) (int, interface{}) {
+		if path == "/streams/v1/state/partitions" || path == "/streams/v1/claim" {
+			mu.Lock()
+			first := !missed[path]
+			missed[path] = true
+			mu.Unlock()
+			if first {
+				return 404, map[string]interface{}{"error": "not found"}
+			}
+		}
+		now := time.Now().UnixMilli()
+		switch path {
+		case "/streams/v1/queries":
+			return 200, map[string]interface{}{"success": true, "query_id": "srv-q-claims"}
+		case "/streams/v1/state/partitions":
+			return 200, map[string]interface{}{"success": true, "next": nil, "partitions": []map[string]interface{}{
+				{"partition_id": "1", "partition": "trace-a"},
+			}}
+		case "/streams/v1/claim":
+			return 200, map[string]interface{}{"success": true, "lease_id": "lease-1", "now_ms": now, "partitions": []map[string]interface{}{
+				{"partition_id": "1", "partition": "trace-a", "status": "claimed"},
+			}}
+		case "/streams/v1/state/get":
+			return 200, map[string]interface{}{"success": true, "rows": []map[string]interface{}{{
+				"key":   "sess:3\u001fopen\u001ftrace-a",
+				"value": map[string]interface{}{"acc": map[string]interface{}{"count": 1}, "sessionStart": now - 10_000, "lastEventTime": now - 10_000},
+			}}}
+		case "/streams/v1/cycle":
+			once.Do(func() { close(closed) })
+			return 200, map[string]interface{}{"success": true}
+		}
+		return 404, map[string]interface{}{"error": "not found", "code": "no_such_route", "path": path}
+	})
+	start := time.Now().UnixMilli()
+	r := newSessionRunner(url, &start)
+	r.nowMs = func() int64 { return time.Now().UnixMilli() }
+	r.stream.Source = quietSource{}
+	if err := r.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-closed:
+	case <-time.After(15 * time.Second):
+		r.Stop()
+		t.Fatalf("the window never closed (claims %d, %d sweeps)", r.claims.Load(), len(f.sent("/streams/v1/state/partitions")))
+	}
+	r.Stop()
+
+	sweeps := f.sent("/streams/v1/state/partitions")
+	if len(sweeps) != 2 {
+		t.Fatalf("expected the sweep twice, got %d", len(sweeps))
+	}
+	if _, has := sweeps[1]["untouched_for_ms"]; has {
+		t.Errorf("the sweep made again takes every partition: %v", sweeps[1])
+	}
+	ack, _ := f.sent("/streams/v1/cycle")[0]["ack"].(map[string]interface{})
+	if ack["leaseId"] != "lease-1" || ack["count"] != 0.0 {
+		t.Errorf("the window must close under the claim, got ack %v", ack)
+	}
+	if r.claims.Load() != claimsYes {
+		t.Errorf("the broker has claims")
 	}
 }
 

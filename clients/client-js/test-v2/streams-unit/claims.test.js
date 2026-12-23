@@ -228,6 +228,62 @@ describe('Runner — closes under a claim (fake server)', () => {
     }
   })
 
+  // A broker with the claim routes answers 404 for a query it does not find
+  // now, as while its namespace moves to another sub-cluster. Until
+  // 2026-12-23 the runner took that for a broker without the routes: claims
+  // off for good, the open windows forgotten.
+  it('a claim answered 404 for the query is made again, and the claims stay on', async () => {
+    let claims = 0
+    const server = await createFakeStreamsServer({
+      claims: { notFound: route => route === '/streams/v1/claim' && ++claims <= 2 }
+    })
+    try {
+      const handle = await windowedStream(createFakeSource('src', [[
+        fakeMessage({ partitionId: PART_A, partitionName: 'cust-1', data: { n: 1 }, createdAt: iso(Date.now()) })
+      ]])).run({ queryId: 'claim-passing-404', url: server.url })
+      const closed = await waitUntil(() => server.recorded.cycles.find(closingCycle), 10_000)
+      await handle.stop()
+      assert.ok(closed, 'closed under a claim, once the query was found again')
+      assert.equal(server.recorded.notFound.length, 2)
+      assert.equal(handle._claims, 'yes')
+      assert.equal(server.recorded.cycles.filter(c => c.ack === null).length, 0, 'the unleased flush never ran')
+      assert.ok(handle.metrics().errorsTotal >= 2, 'each 404 is reported')
+    } finally {
+      await server.close()
+    }
+  })
+
+  it('a first sweep answered 404 for the query is made again, for every partition', async () => {
+    // Runner 1 leaves a window open.
+    let sweeps = 0
+    let fail = false
+    const server = await createFakeStreamsServer({
+      claims: { notFound: route => fail && route === '/streams/v1/state/partitions' && ++sweeps <= 2 }
+    })
+    try {
+      const first = await windowedStream(createFakeSource('src', [[
+        fakeMessage({ partitionId: PART_A, partitionName: 'cust-1', data: { n: 1 }, createdAt: iso(Date.now() + 1000) })
+      ]])).run({ queryId: 'sweep-passing-404', url: server.url })
+      assert.ok(await waitUntil(() => server.recorded.cycles.some(c => c.ack && c.ack.count === 1)), 'runner 1 committed its cycle')
+      await first.stop()
+      assert.equal(server.recorded.cycles.filter(closingCycle).length, 0, 'runner 1 closed nothing')
+
+      // Runner 2 gets no messages: only the sweep can tell it of the window.
+      fail = true
+      const before = server.recorded.statePartitions.length
+      const second = await windowedStream(createFakeSource('src', [])).run({ queryId: 'sweep-passing-404', url: server.url })
+      const closed = await waitUntil(() => server.recorded.cycles.find(closingCycle), 10_000)
+      await second.stop()
+      assert.ok(closed, 'runner 2 closed the window')
+      assert.equal(server.recorded.notFound.length, 2)
+      const answered = server.recorded.statePartitions.slice(before)
+      assert.equal(answered[0].untouched_for_ms, undefined, 'the first sweep to be answered takes every partition')
+      assert.equal(second._claims, 'yes')
+    } finally {
+      await server.close()
+    }
+  })
+
   it('event-time windows keep the old flush and never claim', async () => {
     const server = await createFakeStreamsServer({ claims: {} })
     try {

@@ -95,6 +95,19 @@ const CLAIMS_NO      = 'no'   // an older broker: the unleased flush of recent p
 
 const WATERMARK_STATE_KEY = '__wm__'  // reserved internal key for per-partition watermark
 
+/**
+ * Whether `err` says that the broker has no such route: a broker before 2.7,
+ * without claims. Every broker since 1.0 names that in the 404's code. A 404
+ * without it is about the query: the broker has the route, and does not find
+ * the query now (its namespace moves to another sub-cluster, say). That one
+ * passes. Until 2026-12-23 it turned the claims off for as long as the runner
+ * ran, and forgot the windows still open: a partition with no more messages
+ * never closed its last one.
+ */
+function routeMissing(err) {
+  return !!err && err.status === 404 && !!err.body && err.body.code === 'no_such_route'
+}
+
 export class Runner {
   constructor(opts) {
     this.options          = opts
@@ -1036,9 +1049,15 @@ export class Runner {
       await this._flushRecent()
     } else {
       if (Date.now() >= this._nextSweepAt) {
-        await this._sweep(this._sweepUntouchedMs)
-        this._nextSweepAt = Date.now() + SWEEP_EVERY_MS
-        this._sweepUntouchedMs = SWEEP_UNTOUCHED_MS
+        if (await this._sweep(this._sweepUntouchedMs)) {
+          this._nextSweepAt = Date.now() + SWEEP_EVERY_MS
+          this._sweepUntouchedMs = SWEEP_UNTOUCHED_MS
+        } else {
+          // Not answered: the same partitions are asked for again soon. Taken
+          // as done, the windows a runner before this one left open closed
+          // half a minute late.
+          this._nextSweepAt = Date.now() + CLAIM_RETRY_MS
+        }
       }
       // Not when stopping: a claim we would not close holds its partition
       // until the lease runs out.
@@ -1278,11 +1297,12 @@ export class Runner {
    * The partitions holding the query's state that nobody touched for
    * `untouchedMs` (0: all of them) and this runner does not track yet:
    * tracked as due now, so the next ticks claim them a batch at a time.
+   * False when the broker did not answer, and the sweep is to be made again.
    */
   async _sweep(untouchedMs) {
     let after = null
     for (;;) {
-      if (this._isStopped()) return
+      if (this._isStopped()) return true
       const body = { query_id: this._serverQueryId, limit: SWEEP_PAGE }
       if (untouchedMs > 0) body.untouched_for_ms = untouchedMs
       if (after) body.after = after
@@ -1291,21 +1311,24 @@ export class Runner {
         res = await this.http.post('/streams/v1/state/partitions', body)
       } catch (err) {
         // A broker before 2.7: no claims either.
-        if (err && err.status === 404) return this._claimsOff()
+        if (routeMissing(err)) {
+          this._claimsOff()
+          return true
+        }
         this._reportError(err, { phase: 'sweep' })
-        return
+        return false
       }
-      if (!res) return
+      if (!res) return false
       if (res.success === false) {
         this._reportError(new Error(res.error || 'state/partitions failed'), { phase: 'sweep' })
-        return
+        return false
       }
       const now = Date.now()
       for (const p of res.partitions || []) {
         if (!p || !p.partition_id || this._due.has(p.partition_id)) continue
         this._due.set(p.partition_id, { partitionName: p.partition || '', atMs: now })
       }
-      if (!res.next) return
+      if (!res.next) return true
       after = res.next
     }
   }
@@ -1331,7 +1354,7 @@ export class Runner {
         lease_seconds:  CLAIM_LEASE_S
       })
     } catch (err) {
-      if (err && err.status === 404) return this._claimsOff()
+      if (routeMissing(err)) return this._claimsOff()
       this._reportError(err, { phase: 'claim' })
       const retryAt = Date.now() + CLAIM_RETRY_MS
       for (const partitionId of partitionIds) this._retryDue(partitionId, retryAt)

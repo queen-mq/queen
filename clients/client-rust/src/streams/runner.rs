@@ -39,6 +39,8 @@ const SWEEP_EVERY: Duration = Duration::from_secs(30);
 /// The first sweep after a start takes every partition: this runner tracks
 /// nothing yet.
 const SWEEP_UNTOUCHED_MS: i64 = 30_000;
+/// How soon to sweep again when the broker did not answer.
+const SWEEP_RETRY: Duration = Duration::from_secs(1);
 /// Partitions per page of the sweep.
 const SWEEP_PAGE: u32 = 1_000;
 /// Partitions per claim, which is also the most one flush tick closes: a
@@ -56,6 +58,17 @@ const STOP_FLUSH_WAIT: Duration = Duration::from_secs(10);
 const CLAIMS_UNKNOWN: u8 = 0;
 const CLAIMS_YES: u8 = 1;
 const CLAIMS_NO: u8 = 2;
+
+/// Whether `e` says that the broker has no such route: a broker before 2.7,
+/// without claims. Every broker since 1.0 names that in the 404's code. A 404
+/// without it is about the query: the broker has the route, and does not find
+/// the query now (its namespace moves to another sub-cluster, say). That one
+/// passes. Until 2026-12-23 it turned the claims off for as long as the runner
+/// ran, and forgot the windows still open: a partition with no more messages
+/// never closed its last one.
+fn route_missing(e: &Error) -> bool {
+    e.status() == Some(404) && e.code().is_some_and(|c| c.as_str() == "no_such_route")
+}
 
 /// A partition with open windows, and when the earliest closes (ms, on the
 /// broker's clock: processing time is the messages' `createdAt`).
@@ -403,10 +416,16 @@ pub(crate) async fn start(
                     continue;
                 }
                 if Instant::now() >= next_sweep {
-                    r.sweep(untouched_ms).await;
+                    if r.sweep(untouched_ms).await {
+                        next_sweep = Instant::now() + SWEEP_EVERY;
+                        untouched_ms = SWEEP_UNTOUCHED_MS;
+                    } else {
+                        // Not answered: the same partitions are asked for
+                        // again soon. Taken as done, the windows a runner
+                        // before this one left open closed half a minute late.
+                        next_sweep = Instant::now() + SWEEP_RETRY;
+                    }
                     r.prune_locks();
-                    next_sweep = Instant::now() + SWEEP_EVERY;
-                    untouched_ms = SWEEP_UNTOUCHED_MS;
                 }
                 if r.claims.load(Ordering::Acquire) != CLAIMS_NO {
                     r.close_due().await;
@@ -1065,12 +1084,13 @@ impl Runner {
 
     /// The partitions holding the query's state that nobody touched for
     /// `untouched_ms` and this runner does not track yet: tracked as due now,
-    /// so the next ticks claim them a batch at a time.
-    async fn sweep(&self, untouched_ms: i64) {
+    /// so the next ticks claim them a batch at a time. `false` when the broker
+    /// did not answer, and the sweep is to be made again.
+    async fn sweep(&self, untouched_ms: i64) -> bool {
         let mut after: Option<String> = None;
         loop {
             if self.is_stopped() {
-                return;
+                return true;
             }
             let req = StatePartitionsRequest {
                 query_id: self.server_query_id.clone(),
@@ -1085,18 +1105,26 @@ impl Runner {
                 .await
             {
                 Ok(Some(r)) => r,
-                Ok(None) => return,
-                Err(e) if e.status() == Some(404) => {
+                Ok(None) => return false,
+                Err(e) if route_missing(&e) => {
                     // A broker before 2.7: no claims either.
                     self.no_claims();
-                    return;
+                    return true;
                 }
                 Err(e) => {
                     self.counters.errors.fetch_add(1, Ordering::Relaxed);
                     tracing::error!(error = %e, "stream sweep failed");
-                    return;
+                    return false;
                 }
             };
+            if !resp.success {
+                self.counters.errors.fetch_add(1, Ordering::Relaxed);
+                tracing::error!(
+                    error = resp.error.as_deref().unwrap_or("no reason given"),
+                    "stream sweep refused"
+                );
+                return false;
+            }
             let now = now_ms();
             {
                 let mut due = self.due.lock().unwrap();
@@ -1109,7 +1137,7 @@ impl Runner {
             }
             match resp.next {
                 Some(next) => after = Some(next),
-                None => return,
+                None => return true,
             }
         }
     }
@@ -1147,7 +1175,7 @@ impl Runner {
         {
             Ok(Some(r)) => r,
             Ok(None) => return,
-            Err(e) if e.status() == Some(404) => {
+            Err(e) if route_missing(&e) => {
                 self.no_claims();
                 return;
             }

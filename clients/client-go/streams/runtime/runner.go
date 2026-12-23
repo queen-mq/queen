@@ -1220,9 +1220,15 @@ func (r *Runner) flushLoop(loopCtx, callCtx context.Context, intervalMs int64) {
 			continue
 		}
 		if !time.Now().Before(nextSweep) {
-			r.sweep(loopCtx, callCtx, untouchedMs)
-			nextSweep = time.Now().Add(sweepEvery)
-			untouchedMs = sweepUntouchedMs
+			if r.sweep(loopCtx, callCtx, untouchedMs) {
+				nextSweep = time.Now().Add(sweepEvery)
+				untouchedMs = sweepUntouchedMs
+			} else {
+				// Not answered: the same partitions are asked for again soon.
+				// Taken as done, the windows a runner before this one left
+				// open closed half a minute late.
+				nextSweep = time.Now().Add(time.Duration(claimRetryMs) * time.Millisecond)
+			}
 		}
 		if r.claims.Load() != claimsNo {
 			r.closeDue(loopCtx, callCtx)
@@ -1279,11 +1285,19 @@ func (r *Runner) retryDue(pid string, atMs int64) {
 	}
 }
 
-// claimsMissing reports whether err says the broker has no such route: a
-// broker before 2.7, so no claims either.
+// claimsMissing reports whether err says that the broker has no such route: a
+// broker before 2.7, so no claims either. Every broker since 1.0 names that in
+// the 404's code. A 404 without it is about the query: the broker has the
+// route, and does not find the query now (its namespace moves to another
+// sub-cluster, say). That one passes. Until 2026-12-23 it turned the claims
+// off for as long as the runner ran, and forgot the windows still open: a
+// partition with no more messages never closed its last one.
 func (r *Runner) claimsMissing(err error) bool {
 	he, ok := err.(*HTTPError)
 	if !ok || he.Status != 404 {
+		return false
+	}
+	if code, _ := he.Body["code"].(string); code != "no_such_route" {
 		return false
 	}
 	r.claims.Store(claimsNo)
@@ -1297,12 +1311,13 @@ func (r *Runner) claimsMissing(err error) bool {
 
 // sweep tracks, as due now, the partitions holding the query's state that
 // nobody touched for untouchedMs (0: all of them) and this runner does not
-// track yet, so the next ticks claim them a batch at a time.
-func (r *Runner) sweep(loopCtx, ctx context.Context, untouchedMs int64) {
+// track yet, so the next ticks claim them a batch at a time. It answers false
+// when the broker did not answer, and the sweep is to be made again.
+func (r *Runner) sweep(loopCtx, ctx context.Context, untouchedMs int64) bool {
 	after := ""
 	for {
 		if r.isStopped(loopCtx) {
-			return
+			return true
 		}
 		body := map[string]interface{}{
 			"query_id": r.serverQueryID,
@@ -1316,14 +1331,15 @@ func (r *Runner) sweep(loopCtx, ctx context.Context, untouchedMs int64) {
 		}
 		res, err := r.http.Post(ctx, "/streams/v1/state/partitions", body)
 		if err != nil {
-			if !r.claimsMissing(err) {
-				r.reportError(err, "stream sweep")
+			if r.claimsMissing(err) {
+				return true
 			}
-			return
+			r.reportError(err, "stream sweep")
+			return false
 		}
 		if ok, isBool := res["success"].(bool); isBool && !ok {
 			r.reportError(fmt.Errorf("stream sweep refused: %v", res["error"]), "stream sweep")
-			return
+			return false
 		}
 		now := r.nowMs()
 		parts, _ := res["partitions"].([]interface{})
@@ -1342,7 +1358,7 @@ func (r *Runner) sweep(loopCtx, ctx context.Context, untouchedMs int64) {
 		r.mu.Unlock()
 		next, _ := res["next"].(string)
 		if next == "" {
-			return
+			return true
 		}
 		after = next
 	}

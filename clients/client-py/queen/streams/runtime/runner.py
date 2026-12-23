@@ -88,6 +88,22 @@ _CLAIMS_NO = "no"
 _WATERMARK_STATE_KEY = "__wm__"
 
 
+def _route_missing(err: Exception) -> bool:
+    """Whether ``err`` says that the broker has no such route: a broker before
+    2.7, without claims. Every broker since 1.0 names that in the 404's code.
+    A 404 without it is about the query: the broker has the route, and does
+    not find the query now (its namespace moves to another sub-cluster, say).
+    That one passes. Until 2026-12-23 it turned the claims off for as long as
+    the runner ran, and forgot the windows still open: a partition with no
+    more messages never closed its last one."""
+    return (
+        isinstance(err, StreamsHttpError)
+        and err.status == 404
+        and isinstance(err.body, dict)
+        and err.body.get("code") == "no_such_route"
+    )
+
+
 class _GateContext:
     """Lightweight context object passed to user gate fn."""
 
@@ -827,9 +843,15 @@ class Runner:
                         await self._flush_tick()
                         continue
                     if _time.monotonic() >= next_sweep_at:
-                        await self._sweep(untouched_ms)
-                        next_sweep_at = _time.monotonic() + _SWEEP_EVERY_MS / 1000.0
-                        untouched_ms = _SWEEP_UNTOUCHED_MS
+                        if await self._sweep(untouched_ms):
+                            next_sweep_at = _time.monotonic() + _SWEEP_EVERY_MS / 1000.0
+                            untouched_ms = _SWEEP_UNTOUCHED_MS
+                        else:
+                            # Not answered: the same partitions are asked for
+                            # again soon. Taken as done, the windows a runner
+                            # before this one left open closed half a minute
+                            # late.
+                            next_sweep_at = _time.monotonic() + _CLAIM_RETRY_MS / 1000.0
                         self._drop_idle_locks()
                     if self._claims != _CLAIMS_NO:
                         await self._close_due()
@@ -907,10 +929,11 @@ class Runner:
             if pid not in self._due and not lock.locked():
                 del self._partition_locks[pid]
 
-    async def _sweep(self, untouched_ms: int) -> None:
+    async def _sweep(self, untouched_ms: int) -> bool:
         """Track as due now the partitions holding the query's state that
         nobody touched for untouched_ms (0: all) and this runner does not
-        track yet, so the next ticks claim them a batch at a time."""
+        track yet, so the next ticks claim them a batch at a time. False when
+        the broker did not answer, and the sweep is to be made again."""
         after = None
         while not self._stopped:
             try:
@@ -922,11 +945,11 @@ class Runner:
                     limit=_SWEEP_PAGE,
                 )
             except Exception as err:
-                if isinstance(err, StreamsHttpError) and err.status == 404:
+                if _route_missing(err):
                     self._claims_off()
-                else:
-                    self._report_error(err, {"phase": "sweep"})
-                return
+                    return True
+                self._report_error(err, {"phase": "sweep"})
+                return False
             now = _now_ms()
             for p in page.get("partitions") or []:
                 pid = str(p.get("partition_id") or "")
@@ -934,7 +957,8 @@ class Runner:
                     self._due[pid] = {"partition": p.get("partition") or "", "atMs": now}
             after = page.get("next")
             if not after:
-                return
+                break
+        return True
 
     async def _close_due(self) -> None:
         """Claim the partitions whose windows are due, and close them."""
@@ -955,7 +979,7 @@ class Runner:
                 lease_seconds=_CLAIM_LEASE_S,
             )
         except Exception as err:
-            if isinstance(err, StreamsHttpError) and err.status == 404:
+            if _route_missing(err):
                 self._claims_off()
                 return
             self._report_error(err, {"phase": "claim"})

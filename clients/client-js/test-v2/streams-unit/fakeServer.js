@@ -6,6 +6,8 @@
 import { createServer } from 'node:http'
 import { randomUUID } from 'node:crypto'
 
+const CLAIM_ROUTES = ['/streams/v1/state/partitions', '/streams/v1/claim']
+
 // `refuseLinks`: a cycle with a push item that links answers 400
 // cluster_version, as a cluster not on catalogue version 8 does.
 // `refuseLinksOnce`: a reason (`source_gone`): the FIRST cycle that links is
@@ -17,7 +19,8 @@ export function createFakeStreamsServer({ stateSeeds, claims, refuseLinks = fals
     cycles: [],
     stateGets: [],
     statePartitions: [],
-    claims: []
+    claims: [],
+    notFound: []
   }
   const queries = new Map()        // name -> { id, config_hash }
   // state: `${queryId}|${partitionId}|${key}` -> value
@@ -89,9 +92,16 @@ export function createFakeStreamsServer({ stateSeeds, claims, refuseLinks = fals
         return send(200, { success: true, rows })
       }
 
+      // `claims.notFound(route)`: true answers this call as a broker that has
+      // the route and does not find the query now. No code in that 404.
+      if (claims && claims.notFound && CLAIM_ROUTES.includes(req.url) && claims.notFound(req.url)) {
+        recorded.notFound.push(req.url)
+        return send(404, { error: 'not found' })
+      }
+
       // The claim routes of broker 2.7, only when the test asks for them
-      // (`claims: { names?, status?, nowMs? }`); without, they answer 404 like
-      // an older broker. One page, no untouched_for_ms filter.
+      // (`claims: { names?, status?, nowMs?, notFound? }`); without, they
+      // answer 404 like an older broker. One page, no untouched_for_ms filter.
       if (claims && req.method === 'POST' && req.url === '/streams/v1/state/partitions') {
         recorded.statePartitions.push(parsed)
         const pids = new Set()
@@ -159,7 +169,9 @@ export function createFakeStreamsServer({ stateSeeds, claims, refuseLinks = fals
         })
       }
 
-      send(404, { error: 'not found' })
+      // A route this broker does not have: every broker since 1.0 says so in
+      // the code.
+      send(404, { error: 'not found', code: 'no_such_route', path: req.url })
     })
   })
 

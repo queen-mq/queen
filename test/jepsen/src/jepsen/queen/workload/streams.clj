@@ -37,7 +37,28 @@
       cycle commits at most once, and never interleaves with a processor on
       the same partition (a lost or doubled update shows here);
     - a sink record's values all come from its own partition; every node reads
-      the same sink."
+      the same sink.
+
+  With --sub-clusters (the moves tests) there is a stream in each namespace of
+  the test (`streams`): jepsen in the default one, jepsen-jns1 in jns1 and so
+  on, each with its source and its sink there. So every sub-cluster starts with
+  some, and a move of a namespace takes a whole stream with its state. Every op
+  is for one of them, picked at random, and names its namespace in :ns (\"\" is
+  the default one). What else is different:
+
+    any node     one call in four of a producer or a runner goes through a node
+                 picked at random: a batch is popped through one sub-cluster,
+                 and its cycle sent through another.
+    :register    a runner starts again: it registers its stream, which must
+                 give the query that is there and not a new one.
+    :list        at the end, GET /streams/v1/queries of every node: no list has a
+                 stream twice, whatever copies the moves left behind.
+
+  The checker judges each stream as above: a message that a move lost, or
+  brought back to be counted a second time, or that reached another stream's
+  sink, fails the test. So does a call about a stream that is answered as if
+  the stream did not exist (404), or as if its two queues lived apart
+  (cross_namespace): neither is true at any time (`wrongly-refused?`)."
   (:require [clojure.tools.logging :refer [info warn]]
             [jepsen [checker :as checker]
                     [client :as client]
@@ -47,6 +68,7 @@
                     [util :as util]]
             [jepsen.queen.db :as db]
             [jepsen.queen.http :as qh]
+            [jepsen.queen.namespaces :as nsm]
             [jepsen.queen.workload.log :as log])
   (:import (java.net URLEncoder)))
 
@@ -54,6 +76,26 @@
 (def sink "jepsen-sink")
 (def group "gs")
 (def partitions 6)
+
+(defn streams
+  "The test's streams: the name of each one's query, its two queues and, with
+  --sub-clusters, the namespace :ns they live in (\"\": the default one). One
+  stream without --sub-clusters, and one in each namespace with them."
+  [test]
+  (if (nsm/sub-cluster-mode? test)
+    (mapv (fn [ns]
+            (let [named (fn [s] (if ns (str s "-" ns) s))]
+              {:ns     (or ns "")
+               :name   (named "jepsen")
+               :source (named source)
+               :sink   (named sink)}))
+          (nsm/names test))
+    [{:name "jepsen", :source source, :sink sink}]))
+
+(defn- stream-of
+  "The stream an op is for."
+  [test op]
+  (first (filter #(= (:ns op) (:ns %)) (streams test))))
 
 (defn- enc [s] (URLEncoder/encode (str s) "UTF-8"))
 
@@ -70,75 +112,122 @@
   [r]
   (and (:exception r) (not= ::qh/refused (:type (:exception r)))))
 
+(defn- served
+  "op with the sub-cluster that answered r, for the moves checker
+  (jepsen.queen.moves/check-owners). Only an op that names its namespace is
+  judged there."
+  [op r]
+  (cond-> op
+    (and (:ns op) (:served r)) (assoc :served (:served r))))
+
 ;; ---------------------------------------------------------------------------
 ;; Client
 
+(defn- base-of
+  "The node one call of a producer or a runner goes through: the client's own
+  and, with --sub-clusters, any node for one call in four."
+  [client]
+  (if (and (seq (:bases client)) (zero? (rand/long 4)))
+    (rand/nth (:bases client))
+    (:base client)))
+
 (defn- configure!
-  [client q]
+  [client ns q]
   (util/await-fn
     (fn []
       (let [r (qh/request! (:http client) :post (str (:base client) "/api/v1/configure")
-                           {:queue q, :options db/queue-options} 10000)]
+                           (cond-> {:queue q, :options db/queue-options}
+                             (seq ns) (assoc :namespace ns))
+                           10000)]
         (when-not (= 200 (:status r)) (throw (ex-info "configure failed" r)))
         r))
     {:timeout 60000, :retry-interval 1000, :log-message (str "configuring " q)}))
 
+(defn- registration
+  "What a runner of stream s sends to POST /streams/v1/queries."
+  [s]
+  {:name         (:name s)
+   :source_queue (:source s)
+   :sink_queue   (:sink s)
+   :config_hash  "w9"})
+
 (defn- register!
-  "The query id, registered once for the whole test (every client shares it)."
-  [client]
+  "The query id of stream s, registered once for the whole test (every client
+  shares it)."
+  [client s]
   (let [shared (:shared client)]
     (locking shared
-      (or (:query-id @shared)
+      (or (get-in @shared [:query-ids (:ns s)])
           (let [r (util/await-fn
                     (fn []
                       (let [r (qh/request! (:http client) :post
                                            (str (:base client) "/streams/v1/queries")
-                                           {:name         "jepsen"
-                                            :source_queue source
-                                            :sink_queue   sink
-                                            :config_hash  "w9"}
+                                           (registration s)
                                            10000)]
                         (when-not (and (= 200 (:status r)) (:success (:body r)))
                           (throw (ex-info "register failed" r)))
                         r))
                     {:timeout 60000, :retry-interval 1000, :log-message "registering the query"})
                 id (:query_id (:body r))]
-            (info "streams query" id)
-            (swap! shared assoc :query-id id)
+            (info "streams query" (:name s) id)
+            (swap! shared assoc-in [:query-ids (:ns s)] id)
             id)))))
+
+(defn- start-again!
+  "A runner of the stream starts again: it registers through any node. The
+  query is there, so the answer must be its id, with `fresh` false."
+  [client test op]
+  (let [s     (stream-of test op)
+        known (register! client s)
+        r     (call client :post (str (base-of client) "/streams/v1/queries") (registration s)
+                    (:client-timeout-ms test))
+        b     (:body r)]
+    (cond
+      (:exception r)
+      (assoc op :type :fail, :error [:register (:type (:exception r))])
+
+      (not (and (= 200 (:status r)) (:success b)))
+      (assoc op :type :fail, :error [:register (:status r) b])
+
+      :else
+      (served (assoc op :type :ok, :query-id (:query_id b), :fresh (:fresh b), :known known) r))))
 
 (defn- enqueue!
   [client test op]
-  (let [v (:value op)
+  (let [s (stream-of test op)
+        v (:value op)
         p (rand/long partitions)
-        r (qh/request! (:http client) :post (str (:base client) "/api/v1/push")
-                       {:items [{:queue source, :partition (str "s" p), :payload v
+        r (qh/request! (:http client) :post (str (base-of client) "/api/v1/push")
+                       {:items [{:queue (:source s), :partition (str "s" p), :payload v
                                  :transactionId (str "s" v)}]}
                        (:client-timeout-ms test))]
     (if (= 201 (:status r))
       (let [item (first (:body r))]
         (if (#{"queued" "duplicate"} (:status item))
-          (assoc op :type :ok, :partition p)
+          (served (assoc op :type :ok, :partition p) r)
           (assoc op :type :fail, :error [:item-error item])))
       (assoc op :type (log/push-failure test (:status r) (:body r))
              :error [(:status r) (:body r)]))))
 
 (defn- state-of
-  "The partition's state cell, or {} when there is none; nil when the read failed."
-  [client test qid pid]
-  (let [r (call client :post (str (:base client) "/streams/v1/state/get")
+  "The partition's state cell, read through the node at `base`: {} when there is
+  none, nil when the read failed. And why it failed: the status, or what broke."
+  [client base test qid pid]
+  (let [r (call client :post (str base "/streams/v1/state/get")
                 {:query_id qid, :partition_id (str pid), :keys ["agg"]}
                 (:client-timeout-ms test))]
-    (when (and (= 200 (:status r)) (:success (:body r)))
-      (or (some #(when (= "agg" (:key %)) (:value %)) (:rows (:body r))) {}))))
+    [(when (and (= 200 (:status r)) (:success (:body r)))
+       (or (some #(when (= "agg" (:key %)) (:value %)) (:rows (:body r))) {}))
+     (or (:status r) (:type (:exception r)))]))
 
 (defn- process!
   [client test op]
-  (let [qid  (register! client)
+  (let [s    (stream-of test op)
+        qid  (register! client s)
         p    (or (:p op) (rand/long partitions))
         wait (if (:drain? op) 1000 (rand/nth [nil 500]))
         r    (call client :get
-                   (str (:base client) "/api/v1/pop/queue/" (enc source)
+                   (str (base-of client) "/api/v1/pop/queue/" (enc (:source s))
                         "/partition/" (enc (str "s" p))
                         "?consumerGroup=" group "&batch=" (inc (rand/long 4))
                         "&leaseSeconds=3&subscriptionMode=all"
@@ -147,17 +236,17 @@
         msgs (when (= 200 (:status r)) (:messages (:body r)))]
     (cond
       (:exception r)        (assoc op :type :fail, :p p, :error [:pop (:type (:exception r))])
-      (= 204 (:status r))   (assoc op :type :ok, :p p, :values [])
+      (= 204 (:status r))   (served (assoc op :type :ok, :p p, :values []) r)
       (not= 200 (:status r)) (assoc op :type :fail, :p p, :error [:pop (:status r) (:body r)])
-      (empty? msgs)         (assoc op :type :ok, :p p, :values [])
+      (empty? msgs)         (served (assoc op :type :ok, :p p, :values []) r)
       :else
       (let [pid    (:partitionId (first msgs))
             vs     (mapv :data msgs)
-            _      (swap! (:shared client) update :pids assoc p pid)
-            state  (state-of client test qid pid)]
+            _      (swap! (:shared client) assoc-in [:pids (:ns s) p] pid)
+            [state why] (state-of client (base-of client) test qid pid)]
         (if (nil? state)
           ; Nothing committed: the lease runs out and the batch comes back.
-          (assoc op :type :fail, :p p, :values vs, :error :state-read)
+          (assoc op :type :fail, :p p, :values vs, :error [:state-read why])
           (let [agg  {:count   (+ (:count state 0) (count vs))
                       :sum     (+ (:sum state 0) (reduce + vs))
                       :sq      (+ (:sq state 0) (reduce + (map #(* % %) vs)))
@@ -165,7 +254,7 @@
                 body {:query_id       qid
                       :partition_id   (str pid)
                       :consumer_group group
-                      :push_items     [{:queue         sink
+                      :push_items     [{:queue         (:sink s)
                                         :partition     (str "o" p)
                                         :payload       {:p p, :values vs}
                                         :transactionId (str "o" p "-" (random-uuid))}]
@@ -173,7 +262,7 @@
                                        :leaseId (:leaseId (first msgs))
                                        :count   (count vs)}
                       :state_ops      [{:key "agg", :type "upsert", :value agg}]}
-                cr   (call client :post (str (:base client) "/streams/v1/cycle") body
+                cr   (call client :post (str (base-of client) "/streams/v1/cycle") body
                            (:client-timeout-ms test))]
             (cond
               (unknown? cr)            (assoc op :type :info, :p p, :values vs, :agg agg
@@ -182,7 +271,7 @@
                                               :error [:cycle (:type (:exception cr))])
               (not= 200 (:status cr))  (assoc op :type (log/push-failure test (:status cr) (:body cr))
                                               :p p, :values vs, :error [:cycle (:status cr) (:body cr)])
-              (:success (:body cr))    (assoc op :type :ok, :p p, :values vs, :agg agg)
+              (:success (:body cr))    (served (assoc op :type :ok, :p p, :values vs, :agg agg) cr)
               :else                    (assoc op :type :fail, :p p, :values vs
                                               :error [:cycle (:reason (:body cr)) (:error (:body cr))]))))))))
 
@@ -191,13 +280,14 @@
   batch under a lease), then one cycle under the claim's lease that acks
   count 0, pushes a flush marker and counts the flush in the state cell."
   [client test op]
-  (let [qid (register! client)
+  (let [s   (stream-of test op)
+        qid (register! client s)
         p   (or (:p op) (rand/long partitions))
-        pid (get (:pids @(:shared client)) p)]
+        pid (get-in @(:shared client) [:pids (:ns s) p])]
     (if (nil? pid)
       ; Not popped yet: its partition id is not known here.
       (assoc op :type :fail, :p p, :error :unknown-partition)
-      (let [r (call client :post (str (:base client) "/streams/v1/claim")
+      (let [r (call client :post (str (base-of client) "/streams/v1/claim")
                     {:query_id qid, :partition_ids [(str pid)], :consumer_group group
                      :lease_seconds 3}
                     (:client-timeout-ms test))]
@@ -209,10 +299,10 @@
           :else
           (let [part (first (filter #(= (str pid) (str (:partition_id %))) (:partitions (:body r))))]
             (if-not (= "claimed" (:status part))
-              (assoc op :type :ok, :p p, :values [], :claim (:status part))
-              (let [state (state-of client test qid pid)]
+              (served (assoc op :type :ok, :p p, :values [], :claim (:status part)) r)
+              (let [[state why] (state-of client (base-of client) test qid pid)]
                 (if (nil? state)
-                  (assoc op :type :fail, :p p, :error :state-read)
+                  (assoc op :type :fail, :p p, :error [:state-read why])
                   (let [agg  {:count   (:count state 0)
                               :sum     (:sum state 0)
                               :sq      (:sq state 0)
@@ -220,7 +310,7 @@
                         body {:query_id       qid
                               :partition_id   (str pid)
                               :consumer_group group
-                              :push_items     [{:queue         sink
+                              :push_items     [{:queue         (:sink s)
                                                 :partition     (str "o" p)
                                                 :payload       {:p p, :values [], :flush true}
                                                 :transactionId (str "f" p "-" (random-uuid))}]
@@ -228,7 +318,7 @@
                                                :leaseId (:lease_id (:body r))
                                                :count   0}
                               :state_ops      [{:key "agg", :type "upsert", :value agg}]}
-                        cr   (call client :post (str (:base client) "/streams/v1/cycle") body
+                        cr   (call client :post (str (base-of client) "/streams/v1/cycle") body
                                    (:client-timeout-ms test))]
                     (cond
                       (unknown? cr)           (assoc op :type :info, :p p, :values [], :agg agg
@@ -237,16 +327,19 @@
                                                      :error [:flush-cycle (:type (:exception cr))])
                       (not= 200 (:status cr)) (assoc op :type (log/push-failure test (:status cr) (:body cr))
                                                      :p p, :values [], :error [:flush-cycle (:status cr) (:body cr)])
-                      (:success (:body cr))   (assoc op :type :ok, :p p, :values [], :agg agg, :flushed true)
+                      (:success (:body cr))   (served (assoc op :type :ok, :p p, :values [], :agg agg
+                                                             :flushed true)
+                                                      cr)
                       :else                   (assoc op :type :fail, :p p, :values []
                                                      :error [:flush-cycle (:reason (:body cr)) (:error (:body cr))]))))))))))))
 
 (defn- read-sink!
   [client test op]
-  (let [records (for [p (range partitions)]
+  (let [q       (:sink (stream-of test op))
+        records (for [p (range partitions)]
                   (loop [offset 0, out []]
                     (let [r (qh/request! (:http client) :post (str (:base client) "/api/v1/fetch")
-                                         {:entries [{:queue sink, :partition (str "o" p), :offset offset}]
+                                         {:entries [{:queue q, :partition (str "o" p), :offset offset}]
                                           :maxWaitMs 0}
                                          (:client-timeout-ms test))
                           e (first (:entries (:body r)))]
@@ -272,23 +365,40 @@
 
 (defn- read-state!
   [client test op]
-  (let [qid  (register! client)
-        pids (:pids @(:shared client))
+  (let [s    (stream-of test op)
+        qid  (register! client s)
+        pids (get-in @(:shared client) [:pids (:ns s)])
         vals (into (sorted-map)
-                   (for [[p pid] pids]
-                     [p (or (state-of client test qid pid)
-                            (throw (ex-info "state read failed" {:p p, :pid pid})))]))]
+                   (for [[p pid] pids
+                         :let [[state why] (state-of client (:base client) test qid pid)]]
+                     [p (or state
+                            (throw (ex-info "state read failed" {:p p, :pid pid, :why why})))]))]
     (assoc op :type :ok, :node (:node client), :value vals)))
 
-(defrecord Client [shared node base http]
+(defn- list!
+  "The streams the client's node lists: {name [query id, ...]}. And the id the
+  test works with for each: {name query id}."
+  [client test op]
+  (let [r (qh/request! (:http client) :get (str (:base client) "/streams/v1/queries") nil
+                       (:client-timeout-ms test))]
+    (if (and (= 200 (:status r)) (:success (:body r)))
+      (assoc op :type :ok, :node (:node client)
+             :value (update-vals (group-by :name (:queries (:body r))) #(mapv :query_id %))
+             :known (into {} (map (juxt :name #(register! client %))) (streams test)))
+      (assoc op :type :fail, :error [:list (:status r) (:body r)]))))
+
+(defrecord Client [shared node base bases http]
   client/Client
   (open! [this test node]
-    (assoc this :node node, :base (qh/base-url node), :http (qh/client)))
+    (assoc this :node node, :base (qh/base-url node), :http (qh/client)
+           ; Every node of the sub-clusters; empty without --sub-clusters.
+           :bases (mapv qh/base-url (apply concat (nsm/sub-clusters test)))))
 
   (setup! [this test]
-    (configure! this source)
-    (configure! this sink)
-    (register! this))
+    (doseq [s (streams test)]
+      (configure! this (:ns s) (:source s))
+      (configure! this (:ns s) (:sink s))
+      (register! this s)))
 
   (invoke! [this test op]
     (try
@@ -296,8 +406,10 @@
         :enqueue    (enqueue! this test op)
         :process    (process! this test op)
         :flush      (flush! this test op)
+        :register   (start-again! this test op)
         :read-sink  (read-sink! this test op)
-        :read-state (read-state! this test op))
+        :read-state (read-state! this test op)
+        :list       (list! this test op))
       (catch clojure.lang.ExceptionInfo e
         (let [{:keys [type msg]} (ex-data e)]
           (if (#{::qh/refused ::qh/timeout ::qh/io} type)
@@ -314,22 +426,28 @@
   client/Reusable
   (reusable? [this test] true))
 
-(defrecord DrainUntilEmpty [n empties]
+(defn turns
+  "Every partition of every stream, as the part of an op that names it."
+  [test]
+  (vec (for [s (streams test), p (range partitions)]
+         (assoc (select-keys s [:ns]) :p p))))
+
+(defrecord DrainUntilEmpty [turns n empties]
   ; One thread's final drain: pop the partitions in turn until two whole
   ; rounds in a row came back empty (a random pick could miss the one partition
   ; left).
   gen/Generator
   (op [this test ctx]
-    (when (< empties (* 2 partitions))
-      (let [op (gen/fill-in-op {:f :process, :value nil, :drain? true
-                                :p (mod n partitions)}
+    (when (< empties (* 2 (count turns)))
+      (let [op (gen/fill-in-op (merge {:f :process, :value nil, :drain? true}
+                                      (nth turns (mod n (count turns))))
                                ctx)]
-        (if (= :pending op) [:pending this] [op (DrainUntilEmpty. (inc n) empties)]))))
+        (if (= :pending op) [:pending this] [op (DrainUntilEmpty. turns (inc n) empties)]))))
   (update [this test ctx event]
     (if (and (= :process (:f event)) (:drain? event) (not= :invoke (:type event)))
       (if (and (= :ok (:type event)) (empty? (:values event)))
-        (DrainUntilEmpty. n (inc empties))
-        (DrainUntilEmpty. n 0))
+        (DrainUntilEmpty. turns n (inc empties))
+        (DrainUntilEmpty. turns n 0))
       this)))
 
 ;; ---------------------------------------------------------------------------
@@ -341,7 +459,8 @@
    :sum   (reduce + 0 values)
    :sq    (reduce + 0 (map #(* % %) values))})
 
-(defn streams-checker
+(defn- one-stream-checker
+  "The checker of one stream, on the ops of that stream alone."
   []
   (reify checker/Checker
     (check [this test history opts]
@@ -399,20 +518,110 @@
          :state-vs-sink   bad-state
          :nodes-disagree? (< 1 (count views))}))))
 
+(defn- wrongly-refused?
+  "Was a call about a stream answered that there is no such stream (404), or
+  that its source and its sink live in two sub-clusters (cross_namespace)?
+  Every stream is registered before the test begins and has both its queues in
+  one namespace, so neither is ever true, whatever moves. A runner that is told
+  so gives up; the released SDKs also stop claiming for good on a claim's 404."
+  [op]
+  (let [error (:error op)
+        [_ status body] (when (sequential? error) error)]
+    (or (= 404 status)
+        (= "cross_namespace" status)
+        (and (map? body) (= "cross_namespace" (:code body))))))
+
+(defn- judged
+  "The verdict on ops of which `wrong` are wrong: without any, nothing was seen."
+  [ops wrong]
+  (cond (seq wrong) false
+        (empty? ops) :unknown
+        :else        true))
+
+(defn- check-streams
+  "The verdict with --sub-clusters: on each stream alone, on what the runners
+  that started again were given, on the lists of the nodes, and on the
+  refusals. See the namespace doc."
+  [test history opts]
+  (let [ops       (h/client-ops history)
+        one       (one-stream-checker)
+        each      (into (sorted-map)
+                        (for [s (streams test)]
+                          [(:name s)
+                           (checker/check one test (h/filter #(= (:ns s) (:ns %)) ops) opts)]))
+        ok        (fn [f] (->> ops (h/filter #(and (= f (:f %)) (= :ok (:type %)))) vec))
+        again     (ok :register)
+        new-query (->> again
+                       (remove #(and (false? (:fresh %)) (= (:known %) (:query-id %))))
+                       (mapv #(select-keys % [:index :ns :known :query-id :fresh])))
+        lists     (ok :list)
+        ; A list has the streams of the sub-clusters that answered the node: one
+        ; may lack a stream, but not every one of them.
+        mislisted (vec (concat
+                         (for [op lists, [stream id] (:known op)
+                               :let [listed (get (:value op) stream)]
+                               :when (not (contains? #{nil [id]} listed))]
+                           {:node (:node op), :stream stream, :known id, :listed listed})
+                         (for [s (streams test)
+                               :when (and (seq lists)
+                                          (not-any? #(get (:value %) (:name s)) lists))]
+                           {:stream (:name s), :listed :nowhere})))
+        refused   (->> ops (h/filter wrongly-refused?)
+                       (mapv #(select-keys % [:index :f :ns :p :error])))]
+    {:valid?          (checker/merge-valid (concat (map :valid? (vals each))
+                                                   [(judged again new-query)
+                                                    (judged lists mislisted)
+                                                    (empty? refused)]))
+     :streams         each
+     :registered-again {:count (count again), :wrong-count (count new-query)
+                        :wrong (take 16 new-query)}
+     :lists           {:count (count lists), :wrong (take 16 mislisted)}
+     :wrongly-refused {:count (count refused), :first (take 16 refused)}}))
+
+(defn streams-checker
+  "See the namespace doc."
+  []
+  (reify checker/Checker
+    (check [this test history opts]
+      (if (nsm/sub-cluster-mode? test)
+        (check-streams test history opts)
+        (checker/check (one-stream-checker) test history opts)))))
+
+;; ---------------------------------------------------------------------------
+;; Workload
+
+(defn- main-ops
+  "Values pushed, batches processed, quiet partitions flushed. With
+  --sub-clusters each op is for a stream picked at random, and in place of one
+  batch in ten a runner starts again."
+  [opts]
+  (let [enqueue (map (fn [v] {:f :enqueue, :value v}) (range))
+        process (repeat {:f :process, :value nil})
+        flush   (repeat {:f :flush, :value nil})]
+    (if-not (nsm/sub-cluster-mode? opts)
+      (gen/mix [enqueue process flush])
+      (let [nss     (mapv :ns (streams opts))
+            process (fn [] {:f (if (zero? (rand/long 10)) :register :process), :value nil})]
+        (gen/map (fn [op] (assoc op :ns (rand/nth nss)))
+                 (gen/mix [enqueue process flush]))))))
+
 (defn workload
   [opts]
-  (let [shared (atom {:pids {}})]
-    {:client          (map->Client {:shared shared})
+  (let [turns  (turns opts)
+        ; One op of each stream.
+        each   (fn [f] (mapv #(assoc (select-keys % [:ns]) :f f, :value nil) (streams opts)))]
+    {:client          (map->Client {:shared (atom {})})
      :checker         (streams-checker)
-     :generator       (gen/mix [(map (fn [v] {:f :enqueue, :value v}) (range))
-                                (repeat {:f :process, :value nil})
-                                (repeat {:f :flush, :value nil})])
+     :generator       (main-ops opts)
      :settle-s        qh/settle-s
      :final-generator (gen/phases
-                        (gen/each-thread (->DrainUntilEmpty 0 0))
+                        (gen/each-thread (->DrainUntilEmpty turns 0 0))
                         (gen/sleep 4)
                         ; Every partition is drained: a claim can lease it now.
-                        (map (fn [p] {:f :flush, :value nil, :p p}) (range partitions))
-                        (gen/sleep 3)
-                        (gen/each-thread {:f :read-sink, :value nil})
-                        (gen/each-thread {:f :read-state, :value nil}))}))
+                        (map #(merge {:f :flush, :value nil} %) turns)
+                        (gen/sleep 3))
+     :final-reads     (gen/phases
+                        (gen/each-thread (each :read-sink))
+                        (gen/each-thread (each :read-state))
+                        (when (nsm/sub-cluster-mode? opts)
+                          (gen/each-thread {:f :list, :value nil})))}))
