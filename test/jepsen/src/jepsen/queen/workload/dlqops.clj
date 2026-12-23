@@ -10,6 +10,10 @@
               once, no retry spent), `completed` after
     2, 3      ack `completed`
   A replayed copy (transactionId dlq:<id>) is acked `completed`.
+  With --w23-filtered the group filters the queue, by a `where` every message
+  passes: its dead letters are filed under a hidden queue, and everything
+  below must hold as for any group (until 2026-12-23 the queue listed none of
+  them and every replay of one was refused).
 
   :delete-dlq reads a page of the group's DLQ and deletes one dead letter
   (DELETE /api/v1/messages/:partitionId/:transactionId: it deletes dead
@@ -45,6 +49,10 @@
 (def group "g1")
 (def parts 4)
 
+; --w23-filtered: what the group filters by, and the header that passes it.
+(def takes-all "headers.k = 'v'")
+(def passing {:k "v"})
+
 (def queue-options
   {:leaseTime 5, :retryLimit 1, :retryDelay 0, :ttl 0, :deadLetterQueue true
    :dlqAfterMaxRetries true, :retentionEnabled false, :retentionSeconds 0
@@ -68,8 +76,9 @@
   [client test op]
   (let [v (:value op)
         r (call client :post (str (:base client) "/api/v1/push")
-                {:items [{:queue queue, :partition (str "p" (rand/long parts)), :payload v
-                          :transactionId (str "q" v)}]}
+                {:items [(cond-> {:queue queue, :partition (str "p" (rand/long parts)), :payload v
+                                  :transactionId (str "q" v)}
+                           (:w23-filtered test) (assoc :headers passing))]}
                 (:client-timeout-ms test))]
     (cond
       (:exception r) (assoc op :type (unknown-or-fail r) :error [:push (:type (:exception r))])
@@ -91,10 +100,11 @@
 
 (defn- dequeue!
   [client test op]
-  (let [wait (if (:drain? op) 1000 (rand/nth [0 200]))
+  (let [wait (if (:drain? op) 1000 (rand/nth [0 20 200]))
         r    (call client :get (str (:base client) "/api/v1/pop/queue/" (enc queue)
                                     "?consumerGroup=" group "&batch=" (inc (rand/long 4))
                                     "&subscriptionMode=all"
+                                    (when (:w23-filtered test) (str "&where=" (enc takes-all)))
                                     (if (pos? wait) (str "&wait=true&timeout=" wait) "&wait=false"))
                    nil (+ wait (:client-timeout-ms test)))]
     (cond

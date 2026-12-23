@@ -423,6 +423,7 @@
        (when (= "none" (:w2-group opts)) "_queue-mode")
        (when (< 1 (long (:w2-groups opts 1))) (str "_groups=" (:w2-groups opts)))
        (when (:w2-extend opts) "_extend")
+       (when (and (= :dlqops (:workload opts)) (:w23-filtered opts)) "_filtered")
        (when (= :queueopts (:workload opts)) (str "_opt=" (name (:queue-opt opts))))
        (when (= :duppush (:workload opts))
          (str "_copies=" (:dup-copies opts 4)
@@ -891,6 +892,9 @@
     :validate [#{:delayed :window :maxwait} "delayed, window or maxwait"]]
 
    [nil "--w2-extend" "queue workload: 3 in 10 pops work past their lease, renew it 1 s before it ends (POST /api/v1/lease/:id/extend) and ack after the original lease ran out; the lease checker counts the renewal, and an ack refused under a renewal the broker answered success is an error."
+    :default false]
+
+   [nil "--w23-filtered" "dlqops workload: the group filters the queue, by a where every message passes; its dead letters must list, replay and delete as any group's."
     :default false]
 
    [nil "--w11-locks N" "locks / semaphore workloads: how many locks (each guards one partition)."

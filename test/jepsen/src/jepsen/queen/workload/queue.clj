@@ -141,7 +141,9 @@
                  :g       g
                  :wait-ms (if (:drain? op)
                             1000
-                            (rand/nth [nil 200 1000]))}
+                            ; 20: over before a claim's commit is, so its
+                            ; answer comes after its wait.
+                            (rand/nth [nil 20 200 1000]))}
         op      (assoc op :pop how, :lease-s (:lease how), :group g)
         ; The pop's start on the clock renewal times are read on: the
         ; checker puts a renewal into the history's time base through it.

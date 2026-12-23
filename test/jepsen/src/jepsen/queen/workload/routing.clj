@@ -168,7 +168,7 @@
   (let [drain?  (:drain? op)
         batch   (inc (rand/long 5))
         lease   (:w2-lease test 3)
-        wait-ms (if drain? 1000 (rand/nth [nil 200 1000]))
+        wait-ms (if drain? 1000 (rand/nth [nil 20 200 1000]))
         url     (str (:base client) "/api/v1/pop/queue/" (enc queue)
                      "?consumerGroup=" (enc group)
                      "&batch=" batch "&leaseSeconds=" lease

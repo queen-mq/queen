@@ -139,7 +139,7 @@
   [client test op]
   (let [pinned  (when (and (not (:drain? op)) (< (rand/double) 0.5))
                   (rand/long partitions))
-        wait-ms (if (:drain? op) 1000 (rand/nth [nil 200 1000]))
+        wait-ms (if (:drain? op) 1000 (rand/nth [nil 20 200 1000]))
         r       (call client :get (pop-url client pinned (inc (rand/long 5)) wait-ms) nil
                       (+ (or wait-ms 0) (:client-timeout-ms test)))]
     (cond
