@@ -1552,6 +1552,7 @@ pub fn digest<R: Reads + ?Sized>(
     use std::collections::BTreeMap;
     use xxhash_rust::xxh3::xxh3_64;
     let mut per: BTreeMap<u8, (u64, u64)> = BTreeMap::new();
+    let others = k.namespace.is_empty().then(|| owner_rows(&k.tenant));
     owner::move_for_each_row(r, k, extra_kv, true, &mut |ks, key, v| {
         let v = cut.row(ks, key, v);
         let v: &[u8] = &v;
@@ -1561,7 +1562,7 @@ pub fn digest<R: Reads + ?Sized>(
         buf.extend_from_slice(&e.1.to_le_bytes());
         buf.extend_from_slice(&(key.len() as u32).to_le_bytes());
         buf.extend_from_slice(key);
-        buf.extend_from_slice(&canonical(ks, v));
+        buf.extend_from_slice(&canonical(ks, key, v, others.as_deref()));
         e.1 = xxh3_64(&buf);
         true
     })?;
@@ -1572,14 +1573,47 @@ pub fn digest<R: Reads + ?Sized>(
 
 /// A row in the one form both sides hold it: a dedup row without its hash
 /// list (a checkpoint stores it so, and a restart reads the list back from
-/// the queue logs, `rsm/txns_refill.rs`).
-fn canonical(ks: Keyspace, v: &[u8]) -> Vec<u8> {
+/// the queue logs, `rsm/txns_refill.rs`), and of another namespace of a home's
+/// tenant (`others`: [`owner_rows`]) only where it lives, for the row of the
+/// group that has it stays that group's ([`told`]).
+fn canonical(ks: Keyspace, key: &[u8], v: &[u8], others: Option<&[u8]>) -> Vec<u8> {
     if ks == Keyspace::Txns {
         if let Some(bare) = crate::rsm::dedup::txns_without_hashes(v) {
             return bare;
         }
     }
+    if others.is_some_and(|others| named(others, ks, key).is_some()) {
+        if let Some((_, says)) = told(v) {
+            return says.to_json().to_string().into_bytes();
+        }
+    }
     v.to_vec()
+}
+
+/// What the keys of `tenant`'s owner rows start with: [`named`] tells whose
+/// each is.
+pub(crate) fn owner_rows(tenant: &str) -> Vec<u8> {
+    keys::kv(tenant, crate::namespaces::CATALOG_KV_NS, "ns/")
+}
+
+/// The namespace whose owner row `key` is, one with a name: the home's own
+/// row (`ns/`) does not go with it.
+pub(crate) fn named<'k>(owner_rows: &[u8], ks: Keyspace, key: &'k [u8]) -> Option<&'k str> {
+    if ks != Keyspace::Kv {
+        return None;
+    }
+    let name = std::str::from_utf8(key.strip_prefix(owner_rows)?).ok()?;
+    (!name.is_empty()).then_some(name)
+}
+
+/// What owner row `v` (as stored) says to another group, with the stored row:
+/// where the namespace lives, and at which version. The rest is about the
+/// group that holds the row: a copy it keeps, a move it takes part in.
+pub(crate) fn told(v: &[u8]) -> Option<(rows::KvRow, OwnerRow)> {
+    let row = rows::kv_decode(v).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&row.value).ok()?;
+    let o = OwnerRow::from_json(&v)?;
+    Some((row, OwnerRow::active(o.group, o.version)))
 }
 
 /// What a source says of namespace `k` before a move ([`Survey`]), its

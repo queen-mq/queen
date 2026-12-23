@@ -2069,6 +2069,171 @@ async fn what_a_tenant_has_is_counted_once_when_its_home_moves() {
     counted_once("").await;
 }
 
+/// A namespace that leaves the old home while that one still keeps the copy
+/// of its tenant's home: the end of the home's keep time takes nothing of it.
+/// Until 2026-12-23 it took the namespace's row: nobody could clean up the
+/// copy the namespace left, nor bring the namespace back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_old_homes_cleanup_keeps_the_rows_of_the_moves_it_is_a_side_of() {
+    let dir = scratch("home-cleanup-beside");
+    let gs = open_groups(&dir, 50).await;
+    let place = json!({"group": 0});
+    let (s, b) = api(&router_of(&gs), "PUT", "/api/v1/namespaces/billing", place).await;
+    assert!(s < 300, "billing is placed in the home's group: {s} {b}");
+    orders_in(&gs, 0).await;
+    let home = moves_of(&gs, "m-home", "", 0, 1).await;
+    let new_home = |from: usize, to: usize| MoveGroups {
+        home: gs[1].clone(),
+        ..groups_of(&gs, from, to)
+    };
+    let go = |id: &'static str, from: usize, to: usize| {
+        let (g, sp) = (new_home(from, to), spec(id, "billing", from, to));
+        async move {
+            let out = mover::run(&g, sp.clone(), MoveOptions::default(), &|_p| {}).await;
+            out.unwrap_or_else(|e| panic!("{id}: {} {}", e.code, e.message));
+            sp
+        }
+    };
+    let away = go("m-away", 0, 2).await;
+    let kept = owner_row(&*gs[0], "billing").await;
+    left_as(&gs, &home, LeftCopy::Gone).await;
+    assert_eq!(
+        owner_row(&*gs[0], "billing").await,
+        kept,
+        "the row of the copy billing left"
+    );
+    left_as(&gs, &away, LeftCopy::Gone).await;
+    assert_eq!(
+        rows_of(&gs[0], "billing"),
+        HashMap::new(),
+        "billing's copy is gone"
+    );
+    go("m-back", 2, 0).await;
+    let got = pop_p0(&router_of(&gs), "all", 1_000).await;
+    let n = got["messages"].as_array().map_or(0, Vec::len);
+    assert_eq!(n, 20, "billing's messages, back where they were");
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A group accepts a namespace before its tenant's home places it there. One
+/// that the home then placed elsewhere (two nodes placed it at once) lives
+/// where the home says, also once the home moves to the group that accepted
+/// it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_placement_its_home_never_took_is_void_where_the_home_goes() {
+    use crate::rsm::planner::catalog::CatalogOp;
+    let dir = scratch("home-over-a-claim");
+    let gs = open_groups(&dir, 50).await;
+    let place = |at: usize, group: u32| {
+        let g = gs[at].clone();
+        async move {
+            let namespace = "rates".to_string();
+            let op = CatalogOp::Place { namespace, group };
+            g.catalog_change(ctx(), op).await.expect("placed");
+        }
+    };
+    place(1, 1).await;
+    place(2, 2).await;
+    place(0, 2).await;
+    moves_of(&gs, "m-home", "", 0, 1).await;
+    let row = owner_row(&*gs[1], "rates").await.expect("a placement");
+    assert_eq!((row.group, row.version), (2, 1), "{row:?}");
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A tenant's home takes along what it says of the tenant's other namespaces,
+/// and writes it over nobody's own row: a namespace that lives in the group
+/// the home goes to is served there all along, while the home is copied, once
+/// the move is called off, and after it. Until 2026-12-23 the home's word
+/// replaced the owner's row: of a namespace whose own move had left a kept
+/// copy at home it said "left", the call-off deleted it, and the namespace was
+/// served nowhere.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_home_move_leaves_the_rows_of_those_that_live_where_it_goes() {
+    let dir = scratch("home-beside-owners");
+    let gs = open_groups(&dir, 50).await;
+    orders_in(&gs, 0).await;
+    let left = moves_of(&gs, "m-billing", "billing", 0, 1).await;
+    let own = owner_row(&*gs[1], "billing").await;
+    let mut n = 100;
+    let mut wrong = Vec::new();
+    for (id, kept, ends) in [
+        ("m-home-kept", true, "move_running"),
+        ("m-home-cancelled", false, "cancelled"),
+        ("m-home", false, ""),
+    ] {
+        if !kept {
+            left_as(&gs, &left, LeftCopy::Gone).await;
+        }
+        let groups = groups_of(&gs, 0, 1);
+        let hook = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let asks = stop.clone();
+        let opts = MoveOptions {
+            before_freeze: Some(hook.clone()),
+            cancelled: Some(Arc::new(move || {
+                asks.load(std::sync::atomic::Ordering::SeqCst)
+            })),
+            ..MoveOptions::default()
+        };
+        let mv = mover::run(&groups, spec(id, "", 0, 1), opts, &|_p| {});
+        tokio::pin!(mv);
+        tokio::select! {
+            r = &mut mv => panic!("{id}: ended before its freeze: {:?}", r.map_err(|e| e.message)),
+            _ = hook.0.notified() => {}
+        }
+        let served = |when: &'static str, n: u64| {
+            let gs = gs.clone();
+            async move {
+                let row = owner_row(&*gs[1], "billing").await;
+                let items = json!([item("billing.orders", "p0", n)]);
+                let pushed = push(&router_of(&gs), items).await;
+                let ok = matches!(&pushed, Ok(r) if r[0]["status"] == "queued");
+                (when, row, ok, cut(&pushed))
+            }
+        };
+        let mut seen = vec![served("copied", n).await];
+        stop.store(ends == "cancelled", std::sync::atomic::Ordering::SeqCst);
+        hook.1.notify_one();
+        let out = mv.await;
+        let ended = out.as_ref().map_or_else(|e| e.code.as_str(), |_| "");
+        assert_eq!(
+            ended,
+            ends,
+            "{id}: {:?}",
+            out.as_ref().err().map(|e| &e.message)
+        );
+        seen.push(served("over", n + 1).await);
+        n += 2;
+        for (when, row, ok, pushed) in seen {
+            if row != own {
+                wrong.push(format!("{id}, {when}: its row is {row:?}"));
+            }
+            if !ok {
+                wrong.push(format!("{id}, {when}: a push to it: {pushed}"));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "billing is {own:?}:\n{}",
+            wrong.join("\n")
+        );
+    }
+    let got = pop_p0(&router_of(&gs), "all", 1_000).await;
+    let got: Vec<u64> = got["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m["data"]["n"].as_u64())
+        .collect();
+    let want: Vec<u64> = (0..20).chain(100..n).collect();
+    assert_eq!(got, want, "billing's messages, each once and in order");
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `billing.orders` counted before and after namespace `ns` moves from group 0
 /// to 1.
 async fn counted_once(ns: &str) {

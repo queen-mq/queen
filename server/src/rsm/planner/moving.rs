@@ -411,14 +411,16 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
 
     /// Delete stale `queen-catalog` directory rows after a home move is
     /// cleaned up (source) or dropped (called-off target), keeping `ns/<x>`
-    /// and `alias/*` rows that belong to namespaces actively placed on `me`.
+    /// and `alias/*` rows of the namespaces that are this group's own
+    /// ([`Planner::is_own`]): one that lives here, and one of whose move this
+    /// group is a side, whose copy here nobody could take, call off or clean
+    /// up without its row.
     fn delete_foreign_home_catalog(
         &self,
         ov: &mut Overlay,
         tenant: &str,
     ) -> Result<Vec<Effect>, Refusal> {
-        let me = self.me();
-        let mut local_placed: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut own: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut all_keys: Vec<(String, serde_json::Value)> = Vec::new();
         self.reads()
             .scan_kv(
@@ -430,13 +432,6 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
                 &mut |k, row| {
                     if owner::is_home_catalog_key(k) {
                         if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&row.value) {
-                            if let Some(ns) = k.strip_prefix("ns/") {
-                                if OwnerRow::from_json(&v)
-                                    .is_some_and(|o| o.here(me) == crate::rsm::moving::Here::Active)
-                                {
-                                    local_placed.insert(ns.to_string());
-                                }
-                            }
                             all_keys.push((k.to_string(), v));
                         }
                     }
@@ -444,14 +439,25 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
                 },
             )
             .map_err(store_err)?;
+        // As the commands in flight leave them: a take or an arrival planned
+        // before this one is not committed yet.
+        for ns in all_keys.iter().filter_map(|(k, _)| k.strip_prefix("ns/")) {
+            if self
+                .owner_row(ov, tenant, ns)?
+                .0
+                .is_some_and(|o| self.is_own(&o))
+            {
+                own.insert(ns.to_string());
+            }
+        }
         let mut ops: Vec<KvOp> = Vec::new();
         for (k, v) in all_keys {
             let keep = if let Some(ns) = k.strip_prefix("ns/") {
-                local_placed.contains(ns)
+                own.contains(ns)
             } else if k.starts_with("alias/") {
                 v.get("namespace")
                     .and_then(serde_json::Value::as_str)
-                    .is_some_and(|ns| local_placed.contains(ns))
+                    .is_some_and(|ns| own.contains(ns))
             } else {
                 false
             };
@@ -652,7 +658,10 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
         let mut next: std::collections::HashMap<u64, Option<u64>> =
             std::collections::HashMap::new();
         if !rows.is_empty() {
-            let rows: Vec<ImportedRow> = rows.iter().cloned().map(Into::into).collect();
+            let mut rows: Vec<ImportedRow> = rows.iter().cloned().map(Into::into).collect();
+            if spec.namespace.is_empty() {
+                rows = self.as_the_home_tells(ov, &spec.tenant, rows)?;
+            }
             for r in &rows {
                 let ks = crate::rsm::store::Keyspace::ALL.get(r.ks as usize);
                 let ok = ks.is_some_and(|ks| owner::keyspace_role(*ks) == owner::KeyspaceRole::Row);
@@ -670,7 +679,9 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
                     }
                 }
             }
-            effects.push(Effect::ImportRows { rows });
+            if !rows.is_empty() {
+                effects.push(Effect::ImportRows { rows });
+            }
         }
         // The records follow what their partition holds here: its row from
         // this import, else its row and the appends in flight. An import sent
@@ -730,6 +741,74 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
             return Ok(Plan::Empty(Outcome::Empty));
         }
         self.logged(ov, effects)
+    }
+
+    /// The rows of a tenant's home, as the group it comes to takes them. What
+    /// the home says of another namespace is where it lives
+    /// ([`crate::rsm::moving::told`]), and this group's own row of one that
+    /// lives here, or of whose move it is a side, stays, unless the home knows
+    /// of a later move, or places the namespace elsewhere at the same version
+    /// (this group accepted a placement that the home never took).
+    ///
+    /// Until 2026-12-23 the home's row was written over it: a namespace that
+    /// had moved here from the home read "left", as the home's kept copy says.
+    fn as_the_home_tells(
+        &self,
+        ov: &Overlay,
+        tenant: &str,
+        rows: Vec<ImportedRow>,
+    ) -> Result<Vec<ImportedRow>, Refusal> {
+        use crate::rsm::store::{rows as stored, Keyspace};
+        let others = crate::rsm::moving::owner_rows(tenant);
+        let mut out = Vec::with_capacity(rows.len());
+        for mut r in rows {
+            let ks = Keyspace::ALL.get(r.ks as usize);
+            let ns = ks.and_then(|ks| crate::rsm::moving::named(&others, *ks, &r.key));
+            let Some(ns) = ns else {
+                out.push(r);
+                continue;
+            };
+            let own = self.owner_row(ov, tenant, ns)?.0;
+            let own = own.filter(|o| self.is_own(o));
+            let told = r.value.as_deref().and_then(crate::rsm::moving::told);
+            let next = match (own, told) {
+                (None, None) => None,
+                (None, Some((row, says))) => Some((row, says)),
+                (Some(o), Some((row, says)))
+                    if says.version > o.version
+                        || (says.version == o.version && says.group != o.group) =>
+                {
+                    match o.state {
+                        // The move's own commands keep its row.
+                        Some(OwnerState::Arriving | OwnerState::Frozen) => continue,
+                        // Still the kept copy's, as `plan_record` leaves it.
+                        Some(OwnerState::Moved) => Some((
+                            row,
+                            OwnerRow {
+                                group: says.group,
+                                version: says.version,
+                                ..o
+                            },
+                        )),
+                        _ => Some((row, says)),
+                    }
+                }
+                (Some(_), _) => continue,
+            };
+            if let Some((mut row, says)) = next {
+                row.value = serde_json::to_vec(&says.to_json()).expect("json");
+                r.value = Some(stored::kv_encode(&row));
+            }
+            out.push(r);
+        }
+        Ok(out)
+    }
+
+    /// Whether `o`, a row of this group, is about this group itself: the
+    /// namespace is active here, or this group is a side of its move. Any
+    /// other names the group where the namespace lives.
+    fn is_own(&self, o: &OwnerRow) -> bool {
+        o.guarded() || o.here(self.me()) == crate::rsm::moving::Here::Active
     }
 
     /// The offset partition `pid`'s next imported record takes here: after its
