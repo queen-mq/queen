@@ -1037,8 +1037,20 @@ fn a_pop_right_behind_a_push_to_a_busy_shard_finds_it() {
         parked.push(h.later(Command::PopWildcard(c)));
     }
 
-    // The serve thread is at work on group `slow` until this lets go.
+    // The serve thread is done with what the loads above woke it for: once it
+    // has seen the nudge it is past the groups it took before. (Still at
+    // `slow` when the lock below is taken, it never took the push's wake, and
+    // the test waited for that for good.)
     let e = h.e.clone();
+    while !lock(&e.waking.q).gids.is_empty() {
+        std::thread::yield_now();
+    }
+    e.nudge();
+    while lock(&e.waking.q).nudged {
+        std::thread::yield_now();
+    }
+
+    // The serve thread is at work on group `slow` until this lets go.
     let slow = {
         let reg = read(&e.reg);
         let g = reg.by_id.values().find(|g| g.name == "slow");
