@@ -25,6 +25,9 @@
 //!    deterministically handing off Group 1's leadership mid-2PC (both commit
 //!    and abort paths), checking no redelivery AND immediate delivery of the
 //!    following message (`b2`, `b3`, ...).
+//! 6. **Resolvers with wrong clocks**: the resolver of any group, its clock up
+//!    to a minute off, at random moments of random steps, with calls lost,
+//!    doubled and late and routers that die, never parts a step.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -118,6 +121,9 @@ enum FaultAction {
     DropAfter,
     /// Execute twice with distinct request IDs to stress idempotency.
     Duplicate,
+    /// Tell the caller that no answer came, and execute later: a request
+    /// still on its way when its sender gave up.
+    Late,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -131,6 +137,7 @@ struct FaultStats {
     drops_before: u64,
     drops_after: u64,
     duplicates: u64,
+    late: u64,
     pauses: u64,
     handoffs: u64,
 }
@@ -204,6 +211,10 @@ struct FaultPlan {
     drop_before_pm: u64,
     drop_after_pm: u64,
     dup_pm: u64,
+    late_pm: AtomicU64,
+    /// The one group whose leader this node is, for a resolver of its own:
+    /// `None` = all of them.
+    leads_only: Mutex<Option<usize>>,
     /// Optional deterministic pause on `CrossFinish` of a target group.
     finish_pause: Mutex<Option<Arc<FinishPause>>>,
     /// Optional async hook fired right BEFORE `CrossFinish` executes on a group
@@ -241,6 +252,8 @@ impl FaultPlan {
             drop_before_pm,
             drop_after_pm,
             dup_pm,
+            late_pm: AtomicU64::new(0),
+            leads_only: Mutex::new(None),
             finish_pause: Mutex::new(None),
             before_finish: Mutex::new(None),
             before_prepare: Mutex::new(None),
@@ -320,12 +333,16 @@ impl FaultPlan {
         }
         let mut r = self.rng.lock().unwrap();
         let roll = r.next() % 1000;
+        let after = self.drop_before_pm + self.drop_after_pm;
+        let late = after + self.dup_pm;
         let a = if roll < self.drop_before_pm {
             FaultAction::DropBefore
-        } else if roll < self.drop_before_pm + self.drop_after_pm {
+        } else if roll < after {
             FaultAction::DropAfter
-        } else if roll < self.drop_before_pm + self.drop_after_pm + self.dup_pm {
+        } else if roll < late {
             FaultAction::Duplicate
+        } else if roll < late + self.late_pm.load(Ordering::Relaxed) {
+            FaultAction::Late
         } else {
             FaultAction::Pass
         };
@@ -335,9 +352,15 @@ impl FaultPlan {
             FaultAction::DropBefore => st.drops_before += 1,
             FaultAction::DropAfter => st.drops_after += 1,
             FaultAction::Duplicate => st.duplicates += 1,
+            FaultAction::Late => st.late += 1,
             FaultAction::Pass => {}
         }
         a
+    }
+
+    /// Up to `max` microseconds, by the plan's own dice.
+    fn some_us(&self, max: usize) -> Duration {
+        Duration::from_micros(self.rng.lock().unwrap().below(max) as u64)
     }
 }
 
@@ -350,6 +373,15 @@ struct FaultyRsm {
 impl FaultyRsm {
     fn wrap(group: usize, inner: Arc<dyn Rsm>, plan: Arc<FaultPlan>) -> Arc<dyn Rsm> {
         Arc::new(Self { group, inner, plan })
+    }
+
+    /// `req` reaches the group within 30 ms, and no one waits for its answer.
+    fn send_late(&self, ctx: ReqCtx, req: TxnReq) {
+        let (inner, wait) = (self.inner.clone(), self.plan.some_us(30_000));
+        tokio::spawn(async move {
+            tokio::time::sleep(wait).await;
+            let _ = inner.transaction(ctx, req).await;
+        });
     }
 }
 
@@ -438,6 +470,10 @@ impl Rsm for FaultyRsm {
                 let action = self.plan.pick();
                 let res = match action {
                     FaultAction::DropBefore => return Err(RsmError::Timeout),
+                    FaultAction::Late => {
+                        self.send_late(ctx, req);
+                        return Err(RsmError::Timeout);
+                    }
                     FaultAction::DropAfter => {
                         let _ = self.inner.transaction(ctx, req).await;
                         Err(RsmError::Timeout)
@@ -478,6 +514,10 @@ impl Rsm for FaultyRsm {
                 }
                 match self.plan.pick() {
                     FaultAction::DropBefore => Err(RsmError::Timeout),
+                    FaultAction::Late => {
+                        self.send_late(ctx, req);
+                        Err(RsmError::Timeout)
+                    }
                     FaultAction::DropAfter => {
                         let _ = self.inner.transaction(ctx, req).await;
                         Err(RsmError::Timeout)
@@ -557,6 +597,14 @@ impl Rsm for FaultyRsm {
         }
         match self.plan.pick() {
             FaultAction::DropBefore => Err(RsmError::Retry { leader_hint: None }),
+            FaultAction::Late => {
+                let (inner, wait) = (self.inner.clone(), self.plan.some_us(30_000));
+                tokio::spawn(async move {
+                    tokio::time::sleep(wait).await;
+                    let _ = inner.catalog_change(ctx, op).await;
+                });
+                Err(RsmError::Timeout)
+            }
             FaultAction::DropAfter => {
                 let _ = self.inner.catalog_change(ctx, op).await;
                 Err(RsmError::Retry { leader_hint: None })
@@ -614,7 +662,12 @@ impl Rsm for FaultyRsm {
         self.inner.raft_change_membership(ctx, change).await
     }
     fn health(&self) -> RaftHealth {
-        self.inner.health()
+        let mut h = self.inner.health();
+        let only = *self.plan.leads_only.lock().unwrap();
+        if only.is_some_and(|g| g != self.group) {
+            h.role = "follower".into();
+        }
+        h
     }
     fn leads(&self, tenant: &str) -> bool {
         self.inner.leads(tenant)
@@ -2463,6 +2516,200 @@ async fn a_step_let_go_before_all_its_parts_arrived_is_never_committed_in_the_ot
     drop(clean);
     close_groups(groups).await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Resolvers whose clocks are up to a minute wrong, at random moments of
+/// random steps, while calls are lost, doubled or arrive after their sender
+/// gave up, and routers die half way. Whatever happens, a step is in all of
+/// its groups or in none, and what it answered is true. Every step takes a
+/// task (an ack in group 1), sends it on (a push in group 0) and writes which
+/// try did it (a key in group 2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sim_resolvers_with_wrong_clocks_never_part_a_step() {
+    const TASKS: u64 = 90;
+    const WORKERS: u64 = 6;
+    const TRIES: u64 = 30;
+    let mut let_go_early = 0;
+    for seed in seeds(&[0xC10C_0001, 0xC10C_0002, 0xC10C_0003]) {
+        let dir = scratch(&format!("clocks-{seed:x}"));
+        let groups = open_groups(&dir, None).await;
+        let clean = Arc::new(clean_router(&groups));
+        place(&*clean, "billing", 1).await;
+        place(&*clean, "shipping", 2).await;
+        configure(&*clean, "tasks", "billing").await;
+        configure(&*clean, "sent", "core").await;
+        let tasks: Vec<Value> = (0..TASKS)
+            .map(|n| {
+                json!({"queue": "tasks", "partition": format!("t{n}"), "payload": {"n": n},
+                       "transactionId": format!("t{n}")})
+            })
+            .collect();
+        push(&*clean, json!(tasks)).await;
+
+        // One resolver a group, as the groups' three leaders have, their
+        // calls failing as the routers' do.
+        let plan = FaultPlan::new(seed, 30, 30, 30);
+        let mut plans = vec![plan.clone()];
+        let mut resolvers = Vec::new();
+        for g in 0..groups.len() {
+            let own = FaultPlan::new(seed ^ (g as u64 + 1), 30, 30, 30);
+            *own.leads_only.lock().unwrap() = Some(g);
+            resolvers.push(faulty_router(&groups, &own));
+            plans.push(own);
+        }
+        for p in &plans {
+            p.late_pm.store(60, Ordering::Relaxed);
+        }
+        let resolvers = Arc::new(resolvers);
+        let dice = Arc::new(Mutex::new(Rng(seed)));
+        let looks = resolvers.clone();
+        let look: AsyncHook = Arc::new(move |_, _| {
+            let mut r = dice.lock().unwrap();
+            let wait = Duration::from_micros(r.below(4000) as u64);
+            let look = r.chance(120);
+            let (g, off_s) = (r.below(looks.len()), [-60, 0, 60, 60][r.below(4)]);
+            drop(r);
+            let looks = looks.clone();
+            Box::pin(async move {
+                tokio::time::sleep(wait).await;
+                if look {
+                    let now_us = crate::util::unix_ms() as i64 * 1000;
+                    looks[g]
+                        .resolve_cross_steps_at(now_us + off_s * 1_000_000, 1000)
+                        .await;
+                }
+            })
+        });
+        plan.set_before_prepare(Some(look.clone()));
+        plan.set_after_prepare(Some(look.clone()));
+        plan.set_before_finish(Some(look));
+
+        let faulty = Arc::new(faulty_router(&groups, &plan));
+        let workers = (0..WORKERS).map(|w| {
+            let (faulty, clean) = (faulty.clone(), clean.clone());
+            tokio::spawn(async move {
+                let mut rng = Rng(seed ^ ((w + 1) << 32));
+                let mut said = Vec::new();
+                for k in 0..TRIES {
+                    let got = pop(&*clean, "tasks", Some(1)).await;
+                    if got.is_null() {
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                        continue;
+                    }
+                    let msg = &got["messages"][0];
+                    let n = msg["data"]["n"].as_u64().expect("n");
+                    let by = w * 1000 + k;
+                    let body = json!({
+                        "operations": [
+                            ack_op(msg["transactionId"].as_str().expect("id"), &got),
+                            {"type": "push", "items": [
+                                {"queue": "sent", "partition": format!("t{n}"),
+                                 "payload": {"n": n, "by": by}, "transactionId": format!("{n}-{by}")},
+                            ]},
+                        ],
+                        "kv": [{"op": "put", "ns": "shipping", "key": format!("done/{n:03}"),
+                                "value": by, "forever": true}],
+                    });
+                    let raw = body.to_string().into_bytes();
+                    let call = faulty.transaction(ctx_ms(1500), TxnReq { raw });
+                    let res = if rng.chance(150) {
+                        let dies = Duration::from_millis(1 + rng.below(25) as u64);
+                        let cut = tokio::time::timeout(dies, call).await;
+                        cut.unwrap_or(Err(RsmError::Timeout))
+                    } else {
+                        call.await
+                    };
+                    said.push((n, by, res.ok().map(|o| (o.committed, o.body))));
+                }
+                said
+            })
+        });
+        let mut said = Vec::new();
+        for w in futures_util::future::join_all(workers).await {
+            said.extend(w.expect("a worker"));
+        }
+
+        // Quiet, every call on its way arrived, every step past its deadline.
+        for p in &plans {
+            p.set_enabled(false);
+        }
+        plan.set_before_prepare(None);
+        plan.set_after_prepare(None);
+        plan.set_before_finish(None);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let later = crate::util::unix_ms() as i64 * 1000 + 60_000_000;
+        clean.resolve_cross_steps_at(later, 1000).await;
+        settle_all_steps(&groups, &clean, Duration::from_secs(12), false).await;
+        // The leases of the tries let go run out.
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+
+        let mut sent = BTreeMap::new();
+        for m in pop_drain(&*clean, "sent").await {
+            let (n, by) = (&m["data"]["n"], &m["data"]["by"]);
+            let (n, by) = (n.as_u64().expect("n"), by.as_u64().expect("by"));
+            let before = sent.insert(n, by);
+            assert_eq!(before, None, "seed {seed:#x}: task {n} was done twice");
+        }
+        let done: BTreeMap<u64, u64> = kv_prefix(&*clean, "shipping", "done/")
+            .await
+            .iter()
+            .map(|r| {
+                let n = r["key"].as_str().and_then(|k| k.strip_prefix("done/"));
+                let n = n.and_then(|n| n.parse().ok()).expect("a task's key");
+                (n, r["value"].as_u64().expect("by"))
+            })
+            .collect();
+        let left: BTreeSet<u64> = pop_drain(&*clean, "tasks")
+            .await
+            .iter()
+            .map(|m| m["data"]["n"].as_u64().expect("n"))
+            .collect();
+        assert_eq!(
+            sent, done,
+            "seed {seed:#x}: a step in one group and not in the other"
+        );
+        let taken: BTreeSet<u64> = (0..TASKS).filter(|n| !left.contains(n)).collect();
+        assert_eq!(
+            sent.keys().copied().collect::<BTreeSet<u64>>(),
+            taken,
+            "seed {seed:#x}: the tasks sent on are not the tasks taken"
+        );
+        for (n, by, answer) in &said {
+            let Some((committed, body)) = answer else {
+                continue;
+            };
+            let_go_early += body.contains("cross_aborted") as u32;
+            assert_eq!(
+                sent.get(n) == Some(by),
+                *committed,
+                "seed {seed:#x}: task {n}, try {by} answered {body}"
+            );
+        }
+        let sure = said
+            .iter()
+            .filter(|(_, _, a)| matches!(a, Some((true, _))))
+            .count();
+        let st = plan.stats();
+        assert!(
+            sure > 0 && st.late > 0,
+            "seed {seed:#x}: {sure} done, {st:?}"
+        );
+        eprintln!(
+            "seed {seed:#x}: {} tries, {sure} surely done of {}, {} left; {st:?}",
+            said.len(),
+            sent.len(),
+            left.len()
+        );
+
+        drop((faulty, resolvers, plans, plan));
+        drop(clean);
+        close_groups(groups).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    assert!(
+        let_go_early > 0,
+        "no resolver decided before its step's router"
+    );
 }
 
 /// A part let go under a step that is committed: no decision allows it, and
