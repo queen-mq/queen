@@ -122,6 +122,7 @@ mod raft_cluster;
 mod read_own_writes;
 mod replicator;
 mod replicator_crash;
+mod retention_due;
 mod retention_per_file;
 mod retention_scan;
 mod retry;

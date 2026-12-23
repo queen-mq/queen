@@ -1032,6 +1032,132 @@ pub(crate) fn queue_cutoffs<R: Reads + ?Sized>(
     }
 }
 
+/// A queue's limits as lengths of time: what [`queue_cutoffs`] judges its
+/// partitions by, for [`crate::rsm::retention_due`] to tell when one can next
+/// have work. A floor (a sink, a queue that reads this one) only delays work,
+/// so it is not part of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct QueueLimits {
+    /// The shortest limit that can move the log (`None`: none can).
+    pub log_us: Option<i64>,
+    /// How long a push keeps its `txns` row.
+    pub window_us: i64,
+    /// How long an empty partition is kept (`None`: for good).
+    pub idle_us: Option<i64>,
+}
+
+impl QueueLimits {
+    /// The shorter of each limit.
+    pub(crate) fn shortest(self, o: QueueLimits) -> QueueLimits {
+        let min = |a: Option<i64>, b: Option<i64>| a.into_iter().chain(b).min();
+        QueueLimits {
+            log_us: min(self.log_us, o.log_us),
+            window_us: self.window_us.min(o.window_us),
+            idle_us: min(self.idle_us, o.idle_us),
+        }
+    }
+
+    /// The shortest limit judged from the partition row. In `segment` mode the
+    /// window is one too: no `txns` row says when it passes.
+    pub(crate) fn rows_us(&self) -> i64 {
+        let us = self
+            .log_us
+            .into_iter()
+            .chain(self.idle_us)
+            .min()
+            .unwrap_or(i64::MAX);
+        if crate::rsm::dedup::record_index_mode() == crate::rsm::dedup::IndexMode::Segment {
+            us.min(self.window_us)
+        } else {
+            us
+        }
+    }
+}
+
+/// The limits `qcfg` sets ([`queue_cutoffs`] turns them into cutoffs).
+pub(crate) fn queue_limits(cfg: &Config, qcfg: &crate::rsm::effect::QueueConfig) -> QueueLimits {
+    let us = |on: bool, s: i32| (on && s > 0).then(|| i64::from(s) * 1_000_000);
+    // Both read back from a clock at 0: the one rule each has stays theirs.
+    let window_us = -txns_cutoff(0, cfg.txn_window_min_s, qcfg.dedup_window_seconds);
+    QueueLimits {
+        log_us: [
+            us(qcfg.retention_enabled, qcfg.retention_seconds),
+            us(qcfg.retention_enabled, qcfg.completed_retention_seconds),
+            us(true, qcfg.max_wait_time_seconds),
+        ]
+        .into_iter()
+        .flatten()
+        .min(),
+        window_us,
+        idle_us: cfg
+            .partition_cleanup_enabled
+            .then(|| -idle_cutoff(0, cfg.partition_cleanup_s, -window_us)),
+    }
+}
+
+/// When partition row `part`, as it is, can next have work its `txns` rows do
+/// not tell of (µs; `i64::MIN`: now, or nothing says when), and the limit that
+/// says so.
+pub(crate) fn partition_due(part: &rows::PartitionRow, limits: &QueueLimits) -> (i64, i64) {
+    let end = part.last_offset.saturating_add(1).max(0) as u64;
+    let (mut due, mut limit) = (i64::MAX, limits.rows_us());
+    let mut at = |t: i64, l: i64| {
+        if t < due {
+            (due, limit) = (t, l);
+        }
+    };
+    if part.log_start < end {
+        if let Some(l) = limits.log_us {
+            at(
+                part.oldest_live_at_us
+                    .map_or(i64::MIN, |at| at.saturating_add(l)),
+                l,
+            );
+        }
+    } else if let Some(l) = limits.idle_us {
+        // `partition_dead` wants both stamps strictly older than the cutoff.
+        let last = part.created_at_us.max(part.last_write_at_us);
+        at(last.saturating_add(l).saturating_add(1), l);
+    }
+    if part.txns_start < part.log_start
+        && crate::rsm::dedup::record_index_mode() == crate::rsm::dedup::IndexMode::Segment
+    {
+        at(i64::MIN, limits.window_us);
+    }
+    (due, limit)
+}
+
+/// The cutoffs and limits of the queues one step meets, each read once.
+#[derive(Default)]
+pub(crate) struct QueueCuts(
+    std::collections::HashMap<(String, String), Option<(Cutoffs, QueueLimits)>>,
+);
+
+impl QueueCuts {
+    /// `None`: the queue has no row (its partitions are the garbage path's).
+    pub(crate) fn of<R: Reads + ?Sized>(
+        &mut self,
+        r: &R,
+        now_us: i64,
+        cfg: &Config,
+        tenant: &str,
+        queue: &str,
+    ) -> Result<Option<(Cutoffs, QueueLimits)>> {
+        let key = (tenant.to_string(), queue.to_string());
+        if let Some(known) = self.0.get(&key) {
+            return Ok(*known);
+        }
+        let read = r.queue(tenant, queue)?.map(|q| {
+            (
+                queue_cutoffs(r, now_us, cfg, tenant, queue, &q),
+                queue_limits(cfg, &q),
+            )
+        });
+        self.0.insert(key, read);
+        Ok(read)
+    }
+}
+
 /// What retention does to one partition now ([`judge_partition`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Verdict {
@@ -1567,9 +1693,13 @@ pub(crate) struct Slice {
     pub more: Vec<Pid>,
 }
 
+/// The full walk the scanner ran until 2026-12-23, the reference the tests hold
+/// [`crate::rsm::retention_due`] to.
+///
 /// Up to `limit` partitions in pid order from `*cursor` — every partition of
 /// the node in turn, whatever queue it is in — judged as [`plan`]'s walk judges
 /// them. Advances `*cursor`, wrapping to the first partition after the last.
+#[cfg(test)]
 pub(crate) fn scan_slice<R: Reads + ?Sized>(
     r: &R,
     now_us: i64,

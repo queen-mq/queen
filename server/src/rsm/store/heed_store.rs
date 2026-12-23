@@ -337,6 +337,9 @@ pub struct HeedStore {
     metrics: StoreMetrics,
     /// Writes followed for a move between groups ([`super::watch`]).
     watches: std::sync::Arc<super::watch::WriteWatches>,
+    /// What a move wrote ([`super::Writes::note_arrival`]), one pid per block
+    /// of the retention scanner: bounded by the blocks when nobody reads it.
+    arrivals: std::sync::Mutex<std::collections::BTreeMap<u64, u64>>,
     max_key: usize,
     /// [`super::StoreOpts::pid_floor`].
     pid_floor: u64,
@@ -531,6 +534,14 @@ impl Drop for CacheSlot {
 }
 
 impl HeedStore {
+    /// See [`super::Writes::note_arrival`].
+    fn note_arrival(&self, pid: u64) {
+        self.arrivals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(pid / crate::rsm::retention_due::BLOCK, pid);
+    }
+
     /// The writes followed for a move between groups ([`super::watch`]).
     pub fn watches(&self) -> &std::sync::Arc<super::watch::WriteWatches> {
         &self.watches
@@ -776,6 +787,7 @@ impl HeedStore {
             dir: dir.to_path_buf(),
             metrics: StoreMetrics::default(),
             watches: Default::default(),
+            arrivals: Default::default(),
             max_key,
             pid_floor: opts.pid_floor.max(1),
             max_readers,
@@ -2122,6 +2134,11 @@ impl Store for HeedStore {
         &self.gate
     }
 
+    fn take_arrivals(&self) -> Vec<u64> {
+        let mut a = self.arrivals.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *a).into_values().collect()
+    }
+
     fn metrics(&self) -> &StoreMetrics {
         &self.metrics
     }
@@ -3234,6 +3251,10 @@ impl super::Reads for HeedWrite<'_> {
 }
 
 impl super::Writes for HeedWrite<'_> {
+    fn note_arrival(&self, pid: crate::rsm::effect::Pid) {
+        self.store.note_arrival(pid);
+    }
+
     fn put_raw(&mut self, ks: Keyspace, key: &[u8], val: &[u8]) -> Result<()> {
         self.release_arena();
         self.store.check_key(ks, key)?;
@@ -3623,6 +3644,10 @@ impl super::Reads for ShardWrite<'_> {
 }
 
 impl super::Writes for ShardWrite<'_> {
+    fn note_arrival(&self, pid: crate::rsm::effect::Pid) {
+        self.store.note_arrival(pid);
+    }
+
     fn put_raw(&mut self, ks: Keyspace, key: &[u8], val: &[u8]) -> Result<()> {
         self.arena.get_mut().clear();
         self.store.check_key(ks, key)?;

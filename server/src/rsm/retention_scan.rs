@@ -34,6 +34,12 @@
 //! slice was walked every 41 ms, ~24 times a second, and the prod leader
 //! (129 partitions, retention off) spent 0.22 of a core on this thread idle.
 //! A new leadership starts its first round at once.
+//!
+//! # What a round looks at (2026-12-23)
+//!
+//! Not every partition any more: only the blocks of partitions that can have
+//! work ([`crate::rsm::retention_due`]), in two walks with a pace each, the
+//! `txns` rows (RAM) and the partition rows (disk, in a big store).
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -43,6 +49,7 @@ use std::time::{Duration, Instant};
 use crate::rsm::effect::{Effect, Pid};
 use crate::rsm::maintenance;
 use crate::rsm::planner::Overlay;
+use crate::rsm::retention_due::{Dues, Pace};
 use crate::rsm::store::{Reads, Result, Store, TypedReads};
 
 /// What the scanner found for one partition.
@@ -260,6 +267,69 @@ const HOT_DELAY: Duration = Duration::from_millis(40);
 /// The most hot partitions remembered; past it the rounds alone carry on.
 const HOT_MAX: usize = 65_536;
 
+/// The `txns` rows' walk reads RAM: it may look at this many times the
+/// partitions a second the partition rows' walk does (and never takes more
+/// than half of a core).
+const TXNS_PACE: u64 = 20;
+
+/// One of the two walks of a round ([`Dues::step_txns`], [`Dues::step_rows`]):
+/// its pace, and where it is in its round.
+struct Walk {
+    per_s: u64,
+    /// It has a round to finish.
+    on: bool,
+    next_at: Instant,
+    /// What its last finished round looked at (0: none yet): the next one is
+    /// spread over the interval by it ([`spread`]).
+    last_size: u64,
+    visited: u64,
+    proposed: u64,
+    began: Instant,
+}
+
+impl Walk {
+    fn new(per_s: u64) -> Walk {
+        let now = Instant::now();
+        Walk {
+            per_s,
+            on: false,
+            next_at: now,
+            last_size: 0,
+            visited: 0,
+            proposed: 0,
+            began: now,
+        }
+    }
+
+    /// Begin a round, unless the last one is still walked.
+    fn begin(&mut self, now: Instant) {
+        if !self.on {
+            *self = Walk {
+                on: true,
+                last_size: self.last_size,
+                ..Walk::new(self.per_s)
+            };
+            self.next_at = now;
+        }
+    }
+
+    /// The slice and the pace of its next step. Paced from the bigger of the
+    /// last finished round and what this round has visited so far: with the
+    /// last round alone, partitions created faster than a step's share of it
+    /// kept a round from ever ending (2026-10-23: 1k new partitions/s, 594k
+    /// partitions, no round finished, +120 MB/min). A leadership's first round
+    /// keeps the full pace (`last_size` 0).
+    fn step(&self, every: Duration, full_slice: usize) -> (usize, Duration) {
+        let basis = if self.last_size == 0 {
+            0
+        } else {
+            self.last_size.max(self.visited)
+        };
+        spread(basis, every, full_slice, self.per_s)
+    }
+}
+
+/// The scanner's loop: [`Dues`] says what each round looks at.
 fn run<S: Store>(
     store: Arc<S>,
     cfg: maintenance::Config,
@@ -268,17 +338,14 @@ fn run<S: Store>(
     shared: Arc<ScanShared>,
 ) {
     let full_slice = scan.slice.max(1);
-    // How many partitions the last finished round walked (0: none yet): the
-    // next one is spread over the interval by it ([`spread`]).
-    let mut last_size = 0u64;
-    let mut cursor: Pid = 0;
+    let pace = Pace::new(every, scan.per_s);
+    let mut dues = Dues::default();
     // The round gate: when this leadership's last round began (`None` before
     // its first), and which leadership that was.
     let mut last_round: Option<Instant> = None;
     let mut leadership = shared.leaderships.load(Ordering::Acquire);
-    let mut round_started = Instant::now();
-    let mut round_visited = 0u64;
-    let mut round_proposed = 0u64;
+    let mut txns = Walk::new(scan.per_s.saturating_mul(TXNS_PACE));
+    let mut rows = Walk::new(scan.per_s);
     // Partitions whose last step stopped at its row limit, and when each is
     // due again ([`HOT_DELAY`] after the step was proposed). One step moves at
     // most `row_limit` rows, and a round visits a partition once: without
@@ -302,22 +369,13 @@ fn run<S: Store>(
             leadership = now_leadership;
             last_round = None;
             // A leadership's first round is walked at the full pace, not
-            // spread over an interval that has not begun.
-            last_size = 0;
+            // spread over an interval that has not begun, and knows nothing
+            // of what an earlier one saw.
+            dues = Dues::default();
+            txns = Walk::new(txns.per_s);
+            rows = Walk::new(rows.per_s);
             hot.clear();
         }
-        // Paced from the bigger of the last finished round and what this
-        // round has visited so far: with the last round alone, partitions
-        // created faster than a step's share of it kept a round from ever
-        // ending (2026-10-23: 1k new partitions/s, 594k partitions, no round
-        // finished, +120 MB/min). A leadership's first round keeps the full
-        // pace (`last_size` 0).
-        let basis = if last_size == 0 {
-            0
-        } else {
-            last_size.max(round_visited)
-        };
-        let (slice, pace) = spread(basis, every, full_slice, scan.per_s);
         // The hot partitions that are due, before the round's next slice.
         let now = Instant::now();
         let mut due: Vec<Pid> = Vec::new();
@@ -345,72 +403,105 @@ fn run<S: Store>(
                 }
             }
         }
-        let hot_wait = hot
-            .front()
-            .map(|(_, at)| at.saturating_duration_since(Instant::now()));
-        if cursor == 0 {
-            // The next slice begins a round (the cursor is back at the first
-            // partition only at a round's start).
-            let wait = round_wait(last_round, Instant::now(), every);
-            if !wait.is_zero() {
-                std::thread::sleep(wait.min(IDLE_POLL).min(hot_wait.unwrap_or(IDLE_POLL)));
-                continue;
-            }
-            let now = Instant::now();
-            last_round = Some(now);
-            round_started = now;
-            round_visited = 0;
-            round_proposed = 0;
-        }
-        let started = Instant::now();
-        let result = store.read(|r| {
-            // The RSM clock: this node's wall clock, never behind the last
-            // applied entry's (D5), as the planner's.
-            let now_us = wall_now_us().max(r.last_now_us()?);
-            maintenance::scan_slice(r, now_us, &cfg, &mut cursor, slice)
-        });
-        match result {
-            Ok(found) => {
-                let proposed = found.proposals.len() as u64;
-                shared
-                    .visited
-                    .fetch_add(found.visited as u64, Ordering::Relaxed);
-                shared.proposed.fetch_add(proposed, Ordering::Relaxed);
-                round_visited += found.visited as u64;
-                round_proposed += proposed;
-                if !found.proposals.is_empty() && shared.leading.load(Ordering::Acquire) {
-                    shared.lock().extend(found.proposals);
-                }
-                if hot.len() < HOT_MAX {
-                    let again = Instant::now() + HOT_DELAY;
-                    hot.extend(found.more.iter().map(|pid| (*pid, again)));
-                }
-                if found.wrapped {
-                    shared.rounds.fetch_add(1, Ordering::Relaxed);
-                    last_size = round_visited;
-                    // A small store finishes a round in a few ms: only a big
-                    // or slow round is worth a line. `secs` is the walk, from
-                    // the round's first slice to its last.
-                    let secs = round_started.elapsed().as_secs_f64();
-                    if round_visited >= 100_000 || secs >= 10.0 {
-                        tracing::info!(
-                            target: "rsm",
-                            partitions = round_visited,
-                            proposals = round_proposed,
-                            secs,
-                            "rsm retention scan round",
-                        );
-                    }
-                }
-            }
-            Err(e) => {
+        // A round: both walks, each when its last round is over. The rows'
+        // walk of a big store outlives the interval; the `txns` rows' does
+        // not wait for it.
+        if round_wait(last_round, Instant::now(), every).is_zero() && !(txns.on && rows.on) {
+            dues.arrived(store.take_arrivals());
+            if let Err(e) = store.read(|r| dues.refresh_queues(r, &cfg)) {
                 tracing::warn!(target: "rsm", error = %e, "rsm retention scan failed; retrying");
                 std::thread::sleep(Duration::from_secs(1));
                 continue;
             }
+            let now = Instant::now();
+            last_round = Some(now);
+            txns.begin(now);
+            rows.begin(now);
         }
-        if let Some(rest) = pace.checked_sub(started.elapsed()) {
-            std::thread::sleep(rest);
+        let mut failed = false;
+        for (walk, is_rows) in [(&mut txns, false), (&mut rows, true)] {
+            let started = Instant::now();
+            if !walk.on || walk.next_at > started {
+                continue;
+            }
+            let (slice, wait) = walk.step(every, full_slice);
+            let result = store.read(|r| {
+                // The RSM clock: this node's wall clock, never behind the last
+                // applied entry's (D5), as the planner's.
+                let now_us = wall_now_us().max(r.last_now_us()?);
+                if is_rows {
+                    dues.step_rows(r, now_us, &cfg, pace, slice)
+                } else {
+                    dues.step_txns(r, now_us, &cfg, pace, slice)
+                }
+            });
+            let found = match result {
+                Ok(found) => found,
+                Err(e) => {
+                    tracing::warn!(target: "rsm", error = %e, "rsm retention scan failed; retrying");
+                    failed = true;
+                    break;
+                }
+            };
+            let took = started.elapsed();
+            walk.next_at = started + if is_rows { wait } else { wait.max(took * 2) };
+            walk.visited += found.visited as u64;
+            walk.proposed += found.proposals.len() as u64;
+            shared
+                .visited
+                .fetch_add(found.visited as u64, Ordering::Relaxed);
+            shared
+                .proposed
+                .fetch_add(found.proposals.len() as u64, Ordering::Relaxed);
+            if !found.proposals.is_empty() && shared.leading.load(Ordering::Acquire) {
+                shared.lock().extend(found.proposals);
+            }
+            if hot.len() < HOT_MAX {
+                let again = Instant::now() + HOT_DELAY;
+                hot.extend(found.more.iter().map(|pid| (*pid, again)));
+            }
+            if found.done {
+                walk.on = false;
+                walk.last_size = walk.visited;
+                // A small store finishes a round in a few ms: only a big
+                // or slow round is worth a line. `secs` is the walk, from
+                // the round's first slice to its last.
+                let secs = walk.began.elapsed().as_secs_f64();
+                if walk.visited >= 100_000 || secs >= 10.0 {
+                    tracing::info!(
+                        target: "rsm",
+                        walk = if is_rows { "partitions" } else { "txns" },
+                        partitions = walk.visited,
+                        of = dues.partitions(),
+                        proposals = walk.proposed,
+                        secs,
+                        "rsm retention scan round",
+                    );
+                }
+                if is_rows {
+                    shared.rounds.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        if failed {
+            // Whatever the step was in the middle of is looked at afresh.
+            dues = Dues::default();
+            std::thread::sleep(Duration::from_secs(1));
+            continue;
+        }
+        // Until the next step, hot partition or round is due.
+        let now = Instant::now();
+        let wait = [&txns, &rows]
+            .into_iter()
+            .filter(|w| w.on)
+            .map(|w| w.next_at.saturating_duration_since(now))
+            .chain(hot.front().map(|(_, at)| at.saturating_duration_since(now)))
+            .chain((!txns.on || !rows.on).then(|| round_wait(last_round, now, every)))
+            .min()
+            .unwrap_or(IDLE_POLL)
+            .min(IDLE_POLL);
+        if !wait.is_zero() {
+            std::thread::sleep(wait);
         }
     }
 }

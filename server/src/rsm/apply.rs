@@ -3491,6 +3491,7 @@ impl<'s, S: Store> Applier<'s, S> {
                             }
                             None => self.writes.create_partition(pid, &new)?,
                         }
+                        self.writes.note_arrival(pid);
                     }
                     None => {
                         if let Some(o) = old {

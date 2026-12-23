@@ -69,6 +69,7 @@ pub mod entry;
 pub mod facade;
 pub mod local_metrics;
 pub mod maintenance;
+pub(crate) mod retention_due;
 pub mod retention_scan;
 /// Traces on disk: the node's trace environment (`PLAN_TRACES_ON_DISK.md`).
 pub mod traces;

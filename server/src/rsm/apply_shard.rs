@@ -943,6 +943,7 @@ impl Shard {
             self.max_created_at_us = created_at_us;
         }
         if importing {
+            w.note_arrival(pid);
             return Ok(true);
         }
 

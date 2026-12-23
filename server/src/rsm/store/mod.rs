@@ -1206,6 +1206,11 @@ pub trait Writes: Reads {
         Ok(cur.is_some())
     }
 
+    /// A move brought partition `pid` in, or wrote messages to it that are
+    /// older than now: the retention scanner looks at it again
+    /// ([`Store::take_arrivals`]). Only a move's writes call it.
+    fn note_arrival(&self, _pid: crate::rsm::effect::Pid) {}
+
     /// Returns whether a row was there.
     fn del_raw(&mut self, ks: Keyspace, key: &[u8]) -> Result<bool>;
 
@@ -1382,6 +1387,12 @@ pub trait Store: Send + Sync {
     }
 
     fn metrics(&self) -> &StoreMetrics;
+
+    /// The partitions a move wrote here since the last call
+    /// ([`Writes::note_arrival`]).
+    fn take_arrivals(&self) -> Vec<crate::rsm::effect::Pid> {
+        Vec::new()
+    }
 
     /// §11.8: what this node reports in `Status`.
     fn map_usage(&self) -> MapUsage;
