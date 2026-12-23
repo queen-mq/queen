@@ -1357,6 +1357,31 @@ async fn a_message_detail_decodes_the_ids_in_its_path() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A bound of the message list that is no time is refused: ignored, the page was
+/// the last hour's, whatever was asked for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_message_list_bound_that_is_no_time_is_refused() {
+    let dir = scratch("list-bounds");
+    let facade = RaftFacade::open(&build_ctx(&dir)).expect("open facade");
+    for (query, want) in [
+        ("from=yesterday", 400),
+        ("to=1790238300000", 400),
+        ("from=2026-09-24&to=2026-09-24T08:25", 200),
+        ("from=&to=", 200),
+    ] {
+        let req = ApiReq {
+            method: "GET".into(),
+            path: "/api/v1/messages".into(),
+            query: Some(query.into()),
+            body: Vec::new(),
+        };
+        let out = facade.api(ctx(), req).await.expect("message list");
+        assert_eq!(out.status, want, "{query}: {}", out.body);
+    }
+    facade.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---------------------------------------------------------------------------
 // PERF-1 (O18): the queen_raft_* timing surface is reachable and non-zero after
 // a real push/pop/ack cycle, and the Prometheus exporter renders the families.

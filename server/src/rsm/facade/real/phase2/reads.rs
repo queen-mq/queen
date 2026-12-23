@@ -1141,13 +1141,25 @@ impl RaftFacade {
             ));
         }
         let now = super::super::wall_micros();
-        let from_us = get("from")
-            .and_then(|s| parse_ts_us(&s))
-            .unwrap_or(now - 3_600_000_000);
-        let to_us = trunc_us(
-            get("to").and_then(|s| parse_ts_us(&s)).unwrap_or(now),
-            US_PER_MIN,
-        ) + US_PER_MIN;
+        // A bound that is no time is refused, as on the analytics routes:
+        // ignored, the page was the last hour's, whatever was asked for.
+        let mut bounds = [None, None];
+        for (bound, k) in bounds.iter_mut().zip(["from", "to"]) {
+            let Some(s) = get(k) else { continue };
+            *bound = parse_ts_us(&s);
+            if bound.is_none() {
+                return Ok(ApiOut::json(
+                    400,
+                    json!({
+                        "error": format!("{k} is not a time: {s:?} (send ISO 8601, such as 2026-09-24T08:25:00Z)"),
+                        "code": "bad_request",
+                    })
+                    .to_string(),
+                ));
+            }
+        }
+        let from_us = bounds[0].unwrap_or(now - 3_600_000_000);
+        let to_us = trunc_us(bounds[1].unwrap_or(now), US_PER_MIN) + US_PER_MIN;
 
         let store = self.store.clone();
         let tenant = ctx.tenant.clone();
@@ -1390,6 +1402,9 @@ impl RaftFacade {
             .iter()
             .filter(|g| g.get("name").and_then(Value::as_str) != Some("__QUEUE_MODE__"))
             .count();
+        // Asked for by the partition a filtered group was handed it under, it
+        // is a message of the queue the group filters.
+        let shown = crate::rsm::route::shown_name(&part.row.queue);
         // The payload copied in as stored, not parsed (a 64 MiB message
         // was a 2.5 GB tree).
         let mut fields: Vec<(&str, Field<'_>)> = vec![
@@ -1402,9 +1417,6 @@ impl RaftFacade {
                 Field::Json(json!(rec.trace_id.map(|x| uuid_bytes_to_string(&x)))),
             ),
             ("producerSub", Field::Json(json!(rec.producer_sub))),
-        // Asked for by the partition a filtered group was handed it under, it
-        // is a message of the queue the group filters.
-        let shown = crate::rsm::route::shown_name(&part.row.queue);
             (
                 "headers",
                 Field::Json(match &rec.headers {
