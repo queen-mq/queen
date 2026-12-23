@@ -68,7 +68,6 @@ const DORMANT = [
   { writer: "set_kv_expiry", families: ["queen_kv_expired_not_pruned", "queen_kv_expired_not_pruned_capped", "queen_kv_expiry_lag_seconds"] },
   { writer: "set_kv_pool", families: ["queen_kv_pool"] },
   { writer: "kv_singleflight_coalesced", families: ["queen_kv_singleflight_coalesced_total"] },
-  { writer: "set_timers_due", families: ["queen_timers_due", "queen_timers_due_capped", "queen_timers_oldest_late_seconds"] },
   { writer: "fire_lag", families: ["queen_timers_fire_lag_seconds", "queen_timers_fire_lag_tenants_dropped_total"] },
   { writer: "timers_fired", families: ["queen_timers_fired_total"] },
   { writer: "timers_dlq", families: ["queen_timers_dlq_total"] },

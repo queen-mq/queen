@@ -1004,7 +1004,8 @@ pub struct DepthOut {
 /// subject, which is stamped on every scheduled frame and never read from an op
 /// (025 §4.2). The receiver validates them exactly as 025's
 /// `log_timers_apply_v1` does and answers a bad call with
-/// [`RsmError::Rejected`] `{code: "timers_bad_request"}`.
+/// [`RsmError::Rejected`] `{code: "timers_bad_request"}`, and a payload that is
+/// not JSON with `{code: "timers_payload_not_json"}`.
 #[derive(Clone, Debug)]
 pub struct TimersReq {
     pub ops: Vec<serde_json::Value>,
@@ -1742,6 +1743,15 @@ pub trait Rsm: Send + Sync {
         Vec::new()
     }
 
+    /// The timers past their due time that have not fired, exported by the
+    /// LEADER only, as the dead letters are: next to nothing while they fire,
+    /// the whole backlog while an operator holds them back
+    /// (`crate::switches`, `timersFire`). Those of a copy that a move brings
+    /// in or left here are the other sub-cluster's to count. Zero elsewhere.
+    fn timers_due(&self) -> TimersDue {
+        TimersDue::default()
+    }
+
     /// The notifier long-poll pops park on (§9.5). The apply thread wakes it
     /// after applying `Append`s and cursor releases; the receiver parks a
     /// waiting pop on it. `None` when the facade has no notifier yet (the stub
@@ -1946,6 +1956,15 @@ pub struct EphControl {
     pub grants: Vec<(String, crate::rsm::effect::QuotaGrant)>,
 }
 
+/// [`Rsm::timers_due`]'s answer: what the `queen_timers_due` families show.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TimersDue {
+    pub count: i64,
+    /// The count stopped at its bound: there are at least that many.
+    pub capped: bool,
+    /// How long past its due time the oldest of them is.
+    pub oldest_late_ms: i64,
+}
 
 /// [`Rsm::kv_control`]'s answer.
 #[derive(Clone, Debug)]

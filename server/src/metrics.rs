@@ -857,7 +857,8 @@ pub struct KvTimers {
     lock_dur: [Ring; LOCK_OPS],
 
     // ---- timers --------------------------------------------------------------
-    /// From the due probe, and CAPPED there for the same reason as above.
+    /// Counted at each scrape by the raft groups this node leads
+    /// (`Rsm::timers_due`), and CAPPED there for the same reason as above.
     timers_due: AtomicI64,
     timers_due_capped: AtomicI64,
     timers_oldest_late_ms: AtomicI64,
@@ -1317,7 +1318,7 @@ impl KvTimers {
         ht(
             s,
             "queen_timers_due",
-            "Timers due now, from the sweep probe (capped)",
+            "Timers past their due time, not fired yet: counted up to 10000, by the raft leader",
             "gauge",
         );
         g(

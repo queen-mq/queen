@@ -129,6 +129,12 @@ impl Switches {
     }
     /// The ONLY thing that may stop the fire, and only an operator may set it.
     /// No rung of the degradation ladder touches it (§12.1).
+    ///
+    /// This is what THIS NODE was told, and nothing fires or holds a timer by
+    /// it. The raft group that holds the timers decides: every member keeps
+    /// the group's own row in memory (`Engine::timers_fire`), and the leader's
+    /// batcher asks that before each fire step (`RunState::may_fire`). So the
+    /// switch holds whichever node took the call and whichever leads after it.
     pub fn fire_allowed(&self) -> bool {
         self.timers_fire_on.load(Ordering::Relaxed)
     }
@@ -165,7 +171,7 @@ impl Switches {
             "timers_fire",
             "promised messages are NOT being delivered. Nothing is lost — deliverAt is 'no \
              earlier than' and the backlog drains oldest-first — but watch \
-             queen_timers_due_backlog",
+             queen_timers_due and queen_timers_oldest_late_seconds",
         );
     }
 
@@ -203,10 +209,10 @@ impl Switches {
     /// and flipping one must not wait for the next reporter tick.
     ///
     /// THIS IS THE ONLY PLACE THAT LOGS A SWITCH TRANSITION, deliberately. The
-    /// sweeper reads `fire_allowed()` on every cycle and could log the same fact
-    /// itself; two lines for one event is how a log stops being read, and this
-    /// one is strictly better — it fires at the instant of the flip rather than
-    /// up to a cycle later, and it is emitted on brokers that do not sweep at all.
+    /// leader's fire step asks its group's switch on every tick and could log the
+    /// same fact itself; two lines for one event is how a log stops being read,
+    /// and this one is strictly better — it fires at the instant of the flip rather
+    /// than up to a tick later, and it is emitted on brokers that fire nothing.
     ///
     /// `reason` says what the operator has actually done to the cell, because the
     /// line will be read by whoever is holding the incident and not by whoever

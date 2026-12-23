@@ -124,7 +124,7 @@ impl Cmd {
             Cmd::Effects(c) => p.plan_effects(ov, c),
             Cmd::Kv(c) => p.plan_kv(ov, c),
             Cmd::KvSweep { limit, .. } => {
-                let effects = p.plan_kv_sweep(ov, *limit)?;
+                let (effects, _) = p.plan_kv_sweep(ov, *limit)?;
                 if effects.is_empty() {
                     Ok(Plan::Empty(Outcome::Empty))
                 } else {

@@ -2708,6 +2708,15 @@ impl<'s, S: Store> Applier<'s, S> {
 
             Effect::FlagSet { key, value } => {
                 self.writes.put_flag(key, value)?;
+                // The operator's switch over this group's timers: every member
+                // keeps it in memory, for whichever leads. Set before this
+                // entry counts as applied, so a leader that sees the entry
+                // applied reads what it says.
+                if key == crate::switches::Switches::KEY_TIMERS_FIRE {
+                    if let Some(en) = &self.engine {
+                        en.set_timers_fire(crate::rsm::planner::timers::fire_flag_on(value));
+                    }
+                }
                 // The guard's list (`rsm/moving.rs`): one flag a namespace.
                 if let Some(k) = crate::rsm::moving::moving_flag_key(key) {
                     // Rows are read live; counter deltas wait in the caches

@@ -90,6 +90,8 @@ pub mod catalog;
 pub mod cross;
 /// Queue deletes that cannot kill the cluster, names never taken twice (2.12).
 pub mod deleting;
+/// The walk of the leader's steps over the due timers and the expired KV rows.
+mod due;
 /// Homes: the shard of a key's in-flight state, by its name.
 pub(crate) mod homes;
 /// KEEP_OVERLAY: the overlay kept between cycles on the planner thread.
@@ -416,9 +418,11 @@ pub enum Lookup {
 // only consumer and WP-1.6b codes the batcher against them.
 
 /// One message of a push, pre-packed by the receiver (O20: the planner never
-/// packs). `frame` is the exact bytes this one message contributes to a segment
-/// blob; the `Append` blob is the survivors' frames concatenated, so a
-/// duplicate is dropped by leaving its frame out, never by repacking.
+/// packs, but for [`Planner::encrypted_frame`] and, for a timer,
+/// [`Planner::readable_frame`]). `frame` is the exact bytes this one message
+/// contributes to a segment blob; the `Append` blob is the survivors' frames
+/// concatenated, so a duplicate is dropped by leaving its frame out, never by
+/// repacking.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct PushItem {
     /// `xxh3_128` of the transaction id, the dedup key and the `Append` hash.
@@ -915,6 +919,11 @@ pub struct Overlay {
     maps_log: Vec<MapWas>,
     /// How many savepoints are open.
     saves: u32,
+    /// Where the fire step goes on in the index of due timers, and the KV
+    /// sweep in that of expiries ([`due`]). They are here because they rest on
+    /// what is in flight: a new overlay's begin at the front.
+    timers_walk: due::DueWalk,
+    expiry_walk: due::DueWalk,
 }
 
 /// [`Overlay::strayed`], set through `&self`: the frozen overlay a group's
@@ -1358,6 +1367,8 @@ impl Overlay {
             frames: Vec::new(),
             maps_log: Vec::new(),
             saves: 0,
+            timers_walk: due::DueWalk::default(),
+            expiry_walk: due::DueWalk::default(),
         }
     }
 

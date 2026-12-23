@@ -40,6 +40,7 @@ mod home_timers;
 mod restored_placed;
 mod restored_queues;
 mod seeks;
+mod timer_payload;
 mod unplaced;
 mod usage;
 
@@ -336,7 +337,7 @@ async fn billing_workload(g0: &dyn Rsm) -> u64 {
         crate::rsm::facade::TimersReq {
             ops: vec![
                 json!({"op": "schedule", "queue": "billing.orders", "timerKey": "remind",
-                             "delayMs": 600_000, "txn": "tm-remind", "payload": "aGk="}),
+                             "delayMs": 600_000, "txn": "tm-remind", "payload": "e30="}),
             ],
             producer_sub: None,
         },
@@ -1727,7 +1728,7 @@ async fn more_orders(gs: &[Arc<RaftFacade>], at: usize, ns: &[u64]) {
     }
     let timer = |key: &str| {
         json!({"op": "schedule", "queue": "billing.orders", "timerKey": key,
-               "delayMs": 600_000, "txn": format!("tm-{key}-{at}"), "payload": "aGk="})
+               "delayMs": 600_000, "txn": format!("tm-{key}-{at}"), "payload": "e30="})
     };
     let timers = crate::rsm::facade::TimersReq {
         ops: vec![timer("later"), timer(&format!("later-{at}"))],
@@ -2603,7 +2604,7 @@ async fn a_timer_of_a_deleted_queue_stops_no_sub_cluster() {
     orders_in(&gs, 0).await;
     let timer = |key: &str, ms: u64| {
         json!({"op": "schedule", "queue": "billing.orders", "timerKey": key,
-               "delayMs": ms, "txn": format!("tm-{key}"), "payload": "aGk="})
+               "delayMs": ms, "txn": format!("tm-{key}"), "payload": "e30="})
     };
     let timers = crate::rsm::facade::TimersReq {
         ops: vec![timer("soon", 1_500), timer("cancelled", 600_000)],
@@ -3201,7 +3202,7 @@ async fn a_frozen_namespace_takes_no_write_no_pop_and_fires_nothing() {
         crate::rsm::facade::TimersReq {
             ops: vec![
                 json!({"op": "schedule", "queue": "billing.orders", "timerKey": "now",
-                             "delayMs": 1, "txn": "tm-now", "payload": "aGk="}),
+                             "delayMs": 1, "txn": "tm-now", "payload": "e30="}),
             ],
             producer_sub: None,
         },
@@ -6593,9 +6594,9 @@ async fn a_timer_due_in_the_cycle_that_freezes_its_namespace_does_not_fire() {
         let ops = parse_timer_ops(
             &[
                 json!({"op": "schedule", "queue": "billing.orders", "timerKey": "now",
-                       "delayMs": 0, "txn": "tm-billing", "payload": "aGk="}),
+                       "delayMs": 0, "txn": "tm-billing", "payload": "e30="}),
                 json!({"op": "schedule", "queue": "other.q", "timerKey": "now",
-                       "delayMs": 0, "txn": "tm-other", "payload": "aGk="}),
+                       "delayMs": 0, "txn": "tm-other", "payload": "e30="}),
             ],
             None,
         )

@@ -1256,6 +1256,17 @@ impl Rsm for GroupRouter {
             .collect()
     }
 
+    fn timers_due(&self) -> super::TimersDue {
+        // Each group counts its own, on the node that leads it.
+        let mut all = super::TimersDue::default();
+        for due in self.table().groups.iter().map(|g| g.timers_due()) {
+            all.count += due.count;
+            all.capped |= due.capped;
+            all.oldest_late_ms = all.oldest_late_ms.max(due.oldest_late_ms);
+        }
+        all
+    }
+
     fn prometheus(&self) -> String {
         let first = self.table().local.iter().position(|l| *l).unwrap_or(0);
         let mut out = String::new();

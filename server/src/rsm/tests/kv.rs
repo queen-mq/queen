@@ -6,6 +6,9 @@
 //! A call goes through [`call`] exactly as the facade makes it: validated by
 //! `parse_ops`, planned + applied when it writes, then rendered off the store
 //! at `max(wall, last_now)` — so every answer asserted here is the wire answer.
+//!
+//! The sweep of a group that holds expired rows of a namespace that is not
+//! active there is `kv/moved.rs`.
 
 use serde_json::{json, Value};
 
@@ -23,6 +26,8 @@ use crate::rsm::store::rows::KvRow;
 use crate::rsm::store::{Keyspace, Reads, Store, TypedReads};
 
 use super::planner_harness::{rid, txn, Cell, Cmd, BASE_US, TENANT};
+
+mod moved;
 
 const SEC: i64 = 1_000_000;
 /// LMDB's default key ceiling, what the store reports.

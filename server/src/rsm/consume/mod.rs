@@ -352,6 +352,12 @@ pub struct Engine {
     /// (`crate::rsm::moving::OwnerStates`): the guard's list, shared with the
     /// planner and kept by apply. The engine serves none of them.
     owners: Arc<crate::rsm::moving::OwnerStates>,
+    /// The operator's switch over the timers of this raft group
+    /// (`crate::switches`, flag `timers_fire_enabled`), as this node applied
+    /// it: read from the store when the group opens, then kept by apply on
+    /// every member, as `owners` is. The leader's batcher asks it before every
+    /// fire step.
+    timers_fire: AtomicBool,
     lease: RwLock<Option<LeaderLease>>,
     /// What this node knows committed and has not applied
     /// ([`Engine::set_progress`]).
@@ -493,6 +499,7 @@ impl Engine {
             k,
             place: RwLock::new(crate::namespaces::GroupPlace::single()),
             owners: Arc::new(crate::rsm::moving::OwnerStates::new()),
+            timers_fire: AtomicBool::new(true),
             lease: RwLock::new(None),
             progress: std::sync::OnceLock::new(),
             waker: RwLock::new(None),
@@ -777,6 +784,19 @@ impl Engine {
     /// The guard's list of this group (`crate::rsm::moving::OwnerStates`).
     pub fn owners(&self) -> &Arc<crate::rsm::moving::OwnerStates> {
         &self.owners
+    }
+
+    /// Whether this group's timers may fire: the operator's switch
+    /// (`POST /api/v1/system/kv-timers`, `timersFire`) as this node applied
+    /// it. On until a row says otherwise.
+    pub fn timers_fire(&self) -> bool {
+        self.timers_fire.load(Ordering::Acquire)
+    }
+
+    /// Keep [`Engine::timers_fire`]: the facade when it opens the group, from
+    /// the store, and apply at each entry that writes the flag.
+    pub fn set_timers_fire(&self, on: bool) {
+        self.timers_fire.store(on, Ordering::Release);
     }
 
     /// Forget every group this engine holds of namespace `k`, which is not

@@ -11,6 +11,7 @@
 //! - Fire: [`Planner::plan_timer_fire`], one leader-loop step per tick. A failed
 //!   fire is a `TimerBackoff` effect in the SAME fire entry; a dead letter is
 //!   `DlqInsert` (group `__timer__`, offset −1) + `TimerDelete`, same entry.
+//!   No step runs while the operator's switch is off ([`fire_flag_in`]).
 //! - Peek / list / count: local reads in the facade, rendered by [`peek_json`] /
 //!   [`list_row_json`].
 //!
@@ -49,8 +50,10 @@ use serde_json::{Map, Value};
 use crate::rsm::effect::{Effect, QueueConfig, TimerRow, VERSION_1};
 use crate::rsm::entry::{Outcome, Placeholder, PushVerdict, RequestId};
 use crate::rsm::store::rows::timer_due_us;
-use crate::rsm::store::{Reads, TypedReads};
+use crate::rsm::store::{keys, Keyspace, Reads, StoreError, TypedReads};
+use crate::switches::Switches;
 
+use super::due::Judged;
 use super::{
     store_err, Overlay, Plan, Planned, Planner, PushCommand, PushItem, Refusal, TimerOverlay,
 };
@@ -67,11 +70,41 @@ pub const TIMER_DLQ_GROUP: &str = "__timer__";
 /// The default `partition`.
 pub const DEFAULT_PARTITION: &str = "Default";
 
+// ---------------------------------------------------------------------------
+// The operator's switch over the fire step (`crate::switches`)
+// ---------------------------------------------------------------------------
+//
+// The row is `Switches::KEY_TIMERS_FIRE` of the group's own flags. Each group
+// keeps what it says in memory (`Engine::timers_fire`), and its leader's
+// batcher asks that before every fire step (`RunState::may_fire`). Until
+// 2026-12-23 nothing read the row: `POST /api/v1/system/kv-timers` with
+// `{"timersFire": false}` answered 200, and the timers went on firing.
+
+/// What the switch's row says, in its field `enabled`. One that cannot be read
+/// says on, as no row does: only an operator stops the fire.
+pub(crate) fn fire_flag_on(value: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(value)
+        .ok()
+        .and_then(|v| v.get("enabled").and_then(Value::as_bool))
+        .unwrap_or(true)
+}
+
+/// Whether a store's own row lets its timers fire: read when a group opens.
+pub(crate) fn fire_flag_in<R: Reads + ?Sized>(r: &R) -> crate::rsm::store::Result<bool> {
+    Ok(r.flag(Switches::KEY_TIMERS_FIRE)?
+        .is_none_or(|v| fire_flag_on(&v)))
+}
+
+/// Whether `e` writes the switch's row, either way.
+pub(crate) fn sets_fire_flag(e: &Effect) -> bool {
+    matches!(e, Effect::FlagSet { key, .. } if key == Switches::KEY_TIMERS_FIRE)
+}
+
 /// B27: whether the fire step at `now_us` may find a timer to fire — and so
 /// plan a push, which reads partition state. Conservative: `true` whenever it
 /// cannot rule one out (a read error, more due keys than it looks at). The
 /// committed due index is walked from its front, skipping the keys the overlay
-/// owns (a fire or a change still in flight), as the step's own gather does.
+/// owns (a fire or a change still in flight).
 pub(crate) fn fire_may_push<R: Reads + ?Sized>(r: &R, ov: &Overlay, now_us: i64) -> bool {
     const LOOK: usize = 64;
     let mut due = false;
@@ -594,6 +627,10 @@ pub struct TimerFireConfig {
     /// TEST ONLY: the injected failure is TRANSIENT (retryable) instead.
     #[cfg(test)]
     pub fail_transient: bool,
+    /// TEST ONLY: how many steps were planned with this configuration and the
+    /// copies made of it.
+    #[cfg(test)]
+    pub steps: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Default for TimerFireConfig {
@@ -610,6 +647,8 @@ impl Default for TimerFireConfig {
             fail_queue: None,
             #[cfg(test)]
             fail_transient: false,
+            #[cfg(test)]
+            steps: Default::default(),
         }
     }
 }
@@ -635,6 +674,8 @@ impl TimerFireConfig {
             fail_queue: None,
             #[cfg(test)]
             fail_transient: false,
+            #[cfg(test)]
+            steps: Default::default(),
         }
     }
 }
@@ -651,8 +692,13 @@ pub struct FireReport {
     pub backed_off: usize,
     /// Timers that exhausted their attempts and were dead-lettered.
     pub dead_lettered: usize,
-    /// The step hit one of its bounds: more timers are due NOW, so the driver
-    /// should run another step at once instead of waiting for the next tick.
+    /// The keys of the due index the step read, those it passed over among
+    /// them.
+    pub read: usize,
+    /// The step hit one of its bounds: more timers can be due NOW, so the
+    /// driver should run another step at once instead of waiting for the next
+    /// tick. Such a step fired something, or read as many keys as one may, and
+    /// the next goes on behind them.
     pub more: bool,
 }
 
@@ -883,56 +929,57 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         ov: &mut Overlay,
         cfg: &TimerFireConfig,
     ) -> Result<(Vec<Effect>, FireReport), Refusal> {
+        #[cfg(test)]
+        cfg.steps.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let now = self.now_us;
         let batch = cfg.batch.max(1);
         let mut report = FireReport::default();
 
-        // (1) The due candidates: the committed fire-order index from its
-        // front, merged with the overlay — the overlay's view of a key wins.
-        // At most `batch` committed keys are taken (the union's first `batch`
-        // cannot need more of them), so a backlog of due timers costs this step
-        // O(batch) row reads, not O(backlog); the keys the overlay owns (a fire
-        // still in flight) are stepped over without counting, up to the scan
-        // bound.
-        let scan_limit = cfg.scan_limit.max(batch);
-        let mut due_keys: Vec<TimerKey> = Vec::new();
-        let mut walked = 0usize;
-        let overlay_timers = &ov.timers;
-        self.reads()
-            .scan_timers_due(scan_limit, &mut |due, t, q, k| {
-                if due > now {
-                    return false;
-                }
-                walked += 1;
-                let tk = (t.to_string(), q.to_string(), k.to_string());
-                if !overlay_timers.contains_key(&tk) && !ov.tenant_purged(t) {
-                    due_keys.push(tk);
-                }
-                due_keys.len() < batch
-            })
-            .map_err(store_err)?;
-        // Either bound reached: more may be due right now.
-        let scan_capped = walked >= scan_limit || due_keys.len() >= batch;
-
+        // (1) The due candidates: the committed fire-order index, from where
+        // the walk over it is ([`super::due`]), merged with the overlay — the
+        // overlay's view of a key wins. A key the overlay owns (a fire still
+        // in flight) is passed over, and so is one whose queue is in a
+        // namespace that is not active here: the queue moves
+        // (PLAN_GROUPS_AND_MOVES.md, the guard). At most `batch` committed
+        // timers are taken (the union's first `batch` cannot need more of
+        // them), so a backlog of due timers costs this step O(batch) row
+        // reads, not O(backlog).
+        let changes = self.owners().changes();
+        let mut walk = std::mem::take(&mut ov.timers_walk);
+        walk.begin(changes);
+        let mut judged = Judged::default();
         let mut cands: BTreeMap<(i64, String, String, String), TimerRow> = BTreeMap::new();
-        let mut seen: HashSet<TimerKey> = HashSet::with_capacity(due_keys.len());
-        // A timer of a namespace that is not active here does not fire: its
-        // queue moves (PLAN_GROUPS_AND_MOVES.md, the guard). The committed
-        // ones are judged here, the overlay's below.
-        let movable = self.owners().any();
-        due_keys.retain(|tk| !movable || self.guard_queue(ov, &tk.0, &tk.1, None).is_ok());
-        for tk in due_keys {
-            if !seen.insert(tk.clone()) {
-                continue;
-            }
-            let Some(row) = self.reads().timer(&tk.0, &tk.1, &tk.2).map_err(store_err)? else {
-                continue;
-            };
-            let due = timer_due_us(&row);
-            if due <= now {
+        let walked = self.walk_due(
+            Keyspace::TimersDue,
+            &mut walk,
+            batch,
+            cfg.scan_limit.max(batch),
+            &mut |key, _| {
+                let names = key.get(8..).unwrap_or_default();
+                if !self.queue_is_active(ov, &mut judged, names)? {
+                    return Ok(false);
+                }
+                let Some((_, t, q, k)) = keys::timers_due_parts(key) else {
+                    return Err(store_err(StoreError::corrupt(
+                        Keyspace::TimersDue,
+                        "timers_due key",
+                    )));
+                };
+                let tk = (t, q, k);
+                if ov.timers.contains_key(&tk) || ov.tenant_purged(&tk.0) {
+                    return Ok(false);
+                }
+                let Some(row) = self.reads().timer(&tk.0, &tk.1, &tk.2).map_err(store_err)? else {
+                    return Ok(false);
+                };
+                let due = timer_due_us(&row);
+                if due > now {
+                    return Ok(false);
+                }
                 cands.insert((due, tk.0, tk.1, tk.2), row);
-            }
-        }
+                Ok(true)
+            },
+        )?;
         // The overlay's own view: only a due row is cloned (an in-flight
         // schedule can carry a large frame and is usually not due yet).
         for (tk, slot) in ov.timers.iter() {
@@ -950,27 +997,39 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                 // namespace a command froze or gave away since, fires where
                 // its namespace went (its row moves with it), never into
                 // this group's copy: apply's backstop would stop the group.
-                if due <= now && (!movable || self.guard_queue(ov, &tk.0, &tk.1, None).is_ok()) {
+                if due <= now
+                    && self.queue_is_active(ov, &mut judged, &keys::queues(&tk.0, &tk.1))?
+                {
                     cands.insert((due, tk.0.clone(), tk.1.clone(), tk.2.clone()), row);
                 }
             }
         }
 
-        // (2) The bounded selection, in due order.
+        // (2) The bounded selection, in due order. What it leaves for the next
+        // step lies behind the walk, which has to remember it. (One the
+        // overlay owns is found there again.)
         let mut chosen: Vec<(TimerKey, TimerRow)> = Vec::new();
         let mut bytes = 0usize;
-        let mut more = scan_capped;
-        for ((_, t, q, k), row) in cands {
-            if chosen.len() >= batch
-                || (!chosen.is_empty() && bytes + row.frame.len() > cfg.max_bytes)
-            {
-                more = true;
-                break;
+        let mut full = false;
+        for ((due, t, q, k), row) in cands {
+            full = full
+                || chosen.len() >= batch
+                || (!chosen.is_empty() && bytes + row.frame.len() > cfg.max_bytes);
+            let tk = (t, q, k);
+            if !full {
+                bytes += row.frame.len();
+                chosen.push((tk, row));
+            } else if !ov.timers.contains_key(&tk) {
+                walk.remember(keys::timers_due(due, &tk.0, &tk.1, &tk.2));
             }
-            bytes += row.frame.len();
-            chosen.push(((t, q, k), row));
         }
-        report.more = more;
+        walk.passed_over(judged);
+        if self.owners().any() {
+            self.owners().note_fires_from(changes, walk.first());
+        }
+        ov.timers_walk = walk;
+        report.read = walked.keys;
+        report.more = walked.more || full;
         if chosen.is_empty() {
             return Ok((Vec::new(), report));
         }
@@ -1073,7 +1132,10 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                 .iter()
                 .map(|(_, row, h)| PushItem {
                     hash: *h,
-                    frame: row.frame.clone().into(),
+                    frame: self
+                        .readable_frame(&row.frame)
+                        .unwrap_or_else(|| row.frame.clone())
+                        .into(),
                 })
                 .collect(),
             create_cfg: implicit_queue_config_for(queue),
@@ -1124,6 +1186,40 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                 }
             }
         }
+    }
+
+    /// A timer's `frame` with its payload made a JSON string: what fires in its
+    /// place when the payload is not JSON, as one that a node of an older
+    /// release took ([`check_payloads`]). `GET /api/v1/messages` shows such
+    /// bytes as the same string. `None`: the frame fires as it is stored.
+    fn readable_frame(&self, frame: &[u8]) -> Option<Vec<u8>> {
+        let frames = crate::frames::unpack_frames_ref(frame)?;
+        let f = frames.first()?;
+        let key = &self.cfg.encryption;
+        // As a pop reads it: decrypted where this node can.
+        let clear = f
+            .encrypted
+            .then(|| key.decrypt_payload_bytes(f.payload))
+            .flatten();
+        let payload = clear.as_deref().unwrap_or(f.payload);
+        if is_readable(payload) {
+            return None;
+        }
+        let text = Value::String(String::from_utf8_lossy(payload).into_owned());
+        let mut payload = text.to_string().into_bytes();
+        if clear.is_some() {
+            payload = key.encrypt(&payload)?;
+        }
+        Some(crate::frames::pack_frames(&[crate::frames::FrameIn {
+            message_id: f.message_id,
+            txn: f.txn,
+            trace_id: f.trace_id,
+            producer_sub: f.producer_sub,
+            payload: &payload,
+            encrypted: f.encrypted,
+            headers: f.headers,
+            link: None,
+        }]))
     }
 
     /// A timer's fire failed: back it off — the row stays pending and
@@ -1295,6 +1391,50 @@ pub fn any_headers(ops: &[TimerOp]) -> bool {
         TimerOp::Schedule(s) => crate::frames::any_flag(&s.frame, crate::frames::FLAG_HEADERS),
         TimerOp::Cancel { .. } => false,
     })
+}
+
+// ---------------------------------------------------------------------------
+// The payload is JSON
+// ---------------------------------------------------------------------------
+//
+// A pop writes a payload into its answer as it is stored. A pushed one is
+// always a JSON document. Until 2026-12-23 nothing asked that of a timer's.
+// Once a timer with the payload `hi` had fired, the answer of the pop that took
+// its message was not JSON: the consumer could not read the messages beside it
+// either, and got the same answer again after each lease.
+
+/// The code of a schedule that is refused for its payload.
+pub const PAYLOAD_NOT_JSON: &str = "timers_payload_not_json";
+
+/// Whether a pop can write `payload` into its answer: one JSON document, or
+/// nothing at all, which it writes as `null`.
+fn is_readable(payload: &[u8]) -> bool {
+    payload.is_empty() || serde_json::from_slice::<serde::de::IgnoredAny>(payload).is_ok()
+}
+
+/// Refuse ([`PAYLOAD_NOT_JSON`]) a schedule whose payload is not JSON. The
+/// receiver of a client's ops asks this before it encrypts them.
+///
+/// It is no part of [`parse_timer_ops`]: the finish of a step across namespaces
+/// parses the ops of its prepare again, and must not be refused. A node of an
+/// older release may have taken that prepare. What it let in is put right when
+/// it fires ([`Planner::readable_frame`]).
+pub fn check_payloads(ops: &[TimerOp]) -> Result<(), OpError> {
+    for (i, op) in ops.iter().enumerate() {
+        let TimerOp::Schedule(s) = op else {
+            continue;
+        };
+        let frames = crate::frames::unpack_frames_ref(&s.frame).unwrap_or_default();
+        if !frames.iter().all(|f| is_readable(f.payload)) {
+            return Err(OpError::new(format!(
+                "QTIMER op {i}: the payload of timer `{}` is not one JSON document; send the \
+                 base64 of JSON text: an object, a number, or a string with its quotes (other \
+                 bytes go into such a string, as base64 for example)",
+                s.key
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The DLQ snapshot: the payload as JSON when it is JSON,

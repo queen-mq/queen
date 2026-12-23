@@ -212,7 +212,7 @@ async fn workload(f: &RaftFacade) {
         TimersReq {
             ops: vec![
                 json!({"op": "schedule", "queue": "billing.orders", "timerKey": "t1",
-                             "delayMs": 600_000, "txn": "tm1", "payload": "aGk="}),
+                             "delayMs": 600_000, "txn": "tm1", "payload": "e30="}),
             ],
             producer_sub: None,
         },

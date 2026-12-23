@@ -675,6 +675,13 @@ pub(crate) async fn handle_stats_refresh(
 pub(crate) async fn handle_prometheus(
     axum::extract::State(st): axum::extract::State<Arc<AppState>>,
 ) -> Response {
+    // The due timers, counted for this scrape by the groups this node leads
+    // (`queen_timers_due` and its two companions). Until 2026-12-23 nothing
+    // counted them, and the three always read 0.
+    let due = st.rsm.timers_due();
+    st.metrics
+        .kvt
+        .set_timers_due(due.count, due.capped, due.oldest_late_ms);
     let mut body = st.metrics.prometheus();
     // PERF-1 (O18): the node-local rsm timing histograms and counters. Empty
     // (all-zero) until the pipeline has done work, and skipped entirely when
@@ -2870,6 +2877,23 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
         assert!(text.contains("timers_bad_request"), "{text}");
         assert!(text.contains("txn is required"), "{text}");
+
+        // ---- the payload `hi`, which is not JSON: a reason of its own -------
+        let raw = serde_json::json!([{"op": "schedule", "queue": "hq", "timerKey": "x",
+                                      "delayMs": 5, "txn": "tx-x", "payload": "aGk="}]);
+        let resp = super::super::handle_timers_batch(
+            State(st.clone()),
+            Extension(AuthedSub(None)),
+            tenant(),
+            None,
+            Bytes::from(raw.to_string()),
+        )
+        .await;
+        let (status, text) = body_of(resp).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+        let says: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(says["error"], "timers_bad_request", "{text}");
+        assert_eq!(says["reason"], "timers_payload_not_json", "{text}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

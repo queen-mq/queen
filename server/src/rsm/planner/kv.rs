@@ -81,9 +81,10 @@ use crate::rsm::effect::Effect;
 use crate::rsm::entry::{
     KvGot, KvOpOutcome, KvOutcome, KvPrecondition, KvReason, KvWrite, Outcome, RequestId,
 };
-use crate::rsm::store::rows::KvRow;
-use crate::rsm::store::{keys, Reads, TypedReads};
+use crate::rsm::store::rows::{self, KvRow};
+use crate::rsm::store::{keys, Keyspace, Reads, StoreError, TypedReads};
 
+use super::due::Judged;
 use super::{store_err, Overlay, Plan, Planned, Planner, Refusal};
 
 // ---------------------------------------------------------------------------
@@ -1522,51 +1523,60 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
     /// One bounded step of the leader's expiry sweep: at most `limit`
     /// `KvDelete`s for rows whose expiry
     /// is at or before `now` (the reader's boundary, §5.7), oldest first, read
-    /// off the expiry index — O(expired), never a scan of every key.
+    /// off the expiry index from where the walk over it is ([`super::due`]) —
+    /// O(expired), never a scan of every key. With them comes whether the step
+    /// stopped at one of its bounds: more can be due now, and the next step
+    /// goes on behind this one.
     ///
     /// A candidate is re-judged against the MERGED row: one that an entry in
     /// flight has rewritten (a new version) or already deleted is skipped, and
-    /// its index row is put right when that entry applies. Empty when nothing
-    /// is due; the batcher then logs nothing.
-    pub fn plan_kv_sweep(&self, ov: &Overlay, limit: usize) -> Result<Vec<Effect>, Refusal> {
+    /// its index row is put right when that entry applies. No effects when
+    /// nothing is due; the batcher then logs nothing.
+    pub fn plan_kv_sweep(
+        &self,
+        ov: &mut Overlay,
+        limit: usize,
+    ) -> Result<(Vec<Effect>, bool), Refusal> {
+        let mut effects = Vec::new();
         if limit == 0 {
-            return Ok(Vec::new());
+            return Ok((effects, false));
         }
         let now = self.now_us;
-        let mut due: Vec<(u64, Vec<u8>)> = Vec::new();
-        // Read a little past the limit, so a few candidates shadowed by the
-        // overlay do not starve the step.
-        let cap = limit.saturating_mul(2);
-        self.reads()
-            .scan_kv_expiry(cap, &mut |at, version, kv_key| {
-                if at > now {
-                    return false;
+        let mut walk = std::mem::take(&mut ov.expiry_walk);
+        walk.begin(self.owners().changes());
+        let mut judged = Judged::default();
+        let walked = self.walk_due(
+            Keyspace::KvExpiry,
+            &mut walk,
+            limit,
+            limit.saturating_mul(2),
+            &mut |k, v| {
+                let (Some((_, version)), Ok(kv_key)) =
+                    (keys::kv_expiry_parts(k), rows::kv_expiry_decode(v))
+                else {
+                    return Err(store_err(StoreError::corrupt(
+                        Keyspace::KvExpiry,
+                        "kv_expiry row",
+                    )));
+                };
+                // A key of a namespace that is not active here does not expire
+                // here: it moves (PLAN_GROUPS_AND_MOVES.md, the guard).
+                if !self.kv_is_active(ov, &mut judged, &kv_key)? {
+                    return Ok(false);
                 }
-                due.push((version, kv_key.to_vec()));
-                true
-            })
-            .map_err(store_err)?;
-        let mut effects = Vec::new();
-        for (version, kv_key) in due {
-            if effects.len() >= limit {
-                break;
-            }
-            let Some((tenant, ns, key)) = keys::kv_parts(&kv_key) else {
-                continue;
-            };
-            // A key of a namespace that is not active here does not expire
-            // here: it moves (PLAN_GROUPS_AND_MOVES.md, the guard).
-            if self.owners().any() && self.guard_kv(ov, &tenant, &ns, Some(&key)).is_err() {
-                continue;
-            }
-            match self.kv_row(ov, &tenant, &ns, &key)? {
-                Some(row) if row.version == version && !row.live(now) => {
-                    effects.push(Effect::KvDelete { tenant, ns, key });
+                let Some((tenant, ns, key)) = keys::kv_parts(&kv_key) else {
+                    return Ok(false);
+                };
+                let row = self.kv_row(ov, &tenant, &ns, &key)?;
+                if row.is_none_or(|row| row.version != version || row.live(now)) {
+                    return Ok(false);
                 }
-                _ => {}
-            }
-        }
-        Ok(effects)
+                effects.push(Effect::KvDelete { tenant, ns, key });
+                Ok(true)
+            },
+        )?;
+        ov.expiry_walk = walk;
+        Ok((effects, walked.more))
     }
 }
 

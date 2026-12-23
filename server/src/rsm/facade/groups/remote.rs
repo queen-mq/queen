@@ -1146,9 +1146,13 @@ impl RemoteGroup {
                     // runs: the next member is asked.
                     if let Answer::Err(WireErr::Retry(_) | WireErr::NoLeader) = &answer {
                         last = format!("member {} does not lead", self.members[i]);
+                        passed_over = true;
                         continue;
                     }
-                    self.next.store(i, Ordering::Relaxed);
+                    // It took what another could not: the next call begins here.
+                    if passed_over {
+                        self.asking.start_with(i);
+                    }
                     return Ok(answer);
                 }
                 // Not reached: nothing ran there.

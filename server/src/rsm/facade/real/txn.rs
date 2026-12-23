@@ -34,7 +34,9 @@ use crate::rsm::entry::{KvOpOutcome, KvPrecondition, Outcome, PushVerdict};
 use crate::rsm::planner::catalog::{CatalogCommand, CatalogOp};
 use crate::rsm::planner::kv::{self as kvp, KvOp};
 use crate::rsm::planner::positions::{parse_position_ops, PositionOp};
-use crate::rsm::planner::timers::{any_headers, parse_timer_ops, TimerOp};
+use crate::rsm::planner::timers::{
+    any_headers, check_payloads, parse_timer_ops, TimerOp, PAYLOAD_NOT_JSON,
+};
 use crate::rsm::planner::{AckStatus, AckTarget, Links, PushCommand, PushItem};
 use crate::rsm::qlog::codec;
 use crate::rsm::qlog::set::QLogReader;
@@ -383,9 +385,9 @@ impl RaftFacade {
     /// It gets the checks POST /timers makes (handlers/timers.rs and
     /// `Self::timers`): at most [`TIMER_OPS_MAX`] ops, names that fit the store
     /// with the route's slack (a schedule's partition becomes a key at the
-    /// fire), the horizon, and the payload ceiling. Without them a transaction
-    /// could schedule what the route refuses, and a key that does not fit stops
-    /// every node in apply.
+    /// fire), the horizon, the payload ceiling, and that a payload is JSON.
+    /// Without them a transaction could schedule what the route refuses, and a
+    /// key that does not fit stops every node in apply.
     fn txn_timers(
         &self,
         ctx: &ReqCtx,
@@ -412,6 +414,11 @@ impl RaftFacade {
                 "cluster_version",
                 "headers need every node on a broker that reads catalogue version 8",
             ));
+        }
+        // Not asked of a step's finish. Its prepare said yes, maybe on a node
+        // of an older release, and what it holds waits for this call.
+        if !matches!(ctx.cross, Some(CrossRole::Finish { .. })) {
+            check_payloads(&ops).map_err(|e| refuse(PAYLOAD_NOT_JSON, e.message))?;
         }
         if ops.len() > TIMER_OPS_MAX {
             return Err(refuse(

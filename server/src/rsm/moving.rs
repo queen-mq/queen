@@ -32,7 +32,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -572,6 +572,12 @@ pub struct OwnerStates {
     /// that name it.
     held: AtomicBool,
     sets: RwLock<Sets>,
+    /// How often what is active here may have changed
+    /// ([`OwnerStates::changes`]).
+    changes: AtomicU64,
+    /// Where the leader's fire step goes on, and how many changes it knew of
+    /// ([`OwnerStates::fires_from`]).
+    fires_from: Mutex<Option<(u64, Vec<u8>)>>,
     /// The backstop's hits in this group since the process began: a metric
     /// that must stay at zero (`queen_namespace_guard_backstop_hits_total`).
     backstop_hits: AtomicU64,
@@ -607,11 +613,55 @@ impl OwnerStates {
         self.held.store(false, Ordering::Release);
         let s = self.sets.read_unpoisoned();
         self.refresh_any(&s);
+        drop(s);
+        self.changed();
     }
 
     /// Whether the restore hold is on.
     pub fn held(&self) -> bool {
         self.held.load(Ordering::Acquire)
+    }
+
+    /// How often what is active here may have changed. A step of the leader
+    /// passes over the keys of a namespace that is not active here, and has
+    /// to go back for them once this has moved (`planner/due.rs`). It moves
+    /// when the planner plans a change of an owner row, which is in force for
+    /// all it plans after it, applied or not; and when this node ends its hold
+    /// or waits for other namespaces than before, which no row says.
+    pub fn changes(&self) -> u64 {
+        self.changes.load(Ordering::Acquire)
+    }
+
+    /// Something else is active here now: said after the lists say it.
+    fn changed(&self) {
+        self.changes.fetch_add(1, Ordering::Release);
+    }
+
+    /// The leader's fire step has judged every due timer before `key` of the
+    /// index, with `changes` changes known.
+    pub(crate) fn note_fires_from(&self, changes: u64, key: &[u8]) {
+        *self.fires_from.lock_unpoisoned() = Some((changes, key.to_vec()));
+    }
+
+    /// The first key of the index of due timers that can be one this group
+    /// still has to fire, as its leader's last fire step left it. `None`: the
+    /// index has to be read from its front, for no step ran yet, or something
+    /// else is active here since.
+    pub(crate) fn fires_from(&self) -> Option<Vec<u8>> {
+        let from = self.fires_from.lock_unpoisoned();
+        let (changes, key) = from.as_ref()?;
+        (*changes == self.changes()).then(|| key.clone())
+    }
+
+    /// Whether a namespace that lives here waits: all of them under the
+    /// restore hold, one the catalog has to confirm, or one that a move froze
+    /// and may still give back. Its timers come due here, and do not fire.
+    pub(crate) fn any_waits(&self) -> bool {
+        self.held()
+            || (self.any() && {
+                let s = self.sets.read_unpoisoned();
+                !s.unconfirmed.is_empty() || s.applied.values().any(|st| *st == OwnerState::Frozen)
+            })
     }
 
     /// The backstop refused an effect: a path skipped the guard.
@@ -800,6 +850,8 @@ impl OwnerStates {
         let mut s = self.sets.write_unpoisoned();
         s.planned.insert(k);
         self.refresh_any(&s);
+        drop(s);
+        self.changed();
     }
 
     /// A new leadership: what an older one planned is either applied (and in
@@ -810,6 +862,8 @@ impl OwnerStates {
         s.quiesced.clear();
         s.sealed.clear();
         self.refresh_any(&s);
+        drop(s);
+        *self.fires_from.lock_unpoisoned() = None;
     }
 
     /// A freeze of `k` that waits for the steps across namespaces open on it

@@ -29,8 +29,9 @@ use super::ports::free_ports;
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// One cluster at a time from this file and `txn_reserved.rs`, which opens
-/// its cluster with the helpers below (each runs three whole nodes).
+/// One cluster at a time from this file, `txn_reserved.rs`, `timers/switch.rs`
+/// and `timers/moved.rs`, which open theirs with the helpers below (each runs
+/// three whole nodes).
 pub(super) static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub(super) const TENANT: &str = crate::config::DEFAULT_TENANT;
@@ -62,7 +63,7 @@ pub(super) fn cluster_config(ports: &[u16], id: u64) -> ClusterConfig {
     .expect("cluster config")
 }
 
-fn opts() -> RaftOpts {
+pub(super) fn opts() -> RaftOpts {
     RaftOpts {
         exit_on_restart: false,
         purge_hold: Duration::from_secs(600),

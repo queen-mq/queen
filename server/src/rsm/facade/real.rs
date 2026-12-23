@@ -65,7 +65,8 @@ use crate::rsm::effect::{Pid, QueueConfig};
 use crate::rsm::entry::{Outcome, PopClaim, PushVerdict, RequestId};
 use crate::rsm::link::wire::Placement;
 use crate::rsm::planner::timers::{
-    list_limit, list_row_json, parse_timer_ops, peek_json, timers_results, TimerOp, TimersCommand,
+    check_payloads, list_limit, list_row_json, parse_timer_ops, peek_json, timers_results, TimerOp,
+    TimersCommand, PAYLOAD_NOT_JSON,
 };
 use crate::rsm::planner::{
     AckCommand, AckItem, AckStatus, AckTarget, DlqSnapshot, Links, PopCommand, PushCommand,
@@ -1148,6 +1149,13 @@ impl RaftFacade {
                 .read(|r| crate::rsm::moving::listed_in(r))
                 .map_err(|e| format!("read the moving flags: {e}"))?;
             engine.owners().set_applied(listed);
+            // The operator's switch over this group's timers, the same way:
+            // the row the store holds here (a restart's, or the one a received
+            // snapshot or a seed brought), then every entry apply runs.
+            let fires = store
+                .read(|r| crate::rsm::planner::timers::fire_flag_in(r))
+                .map_err(|e| format!("read the timers switch: {e}"))?;
+            engine.set_timers_fire(fires);
         }
         // Rule 4: a data group of a sub-cluster started from a restore or a
         // forced recovery serves no namespace until its node has checked the
@@ -6323,10 +6331,10 @@ pub(crate) fn timers_all_json<R: TypedReads + ?Sized>(
 
 impl RaftFacade {
     /// The receiver of a timers call: 025's validation and the frame packing
-    /// (O20 — the planner never packs), the R-108 key bound, then ONE
-    /// [`Command::Timers`] under the request's id, answered once its entry is
-    /// committed and applied (I4). A retry of the same request id is answered
-    /// from the recorded outcome (D6, I6).
+    /// (O20 — the planner never packs), that a payload is JSON, the R-108 key
+    /// bound, then ONE [`Command::Timers`] under the request's id, answered
+    /// once its entry is committed and applied (I4). A retry of the same
+    /// request id is answered from the recorded outcome (D6, I6).
     async fn timers_apply_impl(&self, ctx: ReqCtx, req: TimersReq) -> Result<TimersOut, RsmError> {
         let mut ops = parse_timer_ops(&req.ops, req.producer_sub.as_deref())
             .map_err(|e| timers_bad_request(e.message))?;
@@ -6335,6 +6343,10 @@ impl RaftFacade {
         {
             return Err(headers_need_version_8());
         }
+        check_payloads(&ops).map_err(|e| RsmError::Rejected {
+            code: PAYLOAD_NOT_JSON.into(),
+            message: e.message,
+        })?;
         if ops.is_empty() {
             return Ok(TimersOut {
                 results: Vec::new(),
@@ -6872,6 +6884,110 @@ impl Rsm for RaftFacade {
             Err(e) => {
                 tracing::warn!(target: "metrics", error = %e, "dead-letter depths unreadable");
                 Vec::new()
+            }
+        }
+    }
+
+    fn timers_due(&self) -> super::TimersDue {
+        use crate::rsm::moving::{sleeping, Asleep};
+        use crate::rsm::store::{keys, ram::names_end, Keyspace, StoreError};
+        // The count stops here, so a scrape costs the same however many timers
+        // an operator holds back.
+        const COUNT_MAX: i64 = 10_000;
+        // It stops here too, however few it has counted: the timers of a copy
+        // that a move brings in stand in the index as well, and are its
+        // source's to count, as they are its source's to fire.
+        const READ_MAX: usize = 50_000;
+        if self.health().role != "leader" {
+            return super::TimersDue::default();
+        }
+        let now_us = wall_micros();
+        // It begins where the next fire step does, behind the timers that the
+        // steps have passed over. When some of those wait here, or no step runs
+        // (a timer can then come in before that place), it begins at the front.
+        let owners = self.engine.owners();
+        let behind = self.engine.timers_fire() && !owners.any_waits();
+        let from = behind
+            .then(|| owners.fires_from())
+            .flatten()
+            .unwrap_or_default();
+        let read = self.store.read(|r| {
+            let moving: std::collections::BTreeSet<String> =
+                sleeping(r)?.into_iter().map(|k| k.tenant).collect();
+            let mut asleep = std::collections::BTreeMap::new();
+            for tenant in moving {
+                let of = Asleep::of(r, &tenant)?;
+                asleep.insert(tenant, of);
+            }
+            // Whether a queue is of such a copy: `names` is its tenant's name
+            // and its own, as a key holds them.
+            let sleeps = |names: &[u8]| -> crate::rsm::store::Result<bool> {
+                let Some((tenant, at)) = keys::read_name(names, 0) else {
+                    return Ok(false);
+                };
+                let Some((queue, _)) = keys::read_name(names, at) else {
+                    return Ok(false);
+                };
+                let Some(asleep) = asleep.get(&tenant) else {
+                    return Ok(false);
+                };
+                // A queue its first message has yet to make is of the tenant's
+                // default namespace.
+                let cfg = r.queue(&tenant, &queue)?;
+                let ns = cfg
+                    .as_ref()
+                    .map_or("", crate::rsm::owner::namespace_of_config);
+                Ok(asleep.has(ns))
+            };
+            let mut judged: std::collections::HashMap<Vec<u8>, bool> = Default::default();
+            let mut failed: Option<StoreError> = None;
+            let mut out = super::TimersDue::default();
+            let keys_read =
+                r.scan_raw(Keyspace::TimersDue, &from, &[], READ_MAX, &mut |key, _| {
+                    let Some(due_us) = keys::read_i64(key, 0) else {
+                        failed = Some(StoreError::corrupt(Keyspace::TimersDue, "timers_due key"));
+                        return false;
+                    };
+                    if due_us > now_us {
+                        return false;
+                    }
+                    if !asleep.is_empty() {
+                        let names = &key[8..];
+                        let names = &names[..names_end(names, 2).unwrap_or(names.len())];
+                        let passed = match judged.get(names) {
+                            Some(yes) => *yes,
+                            None => match sleeps(names) {
+                                Ok(yes) => {
+                                    judged.insert(names.to_vec(), yes);
+                                    yes
+                                }
+                                Err(e) => {
+                                    failed = Some(e);
+                                    return false;
+                                }
+                            },
+                        };
+                        if passed {
+                            return true;
+                        }
+                    }
+                    if out.count == 0 {
+                        out.oldest_late_ms = (now_us - due_us) / 1000;
+                    }
+                    out.count += 1;
+                    out.count < COUNT_MAX
+                })?;
+            if let Some(e) = failed {
+                return Err(e);
+            }
+            out.capped = out.count >= COUNT_MAX || keys_read >= READ_MAX;
+            Ok(out)
+        });
+        match read {
+            Ok(out) => out,
+            Err(e) => {
+                tracing::warn!(target: "metrics", error = %e, "due timers unreadable");
+                super::TimersDue::default()
             }
         }
     }

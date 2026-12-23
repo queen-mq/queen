@@ -2453,7 +2453,7 @@ const PREFIX_STRIPES: usize = 16;
 /// Where the first `names` escaped, terminated names of `key` end
 /// ([`super::keys::push_name`]); `None` when `key` holds fewer, or a byte
 /// sequence no name encoding produces.
-fn names_end(key: &[u8], names: usize) -> Option<usize> {
+pub(crate) fn names_end(key: &[u8], names: usize) -> Option<usize> {
     let mut at = 0;
     for _ in 0..names {
         loop {

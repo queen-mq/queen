@@ -95,7 +95,7 @@ use crate::rsm::dedup::DedupFront;
 use crate::rsm::effect::Effect;
 use crate::rsm::entry::{encode_entry, Entry, Outcome, RequestId};
 use crate::rsm::planner::kept::KeptOverlay;
-use crate::rsm::planner::timers::{TimerFireConfig, TimersCommand};
+use crate::rsm::planner::timers::{sets_fire_flag, TimerFireConfig, TimersCommand};
 pub use crate::rsm::planner::txn::{TxnCommand, TxnOutcome};
 use crate::rsm::planner::Refusal;
 use crate::rsm::planner::{
@@ -227,7 +227,9 @@ pub struct BatcherConfig {
     /// timer scheduled already due fires in the entry that schedules it.
     /// The programmatic default is OFF so the batcher's own tests plan exactly
     /// as before; [`BatcherConfig::from_env`] (every real node) turns it on.
-    /// It never stops for maintenance: 025's fire does not either.
+    /// It never stops for maintenance: 025's fire does not either. An operator
+    /// stops the fire of a running group (`crate::switches`, `timersFire`;
+    /// [`RunState::may_fire`]).
     pub timer_tick_ms: u64,
     /// The fire step's bounds and backoff.
     pub timer_fire: TimerFireConfig,
@@ -1161,6 +1163,10 @@ struct InFlightEntry {
     /// when the instrumentation is off (`QUEEN_RAFT_METRICS=0`), so the knob
     /// prices the clock read at propose too, not just the histogram write.
     proposed_at: Option<Instant>,
+    /// It turns the operator's switch over the timers, on or off: what the
+    /// switch says is not known until this entry applies
+    /// ([`RunState::may_fire`]).
+    sets_fire: bool,
 }
 
 impl InFlightEntry {
@@ -1333,6 +1339,8 @@ pub(crate) struct PlanOutput {
     /// The KV expiry sweep (WP-2.2) ran this cycle — whether or not it found
     /// anything due, so the driver clears its flag either way.
     kv_swept: bool,
+    /// ...and hit one of its bounds: more keys can have expired by now.
+    kv_sweep_more: bool,
     /// The timer fire step ran this cycle (WP-2.3), whatever it found.
     fired: bool,
     /// ...and hit one of its bounds: more timers are due now.
@@ -1380,6 +1388,7 @@ fn plan_fire_step<R: Reads + ?Sized>(
                     duplicates = report.duplicates,
                     backed_off = report.backed_off,
                     dead_lettered = report.dead_lettered,
+                    read = report.read,
                     more = report.more,
                     "timer fire step",
                 );
@@ -1834,9 +1843,11 @@ pub(crate) fn plan_cycle_blocking<S: Store + 'static>(
         // swept), and one command with its own minted id, answered by nobody.
         // A store refusal skips the step until the next tick.
         let mut kv_swept = false;
+        let mut kv_sweep_more = false;
         if let Some(limit) = kv_sweep_limit {
             kv_swept = true;
-            if let Ok(effects) = planner.plan_kv_sweep(ov, limit) {
+            if let Ok((effects, more)) = planner.plan_kv_sweep(ov, limit) {
+                kv_sweep_more = more;
                 if !effects.is_empty() {
                     let id = crate::util::uuidv7_bytes();
                     if entry
@@ -1920,6 +1931,7 @@ pub(crate) fn plan_cycle_blocking<S: Store + 'static>(
             expired,
             expire_more,
             kv_swept,
+            kv_sweep_more,
             fired,
             fire_more,
             maintained,
@@ -2036,6 +2048,9 @@ struct Launched {
     expire: bool,
     kv_sweep: bool,
     fire: bool,
+    /// One of its commands turns the operator's switch over the timers
+    /// ([`InFlightEntry::sets_fire`]).
+    sets_fire: bool,
     maintenance: bool,
     scanned: bool,
     trace: bool,
@@ -2978,12 +2993,31 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
                     self.queued() > 0
                         || ((self.expire_due
                             || self.kv_sweep_due
-                            || self.timers_due
+                            || (self.timers_due && self.may_fire())
                             || self.maintenance_due
                             || self.scan_due)
                             && !self.closing)
                 }
             }
+    }
+
+    /// Whether a fire step may run now: the operator's switch over the timers
+    /// (`crate::switches`, `timersFire`) as this group last applied it, and no
+    /// entry in flight that turns it. A fire planned after that entry would
+    /// land after it in the log, so after the operator was answered that the
+    /// timers stopped.
+    ///
+    /// [`Self::can_plan`] and [`Self::launch`] both ask it. With the switch
+    /// off the timers stay due (`timers_due`): a driver that found a cycle to
+    /// plan for them and then launched none would go round without ever
+    /// waiting, and answer nobody. Once the entry that turns it on has applied
+    /// the backlog fires at once, on the same `timers_due`.
+    fn may_fire(&self) -> bool {
+        self.engine.as_ref().is_none_or(|e| e.timers_fire())
+            && !self
+                .inflight
+                .iter()
+                .any(|e| e.sets_fire && e.resolved.is_none())
     }
 
     /// A closing driver (its command channel closed: the node is stopping)
@@ -3122,14 +3156,22 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
         let batch = self.drain_batch();
         let expire = steps && self.expire_due && !self.closing;
         let kv_sweep = steps && self.kv_sweep_due && !self.closing;
+        // The operator's switch over the timers turns in this cycle's entry:
+        // no timer fires in it, nor after it until it applies.
+        let sets_fire = batch.iter().any(
+            |s| matches!(&s.command, Command::Effects(c) if c.effects.iter().any(sets_fire_flag)),
+        );
         // WP-2.3: the fire step runs on its tick, and in any cycle that plans a
-        // timers command (a timer scheduled already due fires in its own entry).
+        // timers command (a timer scheduled already due fires in its own
+        // entry), never while the operator holds the timers back.
         let fire = self.cfg.timer_tick_ms > 0
             && !self.closing
+            && !sets_fire
             && ((steps && self.timers_due)
                 || batch
                     .iter()
-                    .any(|s| matches!(s.command, Command::Timers(_))));
+                    .any(|s| matches!(s.command, Command::Timers(_))))
+            && self.may_fire();
         let maintenance = steps && self.maintenance_due && !self.closing;
         let scanned = steps && self.scan_due && !self.closing;
         if batch.is_empty() && !expire && !kv_sweep && !fire && !maintenance && !scanned {
@@ -3300,6 +3342,7 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
             expire,
             kv_sweep,
             fire,
+            sets_fire,
             maintenance,
             scanned,
             trace,
@@ -3332,6 +3375,7 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
             expire: _,
             kv_sweep,
             fire,
+            sets_fire,
             maintenance,
             scanned: _,
             trace,
@@ -3455,21 +3499,12 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
             self.expire_due = out.expire_more;
         }
         if out.kv_swept {
-            // A step that deleted its full limit leaves the sweep due, so the
-            // next cycle sweeps again at once, as the timer fire and the
-            // request-id expiry do: at one step a tick, keys with a TTL
-            // written faster than the limit a second (a `once()` gate per
-            // message) were never all swept, and piled up in RAM. Read from
-            // the entry, so the single planner and the lanes agree; a client's
-            // KV deletes in the same entry can only add one more sweep.
-            let limit = self.cfg.kv_sweep_limit.max(1);
-            self.kv_sweep_due = out.entry.as_ref().is_some_and(|e| {
-                e.effects
-                    .iter()
-                    .filter(|x| matches!(x, Effect::KvDelete { .. }))
-                    .count()
-                    >= limit
-            });
+            // A step that hit a bound leaves the sweep due, so the next cycle
+            // sweeps again at once, as the timer fire and the request-id
+            // expiry do: at one step a tick, keys with a TTL written faster
+            // than the limit a second (a `once()` gate per message) were never
+            // all swept, and piled up in RAM.
+            self.kv_sweep_due = out.kv_sweep_more;
         }
         if out.fired {
             // A step that hit a bound runs again at once; otherwise the next
@@ -3560,8 +3595,11 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
         // index: the planner thread is free, and routing and proposing this one
         // no longer idles it. Not after a cycle that deferred commands: those
         // go back to the front of the queue and must be planned before later
-        // arrivals.
+        // arrivals. Not after one that turns the operator's switch over the
+        // timers either: this entry is in flight only once it is proposed, and
+        // [`Self::may_fire`] would not see it yet.
         if has_entry
+            && !sets_fire
             && !out.slots.iter().any(|s| matches!(s, Slot::Deferred(_)))
             && self.can_prefetch()
         {
@@ -3711,7 +3749,7 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
                     .drain_to_propose
                     .record_dur(started.elapsed());
             }
-            self.propose(seq, index, entry, waiters, bytes);
+            self.propose(seq, index, entry, waiters, bytes, sets_fire);
             for h in fire_after.drain(..) {
                 h.fire();
             }
@@ -3830,6 +3868,7 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
         entry: Arc<Entry>,
         waiters: Vec<Waiter>,
         bytes: Bytes,
+        sets_fire: bool,
     ) {
         let planned = entry.clone();
         let term = self.planning_term.unwrap_or(0);
@@ -3843,6 +3882,7 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
             timed_out: false,
             committed: false,
             proposed_at: crate::rsm::timing::stamp(),
+            sets_fire,
         });
         // §13.5 `propose.sent`: the entry is about to reach the replicator; the
         // client is still waiting and the outcome is UNKNOWN (D6, I6). A crash
@@ -4695,6 +4735,7 @@ mod waiter_tests {
             timed_out: false,
             committed: false,
             proposed_at: None,
+            sets_fire: false,
         };
         (e, answers)
     }

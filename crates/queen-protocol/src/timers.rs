@@ -2,8 +2,9 @@
 //!
 //! A timer is a message that has not been pushed yet. At `deliverAt` the broker
 //! deletes the row and pushes the frame in one transaction, so the payload is
-//! carried here exactly as the queue will carry it: **base64**, because it is
-//! bytes and not necessarily JSON.
+//! carried here as the queue will carry it: the **base64** of one JSON document.
+//! Other bytes are a `400` (`timers_payload_not_json`): no consumer could read
+//! that message.
 //!
 //! Four rules of this wire, each one a place where a client gets it wrong
 //! quietly:
@@ -121,8 +122,8 @@ pub struct TimerOperation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub txn: Option<String>,
 
-    /// The message body, base64. Use [`TimerOperation::schedule`] rather than
-    /// setting this by hand.
+    /// The message body: one JSON document, in base64. Use
+    /// [`TimerOperation::schedule`] rather than setting this by hand.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payload: Option<String>,
 
@@ -151,7 +152,7 @@ pub struct TimerOperation {
 
 impl TimerOperation {
     /// A schedule (or, with [`TimerOperation::reschedule`], the identical
-    /// upsert under an existing key).
+    /// upsert under an existing key). `payload` is one JSON document.
     ///
     /// `delay_ms` may be negative or zero: that timer fires on the first sweep
     /// cycle, which is a declared behaviour and not an accident.

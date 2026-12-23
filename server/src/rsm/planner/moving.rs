@@ -1846,15 +1846,33 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
         ns: &str,
         queue: Option<&str>,
     ) -> Result<(), Refusal> {
+        match self.not_active(ov, tenant, ns, queue)? {
+            None => Ok(()),
+            Some(refusal) => Err(refusal),
+        }
+    }
+
+    /// The refusal of a write to namespace `ns` of `tenant`, which is not
+    /// active here; `None` when it is. `Err`: the store did not answer, so
+    /// nobody knows. The leader's fire step and its KV sweep ask which of the
+    /// two it is: they do not read a key again that they passed over because
+    /// its namespace is not active here ([`super::due`]).
+    pub(super) fn not_active(
+        &self,
+        ov: &Overlay,
+        tenant: &str,
+        ns: &str,
+        queue: Option<&str>,
+    ) -> Result<Option<Refusal>, Refusal> {
         let k = NsKey::new(tenant, ns);
         let home_k = NsKey::new(tenant, "");
         let check_self = self.cfg.owners.might(&k);
         let check_home = !ns.is_empty() && self.cfg.owners.might(&home_k);
         if !check_self && !check_home {
-            return Ok(());
+            return Ok(None);
         }
         if self.cfg.owners.held() {
-            return Err(Refusal::retry(
+            return Ok(Some(Refusal::retry(
                 "unavailable",
                 "this sub-cluster was restored or recovered: it serves no namespace until it \
                  has checked the catalog's moves",
@@ -1880,16 +1898,16 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
             };
             match row.map(|r| r.here(self.me())) {
                 Some(crate::rsm::moving::Here::Frozen { .. }) => {
-                    return Err(Refusal::retry(
+                    return Ok(Some(Refusal::retry(
                         "unavailable",
                         format!(
                             "namespace {ns:?} is pausing while it moves to another sub-cluster; \
                              this call runs once the move is done or called off"
                         ),
-                    ));
+                    )));
                 }
-                Some(crate::rsm::moving::Here::Moved { to }) => return Err(wrong(to)),
-                Some(crate::rsm::moving::Here::Arriving { from }) => return Err(wrong(from)),
+                Some(crate::rsm::moving::Here::Moved { to }) => return Ok(Some(wrong(to))),
+                Some(crate::rsm::moving::Here::Arriving { from }) => return Ok(Some(wrong(from))),
                 _ => {}
             }
         }
@@ -1912,21 +1930,23 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
                 };
                 match hrow.map(|r| r.here(self.me())) {
                     Some(crate::rsm::moving::Here::Frozen { .. }) => {
-                        return Err(Refusal::retry(
+                        return Ok(Some(Refusal::retry(
                             "unavailable",
                             format!(
                                 "tenant {tenant:?}'s home is pausing while it moves to another \
                                  sub-cluster; this call runs once the move is done or called off"
                             ),
-                        ));
+                        )));
                     }
-                    Some(crate::rsm::moving::Here::Moved { to }) => return Err(wrong(to)),
-                    Some(crate::rsm::moving::Here::Arriving { from }) => return Err(wrong(from)),
+                    Some(crate::rsm::moving::Here::Moved { to }) => return Ok(Some(wrong(to))),
+                    Some(crate::rsm::moving::Here::Arriving { from }) => {
+                        return Ok(Some(wrong(from)))
+                    }
                     _ => {}
                 }
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     /// The label a first contact may stamp on a queue it makes: its name's,

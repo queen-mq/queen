@@ -13,7 +13,10 @@
 //!   cancel before due → never fires; the backoff/DLQ path; a retried request
 //!   id answered from the recorded outcome; list and count; a clean restart.
 //!
-//! The kill -9 half (no durable point) is `timers_crash.rs`.
+//! The kill -9 half (no durable point) is `timers_crash.rs`; the operator's
+//! switch over the fire is `timers/switch.rs`; timers that are due in a group
+//! where their namespace is not active are `timers/moved.rs`; what a payload
+//! may be is `timers/payload.rs`.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -38,6 +41,10 @@ use crate::rsm::planner::timers::{
 use crate::rsm::planner::Overlay;
 use crate::rsm::store::rows::timer_due_us;
 use crate::rsm::store::{Store, TypedReads};
+
+pub(super) mod moved;
+mod payload;
+mod switch;
 
 // ---------------------------------------------------------------------------
 // Builders

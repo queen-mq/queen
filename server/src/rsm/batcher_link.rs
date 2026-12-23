@@ -399,6 +399,7 @@ fn plan_link<S: Store>(
         expired: false,
         expire_more: false,
         kv_swept: false,
+        kv_sweep_more: false,
         fired: false,
         fire_more: false,
         maintained: false,
@@ -693,6 +694,10 @@ impl<S: Store + 'static, R: Replicator> RunState<S, R> {
             expire: false,
             kv_sweep: false,
             fire: false,
+            // A source's entry may turn the switch over the timers. No fire
+            // step runs before the promotion's entry has applied
+            // ([`RunState::check_promotion`]), and every one of these with it.
+            sets_fire: false,
             maintenance: false,
             scanned: false,
             trace: false,

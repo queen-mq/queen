@@ -24,6 +24,7 @@
 //! | `dedup` | one occurrence per frame | remove `(offset, created_at)`: an offset is unique in its partition |
 //! | `request_ids` | first writer wins | drop iff tagged `T` (a second writer never enters a kept overlay) |
 //! | `timers` | patched by `TimerBackoff` | drop / re-fold from the entries still in flight / keep ([`TimerSlot`]) |
+//! | `timers_walk`, `expiry_walk` | where a leader's step goes on | remember a key that `T` wrote before that place ([`super::due`]) |
 //! | `next_pid`, `next_kv_version`, `max_now_us`, `max_created_at_us` | running maxima | recomputed from the committed bases and the remaining entries' own maxima |
 //!
 //! The `created` flag is the non-idempotent one: a partition created in flight
@@ -34,7 +35,7 @@
 //! rebuilds from the same in-flight list and the same committed read. That is
 //! what [`KeptOverlay::diff`] checks, and `rsm::tests::keep_overlay` asserts it
 //! after every cycle of a mixed workload whose entries land out of step with
-//! planning.
+//! planning. Only the two walks differ: a rebuilt overlay's begin at the front.
 //!
 //! # What it does NOT do
 //!
@@ -823,6 +824,7 @@ impl Overlay {
         // maps change here without their log (`Overlay::maps_log`).
         debug_assert_eq!(self.saves, 0, "an entry landed under an open savepoint");
         for eff in &e.effects {
+            self.note_landed(eff);
             match eff {
                 Effect::QueueUpsert { tenant, queue, .. } => {
                     drop_if_tagged(&mut self.queues, &(tenant.clone(), queue.clone()), tag)?;
