@@ -4571,21 +4571,28 @@ impl RaftFacade {
             // The clock read is gated on the knob (`stamp` is `None` when
             // metrics are off) so the ablation prices it, not just the record.
             let r0 = crate::rsm::timing::stamp();
-            let out = render_pop_blocking(
-                &store,
-                &reader,
-                &encryption,
-                &tenant,
-                &queue,
-                &group,
-                &worker,
-                auto_ack,
-                &claims,
-                frames,
-                route_frames,
-                &echo,
-                &mut sink,
-            );
+            // An answer sent whole that finds no room to grow gives its room
+            // back and is built again once there is room for twice as much.
+            let out = loop {
+                let out = render_pop_blocking(
+                    &store,
+                    &reader,
+                    &encryption,
+                    &tenant,
+                    &queue,
+                    &group,
+                    &worker,
+                    auto_ack,
+                    &claims,
+                    frames,
+                    route_frames,
+                    &echo,
+                    &mut sink,
+                );
+                if !sink.start_over() {
+                    break out;
+                }
+            };
             if let Some(r0) = r0 {
                 crate::rsm::timing::metrics()
                     .pop_read
@@ -5020,7 +5027,7 @@ fn render_pop_body(
                         out.push_str(",\"offset\":");
                         out.push_str(&msg_off.to_string());
                         out.push('}');
-                        sink.settle(&out).map_err(|_| STOPPED.to_string())?;
+                        sink.settle(&mut out).map_err(|_| STOPPED.to_string())?;
                         count += 1;
                         let lag_ms =
                             (now_ms - own_stamp.unwrap_or(created_at_us) / 1000).max(0) as u64;

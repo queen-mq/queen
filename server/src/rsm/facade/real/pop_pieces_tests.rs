@@ -614,6 +614,138 @@ async fn many_large_pops_against_a_small_budget_all_complete() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A first piece that finds no room to grow goes out as it is. Until
+/// 2026-12-23 it waited while it held what it had, and the pop was refused
+/// after two seconds: five of them could fill the budget and wait for each
+/// other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_first_piece_that_cannot_grow_goes_out_as_it_is() {
+    let (f, dir) = open("first-piece");
+    push_n(&f, "q", 300, 3000).await;
+    let (claims, infos) = claims_of(&f, "q", 300);
+    let want = old_answer(&f, "q", &claims, &infos, &PopEcho::default());
+    let budget = ByteBudget::new("t", 256 * 1024);
+    // Another answer holds the rest, for as long as this one runs.
+    let other = budget.try_acquire(192 * 1024).unwrap();
+    let echo = PopEcho::default();
+    let (got, whole) = new_answer(&f, "q", &claims, &infos, echo, &budget, 128 * 1024).await;
+    assert!(got == want.as_bytes(), "the answer, whole");
+    assert!(!whole, "in pieces");
+    drop(other);
+    assert_eq!(budget.stats().held_bytes, 0);
+    f.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two answers sent whole that both hold room and both need more: one gives
+/// back what it holds and waits for twice as much, holding nothing, and the
+/// other goes on with it. Until 2026-12-23 each waited for the other's, and
+/// both were refused.
+#[test]
+fn whole_answers_that_cannot_grow_take_turns() {
+    const PART: usize = 100 * 1024;
+    let budget = ByteBudget::new("t", 256 * 1024);
+    let both_hold = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let answers: Vec<_> = (0..2)
+        .map(|_| {
+            let (budget, both_hold) = (budget.clone(), both_hold.clone());
+            std::thread::spawn(move || {
+                let within = Deadline::after(Duration::from_secs(20));
+                let mut sink = Sink::whole(budget, false, within, POP_ANSWER_MARGIN);
+                let mut renders = 0;
+                loop {
+                    renders += 1;
+                    let mut out = Vec::new();
+                    let mut got = sink.reserve_vec(&mut out, PART);
+                    if got.is_ok() {
+                        out.resize(PART, 0);
+                        if renders == 1 {
+                            both_hold.wait();
+                        }
+                        got = sink.reserve_vec(&mut out, PART);
+                    }
+                    if !sink.start_over() {
+                        return (got, renders);
+                    }
+                }
+            })
+        })
+        .collect();
+    let mut renders = 0;
+    for a in answers {
+        let (got, n) = a.join().unwrap();
+        assert_eq!(got, Ok(()), "neither is refused");
+        renders += n;
+    }
+    assert!(
+        (3..=4).contains(&renders),
+        "{renders} renders of two answers"
+    );
+    assert_eq!(budget.stats().held_bytes, 0);
+}
+
+/// A pop sent whole, as JSON and as stored records, that finds no room to
+/// grow is rendered again once there is room, and is the same answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_whole_answer_without_room_is_rendered_again() {
+    const ROOM: usize = 300 * 1024;
+    let (f, dir) = open("again");
+    // Text that does not compress: stored records travel compressed.
+    let mut seed = 1u64;
+    let mut noise = || {
+        (0..190).fold(String::new(), |mut s, _| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            s.push_str(&format!("{seed:016x}"));
+            s
+        })
+    };
+    for frames in [false, true] {
+        let q = if frames { "records" } else { "json" };
+        for from in [0, 100, 200] {
+            let items: Vec<serde_json::Value> = (from..from + 100)
+                .map(|i| {
+                    serde_json::json!({
+                        "queue": q, "partition": "p1", "transactionId": format!("t{i}"),
+                        "payload": {"i": i, "s": noise()},
+                    })
+                })
+                .collect();
+            let raw = serde_json::json!({ "items": items })
+                .to_string()
+                .into_bytes();
+            f.push(ctx(10), PushReq { raw }).await.expect("push");
+        }
+        let budget = ByteBudget::new("t", 4 << 20);
+        // Another answer leaves room for a part of this one, then goes.
+        let other = budget.try_acquire((4 << 20) - ROOM).unwrap();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            drop(other);
+        });
+        let mut c = ctx(20);
+        c.pop_frames = frames;
+        c.answers = Some(Budget(budget.clone()));
+        let out = f.pop_wildcard(c, pop_req(q, false)).await.expect("a pop");
+        if frames {
+            let records = out.frames.as_ref().expect("stored records");
+            assert!(records.len() > ROOM, "{} bytes", records.len());
+        } else {
+            assert!(out.body.len() > ROOM, "{} bytes", out.body.len());
+            let v: serde_json::Value = serde_json::from_str(&out.body).expect("json");
+            let msgs = v["messages"].as_array().unwrap();
+            assert_eq!(msgs.len(), 300);
+            let in_order = msgs.iter().enumerate().all(|(i, m)| m["data"]["i"] == i);
+            assert!(in_order, "each message once, in order");
+        }
+        drop(out);
+        assert_eq!(budget.stats().held_bytes, 0);
+    }
+    f.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn pop_req(queue: &str, auto_ack: bool) -> PopReq {
     PopReq {
         queue: queue.into(),

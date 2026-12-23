@@ -12,6 +12,13 @@
 //!   buffer grows, and waits in a channel of one, so a pop holds about three
 //!   pieces (one written, one waiting, one being built), not the whole batch.
 //!
+//! An answer never waits for room while it holds some: answers that each hold a
+//! part and wait for the rest wait for each other. Until 2026-12-23 the first
+//! piece, and an answer sent whole, did: with the budget full of them nothing
+//! moved for two seconds, then most were refused. One that can be cut sends
+//! what it has instead; one that cannot gives its room back, waits for twice as
+//! much and starts over ([`Sink::start_over`]).
+//!
 //! The render thread drives a [`Sink`]; the route reads a [`PopStream`].
 
 use std::pin::Pin;
@@ -188,6 +195,8 @@ impl futures_util::Stream for PopStream {
 /// Why a render stopped early.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stop {
+    /// No room to grow now, and nothing was sent: [`Sink::start_over`].
+    Again,
     /// No room for the first piece within its wait: nothing was sent, the
     /// pop answers `429`.
     Overloaded,
@@ -228,6 +237,8 @@ pub struct Sink {
     sent_bytes: usize,
     /// autoAck without room: the rest of this answer is not charged.
     unbudgeted: bool,
+    /// The room this answer asked for when it stopped to start over.
+    again_with: usize,
     pub stop: Option<Stop>,
 }
 
@@ -256,6 +267,7 @@ impl Sink {
             pieces_sent: 0,
             sent_bytes: 0,
             unbudgeted: false,
+            again_with: 0,
             stop: None,
         }
     }
@@ -304,11 +316,12 @@ impl Sink {
             // double to 128 MiB for a 64 MiB answer.
             let mut cap = need.max(out.capacity().saturating_mul(2).min(self.piece));
             if !self.try_charge(cap) {
-                // A later piece with messages in it goes out as it is
-                // rather than wait while holding part of the budget (eight
-                // renders each holding half a piece and waiting for the
-                // other half would wait for each other).
-                if self.pieces_sent > 0 && self.msgs_in_piece > 0 {
+                // A piece with messages in it goes out as it is rather than
+                // wait while holding part of the budget (eight renders each
+                // holding half a piece and waiting for the other half would
+                // wait for each other). An answer that holds nothing yet
+                // waits for its first room below, and may still be refused.
+                if self.can_cut() && (self.pieces_sent > 0 || self.permit.is_some()) {
                     self.flush(out)?;
                     cap = est.max(FREE_BYTES);
                 }
@@ -322,7 +335,7 @@ impl Sink {
 
     /// [`Sink::reserve`] for a stored-records answer (`frames=true`): its
     /// counts are written in front, so it is never cut in pieces; its buffer
-    /// is paid as it grows (wait, then `429`).
+    /// is paid as it grows (no room: [`Sink::start_over`]).
     pub fn reserve_vec(&mut self, out: &mut Vec<u8>, est: usize) -> Result<(), ()> {
         let need = out.len() + est;
         if need > out.capacity() {
@@ -336,12 +349,39 @@ impl Sink {
     /// After a write: a message that came out longer than its estimate (JSON
     /// escapes) may have grown the buffer on its own; pay for it.
     #[inline]
-    pub fn settle(&mut self, out: &String) -> Result<(), ()> {
+    pub fn settle(&mut self, out: &mut String) -> Result<(), ()> {
         let cap = out.capacity();
         if cap > FREE_BYTES && cap as u64 > self.permit.as_ref().map_or(0, |p| p.bytes()) {
+            if self.can_cut() && !self.try_charge(cap) {
+                // As in `reserve`: out as it is, without the spare half its
+                // buffer got when it doubled.
+                out.shrink_to_fit();
+                return self.flush(out);
+            }
             return self.charge(cap);
         }
         Ok(())
+    }
+
+    /// Whether what is written so far can go out as a piece.
+    fn can_cut(&self) -> bool {
+        self.piece != usize::MAX && self.msgs_in_piece > 0
+    }
+
+    /// After a render that stopped: whether to render again, from the start.
+    /// It stopped because it could not grow ([`Stop::Again`]): what it held
+    /// goes back, and it waits here, holding nothing, for all it asked for,
+    /// which is twice what it had. So answers take turns, and a large one
+    /// starts over a few times at most. No room within the wait: `false`,
+    /// the pop is refused (an autoAck one is written without the budget).
+    pub fn start_over(&mut self) -> bool {
+        if self.stop != Some(Stop::Again) {
+            return false;
+        }
+        self.stop = None;
+        self.permit = None;
+        self.msgs_in_piece = 0;
+        self.charge(self.again_with).is_ok()
     }
 
     /// The wait the budget gets now.
@@ -397,20 +437,23 @@ impl Sink {
 
     /// [`Sink::try_charge`], else wait: the first piece waits its short wait
     /// and then refuses (`429`), or sends anyway for autoAck; a later piece
-    /// waits up to [`piece_stall`] and then is cut.
+    /// waits up to [`piece_stall`] and then is cut. One that holds room does
+    /// not wait for more: it starts over ([`Sink::start_over`]).
     fn charge(&mut self, cap: usize) -> Result<(), ()> {
         if self.try_charge(cap) {
             return Ok(());
         }
         let cap = cap.min(self.budget.cap_bytes() as usize);
-        let held = self.permit.as_ref().map_or(0, |p| p.bytes() as usize);
-        let more = cap.saturating_sub(held);
-        match self.budget.acquire_blocking(more, self.wait()) {
+        if self.permit.is_some() {
+            // Only before anything was sent: a later piece can always be cut.
+            debug_assert_eq!(self.pieces_sent, 0);
+            self.again_with = cap;
+            self.stop = Some(Stop::Again);
+            return Err(());
+        }
+        match self.budget.acquire_blocking(cap, self.wait()) {
             Ok(p) => {
-                match &mut self.permit {
-                    Some(mine) => mine.absorb(p),
-                    None => self.permit = Some(p),
-                }
+                self.permit = Some(p);
                 Ok(())
             }
             Err(_) if self.pieces_sent == 0 && self.auto_ack => {
@@ -537,7 +580,7 @@ impl Sink {
                 inc(&counters().cut);
                 return (None, true);
             }
-            (_, Some(Stop::Overloaded)) => {
+            (_, Some(Stop::Overloaded | Stop::Again)) => {
                 inc(&counters().refused);
                 Some(Err(super::RsmError::Overloaded {
                     retry_after_s: crate::memguard::retry_after_s(),
