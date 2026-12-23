@@ -1377,6 +1377,68 @@ fn a_namespace_that_leaves_ends_its_waiting_answers_unanswered() {
     }
 }
 
+/// The same for a command that runs while its namespace leaves: its change is
+/// made, its answer does not wait on it yet. The namespace's flag waits for it,
+/// so the answer ends with the others. Until 2026-12-23 it did not: the answer
+/// found its parts gone, took their change for durable and said done, and a
+/// message acked at the freeze came back from the sub-cluster the namespace
+/// went to (seed 403 of `home_sim`).
+#[test]
+fn a_command_that_runs_while_its_namespace_leaves_is_not_answered_done() {
+    use crate::rsm::planner::{AckCommand, AckStatus};
+    let mut h = H::new("leaves-under");
+    h.queue(
+        "q",
+        QueueConfig {
+            namespace: Some("jns1".to_string()),
+            ..qcfg()
+        },
+    );
+    // The group is loaded: a command runs on this thread from here on.
+    assert!(h.wildcard("q", "g", "w0").is_empty());
+    let pid = h.push("q", "p0", &["a"]);
+    for what in ["claim", "ack"] {
+        let cmd = match what {
+            "claim" => Command::PopWildcard(h.pop_cmd("q", "g", "w1")),
+            _ => {
+                assert_eq!(h.wildcard("q", "g", "w1").len(), 1, "the claim, durable");
+                Command::Ack(AckCommand {
+                    request_id: h.rid(),
+                    targets: vec![h.ack_target(pid, "q", "g", "w1", &[("a", AckStatus::Ok)])],
+                })
+            }
+        };
+        // The namespace leaves on apply's thread, between this thread's change
+        // and the registration of its answer.
+        let leaves = Arc::new(std::sync::Mutex::new(None));
+        let (slot, me) = (leaves.clone(), std::thread::current().id());
+        let (e, store) = (h.e.clone(), h.store.clone());
+        let armed = crate::rsm::faults::arm_test_point("consume.answer.before_wait", move || {
+            let mut slot = slot.lock().unwrap();
+            if std::thread::current().id() == me && slot.is_none() {
+                let (e, store) = (e.clone(), store.clone());
+                let (gone, wait) = std::sync::mpsc::channel();
+                *slot = Some(std::thread::spawn(move || {
+                    let k = crate::rsm::owner::NsKey::new(T, "jns1");
+                    let n = store.read(|r| e.forget_namespace(r, &k));
+                    let _ = gone.send(());
+                    n.expect("read")
+                }));
+                let _ = wait.recv_timeout(std::time::Duration::from_millis(300));
+            }
+            None
+        });
+        let mut rx = h.later(cmd);
+        drop(armed);
+        let gone = leaves.lock().unwrap().take().expect("the hook ran");
+        assert_eq!(gone.join().unwrap(), 1, "{what}: its group left");
+        match rx.try_recv() {
+            Ok(Reply::Retry { .. }) => {}
+            other => panic!("the {what}'s change never reached the log: {other:?}"),
+        }
+    }
+}
+
 /// A tenant's home that leaves takes the groups of every namespace no row
 /// places with it, and leaves those of a placed one. Until 2026-12-22 it took
 /// those of its own queues alone: an ack of a queue whose label a first push

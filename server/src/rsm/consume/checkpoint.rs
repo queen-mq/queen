@@ -70,6 +70,8 @@ impl Engine {
         let Some(tx) = sink.take() else {
             return Some(reply);
         };
+        #[cfg(test)]
+        crate::rsm::faults::test_point("consume.answer.before_wait");
         let n = deps.rows.len() + deps.cats.len();
         let id = {
             let mut a = lock(&self.answers);

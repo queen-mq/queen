@@ -384,6 +384,8 @@ pub struct Engine {
     /// answer waited on them was answered `Done` (the parts looked durable)
     /// for a change that never reached the log, and one a checkpoint had
     /// already carried could be answered `Retry` before it was marked sent.
+    /// EXCLUSIVELY too while a namespace's groups are forgotten
+    /// ([`Engine::forget_namespace`]).
     pub(crate) serving: RwLock<()>,
     /// When this node's term began (leases acquired before it are foreign).
     pub(crate) term_start_us: AtomicI64,
@@ -787,12 +789,19 @@ impl Engine {
     /// checkpoint the freeze refused were answered done, so an acked message
     /// came back from the sub-cluster the namespace went to, and two workers
     /// held one message (Jepsen mv-queue-step, mv-queue-move, 2026-12-20).
+    ///
+    /// Every command running now ends first ([`Engine::serving`]): one that
+    /// passed the guard a moment before the flag leaves no group behind, and
+    /// its answer waits with the others before they end here. Until 2026-12-23
+    /// it found its parts gone and answered done. (A command waits for nothing
+    /// apply does: it reads the store live, never behind its entry gate.)
     pub fn forget_namespace<R: Reads + ?Sized>(
         &self,
         r: &R,
         k: &crate::rsm::owner::NsKey,
     ) -> StoreResult<usize> {
         use crate::rsm::owner;
+        let _fence = write(&self.serving);
         let home = k.namespace.is_empty();
         let placed = match home {
             true => owner::placed_namespaces(r, &k.tenant)?,
