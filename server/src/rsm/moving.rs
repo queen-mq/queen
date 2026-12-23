@@ -263,6 +263,10 @@ pub struct OwnerRow {
     /// While `moved`: until when the rows are kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_until_us: Option<i64>,
+    /// While `arriving`: the copy is whole, and takes nothing more
+    /// ([`MoveOp::Close`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub closed: bool,
 }
 
 /// What an owner row means for the group that holds it.
@@ -297,6 +301,7 @@ impl OwnerRow {
             deadline_us: None,
             kv_next: None,
             keep_until_us: None,
+            closed: false,
         }
     }
 
@@ -910,6 +915,9 @@ pub enum MoveOp {
     },
     /// Source, after the keep time: the kept rows go.
     Cleanup { spec: MoveSpec, limit: u32 },
+    /// Target, before the two sides are compared: the copy is whole. From
+    /// here on it takes no import and no clear of this move.
+    Close { spec: MoveSpec },
 }
 
 impl MoveOp {
@@ -926,7 +934,8 @@ impl MoveOp {
             | MoveOp::Expire { spec }
             | MoveOp::RestoredAway { spec }
             | MoveOp::RestoredHold { spec }
-            | MoveOp::Cleanup { spec, .. } => Some(spec),
+            | MoveOp::Cleanup { spec, .. }
+            | MoveOp::Close { spec } => Some(spec),
             MoveOp::Record { .. } => None,
         }
     }

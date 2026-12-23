@@ -2861,6 +2861,79 @@ async fn a_driver_that_dies_after_the_give_away_leaves_the_target_to_take_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The driver sends a call again when no answer comes, and the first one may
+/// still be on its way. An import and a clear that arrive once the two sides
+/// were compared are refused: until 2026-12-23 the target took them until it
+/// took the namespace, and served an older value, or no rows at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_takes_nothing_more_once_it_was_compared() {
+    let dir = scratch("late-import");
+    let gs = open_groups(&dir, 50).await;
+    let g0: &dyn Rsm = &*gs[0];
+    billing_workload(g0).await;
+    // The rows as an early pass of the copy reads them: `rate` is 2.
+    let early = g0
+        .moving(
+            ctx(),
+            MoveReq::Rows {
+                tenant: TENANT.into(),
+                namespace: "billing".into(),
+                cursor: Default::default(),
+                max_bytes: 4 << 20,
+                at_least: 0,
+                cut: Vec::new(),
+            },
+        )
+        .await
+        .expect("the source's rows");
+    let MoveOut::Rows { mut rows, next, .. } = early else {
+        panic!("rows answered something else");
+    };
+    assert!(next.is_none() && !rows.is_empty(), "one page");
+    rows.retain(|r| r.ks != crate::rsm::store::Keyspace::Partitions.slot() as u8);
+    kv(
+        g0,
+        json!([{"op": "put", "ns": "billing", "key": "rate", "value": {"v": 3}, "forever": true}]),
+    )
+    .await
+    .expect("kv");
+    let before = rows_of(&gs[0], "billing");
+    let opts = MoveOptions {
+        die_after: Some("givenAway"),
+        ..MoveOptions::default()
+    };
+    let s = spec("m-late", "billing", 0, 1);
+    let e = mover::run(&groups_of(&gs, 0, 1), s.clone(), opts, &|_p| {})
+        .await
+        .expect_err("the driver died");
+    assert_eq!(e.code, mover::DRIVER_DIED, "{}", e.message);
+    let import = MoveOp::Import {
+        spec: s.clone(),
+        rows,
+        appends: Vec::new(),
+    };
+    let clear = MoveOp::Clear {
+        spec: s,
+        limit: 2_000,
+    };
+    let late = [
+        write(&*gs[1], import).await.is_err(),
+        write(&*gs[1], clear).await.is_err(),
+    ];
+    assert_eq!(watch(&gs, 1).await.taken, 1);
+    let r = kv(
+        &*gs[1],
+        json!([{"op": "get", "ns": "billing", "key": "rate"}]),
+    )
+    .await
+    .expect("the target serves it");
+    assert_eq!(r[0]["value"], json!({"v": 3}), "the last value: {r:?}");
+    assert_eq!(rows_of(&gs[1], "billing"), before, "every row is there");
+    assert_eq!(late, [true, true], "a late import and a late clear");
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_driver_that_dies_after_the_freeze_leaves_the_source_to_thaw_and_the_target_to_drop() {
     let dir = scratch("died-frozen");

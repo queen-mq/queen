@@ -12,7 +12,8 @@
 //!    before the freeze's deadline, which the source keeps by its own clock.
 //! 5. The last records, then every row of the namespace, after the target
 //!    cleared what the records left behind.
-//! 6. Compare both sides. A difference calls the move off.
+//! 6. The target closes the copy, and both sides are compared. A difference
+//!    calls the move off.
 //! 7. The source gives the namespace away: the decision. Then the target
 //!    takes it, raising its KV counter above the source's, and the tenant's
 //!    default group records where it lives.
@@ -1742,9 +1743,15 @@ async fn run_copy(run: &mut Run<'_>, s: &Survey) -> Result<(), MoveFailed> {
     }
     run.unfollow().await;
     run.progress.rows_copied = rows;
-    // 7. Compare.
-    let a = digest(&*run.g.source, &spec, &run.cut()).await?;
-    let b = digest(&*run.g.target, &spec, &[]).await?;
+    // 7. Compare, once the target takes nothing more of the copy: a call sent
+    //    twice may still arrive.
+    let cut = run.cut();
+    let (a, b) = tokio::join!(digest(&*run.g.source, &spec, &cut), async {
+        let close = MoveOp::Close { spec: spec.clone() };
+        write(&*run.g.target, &spec.tenant, close).await?;
+        digest(&*run.g.target, &spec, &[]).await
+    });
+    let (a, b) = (a?, b?);
     if a != b {
         return Err(MoveFailed::of(
             "copy_differs",

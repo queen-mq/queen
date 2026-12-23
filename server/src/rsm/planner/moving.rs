@@ -37,6 +37,8 @@ pub const SAME_SUB_CLUSTER: &str = "same_sub_cluster";
 /// An import's records do not follow what their partition holds here (no
 /// row, or a gap): the move cannot go on from this copy.
 pub const MOVE_IMPORT_GAP: &str = "move_import_gap";
+/// The copy of the arriving namespace is whole: it takes nothing more.
+pub const COPY_CLOSED: &str = "copy_closed";
 /// This group holds data of the namespace while not its owner.
 pub const NAMESPACE_HAS_DATA: &str = "namespace_has_data";
 
@@ -141,6 +143,7 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
                 version,
             } => self.plan_record(ov, tenant, namespace, *group, *version),
             MoveOp::Cleanup { spec, limit } => self.plan_cleanup(ov, spec, *limit),
+            MoveOp::Close { spec } => self.plan_close(ov, spec),
         }
     }
 
@@ -604,6 +607,35 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
         }
     }
 
+    /// The copy of an arriving namespace is whole: what the two sides are
+    /// compared by from here on is what the target takes. The driver sends a
+    /// call again when no answer comes, and the first one may still be on its
+    /// way: landed after the comparison, an import would put an older row
+    /// back and a clear would drop them all, with nothing left to notice it.
+    fn plan_close(&self, ov: &mut Overlay, spec: &MoveSpec) -> Planned {
+        let row = self.arriving(ov, spec)?;
+        if row.closed {
+            return Ok(Plan::Empty(Outcome::Empty));
+        }
+        let closed = OwnerRow {
+            closed: true,
+            ..row
+        };
+        let effects = self.owner_put(ov, &spec.key(), Some(&closed))?;
+        self.logged(ov, effects)
+    }
+
+    /// The copy of an arriving namespace still takes rows and records.
+    fn copy_is_open(&self, ov: &Overlay, spec: &MoveSpec) -> Result<(), Refusal> {
+        if self.arriving(ov, spec)?.closed {
+            return Err(refuse(
+                COPY_CLOSED,
+                "the copy of the namespace is whole and was compared: it takes nothing more",
+            ));
+        }
+        Ok(())
+    }
+
     fn plan_import(
         &self,
         ov: &mut Overlay,
@@ -611,7 +643,7 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
         rows: &[crate::rsm::moving::WireRow],
         appends: &[ImportAppend],
     ) -> Planned {
-        self.arriving(ov, spec)?;
+        self.copy_is_open(ov, spec)?;
         let mut effects = Vec::new();
         // Where each partition whose row this import carries stands once the
         // row lands (`None`: the row goes).
@@ -725,7 +757,7 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
 
     fn plan_clear(&self, ov: &mut Overlay, spec: &MoveSpec, limit: u32) -> Planned {
         use crate::rsm::store::Keyspace;
-        self.arriving(ov, spec)?;
+        self.copy_is_open(ov, spec)?;
         // Anything left but the partitions and the queues (which the import
         // of the rows writes again)? Nothing: done.
         let mut left = false;
