@@ -83,7 +83,7 @@ pub(crate) fn arm(sh: &mut Shard, gid: Gid, pid: Pid, now_us: i64, grace_us: i64
     if part.queued {
         // Still in the ready list: claimable again, and news to the group.
         part.ready_stale = false;
-        gs.g.bump();
+        gs.news(pid);
         return true;
     }
     part.queued = true;
@@ -104,7 +104,7 @@ pub(crate) fn arm(sh: &mut Shard, gid: Gid, pid: Pid, now_us: i64, grace_us: i64
             idle.push(due, gid, pid);
         }
     }
-    gs.g.bump();
+    gs.news(pid);
     true
 }
 
@@ -613,7 +613,7 @@ impl Engine {
         match step {
             PopStep::Taken => Ok(None),
             PopStep::Refuse(r) => Err(r),
-            PopStep::Walked(walk, g, pinned) => {
+            PopStep::Walked(walk, place) => {
                 let Walk {
                     claims,
                     deps,
@@ -629,9 +629,11 @@ impl Engine {
                     // Nothing: hold a long poll (its group's registration
                     // commits meanwhile), answer the rest empty — once a
                     // registration it made is durable.
-                    if let (true, Some(g)) = (c.wait && kind != Kind::Discover, g) {
+                    if let (true, Some(place)) = (c.wait && kind != Kind::Discover, place) {
                         if let Some(tx) = sink.take() {
-                            self.park(&g, c.clone(), pinned, tx, now);
+                            #[cfg(test)]
+                            self.parking();
+                            self.park(place, c.clone(), tx, now);
                             return Ok(None);
                         }
                     }
@@ -682,7 +684,7 @@ impl Engine {
                 // group can register against it; without a create config it
                 // answers empty.
                 let Some(create) = c.create_cfg.as_ref().filter(|_| may_make) else {
-                    return Ok(PopStep::Walked(Walk::default(), None, None));
+                    return Ok(PopStep::Walked(Walk::default(), None));
                 };
                 let mut q = create.clone();
                 q.created_at_us = now;
@@ -706,9 +708,11 @@ impl Engine {
                     deps,
                     ..Walk::default()
                 };
-                return Ok(PopStep::Walked(w, Some(g), None));
+                let place = Place::of(&g, None);
+                return Ok(PopStep::Walked(w, Some(place)));
             }
         };
+        let place = Place::of(&g, None);
         if g.cfg().meta.is_none() {
             // First contact (§8, 004 the-registrar): one GroupUpsert built from
             // the pop-carried intent.
@@ -730,7 +734,7 @@ impl Engine {
         let budget = budget_of(c.budget);
         let max_parts = width(c, &g);
         self.walk_group(fr, &g, c, now, budget, max_parts, &mut walk)?;
-        Ok(PopStep::Walked(walk, Some(g), None))
+        Ok(PopStep::Walked(walk, Some(place)))
     }
 
     /// The group's catalog version still owed to the log, if any.
@@ -1117,16 +1121,17 @@ impl Engine {
             )? {
                 return Ok(PopStep::Refuse(refused));
             }
-            return Ok(PopStep::Walked(Walk::default(), None, None));
+            return Ok(PopStep::Walked(Walk::default(), None));
         };
         // No such partition: empty, and not held (a pinned long poll parks
         // on its partition; the facade parks this one itself).
         let Some(pid) = r.pid_of(&c.tenant, &c.queue, name)? else {
-            return Ok(PopStep::Walked(Walk::default(), None, None));
+            return Ok(PopStep::Walked(Walk::default(), None));
         };
         if r.is_garbage(pid)? {
-            return Ok(PopStep::Walked(Walk::default(), None, None));
+            return Ok(PopStep::Walked(Walk::default(), None));
         }
+        let place = Place::of(&g, Some(pid));
         let mut deps = Deps::default();
         let registered = g.cfg().meta.is_some();
         let seed = if registered {
@@ -1186,7 +1191,6 @@ impl Engine {
                     ..Walk::default()
                 },
                 None,
-                None,
             ));
         }
         let cfg = g.cfg();
@@ -1233,7 +1237,7 @@ impl Engine {
             grace,
             &mut walk,
         )?;
-        Ok(PopStep::Walked(walk, Some(g), Some(pid)))
+        Ok(PopStep::Walked(walk, Some(place)))
     }
 
     /// The registrar's queue-wide bulk seed (004:243-296): every part without
@@ -1339,7 +1343,7 @@ impl Engine {
                 max_parts = max_parts.saturating_sub(1);
             }
         }
-        Ok(PopStep::Walked(walk, None, None))
+        Ok(PopStep::Walked(walk, None))
     }
 
     /// Serve one parked waiter again: the waiter back when it found nothing
@@ -1477,7 +1481,28 @@ pub(crate) enum PopStep {
     /// The command was held (a load runs): the sink is taken.
     Taken,
     Refuse(Refusal),
-    /// The walk ran: its claims, the group a long poll parks on, the pinned
-    /// partition.
-    Walked(Walk, Option<Arc<Group>>, Option<Pid>),
+    /// The walk ran: its claims, and where a long poll that found nothing
+    /// waits.
+    Walked(Walk, Option<Place>),
+}
+
+/// Where a pop that finds nothing waits.
+pub(crate) struct Place {
+    pub g: Arc<Group>,
+    /// The partition a pop by name waits for.
+    pub pinned: Option<Pid>,
+    /// [`Group::wake_seq`] before the look: what became claimable after it is
+    /// looked at again ([`Engine::park`]).
+    pub seq: u64,
+}
+
+impl Place {
+    /// Taken before the look.
+    fn of(g: &Arc<Group>, pinned: Option<Pid>) -> Place {
+        Place {
+            g: g.clone(),
+            pinned,
+            seq: g.wake_seq.load(Ordering::SeqCst),
+        }
+    }
 }

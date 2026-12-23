@@ -1466,6 +1466,151 @@ fn a_parked_pop_is_answered_empty_when_its_wait_ends() {
     assert!(took < std::time::Duration::from_secs(10), "{took:?}");
 }
 
+/// What `rx` answers within `ms`, checkpoints committing meanwhile.
+fn claims_within(
+    h: &mut H,
+    rx: &mut tokio::sync::oneshot::Receiver<Reply>,
+    ms: u64,
+) -> Option<Vec<PopClaim>> {
+    let start = std::time::Instant::now();
+    while start.elapsed() < std::time::Duration::from_millis(ms) {
+        h.checkpoint();
+        match rx.try_recv() {
+            Ok(Reply::Done {
+                outcome: Outcome::Pop(p),
+                ..
+            }) => return Some(p.claims),
+            Ok(other) => panic!("{other:?}"),
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(1)),
+        }
+    }
+    None
+}
+
+/// A pop whose wait ends while its group still loads is not told that the
+/// queue is empty: it gets what the load finds, and is answered empty when the
+/// load found nothing. Only its answer's deadline ends it sooner.
+#[test]
+fn a_wait_that_ends_during_the_load_gets_what_the_load_finds() {
+    for (tag, holds, answer_ms) in [
+        ("park-load", true, 30_000),
+        ("park-load-empty", false, 30_000),
+        ("park-load-late", true, 400),
+    ] {
+        let mut h = H::new(tag);
+        h.queue("q", qcfg());
+        if holds {
+            h.push("q", "p0", &["a"]);
+        }
+        h.failover();
+        // Every load's place is taken: the group's waits its turn.
+        let max = h.e.k.loads_max;
+        h.e.loading.fetch_add(max, Ordering::AcqRel);
+        let mut c = h.pop_cmd("q", "g", "w1");
+        c.wait = true;
+        c.deadline_us = wall_us() + answer_ms * 1000;
+        c.wait_until_us = Some(wall_us() + 1_000);
+        let Served::Later(mut rx) = h.e.serve(&Command::PopWildcard(c), wall_us()) else {
+            panic!("{tag}: answered at once");
+        };
+        assert_eq!(
+            claims_within(&mut h, &mut rx, 200),
+            None,
+            "{tag}: not loaded"
+        );
+        if answer_ms < 1000 {
+            let got = claims_within(&mut h, &mut rx, 5_000).expect("its deadline came");
+            assert!(got.is_empty(), "{tag}");
+        }
+        h.e.loading.fetch_sub(max, Ordering::AcqRel);
+        let g = super::state::lock(&h.e.load_wait).pop_front();
+        h.e.spawn_load(g.expect("the load that waits"));
+        if answer_ms >= 1000 {
+            let got = claims_within(&mut h, &mut rx, 5_000).expect("loaded: answered");
+            assert_eq!(got.len(), usize::from(holds), "{tag}");
+        }
+        h.e.wait_loads();
+    }
+}
+
+/// A pop of one partition by name that finds nothing goes on waiting, and holds
+/// up none of its group's other pops: each gets what comes for it, whoever
+/// parked first.
+#[test]
+fn a_pinned_pop_that_waits_holds_up_no_other() {
+    let mut h = H::new("pinned-ahead");
+    let mut pids = Vec::new();
+    for part in ["p0", "p1", "p2"] {
+        let pid = h.push("q", part, &["a"]);
+        only(h.pinned("q", part, "g", "w"));
+        h.ack(pid, "q", "g", "w", &[("a", AckStatus::Ok)]);
+        pids.push(pid);
+    }
+    h.now = wall_us();
+    let mut polls = Vec::new();
+    for part in [Some("p0"), Some("p1"), None] {
+        let mut c = h.pop_cmd("q", "g", part.unwrap_or("any"));
+        c.partition = part.map(str::to_string);
+        c.wait = true;
+        c.deadline_us = wall_us() + 60_000_000;
+        polls.push(h.later(match part {
+            Some(_) => Command::PopPinned(c),
+            None => Command::PopWildcard(c),
+        }));
+    }
+    // The last to park gets its message first, then the one before it.
+    for (n, part) in [(2, "p2"), (1, "p1"), (0, "p0")] {
+        h.push("q", part, &["b"]);
+        let got = claims_within(&mut h, &mut polls[n], 2_000);
+        let got = got.unwrap_or_else(|| panic!("{part}: its message is there, its pop waits"));
+        assert_eq!(only(got).pid, pids[n], "{part}");
+    }
+    let g = super::state::read(&h.e.reg)
+        .get(T, "q", "g")
+        .expect("the group");
+    assert_eq!(g.parked(), 0, "nobody waits any more");
+}
+
+/// A message that comes after a pop looked and before it parked is handed to
+/// it: by whoever queued the message, or by the pop's own second look. Else it
+/// waited for the next message, or for the end of the poll.
+#[test]
+fn a_message_that_comes_while_a_pop_parks_is_not_missed() {
+    for part in [None, Some("p0")] {
+        let mut h = H::new("park-race");
+        let pid = h.push("q", "p0", &["a"]);
+        only(h.wildcard("q", "g", "w0"));
+        h.ack(pid, "q", "g", "w0", &[("a", AckStatus::Ok)]);
+        h.now = wall_us();
+        let mut c = h.pop_cmd("q", "g", "w1");
+        c.partition = part.map(str::to_string);
+        c.wait = true;
+        c.deadline_us = wall_us() + 60_000_000;
+        let cmd = match part {
+            Some(_) => Command::PopPinned(c),
+            None => Command::PopWildcard(c),
+        };
+        let (looked, has_looked) = std::sync::mpsc::channel();
+        let (go, may_go) = std::sync::mpsc::channel::<()>();
+        *super::state::lock(&h.e.at_park) = Some(Box::new(move || {
+            looked.send(()).expect("the test waits");
+            may_go.recv().expect("the test goes on");
+        }));
+        let (e, now) = (h.e.clone(), h.now);
+        let pop = std::thread::spawn(move || match e.serve(&cmd, now) {
+            Served::Later(rx) => rx,
+            _ => panic!("answered at once"),
+        });
+        has_looked.recv().expect("it found nothing");
+        h.push("q", "p0", &["b"]);
+        go.send(()).expect("it parks");
+        let mut rx = pop.join().expect("parked");
+        let got = claims_within(&mut h, &mut rx, 2_000);
+        let got = got.unwrap_or_else(|| panic!("by name {part:?}: the message waits, so does it"));
+        assert_eq!(only(got).start_offset, 1, "by name: {part:?}");
+    }
+}
+
 #[test]
 fn a_claim_nobody_receives_is_released() {
     let mut h = H::new("dropped-answer");

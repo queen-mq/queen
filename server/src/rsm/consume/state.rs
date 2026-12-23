@@ -394,6 +394,15 @@ pub(crate) struct GroupShard {
     /// away from the front stays in its slot as a stale entry, and a dropped
     /// one can leave a ghost slot: see [`GroupShard::forget_cold`]).
     pub cold: HashSet<Pid>,
+    /// Parked pops of one partition by name, by that partition, oldest first.
+    /// Here, and not in one list with the pops of the whole queue: whatever
+    /// makes the partition claimable finds them under the lock it holds
+    /// ([`GroupShard::news`]), and none stands before a pop that waits for
+    /// something else.
+    pub pinned: HashMap<Pid, VecDeque<Waiter>>,
+    /// Partitions of `pinned` that became claimable since the last pass
+    /// ([`super::Engine::serve_group`]).
+    pub woken: Vec<Pid>,
 }
 
 impl GroupShard {
@@ -403,7 +412,18 @@ impl GroupShard {
             parts: HashMap::new(),
             ready: VecDeque::new(),
             cold: HashSet::new(),
+            pinned: HashMap::new(),
+            woken: Vec::new(),
         }
+    }
+
+    /// `pid` became claimable: the group's pops look again, those that wait
+    /// for it by name first.
+    pub fn news(&mut self, pid: Pid) {
+        if self.pinned.contains_key(&pid) {
+            self.woken.push(pid);
+        }
+        self.g.bump();
     }
 
     /// Queue `pid` as a cold entry at the back of the ready list, unless it is
@@ -415,7 +435,7 @@ impl GroupShard {
         }
         self.ready.push_back(pid);
         self.g.ready_n.fetch_add(1, Ordering::AcqRel);
-        self.g.bump();
+        self.news(pid);
         true
     }
 
@@ -548,6 +568,8 @@ pub(crate) struct GroupSt {
     pub held: Vec<Held>,
     /// Partitions created while the load ran (attached when it ends).
     pub late: Vec<Pid>,
+    /// Parked pops of the whole queue, oldest first. Those of one partition
+    /// by name wait in its shard ([`GroupShard::pinned`]).
     pub waiters: VecDeque<Waiter>,
     /// Catalog effects owed to the log (the registration `GroupUpsert`, a pop's
     /// implicit `QueueUpsert`), their versions and answers waiting on them.
@@ -579,8 +601,11 @@ pub(crate) struct Group {
     pub ready_n: AtomicUsize,
     /// The shard a wildcard walk starts at (rotates).
     pub rr: AtomicUsize,
-    /// Parked waiters (read without the `st` lock by the wake path).
+    /// Parked pops of the whole queue (read without the `st` lock by the wake
+    /// path).
     pub waiting: AtomicUsize,
+    /// Parked pops of one partition by name, in all the shards.
+    pub pinned: AtomicUsize,
     /// Bumped whenever a part becomes claimable (a waiter re-checks it).
     pub wake_seq: AtomicU64,
     /// Dropped (deleted, or a leadership change reset the engine): nothing
@@ -620,6 +645,7 @@ impl Group {
             ready_n: AtomicUsize::new(0),
             rr: AtomicUsize::new(0),
             waiting: AtomicUsize::new(0),
+            pinned: AtomicUsize::new(0),
             wake_seq: AtomicU64::new(0),
             dead: std::sync::atomic::AtomicBool::new(false),
             whole: std::sync::atomic::AtomicBool::new(load == Load::Full),
@@ -647,8 +673,17 @@ impl Group {
         self.tenant == tenant && self.queue == queue && self.name == name
     }
 
+    /// Something became claimable. `SeqCst`, as the reads and the counts it
+    /// is checked against: a pop that parks says so and then looks here, this
+    /// says so and then looks for parked pops, and one of the two must see the
+    /// other.
     pub fn bump(&self) {
-        self.wake_seq.fetch_add(1, Ordering::AcqRel);
+        self.wake_seq.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// The pops parked in the group, of the whole queue and by name.
+    pub fn parked(&self) -> usize {
+        self.waiting.load(Ordering::SeqCst) + self.pinned.load(Ordering::SeqCst)
     }
 
     /// One part fewer in the ready lists.

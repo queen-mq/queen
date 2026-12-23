@@ -617,7 +617,7 @@ impl Engine {
     pub(crate) fn drop_group_with(&self, g: &Arc<Group>, waiting: Waiting) {
         g.dead.store(true, Ordering::Release);
         write(&self.reg).remove(g.id);
-        let (waiters, held, cat_waiters) = {
+        let (mut waiters, held, cat_waiters) = {
             let mut st = lock(&g.st);
             st.dropped = true;
             g.sync_whole(&st);
@@ -628,9 +628,6 @@ impl Engine {
             )
         };
         g.waiting.store(0, Ordering::Release);
-        for w in waiters {
-            let _ = w.sink.send(Engine::empty_pop());
-        }
         if !held.is_empty() {
             // Re-run against whatever takes the name next — on the serve
             // thread: this may be apply's.
@@ -644,6 +641,7 @@ impl Engine {
             let Some(gs) = sh.groups.remove(&g.id) else {
                 continue;
             };
+            waiters.extend(gs.pinned.into_values().flatten());
             for (pid, p) in gs.parts {
                 settled.extend(p.waiters.iter().map(|(a, _)| *a));
                 if let Some(w) = p.cur.worker() {
@@ -657,6 +655,9 @@ impl Engine {
                     }
                 }
             }
+        }
+        for w in waiters {
+            let _ = w.sink.send(Engine::empty_pop());
         }
         match waiting {
             Waiting::Settle => {

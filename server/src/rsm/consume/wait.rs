@@ -1,10 +1,12 @@
 //! Long polls held on the leader, and the engine's clock work.
 //!
-//! A `wait` pop that finds nothing parks in its group ([`Engine::park`]). When a
-//! part of the group becomes claimable (an append, a released or expired
+//! A `wait` pop that finds nothing parks in its group ([`Engine::park`]): in
+//! the line of the whole queue, or in the line of the partition it names. When
+//! a part of the group becomes claimable (an append, a released or expired
 //! lease, a hold running out) the group is queued for the engine's serve
-//! thread, which re-runs the oldest waiter first; a waiter whose deadline
-//! (minus the reply margin) comes is answered empty. The same thread runs the
+//! thread, which re-runs the line of that partition and the queue's, each from
+//! its oldest waiter until one finds nothing; a waiter whose deadline (minus
+//! the reply margin) comes is answered empty. The same thread runs the
 //! timers (lease expiries, delay and window holds), the transaction
 //! reservations' TTL and, when a new leader's pause ends, the commands held
 //! through it. [`super::Engine::tick`] runs the same work from the facade's
@@ -19,7 +21,8 @@ use std::time::Duration;
 use crate::rsm::effect::Pid;
 use crate::rsm::planner::PopCommand;
 
-use super::state::{lock, read, Gid, Group, Waiter, SHARDS};
+use super::pop::Place;
+use super::state::{lock, read, shard_of, Gid, Group, Load, Waiter, SHARDS};
 use super::Engine;
 
 /// How often a parked pop without a deadline is looked at again (its caller
@@ -91,13 +94,13 @@ pub(crate) struct WakeQ {
     pub gids: VecDeque<Gid>,
     pub queued: HashSet<Gid>,
     /// When parked waiters come due: `(the instant their pop expires,
-    /// their group)`, one entry per park. A sweep visits only the groups
-    /// whose entries came due (an entry whose waiter was served already
-    /// finds nothing), never every group that has a waiter: at 10k queues
-    /// the old whole-set sweep ran on every wake, held this queue's lock
-    /// across a parked x parked scan, and stalled apply's wakes behind it
+    /// their group, the partition they name)`, one entry per park. A sweep
+    /// visits only the lines whose entries came due (an entry whose waiter was
+    /// served already finds nothing), never every group that has a waiter: at
+    /// 10k queues the old whole-set sweep ran on every wake, held this queue's
+    /// lock across a parked x parked scan, and stalled apply's wakes behind it
     /// (2026-09-30: the leader applied 52 entries/s, 1.3 s behind).
-    pub due: BinaryHeap<Reverse<(i64, Gid)>>,
+    pub due: BinaryHeap<Reverse<(i64, Gid, Option<Pid>)>>,
     pub stop: bool,
     /// Something besides a group needs the thread (the pause, a nudge).
     pub nudged: bool,
@@ -118,12 +121,11 @@ fn due_at(until_us: Option<i64>, now: i64) -> i64 {
 }
 
 impl Engine {
-    /// Park a long-poll pop in its group.
+    /// Park a long-poll pop that found nothing at `place`.
     pub(crate) fn park(
         &self,
-        g: &Arc<Group>,
+        place: Place,
         cmd: PopCommand,
-        pinned: Option<crate::rsm::effect::Pid>,
         sink: tokio::sync::oneshot::Sender<crate::rsm::batcher::Reply>,
         now: i64,
     ) {
@@ -146,30 +148,69 @@ impl Engine {
             let _ = sink.send(Engine::empty_pop());
             return;
         }
-        let seq = g.wake_seq.load(Ordering::Acquire);
+        let Place { g, pinned, seq } = place;
         let until_us = self.waits_until(&cmd);
         let due = due_at(until_us, now);
-        {
-            let mut st = lock(&g.st);
-            if st.dropped {
-                drop(st);
-                let _ = sink.send(Engine::empty_pop());
-                return;
-            }
-            st.waiters.push_back(Waiter {
-                cmd,
-                pinned,
-                sink,
-                until_us,
-            });
-            g.waiting.fetch_add(1, Ordering::AcqRel);
+        let mut w = Some(Waiter {
+            cmd,
+            pinned,
+            sink,
+            until_us,
+        });
+        if self.line(&g, pinned, |q| q.extend(w.take())).is_none() {
+            let _ = w.expect("not parked").sink.send(Engine::empty_pop());
+            return;
         }
         self.waking.parked.fetch_add(1, Ordering::AcqRel);
-        lock(&self.waking.q).due.push(Reverse((due, g.id)));
-        // Something became claimable between the empty walk and the park.
-        if g.wake_seq.load(Ordering::Acquire) != seq {
+        lock(&self.waking.q).due.push(Reverse((due, g.id, pinned)));
+        // Something became claimable after the look that found nothing began:
+        // whoever made it so may have found nobody waiting.
+        if g.wake_seq.load(Ordering::SeqCst) != seq {
+            if let Some(pid) = pinned {
+                if let Some(gs) = lock(&self.shards[shard_of(pid)]).groups.get_mut(&g.id) {
+                    gs.woken.push(pid);
+                }
+            }
             self.wake_group(g.id);
         }
+    }
+
+    /// `f` over one line of `g`: the parked pops of the whole queue, or those
+    /// of partition `pid` by name ([`super::state::GroupShard::pinned`]). `None`
+    /// when `g` is gone: nothing parks there any more.
+    fn line<T>(
+        &self,
+        g: &Arc<Group>,
+        pid: Option<Pid>,
+        f: impl FnOnce(&mut VecDeque<Waiter>) -> T,
+    ) -> Option<T> {
+        let Some(pid) = pid else {
+            let mut st = lock(&g.st);
+            if st.dropped {
+                return None;
+            }
+            let out = f(&mut st.waiters);
+            g.waiting.store(st.waiters.len(), Ordering::SeqCst);
+            return Some(out);
+        };
+        let mut sh = lock(&self.shards[shard_of(pid)]);
+        let gs = sh.groups.get_mut(&g.id)?;
+        let q = gs.pinned.entry(pid).or_default();
+        let before = q.len();
+        let out = f(q);
+        let after = q.len();
+        if after == 0 {
+            gs.pinned.remove(&pid);
+        }
+        if gs.pinned.is_empty() {
+            gs.woken.clear();
+        }
+        if after >= before {
+            g.pinned.fetch_add(after - before, Ordering::SeqCst);
+        } else {
+            g.pinned.fetch_sub(before - after, Ordering::SeqCst);
+        }
+        Some(out)
     }
 
     /// Queue a group for the serve thread (when it has waiters).
@@ -177,7 +218,7 @@ impl Engine {
         let Some(g) = read(&self.reg).by_id.get(&gid).cloned() else {
             return;
         };
-        if g.waiting.load(Ordering::Acquire) > 0 {
+        if g.parked() > 0 {
             let mut w = lock(&self.waking.q);
             if w.queued.insert(gid) {
                 w.gids.push_back(gid);
@@ -212,39 +253,47 @@ impl Engine {
             .ok();
     }
 
-    /// Serve a woken group's waiters, oldest first, until one finds nothing.
+    /// Serve a woken group: the pops that wait by name for a partition that
+    /// became claimable (they can take nothing else), then those of the whole
+    /// queue.
     pub(crate) fn serve_group(&self, g: &Arc<Group>) {
-        loop {
-            let seq = g.wake_seq.load(Ordering::Acquire);
-            let w = {
-                let mut st = lock(&g.st);
-                match st.waiters.pop_front() {
-                    Some(w) => {
-                        g.waiting.fetch_sub(1, Ordering::AcqRel);
-                        w
-                    }
-                    None => return,
+        if g.pinned.load(Ordering::SeqCst) > 0 {
+            for s in self.shards.iter() {
+                let woken = match lock(s).groups.get_mut(&g.id) {
+                    Some(gs) => std::mem::take(&mut gs.woken),
+                    None => continue,
+                };
+                for pid in woken {
+                    self.serve_line(g, Some(pid));
                 }
+            }
+        }
+        self.serve_line(g, None);
+    }
+
+    /// Serve one line of a group, its oldest pop first, until one finds
+    /// nothing: then there is nothing for those behind it either.
+    fn serve_line(&self, g: &Arc<Group>, pid: Option<Pid>) {
+        loop {
+            let seq = g.wake_seq.load(Ordering::SeqCst);
+            let Some(Some(w)) = self.line(g, pid, |q| q.pop_front()) else {
+                return;
             };
             self.waking.parked_sub(1);
-            let now = self.now_us();
-            match self.retry_waiter(g, w, now) {
-                None => continue, // answered: the next one
-                Some(w) => {
-                    let mut st = lock(&g.st);
-                    if st.dropped {
-                        drop(st);
-                        let _ = w.sink.send(Engine::empty_pop());
-                        return;
-                    }
-                    st.waiters.push_front(w);
-                    g.waiting.fetch_add(1, Ordering::AcqRel);
-                    drop(st);
-                    self.waking.parked.fetch_add(1, Ordering::AcqRel);
-                    if g.wake_seq.load(Ordering::Acquire) == seq {
-                        return;
-                    }
-                }
+            let mut w = self.retry_waiter(g, w, self.now_us());
+            if w.is_none() {
+                continue; // answered: the next one
+            }
+            if self
+                .line(g, pid, |q| q.push_front(w.take().expect("one")))
+                .is_none()
+            {
+                let _ = w.expect("not parked").sink.send(Engine::empty_pop());
+                return;
+            }
+            self.waking.parked.fetch_add(1, Ordering::AcqRel);
+            if g.wake_seq.load(Ordering::SeqCst) == seq {
+                return;
             }
         }
     }
@@ -256,54 +305,64 @@ impl Engine {
         cmd.wait_until_us.into_iter().chain(last).min()
     }
 
-    /// Answer the waiters whose deadline came (or whose caller left), in the
-    /// groups whose due entries came.
+    /// Answer the waiters whose wait is over (or whose caller left), in the
+    /// lines whose due entries came.
     fn sweep_deadlines(&self, now: i64) {
-        let mut gids: Vec<Gid> = {
+        let mut due: Vec<(Gid, Option<Pid>)> = {
             let mut w = lock(&self.waking.q);
             let mut out = Vec::new();
-            while let Some(Reverse((due, gid))) = w.due.peek().copied() {
-                if due > now {
+            while let Some(Reverse((at, gid, pid))) = w.due.peek().copied() {
+                if at > now {
                     break;
                 }
                 w.due.pop();
-                out.push(gid);
+                out.push((gid, pid));
             }
             out
         };
-        if gids.is_empty() {
+        if due.is_empty() {
             return;
         }
-        gids.sort_unstable();
-        gids.dedup();
-        let groups: Vec<Arc<Group>> = {
+        due.sort_unstable();
+        due.dedup();
+        let lines: Vec<(Arc<Group>, Option<Pid>)> = {
             let reg = read(&self.reg);
-            gids.iter()
-                .filter_map(|gid| reg.by_id.get(gid).cloned())
+            due.iter()
+                .filter_map(|(gid, pid)| Some((reg.by_id.get(gid)?.clone(), *pid)))
                 .collect()
         };
-        let mut again: Vec<Reverse<(i64, Gid)>> = Vec::new();
-        for g in &groups {
-            let expired: Vec<Waiter> = {
-                let mut st = lock(&g.st);
-                let mut keep = VecDeque::with_capacity(st.waiters.len());
-                let mut out = Vec::new();
-                for w in st.waiters.drain(..) {
-                    if w.sink.is_closed() || w.until_us.is_some_and(|at| at <= now) {
-                        out.push(w);
-                    } else {
-                        if w.until_us.is_none() {
-                            again.push(Reverse((due_at(None, now), g.id)));
-                        }
-                        keep.push_back(w);
+        let mut again = Vec::new();
+        for (g, pid) in &lines {
+            // An empty answer says that the queue holds nothing for the group.
+            // While the group loads nobody knows: a pop whose wait is over
+            // stays, up to the last moment its answer can leave. Read before
+            // the last look, which so covers what the load brought in.
+            let loads = pid.is_none() && lock(&g.st).load == Load::Loading;
+            if pid.is_none() {
+                self.serve_line(g, None);
+            }
+            let over = self.line(g, *pid, |q| {
+                let (mut over, mut keep) = (Vec::new(), VecDeque::with_capacity(q.len()));
+                for w in q.drain(..) {
+                    let ended = w.until_us.is_some_and(|at| at <= now);
+                    let stays = loads && !super::pop::expired(&w.cmd, now, self.k.margin_us);
+                    if w.sink.is_closed() || (ended && !stays) {
+                        over.push(w);
+                        continue;
                     }
+                    if ended {
+                        again.push(Reverse((now, g.id, *pid)));
+                    } else if w.until_us.is_none() {
+                        again.push(Reverse((due_at(None, now), g.id, *pid)));
+                    }
+                    keep.push_back(w);
                 }
-                st.waiters = keep;
-                g.waiting.store(st.waiters.len(), Ordering::Release);
-                out
-            };
-            self.waking.parked_sub(expired.len());
-            for w in expired {
+                *q = keep;
+                over
+            });
+            let over = over.unwrap_or_default();
+            self.waking.parked_sub(over.len());
+            for w in over {
                 let _ = w.sink.send(Engine::empty_pop());
             }
         }
@@ -414,11 +473,7 @@ impl Engine {
             return;
         }
         self.waking.parked_recount_at.store(now, Ordering::Relaxed);
-        let n: usize = read(&self.reg)
-            .by_id
-            .values()
-            .map(|g| g.waiting.load(Ordering::Acquire))
-            .sum();
+        let n: usize = read(&self.reg).by_id.values().map(|g| g.parked()).sum();
         self.waking.parked.store(n, Ordering::Release);
         crate::metrics::set_parked_pops(n as u64);
     }

@@ -320,10 +320,11 @@ fn run(seed: u64, secs: u64) {
                         let st = g.map(|g| {
                             let st = super::state::lock(&g.st);
                             format!(
-                                "load {:?}, held {}, waiters {}, dead {}",
+                                "load {:?}, held {}, waiters {} + {} by name, dead {}",
                                 st.load,
                                 st.held.len(),
                                 st.waiters.len(),
+                                g.pinned.load(Ordering::Acquire),
                                 g.dead.load(Ordering::Acquire)
                             )
                         });

@@ -349,6 +349,10 @@ pub struct Engine {
     qlog: RwLock<Option<QLogReader>>,
     /// Test override of the dedup authority (`None`: the process's).
     mode_override: RwLock<Option<IndexMode>>,
+    /// Test: runs once, in the next pop that found nothing and is about to
+    /// park.
+    #[cfg(test)]
+    pub(crate) at_park: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub(crate) leader: AtomicBool,
     /// This node leads a STANDBY cluster ([`crate::rsm::link`]): it takes no
     /// client command, and this engine is not told it leads until the cluster
@@ -479,6 +483,8 @@ impl Engine {
             progress: std::sync::OnceLock::new(),
             waker: RwLock::new(None),
             qlog: RwLock::new(None),
+            #[cfg(test)]
+            at_park: Mutex::new(None),
             mode_override: RwLock::new(None),
             leader: AtomicBool::new(false),
             standby: AtomicBool::new(false),
@@ -576,6 +582,14 @@ impl Engine {
         match probe {
             Some(f) => f(),
             None => crate::memguard::level(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn parking(&self) {
+        let f = lock(&self.at_park).take();
+        if let Some(f) = f {
+            f();
         }
     }
 
@@ -1367,10 +1381,16 @@ impl Engine {
         }
         for s in self.shards.iter() {
             // Everything goes but the idle window, a knob of the engine.
-            *lock(s) = Shard {
+            let kept = Shard {
                 idle_us: self.k.idle_unload_us.max(0),
                 ..Shard::default()
             };
+            let old = std::mem::replace(&mut *lock(s), kept);
+            for w in old.groups.into_values().flat_map(|gs| gs.pinned) {
+                for w in w.1 {
+                    let _ = w.sink.send(reply.clone());
+                }
+            }
         }
         for a in self.appends.iter() {
             lock(a).clear();

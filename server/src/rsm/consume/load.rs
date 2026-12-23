@@ -743,14 +743,10 @@ impl Engine {
             // A stopped load: the long polls parked on the whole group
             // mid-load ([`Engine::ensure_full`]) are refused with the held
             // commands (a pinned one keeps its wait).
-            let mut parked = Vec::new();
+            let mut parked = std::collections::VecDeque::new();
             if short {
-                let (wild, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut st.waiters)
-                    .into_iter()
-                    .partition(|w| w.pinned.is_none());
-                st.waiters = keep.into();
-                g.waiting.store(st.waiters.len(), Ordering::Release);
-                parked = wild;
+                parked = std::mem::take(&mut st.waiters);
+                g.waiting.store(0, Ordering::SeqCst);
             }
             (std::mem::take(&mut st.held), whole, parked)
         };
@@ -791,11 +787,10 @@ impl Engine {
         for h in held.drain(..) {
             me.run_held(h, now);
         }
-        // The long polls parked mid-load look at the whole queue now.
-        if g.waiting.load(Ordering::Acquire) > 0 {
-            g.bump();
-            me.wake_group(g.id);
-        }
+        // The long polls parked mid-load look at the whole queue now, one
+        // that is just parking too.
+        g.bump();
+        me.wake_group(g.id);
     }
 
     /// Attach the partitions created since the group's load (and the parts a
