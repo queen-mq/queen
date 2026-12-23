@@ -2149,6 +2149,76 @@ async fn a_home_moves_to_where_a_called_off_move_left_a_namespace() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A tenant's home and a namespace of it never come to one sub-cluster at the
+/// same time, whichever is first, and with the first one's command still on
+/// its way. The home's copy holds the rows of each namespace that no row
+/// places at its source: a page of it landed on the namespace's own rows, live
+/// there by then (2026-12-23: two nodes started the two moves at once, and 38
+/// confirmed increments were gone).
+#[test]
+fn a_home_and_a_namespace_of_its_tenant_never_come_together() {
+    use crate::namespaces::GroupPlace;
+    use crate::rsm::dedup::DedupFront;
+    use crate::rsm::planner::catalog::{CatalogCommand, CatalogOp};
+    use crate::rsm::planner::{Overlay, PlanConfig, Planner};
+    use crate::rsm::state::Committed;
+    use crate::rsm::store::{meta, Store, TypedReads, TypedWrites, Writes};
+    use crate::rsm::tests::planner_harness as h;
+    let cell = h::Cell::new("home-and-namespace");
+    let version = u32::from(crate::rsm::effect::VERSION_10);
+    {
+        let mut w = cell.node.store().write().expect("write");
+        w.set_meta_u32(meta::CLUSTER_VERSION, version)
+            .expect("cluster version");
+        w.commit().expect("commit");
+    }
+    let front = DedupFront::disabled();
+    for (first, second) in [("", "rates"), ("rates", "")] {
+        let cfg = PlanConfig {
+            place: GroupPlace {
+                group: 1,
+                tenant_groups: 1,
+                pins: Arc::new(HashMap::new()),
+            },
+            owners: Arc::new(crate::rsm::moving::OwnerStates::new()),
+            cycle_cluster_version: Some(version),
+            ..PlanConfig::default()
+        };
+        let read = cell.node.store().read(|r| {
+            let p = Planner::new(Committed::new(r), 1_000_000, cfg, &front, None);
+            let mut ov = Overlay::new(r.next_pid()?, r.kv_version_next()?);
+            let arrive = |ov: &mut Overlay, id: &str, ns: &str| {
+                let spec = MoveSpec {
+                    version: 2,
+                    ..spec(id, ns, 0, 1)
+                };
+                let aliases = Vec::new();
+                p.plan_move(ov, TENANT, &MoveOp::Arrive { spec, aliases })
+            };
+            arrive(&mut ov, "m-first", first).expect("the first arrives");
+            let out = arrive(&mut ov, "m-second", second);
+            let code = out.err().map(|e| e.code);
+            let running = Some("move_running".to_string());
+            assert_eq!(code, running, "{second:?} after {first:?}");
+            if first.is_empty() {
+                let place = CatalogCommand {
+                    request_id: h::rid(9),
+                    tenant: TENANT.into(),
+                    op: CatalogOp::Place {
+                        namespace: "rates".into(),
+                        group: 1,
+                    },
+                };
+                let out = p.plan_catalog(&mut ov, &place);
+                let waits = out.err().is_some_and(|e| e.retryable);
+                assert!(waits, "a placement waits for the home");
+            }
+            Ok(())
+        });
+        read.expect("read");
+    }
+}
+
 /// A group accepts a namespace before its tenant's home places it there. One
 /// that the home then placed elsewhere (two nodes placed it at once) lives
 /// where the home says, also once the home moves to the group that accepted

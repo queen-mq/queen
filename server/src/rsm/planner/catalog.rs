@@ -804,6 +804,18 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                 if home && group != place.group && !placed {
                     self.check_namespace_empty_here(ov, &c.tenant, namespace)?;
                 }
+                // The home's copy may hold rows the namespace had there
+                // (`plan_arrive`).
+                if !home && !placed && self.home_moves_here(ov, &c.tenant)? {
+                    return Err(Refusal::retry(
+                        "unavailable",
+                        format!(
+                            "tenant {:?}'s home is moving to this sub-cluster; retry once the \
+                             move is done or called off",
+                            c.tenant
+                        ),
+                    ));
+                }
                 (key, PlacementRow { group }.to_json())
             }
             CatalogOp::AssignQueue { queue, namespace } => {

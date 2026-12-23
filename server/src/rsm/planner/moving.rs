@@ -539,18 +539,13 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
             }
         }
         if spec.namespace.is_empty() {
-            // Do not arrive a tenant home while any other namespace of this
-            // tenant is mid-move or keeping a copy on this sub-cluster.
-            let others = crate::rsm::moving::listed_in(self.reads()).map_err(store_err)?;
-            if others
-                .iter()
-                .any(|(ok, _)| ok.tenant == spec.tenant && !ok.namespace.is_empty())
-            {
-                return Err(refuse(
-                    MOVE_RUNNING,
-                    "another namespace of this tenant is mid-move or keeping a copy here",
-                ));
-            }
+            self.no_other_moves_here(ov, &spec.tenant)?;
+        } else if self.home_moves_here(ov, &spec.tenant)? {
+            return Err(refuse(
+                MOVE_RUNNING,
+                "the tenant's home is moving here, or leaving: the namespace can come once that \
+                 move is over",
+            ));
         }
         if self.holds_rows(&k)? {
             return Err(refuse(
@@ -594,6 +589,34 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
         self.fold(ov, &plan.effects)?;
         effects.extend(plan.effects);
         Ok(Plan::logged(effects, Outcome::Empty))
+    }
+
+    /// Refused while a namespace of `tenant` with a name is mid-move here, or
+    /// keeps a copy, with the commands in flight.
+    fn no_other_moves_here(&self, ov: &Overlay, tenant: &str) -> Result<(), Refusal> {
+        for k in self.cfg.owners.might_keys_of_tenant(tenant) {
+            if k.namespace.is_empty() {
+                continue;
+            }
+            let (row, _) = self.owner_row(ov, tenant, &k.namespace)?;
+            if row.is_some_and(|r| r.guarded()) {
+                return Err(refuse(
+                    MOVE_RUNNING,
+                    "another namespace of this tenant is mid-move or keeping a copy here",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `tenant`'s home is on its way here, or leaving.
+    pub(crate) fn home_moves_here(&self, ov: &Overlay, tenant: &str) -> Result<bool, Refusal> {
+        let (row, _) = self.owner_row(ov, tenant, namespaces::DEFAULT)?;
+        let state = row.and_then(|r| r.state);
+        Ok(matches!(
+            state,
+            Some(OwnerState::Arriving | OwnerState::Frozen)
+        ))
     }
 
     /// The owner row of an arriving namespace, for move `spec`.
@@ -1071,16 +1094,7 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
             ));
         }
         if spec.namespace.is_empty() {
-            let others = crate::rsm::moving::listed_in(self.reads()).map_err(store_err)?;
-            if others
-                .iter()
-                .any(|(ok, _)| ok.tenant == spec.tenant && !ok.namespace.is_empty())
-            {
-                return Err(refuse(
-                    MOVE_RUNNING,
-                    "another namespace of this tenant is mid-move or keeping a copy here",
-                ));
-            }
+            self.no_other_moves_here(ov, &spec.tenant)?;
         }
         // A part of a step across namespaces finishes into its namespaces:
         // frozen with one open, its finish would write into a namespace that
