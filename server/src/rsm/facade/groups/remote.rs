@@ -24,8 +24,9 @@
 //! consumption engine serves from memory and must not run twice — an ack
 //! (`Command::runs_once`): one whose answer was lost is in doubt
 //! (`outcome_unknown`), as it is for a node's own forward to its leader.
+//!
+//! The calls after it ask the member that gave no answer last (`asking.rs`).
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,12 +36,18 @@ use serde::{Deserialize, Serialize};
 use crate::rsm::facade::*;
 use crate::rsm::replicator::raft::rpc_client::{self, Fail, HttpClient};
 
+use super::asking::Asking;
+
 /// The member route that answers a call of its group.
 pub(crate) const CALL_ROUTE: &str = "/raft/v1/call";
 
 /// Beyond a call's own deadline: how long the caller waits for the member's
 /// answer to come back (a long-poll pop is held there for its whole budget).
 const SLACK: Duration = Duration::from_secs(2);
+
+/// How long a silent member that is said to lead has for a small question
+/// ([`RemoteGroup::led_by`]). One that runs and leads answers it at once.
+const ASK_AGAIN: Duration = Duration::from_secs(1);
 
 // ---------------------------------------------------------------------------
 // The wire
@@ -1007,8 +1014,9 @@ pub struct RemoteGroup {
     members: Vec<String>,
     token: Option<String>,
     client: HttpClient,
-    /// The member the last call reached: the next one starts there.
-    next: AtomicUsize,
+    /// Which of the members a call asks first, by what the calls before it
+    /// showed of them.
+    asking: Asking,
 }
 
 impl RemoteGroup {
@@ -1019,10 +1027,10 @@ impl RemoteGroup {
     pub fn new(group: usize, members: Vec<String>, token: Option<String>) -> RemoteGroup {
         RemoteGroup {
             group,
+            asking: Asking::new(members.len()),
             members,
             token,
             client: rpc_client::http_client(),
-            next: AtomicUsize::new(0),
         }
     }
 
@@ -1031,8 +1039,58 @@ impl RemoteGroup {
         &self.members
     }
 
-    /// Send `call` to a member: each member once at most, starting with the
-    /// one the last call reached.
+    /// The catalog's reports say that the member at `addr` leads the group:
+    /// calls begin with it. They may still name a node that has stopped. So one
+    /// that is silent is asked a small question here, and is the first only once
+    /// it has answered: no client's call waits for it.
+    pub(super) async fn led_by(&self, addr: &str) {
+        let Some(i) = self.members.iter().position(|m| m == addr) else {
+            return;
+        };
+        self.asking.start_with(i);
+        if !self.asking.is_silent(i) {
+            return;
+        }
+        let ctx = ReqCtx::new(crate::rsm::catalog::TENANT, Deadline::after(ASK_AGAIN));
+        let Ok(frame) = frame_of(&ctx, Call::RaftMembership) else {
+            return;
+        };
+        let call = self.ask(i, frame.into(), ctx.deadline);
+        let _ = tokio::time::timeout(ASK_AGAIN, call).await;
+    }
+
+    /// Send a call's frame to member `i`: its answer, and what came of it noted
+    /// for the calls after it.
+    async fn ask(
+        &self,
+        i: usize,
+        frame: bytes::Bytes,
+        deadline: Deadline,
+    ) -> Result<bytes::Bytes, Fail> {
+        // Before the first wait: a caller that gives up ends the call there.
+        let asked = self.asking.begin(i);
+        let (addr, token) = (&self.members[i], self.token.as_deref());
+        let url = rpc_client::url(addr, self.group, CALL_ROUTE, token).await;
+        let ttl = deadline.remaining() + SLACK;
+        let answer = rpc_client::post(
+            &self.client,
+            &url,
+            token,
+            "application/octet-stream",
+            axum::body::Body::from(frame),
+            ttl,
+        )
+        .await;
+        match &answer {
+            Ok(_) => asked.answered(),
+            Err(_) => rpc_client::refresh(addr, self.group, token),
+        }
+        answer
+    }
+
+    /// Send `call` to a member, and to the next when that one was not reached,
+    /// gave no answer or says that it does not lead: each once at most, in the
+    /// order of [`Asking`].
     async fn send(&self, ctx: &ReqCtx, call: Call) -> Result<Answer, RsmError> {
         let runs_once = call.runs_once();
         let frame = frame_of(ctx, call).map_err(RsmError::Internal)?;
@@ -1041,31 +1099,13 @@ impl RemoteGroup {
             tracing::debug!(target: "rsm", sub_cluster = self.group, "groups: no node of this sub-cluster is known here yet: retry");
             return Err(RsmError::Retry { leader_hint: None });
         }
-        let first = self.next.load(Ordering::Relaxed);
         let mut last = String::new();
-        for k in 0..self.members.len() {
-            let i = (first + k) % self.members.len();
+        let mut passed_over = false;
+        for i in self.asking.order() {
             if ctx.deadline.expired() {
                 return Err(RsmError::Timeout);
             }
-            let url = rpc_client::url(
-                &self.members[i],
-                self.group,
-                CALL_ROUTE,
-                self.token.as_deref(),
-            )
-            .await;
-            let ttl = ctx.deadline.remaining() + SLACK;
-            match rpc_client::post(
-                &self.client,
-                &url,
-                self.token.as_deref(),
-                "application/octet-stream",
-                axum::body::Body::from(frame.clone()),
-                ttl,
-            )
-            .await
-            {
+            match self.ask(i, frame.clone(), ctx.deadline).await {
                 Ok(answer) => {
                     let answer = decode::<Answer>(&answer).map_err(RsmError::Internal)?;
                     // A member that does not lead says so before anything
@@ -1078,14 +1118,10 @@ impl RemoteGroup {
                     return Ok(answer);
                 }
                 // Not reached: nothing ran there.
-                Err(Fail::Unreachable(m)) => {
-                    rpc_client::refresh(&self.members[i], self.group, self.token.as_deref());
-                    last = m
-                }
+                Err(Fail::Unreachable(m)) => last = m,
                 // Reached, and no answer: a repeat is the same command to
                 // the leader (its request id), except what runs once.
                 Err(Fail::Network(m)) => {
-                    rpc_client::refresh(&self.members[i], self.group, self.token.as_deref());
                     if runs_once {
                         return Err(RsmError::InDoubt);
                     }
@@ -1638,6 +1674,10 @@ impl Rsm for RemoteGroup {
     }
     async fn hand_off_leadership(&self, _wait: Duration) {}
 }
+
+/// A member that takes a call and never answers.
+#[cfg(all(test, feature = "server"))]
+mod silent;
 
 #[cfg(test)]
 mod tests {

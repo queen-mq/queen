@@ -1735,6 +1735,24 @@ pub trait Rsm: Send + Sync {
         None
     }
 
+
+    /// Every grant and switch of this node's group, with every change the group
+    /// has taken until now (`rsm/limits.rs`). A report compares them with the
+    /// cluster's catalog.
+    async fn limits(&self) -> Result<Vec<crate::rsm::limits::Limit>, RsmError> {
+        Err(RsmError::Unsupported)
+    }
+
+    /// Write grants and switches that the catalog has into this node's group,
+    /// each where it is later than what is in place there.
+    async fn put_limits(
+        &self,
+        _ctx: ReqCtx,
+        _limits: Vec<crate::rsm::limits::Limit>,
+    ) -> Result<(), RsmError> {
+        Err(RsmError::Unsupported)
+    }
+
     /// When ephemeral queue `queue` (or explicit `namespace`) of `tenant`
     /// lives in a different sub-cluster than this node's own, the HTTP base
     /// URLs of that sub-cluster's nodes to relay to; `None` when this node's
@@ -1874,6 +1892,8 @@ pub enum EphHome {
 #[derive(Clone, Debug, Default)]
 pub struct EphControl {
     pub enabled: bool,
+    /// When the switch was set. 0: never, or by an older release.
+    pub enabled_at_us: i64,
     pub configs: Vec<(String, String, serde_json::Value)>,
     pub grants: Vec<(String, crate::rsm::effect::QuotaGrant)>,
 }

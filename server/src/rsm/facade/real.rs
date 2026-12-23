@@ -6573,10 +6573,13 @@ impl Rsm for RaftFacade {
     fn ephemeral_control(&self) -> Option<super::EphControl> {
         self.store
             .read(|r| {
-                let enabled = r
+                let switch = r
                     .flag(crate::switches::Switches::KEY_EPHEMERAL)?
                     .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-                    .and_then(|v| v.get("enabled").and_then(serde_json::Value::as_bool))
+                    .unwrap_or_default();
+                let enabled = switch
+                    .get("enabled")
+                    .and_then(serde_json::Value::as_bool)
                     .unwrap_or(true);
                 let asleep = crate::rsm::moving::sleeping(r)?;
                 let mut configs = Vec::new();
@@ -6611,6 +6614,7 @@ impl Rsm for RaftFacade {
                 )?;
                 Ok(super::EphControl {
                     enabled,
+                    enabled_at_us: crate::rsm::limits::at_of(&switch),
                     configs,
                     grants,
                 })
@@ -6618,6 +6622,17 @@ impl Rsm for RaftFacade {
             .ok()
     }
 
+    async fn limits(&self) -> Result<Vec<crate::rsm::limits::Limit>, RsmError> {
+        self.limits_held().await
+    }
+
+    async fn put_limits(
+        &self,
+        ctx: ReqCtx,
+        limits: Vec<crate::rsm::limits::Limit>,
+    ) -> Result<(), RsmError> {
+        self.limits_put(&ctx, &limits).await
+    }
     fn ephemeral_home(&self, tenant: &str, queue: &str, namespace: Option<&str>) -> super::EphHome {
         use crate::rsm::moving::Here;
         use crate::rsm::owner::NsKey;

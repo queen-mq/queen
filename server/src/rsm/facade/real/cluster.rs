@@ -139,17 +139,25 @@ impl RaftFacade {
         }
     }
 
-    /// Every row above `since`, and the highest version of the catalog.
+    /// Every row above `since`, and the catalog's own version: the highest one
+    /// of all its rows. It is below `since` when this group came back from a
+    /// backup that is older than what the asker holds.
     async fn catalog_rows(
         &self,
         ctx: &ReqCtx,
         since: u64,
     ) -> Result<(u64, Vec<CatalogRow>), RsmError> {
         self.linearizable(ctx).await?;
+        // Apply waits while the rows are read: the answer holds every row up to
+        // its version, and the asker asks only for later ones the next time.
+        // Until 2026-12-23 apply went on. When it wrote a row that the scan had
+        // passed, and then one that was still to come, the answer had the
+        // version of the second and not the first, which the asker never got.
+        let _whole = self.store.entry_gate().whole();
         self.store
             .read(|r| {
                 let mut rows = Vec::new();
-                let mut top = since;
+                let mut top = 0u64;
                 let mut bad: Option<String> = None;
                 r.scan_kv(
                     cat::TENANT,
@@ -197,9 +205,12 @@ impl RaftFacade {
             None => json!({"op": "put", "ns": cat::KV_NS, "key": w.key,
                            "value": w.value, "forever": true}),
         };
-        let out = self
-            .kv_impl(ctx.clone(), KvReq { ops: vec![op] }, false)
-            .await;
+        // A command of its own: the first report of a node writes two rows, and
+        // the leader's advice can be several. Until 2026-12-23 all of them had
+        // the call's id. The leader answers a second command of one id as the
+        // first, and does not run it: only the first row was written.
+        let ctx = super::phase2::next_command(ctx);
+        let out = self.kv_impl(ctx, KvReq { ops: vec![op] }, false).await;
         match out {
             Ok(out) => {
                 let r = out.results.first().cloned().unwrap_or(Value::Null);
@@ -218,22 +229,37 @@ impl RaftFacade {
         self.reports.put(r.report.clone());
         let (_, all) = self.catalog_rows(ctx, 0).await?;
         let find = |key: &str| all.iter().find(|row| row.key == key);
-        let mut refused = None;
+        let sub = find(&cat::sub_key(r.node.sub_cluster))
+            .and_then(|row| serde_json::from_value::<SubClusterRow>(row.value.clone()).ok());
+        // The node is judged before anything is written: only one that is
+        // accepted gets its rows. Until 2026-12-23 its sub-cluster was listed
+        // first, and when the first node of a new one was refused, that
+        // sub-cluster stayed listed, active and without a node.
+        //
+        // A retired number is never used again. A node's name is unique in the
+        // cluster and its sub-cluster is its for life: a name listed in another
+        // sub-cluster is refused.
+        let elsewhere = all
+            .iter()
+            .filter(|row| row.key.starts_with("node/"))
+            .filter_map(|row| serde_json::from_value::<cat::NodeRow>(row.value.clone()).ok())
+            .find(|n| n.name == r.node.name && n.sub_cluster != r.node.sub_cluster);
+        let refused = match (&sub, elsewhere) {
+            (Some(s), _) if s.state == SubState::Retired => Some(format!(
+                "{SUB_CLUSTER_RETIRED}: sub-cluster {} was retired; a number is never used \
+                 twice, start the node with a new QUEEN_SUB_CLUSTER",
+                r.node.sub_cluster
+            )),
+            (_, Some(n)) => Some(format!(
+                "{NODE_CHANGED_SUB_CLUSTER}: node {} belongs to sub-cluster {}, not {}",
+                r.node.name, n.sub_cluster, r.node.sub_cluster
+            )),
+            _ => None,
+        };
         let mut wrote = false;
-        // Its sub-cluster: listed at its first report; a retired number is
-        // never used again.
-        match find(&cat::sub_key(r.node.sub_cluster))
-            .and_then(|row| serde_json::from_value::<SubClusterRow>(row.value.clone()).ok())
-        {
-            Some(s) if s.state == SubState::Retired => {
-                refused = Some(format!(
-                    "{SUB_CLUSTER_RETIRED}: sub-cluster {} was retired; a number is never used \
-                     twice, start the node with a new QUEEN_SUB_CLUSTER",
-                    r.node.sub_cluster
-                ));
-            }
-            Some(_) => {}
-            None => {
+        if refused.is_none() {
+            // Its sub-cluster: listed at its first report.
+            if sub.is_none() {
                 let row = SubClusterRow {
                     id: r.node.sub_cluster,
                     state: SubState::Active,
@@ -249,39 +275,21 @@ impl RaftFacade {
                 self.catalog_write(ctx, &w).await?;
                 wrote = true;
             }
-        }
-        // The node: listed at its first report, its addresses kept current.
-        // Its name is unique in the cluster and its sub-cluster is its for
-        // life: a name listed in another sub-cluster is refused.
-        if refused.is_none() {
-            let elsewhere = all
-                .iter()
-                .filter(|row| row.key.starts_with("node/"))
-                .filter_map(|row| serde_json::from_value::<cat::NodeRow>(row.value.clone()).ok())
-                .find(|n| n.name == r.node.name && n.sub_cluster != r.node.sub_cluster);
+            // The node: listed at its first report, its addresses kept current.
             let have = find(&cat::node_key(r.node.sub_cluster, r.node.id));
             let row =
                 have.and_then(|row| serde_json::from_value::<cat::NodeRow>(row.value.clone()).ok());
-            match (elsewhere, row) {
-                (Some(n), _) => {
-                    refused = Some(format!(
-                        "{NODE_CHANGED_SUB_CLUSTER}: node {} belongs to sub-cluster {}, not {}",
-                        r.node.name, n.sub_cluster, r.node.sub_cluster
-                    ));
-                }
-                (None, Some(n)) if n == r.node => {}
-                _ => {
-                    let w = CatalogWrite {
-                        key: cat::node_key(r.node.sub_cluster, r.node.id),
-                        value: serde_json::to_value(&r.node)
-                            .map_err(|e| RsmError::Internal(e.to_string()))?,
-                        if_version: Some(have.map_or(0, |h| h.version)),
-                    };
-                    // Another member may have written it from the same
-                    // report: a failed condition is that, and fine.
-                    self.catalog_write(ctx, &w).await?;
-                    wrote = true;
-                }
+            if row.as_ref() != Some(&r.node) {
+                let w = CatalogWrite {
+                    key: cat::node_key(r.node.sub_cluster, r.node.id),
+                    value: serde_json::to_value(&r.node)
+                        .map_err(|e| RsmError::Internal(e.to_string()))?,
+                    if_version: Some(have.map_or(0, |h| h.version)),
+                };
+                // Another member may have written it from the same report: a
+                // failed condition is that, and fine.
+                self.catalog_write(ctx, &w).await?;
+                wrote = true;
             }
         }
         let (version, rows) = if wrote {

@@ -76,6 +76,7 @@ use std::rc::Rc;
 use crate::rsm::dedup::{self, DedupFront, IndexMode, ProbeVerdict, Seed, SeedHash, TxnsRow};
 use crate::rsm::effect::{Effect, GarbageScope, GroupMeta, Pid, QueueConfig, SubscriptionMode};
 use crate::rsm::entry::{Entry, Outcome, RequestId};
+use crate::rsm::limits::{Limit, LimitKey};
 use crate::rsm::qlog::set::{QLogReader, QLogSet};
 use crate::rsm::state::Committed;
 use crate::rsm::store::rows::GroupRow;
@@ -98,6 +99,8 @@ pub(crate) mod keycheck;
 /// KV: versions from `kv_version_base + ordinal`, TTL, prefix lists,
 /// `required`, and the leader's expiry sweep. WP-2.2.
 pub mod kv;
+/// Grants and switches: of two changes the later one stays.
+mod limits;
 /// The commands of a namespace move, and the guard (PLAN_GROUPS_AND_MOVES.md).
 pub mod moving;
 pub mod push;
@@ -856,8 +859,11 @@ pub struct Overlay {
     /// re-creates the queue gets a new partition).
     dropped_queues: HashMap<(String, String), Tagged<()>, FxBuild>,
     /// The tenant of a `TenantPurge` in flight: as `dropped_queues` for every
-    /// queue of the tenant, and its KV rows and timers too.
+    /// queue of the tenant, and its KV rows, timers and grants too.
     purged_tenants: HashMap<String, Tagged<()>, FxBuild>,
+    /// The grants and switches in flight, which an earlier change must not
+    /// replace (`planner/limits.rs`).
+    limits: HashMap<LimitKey, Tagged<Limit>, FxBuild>,
     /// B27: whether the folds keep partition state — appends, their dedup
     /// occurrences, watermarks. Control's kept overlay runs without it
     /// while it plans nothing that reads it ([`kept::KeptOverlay::partitions`]):
@@ -991,6 +997,7 @@ enum MapWas {
     Imported(Pid, Option<Tagged<Option<(String, String, String)>>>),
     Dropped((String, String), Option<Tagged<()>>),
     Purged(String, Option<Tagged<()>>),
+    Limit(LimitKey, Option<Tagged<Limit>>),
 }
 
 /// `map[k] = v`, with the entry it replaces logged while a savepoint is open
@@ -1338,6 +1345,7 @@ impl Overlay {
             imported_parts: HashMap::default(),
             dropped_queues: HashMap::default(),
             purged_tenants: HashMap::default(),
+            limits: HashMap::default(),
             partition_state: true,
             record_ids: true,
             tag: 0,
@@ -1444,11 +1452,12 @@ impl Overlay {
     }
 
     /// Whether this group's overlay can be [`Overlay::absorb`]ed: it holds no
-    /// sweep (a delete or a purge only a fold applies to the base) and no
-    /// request id.
+    /// sweep (a delete or a purge only a fold applies to the base), no grant or
+    /// switch (only the cycle thread plans one) and no request id.
     pub(crate) fn absorbable(&self) -> bool {
         self.dropped_queues.is_empty()
             && self.purged_tenants.is_empty()
+            && self.limits.is_empty()
             && self.gone.is_empty()
             && self.imported_parts.is_empty()
             && self.request_ids.is_empty()
@@ -1710,6 +1719,7 @@ impl Overlay {
                 MapWas::Imported(k, o) => back(&mut self.imported_parts, k, o),
                 MapWas::Dropped(k, o) => back(&mut self.dropped_queues, k, o),
                 MapWas::Purged(k, o) => back(&mut self.purged_tenants, k, o),
+                MapWas::Limit(k, o) => back(&mut self.limits, k, o),
             }
         }
     }
@@ -2315,6 +2325,13 @@ impl Overlay {
                     |(t, _, _)| t != tenant,
                     MapWas::Timer,
                 );
+                retain_logged(
+                    &mut self.limits,
+                    &mut self.maps_log,
+                    self.saves,
+                    |k| !matches!(k, LimitKey::Grant(_, t) if t == tenant),
+                    MapWas::Limit,
+                );
                 put_logged(
                     &mut self.purged_tenants,
                     &mut self.maps_log,
@@ -2632,11 +2649,24 @@ impl Overlay {
                     }
                 }
             }
+            // A flag that is not a switch is read as committed.
+            Effect::FlagSet { .. } | Effect::QuotaSet { .. } => {
+                if let Some(limit) = Limit::of_effect(eff) {
+                    put_logged(
+                        &mut self.limits,
+                        &mut self.maps_log,
+                        self.saves,
+                        limit.key(),
+                        Tagged { v: limit, tag },
+                        MapWas::Limit,
+                    );
+                }
+            }
             // Read as committed, an entry in flight left out: a delete's
             // chunks, cursors and dead letters (the consumption engine's),
-            // streams, traces, flags, quotas, an ephemeral queue's
-            // configuration. What a planner comes to read through the overlay
-            // is folded here and taken out in `Overlay::unfold_catalog`.
+            // streams, traces, an ephemeral queue's configuration. What a
+            // planner comes to read through the overlay is folded here and
+            // taken out in `Overlay::unfold_catalog`.
             Effect::GarbageAdd {
                 scope: GarbageScope::Group { .. },
                 ..
@@ -2651,8 +2681,6 @@ impl Overlay {
             | Effect::StreamsStateDelete { .. }
             | Effect::TraceAppend { .. }
             | Effect::TraceExpire { .. }
-            | Effect::FlagSet { .. }
-            | Effect::QuotaSet { .. }
             | Effect::EphemeralConfigSet { .. }
             | Effect::EphemeralConfigDelete { .. }
             | Effect::DeleteChunk { .. }
@@ -3374,6 +3402,11 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         }
         // A delete's page names no partition a delete is sweeping already.
         self.drop_pids_already_swept(ov, &mut effects)?;
+        // A grant or a switch never replaces a later one (limits.rs).
+        self.drop_older_limits(ov, &mut effects)?;
+        if effects.is_empty() {
+            return Ok(Plan::Empty(Outcome::Empty));
+        }
         // Routing's other side of a catalog change (route.rs).
         self.complete_routes(ov, &mut effects)?;
         if catalog_sync.is_empty() {

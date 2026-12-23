@@ -7,7 +7,7 @@ use serde_json::{json, Map, Value};
 use super::RaftFacade;
 use crate::frames::{uuid_bytes_to_string, uuid_string_to_bytes};
 use crate::rsm::batcher::{Command, Reply};
-use crate::rsm::effect::{Effect, QueueConfig, QuotaGrant, QuotaKind, StreamsQueryRow};
+use crate::rsm::effect::{Effect, QueueConfig, QuotaKind, StreamsQueryRow};
 use crate::rsm::facade::{ApiOut, ApiReq, ReqCtx, RsmError};
 use crate::rsm::planner::EffectsCommand;
 use crate::rsm::replicator::{ProposeError, Replicator};
@@ -21,6 +21,7 @@ pub(super) mod delete;
 mod feed;
 mod health;
 mod json_out;
+mod limits;
 mod link;
 mod offsets;
 mod positions;
@@ -111,7 +112,7 @@ impl RaftFacade {
             }
             ("POST", "/api/v1/resources/quota")
             | ("POST", "/api/v1/system/quota")
-            | ("POST", "/api/v1/system/quotas") => self.api_quota_set(ctx, &req.body).await,
+            | ("POST", "/api/v1/system/quotas") => self.api_limits_set(ctx, req).await,
             ("POST", "/api/v1/fetch") => self.api_fetch(ctx, &req.body).await,
             ("POST", "/api/v1/feed") => self.api_feed(ctx, &req.body).await,
             ("POST", "/api/v1/fetch/offsets") => self.api_fetch_offsets(ctx, &req.body).await,
@@ -169,13 +170,9 @@ impl RaftFacade {
                 self.api_partition_liveness(ctx, req.query.as_deref()).await
             }
             ("GET", "/api/v1/system/kv-timers") => self.api_flag_get("kv_timers_enabled").await,
-            ("POST", "/api/v1/system/kv-timers") => {
-                self.api_flag_set(ctx, "kv_timers_enabled", &req.body).await
-            }
+            ("POST", "/api/v1/system/kv-timers") => self.api_limits_set(ctx, req).await,
             ("GET", "/api/v1/system/ephemeral") => self.api_flag_get("ephemeral_enabled").await,
-            ("POST", "/api/v1/system/ephemeral") => {
-                self.api_flag_set(ctx, "ephemeral_enabled", &req.body).await
-            }
+            ("POST", "/api/v1/system/ephemeral") => self.api_limits_set(ctx, req).await,
             ("GET", "/api/v1/system/shared-state") => self.api_shared_state(ctx).await,
             ("GET", "/api/v1/system/link") => self.api_link_status().await,
             ("POST", "/api/v1/system/link/promote") => self.api_link_promote(ctx).await,
@@ -460,14 +457,10 @@ impl RaftFacade {
         query: Option<&str>,
         body: &[u8],
     ) -> Result<ApiOut, RsmError> {
-        let body_tenant = if body.iter().all(u8::is_ascii_whitespace) {
-            None
-        } else {
-            serde_json::from_slice::<Value>(body)
-                .map_err(|e| rejected("bad_body", e))?
-                .get("tenant")
-                .and_then(Value::as_str)
-                .map(str::to_string)
+        let in_query = query_value(query, "tenant");
+        let tenant = match crate::rsm::limits::tenant_to_remove(&ctx.tenant, in_query, body) {
+            Ok(tenant) => tenant,
+            Err(refused) => return refused,
         };
         // Its queues are listed from this node's own store: it applies first
         // what the cluster committed until now. Until 2026-12-23 it did not.
@@ -509,77 +502,6 @@ impl RaftFacade {
                 .to_string(),
             )),
         }
-    }
-
-    async fn api_quota_set(&self, ctx: ReqCtx, body: &[u8]) -> Result<ApiOut, RsmError> {
-        let value: Value = serde_json::from_slice(body).map_err(|e| rejected("bad_body", e))?;
-        let tenant = value
-            .get("tenant")
-            .or_else(|| value.get("tenantId"))
-            .and_then(Value::as_str)
-            .filter(|v| !v.is_empty())
-            .unwrap_or(&ctx.tenant)
-            .to_string();
-        if crate::config::is_reserved_tenant(&tenant) {
-            return Ok(reserved_tenant(&tenant));
-        }
-        let (kind, kind_name) = match value.get("kind").and_then(Value::as_str) {
-            Some("kv") => (QuotaKind::Kv, "kv"),
-            Some("ephemeral") => (QuotaKind::Ephemeral, "ephemeral"),
-            Some("streams") => (QuotaKind::Streams, "streams"),
-            _ => {
-                return Ok(ApiOut::json(
-                    400,
-                    json!({"error":"kind must be kv, ephemeral, or streams"}).to_string(),
-                ))
-            }
-        };
-        let i64_field = |camel: &str, snake: &str| -> Result<Option<i64>, RsmError> {
-            let Some(v) = value.get(camel).or_else(|| value.get(snake)) else {
-                return Ok(None);
-            };
-            let n = v
-                .as_i64()
-                .filter(|n| *n >= 0)
-                .ok_or_else(|| reject("bad_request", format!("{camel} must be non-negative")))?;
-            Ok(Some(n))
-        };
-        let i32_field = |camel: &str, snake: &str| -> Result<Option<i32>, RsmError> {
-            i64_field(camel, snake)?.map_or(Ok(None), |n| {
-                i32::try_from(n)
-                    .map(Some)
-                    .map_err(|_| reject("bad_request", format!("{camel} is too large")))
-            })
-        };
-        let grant = QuotaGrant {
-            enabled: value
-                .get("enabled")
-                .and_then(Value::as_bool)
-                .unwrap_or(true),
-            max_rows: i64_field("maxRows", "max_rows")?,
-            max_bytes: i64_field("maxBytes", "max_bytes")?,
-            max_timers: i64_field("maxTimers", "max_timers")?,
-            max_timer_horizon_s: i64_field("maxTimerHorizonSeconds", "max_timer_horizon_s")?,
-            max_reads_per_sec: i32_field("maxReadsPerSecond", "max_reads_per_sec")?,
-            max_writes_per_sec: i32_field("maxWritesPerSecond", "max_writes_per_sec")?,
-            max_queues: i32_field("maxQueues", "max_queues")?,
-            max_msgs_per_sec: i32_field("maxMessagesPerSecond", "max_msgs_per_sec")?,
-            max_queries: i64_field("maxQueries", "max_queries")?,
-            updated_at_us: super::wall_micros(),
-        };
-        self.submit_effects(
-            &ctx,
-            vec![Effect::QuotaSet {
-                kind,
-                tenant: tenant.clone(),
-                grant: grant.clone(),
-            }],
-        )
-        .await?;
-        Ok(ApiOut::json(
-            200,
-            json!({"success":true,"tenant":tenant,"kind":kind_name,"enabled":grant.enabled,"maxRows":grant.max_rows,"maxBytes":grant.max_bytes,"maxTimers":grant.max_timers,"maxTimerHorizonSeconds":grant.max_timer_horizon_s,"maxReadsPerSecond":grant.max_reads_per_sec,"maxWritesPerSecond":grant.max_writes_per_sec,"maxQueues":grant.max_queues,"maxMessagesPerSecond":grant.max_msgs_per_sec,"maxQueries":grant.max_queries}).to_string(),
-        ))
     }
 
     async fn api_list_queues(&self, ctx: ReqCtx, query: Option<&str>) -> Result<ApiOut, RsmError> {
@@ -1678,21 +1600,6 @@ fn reject(code: impl Into<String>, message: impl Into<String>) -> RsmError {
 
 fn rejected(code: &'static str, e: impl std::fmt::Display) -> RsmError {
     reject(code, e.to_string())
-}
-
-/// A tenant purge or a quota grant that names a reserved tenant
-/// ([`crate::config::is_reserved_tenant`]): refused whoever asks, because the
-/// owners of those tenants act on them in-process and never through a route.
-fn reserved_tenant(tenant: &str) -> ApiOut {
-    ApiOut::json(
-        403,
-        json!({
-            "success": false,
-            "error": format!("tenant {} is reserved: no route acts on it", tenant.trim()),
-            "code": "reserved_tenant",
-        })
-        .to_string(),
-    )
 }
 
 fn configured_defaults(now: i64) -> QueueConfig {

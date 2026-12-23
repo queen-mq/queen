@@ -48,8 +48,12 @@ use async_trait::async_trait;
 use super::*;
 use crate::rsm::link::wire::Placement;
 
+/// Which member of a group on other nodes a call asks first.
+mod asking;
 /// A node of a cluster made of sub-clusters: its catalog copy and report.
 pub mod cluster;
+/// A tenant's grants, the switches and the removal of a tenant, in every group.
+mod limits;
 /// The driver of a namespace move (PLAN_GROUPS_AND_MOVES.md, part 4).
 pub mod mover;
 /// Namespace routing (`QUEEN_NAMESPACE_GROUPS`, PLAN_NAMESPACES.md phase 1).
@@ -610,20 +614,10 @@ fn label_group(text: &str, g: usize, keep_meta: bool) -> String {
 impl Rsm for GroupRouter {
     fn bootstrap(&self) -> RsmBootstrap {
         let mut b = self.first_local().bootstrap();
-        if let Some(view) = &self.cluster {
-            let copy = view.copy();
-            if let Some(&enabled) = copy.flags.get(crate::switches::Switches::KEY_EPHEMERAL) {
-                b.ephemeral_enabled = enabled;
-            }
-            if !copy.ephemeral_grants.is_empty() {
-                let mut by_tenant: std::collections::BTreeMap<
-                    String,
-                    crate::rsm::effect::QuotaGrant,
-                > = b.ephemeral_grants.into_iter().collect();
-                for (t, g) in copy.ephemeral_grants {
-                    by_tenant.insert(t, g);
-                }
-                b.ephemeral_grants = by_tenant.into_iter().collect();
+        if self.cluster.is_some() {
+            if let Some(ctl) = self.ephemeral_control() {
+                b.ephemeral_enabled = ctl.enabled;
+                b.ephemeral_grants = ctl.grants;
             }
         }
         b
@@ -910,91 +904,25 @@ impl Rsm for GroupRouter {
         {
             return self.cluster_system_metrics(ctx, req).await;
         }
+        // A tenant's limits and the switches count in every group, and a
+        // removed tenant goes from every group.
+        if let Some(out) = self.limits_api(&ctx, &req).await {
+            return out;
+        }
         // The routing call (`GET /api/v1/namespaces`) is the router's own,
         // with or without namespace groups: a client learns from it where a
         // tenant's groups and their leaders are.
-        let method = req.method.clone();
-        let path = req.path.clone();
-        let req_body = req.body.clone();
-        let out = if self.namespaces_on() || nsroute::is_routing_call(&req) {
-            self.ns_api(ctx, req).await?
-        } else {
-            let g = self.default_group(&ctx.tenant);
-            self.note(g);
-            self.api_in(g, ctx, req).await?
-        };
-        // Mirror cluster-wide ephemeral controls (kill switch and tenant
-        // grants) into the catalog group so every sub-cluster converges on its
-        // next report.
-        if self.cluster.is_some() && (200..300).contains(&out.status) {
-            match (method.as_str(), path.as_str()) {
-                ("POST", "/api/v1/system/ephemeral") => {
-                    if let Some(enabled) = serde_json::from_slice::<serde_json::Value>(&req_body)
-                        .ok()
-                        .and_then(|v| v.get("enabled").and_then(serde_json::Value::as_bool))
-                    {
-                        self.mirror_catalog_flag(crate::switches::Switches::KEY_EPHEMERAL, enabled)
-                            .await;
-                    }
-                }
-                ("POST", "/api/v1/resources/quota")
-                | ("POST", "/api/v1/system/quota")
-                | ("POST", "/api/v1/system/quotas") => {
-                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&req_body) {
-                        if v.get("kind").and_then(serde_json::Value::as_str) == Some("ephemeral") {
-                            if let Some(target) =
-                                serde_json::from_str::<serde_json::Value>(&out.body)
-                                    .ok()
-                                    .and_then(|a| {
-                                        a.get("tenant")
-                                            .and_then(serde_json::Value::as_str)
-                                            .map(str::to_string)
-                                    })
-                            {
-                                let i64_f = |c: &str, s: &str| {
-                                    v.get(c)
-                                        .or_else(|| v.get(s))
-                                        .and_then(serde_json::Value::as_i64)
-                                };
-                                let grant = crate::rsm::effect::QuotaGrant {
-                                    enabled: v
-                                        .get("enabled")
-                                        .and_then(serde_json::Value::as_bool)
-                                        .unwrap_or(true),
-                                    max_rows: i64_f("maxRows", "max_rows"),
-                                    max_bytes: i64_f("maxBytes", "max_bytes"),
-                                    max_timers: i64_f("maxTimers", "max_timers"),
-                                    max_timer_horizon_s: i64_f(
-                                        "maxTimerHorizonS",
-                                        "max_timer_horizon_s",
-                                    ),
-                                    max_reads_per_sec: i64_f("maxReadsPerSec", "max_reads_per_sec")
-                                        .and_then(|n| i32::try_from(n).ok()),
-                                    max_writes_per_sec: i64_f(
-                                        "maxWritesPerSec",
-                                        "max_writes_per_sec",
-                                    )
-                                    .and_then(|n| i32::try_from(n).ok()),
-                                    max_queues: i64_f("maxQueues", "max_queues")
-                                        .and_then(|n| i32::try_from(n).ok()),
-                                    max_msgs_per_sec: i64_f("maxMsgsPerSec", "max_msgs_per_sec")
-                                        .and_then(|n| i32::try_from(n).ok()),
-                                    max_queries: i64_f("maxQueries", "max_queries"),
-                                    updated_at_us: crate::util::now_epoch_ms()
-                                        .saturating_mul(1_000),
-                                };
-                                self.mirror_catalog_ephemeral_grant(&target, grant).await;
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
+        if self.namespaces_on() || nsroute::is_routing_call(&req) {
+            return self.ns_api(ctx, req).await;
         }
-        Ok(out)
+        let g = self.default_group(&ctx.tenant);
+        self.note(g);
+        self.api_in(g, ctx, req).await
     }
 
-    /// Every group's membership: each group is a Raft cluster of its own.
+    /// Every group's membership: each group is a Raft cluster of its own. Not
+    /// of one that is not in service: it does not answer, and the others would
+    /// not be shown.
     async fn raft_membership(&self, ctx: ReqCtx) -> Result<ApiOut, RsmError> {
         let mut groups = Vec::with_capacity(self.group_count());
         for (g, r) in self.table_owned().groups.iter().enumerate() {
@@ -1360,24 +1288,8 @@ impl Rsm for GroupRouter {
     }
 
     fn ephemeral_control(&self) -> Option<EphControl> {
-        let mut ctl = self.first_local().ephemeral_control()?;
-        if let Some(view) = &self.cluster {
-            let copy = view.copy();
-            if let Some(&enabled) = copy.flags.get(crate::switches::Switches::KEY_EPHEMERAL) {
-                ctl.enabled = enabled;
-            }
-            if !copy.ephemeral_grants.is_empty() {
-                let mut by_tenant: std::collections::BTreeMap<
-                    String,
-                    crate::rsm::effect::QuotaGrant,
-                > = ctl.grants.into_iter().collect();
-                for (t, g) in copy.ephemeral_grants {
-                    by_tenant.insert(t, g);
-                }
-                ctl.grants = by_tenant.into_iter().collect();
-            }
-        }
-        Some(ctl)
+        let ctl = self.first_local().ephemeral_control()?;
+        Some(self.with_later_limits(ctl))
     }
 
     async fn ephemeral_sub_cluster_addrs(

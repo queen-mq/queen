@@ -810,7 +810,7 @@ pub struct TraceEvent {
 }
 
 /// Which kind of grant a [`Kind::QuotaSet`] writes (§6.1 `quotas`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum QuotaKind {
     /// KV: rows, bytes, timers, horizon, read/write rates.
@@ -834,8 +834,11 @@ impl QuotaKind {
 
 /// The union of the three grant kinds; `None` = unlimited, and the ABSENCE
 /// of the row is a denial once the grant is required. A field a kind does not
-/// use is `None`.
-#[derive(Clone, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+/// use is `None`. Two grants compare field by field: an order of values only,
+/// which says nothing about which one was set later (`rsm/limits.rs` does).
+#[derive(
+    Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Default, serde::Serialize, serde::Deserialize,
+)]
 pub struct QuotaGrant {
     pub enabled: bool,
     pub max_rows: Option<i64>,

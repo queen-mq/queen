@@ -622,6 +622,14 @@ impl RaftFacade {
     }
 
     pub(super) async fn api_flag_get(&self, key: &str) -> Result<ApiOut, RsmError> {
+        Ok(ApiOut::json(
+            200,
+            self.switches_json(key).await?.to_string(),
+        ))
+    }
+
+    /// The switches that `key` names, as this node's store holds them.
+    pub(super) async fn switches_json(&self, key: &str) -> Result<Value, RsmError> {
         let store = self.store.clone();
         let key = key.to_string();
         let values = tokio::task::spawn_blocking(move || {
@@ -643,75 +651,13 @@ impl RaftFacade {
         .await
         .map_err(|e| RsmError::Internal(format!("flag read: {e}")))?
         .map_err(read_error)?;
-        let out = match key.as_str() {
+        Ok(match key.as_str() {
             "kv_timers_enabled" => {
                 json!({"kvEnabled":values.0,"timersScheduleEnabled":values.1,"timersFireEnabled":values.2,"quotaTenants":0,"quotaAgeMs":Value::Null,"quotaHot":0})
             }
             "ephemeral_enabled" => json!({"ephemeralEnabled":values.3}),
             _ => json!({"enabled":true}),
-        };
-        Ok(ApiOut::json(200, out.to_string()))
-    }
-
-    pub(super) async fn api_flag_set(
-        &self,
-        ctx: ReqCtx,
-        key: &str,
-        body: &[u8],
-    ) -> Result<ApiOut, RsmError> {
-        let mut v: Value =
-            serde_json::from_slice(body).map_err(|e| super::rejected("bad_body", e))?;
-        let mut effects = Vec::new();
-        if key == "kv_timers_enabled" {
-            let Some(o) = v.as_object() else {
-                return Ok(ApiOut::json(
-                    400,
-                    json!({"error":"object required"}).to_string(),
-                ));
-            };
-            for (field, stored) in [
-                ("kv", crate::switches::Switches::KEY_KV),
-                (
-                    "timersSchedule",
-                    crate::switches::Switches::KEY_TIMERS_SCHEDULE,
-                ),
-                ("timersFire", crate::switches::Switches::KEY_TIMERS_FIRE),
-            ] {
-                if let Some(value) = o.get(field) {
-                    let Some(enabled) = value.as_bool() else {
-                        return Ok(ApiOut::json(
-                            400,
-                            json!({"error":format!("{field} must be a boolean")}).to_string(),
-                        ));
-                    };
-                    effects.push(Effect::FlagSet {
-                        key: stored.to_string(),
-                        value: serde_json::to_vec(&json!({"enabled":enabled})).unwrap(),
-                    });
-                }
-            }
-            if effects.is_empty() {
-                return Ok(ApiOut::json(400,json!({"error":"at least one of kv, timersSchedule, timersFire (boolean) is required"}).to_string()));
-            }
-        } else {
-            let Some(enabled) = v.get("enabled").and_then(Value::as_bool) else {
-                return Ok(ApiOut::json(
-                    400,
-                    json!({"error":"enabled (boolean) is required"}).to_string(),
-                ));
-            };
-            effects.push(Effect::FlagSet {
-                key: key.to_string(),
-                value: serde_json::to_vec(&json!({"enabled":enabled})).unwrap(),
-            });
-        }
-        self.submit_effects(&ctx, effects).await?;
-        if key == "kv_timers_enabled" {
-            return self.api_flag_get(key).await;
-        } else if key == "ephemeral_enabled" {
-            v = json!({"ephemeralEnabled":v["enabled"],"mirrored":true})
-        }
-        Ok(ApiOut::json(200, v.to_string()))
+        })
     }
 
     pub(super) async fn api_ephemeral_configure(

@@ -18,7 +18,7 @@
 //!
 //! | field | kind | on the landing of entry `T` |
 //! |---|---|---|
-//! | `queues`, `groups`, `pids_by_key`, `kv` | last writer wins | drop the key iff its tag is `T` |
+//! | `queues`, `groups`, `pids_by_key`, `kv`, `limits` | last writer wins | drop the key iff its tag is `T` |
 //! | `parts[pid].created`, `.watermark` | last writer wins | drop iff tagged `T`; drop the part once empty |
 //! | `parts[pid].appends` | one per `Append` | remove the one tagged `T` at that base |
 //! | `dedup` | one occurrence per frame | remove `(offset, created_at)`: an offset is unique in its partition |
@@ -76,6 +76,7 @@ use super::{
 use crate::rsm::effect::{Assigns, Effect, GarbageScope};
 use crate::rsm::entry::Entry;
 use crate::rsm::fasthash::FxBuild;
+use crate::rsm::limits::Limit;
 
 type TimerKey = (String, String, String);
 
@@ -598,6 +599,7 @@ impl KeptOverlay {
                     &pb,
                 )
             })
+            .or_else(|| diff_tagged("limits", &a.limits, &b.limits, &pa, &pb))
             .or_else(|| {
                 if ids {
                     diff_tagged("request_ids", &a.request_ids, &b.request_ids, &pa, &pb)
@@ -835,6 +837,11 @@ impl Overlay {
                 Effect::TenantPurge { tenant } => {
                     drop_if_tagged(&mut self.purged_tenants, tenant, tag)?;
                 }
+                Effect::FlagSet { .. } | Effect::QuotaSet { .. } => {
+                    if let Some(limit) = Limit::of_effect(eff) {
+                        drop_if_tagged(&mut self.limits, &limit.key(), tag)?;
+                    }
+                }
                 Effect::GarbageAdd {
                     pids,
                     scope: GarbageScope::Queue | GarbageScope::Tenant,
@@ -983,8 +990,6 @@ impl Overlay {
                 | Effect::StreamsStateDelete { .. }
                 | Effect::TraceAppend { .. }
                 | Effect::TraceExpire { .. }
-                | Effect::FlagSet { .. }
-                | Effect::QuotaSet { .. }
                 | Effect::EphemeralConfigSet { .. }
                 | Effect::EphemeralConfigDelete { .. }
                 | Effect::DeleteChunk { .. }

@@ -126,7 +126,7 @@ pub struct Knobs {
     /// default, cloud off until the plan grants it.
     pub require_grant: bool,
     /// Cell-default per-tenant message rate, overridden by a grant row's
-    /// `maxMsgsPerSec`.
+    /// `maxMessagesPerSecond`.
     pub rate: u32,
     pub burst: u32,
     /// Size cap on the per-tenant map. It DENIES and does not evict: under an

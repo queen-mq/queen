@@ -5995,7 +5995,7 @@ async fn a_frozen_namespace_is_given_back_though_another_group_is_silent() {
 }
 
 /// Copy directory `from` to `to`, leaving out `skip` at its top.
-fn copy_dir(from: &Path, to: &Path, skip: &[&str]) {
+pub(super) fn copy_dir(from: &Path, to: &Path, skip: &[&str]) {
     std::fs::create_dir_all(to).expect("mkdir");
     for e in std::fs::read_dir(from).expect("read dir") {
         let e = e.expect("entry");

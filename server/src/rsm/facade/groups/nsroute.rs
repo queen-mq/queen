@@ -1102,12 +1102,11 @@ impl GroupRouter {
     /// Every group's namespaces of the tenant: each KV namespace lives in one
     /// group, so the lists are joined, in name order.
     pub(super) async fn ns_kv_namespaces(&self, ctx: ReqCtx) -> Result<String, KvFailure> {
-        let answers = futures_util::future::join_all(
-            self.table()
-                .groups
-                .iter()
-                .map(|g| g.kv_namespaces(ctx.clone())),
-        )
+        let order = self.group_order(&ctx.tenant);
+        let answers = futures_util::future::join_all(order.iter().map(|&g| {
+            let (h, c) = (self.group(g), ctx.clone());
+            async move { h.kv_namespaces(c).await }
+        }))
         .await;
         let mut all: Vec<Value> = Vec::new();
         for a in answers {
@@ -2034,7 +2033,7 @@ impl GroupRouter {
 
 /// The value of `key` in a query string (`a=1&b=2`), percent-decoded, a `+`
 /// as the space it is there.
-fn query_value(query: Option<&str>, key: &str) -> Option<String> {
+pub(super) fn query_value(query: Option<&str>, key: &str) -> Option<String> {
     query?.split('&').find_map(|pair| {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
         (k == key).then(|| percent_decode(&v.replace('+', " ")))
@@ -2222,10 +2221,11 @@ fn target_of(req: &ApiReq) -> Target {
         | ("GET", ["api", "v1", "status", "analytics"])
         | ("GET", ["api", "v1", "analytics", ..])
         | ("GET", ["api", "v1", "traces", "names"]) => Target::Read,
-        // Changes of everything the tenant has, wherever it lives.
-        ("DELETE", ["api", "v1", "resources", "tenant"])
-        | ("DELETE", ["api", "v1", "consumer-groups", _])
-        | ("POST", ["api", "v1", "consumer-groups", _, "subscription"]) => Target::Write,
+        // Changes of everything the tenant has, wherever it lives. (The removal
+        // of a tenant is `groups/limits.rs`'s: the cluster's catalog has a part
+        // in it.)
+        ("DELETE", ["api", "v1", "consumer-groups", _]) => Target::Write,
+        ("POST", ["api", "v1", "consumer-groups", _, "subscription"]) => Target::Subscription,
         _ => Target::Default,
     }
 }
@@ -2336,15 +2336,8 @@ impl GroupRouter {
                 self.api_where_found(ctx, req, first).await
             }
             Target::Read => self.api_everywhere(ctx, req, false).await,
-            Target::Write => {
-                let purge = req.method == "DELETE" && req.path.ends_with("/resources/tenant");
-                let out = self.api_everywhere(ctx.clone(), req, true).await;
-                if purge {
-                    // Its catalog went with it, in every group.
-                    self.catalogs.forget(&tenant);
-                }
-                out
-            }
+            Target::Write => self.api_everywhere(ctx, req, true).await,
+            Target::Subscription => self.api_subscription(ctx, req).await,
             Target::Default => self.serve(&tenant).api(ctx, req).await,
         }
     }
@@ -2372,10 +2365,11 @@ impl GroupRouter {
         req: ApiReq,
         first: usize,
     ) -> Result<(usize, ApiOut), RsmError> {
-        let others = self.group_order(&ctx.tenant);
-        let mut left: std::collections::VecDeque<usize> = std::iter::once(first)
-            .chain(others.into_iter().filter(|g| *g != first))
-            .collect();
+        // `first` before the others. Not at all when it is not in service: a
+        // caller may remember a group that has been retired since.
+        let mut order = self.group_order(&ctx.tenant);
+        order.sort_by_key(|g| *g != first);
+        let mut left = std::collections::VecDeque::from(order);
         let mut way = Way {
             router: self,
             cat: Arc::default(),
@@ -2483,7 +2477,11 @@ impl GroupRouter {
 
     /// The groups in the order a fan-out reads them: the tenant's default
     /// group first (its answer is the one whose fields are kept), then the
-    /// others.
+    /// others in service. One that is down is among them: a write that did not
+    /// reach it is not done. Until 2026-12-23 it was every number of the
+    /// router's table, which keeps the sub-clusters that are retired and has a
+    /// place for each number up to the last: once one was retired, no consumer
+    /// group could be deleted.
     fn group_order(&self, tenant: &str) -> Vec<usize> {
         let d = self.default_group(tenant);
         std::iter::once(d)
@@ -3341,7 +3339,7 @@ impl GroupRouter {
         let groups = json!({
             "default": d,
             "tenantGroups": self.tenant_groups,
-            "namespaceGroups": (self.tenant_groups..self.group_count()).collect::<Vec<_>>(),
+            "namespaceGroups": self.namespace_groups(),
         });
         match (req.method.as_str(), name.is_empty()) {
             ("GET", true) => Ok(self.routing_map(&ctx, groups).await),
@@ -3402,12 +3400,12 @@ impl GroupRouter {
                         )}),
                     ));
                 }
-                if group >= self.group_count() || (group < self.tenant_groups && group != d) {
+                let taking = self.namespace_groups();
+                if group != d && !taking.contains(&group) {
                     return Ok(joined(
                         400,
                         json!({"code": "bad_request", "error": format!(
-                            "group {group} is not a namespace group of this cluster (they are {:?}), nor the tenant's default group {d}",
-                            (self.tenant_groups..self.group_count()).collect::<Vec<_>>()
+                            "group {group} is not a namespace group of this cluster (they are {taking:?}), nor the tenant's default group {d}"
                         )}),
                     ));
                 }
@@ -3501,10 +3499,11 @@ impl GroupRouter {
             .map(|(q, n)| json!({"queue": q, "namespace": n}))
             .collect();
         qs.sort_by(|a, b| a["queue"].as_str().cmp(&b["queue"].as_str()));
-        let routes: Vec<Value> = futures_util::future::join_all(
-            (0..self.group_count()).map(|g| self.group_route(ctx, g)),
-        )
-        .await;
+        // By number, so that every node makes the same map.
+        let mut order = self.group_order(&ctx.tenant);
+        order.sort_unstable();
+        let asks = order.into_iter().map(|g| self.group_route(ctx, g));
+        let routes: Vec<Value> = futures_util::future::join_all(asks).await;
         let mut map = json!({"namespaces": ns, "queues": qs, "groups": groups, "routes": routes});
         map["version"] = json!(routing_version(&map));
         joined(200, map)
@@ -3565,7 +3564,7 @@ impl Catalogs {
 }
 
 /// A sub-call's context: the same call, a request id of its own.
-fn next_ctx(ctx: &ReqCtx) -> ReqCtx {
+pub(super) fn next_ctx(ctx: &ReqCtx) -> ReqCtx {
     ReqCtx {
         request_id: crate::util::uuidv7_bytes(),
         ..ctx.clone()

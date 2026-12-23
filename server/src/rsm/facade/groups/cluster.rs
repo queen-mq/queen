@@ -18,6 +18,7 @@ use crate::rsm::catalog::{
 };
 use crate::rsm::facade::{Deadline, ReqCtx, Rsm, RsmError};
 
+use super::asking::Asking;
 use super::remote::RemoteGroup;
 use super::GroupRouter;
 
@@ -28,6 +29,8 @@ pub struct ClusterView {
     /// One handle per catalog member: this node's own catalog group when it
     /// is one, a remote handle with that member's address otherwise.
     members: Vec<Arc<dyn Rsm>>,
+    /// Which of them a call asks first.
+    asking: Asking,
     copy: CopyCell,
     /// Each sub-cluster's latest leader node id as learned from catalog
     /// reports (`sub_cluster → node_id`).
@@ -37,8 +40,9 @@ pub struct ClusterView {
     /// The data directory: its disk is in the report.
     data_dir: PathBuf,
     token: Option<String>,
-    /// The addresses each sub-cluster's handle was made with.
-    made: Mutex<HashMap<usize, Vec<String>>>,
+    /// Each sub-cluster through its nodes, this node's own as well: the handles
+    /// that the router's table and the moves use.
+    made: Mutex<HashMap<usize, Arc<RemoteGroup>>>,
     /// The catalog's last refusal of this node, if any.
     refused: Mutex<Option<String>>,
     /// This node's own catalog group, when it is a member: it writes the
@@ -62,6 +66,9 @@ pub struct ClusterView {
     /// Report calls answered by a member, and not.
     reports_ok: std::sync::atomic::AtomicU64,
     reports_failed: std::sync::atomic::AtomicU64,
+    /// Whether the next report asks for the whole catalog, and not only for what
+    /// is above this node's copy of it ([`GroupRouter::report_once`]).
+    whole: std::sync::atomic::AtomicBool,
 }
 
 /// See [`ClusterView::test_move_groups`].
@@ -97,6 +104,7 @@ impl ClusterView {
             .unwrap_or_default();
         ClusterView {
             me,
+            asking: Asking::new(members.len()),
             members,
             copy: CopyCell::new(copy),
             leaders: RwLock::new(Default::default()),
@@ -198,11 +206,56 @@ impl ClusterView {
         self.local_catalog.as_ref()
     }
 
+    /// The catalog's rows of the grants and the switches (`rsm/limits.rs`), as
+    /// this node holds them, and the version up to which it has the catalog.
+    pub(super) fn limits(&self) -> (Arc<std::collections::BTreeMap<String, cat::LimitRow>>, u64) {
+        let copy = self.copy.read().unwrap_or_else(|e| e.into_inner());
+        (copy.limits.clone(), copy.version)
+    }
+
+    /// Take in rows of grants and switches that this node has just written:
+    /// key, value, version. The copy's own version stays: a row that another
+    /// node wrote in between comes with the next report.
+    pub(super) fn note_limits(&self, written: Vec<(String, Value, u64)>) {
+        let mut copy = self.copy.write().unwrap_or_else(|e| e.into_inner());
+        for (key, value, version) in written {
+            copy.put_limit(&key, value, version);
+        }
+    }
+
+    /// Take in a row that this node has just written ([`CatalogCopy::note`]).
+    fn note(&self, row: cat::CatalogRow) {
+        let mut copy = self.copy.write().unwrap_or_else(|e| e.into_inner());
+        copy.note(row);
+    }
+
+    /// The catalog's members, by their index, in the order a call asks them.
+    pub(super) fn order(&self) -> Vec<usize> {
+        self.asking.order()
+    }
+
+    /// A call to catalog member `i`, and what came of it noted for the calls
+    /// after it. A failure counts as no answer: a member's handle says `Retry`
+    /// both for one that said nothing and for one that could not do it.
+    pub(super) async fn ask(
+        &self,
+        i: usize,
+        ctx: ReqCtx,
+        req: ClusterReq,
+    ) -> Result<ClusterOut, RsmError> {
+        let asked = self.asking.begin(i);
+        let answer = self.members[i].cluster(ctx, req).await;
+        if answer.is_ok() {
+            asked.answered();
+        }
+        answer
+    }
+
     /// A call to the catalog, its members in turn until one answers.
     async fn call(&self, req: ClusterReq) -> Result<ClusterOut, RsmError> {
         let mut last = RsmError::NoLeader;
-        for m in &self.members {
-            match m.cluster(ctx(), req.clone()).await {
+        for i in self.order() {
+            match self.ask(i, ctx(), req.clone()).await {
                 Ok(out) => return Ok(out),
                 Err(e) => last = e,
             }
@@ -225,6 +278,31 @@ impl ClusterView {
             ClusterOut::Rows(out) => Ok(out.rows.into_iter().find(|r| r.key == key)),
             other => Err(RsmError::Internal(format!("rows: {other:?}"))),
         }
+    }
+
+    /// The calls to each sub-cluster begin with the node that the reports name
+    /// as its leader ([`RemoteGroup::led_by`]).
+    async fn start_with_leaders(&self) {
+        let leaders = self.leaders();
+        let mut led = Vec::new();
+        {
+            let copy = self.copy.read().unwrap_or_else(|e| e.into_inner());
+            let made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+            for (n, handle) in made.iter() {
+                let id = leaders.get(n).map(|id| cat::gid(*n, *id));
+                let Some(node) = id.and_then(|id| copy.nodes.get(&id)) else {
+                    continue;
+                };
+                let addr = crate::rsm::replicator::raft::cluster::group_raft_addr(&node.raft, *n);
+                if let Ok(addr) = addr {
+                    led.push((handle.clone(), addr));
+                }
+            }
+        }
+        let told = led
+            .into_iter()
+            .map(|(handle, addr)| async move { handle.led_by(&addr).await });
+        futures_util::future::join_all(told).await;
     }
 }
 
@@ -336,17 +414,17 @@ impl GroupRouter {
         t.local.iter().position(|l| *l).unwrap_or(0)
     }
 
-    /// One remote handle per sub-cluster of the copy, other than this
-    /// node's own; a handle is made again only when its addresses changed.
-    /// A retired sub-cluster keeps the handle it had (its number answers no
-    /// new placement; a stale call still reaches it while it runs).
+    /// One remote handle per sub-cluster of the copy; a handle is made again
+    /// only when its addresses changed. The table takes those of the other
+    /// sub-clusters. A retired sub-cluster keeps the handle it had (its number
+    /// answers no new placement; a stale call still reaches it while it runs).
     fn refresh_table(&self) {
         let Some(view) = &self.cluster else { return };
         let copy = view.copy();
         let me = self.local_sub_cluster();
         let mut made = view.made.lock().unwrap_or_else(|e| e.into_inner());
         for (n, sub) in &copy.subs {
-            if *n == me || *n >= cat::GROUP || sub.state == SubState::Retired {
+            if *n >= cat::GROUP || sub.state == SubState::Retired {
                 continue;
             }
             let addrs: Vec<String> = copy
@@ -354,16 +432,15 @@ impl GroupRouter {
                 .iter()
                 .filter_map(|a| crate::rsm::replicator::raft::cluster::group_raft_addr(a, *n).ok())
                 .collect();
-            if addrs.is_empty() || made.get(n) == Some(&addrs) {
+            if addrs.is_empty() || made.get(n).is_some_and(|h| h.members() == addrs) {
                 continue;
             }
-            tracing::info!(target: "rsm", sub_cluster = n, members = ?addrs, "cluster: a sub-cluster is reachable");
-            self.set_group(
-                *n,
-                Arc::new(RemoteGroup::new(*n, addrs.clone(), view.token.clone())),
-                false,
-            );
-            made.insert(*n, addrs);
+            let handle = Arc::new(RemoteGroup::new(*n, addrs, view.token.clone()));
+            if *n != me {
+                tracing::info!(target: "rsm", sub_cluster = n, members = ?handle.members(), "cluster: a sub-cluster is reachable");
+                self.set_group(*n, handle.clone(), false);
+            }
+            made.insert(*n, handle);
         }
     }
 
@@ -500,25 +577,44 @@ impl GroupRouter {
 
     /// Report to every catalog member at once and take the catalog's changes
     /// in. How many members answered.
+    ///
+    /// A report asks for the rows above the version of this node's copy. Three
+    /// ask for the whole catalog, and the copy is made anew from the answers:
+    /// the node's first one, the one after an answer whose version is below what
+    /// this node had, and the one after a round that no member answered.
+    ///
+    /// The reason is a catalog that comes back from a backup. What was written
+    /// after the backup is gone then, and new rows take the same versions. Until
+    /// 2026-12-23 a node kept its copy, also when it started again: the copy
+    /// went on naming what the catalog had lost, and never had the new rows up
+    /// to its version. When few rows were lost, the catalog can be past that
+    /// version before this node asks again, and then no answer shows it. But
+    /// every member is down for a restore: a round had no answer before.
     pub async fn report_once(&self) -> usize {
         let Some(view) = self.cluster.clone() else {
             return 0;
         };
         let live = self.local_live().await;
         let report = self.build_report(&view, live);
-        let have = view.copy.read().unwrap_or_else(|e| e.into_inner()).version;
-        let calls = view.members.iter().map(|m| {
+        let whole = view.whole.load(std::sync::atomic::Ordering::Relaxed);
+        let have = if whole {
+            0
+        } else {
+            view.copy.read().unwrap_or_else(|e| e.into_inner()).version
+        };
+        let calls = (0..view.members.len()).map(|i| {
             let req = ClusterReq::Report(ReportIn {
                 node: view.me.clone(),
                 report: report.clone(),
                 have,
             });
-            let m = m.clone();
-            async move { m.cluster(ctx(), req).await }
+            view.ask(i, ctx(), req)
         });
         let answers = futures_util::future::join_all(calls).await;
         let mut answered = 0;
         let mut changed = false;
+        let mut went_back = false;
+        let mut anew = CatalogCopy::default();
         for a in answers {
             let counter = if a.is_ok() {
                 &view.reports_ok
@@ -539,14 +635,34 @@ impl GroupRouter {
                             leaders.insert(*sc, *id);
                         }
                     }
-                    let mut copy = view.copy.write().unwrap_or_else(|e| e.into_inner());
-                    changed |= copy.apply(&out.rows);
+                    went_back |= out.version < have;
+                    if whole {
+                        anew.apply(&out.rows);
+                    } else {
+                        let mut copy = view.copy.write().unwrap_or_else(|e| e.into_inner());
+                        changed |= copy.apply(&out.rows);
+                    }
                 }
                 Ok(other) => {
                     tracing::warn!(target: "rsm", answer = ?other, "cluster: a catalog member answered a report with something else")
                 }
                 Err(e) => log_unanswered(&e),
             }
+        }
+        if whole && answered > 0 {
+            // Nothing of the old copy stays. A row that this node wrote meanwhile
+            // can be missing for one report: an answer has every row up to its
+            // version, so a row that is in none was written after them, above
+            // the new copy's version, and the next report asks for it.
+            let mut copy = view.copy.write().unwrap_or_else(|e| e.into_inner());
+            changed = *copy != anew;
+            *copy = anew;
+        }
+        let again = went_back || answered == 0;
+        view.whole
+            .store(again, std::sync::atomic::Ordering::Relaxed);
+        if went_back {
+            tracing::warn!(target: "rsm", have, "cluster: the catalog is older than this node's copy of it, so its group came back from a backup; the next report reads the whole catalog");
         }
         // Rule 4: this node's group restored or recovered, and the catalog
         // heard: check the moves that name it, then serve.
@@ -586,6 +702,11 @@ impl GroupRouter {
                     tracing::warn!(target: "rsm", error = %e, "cluster: the catalog copy could not be written");
                 }
             }
+        }
+        if answered > 0 {
+            view.heard.store(true, std::sync::atomic::Ordering::Relaxed);
+            view.start_with_leaders().await;
+            self.level_limits(&view).await;
         }
         answered
     }
@@ -629,7 +750,7 @@ impl GroupRouter {
 
     /// Record `link/promoted` in the cluster catalog and update our local copy
     /// immediately so logical source-catalog mirroring stops permanently.
-    pub(super) async fn mark_catalog_link_promoted(&self) -> bool {
+    pub(in crate::rsm) async fn mark_catalog_link_promoted(&self) -> bool {
         let Some(view) = &self.cluster else {
             return false;
         };
@@ -643,13 +764,13 @@ impl GroupRouter {
             if_version: None,
         };
         match self.write_catalog(w).await {
-            Ok(Some(v)) => {
+            // The copy keeps its version ([`CatalogCopy::note`]). It has the row
+            // already, unless a report made it anew meanwhile.
+            Ok(_) => {
                 let mut copy = view.copy.write().unwrap_or_else(|e| e.into_inner());
                 copy.link_promoted = true;
-                copy.version = copy.version.max(v);
                 true
             }
-            Ok(None) => true,
             Err(e) => {
                 tracing::warn!(
                     target: "rsm",
@@ -750,12 +871,11 @@ impl GroupRouter {
             };
             match local.cluster(ctx(), ClusterReq::Write(w)).await {
                 Ok(ClusterOut::Written(Some(version))) => {
-                    let mut copy = view.copy.write().unwrap_or_else(|e| e.into_inner());
-                    copy.apply(&[cat::CatalogRow {
+                    view.note(cat::CatalogRow {
                         key: row.key,
                         value: row.value,
                         version,
-                    }]);
+                    });
                     mirrored += 1;
                 }
                 Ok(_) => {}
@@ -801,7 +921,7 @@ fn log_unanswered(e: &RsmError) {
     tracing::debug!(target: "rsm", error = %e, "cluster: a catalog member did not take this node's report");
 }
 
-fn wall_us() -> i64 {
+pub(super) fn wall_us() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_micros() as i64)
@@ -822,7 +942,7 @@ use crate::rsm::catalog::{CatalogWrite, MoveRow, StepAt};
 use crate::rsm::facade::{ApiOut, ApiReq};
 use serde_json::{json, Value};
 
-fn refusal(status: u16, code: &str, message: impl Into<String>, extra: Value) -> ApiOut {
+pub(super) fn refusal(status: u16, code: &str, message: impl Into<String>, extra: Value) -> ApiOut {
     let mut body = json!({"code": code, "error": message.into()});
     if let (Some(b), Some(e)) = (body.as_object_mut(), extra.as_object()) {
         for (k, v) in e {
@@ -884,11 +1004,11 @@ impl GroupRouter {
     /// [`CATALOG_READ_TRY`], and takes the first answer: a member that takes
     /// the call and never answers (its node stopped) held a read for its
     /// whole deadline and the wait for the answer beyond it, 6 s, before the
-    /// next was asked. Every node asks in the same order, so with the
+    /// next was asked. Every node asked in the same order, so with the
     /// catalog's first member paused no node answered a move's status
     /// within a client's 3 s (Jepsen mv-eph-step, 2026-12-21: 180 s). A
     /// write is sent to one member at a time: sent twice, it may land twice.
-    async fn ask_catalog(&self, req: ClusterReq) -> Result<ClusterOut, RsmError> {
+    pub(super) async fn ask_catalog(&self, req: ClusterReq) -> Result<ClusterOut, RsmError> {
         use futures_util::StreamExt;
         let Some(view) = &self.cluster else {
             return Err(RsmError::Rejected {
@@ -904,13 +1024,13 @@ impl GroupRouter {
             return view.call(req).await;
         }
         let mut last = RsmError::NoLeader;
-        let mut rest = view.members().iter();
+        let mut rest = view.order().into_iter();
         let mut asked = futures_util::stream::FuturesUnordered::new();
         loop {
             // One member more: the first, the next after a refusal, or the
             // next beside one that has not answered yet.
-            if let Some(m) = rest.next() {
-                asked.push(m.cluster(ctx(), req.clone()));
+            if let Some(i) = rest.next() {
+                asked.push(view.ask(i, ctx(), req.clone()));
             }
             let answer = if rest.len() > 0 {
                 match tokio::time::timeout(CATALOG_READ_TRY, asked.next()).await {
@@ -1024,20 +1144,11 @@ impl GroupRouter {
     }
 
     /// The sub-clusters a read of every node asks: each one the catalog
-    /// lists that is not retired, and this node's own.
+    /// lists that is there ([`CatalogCopy::subs_to_ask`]), and this node's own.
     pub(super) fn sub_clusters_to_ask(&self, copy: &CatalogCopy) -> Vec<usize> {
-        let mut subs: Vec<usize> = copy
-            .subs
-            .iter()
-            .filter(|(n, s)| **n < cat::GROUP && s.state != SubState::Retired)
-            .map(|(n, _)| *n)
-            .collect();
-        let me = self.local_sub_cluster();
-        if !subs.contains(&me) {
-            subs.push(me);
-            subs.sort_unstable();
-        }
-        subs
+        let mut subs = copy.subs_to_ask();
+        subs.insert(self.local_sub_cluster());
+        subs.into_iter().collect()
     }
 
     /// `GET /api/v1/analytics/system-metrics` in a cluster made of
@@ -1612,28 +1723,43 @@ impl GroupRouter {
                 version: 1,
                 updated_us: wall_us(),
             };
+            let key = cat::home_key(def_tenant);
+            let value =
+                serde_json::to_value(&pin).map_err(|e| RsmError::Internal(e.to_string()))?;
             let w_pin = CatalogWrite {
                 key: cat::home_key(def_tenant),
                 value: serde_json::to_value(&pin).map_err(|e| RsmError::Internal(e.to_string()))?,
                 if_version: Some(0),
             };
-            let _ = self.write_catalog(w_pin).await?;
-            view.copy
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .homes
-                .insert(def_tenant.to_string(), pin);
+            let pinned = match self.write_catalog(w_pin).await? {
+                Some(version) => Some(cat::CatalogRow {
+                    key,
+                    value,
+                    version,
+                }),
+                // Another node gave the tenant its home first.
+                None => view.row(&key).await?,
+            };
+            if let Some(row) = pinned {
+                view.note(row);
+            }
         }
+        let key = cat::DEFAULT_HOME_KEY.to_string();
+        let value = json!({"subCluster": sc});
         let w = CatalogWrite {
             key: cat::DEFAULT_HOME_KEY.to_string(),
             value: json!({"subCluster": sc}),
             if_version: None,
         };
-        self.write_catalog(w).await?;
-        {
-            let mut c = view.copy.write().unwrap_or_else(|e| e.into_inner());
-            c.default_home = sc;
-            c.has_default_home = true;
+        if let Some(version) = self.write_catalog(w).await? {
+            // Until 2026-12-23 it replaced whatever the copy had: also a later
+            // row of another node that a report had just brought, and no report
+            // brings that one again.
+            view.note(cat::CatalogRow {
+                key,
+                value,
+                version,
+            });
         }
         Ok(ApiOut::json(200, &json!({"defaultHome": sc}).to_string()))
     }
@@ -2301,54 +2427,6 @@ impl GroupRouter {
         }
         Ok(best.map(|(_, id)| id))
     }
-    /// Mirror a cluster-wide flag (e.g. `ephemeral_enabled`) into the catalog
-    /// group so every sub-cluster's `CatalogCopy` converges on its next report.
-    pub(super) async fn mirror_catalog_flag(&self, key: &str, enabled: bool) {
-        let Some(view) = &self.cluster else { return };
-        let w = CatalogWrite {
-            key: cat::flag_key(key),
-            value: json!({"enabled": enabled}),
-            if_version: None,
-        };
-        for m in view.members() {
-            if let Ok(ClusterOut::Written(Some(version))) =
-                m.cluster(ctx(), ClusterReq::Write(w.clone())).await
-            {
-                let mut copy = view.copy.write().unwrap_or_else(|e| e.into_inner());
-                copy.flags.insert(key.to_string(), enabled);
-                copy.version = copy.version.max(version);
-                return;
-            }
-        }
-    }
-
-    /// Mirror a tenant's ephemeral quota grant into the catalog group so
-    /// every sub-cluster enforces the same allowance.
-    pub(super) async fn mirror_catalog_ephemeral_grant(
-        &self,
-        tenant: &str,
-        grant: crate::rsm::effect::QuotaGrant,
-    ) {
-        let Some(view) = &self.cluster else { return };
-        let Ok(value) = serde_json::to_value(&grant) else {
-            return;
-        };
-        let w = CatalogWrite {
-            key: cat::quota_key("ephemeral", tenant),
-            value,
-            if_version: None,
-        };
-        for m in view.members() {
-            if let Ok(ClusterOut::Written(Some(version))) =
-                m.cluster(ctx(), ClusterReq::Write(w.clone())).await
-            {
-                let mut copy = view.copy.write().unwrap_or_else(|e| e.into_inner());
-                copy.ephemeral_grants.insert(tenant.to_string(), grant);
-                copy.version = copy.version.max(version);
-                return;
-            }
-        }
-    }
 }
 
 impl GroupRouter {
@@ -2466,10 +2544,16 @@ impl GroupRouter {
                 .iter()
                 .filter_map(|a| crate::rsm::replicator::raft::cluster::group_raft_addr(a, g).ok())
                 .collect();
-            if addrs.is_empty() {
-                self.group(g)
-            } else {
-                Arc::new(RemoteGroup::new(g, addrs, view.token.clone()))
+            // With no address and no place in the table yet, the handle made
+            // below says that no node is known.
+            if let (true, Some(group)) = (addrs.is_empty(), self.group_opt(g)) {
+                return group;
+            }
+            let made = view.made.lock().unwrap_or_else(|e| e.into_inner());
+            match made.get(&g) {
+                // It knows who leads there, and who gives no answer.
+                Some(h) if h.members() == addrs => h.clone(),
+                _ => Arc::new(RemoteGroup::new(g, addrs, view.token.clone())),
             }
         };
         super::mover::MoveGroups {
@@ -2724,7 +2808,9 @@ struct CopyCell {
 }
 
 /// The homes of a catalog copy: `tenant -> (sub-cluster, version)` for each
-/// `homes` row, and the default home.
+/// `homes` row, and the default home. And its sub-clusters, each with whether
+/// it is retired: one that is not is there only when a call can be sent to it
+/// ([`CatalogCopy::subs_to_ask`]).
 #[derive(Debug, Default, PartialEq)]
 struct HomeIndex {
     homes: std::collections::HashMap<String, (usize, u64)>,
@@ -2733,6 +2819,7 @@ struct HomeIndex {
 
 impl HomeIndex {
     fn of(copy: &CatalogCopy) -> HomeIndex {
+        let to_ask = copy.subs_to_ask();
         HomeIndex {
             homes: copy
                 .homes

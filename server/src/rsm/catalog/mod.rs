@@ -19,7 +19,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -180,15 +180,14 @@ pub fn advice_key(id: &str) -> String {
     format!("advice/{id}")
 }
 
-/// Cluster-wide feature kill-switch key in the catalog (e.g.
-/// `flag/ephemeral_enabled`), mirrored so every sub-cluster converges.
+/// The catalog key of one of the four switches (e.g. `flag/ephemeral_enabled`),
+/// alike in every sub-cluster (`rsm/limits.rs`).
 pub fn flag_key(key: &str) -> String {
     format!("flag/{key}")
 }
 
-/// Cluster-wide tenant quota grant key in the catalog (e.g.
-/// `quota/ephemeral/<tenant>`), mirrored so every sub-cluster enforces the
-/// same ephemeral allowance.
+/// The catalog key of a tenant's grant of one kind (e.g.
+/// `quota/ephemeral/<tenant>`), alike in every sub-cluster (`rsm/limits.rs`).
 pub fn quota_key(surface: &str, tenant: &str) -> String {
     format!("quota/{surface}/{tenant}")
 }
@@ -226,6 +225,11 @@ pub fn is_mirrored_key(key: &str) -> bool {
         || key.starts_with("home/")
         || key.starts_with("flag/")
         || key.starts_with("quota/")
+}
+
+/// Whether `key` is a grant's or a switch's row ([`quota_key`], [`flag_key`]).
+fn is_limit_key(key: &str) -> bool {
+    key.starts_with("flag/") || key.starts_with("quota/")
 }
 
 /// Read logical catalog rows above `since` directly from a store (used by the
@@ -307,11 +311,39 @@ pub struct CatalogRow {
     pub version: u64,
 }
 
+/// A grant's or a switch's row (`rsm/limits.rs`): its value and the version of
+/// its last write.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct LimitRow {
+    pub value: Value,
+    pub version: u64,
+}
+
+/// [`CatalogCopy::limits`] in the copy's file: the map itself (serde writes no
+/// `Arc` unless its feature `rc` is on).
+mod limits_file {
+    use super::*;
+
+    pub fn serialize<S: serde::Serializer>(
+        limits: &Arc<BTreeMap<String, LimitRow>>,
+        to: S,
+    ) -> Result<S::Ok, S::Error> {
+        limits.as_ref().serialize(to)
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        from: D,
+    ) -> Result<Arc<BTreeMap<String, LimitRow>>, D::Error> {
+        BTreeMap::deserialize(from).map(Arc::new)
+    }
+}
+
 /// A node's copy of the catalog, kept in memory and in a file for its next
 /// boot: it routes before the first report is answered.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct CatalogCopy {
-    /// The highest version this copy holds.
+    /// This copy holds every row up to this version. A row above it may be
+    /// here too: one that this node wrote itself ([`CatalogCopy::note`]).
     pub version: u64,
     pub nodes: BTreeMap<u64, NodeRow>,
     pub subs: BTreeMap<usize, SubClusterRow>,
@@ -322,13 +354,12 @@ pub struct CatalogCopy {
     /// The pieces of advice (part 6), as written.
     #[serde(default)]
     pub advice: BTreeMap<String, Value>,
-    /// Cluster-wide runtime flags mirrored into the catalog (key → enabled).
-    #[serde(default)]
-    pub flags: BTreeMap<String, bool>,
-    /// Cluster-wide per-tenant ephemeral quota grants mirrored into the
-    /// catalog (tenant → grant).
-    #[serde(default)]
-    pub ephemeral_grants: BTreeMap<String, crate::rsm::effect::QuotaGrant>,
+    /// Every tenant's grants and the switches (`rsm/limits.rs`), by the keys of
+    /// their rows (`quota/…`, `flag/…`). Shared, because a caller that needs
+    /// more than one thing of this copy clones it whole, and there may be
+    /// thousands of tenants.
+    #[serde(default, with = "limits_file")]
+    pub limits: Arc<BTreeMap<String, LimitRow>>,
     /// Per-tenant home sub-cluster overrides (`home/<tenant>`).
     #[serde(default)]
     pub homes: BTreeMap<String, HomeRow>,
@@ -373,16 +404,8 @@ impl CatalogCopy {
                 self.cancels.insert(id.to_string());
             } else if let Some(id) = r.key.strip_prefix("advice/") {
                 self.advice.insert(id.to_string(), r.value.clone());
-            } else if let Some(key) = r.key.strip_prefix("flag/") {
-                if let Some(enabled) = r.value.get("enabled").and_then(Value::as_bool) {
-                    self.flags.insert(key.to_string(), enabled);
-                }
-            } else if let Some(tenant) = r.key.strip_prefix("quota/ephemeral/") {
-                if let Ok(grant) =
-                    serde_json::from_value::<crate::rsm::effect::QuotaGrant>(r.value.clone())
-                {
-                    self.ephemeral_grants.insert(tenant.to_string(), grant);
-                }
+            } else if is_limit_key(&r.key) {
+                self.put_limit(&r.key, r.value.clone(), r.version);
             } else if let Some(tenant) = r.key.strip_prefix("home/") {
                 if let Ok(row) = serde_json::from_value::<HomeRow>(r.value.clone()) {
                     let keep = self
@@ -429,11 +452,8 @@ impl CatalogCopy {
         if let Some(id) = key.strip_prefix("advice/") {
             return self.advice.contains_key(id);
         }
-        if let Some(k) = key.strip_prefix("flag/") {
-            return self.flags.contains_key(k);
-        }
-        if let Some(t) = key.strip_prefix("quota/ephemeral/") {
-            return self.ephemeral_grants.contains_key(t);
+        if is_limit_key(key) {
+            return self.limits.contains_key(key);
         }
         if let Some(t) = key.strip_prefix("home/") {
             return self.homes.contains_key(t);
@@ -445,6 +465,27 @@ impl CatalogCopy {
             return self.link_promoted;
         }
         false
+    }
+
+    /// Take in row `key` of a grant or a switch, written at `version`. The row
+    /// a node has just written may come before a report that is older: that
+    /// one does not put the row before it back.
+    pub fn put_limit(&mut self, key: &str, value: Value, version: u64) {
+        let known = self.limits.get(key).is_some_and(|r| r.version > version);
+        if !known {
+            Arc::make_mut(&mut self.limits).insert(key.to_string(), LimitRow { value, version });
+        }
+    }
+
+    /// Take in a row that this node has just written. The copy's version
+    /// stays: a report asks for every row above it, so one that another node
+    /// wrote in between still comes. Until 2026-12-23 the version went up to
+    /// the written row's, and this node never saw the rows in between, not
+    /// after a restart either.
+    pub fn note(&mut self, row: CatalogRow) {
+        let version = self.version;
+        self.apply(&[row]);
+        self.version = version;
     }
 
     /// The home sub-cluster of `tenant`: its explicit `home/<tenant>` row if
@@ -492,6 +533,20 @@ impl CatalogCopy {
         ids
     }
 
+    /// The sub-clusters that a call to all of them goes to: each one listed,
+    /// but the retired, and those without a node. A sub-cluster without a node
+    /// never had one, for no row is deleted, and holds nothing: its first node
+    /// was refused, or its row has not come yet.
+    pub fn subs_to_ask(&self) -> std::collections::BTreeSet<usize> {
+        let mut to_ask: std::collections::BTreeSet<usize> =
+            self.nodes.values().map(|node| node.sub_cluster).collect();
+        to_ask.retain(|n| {
+            let row = self.subs.get(n);
+            *n < GROUP && row.is_some_and(|s| s.state != SubState::Retired)
+        });
+        to_ask
+    }
+
     /// How many nodes sub-cluster `n` has.
     pub fn nodes_of(&self, n: usize) -> usize {
         self.nodes
@@ -503,7 +558,16 @@ impl CatalogCopy {
     /// The copy written at boot by an earlier run, if any.
     pub fn load(path: &Path) -> Option<CatalogCopy> {
         let bytes = std::fs::read(path).ok()?;
-        serde_json::from_slice(&bytes).ok()
+        let mut copy: CatalogCopy = serde_json::from_slice(&bytes).ok()?;
+        // A release before 2026-12-23 kept only the ephemeral switch and
+        // grants of all the limits' rows, and none of the take-backs, and a
+        // report brings no row again that is not above the version: the first
+        // one asks for all of them.
+        let file: Value = serde_json::from_slice(&bytes).ok()?;
+        if file.get("limits").is_none() || file.get("take_backs").is_none() {
+            copy.version = 0;
+        }
+        Some(copy)
     }
 
     /// Write the copy for the next boot (a temporary file, then a rename).
@@ -1080,6 +1144,73 @@ mod tests {
             });
         }
         assert_eq!(reports.last().len(), 2, "two nodes, two reports");
+    }
+
+    /// A row that this node wrote does not hide one that another node wrote
+    /// right before it: the next report brings every row above the copy's
+    /// version. Until 2026-12-23 the copy took the version of its own row.
+    #[test]
+    fn a_nodes_own_row_leaves_the_copys_version() {
+        let home = |tenant: &str, version: u64| {
+            let home = HomeRow {
+                tenant: tenant.into(),
+                sub_cluster: 1,
+                version: 1,
+                updated_us: 1,
+            };
+            row(&home_key(tenant), serde_json::json!(home), version)
+        };
+        let mut c = CatalogCopy::default();
+        c.apply(&[home("acme", 4)]);
+        c.note(home("initech", 6));
+        assert_eq!((c.version, c.home_of("initech")), (4, 1));
+        assert_eq!(c.home_of("globex"), 0, "not known yet");
+        c.apply(&[home("globex", 5), home("initech", 6)]);
+        assert_eq!((c.version, c.home_of("globex")), (6, 1));
+        // A report can bring a later row of another node before this node has
+        // the answer to its own write: the later one stays.
+        let default_home = |sub: usize, version: u64| {
+            let value = serde_json::json!({"subCluster": sub});
+            row(DEFAULT_HOME_KEY, value, version)
+        };
+        c.apply(&[default_home(2, 8)]);
+        c.note(default_home(1, 7));
+        assert_eq!((c.version, c.default_home), (8, 2));
+    }
+
+    /// A call to every sub-cluster is for those that are listed and not retired.
+    /// One that is listed and never had a node has nothing to answer with.
+    #[test]
+    fn a_retired_sub_cluster_is_not_among_those_to_ask() {
+        let mut c = CatalogCopy::default();
+        for (id, state, nodes) in [
+            (0, SubState::Active, 1),
+            (1, SubState::Retired, 1),
+            (3, SubState::Joining, 1),
+            (4, SubState::Active, 0),
+        ] {
+            let sub = SubClusterRow {
+                id,
+                state,
+                created_us: 1,
+                retired_us: None,
+            };
+            c.subs.insert(id, sub);
+            for n in 1..=nodes {
+                let node = NodeRow {
+                    id: n,
+                    name: format!("queen-{id}-{n}"),
+                    sub_cluster: id,
+                    raft: format!("queen-{id}-{n}:7400"),
+                    http: format!("queen-{id}-{n}:6632"),
+                    kafka: None,
+                    zone: None,
+                    catalog_member: false,
+                };
+                c.nodes.insert(node.gid(), node);
+            }
+        }
+        assert!(c.subs_to_ask().into_iter().eq([0, 3]), "{c:?}");
     }
 
     #[test]
