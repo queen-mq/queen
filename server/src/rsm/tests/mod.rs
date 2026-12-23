@@ -88,6 +88,7 @@ mod fuzz;
 mod gates;
 mod golden;
 mod health_score;
+mod home_sim;
 mod kafka_groups;
 mod keep_overlay;
 mod kv;

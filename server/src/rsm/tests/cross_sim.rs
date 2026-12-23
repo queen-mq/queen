@@ -61,7 +61,7 @@ use crate::rsm::store::{Store, StoreMetrics};
 
 use super::ports::free_port_runs;
 
-pub(super) const TENANT: &str = "sim";
+pub(super) const TENANT: &str = "acme";
 const TENANT_GROUPS: usize = 1;
 const NS_GROUPS: usize = 2;
 

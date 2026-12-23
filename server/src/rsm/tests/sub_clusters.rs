@@ -138,11 +138,11 @@ fn open_group(dir: &Path, ports: &[u16], id: u64, g: usize, members: &[u64]) -> 
     f
 }
 
-struct Node {
-    id: u64,
-    router: Arc<GroupRouter>,
-    data: Arc<RaftFacade>,
-    catalog: Option<Arc<RaftFacade>>,
+pub(super) struct Node {
+    pub(super) id: u64,
+    pub(super) router: Arc<GroupRouter>,
+    pub(super) data: Arc<RaftFacade>,
+    pub(super) catalog: Option<Arc<RaftFacade>>,
 }
 
 /// Node `id` of sub-cluster `sub`: its data group, the catalog group when
@@ -275,7 +275,7 @@ async fn report_all(nodes: &[&Node]) {
     }
 }
 
-async fn close(nodes: Vec<Node>) {
+pub(super) async fn close(nodes: Vec<Node>) {
     let mut facades = Vec::new();
     for n in nodes {
         drop(n.router);
@@ -299,7 +299,7 @@ async fn close(nodes: Vec<Node>) {
     }
 }
 
-fn ctx() -> ReqCtx {
+pub(super) fn ctx() -> ReqCtx {
     ReqCtx::new(TENANT, Deadline::after(Duration::from_secs(15)))
 }
 
@@ -1009,7 +1009,7 @@ async fn a_move_whose_driver_died_is_settled_by_the_catalog() {
 }
 
 /// What becomes of a write a node sends to the catalog.
-enum Fate {
+pub(super) enum Fate {
     Lands,
     /// The member knows no leader: nothing is stored.
     Refused,
@@ -1027,7 +1027,7 @@ type Stop = (
 );
 
 /// The way from one node to the catalog, as a test shapes it.
-struct Way {
+pub(super) struct Way {
     fate: std::sync::Mutex<FateOf>,
     /// The writes sent: once answered, or once refused, lost or on their way.
     seen: std::sync::Mutex<Vec<CatalogWrite>>,
@@ -1043,7 +1043,7 @@ struct Way {
 }
 
 impl Way {
-    fn new(fate: impl Fn(&CatalogWrite) -> Fate + Send + 'static) -> Arc<Way> {
+    pub(super) fn new(fate: impl Fn(&CatalogWrite) -> Fate + Send + 'static) -> Arc<Way> {
         Arc::new(Way {
             fate: std::sync::Mutex::new(Box::new(fate)),
             seen: Default::default(),
@@ -1052,7 +1052,7 @@ impl Way {
         })
     }
 
-    fn set(&self, fate: impl Fn(&CatalogWrite) -> Fate + Send + 'static) {
+    pub(super) fn set(&self, fate: impl Fn(&CatalogWrite) -> Fate + Send + 'static) {
         *self.fate.lock().unwrap() = Box::new(fate);
     }
 
@@ -1076,6 +1076,13 @@ impl Way {
         while self.seen.lock().unwrap().iter().filter(|w| what(w)).count() < n {
             assert!(Instant::now() < end, "{why}");
             tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Let what is on its way go on, whatever becomes of it.
+    pub(super) fn let_go(&self) {
+        for (go, _) in std::mem::take(&mut *self.late.lock().unwrap()) {
+            let _ = go.send(());
         }
     }
 
@@ -1187,7 +1194,7 @@ impl Rsm for Over {
 }
 
 /// A router of node `n` of its own, that reaches the catalog over `way`.
-async fn router_over(n: &Node, way: &Arc<Way>) -> Arc<GroupRouter> {
+pub(super) async fn router_over(n: &Node, way: &Arc<Way>) -> Arc<GroupRouter> {
     let view = n.router.cluster_view().expect("a view");
     let sub = view.me.sub_cluster;
     let members = view
@@ -1221,7 +1228,7 @@ async fn router_over(n: &Node, way: &Arc<Way>) -> Arc<GroupRouter> {
 
 /// Sub-clusters 0 (nodes 1-3, the catalog's members) and 1 (nodes 4-6),
 /// every node knowing them all.
-async fn two_sub_clusters(tag: &str) -> (PathBuf, Vec<Node>) {
+pub(super) async fn two_sub_clusters(tag: &str) -> (PathBuf, Vec<Node>) {
     let root = scratch(tag);
     let ports = node_ports();
     let mut nodes = open_nodes(&root, &ports, SUB0, 0, SUB0).await;
@@ -1233,7 +1240,7 @@ async fn two_sub_clusters(tag: &str) -> (PathBuf, Vec<Node>) {
 }
 
 /// Sub-cluster `g`'s group, through the nodes that run it.
-fn group_through(nodes: &[Node], g: usize) -> RemoteGroup {
+pub(super) fn group_through(nodes: &[Node], g: usize) -> RemoteGroup {
     let me = |n: &Node| n.router.cluster_view().expect("a view").me.clone();
     let addrs = nodes
         .iter()
@@ -1440,7 +1447,7 @@ async fn catalog_leader(nodes: &[Node]) -> &Node {
 
 /// Write move row `row` over the catalog's row at `version`, as another node
 /// does.
-async fn write_move(nodes: &[Node], row: &cat::MoveRow, version: u64) {
+pub(super) async fn write_move(nodes: &[Node], row: &cat::MoveRow, version: u64) {
     let c = catalog_leader(nodes).await.catalog.as_ref().expect("led");
     let w = CatalogWrite {
         key: cat::move_key(&row.id),

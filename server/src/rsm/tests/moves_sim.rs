@@ -31,10 +31,10 @@ use crate::rsm::facade::real::RaftFacade;
 use crate::rsm::facade::{AckReq, KvReq, PopOptions, PopReq, PushReq, Rsm, TxnReq};
 use crate::rsm::moving::MoveSpec;
 
-const TASKS: u64 = 60;
+pub(super) const TASKS: u64 = 60;
 
 /// How long a late call of a move is on its way, at most.
-const LATE: Duration = Duration::from_millis(400);
+pub(super) const LATE: Duration = Duration::from_millis(400);
 
 /// One message of `queue`, or none: an empty answer and a refusal alike (the
 /// namespace is on its way).
@@ -56,12 +56,17 @@ async fn take(r: &GroupRouter, queue: &str, group: Option<&str>, batch: u32) -> 
     (!out.empty).then(|| parse(&out.body))
 }
 
-/// Pushes 0, 1, 2 … to partition `w` of `log`, each until it is answered as
+/// Pushes 0, 1, 2 … to partition `w` of `queue`, each until it is answered as
 /// stored: how many are.
-async fn write_log(r: Arc<GroupRouter>, w: usize, stop: Arc<AtomicBool>) -> u64 {
+pub(super) async fn write_log(
+    r: Arc<GroupRouter>,
+    queue: &'static str,
+    w: usize,
+    stop: Arc<AtomicBool>,
+) -> u64 {
     let mut n = 0u64;
     while !stop.load(Ordering::Relaxed) {
-        let items = json!([{"queue": "log", "partition": format!("w{w}"), "payload": {"n": n},
+        let items = json!([{"queue": queue, "partition": format!("w{w}"), "payload": {"n": n},
                             "transactionId": format!("w{w}-{n}")}]);
         let raw = json!({ "items": items }).to_string().into_bytes();
         let said = match r.push(ctx_ms(2000), PushReq { raw }).await {
@@ -80,15 +85,27 @@ async fn write_log(r: Arc<GroupRouter>, w: usize, stop: Arc<AtomicBool>) -> u64 
     n
 }
 
-/// Adds one to counter `c`: how often it was answered as applied, and how
-/// often no answer says.
-async fn count(r: Arc<GroupRouter>, c: usize, stop: Arc<AtomicBool>) -> (u64, u64) {
+/// Adds one to counter `c` of `ns`: how often it was answered as applied, and
+/// how often no answer says.
+pub(super) async fn count(
+    r: Arc<GroupRouter>,
+    ns: &'static str,
+    c: usize,
+    stop: Arc<AtomicBool>,
+) -> (u64, u64) {
     let (mut sure, mut unsure) = (0, 0);
     while !stop.load(Ordering::Relaxed) {
-        let op = json!({"op": "incr", "ns": "billing", "key": format!("c{c}"), "delta": 1,
+        let op = json!({"op": "incr", "ns": ns, "key": format!("c{c}"), "delta": 1,
                         "forever": true});
         match r.kv(ctx_ms(2000), KvReq { ops: vec![op] }).await {
-            Ok(out) if out.results[0]["applied"] == true => sure += 1,
+            Ok(out) if out.results[0]["applied"] == true => {
+                sure += 1;
+                let v = out.results[0]["value"].as_u64().expect("the new value");
+                assert!(
+                    (sure..=sure + unsure).contains(&v),
+                    "counter {ns}/c{c} was counted up to {v}: {sure} surely applied, {unsure} unknown"
+                );
+            }
             _ => {
                 unsure += 1;
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -98,12 +115,16 @@ async fn count(r: Arc<GroupRouter>, c: usize, stop: Arc<AtomicBool>) -> (u64, u6
     (sure, unsure)
 }
 
-/// Reads `log` as group `audit` and acks: a message whose ack was answered
+/// Reads `queue` as group `audit` and acks: a message whose ack was answered
 /// comes back never. What was acked, by partition and number.
-async fn audit(r: Arc<GroupRouter>, stop: Arc<AtomicBool>) -> BTreeSet<(String, u64)> {
+pub(super) async fn audit(
+    r: Arc<GroupRouter>,
+    queue: &'static str,
+    stop: Arc<AtomicBool>,
+) -> BTreeSet<(String, u64)> {
     let mut acked = BTreeSet::new();
     while !stop.load(Ordering::Relaxed) {
-        let Some(got) = take(&r, "log", Some("audit"), 5).await else {
+        let Some(got) = take(&r, queue, Some("audit"), 5).await else {
             tokio::time::sleep(Duration::from_millis(5)).await;
             continue;
         };
@@ -116,7 +137,7 @@ async fn audit(r: Arc<GroupRouter>, stop: Arc<AtomicBool>) -> BTreeSet<(String, 
         for m in &msgs {
             assert!(
                 !acked.contains(&of(m)),
-                "{:?} was acked, and came back",
+                "{:?} of {queue} was acked, and came back",
                 of(m)
             );
         }
@@ -148,7 +169,7 @@ async fn audit(r: Arc<GroupRouter>, stop: Arc<AtomicBool>) -> BTreeSet<(String, 
 /// Takes tasks (an ack in `billing`), sends each on (a push in `core`) and
 /// writes who did it (a key in `billing`), as one step: what each try was
 /// answered.
-async fn work(r: Arc<GroupRouter>, w: u64, stop: Arc<AtomicBool>) -> Vec<(u64, u64, Option<bool>)> {
+pub(super) async fn work(r: Arc<GroupRouter>, w: u64, stop: Arc<AtomicBool>) -> Said {
     let mut said = Vec::new();
     let mut k = 0;
     while !stop.load(Ordering::Relaxed) {
@@ -177,6 +198,122 @@ async fn work(r: Arc<GroupRouter>, w: u64, stop: Arc<AtomicBool>) -> Vec<(u64, u
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
     said
+}
+
+/// The tasks: one in each partition of `tasks`.
+pub(super) fn tasks() -> Value {
+    (0..TASKS)
+        .map(|n| {
+            json!({"queue": "tasks", "partition": format!("t{n}"), "payload": {"n": n},
+                   "transactionId": format!("t{n}")})
+        })
+        .collect()
+}
+
+/// `queue` holds in each partition 0, 1, 2 … once, up to what its writer was
+/// answered as stored ([`write_log`]), and one more, whose answer the end cut
+/// off. How many were.
+pub(super) async fn log_is_whole(
+    seed: u64,
+    r: &GroupRouter,
+    queue: &str,
+    writers: Vec<Result<u64, tokio::task::JoinError>>,
+) -> u64 {
+    let mut log: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+    for m in pop_drain(r, queue).await {
+        let id = m["transactionId"].as_str().expect("id").to_string();
+        let (w, n) = id.split_once('-').expect("w-n");
+        log.entry(w.to_string())
+            .or_default()
+            .push(n.parse().expect("n"));
+    }
+    let mut stored = 0;
+    for (w, sure) in writers.into_iter().enumerate() {
+        let sure = sure.expect("a writer");
+        let got = log.remove(&format!("w{w}")).unwrap_or_default();
+        let want: Vec<u64> = (0..got.len() as u64).collect();
+        assert!(
+            got == want && (sure..=sure + 1).contains(&(got.len() as u64)),
+            "seed {seed:#x}: partition w{w} of {queue}: {sure} stored for sure, and it holds {got:?}"
+        );
+        stored += sure;
+    }
+    stored
+}
+
+/// The counters of `ns` hold what was answered as applied ([`count`]), and
+/// some of what no answer says. How many were.
+pub(super) async fn counters_add_up(
+    seed: u64,
+    r: &GroupRouter,
+    ns: &str,
+    counts: Vec<Result<(u64, u64), tokio::task::JoinError>>,
+) -> u64 {
+    let mut counted = 0;
+    for (c, said) in counts.into_iter().enumerate() {
+        let (sure, unsure) = said.expect("a counter");
+        let v = kv_get(r, ns, &format!("c{c}")).await;
+        let v = v["value"].as_u64().unwrap_or(0);
+        assert!(
+            (sure..=sure + unsure).contains(&v),
+            "seed {seed:#x}: counter {ns}/c{c} is {v}: {sure} surely applied, {unsure} unknown"
+        );
+        counted += sure;
+    }
+    counted
+}
+
+/// What one worker was answered ([`work`]).
+pub(super) type Said = Vec<(u64, u64, Option<bool>)>;
+
+/// Every step of [`work`] is in both its namespaces or in neither, and as it
+/// was answered. How many tasks are done.
+pub(super) async fn steps_are_whole(
+    seed: u64,
+    r: &GroupRouter,
+    works: Vec<Result<Said, tokio::task::JoinError>>,
+) -> usize {
+    let mut sent = BTreeMap::new();
+    for m in pop_drain(r, "sent").await {
+        let (n, by) = (&m["data"]["n"], &m["data"]["by"]);
+        let (n, by) = (n.as_u64().expect("n"), by.as_u64().expect("by"));
+        assert_eq!(
+            sent.insert(n, by),
+            None,
+            "seed {seed:#x}: task {n} was done twice"
+        );
+    }
+    let done: BTreeMap<u64, u64> = kv_prefix(r, "billing", "done/")
+        .await
+        .iter()
+        .map(|r| {
+            let n = r["key"].as_str().and_then(|k| k.strip_prefix("done/"));
+            let n = n.and_then(|n| n.parse().ok()).expect("a task's key");
+            (n, r["value"].as_u64().expect("by"))
+        })
+        .collect();
+    let left: BTreeSet<u64> = pop_drain(r, "tasks")
+        .await
+        .iter()
+        .map(|m| m["data"]["n"].as_u64().expect("n"))
+        .collect();
+    assert_eq!(
+        sent, done,
+        "seed {seed:#x}: a step in one namespace and not in the other"
+    );
+    let taken: BTreeSet<u64> = (0..TASKS).filter(|n| !left.contains(n)).collect();
+    let sent_on: BTreeSet<u64> = sent.keys().copied().collect();
+    assert_eq!(
+        sent_on, taken,
+        "seed {seed:#x}: the tasks sent on are not the tasks taken"
+    );
+    for (n, by, answer) in works.into_iter().flat_map(|w| w.expect("a worker")) {
+        if let Some(committed) = answer {
+            let is = sent.get(&n) == Some(&by);
+            assert_eq!(is, committed, "seed {seed:#x}: task {n}, try {by}");
+        }
+    }
+    sent.len()
 }
 
 /// The groups of a move, as its driver reaches them.
@@ -329,13 +466,7 @@ async fn sim_a_namespace_moves_under_traffic_and_faults() {
         for (queue, ns) in [("tasks", "billing"), ("log", "billing"), ("sent", "core")] {
             configure(&*clean, queue, ns).await;
         }
-        let tasks: Vec<Value> = (0..TASKS)
-            .map(|n| {
-                json!({"queue": "tasks", "partition": format!("t{n}"), "payload": {"n": n},
-                       "transactionId": format!("t{n}")})
-            })
-            .collect();
-        push(&*clean, json!(tasks)).await;
+        push(&*clean, tasks()).await;
 
         // The moves' calls fail often and late, the steps' now and then.
         let moves = FaultPlan::new(seed, 20, 20, 30);
@@ -362,15 +493,15 @@ async fn sim_a_namespace_moves_under_traffic_and_faults() {
         };
         let router = Arc::new(faulty_router(&groups, &steps));
         let logs: Vec<_> = (0..3)
-            .map(|w| tokio::spawn(write_log(router.clone(), w, stop.clone())))
+            .map(|w| tokio::spawn(write_log(router.clone(), "log", w, stop.clone())))
             .collect();
         let counts: Vec<_> = (0..2)
-            .map(|c| tokio::spawn(count(router.clone(), c, stop.clone())))
+            .map(|c| tokio::spawn(count(router.clone(), "billing", c, stop.clone())))
             .collect();
         let works: Vec<_> = (0..3)
             .map(|w| tokio::spawn(work(router.clone(), w, stop.clone())))
             .collect();
-        let audits = tokio::spawn(audit(router.clone(), stop.clone()));
+        let audits = tokio::spawn(audit(router.clone(), "log", stop.clone()));
 
         let (at, ends) = move_about(groups.clone(), moves.clone(), seed, 12).await;
         stop.store(true, Ordering::Relaxed);
@@ -394,84 +525,12 @@ async fn sim_a_namespace_moves_under_traffic_and_faults() {
             moves.stats()
         );
 
-        // The log: each partition 0, 1, 2 … once, up to what was answered (and
-        // one more, whose answer the end cut off).
-        let mut log: BTreeMap<String, Vec<u64>> = BTreeMap::new();
-        for m in pop_drain(&*clean, "log").await {
-            let id = m["transactionId"].as_str().expect("id").to_string();
-            let (w, n) = id.split_once('-').expect("w-n");
-            log.entry(w.to_string())
-                .or_default()
-                .push(n.parse().expect("n"));
-        }
-        let mut stored = 0;
-        for (w, sure) in logs.into_iter().enumerate() {
-            let sure = sure.expect("a writer");
-            let got = log.remove(&format!("w{w}")).unwrap_or_default();
-            let want: Vec<u64> = (0..got.len() as u64).collect();
-            assert!(
-                got == want && (sure..=sure + 1).contains(&(got.len() as u64)),
-                "seed {seed:#x}: partition w{w}: {sure} stored for sure, and it holds {got:?}"
-            );
-            stored += sure;
-        }
-        // The counters.
-        let mut counted = 0;
-        for (c, said) in counts.into_iter().enumerate() {
-            let (sure, unsure) = said.expect("a counter");
-            let v = kv_get(&*clean, "billing", &format!("c{c}")).await;
-            let v = v["value"].as_u64().unwrap_or(0);
-            assert!(
-                (sure..=sure + unsure).contains(&v),
-                "seed {seed:#x}: counter c{c} is {v}: {sure} surely applied, {unsure} unknown"
-            );
-            counted += sure;
-        }
-        // The steps.
-        let mut sent = BTreeMap::new();
-        for m in pop_drain(&*clean, "sent").await {
-            let (n, by) = (&m["data"]["n"], &m["data"]["by"]);
-            let (n, by) = (n.as_u64().expect("n"), by.as_u64().expect("by"));
-            assert_eq!(
-                sent.insert(n, by),
-                None,
-                "seed {seed:#x}: task {n} was done twice"
-            );
-        }
-        let done: BTreeMap<u64, u64> = kv_prefix(&*clean, "billing", "done/")
-            .await
-            .iter()
-            .map(|r| {
-                let n = r["key"].as_str().and_then(|k| k.strip_prefix("done/"));
-                let n = n.and_then(|n| n.parse().ok()).expect("a task's key");
-                (n, r["value"].as_u64().expect("by"))
-            })
-            .collect();
-        let left: BTreeSet<u64> = pop_drain(&*clean, "tasks")
-            .await
-            .iter()
-            .map(|m| m["data"]["n"].as_u64().expect("n"))
-            .collect();
-        assert_eq!(
-            sent, done,
-            "seed {seed:#x}: a step in one namespace and not in the other"
-        );
-        let taken: BTreeSet<u64> = (0..TASKS).filter(|n| !left.contains(n)).collect();
-        let sent_on: BTreeSet<u64> = sent.keys().copied().collect();
-        assert_eq!(
-            sent_on, taken,
-            "seed {seed:#x}: the tasks sent on are not the tasks taken"
-        );
-        for (n, by, answer) in works.into_iter().flat_map(|w| w.expect("a worker")) {
-            if let Some(committed) = answer {
-                let is = sent.get(&n) == Some(&by);
-                assert_eq!(is, committed, "seed {seed:#x}: task {n}, try {by}");
-            }
-        }
+        let stored = log_is_whole(seed, &clean, "log", logs).await;
+        let counted = counters_add_up(seed, &clean, "billing", counts).await;
+        let sent = steps_are_whole(seed, &clean, works).await;
         eprintln!(
-            "seed {seed:#x}: {stored} messages, {counted} increments, {} acks, {} tasks done",
-            acked.len(),
-            sent.len()
+            "seed {seed:#x}: {stored} messages, {counted} increments, {} acks, {sent} tasks done",
+            acked.len()
         );
         assert!(ends.keys().any(|e| e.contains("moved")) && stored > 0 && counted > 0);
 
