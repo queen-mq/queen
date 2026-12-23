@@ -413,3 +413,140 @@ fn reclaim_a_cut_and_a_reopen_leave_no_sidecar_beside_a_file_it_does_not_name() 
         assert!(still.contains(&id), "sidecar {id} outlived its file");
     }
 }
+
+/// The files [`QLog::refill_reads`] and its reference name, with their
+/// records.
+type Named = Vec<(u64, Vec<super::index::Record>)>;
+
+fn named(files: Vec<super::FileReads>) -> Named {
+    files.into_iter().map(|f| (f.file_id, f.records)).collect()
+}
+
+/// Build every directory run `q` owes.
+fn settle_runs(q: &mut QLog) {
+    while let Some(plan) = q.dirx_plan() {
+        let built = plan.run().expect("directory step");
+        q.dirx_install(super::dirx::Run::open(&built.path).expect("open the run"));
+    }
+    if q.dirx_has_dead_runs() {
+        q.dirx_gc();
+    }
+}
+
+/// File by file finds what the search partition by partition found
+/// (2026-12-23): random logs over many small files, with offsets written a
+/// second time (a partition a move brought back) and older ones left behind,
+/// directory runs over none, some or all of the files, and spans that start
+/// inside a record, end below the tail, overlap nothing or come out of order.
+#[test]
+fn file_by_file_finds_the_records_the_search_by_partition_finds() {
+    let mut found = 0;
+    for seed in 1..40u64 {
+        let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut next = move |n: u64| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng % n
+        };
+        let td = TmpDir::new("by-file");
+        let (mut q, _) = QLog::open(td.path(), 7, QLogOptions::testing(8 << 10)).unwrap();
+        let n = 3 + next(40);
+        let mut tails = vec![0u64; n as usize];
+        for seq in 1..=(400 + next(400)) {
+            let p = next(n);
+            if next(25) == 0 {
+                // Back to an earlier offset: the newest copy must win.
+                let t = &mut tails[p as usize];
+                *t -= next(*t + 1);
+            }
+            if next(120) == 0 && seed % 3 != 0 {
+                settle_runs(&mut q);
+            }
+            let count = 1 + next(4);
+            append(&mut q, seq, p * 3, tails[p as usize], count, 60, false);
+            tails[p as usize] += count;
+        }
+        assert!(q.file_count() > 5, "files: {}", q.file_count());
+        for _ in 0..20 {
+            let mut spans = Vec::new();
+            for p in 0..n {
+                if next(4) == 0 {
+                    continue;
+                }
+                let tail = tails[p as usize];
+                let from = next(tail + 2);
+                spans.push((p * 3 + u64::from(next(9) == 0), from, tail + next(3)));
+            }
+            if next(3) == 0 {
+                spans.reverse();
+            }
+            let got = named(q.refill_reads(&spans));
+            assert_eq!(got, named(q.refill_reads_by_span(&spans)), "seed {seed}");
+            found += got.iter().map(|(_, r)| r.len()).sum::<usize>();
+        }
+    }
+    assert!(found > 10_000, "only {found} records found");
+}
+
+/// The walk from one pid to the next lands where the search of the whole file
+/// does, however far apart they are.
+#[test]
+fn a_seek_lands_on_the_first_record_of_the_pid() {
+    let td = TmpDir::new("seek");
+    let (mut q, _) = QLog::open(td.path(), 7, QLogOptions::testing(64 << 10)).unwrap();
+    for i in 0..2_000u64 {
+        append(&mut q, i + 1, i * i % 977, i, 1, 10, false);
+    }
+    let (_, view) = q.sealed.iter().next().expect("a sealed file");
+    let pids: Vec<u64> = view.records().map(|r| r.pid).collect();
+    for from in (0..=pids.len()).step_by(7) {
+        for pid in 0..980 {
+            let want = from + pids[from..].iter().take_while(|p| **p < pid).count();
+            assert_eq!(view.seek(from, pid), want, "from {from}, pid {pid}");
+        }
+    }
+}
+
+/// How long the search takes, both ways: `cargo test --release -- --ignored
+/// --nocapture refill_search_cost`.
+#[test]
+#[ignore]
+fn refill_search_cost() {
+    let td = TmpDir::new("cost");
+    let (mut q, _) = QLog::open(td.path(), 7, QLogOptions::testing(4 << 20)).unwrap();
+    let n = 4_000_000u64;
+    let mut seq = 0;
+    for lo in (0..n).step_by(1_000) {
+        let hs: Vec<Vec<u8>> = (lo..lo + 1_000).map(|p| hashes(p, 0, 1)).collect();
+        let group: Vec<RecordInput<'_>> = (0..1_000usize)
+            .map(|i| {
+                seq += 1;
+                RecordInput {
+                    seq,
+                    // Not the order of the pids: as random traffic writes.
+                    pid: (lo + i as u64) * 2_654_435_761 % n,
+                    base_offset: 0,
+                    count: 1,
+                    created_at_us: 1,
+                    txn: None,
+                    hashes: &hs[i],
+                    payload: &[1; 200],
+                }
+            })
+            .collect();
+        q.append_group(&group).expect("append");
+    }
+    let spans: Vec<(u64, u64, u64)> = (0..n).map(|p| (p, 0, 1)).collect();
+    let t = std::time::Instant::now();
+    let new = named(q.refill_reads(&spans));
+    let new_ms = t.elapsed().as_millis();
+    let t = std::time::Instant::now();
+    let old = named(q.refill_reads_by_span(&spans));
+    println!(
+        "{n} partitions, {} files: {new_ms} ms, partition by partition {} ms",
+        q.file_count(),
+        t.elapsed().as_millis()
+    );
+    assert_eq!(new, old);
+}

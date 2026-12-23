@@ -3008,7 +3008,127 @@ impl QLog {
     /// file is read once front to back ([`FileReads::read`]) instead of one
     /// `pread` per record. Same candidates, same first-source-wins rule: only
     /// the I/O differs. Nothing is read here and nothing is cached.
+    ///
+    /// The candidates are found file by file, not span by span (2026-12-23):
+    /// each file's index and the spans are both sorted by pid, so one walk
+    /// over the two finds every match. Asked span by span, 59 million
+    /// partitions times 485 files were searched on one thread, and the restart
+    /// took 192 s, nearly all of it here. The spans are cut in pieces, a
+    /// thread each.
     pub(crate) fn refill_reads(&self, spans: &[(u64, u64, u64)]) -> Vec<FileReads> {
+        let mut sorted;
+        let spans = if spans.is_sorted_by_key(|s| s.0) {
+            spans
+        } else {
+            sorted = spans.to_vec();
+            sorted.sort_by_key(|s| s.0);
+            &sorted[..]
+        };
+        let active: Option<(u64, Vec<index::Record>)> = self
+            .active_index
+            .file_id()
+            .map(|id| (id, self.active_index.sorted()));
+        let pieces: Vec<&[(u64, u64, u64)]> = spans.chunks(REFILL_PIECE).collect();
+        let found = in_parallel(pieces.len(), |i| {
+            self.refill_candidates(active.as_ref(), pieces[i])
+        });
+        let mut by_file: BTreeMap<u64, Vec<index::Record>> = BTreeMap::new();
+        for piece in found {
+            for (file_id, r) in piece {
+                by_file.entry(file_id).or_default().push(r);
+            }
+        }
+        by_file
+            .into_iter()
+            .map(|(file_id, records)| self.file_reads(file_id, records))
+            .collect()
+    }
+
+    /// The candidates of `spans` (ascending pids) in every file, as
+    /// [`QLog::committed_candidates`] picks them for one span: the active file
+    /// first, then the sealed ones newest first, the first source of a base
+    /// offset wins, and a span is done at the first file whose records of its
+    /// pid all end at or below its `from_base`. A file a directory run covers
+    /// does not end a span: [`QLog::sealed_files_of`] would not have asked it.
+    fn refill_candidates(
+        &self,
+        active: Option<&(u64, Vec<index::Record>)>,
+        spans: &[(u64, u64, u64)],
+    ) -> Vec<(u64, index::Record)> {
+        // (span, base_offset, how many files are newer) sorts the first
+        // source of each base first.
+        let mut cand: Vec<(u32, u32, u64, index::Record)> = Vec::new();
+        let mut done = vec![false; spans.len()];
+        if let Some((id, records)) = active {
+            let mut at = 0;
+            for (i, &(pid, from_base, committed_end)) in spans.iter().enumerate() {
+                at += records[at..].partition_point(|r| r.pid < pid);
+                for r in records[at..].iter().take_while(|r| r.pid == pid) {
+                    if r.end > from_base && r.end <= committed_end {
+                        cand.push((i as u32, 0, *id, *r));
+                    }
+                }
+            }
+        }
+        for (rank, (file_id, view)) in self.sealed.iter().rev().enumerate() {
+            let covered = self.dirx_run_of(*file_id).is_some();
+            let mut at = 0;
+            for (i, &(pid, from_base, committed_end)) in spans.iter().enumerate() {
+                if done[i] || committed_end <= from_base {
+                    continue;
+                }
+                at = view.seek(at, pid);
+                if at >= view.len() {
+                    break;
+                }
+                let (mut any, mut all_below) = (false, true);
+                for n in at..view.len() {
+                    let r = view.record(n);
+                    if r.pid != pid {
+                        break;
+                    }
+                    any = true;
+                    if r.end > from_base {
+                        all_below = false;
+                        if r.end <= committed_end {
+                            cand.push((i as u32, rank as u32 + 1, *file_id, r));
+                        }
+                    }
+                }
+                done[i] = any && all_below && !covered;
+            }
+        }
+        cand.sort_unstable_by_key(|(i, rank, _, r)| (*i, r.base_offset, *rank));
+        cand.dedup_by_key(|(i, _, _, r)| (*i, r.base_offset));
+        cand.into_iter()
+            // A record of no message has no hash block (and no txns row).
+            .filter(|(_, _, _, r)| r.count > 0)
+            .map(|(_, _, file_id, r)| (file_id, r))
+            .collect()
+    }
+
+    fn file_reads(&self, file_id: u64, mut records: Vec<index::Record>) -> FileReads {
+        records.sort_unstable_by_key(|r| r.offset);
+        let sealed_bytes = self
+            .files
+            .binary_search_by_key(&file_id, |m| m.id)
+            .ok()
+            .map(|i| self.files[i])
+            .filter(|m| m.sealed)
+            .map(|m| m.bytes);
+        FileReads {
+            dir: self.dir.clone(),
+            file_id,
+            records,
+            sealed_bytes,
+            hashside_todo: Some(self.hashside_todo.clone()),
+        }
+    }
+
+    /// [`QLog::refill_reads`] as it searched until 2026-12-23, partition by
+    /// partition: the reference its tests compare with.
+    #[cfg(test)]
+    pub(crate) fn refill_reads_by_span(&self, spans: &[(u64, u64, u64)]) -> Vec<FileReads> {
         let mut by_file: BTreeMap<u64, Vec<index::Record>> = BTreeMap::new();
         for &(pid, from_base, committed_end) in spans {
             for (file_id, r) in self
@@ -3023,23 +3143,7 @@ impl QLog {
         }
         by_file
             .into_iter()
-            .map(|(file_id, mut records)| {
-                records.sort_unstable_by_key(|r| r.offset);
-                let sealed_bytes = self
-                    .files
-                    .binary_search_by_key(&file_id, |m| m.id)
-                    .ok()
-                    .map(|i| self.files[i])
-                    .filter(|m| m.sealed)
-                    .map(|m| m.bytes);
-                FileReads {
-                    dir: self.dir.clone(),
-                    file_id,
-                    records,
-                    sealed_bytes,
-                    hashside_todo: Some(self.hashside_todo.clone()),
-                }
-            })
+            .map(|(file_id, records)| self.file_reads(file_id, records))
             .collect()
     }
 
@@ -4643,6 +4747,48 @@ const REFILL_READ_GAP: u64 = 256 << 10;
 /// The longest single read of [`FileReads::read`] (a record longer than this
 /// is still read whole, alone).
 const REFILL_READ_MAX: u64 = 8 << 20;
+
+/// Spans per piece of [`QLog::refill_reads`]: each piece walks every file once.
+const REFILL_PIECE: usize = 1 << 18;
+
+/// Threads of the boot's CPU-bound steps: the boot serves nobody yet.
+fn boot_threads() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(16)
+}
+
+/// `f(0..n)` on [`boot_threads`] threads, the answers in order. A panic in one
+/// is this call's.
+pub(crate) fn in_parallel<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let threads = boot_threads().min(n);
+    if threads <= 1 {
+        return (0..n).map(f).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut out: Vec<(usize, T)> = std::thread::scope(|s| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut mine = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= n {
+                            return mine;
+                        }
+                        mine.push((i, f(i)));
+                    }
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|w| w.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+            .collect()
+    });
+    out.sort_unstable_by_key(|(i, _)| *i);
+    out.into_iter().map(|(_, t)| t).collect()
+}
 
 /// One `.qlog` file's share of the boot refill ([`QLog::refill_reads`]): the
 /// committed records whose hash blocks it needs, ascending by byte offset.

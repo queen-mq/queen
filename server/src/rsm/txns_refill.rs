@@ -25,19 +25,90 @@
 //! the durable index, so the replay removes the row again before this node
 //! leads (I13) or serves a read. Such a row is left as it is and counted.
 
-use std::collections::HashMap;
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::Instant;
 
 use crate::rsm::qlog::set::QLogReader;
-use crate::rsm::qlog::CommittedFrame;
-use crate::rsm::store::{Store, TypedReads};
+use crate::rsm::qlog::{in_parallel, CommittedFrame};
+use crate::rsm::store::rows::partition_decode;
+use crate::rsm::store::{keys, Keyspace, Reads, Store, StoreError, TypedReads};
 
 /// Files read at once. Each is read front to back in large reads, so a few in
 /// flight keep a network disk at its throughput; more only add seeks.
 const READERS: usize = 8;
+
+/// Partitions looked up per read of the store.
+const LOOKUP_PIECE: usize = 1 << 16;
+
+/// A partition's rows without hashes, `(base_offset, end)` in key order.
+type Group = (u64, Vec<(u64, u64)>);
+/// `(queue_id, pid, from_base, committed_end)` ([`QLogReader::refill_reads`]).
+type Span = (u64, u64, u64, u64);
+
+/// The spans of `groups` (ascending pids), and how many of their rows belong
+/// to no partition. Partitions close together are read in one scan; the ones
+/// far apart, each on its own.
+fn spans_of<S: Store + ?Sized>(store: &S, groups: &[Group]) -> io::Result<(Vec<Span>, usize)> {
+    let (Some(first), Some(last)) = (groups.first(), groups.last()) else {
+        return Ok((Vec::new(), 0));
+    };
+    let span = |pid: u64, tenant: &str, queue: &str, rows: &[(u64, u64)]| {
+        let from = rows.first().map_or(0, |r| r.0);
+        let to = rows.last().map_or(0, |r| r.1.saturating_add(1));
+        (QLogReader::queue_id_of(tenant, queue), pid, from, to)
+    };
+    let mut out = Vec::with_capacity(groups.len());
+    let mut orphaned = 0;
+    let dense = (last.0 - first.0) / 8 <= groups.len() as u64;
+    store
+        .read(|r| {
+            if !dense {
+                for (pid, rows) in groups {
+                    match r.partition(*pid)? {
+                        Some(p) => out.push(span(*pid, &p.tenant, &p.queue, rows)),
+                        None => orphaned += rows.len(),
+                    }
+                }
+                return Ok(());
+            }
+            let mut left = groups.iter().peekable();
+            let mut corrupt = false;
+            r.scan_raw(
+                Keyspace::Partitions,
+                &keys::pid(first.0),
+                &[],
+                usize::MAX,
+                &mut |key, value| {
+                    let Some(at) = keys::pid_of(key) else {
+                        corrupt = true;
+                        return false;
+                    };
+                    while let Some((_, rows)) = left.next_if(|(pid, _)| *pid < at) {
+                        orphaned += rows.len();
+                    }
+                    if let Some((pid, rows)) = left.next_if(|(pid, _)| *pid == at) {
+                        match partition_decode(value) {
+                            Ok(p) => out.push(span(*pid, &p.tenant, &p.queue, rows)),
+                            Err(_) => {
+                                corrupt = true;
+                                return false;
+                            }
+                        }
+                    }
+                    left.peek().is_some()
+                },
+            )?;
+            if corrupt {
+                return Err(StoreError::corrupt(Keyspace::Partitions, "partition row"));
+            }
+            orphaned += left.map(|(_, rows)| rows.len()).sum::<usize>();
+            Ok(())
+        })
+        .map_err(io_err)?;
+    Ok((out, orphaned))
+}
 
 /// What one refill did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -72,70 +143,61 @@ pub fn refill<S: Store + ?Sized>(store: &S, reader: &QLogReader) -> io::Result<R
     if groups.is_empty() {
         return Ok(out);
     }
-    // Each partition's rows, and the span of its queue log they cover.
+    // Each partition's rows, and the span of its queue log they cover. The
+    // partitions come in pid order: pieces of them are looked up side by side.
+    out.rows = groups.iter().map(|(_, rows)| rows.len()).sum();
+    let pieces: Vec<&[Group]> = groups.chunks(LOOKUP_PIECE).collect();
+    let looked = in_parallel(pieces.len(), |i| spans_of(store, pieces[i]));
     let mut spans = Vec::with_capacity(groups.len());
-    let mut rows_of: HashMap<u64, Vec<(u64, u64)>> = HashMap::with_capacity(groups.len());
-    for (pid, mut rows) in groups {
-        out.rows += rows.len();
-        let Some(part) = store.read(|r| r.partition(pid)).map_err(io_err)? else {
-            out.orphaned += rows.len();
-            continue;
-        };
-        rows.sort_unstable();
-        let queue_id = QLogReader::queue_id_of(&part.tenant, &part.queue);
-        let from = rows.first().map_or(0, |r| r.0);
-        let to = rows.last().map_or(0, |r| r.1.saturating_add(1));
-        spans.push((queue_id, pid, from, to));
-        rows_of.insert(pid, rows);
+    for piece in looked {
+        let (found, orphaned) = piece?;
+        spans.extend(found);
+        out.orphaned += orphaned;
     }
     let files = reader.refill_reads(&spans);
+    drop(spans);
     let next = AtomicUsize::new(0);
-    let stop = AtomicBool::new(false);
-    let mut matched = 0usize;
-    let mut bytes = 0u64;
-    let mut sidecars = 0usize;
-    let mut failed: Option<io::Error> = None;
+    let failed: Mutex<Option<io::Error>> = Mutex::new(None);
+    let total: Mutex<(usize, usize, usize, u64)> = Mutex::new((0, 0, 0, 0));
+    // Each reader puts back what its file holds: no two files answer for the
+    // same row, and the rows' table takes writers of different rows at once.
     std::thread::scope(|s| {
-        let (tx, rx) = mpsc::sync_channel(READERS);
         for _ in 0..READERS.min(files.len()) {
-            let tx = tx.clone();
-            let (files, next, stop) = (&files, &next, &stop);
-            s.spawn(move || {
+            s.spawn(|| {
                 let mut buf = Vec::new();
-                while !stop.load(Ordering::Relaxed) {
+                while failed.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
                     let Some(file) = files.get(next.fetch_add(1, Ordering::Relaxed)) else {
                         break;
                     };
-                    if tx.send(file.read(&mut buf)).is_err() {
-                        break;
+                    let done = file.read(&mut buf).and_then(|read| {
+                        let (m, refilled) = refill_from(store, &groups, read.frames)?;
+                        Ok((m, refilled, usize::from(read.sidecar), read.bytes))
+                    });
+                    match done {
+                        Ok((m, refilled, sidecar, bytes)) => {
+                            let mut t = total.lock().unwrap_or_else(|e| e.into_inner());
+                            t.0 += m;
+                            t.1 += refilled;
+                            t.2 += sidecar;
+                            t.3 += bytes;
+                        }
+                        Err(e) => {
+                            failed
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get_or_insert(e);
+                        }
                     }
                 }
             });
         }
-        drop(tx);
-        // The store is written here, on this thread, as files come back; after
-        // a failure the readers stop and what they already sent is dropped.
-        for got in rx {
-            if failed.is_some() {
-                continue;
-            }
-            let written = got.and_then(|read| {
-                bytes += read.bytes;
-                sidecars += usize::from(read.sidecar);
-                let (m, refilled) = refill_from(store, &rows_of, read.frames)?;
-                matched += m;
-                out.refilled += refilled;
-                Ok(())
-            });
-            if let Err(e) = written {
-                stop.store(true, Ordering::Relaxed);
-                failed = Some(e);
-            }
-        }
     });
-    if let Some(e) = failed {
+    if let Some(e) = failed.into_inner().unwrap_or_else(|e| e.into_inner()) {
         return Err(e);
     }
+    let (matched, refilled, sidecars, bytes) =
+        total.into_inner().unwrap_or_else(|e| e.into_inner());
+    out.refilled = refilled;
     out.missing = (out.rows - out.orphaned).saturating_sub(matched);
     out.sidecars = sidecars;
     out.read_bytes = bytes;
@@ -234,14 +296,16 @@ pub fn spawn_hashside_builder(reader: &QLogReader) {
 /// A record in a partition's span that no row asks for is skipped.
 fn refill_from<S: Store + ?Sized>(
     store: &S,
-    rows_of: &HashMap<u64, Vec<(u64, u64)>>,
+    groups: &[Group],
     mut frames: Vec<(u64, CommittedFrame)>,
 ) -> io::Result<(usize, usize)> {
     frames.sort_unstable_by_key(|(pid, f)| (*pid, f.base_offset));
     let (mut matched, mut refilled) = (0usize, 0usize);
+    let mut at = 0;
     for run in frames.chunk_by_mut(|a, b| a.0 == b.0) {
         let pid = run[0].0;
-        let Some(rows) = rows_of.get(&pid) else {
+        at += groups[at..].partition_point(|(p, _)| *p < pid);
+        let Some((_, rows)) = groups.get(at).filter(|(p, _)| *p == pid) else {
             continue;
         };
         let mut fill: Vec<(u64, Vec<u8>)> = Vec::with_capacity(run.len());

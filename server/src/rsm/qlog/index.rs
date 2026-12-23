@@ -565,6 +565,34 @@ impl View {
         (lo < hi).then(|| self.record(hi - 1).end)
     }
 
+    /// The first record at or after position `from` whose pid is at least
+    /// `pid`, searched outwards from `from`: a walk over ascending pids costs
+    /// the distance between them, not the size of the file ([`super::QLog`]'s
+    /// boot refill).
+    pub(crate) fn seek(&self, from: usize, pid: u64) -> usize {
+        let (mut lo, mut step) = (from, 1usize);
+        while lo < self.count && self.record(lo).pid < pid {
+            let next = lo.saturating_add(step);
+            if next >= self.count || self.record(next).pid >= pid {
+                // The answer is in `(lo, next]`.
+                let mut hi = next.min(self.count);
+                lo += 1;
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    if self.record(mid).pid < pid {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                return lo;
+            }
+            lo = next;
+            step *= 2;
+        }
+        lo
+    }
+
     /// The half-open range of records belonging to `pid`.
     fn span_of(&self, pid: u64) -> (usize, usize) {
         #[cfg(test)]
