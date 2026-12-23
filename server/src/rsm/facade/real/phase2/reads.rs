@@ -1539,7 +1539,8 @@ impl RaftFacade {
                     group.as_deref(),
                     usize::MAX,
                     &mut |e| {
-                        if in_ns.as_ref().is_some_and(|names| !names.contains(&e.1)) {
+                        let shown = crate::rsm::route::shown_name(&e.1);
+                        if in_ns.as_ref().is_some_and(|names| !names.contains(shown)) {
                             return;
                         }
                         let key = (e.3.failed_at_us, std::cmp::Reverse(total), DlqSlot(e));
@@ -1596,7 +1597,13 @@ impl RaftFacade {
                     }
                     push_object(
                         &mut out,
-                        dlq_fields(&q, &id, &row, partitions.get(&head.pid)),
+                        // A filtered group's dead letter is its source's.
+                        dlq_fields(
+                            crate::rsm::route::shown_name(&q),
+                            &id,
+                            &row,
+                            partitions.get(&head.pid),
+                        ),
                     );
                     n += 1;
                 }
@@ -2577,7 +2584,8 @@ pub(super) fn scan_dlq_rows<R: Reads + ?Sized>(
         usize::MAX,
         &mut |k, v| match (keys::dlq_parts(k), rows::dlq_decode(v)) {
             (Some((t, q, id)), Ok(row))
-                if queue.is_none_or(|x| x == q) && group.is_none_or(|x| x == row.group) =>
+                if queue.is_none_or(|x| crate::rsm::route::belongs_to(&q, x))
+                    && group.is_none_or(|x| x == row.group) =>
             {
                 out.push((t, q, id, row));
                 true
@@ -2672,7 +2680,7 @@ pub(super) fn each_dlq_head<R: Reads + ?Sized>(
         seen += 1;
         match (keys::dlq_parts(k), dlq_head_decode(v)) {
             (Some((t, q, id)), Some(row))
-                if queue.is_none_or(|x| x == q)
+                if queue.is_none_or(|x| crate::rsm::route::belongs_to(&q, x))
                     && group.is_none_or(|x| x == row.group)
                     && !asleep.contains(&q) =>
             {

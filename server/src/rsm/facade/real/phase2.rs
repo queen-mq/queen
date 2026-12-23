@@ -2332,7 +2332,10 @@ fn queue_detail<R: TypedReads + ?Sized>(
         let processing = (processing + share.processing).min(pending);
         let consumed = consumed.saturating_add(share.consumed);
         let last_activity = last_activity.max(share.last_activity);
-        let dead_letter = dlq_by_pid.get(&pid).copied().unwrap_or(0);
+        let dead_letter: i64 = std::iter::once(&pid)
+            .chain(&share.pids)
+            .filter_map(|p| dlq_by_pid.get(p))
+            .sum();
         let completed = (total - pending - dead_letter).max(0);
         let stats = json!({
             "total":total,"pending":pending,"processing":processing,
@@ -2368,7 +2371,7 @@ fn queue_detail<R: TypedReads + ?Sized>(
     let mut partition_count = json!(partitions.len());
     if truncated || max == 0 {
         let (f, exact) = stats::queue_figures(r, tenant, queue, now, stats::exact_budget(), known)?;
-        let dlq = r.queue_counter(tenant, queue, Counter::DlqCount)?;
+        let dlq = stats::dead_letters(r, tenant, queue, &cfg)?;
         totals = [
             f.total,
             f.pending,

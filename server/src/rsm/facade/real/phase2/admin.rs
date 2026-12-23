@@ -465,7 +465,13 @@ impl RaftFacade {
             ));
         }
 
-        let queue = queue_override.unwrap_or(&source_queue).to_string();
+        // A filtered group's dead letter goes back to the queue the group
+        // filters, into the partition of the same name, where its `where`
+        // takes it again: a hidden queue holds links alone, and until
+        // 2026-12-23 the replay into it was refused (`reading_queue`).
+        let queue = queue_override
+            .unwrap_or_else(|| crate::rsm::route::shown_name(&source_queue))
+            .to_string();
         let partition = part_override.unwrap_or(&source_partition).to_string();
         crate::rsm::facade::check_message_key_names(&ctx.tenant, &queue, None, Some(&partition))?;
         let message_id = uuidv7_bytes();

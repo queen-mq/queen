@@ -333,9 +333,10 @@ impl RaftFacade {
             for (tenant, queue, label) in queues {
                 let ns = label.unwrap_or_default();
                 let k = crate::rsm::owner::NsKey::new(&tenant, &ns);
-                if asleep.contains(&k) || crate::rsm::route::is_hidden(&queue) {
+                if asleep.contains(&k) {
                     continue;
                 }
+                let hidden = crate::rsm::route::is_hidden(&queue);
                 let pushed =
                     r.counter_at(&keys::counter_queue(&tenant, &queue, Counter::Pushed))?;
                 let bytes = r.counter_at(&keys::counter_queue(
@@ -356,9 +357,14 @@ impl RaftFacade {
                         namespace: ns,
                         ..cat::NsLoad::default()
                     });
-                e.queues += 1;
-                e.messages += pushed.max(0) as u64;
-                e.bytes += bytes.max(0) as u64;
+                // A filtered group's hidden queue is no queue of its own and
+                // its links no messages; what the group read, acknowledged
+                // and gave up on is its namespace's.
+                if !hidden {
+                    e.queues += 1;
+                    e.messages += pushed.max(0) as u64;
+                    e.bytes += bytes.max(0) as u64;
+                }
                 e.acked += acked.max(0) as u64;
                 e.consumed += consumed.max(0) as u64;
                 e.dead_letters += dead.max(0) as u64;

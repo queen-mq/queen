@@ -44,6 +44,13 @@ pub fn is_hidden(name: &str) -> bool {
     name.contains(HIDDEN_SEP)
 }
 
+/// Whether what is kept under queue `name` is `queue`'s, as a client names
+/// it: the queue's own, or a filtered group's, kept under its hidden queue
+/// (its dead letters).
+pub fn belongs_to(name: &str, queue: &str) -> bool {
+    name == queue || split_hidden(name).is_some_and(|(q, _)| q == queue)
+}
+
 /// The name a client sees for a queue: a hidden queue's source.
 pub fn shown_name(name: &str) -> &str {
     split_hidden(name).map_or(name, |(q, _)| q)

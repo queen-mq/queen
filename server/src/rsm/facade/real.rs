@@ -6734,7 +6734,7 @@ impl Rsm for RaftFacade {
         use crate::rsm::store::keys::{self, Counter, CounterScope};
         let scope = [CounterScope::Queue as u8];
         let read = self.store.read(|r| {
-            let mut out = Vec::new();
+            let mut by: std::collections::BTreeMap<(String, String), i64> = Default::default();
             r.scan_raw(
                 crate::rsm::store::Keyspace::Counters,
                 &scope,
@@ -6744,14 +6744,25 @@ impl Rsm for RaftFacade {
                     if let Some((tenant, queue, id)) = keys::counter_queue_parts(k) {
                         if id == Counter::DlqCount as u16 {
                             if let Ok(n) = rows::i64_decode(v) {
-                                out.push((tenant, queue, n));
+                                // A filtered group's are its source's.
+                                let queue = crate::rsm::route::shown_name(&queue).to_string();
+                                *by.entry((tenant, queue)).or_default() += n;
                             }
                         }
                     }
                     true
                 },
             )?;
-            Ok(out)
+            // The copy a move left is its owner's to count.
+            let moving: std::collections::HashSet<String> = crate::rsm::moving::sleeping(r)?
+                .into_iter()
+                .map(|k| k.tenant)
+                .collect();
+            for tenant in &moving {
+                let asleep = crate::rsm::moving::sleeping_queues(r, tenant)?;
+                by.retain(|(t, q), _| t != tenant || !asleep.contains(q));
+            }
+            Ok(by.into_iter().map(|((t, q), n)| (t, q, n)).collect())
         });
         match read {
             Ok(out) => out,

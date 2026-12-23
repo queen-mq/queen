@@ -201,6 +201,7 @@ impl Consumers {
                 continue;
             };
             s.reads += 1;
+            s.pids.push(hpid);
             let cursor = r.cursor(hpid, group).ok().flatten();
             let committed = cursor.as_ref().map_or(-1, |c| c.committed);
             let pending = hp.pending_from(committed);
@@ -236,6 +237,8 @@ pub(super) struct Share {
     /// `(pid, row, committed)` of each hidden partition with something
     /// pending: the lag's stamps are read there.
     pub behind: Vec<(Pid, PartitionRow, i64)>,
+    /// Every hidden partition of it: their dead letters are its own.
+    pub pids: Vec<Pid>,
     /// Hidden partition rows read.
     pub reads: i64,
 }
@@ -267,6 +270,23 @@ pub(super) fn fold(
         0
     };
     (own.max(share.pending).max(unread), unread)
+}
+
+/// The dead letters of `queue`: its own, and its filtered groups', which are
+/// filed under their hidden queues.
+pub(super) fn dead_letters<R: TypedReads + ?Sized>(
+    r: &R,
+    tenant: &str,
+    queue: &str,
+    cfg: &QueueConfig,
+) -> Result<i64, StoreError> {
+    let mut n = r.queue_counter(tenant, queue, Counter::DlqCount)?;
+    for reader in cfg.route().iter().flat_map(|rt| &rt.readers) {
+        if route::belongs_to(reader, queue) {
+            n += r.queue_counter(tenant, reader, Counter::DlqCount)?;
+        }
+    }
+    Ok(n)
 }
 
 /// One queue's line of a tenant's figures.
@@ -457,7 +477,7 @@ pub(super) fn tenant_stats<R: TypedReads + ?Sized>(
             None => (last.unwrap_or_else(|| estimate(r, tenant, &name)), false),
         };
         out.push(QueueStat {
-            dead_letter: r.queue_counter(tenant, &name, Counter::DlqCount)?,
+            dead_letter: dead_letters(r, tenant, &name, &cfg)?,
             retained: r.queue_counter(tenant, &name, Counter::RetainedBytes)?,
             name,
             cfg,

@@ -1550,6 +1550,201 @@ async fn a_dead_letter_keeps_its_headers_and_its_replay_too() {
     );
 }
 
+/// `group` files the one message it is handed on `queue` as a dead letter; the
+/// partition id it was handed under.
+async fn give_up(facade: &RaftFacade, queue: &str, group: &str) -> String {
+    let mut m = Vec::new();
+    for _ in 0..100 {
+        m = messages(
+            &pop(facade, queue, Some(group), group_options(None, "all"))
+                .await
+                .expect("pop"),
+        );
+        if !m.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(m.len(), 1, "{group} on {queue}: {m:?}");
+    let raw = json!({"acknowledgments":[{"transactionId":m[0]["transactionId"],
+        "partitionId":m[0]["partitionId"],"leaseId":m[0]["leaseId"],
+        "status":"dlq","error":"poison"}],"consumerGroup":group});
+    facade
+        .ack(
+            ctx(),
+            AckReq {
+                queue: None,
+                group: group.into(),
+                raw: raw.to_string().into_bytes(),
+            },
+        )
+        .await
+        .expect("ack");
+    m[0]["partitionId"].as_str().expect("partition").to_string()
+}
+
+/// A filtered group's dead letters are its queue's, as any group's are: the
+/// list, the causes, the counts and the gauge name the queue; a purge and a
+/// delete find them; a replay puts the message back into the queue, where the
+/// group is handed it again. They are filed under the group's hidden queue:
+/// until 2026-12-23 the queue showed none of them and every replay of one was
+/// refused ("src reads src: push to src").
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_filtered_groups_dead_letters_are_its_queues() {
+    let (facade, _dir) = open("dlqfiltered").await;
+    for (queue, ns) in [("src", "shop"), ("other", "ops")] {
+        configure(
+            &facade,
+            json!({"queue":queue,"namespace":ns,"options":{"retryLimit":0}}),
+        )
+        .await;
+        pop(
+            &facade,
+            queue,
+            Some("f"),
+            group_options(Some("headers.k = 'v'"), "all"),
+        )
+        .await
+        .expect("register");
+    }
+    pop(&facade, "src", Some("plain"), group_options(None, "all"))
+        .await
+        .expect("register");
+    let send = |txn: &'static str| {
+        push(
+            &facade,
+            json!([{"queue":"src","partition":"p","transactionId":txn,"payload":{"t":txn},"headers":{"k":"v"}}]),
+        )
+    };
+    let get = |path: &'static str, query: Option<&'static str>| {
+        api(&facade, "GET", path, query, Value::Null)
+    };
+    send("t1").await;
+    let handed_under = give_up(&facade, "src", "f").await;
+    push(
+        &facade,
+        json!([{"queue":"other","partition":"p","payload":{},"headers":{"k":"v"}}]),
+    )
+    .await;
+    give_up(&facade, "other", "f").await;
+    // The counters settle at the store's next commit, after the rows.
+    for _ in 0..200 {
+        if facade.dlq_depth_by_queue().iter().map(|d| d.2).sum::<i64>() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // The list, by queue, by group, by namespace and whole.
+    let mut wrong: Vec<String> = Vec::new();
+    for (query, want) in [
+        (None, vec!["other", "src"]),
+        (Some("queue=src"), vec!["src"]),
+        (Some("queue=src&consumerGroup=f"), vec!["src"]),
+        (Some("queue=src&consumerGroup=plain"), vec![]),
+        (Some("namespace=shop"), vec!["src"]),
+        (Some("queue=sr"), vec![]),
+    ] {
+        let (_, d) = get("/api/v1/dlq", query).await;
+        let mut queues: Vec<&str> = d["messages"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|m| m["queue"].as_str()).collect())
+            .unwrap_or_default();
+        queues.sort_unstable();
+        if queues != want || d["total"] != want.len() {
+            wrong.push(format!("dlq?{query:?}: {d}"));
+        }
+    }
+    // The causes and the counts.
+    let (_, causes) = get("/api/v1/analytics/dlq-signatures", Some("queue=src")).await;
+    if causes["rowsNow"] != 1 || causes["groups"] != json!(["f"]) {
+        wrong.push(format!("signatures: {causes}"));
+    }
+    let list = listed(&facade, "src").await;
+    if list["messages"]["deadLetter"] != 1 {
+        wrong.push(format!("queue list: {list}"));
+    }
+    let (_, q) = get("/api/v1/resources/queues/src", None).await;
+    if q["totals"]["deadLetter"] != 1 || q["partitions"][0]["messages"]["deadLetter"] != 1 {
+        wrong.push(format!("queue detail: {q}"));
+    }
+    // The figures alone, no partition listed.
+    let (_, q) = get("/api/v1/status/queues/src", Some("includePartitions=false")).await;
+    if q["totals"]["messages"]["deadLetter"] != 1 {
+        wrong.push(format!("queue figures: {q}"));
+    }
+    let gauge = facade.dlq_depth_by_queue();
+    let tenant = crate::config::DEFAULT_TENANT.to_string();
+    if gauge
+        != [
+            (tenant.clone(), "other".to_string(), 1),
+            (tenant, "src".to_string(), 1),
+        ]
+    {
+        wrong.push(format!("gauge: {gauge:?}"));
+    }
+    let loads: Vec<(String, u64, u64, u64)> = facade
+        .namespace_loads()
+        .into_iter()
+        .filter(|l| l.namespace == "shop")
+        .map(|l| (l.namespace, l.queues, l.messages, l.dead_letters))
+        .collect();
+    if loads != [("shop".to_string(), 1, 1, 1)] {
+        wrong.push(format!("namespace load: {loads:?}"));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    // A replay, by id: back in the queue, for every group that reads it.
+    let (_, d) = get("/api/v1/dlq", Some("queue=src")).await;
+    let id = d["messages"][0]["id"].as_str().expect("id").to_string();
+    let path = format!("/api/v1/dlq/{id}/replay");
+    let (status, out) = api(&facade, "POST", &path, None, Value::Null).await;
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(
+        (&out["result"], &out["queue"], &out["partition"]),
+        (&json!("moved"), &json!("src"), &json!("p")),
+        "{out}"
+    );
+    let plain = pop(&facade, "src", Some("plain"), group_options(None, "all"))
+        .await
+        .expect("pop");
+    assert_eq!(data_of(&messages(&plain), "t"), ["t1", "t1"], "{plain}");
+    // The group is handed it again, and gives up again: sent back by address.
+    give_up(&facade, "src", "f").await;
+    let (_, d) = get("/api/v1/dlq", Some("queue=src")).await;
+    assert_eq!(d["total"], 1, "{d}");
+    let txn = d["messages"][0]["transactionId"].as_str().expect("txn");
+    assert_eq!(txn, format!("dlq:{id}"), "{d}");
+    let path = format!("/api/v1/messages/{handed_under}/{txn}/retry");
+    let (status, out) = api(&facade, "POST", &path, None, Value::Null).await;
+    assert_eq!((status, &out["queue"]), (200, &json!("src")), "{out}");
+
+    // Deleted by address, and purged by queue: `other` keeps its own.
+    give_up(&facade, "src", "f").await;
+    let (_, d) = get("/api/v1/dlq", Some("queue=src")).await;
+    let txn = d["messages"][0]["transactionId"].as_str().expect("txn");
+    let path = format!("/api/v1/messages/{handed_under}/{txn}");
+    let (status, out) = api(&facade, "DELETE", &path, None, Value::Null).await;
+    assert_eq!((status, &out["deleted"]), (200, &json!(1)), "{out}");
+    send("t2").await;
+    give_up(&facade, "src", "f").await;
+    let (_, out) = api(
+        &facade,
+        "DELETE",
+        "/api/v1/dlq",
+        Some("queue=src"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(out["deleted"], 1, "{out}");
+    let (_, d) = get("/api/v1/dlq", None).await;
+    assert_eq!(
+        (&d["total"], &d["messages"][0]["queue"]),
+        (&json!(1), &json!("other")),
+        "{d}"
+    );
+}
+
 /// Past the dead-letter budget (`consume::dlq_budget`) a dead letter is filed
 /// without its body: the list shows it with no body and says why, a replay of
 /// it is refused, and the dead letters filed within the budget replay as
