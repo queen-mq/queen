@@ -726,14 +726,10 @@ impl Layout<'_> {
             ));
         };
         let headers = self.headers(op.headers.as_ref())?;
-        let (store, reader) = (facade.store.clone(), facade.reader.clone());
-        let (tenant, source) = (self.ctx.tenant.clone(), from.clone());
-        let src = tokio::task::spawn_blocking(move || {
-            resolve_link_source(&store, &reader, &tenant, &source)
-        })
-        .await
-        .map_err(|e| RsmError::Internal(format!("link source task: {e}")))?
-        .map_err(|e| fail(link_reason(&e), e))?;
+        let src = facade
+            .link_source(self.ctx, from)
+            .await?
+            .map_err(|e| fail(link_reason(&e), e))?;
         // A credential that may write the target forwards only what it may
         // read at the source.
         let ask = Ask::Consume {
@@ -946,10 +942,42 @@ pub(super) struct LinkSource {
     pub(super) partition: String,
 }
 
+impl RaftFacade {
+    /// [`resolve_link_source`] on the blocking pool. A message this node does
+    /// not have may be one it has not applied yet (pushed or popped through
+    /// another node): it applies what the cluster committed until now, and
+    /// looks once more. Until 2026-12-23 it did not, and rolled the bundle
+    /// back as `source_gone`, which is what a deleted message answers.
+    pub(super) async fn link_source(
+        &self,
+        ctx: &ReqCtx,
+        from: &LinkFromIn,
+    ) -> Result<Result<LinkSource, String>, RsmError> {
+        let found = self.link_source_here(ctx, from).await?;
+        if !matches!(&found, Err(e) if link_reason(e) == "source_gone") {
+            return Ok(found);
+        }
+        self.linearizable(ctx).await?;
+        self.link_source_here(ctx, from).await
+    }
+
+    async fn link_source_here(
+        &self,
+        ctx: &ReqCtx,
+        from: &LinkFromIn,
+    ) -> Result<Result<LinkSource, String>, RsmError> {
+        let (store, reader) = (self.store.clone(), self.reader.clone());
+        let (tenant, from) = (ctx.tenant.clone(), from.clone());
+        tokio::task::spawn_blocking(move || resolve_link_source(&store, &reader, &tenant, &from))
+            .await
+            .map_err(|e| RsmError::Internal(format!("link source task: {e}")))
+    }
+}
+
 /// Resolve a `link` source on the store and the queue log: a partition of
 /// this tenant, an offset still retained, a frame whose transaction id is the
 /// one named. A link to a link points at what that link points at.
-pub(super) fn resolve_link_source(
+fn resolve_link_source(
     store: &HeedStore,
     qlog: &QLogReader,
     tenant: &str,

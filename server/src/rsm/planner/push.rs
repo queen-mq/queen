@@ -12,8 +12,11 @@
 //! leaves fusion.rs to repack the survivors into a second call. Here the window
 //! is an exact store index, so the split happens once — and O20 keeps the split
 //! on the RECEIVER: it pre-packs one frame per message, and the survivors'
-//! frames are CONCATENATED into the append blob, never repacked here.
+//! frames are CONCATENATED into the append blob, never repacked here. One
+//! exception: a frame in clear for a queue that encrypts
+//! ([`Planner::encrypted_frame`]).
 
+use crate::frames::{pack_frames, unpack_frames_ref, FrameIn, FLAG_ENCRYPTED, FLAG_LINK};
 use crate::rsm::effect::{cluster_allows, Effect, Pid, QueueConfig, VERSION_7};
 use crate::rsm::entry::{Outcome, PushOutcome, PushVerdict};
 
@@ -249,8 +252,10 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         let mut blob: Vec<u8> = Vec::with_capacity(blob_len);
         let mut hashes: Vec<u8> = Vec::with_capacity(survivors.len() * 16);
         for &i in &survivors {
-            blob.extend_from_slice(&cmd.items[i].frame);
-            hashes.extend_from_slice(&cmd.items[i].hash);
+            let item = &cmd.items[i];
+            let encrypted = self.encrypted_frame(cfg.encryption_enabled, &item.frame);
+            blob.extend_from_slice(encrypted.as_deref().unwrap_or(&item.frame));
+            hashes.extend_from_slice(&item.hash);
         }
 
         // §5.1 413: a single command whose planned size exceeds
@@ -365,5 +370,34 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
             effects,
             Outcome::Push(PushOutcome::planned(items, runs)),
         ))
+    }
+
+    /// `frame`, one message's, with its payload encrypted: what a queue that
+    /// encrypts (`encrypts`) stores of a frame that came in clear. `None`: the
+    /// frame is stored as it came. It is encrypted, as a receiver sends it, or
+    /// a link, which holds an address and no payload, or this node has no key.
+    ///
+    /// A frame comes in clear from a node that has not applied yet that the
+    /// queue encrypts, from a stream's sink, and from a timer scheduled before
+    /// the queue encrypted. Until 2026-12-23 its payload was stored in clear.
+    /// It is encrypted here and not refused: a node without the key would send
+    /// it in clear for ever, and a timer has nobody to send it again.
+    pub(super) fn encrypted_frame(&self, encrypts: bool, frame: &[u8]) -> Option<Vec<u8>> {
+        if !encrypts || frame.get(4)? & (FLAG_ENCRYPTED | FLAG_LINK) != 0 {
+            return None;
+        }
+        let frames = unpack_frames_ref(frame)?;
+        let f = frames.first()?;
+        let payload = self.cfg.encryption.encrypt(f.payload)?;
+        Some(pack_frames(&[FrameIn {
+            message_id: f.message_id,
+            txn: f.txn,
+            trace_id: f.trace_id,
+            producer_sub: f.producer_sub,
+            payload: &payload,
+            encrypted: true,
+            headers: f.headers,
+            link: None,
+        }]))
     }
 }

@@ -406,6 +406,7 @@ impl BatcherConfig {
                     d.plan.step_part_max_bytes,
                 ),
                 owners: Default::default(),
+                encryption: crate::encryption::Encryption::from_env(),
             },
             kv_sweep_every_ms: env_positive("QUEEN_RAFT_KV_SWEEP_MS", d.kv_sweep_every_ms),
             kv_sweep_limit: env_positive("QUEEN_RAFT_KV_SWEEP_LIMIT", d.kv_sweep_limit),

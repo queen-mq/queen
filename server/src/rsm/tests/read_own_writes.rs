@@ -24,6 +24,8 @@ use crate::rsm::facade::{
     RecordFetch, ReqCtx, Rsm, TxnReq,
 };
 
+mod changes;
+
 async fn close_all(nodes: Vec<Arc<RaftFacade>>, dirs: Vec<PathBuf>) {
     for n in nodes {
         close_facade(n).await;

@@ -483,24 +483,28 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
     }
 
     /// A timer call's queues: each one that does not exist here yet is
-    /// created here by its first fire, so its home must live here.
+    /// created here by its first fire, so its home must live here. Answers
+    /// the ones that encrypt.
     pub(crate) fn check_timer_queues<'q>(
         &self,
         ov: &Overlay,
         tenant: &str,
         queues: impl Iterator<Item = &'q str>,
-    ) -> Result<(), Refusal> {
+    ) -> Result<Vec<&'q str>, Refusal> {
         let mut judged: Vec<&str> = Vec::new();
+        let mut encrypt: Vec<&str> = Vec::new();
         for q in queues {
             if judged.contains(&q) {
                 continue;
             }
             judged.push(q);
-            if self.queue_cfg(ov, tenant, q)?.is_none() {
-                self.admit_implicit_queue(ov, tenant, q)?;
+            match self.queue_cfg(ov, tenant, q)? {
+                Some(cfg) if cfg.encryption_enabled => encrypt.push(q),
+                Some(_) => {}
+                None => self.admit_implicit_queue(ov, tenant, q)?,
             }
         }
-        Ok(())
+        Ok(encrypt)
     }
 
     /// Every op of a KV call, or of a transaction's KV leg: of a namespace

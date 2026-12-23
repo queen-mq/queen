@@ -82,8 +82,29 @@ impl RaftFacade {
             let finished = self
                 .catch_up_pass(ctx, queue, &cfg, &ql, &mut marks, started, budget, from_us)
                 .await?;
-            let mut next = cfg.clone();
+            // A pass can take the whole budget, and a config is written back
+            // whole: it is read again, as the cluster has it now. Until
+            // 2026-12-23 the copy from before the pass was written. It undid
+            // a `where` set meanwhile, and a reader whose catch-up another
+            // request had ended was catching up again: no live push was
+            // linked into it until a request went on with it.
+            self.linearizable(ctx).await?;
+            let Some(mut next) = self.queue_config_of(&ctx.tenant, queue).await? else {
+                return Ok(true);
+            };
+            if !next.route().is_some_and(|r| r.catching_up) {
+                return Ok(true);
+            }
+            if next.id != cfg.id {
+                // Deleted and made again: it holds none of this pass's links.
+                return Ok(false);
+            }
             let nr = next.route_mut();
+            // Another request may have read further in some partition.
+            for (pid, to) in &nr.marks {
+                let mark = marks.entry(*pid).or_insert(*to);
+                *mark = (*mark).max(*to);
+            }
             let mut m: Vec<(u64, u64)> = marks.into_iter().collect();
             m.sort_unstable();
             nr.marks = m;
@@ -391,7 +412,7 @@ impl RaftFacade {
         from_us: Option<i64>,
     ) -> Result<String, RsmError> {
         let hidden = route::hidden_queue(queue, group);
-        let existing = self.queue_config_of(&ctx.tenant, &hidden).await?;
+        let mut existing = self.queue_config_of(&ctx.tenant, &hidden).await?;
         let Some(where_raw) = where_raw.filter(|w| !w.trim().is_empty()) else {
             // No `where` on this pop: a group that filters keeps filtering.
             return Ok(match existing {
@@ -425,12 +446,23 @@ impl RaftFacade {
             message: e,
         })?;
         let where_json = cond::to_json(&conds).to_string();
-        if let Some(c) = existing {
-            let same = c
-                .route()
+        let filters_so = |c: &QueueConfig| {
+            c.route()
                 .and_then(|r| r.sources.first())
-                .is_some_and(|s| s.where_json == where_json);
-            if !same {
+                .is_some_and(|s| s.where_json == where_json)
+        };
+        if !existing.as_ref().is_some_and(filters_so) {
+            // A new group, or one that filters otherwise, as far as this node
+            // knows: it applies first what the cluster committed until now,
+            // and looks again. Until 2026-12-23 it did not. Through a node
+            // that was behind, the first pop of a group that another node had
+            // just made put another `where` in the place of the group's own;
+            // and a pop with the right `where` was refused after a change.
+            self.linearizable(ctx).await?;
+            existing = self.queue_config_of(&ctx.tenant, &hidden).await?;
+        }
+        if let Some(c) = existing {
+            if !filters_so(&c) {
                 let current = c
                     .route()
                     .and_then(|r| r.sources.first())
@@ -516,6 +548,12 @@ impl RaftFacade {
         group: &str,
         asked: Option<i64>,
     ) -> Result<Option<i64>, RsmError> {
+        // The instant, and then how far the catch-up is, are read from this
+        // node's own store: it applies first what the cluster committed until
+        // now. Until 2026-12-23 it did not. Through a node that was behind, a
+        // group whose start had just been set was linked messages from before
+        // it.
+        self.linearizable(ctx).await?;
         let store = self.store.clone();
         let (t, h, g) = (ctx.tenant.clone(), hidden.to_string(), group.to_string());
         let row = tokio::task::spawn_blocking(move || store.read(|r| r.group(&t, &h, &g)))
@@ -541,15 +579,25 @@ impl RaftFacade {
         where_raw: &serde_json::Value,
     ) -> Result<bool, RsmError> {
         let hidden = route::hidden_queue(queue, group);
-        let Some(mut cfg) = self.queue_config_of(&ctx.tenant, &hidden).await? else {
-            return Ok(false);
-        };
         let conds = cond::parse_value(where_raw, &cond::Rules::route()).map_err(|e| {
             RsmError::Rejected {
                 code: "bad_where".into(),
                 message: e,
             }
         })?;
+        // The group's config is read from this node's own store and written
+        // back whole: it applies first what the cluster committed until now.
+        // Until 2026-12-23 it did not. Through a node that was behind, a group
+        // that had just been deleted came back, and a catch-up that had just
+        // ended was open again.
+        self.linearizable(ctx).await?;
+        // The queue is in the body, not in the path: nothing has judged yet
+        // whether it is served here. Until 2026-12-23 a sub-cluster that the
+        // queue had left answered that the group does not filter it.
+        self.serves_now(ctx, [queue])?;
+        let Some(mut cfg) = self.queue_config_of(&ctx.tenant, &hidden).await? else {
+            return Ok(false);
+        };
         if let Some(s) = cfg.route_mut().sources.first_mut() {
             s.where_json = cond::to_json(&conds).to_string();
         }

@@ -19,7 +19,7 @@
 //! recorded on the source's route, so retention waits for it.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use serde_json::Value;
 
@@ -41,13 +41,6 @@ const UNUSED_PARTITIONS: usize = 1_024;
 pub static UNROUTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Links appended by routes (`queen_route_links_total`).
 pub static ROUTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// The node's payload key, for a condition on the payload of an encrypted
-/// queue (the leader decrypts to decide, and writes only the decision).
-fn encryption() -> &'static Arc<crate::encryption::Encryption> {
-    static KEY: OnceLock<Arc<crate::encryption::Encryption>> = OnceLock::new();
-    KEY.get_or_init(crate::encryption::Encryption::from_env)
-}
 
 /// One message on its way through routes: its dedup hash, id and transaction
 /// id, the address of the original, and what a condition may read.
@@ -100,6 +93,9 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         wants_payload: bool,
     ) -> Vec<Routed> {
         let qid = QLogReader::queue_id_of(&cmd.tenant, &cmd.queue);
+        // For a condition on the payload of an encrypted queue: the leader
+        // decrypts to decide, and writes only the decision.
+        let key = &self.cfg.encryption;
         let mut out = Vec::with_capacity(survivors.len());
         for (k, &i) in survivors.iter().enumerate() {
             let item = &cmd.items[i];
@@ -114,7 +110,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                     let payload = if !wants_payload {
                         None
                     } else if f.encrypted {
-                        encryption().decrypt_payload_bytes(f.payload).map(Arc::new)
+                        key.decrypt_payload_bytes(f.payload).map(Arc::new)
                     } else {
                         Some(Arc::new(f.payload.to_vec()))
                     };
@@ -140,7 +136,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                                     let p = if !wants_payload {
                                         None
                                     } else if r.encrypted {
-                                        encryption().decrypt_payload_bytes(r.payload).map(Arc::new)
+                                        key.decrypt_payload_bytes(r.payload).map(Arc::new)
                                     } else {
                                         Some(Arc::new(r.payload.to_vec()))
                                     };

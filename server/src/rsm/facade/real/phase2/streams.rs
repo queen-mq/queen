@@ -620,7 +620,6 @@ impl RaftFacade {
         if !self.cluster_allows(crate::rsm::effect::VERSION_8) {
             return Err(super::super::headers_need_version_8());
         }
-        let ql = self.reader.clone();
         let mut from: txn::LinkFromIn = serde_json::from_value(link.clone()).map_err(|e| {
             super::reject(
                 "bad_request",
@@ -640,14 +639,8 @@ impl RaftFacade {
                 format!("{target} reads other queues: link into an ordinary queue"),
             )));
         }
-        let store = self.store.clone();
-        let tenant = ctx.tenant.clone();
-        let resolved = tokio::task::spawn_blocking(move || {
-            txn::resolve_link_source(&store, &ql, &tenant, &from)
-        })
-        .await
-        .map_err(|e| RsmError::Internal(format!("link source task: {e}")))?;
-        Ok(resolved.map_err(|e| (txn::link_reason(&e), e)))
+        let found = self.link_source(ctx, &from).await?;
+        Ok(found.map_err(|e| (txn::link_reason(&e), e)))
     }
 }
 

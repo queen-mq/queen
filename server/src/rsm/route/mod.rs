@@ -44,6 +44,13 @@ pub fn is_hidden(name: &str) -> bool {
     name.contains(HIDDEN_SEP)
 }
 
+/// The leader's refusal of a pop that names the queue itself while its group
+/// filters it: the group reads its [`hidden_queue`], which the node that sent
+/// the pop has not applied yet. That node catches up, and sends the pop there.
+/// One of an older release answers a 503: its client sends the pop again, and
+/// the node has caught up by then.
+pub const GROUP_FILTERS: &str = "group_filters";
+
 /// Whether what is kept under queue `name` is `queue`'s, as a client names
 /// it: the queue's own, or a filtered group's, kept under its hidden queue
 /// (its dead letters).

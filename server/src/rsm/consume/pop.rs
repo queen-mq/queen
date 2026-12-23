@@ -535,6 +535,34 @@ pub(crate) fn width(c: &PopCommand, g: &Group) -> usize {
     }
 }
 
+/// The refusal of a pop of `g`'s queue when the group filters that queue: it
+/// reads a hidden queue of its own ([`crate::rsm::route`]), and the node that
+/// sent the pop does not know it yet. Until 2026-12-23 the queue itself was
+/// popped: the group got a message that its `where` refuses, and its row or
+/// its cursor stayed on a queue that it does not read.
+///
+/// Only a group that is not registered on the queue is looked up in the
+/// queue's list of readers: a registered one reads the queue whole, and its
+/// `where` is refused.
+fn filters_its_queue(g: &Group) -> Option<Refusal> {
+    let cfg = g.cfg();
+    if cfg.meta.is_some() || !cfg.queue.has_readers() {
+        return None;
+    }
+    let own = crate::rsm::route::hidden_queue(&g.queue, &g.name);
+    let filters = cfg.queue.route().is_some_and(|r| r.readers.contains(&own));
+    filters.then(|| {
+        Refusal::retry(
+            crate::rsm::route::GROUP_FILTERS,
+            format!(
+                "group {} filters {}, and the node that sent this pop has not applied that yet; \
+                 send the pop again",
+                g.name, g.queue
+            ),
+        )
+    })
+}
+
 /// Whether nobody can receive this pop's answer any more (P1.2).
 pub(crate) fn expired(cmd: &PopCommand, now_us: i64, margin_us: i64) -> bool {
     cmd.deadline_us > 0 && now_us.saturating_add(margin_us) > cmd.deadline_us
@@ -714,6 +742,9 @@ impl Engine {
         };
         let place = Place::of(&g, None);
         if g.cfg().meta.is_none() {
+            if let Some(refused) = filters_its_queue(&g) {
+                return Ok(PopStep::Refuse(refused));
+            }
             // First contact (§8, 004 the-registrar): one GroupUpsert built from
             // the pop-carried intent.
             let meta = registration_meta(&c.namespace, &c.task, &c.sub, c.conflate, now);
@@ -1123,6 +1154,9 @@ impl Engine {
             }
             return Ok(PopStep::Walked(Walk::default(), None));
         };
+        if let Some(refused) = filters_its_queue(&g) {
+            return Ok(PopStep::Refuse(refused));
+        }
         // No such partition: empty, and not held (a pinned long poll parks
         // on its partition; the facade parks this one itself).
         let Some(pid) = r.pid_of(&c.tenant, &c.queue, name)? else {
@@ -1371,6 +1405,12 @@ impl Engine {
             let _ = w
                 .sink
                 .send(crate::rsm::batcher::Reply::Retry { hint: None });
+            return None;
+        }
+        // A pop of one partition does not register its group, which can have
+        // begun to filter the queue while the pop waited.
+        if let Some(refused) = w.pinned.and_then(|_| filters_its_queue(g)) {
+            let _ = w.sink.send(Reply::Refused(refused));
             return None;
         }
         let qlog = self.log_reader();

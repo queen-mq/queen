@@ -105,9 +105,10 @@ pub(crate) fn fire_may_push<R: Reads + ?Sized>(r: &R, ov: &Overlay, now_us: i64)
 // ---------------------------------------------------------------------------
 
 /// One validated schedule/reschedule. The receiver has done the
-/// pre-work (O20: the planner never packs or decompresses): the payload is
-/// decoded, decompressed when the client flagged `payloadZstd`, and packed into
-/// the ONE frame the fire will append; the message id is minted.
+/// pre-work (O20: the planner never packs, but for
+/// [`Planner::encrypted_frame`], or decompresses): the payload is decoded,
+/// decompressed when the client flagged `payloadZstd`, and packed into the ONE
+/// frame the fire will append; the message id is minted.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct TimerSchedule {
     pub queue: String,
@@ -733,7 +734,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         }
         // The namespace fence (`catalog.rs`): a timer lives with its queue,
         // and a queue that does not exist yet is created here by the fire.
-        self.check_timer_queues(ov, tenant, ops.iter().map(|op| op.queue()))?;
+        let encrypt = self.check_timer_queues(ov, tenant, ops.iter().map(|op| op.queue()))?;
         // Apply also writes the due index, 8 bytes longer than the timer key
         // read below, and the schedule's partition becomes a key at the fire.
         // Both must fit now: a key over the store's limit stops every node in
@@ -798,6 +799,11 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                 },
                 TimerOp::Schedule(s) => {
                     let deliver_at_us = now.saturating_add(s.delay_us);
+                    let encrypts = encrypt.contains(&s.queue.as_str());
+                    let (frame, encrypted) = match self.encrypted_frame(encrypts, &s.frame) {
+                        Some(frame) => (frame, true),
+                        None => (s.frame.clone(), s.encrypted),
+                    };
                     // A reschedule is a NEW timer under an OLD name: attempts
                     // back to 0, last_error cleared, txn and message id
                     // overwritten. `created_at` is the one field the upsert
@@ -806,9 +812,9 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                         partition: s.partition.clone(),
                         deliver_at_us,
                         visible_at_us: None,
-                        frame: s.frame.clone(),
+                        frame,
                         payload_zstd: s.payload_zstd,
-                        encrypted: s.encrypted,
+                        encrypted,
                         txn: s.txn.clone(),
                         message_id: s.message_id,
                         attempts: 0,

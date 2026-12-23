@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use crate::encryption::Encryption;
 use crate::rsm::apply::SystemClock;
 use crate::rsm::batcher::{Command, Reply};
 use crate::rsm::entry::{encode_entry, AckOutcome, Outcome, PopOutcome, PushOutcome, PushVerdict};
@@ -466,16 +467,22 @@ fn only_an_unavailable_refusal_is_retried_by_the_facade() {
 }
 
 fn open_facade(dir: &Path, cluster: ClusterConfig) -> RaftFacade {
+    open_facade_with(dir, cluster, Encryption::from_env())
+}
+
+/// [`open_facade`], with the key of the queues that encrypt.
+fn open_facade_with(dir: &Path, cluster: ClusterConfig, key: Arc<Encryption>) -> RaftFacade {
     let ctx = crate::rsm::facade::RsmBuildCtx {
         data_dir: dir.display().to_string(),
         notifier: crate::notify::Notifier::new(false),
         disk_high_pct: 99.0,
         disk_low_pct: 98.0,
     };
-    let batcher = crate::rsm::batcher::BatcherConfig {
+    let mut batcher = crate::rsm::batcher::BatcherConfig {
         maintenance_every_ms: 0,
         ..crate::rsm::batcher::BatcherConfig::from_env()
     };
+    batcher.plan.encryption = key;
     let id = cluster.node_id;
     RaftFacade::open_cluster_node_for_test(&ctx, batcher, cluster, test_opts())
         .unwrap_or_else(|e| panic!("open facade {id}: {e}"))
@@ -502,12 +509,23 @@ pub(super) fn parse(body: &str) -> Value {
 
 /// Three facades of one cluster, and the index of the one that leads.
 pub(super) async fn three_facades(tag: &str) -> (Vec<Arc<RaftFacade>>, Vec<PathBuf>, usize) {
+    three_facades_with(tag, Encryption::from_env()).await
+}
+
+/// [`three_facades`], each with the key of the queues that encrypt.
+pub(super) async fn three_facades_with(
+    tag: &str,
+    key: Arc<Encryption>,
+) -> (Vec<Arc<RaftFacade>>, Vec<PathBuf>, usize) {
     let dirs: Vec<PathBuf> = (0..3).map(|_| scratch(tag)).collect();
     let ports = free_ports(3);
     let mut hs = Vec::new();
     for (i, d) in dirs.iter().enumerate() {
         let (d, c) = (d.clone(), cluster_config(&ports, i as u64 + 1));
-        hs.push(tokio::task::spawn_blocking(move || open_facade(&d, c)));
+        let key = key.clone();
+        hs.push(tokio::task::spawn_blocking(move || {
+            open_facade_with(&d, c, key)
+        }));
     }
     let mut nodes = Vec::new();
     for h in hs {

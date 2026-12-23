@@ -190,6 +190,11 @@ pub struct PlanConfig {
     /// (`crate::rsm::moving::OwnerStates`): the guard's list, shared with the
     /// consumption engine and apply.
     pub owners: std::sync::Arc<crate::rsm::moving::OwnerStates>,
+    /// This node's key for payloads at rest, the facade's own
+    /// (`QUEEN_ENCRYPTION_KEY`): for a frame that came in clear
+    /// ([`Planner::encrypted_frame`]), and for a route's condition on an
+    /// encrypted payload. No key by default.
+    pub encryption: std::sync::Arc<crate::encryption::Encryption>,
 }
 
 impl Default for PlanConfig {
@@ -205,6 +210,7 @@ impl Default for PlanConfig {
             step_done_keep_s: 60,
             step_part_max_bytes: STEP_PART_MAX_BYTES_DEFAULT,
             owners: Default::default(),
+            encryption: Default::default(),
         }
     }
 }

@@ -37,6 +37,7 @@ use crate::rsm::replicator::raft::{ClusterConfig, RaftOpts};
 use super::moving::{billing_part, finish_part, owner_row, prepare_part, set_owner_row, through};
 use super::ports::free_port_runs;
 use super::retry::{api_until_answered, until_answered};
+mod subscription;
 
 const TENANT: &str = "acme";
 const TOKEN: &str = "the-sub-clusters-token";

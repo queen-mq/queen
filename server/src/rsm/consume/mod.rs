@@ -62,6 +62,8 @@ mod tests;
 #[cfg(test)]
 mod tests_ack;
 #[cfg(test)]
+mod tests_filters;
+#[cfg(test)]
 mod tests_light;
 #[cfg(test)]
 mod tests_pop;

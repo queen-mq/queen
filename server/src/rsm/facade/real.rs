@@ -1157,6 +1157,8 @@ impl RaftFacade {
             engine.owners().hold();
         }
         batcher_cfg.plan.owners = engine.owners().clone();
+        // One key for what this node receives and for what it plans.
+        let encryption = batcher_cfg.plan.encryption.clone();
         let gates = Arc::new(WaitGates::default());
         // The dedup front: the batcher's planner probes and feeds it, and
         // apply feeds it on every node (warm followers, 2026-12-18), so a node
@@ -1480,7 +1482,7 @@ impl RaftFacade {
             reader,
             local_metrics,
             traces,
-            encryption: crate::encryption::Encryption::from_env(),
+            encryption,
             cmd_tx,
             notifier: ctx.notifier.clone(),
             gates,
@@ -4157,7 +4159,7 @@ impl RaftFacade {
     async fn pop_run(
         &self,
         ctx: &ReqCtx,
-        queue: String,
+        mut queue: String,
         partition: Option<String>,
         namespace: String,
         task: String,
@@ -4168,7 +4170,7 @@ impl RaftFacade {
         timeout_ms: u64,
         wildcard_create: bool,
         options: PopOptions,
-        filtered: bool,
+        mut filtered: bool,
     ) -> Result<PopOut, RsmError> {
         // When it stops waiting for a message. What it finds until then may
         // be answered later, up to the call's deadline
@@ -4211,7 +4213,7 @@ impl RaftFacade {
         // same ceiling as the route (`QUEEN_POP_MAX_BATCH`).
         let batch = batch.min(crate::frames::pop_max_batch().min(i32::MAX as usize) as u32);
         let budget = batch.min(i32::MAX as u32) as i32;
-        let gate_key = (ctx.tenant.clone(), queue.clone(), group.clone());
+        let mut gate_key = (ctx.tenant.clone(), queue.clone(), group.clone());
         // POP AUTOPILOT (facade/autopilot.rs): a wildcard pop that delegated
         // its batch gets it per attempt from the lane's drain rate here, and
         // one that delegated its width leaves it to the leader's engine.
@@ -4220,6 +4222,9 @@ impl RaftFacade {
             && task.is_empty()
             && (options.auto_parts || options.auto_batch);
         let mut last_plan: Option<super::autopilot::Plan> = None;
+        // The leader said that the group filters this queue, and this node has
+        // looked up the group's own queue again.
+        let mut looked_again = false;
         let mut attempt: u32 = 0;
         loop {
             // PLAN_RAFT_DRAIN_FIX P1.1: a re-poll that cannot come back before the
@@ -4341,6 +4346,21 @@ impl RaftFacade {
                 // still sends it here: the queue is nowhere, and a pop of it
                 // finds nothing.
                 Reply::Refused(r) if ctx.placed_here && here::asks_the_home(&r) => Vec::new(),
+                // This node had not applied that the group filters the queue.
+                // It catches up and pops the queue the group reads. Once: a
+                // second refusal is answered, and the client asks again.
+                // Boxed, as in `pop_target`: few pops ever get here.
+                Reply::Refused(r)
+                    if !looked_again && r.code == crate::rsm::route::GROUP_FILTERS =>
+                {
+                    looked_again = true;
+                    Box::pin(self.linearizable(ctx)).await?;
+                    let target = self.pop_target(ctx, queue, Some(group.as_str()), &options);
+                    queue = Box::pin(target).await?;
+                    filtered = crate::rsm::route::is_hidden(&queue);
+                    gate_key.1.clone_from(&queue);
+                    continue;
+                }
                 other => return Err(reply_error(other)),
             };
 

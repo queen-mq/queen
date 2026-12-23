@@ -21,8 +21,18 @@ use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::Aes256Gcm;
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 
+/// The default holds no key.
+#[derive(Default)]
 pub struct Encryption {
     key: Option<[u8; 32]>,
+}
+
+/// Whether there is a key, never the key: the planner's settings, which are
+/// printed, hold one of these.
+impl std::fmt::Debug for Encryption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Encryption(enabled: {})", self.is_enabled())
+    }
 }
 
 impl Encryption {

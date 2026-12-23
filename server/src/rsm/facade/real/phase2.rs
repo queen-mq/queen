@@ -409,6 +409,14 @@ impl RaftFacade {
         queue: &str,
         force: bool,
     ) -> Result<ApiOut, RsmError> {
+        // Whether the queue exists, and what reads it, is read from this
+        // node's own store: it applies first what the cluster committed until
+        // now. Until 2026-12-23 it did not. Through a node that was behind, a
+        // queue it did not know yet was answered as not found and stayed, and
+        // one that a new reader reads was deleted without `force`.
+        self.linearizable(&ctx).await?;
+        // Again: the barrier may have applied a move of it.
+        self.serves_now(&ctx, [queue])?;
         if let Some(cfg) = self.queue_config_of(&ctx.tenant, queue).await? {
             if let Some(r) = cfg.route() {
                 let visible: Vec<&String> = r
@@ -461,18 +469,12 @@ impl RaftFacade {
                 .and_then(Value::as_str)
                 .map(str::to_string)
         };
-        let tenant = query_value(query, "tenant")
-            .or(body_tenant)
-            .unwrap_or_else(|| ctx.tenant.clone());
-        if tenant == crate::config::DEFAULT_TENANT {
-            return Ok(ApiOut::json(
-                400,
-                json!({"success":false,"error":"refusing to purge the default tenant"}).to_string(),
-            ));
-        }
-        if crate::config::is_reserved_tenant(&tenant) {
-            return Ok(reserved_tenant(&tenant));
-        }
+        // Its queues are listed from this node's own store: it applies first
+        // what the cluster committed until now. Until 2026-12-23 it did not.
+        // Through a node that was behind, a queue it did not know yet was left
+        // out, the leader refused every purge because of it, and the answer
+        // told a tenant that nobody wrote to any more to stop writing.
+        self.linearizable(&ctx).await?;
         // D6: its queues through the queue delete (no entry names more than
         // a page of partitions), then `TenantPurge` on what holds none.
         let steps = delete::RequestSteps {

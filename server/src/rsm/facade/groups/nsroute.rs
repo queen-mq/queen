@@ -2110,6 +2110,9 @@ enum Target {
     Read,
     /// Every group: a change of what may live in any of them.
     Write,
+    /// A consumer group's subscription: two changes, each with its own groups
+    /// ([`GroupRouter::api_subscription`]).
+    Subscription,
     /// Whichever group has it (a dead letter by its id).
     Search,
     /// The tenant's default group, as before namespaces.
@@ -2530,9 +2533,54 @@ impl GroupRouter {
         .await
     }
 
-    /// `POST /api/v1/ephemeral/configure`: route to the namespace's sub-cluster
-    /// (writing `eph/<queue>` in the tenant's catalog on the default group
-    /// first when the namespace lives elsewhere), mirroring [`Self::ns_configure`].
+    /// `POST /api/v1/consumer-groups/<g>/subscription` is two changes. `where`
+    /// is what the group takes of the one queue that the body names: it goes to
+    /// that queue's group. `subscriptionTimestamp` is where the group starts in
+    /// each of its queues: it goes to every group. A body with both is two
+    /// calls, the `where` first: when that is refused, the refusal is the
+    /// answer, and the group's start stays as it is.
+    ///
+    /// Until 2026-12-23 every group was sent the whole body. The ones without
+    /// the queue answered `404`, and so did the route, although the `where` was
+    /// set. With both in the body only the queue's group set the start.
+    async fn api_subscription(&self, ctx: ReqCtx, req: ApiReq) -> Result<ApiOut, RsmError> {
+        // Read as a group reads it.
+        let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+        let queue = body.get("where").and(body.get("queue"));
+        let Some(queue) = queue.and_then(Value::as_str) else {
+            // No `where`, or a body that every group refuses.
+            return self.api_everywhere(ctx, req, true).await;
+        };
+        let Some(start) = body.get("subscriptionTimestamp") else {
+            return self.api_of_queue(ctx, req, queue).await;
+        };
+        // The rest of the body stays as it was sent: a number that is read and
+        // written again can come out as another one.
+        let filter = {
+            let mut rest: HashMap<String, &RawValue> =
+                serde_json::from_slice(&req.body).unwrap_or_default();
+            rest.remove("subscriptionTimestamp");
+            serde_json::to_vec(&rest).unwrap_or_default()
+        };
+        let filter = ApiReq {
+            body: filter,
+            ..req.clone()
+        };
+        let out = self.api_of_queue(ctx.clone(), filter, queue).await?;
+        if !is_ok(out.status) {
+            return Ok(out);
+        }
+        let start = json!({ "subscriptionTimestamp": start }).to_string();
+        let start = ApiReq {
+            body: start.into_bytes(),
+            ..req
+        };
+        self.api_everywhere(next_ctx(&ctx), start, true).await
+    }
+
+    /// `POST /api/v1/ephemeral/configure`: to the sub-cluster of the namespace
+    /// it names, after the row that says so in the tenant's home
+    /// ([`GroupRouter::configure_named`]).
     async fn ns_ephemeral_configure(&self, ctx: ReqCtx, req: ApiReq) -> Result<ApiOut, RsmError> {
         let tenant = ctx.tenant.clone();
         let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {

@@ -32,7 +32,7 @@ use crate::rsm::store::{Store, TypedReads};
 
 use super::checkpoint::Deps;
 use super::load::Seed;
-use super::state::{lock, read, shard_of, Lease};
+use super::state::{read, shard_of, Lease};
 use super::{Engine, Served, Touched, SEC_US};
 
 /// What a runner asks: these partitions of one queue, for one group.

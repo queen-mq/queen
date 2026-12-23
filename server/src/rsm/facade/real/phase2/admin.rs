@@ -29,6 +29,16 @@ impl RaftFacade {
         let delete_meta = query_map(query)
             .get("deleteMetadata")
             .is_none_or(|v| v != "false");
+        // What goes is what this node's own store lists: it applies first what
+        // the cluster committed until now. Until 2026-12-23 it did not.
+        // Through a node that was behind, the cursors it did not know yet
+        // stayed, and so did the group when it knew nothing of it, and the
+        // answer was a success.
+        self.linearizable(&ctx).await?;
+        if let Some(q) = queue {
+            // Again: the barrier may have applied a move of it.
+            self.serves_now(&ctx, [q])?;
+        }
         let store = self.store.clone();
         let tenant = ctx.tenant.clone();
         let group_s = group.to_string();
@@ -131,6 +141,12 @@ impl RaftFacade {
         let ts = crate::util::parse_iso_ms(&timestamp)
             .ok_or_else(|| super::reject("bad_request", "subscriptionTimestamp is invalid"))?
             * 1000;
+        // The groups are listed from this node's own store, and their rows are
+        // written back whole: it applies first what the cluster committed
+        // until now. Until 2026-12-23 it did not. Through a node that was
+        // behind, a group it did not know yet kept its start, and the answer
+        // was a success.
+        self.linearizable(&ctx).await?;
         let store = self.store.clone();
         let tenant = ctx.tenant.clone();
         let group_s = group.to_string();
@@ -200,6 +216,13 @@ impl RaftFacade {
                     .to_string(),
             ));
         }
+        // The partitions, their ends and their messages are read from this
+        // node's own store: it applies first what the cluster committed until
+        // now. Until 2026-12-23 it did not. Through a node that was behind, a
+        // seek to the end stopped at the end that node knew, so the group was
+        // given messages whose push was answered before the seek was sent; and
+        // a partition the node did not know yet was not moved at all.
+        self.linearizable(&ctx).await?;
         let parts = self.parts(&ctx.tenant, Some(queue), partition).await?;
         // A filtered group reads its hidden queue (`pop_target`), not the
         // queue it names: its cursors are there, and so is what a seek moves.
@@ -317,6 +340,13 @@ impl RaftFacade {
         let Some(queue) = q.get("queue").filter(|v| !v.is_empty()).cloned() else {
             return Ok(ApiOut::json(400,json!({"success":false,"error":"queue is required","message":"Bulk DLQ purge requires an exact queue name"}).to_string()));
         };
+        // The dead letters are listed from this node's own store: it applies
+        // first what the cluster committed until now. Until 2026-12-23 it did
+        // not. Through a node that was behind, the ones it did not know yet
+        // stayed, and the answer was a success.
+        self.linearizable(&ctx).await?;
+        // Again: the barrier may have applied a move of the queue.
+        self.serves_now(&ctx, [queue.as_str()])?;
         let group = q.get("consumerGroup").cloned();
         let group_read = group.clone();
         let store = self.store.clone();
@@ -356,6 +386,12 @@ impl RaftFacade {
         partition: &str,
         txn: &str,
     ) -> Result<ApiOut, RsmError> {
+        // A message has one dead letter for each group that gave up on it, and
+        // they are listed from this node's own store: it applies first what
+        // the cluster committed until now. Until 2026-12-23 it did so only
+        // when it found none. Through a node that was behind, the one it knew
+        // was deleted, the other stayed, and the answer was a success.
+        self.linearizable(&ctx).await?;
         let Some(pid) = self.partition_served(&ctx, partition).await? else {
             return Ok(message_delete_miss(partition, txn));
         };
@@ -418,6 +454,12 @@ impl RaftFacade {
             ));
         }
 
+        // The dead letter is read from this node's own store, and pushed as
+        // read: it applies first what the cluster committed until now. Until
+        // 2026-12-23 it did so only when it found none. Through a node that
+        // was behind, a dead letter that had just been deleted, or replayed
+        // into another queue, was still there: its message was pushed again.
+        self.linearizable(&ctx).await?;
         if let Some((pid, _)) = address {
             self.partition_served(&ctx, pid).await?;
         }
@@ -733,6 +775,11 @@ impl RaftFacade {
         ctx: ReqCtx,
         queue: &str,
     ) -> Result<ApiOut, RsmError> {
+        // Whether it is declared is read from this node's own store: it
+        // applies first what the cluster committed until now. Until 2026-12-23
+        // it did not. Through a node that was behind, a queue it did not know
+        // yet was answered as never declared, and its settings stayed.
+        self.linearizable(&ctx).await?;
         let store = self.store.clone();
         let tenant = ctx.tenant.clone();
         let q = queue.to_string();
