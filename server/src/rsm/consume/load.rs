@@ -5,13 +5,14 @@
 //! grace). The delivered set of a live lease is rebuilt from the partition's
 //! stored hashes. Nothing here reads the `pending` rings.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use crate::rsm::effect::{Effect, GroupMeta, Pid, QueueConfig, SubscriptionMode};
 use crate::rsm::planner::SubIntent;
 use crate::rsm::qlog::set::QLogReader;
-use crate::rsm::store::{Reads, Store, StoreError, TypedReads};
+use crate::rsm::store::rows::{cursor_decode, partition_ref_decode, PartitionHead};
+use crate::rsm::store::{keys, Keyspace, Reads, Store, StoreError, TypedReads};
 
 use super::frames::Frames;
 use super::state::{
@@ -462,24 +463,10 @@ impl Engine {
         let Some(head) = head else {
             return Ok(Light::Skip);
         };
-        let empty = head.last_offset < head.log_start as i64;
-        let cold = match r.cursor(pid, &g.name)? {
-            Some(row) => {
-                if row.batch_end.is_some() {
-                    None
-                } else {
-                    Some(row.committed < head.last_offset)
-                }
-            }
-            None => match g.cfg().seed_instant() {
-                None => Some(!empty),
-                Some(ts) if ts > now_us => None,
-                // A stamp of 0 says nothing: maybe work.
-                Some(ts) => {
-                    Some(!(empty || (head.last_created_at_us > 0 && head.last_created_at_us < ts)))
-                }
-            },
-        };
+        let cur = r
+            .cursor(pid, &g.name)?
+            .map(|row| (row.committed, row.batch_end.is_some()));
+        let cold = light_state(&head, cur, g.cfg().seed_instant(), now_us);
         let Some(mut cold) = cold else {
             self.ensure_part(r, fr, g, pid, Seed::Policy, now_us)?;
             return Ok(Light::Built);
@@ -517,69 +504,68 @@ impl Engine {
         Ok(if cold { Light::Cold } else { Light::Idle })
     }
 
-    /// Take back what a stopped load added for `g` on `pids` (L1): cold
-    /// entries, parts that hold nothing of their own (no change since they
-    /// were read from the committed rows: a pinned pop may have claimed one
-    /// meanwhile, and that one stays), and the group's watch on partitions
-    /// where it holds no part any more. The group is left as a partial one
-    /// holds it: only the parts single-partition commands touched.
-    pub(crate) fn unload_load(&self, g: &Arc<Group>, pids: &[Pid]) {
-        let mut by_shard: Vec<Vec<Pid>> = vec![Vec::new(); super::state::SHARDS];
-        for pid in pids {
-            by_shard[shard_of(*pid)].push(*pid);
-        }
-        for (si, list) in by_shard.into_iter().enumerate() {
-            if list.is_empty() {
-                continue;
-            }
+    /// Take back what a stopped load added for `g` (L1): the cold entries,
+    /// every part whose cursor row says all of it (as it was read, or its
+    /// last change durable: one a pop finished meanwhile goes too, or a load
+    /// that never fits would leave more of them behind each time), and the
+    /// group's watch on partitions where it holds no part any more, but for
+    /// one a pop waits on by name: only its next append wakes that pop. The
+    /// group is left as a partial one holds it: the parts something still
+    /// happens in.
+    pub(crate) fn unload_load(&self, g: &Arc<Group>) {
+        for si in 0..super::state::SHARDS {
             let mut guard = self.shard(si);
             let sh = &mut *guard;
-            let mut gone: std::collections::HashSet<Pid> = std::collections::HashSet::new();
-            for pid in list {
-                let Some(gs) = sh.groups.get_mut(&g.id) else {
-                    break;
-                };
-                if gs.forget_cold(pid) {
-                    gone.insert(pid);
+            let Some(gs) = sh.groups.get_mut(&g.id) else {
+                continue;
+            };
+            gs.cold = Default::default();
+            let mut leases = Vec::new();
+            gs.parts.retain(|pid, p| {
+                let untouched = p.ver == 0
+                    && !p.dirty
+                    && !p.delete_row
+                    && p.reserved.is_none()
+                    && p.waiters.is_empty()
+                    && p.dlq.is_empty()
+                    && p.dlq_sent.is_empty()
+                    && p.retry_at == 0;
+                if !untouched && !(p.retry_at == 0 && super::unload::in_its_row(p)) {
+                    return true;
                 }
-                let untouched = gs.parts.get(&pid).is_some_and(|p| {
-                    p.ver == 0
-                        && !p.dirty
-                        && !p.delete_row
-                        && p.reserved.is_none()
-                        && p.waiters.is_empty()
-                        && p.dlq.is_empty()
-                        && p.dlq_sent.is_empty()
-                        && p.retry_at == 0
-                });
-                if untouched {
-                    let p = gs.parts.remove(&pid).expect("present");
-                    if p.queued {
-                        gone.insert(pid);
-                    }
-                    if let Some(w) = p.cur.worker() {
-                        let w = w.to_string();
-                        sh.unindex_lease(&w, pid, g.id);
-                    }
+                if let Some(w) = p.cur.worker() {
+                    leases.push((w.to_string(), *pid));
                 }
-                let held = sh
-                    .groups
-                    .get(&g.id)
-                    .is_some_and(|gs| gs.parts.contains_key(&pid));
-                if !held {
-                    if let Some(pi) = sh.pids.get_mut(&pid) {
-                        pi.watchers.retain(|x| *x != g.id);
-                        if pi.watchers.is_empty() {
-                            sh.pids.remove(&pid);
-                        }
-                    }
-                }
+                false
+            });
+            super::unload::give_back(gs);
+            let before = gs.ready.len();
+            let parts = &gs.parts;
+            gs.ready
+                .retain(|pid| parts.get(pid).is_some_and(|p| p.queued));
+            for _ in gs.ready.len()..before {
+                gs.g.unready();
             }
-            if let Some(gs) = sh.groups.get_mut(&g.id) {
-                if !gone.is_empty() {
-                    super::hooks::filter_ready(gs, &gone);
+            gs.ready.shrink_to(gs.ready.len() * 2);
+            for (w, pid) in leases {
+                sh.unindex_lease(&w, pid, g.id);
+            }
+            let Some(gs) = sh.groups.get(&g.id) else {
+                continue;
+            };
+            sh.pids.retain(|pid, pi| {
+                if gs.parts.contains_key(pid)
+                    || gs.pinned.contains_key(pid)
+                    || !pi.watchers.contains(&g.id)
+                {
+                    return true;
                 }
-                super::unload::give_back(gs);
+                pi.watchers.retain(|x| *x != g.id);
+                !pi.watchers.is_empty()
+            });
+            if sh.pids.capacity() > (sh.pids.len() * 4).max(64) {
+                let room = sh.pids.len() * 2;
+                sh.pids.shrink_to(room);
             }
         }
     }
@@ -640,82 +626,101 @@ impl Engine {
     /// this group is refused, and its next pop tries again. The headroom is
     /// the guard's last reading (up to a tick old): what the load added since
     /// that reading is counted against it.
+    ///
+    /// 2026-12-23: the partitions are read a chunk at a time, in one walk of
+    /// each table ([`look`]), by several threads, and no row is read with a
+    /// shard held ([`Engine::load_chunk`]). Read one by one on one thread,
+    /// four reads each, 100 million partitions took 400 s.
     pub(crate) fn load_full_weak(weak: &std::sync::Weak<Engine>, g: &Arc<Group>, gen: u64) {
-        const CHUNK: usize = 1024;
+        let started = std::time::Instant::now();
         let full = lock(&g.st).bulk_pending;
-        let per = if full {
-            FULL_ENTRY_BYTES
-        } else {
-            LIGHT_ENTRY_BYTES
+        let Some(me) = weak.upgrade() else {
+            return;
         };
-        let pids: std::result::Result<Vec<Pid>, StoreError> = match weak.upgrade() {
-            Some(me) => me.store.read(|r| {
-                let mut pids: Vec<Pid> = Vec::new();
-                r.scan_queue_partitions(&g.tenant, &g.queue, None, usize::MAX, &mut |pid| {
-                    pids.push(pid);
-                    true
-                })?;
-                Ok(pids)
-            }),
-            None => return,
+        // The parts it held before: their idle looks start with the load.
+        if g.whole.load(Ordering::Acquire) {
+            me.arm_idle_group(g, me.now_us());
+        }
+        // Another group that holds the whole queue: the engine knows its
+        // partitions already.
+        let known = read(&me.reg)
+            .of_queue(&g.tenant, &g.queue)
+            .iter()
+            .any(|o| o.id != g.id && lock(&o.st).load == Load::Full);
+        let per = match (full, known) {
+            (true, _) => FULL_ENTRY_BYTES,
+            (false, false) => LIGHT_ENTRY_BYTES,
+            (false, true) => LIGHT_ENTRY_BYTES - PIDINFO_BYTES,
         };
-        let mut short = false;
-        let mut done = 0usize;
-        let (pids, mut res) = match pids {
-            Ok(p) => (p, Ok(())),
-            Err(e) => (Vec::new(), Err(e)),
-        };
-        // The guard's last reading, and what this load added since.
-        let mut seen: Option<u64> = None;
-        let mut added: u64 = 0;
-        for chunk in pids.chunks(CHUNK) {
-            if res.is_err() {
-                break;
-            }
+        let now = me.now_us();
+        let lately = lock(&g.counted)
+            .filter(|(at, _)| now.saturating_sub(*at) < COUNT_AGAIN_US)
+            .map(|(_, n)| n)
+            .filter(|n| {
+                me.headroom()
+                    .is_some_and(|h| h < (n * per).saturating_add(me.load_reserve()))
+            });
+        drop(me);
+        let mut total = lately.unwrap_or(0);
+        let mut short = lately.is_some();
+        let mut res = Ok(());
+        let tally = LoadTally::default();
+        if !short {
+            let n = AtomicU64::new(0);
+            res = over_queue(weak, g, gen, &|_, pids| {
+                n.fetch_add(pids.len() as u64, Ordering::Relaxed);
+                Ok(true)
+            });
+            total = n.into_inner();
             let Some(me) = weak.upgrade() else {
                 return;
             };
-            if me.gen.load(Ordering::Acquire) != gen {
-                break;
+            if res.is_ok() {
+                *lock(&g.counted) = Some((me.now_us(), total));
             }
-            if let Some(h) = me.headroom() {
-                if seen != Some(h) {
-                    seen = Some(h);
-                    added = 0;
-                }
-                let rest = (pids.len() - done) as u64 * per;
-                if h.saturating_sub(added) < rest.saturating_add(me.load_reserve()) {
-                    short = true;
-                    break;
-                }
+            let no = me.load_no.fetch_add(1, Ordering::Relaxed);
+            for si in 0..super::state::SHARDS {
+                me.shard(si).loads.push(no);
             }
-            let now = me.now_us();
-            let qlog = me.log_reader();
-            let mut cost = 0u64;
-            res = me.store.read(|r| {
-                let fr = me.frames(r, &qlog);
-                for pid in chunk {
-                    if full {
-                        me.ensure_part(r, &fr, g, *pid, Seed::Policy, now)?;
-                        cost += FULL_ENTRY_BYTES;
-                    } else {
-                        cost += match me.load_light(r, &fr, g, *pid, now)? {
-                            Light::Built => FULL_ENTRY_BYTES,
-                            Light::Cold => LIGHT_ENTRY_BYTES,
-                            Light::Idle => PIDINFO_BYTES,
-                            Light::Had | Light::Skip => 0,
-                        };
-                    }
-                }
-                Ok(())
+            drop(me);
+            let mem = std::sync::Mutex::new(LoadMem {
+                left: total,
+                ..LoadMem::default()
             });
-            done += chunk.len();
-            added = added.saturating_add(cost);
-            // Long polls parked on the group mid-load claim what this chunk
-            // queued ([`Engine::ensure_full`]).
-            if g.waiting.load(Ordering::Acquire) > 0 {
-                g.bump();
-                me.wake_group(g.id);
+            let stopped = std::sync::atomic::AtomicBool::new(false);
+            if res.is_ok() {
+                res = over_queue(weak, g, gen, &|me, pids| {
+                    for chunk in pids.chunks(LOAD_CHUNK) {
+                        if stopped.load(Ordering::Acquire) || me.gen.load(Ordering::Acquire) != gen
+                        {
+                            return Ok(false);
+                        }
+                        if !lock(&mem).fits(me, per) {
+                            stopped.store(true, Ordering::Release);
+                            return Ok(false);
+                        }
+                        let cost = me.load_chunk(g, chunk, full, &tally)?;
+                        lock(&mem).loaded(chunk.len() as u64, cost);
+                        // Long polls parked on the group mid-load claim what
+                        // this chunk queued ([`Engine::ensure_full`]).
+                        if g.waiting.load(Ordering::Acquire) > 0 {
+                            g.bump();
+                            me.wake_group(g.id);
+                        }
+                    }
+                    Ok(true)
+                });
+            }
+            short = stopped.into_inner();
+            let Some(me) = weak.upgrade() else {
+                return;
+            };
+            for si in 0..super::state::SHARDS {
+                let mut sh = me.shard(si);
+                sh.loads.retain(|x| *x != no);
+                if sh.loads.is_empty() {
+                    sh.touched = Default::default();
+                }
             }
         }
         let Some(me) = weak.upgrade() else {
@@ -725,12 +730,17 @@ impl Engine {
             tracing::warn!(target: "rsm", error = %e, tenant = %g.tenant, queue = %g.queue,
                 group = %g.name, "consume: group load failed; its commands are refused");
         }
+        let (built, cold, idle) = tally.counts();
         if short && me.gen.load(Ordering::Acquire) == gen {
-            me.unload_load(g, &pids[..done]);
+            me.unload_load(g);
             tracing::warn!(target: "rsm", tenant = %g.tenant, queue = %g.queue, group = %g.name,
-                partitions = pids.len(), loaded = done,
+                partitions = total, loaded = built + cold + idle,
                 headroom = me.headroom().unwrap_or(0), reserve = me.load_reserve(),
                 "consume: group load stopped short of memory; its pops are refused (429) until it fits");
+        } else if started.elapsed() >= std::time::Duration::from_secs(1) {
+            tracing::info!(target: "rsm", tenant = %g.tenant, queue = %g.queue, group = %g.name,
+                partitions = total, built, with_work = cold, idle,
+                ms = started.elapsed().as_millis() as u64, "consume: group loaded");
         }
         let (mut held, whole, parked) = {
             let mut st = lock(&g.st);
@@ -791,6 +801,126 @@ impl Engine {
         // that is just parking too.
         g.bump();
         me.wake_group(g.id);
+    }
+
+    /// One chunk of a load (`pids` ascending): what [`Engine::load_light`]
+    /// does for each partition, its rows read for the whole chunk first and
+    /// each shard locked once for its share. Something may have happened to a
+    /// partition between the two. What the shard holds of a partition says so
+    /// itself: its tail, its part, its cold entry. A partition the shard did
+    /// not hold is noted while a load runs ([`super::state::Shard::touch`]),
+    /// and looked at alone, as is one that needs its part. The bytes added.
+    fn load_chunk(
+        &self,
+        g: &Arc<Group>,
+        pids: &[Pid],
+        full: bool,
+        tally: &LoadTally,
+    ) -> Result<u64> {
+        let now = self.now_us();
+        let grace = self.grace();
+        let qlog = self.log_reader();
+        self.store.read(|r| {
+            let fr = self.frames(r, &qlog);
+            if full {
+                for pid in pids {
+                    self.ensure_part(r, &fr, g, *pid, Seed::Policy, now)?;
+                }
+                tally.add(pids.len() as u64, 0, 0);
+                return Ok(pids.len() as u64 * FULL_ENTRY_BYTES);
+            }
+            let seed = g.cfg().seed_instant();
+            let rows = look(r, g, pids)?;
+            #[cfg(test)]
+            if let Some(f) = lock(&self.at_look).take() {
+                f();
+            }
+            let mut alone: Vec<Pid> = Vec::new();
+            let mut by_shard: Vec<Vec<(&PartitionHead, Pid, bool)>> =
+                vec![Vec::new(); super::state::SHARDS];
+            for (pid, seen) in pids.iter().zip(&rows) {
+                let Some(head) = &seen.head else {
+                    continue;
+                };
+                match light_state(head, seen.cur, seed, now) {
+                    Some(cold) => by_shard[shard_of(*pid)].push((head, *pid, cold)),
+                    None => alone.push(*pid),
+                }
+            }
+            let (mut built, mut cold_n, mut idle_n) = (0u64, 0u64, 0u64);
+            let mut cost = 0u64;
+            let mut woken = Vec::new();
+            // The threads of a load begin at different shards.
+            let from = (pids[0] as usize / LOAD_CHUNK) % super::state::SHARDS;
+            for si in (from..super::state::SHARDS).chain(0..from) {
+                if by_shard[si].is_empty() {
+                    continue;
+                }
+                let mut guard = self.shard(si);
+                let sh = &mut *guard;
+                if g.dead.load(Ordering::Acquire) {
+                    return Ok(0);
+                }
+                sh.groups
+                    .entry(g.id)
+                    .or_insert_with(|| GroupShard::new(g.clone()));
+                for (head, pid, cold) in &by_shard[si] {
+                    if sh.touched.contains(pid) {
+                        alone.push(*pid);
+                        continue;
+                    }
+                    if sh.groups[&g.id].parts.contains_key(pid)
+                        || sh.groups[&g.id].cold.contains(pid)
+                    {
+                        continue;
+                    }
+                    let knew = sh.pids.len();
+                    self.know_pid(sh, g, *pid, head, now, grace, &mut woken);
+                    if sh.pids.len() > knew {
+                        cost += PIDINFO_BYTES;
+                    }
+                    // An append the rows were read before is work.
+                    let cold = *cold
+                        || sh
+                            .pids
+                            .get(pid)
+                            .is_some_and(|pi| pi.tail > head.last_offset);
+                    if cold {
+                        if let Some(gs) = sh.groups.get_mut(&g.id) {
+                            gs.push_cold(*pid);
+                        }
+                        cost += LIGHT_ENTRY_BYTES - PIDINFO_BYTES;
+                        cold_n += 1;
+                    } else {
+                        idle_n += 1;
+                    }
+                }
+            }
+            woken.sort_unstable();
+            woken.dedup();
+            for gid in woken {
+                self.wake_group(gid);
+            }
+            for pid in alone {
+                match self.load_light(r, &fr, g, pid, now)? {
+                    Light::Built => {
+                        cost += FULL_ENTRY_BYTES;
+                        built += 1;
+                    }
+                    Light::Cold => {
+                        cost += LIGHT_ENTRY_BYTES;
+                        cold_n += 1;
+                    }
+                    Light::Idle => {
+                        cost += PIDINFO_BYTES;
+                        idle_n += 1;
+                    }
+                    Light::Had | Light::Skip => {}
+                }
+            }
+            tally.add(built, cold_n, idle_n);
+            Ok(cost)
+        })
     }
 
     /// Attach the partitions created since the group's load (and the parts a
@@ -869,6 +999,312 @@ impl Engine {
                     .expect("spawn the consume load thread");
             }
         }
+    }
+}
+
+/// Partitions read, checked against the memory and placed at a time.
+const LOAD_CHUNK: usize = 1024;
+
+/// The pids a load's thread takes at a time: those from the queue's next
+/// partition on, whatever the distance to it.
+pub(super) const LOAD_RANGE: u64 = 16 * LOAD_CHUNK as u64;
+
+/// A refused load's count of the queue's partitions serves this long.
+const COUNT_AGAIN_US: i64 = 60 * super::SEC_US;
+
+/// Threads of one load: a third of the node's cores, eight at most (the
+/// leader serves everybody else meanwhile).
+fn load_threads() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .div_ceil(3)
+        .min(8)
+}
+
+/// What [`over_queue`] runs on some of the queue's pids: whether to go on.
+type OnPids<'a> = &'a (dyn Fn(&Arc<Engine>, &[Pid]) -> Result<bool> + Sync);
+
+/// `f` over the pids of `g`'s queue, ascending within a call and every one in
+/// one call, on [`load_threads`] threads when they are more than one range
+/// holds. The engine is held for a call only. Ends early, `Ok`, when the
+/// engine is gone or of another term, or when `f` says `false`.
+fn over_queue(weak: &std::sync::Weak<Engine>, g: &Group, gen: u64, f: OnPids<'_>) -> Result<()> {
+    // Where the next range is looked for; `None`: past the last partition.
+    let next = std::sync::Mutex::new(Some(0u64));
+    let failed = std::sync::Mutex::new(None);
+    let first = |me: &Engine, from: Pid| -> Result<Option<Pid>> {
+        me.store.read(|r| {
+            let mut at = None;
+            r.scan_queue_partitions(&g.tenant, &g.queue, Some(from), 1, &mut |pid| {
+                at = Some(pid);
+                false
+            })?;
+            Ok(at)
+        })
+    };
+    // One range: `false` when there is no more to do.
+    let step = || -> Result<bool> {
+        let Some(me) = weak.upgrade() else {
+            return Ok(false);
+        };
+        if me.gen.load(Ordering::Acquire) != gen {
+            return Ok(false);
+        }
+        let from = {
+            let mut next = lock(&next);
+            let Some(at) = *next else {
+                return Ok(false);
+            };
+            let from = first(&me, at)?;
+            *next = from.and_then(|p| p.checked_add(LOAD_RANGE));
+            from
+        };
+        let Some(from) = from else {
+            return Ok(false);
+        };
+        let mut pids = Vec::new();
+        me.store.read(|r| {
+            r.scan_queue_partitions(
+                &g.tenant,
+                &g.queue,
+                Some(from),
+                LOAD_RANGE as usize,
+                &mut |pid| {
+                    let inside = pid - from < LOAD_RANGE;
+                    if inside {
+                        pids.push(pid);
+                    }
+                    inside
+                },
+            )
+        })?;
+        Ok(pids.is_empty() || f(&me, &pids)?)
+    };
+    let work = || loop {
+        let more = match step() {
+            Ok(more) => more,
+            Err(e) => {
+                lock(&failed).get_or_insert(e);
+                false
+            }
+        };
+        if !more {
+            *lock(&next) = None;
+        }
+        if lock(&next).is_none() {
+            return;
+        }
+    };
+    let many = match weak.upgrade() {
+        Some(me) => match first(&me, 0)?.and_then(|p| p.checked_add(LOAD_RANGE)) {
+            Some(at) => first(&me, at)?.is_some(),
+            None => false,
+        },
+        None => return Ok(()),
+    };
+    let threads = if many { load_threads() } else { 1 };
+    std::thread::scope(|s| {
+        for _ in 1..threads {
+            s.spawn(work);
+        }
+        work();
+    });
+    match failed.into_inner().unwrap_or_else(|p| p.into_inner()) {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// The memory check of one load, shared by its threads.
+#[derive(Default)]
+struct LoadMem {
+    /// The guard's last reading, and what the load added since.
+    seen: Option<u64>,
+    added: u64,
+    /// Partitions still to load.
+    left: u64,
+}
+
+impl LoadMem {
+    fn fits(&mut self, me: &Engine, per: u64) -> bool {
+        let Some(h) = me.headroom() else {
+            return true;
+        };
+        if self.seen != Some(h) {
+            self.seen = Some(h);
+            self.added = 0;
+        }
+        h.saturating_sub(self.added)
+            >= self
+                .left
+                .saturating_mul(per)
+                .saturating_add(me.load_reserve())
+    }
+
+    fn loaded(&mut self, partitions: u64, bytes: u64) {
+        self.left = self.left.saturating_sub(partitions);
+        self.added = self.added.saturating_add(bytes);
+    }
+}
+
+/// What a load did, for its log line: parts built, cold entries, watches.
+#[derive(Default)]
+struct LoadTally([AtomicU64; 3]);
+
+impl LoadTally {
+    fn add(&self, built: u64, cold: u64, idle: u64) {
+        for (a, n) in self.0.iter().zip([built, cold, idle]) {
+            a.fetch_add(n, Ordering::Relaxed);
+        }
+    }
+
+    fn counts(&self) -> (u64, u64, u64) {
+        let [a, b, c] = &self.0;
+        (
+            a.load(Ordering::Relaxed),
+            b.load(Ordering::Relaxed),
+            c.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// What the rows say of one partition for one group.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Seen {
+    /// `None`: not a partition of the group's queue, or being deleted.
+    pub head: Option<PartitionHead>,
+    /// The group's cursor row: its position, and whether it carries a batch.
+    pub cur: Option<(i64, bool)>,
+}
+
+/// What a walk of [`look`] does with a row: the place of its pid, its key and
+/// its value; `false` when it does not decode.
+type OnRow<'a> = &'a mut dyn FnMut(usize, &[u8], &[u8]) -> bool;
+
+/// The rows of `pids` (ascending) for `g`: one walk of each table when they
+/// lie close together, a read each when they do not.
+pub(crate) fn look<R: Reads + ?Sized>(r: &R, g: &Group, pids: &[Pid]) -> Result<Vec<Seen>> {
+    let mut out = vec![Seen::default(); pids.len()];
+    let (Some(first), Some(last)) = (pids.first(), pids.last()) else {
+        return Ok(out);
+    };
+    let span = last - first;
+    if span / 8 > pids.len() as u64 {
+        return pids.iter().map(|pid| look_one(r, g, *pid)).collect();
+    }
+    let from = keys::pid_key(*first);
+    let corrupt = |ks| StoreError::corrupt(ks, "a row a group load walks");
+    // `f` on the rows of `ks` whose pid is one of `pids`, by its place there;
+    // where the walk ended when its limit did.
+    let walk = |ks: Keyspace, limit: usize, f: OnRow<'_>| -> Result<Option<usize>> {
+        let (mut i, mut ok, mut ended) = (0usize, true, false);
+        let n = r.scan_raw(ks, &from, &[], limit, &mut |k, v| {
+            let Some(at) = keys::pid_of(k) else {
+                ok = false;
+                return false;
+            };
+            while i < pids.len() && pids[i] < at {
+                i += 1;
+            }
+            if i == pids.len() {
+                ended = true;
+                return false;
+            }
+            if pids[i] == at {
+                ok = f(i, k, v);
+            }
+            ok
+        })?;
+        if !ok {
+            return Err(corrupt(ks));
+        }
+        Ok((n >= limit && !ended).then_some(i))
+    };
+    let each = usize::try_from(span)
+        .unwrap_or(usize::MAX)
+        .saturating_add(1);
+    walk(Keyspace::Partitions, each, &mut |i, _, v| {
+        let Ok(p) = partition_ref_decode(v) else {
+            return false;
+        };
+        if p.tenant == g.tenant && p.queue == g.queue {
+            out[i].head = Some(p.head);
+        }
+        true
+    })?;
+    walk(Keyspace::Garbage, each, &mut |i, _, _| {
+        out[i].head = None;
+        true
+    })?;
+    // A partition has a cursor row per group: past a few of them each, the
+    // rest is read one by one.
+    let ours = keys::cursors(0, &g.name);
+    let stopped = walk(
+        Keyspace::Cursors,
+        pids.len() * CURSORS_WALKED,
+        &mut |i, k, v| {
+            if k[8..] == ours[8..] {
+                let Ok(c) = cursor_decode(v) else {
+                    return false;
+                };
+                out[i].cur = Some((c.committed, c.batch_end.is_some()));
+            }
+            true
+        },
+    )?;
+    if let Some(i) = stopped {
+        for (pid, seen) in pids[i..].iter().zip(&mut out[i..]) {
+            seen.cur = cursor_seen(r, g, *pid)?;
+        }
+    }
+    Ok(out)
+}
+
+/// Cursor rows a load's walk reads per partition, on average, at most.
+const CURSORS_WALKED: usize = 16;
+
+fn cursor_seen<R: Reads + ?Sized>(r: &R, g: &Group, pid: Pid) -> Result<Option<(i64, bool)>> {
+    Ok(r.cursor(pid, &g.name)?
+        .map(|c| (c.committed, c.batch_end.is_some())))
+}
+
+/// [`look`] at one partition.
+pub(crate) fn look_one<R: Reads + ?Sized>(r: &R, g: &Group, pid: Pid) -> Result<Seen> {
+    let mut out = Seen {
+        head: None,
+        cur: cursor_seen(r, g, pid)?,
+    };
+    if !r.is_garbage(pid)? {
+        out.head = r
+            .partition_with(pid, |p| {
+                (p.tenant == g.tenant && p.queue == g.queue).then_some(p.head)
+            })?
+            .flatten();
+    }
+    Ok(out)
+}
+
+/// Whether a partition has work for a group whose cursor row says `cur` (its
+/// position, and whether it carries a batch), or that has no row and starts at
+/// `seed` ([`Engine::load_light`]). `None`: only its part can tell.
+fn light_state(
+    head: &PartitionHead,
+    cur: Option<(i64, bool)>,
+    seed: Option<i64>,
+    now_us: i64,
+) -> Option<bool> {
+    let empty = head.last_offset < head.log_start as i64;
+    match cur {
+        Some((_, true)) => None,
+        Some((committed, false)) => Some(committed < head.last_offset),
+        None => match seed {
+            None => Some(!empty),
+            Some(ts) if ts > now_us => None,
+            // A stamp of 0 says nothing: maybe work.
+            Some(ts) => {
+                Some(!(empty || (head.last_created_at_us > 0 && head.last_created_at_us < ts)))
+            }
+        },
     }
 }
 

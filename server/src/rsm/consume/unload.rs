@@ -23,7 +23,7 @@
 //! would. Nothing of a dropped part lived only in memory, so nothing changes
 //! but where it is read from.
 //!
-//! Only whole-queue groups ([`Load::Full`]) lose parts. A partial group's parts
+//! Only whole-queue groups ([`Load::Full`], or loading) lose parts. A partial group's parts
 //! are the partitions single-partition commands named, and no append would
 //! bring one back.
 //!
@@ -194,8 +194,12 @@ pub struct EngineStats {
 /// is no reason to stay: without a lease and without a hold it is the expiry
 /// of a lease already acked, and a timer finding no part does nothing.)
 fn holds_nothing(p: &Part) -> bool {
-    !p.queued
-        && !p.dirty
+    !p.queued && in_its_row(p)
+}
+
+/// [`holds_nothing`], whatever its place in the ready list.
+pub(super) fn in_its_row(p: &Part) -> bool {
+    !p.dirty
         && !p.delete_row
         && p.cur.lease.is_none()
         && p.reserved.is_none()
@@ -321,21 +325,7 @@ pub(crate) fn idle_due(sh: &mut Shard, due: i64, gid: Gid, pid: Pid, now: i64) -
 /// its place in the list (the transformation the differential tests run
 /// before every command, [`Engine::coldify_now`]).
 fn coldable(p: &Part) -> bool {
-    p.queued
-        && !p.ready_stale
-        && !p.dirty
-        && !p.delete_row
-        && p.cur.lease.is_none()
-        && p.reserved.is_none()
-        && p.ready_at == 0
-        && p.retry_at == 0
-        && p.seed_ts.is_none()
-        && p.waiters.is_empty()
-        && p.dlq.is_empty()
-        && p.dlq_sent.is_empty()
-        && p.durable_ver == p.ver
-        && p.sent_ver <= p.durable_ver
-        && p.doubt_ver <= p.durable_ver
+    p.queued && !p.ready_stale && p.retry_at == 0 && in_its_row(p)
 }
 
 /// [`idle_due`] with the window `win` (shorter than the shard's under memory
@@ -513,7 +503,7 @@ impl Engine {
             .collect();
         for g in groups {
             let st = lock(&g.st);
-            let want = st.load == super::state::Load::Full && !st.dropped && !st.bulk_pending;
+            let want = st.load != super::state::Load::Partial && !st.dropped && !st.bulk_pending;
             // `ready_n` counts every slot of the ready lists once (2.12).
             // Read with EVERY shard held (in order; the engine holds one at a
             // time, so this cannot deadlock): `ready_n` only moves under a

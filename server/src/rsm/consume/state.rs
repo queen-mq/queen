@@ -489,9 +489,23 @@ pub(crate) struct Shard {
     /// Groups that queued appends made claimable, for the serve thread to wake
     /// ([`super::Engine::shard`]).
     pub woken: Vec<Gid>,
+    /// The group loads running ([`super::load`]), by the number each took.
+    pub loads: Vec<u64>,
+    /// While a load runs: partitions something happened to that the shard
+    /// had no place to note. The load read its rows before it took the lock,
+    /// and reads these again.
+    pub touched: HashSet<Pid>,
 }
 
 impl Shard {
+    /// Something happened to `pid` that a running load may have read the rows
+    /// before.
+    pub fn touch(&mut self, pid: Pid) {
+        if !self.loads.is_empty() {
+            self.touched.insert(pid);
+        }
+    }
+
     pub fn index_lease(&mut self, worker: &Arc<str>, pid: Pid, gid: Gid) {
         if worker.is_empty() {
             return;
@@ -614,8 +628,16 @@ pub(crate) struct Group {
     /// Dropped (deleted, or a leadership change reset the engine): nothing
     /// may be added under it any more.
     pub dead: std::sync::atomic::AtomicBool,
+    /// How many partitions its queue had, and when they were counted: a load
+    /// refused for memory a moment ago is refused again without counting a
+    /// hundred million of them ([`super::load`]).
+    pub counted: Mutex<Option<(i64, u64)>>,
     /// The group may lose parts to the idle drop: it holds its whole queue
-    /// ([`Load::Full`]), is not dropped and owes no bulk seed. A mirror of
+    /// ([`Load::Full`]) or is loading it, is not dropped and owes no bulk
+    /// seed. (While it loads too, 2026-12-23: long polls claim from what a
+    /// running load queued, and a reader that kept up with a load of 100
+    /// million partitions left 71.6 million finished parts in memory, until
+    /// neither the load nor any later one fitted.) A mirror of
     /// [`GroupSt`] ([`Group::sync_whole`]) for the timer work, which holds a
     /// shard and so may not take `st` (the lock order puts `st` first).
     pub whole: std::sync::atomic::AtomicBool,
@@ -651,7 +673,8 @@ impl Group {
             pinned: AtomicUsize::new(0),
             wake_seq: AtomicU64::new(0),
             dead: std::sync::atomic::AtomicBool::new(false),
-            whole: std::sync::atomic::AtomicBool::new(load == Load::Full),
+            counted: Mutex::new(None),
+            whole: std::sync::atomic::AtomicBool::new(load != Load::Partial),
         }
     }
 
@@ -660,7 +683,7 @@ impl Group {
     /// has just become whole: the parts it holds need their idle looks armed
     /// ([`Engine::arm_idle_group`](super::Engine::arm_idle_group)).
     pub fn sync_whole(&self, st: &GroupSt) -> bool {
-        let whole = st.load == Load::Full && !st.dropped && !st.bulk_pending;
+        let whole = st.load != Load::Partial && !st.dropped && !st.bulk_pending;
         !self.whole.swap(whole, Ordering::AcqRel) && whole
     }
 

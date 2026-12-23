@@ -66,6 +66,8 @@ mod tests_filters;
 #[cfg(test)]
 mod tests_light;
 #[cfg(test)]
+mod tests_load;
+#[cfg(test)]
 mod tests_pop;
 #[cfg(test)]
 mod tests_steps;
@@ -371,6 +373,10 @@ pub struct Engine {
     /// park.
     #[cfg(test)]
     pub(crate) at_park: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Test: runs once, in the next group load that has read the rows of a
+    /// chunk and not placed them yet.
+    #[cfg(test)]
+    pub(crate) at_look: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub(crate) leader: AtomicBool,
     /// This node leads a STANDBY cluster ([`crate::rsm::link`]): it takes no
     /// client command, and this engine is not told it leads until the cluster
@@ -461,6 +467,8 @@ pub struct Engine {
     /// Loads stopped short of memory, and the commands they held that were
     /// refused `overloaded` (the gauges).
     pub(crate) loads_refused: AtomicU64,
+    /// Numbers the loads ([`state::Shard::loads`]).
+    pub(crate) load_no: AtomicU64,
     pub(crate) load_refusals: AtomicU64,
     /// The idle-part unloader's pacing and counters ([`unload`]).
     pub(crate) unload: unload::Unload,
@@ -506,6 +514,8 @@ impl Engine {
             qlog: RwLock::new(None),
             #[cfg(test)]
             at_park: Mutex::new(None),
+            #[cfg(test)]
+            at_look: Mutex::new(None),
             mode_override: RwLock::new(None),
             leader: AtomicBool::new(false),
             standby: AtomicBool::new(false),
@@ -547,6 +557,7 @@ impl Engine {
             mem_probe: RwLock::new(None),
             level_probe: RwLock::new(None),
             loads_refused: AtomicU64::new(0),
+            load_no: AtomicU64::new(0),
             load_refusals: AtomicU64::new(0),
             unload: unload::Unload::default(),
             dlq_budget: dlq_budget::Budget::new(dlq_max, dlq_rows),

@@ -203,6 +203,7 @@ impl Engine {
         woken: &mut Vec<Gid>,
     ) {
         let Some(pi) = sh.pids.get_mut(&pid) else {
+            sh.touch(pid);
             return;
         };
         if last <= pi.tail {
@@ -366,6 +367,7 @@ impl Engine {
                 {
                     let mut guard = self.shard(shard_of(*pid));
                     let sh = &mut *guard;
+                    sh.touch(*pid);
                     let Some(gid) = sh.pids.get(pid).and_then(|pi| {
                         pi.watchers
                             .iter()
@@ -475,6 +477,7 @@ impl Engine {
             Effect::CursorDelete { pid, group } => {
                 let mut guard = self.shard(shard_of(*pid));
                 let sh = &mut *guard;
+                sh.touch(*pid);
                 let found = {
                     let Some(gid) = sh.pids.get(pid).and_then(|pi| {
                         pi.watchers
@@ -564,6 +567,7 @@ impl Engine {
         let settled = {
             let mut sh = self.shard(shard_of(pid));
             let sh = &mut *sh;
+            sh.touch(pid);
             let Some(pi) = sh.pids.get(&pid) else {
                 return;
             };
@@ -612,6 +616,7 @@ impl Engine {
             let mut unready: std::collections::HashMap<Gid, std::collections::HashSet<Pid>> =
                 std::collections::HashMap::new();
             for pid in list {
+                sh.touch(pid);
                 let Some(pi) = sh.pids.get(&pid) else {
                     continue;
                 };
