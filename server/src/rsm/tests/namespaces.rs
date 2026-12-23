@@ -1222,13 +1222,15 @@ async fn a_prepared_step_holds_its_keys_until_the_resolver_lets_it_go() {
     .expect("a key nobody holds");
 
     // Past its deadline, the resolver aborts it (no decision was written)
-    // and lets it go; its decision goes too, the step finished everywhere.
+    // and lets it go. The abort stays, for a router that comes to decide only
+    // now (`cross_sim`: a step let go before all its parts arrived).
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert_eq!(r.resolve_cross_steps().await, 1);
     // (Decided in its decision group: group 1, its only one.)
-    assert!(
-        step_row(&*groups[1], &namespaces::cross_decision_key(&step)).await["value"].is_null(),
-        "the decision of a finished step goes"
+    assert_eq!(
+        step_row(&*groups[1], &namespaces::cross_decision_key(&step)).await["value"],
+        json!({"commit": false}),
+        "the step's router still finds the abort"
     );
     assert_eq!(
         get(&*r, "billing", "held").await["value"],

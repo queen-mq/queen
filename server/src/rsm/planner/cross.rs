@@ -71,6 +71,9 @@ pub const VOTE_NO: &str = "cross_vote_no";
 /// step is rolled back and the caller may send the same commit again.
 pub const VOTE_BUSY: &str = "cross_vote_busy";
 
+/// The refusal of a finish that commits a step whose part here was let go.
+pub const SPLIT: &str = "cross_step_split";
+
 /// The refusal of a part a step across groups cannot carry yet.
 pub const UNSUPPORTED: &str = "cross_step_unsupported";
 
@@ -853,9 +856,10 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
     }
 
     /// FORGET: step `step` finished in every group, so its decision (in this,
-    /// its decision group) goes. A decision is kept only while a part may
-    /// still be prepared somewhere; the 7-day expiry is a backstop for a step
-    /// whose group never came back.
+    /// its decision group) goes. A decision is kept while a part may still be
+    /// prepared somewhere, and an abort for as long as the step's router may
+    /// still come to decide (only the router forgets one); the 7-day expiry
+    /// is a backstop for a step whose group or router never came back.
     pub(crate) fn plan_cross_forget(&self, ov: &mut Overlay, tenant: &str, step: &str) -> Planned {
         let key = namespaces::cross_decision_key(step);
         if self.cross_row(ov, tenant, &key)?.is_none() {
@@ -877,6 +881,26 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         cmd: Option<&[u8]>,
     ) -> Planned {
         let Some(prep) = self.cross_row(ov, tenant, &namespaces::cross_prep_key(step))? else {
+            // A commit whose part here was let go: said, never taken for
+            // "finished already". One decision ends a step in every group, so
+            // this is a fault of the protocol, and the part's writes are gone.
+            let let_go = commit
+                && self
+                    .cross_row(ov, tenant, &namespaces::cross_done_key(step))?
+                    .is_some_and(|v| v.get("commit").and_then(|c| c.as_bool()) == Some(false));
+            if let_go {
+                tracing::error!(
+                    target: "rsm",
+                    tenant,
+                    step,
+                    "a step across namespaces is committed, and its part here was let go: \
+                     what it wrote here is lost",
+                );
+                return Err(Refusal::client(
+                    SPLIT,
+                    format!("step {step} is committed, and its part in this group was let go"),
+                ));
+            }
             // Nothing prepared here (finished already, never prepared, or its
             // tenant purged): only an index line left behind goes, or the
             // resolver would find it for ever.

@@ -209,6 +209,9 @@ struct FaultPlan {
     /// Optional async hook fired right BEFORE `CrossFinish` executes on a group
     /// (e.g., to force a Raft leader handoff between Prepare and Finish).
     before_finish: Mutex<Option<AsyncHook>>,
+    /// Optional async hook fired right BEFORE `CrossPrepare` reaches a group
+    /// (a part that arrives later than the others).
+    before_prepare: Mutex<Option<AsyncHook>>,
     /// Optional async hook fired right AFTER `CrossPrepare` commits on a group.
     after_prepare: Mutex<Option<AsyncHook>>,
     /// How many of the next `api` calls answer "not the leader" before they
@@ -240,6 +243,7 @@ impl FaultPlan {
             dup_pm,
             finish_pause: Mutex::new(None),
             before_finish: Mutex::new(None),
+            before_prepare: Mutex::new(None),
             after_prepare: Mutex::new(None),
             api_refusals: Mutex::new(0),
             api_refused: AtomicU64::new(0),
@@ -280,6 +284,10 @@ impl FaultPlan {
 
     fn set_before_finish(&self, hook: Option<AsyncHook>) {
         *self.before_finish.lock().unwrap() = hook;
+    }
+
+    fn set_before_prepare(&self, hook: Option<AsyncHook>) {
+        *self.before_prepare.lock().unwrap() = hook;
     }
 
     fn set_after_prepare(&self, hook: Option<AsyncHook>) {
@@ -423,6 +431,10 @@ impl Rsm for FaultyRsm {
             Some(CrossRole::Prepare { step, .. }) => {
                 let step = step.clone();
                 self.plan.stats.lock().unwrap().prepares += 1;
+                let hook = self.plan.before_prepare.lock().unwrap().clone();
+                if let Some(h) = hook {
+                    h(self.group, &step).await;
+                }
                 let action = self.plan.pick();
                 let res = match action {
                     FaultAction::DropBefore => return Err(RsmError::Timeout),
@@ -2368,6 +2380,135 @@ async fn a_step_left_prepared_is_settled_while_another_waits_for_its_decision() 
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     drop(faulty);
+    drop(clean);
+    close_groups(groups).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A step whose part in one group is let go before its part in the other has
+/// arrived is let go whole: its router finds the abort when it comes to
+/// decide. The resolver on a node whose clock is far ahead sees every running
+/// step past its deadline. Until 2026-12-23 it forgot the abort it had
+/// decided as soon as no part was prepared any more, which holds too while
+/// the other part is still on its way: the router then decided to commit,
+/// found "finished" where the part had been let go, and answered success for
+/// a transaction with half of its writes gone (Jepsen mv-logtxn-clock,
+/// 2026-12-23: one of a step's two messages acknowledged and never stored).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_step_let_go_before_all_its_parts_arrived_is_never_committed_in_the_others() {
+    let dir = scratch("late-part");
+    let groups = open_groups(&dir, None).await;
+    let clean = Arc::new(clean_router(&groups));
+    place(&*clean, "billing", 1).await;
+    configure(&*clean, "orders", "core").await;
+    configure(&*clean, "bills", "billing").await;
+    // The part that arrives late, in turn in each group: the decision is in
+    // either of the two, by the step's id.
+    for late in [0usize, 1] {
+        for round in 0..4 {
+            let plan = FaultPlan::quiet(23);
+            let settled = Arc::new(tokio::sync::Semaphore::new(0));
+            let (gate, resolver) = (settled.clone(), clean.clone());
+            plan.set_after_prepare(Some(Arc::new(move |g, _| {
+                let (gate, resolver) = (gate.clone(), resolver.clone());
+                Box::pin(async move {
+                    if g != late {
+                        // This group's leader, its clock a minute ahead.
+                        let now_us = crate::util::unix_ms() as i64 * 1000;
+                        resolver
+                            .resolve_cross_steps_at(now_us + 60_000_000, 1000)
+                            .await;
+                        gate.add_permits(1);
+                    }
+                })
+            })));
+            let gate = settled.clone();
+            plan.set_before_prepare(Some(Arc::new(move |g, _| {
+                let gate = gate.clone();
+                Box::pin(async move {
+                    if g == late {
+                        gate.acquire().await.expect("the gate").forget();
+                    }
+                })
+            })));
+            let faulty = faulty_router(&groups, &plan);
+            let id = format!("late{late}-{round}");
+            let body = json!({"operations": [
+                {"type": "push", "items": [item("orders", 1, &id)]},
+                {"type": "push", "items": [item("bills", 1, &id)]},
+            ]});
+            let out = faulty
+                .transaction(
+                    ctx(),
+                    TxnReq {
+                        raw: body.to_string().into_bytes(),
+                    },
+                )
+                .await
+                .expect("a step");
+            let orders = pop_drain(&*clean, "orders").await.len();
+            let bills = pop_drain(&*clean, "bills").await.len();
+            assert_eq!(
+                (out.committed, orders, bills),
+                (false, 0, 0),
+                "late part in group {late}, round {round}: {}",
+                out.body
+            );
+            assert_eq!(parse(&out.body)["reason"], "cross_aborted", "{}", out.body);
+            drop(faulty);
+        }
+    }
+    // The router that found an abort forgets it once it is done with it.
+    settle_all_steps(&groups, &clean, Duration::from_secs(15), true).await;
+    drop(clean);
+    close_groups(groups).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A part let go under a step that is committed: no decision allows it, and
+/// if it happens the caller is told that the outcome is unknown, never
+/// success. Until 2026-12-23 the finish answered "finished already".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_committed_step_whose_part_was_let_go_is_not_a_success() {
+    use crate::rsm::facade::CrossRole;
+    let dir = scratch("let-go");
+    let groups = open_groups(&dir, None).await;
+    let clean = Arc::new(clean_router(&groups));
+    place(&*clean, "billing", 1).await;
+    let plan = FaultPlan::quiet(29);
+    let there = groups[1].clone();
+    plan.set_before_finish(Some(Arc::new(move |g, step| {
+        let (there, step) = (there.clone(), step.to_string());
+        Box::pin(async move {
+            if g != 1 {
+                return;
+            }
+            let sub = ReqCtx {
+                cross: Some(CrossRole::Finish {
+                    step,
+                    commit: false,
+                }),
+                ..ctx()
+            };
+            let part = json!({"kv": [
+                {"op": "put", "ns": "billing", "key": "b", "value": 1, "forever": true},
+            ]});
+            let raw = part.to_string().into_bytes();
+            let out = there.transaction(sub, TxnReq { raw }).await;
+            assert!(!out.expect("let go").committed);
+        })
+    })));
+    let faulty = faulty_router(&groups, &plan);
+    let body = json!({"kv": [
+        {"op": "put", "ns": "core", "key": "a", "value": 1, "forever": true},
+        {"op": "put", "ns": "billing", "key": "b", "value": 1, "forever": true},
+    ]});
+    let raw = body.to_string().into_bytes();
+    match faulty.transaction(ctx(), TxnReq { raw }).await {
+        Err(RsmError::InDoubt) => {}
+        other => panic!("a step with one part let go answered {other:?}"),
+    }
+    drop((faulty, plan));
     drop(clean);
     close_groups(groups).await;
     let _ = std::fs::remove_dir_all(&dir);

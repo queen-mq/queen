@@ -5141,6 +5141,11 @@ impl GroupRouter {
                 self.steps.add_pairs(&step_namespaces(&cat, txn));
                 return Ok(rolled_back(&step, &reason, &error));
             }
+            // A part that says it was let go (`plan_cross_finish`): no
+            // decision allows it, and it is no success if it happens.
+            if done.iter().any(|r| r.as_ref().is_ok_and(|o| !o.committed)) {
+                return Err(RsmError::InDoubt);
+            }
             // Committed, but a part with reads did not answer whole (its
             // finish failed, or found the part finished already by the
             // resolver): its values are not here, and a success without them
@@ -5355,9 +5360,15 @@ impl GroupRouter {
     /// time: every one of them, however many are in flight (2026-12-17: one
     /// page of 1,000 left a stuck step past it unresolved, its keys held).
     pub(crate) async fn resolve_cross_steps_paged(&self, page: usize) -> usize {
+        self.resolve_cross_steps_at(wall_us(), page).await
+    }
+
+    /// [`Self::resolve_cross_steps_paged`] with this node's clock already
+    /// read (`now`, microseconds): it alone says which steps are past their
+    /// deadline, and it may be wrong.
+    pub(crate) async fn resolve_cross_steps_at(&self, now: i64, page: usize) -> usize {
         use futures_util::StreamExt as _;
         let mut resolved = 0;
-        let now = wall_us();
         let (mut waiting, mut oldest_us) = (0u64, 0i64);
         for (g, group) in self.table_owned().groups.iter().enumerate() {
             if !self.is_local(g) || group.health().role != "leader" || group.is_standby() {
@@ -5522,8 +5533,19 @@ impl GroupRouter {
                 out.status, out.committed, out.body
             )));
         }
-        // The last part finished: the decision goes.
-        if !step_groups.is_empty() && self.nothing_prepared(&ctx, step, &step_groups).await {
+        // The last part finished: a commit's decision goes. An abort's stays,
+        // until the step's router has found it and is done with it, or it
+        // expires. This look may have been the first to decide, before that
+        // router (this node's clock is ahead, or the router's was suspended),
+        // and with a part still on its way to its group nothing is prepared
+        // any more either: a router that found no decision would write its
+        // own, commit, over parts let go here (Jepsen mv-logtxn-clock,
+        // 2026-12-23: a step answered success with one of its two messages
+        // gone). A commit is the router's own decision: it asks for no other.
+        if commit
+            && !step_groups.is_empty()
+            && self.nothing_prepared(&ctx, step, &step_groups).await
+        {
             self.forget_step(&ctx, decider, step).await;
         }
         Ok(())
