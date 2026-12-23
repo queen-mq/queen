@@ -228,6 +228,9 @@ pub(super) struct FaultPlan {
     before_prepare: Mutex<Option<AsyncHook>>,
     /// Optional async hook fired right AFTER `CrossPrepare` commits on a group.
     after_prepare: Mutex<Option<AsyncHook>>,
+    /// Optional async hook fired right AFTER `CrossDecide` commits on a group,
+    /// before its answer (a router that stands still there).
+    after_decide: Mutex<Option<AsyncHook>>,
     /// How many of the next `api` calls answer "not the leader" before they
     /// reach the group: what a node that has just lost leadership answers.
     api_refusals: Mutex<u64>,
@@ -267,6 +270,7 @@ impl FaultPlan {
             before_finish: Mutex::new(None),
             before_prepare: Mutex::new(None),
             after_prepare: Mutex::new(None),
+            after_decide: Mutex::new(None),
             api_refusals: Mutex::new(0),
             api_refused: AtomicU64::new(0),
             forget_delay: Mutex::new(None),
@@ -314,6 +318,10 @@ impl FaultPlan {
 
     fn set_after_prepare(&self, hook: Option<AsyncHook>) {
         *self.after_prepare.lock().unwrap() = hook;
+    }
+
+    fn set_after_decide(&self, hook: Option<AsyncHook>) {
+        *self.after_decide.lock().unwrap() = hook;
     }
 
     /// The next `n` `api` calls answer "not the leader; retry against 3".
@@ -627,7 +635,15 @@ impl Rsm for FaultyRsm {
                 let _ = self.inner.catalog_change(ctx, op.clone()).await;
                 self.inner.catalog_change(dup_ctx, op).await
             }
-            FaultAction::Pass => self.inner.catalog_change(ctx, op).await,
+            FaultAction::Pass => {
+                let decide = matches!(op, CatalogOp::CrossDecide { .. });
+                self.inner.catalog_change(ctx, op).await?;
+                let hook = self.plan.after_decide.lock().unwrap().clone();
+                if let Some(h) = hook.filter(|_| decide) {
+                    h(self.group, "").await;
+                }
+                Ok(())
+            }
         }
     }
     async fn moving(&self, ctx: ReqCtx, req: MoveReq) -> Result<MoveOut, RsmError> {
@@ -2573,6 +2589,49 @@ async fn a_step_let_go_before_all_its_parts_arrived_is_never_committed_in_the_ot
     }
     // The router that found an abort forgets it once it is done with it.
     settle_all_steps(&groups, &clean, Duration::from_secs(15), true).await;
+    drop(clean);
+    close_groups(groups).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A router stands still right after it wrote its decision, and until the
+/// resolver has finished the step in every group and cleared the decision
+/// away. The step is there, and all this router can still say is that it does
+/// not know how it ended: until 2026-12-23 it answered 500, "step ... has no
+/// decision".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_step_that_ends_behind_its_routers_back_is_answered_outcome_unknown() {
+    let dir = scratch("behind-its-back");
+    let groups = open_groups(&dir, None).await;
+    let clean = Arc::new(clean_router(&groups));
+    place(&*clean, "billing", 1).await;
+    configure(&*clean, "orders", "core").await;
+    configure(&*clean, "bills", "billing").await;
+    let plan = FaultPlan::quiet(29);
+    let resolver = clean.clone();
+    plan.set_after_decide(Some(Arc::new(move |_, _| {
+        let resolver = resolver.clone();
+        Box::pin(async move {
+            // The router slept past the step's deadline.
+            let now_us = crate::util::unix_ms() as i64 * 1000;
+            let ended = resolver
+                .resolve_cross_steps_at(now_us + 60_000_000, 1000)
+                .await;
+            assert_eq!(ended, 2, "both parts");
+        })
+    })));
+    let faulty = faulty_router(&groups, &plan);
+    let body = json!({"operations": [
+        {"type": "push", "items": [item("orders", 1, "behind")]},
+        {"type": "push", "items": [item("bills", 1, "behind")]},
+    ]});
+    let raw = body.to_string().into_bytes();
+    let out = faulty.transaction(ctx(), TxnReq { raw }).await;
+    assert!(matches!(out, Err(RsmError::InDoubt)), "{out:?}");
+    assert_eq!(pop_drain(&*clean, "orders").await.len(), 1);
+    assert_eq!(pop_drain(&*clean, "bills").await.len(), 1);
+    drop(faulty);
+    plan.set_after_decide(None);
     drop(clean);
     close_groups(groups).await;
     let _ = std::fs::remove_dir_all(&dir);

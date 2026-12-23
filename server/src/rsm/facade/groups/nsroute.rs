@@ -5345,7 +5345,9 @@ impl GroupRouter {
             .and_then(|r| r.get("value"))
             .and_then(|v| v.get("commit"))
             .and_then(Value::as_bool)
-            .ok_or_else(|| RsmError::Internal(format!("step {step} has no decision")))
+            // Written, and gone before this read: a resolver finished the step
+            // in every group and forgot it. How it ended is not known here.
+            .ok_or(RsmError::InDoubt)
     }
 
     /// The prepared steps whose router went away, found on the groups this
