@@ -1704,27 +1704,31 @@ impl GroupRouter {
             ));
         }
         // Mutual exclusion: a home move cannot overlap any other move of the
-        // same tenant (running or keeping a copy, unless this is an undo of
-        // that very home move), and no namespace move of `tenant` may start
-        // while its home is moving.
+        // same tenant (running, or within its keep time, unless this is an
+        // undo of that very home move), and no namespace move of `tenant` may
+        // start while its home is moving.
         let undoing_id = undoes.as_ref().map(|u| u.id.as_str());
         if let Some(m) = copy.moves.values().find(|m| {
             if m.tenant != tenant || undoing_id == Some(m.id.as_str()) {
                 return false;
             }
             if home {
-                !m.ended() || m.step == "keeping"
+                !m.ended() || m.keeps_copy(wall_us())
             } else {
                 m.home && !m.ended()
             }
         }) {
+            let until = match m.keep_until_us {
+                Some(k) if m.ended() => format!(
+                    "keeps the copy it left, for an undo, until {}: this move can start then",
+                    cat::overview::iso(k)
+                ),
+                _ => "must finish before starting this move".to_string(),
+            };
             return Ok(refusal(
                 409,
                 "move_running",
-                format!(
-                    "move {} of tenant {tenant:?} must finish before starting this move",
-                    m.id
-                ),
+                format!("move {} of tenant {tenant:?} {until}", m.id),
                 json!({"move": m.id}),
             ));
         }

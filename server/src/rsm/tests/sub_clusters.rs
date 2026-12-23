@@ -1943,6 +1943,79 @@ async fn a_tenants_new_home_is_recorded_once_the_catalog_takes_writes_again() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// The home of a tenant moves again, once the copies that its earlier moves
+/// left are past their keep time. A move's row says `keeping` for good, and
+/// until 2026-12-23 that alone refused it: after any move of a tenant's, its
+/// home moved no more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_tenants_home_moves_again_once_its_earlier_moves_keep_nothing() {
+    let (root, nodes) = two_sub_clusters("home-again").await;
+    billing_at_home(&nodes).await;
+    let move_home = |to: u64| {
+        let r = nodes[4].router.clone();
+        let mv = json!({"tenant": TENANT, "to": to});
+        async move { api(&*r, "POST", "/api/v1/cluster/homes/move", mv).await }
+    };
+    // Its keep time passes: in the catalog's row, and for the copy itself.
+    let time_passes = |id: String, ns: &'static str, from: usize| {
+        let nodes = &nodes;
+        async move {
+            let (v, version) = catalog_row(nodes, &cat::move_key(&id))
+                .await
+                .expect("a row");
+            let row = cat::MoveRow {
+                keep_until_us: Some(1),
+                ..serde_json::from_value(v).expect("a move's row")
+            };
+            assert_eq!(row.step, "keeping", "{row:?}");
+            write_move(nodes, &row, version).await;
+            let source = nodes[from * 3..from * 3 + 3].iter();
+            let source = source.filter(|n| n.data.leads(TENANT)).last();
+            let source = &source.expect("a leader").data;
+            set_owner_row(source, ns, |mut v| {
+                assert_eq!(v["state"], "moved", "a kept copy: {v}");
+                v["keepUntilUs"] = json!(1);
+                Some(v)
+            })
+            .await;
+            report_all(&nodes.iter().collect::<Vec<_>>()).await;
+        }
+    };
+    let mut last = (start_billing(&nodes[4].router).await, "billing", 0);
+    for (from, to) in [(0, 1), (1, 0)] {
+        let row = move_row(&nodes, &last.0, cat::MoveRow::ended).await;
+        assert_eq!(row.step, "keeping", "{row:?}");
+        report_all(&nodes.iter().collect::<Vec<_>>()).await;
+        let (s, b) = move_home(to).await;
+        assert_eq!((s, &b["code"]), (409, &json!("move_running")), "{b}");
+        let says = b["error"].as_str().unwrap_or_default();
+        assert!(says.contains("keeps the copy it left"), "{b}");
+        time_passes(last.0, last.1, last.2).await;
+        // The source drops the copy; until it has, the target refuses.
+        let end = Instant::now() + Duration::from_secs(20);
+        let id = loop {
+            for n in &nodes {
+                n.router.watch_moves().await;
+            }
+            let (s, b) = move_home(to).await;
+            assert_eq!(s, 201, "the home moves to {to}: {b}");
+            let id = b["id"].as_str().expect("an id").to_string();
+            let row = move_row(&nodes, &id, cat::MoveRow::ended).await;
+            if row.step == "keeping" {
+                break id;
+            }
+            assert!(Instant::now() < end, "the home moves to {to}: {row:?}");
+        };
+        let (home, _) = catalog_row(&nodes, &cat::home_key(TENANT))
+            .await
+            .expect("a home");
+        assert_eq!(home["subCluster"], to, "{home}");
+        last = (id, "", from);
+    }
+    close(nodes).await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Seen on a local cluster: a namespace with queues at home, placed in
 /// another sub-cluster (`PUT /api/v1/namespaces/<ns>`, which moves it), then
 /// took no push from any node.
