@@ -84,13 +84,21 @@ pub(super) fn next_command(ctx: &ReqCtx) -> ReqCtx {
 impl RaftFacade {
     /// A route's answer. "Not found" is said of the cluster, by a node whose
     /// own copy may be behind: a write is answered before it applies here, and
-    /// by other nodes. So the node catches up and looks once more.
+    /// by other nodes. So the node catches up and looks once more. When it
+    /// cannot, a call that looks for one thing by its id gets that error: the
+    /// router would take a "not found" for the group's word, and until
+    /// 2026-12-23 it answered it to the client while the group that had the
+    /// thing had no leader.
     pub(super) async fn api_impl(&self, ctx: ReqCtx, req: ApiReq) -> Result<ApiOut, RsmError> {
         let out = self.api_once(ctx.clone(), &req).await?;
-        if out.status == 404 && self.linearizable(&ctx).await.is_ok() {
-            return self.api_once(ctx, &req).await;
+        if out.status != 404 {
+            return Ok(out);
         }
-        Ok(out)
+        match self.linearizable(&ctx).await {
+            Ok(()) => self.api_once(ctx, &req).await,
+            Err(e) if crate::rsm::facade::groups::nsroute::finds_by_id(&req) => Err(e),
+            Err(_) => Ok(out),
+        }
     }
 
     async fn api_once(&self, ctx: ReqCtx, req: &ApiReq) -> Result<ApiOut, RsmError> {

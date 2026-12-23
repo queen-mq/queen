@@ -55,6 +55,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use crate::frames::{pack_frames, unpack_frames_ref, uuid_bytes_to_string, FrameIn};
+use crate::namespaces::UNKNOWN_PARTITION;
 use crate::notify::Notifier;
 use crate::obs::panic_policy::RwLockExt;
 use crate::rsm::apply::SystemClock;
@@ -2005,7 +2006,9 @@ impl RaftFacade {
     /// a pop through a second, the ack through this one): the item failed for
     /// good as "no partition" (measured: 1 ack in 80 across two followers). On
     /// such a miss the node takes the read barrier and resolves once more; a
-    /// hit costs nothing extra.
+    /// hit costs nothing extra. A node that cannot take it does not know
+    /// whether its group has the partition, and says that, so the caller tries
+    /// again: until 2026-12-23 it answered "no partition".
     async fn resolve_acks(
         &self,
         ctx: &ReqCtx,
@@ -2016,8 +2019,11 @@ impl RaftFacade {
         // body's group, a transaction's acks).
         super::check_read_names(&ctx.tenant, "", Some(group))?;
         let (first, flats) = self.resolve_acks_once(ctx, group, flats).await?;
-        let missed = matches!(&first, Ok((_, _, bad))
-            if bad.iter().any(|(_, why)| why.starts_with(NO_PARTITION)));
+        let missed = matches!(&first, Ok((_, _, bad)) if bad.iter().any(|b| b.unknown));
+        if self.offload && missed {
+            self.linearizable(ctx).await?;
+            return Ok(self.resolve_acks_once(ctx, group, flats).await?.0);
+        }
         // A `failed`/`dlq` item whose message this node could not snapshot:
         // its cursor row here predates the claim (the engine answers a claim
         // once its checkpoint COMMITS; this node — a follower, or the leader
@@ -2030,7 +2036,7 @@ impl RaftFacade {
         if targets.iter().any(|t| t.items.iter().any(|i| {
             i.snapshot.as_ref().is_some_and(|s| s.message_id.is_none())
         })));
-        if ((self.offload && missed) || unsnapped) && self.linearizable(ctx).await.is_ok() {
+        if unsnapped && self.linearizable(ctx).await.is_ok() {
             return Ok(self.resolve_acks_once(ctx, group, flats).await?.0);
         }
         Ok(first)
@@ -5555,7 +5561,7 @@ impl RaftFacade {
         // Resolve each `partitionId` (the numeric pid, see the module header)
         // to a pid; an unparsable one is a per-item error the render carries.
         let mut flats: Vec<AckFlat> = Vec::with_capacity(raw_items.len());
-        let mut bad: Vec<(usize, String)> = Vec::new();
+        let mut bad: Vec<BadAck> = Vec::new();
         for (i, (txn, pid_str, status, worker, error)) in raw_items.iter().enumerate() {
             match pid_str.parse::<u64>() {
                 Ok(pid) => flats.push(AckFlat {
@@ -5566,7 +5572,11 @@ impl RaftFacade {
                     status: *status,
                     error: error.map(str::to_string),
                 }),
-                Err(_) => bad.push((i, "partitionId is not a partition id".to_string())),
+                Err(_) => bad.push(BadAck {
+                    index: i,
+                    why: "partitionId is not a partition id".to_string(),
+                    unknown: false,
+                }),
             }
         }
 
@@ -5580,18 +5590,22 @@ impl RaftFacade {
         bad.extend(more_bad);
 
         let txns: Vec<&str> = raw_items.iter().map(|r| r.0).collect();
-        let render = |results: &[crate::rsm::entry::AckResult]| {
+        let refusals = ctx.push_refusals;
+        let render = |results: &[crate::rsm::entry::AckResult], bad: &[BadAck]| {
             if counts_only {
-                render_ack_counts(txns.len(), results, &per_item, &bad)
+                render_ack_counts(txns.len(), results, &per_item, bad, refusals)
             } else {
-                render_ack(&txns, results, &per_item, &bad)
+                render_ack(&txns, results, &per_item, bad)
             }
         };
 
         if targets.is_empty() {
             // Nothing resolvable: render all as errors/failures.
-            return Ok(AckOut { body: render(&[]) });
+            return Ok(AckOut {
+                body: render(&[], &bad),
+            });
         }
+        let pids: Vec<Pid> = targets.iter().map(|t| t.pid).collect();
 
         // Dashboard tallies per target, taken before the targets move into the
         // command: (queue, ok items, failed items).
@@ -5639,9 +5653,48 @@ impl RaftFacade {
                 }
             }
         }
+        // A target refused with no cursor to show: its partition may have left
+        // this group after this node looked it up.
+        let refused: Vec<Pid> = results
+            .iter()
+            .zip(&pids)
+            .filter(|(res, _)| res.committed < 0 && !res.stale_hashes.is_empty())
+            .map(|(_, pid)| *pid)
+            .collect();
+        if !refused.is_empty() {
+            let gone = self.partitions_gone(&ctx, refused).await?;
+            for p in &per_item {
+                if let Some(pid) = pids.get(p.target).filter(|pid| gone.contains(pid)) {
+                    bad.push(BadAck {
+                        index: p.index,
+                        why: no_partition(*pid),
+                        unknown: true,
+                    });
+                }
+            }
+        }
         Ok(AckOut {
-            body: render(&results),
+            body: render(&results, &bad),
         })
+    }
+
+    /// Of partitions an ack was refused for, the ones this group does not
+    /// have: its refusal says nothing about their messages, and another group
+    /// may have them.
+    async fn partitions_gone(
+        &self,
+        ctx: &ReqCtx,
+        mut pids: Vec<Pid>,
+    ) -> Result<Vec<Pid>, RsmError> {
+        pids.sort_unstable();
+        pids.dedup();
+        let at = self.partitions_here(ctx, &pids).await?;
+        Ok(pids
+            .into_iter()
+            .zip(at)
+            .filter(|(_, at)| *at != super::PartitionAt::Here)
+            .map(|(pid, _)| pid)
+            .collect())
     }
 }
 
@@ -5676,12 +5729,23 @@ struct AckSnapshotWork {
     txn: String,
 }
 
-/// What [`resolve_ack_targets`] answers: the targets, the per-item map and the
-/// items that failed to resolve (index, reason); `Err` is a store failure.
-type AckResolution = Result<(Vec<AckTarget>, Vec<AckPerItem>, Vec<(usize, String)>), String>;
+/// An ack item that reached no target.
+struct BadAck {
+    index: usize,
+    why: String,
+    /// This group does not have the item's partition: another one may, and
+    /// nothing was done with the item here ([`UNKNOWN_PARTITION`]).
+    unknown: bool,
+}
 
-/// The reason an ack item names a partition this node's store does not hold.
-const NO_PARTITION: &str = "no partition";
+/// What [`resolve_ack_targets`] answers: the targets, the per-item map and the
+/// items that failed to resolve; `Err` is a store failure.
+type AckResolution = Result<(Vec<AckTarget>, Vec<AckPerItem>, Vec<BadAck>), String>;
+
+/// The reason an ack item names a partition this group does not have.
+pub(in crate::rsm::facade) fn no_partition(pid: u64) -> String {
+    format!("no partition {pid}")
+}
 
 /// The reason of the one item [`resolve_ack_targets`] answers when a scoped
 /// caller's ack names a partition outside its grants ([`scope_denial`]).
@@ -5689,12 +5753,14 @@ const SCOPE_DENIED: &str = "scope denied: ";
 
 /// A scoped caller's ack, refused whole, when its resolution found a
 /// partition outside the grants: the `403` for it.
-fn scope_denial(bad: &[(usize, String)]) -> Option<RsmError> {
-    bad.iter().find_map(|(_, why)| {
-        why.strip_prefix(SCOPE_DENIED).map(|m| RsmError::Forbidden {
-            code: "scope_denied",
-            message: m.to_string(),
-        })
+fn scope_denial(bad: &[BadAck]) -> Option<RsmError> {
+    bad.iter().find_map(|b| {
+        b.why
+            .strip_prefix(SCOPE_DENIED)
+            .map(|m| RsmError::Forbidden {
+                code: "scope_denied",
+                message: m.to_string(),
+            })
     })
 }
 
@@ -5784,7 +5850,7 @@ fn resolve_ack_targets(
 ) -> AckResolution {
     let mut targets: Vec<AckTarget> = Vec::new();
     let mut per_item: Vec<AckPerItem> = Vec::new();
-    let mut bad: Vec<(usize, String)> = Vec::new();
+    let mut bad: Vec<BadAck> = Vec::new();
     let mut snapshot_work: Vec<AckSnapshotWork> = Vec::new();
     // (pid, worker) → (target index, lease invalid), and pid → partition row:
     // each read ONCE per ack request, not once per acknowledged message — a
@@ -5795,7 +5861,7 @@ fn resolve_ack_targets(
         std::collections::HashMap::new();
     let mut parts: std::collections::HashMap<Pid, Option<rows::PartitionRow>> =
         std::collections::HashMap::new();
-    let mut denied: Option<(usize, String)> = None;
+    let mut denied: Option<BadAck> = None;
 
     store
         .read(|r| {
@@ -5808,16 +5874,21 @@ fn resolve_ack_targets(
                     e.insert(row);
                 }
                 let Some(part) = parts.get(&f.pid).and_then(|p| p.as_ref()) else {
-                    bad.push((f.index, format!("{NO_PARTITION} {}", f.pid)));
+                    bad.push(BadAck {
+                        index: f.index,
+                        why: no_partition(f.pid),
+                        unknown: true,
+                    });
                     continue;
                 };
                 // A partitionId is a small dense integer: never trust it as an
                 // address without the owner. The txn path fails whole on this.
                 if part.tenant != tenant {
-                    bad.push((
-                        f.index,
-                        format!("partition {} not owned by this tenant", f.pid),
-                    ));
+                    bad.push(BadAck {
+                        index: f.index,
+                        why: format!("partition {} not owned by this tenant", f.pid),
+                        unknown: true,
+                    });
                     continue;
                 }
                 if let Some(s) = scope {
@@ -5829,10 +5900,14 @@ fn resolve_ack_targets(
                         group,
                     };
                     if !s.allows(&ask) {
-                        denied = Some((
-                            f.index,
-                            format!("{SCOPE_DENIED}this credential may not {}", ask.describe()),
-                        ));
+                        denied = Some(BadAck {
+                            index: f.index,
+                            why: format!(
+                                "{SCOPE_DENIED}this credential may not {}",
+                                ask.describe()
+                            ),
+                            unknown: false,
+                        });
                         return Ok(());
                     }
                 }
@@ -6019,12 +6094,14 @@ fn read_dlq_snapshot(
 }
 
 /// `[{index, transactionId, success, error, leaseReleased, dlq, noop}]`, input order
-/// (`handlers/data.rs` ack wire). The group is applied by the caller.
+/// (`handlers/data.rs` ack wire). The group is applied by the caller. An item
+/// whose partition this group does not have says so in `code` too
+/// ([`UNKNOWN_PARTITION`]), after its `error`.
 fn render_ack(
     txns: &[&str],
     results: &[crate::rsm::entry::AckResult],
     per_item: &[AckPerItem],
-    bad: &[(usize, String)],
+    bad: &[BadAck],
 ) -> String {
     // Each input item's resolution and refusal, by its index: looked up once
     // per item (a scan per item was quadratic in the batch).
@@ -6034,10 +6111,10 @@ fn render_ack(
             slot.get_or_insert(p);
         }
     }
-    let mut bad_at: Vec<Option<&str>> = vec![None; txns.len()];
-    for (i, m) in bad {
-        if let Some(slot) = bad_at.get_mut(*i) {
-            slot.get_or_insert(m.as_str());
+    let mut bad_at: Vec<Option<&BadAck>> = vec![None; txns.len()];
+    for b in bad {
+        if let Some(slot) = bad_at.get_mut(b.index) {
+            slot.get_or_insert(b);
         }
     }
     // A `failed`/`dlq` item at or below its target's new cursor was settled by
@@ -6064,14 +6141,13 @@ fn render_ack(
         out.push_str(&i.to_string());
         // Attribute this input item to its target result.
         let item = item_at[i];
-        let bad_msg = bad_at[i];
         out.push_str(",\"transactionId\":\"");
         crate::util::json_escape_into(&mut out, txn);
         out.push('"');
-        if let Some(msg) = bad_msg {
-            out.push_str(",\"success\":false,\"error\":\"");
-            crate::util::json_escape_into(&mut out, msg);
-            out.push_str("\",\"leaseReleased\":false,\"dlq\":false,\"noop\":false}");
+        if let Some(b) = bad_at[i] {
+            out.push_str(",\"success\":false,");
+            push_refusal(&mut out, &b.why, b.unknown);
+            out.push_str(",\"leaseReleased\":false,\"dlq\":false,\"noop\":false}");
             continue;
         }
         let (success, lease_released, dlq, noop, error) = match item
@@ -6132,37 +6208,54 @@ fn render_ack(
     out
 }
 
+/// `"error":…` of an ack item this group did nothing with, and its `code`
+/// when that is because the group does not have the item's partition.
+fn push_refusal(out: &mut String, why: &str, unknown: bool) {
+    out.push_str("\"error\":\"");
+    crate::util::json_escape_into(out, why);
+    out.push('"');
+    if unknown {
+        out.push_str(",\"code\":\"");
+        out.push_str(UNKNOWN_PARTITION);
+        out.push('"');
+    }
+}
+
 /// The answer a client asked for with `"answer":"counts"`: how many items the
 /// ack settled and how many it refused, with the first refusal's reason. An
-/// item counts as [`render_ack`] would mark it `success`.
+/// item counts as [`render_ack`] would mark it `success`. `refusals`: the
+/// refused items are named too ([`ReqCtx::push_refusals`]).
 fn render_ack_counts(
     count: usize,
     results: &[crate::rsm::entry::AckResult],
     per_item: &[AckPerItem],
-    bad: &[(usize, String)],
+    bad: &[BadAck],
+    refusals: bool,
 ) -> String {
-    let mut refused = vec![false; count];
+    // By item: why it was refused, and whether that is its partition.
+    let mut refused: Vec<Option<(&str, bool)>> = vec![None; count];
     let mut first: Option<&str> = None;
-    for (i, m) in bad {
-        if let Some(r) = refused.get_mut(*i) {
-            *r = true;
-            first.get_or_insert(m.as_str());
+    for b in bad {
+        if let Some(r) = refused.get_mut(b.index) {
+            r.get_or_insert((b.why.as_str(), b.unknown));
+            first.get_or_insert(b.why.as_str());
         }
     }
     for p in per_item {
         let Some(res) = results.get(p.target) else {
             continue;
         };
-        if p.index < count && !refused[p.index] && res.stale_hashes.contains(&p.hash) {
-            refused[p.index] = true;
-            first.get_or_insert(if p.lease_invalid {
+        if p.index < count && refused[p.index].is_none() && res.stale_hashes.contains(&p.hash) {
+            let why = if p.lease_invalid {
                 "invalid or expired lease"
             } else {
                 "transaction is unresolvable, already committed, or acknowledgment is stale"
-            });
+            };
+            refused[p.index] = Some((why, false));
+            first.get_or_insert(why);
         }
     }
-    let failed = refused.iter().filter(|r| **r).count();
+    let failed = refused.iter().flatten().count();
     let mut out = format!(
         "{{\"count\":{count},\"success\":{},\"failed\":{failed},\"error\":",
         count - failed
@@ -6174,6 +6267,20 @@ fn render_ack_counts(
             out.push('"');
         }
         None => out.push_str("null"),
+    }
+    if refusals && failed > 0 {
+        out.push_str(",\"refused\":[");
+        let mut next = "";
+        for (i, item) in refused.iter().enumerate() {
+            let Some((why, unknown)) = item else {
+                continue;
+            };
+            out.push_str(&format!("{next}{{\"index\":{i},"));
+            push_refusal(&mut out, why, *unknown);
+            out.push('}');
+            next = ",";
+        }
+        out.push(']');
     }
     out.push('}');
     out
@@ -7407,6 +7514,14 @@ impl Rsm for RaftFacade {
         req: crate::rsm::moving::MoveReq,
     ) -> Result<crate::rsm::moving::MoveOut, RsmError> {
         self.moving_impl(ctx, req).await
+    }
+
+    async fn partitions_at(
+        &self,
+        ctx: ReqCtx,
+        pids: Vec<u64>,
+    ) -> Result<Vec<super::PartitionAt>, RsmError> {
+        self.partitions_here(&ctx, &pids).await
     }
 
     async fn timers_apply(&self, ctx: ReqCtx, req: TimersReq) -> Result<TimersOut, RsmError> {

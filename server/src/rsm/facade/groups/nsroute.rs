@@ -10,9 +10,9 @@
 //!   queue's catalog row, written before the queue is made); else the
 //!   default group. A queue's name says nothing about its namespace;
 //! - a KV op, to the group of the namespace its KV namespace is;
-//! - an ack item, to the group its partition id names
-//!   ([`crate::namespaces::group_of_pid`]), or its lease id's tag; a renew,
-//!   to its lease id's;
+//! - an ack item, to the group that gave out its lease
+//!   ([`GroupRouter::group_of_lease_id`]), else to the one that made its
+//!   partition; a renew, to its lease's;
 //! - a discovery pop, to the group of the namespace it discovers;
 //! - anything of none of these, to the tenant's default group.
 //!
@@ -30,7 +30,7 @@
 //! [`REROUTES`] times at most).
 //!
 //! A thing no catalog names (a partition or a dead letter by its id, a lease)
-//! is looked for: each group is asked until one has it.
+//! is looked for: each group is asked until one has it (for acks: `acks.rs`).
 //!
 //! # Several groups in one call
 //!
@@ -52,7 +52,7 @@ use serde_json::{json, Map, Value};
 
 use crate::namespaces::{self, PlacementRow, QueueRow, WrongGroup, CATALOG_KV_NS, CROSS_NAMESPACE};
 use crate::rsm::facade::{
-    AckOut, AckReq, ApiOut, ApiReq, ChangedAsk, KvFailure, KvListReq, KvOut, KvReq,
+    ApiOut, ApiReq, ChangedAsk, KvCaps, KvFailure, KvListReq, KvOut, KvReq, KvUsage,
     PartitionsChanged, PushOut, PushReq, RecordFetch, RecordPush, RecordPushed, RecordsFetched,
     RecordsHeld, RenewOut, RenewReq, ReqCtx, Rsm, RsmError, TimerReadOut, TimersAllReq, TimersOut,
     TimersReq, TxnOut, TxnReq,
@@ -64,6 +64,10 @@ use super::super::real::{
 use super::super::txn_body::{self, FrameGroup, TxnBody};
 use super::GroupRouter;
 
+mod acks;
+mod names;
+
+use acks::{lent_lease, Places, Stray};
 use names::Named;
 
 /// How long a tenant's cached catalog is used before it is read again (in
@@ -173,38 +177,6 @@ pub(super) const CATALOG_IDLE: Duration = Duration::from_secs(600);
 /// How many times a call refused for living in another group is sent again,
 /// each time to the group the refusal named.
 pub(super) const REROUTES: usize = 4;
-
-/// The groups a call's leases or partition ids named that answered that its
-/// objects live elsewhere, with the group each answer named: the next try of
-/// the same call sends what those ids name there. A lease names the group
-/// that leased it, and a partition id the group that made the partition:
-/// after a move, both name the group the namespace left, whose kept copy
-/// refuses them. Until 2026-12-20 nothing followed the refusal: an ack with a
-/// lease taken just before a move waited for the lease to run out (60 s by
-/// default) and for the message to come back.
-#[derive(Clone, Debug, Default)]
-pub(super) struct Redirects(Vec<(usize, usize)>);
-
-impl Redirects {
-    /// Calls sent to `from` go to `to` from now on.
-    pub(super) fn learn(&mut self, from: usize, to: usize) {
-        if from != to && !self.0.iter().any(|(f, _)| *f == from) {
-            self.0.push((from, to));
-        }
-    }
-
-    /// Where a call an id sends to `g` goes.
-    pub(super) fn of(&self, g: usize) -> usize {
-        let mut g = g;
-        for _ in 0..REROUTES {
-            match self.0.iter().find(|(f, _)| *f == g) {
-                Some((_, to)) => g = *to,
-                None => break,
-            }
-        }
-        g
-    }
-}
 
 /// How long a finished step's forget may take, once its caller has its answer
 /// ([`GroupRouter::forget_step_later`]).
@@ -851,23 +823,40 @@ impl GroupRouter {
         self.group_of_ns(cat, tenant, cat.kv_namespace(kv_ns, key))
     }
 
-    /// The group of a partition id as a client sends it (a decimal string):
-    /// its range's, else the tenant's default group, which holds every id
-    /// minted before namespaces.
+    /// Whether calls can be sent to group `g`: this node runs it, or the
+    /// catalog lists it and it is not retired.
+    pub(super) fn in_service(&self, g: usize) -> bool {
+        match &self.cluster {
+            _ if g >= self.group_count() => false,
+            Some(view) if !self.is_local(g) => view.retired(g) == Some(false),
+            _ => true,
+        }
+    }
+
+    /// The group to ask first about a partition id as a client sends it (a
+    /// decimal string): the one that made the partition, by the id's range. An
+    /// id below every range was made by a tenant's own group, which can be any
+    /// of them: the tenant's home of today is asked first, as it took the
+    /// home's partitions along when it moved.
     pub(super) fn group_of_pid_text(&self, tenant: &str, pid: &str) -> usize {
         pid.trim()
             .parse::<u64>()
             .ok()
             .and_then(namespaces::group_of_pid)
-            .filter(|g| *g < self.group_count())
+            .filter(|g| self.in_service(*g))
             .unwrap_or_else(|| self.default_group(tenant))
     }
 
-    /// The group of a lease id: its tag's, else the tenant's default group
-    /// (a tenant's own group tags no lease: `RaftFacade::mint_lease_id`).
+    /// The group to ask first about a lease id: the one that gave out the
+    /// lease, by its tag. A lease without a tag is one of the group that the
+    /// tenant's name places it in: a tenant's own group tags no lease
+    /// (`RaftFacade::mint_lease_id`), and it stays that group when the
+    /// tenant's home moves. Until 2026-12-23 the home of today was taken for
+    /// it (`acks.rs`).
     pub(super) fn group_of_lease_id(&self, tenant: &str, lease: &str) -> usize {
-        namespaces::group_of_lease(lease)
-            .filter(|g| *g < self.group_count())
+        let own = || super::group_of(tenant, self.tenant_groups, &self.overrides);
+        Some(namespaces::group_of_lease(lease).unwrap_or_else(own))
+            .filter(|g| self.in_service(*g))
             .unwrap_or_else(|| self.default_group(tenant))
     }
 
@@ -1215,15 +1204,17 @@ impl GroupRouter {
     /// namespace, every timer's queue, and every position's queue/partition in
     /// the same group, or [`CROSS_NAMESPACE`]. `None`: a body this reads no
     /// objects from (the default group answers it, and refuses what is wrong
-    /// with it).
+    /// with it). A lease of `requiredLeases` is no object: it is the lease of
+    /// the acks that name none ([`lent_lease`]).
     fn txn_group(
         &self,
         cat: &Catalog,
         tenant: &str,
         txn: &ParsedTxn<'_>,
-        moved: &Redirects,
+        places: &Places,
     ) -> Result<Option<usize>, RsmError> {
         let body = &txn.head;
+        let lent = lent_lease(body);
         let mut seen: Vec<usize> = Vec::new();
         let list = |k: &str| {
             body.get(k)
@@ -1234,31 +1225,26 @@ impl GroupRouter {
         for op in list("operations") {
             match op.get("type").and_then(Value::as_str) {
                 Some("push") => {
-                    for item in op
-                        .get("items")
-                        .and_then(Value::as_array)
-                        .into_iter()
-                        .flatten()
-                    {
-                        seen.extend(self.element_group(cat, tenant, item, moved));
-                    }
-                    if let Some(q) = op.get("queue").and_then(Value::as_str) {
-                        seen.push(self.group_of_queue(cat, tenant, q));
+                    // An item goes to its queue. The ids that it may carry are
+                    // of the message it was made from.
+                    let items = op.get("items").and_then(Value::as_array);
+                    for item in items.into_iter().flatten().chain([&op]) {
+                        if let Some(q) = item.get("queue").and_then(Value::as_str) {
+                            seen.push(self.group_of_queue(cat, tenant, q));
+                        }
                     }
                 }
-                _ => seen.extend(self.element_group(cat, tenant, &op, moved)),
+                ty => {
+                    let lent = lent.filter(|_| ty == Some("ack"));
+                    seen.extend(self.element_group(cat, tenant, &op, places, lent));
+                }
             }
         }
         for u in &txn.bin_groups {
             seen.push(self.group_of_queue(cat, tenant, &u.queue));
         }
-        for lease in list("requiredLeases") {
-            if let Some(l) = lease.as_str() {
-                seen.push(moved.of(self.group_of_lease_id(tenant, l)));
-            }
-        }
         for pos in list("positions") {
-            seen.extend(self.element_group(cat, tenant, &pos, moved));
+            seen.extend(self.element_group(cat, tenant, &pos, places, None));
         }
         for op in list("kv") {
             let ns = op.get("ns").and_then(Value::as_str).unwrap_or("");
@@ -1276,11 +1262,12 @@ impl GroupRouter {
         }
     }
 
-    /// The group of one element of a transaction: its lease's first, the
-    /// group that leased it, else the partition its id names, else its
-    /// queue's. A partition id keeps naming the group that made it after its
-    /// namespace moved, and an untagged lease is not "no group": the
-    /// tenant's own group hands out untagged leases
+    /// The group of one element of a transaction: the one where its partition
+    /// was found, else the one that its ids name
+    /// ([`GroupRouter::group_of_ids`]), its lease's first (`lent`: the lease of
+    /// an ack that names none), else its queue's. A partition id keeps naming
+    /// the group that made it after its namespace moved, and an untagged lease
+    /// is not "no group": the tenant's own group hands out untagged leases
     /// ([`GroupRouter::group_of_lease_id`]). Read the other way round, the
     /// acks of a namespace that came back to the tenant's group from the
     /// group that made its partitions went to that group's kept copy, which
@@ -1291,21 +1278,17 @@ impl GroupRouter {
         cat: &Catalog,
         tenant: &str,
         v: &Value,
-        moved: &Redirects,
+        places: &Places,
+        lent: Option<&str>,
     ) -> Option<usize> {
-        if let Some(l) = v
-            .get("leaseId")
-            .and_then(Value::as_str)
-            .filter(|l| !l.is_empty())
-        {
-            return Some(moved.of(self.group_of_lease_id(tenant, l)));
-        }
-        if let Some(p) = text(v.get("partitionId")) {
-            return Some(moved.of(self.group_of_pid_text(tenant, &p)));
-        }
-        v.get("queue")
-            .and_then(Value::as_str)
-            .map(|q| self.group_of_queue(cat, tenant, q))
+        let by_queue = || {
+            let queue = v.get("queue").and_then(Value::as_str);
+            queue.map(|q| self.group_of_queue(cat, tenant, q))
+        };
+        places
+            .of(v)
+            .or_else(|| self.group_of_ids(tenant, v, lent))
+            .or_else(by_queue)
     }
 
     pub(super) async fn ns_transaction(
@@ -1319,38 +1302,37 @@ impl GroupRouter {
         if let Some(txn) = &parsed {
             self.steps.add_touched(&tenant, &step_namespaces(&cat, txn));
         }
-        let mut moved = Redirects::default();
+        let body = parsed.as_ref().map_or(&Value::Null, |txn| &txn.head);
+        let mut places = Places::default();
         for _ in 0..REROUTES {
             let g = match &parsed {
-                Some(txn) => match self.txn_group(&cat, &tenant, txn, &moved) {
+                Some(txn) => match self.txn_group(&cat, &tenant, txn, &places) {
                     Ok(g) => g.unwrap_or_else(|| self.default_group(&tenant)),
                     // Objects of several groups: a step across namespaces.
                     Err(RsmError::Rejected { code, .. }) if code == CROSS_NAMESPACE => {
-                        return self.cross_step(ctx, txn, moved).await;
+                        match self.cross_step(ctx.clone(), txn, &mut places).await? {
+                            StepEnd::Answer(out) => return Ok(out),
+                            StepEnd::OneGroup(g) => g,
+                        }
                     }
                     Err(e) => return Err(e),
                 },
                 None => self.default_group(&tenant),
             };
+            // The same body under the caller's request id, wherever it goes: a
+            // group that carried it out answers with what came of it.
             let out = self.group(g).transaction(ctx.clone(), req.clone()).await;
-            let wrong = match &out {
-                Err(e) => wrong_of_rsm(e),
-                // A refused transaction is answered with its refusal in the
-                // body: a rollback (200, `success: false`) or a refused body
-                // (4xx). Either way nothing of it was written there. Until
-                // 2026-12-20 only a 4xx was sent on, and a transaction that
-                // reached a group its namespace had left was rolled back
-                // with `wrong_group` instead.
-                Ok(o) if !o.committed && o.body.contains(WRONG_MARK) => WrongGroup::parse(&o.body),
-                Ok(_) => None,
+            let Some(stray) = Stray::of_answer(&out) else {
+                self.note_txn(&tenant, body, g);
+                return out;
             };
-            match wrong {
-                Some(w) => {
-                    moved.learn(g, w.group);
-                    cat = self.learn(&ctx, &w).await;
-                }
+            let strays = [(g, stray)];
+            let again = self.place_again(&ctx, body, &mut places, &strays);
+            match again.await? {
+                Some(next) => cat = next,
+                // No group has a partition that it acknowledges.
                 None => {
-                    self.note(g);
+                    self.note_txn(&tenant, body, g);
                     return out;
                 }
             }
@@ -1917,165 +1899,6 @@ impl GroupRouter {
         }
         Err(lost_its_way())
     }
-
-    // -----------------------------------------------------------------------
-    // Acks: cut by partition id
-    // -----------------------------------------------------------------------
-
-    pub(super) async fn ns_ack(&self, ctx: ReqCtx, req: AckReq) -> Result<AckOut, RsmError> {
-        let Ok(body) = serde_json::from_slice::<Map<String, Value>>(&req.raw) else {
-            return self.serve(&ctx.tenant).ack(ctx, req).await;
-        };
-        let tenant = ctx.tenant.clone();
-        let item_group = |item: &Map<String, Value>| -> usize {
-            // The lease's group first, tagged or not: the group that leased
-            // it (see `element_group`).
-            if let Some(l) = item
-                .get("leaseId")
-                .and_then(Value::as_str)
-                .filter(|l| !l.is_empty())
-            {
-                return self.group_of_lease_id(&tenant, l);
-            }
-            match text(item.get("partitionId")) {
-                Some(p) => self.group_of_pid_text(&tenant, &p),
-                None => self.default_group(&tenant),
-            }
-        };
-        // One group: sent there, and on to where its answer says the
-        // namespace went (`Redirects`).
-        let one_group = |g: usize, ctx: ReqCtx, req: AckReq| async move {
-            let mut moved = Redirects::default();
-            let mut at = g;
-            for _ in 0..REROUTES {
-                let out = self.serving(at).ack(ctx.clone(), req.clone()).await;
-                match out.as_ref().err().and_then(wrong_of_rsm) {
-                    Some(w) if w.group != at && w.group < self.group_count() => {
-                        moved.learn(at, w.group);
-                        at = moved.of(at);
-                    }
-                    _ => return out,
-                }
-            }
-            Err(lost_its_way())
-        };
-        let Some(items) = body.get("acknowledgments").and_then(Value::as_array) else {
-            // One ack: one partition.
-            let g = item_group(&body);
-            return one_group(g, ctx, req).await;
-        };
-        let groups: Vec<usize> = items
-            .iter()
-            .map(|it| {
-                it.as_object()
-                    .map_or(self.default_group(&tenant), item_group)
-            })
-            .collect();
-        let first = groups
-            .first()
-            .copied()
-            .unwrap_or_else(|| self.default_group(&tenant));
-        if groups.iter().all(|g| *g == first) {
-            return one_group(first, ctx, req).await;
-        }
-        // Cut by group: the same body, each with its own items.
-        let counts = body.get("answer").and_then(Value::as_str) == Some("counts");
-        let mut by_group: HashMap<usize, Vec<usize>> = HashMap::new();
-        for (i, g) in groups.iter().enumerate() {
-            by_group.entry(*g).or_default().push(i);
-        }
-        let sends = by_group.into_iter().map(|(g, idx)| {
-            let mut part = body.clone();
-            part.insert(
-                "acknowledgments".into(),
-                Value::Array(idx.iter().map(|&i| items[i].clone()).collect()),
-            );
-            let sub = AckReq {
-                queue: req.queue.clone(),
-                group: req.group.clone(),
-                raw: Value::Object(part).to_string().into_bytes(),
-            };
-            let (group, ctx) = (self.group(g), ctx.clone());
-            async move { (g, idx, group.ack(ctx, sub).await) }
-        });
-        let answers = futures_util::future::join_all(sends).await;
-        let mut merged: Vec<Option<Value>> = vec![None; items.len()];
-        let (mut count, mut success, mut failed) = (0u64, 0u64, 0u64);
-        let mut first_error: Option<Value> = None;
-        let mut failure: Option<RsmError> = None;
-        let mut answered_any = false;
-        for (g, idx, a) in answers {
-            self.note(g);
-            match a {
-                Ok(o) => {
-                    answered_any = true;
-                    if counts {
-                        let v: Value = serde_json::from_str(&o.body).unwrap_or(Value::Null);
-                        let n = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
-                        count += n("count");
-                        success += n("success");
-                        failed += n("failed");
-                        if first_error.is_none() && !v.get("error").is_none_or(Value::is_null) {
-                            first_error = v.get("error").cloned();
-                        }
-                    } else {
-                        let rows: Vec<Map<String, Value>> =
-                            serde_json::from_str(&o.body).unwrap_or_default();
-                        for (k, mut row) in rows.into_iter().enumerate() {
-                            if let Some(&i) = idx.get(k) {
-                                row.insert("index".into(), json!(i));
-                                merged[i] = Some(Value::Object(row));
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    let msg = e.to_string();
-                    failure.get_or_insert(e);
-                    if counts {
-                        count += idx.len() as u64;
-                        failed += idx.len() as u64;
-                        first_error.get_or_insert(Value::String(msg));
-                    } else {
-                        for &i in &idx {
-                            merged[i] = Some(json!({
-                                "index": i,
-                                "transactionId": items[i].get("transactionId").cloned().unwrap_or(Value::Null),
-                                "success": false,
-                                "error": msg,
-                                "leaseReleased": false,
-                                "dlq": false,
-                                "noop": false,
-                            }));
-                        }
-                    }
-                }
-            }
-        }
-        if !answered_any {
-            if let Some(e) = failure {
-                return Err(e);
-            }
-        }
-        let body = if counts {
-            json!({
-                "count": count,
-                "success": success,
-                "failed": failed,
-                "error": first_error.unwrap_or(Value::Null),
-            })
-            .to_string()
-        } else {
-            Value::Array(
-                merged
-                    .into_iter()
-                    .map(|v| v.unwrap_or(Value::Null))
-                    .collect(),
-            )
-            .to_string()
-        };
-        Ok(AckOut { body })
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2281,6 +2104,11 @@ fn target_of(req: &ApiReq) -> Target {
     }
 }
 
+/// Whether a route looks for one thing by its id, which any group may have.
+pub(crate) fn finds_by_id(req: &ApiReq) -> bool {
+    matches!(target_of(req), Target::Partition(_) | Target::Search)
+}
+
 /// A delete of a queue itself (`DELETE /api/v1/resources/queues/<q>`), not of
 /// something under it.
 fn is_queue_delete(req: &ApiReq) -> bool {
@@ -2434,7 +2262,7 @@ impl GroupRouter {
                 way.learn(std::slice::from_ref(&w)).await?;
                 way.ctx.placed_here = true;
                 left.retain(|h| *h != w.group);
-                if w.group < self.group_count() {
+                if self.in_service(w.group) {
                     left.push_front(w.group);
                 }
                 continue;
@@ -2536,7 +2364,14 @@ impl GroupRouter {
     fn group_order(&self, tenant: &str) -> Vec<usize> {
         let d = self.default_group(tenant);
         std::iter::once(d)
-            .chain((0..self.group_count()).filter(move |g| *g != d))
+            .chain((0..self.group_count()).filter(|g| *g != d && self.in_service(*g)))
+            .collect()
+    }
+
+    /// The groups that take namespaces beside the tenants' own.
+    fn namespace_groups(&self) -> Vec<usize> {
+        (self.tenant_groups..self.group_count())
+            .filter(|g| self.in_service(*g))
             .collect()
     }
 
@@ -2787,12 +2622,19 @@ impl GroupRouter {
         if let Some(&g) = cat.namespaces.get(&ns) {
             return Ok(Some((ns, g)));
         }
-        let subs: Vec<usize> = self
-            .cluster
-            .as_ref()
-            .map(|c| c.copy().active_subs())
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| (0..self.group_count()).collect());
+        // Not in a sub-cluster that this node has no way to: the bucket's first
+        // topic waits for that one's answer.
+        let subs: Vec<usize> = match &self.cluster {
+            Some(view) => {
+                let active = view.copy().active_subs().into_iter();
+                active.filter(|g| self.in_service(*g)).collect()
+            }
+            None => (0..self.group_count()).collect(),
+        };
+        if subs.is_empty() {
+            // The catalog has not answered this node yet.
+            return Err(RsmError::Retry { leader_hint: None });
+        }
         let target = subs[(bucket as usize) % subs.len()];
         let d = self.default_group(tenant);
         let place = crate::rsm::planner::catalog::CatalogOp::Place {
@@ -2864,7 +2706,7 @@ impl GroupRouter {
             crate::rsm::facade::Deadline::after(Duration::from_secs(3)),
         );
         for sc in active {
-            if sc == me || known.contains_key(&sc) {
+            if sc == me || known.contains_key(&sc) || !self.in_service(sc) {
                 continue;
             }
             let r = self.group_route(&ctx, sc).await;
@@ -3984,16 +3826,17 @@ impl GroupRouter {
         })
     }
 
-    /// A renew: the group whose tag the lease carries, then the others when
-    /// that one renewed nothing. A lease moves with its namespace and keeps
-    /// the id it was given where it was taken.
+    /// A renew: the group that gave out the lease, then the others when that
+    /// one renewed nothing. A lease moves with its namespace and keeps the id
+    /// it was given where it was taken.
     pub(super) async fn ns_renew(&self, ctx: ReqCtx, req: RenewReq) -> Result<RenewOut, RsmError> {
         let renewed = |out: &RenewOut| {
             serde_json::from_str::<Value>(&out.body)
                 .is_ok_and(|v| v["renewed"].as_u64().unwrap_or(0) > 0)
         };
         let tagged = self.group_of_lease_id(&ctx.tenant, &req.lease_id);
-        let first = self.serving(tagged).renew(ctx.clone(), req.clone()).await?;
+        self.note_ids(&ctx.tenant, [(Some(req.lease_id.as_str()), None)], tagged);
+        let first = self.group(tagged).renew(ctx.clone(), req.clone()).await?;
         if renewed(&first) {
             return Ok(first);
         }
@@ -4230,35 +4073,14 @@ mod tests {
             json!({"type": "ack", "transactionId": "t", "partitionId": made_in_1.to_string(),
                    "leaseId": lease, "consumerGroup": "w"})
         };
+        let group = |v: &Value| r.element_group(&cat, "acme", v, &Places::default(), None);
         // Leased by the tenant's group (0), untagged: there, not by the id.
-        assert_eq!(
-            r.element_group(&cat, "acme", &ack(lease), &Redirects::default()),
-            Some(0)
-        );
+        assert_eq!(group(&ack(lease)), Some(0));
         // Leased by group 1, tagged.
-        assert_eq!(
-            r.element_group(
-                &cat,
-                "acme",
-                &ack(&namespaces::tag_lease(1, lease)),
-                &Redirects::default()
-            ),
-            Some(1)
-        );
+        assert_eq!(group(&ack(&namespaces::tag_lease(1, lease))), Some(1));
         // No lease: the id's group.
-        assert_eq!(
-            r.element_group(&cat, "acme", &ack(""), &Redirects::default()),
-            Some(1)
-        );
-        assert_eq!(
-            r.element_group(
-                &cat,
-                "acme",
-                &json!({"partitionId": made_in_1}),
-                &Redirects::default()
-            ),
-            Some(1)
-        );
+        assert_eq!(group(&ack("")), Some(1));
+        assert_eq!(group(&json!({"partitionId": made_in_1})), Some(1));
     }
 
     #[test]
@@ -4982,20 +4804,33 @@ fn unsupported_step(what: &str) -> RsmError {
     }
 }
 
-/// A transaction's answer when it rolled back.
-fn rolled_back(step: &str, reason: &str, error: &str) -> TxnOut {
+/// A transaction's answer when it rolled back. `unknown`: for an ack whose
+/// partition no group has.
+fn rolled_back(step: &str, reason: &str, error: &str, unknown: bool) -> TxnOut {
+    let mut body = json!({
+        "transactionId": step,
+        "success": false,
+        "reason": reason,
+        "error": error,
+        "results": [],
+    });
+    if unknown {
+        body["code"] = json!(namespaces::UNKNOWN_PARTITION);
+    }
     TxnOut {
         status: 200,
         committed: false,
-        body: json!({
-            "transactionId": step,
-            "success": false,
-            "reason": reason,
-            "error": error,
-            "results": [],
-        })
-        .to_string(),
+        body: body.to_string(),
     }
+}
+
+/// What came of a transaction that names objects of several groups.
+enum StepEnd {
+    Answer(TxnOut),
+    /// Its objects are all in this group by now: it is no step, and goes there
+    /// whole. Until 2026-12-23 it was a step of one part, which a sub-cluster
+    /// of one node refuses ([`single_node_refusal`]).
+    OneGroup(usize),
 }
 
 fn wall_us() -> i64 {
@@ -5016,9 +4851,10 @@ impl GroupRouter {
         cat: &Catalog,
         tenant: &str,
         txn: &ParsedTxn<'_>,
-        moved: &Redirects,
+        places: &Places,
     ) -> Result<Vec<(usize, Part)>, RsmError> {
         let body = &txn.head;
+        let lent = lent_lease(body);
         let mut parts: Vec<(usize, Part)> = Vec::new();
         fn part_of(parts: &mut Vec<(usize, Part)>, g: usize) -> usize {
             match parts.iter().position(|(h, _)| *h == g) {
@@ -5082,7 +4918,7 @@ impl GroupRouter {
                 // serves it (`element_group`).
                 Some("ack") => {
                     let g = self
-                        .element_group(cat, tenant, &op, moved)
+                        .element_group(cat, tenant, &op, places, lent)
                         .unwrap_or_else(|| self.default_group(tenant));
                     placed.push((g, "operations", op.clone(), flat, None));
                     flat += 1;
@@ -5131,7 +4967,7 @@ impl GroupRouter {
                 return Err(unsupported_step("a position that forgets a group's place"));
             }
             let g = self
-                .element_group(cat, tenant, &op, moved)
+                .element_group(cat, tenant, &op, places, None)
                 .unwrap_or_else(|| self.default_group(tenant));
             placed.push((g, "positions", op, flat, Some(op_idx)));
             flat += 1;
@@ -5191,13 +5027,15 @@ impl GroupRouter {
         &self,
         ctx: ReqCtx,
         txn: &ParsedTxn<'_>,
-        moved: Redirects,
-    ) -> Result<TxnOut, RsmError> {
+        places: &mut Places,
+    ) -> Result<StepEnd, RsmError> {
         let tenant = ctx.tenant.clone();
         let mut cat = self.catalog(&ctx).await;
-        let mut moved = moved;
         for _ in 0..REROUTES {
-            let parts = self.step_parts(&cat, &tenant, txn, &moved)?;
+            let parts = self.step_parts(&cat, &tenant, txn, places)?;
+            if let [(g, _)] = parts.as_slice() {
+                return Ok(StepEnd::OneGroup(*g));
+            }
             let step = crate::frames::uuid_bytes_to_string(&crate::util::uuidv7_bytes());
             let groups: Vec<usize> = parts.iter().map(|(g, _)| *g).collect();
             let copy = self.cluster_view().map(|view| view.copy());
@@ -5237,8 +5075,9 @@ impl GroupRouter {
                 async move { group.transaction(sub, TxnReq { raw }).await }
             });
             let votes = futures_util::future::join_all(prepares).await;
-            let mut no: Option<(String, String)> = None;
-            let mut astray: Option<(usize, WrongGroup)> = None;
+            let mut no: Option<(String, String, bool)> = None;
+            // The parts that reached a group which does not have what they name.
+            let mut strays: Vec<(usize, Stray)> = Vec::new();
             for ((g, _), v) in parts.iter().zip(&votes) {
                 match v {
                     Ok(out) => {
@@ -5249,20 +5088,22 @@ impl GroupRouter {
                                 .and_then(Value::as_str)
                                 .unwrap_or("")
                                 .to_string();
-                            if let Some(w) = WrongGroup::parse(&error) {
-                                astray.get_or_insert((*g, w));
-                            }
+                            let stray = Stray::of(v.get("code").and_then(Value::as_str), &error);
+                            let unknown = matches!(stray, Some(Stray::Unknown));
+                            strays.extend(stray.map(|s| (*g, s)));
                             no.get_or_insert((
                                 v.get("reason")
                                     .and_then(Value::as_str)
                                     .unwrap_or("cross_vote_no")
                                     .to_string(),
                                 error,
+                                unknown,
                             ));
                         }
                     }
                     Err(e) => {
-                        no.get_or_insert((e.code().to_string(), e.to_string()));
+                        strays.extend(wrong_of_rsm(e).map(|w| (*g, Stray::Wrong(w))));
+                        no.get_or_insert((e.code().to_string(), e.to_string(), false));
                     }
                 }
             }
@@ -5296,18 +5137,22 @@ impl GroupRouter {
                 self.forget_step_later(&ctx, decider, &step);
             }
             if !commit {
-                if let Some((g, w)) = astray {
-                    // A part reached a group its objects do not live in: the
-                    // step is let go everywhere, and made again where they do.
-                    moved.learn(g, w.group);
-                    cat = self.learn(&ctx, &w).await;
-                    continue;
+                if !strays.is_empty() {
+                    // The step is let go everywhere, and made again where the
+                    // objects of those parts are.
+                    let again = self.place_again(&ctx, &txn.head, places, &strays);
+                    if let Some(next) = again.await? {
+                        cat = next;
+                        continue;
+                    }
                 }
-                let (reason, error) =
-                    no.unwrap_or_else(|| ("cross_aborted".into(), "the step was aborted".into()));
+                let (reason, error, unknown) = no.unwrap_or_else(|| {
+                    ("cross_aborted".into(), "the step was aborted".into(), false)
+                });
                 self.steps.add(&self.steps.aborted, 1);
                 self.steps.add_pairs(&step_namespaces(&cat, txn));
-                return Ok(rolled_back(&step, &reason, &error));
+                let out = rolled_back(&step, &reason, &error, unknown);
+                return Ok(StepEnd::Answer(out));
             }
             // A part that says it was let go (`plan_cross_finish`): no
             // decision allows it, and it is no success if it happens.
@@ -5430,11 +5275,11 @@ impl GroupRouter {
             };
             self.steps.add(&self.steps.committed, 1);
             self.steps.add_pairs(&step_namespaces(&cat, txn));
-            return Ok(TxnOut {
+            return Ok(StepEnd::Answer(TxnOut {
                 status: 200,
                 committed: true,
                 body: body.to_string(),
-            });
+            }));
         }
         Err(lost_its_way())
     }

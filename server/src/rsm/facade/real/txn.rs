@@ -28,8 +28,9 @@ use serde_json::{json, Value};
 use crate::frames::{
     pack_frames, unpack_frames_ref, uuid_bytes_to_string, uuid_string_to_bytes, FrameIn,
 };
+use crate::namespaces::UNKNOWN_PARTITION;
 use crate::rsm::batcher::{Command, Reply, TxnCommand, TxnOutcome};
-use crate::rsm::effect::VERSION_8;
+use crate::rsm::effect::{Pid, VERSION_8};
 use crate::rsm::entry::{KvOpOutcome, KvPrecondition, Outcome, PushVerdict};
 use crate::rsm::planner::catalog::{CatalogCommand, CatalogOp};
 use crate::rsm::planner::kv::{self as kvp, KvOp};
@@ -50,9 +51,9 @@ use super::super::{
 };
 use super::{
     ack_status_of, check_kv_scope, check_timer_scope, client_frames, default_queue_config,
-    derived_request_id, indexed_groups, inflate_groups, reply_error, scope_denial, txn_headers,
-    txn_too_long, wall_micros, AckFlat, ClientFrame, PushItemIn, RaftFacade, FORWARD_STORED_FORMS,
-    MAX_TXN_BYTES, QUEUE_MODE_GROUP,
+    derived_request_id, indexed_groups, inflate_groups, no_partition, reply_error, scope_denial,
+    txn_headers, txn_too_long, wall_micros, AckFlat, ClientFrame, PushItemIn, RaftFacade,
+    FORWARD_STORED_FORMS, MAX_TXN_BYTES, QUEUE_MODE_GROUP,
 };
 
 // ---------------------------------------------------------------------------
@@ -180,6 +181,9 @@ enum Stop {
         status: u16,
         reason: String,
         error: String,
+        /// [`UNKNOWN_PARTITION`]: an ack names a partition this group does not
+        /// have, and another group may.
+        code: Option<&'static str>,
     },
     /// An answer of another shape, rendered already.
     Answer(TxnOut),
@@ -198,8 +202,24 @@ fn fail(reason: &str, error: impl Into<String>) -> Stop {
         status: 200,
         reason: reason.into(),
         error: error.into(),
+        code: None,
     }
 }
+
+/// The bundle rolled back for an ack that reached no lease. `unknown`: its
+/// partition is not in this group.
+fn refused_ack(why: &str, unknown: bool) -> Stop {
+    Stop::Verdict {
+        status: 200,
+        reason: REJECTED_ACK.into(),
+        error: format!("QTXN {why}; the transaction rolled back"),
+        code: unknown.then_some(UNKNOWN_PARTITION),
+    }
+}
+
+/// The reason of a bundle that rolled back for one of its acks, here and in
+/// the engine (`consume/txn.rs`).
+const REJECTED_ACK: &str = "rejected_ack";
 
 /// The wire refuses the body.
 fn refuse(reason: &str, error: impl Into<String>) -> Stop {
@@ -207,6 +227,7 @@ fn refuse(reason: &str, error: impl Into<String>) -> Stop {
         status: 400,
         reason: reason.into(),
         error: error.into(),
+        code: None,
     }
 }
 
@@ -219,19 +240,38 @@ impl RaftFacade {
                 status,
                 reason,
                 error,
-            }) => Ok(TxnOut {
-                status,
-                committed: false,
-                body: json!({
+                code,
+            }) => {
+                let mut body = json!({
                     "transactionId": txn_id,
                     "success": false,
                     "reason": reason,
                     "error": error,
                     "results": [],
+                });
+                if let Some(code) = code {
+                    body["code"] = json!(code);
+                }
+                Ok(TxnOut {
+                    status,
+                    committed: false,
+                    body: body.to_string(),
                 })
-                .to_string(),
-            }),
+            }
             Err(Stop::Error(e)) => Err(e),
+        }
+    }
+
+    /// Whether the engine refused an ack because its partition left this group
+    /// after the bundle was laid out: then the bundle is refused for that, and
+    /// not for the lease.
+    async fn unless_gone(&self, ctx: &ReqCtx, reason: &str, acked: Vec<Pid>) -> Result<(), Stop> {
+        if reason != REJECTED_ACK || acked.is_empty() {
+            return Ok(());
+        }
+        match self.partitions_gone(ctx, acked).await?.first() {
+            Some(pid) => Err(refused_ack(&no_partition(*pid), true)),
+            None => Ok(()),
         }
     }
 
@@ -304,6 +344,7 @@ impl RaftFacade {
                 (t.queue.clone(), ok, t.items.len() as u64 - ok)
             })
             .collect();
+        let acked: Vec<Pid> = acks.iter().map(|t| t.pid).collect();
         // A transaction whose KV rider reads is answered at its own position
         // in the log, as a KV call is ([`crate::rsm::kv_reads`]): registered
         // before it is submitted, rendered by apply right after its last
@@ -340,7 +381,10 @@ impl RaftFacade {
             Reply::Refused(r) if r.code == crate::rsm::link::STANDBY_CODE => {
                 return Err(RsmError::Standby.into())
             }
-            Reply::Refused(r) => return Err(fail(&r.code, r.message)),
+            Reply::Refused(r) => {
+                self.unless_gone(&ctx, &r.code, acked).await?;
+                return Err(fail(&r.code, r.message));
+            }
             other => return Err(reply_error(other).into()),
         };
         if let Some(f) = &out.kv.failed {
@@ -472,6 +516,7 @@ impl RaftFacade {
             status: e.status,
             reason: e.reason.into(),
             error: e.detail,
+            code: None,
         })?;
         check_kv_scope(ctx, &ops)?;
         // D20: a `check` goes to the leader only once every member decodes it
@@ -481,6 +526,7 @@ impl RaftFacade {
                 status: 503,
                 reason,
                 error: detail,
+                code: None,
             });
         }
         Ok(ops)
@@ -1129,11 +1175,8 @@ impl RaftFacade {
             if let Some(denied) = scope_denial(&bad) {
                 return Err(denied.into());
             }
-            if let Some((_, why)) = bad.first() {
-                return Err(fail(
-                    "rejected_ack",
-                    format!("QTXN {why}; the transaction rolled back"),
-                ));
+            if let Some(b) = bad.first() {
+                return Err(refused_ack(&b.why, b.unknown));
             }
             targets.extend(found);
         }
@@ -1153,6 +1196,7 @@ impl RaftFacade {
         body: &TxnBody<'_>,
         txn_id: &str,
     ) -> Result<Reply, Stop> {
+        let acked: Vec<Pid> = cmd.acks.iter().map(|t| t.pid).collect();
         let cmd = postcard::to_allocvec(cmd)
             .map_err(|e| RsmError::Internal(format!("a step's part: {e}")))?;
         let submit = |op: CatalogOp| {
@@ -1195,11 +1239,14 @@ impl RaftFacade {
                 .await?
                 {
                     Reply::Done { .. } => json!({"vote": "yes"}),
-                    Reply::Refused(r) if !r.retryable => json!({
-                        "vote": "no",
-                        "reason": r.code,
-                        "error": r.message,
-                    }),
+                    Reply::Refused(r) if !r.retryable => {
+                        self.unless_gone(ctx, &r.code, acked).await?;
+                        json!({
+                            "vote": "no",
+                            "reason": r.code,
+                            "error": r.message,
+                        })
+                    }
                     other => return Err(reply_error(other).into()),
                 };
                 Err(Stop::Answer(TxnOut {

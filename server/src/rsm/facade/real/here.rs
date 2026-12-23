@@ -35,6 +35,7 @@ use super::phase2::read_error;
 use super::{ApiReq, RaftFacade, ReqCtx, RsmError};
 use crate::namespaces::{WrongGroup, WRONG_GROUP};
 use crate::rsm::effect::{Pid, StreamsQueryRow};
+use crate::rsm::facade::PartitionAt;
 use crate::rsm::owner::{namespace_of_config, NsKey};
 use crate::rsm::planner::catalog::{
     absent_queue_committed, namespace_read_at, rows_served_at, AbsentQueue,
@@ -143,6 +144,39 @@ impl RaftFacade {
         Ok(pid)
     }
 
+    /// Which of the partitions `pids` this group has, one answer for each,
+    /// once everything committed so far is applied here. An error when this
+    /// node cannot tell: it is behind, or its group waits for the cluster's
+    /// catalog.
+    pub(super) async fn partitions_here(
+        &self,
+        ctx: &ReqCtx,
+        pids: &[u64],
+    ) -> Result<Vec<PartitionAt>, RsmError> {
+        self.linearizable(ctx).await?;
+        if self.engine.owners().held() {
+            return Err(RsmError::Retry { leader_hint: None });
+        }
+        let said = self.store.read(|r| {
+            let mut said = Vec::with_capacity(pids.len());
+            for pid in pids {
+                let row = r.partition(*pid)?.filter(|p| p.tenant == ctx.tenant);
+                said.push(match row {
+                    None => PartitionAt::Unknown,
+                    Some(p) => match self.queue_elsewhere(r, ctx, &p.queue)? {
+                        None => PartitionAt::Here,
+                        Some(Unserved::At(w)) if w.placed => PartitionAt::Elsewhere(w.group as u32),
+                        Some(Unserved::At(_)) => PartitionAt::Unknown,
+                        Some(Unserved::Waits) => return Ok(None),
+                    },
+                });
+            }
+            Ok(Some(said))
+        });
+        said.map_err(read_error)?
+            .ok_or(RsmError::Retry { leader_hint: None })
+    }
+
     /// The stream query `id` names, when its source queue is served here: a
     /// stream lives where its source does. `None` for one this group does not
     /// have: no catalog says where a stream is, so the router asks the other
@@ -198,6 +232,7 @@ impl RaftFacade {
         queue: &str,
     ) -> Result<Option<Unserved>, StoreError> {
         let (place, tenant) = (&self.place, &ctx.tenant);
+        let owners = self.engine.owners();
         let Some(cfg) = r.queue(tenant, queue)? else {
             // The tenant's home says where it is.
             if owners.unconfirmed(&NsKey::new(tenant, "")) {

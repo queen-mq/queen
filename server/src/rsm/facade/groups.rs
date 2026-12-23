@@ -932,6 +932,9 @@ impl Rsm for GroupRouter {
     async fn raft_membership(&self, ctx: ReqCtx) -> Result<ApiOut, RsmError> {
         let mut groups = Vec::with_capacity(self.group_count());
         for (g, r) in self.table_owned().groups.iter().enumerate() {
+            if !self.in_service(g) {
+                continue;
+            }
             let out = r.raft_membership(ctx.clone()).await?;
             groups.push(serde_json::json!({
                 "group": g,

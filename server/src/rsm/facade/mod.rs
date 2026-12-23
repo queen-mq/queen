@@ -285,10 +285,11 @@ pub struct ReqCtx {
     /// tenant's, as before. Never sent to the leader: this node checks.
     pub scope: Option<std::sync::Arc<queen_protocol::scope::Scope>>,
     /// An internal caller (the group router, `groups::nsroute`) asks a
-    /// counts-only push answer to name its refused items too:
+    /// counts-only answer of a push or an ack to name its refused items too:
     /// `"refused":[{"index":i,"error":"…"}]`, so it can send the items a
-    /// group refused for living in another one to that group. Never set by
-    /// the HTTP layer.
+    /// group refused for living in another one to that group. An ack's say
+    /// `"code":"unknown_partition"` where that is why. Never set by the HTTP
+    /// layer.
     pub push_refusals: bool,
     /// A transaction that is one group's part of a step across namespaces
     /// (`planner/cross.rs`): what the group router asks of the group. Never
@@ -946,6 +947,20 @@ pub struct PopOut {
 #[derive(Clone, Debug)]
 pub struct AckOut {
     pub body: String,
+}
+
+/// What one raft group says of a partition of the tenant, by its id
+/// ([`Rsm::partitions_at`]). It travels between nodes: a new variant goes
+/// last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum PartitionAt {
+    /// It lives in the group that was asked.
+    Here,
+    /// A move left a copy of it here, or is bringing it: it lives in this
+    /// group.
+    Elsewhere(u32),
+    /// The group does not have it.
+    Unknown,
 }
 
 /// A transaction bundle — `POST /api/v1/transaction` (Phase B): the raw body.
@@ -1635,6 +1650,18 @@ pub trait Rsm: Send + Sync {
         _ctx: ReqCtx,
         _req: crate::rsm::moving::MoveReq,
     ) -> Result<crate::rsm::moving::MoveOut, RsmError> {
+        Err(RsmError::Unsupported)
+    }
+
+    /// Whether this group has each partition of `pids`, in their order, with
+    /// everything committed until now: what the group router asks for a
+    /// partition that the group its id or its lease names does not have. No
+    /// catalog says where a partition is.
+    async fn partitions_at(
+        &self,
+        _ctx: ReqCtx,
+        _pids: Vec<u64>,
+    ) -> Result<Vec<PartitionAt>, RsmError> {
         Err(RsmError::Unsupported)
     }
 

@@ -69,6 +69,8 @@ pub struct ClusterView {
     /// Report calls answered by a member, and not.
     reports_ok: std::sync::atomic::AtomicU64,
     reports_failed: std::sync::atomic::AtomicU64,
+    /// See [`ClusterView::heard`].
+    heard: std::sync::atomic::AtomicBool,
     /// Whether the next report asks for the whole catalog, and not only for what
     /// is above this node's copy of it ([`GroupRouter::report_once`]).
     whole: std::sync::atomic::AtomicBool,
@@ -137,6 +139,8 @@ impl ClusterView {
             prev: Mutex::new(None),
             reports_ok: Default::default(),
             reports_failed: Default::default(),
+            heard: Default::default(),
+            whole: std::sync::atomic::AtomicBool::new(true),
             test_die_after: Mutex::new(None),
             test_driver_died: tokio::sync::Notify::new(),
             test_move_groups: Mutex::new(None),
@@ -172,6 +176,21 @@ impl ClusterView {
             .get(tenant)
             .copied()
             .unwrap_or((ix.default_home, 0))
+    }
+
+    /// Whether sub-cluster `n` is retired, or `None` when this node's copy of
+    /// the catalog does not list it, or lists no node of it. The router asks
+    /// it for the ids of nearly every ack: with no lock and no clone, as
+    /// [`ClusterView::home_of`].
+    pub(super) fn retired(&self, n: usize) -> Option<bool> {
+        self.copy.homes.load().retired.get(&n).copied()
+    }
+
+    /// Whether the catalog has answered this node since it started, and the
+    /// router's table is made from that. Until then a sub-cluster that joined
+    /// while the node was down is not known here.
+    pub(super) fn heard(&self) -> bool {
+        self.heard.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Each sub-cluster's latest leader node id as learned from catalog
@@ -3346,6 +3365,7 @@ struct CopyCell {
 struct HomeIndex {
     homes: std::collections::HashMap<String, (usize, u64)>,
     default_home: usize,
+    retired: std::collections::BTreeMap<usize, bool>,
 }
 
 impl HomeIndex {
@@ -3358,6 +3378,12 @@ impl HomeIndex {
                 .map(|(t, h)| (t.clone(), (h.sub_cluster, h.version)))
                 .collect(),
             default_home: copy.default_home,
+            retired: copy
+                .subs
+                .iter()
+                .map(|(n, s)| (*n, s.state == SubState::Retired))
+                .filter(|(n, retired)| *retired || to_ask.contains(n))
+                .collect(),
         }
     }
 }

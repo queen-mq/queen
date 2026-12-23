@@ -45,11 +45,12 @@ use crate::rsm::facade::groups::{group_place, placement_with, GroupRouter};
 use crate::rsm::facade::real::{RaftFacade, TEST_CACHE};
 use crate::rsm::facade::{
     AckOut, AckReq, ApiOut, ApiReq, ChangedAsk, CrossRole, Deadline, DepthOut, DepthReq,
-    DlqHeadOut, DlqHeadReq, EphControl, KvFailure, KvListReq, KvOut, KvReq, PartitionsChanged,
-    PendingReq, PopDiscoverReq, PopOut, PopPinnedReq, PopReq, PushOut, PushReq, RaftHealth,
-    RecordFetch, RecordPush, RecordPushed, RecordsFetched, RecordsHeld, RenewOut, RenewReq, ReqCtx,
-    Route, Rsm, RsmBuildCtx, RsmError, TimerPeekReq, TimerReadOut, TimersAllReq, TimersCountReq,
-    TimersListReq, TimersOut, TimersReq, TxnOut, TxnReq,
+    DlqHeadOut, DlqHeadReq, EphControl, KvCaps, KvControl, KvFailure, KvListReq, KvOut, KvReq,
+    KvUsage, PartitionAt, PartitionsChanged, PendingReq, PopDiscoverReq, PopOut, PopPinnedReq,
+    PopReq, PushOut, PushReq, RaftHealth, RecordFetch, RecordPush, RecordPushed, RecordsFetched,
+    RecordsHeld, RenewOut, RenewReq, ReqCtx, Route, Rsm, RsmBuildCtx, RsmError, TimerPeekReq,
+    TimerReadOut, TimersAllReq, TimersCountReq, TimersListReq, TimersOut, TimersReq, TxnOut,
+    TxnReq,
 };
 use crate::rsm::link::driver::LinkSetup;
 use crate::rsm::moving::{MoveOut, MoveReq};
@@ -675,6 +676,13 @@ impl Rsm for FaultyRsm {
             }
             _ => self.inner.moving(ctx, req).await,
         }
+    }
+    async fn partitions_at(
+        &self,
+        ctx: ReqCtx,
+        pids: Vec<u64>,
+    ) -> Result<Vec<PartitionAt>, RsmError> {
+        self.inner.partitions_at(ctx, pids).await
     }
     async fn timers_apply(&self, ctx: ReqCtx, req: TimersReq) -> Result<TimersOut, RsmError> {
         self.inner.timers_apply(ctx, req).await

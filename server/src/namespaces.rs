@@ -40,8 +40,15 @@
 //! - a name with neither (a queue, a KV namespace) is looked up in the
 //!   tenant's catalog, which the router caches.
 //!
-//! An id below the ranges, and a lease without a tag, belong to the tenant's
-//! group: exactly where every id a cluster minted before namespaces lives.
+//! An id below the ranges, and a lease without a tag, are of the group that
+//! `QUEEN_RAFT_GROUPS` and `QUEEN_TENANT_GROUPS` place the tenant in, as every
+//! id a cluster gave out before namespaces is.
+//!
+//! An id says which group gave it out. A partition and its leases move with
+//! their namespace and keep their ids, so the group of an id is only the first
+//! one to ask. One that does not have the partition says so
+//! ([`UNKNOWN_PARTITION`]), and the router finds the one that has it
+//! (`rsm/facade/groups/nsroute/acks.rs`).
 //!
 //! # The catalog
 //!
@@ -198,6 +205,13 @@ pub fn parse_cross_pin_key(key: &str) -> Option<(u64, &str)> {
 /// The refusal of a write that reached a group its namespace does not live in:
 /// retryable, the router looks the namespace up again and sends it on.
 pub const WRONG_GROUP: &str = "wrong_group";
+
+/// The `code` of an ack, and of a transaction, that names a partition this
+/// raft group does not have. The group did nothing with it, and cannot tell
+/// where the partition is: the router asks the other groups. In an answer to a
+/// client it says that no group has it: the partition was deleted, or the id
+/// was never one.
+pub const UNKNOWN_PARTITION: &str = "unknown_partition";
 
 /// The refusal of an atomic call (a KV call, a timer call, a transaction) whose
 /// objects live in more than one group. Phase 3 of the plan lifts it.
@@ -410,9 +424,9 @@ pub fn pid_floor(group: usize) -> u64 {
     }
 }
 
-/// The group a partition id names, or `None` for an id below every group's
-/// range: one minted by group 0, or by a group before namespaces, which the
-/// tenant's group holds.
+/// The group that made partition `pid`, or `None` for an id below every
+/// group's range: the tenant groups all number from 1. A partition keeps its
+/// id when its namespace moves to another group.
 pub fn group_of_pid(pid: u64) -> Option<usize> {
     let g = pid >> PID_GROUP_SHIFT;
     if g == 0 || g >= MAX_GROUPS as u64 {
@@ -437,9 +451,12 @@ pub fn tag_lease(group: usize, lease: &str) -> String {
     }
 }
 
-/// The group a lease id names, or `None` for an untagged one (group 0's, or
-/// one minted before namespaces). A tag is `g`, a group number from 1 with no
-/// leading zero, a dot, and the lease.
+/// The group that gave out lease `lease`, or `None` for an untagged one. Only
+/// the groups after the tenant groups tag theirs
+/// (`RaftFacade::mint_lease_id`), so an untagged lease is of the group the
+/// tenant is placed in (`rsm::facade::groups::group_of`), wherever its home
+/// lives now. A tag is `g`, a group number from 1 with no leading zero, a dot,
+/// and the lease.
 pub fn group_of_lease(lease: &str) -> Option<usize> {
     let rest = lease.strip_prefix('g')?;
     let dot = rest.find('.')?;

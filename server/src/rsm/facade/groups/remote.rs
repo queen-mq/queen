@@ -299,6 +299,12 @@ enum Call {
         bytes: Option<i64>,
         timers: Option<i64>,
     },
+    /// Whether the group has each of these partitions
+    /// ([`Rsm::partitions_at`]). A member of an older build cannot read this
+    /// call, and the next one is asked.
+    PartitionsAt {
+        pids: Vec<u64>,
+    },
 }
 
 impl Call {
@@ -594,6 +600,8 @@ enum Answer {
         timers: i64,
         took_us: u64,
     },
+    /// One for each partition asked, in the order asked.
+    PartitionsAt(Vec<PartitionAt>),
 }
 
 fn encode<T: Serialize>(v: &T) -> Result<Vec<u8>, String> {
@@ -1032,6 +1040,10 @@ async fn run(g: &dyn Rsm, ctx: ReqCtx, call: Call) -> Answer {
                 Err(e) => err(e),
             }
         }
+        Call::PartitionsAt { pids } => match g.partitions_at(ctx, pids).await {
+            Ok(at) => Answer::PartitionsAt(at),
+            Err(e) => err(e),
+        },
     }
 }
 
@@ -1571,6 +1583,17 @@ impl Rsm for RemoteGroup {
             other => Err(unexpected(&other)),
         }
     }
+    async fn partitions_at(
+        &self,
+        ctx: ReqCtx,
+        pids: Vec<u64>,
+    ) -> Result<Vec<PartitionAt>, RsmError> {
+        match self.send(&ctx, Call::PartitionsAt { pids }).await? {
+            Answer::PartitionsAt(at) => Ok(at),
+            Answer::Err(e) => Err(e.error()),
+            other => Err(unexpected(&other)),
+        }
+    }
     async fn catalog_change(
         &self,
         ctx: ReqCtx,
@@ -1788,6 +1811,27 @@ mod tests {
             assert!(!back.placed_here);
         }
         assert!(read_frame(&[]).is_err());
+    }
+
+    /// Where partitions are is asked of a group whose nodes are elsewhere as
+    /// it is asked of a local one.
+    #[test]
+    fn the_question_where_partitions_are_round_trips() {
+        let ctx = ReqCtx::new("acme", Deadline::after(Duration::from_secs(3)));
+        let pids = vec![7, 1 << 40];
+        let frame = frame_of(&ctx, Call::PartitionsAt { pids: pids.clone() }).unwrap();
+        let (_, call) = read_frame(&frame).unwrap();
+        assert!(matches!(call, Call::PartitionsAt { pids: asked } if asked == pids));
+        let said = vec![
+            PartitionAt::Here,
+            PartitionAt::Elsewhere(1),
+            PartitionAt::Unknown,
+        ];
+        let answer = encode(&Answer::PartitionsAt(said.clone())).unwrap();
+        match decode::<Answer>(&answer).unwrap() {
+            Answer::PartitionsAt(back) => assert_eq!(back, said),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
