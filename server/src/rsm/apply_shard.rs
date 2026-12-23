@@ -267,6 +267,8 @@ pub(super) struct Cx<'a> {
     /// The dedup front committed appends' ids go to (warm followers,
     /// [`crate::rsm::dedup::DedupFront::apply_append`]).
     pub(super) front: Option<&'a std::sync::Arc<crate::rsm::dedup::DedupFront>>,
+    /// Replicated cluster version, for version-gated counter writes (I16).
+    pub(super) cluster_version: u32,
 }
 
 /// Where a pid-keyed effect's journal records go (module header).
@@ -313,6 +315,9 @@ pub(super) struct QueueCtx {
     /// The queue's dedup window in microseconds (`0`: no dedup), `None` until
     /// read and after a change to the queue (warm followers, 2026-12-18).
     dedup_window_us: Option<i64>,
+    /// Whether this queue has a `Counter::Retained` row tracked from birth (or
+    /// backfilled after upgrade), `None` until read and after a queue change.
+    retained_tracked: Option<bool>,
     /// This entry's APPEND wakes, parallel to `groups` (valid only for the
     /// list they were counted against; frozen into `named` when it goes).
     by_index: Vec<u32>,
@@ -332,6 +337,7 @@ impl QueueCtx {
             queue: Arc::from(queue),
             groups: None,
             dedup_window_us: None,
+            retained_tracked: None,
             by_index: Vec::new(),
             named: Vec::new(),
             all: false,
@@ -412,6 +418,7 @@ impl QueueCache {
             q.freeze();
             q.groups = None;
             q.dedup_window_us = None;
+            q.retained_tracked = None;
         }
     }
 
@@ -965,6 +972,12 @@ impl Shard {
         // Every subscribed group's `pending` gauge (§6.4), and its wake: the
         // group has new work.
         let slot = self.queues.slot(tenant, queue);
+        if crate::rsm::effect::cluster_allows(cx.cluster_version, crate::rsm::effect::VERSION_10)
+            && self.retained_tracked(w, slot)?
+        {
+            key_queue(&mut self.key, tenant, queue, Counter::Retained);
+            self.ctr.add(w, &self.key, n)?;
+        }
         let groups = self.groups_of(w, slot)?;
         for (gi, g) in groups.iter().enumerate() {
             key_group(&mut self.key, tenant, queue, g, Counter::Pending);
@@ -997,6 +1010,20 @@ impl Shard {
             .queue(tenant, queue)?
             .map_or(0, |q| i64::from(q.dedup_window_seconds.max(0)) * 1_000_000);
         self.queues.slots[slot as usize].dedup_window_us = Some(v);
+        Ok(v)
+    }
+
+    /// Whether `(tenant, queue)` tracks `Counter::Retained` from birth (or
+    /// after backfill), cached in the queue slot across commits and cleared on
+    /// [`QueueCache::invalidate`].
+    fn retained_tracked<R: Reads + ?Sized>(&mut self, r: &R, slot: u32) -> Result<bool> {
+        if let Some(v) = self.queues.slots[slot as usize].retained_tracked {
+            return Ok(v);
+        }
+        let q = &self.queues.slots[slot as usize];
+        key_queue(&mut self.key, &q.tenant, &q.queue, Counter::Retained);
+        let v = r.get_raw(Keyspace::Counters, &self.key)?.is_some();
+        self.queues.slots[slot as usize].retained_tracked = Some(v);
         Ok(v)
     }
 
@@ -1291,6 +1318,32 @@ impl Shard {
                 Counter::RetainedBytes,
                 -bytes_freed,
             )?;
+        }
+
+        // Queue-level retained message count (VERSION_10+): keeps
+        // `Counter::Retained` exact on tracked queues (and `Counter::Evicted`
+        // on un-backfilled upgraded queues) so registering a new `all` group
+        // initializes its `Pending` gauge in O(1).
+        if log_start > old_log_start
+            && crate::rsm::effect::cluster_allows(
+                cx.cluster_version,
+                crate::rsm::effect::VERSION_10,
+            )
+        {
+            let end = (p.last_offset + 1).max(0) as u64;
+            let evicted_msgs = end
+                .saturating_sub(old_log_start)
+                .saturating_sub(end.saturating_sub(log_start));
+            if evicted_msgs > 0 {
+                let slot = self.queues.slot(&p.tenant, &p.queue);
+                if self.retained_tracked(w, slot)? {
+                    key_queue(&mut self.key, &p.tenant, &p.queue, Counter::Retained);
+                    self.ctr.add(w, &self.key, -(evicted_msgs as i64))?;
+                } else {
+                    key_queue(&mut self.key, &p.tenant, &p.queue, Counter::Evicted);
+                    self.ctr.add(w, &self.key, evicted_msgs as i64)?;
+                }
+            }
         }
 
         // 3. The dead letters follow the queue's retention: the ones whose
@@ -1803,6 +1856,10 @@ pub(super) struct Pool {
 
 impl Pool {
     pub(super) fn new(workers: usize) -> std::io::Result<Pool> {
+        Self::named(workers, "queen-rsm-apply")
+    }
+
+    pub(super) fn named(workers: usize, prefix: &str) -> std::io::Result<Pool> {
         let shared = Arc::new(PoolShared {
             slots: (0..workers)
                 .map(|_| Slot {
@@ -1826,7 +1883,7 @@ impl Pool {
             // On a spawn failure `pool` drops here and stops the threads
             // already running.
             let t = std::thread::Builder::new()
-                .name(format!("queen-rsm-apply-{}", i + 1))
+                .name(format!("{prefix}-{}", i + 1))
                 .spawn(move || worker(&shared, i))?;
             pool.threads.push(t);
         }
@@ -1966,6 +2023,8 @@ mod tests {
             Counter::LastPushUs,
             Counter::LastPopUs,
             Counter::Consumed,
+            Counter::Evicted,
+            Counter::Retained,
         ] {
             for pid in [0u64, 1, 255, 1 << 40, u64::MAX] {
                 key_partition(&mut k, pid, c);

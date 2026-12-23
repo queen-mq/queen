@@ -522,6 +522,14 @@ pub enum Counter {
     LastPopUs = 7,
     /// Frames delivered at least once: `total_consumed`'s queue-level twin.
     Consumed = 8,
+    /// Retained messages removed from an upgraded queue (before `Retained` was
+    /// backfilled) by `Watermark` advancing `log_start` or partition deletion.
+    Evicted = 9,
+    /// Queue-scoped exact retained message count (`sum(max(0, last_offset + 1
+    /// - log_start))`), tracked from queue creation at VERSION_10+ and after
+    /// one-time backfill on upgraded queues, so registering a new `all` group
+    /// seeds its `Pending` gauge in O(1).
+    Retained = 10,
 }
 
 fn counter_head(out: &mut Vec<u8>, scope: CounterScope) {

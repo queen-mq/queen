@@ -45,7 +45,7 @@ pub mod real;
 mod remote;
 /// The binary transaction body, read and written in one place.
 pub(crate) mod txn_body;
-mod warm;
+pub(crate) mod warm;
 #[cfg(test)]
 pub(crate) use remote::fwd_faults;
 

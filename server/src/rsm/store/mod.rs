@@ -1453,6 +1453,24 @@ pub trait Store: Send + Sync {
     fn refill_txns(&self, _pid: u64, _rows: &[(u64, Vec<u8>)]) -> Result<usize> {
         Ok(0)
     }
+
+    /// Phase 5: whether every cached keyspace is held whole in RAM (no LMDB
+    /// reads on misses).
+    fn cache_whole(&self) -> bool {
+        true
+    }
+
+    /// Phase 5: whether RAM alone can answer `key` in `ks` without touching
+    /// LMDB (`true` when `ks` is not partial or is still complete).
+    fn is_cached(&self, _ks: Keyspace, _key: &[u8]) -> bool {
+        true
+    }
+
+    /// Phase 5: pre-load a batch of partitions (`(pid, warm_append_counters)`)
+    /// into the RAM cache using one short LMDB read transaction. Called in
+    /// parallel before sharded apply so followers and crash replays do not
+    /// stall on single-threaded cold LMDB reads.
+    fn warm_apply_pids(&self, _items: &[(crate::rsm::effect::Pid, bool)]) {}
 }
 
 /// One keyspace's rows in a [`CheckpointCut`]: its dirty sets as they were

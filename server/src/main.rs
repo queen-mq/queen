@@ -141,8 +141,20 @@ async fn bind_when_free(
     rsm::boot_wait::until_free_async(port, || bind_listener(addr)).await
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("build tokio runtime");
+    rt.block_on(async_main());
+    // Bound teardown of any in-flight blocking tasks (cold cache warms,
+    // background group loads) so an overloaded broker exits within seconds of
+    // "shutdown complete" instead of hanging minutes on Tokio's blocking pool
+    // drop.
+    rt.shutdown_timeout(std::time::Duration::from_secs(5));
+}
+
+async fn async_main() {
     #[cfg(target_os = "linux")]
     let thp_off = transparent_huge_pages_off();
     // LOGGING_PLAN.md Phase 0: install the tracing subscriber (honours
@@ -376,6 +388,8 @@ async fn run_raft(cfg: config::Config) {
         let pg_at_signal = std::sync::Arc::clone(&pg_at_signal);
         async move {
             obs::shutdown_signal().await;
+            // Stop cold-cache warm tasks from reading LMDB once SIGTERM lands.
+            rsm::facade::warm::begin_shutdown();
             // The sink drains beside everything below — no new reads, the
             // window in flight committed, its leases given back — rather than
             // after the ephemeral drain and the hand-off, which can take tens

@@ -1095,13 +1095,17 @@ fn over_queue(weak: &std::sync::Weak<Engine>, g: &Group, gen: u64, f: OnPids<'_>
             return;
         }
     };
-    let many = match weak.upgrade() {
-        Some(me) => match first(&me, 0)?.and_then(|p| p.checked_add(LOAD_RANGE)) {
-            Some(at) => first(&me, at)?.is_some(),
-            None => false,
-        },
+    let (store, many) = match weak.upgrade() {
+        Some(me) => {
+            let many = match first(&me, 0)?.and_then(|p| p.checked_add(LOAD_RANGE)) {
+                Some(at) => first(&me, at)?.is_some(),
+                None => false,
+            };
+            (me.store.clone(), many)
+        }
         None => return Ok(()),
     };
+    let _seq = store.sequential_hint();
     let threads = if many { load_threads() } else { 1 };
     std::thread::scope(|s| {
         for _ in 1..threads {
@@ -1109,6 +1113,7 @@ fn over_queue(weak: &std::sync::Weak<Engine>, g: &Group, gen: u64, f: OnPids<'_>
         }
         work();
     });
+    drop(_seq);
     match failed.into_inner().unwrap_or_else(|p| p.into_inner()) {
         Some(e) => Err(e),
         None => Ok(()),

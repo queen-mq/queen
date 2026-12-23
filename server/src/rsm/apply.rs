@@ -659,6 +659,12 @@ pub struct ApplyConfig {
     /// sleeping shard thread costs a wake-up (~5-50 µs), which a handful of
     /// 15 µs effects does not repay. Node-local, like the shard count.
     pub apply_shard_min: usize,
+    /// `QUEEN_RAFT_APPLY_WARM_THREADS` (default 24 from env, 0 in unit-test
+    /// default): worker threads lazily spawned when the store's cache is
+    /// partial (`!store.cache_whole()`) to pre-warm cold partition rows in
+    /// parallel before sharded apply runs (keeps followers at high disk queue
+    /// depth so they never fall behind the leader on cold uniform load).
+    pub apply_warm_threads: usize,
     /// How the trace environment (`rsm/traces.rs`, `<data_dir>/traces`) is
     /// opened: `QUEEN_RAFT_TRACE_MAP_BYTES`. Node-local: it decides how much
     /// address space the map reserves, never what it holds.
@@ -677,6 +683,7 @@ impl Default for ApplyConfig {
             // `from_env` (the shipped binary) defaults to four.
             apply_shards: 1,
             apply_shard_min: 8,
+            apply_warm_threads: 0,
             traces: crate::rsm::traces::TraceOpts::default(),
         }
     }
@@ -720,6 +727,9 @@ impl ApplyConfig {
             // hand-offs).
             apply_shards: env_positive("QUEEN_RAFT_APPLY_SHARDS", 4_usize).min(64),
             apply_shard_min: env_positive("QUEEN_RAFT_APPLY_SHARD_MIN", d.apply_shard_min),
+            apply_warm_threads: crate::config::env_usize("QUEEN_RAFT_APPLY_WARM_THREADS")
+                .unwrap_or(24)
+                .min(64),
             traces: crate::rsm::traces::TraceOpts::from_env(),
         }
     }
@@ -1149,6 +1159,10 @@ pub struct Applier<'s, S: Store> {
     /// hands out no shard writers, and when the threads could not be started:
     /// the runs then execute one shard after another on the apply thread.
     pool: Option<shard::Pool>,
+    /// Parallel pre-warm threads for partial/cached stores (lazily spawned on
+    /// the first cold batch so small/in-RAM stores pay zero threads).
+    warm_pool: Option<shard::Pool>,
+    warm_pool_tried: bool,
     /// Scratch: a counter key for the apply thread's own bumps.
     key: Vec<u8>,
     /// Scratch: one `request_ids` row (B08).
@@ -1157,6 +1171,7 @@ pub struct Applier<'s, S: Store> {
     applied_index: u64,
     applied_term: u64,
     durable_index: u64,
+    cluster_version: u32,
     next_pid: u64,
     kv_version_next: u64,
     /// A move's take in the entry being applied ([`Effect::CountersRaise`]):
@@ -1239,6 +1254,7 @@ impl<'s, S: Store> Applier<'s, S> {
             applied_index,
             applied_term,
             durable_index,
+            cluster_version,
             next_pid,
             kv_version_next,
             last_now_us,
@@ -1248,6 +1264,7 @@ impl<'s, S: Store> Applier<'s, S> {
                 r.applied_index()?,
                 r.applied_term()?,
                 r.durable_index()?,
+                r.cluster_version()?,
                 r.next_pid()?,
                 r.kv_version_next()?,
                 r.last_now_us()?,
@@ -1331,6 +1348,8 @@ impl<'s, S: Store> Applier<'s, S> {
             shards,
             run: shard::Run::new(nshards),
             pool,
+            warm_pool: None,
+            warm_pool_tried: false,
             key: Vec::with_capacity(64),
             req_row: Vec::with_capacity(256),
             cfg,
@@ -1340,6 +1359,7 @@ impl<'s, S: Store> Applier<'s, S> {
             applied_index,
             applied_term,
             durable_index,
+            cluster_version,
             next_pid,
             kv_version_next,
             kv_raise: 0,
@@ -2056,8 +2076,127 @@ impl<'s, S: Store> Applier<'s, S> {
         r
     }
 
+    /// Pre-load cold partitions touched by `self.run` in parallel before the
+    /// apply shards execute, so followers (which skip `intake::warm`) keep high
+    /// disk queue depth instead of stalling on 4 shard threads at QD=4.
+    fn prewarm_run(&mut self, effects: &[Effect]) {
+        if self.store.cache_whole()
+            || self.cfg.apply_warm_threads == 0
+            || self.run.all.len() < 4
+        {
+            return;
+        }
+        let mut cold: Vec<(Pid, bool)> = Vec::new();
+        for &ord in &self.run.all {
+            let (pid, with_counters) = match &effects[ord as usize] {
+                Effect::Append { pid, .. } => (*pid, true),
+                Effect::CursorSet { pid, .. }
+                | Effect::CursorDelete { pid, .. }
+                | Effect::Watermark { pid, .. }
+                | Effect::DlqInsert { pid, .. } => (*pid, false),
+                Effect::Noop
+                | Effect::QueueUpsert { .. }
+                | Effect::QueueDelete { .. }
+                | Effect::GroupUpsert { .. }
+                | Effect::GroupDelete { .. }
+                | Effect::PartitionCreate { .. }
+                | Effect::PartitionDelete { .. }
+                | Effect::DlqDelete { .. }
+                | Effect::KvPut { .. }
+                | Effect::KvDelete { .. }
+                | Effect::TimerUpsert { .. }
+                | Effect::TimerDelete { .. }
+                | Effect::TimerBackoff { .. }
+                | Effect::StreamsQueryUpsert { .. }
+                | Effect::StreamsStatePut { .. }
+                | Effect::StreamsStateDelete { .. }
+                | Effect::TraceAppend { .. }
+                | Effect::TraceExpire { .. }
+                | Effect::FlagSet { .. }
+                | Effect::QuotaSet { .. }
+                | Effect::EphemeralConfigSet { .. }
+                | Effect::EphemeralConfigDelete { .. }
+                | Effect::GarbageAdd { .. }
+                | Effect::DeleteChunk { .. }
+                | Effect::RequestIdsExpire { .. }
+                | Effect::ClusterVersionSet { .. }
+                | Effect::MembershipNote { .. }
+                | Effect::TenantPurge { .. }
+                | Effect::TraceRecord { .. }
+                | Effect::TraceTrim { .. }
+                | Effect::ImportRows { .. }
+                | Effect::CountersRaise { .. }
+                | Effect::MoveUnindex { .. }
+                | Effect::MoveDrop { .. } => continue,
+            };
+            let pk = keys::pid_key(pid);
+            let miss = !self.store.is_cached(Keyspace::Partitions, &pk)
+                || (with_counters
+                    && !self.store.is_cached(
+                        Keyspace::Counters,
+                        &keys::counter_partition_key(pid, Counter::RetainedBytes),
+                    ));
+            if miss {
+                cold.push((pid, with_counters));
+            }
+        }
+        if cold.len() < 4 {
+            return;
+        }
+        // Sort by pid for LMDB B-tree locality and deduplicate, preserving
+        // `with_counters = true` if any effect on that pid is an append.
+        cold.sort_unstable_by_key(|&(pid, _)| pid);
+        let mut write = 0usize;
+        for read in 0..cold.len() {
+            let (pid, wc) = cold[read];
+            if write > 0 && cold[write - 1].0 == pid {
+                cold[write - 1].1 |= wc;
+            } else {
+                cold[write] = (pid, wc);
+                write += 1;
+            }
+        }
+        cold.truncate(write);
+        if cold.len() < 4 {
+            return;
+        }
+        if !self.warm_pool_tried {
+            self.warm_pool_tried = true;
+            match shard::Pool::named(self.cfg.apply_warm_threads, "queen-rsm-warm") {
+                Ok(p) => self.warm_pool = Some(p),
+                Err(e) => tracing::warn!(
+                    target: "rsm",
+                    error = %e,
+                    threads = self.cfg.apply_warm_threads,
+                    "apply: could not spawn pre-warm threads",
+                ),
+            }
+        }
+        let store = self.store;
+        if let Some(pool) = self.warm_pool.as_mut() {
+            let workers = (pool.workers() + 1).min(cold.len().div_ceil(4));
+            if workers > 1 {
+                let chunk_len = cold.len().div_ceil(workers);
+                let mut chunks: Vec<&[(Pid, bool)]> = cold.chunks(chunk_len).collect();
+                let last = chunks.pop().unwrap_or(&[]);
+                let mut jobs: Vec<_> = chunks
+                    .into_iter()
+                    .map(|ch| move || store.warm_apply_pids(ch))
+                    .collect();
+                let mut refs: Vec<&mut (dyn FnMut() + Send)> = jobs
+                    .iter_mut()
+                    .map(|j| j as &mut (dyn FnMut() + Send))
+                    .collect();
+                pool.scope(&mut refs, &mut || store.warm_apply_pids(last));
+                return;
+            }
+        }
+        store.warm_apply_pids(&cold);
+    }
+
     fn execute_run(&mut self, c: &Committed, ecx: &EntryCx) -> Result<()> {
         let effects = &c.entry.effects;
+        self.prewarm_run(effects);
         let first_fail = AtomicU32::new(u32::MAX);
         // 1. The shards: on their threads when there is a pool, more than one
         //    shard has work and the run is big enough; else one after another
@@ -2072,6 +2211,7 @@ impl<'s, S: Store> Applier<'s, S> {
                 engine: self.engine.as_ref(),
                 term: ecx.term,
                 front: self.front.as_ref(),
+                cluster_version: self.cluster_version,
             };
             let ords = &self.run.ords;
             let busy = ords.iter().filter(|o| !o.is_empty()).count();
@@ -2180,6 +2320,7 @@ impl<'s, S: Store> Applier<'s, S> {
             engine: self.engine.as_ref(),
             term: ecx.term,
             front: self.front.as_ref(),
+            cluster_version: self.cluster_version,
         };
         let side = shard::Side::Inline(&self.local_metrics);
         self.shards[s].effect(&mut self.writes, &cx, side, ord, e)
@@ -2350,7 +2491,19 @@ impl<'s, S: Store> Applier<'s, S> {
             Effect::Noop => Ok(()),
 
             Effect::QueueUpsert { tenant, queue, cfg } => {
+                let existed = self.writes.queue(tenant, queue)?.is_some();
                 self.writes.put_queue(tenant, queue, cfg)?;
+                if !existed
+                    && crate::rsm::effect::cluster_allows(
+                        self.cluster_version,
+                        crate::rsm::effect::VERSION_10,
+                    )
+                {
+                    self.writes.set_counter(
+                        &keys::counter_queue(tenant, queue, Counter::Retained),
+                        0,
+                    )?;
+                }
                 // B41: the append path's cached delay (and group list) of the
                 // queue is stale.
                 self.invalidate_queue(tenant, queue);
@@ -2444,6 +2597,10 @@ impl<'s, S: Store> Applier<'s, S> {
                 deleted_at_us,
             } => {
                 for pid in pids {
+                    let already_marked = matches!(
+                        self.writes.garbage(*pid)?,
+                        Some(old) if !matches!(old.scope, GarbageScope::Group { .. })
+                    );
                     let row = GarbageRow {
                         deleted_at_us: *deleted_at_us,
                         scope: scope.clone(),
@@ -2464,7 +2621,7 @@ impl<'s, S: Store> Applier<'s, S> {
                         resume: Vec::new(),
                     };
                     self.writes.put_garbage(*pid, &row)?;
-                    if !matches!(scope, GarbageScope::Group { .. }) {
+                    if !matches!(scope, GarbageScope::Group { .. }) && !already_marked {
                         // Readers and planners ignore a garbage pid from this
                         // point (§5.2 rules), so its share of every surviving
                         // group's `pending` gauge goes now, while the cursors
@@ -2473,6 +2630,18 @@ impl<'s, S: Store> Applier<'s, S> {
                         // the time the partition row goes there is nothing left
                         // to read.
                         self.settle_group_pending(*pid)?;
+                        if row.queue_id.is_some()
+                            && crate::rsm::effect::cluster_allows(
+                                self.cluster_version,
+                                crate::rsm::effect::VERSION_10,
+                            )
+                        {
+                            if let Some(p) = self.writes.partition(*pid)? {
+                                let part_retained =
+                                    (p.last_offset + 1 - p.log_start as i64).max(0);
+                                self.record_queue_eviction(&p.tenant, &p.queue, part_retained)?;
+                            }
+                        }
                     }
                 }
                 Ok(())
@@ -2542,6 +2711,7 @@ impl<'s, S: Store> Applier<'s, S> {
 
             Effect::ClusterVersionSet { version } => {
                 self.writes.set_meta_u32(meta::CLUSTER_VERSION, *version)?;
+                self.cluster_version = *version;
                 Ok(())
             }
             Effect::MembershipNote {
@@ -2807,11 +2977,103 @@ impl<'s, S: Store> Applier<'s, S> {
 
     // -- groups ------------------------------------------------------------
 
+    /// Adjust a queue's retained-message tracking on partition deletion
+    /// (`VERSION_10+`): decrements `Counter::Retained` on tracked queues, or
+    /// increments `Counter::Evicted` on un-backfilled upgraded queues.
+    fn record_queue_eviction(&mut self, tenant: &str, queue: &str, msgs: i64) -> Result<()> {
+        if msgs <= 0
+            || !crate::rsm::effect::cluster_allows(
+                self.cluster_version,
+                crate::rsm::effect::VERSION_10,
+            )
+        {
+            return Ok(());
+        }
+        let ret_key = keys::counter_queue(tenant, queue, Counter::Retained);
+        if self.writes.get_raw(Keyspace::Counters, &ret_key)?.is_some() {
+            self.ctr_add(&ret_key, -msgs)?;
+        } else {
+            self.ctr_add(&keys::counter_queue(tenant, queue, Counter::Evicted), msgs)?;
+        }
+        Ok(())
+    }
+
     /// A just-registered `all` group (see the `GroupUpsert` arm) is seeded at
     /// the retained floor of every partition of the queue: its pending counter
-    /// carries the backlog it inherited. In pid order (deterministic, I2),
-    /// O(partitions), once per group registration.
+    /// carries the backlog it inherited.
+    ///
+    /// At catalogue version 10+:
+    /// - Queues created at version 10+ (or already backfilled) hold an exact
+    ///   `Counter::Retained` row: O(1), zero partition reads.
+    /// - Upgraded queues without `Counter::Retained` yet whose `Pushed == 0`
+    ///   hold 0 retained messages: O(1) and backfilled.
+    /// - Upgraded queues with at most `INHERIT_BACKFILL_MAX` (65,536)
+    ///   partitions run one exact scan, backfill `Counter::Retained` so every
+    ///   later registration is O(1), and stay exact even after prior retention.
+    /// - Upgraded queues larger than `INHERIT_BACKFILL_MAX` fall back to
+    ///   `(Pushed - Evicted).max(0)` so registering a group never stalls the
+    ///   cluster on tens of millions of partitions.
+    ///
+    /// Below version 10, the legacy scan is kept for rolling-upgrade determinism.
     fn inherit_backlog(&mut self, tenant: &str, queue: &str, group: &str) -> Result<()> {
+        if crate::rsm::effect::cluster_allows(self.cluster_version, crate::rsm::effect::VERSION_10)
+        {
+            const INHERIT_BACKFILL_MAX: usize = 65_536;
+            let ret_key = keys::counter_queue(tenant, queue, Counter::Retained);
+            let inherited = if self.writes.get_raw(Keyspace::Counters, &ret_key)?.is_some() {
+                self.ctr_read(&ret_key)?.max(0)
+            } else {
+                let pushed = self.ctr_read(&keys::counter_queue(tenant, queue, Counter::Pushed))?;
+                if pushed <= 0 {
+                    self.writes.set_counter(&ret_key, 0)?;
+                    self.invalidate_queue(tenant, queue);
+                    0
+                } else {
+                    let mut pids: Vec<Pid> = Vec::new();
+                    self.writes.scan_queue_partitions(
+                        tenant,
+                        queue,
+                        None,
+                        INHERIT_BACKFILL_MAX + 1,
+                        &mut |pid| {
+                            pids.push(pid);
+                            true
+                        },
+                    )?;
+                    if pids.len() <= INHERIT_BACKFILL_MAX {
+                        let mut exact: i64 = 0;
+                        for pid in pids {
+                            if self.writes.garbage(pid)?.is_some_and(|g| {
+                                !matches!(g.scope, GarbageScope::Group { .. })
+                            }) {
+                                continue;
+                            }
+                            let Some(p) = self.writes.partition(pid)? else {
+                                continue;
+                            };
+                            if p.last_offset < p.log_start as i64 {
+                                continue;
+                            }
+                            exact += p.last_offset + 1 - p.log_start as i64;
+                        }
+                        self.writes.set_counter(&ret_key, exact)?;
+                        self.invalidate_queue(tenant, queue);
+                        exact
+                    } else {
+                        let evicted =
+                            self.ctr_read(&keys::counter_queue(tenant, queue, Counter::Evicted))?;
+                        (pushed - evicted).max(0)
+                    }
+                }
+            };
+            if inherited > 0 {
+                self.ctr_add(
+                    &keys::counter_group(tenant, queue, group, Counter::Pending),
+                    inherited,
+                )?;
+            }
+            return Ok(());
+        }
         let mut pids: Vec<Pid> = Vec::new();
         self.writes
             .scan_queue_partitions(tenant, queue, None, usize::MAX, &mut |pid| {
@@ -3020,10 +3282,12 @@ impl<'s, S: Store> Applier<'s, S> {
         let (tenant, queue) = (p.tenant.clone(), p.queue.clone());
         let retained = self.ctr_read(&keys::counter_partition(pid, Counter::RetainedBytes))?;
         // The chunked path settled this partition's share of every group's
-        // `pending` gauge at its `GarbageAdd`, while the cursors were still
-        // there to say what it was; a direct `PartitionDelete` (retention's
-        // partition cleanup) settles it here, with everything still in place.
-        if self.writes.garbage(pid)?.is_none() {
+        // `pending` gauge (and `Counter::Evicted`) at its `GarbageAdd`, while
+        // the cursors were still there to say what it was; a direct
+        // `PartitionDelete` (retention's partition cleanup) settles both here,
+        // with everything still in place.
+        let direct_delete = self.writes.garbage(pid)?.is_none();
+        if direct_delete {
             self.settle_group_pending(pid)?;
         }
 
@@ -3082,15 +3346,25 @@ impl<'s, S: Store> Applier<'s, S> {
         // stored. A queue that has already been deleted settled both in
         // [`Applier::queue_delete`], and adding here would resurrect a swept
         // row holding a negative number.
-        if retained != 0 && shard::queue_gauges_live(&self.writes, pid, &tenant, &queue)? {
-            self.ctr_add(
-                &keys::counter_queue(&tenant, &queue, Counter::RetainedBytes),
-                -retained,
-            )?;
-            self.ctr_add(
-                &keys::counter_tenant(&tenant, Counter::RetainedBytes),
-                -retained,
-            )?;
+        let part_retained = if direct_delete {
+            (p.last_offset + 1 - p.log_start as i64).max(0)
+        } else {
+            0
+        };
+        if (retained != 0 || part_retained > 0)
+            && shard::queue_gauges_live(&self.writes, pid, &tenant, &queue)?
+        {
+            if retained != 0 {
+                self.ctr_add(
+                    &keys::counter_queue(&tenant, &queue, Counter::RetainedBytes),
+                    -retained,
+                )?;
+                self.ctr_add(
+                    &keys::counter_tenant(&tenant, Counter::RetainedBytes),
+                    -retained,
+                )?;
+            }
+            self.record_queue_eviction(&tenant, &queue, part_retained)?;
         }
 
         self.writes.del_partition(pid, &p)?;
@@ -4269,12 +4543,16 @@ impl Checkpointer {
         applier.checkpoint_done(d.index, d.result)
     }
 
-    /// Settle every report that has arrived, without waiting.
-    fn poll<S: Store>(&self, applier: &mut Applier<'_, S>) -> Result<()> {
+    /// Settle every report that has arrived, without waiting. Returns the
+    /// longest write duration of any checkpoint settled on this call.
+    fn poll<S: Store>(&self, applier: &mut Applier<'_, S>) -> Result<Option<Duration>> {
+        let mut slowest: Option<Duration> = None;
         while let Ok(d) = self.done.try_recv() {
+            let w = d.write;
             Self::settle(applier, d)?;
+            slowest = Some(slowest.map_or(w, |cur| cur.max(w)));
         }
-        Ok(())
+        Ok(slowest)
     }
 
     /// Wait for the cut in flight, if any, and settle it.
@@ -4352,6 +4630,10 @@ pub(crate) fn run<S: Store>(
     let durable_phase_ms = applier.cfg.durable_phase_ms;
     let mut last_durable = durable_grid(clock, last_commit, durable_period_ms, durable_phase_ms)
         .unwrap_or(last_commit);
+    // When a checkpoint on a large store takes longer than `durable_every_ms`,
+    // keep a breathing gap after it finishes (up to 2 s) instead of firing the
+    // next LMDB sync back-to-back and starving Raft log fsyncs.
+    let mut next_durable_earliest = last_commit;
     if let Some(phase) = durable_phase_ms {
         tracing::info!(
             target: "rsm",
@@ -4394,12 +4676,21 @@ pub(crate) fn run<S: Store>(
         }
         // A cut the checkpoint thread finished since the last turn: its point
         // is durable now (step 3).
-        ckpt.poll(applier)?;
+        let settled_write = ckpt.poll(applier)?;
         // `now` drives the commit/durable/timing CADENCE (load-bearing); the
         // extra `clock.now()` around each stage is metrics-only, so it is gated
         // on the knob (`t0` is `None` when metrics are off).
         let now = clock.now();
-        if applier.durable_due(now.duration_since(last_durable)) && !applier.checkpoint_in_flight()
+        if let Some(write_dur) = settled_write {
+            if let Some(floor) = next_checkpoint_floor(now, write_dur, durable_period_ms) {
+                next_durable_earliest = floor;
+                last_durable = durable_grid(clock, now, durable_period_ms, durable_phase_ms)
+                    .unwrap_or(now);
+            }
+        }
+        if now >= next_durable_earliest
+            && applier.durable_due(now.duration_since(last_durable))
+            && !applier.checkpoint_in_flight()
         {
             let t0 = crate::rsm::timing::enabled().then(|| clock.now());
             match applier.begin_checkpoint()? {
@@ -4429,6 +4720,21 @@ pub(crate) fn run<S: Store>(
             last_timing = now;
         }
     }
+}
+
+/// When a checkpoint's LMDB write+sync takes at least `durable_period_ms`
+/// (on a large store under load), enforce a breathing gap equal to `write_dur`
+/// capped at 2 s before starting the next checkpoint so Raft log fsyncs are
+/// not starved by back-to-back LMDB syncs.
+pub(crate) fn next_checkpoint_floor(
+    now: Instant,
+    write_dur: Duration,
+    durable_period_ms: u64,
+) -> Option<Instant> {
+    if durable_period_ms == 0 || write_dur < Duration::from_millis(durable_period_ms) {
+        return None;
+    }
+    Some(now + write_dur.min(Duration::from_secs(2)))
 }
 
 /// Start the apply thread on its own `std` thread, owning the store.

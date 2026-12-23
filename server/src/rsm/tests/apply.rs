@@ -214,6 +214,7 @@ pub fn cfg() -> ApplyConfig {
         // effects on the shards, so the whole suite checks the sharded path.
         apply_shards: test_shards(),
         apply_shard_min: 1,
+        apply_warm_threads: 0,
         traces: crate::rsm::traces::TraceOpts::default(),
     }
 }
@@ -3516,6 +3517,580 @@ fn a_group_registered_after_the_messages_inherits_every_partitions_backlog() {
         .expect("read");
 }
 
+#[test]
+fn all_group_at_version_10_inherits_backlog_in_o1_without_reading_cold_partitions() {
+    // Regression: registering an `all` group used to scan every partition of
+    // the queue inside apply (freezing every broker for minutes at 100M
+    // partitions). At VERSION_10+, `Counter::Retained` answers in O(1) without
+    // touching cold partition rows, and stays exact across appends, watermarks,
+    // direct PartitionDelete, and chunked GarbageAdd + DeleteChunk.
+    let dir = std::env::temp_dir().join(format!(
+        "queen-apply-o1-inherit-{}",
+        std::process::id(),
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("dir");
+    let store = Arc::new(
+        HeedStore::open(
+            &dir.join("store"),
+            &StoreOpts {
+                map_bytes: Some(64 << 20),
+                cache_bytes: 1,
+                ..Default::default()
+            },
+        )
+        .expect("store"),
+    );
+    let (mut a, _) = Applier::open(
+        store.as_ref(),
+        &dir,
+        cfg(),
+        Arc::new(crate::rsm::apply::NoNotify),
+    )
+    .expect("open");
+
+    // Raise cluster version to VERSION_10, then create queue + 6 partitions.
+    a.apply(
+        &Build::new(BASE_US, 1, 1)
+            .cmd(vec![Effect::ClusterVersionSet {
+                version: u32::from(crate::rsm::effect::VERSION_10),
+            }])
+            .at(1, 1),
+    )
+    .expect("v10");
+    let mut setup = Vec::new();
+    setup.push(Effect::QueueUpsert {
+        tenant: TENANT.into(),
+        queue: QUEUE.into(),
+        cfg: queue_config(BASE_US),
+    });
+    for pid in 1..=6u64 {
+        setup.push(Effect::PartitionCreate {
+            pid,
+            tenant: TENANT.into(),
+            queue: QUEUE.into(),
+            partition: format!("p{pid}"),
+            uuid: [pid as u8; 16],
+            created_at_us: BASE_US + 1,
+        });
+    }
+    a.apply(&Build::new(BASE_US + 1, 1, 10).cmd(setup).at(2, 1))
+        .expect("setup");
+
+    // Append counts: [3, 4, 2, 5, 1, 2] = 17 messages total.
+    let counts = [3u32, 4, 2, 5, 1, 2];
+    let mut next_idx = 3u64;
+    for (i, &c) in counts.iter().enumerate() {
+        let pid = (i + 1) as u64;
+        a.apply(
+            &Build::new(BASE_US + 10 + i as i64, 7, 100 + i as u64 * 10)
+                .cmd(vec![Effect::Append {
+                    pid,
+                    bucket: 1,
+                    base_offset: 0,
+                    count: c,
+                    created_at_us: BASE_US + 10 + i as i64,
+                    hashes: hashes(50 + pid * 10, c),
+                    blob: vec![7; 64 * c as usize],
+                }])
+                .at(next_idx, 1),
+        )
+        .expect("append");
+        next_idx += 1;
+    }
+
+    // Watermarks: evict 2 of 3 from pid 1, and all 4 from pid 2 (total -6 => 11).
+    a.apply(
+        &Build::new(BASE_US + 50, 7, 200)
+            .cmd(vec![
+                Effect::Watermark {
+                    pid: 1,
+                    log_start: 2,
+                    txns_start: 2,
+                    rows: None,
+                },
+                Effect::Watermark {
+                    pid: 2,
+                    log_start: 4,
+                    txns_start: 4,
+                    rows: None,
+                },
+            ])
+            .at(next_idx, 1),
+    )
+    .expect("watermarks");
+    next_idx += 1;
+
+    // Direct PartitionDelete on pid 3 (2 retained => 9 left).
+    a.apply(
+        &Build::new(BASE_US + 60, 7, 210)
+            .cmd(vec![Effect::PartitionDelete { pid: 3 }])
+            .at(next_idx, 1),
+    )
+    .expect("direct delete");
+    next_idx += 1;
+
+    // Chunked GarbageAdd on pid 4 (5 retained => 4 left: 1 on p1, 0 on p2, 1 on p5, 2 on p6).
+    // Note: DeleteChunk has NOT finished yet!
+    a.apply(
+        &Build::new(BASE_US + 70, 7, 220)
+            .cmd(vec![Effect::GarbageAdd {
+                pids: vec![4],
+                scope: GarbageScope::Queue,
+                deleted_at_us: BASE_US + 70,
+            }])
+            .at(next_idx, 1),
+    )
+    .expect("garbage add");
+    next_idx += 1;
+
+    // Durable commit + trim cache so EVERY surviving partition leaves RAM.
+    a.durable_point().expect("durable");
+    store.trim_cache();
+    assert!(!store.cache_whole(), "cache evicted");
+    for pid in [1u64, 2, 5, 6] {
+        assert!(
+            store.peek(Keyspace::Partitions, &keys::pid_key(pid)).is_none(),
+            "pid {pid} must be cold on disk before GroupUpsert"
+        );
+    }
+
+    // Register a new `all` group: must inherit exact 4 WITHOUT loading any cold partition row.
+    let mut meta = group_meta(0, BASE_US + 100);
+    meta.mode = SubscriptionMode::All;
+    a.apply(
+        &Build::new(BASE_US + 100, 7, 230)
+            .cmd(vec![Effect::GroupUpsert {
+                tenant: TENANT.into(),
+                queue: QUEUE.into(),
+                group: "late".into(),
+                meta: meta.clone(),
+            }])
+            .at(next_idx, 1),
+    )
+    .expect("register late");
+    next_idx += 1;
+    a.commit().expect("commit");
+
+    // Surviving partitions must STILL be cold (never touched by inherit_backlog).
+    for pid in [1u64, 2, 5, 6] {
+        assert!(
+            store.peek(Keyspace::Partitions, &keys::pid_key(pid)).is_none(),
+            "O(1) inherit_backlog must not read cold partition pid {pid}"
+        );
+    }
+    store
+        .read(|r| {
+            assert_eq!(
+                r.counter_at(&keys::counter_group(
+                    TENANT,
+                    QUEUE,
+                    "late",
+                    Counter::Pending
+                ))?,
+                4,
+                "exact retained backlog after watermarks, direct delete, and pending garbage"
+            );
+            Ok(())
+        })
+        .expect("read late");
+
+    // Now finish DeleteChunk for pid 4 and register a second `all` group:
+    // must still inherit 4 (no double-counting when partition_delete runs).
+    a.apply(
+        &Build::new(BASE_US + 110, 7, 240)
+            .cmd(vec![Effect::DeleteChunk {
+                pids: vec![4],
+                scope: GarbageScope::Queue,
+                resume: Vec::new(),
+                limit: 1024,
+            }])
+            .at(next_idx, 1),
+    )
+    .expect("delete chunk");
+    next_idx += 1;
+    a.apply(
+        &Build::new(BASE_US + 120, 7, 250)
+            .cmd(vec![Effect::GroupUpsert {
+                tenant: TENANT.into(),
+                queue: QUEUE.into(),
+                group: "late2".into(),
+                meta,
+            }])
+            .at(next_idx, 1),
+    )
+    .expect("register late2");
+    a.commit().expect("commit2");
+    store
+        .read(|r| {
+            assert_eq!(
+                r.counter_at(&keys::counter_group(
+                    TENANT,
+                    QUEUE,
+                    "late2",
+                    Counter::Pending
+                ))?,
+                4,
+                "DeleteChunk tail must not double-count Evicted"
+            );
+            Ok(())
+        })
+        .expect("read late2");
+
+    drop(a);
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn upgraded_queue_with_pre_existing_retention_inherits_exact_backlog_and_backfills_retained() {
+    // Regression: an existing queue whose retention ALREADY deleted messages
+    // before upgrading to VERSION_10 has no `Counter::Retained` row yet. Its
+    // first `all` group registration after upgrade must NOT overcount by
+    // pre-upgrade evictions (`Pushed - 0`); it computes the exact retained
+    // count once, backfills `Counter::Retained`, and every later `all` group
+    // answers in O(1) without touching cold partitions.
+    let dir = std::env::temp_dir().join(format!(
+        "queen-apply-upgraded-inherit-{}",
+        std::process::id(),
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("dir");
+    let store = Arc::new(
+        HeedStore::open(
+            &dir.join("store"),
+            &StoreOpts {
+                map_bytes: Some(64 << 20),
+                cache_bytes: 1,
+                ..Default::default()
+            },
+        )
+        .expect("store"),
+    );
+    let (mut a, _) = Applier::open(
+        store.as_ref(),
+        &dir,
+        cfg(),
+        Arc::new(crate::rsm::apply::NoNotify),
+    )
+    .expect("open");
+
+    // Pre-upgrade (VERSION_8): create queue + 2 partitions, push 10 msgs, evict 7 via Watermark.
+    a.apply(
+        &Build::new(BASE_US, 1, 1)
+            .cmd(vec![Effect::ClusterVersionSet {
+                version: u32::from(crate::rsm::effect::VERSION_8),
+            }])
+            .at(1, 1),
+    )
+    .expect("v8");
+    a.apply(
+        &Build::new(BASE_US + 1, 1, 10)
+            .cmd(vec![
+                Effect::QueueUpsert {
+                    tenant: TENANT.into(),
+                    queue: QUEUE.into(),
+                    cfg: queue_config(BASE_US),
+                },
+                Effect::PartitionCreate {
+                    pid: 1,
+                    tenant: TENANT.into(),
+                    queue: QUEUE.into(),
+                    partition: "p1".into(),
+                    uuid: [1u8; 16],
+                    created_at_us: BASE_US + 1,
+                },
+                Effect::PartitionCreate {
+                    pid: 2,
+                    tenant: TENANT.into(),
+                    queue: QUEUE.into(),
+                    partition: "p2".into(),
+                    uuid: [2u8; 16],
+                    created_at_us: BASE_US + 1,
+                },
+            ])
+            .at(2, 1),
+    )
+    .expect("setup v8");
+    a.apply(
+        &Build::new(BASE_US + 10, 3, 20)
+            .cmd(vec![
+                Effect::Append {
+                    pid: 1,
+                    bucket: 1,
+                    base_offset: 0,
+                    count: 6,
+                    created_at_us: BASE_US + 10,
+                    hashes: hashes(100, 6),
+                    blob: vec![5; 64 * 6],
+                },
+                Effect::Append {
+                    pid: 2,
+                    bucket: 1,
+                    base_offset: 0,
+                    count: 4,
+                    created_at_us: BASE_US + 10,
+                    hashes: hashes(200, 4),
+                    blob: vec![5; 64 * 4],
+                },
+            ])
+            .at(3, 1),
+    )
+    .expect("append v8");
+    a.apply(
+        &Build::new(BASE_US + 20, 3, 30)
+            .cmd(vec![
+                Effect::Watermark {
+                    pid: 1,
+                    log_start: 5, // 1 left
+                    txns_start: 5,
+                    rows: None,
+                },
+                Effect::Watermark {
+                    pid: 2,
+                    log_start: 2, // 2 left
+                    txns_start: 2,
+                    rows: None,
+                },
+            ])
+            .at(4, 1),
+    )
+    .expect("watermark v8");
+    a.commit().expect("commit v8");
+
+    // Verify no Retained or Evicted row existed before upgrade.
+    store
+        .read(|r| {
+            assert!(
+                r.get_raw(
+                    Keyspace::Counters,
+                    &keys::counter_queue(TENANT, QUEUE, Counter::Retained),
+                )?
+                .is_none(),
+                "pre-upgrade queue has no Retained counter yet"
+            );
+            Ok(())
+        })
+        .expect("check pre-upgrade");
+
+    // Upgrade to VERSION_10 and register an `all` group: must inherit exact 3 (not 10!).
+    a.apply(
+        &Build::new(BASE_US + 30, 3, 40)
+            .cmd(vec![Effect::ClusterVersionSet {
+                version: u32::from(crate::rsm::effect::VERSION_10),
+            }])
+            .at(5, 1),
+    )
+    .expect("upgrade v10");
+    let mut meta = group_meta(0, BASE_US + 40);
+    meta.mode = SubscriptionMode::All;
+    a.apply(
+        &Build::new(BASE_US + 40, 3, 50)
+            .cmd(vec![Effect::GroupUpsert {
+                tenant: TENANT.into(),
+                queue: QUEUE.into(),
+                group: "after-upgrade".into(),
+                meta: meta.clone(),
+            }])
+            .at(6, 1),
+    )
+    .expect("register after-upgrade");
+    a.commit().expect("commit g1");
+    store
+        .read(|r| {
+            assert_eq!(
+                r.counter_at(&keys::counter_group(
+                    TENANT,
+                    QUEUE,
+                    "after-upgrade",
+                    Counter::Pending
+                ))?,
+                3,
+                "upgraded queue must inherit exact 3 retained, not 10 pushed"
+            );
+            assert_eq!(
+                r.counter_at(&keys::counter_queue(TENANT, QUEUE, Counter::Retained))?,
+                3,
+                "Retained backfilled for future O(1) registrations"
+            );
+            Ok(())
+        })
+        .expect("read g1");
+
+    // Subsequent appends (+2) and watermark (-1) update the backfilled Retained counter (3+2-1 = 4),
+    // and a second `all` group inherits 4 in O(1) without touching cold partitions!
+    a.apply(
+        &Build::new(BASE_US + 50, 3, 60)
+            .cmd(vec![Effect::Append {
+                pid: 1,
+                bucket: 1,
+                base_offset: 6,
+                count: 2,
+                created_at_us: BASE_US + 50,
+                hashes: hashes(300, 2),
+                blob: vec![6; 128],
+            }])
+            .at(7, 1),
+    )
+    .expect("append post-backfill");
+    a.apply(
+        &Build::new(BASE_US + 60, 3, 70)
+            .cmd(vec![Effect::Watermark {
+                pid: 2,
+                log_start: 3, // evicts 1 more
+                txns_start: 3,
+                rows: None,
+            }])
+            .at(8, 1),
+    )
+    .expect("watermark post-backfill");
+    a.durable_point().expect("durable");
+    store.trim_cache();
+    assert!(store.peek(Keyspace::Partitions, &keys::pid_key(1)).is_none());
+    assert!(store.peek(Keyspace::Partitions, &keys::pid_key(2)).is_none());
+
+    a.apply(
+        &Build::new(BASE_US + 70, 3, 80)
+            .cmd(vec![Effect::GroupUpsert {
+                tenant: TENANT.into(),
+                queue: QUEUE.into(),
+                group: "after-upgrade-2".into(),
+                meta,
+            }])
+            .at(9, 1),
+    )
+    .expect("register after-upgrade-2");
+    a.commit().expect("commit g2");
+
+    assert!(
+        store.peek(Keyspace::Partitions, &keys::pid_key(1)).is_none(),
+        "second all-group registration must stay O(1) without reading cold partitions"
+    );
+    assert!(
+        store.peek(Keyspace::Partitions, &keys::pid_key(2)).is_none(),
+        "second all-group registration must stay O(1) without reading cold partitions"
+    );
+    store
+        .read(|r| {
+            assert_eq!(
+                r.counter_at(&keys::counter_group(
+                    TENANT,
+                    QUEUE,
+                    "after-upgrade-2",
+                    Counter::Pending
+                ))?,
+                4,
+                "exact retained count after post-backfill append and watermark"
+            );
+            Ok(())
+        })
+        .expect("read g2");
+
+    drop(a);
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sharded_apply_with_prewarm_on_cached_store_matches_one_thread() {
+    // Regression: parallel follower pre-warming (`prewarm_run` + `warm_pool`)
+    // on a partial Phase 5 store must produce the exact same state & counters
+    // as single-threaded apply with caching off.
+    let run = |tag: &str, cache_bytes: u64, shards: usize, warm_threads: usize| {
+        let dir = std::env::temp_dir().join(format!(
+            "queen-apply-prewarm-{tag}-{}",
+            std::process::id(),
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let store = Arc::new(
+            HeedStore::open(
+                &dir.join("store"),
+                &StoreOpts {
+                    map_bytes: Some(64 << 20),
+                    cache_bytes,
+                    ..Default::default()
+                },
+            )
+            .expect("store"),
+        );
+        let acfg = ApplyConfig {
+            apply_shards: shards,
+            apply_shard_min: 1,
+            apply_warm_threads: warm_threads,
+            ..cfg()
+        };
+        let (mut a, _) = Applier::open(
+            store.as_ref(),
+            &dir,
+            acfg,
+            Arc::new(crate::rsm::apply::NoNotify),
+        )
+        .expect("open");
+        a.apply(&setup_entry(32, &["g1"], queue_config(BASE_US)))
+            .expect("setup");
+        // Seed every partition, then evict them all from RAM.
+        let mut seed = Vec::new();
+        for pid in 1..=32u64 {
+            seed.push(Effect::Append {
+                pid,
+                bucket: 1,
+                base_offset: 0,
+                count: 2,
+                created_at_us: BASE_US + 10,
+                hashes: hashes(1000 + pid * 10, 2),
+                blob: vec![1; 128],
+            });
+        }
+        a.apply(&Build::new(BASE_US + 10, 33, 100).cmd(seed).at(2, 1))
+            .expect("seed");
+        a.durable_point().expect("durable");
+        store.trim_cache();
+        // Now apply a wide cold batch (triggers prewarm_run on the cached store).
+        let mut batch = Vec::new();
+        for pid in 1..=32u64 {
+            batch.push(Effect::Append {
+                pid,
+                bucket: 1,
+                base_offset: 2,
+                count: 3,
+                created_at_us: BASE_US + 20,
+                hashes: hashes(2000 + pid * 10, 3),
+                blob: vec![2; 192],
+            });
+        }
+        a.apply(&Build::new(BASE_US + 20, 33, 200).cmd(batch).at(3, 1))
+            .expect("cold batch");
+        a.durable_point().expect("durable2");
+        let digest = store
+            .read(|r| {
+                let mut summary = Vec::new();
+                for pid in 1..=32u64 {
+                    let p = r.partition(pid)?.expect("part");
+                    let pushed = r.partition_counter(pid, Counter::Pushed)?;
+                    let bytes = r.partition_counter(pid, Counter::RetainedBytes)?;
+                    summary.push((pid, p.last_offset, pushed, bytes));
+                }
+                let q_pushed = r.counter_at(&keys::counter_queue(TENANT, QUEUE, Counter::Pushed))?;
+                let g_pend = r.counter_at(&keys::counter_group(
+                    TENANT,
+                    QUEUE,
+                    "g1",
+                    Counter::Pending,
+                ))?;
+                Ok((summary, q_pushed, g_pend))
+            })
+            .expect("read");
+        drop(a);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+        digest
+    };
+    let expected = run("ref", 0, 1, 0);
+    let actual = run("prewarm", 1, 4, 4);
+    assert_eq!(actual, expected);
+}
+
 /// The queue, its groups and `parts` partitions, in one entry at index 1.
 fn setup_entry(parts: u64, groups: &[&str], qc: QueueConfig) -> Committed {
     let mut effects = vec![Effect::QueueUpsert {
@@ -3997,4 +4572,93 @@ fn a_frame_an_older_build_wrote_gives_its_bytes_back_from_seg_loc() {
             Ok(())
         })
         .expect("read");
+}
+
+#[test]
+fn adaptive_checkpoint_spacing_adds_bounded_breathing_gap_only_when_slow() {
+    use crate::rsm::apply::next_checkpoint_floor;
+    let now = std::time::Instant::now();
+    // Fast checkpoint (< durable_every_ms): no extra delay.
+    assert_eq!(next_checkpoint_floor(now, Duration::from_millis(80), 250), None);
+    // Disabled period (0): no extra delay.
+    assert_eq!(next_checkpoint_floor(now, Duration::from_millis(500), 0), None);
+    // Slow checkpoint (>= durable_every_ms): breathing gap equals write_dur.
+    assert_eq!(
+        next_checkpoint_floor(now, Duration::from_millis(650), 250),
+        Some(now + Duration::from_millis(650))
+    );
+    // Very slow checkpoint: breathing gap capped at 2 s.
+    assert_eq!(
+        next_checkpoint_floor(now, Duration::from_secs(7), 250),
+        Some(now + Duration::from_secs(2))
+    );
+}
+
+#[test]
+fn moving_cut_reduces_retained_counter_for_skipping_move() {
+    use crate::rsm::moving::Cut;
+    let node = Node::new("cut-retained");
+    let (mut a, _) = open_at(&node);
+    a.apply(
+        &Build::new(BASE_US, 1, 1)
+            .cmd(vec![Effect::ClusterVersionSet {
+                version: u32::from(crate::rsm::effect::VERSION_10),
+            }])
+            .at(1, 1),
+    )
+    .expect("v10");
+    a.apply(
+        &Build::new(BASE_US + 1, 1, 10)
+            .cmd(vec![
+                Effect::QueueUpsert {
+                    tenant: TENANT.into(),
+                    queue: QUEUE.into(),
+                    cfg: queue_config(BASE_US),
+                },
+                Effect::PartitionCreate {
+                    pid: 1,
+                    uuid: uuid(1),
+                    tenant: TENANT.into(),
+                    queue: QUEUE.into(),
+                    partition: "p1".into(),
+                    created_at_us: BASE_US + 1,
+                },
+            ])
+            .at(2, 1),
+    )
+    .expect("setup");
+    a.apply(
+        &Build::new(BASE_US + 10, 2, 20)
+            .cmd(vec![Effect::Append {
+                pid: 1,
+                bucket: 1,
+                base_offset: 0,
+                count: 10,
+                created_at_us: BASE_US + 10,
+                hashes: hashes(900, 10),
+                blob: vec![3; 640],
+            }])
+            .at(3, 1),
+    )
+    .expect("append");
+    a.commit().expect("commit");
+
+    let ret_key = keys::counter_queue(TENANT, QUEUE, Counter::Retained);
+    let cut_retained = node
+        .store()
+        .read(|r| {
+            let raw = r
+                .get_raw(Keyspace::Counters, &ret_key)?
+                .expect("Counter::Retained present");
+            assert_eq!(crate::rsm::store::rows::i64_decode(raw).unwrap(), 10);
+            // Cut pid 1 at floor 6 (skipping offsets 0..6 => 4 messages remain).
+            let cut = Cut::new(r, &[(1, 6)])?;
+            let rewritten = cut.row(Keyspace::Counters, &ret_key, raw);
+            Ok(crate::rsm::store::rows::i64_decode(&rewritten).unwrap())
+        })
+        .expect("cut");
+    assert_eq!(
+        cut_retained, 4,
+        "skipping move must reduce Counter::Retained by cut_msgs so target all-groups inherit exact post-cut backlog"
+    );
 }

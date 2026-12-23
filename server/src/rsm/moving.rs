@@ -1890,6 +1890,16 @@ impl Cut {
             *cut.counters
                 .entry(counter_queue(&p.tenant, &p.queue, Counter::RetainedBytes))
                 .or_default() += skipped;
+            let end = (p.last_offset + 1).max(0) as u64;
+            let cut_msgs = end
+                .saturating_sub(p.log_start)
+                .saturating_sub(end.saturating_sub(f));
+            if cut_msgs > 0 {
+                let ret_key = counter_queue(&p.tenant, &p.queue, Counter::Retained);
+                if r.get_raw(Keyspace::Counters, &ret_key)?.is_some() {
+                    *cut.counters.entry(ret_key).or_default() += cut_msgs;
+                }
+            }
         }
         Ok(cut)
     }

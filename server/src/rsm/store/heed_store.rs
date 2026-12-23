@@ -417,6 +417,164 @@ pub struct HeedStore {
     evictor: Mutex<Evictor>,
     /// This store's share of the process's cache budget.
     cache_slot: CacheSlot,
+    /// Linux `data.mdb` mmap `(addr, len)` for toggling `MADV_RANDOM` (live
+    /// point lookups: 4 KB reads instead of 128 KB kernel read-ahead) vs
+    /// `MADV_NORMAL` (bulk sequential scans like consumer-group loads).
+    #[cfg(target_os = "linux")]
+    map_range: Option<(usize, usize)>,
+    #[cfg(target_os = "linux")]
+    madv_random: AtomicBool,
+    #[cfg(target_os = "linux")]
+    seq_scans: AtomicUsize,
+    #[cfg(target_os = "linux")]
+    madv_lock: Mutex<()>,
+}
+
+/// Keeps `data.mdb`'s mmap in `MADV_NORMAL` for the lifetime of a bulk
+/// sequential scan (e.g. consumer-group loading), then restores `MADV_RANDOM`
+/// once the last concurrent scan finishes.
+pub struct SeqHintGuard<'a> {
+    #[cfg(target_os = "linux")]
+    store: &'a HeedStore,
+    #[cfg(not(target_os = "linux"))]
+    _store: std::marker::PhantomData<&'a HeedStore>,
+}
+
+impl Drop for SeqHintGuard<'_> {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        self.store.end_sequential_hint();
+    }
+}
+
+/// Parse `/proc/self/maps` text for the largest mapping whose pathname equals
+/// `want`. Anonymous mappings have only five fields, so every non-matching or
+/// short line is skipped rather than aborting the scan.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn parse_proc_maps_for_path(maps: &str, want: &str) -> Option<(usize, usize)> {
+    let mut best: Option<(usize, usize)> = None;
+    for line in maps.lines() {
+        // Format: start-end perms offset dev inode [pathname...]
+        let mut parts = line.splitn(6, ' ');
+        let Some(range) = parts.next() else {
+            continue;
+        };
+        let Some(_perms) = parts.next() else {
+            continue;
+        };
+        let Some(_off) = parts.next() else {
+            continue;
+        };
+        let Some(_dev) = parts.next() else {
+            continue;
+        };
+        let Some(_ino) = parts.next() else {
+            continue;
+        };
+        let Some(path) = parts.next().map(str::trim) else {
+            continue;
+        };
+        if path != want {
+            continue;
+        }
+        let Some((s, e)) = range.split_once('-') else {
+            continue;
+        };
+        let (Ok(start), Ok(end)) = (usize::from_str_radix(s, 16), usize::from_str_radix(e, 16))
+        else {
+            continue;
+        };
+        if end > start {
+            let len = end - start;
+            if best.is_none_or(|(_, blen)| len > blen) {
+                best = Some((start, len));
+            }
+        }
+    }
+    best
+}
+
+/// Discover the `(addr, len)` of `dir/data.mdb`'s mmap VMA from
+/// `/proc/self/maps` so `HeedStore` can toggle `MADV_RANDOM` / `MADV_NORMAL`
+/// without affecting sequential `qlog` I/O.
+#[cfg(target_os = "linux")]
+fn find_data_mdb_map(dir: &Path) -> Option<(usize, usize)> {
+    let raw_path = dir.join("data.mdb");
+    let canon = std::fs::canonicalize(&raw_path).unwrap_or(raw_path);
+    let want = canon.to_str()?;
+    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+    parse_proc_maps_for_path(&maps, want)
+}
+
+/// A short-lived LMDB read transaction reused across one bounded warm batch
+/// (never across a full read/scan call, so it never pins pages across
+/// checkpoints). Reopens if a checkpoint cut settled since it opened so
+/// `t.fill`'s settle tag stays current.
+struct WarmTxn<'s> {
+    store: &'s HeedStore,
+    txn: Option<(u64, heed::RoTxn<'s, WithoutTls>)>,
+}
+
+impl<'s> WarmTxn<'s> {
+    fn new(store: &'s HeedStore) -> WarmTxn<'s> {
+        WarmTxn { store, txn: None }
+    }
+
+    fn load_into(&mut self, ks: Keyspace, key: &[u8]) -> Result<Option<RamVal>> {
+        let Some(t) = self.store.ram(ks) else {
+            return Ok(None);
+        };
+        match t.probe(key, |v| self.store.logical(ks, key, v).map(RamVal::from)) {
+            Probe::Hit(Ok(v)) => return Ok(Some(v)),
+            Probe::Hit(Err(m)) => {
+                return Err(self
+                    .store
+                    .corrupt_found(integrity::mismatch_error(ks, key, m, "by a read")));
+            }
+            Probe::Gone => return Ok(None),
+            Probe::Miss if !self.store.is_partial(ks) || self.store.is_complete(ks) => {
+                return Ok(None);
+            }
+            Probe::Miss => {}
+        }
+        StoreMetrics::inc(&self.store.metrics.cache_misses, 1);
+        let now_settled = self.store.settled.load(Ordering::Acquire);
+        let need_open = match &self.txn {
+            Some((tag, _)) => *tag != now_settled,
+            None => true,
+        };
+        if need_open {
+            // Drop any older transaction before opening a new one.
+            self.txn = None;
+            let tag = self.store.settled.load(Ordering::Acquire);
+            let txn = self
+                .store
+                .env
+                .read_txn()
+                .map_err(|e| err(self.store, e))?;
+            self.txn = Some((tag, txn));
+        }
+        let (seen, txn) = self.txn.as_ref().expect("opened above");
+        let seen = *seen;
+        let stored = {
+            let _watch = MapWatch::new(&self.store.sigbus);
+            self.store
+                .db(ks)
+                .get(txn, key)
+                .map_err(|e| err(self.store, e))?
+        };
+        let Some(stored) = stored else {
+            return Ok(None);
+        };
+        let logical = RamVal::from(self.store.open_value(ks, key, stored)?);
+        let val = RamVal::from(stored);
+        #[cfg(test)]
+        run_hook(&AFTER_MISS_READ);
+        t.fill(key, val, || {
+            self.store.settled.load(Ordering::Acquire) == seen
+        });
+        Ok(Some(logical))
+    }
 }
 
 /// Where the eviction sweeps are: one position per keyspace slot, the next
@@ -719,6 +877,7 @@ impl HeedStore {
             .collect();
         let complete: Vec<AtomicBool> = (0..dbs.len()).map(|_| AtomicBool::new(false)).collect();
         let mut avg_val: Vec<u64> = vec![DEFAULT_AVG_VAL; dbs.len()];
+        let lazy;
         {
             let r = env
                 .read_txn()
@@ -732,7 +891,7 @@ impl HeedStore {
                     on_disk += (st.leaf_pages + st.overflow_pages) as u64 * u64::from(st.page_size);
                 }
             }
-            let lazy = opts.cache_bytes > 0 && on_disk > opts.cache_bytes / 2;
+            lazy = opts.cache_bytes > 0 && on_disk > opts.cache_bytes / 2;
             if partial.iter().any(|p| *p) {
                 tracing::info!(
                     target: "rsm",
@@ -780,7 +939,9 @@ impl HeedStore {
 
         let max_key = env.max_key_size();
         let max_readers = env.max_readers();
-        Ok(HeedStore {
+        #[cfg(target_os = "linux")]
+        let map_range = find_data_mdb_map(dir);
+        let store = HeedStore {
             env,
             dbs,
             ram,
@@ -819,7 +980,20 @@ impl HeedStore {
             settled: AtomicU64::new(0),
             cache_budget: AtomicU64::new(opts.cache_bytes),
             cache_slot: CacheSlot::new(),
-        })
+            #[cfg(target_os = "linux")]
+            map_range,
+            #[cfg(target_os = "linux")]
+            madv_random: AtomicBool::new(false),
+            #[cfg(target_os = "linux")]
+            seq_scans: AtomicUsize::new(0),
+            #[cfg(target_os = "linux")]
+            madv_lock: Mutex::new(()),
+        };
+        #[cfg(target_os = "linux")]
+        if lazy {
+            store.enable_madv_random();
+        }
+        Ok(store)
     }
 
     /// TEST ONLY: make the NEXT environment sync fail, the way a disk
@@ -1956,6 +2130,132 @@ impl HeedStore {
             .all(|ks| !self.is_partial(*ks) || self.is_complete(*ks))
     }
 
+    /// Whether RAM alone can answer `key` in `ks` without touching LMDB.
+    pub fn is_cached(&self, ks: Keyspace, key: &[u8]) -> bool {
+        if !self.is_partial(ks) || self.is_complete(ks) {
+            return true;
+        }
+        let Some(t) = self.ram(ks) else {
+            return true;
+        };
+        !matches!(t.probe(key, |_| ()), Probe::Miss)
+    }
+
+    /// Advise the Linux kernel that `data.mdb` accesses are random (`MADV_RANDOM`)
+    /// so each 4 KB B-tree page miss does not trigger 128 KB kernel read-ahead.
+    #[cfg(target_os = "linux")]
+    fn enable_madv_random(&self) {
+        if self.madv_random.load(Ordering::Acquire) {
+            return;
+        }
+        let _g = self.madv_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.madv_random.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let Some((addr, len)) = self.map_range else {
+            tracing::warn!(
+                target: "rsm",
+                dir = %self.dir.display(),
+                "store: data.mdb mmap not found in /proc/self/maps; cannot set MADV_RANDOM",
+            );
+            return;
+        };
+        if self.seq_scans.load(Ordering::Acquire) == 0 {
+            // SAFETY: `self.env` owns the mapping at `(addr, len)` for the
+            // lifetime of `&self`, and `MADV_RANDOM` is strictly advisory.
+            let rc = unsafe { libc::madvise(addr as *mut libc::c_void, len, libc::MADV_RANDOM) };
+            if rc == 0 {
+                tracing::info!(
+                    target: "rsm",
+                    dir = %self.dir.display(),
+                    map_gb = len >> 30,
+                    "store: data.mdb mmap set to MADV_RANDOM for cached point lookups",
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn end_sequential_hint(&self) {
+        let _g = self.madv_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.seq_scans.fetch_sub(1, Ordering::AcqRel) == 1
+            && self.madv_random.load(Ordering::Acquire)
+        {
+            if let Some((addr, len)) = self.map_range {
+                let _ = unsafe { libc::madvise(addr as *mut libc::c_void, len, libc::MADV_RANDOM) };
+            }
+        }
+    }
+
+    /// Switch `data.mdb`'s mmap to `MADV_NORMAL` while a bulk sequential scan
+    /// runs (e.g. consumer-group loading), then restore `MADV_RANDOM` when the
+    /// last concurrent guard drops.
+    pub fn sequential_hint(&self) -> SeqHintGuard<'_> {
+        #[cfg(target_os = "linux")]
+        {
+            let _g = self.madv_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            if self.seq_scans.fetch_add(1, Ordering::AcqRel) == 0
+                && self.madv_random.load(Ordering::Acquire)
+            {
+                if let Some((addr, len)) = self.map_range {
+                    let _ =
+                        unsafe { libc::madvise(addr as *mut libc::c_void, len, libc::MADV_NORMAL) };
+                }
+            }
+            SeqHintGuard { store: self }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            SeqHintGuard {
+                _store: std::marker::PhantomData,
+            }
+        }
+    }
+
+    /// Warm a command's rows using ONE short LMDB read transaction for the
+    /// whole batch (refreshed only if a cut settles), stopping early whenever
+    /// `should_stop()` returns true (deadline elapsed or shutdown started).
+    pub fn warm_with_session(
+        &self,
+        mut should_stop: impl FnMut() -> bool,
+        mut f: impl FnMut(&mut dyn FnMut(Keyspace, &[u8]) -> Result<Option<RamVal>>) -> Result<()>,
+    ) -> Result<()> {
+        if self.cache_whole() || should_stop() {
+            return Ok(());
+        }
+        self.check_poison()?;
+        let mut wt = WarmTxn::new(self);
+        let mut touch = |ks: Keyspace, k: &[u8]| -> Result<Option<RamVal>> {
+            if should_stop() {
+                return Ok(None);
+            }
+            wt.load_into(ks, k)
+        };
+        f(&mut touch)
+    }
+
+    /// Pre-load `(pid, warm_append_counters)` rows into the Phase 5 cache in
+    /// one short LMDB read transaction.
+    pub fn warm_apply_pids(&self, items: &[(crate::rsm::effect::Pid, bool)]) {
+        use super::keys::{self, Counter};
+        // Only `RetainedBytes` is partition-scoped on `Append` (`apply::partition_scoped`).
+        const APPEND_COUNTERS: [Counter; 1] = [Counter::RetainedBytes];
+        if items.is_empty() || self.cache_whole() || self.check_poison().is_err() {
+            return;
+        }
+        let mut wt = WarmTxn::new(self);
+        for &(pid, with_counters) in items {
+            let pk = keys::pid_key(pid);
+            let _ = wt.load_into(Keyspace::Partitions, &pk);
+            if with_counters {
+                for c in APPEND_COUNTERS {
+                    let ck = keys::counter_partition_key(pid, c);
+                    let _ = wt.load_into(Keyspace::Counters, &ck);
+                }
+            }
+        }
+    }
+
     /// A read of `key` that never leaves RAM: `Some(row or none)` when RAM
     /// can answer, `None` when only LMDB can (a cached keyspace's miss). The
     /// logical bytes.
@@ -2044,6 +2344,10 @@ impl HeedStore {
         }
         StoreMetrics::inc(&self.metrics.cache_evicted_rows, total.rows);
         self.cache_slot.report(self.cache_used(&ev.avg_val));
+        #[cfg(target_os = "linux")]
+        if total.rows > 0 {
+            self.enable_madv_random();
+        }
         total
     }
 }
@@ -2220,6 +2524,18 @@ impl Store for HeedStore {
 
     fn trim_cache(&self) {
         HeedStore::trim_cache(self);
+    }
+
+    fn cache_whole(&self) -> bool {
+        HeedStore::cache_whole(self)
+    }
+
+    fn is_cached(&self, ks: Keyspace, key: &[u8]) -> bool {
+        HeedStore::is_cached(self, ks, key)
+    }
+
+    fn warm_apply_pids(&self, items: &[(crate::rsm::effect::Pid, bool)]) {
+        HeedStore::warm_apply_pids(self, items);
     }
 }
 

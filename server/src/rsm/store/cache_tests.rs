@@ -704,3 +704,80 @@ fn a_kept_miss_snapshot_is_not_read_after_a_cut_settles() {
     drop(s);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `HeedStore::warm_with_session` reuses one LMDB read transaction across a
+/// short batch while no cut settles, reopens it once a cut settles, and never
+/// caches a stale row read before a settle (`AFTER_MISS_READ`).
+#[test]
+fn warm_session_reopens_snapshot_after_a_cut_settles_and_never_caches_stale_rows() {
+    let dir = tmp("warm-session-settle");
+    let s = std::sync::Arc::new(HeedStore::open(&dir, &opts(1)).expect("open"));
+    let (a, b) = (keys::cursors(10, "a"), keys::cursors(11, "b"));
+    {
+        let mut w = s.write().expect("write");
+        w.put_raw(Keyspace::Cursors, &a, b"a1").expect("put a");
+        w.put_raw(Keyspace::Cursors, &b, b"b1").expect("put b");
+        w.durable_commit().expect("durable");
+    }
+    assert!(s.peek(Keyspace::Cursors, &a).is_none(), "a left RAM");
+    assert!(s.peek(Keyspace::Cursors, &b).is_none(), "b left RAM");
+
+    // While `a` is mid-miss, a cut updates BOTH `a` and `b` and settles.
+    let (s2, a2, b2) = (s.clone(), a.clone(), b.clone());
+    AFTER_MISS_READ.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move || {
+            let mut w = s2.write().expect("write");
+            w.put_raw(Keyspace::Cursors, &a2, b"a2").expect("put a2");
+            w.put_raw(Keyspace::Cursors, &b2, b"b2").expect("put b2");
+            w.durable_commit().expect("durable2");
+        }))
+    });
+
+    let mut seen_b = None;
+    s.warm_with_session(
+        || false,
+        |touch| {
+            let _ = touch(Keyspace::Cursors, &a)?;
+            // `b` is loaded in the SAME session after the cut settled:
+            // WarmTxn must reopen its RoTxn and read `b2`, not `b1`.
+            seen_b = touch(Keyspace::Cursors, &b)?.map(|v| v.to_vec());
+            Ok(())
+        },
+    )
+    .expect("warm");
+    assert!(
+        AFTER_MISS_READ.with(|h| h.borrow().is_none()),
+        "hook ran"
+    );
+    assert_eq!(seen_b.as_deref(), Some(&b"b2"[..]), "WarmTxn reopened after settle");
+    assert!(
+        s.peek(Keyspace::Cursors, &a).flatten().as_deref() != Some(&b"a1"[..]),
+        "stale a1 must never be cached"
+    );
+    assert_eq!(get(&s, Keyspace::Cursors, &a).as_deref(), Some(&b"a2"[..]));
+    assert_eq!(get(&s, Keyspace::Cursors, &b).as_deref(), Some(&b"b2"[..]));
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn parse_proc_maps_skips_anonymous_vmas_and_finds_data_mdb() {
+    let maps = "\
+555555554000-555555558000 r--p 00000000 08:01 1001                       /usr/local/bin/queen
+555555800000-555555821000 rw-p 00000000 00:00 0                          [heap]
+7f0000000000-7f0000004000 rw-p 00000000 00:00 0
+7f1000000000-7f1000001000 r--s 00000000 08:01 2002                       /data/store/lock.mdb
+7f2000000000-7f4000000000 r--s 00000000 08:01 2003                       /data/my store/data.mdb
+7fff00000000-7fff00002000 r-xp 00000000 00:00 0                          [vdso]
+";
+    let got = super::heed_store::parse_proc_maps_for_path(maps, "/data/my store/data.mdb");
+    assert_eq!(
+        got,
+        Some((0x7f20_0000_0000usize, 0x20_0000_0000usize)),
+        "must skip anonymous VMAs (5 fields) and handle spaces in pathname"
+    );
+    assert_eq!(
+        super::heed_store::parse_proc_maps_for_path(maps, "/data/other/data.mdb"),
+        None
+    );
+}
