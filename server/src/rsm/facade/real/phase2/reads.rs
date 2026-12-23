@@ -1402,6 +1402,9 @@ impl RaftFacade {
                 Field::Json(json!(rec.trace_id.map(|x| uuid_bytes_to_string(&x)))),
             ),
             ("producerSub", Field::Json(json!(rec.producer_sub))),
+        // Asked for by the partition a filtered group was handed it under, it
+        // is a message of the queue the group filters.
+        let shown = crate::rsm::route::shown_name(&part.row.queue);
             (
                 "headers",
                 Field::Json(match &rec.headers {
@@ -1420,10 +1423,10 @@ impl RaftFacade {
                 Field::Json(json!(uuid_bytes_to_string(&part.row.uuid))),
             ),
             ("partition", Field::Json(json!(part.row.partition))),
-            ("queue", Field::Json(json!(part.row.queue))),
+            ("queue", Field::Json(json!(shown))),
             (
                 "queuePath",
-                Field::Json(json!(format!("{}/{}", part.row.queue, part.row.partition))),
+                Field::Json(json!(format!("{shown}/{}", part.row.partition))),
             ),
             (
                 "namespace",
@@ -3495,7 +3498,10 @@ fn trace_fields(
     let message_id = json!(e.message_id.map(|x| uuid_bytes_to_string(&x)));
     let created_at = json!(crate::rsm::planner::timers::iso_us(e.created_at_us));
     let (queue_name, partition_name) = location
-        .map(|(q, p)| (Some(q), Some(p)))
+        .map(|(q, p)| {
+            let shown = crate::rsm::route::shown_name(&q).to_string();
+            (Some(shown), Some(p))
+        })
         .unwrap_or((None, None));
     vec![
         ("traceId", Field::Json(trace_id.clone())),

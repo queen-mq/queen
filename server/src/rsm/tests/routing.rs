@@ -2435,6 +2435,47 @@ async fn no_listing_or_walk_shows_a_hidden_queue() {
             shared["queues"]
         ));
     }
+    // One message by the partition its group was handed it under, and the
+    // traces written to it there.
+    let gb = pop(&facade, "lagsrc", Some("gb"), group_options(None, "new"))
+        .await
+        .expect("pop");
+    let m = &messages(&gb)[0];
+    let at = format!(
+        "{}/{}",
+        m["partitionId"].as_str().expect("partition"),
+        m["transactionId"].as_str().expect("txn")
+    );
+    let (status, one) = api(
+        &facade,
+        "GET",
+        &format!("/api/v1/messages/{at}"),
+        None,
+        Value::Null,
+    )
+    .await;
+    if status != 200 || one["queue"] != "lagsrc" || one["queuePath"] != "lagsrc/p3" {
+        wrong.push(format!("the message {at}: {status} {one}"));
+    }
+    let trace = json!({"partitionId":m["partitionId"],"transactionId":m["transactionId"],
+        "consumerGroup":"gb","traceNames":["n"],"eventType":"info","data":{}});
+    let (status, out) = api(&facade, "POST", "/api/v1/traces", None, trace).await;
+    assert!((200..300).contains(&status), "{status} {out}");
+    for path in [
+        format!("/api/v1/traces/{at}"),
+        "/api/v1/traces/by-name/n".to_string(),
+    ] {
+        let (_, v) = api(&facade, "GET", &path, None, Value::Null).await;
+        let rows = v["events"].as_array().or_else(|| v["traces"].as_array());
+        let queues: Vec<&Value> = rows
+            .into_iter()
+            .flatten()
+            .map(|e| &e["queue_name"])
+            .collect();
+        if queues != ["lagsrc"] {
+            wrong.push(format!("{path}: {v}"));
+        }
+    }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
