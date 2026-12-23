@@ -1842,8 +1842,25 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
                 Effect::EphemeralConfigDelete { tenant, queue } => {
                     step_ephs.insert((tenant.clone(), queue.clone()), None);
                 }
+                // The records after an import's rows are judged by them.
+                Effect::ImportRows { rows } => {
+                    for row in rows {
+                        match owner::imported_name(row) {
+                            Some(owner::ImportedName::Queue(t, q, label)) => {
+                                step_queues.insert((t, q), label);
+                            }
+                            Some(owner::ImportedName::Partition(pid, Some(tq))) => {
+                                step_parts.insert(pid, tq);
+                            }
+                            // No records come with a row that goes
+                            // (`plan_import`).
+                            Some(owner::ImportedName::Partition(_, None)) | None => {}
+                        }
+                    }
+                }
                 // They change no owner a later effect is judged by. A move's
-                // do, and its commands are not judged here (`Command::plan`).
+                // other commands do, and are not judged here
+                // (`Command::plan`).
                 Effect::Noop
                 | Effect::GroupUpsert { .. }
                 | Effect::GroupDelete { .. }
@@ -1874,7 +1891,6 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
                 | Effect::TenantPurge { .. }
                 | Effect::TraceRecord { .. }
                 | Effect::TraceTrim { .. }
-                | Effect::ImportRows { .. }
                 | Effect::CountersRaise { .. }
                 | Effect::MoveUnindex { .. }
                 | Effect::MoveDrop { .. } => {}

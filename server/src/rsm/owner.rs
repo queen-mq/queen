@@ -37,8 +37,11 @@
 //!   group's: they stay where they were written. Segment locations are the
 //!   node's, and so were the rows about segment files.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+
 use crate::namespaces::{self, CATALOG_KV_NS, CROSS_KV_NS};
-use crate::rsm::effect::{Effect, Pid, QueueConfig};
+use crate::rsm::effect::{Effect, ImportedRow, Pid, QueueConfig};
 use crate::rsm::store::keys::{self, CounterScope};
 use crate::rsm::store::{rows, Keyspace, Reads, Result as StoreResult, TypedReads};
 
@@ -91,6 +94,11 @@ impl Owner {
 /// effect does not say. The planner answers from its overlay, apply from the
 /// store it is writing, a copy from the store it reads.
 pub trait OwnerReads {
+    /// Whose a queue is that has no row here: the default namespace's, where
+    /// a first contact makes it.
+    fn missing_queue(&self, tenant: &str) -> Owner {
+        Owner::ns(tenant, namespaces::DEFAULT)
+    }
     /// The label of queue `queue` of `tenant`: `None` when no such queue
     /// exists, `Some(None)` for a queue with no label.
     fn queue_label(&self, tenant: &str, queue: &str) -> Option<Option<String>>;
@@ -150,8 +158,8 @@ pub fn namespace_of_config(cfg: &QueueConfig) -> &str {
 /// there, a timer's fire too).
 pub fn queue_owner(r: &dyn OwnerReads, tenant: &str, queue: &str) -> Owner {
     match r.queue_label(tenant, queue) {
-        Some(Some(label)) => Owner::ns(tenant, &label),
-        _ => Owner::ns(tenant, namespaces::DEFAULT),
+        Some(label) => Owner::ns(tenant, label.as_deref().unwrap_or(namespaces::DEFAULT)),
+        None => r.missing_queue(tenant),
     }
 }
 
@@ -361,6 +369,7 @@ pub fn effect_owners(e: &Effect, r: &dyn OwnerReads, out: &mut Vec<Owner>) {
             tenant, namespace, ..
         } => out.push(Owner::ns(tenant, namespace)),
         Effect::ImportRows { rows } => {
+            let r = &Importing::new(r, rows);
             for row in rows {
                 let Some(ks) = crate::rsm::store::Keyspace::ALL.get(row.ks as usize) else {
                     continue;
@@ -380,6 +389,108 @@ pub fn effect_owners(e: &Effect, r: &dyn OwnerReads, out: &mut Vec<Owner>) {
                 }
             }
         }
+    }
+}
+
+/// What the rows of an import are judged by: the queues and partitions the
+/// import itself brings, then those that are here. A namespace's queue comes
+/// with its groups and partitions, which only the queue's row says the owner
+/// of. A queue that neither has says nothing of whose a row of it is, least of
+/// all the default namespace's: no first contact made it.
+struct Importing<'a> {
+    here: &'a dyn OwnerReads,
+    queues: RefCell<HashMap<(String, String), Option<Option<String>>>>,
+    parts: RefCell<HashMap<Pid, Option<(String, String)>>>,
+}
+
+impl<'a> Importing<'a> {
+    fn new(here: &'a dyn OwnerReads, import: &[ImportedRow]) -> Importing<'a> {
+        let mut queues = HashMap::new();
+        let mut parts = HashMap::new();
+        for row in import {
+            match imported_name(row) {
+                Some(ImportedName::Queue(t, q, Some(label))) => {
+                    queues.insert((t, q), Some(label));
+                }
+                Some(ImportedName::Partition(pid, Some(tq))) => {
+                    parts.insert(pid, Some(tq));
+                }
+                // A delete is judged by the row it removes, which is here.
+                _ => {}
+            }
+        }
+        Importing {
+            here,
+            queues: RefCell::new(queues),
+            parts: RefCell::new(parts),
+        }
+    }
+}
+
+impl OwnerReads for Importing<'_> {
+    fn missing_queue(&self, _tenant: &str) -> Owner {
+        Owner::Group
+    }
+
+    fn queue_label(&self, tenant: &str, queue: &str) -> Option<Option<String>> {
+        let k = (tenant.to_string(), queue.to_string());
+        let mut known = self.queues.borrow_mut();
+        known
+            .entry(k)
+            .or_insert_with(|| self.here.queue_label(tenant, queue))
+            .clone()
+    }
+
+    fn partition_queue(&self, pid: Pid) -> Option<(String, String)> {
+        let mut known = self.parts.borrow_mut();
+        known
+            .entry(pid)
+            .or_insert_with(|| self.here.partition_queue(pid))
+            .clone()
+    }
+
+    fn kv_alias(&self, tenant: &str, kv_ns: &str) -> Option<String> {
+        self.here.kv_alias(tenant, kv_ns)
+    }
+
+    fn lock_alias(&self, tenant: &str, name: &str) -> Option<String> {
+        self.here.lock_alias(tenant, name)
+    }
+
+    fn row_value(&self, ks: Keyspace, key: &[u8]) -> Option<Vec<u8>> {
+        self.here.row_value(ks, key)
+    }
+
+    fn has_placement(&self, tenant: &str, ns: &str) -> bool {
+        self.here.has_placement(tenant, ns)
+    }
+}
+
+/// What an imported row says that others are judged by.
+pub(crate) enum ImportedName {
+    /// Tenant, name and label of a queue (`None`: the queue goes).
+    Queue(String, String, Option<Option<String>>),
+    /// Id, and tenant and queue, of a partition (`None`: it goes).
+    Partition(Pid, Option<(String, String)>),
+}
+
+/// The queue or partition that `row` brings or takes away; `None` for a row of
+/// another keyspace, and for one that does not read as its keyspace's.
+pub(crate) fn imported_name(row: &ImportedRow) -> Option<ImportedName> {
+    let value = row.value.as_deref();
+    match Keyspace::ALL.get(row.ks as usize)? {
+        Keyspace::Queues => {
+            let (t, at) = keys::read_name(&row.key, 0)?;
+            let (q, _) = keys::read_name(&row.key, at)?;
+            let cfg = value.map(rows::queue_decode).transpose().ok()?;
+            Some(ImportedName::Queue(t, q, cfg.map(|c| c.namespace)))
+        }
+        Keyspace::Partitions => {
+            let part = value.map(rows::partition_decode).transpose().ok()?;
+            let named = part.map(|p| (p.tenant, p.queue));
+            Some(ImportedName::Partition(keys::pid_of(&row.key)?, named))
+        }
+        _ => None,
     }
 }
 

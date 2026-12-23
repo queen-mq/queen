@@ -2219,6 +2219,118 @@ fn a_home_and_a_namespace_of_its_tenant_never_come_together() {
     }
 }
 
+/// A namespace moves to the sub-cluster its tenant's home has just left, which
+/// still keeps the home's copy. The partitions and groups of a queue say whose
+/// they are by its row, which comes with them. Until 2026-12-23 they were
+/// judged before it was there, as the home's, gone from there: every member of
+/// the sub-cluster refused the entry and stopped, again at each start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_namespace_moves_to_where_its_tenants_home_has_just_left() {
+    let dir = scratch("in-after-the-home");
+    let gs = open_groups(&dir, 50).await;
+    orders_in(&gs, 1).await;
+    moves_of(&gs, "m-home", "", 0, 1).await;
+    let groups = MoveGroups {
+        home: gs[1].clone(),
+        ..groups_of(&gs, 1, 0)
+    };
+    let sp = spec("m-in", "billing", 1, 0);
+    let out = mover::run(&groups, sp, MoveOptions::default(), &|_p| {}).await;
+    drop(groups);
+    let health = gs[0].health().to_json();
+    out.unwrap_or_else(|e| panic!("{} {}; the group: {health}", e.code, e.message));
+    let got = pop_p0(&router_of(&gs), "all", 1_000).await;
+    let n = got["messages"].as_array().map_or(0, Vec::len);
+    assert_eq!(n, 20, "billing's messages, where the home was");
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A timer outlives its queue, and makes it again when it fires. In a group
+/// that the tenant's home has just left that write is not for the group to
+/// make, and it goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_timer_of_a_deleted_queue_stops_no_sub_cluster() {
+    let dir = scratch("timer-of-a-deleted");
+    let gs = open_groups(&dir, 50).await;
+    let r = router_of(&gs);
+    let (s, b) = api(&r, "PUT", "/api/v1/namespaces/billing", json!({"group": 0})).await;
+    assert!(s < 300, "billing is placed in the home's group: {s} {b}");
+    orders_in(&gs, 0).await;
+    let timer = |key: &str, ms: u64| {
+        json!({"op": "schedule", "queue": "billing.orders", "timerKey": key,
+               "delayMs": ms, "txn": format!("tm-{key}"), "payload": "aGk="})
+    };
+    let timers = crate::rsm::facade::TimersReq {
+        ops: vec![timer("soon", 1_500), timer("cancelled", 600_000)],
+        producer_sub: None,
+    };
+    gs[0].timers_apply(ctx(), timers).await.expect("timers");
+    let queue = "/api/v1/resources/queues/billing.orders";
+    let (s, b) = api(&r, "DELETE", queue, Value::Null).await;
+    assert!(s < 300, "the queue goes: {s} {b}");
+    moves_of(&gs, "m-home", "", 0, 1).await;
+    let cancel = crate::rsm::facade::TimersReq {
+        ops: vec![json!({"op": "cancel", "queue": "billing.orders", "timerKey": "cancelled"})],
+        producer_sub: None,
+    };
+    let cancelled = gs[0].timers_apply(ctx(), cancel).await;
+    tokio::time::sleep(Duration::from_millis(3_000)).await;
+    let place = crate::rsm::planner::catalog::CatalogOp::Place {
+        namespace: "ledger".into(),
+        group: 0,
+    };
+    let next = gs[0].catalog_change(ctx(), place).await;
+    let health = gs[0].health().to_json();
+    next.unwrap_or_else(|e| panic!("the group goes on: {e}; {health}; {cancelled:?}"));
+    drop(r);
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An import with a row that is not for this group to take now (here of a
+/// namespace that left it) is refused before it is proposed: the move fails,
+/// and the sub-cluster goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_import_of_what_is_not_its_own_stops_no_sub_cluster() {
+    let dir = scratch("import-of-another");
+    let gs = open_groups(&dir, 50).await;
+    orders_in(&gs, 1).await;
+    moves_of(&gs, "m-out", "billing", 1, 0).await;
+    let sp = spec("m-rates", "rates", 0, 1);
+    let g1: &dyn Rsm = &*gs[1];
+    let arrive = MoveOp::Arrive {
+        spec: sp.clone(),
+        aliases: Vec::new(),
+    };
+    let write = |op: MoveOp| g1.moving(ctx(), MoveReq::Write(op));
+    write(arrive).await.expect("rates arrives");
+    let foreign = gs[0].with_store_for_test(|r| {
+        let key = crate::rsm::store::keys::queues(TENANT, "billing.orders");
+        let queues = crate::rsm::store::Keyspace::Queues.slot() as u8;
+        crate::rsm::moving::rows_at(r, vec![(queues, key)])
+    });
+    let import = MoveOp::Import {
+        spec: sp,
+        rows: foreign,
+        appends: Vec::new(),
+    };
+    let out = write(import).await;
+    assert!(
+        matches!(out, Err(RsmError::Retry { .. })),
+        "a row of billing, which left: {out:?}"
+    );
+    let place = crate::rsm::planner::catalog::CatalogOp::Place {
+        namespace: "ledger".into(),
+        group: 1,
+    };
+    let next = g1.catalog_change(ctx(), place).await;
+    let health = g1.health().to_json();
+    next.unwrap_or_else(|e| panic!("the group goes on: {e}; {health}"));
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A group accepts a namespace before its tenant's home places it there. One
 /// that the home then placed elsewhere (two nodes placed it at once) lives
 /// where the home says, also once the home moves to the group that accepted

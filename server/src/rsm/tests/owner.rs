@@ -5,7 +5,8 @@
 //!   move would copy for a namespace are exactly the rows owned by it: the
 //!   walk by prefixes finds them all, and finds nothing of anyone else;
 //! - an effect names its owners: a configure that moves a queue's label names
-//!   both namespaces, the broker's own KV namespaces are the group's;
+//!   both namespaces, the broker's own KV namespaces are the group's, a move's
+//!   import is judged by the rows it brings;
 //! - the KV expiry index keeps two keys that share an expiry instant and a
 //!   version apart (a row that arrived by a move keeps its version);
 //! - a lease tag names a group up to the cap, and the largest partition id is
@@ -21,7 +22,7 @@ use serde_json::{json, Value};
 
 use crate::namespaces;
 use crate::rsm::batcher::BatcherConfig;
-use crate::rsm::effect::{Effect, GroupMeta, Pid, SubscriptionMode};
+use crate::rsm::effect::{Effect, GroupMeta, ImportedRow, Pid, SubscriptionMode};
 use crate::rsm::facade::groups::{group_place, placement_with};
 use crate::rsm::facade::real::RaftFacade;
 use crate::rsm::facade::{
@@ -451,6 +452,77 @@ fn an_effect_names_its_owners() {
     assert_eq!(owners(&e), vec![Owner::Tenant(TENANT.into())]);
     assert!(Owner::Tenant(TENANT.into()).covers(&NsKey::new(TENANT, "billing")));
     assert!(!Owner::Group.covers(&NsKey::new(TENANT, "billing")));
+}
+
+/// The rows of an import are judged by the queues and partitions it brings
+/// before those that are here. A row of a queue that neither has is not the
+/// default namespace's: the import that brought it was one of its namespace.
+#[test]
+fn an_import_is_judged_by_the_rows_it_brings() {
+    use crate::rsm::store::{keys, rows};
+    let row = |ks: Keyspace, key: Vec<u8>, value: Vec<u8>| ImportedRow {
+        ks: ks.slot() as u8,
+        key,
+        value: Some(value),
+    };
+    let queue = |name: &str, label: &str| {
+        let mut cfg = super::samples::queue_config();
+        cfg.namespace = Some(label.into());
+        let key = keys::queues(TENANT, name);
+        row(Keyspace::Queues, key, rows::queue_encode(&cfg))
+    };
+    let part = |pid: Pid, queue: &str| {
+        let p = rows::PartitionRow {
+            uuid: [9; 16],
+            tenant: TENANT.into(),
+            queue: queue.into(),
+            partition: "p0".into(),
+            last_offset: 3,
+            log_start: 0,
+            txns_start: 0,
+            last_write_at_us: 1,
+            oldest_live_at_us: Some(1),
+            created_at_us: 1,
+            last_created_at_us: 1,
+            rows_start: 0,
+            unrowed_bytes: 0,
+        };
+        let key = keys::pid_key(pid).to_vec();
+        row(Keyspace::Partitions, key, rows::partition_encode(&p))
+    };
+    let group = |queue: &str| row(Keyspace::Groups, keys::groups(TENANT, queue, "g"), vec![1]);
+    let cursor = |pid: Pid| row(Keyspace::Cursors, keys::cursors(pid, "g"), vec![1]);
+    let judged = |rows: Vec<ImportedRow>| owners(&Effect::ImportRows { rows });
+    // Queue `new` is nowhere, and comes as one of `ledger`.
+    let whole = vec![
+        queue("new", "ledger"),
+        group("new"),
+        part(9, "new"),
+        cursor(9),
+    ];
+    assert_eq!(judged(whole), vec![ns("ledger")]);
+    // Whichever comes first in it.
+    let upside_down = vec![
+        cursor(9),
+        part(9, "new"),
+        group("new"),
+        queue("new", "ledger"),
+    ];
+    assert_eq!(judged(upside_down), vec![ns("ledger")]);
+    // `plain` and partition 7 are here, as another namespace's.
+    let over = vec![
+        queue("plain", "ledger"),
+        group("plain"),
+        part(7, "plain"),
+        cursor(7),
+    ];
+    assert_eq!(judged(over), vec![ns("ledger")]);
+    // What is here judges the rows that come alone.
+    assert_eq!(judged(vec![group("plain")]), vec![ns("")]);
+    assert_eq!(judged(vec![cursor(7)]), vec![ns("billing")]);
+    // A queue nobody knows.
+    let unknown = vec![group("new"), part(9, "new"), cursor(9)];
+    assert_eq!(judged(unknown), vec![Owner::Group]);
 }
 
 fn kv_row(version: u64, expires: i64) -> KvRow {

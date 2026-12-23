@@ -909,12 +909,18 @@ impl Command {
         if active_moves {
             self.guard(p, ov)?;
         }
+        // A move's own commands change who owns what, all but its imports:
+        // those bring rows as another group sent them.
         let check_backstop = active_moves
-            && !matches!(
-                self,
-                Command::Catalog(c)
-                    if matches!(c.op, crate::rsm::planner::catalog::CatalogOp::Move(_))
-            );
+            && match self {
+                Command::Catalog(c) => match &c.op {
+                    crate::rsm::planner::catalog::CatalogOp::Move(op) => {
+                        matches!(op, crate::rsm::moving::MoveOp::Import { .. })
+                    }
+                    _ => true,
+                },
+                _ => true,
+            };
         let saved = check_backstop.then(|| ov.save());
         let res = match self {
             Command::Push(c) => p.plan_push(ov, c),
