@@ -255,6 +255,14 @@ impl KvNum {
         KvNum::Float(self.to_f64() + other.to_f64())
     }
 
+    /// False for a sum past what an `f64` holds: no JSON number says it.
+    pub fn is_finite(self) -> bool {
+        match self {
+            KvNum::Dec(..) => true,
+            KvNum::Float(f) => f.is_finite(),
+        }
+    }
+
     pub fn cmp_num(self, other: KvNum) -> std::cmp::Ordering {
         match Self::aligned(self, other) {
             Some((a, b, _)) => a.cmp(&b),
@@ -1397,7 +1405,9 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         // the PURE comparison of delta against min/max; with a row (expired or
         // live), the update branch by the resulting value — the same thing on
         // an effective zero, so one test covers both.
-        let ok = type_ok && within(next);
+        // A sum no number can say (past 1.8e308) has a limit too: written, it
+        // would read as 0.
+        let ok = type_ok && next.is_finite() && within(next);
         if ok {
             let version = *next_version;
             *next_version += 1;

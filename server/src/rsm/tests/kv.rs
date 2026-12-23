@@ -475,6 +475,28 @@ fn incr_over_an_expired_non_numeric_row_restarts_and_a_live_one_is_type() {
     assert_eq!(t["value"].as_i64(), Some(0));
 }
 
+/// Past the largest number a double holds there is no number to write: the
+/// increment is refused with the current value. It was written as 0 and
+/// answered `applied: true`.
+#[test]
+fn an_increment_past_the_largest_number_does_not_apply() {
+    let mut c = Cell::new("kv-incr-huge");
+    let add = |c: &mut Cell, id: u64, delta: Value| {
+        one(
+            c,
+            id,
+            json!({"op":"incr","ns":"kvhuge","key":"n","delta":delta,"forever":true}),
+        )
+    };
+    assert!(applied(&add(&mut c, 1, json!(1e308))));
+    let r = add(&mut c, 2, json!(1e308));
+    assert!(!applied(&r) && reason(&r) == "limit", "{r}");
+    assert_eq!(r["value"].as_f64(), Some(1e308), "{r}");
+    let r = add(&mut c, 3, json!(-1e308));
+    assert!(applied(&r), "the way back is open: {r}");
+    assert_eq!(r["value"].as_f64(), Some(0.0), "{r}");
+}
+
 #[test]
 fn the_ttl_of_incr_is_create_only() {
     let mut c = Cell::new("kv-incr-ttl");
