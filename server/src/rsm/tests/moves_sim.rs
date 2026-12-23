@@ -115,6 +115,10 @@ pub(super) async fn count(
     (sure, unsure)
 }
 
+fn now_ms() -> i64 {
+    crate::util::unix_ms() as i64
+}
+
 /// Reads `queue` as group `audit` and acks: a message whose ack was answered
 /// comes back never. What was acked, by partition and number.
 pub(super) async fn audit(
@@ -122,8 +126,9 @@ pub(super) async fn audit(
     queue: &'static str,
     stop: Arc<AtomicBool>,
 ) -> BTreeSet<(String, u64)> {
-    let mut acked = BTreeSet::new();
+    let mut acked: BTreeMap<(String, u64), (i64, Value)> = BTreeMap::new();
     while !stop.load(Ordering::Relaxed) {
+        let asked = now_ms();
         let Some(got) = take(&r, queue, Some("audit"), 5).await else {
             tokio::time::sleep(Duration::from_millis(5)).await;
             continue;
@@ -135,11 +140,16 @@ pub(super) async fn audit(
             (w.to_string(), n.parse::<u64>().expect("n"))
         };
         for m in &msgs {
-            assert!(
-                !acked.contains(&of(m)),
-                "{:?} of {queue} was acked, and came back",
-                of(m)
-            );
+            if let Some((at, said)) = acked.get(&of(m)) {
+                panic!(
+                    "{:?} of {queue} was acked at {at}, {said}, and came back at {}, asked for at \
+                     {asked}: {m}, lease {}, partition {}",
+                    of(m),
+                    now_ms(),
+                    got["leaseId"],
+                    got["partitionId"]
+                );
+            }
         }
         let acks: Vec<Value> = msgs
             .iter()
@@ -158,12 +168,12 @@ pub(super) async fn audit(
             let said = parse(&out.body);
             for (m, a) in msgs.iter().zip(said.as_array().into_iter().flatten()) {
                 if a["success"] == true {
-                    acked.insert(of(m));
+                    acked.insert(of(m), (now_ms(), a.clone()));
                 }
             }
         }
     }
-    acked
+    acked.into_keys().collect()
 }
 
 /// Takes tasks (an ack in `billing`), sends each on (a push in `core`) and

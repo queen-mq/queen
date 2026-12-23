@@ -503,10 +503,24 @@ async fn sim_a_home_and_a_namespace_move_under_traffic_and_faults() {
         let (placed, homed) = (join_all(placed).await, join_all(homed).await);
         let works = join_all(works).await;
         let mut acked = 0;
+        // When each move's steps ended, to hold against a message that came back.
+        let mut moves: Vec<MoveRow> = sim.rows().await.moves.into_values().collect();
+        moves.sort_by_key(|m| m.started_us);
+        let moves: Vec<String> = moves
+            .iter()
+            .map(|m| {
+                let steps = m.steps.iter().map(|s| (s.step.as_str(), s.at_us / 1000));
+                let steps: Vec<_> = steps.collect();
+                format!(
+                    "{:?} {} to {}: {} {steps:?}",
+                    m.namespace, m.from, m.to, m.step
+                )
+            })
+            .collect();
         for a in audits {
             acked += a
                 .await
-                .unwrap_or_else(|e| panic!("seed {seed:#x}: {e}"))
+                .unwrap_or_else(|e| panic!("seed {seed:#x}: {e}; the moves: {moves:#?}"))
                 .len();
         }
         let leaders = [sim.leader(0).await.clone(), sim.leader(1).await.clone()];
