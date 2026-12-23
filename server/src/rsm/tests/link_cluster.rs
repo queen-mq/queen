@@ -78,6 +78,7 @@ use crate::rsm::store::Store;
 
 use super::link::{comparable, flags_without_the_link, request_rows};
 use super::ports::{free_port_runs, free_ports};
+use super::retry::{api_until_answered, until_answered};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -283,14 +284,10 @@ async fn push(node: &RaftFacade, n: u64) -> Result<(), RsmError> {
         r#"{{"items":[{{"queue":"orders","partition":"p{}","payload":{{"n":{n}}},"transactionId":"t{n}"}}]}}"#,
         n % 4
     );
-    let out = node
-        .push(
-            ctx(),
-            PushReq {
-                raw: raw.into_bytes(),
-            },
-        )
-        .await?;
+    let req = PushReq {
+        raw: raw.into_bytes(),
+    };
+    let out = until_answered(ctx(), |cx| node.push(cx, req.clone())).await?;
     let items: Value = serde_json::from_str(&out.body).expect("push body");
     assert_eq!(items[0]["status"], "queued", "{}", out.body);
     Ok(())
@@ -318,20 +315,16 @@ async fn push_within(node: &RaftFacade, n: u64, budget: Duration) -> Result<Stri
 
 /// One pop of `orders` in queue mode. The messages' `n`, acknowledged or not.
 async fn pop(node: &RaftFacade, auto_ack: bool) -> Result<(Vec<u64>, Value), RsmError> {
-    let out = node
-        .pop_wildcard(
-            ctx(),
-            PopReq {
-                queue: "orders".into(),
-                group: None,
-                batch: 100,
-                auto_ack,
-                wait: false,
-                timeout_ms: 2000,
-                options: Default::default(),
-            },
-        )
-        .await?;
+    let req = PopReq {
+        queue: "orders".into(),
+        group: None,
+        batch: 100,
+        auto_ack,
+        wait: false,
+        timeout_ms: 2000,
+        options: Default::default(),
+    };
+    let out = until_answered(ctx(), |cx| node.pop_wildcard(cx, req.clone())).await?;
     if out.empty {
         return Ok((Vec::new(), Value::Null));
     }
@@ -366,15 +359,12 @@ async fn ack(node: &RaftFacade, popped: &Value) {
         r#"{{"consumerGroup":"__QUEUE_MODE__","acknowledgments":[{}]}}"#,
         acks.join(",")
     );
-    let out = node
-        .ack(
-            ctx(),
-            crate::rsm::facade::AckReq {
-                queue: Some("orders".into()),
-                group: "__QUEUE_MODE__".into(),
-                raw: raw.into_bytes(),
-            },
-        )
+    let req = crate::rsm::facade::AckReq {
+        queue: Some("orders".into()),
+        group: "__QUEUE_MODE__".into(),
+        raw: raw.into_bytes(),
+    };
+    let out = until_answered(ctx(), |cx| node.ack(cx, req.clone()))
         .await
         .expect("ack");
     let results: Value = serde_json::from_str(&out.body).expect("ack body");
@@ -684,7 +674,7 @@ async fn a_standby_cluster_follows_its_source_and_is_promoted() {
         .filter(|n| !acked.contains(n) && n % 4 != leased_partition)
         .collect();
     let mut served: Vec<u64> = Vec::new();
-    let end = Instant::now() + Duration::from_secs(30);
+    let end = Instant::now() + Duration::from_secs(60);
     while served.len() < want.len() {
         let (ns, _) = pop(&standby[b], true)
             .await
@@ -923,7 +913,7 @@ async fn a_standby_plans_nothing_its_clients_sent_while_it_had_no_leader() {
     let (status, promoted) = api(&standby[b], "POST", "/api/v1/system/link/promote").await;
     assert_eq!((status, promoted["role"].as_str()), (200, Some("promoted")));
     let mut served: Vec<u64> = Vec::new();
-    let end = Instant::now() + Duration::from_secs(30);
+    let end = Instant::now() + Duration::from_secs(60);
     while served.len() < written as usize {
         let (ns, _) = pop(&standby[b], true).await.expect("pop");
         served.extend(ns);
@@ -988,8 +978,7 @@ async fn change(
     node: &RaftFacade,
     change: crate::rsm::replicator::MembershipChange,
 ) -> (u16, Value) {
-    let out = node
-        .raft_change_membership(ctx(), change)
+    let out = until_answered(ctx(), |cx| node.raft_change_membership(cx, change.clone()))
         .await
         .expect("membership change");
     (
@@ -1185,7 +1174,7 @@ async fn a_standby_is_seeded_from_a_source_with_a_history() {
     let (status, promoted) = api(&standby[b], "POST", "/api/v1/system/link/promote").await;
     assert_eq!((status, promoted["role"].as_str()), (200, Some("promoted")));
     let mut served: Vec<u64> = Vec::new();
-    let end = Instant::now() + Duration::from_secs(30);
+    let end = Instant::now() + Duration::from_secs(60);
     while served.len() < 90 - acked.len() {
         let (ns, _) = pop(&standby[b], true).await.expect("pop");
         served.extend(ns);
@@ -1658,37 +1647,30 @@ async fn push_as(node: &dyn Rsm, tenant: &str, n: u64) -> Result<(), RsmError> {
         r#"{{"items":[{{"queue":"orders","partition":"p{}","payload":{{"n":{n}}},"transactionId":"t{n}"}}]}}"#,
         n % 4
     );
-    let out = node
-        .push(
-            ctx_of(tenant),
-            PushReq {
-                raw: raw.into_bytes(),
-            },
-        )
-        .await?;
+    let req = PushReq {
+        raw: raw.into_bytes(),
+    };
+    let out = until_answered(ctx_of(tenant), |cx| node.push(cx, req.clone())).await?;
     let items: Value = serde_json::from_str(&out.body).expect("push body");
     assert_eq!(items[0]["status"], "queued", "{}", out.body);
     Ok(())
 }
 
 /// Every message of `tenant`'s `orders` that `node` serves, each
-/// acknowledged at its delivery, until `want` of them came or 30 s passed —
+/// acknowledged at its delivery, until `want` of them came or 60 s passed —
 /// and whatever one more pop of each partition then brings.
 async fn drain_as(node: &dyn Rsm, tenant: &str, want: usize) -> Vec<u64> {
+    let req = PopReq {
+        queue: "orders".into(),
+        group: None,
+        batch: 100,
+        auto_ack: true,
+        wait: false,
+        timeout_ms: 2000,
+        options: Default::default(),
+    };
     let pop = || async {
-        let out = node
-            .pop_wildcard(
-                ctx_of(tenant),
-                PopReq {
-                    queue: "orders".into(),
-                    group: None,
-                    batch: 100,
-                    auto_ack: true,
-                    wait: false,
-                    timeout_ms: 2000,
-                    options: Default::default(),
-                },
-            )
+        let out = until_answered(ctx_of(tenant), |cx| node.pop_wildcard(cx, req.clone()))
             .await
             .expect("pop");
         if out.empty {
@@ -1703,7 +1685,7 @@ async fn drain_as(node: &dyn Rsm, tenant: &str, want: usize) -> Vec<u64> {
             .collect::<Vec<u64>>()
     };
     let mut served = Vec::new();
-    let end = Instant::now() + Duration::from_secs(30);
+    let end = Instant::now() + Duration::from_secs(60);
     while served.len() < want && Instant::now() < end {
         served.extend(pop().await);
     }

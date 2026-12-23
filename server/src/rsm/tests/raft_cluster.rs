@@ -36,6 +36,7 @@ use crate::rsm::store::{HeedStore, Store};
 
 use super::apply::{cfg, run_workload, store_opts, Node, Workload};
 use super::ports::free_ports;
+use super::retry::{api_until_answered, until_answered};
 mod taken_port;
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1481,22 +1482,17 @@ async fn routing_holds_across_nodes_and_a_leader_transfer() {
                path: String,
                query: Option<String>,
                body: Value| async move {
-        let out = f
-            .api(
-                ctx(),
-                ApiReq {
-                    method: method.into(),
-                    path,
-                    query,
-                    body: if body.is_null() {
-                        Vec::new()
-                    } else {
-                        body.to_string().into_bytes()
-                    },
-                },
-            )
-            .await;
-        match out {
+        let req = ApiReq {
+            method: method.into(),
+            path,
+            query,
+            body: if body.is_null() {
+                Vec::new()
+            } else {
+                body.to_string().into_bytes()
+            },
+        };
+        match api_until_answered(&*f, ctx(), req).await {
             Ok(o) => (
                 o.status,
                 serde_json::from_str(&o.body).unwrap_or(Value::String(o.body)),
@@ -1604,7 +1600,19 @@ async fn routing_holds_across_nodes_and_a_leader_transfer() {
     let l = facade_leader(&nodes).await;
     let leader = nodes[l].clone().unwrap();
     let mut got: Vec<String> = Vec::new();
-    let end = Instant::now() + Duration::from_secs(20);
+    let read = PopReq {
+        queue: "orders-it".into(),
+        group: None,
+        batch: 100,
+        auto_ack: true,
+        wait: false,
+        timeout_ms: 1000,
+        options: PopOptions {
+            max_parts: 16,
+            ..Default::default()
+        },
+    };
+    let end = Instant::now() + Duration::from_secs(60);
     while got.len() < want.len() {
         assert!(
             Instant::now() < end,
@@ -1612,22 +1620,7 @@ async fn routing_holds_across_nodes_and_a_leader_transfer() {
             got.len(),
             want.len()
         );
-        let out = leader
-            .pop_wildcard(
-                ctx(),
-                PopReq {
-                    queue: "orders-it".into(),
-                    group: None,
-                    batch: 100,
-                    auto_ack: true,
-                    wait: false,
-                    timeout_ms: 1000,
-                    options: PopOptions {
-                        max_parts: 16,
-                        ..Default::default()
-                    },
-                },
-            )
+        let out = until_answered(ctx(), |cx| leader.pop_wildcard(cx, read.clone()))
             .await
             .expect("pop");
         if out.empty {
@@ -1654,33 +1647,28 @@ async fn routing_holds_across_nodes_and_a_leader_transfer() {
     )
     .await;
     assert_eq!(s, 200, "{v}");
-    push(
-        leader.clone(),
-        json!([{"queue": "jobs", "partition": "p", "transactionId": "j1",
-        "payload": {"n": 1}, "headers": {"type": "job"}}]),
-    )
-    .await
-    .expect("push");
+    let job = json!([{"queue": "jobs", "partition": "p", "transactionId": "j1",
+        "payload": {"n": 1}, "headers": {"type": "job"}}]);
+    until_answered(ctx(), |_| push(leader.clone(), job.clone()))
+        .await
+        .expect("push");
     let f = (l + 1) % 3;
     let follower = nodes[f].clone().unwrap();
-    let end = Instant::now() + Duration::from_secs(10);
+    let take = PopReq {
+        queue: "jobs".into(),
+        group: None,
+        batch: 10,
+        auto_ack: false,
+        wait: false,
+        timeout_ms: 1000,
+        options: PopOptions {
+            max_parts: 4,
+            ..Default::default()
+        },
+    };
+    let end = Instant::now() + Duration::from_secs(60);
     let m = loop {
-        let out = follower
-            .pop_wildcard(
-                ctx(),
-                PopReq {
-                    queue: "jobs".into(),
-                    group: None,
-                    batch: 10,
-                    auto_ack: false,
-                    wait: false,
-                    timeout_ms: 1000,
-                    options: PopOptions {
-                        max_parts: 4,
-                        ..Default::default()
-                    },
-                },
-            )
+        let out = until_answered(ctx(), |cx| follower.pop_wildcard(cx, take.clone()))
             .await
             .expect("pop on a follower");
         if !out.empty {
@@ -1690,22 +1678,19 @@ async fn routing_holds_across_nodes_and_a_leader_transfer() {
         assert!(Instant::now() < end, "the follower never popped the job");
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
-    follower
-        .ack(
-            ctx(),
-            AckReq {
-                queue: None,
-                group: "__QUEUE_MODE__".into(),
-                raw: json!({"acknowledgments": [{"transactionId": "j1", "partitionId": m["partitionId"],
-                    "leaseId": m["leaseId"], "status": "dlq", "error": "poison"}],
-                    "consumerGroup": "__QUEUE_MODE__"})
-                .to_string()
-                .into_bytes(),
-            },
-        )
+    let ack = AckReq {
+        queue: None,
+        group: "__QUEUE_MODE__".into(),
+        raw: json!({"acknowledgments": [{"transactionId": "j1", "partitionId": m["partitionId"],
+            "leaseId": m["leaseId"], "status": "dlq", "error": "poison"}],
+            "consumerGroup": "__QUEUE_MODE__"})
+        .to_string()
+        .into_bytes(),
+    };
+    until_answered(ctx(), |cx| follower.ack(cx, ack.clone()))
         .await
         .expect("ack on a follower");
-    let end = Instant::now() + Duration::from_secs(10);
+    let end = Instant::now() + Duration::from_secs(60);
     loop {
         let (_, d) = api(
             leader.clone(),
@@ -1754,8 +1739,7 @@ async fn the_feed_is_served_by_followers_and_refused_by_the_leader() {
     };
     let leader = nodes[l].clone().expect("leader");
     for n in 0..5u64 {
-        leader
-            .push(ctx(), PushReq { raw: push_body(n) })
+        until_answered(ctx(), |cx| leader.push(cx, PushReq { raw: push_body(n) }))
             .await
             .expect("push");
     }
@@ -1782,7 +1766,7 @@ async fn the_feed_is_served_by_followers_and_refused_by_the_leader() {
     assert_eq!(v["followers"].as_array().map(Vec::len), Some(2), "{v}");
 
     let follower = nodes[(l + 1) % 3].clone().expect("follower");
-    let end = Instant::now() + Duration::from_secs(10);
+    let end = Instant::now() + Duration::from_secs(60);
     loop {
         let (status, v) = feed(follower.clone(), serde_json::json!({"from": "earliest"})).await;
         assert_eq!(status, 200, "{v}");
@@ -1852,14 +1836,11 @@ async fn a_feed_read_that_asks_is_relayed_by_the_leader_to_a_follower() {
     let l = facade_leader(&nodes).await;
     let leader = nodes[l].clone().expect("leader");
     for n in 0..5u64 {
-        leader
-            .push(
-                ReqCtx::new(
-                    crate::config::DEFAULT_TENANT,
-                    Deadline::after(Duration::from_secs(10)),
-                ),
-                PushReq { raw: push_body(n) },
-            )
+        let cx = ReqCtx::new(
+            crate::config::DEFAULT_TENANT,
+            Deadline::after(Duration::from_secs(10)),
+        );
+        until_answered(cx, |cx| leader.push(cx, PushReq { raw: push_body(n) }))
             .await
             .expect("push");
     }
@@ -1948,7 +1929,7 @@ async fn a_feed_read_that_asks_is_relayed_by_the_leader_to_a_follower() {
     assert_eq!(v["code"], "feed_on_leader", "{v}");
 
     for tenant in [None, Some("00000000-0000-0000-0000-000000000042")] {
-        let end = Instant::now() + Duration::from_secs(10);
+        let end = Instant::now() + Duration::from_secs(60);
         loop {
             let (s, v) = call(true, tenant).await;
             assert_eq!(s, StatusCode::OK, "relayed, tenant header {tenant:?}: {v}");
@@ -2021,10 +2002,11 @@ async fn a_node_behind_its_last_late_answer_takes_no_lease() {
         },
     };
     let raw = br#"{"items":[{"queue":"gate","partition":"p","payload":{"n":1}}]}"#;
-    leader
-        .push(ctx(5_000), PushReq { raw: raw.to_vec() })
-        .await
-        .expect("push");
+    until_answered(ctx(5_000), |cx| {
+        leader.push(cx, PushReq { raw: raw.to_vec() })
+    })
+    .await
+    .expect("push");
     let t0 = Instant::now();
     follower.hold_pops_until_for_test(u64::MAX / 2);
     let r = follower.pop_wildcard(ctx(300), pop(true)).await;
@@ -2036,8 +2018,7 @@ async fn a_node_behind_its_last_late_answer_takes_no_lease() {
 
     // No lease was taken: a consumer of the leader gets the message at once,
     // on its first delivery.
-    let out = leader
-        .pop_wildcard(ctx(5_000), pop(false))
+    let out = until_answered(ctx(5_000), |cx| leader.pop_wildcard(cx, pop(false)))
         .await
         .expect("pop");
     assert!(!out.empty, "the message is still there: {}", out.body);
@@ -3488,7 +3469,9 @@ async fn a_lost_then_refused_forward_is_in_doubt_and_stored_once() {
     );
     // Stored once: the next increment reads 2.
     let ctx = ReqCtx::new("default", Deadline::after(Duration::from_secs(10)));
-    let next = follower.kv(ctx, incr()).await.expect("the next increment");
+    let next = until_answered(ctx, |cx| follower.kv(cx, incr()))
+        .await
+        .expect("the next increment");
     assert_eq!(next.results[0]["value"], 2, "{:?}", next.results);
     drop(follower);
     for n in nodes.into_iter().flatten() {

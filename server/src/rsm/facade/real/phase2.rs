@@ -241,8 +241,15 @@ impl RaftFacade {
     /// follower's frame limit it never replicates (the planner refuses it,
     /// `check_planned_size`). The chunks are not atomic together: each route
     /// orders its effects so that a retry finishes what an interrupted run
-    /// left. Every chunk after the first gets its own request id: a command
-    /// that repeated one would be answered as the first, not applied.
+    /// left.
+    ///
+    /// The last command has the caller's request id, every other one an id of
+    /// its own ([`next_command`]): the caller's is recorded once everything is
+    /// done, and not before. A route can run twice: when a member's answer is
+    /// lost, the node that asked it asks another member, with the same id.
+    /// Until 2026-12-23 the first command had that id. The second run, which
+    /// reads what is left, was answered for its first command what the first
+    /// run had recorded: the rows it named stayed, behind a success.
     pub(super) async fn submit_effects_chunked(
         &self,
         ctx: &ReqCtx,
@@ -252,27 +259,19 @@ impl RaftFacade {
         const MAX_BYTES: usize = 8 * 1024 * 1024;
         let mut chunk: Vec<Effect> = Vec::new();
         let mut bytes = 0usize;
-        let mut sent = 0usize;
-        let mut ctx_n = ctx.clone();
         for e in effects {
             let b = crate::rsm::planner::keycheck::planned_bytes(std::slice::from_ref(&e));
             if !chunk.is_empty() && (chunk.len() >= MAX_EFFECTS || bytes + b > MAX_BYTES) {
-                if sent > 0 {
-                    ctx_n.request_id = crate::util::uuidv7_bytes();
-                }
-                self.submit_effects(&ctx_n, std::mem::take(&mut chunk))
+                // Not the last one: `e` comes after it.
+                self.submit_effects(&next_command(ctx), std::mem::take(&mut chunk))
                     .await?;
-                sent += 1;
                 bytes = 0;
             }
             bytes += b;
             chunk.push(e);
         }
         if !chunk.is_empty() {
-            if sent > 0 {
-                ctx_n.request_id = crate::util::uuidv7_bytes();
-            }
-            self.submit_effects(&ctx_n, chunk).await?;
+            self.submit_effects(ctx, chunk).await?;
         }
         Ok(())
     }

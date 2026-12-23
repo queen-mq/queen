@@ -33,6 +33,7 @@ use crate::rsm::facade::{
 use crate::rsm::moving::{MoveOp, MoveOut, MoveReq, MoveSpec};
 use crate::rsm::owner::{for_each_row, NsKey};
 
+use super::retry::until_answered;
 const TENANT: &str = "acme";
 const TENANT_GROUPS: usize = 1;
 const NS_GROUPS: usize = 2;
@@ -835,20 +836,19 @@ pub(super) async fn prepare_part(
 
 /// The finish of step `step` in group `g`, as decided.
 pub(super) async fn finish_part(g: &dyn Rsm, step: &str, commit: bool, body: &Value) {
-    g.transaction(
-        ReqCtx {
-            cross: Some(crate::rsm::facade::CrossRole::Finish {
-                step: step.into(),
-                commit,
-            }),
-            ..ctx()
-        },
-        crate::rsm::facade::TxnReq {
-            raw: body.to_string().into_bytes(),
-        },
-    )
-    .await
-    .expect("finish");
+    let cx = ReqCtx {
+        cross: Some(crate::rsm::facade::CrossRole::Finish {
+            step: step.into(),
+            commit,
+        }),
+        ..ctx()
+    };
+    let req = crate::rsm::facade::TxnReq {
+        raw: body.to_string().into_bytes(),
+    };
+    until_answered(cx, |cx| g.transaction(cx, req.clone()))
+        .await
+        .expect("finish");
 }
 
 fn short_ctx(ms: u64) -> ReqCtx {
@@ -3984,12 +3984,12 @@ async fn a_driver_dead_at_any_step_leaves_one_owner_once_settled() {
 }
 
 /// Namespace `ns`'s owner row in group `g`.
-async fn owner_row(g: &dyn Rsm, ns: &str) -> Option<crate::rsm::moving::OwnerRow> {
+pub(super) async fn owner_row(g: &dyn Rsm, ns: &str) -> Option<crate::rsm::moving::OwnerRow> {
     let req = MoveReq::Owner {
         tenant: TENANT.into(),
         namespace: ns.into(),
     };
-    match g.moving(ctx(), req).await {
+    match until_answered(ctx(), |cx| g.moving(cx, req.clone())).await {
         Ok(MoveOut::Owner(o)) => o,
         other => panic!("an owner row of {ns:?}, not {other:?}"),
     }
@@ -4203,9 +4203,11 @@ pub(super) async fn set_owner_row(
         }),
     };
     let e = crate::rsm::effect::Effect::ImportRows { rows: vec![row] };
-    g.submit_effects_for_test(&ctx(), vec![e, flag])
-        .await
-        .expect("write");
+    let write = |cx: ReqCtx| {
+        let effects = vec![e.clone(), flag.clone()];
+        async move { g.submit_effects_for_test(&cx, effects).await }
+    };
+    until_answered(ctx(), write).await.expect("write");
 }
 
 /// Namespace `ns` in group `g` as an older release's node took it: its row

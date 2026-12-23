@@ -41,7 +41,7 @@
 //! plan is what commits across groups.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -272,6 +272,38 @@ impl Catalog {
         }
     }
 
+    /// What refusal `w`, which named the namespace's own group, teaches: the
+    /// placement, and the queue's row when its home is not its name's.
+    fn learn(&mut self, w: &WrongGroup) {
+        let Some(ns) = &w.namespace else {
+            return;
+        };
+        if let Some(v) = w.version {
+            self.versions.insert(ns.clone(), v);
+        }
+        self.namespaces.insert(ns.clone(), w.group);
+        if let Some(q) = w.queue.as_ref().filter(|_| !ns.is_empty()) {
+            self.queues.insert(q.clone(), ns.clone());
+        }
+    }
+
+    /// Whether `w` has nothing to teach: what it says is here, or it is older
+    /// than what is here (rule 4: an older placement never replaces a newer
+    /// one).
+    fn knows(&self, w: &WrongGroup) -> bool {
+        let Some(ns) = &w.namespace else {
+            return true;
+        };
+        let have = self.versions.get(ns).copied();
+        if w.version.is_some() && w.version < have {
+            return true;
+        }
+        let queue = w.queue.as_ref().filter(|_| !ns.is_empty());
+        self.namespaces.get(ns) == Some(&w.group)
+            && (w.version.is_none() || w.version == have)
+            && queue.is_none_or(|q| self.queues.get(q) == Some(ns))
+    }
+
     /// The namespace a KV op of `kv_ns` (first key `key`) belongs to: an
     /// alias's for the KV namespace or the lock a key is a permit of; else
     /// the KV namespace's own.
@@ -473,15 +505,25 @@ impl Catalogs {
         self.homes.load().get(tenant).copied()
     }
 
-    /// What a refusal that named the namespace's own group teaches: the
-    /// placement, and the queue's row when its home is not its name's.
+    /// [`Catalog::learn`] in `tenant`'s cached catalog.
     fn learn(&self, tenant: &str, w: &WrongGroup) -> Arc<Catalog> {
+        self.learn_all(tenant, [w])
+    }
+
+    /// [`Catalogs::learn`] for many refusals. The catalog is copied once for
+    /// all of them, and not at all when they have nothing to teach: one move
+    /// has many calls refused, and each message of a push on its own.
+    fn learn_all<'w>(
+        &self,
+        tenant: &str,
+        wrong: impl IntoIterator<Item = &'w WrongGroup>,
+    ) -> Arc<Catalog> {
         let _w = self.writing();
         let map = self.by_tenant.load();
         let cached = match map.get(tenant) {
             Some(c) => c.clone(),
             None => {
-                // Made of this one row: due to be read whole.
+                // Made of these rows only: due to be read whole.
                 let c = Arc::new(Cached::new(Arc::new(Catalog::default()), now_ms()));
                 c.read_at.store(NEVER_READ, Ordering::Relaxed);
                 let mut next = (**map).clone();
@@ -490,28 +532,19 @@ impl Catalogs {
                 c
             }
         };
-        let mut cat = (**cached.catalog.load()).clone();
-        if let Some(ns) = w.namespace.as_ref() {
-            // Rule 4: an older placement never replaces a newer one.
-            if let (Some(v), Some(have)) = (w.version, cat.versions.get(ns)) {
-                if v < *have {
-                    return cached.catalog.load_full();
-                }
-            }
-            if let Some(v) = w.version {
-                cat.versions.insert(ns.clone(), v);
-            }
-            cat.namespaces.insert(ns.clone(), w.group);
-            if !ns.is_empty() {
-                if let Some(q) = &w.queue {
-                    cat.queues.insert(q.clone(), ns.clone());
-                }
+        let had = cached.catalog.load_full();
+        let mut cat = had.clone();
+        for w in wrong {
+            if !cat.knows(w) {
+                // The first one makes the copy, the others go into it.
+                Arc::make_mut(&mut cat).learn(w);
             }
         }
-        let out = Arc::new(cat);
-        cached.catalog.store(out.clone());
-        self.set_home(tenant, home_in(&out));
-        out
+        if !Arc::ptr_eq(&had, &cat) {
+            cached.catalog.store(cat.clone());
+            self.set_home(tenant, home_in(&cat));
+        }
+        cat
     }
 }
 
@@ -670,10 +703,11 @@ impl Way<'_> {
             tokio::time::sleep(REROUTE_PAUSE * (self.refused as u32 - 1)).await;
         }
         self.ctx.placed_here = false;
-        for w in wrong.iter().filter(|w| w.placed) {
-            self.cat = self.router.catalogs.learn(&self.ctx.tenant, w);
+        let (placed, vague): (Vec<_>, Vec<_>) = wrong.iter().partition(|w| w.placed);
+        if !placed.is_empty() {
+            self.cat = self.router.catalogs.learn_all(&self.ctx.tenant, placed);
         }
-        Ok(wrong.iter().any(|w| !w.placed))
+        Ok(!vague.is_empty())
     }
 
     /// Read the catalog for this call: the group it names then is the one
@@ -776,6 +810,21 @@ impl GroupRouter {
         } else {
             self.reload_catalog(ctx).await
         }
+    }
+
+    /// [`GroupRouter::learn`] for all the refusals that one round of a call
+    /// met. However many they are, the catalog is read once at most, for all
+    /// that could not say where to go. Those that could go in after it: what
+    /// was read can be older than they are.
+    async fn learn_all(&self, ctx: &ReqCtx, wrong: &HashSet<WrongGroup>) -> Arc<Catalog> {
+        let (placed, vague): (Vec<_>, Vec<_>) = wrong.iter().partition(|w| w.placed);
+        if !vague.is_empty() {
+            let cat = self.reload_catalog(ctx).await;
+            if placed.is_empty() {
+                return cat;
+            }
+        }
+        self.catalogs.learn_all(&ctx.tenant, placed)
     }
 
     pub(super) fn group_of_ns(&self, cat: &Catalog, tenant: &str, ns: &str) -> usize {
@@ -1504,6 +1553,9 @@ impl GroupRouter {
         let whole = units
             .iter()
             .all(|u| self.group_of_queue(&cat, &ctx.tenant, &u.queue) == first);
+        // What the group answered for the body as it came, when it refused some
+        // of it for living elsewhere: the first round's answer, below.
+        let mut as_it_came: Option<Result<PushOut, RsmError>> = None;
         if whole && ctx.ordered.is_some() || whole && !form.short() {
             let out = self.group(first).push(ctx.clone(), req.clone()).await;
             match &out {
@@ -1526,7 +1578,7 @@ impl GroupRouter {
                             .into(),
                     });
                 }
-                _ => {}
+                _ => as_it_came = Some(out),
             }
         } else if ctx.ordered.is_some() {
             // An ordered push over several groups would settle before every
@@ -1540,42 +1592,66 @@ impl GroupRouter {
         // push to that part alone: the SDK sends the push again and the items
         // already written answer `duplicate`. Under a `201` its items would
         // read as refused for good.
+        //
+        // A request id names ONE command: a group that has recorded one
+        // answers it again and runs nothing. So each group gets the caller's
+        // id once, and a part that is cut again has an id of its own. Until
+        // 2026-12-23 every round sent the caller's: a queue that had just
+        // moved to a group which had written another part of the push was
+        // answered `queued` for messages stored nowhere, or 500 when their
+        // number was another. And a body refused in part went out a second
+        // time as it came: its answer, the recorded one, named message ids
+        // that no stored message had.
         let mut again: Option<RsmError> = None;
         let mut slots: Vec<Option<Map<String, Value>>> = vec![None; total];
         let mut counts = (0u64, 0u64, 0u64); // queued, duplicate, error (short)
         let mut pending: Vec<usize> = (0..units.len()).collect();
         let mut failure: Option<RsmError> = None;
         let mut answered_any = false;
-        for _ in 0..REROUTES {
+        for round in 0..REROUTES {
             if pending.is_empty() {
                 break;
             }
-            let mut by_group: HashMap<usize, Vec<usize>> = HashMap::new();
-            for &u in &pending {
-                by_group
-                    .entry(self.group_of_queue(&cat, &ctx.tenant, &units[u].queue))
-                    .or_default()
-                    .push(u);
-            }
-            let sends = by_group.into_iter().map(|(g, us)| {
-                let parts: Vec<&Unit<'_>> = us.iter().map(|&u| &units[u]).collect();
-                let body = form.body(&parts);
-                let sub = ReqCtx {
-                    push_refusals: true,
-                    ..ctx.clone()
-                };
-                let group = self.group(g);
-                async move { (g, us, group.push(sub, PushReq { raw: body }).await) }
-            });
-            let answers = futures_util::future::join_all(sends).await;
+            let answers = match as_it_came.take() {
+                Some(out) => vec![(first, std::mem::take(&mut pending), out)],
+                None => {
+                    let mut by_group: HashMap<usize, Vec<usize>> = HashMap::new();
+                    for &u in &pending {
+                        by_group
+                            .entry(self.group_of_queue(&cat, &ctx.tenant, &units[u].queue))
+                            .or_default()
+                            .push(u);
+                    }
+                    let sends = by_group.into_iter().map(|(g, us)| {
+                        let parts: Vec<&Unit<'_>> = us.iter().map(|&u| &units[u]).collect();
+                        let body = form.body(&parts);
+                        let own = match round {
+                            0 => ctx.clone(),
+                            _ => next_ctx(&ctx),
+                        };
+                        let sub = ReqCtx {
+                            push_refusals: true,
+                            ..own
+                        };
+                        let group = self.group(g);
+                        async move { (g, us, group.push(sub, PushReq { raw: body }).await) }
+                    });
+                    futures_util::future::join_all(sends).await
+                }
+            };
             pending.clear();
-            let mut learned: Vec<WrongGroup> = Vec::new();
+            // What this round's refusals say, each thing once: every message
+            // is refused on its own, and most refusals say the same. Until
+            // 2026-12-23 the router learned from each of them in turn: 10,000
+            // copies of the tenant's catalog, or reads of it, for a push of
+            // 10,000 messages to a queue that had just moved.
+            let mut learned: HashSet<WrongGroup> = HashSet::new();
             for (g, us, out) in answers {
                 let out = match out {
                     Ok(o) => o,
                     Err(e) => {
                         if let Some(w) = wrong_of_rsm(&e) {
-                            learned.push(w);
+                            learned.insert(w);
                             pending.extend(us);
                         } else if e.retried_by_clients() {
                             self.note(g);
@@ -1604,17 +1680,15 @@ impl GroupRouter {
                     .collect();
                 match part_answer(form, &out.body) {
                     Some(PartAnswer::Items(items)) => {
-                        let mut astray: Vec<usize> = Vec::new();
+                        let mut astray: BTreeSet<usize> = BTreeSet::new();
                         for (k, mut item) in items.into_iter().enumerate() {
                             let Some(&(u, s)) = positions.get(k) else {
                                 continue;
                             };
                             let error = item.get("error").and_then(Value::as_str).unwrap_or("");
                             if let Some(w) = WrongGroup::parse(error) {
-                                learned.push(w);
-                                if !astray.contains(&u) {
-                                    astray.push(u);
-                                }
+                                learned.insert(w);
+                                astray.insert(u);
                                 continue;
                             }
                             item.insert("index".into(), json!(s));
@@ -1633,22 +1707,22 @@ impl GroupRouter {
                         error,
                         refused,
                     }) => {
-                        let mut astray: Vec<usize> = Vec::new();
-                        let mut wrong = 0u64;
+                        let mut astray: BTreeSet<usize> = BTreeSet::new();
                         for (k, e) in &refused {
                             if let (Some(w), Some(&(u, _))) =
                                 (WrongGroup::parse(e), positions.get(*k))
                             {
-                                learned.push(w);
-                                wrong += 1;
-                                if !astray.contains(&u) {
-                                    astray.push(u);
-                                }
+                                learned.insert(w);
+                                astray.insert(u);
                             }
                         }
+                        // A partition is refused whole: every message of what
+                        // is sent again is among the errors, and is counted by
+                        // the answer to come.
+                        let later: u64 = astray.iter().map(|&u| units[u].slots as u64).sum();
                         counts.0 += queued;
                         counts.1 += duplicate;
-                        counts.2 += error - wrong.min(error);
+                        counts.2 += error.saturating_sub(later);
                         if astray.len() < us.len() {
                             self.note(g);
                         }
@@ -1662,8 +1736,8 @@ impl GroupRouter {
                     }
                 }
             }
-            for w in &learned {
-                cat = self.learn(&ctx, w).await;
+            if !learned.is_empty() {
+                cat = self.learn_all(&ctx, &learned).await;
             }
             if let Some(e) = again {
                 return Err(e);
@@ -4205,6 +4279,38 @@ mod tests {
             Some(&6),
             "a refusal without a version is learned as before"
         );
+    }
+
+    /// Every message of a push to queues that have moved is refused on its
+    /// own. The router learns from all the refusals at once, in any order, and
+    /// one that has nothing to teach leaves its catalog as it is. Until
+    /// 2026-12-23 each of them made a copy of the tenant's whole catalog.
+    #[test]
+    fn many_refusals_are_learned_at_once_and_a_known_one_copies_nothing() {
+        let w = |i: usize, group: usize, version: u64| WrongGroup {
+            group,
+            namespace: Some("billing".into()),
+            queue: Some(format!("orders-{i}")),
+            placed: true,
+            version: Some(version),
+        };
+        let cats = Catalogs::default();
+        let wrong: HashSet<WrongGroup> = (0..10_000).map(|i| w(i, 2, 3)).collect();
+        let cat = cats.learn_all("acme", &wrong);
+        assert_eq!(cat.namespaces.get("billing"), Some(&2));
+        for i in 0..10_000 {
+            assert_eq!(cat.home(&format!("orders-{i}")), "billing");
+        }
+        // One of them again, and one from before the move.
+        for known in [w(7, 2, 3), w(7, 1, 2)] {
+            let after = cats.learn("acme", &known);
+            assert!(Arc::ptr_eq(&after, &cat), "copied for {known:?}");
+        }
+        let (old, new) = (w(7, 1, 2), w(8, 2, 3));
+        for both in [[&old, &new], [&new, &old]] {
+            let cat = Catalogs::default().learn_all("acme", both);
+            assert_eq!(cat.namespaces.get("billing"), Some(&2), "{both:?}");
+        }
     }
 
     #[test]

@@ -26,16 +26,17 @@ use crate::rsm::facade::groups::remote::RemoteGroup;
 use crate::rsm::facade::groups::{group_place, placement_with, GroupRouter};
 use crate::rsm::facade::real::RaftFacade;
 use crate::rsm::facade::{
-    AckOut, AckReq, ApiReq, Deadline, DepthOut, DepthReq, DlqHeadOut, DlqHeadReq, PendingReq,
-    PopDiscoverReq, PopOut, PopPinnedReq, PopReq, PushOut, PushReq, RaftHealth, RenewOut, RenewReq,
-    ReqCtx, Rsm, RsmBuildCtx, RsmError, TxnOut, TxnReq,
+    AckOut, AckReq, ApiReq, Deadline, DepthOut, DepthReq, DlqHeadOut, DlqHeadReq, KvFailure, KvOut,
+    KvReq, PendingReq, PopDiscoverReq, PopOut, PopPinnedReq, PopReq, PushOut, PushReq, RaftHealth,
+    RenewOut, RenewReq, ReqCtx, Rsm, RsmBuildCtx, RsmError, TxnOut, TxnReq,
 };
 use crate::rsm::link::driver::LinkSetup;
 use crate::rsm::replicator::raft::cluster::group_raft_addr;
 use crate::rsm::replicator::raft::{ClusterConfig, RaftOpts};
 
-use super::moving::{billing_part, finish_part, prepare_part, set_owner_row, through};
+use super::moving::{billing_part, finish_part, owner_row, prepare_part, set_owner_row, through};
 use super::ports::free_port_runs;
+use super::retry::{api_until_answered, until_answered};
 
 const TENANT: &str = "acme";
 const TOKEN: &str = "the-sub-clusters-token";
@@ -336,10 +337,25 @@ async fn api(r: &dyn Rsm, method: &str, path: &str, body: Value) -> (u16, Value)
             other => break other.unwrap_or_else(|e| panic!("{method} {path}: {e}")),
         }
     };
+    let out = api_until_answered(r, ctx(), req)
+        .await
+        .unwrap_or_else(|e| panic!("{method} {path}: {e}"));
     (
         out.status,
         serde_json::from_str(&out.body).unwrap_or(Value::Null),
     )
+}
+
+/// A push of `items` through `r`, sent again until it is answered.
+async fn push(r: &dyn Rsm, items: Value) -> Result<PushOut, RsmError> {
+    let raw = json!({ "items": items }).to_string().into_bytes();
+    until_answered(ctx(), |cx| r.push(cx, PushReq { raw: raw.clone() })).await
+}
+
+/// A KV call of `ops` through `r`, sent again until it is answered.
+async fn kv(r: &dyn Rsm, ops: Value) -> Result<KvOut, KvFailure> {
+    let ops = ops.as_array().expect("ops").clone();
+    until_answered(ctx(), |cx| r.kv(cx, KvReq { ops: ops.clone() })).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
@@ -398,17 +414,7 @@ async fn a_sub_cluster_joins_by_reporting_and_every_router_reaches_it() {
     )
     .await;
     assert!(s < 300, "configure: {s} {b}");
-    let out = n2
-        .router
-        .push(
-            ctx(),
-            PushReq {
-                raw: json!({"items": [{"queue": "billing.orders", "partition": "p0",
-                                       "payload": {"n": 1}, "transactionId": "t-1"}]})
-                .to_string()
-                .into_bytes(),
-            },
-        )
+    let out = push(&*n2.router, order(1))
         .await
         .expect("push from sub-cluster 0");
     assert!(out.body.contains("queued"), "{}", out.body);
@@ -475,31 +481,9 @@ async fn a_sub_cluster_joins_by_reporting_and_every_router_reaches_it() {
         "{shown:?}"
     );
     // Aliases (part 5): an app's KV namespace that never named billing.
-    // As a client does: a 503 (retry) is sent again, for a while.
-    let kv_on = |r: Arc<GroupRouter>, ops: Value| async move {
-        let end = Instant::now() + Duration::from_secs(10);
-        loop {
-            let out = r
-                .kv(
-                    ctx(),
-                    crate::rsm::facade::KvReq {
-                        ops: ops.as_array().expect("ops").clone(),
-                    },
-                )
-                .await;
-            match out {
-                Err(crate::rsm::facade::KvFailure::Rsm(RsmError::Retry { .. }))
-                    if Instant::now() < end =>
-                {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-                other => break other,
-            }
-        }
-    };
     // One that holds data in another sub-cluster than billing's is refused.
-    kv_on(
-        n2.router.clone(),
+    kv(
+        &*n2.router,
         json!([{"op": "put", "ns": "audit-kv", "key": "a", "value": 1, "forever": true}]),
     )
     .await
@@ -532,8 +516,8 @@ async fn a_sub_cluster_joins_by_reporting_and_every_router_reaches_it() {
         "{s} {b}"
     );
     // Written from a node of sub-cluster 0, it lands in billing's.
-    kv_on(
-        n2.router.clone(),
+    kv(
+        &*n2.router,
         json!([{"op": "put", "ns": "rates", "key": "eur", "value": {"r": 1.1}, "forever": true}]),
     )
     .await
@@ -598,24 +582,14 @@ async fn a_sub_cluster_joins_by_reporting_and_every_router_reaches_it() {
     assert_eq!(done["canUndo"], true, "{done}");
     assert!(held_by(&n1.data), "sub-cluster 0 holds it now");
     // Served from a node of the sub-cluster it left.
-    let out = n6
-        .router
-        .push(
-            ctx(),
-            PushReq {
-                raw: json!({"items": [{"queue": "billing.orders", "partition": "p0",
-                                       "payload": {"n": 2}, "transactionId": "t-2"}]})
-                .to_string()
-                .into_bytes(),
-            },
-        )
+    let out = push(&*n6.router, order(2))
         .await
         .expect("push after the move");
     assert!(out.body.contains("queued"), "{}", out.body);
     // The alias moved with billing: rates is read from sub-cluster 0 now,
     // asked of a node of the sub-cluster it left.
-    let got = kv_on(
-        n6.router.clone(),
+    let got = kv(
+        &*n6.router,
         json!([{"op": "get", "ns": "rates", "key": "eur"}]),
     )
     .await
@@ -722,18 +696,12 @@ async fn a_retired_number_is_refused_and_a_node_keeps_its_sub_cluster() {
         created_us: 1,
         retired_us: Some(2),
     };
-    let w = catalog
-        .cluster(
-            ctx(),
-            ClusterReq::Write(cat::CatalogWrite {
-                key: cat::sub_key(7),
-                value: serde_json::to_value(&retired).unwrap(),
-                if_version: Some(0),
-            }),
-        )
-        .await
-        .expect("write");
-    assert!(matches!(w, ClusterOut::Written(Some(_))), "{w:?}");
+    let w = CatalogWrite {
+        key: cat::sub_key(7),
+        value: serde_json::to_value(&retired).unwrap(),
+        if_version: Some(0),
+    };
+    assert!(write_row(catalog, w).await, "no such row: written");
     // A node started with that number again is refused, and not listed.
     let report = |node: NodeRow| {
         ClusterReq::Report(cat::ReportIn {
@@ -755,17 +723,9 @@ async fn a_retired_number_is_refused_and_a_node_keeps_its_sub_cluster() {
     // A report the catalog answers, as a node sends it again after a
     // transient error (a leader change, a call under load).
     let ask = |req: ClusterReq| async move {
-        let end = Instant::now() + Duration::from_secs(30);
-        loop {
-            match catalog.cluster(ctx(), req.clone()).await {
-                Err(RsmError::Retry { .. } | RsmError::NoLeader | RsmError::Timeout)
-                    if Instant::now() < end =>
-                {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-                other => break other.expect("report"),
-            }
-        }
+        until_answered(ctx(), |cx| catalog.cluster(cx, req.clone()))
+            .await
+            .expect("report")
     };
     let out = ask(report(stranger.clone())).await;
     let ClusterOut::Report(out) = out else {
@@ -796,18 +756,12 @@ async fn a_retired_number_is_refused_and_a_node_keeps_its_sub_cluster() {
         "{out:?}"
     );
     // A conditional write that does not hold writes nothing.
-    let w = catalog
-        .cluster(
-            ctx(),
-            ClusterReq::Write(cat::CatalogWrite {
-                key: cat::sub_key(7),
-                value: json!({"id": 7, "state": "active", "createdUs": 3}),
-                if_version: Some(0),
-            }),
-        )
-        .await
-        .expect("write");
-    assert!(matches!(w, ClusterOut::Written(None)), "{w:?}");
+    let w = CatalogWrite {
+        key: cat::sub_key(7),
+        value: json!({"id": 7, "state": "active", "createdUs": 3}),
+        if_version: Some(0),
+    };
+    assert!(!write_row(catalog, w).await, "there is a row: not written");
     close(vec![n1, n2, n3]).await;
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -906,21 +860,7 @@ async fn a_move_whose_driver_died_is_settled_by_the_catalog() {
     )
     .await;
     assert!(s < 300, "{s} {b}");
-    let push = |r: Arc<GroupRouter>, n: u64| async move {
-        r.push(
-            ctx(),
-            PushReq {
-                raw: json!({"items": [{"queue": "billing.orders", "partition": "p0",
-                                       "payload": {"n": n}, "transactionId": format!("d-{n}")}]})
-                .to_string()
-                .into_bytes(),
-            },
-        )
-        .await
-        .map(|o| o.body.contains("queued"))
-        .unwrap_or(false)
-    };
-    assert!(push(n2.router.clone(), 1).await);
+    assert!(push_order(&n2.router, 1).await);
     // The node that runs the move stops after the whole copy of the rows.
     *n5.router
         .cluster_view()
@@ -1003,7 +943,7 @@ async fn a_move_whose_driver_died_is_settled_by_the_catalog() {
     };
     assert!(!held_by(&n1.data), "sub-cluster 0 dropped the copy");
     assert!(held_by(&n4.data), "sub-cluster 1 still holds it");
-    assert!(push(n3.router.clone(), 2).await, "and serves it");
+    assert!(push_order(&n3.router, 2).await, "and serves it");
     close(vec![n1, n2, n3, n4, n5, n6]).await;
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -1268,9 +1208,27 @@ async fn catalog_row(nodes: &[Node], key: &str) -> Option<(Value, u64)> {
     }
 }
 
-/// Move `id`'s row in the catalog, once `done` or after 15 s as it is.
+/// Write row `w` through member `c` of the catalog, sent again until it is
+/// answered: whether the catalog holds it. A try whose answer was lost can have
+/// written it, and the next one then finds another version than `w` expects.
+async fn write_row(c: &dyn Rsm, w: CatalogWrite) -> bool {
+    let write = |cx| c.cluster(cx, ClusterReq::Write(w.clone()));
+    match until_answered(ctx(), write).await.expect("a write") {
+        ClusterOut::Written(Some(_)) => return true,
+        ClusterOut::Written(None) => {}
+        other => panic!("written, not {other:?}"),
+    }
+    let read = |cx| c.cluster(cx, ClusterReq::Rows { since: 0 });
+    let same = |r: &cat::CatalogRow| r.key == w.key && r.value == w.value;
+    match until_answered(ctx(), read).await.expect("a read") {
+        ClusterOut::Rows(out) => out.rows.iter().any(same),
+        other => panic!("rows, not {other:?}"),
+    }
+}
+
+/// Move `id`'s row in the catalog, once `done` or after 60 s as it is.
 async fn move_row(nodes: &[Node], id: &str, done: impl Fn(&cat::MoveRow) -> bool) -> cat::MoveRow {
-    let end = Instant::now() + Duration::from_secs(15);
+    let end = Instant::now() + Duration::from_secs(60);
     loop {
         let (v, _) = catalog_row(nodes, &cat::move_key(id)).await.expect("a row");
         let row: cat::MoveRow = serde_json::from_value(v).expect("a move's row");
@@ -1313,8 +1271,8 @@ async fn billing_at_home(nodes: &[Node]) {
 /// waits before its freeze until [`let_freeze`].
 async fn billing_held_before_a_freeze(nodes: &[Node]) {
     billing_at_home(nodes).await;
-    let g0 = group_through(nodes, 0);
-    let vote = prepare_part(&g0, ctx(), OPEN_STEP, &billing_part("step")).await;
+    let (g0, part) = (group_through(nodes, 0), billing_part("step"));
+    let vote = until_answered(ctx(), |cx| prepare_part(&g0, cx, OPEN_STEP, &part)).await;
     assert_eq!(vote.expect("prepare")["vote"], "yes");
 }
 
@@ -1445,6 +1403,18 @@ async fn catalog_leader(nodes: &[Node]) -> &Node {
     }
 }
 
+/// The node whose data group leads, among `nodes`: those of one sub-cluster.
+async fn leading(nodes: &[Node]) -> &Node {
+    let end = Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Some(n) = nodes.iter().find(|n| n.data.leads(TENANT)) {
+            return n;
+        }
+        assert!(Instant::now() < end, "the sub-cluster has a leader");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// Write move row `row` over the catalog's row at `version`, as another node
 /// does.
 pub(super) async fn write_move(nodes: &[Node], row: &cat::MoveRow, version: u64) {
@@ -1454,10 +1424,7 @@ pub(super) async fn write_move(nodes: &[Node], row: &cat::MoveRow, version: u64)
         value: serde_json::to_value(row).expect("json"),
         if_version: Some(version),
     };
-    match Rsm::cluster(&**c, ctx(), ClusterReq::Write(w)).await {
-        Ok(ClusterOut::Written(Some(_))) => {}
-        other => panic!("written, not {other:?}"),
-    }
+    assert!(write_row(&**c, w).await, "at version {version}: {row:?}");
 }
 
 /// Routers of the catalog's nodes. Each looks after the moves, as its node
@@ -1562,7 +1529,6 @@ async fn the_catalogs_end_of_a_move_does_not_replace_its_drivers() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Push order `n` of `billing` through router `r`: whether it was taken.
 /// A pop of everything queue `queue` holds for `group`.
 fn pop_all(queue: &str, group: &str) -> PopReq {
     let mut req = PopReq {
@@ -1578,12 +1544,16 @@ fn pop_all(queue: &str, group: &str) -> PopReq {
     req
 }
 
+/// Order `n` of `billing`, as a push names it.
+fn order(n: u64) -> Value {
+    json!([{"queue": "billing.orders", "partition": "p0", "payload": {"n": n},
+            "transactionId": format!("o-{n}")}])
+}
+
+/// Push order `n` of `billing` through router `r`, sent again until it is
+/// answered: whether it was taken.
 async fn push_order(r: &GroupRouter, n: u64) -> bool {
-    let raw = json!({"items": [{"queue": "billing.orders", "partition": "p0",
-                                "payload": {"n": n}, "transactionId": format!("o-{n}")}]})
-    .to_string()
-    .into_bytes();
-    let out = r.push(ctx(), PushReq { raw }).await;
+    let out = push(r, order(n)).await;
     out.is_ok_and(|o| o.body.contains("queued"))
 }
 
@@ -1666,17 +1636,18 @@ async fn a_move_whose_give_away_goes_unanswered_is_ended_by_the_catalog() {
         // A pop may answer before an order of the last push is among those it
         // can claim; one that says that nothing is there knows of every order.
         let mut got = String::new();
+        let all = PopReq {
+            queue: "billing.orders".into(),
+            group: Some(format!("given-{given}")),
+            batch: 50,
+            auto_ack: true,
+            wait: false,
+            timeout_ms: 1000,
+            options: Default::default(),
+        };
         loop {
-            let all = crate::rsm::facade::PopReq {
-                queue: "billing.orders".into(),
-                group: Some(format!("given-{given}")),
-                batch: 50,
-                auto_ack: true,
-                wait: false,
-                timeout_ms: 1000,
-                options: Default::default(),
-            };
-            let more = nodes[2].router.pop_wildcard(ctx(), all).await.expect("pop");
+            let pop = |cx| nodes[2].router.pop_wildcard(cx, all.clone());
+            let more = until_answered(ctx(), pop).await.expect("pop");
             if !more.body.contains("\"o-") {
                 break;
             }
@@ -1702,27 +1673,27 @@ async fn a_move_whose_give_away_goes_unanswered_is_ended_by_the_catalog() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn an_arrival_that_lands_after_its_move_was_called_off_goes() {
     use crate::rsm::facade::groups::mover::MoveGroups;
-    use crate::rsm::moving::{MoveOp, MoveOut, MoveReq};
-    use tokio::sync::Notify;
+    use crate::rsm::moving::{MoveOp, MoveReq};
     let (root, nodes) = two_sub_clusters("late-arrival").await;
     billing_at_home(&nodes).await;
     let driver = router_over(&nodes[4], &Way::new(|_| Fate::Lands)).await;
     let view = driver.cluster_view().expect("a view");
-    let (go, landed) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-    let (word, there) = (go.clone(), landed.clone());
+    let go = Arc::new(tokio::sync::Notify::new());
+    let (answered, mut answers) = tokio::sync::mpsc::unbounded_channel();
+    let word = go.clone();
     *view.test_move_groups.lock().unwrap() = Some(Box::new(move |g: MoveGroups| {
-        let (word, there) = (word.clone(), there.clone());
+        let (word, answered) = (word.clone(), answered.clone());
         MoveGroups {
             target: through(&g.target, move |g, ctx, req| {
-                let (word, there) = (word.clone(), there.clone());
+                let (word, answered) = (word.clone(), answered.clone());
                 Box::pin(async move {
                     if matches!(req, MoveReq::Write(MoveOp::Arrive { .. })) {
                         let (g, req) = (g.clone(), req.clone());
                         tokio::spawn(async move {
                             word.notified().await;
-                            let out = g.moving(self::ctx(), req).await;
-                            assert!(out.is_ok(), "it lands: {out:?}");
-                            there.notify_one();
+                            let late = |cx| g.moving(cx, req.clone());
+                            let out = until_answered(self::ctx(), late).await;
+                            let _ = answered.send(out);
                         });
                     }
                     g.moving(ctx, req).await
@@ -1744,24 +1715,18 @@ async fn an_arrival_that_lands_after_its_move_was_called_off_goes() {
     let row = move_row(&nodes, &id, cat::MoveRow::ended).await;
     assert_eq!(row.step, "calledOff", "{row:?}");
     go.notify_one();
-    landed.notified().await;
-    let there = || async {
-        let req = MoveReq::Owner {
-            tenant: TENANT.into(),
-            namespace: "billing".into(),
-        };
-        match group_through(&nodes, 1).moving(ctx(), req).await {
-            Ok(MoveOut::Owner(o)) => o,
-            other => panic!("an owner row, not {other:?}"),
-        }
-    };
+    let late = tokio::time::timeout(Duration::from_secs(90), answers.recv()).await;
+    assert!(matches!(late, Ok(Some(Ok(_)))), "it lands: {late:?}");
+    // Asked again while the target cannot answer: that it cannot is never taken
+    // for a mark that is gone.
+    let there = || async { owner_row(&group_through(&nodes, 1), "billing").await };
     assert_eq!(
         there().await.and_then(|o| o.move_id),
         Some(id),
         "it arrives"
     );
     report_all(&nodes.iter().collect::<Vec<_>>()).await;
-    let end = Instant::now() + Duration::from_secs(10);
+    let end = Instant::now() + Duration::from_secs(60);
     while let Some(row) = there().await {
         assert!(Instant::now() < end, "the target keeps it: {row:?}");
         for n in &nodes {
@@ -1784,7 +1749,6 @@ async fn an_arrival_that_lands_after_its_move_was_called_off_goes() {
 /// that is held can be released.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_namespace_released_after_a_restore_has_its_moves_version() {
-    use crate::rsm::moving::{MoveOut, MoveReq, OwnerRow};
     let (root, nodes) = two_sub_clusters("released").await;
     billing_at_home(&nodes).await;
     let id = start_billing(&nodes[4].router).await;
@@ -1794,32 +1758,25 @@ async fn a_namespace_released_after_a_restore_has_its_moves_version() {
     let release = format!("/api/v1/cluster/moves/{id}/release");
     let (s, b) = api(&*nodes[4].router, "POST", &release, Value::Null).await;
     assert_eq!((s, &b["code"]), (409, &json!("not_held")), "{b}");
-    let leader = |nodes: &[Node]| {
-        let n = nodes.iter().find(|n| n.data.leads(TENANT));
-        n.expect("a leader").data.clone()
-    };
     // The namespace had moved before: this move gave it version 4.
-    set_owner_row(&leader(&nodes[..3]), "billing", |mut v| {
+    set_owner_row(&leading(&nodes[..3]).await.data, "billing", |mut v| {
         v["version"] = json!(4);
         Some(v)
     })
     .await;
     // As the check after a restore leaves it: the backup knew no move of it.
-    set_owner_row(&leader(&nodes[3..]), "billing", |_| {
+    set_owner_row(&leading(&nodes[3..]).await.data, "billing", |_| {
         Some(json!({"group": 1, "version": 1, "state": "frozen", "move": id}))
     })
     .await;
-    assert!(!push_order(&nodes[4].router, 1).await, "held");
+    // Sent once: while it is held, the refusal is the answer.
+    let raw = json!({ "items": order(1) }).to_string().into_bytes();
+    let held = nodes[4].router.push(ctx(), PushReq { raw }).await;
+    assert!(!held.is_ok_and(|o| o.body.contains("queued")), "held");
     let (s, b) = api(&*nodes[4].router, "POST", &release, Value::Null).await;
     assert_eq!((s, &b["released"]), (200, &json!(true)), "{b}");
-    let owner = MoveReq::Owner {
-        tenant: TENANT.into(),
-        namespace: "billing".into(),
-    };
-    let at: OwnerRow = match group_through(&nodes, 1).moving(ctx(), owner).await {
-        Ok(MoveOut::Owner(Some(o))) => o,
-        other => panic!("an owner row, not {other:?}"),
-    };
+    let at = owner_row(&group_through(&nodes, 1), "billing").await;
+    let at = at.expect("an owner row");
     assert_eq!((at.group, at.version, at.state), (1, 4, None), "{at:?}");
     assert!(push_order(&nodes[4].router, 2).await, "served again");
     close(nodes).await;
@@ -1991,10 +1948,8 @@ async fn a_tenants_home_moves_again_once_its_earlier_moves_keep_nothing() {
             };
             assert_eq!(row.step, "keeping", "{row:?}");
             write_move(nodes, &row, version).await;
-            let source = nodes[from * 3..from * 3 + 3].iter();
-            let source = source.filter(|n| n.data.leads(TENANT)).last();
-            let source = &source.expect("a leader").data;
-            set_owner_row(source, ns, |mut v| {
+            let source = leading(&nodes[from * 3..from * 3 + 3]).await;
+            set_owner_row(&source.data, ns, |mut v| {
                 assert_eq!(v["state"], "moved", "a kept copy: {v}");
                 v["keepUntilUs"] = json!(1);
                 Some(v)
@@ -2069,22 +2024,16 @@ async fn a_namespace_placed_away_from_home_takes_pushes_after_its_move() {
     )
     .await;
     assert!(s < 300, "{s} {b}");
-    let push = |r: Arc<GroupRouter>, part: &'static str, n: u64| async move {
-        r.push(
-            ctx(),
-            PushReq {
-                raw: json!({"items": [{"queue": "ledger.entries", "partition": part,
-                                       "payload": {"n": n}, "transactionId": format!("l-{n}")}]})
-                .to_string()
-                .into_bytes(),
-            },
-        )
-        .await
-        .map(|o| o.body)
-        .unwrap_or_else(|e| format!("{e:?}"))
+    let push_entry = |r: Arc<GroupRouter>, part: &'static str, n: u64| async move {
+        let items = json!([{"queue": "ledger.entries", "partition": part, "payload": {"n": n},
+                            "transactionId": format!("l-{n}")}]);
+        push(&*r, items)
+            .await
+            .map(|o| o.body)
+            .unwrap_or_else(|e| format!("{e:?}"))
     };
     for n in 0..3 {
-        let out = push(n2.router.clone(), "l-0", n).await;
+        let out = push_entry(n2.router.clone(), "l-0", n).await;
         assert!(out.contains("queued"), "{out}");
     }
     let (s, b) = api(
@@ -2117,13 +2066,13 @@ async fn a_namespace_placed_away_from_home_takes_pushes_after_its_move() {
     // Every node serves it: an old partition and a new one.
     for (k, n) in [&n2, &n4, &n5, &n6].into_iter().enumerate() {
         let k = k as u64;
-        let out = push(n.router.clone(), "l-0", 10 + k).await;
+        let out = push_entry(n.router.clone(), "l-0", 10 + k).await;
         assert!(
             out.contains("queued"),
             "old partition, via node {}: {out}",
             n.id
         );
-        let out = push(n.router.clone(), "l-new", 20 + k).await;
+        let out = push_entry(n.router.clone(), "l-new", 20 + k).await;
         assert!(
             out.contains("queued"),
             "new partition, via node {}: {out}",
@@ -2132,22 +2081,17 @@ async fn a_namespace_placed_away_from_home_takes_pushes_after_its_move() {
     }
     // And pops it, through a node of either sub-cluster.
     for n in [&n3, &n6] {
-        let got = n
-            .router
-            .pop_wildcard(
-                ctx(),
-                crate::rsm::facade::PopReq {
-                    queue: "ledger.entries".into(),
-                    group: Some(format!("g-{}", n.id)),
-                    batch: 50,
-                    auto_ack: false,
-                    wait: false,
-                    timeout_ms: 1000,
-                    options: Default::default(),
-                },
-            )
-            .await;
-        match got {
+        let req = PopReq {
+            queue: "ledger.entries".into(),
+            group: Some(format!("g-{}", n.id)),
+            batch: 50,
+            auto_ack: false,
+            wait: false,
+            timeout_ms: 1000,
+            options: Default::default(),
+        };
+        let pop = |cx| n.router.pop_wildcard(cx, req.clone());
+        match until_answered(ctx(), pop).await {
             Ok(out) => assert!(!out.empty, "a pop via node {} finds messages", n.id),
             Err(e) => panic!("a pop via node {}: {e:?}", n.id),
         }
@@ -2695,26 +2639,16 @@ async fn sub_cluster_ephemeral_controls_and_kafka_topology_and_buckets() {
 
     // 4. `ensure_kafka_bucket` places `kafka-0` on sub-cluster 0 and `kafka-1`
     //    on sub-cluster 1 once in `queen-catalog`, stably across sub-clusters.
-    let b0 = sub0[0]
-        .router
-        .ensure_kafka_bucket(TENANT, 0)
-        .await
-        .expect("bucket 0");
-    let b1 = sub0[0]
-        .router
-        .ensure_kafka_bucket(TENANT, 1)
-        .await
-        .expect("bucket 1");
+    let bucket = |r: Arc<GroupRouter>, k: u32| async move {
+        until_answered(ctx(), |_| r.ensure_kafka_bucket(TENANT, k)).await
+    };
+    let b0 = bucket(sub0[0].router.clone(), 0).await.expect("bucket 0");
+    let b1 = bucket(sub0[0].router.clone(), 1).await.expect("bucket 1");
     assert_eq!(b0, Some(("kafka-0".to_string(), 0)));
     assert_eq!(b1, Some(("kafka-1".to_string(), 1)));
-    assert_eq!(
-        sub1[0]
-            .router
-            .ensure_kafka_bucket(TENANT, 1)
-            .await
-            .expect("bucket 1 from sc1"),
-        Some(("kafka-1".to_string(), 1))
-    );
+    let b1 = bucket(sub1[0].router.clone(), 1).await;
+    let b1 = b1.expect("bucket 1 from sc1");
+    assert_eq!(b1, Some(("kafka-1".to_string(), 1)));
 
     // 5. Ephemeral queue declared in `kafka-1` (on sub-cluster 1): sub-cluster 0
     //    resolves sub-cluster 1's HTTP addresses for relay; sub-cluster 1 sees None (local).
@@ -2783,37 +2717,21 @@ async fn a_tenant_home_moves_between_sub_clusters_and_undoes_cleanly() {
     )
     .await;
     assert!(s < 300, "configure plain: {s} {b}");
-    let out = sub0[0]
-        .router
-        .push(
-            ctx(),
-            PushReq {
-                raw: json!({"items": [
-                    {"queue": "plain", "partition": "p0", "payload": {"k": "plain-1"}},
-                    {"queue": "orders", "partition": "p0", "payload": {"k": "order-1"}}
-                ]})
-                .to_string()
-                .into_bytes(),
-            },
-        )
+    let items = json!([
+        {"queue": "plain", "partition": "p0", "payload": {"k": "plain-1"}},
+        {"queue": "orders", "partition": "p0", "payload": {"k": "order-1"}}
+    ]);
+    let out = push(&*sub0[0].router, items)
         .await
         .expect("push home queues");
     assert!(out.body.contains("queued"), "{}", out.body);
 
-    let kv_res = sub0[0]
-        .router
-        .kv(
-            ctx(),
-            crate::rsm::facade::KvReq {
-                ops: vec![
-                    json!({"op":"put","ns":"rates","key":"eur","value":{"v":108},"forever":true}),
-                    json!({"op":"put","ns":"queen-locks","key":"run#0","value":{"owner":"w1"},"forever":true}),
-                    json!({"op":"put","ns":"queen-s3","key":"s3:default:orders:committed","value":{"k":4},"forever":true}),
-                ],
-            },
-        )
-        .await
-        .expect("seed home KV");
+    let ops = json!([
+        {"op":"put","ns":"rates","key":"eur","value":{"v":108},"forever":true},
+        {"op":"put","ns":"queen-locks","key":"run#0","value":{"owner":"w1"},"forever":true},
+        {"op":"put","ns":"queen-s3","key":"s3:default:orders:committed","value":{"k":4},"forever":true},
+    ]);
+    let kv_res = kv(&*sub0[0].router, ops).await.expect("seed home KV");
     assert!(
         kv_res.results.iter().all(|r| r["applied"] == true),
         "{:?}",
@@ -2838,32 +2756,13 @@ async fn a_tenant_home_moves_between_sub_clusters_and_undoes_cleanly() {
     )
     .await;
     assert!(s < 300, "configure events: {s} {b}");
-    let out = sub0[0]
-        .router
-        .push(
-            ctx(),
-            PushReq {
-                raw:
-                    json!({"items": [{"queue": "events", "partition": "p0", "payload": {"ev": 1}}]})
-                        .to_string()
-                        .into_bytes(),
-            },
-        )
+    let items = json!([{"queue": "events", "partition": "p0", "payload": {"ev": 1}}]);
+    let out = push(&*sub0[0].router, items)
         .await
         .expect("push analytics/events");
     assert!(out.body.contains("queued"), "{}", out.body);
-    let _ = sub0[0]
-        .router
-        .kv(
-            ctx(),
-            crate::rsm::facade::KvReq {
-                ops: vec![
-                    json!({"op":"put","ns":"analytics","key":"count","value":99,"forever":true}),
-                ],
-            },
-        )
-        .await
-        .expect("seed analytics KV");
+    let ops = json!([{"op":"put","ns":"analytics","key":"count","value":99,"forever":true}]);
+    let _ = kv(&*sub0[0].router, ops).await.expect("seed analytics KV");
 
     // Pin `pinned` explicitly on sub-cluster 0 with its own queue + KV row.
     let (s, b) = api(
@@ -2882,18 +2781,8 @@ async fn a_tenant_home_moves_between_sub_clusters_and_undoes_cleanly() {
     )
     .await;
     assert!(s < 300, "configure pinq: {s} {b}");
-    let _ = sub0[0]
-        .router
-        .kv(
-            ctx(),
-            crate::rsm::facade::KvReq {
-                ops: vec![
-                    json!({"op":"put","ns":"pinned","key":"stay","value":true,"forever":true}),
-                ],
-            },
-        )
-        .await
-        .expect("seed pinned KV");
+    let ops = json!([{"op":"put","ns":"pinned","key":"stay","value":true,"forever":true}]);
+    let _ = kv(&*sub0[0].router, ops).await.expect("seed pinned KV");
 
     // 2. Check GET /api/v1/cluster/homes before the move.
     let (s, homes_before) = api(
@@ -2965,19 +2854,13 @@ async fn a_tenant_home_moves_between_sub_clusters_and_undoes_cleanly() {
 
     // 5. Verify all home KV & queues live on sub-cluster 1 now, AND `analytics`
     //    was untouched on sub-cluster 1, AND `pinned` still lives on sub-cluster 0!
-    let check_kv = sub1[0]
-        .router
-        .kv(
-            ctx(),
-            crate::rsm::facade::KvReq {
-                ops: vec![
-                    json!({"op":"get","ns":"rates","key":"eur"}),
-                    json!({"op":"get","ns":"queen-locks","key":"run#0"}),
-                    json!({"op":"get","ns":"queen-s3","key":"s3:default:orders:committed"}),
-                    json!({"op":"get","ns":"analytics","key":"count"}),
-                ],
-            },
-        )
+    let ops = json!([
+        {"op":"get","ns":"rates","key":"eur"},
+        {"op":"get","ns":"queen-locks","key":"run#0"},
+        {"op":"get","ns":"queen-s3","key":"s3:default:orders:committed"},
+        {"op":"get","ns":"analytics","key":"count"},
+    ]);
+    let check_kv = kv(&*sub1[0].router, ops)
         .await
         .expect("read moved home + analytics KV on sc1");
     assert_eq!(
@@ -2998,14 +2881,8 @@ async fn a_tenant_home_moves_between_sub_clusters_and_undoes_cleanly() {
     assert_eq!(check_kv.results[3]["value"], 99, "{:?}", check_kv.results);
 
     // Pinned KV still served from sub-cluster 0, even when asked through sub-cluster 1!
-    let check_pinned = sub1[0]
-        .router
-        .kv(
-            ctx(),
-            crate::rsm::facade::KvReq {
-                ops: vec![json!({"op":"get","ns":"pinned","key":"stay"})],
-            },
-        )
+    let ops = json!([{"op":"get","ns":"pinned","key":"stay"}]);
+    let check_pinned = kv(&*sub1[0].router, ops)
         .await
         .expect("read pinned KV through sc1");
     assert_eq!(
@@ -3015,29 +2892,13 @@ async fn a_tenant_home_moves_between_sub_clusters_and_undoes_cleanly() {
     );
     // And direct read on sub-cluster 0's local facade proves `pinned` stayed on 0,
     // while `rates` is now active on sub-cluster 1's local facade!
-    let sc1_rates = sub1[0]
-        .data
-        .kv(
-            ctx(),
-            crate::rsm::facade::KvReq {
-                ops: vec![json!({"op":"get","ns":"rates","key":"eur"})],
-            },
-        )
-        .await
-        .expect("direct sc1 rates");
+    let ops = json!([{"op":"get","ns":"rates","key":"eur"}]);
+    let sc1_rates = kv(&*sub1[0].data, ops).await.expect("direct sc1 rates");
     assert_eq!(sc1_rates.results[0]["value"]["v"], 108);
 
     // A brand-new implicit push routed through sub-cluster 0 (old home!) lands on sub-cluster 1!
-    let out = sub0[1]
-        .router
-        .push(
-            ctx(),
-            PushReq {
-                raw: json!({"items": [{"queue": "fresh-after-move", "partition": "p0", "payload": {"n": 7}}]})
-                    .to_string()
-                    .into_bytes(),
-            },
-        )
+    let items = json!([{"queue": "fresh-after-move", "partition": "p0", "payload": {"n": 7}}]);
+    let out = push(&*sub0[1].router, items)
         .await
         .expect("push fresh queue after home move");
     assert!(out.body.contains("queued"), "{}", out.body);
@@ -3110,14 +2971,8 @@ async fn a_tenant_home_moves_between_sub_clusters_and_undoes_cleanly() {
         sub0[0].router.owns_queue(TENANT, "fresh-after-move").await,
         "fresh-after-move returned to sub-cluster 0"
     );
-    let check_after_undo = sub0[0]
-        .router
-        .kv(
-            ctx(),
-            crate::rsm::facade::KvReq {
-                ops: vec![json!({"op":"get","ns":"analytics","key":"count"})],
-            },
-        )
+    let ops = json!([{"op":"get","ns":"analytics","key":"count"}]);
+    let check_after_undo = kv(&*sub0[0].router, ops)
         .await
         .expect("analytics still readable after home undo");
     assert_eq!(check_after_undo.results[0]["value"], 99);
@@ -3580,7 +3435,6 @@ async fn a_multi_sub_cluster_standby_replays_moves_mirrors_catalog_and_promotes(
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn the_operator_reads_changes_and_probes_each_group_alone() {
     use crate::namespaces::CATALOG_GROUP;
-    use crate::rsm::facade::KvReq;
     use crate::rsm::replicator::MembershipChange;
     let root = scratch("operator");
     let ports = node_ports();
@@ -3604,33 +3458,38 @@ async fn the_operator_reads_changes_and_probes_each_group_alone() {
         ids.sort_unstable();
         ids
     };
+    // A membership, and a probe: each asked for again until the group answers.
+    let membership = |r: &Arc<GroupRouter>, g: usize| {
+        let r = r.clone();
+        async move {
+            let out = until_answered(ctx(), |cx| r.raft_group_membership(cx, g)).await;
+            body(out.unwrap_or_else(|e| panic!("the membership of group {g}: {e}")))
+        }
+    };
+    let probe = |r: &Arc<GroupRouter>, g: Option<usize>| {
+        let r = r.clone();
+        async move {
+            let out = until_answered(ctx(), |cx| r.raft_probe(cx, g)).await;
+            body(out.unwrap_or_else(|e| panic!("a probe of group {g:?}: {e}")))
+        }
+    };
 
     // One group's membership alone, from a node of it and from a node of
     // another sub-cluster, in the shape of a node of one group.
     for r in [&sub1[0].router, &sub0[0].router] {
-        let (s, m) = body(r.raft_group_membership(ctx(), 1).await.expect("group 1"));
+        let (s, m) = membership(r, 1).await;
         assert_eq!(s, 200, "{m}");
         assert_eq!(voters(&m), SUB1.to_vec(), "sub-cluster 1's own voters: {m}");
         assert_eq!(m["group"], 1, "{m}");
         assert!(m.get("groups").is_none(), "not every group's list: {m}");
         assert!(m.get("catalog").is_none(), "{m}");
     }
-    let (s, m) = body(
-        sub0[1]
-            .router
-            .raft_group_membership(ctx(), 0)
-            .await
-            .expect("group 0"),
-    );
+    let (s, m) = membership(&sub0[1].router, 0).await;
     assert_eq!((s, voters(&m)), (200, SUB0.to_vec()), "{m}");
     // The catalog's, marked as the catalog's: from one of its members, and
     // from a node of another sub-cluster through a member.
     for r in [&sub0[2].router, &sub1[1].router] {
-        let (s, m) = body(
-            r.raft_group_membership(ctx(), CATALOG_GROUP)
-                .await
-                .expect("the catalog"),
-        );
+        let (s, m) = membership(r, CATALOG_GROUP).await;
         assert_eq!(s, 200, "{m}");
         assert_eq!(m["catalog"], true, "{m}");
         assert_eq!(voters(&m), CATALOG.to_vec(), "{m}");
@@ -3657,49 +3516,18 @@ async fn the_operator_reads_changes_and_probes_each_group_alone() {
     // The probe commits in the group asked about, through a node of it, in
     // the probe's own tenant: the row is in sub-cluster 1's group, and not
     // in sub-cluster 0's, the home of every namespace.
-    let (s, p) = body(
-        sub1[0]
-            .router
-            .raft_probe(ctx(), Some(1))
-            .await
-            .expect("probe 1"),
-    );
+    let (s, p) = probe(&sub1[0].router, Some(1)).await;
     assert_eq!((s, &p["applied"]), (200, &json!(true)), "{p}");
-    let (s, p) = body(
-        sub1[0]
-            .router
-            .raft_probe(ctx(), Some(0))
-            .await
-            .expect("probe 0 on 1"),
-    );
+    let (s, p) = probe(&sub1[0].router, Some(0)).await;
     assert_eq!((s, p["code"].as_str()), (409, Some("not_local")), "{p}");
-    // Read as a client reads: again on an answer of a group whose leader
-    // just moved (each group hands its leadership to its preferred node
-    // shortly after it starts).
     let probe_row = |f: &Arc<RaftFacade>| {
         let f = f.clone();
         async move {
-            let end = Instant::now() + Duration::from_secs(30);
-            loop {
-                match f
-                    .kv(
-                        ReqCtx::new(
-                            crate::config::PROBE_TENANT,
-                            Deadline::after(Duration::from_secs(15)),
-                        ),
-                        KvReq {
-                            ops: vec![json!({"op": "get", "ns": "queen-probe", "key": "probe"})],
-                        },
-                    )
-                    .await
-                {
-                    Ok(out) => break out.results[0].clone(),
-                    Err(e) => {
-                        assert!(Instant::now() < end, "probe row: {e:?}");
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                    }
-                }
-            }
+            let budget = Deadline::after(Duration::from_secs(15));
+            let cx = ReqCtx::new(crate::config::PROBE_TENANT, budget);
+            let ops = vec![json!({"op": "get", "ns": "queen-probe", "key": "probe"})];
+            let row = until_answered(cx, |cx| f.kv(cx, KvReq { ops: ops.clone() })).await;
+            row.expect("the probe's row").results[0].clone()
         }
     };
     let in1 = probe_row(&sub1[0].data).await;
@@ -3712,13 +3540,7 @@ async fn the_operator_reads_changes_and_probes_each_group_alone() {
         in0["found"] != true && in0["value"].is_null(),
         "and not in group 0: {in0}"
     );
-    let (s, p) = body(
-        sub0[0]
-            .router
-            .raft_probe(ctx(), None)
-            .await
-            .expect("probe 0"),
-    );
+    let (s, p) = probe(&sub0[0].router, None).await;
     assert_eq!((s, &p["applied"]), (200, &json!(true)), "{p}");
     // A client's write to the probe's KV namespace is refused: its rows
     // would belong to no namespace and never move.
@@ -3783,29 +3605,23 @@ async fn the_operator_reads_changes_and_probes_each_group_alone() {
             }
         }
     };
-    let (_, m) = body(
-        sub0[0]
-            .router
-            .raft_group_membership(ctx(), CATALOG_GROUP)
-            .await
-            .expect("the catalog"),
-    );
-    let leader = m["membership"]["leader"]
-        .as_u64()
-        .expect("a catalog leader");
+    // There is none while the catalog's members elect one.
+    let end = Instant::now() + Duration::from_secs(60);
+    let leader = loop {
+        let (_, m) = membership(&sub0[0].router, CATALOG_GROUP).await;
+        if let Some(id) = m["membership"]["leader"].as_u64() {
+            break id;
+        }
+        assert!(Instant::now() < end, "a catalog leader: {m}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
     let leaving = *CATALOG
         .iter()
         .find(|id| **id != leader)
         .expect("a follower");
     let m = change(MembershipChange::Remove { node: leaving }).await;
     assert!(!voters(&m).contains(&leaving), "{m}");
-    let (s, m0) = body(
-        sub0[0]
-            .router
-            .raft_group_membership(ctx(), 0)
-            .await
-            .expect("group 0"),
-    );
+    let (s, m0) = membership(&sub0[0].router, 0).await;
     assert_eq!(
         (s, voters(&m0)),
         (200, SUB0.to_vec()),

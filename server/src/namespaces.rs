@@ -299,7 +299,7 @@ pub enum Placed {
 // ---------------------------------------------------------------------------
 
 /// Where a [`WRONG_GROUP`] refusal says to go.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct WrongGroup {
     /// The group to send it to. From the tenant's default group it is the
     /// namespace's own, read off a COMMITTED catalog row; from any other

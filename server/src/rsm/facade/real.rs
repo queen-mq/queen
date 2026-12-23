@@ -2355,12 +2355,38 @@ fn answered(reply: Reply) -> tokio::sync::oneshot::Receiver<Reply> {
     rx
 }
 
-/// The ordinal a multi-push's own request id is derived with, and the ones
-/// just below it for what of it is sent again
-/// ([`RaftFacade::push_refused_again`]): no group of a request reaches them (a
-/// request carries far fewer than 2^32 groups), so the id never collides with
-/// a per-group one of the same request.
+/// The ordinal a multi-push's own request id is derived with: no group of a
+/// request reaches it (a request carries far fewer than 2^32 groups), so the
+/// id never collides with a per-group one of the same request.
 const MULTIPUSH_ORDINAL: u32 = u32::MAX;
+
+/// The request id of what is left of a multi-push of `of` partitions when it
+/// is sent again ([`RaftFacade::push_refused_again`]). `whole`: the
+/// multi-push's own id. `left`: the places in it of the partitions that go.
+///
+/// The id is made of which partitions they are. When all of them go again it
+/// is the multi-push's own: that command wrote nothing, so it has no record.
+///
+/// A push can run twice: when a member's answer is lost, the node that asked
+/// it asks another member, with the same id. The second run then sends the
+/// same partitions under the same ids, and is answered what the first wrote.
+/// Until 2026-12-23 the rounds were numbered instead: in the second run a
+/// number could meet the first run's record of other partitions. The push was
+/// answered 500, or messages without a transaction id were written twice.
+fn left_request_id(whole: RequestId, left: &[usize], of: usize) -> RequestId {
+    if left.len() == of {
+        return whole;
+    }
+    let mut which = xxhash_rust::xxh3::Xxh3::new();
+    for place in left {
+        which.update(&(*place as u64).to_be_bytes());
+    }
+    let mut id = whole;
+    for (b, w) in id[8..].iter_mut().zip(which.digest().to_be_bytes()) {
+        *b ^= w;
+    }
+    id
+}
 
 /// A multi-push's reply as one reply per group, in group order, each what a
 /// push to that partition alone would have got: a push outcome is cut into
@@ -3663,6 +3689,7 @@ impl RaftFacade {
             stored_forms: None,
             ..ctx.clone()
         };
+        let whole = multi.request_id;
         let mut left: Vec<(usize, PushCommand)> = multi
             .pushes
             .into_iter()
@@ -3670,20 +3697,18 @@ impl RaftFacade {
             .filter(|(i, _)| again(&replies[*i]))
             .collect();
         let mut backoff = Duration::from_millis(5);
-        let mut round = 0u32;
         while !left.is_empty() {
             tokio::time::sleep(backoff.min(ctx.deadline.remaining())).await;
             if ctx.deadline.expired() {
                 break;
             }
             backoff = (backoff * 2).min(Duration::from_millis(200));
-            round += 1;
             let sizes: Vec<usize> = left.iter().map(|(_, p)| p.items.len()).collect();
             let (at, pushes): (Vec<usize>, Vec<PushCommand>) = left.into_iter().unzip();
-            // An id of its own each time: the one before is recorded with its
-            // answer, the refusals included.
+            // Never the id of a command that wrote something: it is recorded
+            // with its answer, the refusals included.
             let cmd = Command::MultiPush(MultiPushCommand {
-                request_id: derived_request_id(ctx.request_id, MULTIPUSH_ORDINAL - round),
+                request_id: left_request_id(whole, &at, replies.len()),
                 pushes,
             });
             let answers = split_multi_reply(self.submit_offloaded(ctx, &cmd).await?, &sizes)?;
@@ -3940,7 +3965,9 @@ async fn collect_push(
     }
 
     // 4. Followers inherit the leader's id, status ("duplicate") and offset
-    //    (C1). A follower whose leader errored is an error too.
+    //    (C1). A follower whose leader errored is an error too, for the same
+    //    reason: a router reads there where to send both. Until 2026-12-23 it
+    //    said none, and stayed an error though its leader was then stored.
     for i in 0..resolved.len() {
         if let Some(leader) = resolved[i].follower_of {
             let lead = out[leader].clone();
@@ -3953,7 +3980,7 @@ async fn collect_push(
                     status: "error",
                     offset: None,
                     message_id: Some(lead_id),
-                    error: None,
+                    error: l.error.clone(),
                 },
                 Some(l) => PushVerdictOut {
                     status: "duplicate",

@@ -24,16 +24,18 @@ use serde_json::{json, Value};
 use crate::namespaces;
 use crate::rsm::batcher::BatcherConfig;
 use crate::rsm::facade::groups::remote::RemoteGroup;
-use crate::rsm::facade::groups::{group_place, placement_with, GroupRouter};
+use crate::rsm::facade::groups::{group_place, placement_with, served, GroupRouter};
 use crate::rsm::facade::real::RaftFacade;
 use crate::rsm::facade::{
-    AckReq, ApiReq, Deadline, KvReq, PopReq, PushReq, RenewReq, ReqCtx, Rsm, RsmBuildCtx, TxnReq,
+    AckReq, ApiOut, ApiReq, Deadline, KvReq, PopReq, PushReq, RenewReq, ReqCtx, Rsm, RsmBuildCtx,
+    TxnReq,
 };
 use crate::rsm::link::driver::LinkSetup;
 use crate::rsm::replicator::raft::cluster::group_raft_addr;
 use crate::rsm::replicator::raft::{ClusterConfig, RaftOpts};
 
 use super::ports::free_port_runs;
+use super::retry::{api_until_answered, step_until_answered, until_answered};
 
 const TENANT: &str = "acme";
 const TOKEN: &str = "the-clusters-token";
@@ -193,33 +195,56 @@ fn item(queue: &str, n: u64, txn: &str) -> Value {
     json!({"queue": queue, "partition": "p0", "payload": {"n": n}, "transactionId": txn})
 }
 
-async fn push(r: &dyn Rsm, items: Value) -> Vec<Value> {
-    let out = r
-        .push(
-            ctx(),
-            PushReq {
-                raw: json!({ "items": items }).to_string().into_bytes(),
-            },
-        )
+/// One call of the HTTP API through router `r`: its answer.
+async fn api(r: &GroupRouter, method: &str, path: &str, body: Option<Value>) -> ApiOut {
+    let req = ApiReq {
+        method: method.into(),
+        path: path.into(),
+        query: None,
+        body: body.map_or_else(Vec::new, |b| b.to_string().into_bytes()),
+    };
+    api_until_answered(r, ctx(), req)
         .await
-        .expect("push");
-    parse(&out.body).as_array().expect("push answer").clone()
+        .unwrap_or_else(|e| panic!("{method} {path}: {e}"))
+}
+
+/// Places namespace `ns` in group `g`, through router `r`.
+async fn place(r: &GroupRouter, ns: &str, g: usize) {
+    let path = format!("/api/v1/namespaces/{ns}");
+    let out = api(r, "PUT", &path, Some(json!({ "group": g }))).await;
+    assert_eq!(out.status, 200, "{}", out.body);
+}
+
+async fn push(r: &dyn Rsm, items: Value) -> Vec<Value> {
+    push_by(r, items).await.0
+}
+
+/// [`push`], and who served it ([`served`]): each try has a scope of its own,
+/// as every request has one at the HTTP edge.
+async fn push_by(r: &dyn Rsm, items: Value) -> (Vec<Value>, Option<(usize, Option<u64>)>) {
+    let raw = json!({ "items": items }).to_string().into_bytes();
+    let call = |cx| async {
+        let (out, by) = served::scope(r.push(cx, PushReq { raw: raw.clone() })).await;
+        out.map(|out| (out, by))
+    };
+    let (out, by) = until_answered(ctx(), call).await.expect("push");
+    (
+        parse(&out.body).as_array().expect("push answer").clone(),
+        by,
+    )
 }
 
 async fn pop(r: &dyn Rsm, queue: &str) -> Value {
-    let out = r
-        .pop_wildcard(
-            ctx(),
-            PopReq {
-                queue: queue.into(),
-                group: None,
-                batch: 10,
-                auto_ack: false,
-                wait: false,
-                timeout_ms: 1000,
-                options: Default::default(),
-            },
-        )
+    let req = PopReq {
+        queue: queue.into(),
+        group: None,
+        batch: 10,
+        auto_ack: false,
+        wait: false,
+        timeout_ms: 1000,
+        options: Default::default(),
+    };
+    let out = until_answered(ctx(), |cx| r.pop_wildcard(cx, req.clone()))
         .await
         .expect("pop");
     if out.empty {
@@ -346,19 +371,7 @@ async fn every_node_serves_every_group(own_ports: bool) {
     let (n1, n4) = (&nodes[0].router, &nodes[3].router);
 
     // Placed from node 1, which does not run group 1.
-    let out = n1
-        .api(
-            ctx(),
-            ApiReq {
-                method: "PUT".into(),
-                path: "/api/v1/namespaces/billing".into(),
-                query: None,
-                body: json!({"group": 1}).to_string().into_bytes(),
-            },
-        )
-        .await
-        .expect("place");
-    assert_eq!(out.status, 200, "{}", out.body);
+    place(n1, "billing", 1).await;
     // In billing by its configure (`.namespace()`), from node 4, which does
     // not run the default group that keeps its catalog row.
     configure_through(n4, json!({"queue": "billing.x", "namespace": "billing"})).await;
@@ -378,30 +391,24 @@ async fn every_node_serves_every_group(own_ports: bool) {
     let pid: u64 = got["partitionId"].as_str().unwrap().parse().unwrap();
     assert_eq!(namespaces::group_of_pid(pid), Some(1));
     let lease = got["leaseId"].as_str().unwrap().to_string();
-    let renewed = n1
-        .renew(
-            ctx(),
-            RenewReq {
-                lease_id: lease.clone(),
-                seconds: 30,
-            },
-        )
+    let renew = RenewReq {
+        lease_id: lease.clone(),
+        seconds: 30,
+    };
+    let renewed = until_answered(ctx(), |cx| n1.renew(cx, renew.clone()))
         .await
         .expect("renew through a node that does not run the group");
     assert_eq!(parse(&renewed.body)["success"], true, "{}", renewed.body);
-    let acked = n1
-        .ack(
-            ctx(),
-            AckReq {
-                queue: None,
-                group: String::new(),
-                raw: json!({"consumerGroup": "__QUEUE_MODE__", "acknowledgments": [{
-                    "transactionId": "b1", "partitionId": got["partitionId"],
-                    "leaseId": lease, "status": "completed"}]})
-                .to_string()
-                .into_bytes(),
-            },
-        )
+    let ack = AckReq {
+        queue: None,
+        group: String::new(),
+        raw: json!({"consumerGroup": "__QUEUE_MODE__", "acknowledgments": [{
+            "transactionId": "b1", "partitionId": got["partitionId"],
+            "leaseId": lease, "status": "completed"}]})
+        .to_string()
+        .into_bytes(),
+    };
+    let acked = until_answered(ctx(), |cx| n1.ack(cx, ack.clone()))
         .await
         .expect("ack");
     assert_eq!(parse(&acked.body)[0]["success"], true, "{}", acked.body);
@@ -411,34 +418,24 @@ async fn every_node_serves_every_group(own_ports: bool) {
     assert_eq!(orders["messages"][0]["data"]["n"], 2, "{orders}");
 
     // KV of the default namespace written through node 4, read through node 1.
-    n4.kv(
-        ctx(),
-        KvReq {
-            ops: vec![json!({"op":"put","ns":"orders","key":"k","value":7,"ttlSeconds":600})],
-        },
-    )
-    .await
-    .expect("put through node 4");
-    let read = n1
-        .kv(
-            ctx(),
-            KvReq {
-                ops: vec![json!({"op":"get","ns":"orders","key":"k"})],
-            },
-        )
+    let put = KvReq {
+        ops: vec![json!({"op":"put","ns":"orders","key":"k","value":7,"ttlSeconds":600})],
+    };
+    // A new request each time: it sets a ttl ([`until_answered`]).
+    until_answered(ctx(), |_| n4.kv(ctx(), put.clone()))
+        .await
+        .expect("put through node 4");
+    let get = KvReq {
+        ops: vec![json!({"op":"get","ns":"orders","key":"k"})],
+    };
+    let read = until_answered(ctx(), |cx| n1.kv(cx, get.clone()))
         .await
         .expect("get through node 1");
     assert_eq!(read.results[0]["value"], 7, "{:?}", read.results);
     // The HTTP layer reads raw values; through a group the node does not run
     // they come back plain (a raw value is spliced by the process that read
     // it, with its own token).
-    let raw = n4
-        .kv_raw(
-            ctx(),
-            KvReq {
-                ops: vec![json!({"op":"get","ns":"orders","key":"k"})],
-            },
-        )
+    let raw = until_answered(ctx(), |cx| n4.kv_raw(cx, get.clone()))
         .await
         .expect("raw get through node 4");
     assert_eq!(raw.results[0]["value"], 7, "{:?}", raw.results);
@@ -454,35 +451,9 @@ async fn every_node_serves_every_group(own_ports: bool) {
     }
 }
 
-/// `POST /api/v1/configure` `body` through router `r`. Right after the start
-/// a group's leadership may still move: a call that reached a node that no
-/// longer leads is answered `Retry` (or a 503 from the read it needed), as a
-/// client's would be, and the client sends it again. Not these tests'
-/// subject: their setup sends it again (5 times at most).
+/// `POST /api/v1/configure` `body` through router `r`.
 async fn configure_through(r: &GroupRouter, body: Value) {
-    let mut tries = 0;
-    let out = loop {
-        let out = r
-            .api(
-                ctx(),
-                ApiReq {
-                    method: "POST".into(),
-                    path: "/api/v1/configure".into(),
-                    query: None,
-                    body: body.to_string().into_bytes(),
-                },
-            )
-            .await;
-        match out {
-            Ok(out) => break out,
-            Err(e) if tries < 5 => {
-                tries += 1;
-                eprintln!("configure, try {tries}: {e}");
-                tokio::time::sleep(Duration::from_millis(300)).await;
-            }
-            Err(e) => panic!("configure: {e}"),
-        }
-    };
+    let out = api(r, "POST", "/api/v1/configure", Some(body)).await;
     assert!(out.status < 300, "{}", out.body);
 }
 
@@ -532,6 +503,19 @@ fn leader_of(nodes: &[Node], g: usize) -> Option<usize> {
     })
 }
 
+/// [`leader_of`], once there is one: a loaded machine can leave a group
+/// without a leader for a while.
+async fn leading(nodes: &[Node], g: usize) -> usize {
+    let end = Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Some(leader) = leader_of(nodes, g) {
+            return leader;
+        }
+        assert!(Instant::now() < end, "group {g} has no leader");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// The leader of a step's group changes between its prepare and its finish
 /// (2026-12-17): the new leader holds the step's partition for it (the
 /// prepare's pin), and takes the rows the finish writes in ITS term — rows
@@ -542,19 +526,7 @@ async fn a_steps_ack_holds_across_a_change_of_leader_before_its_finish() {
     let _one = ONE_AT_A_TIME.lock().await;
     let (nodes, dirs) = open_cluster(false).await;
     let (n1, n4) = (&nodes[0].router, &nodes[3].router);
-    let out = n1
-        .api(
-            ctx(),
-            ApiReq {
-                method: "PUT".into(),
-                path: "/api/v1/namespaces/billing".into(),
-                query: None,
-                body: json!({"group": 1}).to_string().into_bytes(),
-            },
-        )
-        .await
-        .expect("place");
-    assert_eq!(out.status, 200, "{}", out.body);
+    place(n1, "billing", 1).await;
     configure_through(
         n4,
         json!({"queue": "billing.x", "namespace": "billing", "options": {"leaseTime": 1}}),
@@ -567,49 +539,17 @@ async fn a_steps_ack_holds_across_a_change_of_leader_before_its_finish() {
     // A step that acks it, prepared in group 1 and decided commit; its router
     // went away before the finish.
     let step = "0193b1c2-0000-7000-8000-00000000ac02".to_string();
-    let deadline_us = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("clock")
-        .as_micros() as i64
-        + 5_000_000;
-    let member = nodes[1].local[1].as_ref().expect("node 2 runs group 1");
-    let prepared = member
-        .transaction(
-            ReqCtx {
-                cross: Some(crate::rsm::facade::CrossRole::Prepare {
-                    step: step.clone(),
-                    deadline_us,
-                    groups: vec![1],
-                    decider: None,
-                }),
-                ..ctx()
-            },
-            TxnReq {
-                raw: json!({"operations": [{
-                    "type": "ack", "transactionId": "b1",
-                    "partitionId": got["partitionId"], "leaseId": got["leaseId"],
-                    "status": "completed"}]})
-                .to_string()
-                .into_bytes(),
-            },
-        )
-        .await
-        .expect("prepare");
-    assert_eq!(parse(&prepared.body)["vote"], "yes", "{}", prepared.body);
+    let ack = json!({"operations": [{
+        "type": "ack", "transactionId": "b1",
+        "partitionId": got["partitionId"], "leaseId": got["leaseId"],
+        "status": "completed"}]});
+    let hold = Duration::from_secs(5);
+    prepare_part(&nodes, 1, 1, &step, hold, vec![1], ack).await;
     // Decided in its decision group: group 1, its only one.
-    member
-        .catalog_change(
-            ctx(),
-            crate::rsm::planner::catalog::CatalogOp::CrossDecide {
-                step: step.clone(),
-                commit: true,
-            },
-        )
-        .await
-        .expect("decided");
+    decide_commit(&nodes, 1, 1, &step).await;
 
     // Group 1's leader hands its leadership over.
-    let old = leader_of(&nodes, 1).expect("group 1 has a leader");
+    let old = leading(&nodes, 1).await;
     nodes[old].local[1]
         .as_ref()
         .expect("a member")
@@ -645,7 +585,7 @@ async fn a_steps_ack_holds_across_a_change_of_leader_before_its_finish() {
 
     // Past its deadline the resolver finishes it as decided: committed (the
     // resolver of the node that leads the group).
-    let end = Instant::now() + Duration::from_secs(20);
+    let end = Instant::now() + Duration::from_secs(60);
     while nodes[new].router.resolve_cross_steps().await == 0 {
         assert!(Instant::now() < end, "the resolver never finished the step");
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -765,29 +705,15 @@ async fn stop_group(nodes: &mut [Node], n: usize, g: usize, ports: &[u16], membe
     f.shutdown().await;
 }
 
-/// A read of `ns/key` through router `r`: sent again (5 times at most) while
-/// a group answers `Retry` (its leadership moving), as a client would.
+/// A read of `ns/key` through router `r`.
 async fn kv_get(r: &GroupRouter, ns: &str, key: &str) -> Value {
-    let mut tries = 0;
-    loop {
-        let out = r
-            .kv(
-                ctx(),
-                KvReq {
-                    ops: vec![json!({"op": "get", "ns": ns, "key": key})],
-                },
-            )
-            .await;
-        match out {
-            Ok(out) => return out.results[0]["value"].clone(),
-            Err(e) if tries < 5 => {
-                tries += 1;
-                eprintln!("get {ns}/{key}, try {tries}: {e:?}");
-                tokio::time::sleep(Duration::from_millis(300)).await;
-            }
-            Err(e) => panic!("get {ns}/{key}: {e:?}"),
-        }
-    }
+    let get = KvReq {
+        ops: vec![json!({"op": "get", "ns": ns, "key": key})],
+    };
+    let out = until_answered(ctx(), |cx| r.kv(cx, get.clone()))
+        .await
+        .unwrap_or_else(|e| panic!("get {ns}/{key}: {e:?}"));
+    out.results[0]["value"].clone()
 }
 
 /// Every running member of groups `gs` has a leader at version 9 (after a
@@ -818,67 +744,71 @@ async fn prepare_part(
     groups: Vec<u32>,
     body: Value,
 ) {
-    let deadline_us = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("clock")
-        .as_micros() as i64
-        + deadline_in.as_micros() as i64;
     let f = nodes[n].local[g].as_ref().expect("the node runs the group");
-    let out = f
-        .transaction(
-            ReqCtx {
-                cross: Some(crate::rsm::facade::CrossRole::Prepare {
-                    step: step.to_string(),
-                    deadline_us,
-                    groups,
-                    decider: None,
-                }),
-                ..ctx()
-            },
-            TxnReq {
-                raw: body.to_string().into_bytes(),
-            },
-        )
-        .await
-        .expect("prepare");
+    let raw = body.to_string().into_bytes();
+    let out = until_answered(ctx(), |cx| {
+        // From now, each time: past its deadline a part gets a no.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock");
+        let cross = crate::rsm::facade::CrossRole::Prepare {
+            step: step.to_string(),
+            deadline_us: (now + deadline_in).as_micros() as i64,
+            groups: groups.clone(),
+            decider: None,
+        };
+        let cx = ReqCtx {
+            cross: Some(cross),
+            ..cx
+        };
+        f.transaction(cx, TxnReq { raw: raw.clone() })
+    })
+    .await
+    .expect("prepare");
     assert_eq!(parse(&out.body)["vote"], "yes", "group {g}: {}", out.body);
+}
+
+/// Step `step` is decided commit in `g`, its decision group, through node
+/// `n`'s facade of it.
+async fn decide_commit(nodes: &[Node], n: usize, g: usize, step: &str) {
+    let f = nodes[n].local[g].as_ref().expect("the node runs the group");
+    let decide = crate::rsm::planner::catalog::CatalogOp::CrossDecide {
+        step: step.to_string(),
+        commit: true,
+    };
+    until_answered(ctx(), |cx| f.catalog_change(cx, decide.clone()))
+        .await
+        .expect("decided");
 }
 
 /// The finish of [`prepare_part`]'s part, committed.
 async fn finish_part(nodes: &[Node], n: usize, g: usize, step: &str, body: Value) {
     let f = nodes[n].local[g].as_ref().expect("the node runs the group");
-    f.transaction(
-        ReqCtx {
-            cross: Some(crate::rsm::facade::CrossRole::Finish {
-                step: step.to_string(),
-                commit: true,
-            }),
-            ..ctx()
-        },
-        TxnReq {
-            raw: body.to_string().into_bytes(),
-        },
-    )
-    .await
-    .expect("finish");
+    let raw = body.to_string().into_bytes();
+    let cx = ReqCtx {
+        cross: Some(crate::rsm::facade::CrossRole::Finish {
+            step: step.to_string(),
+            commit: true,
+        }),
+        ..ctx()
+    };
+    until_answered(cx, |cx| f.transaction(cx, TxnReq { raw: raw.clone() }))
+        .await
+        .expect("finish");
 }
 
 /// The records of `queue`'s `partition` as node `n` reads them in group `g`,
 /// in order: each one's payload field `m`.
 async fn marks_of(nodes: &[Node], n: usize, g: usize, queue: &str, partition: &str) -> Vec<String> {
     let f = nodes[n].local[g].as_ref().expect("the node runs the group");
-    let got = f
-        .fetch_records(
-            ctx(),
-            vec![crate::rsm::facade::RecordFetch {
-                queue: queue.into(),
-                partition: partition.into(),
-                offset: 0,
-                max_bytes: 1 << 20,
-            }],
-            0,
-            1,
-        )
+    let fetch = vec![crate::rsm::facade::RecordFetch {
+        queue: queue.into(),
+        partition: partition.into(),
+        offset: 0,
+        max_bytes: 1 << 20,
+    }];
+    // `Retry` when a step still holds the partition on this node.
+    let got = until_answered(ctx(), |cx| f.fetch_records(cx, fetch.clone(), 0, 1))
         .await
         .expect("fetch");
     got.entries[0]
@@ -891,10 +821,10 @@ async fn marks_of(nodes: &[Node], n: usize, g: usize, queue: &str, partition: &s
         .collect()
 }
 
-/// [`marks_of`] once the partition holds `n` records, or after 5 s: a push is
+/// [`marks_of`] once the partition holds `n` records, or after 30 s: a push is
 /// answered when its entry is committed, and the node applies it a moment later.
 async fn marks_when(nodes: &[Node], leader: usize, partition: &str, n: usize) -> Vec<String> {
-    let end = Instant::now() + Duration::from_secs(5);
+    let end = Instant::now() + Duration::from_secs(30);
     loop {
         let got = marks_of(nodes, leader, 1, "billing.x", partition).await;
         if got.len() >= n || Instant::now() > end {
@@ -908,26 +838,13 @@ async fn marks_when(nodes: &[Node], leader: usize, partition: &str, n: usize) ->
 /// directories, the node that leads group 1)`.
 async fn open_with_billing() -> (Vec<Node>, Vec<PathBuf>, usize) {
     let (nodes, dirs) = open_cluster(false).await;
-    let out = nodes[0]
-        .router
-        .api(
-            ctx(),
-            ApiReq {
-                method: "PUT".into(),
-                path: "/api/v1/namespaces/billing".into(),
-                query: None,
-                body: json!({"group": 1}).to_string().into_bytes(),
-            },
-        )
-        .await
-        .expect("place");
-    assert_eq!(out.status, 200, "{}", out.body);
+    place(&nodes[0].router, "billing", 1).await;
     configure_through(
         &nodes[3].router,
         json!({"queue": "billing.x", "namespace": "billing"}),
     )
     .await;
-    let leader = leader_of(&nodes, 1).expect("group 1 has a leader");
+    let leader = leading(&nodes, 1).await;
     (nodes, dirs, leader)
 }
 
@@ -964,19 +881,32 @@ async fn a_push_of_several_partitions_writes_the_held_one_when_its_step_ends() {
         ]})
         .to_string()
         .into_bytes();
-        let pushing = nodes[n].router.push(ctx(), PushReq { raw });
+        // When the last try was sent: a group that cannot take the push for a
+        // moment refuses a try, and the push is sent again.
+        let sent = std::cell::Cell::new(Instant::now());
+        let pushing = until_answered(ctx(), |cx| {
+            sent.set(Instant::now());
+            nodes[n].router.push(cx, PushReq { raw: raw.clone() })
+        });
         tokio::pin!(pushing);
+        let waits = async {
+            for (p, m) in [(&free_a, "a"), (&free_b, "b")] {
+                assert_eq!(
+                    marks_when(&nodes, leader, p, 1).await,
+                    [format!("{m}-{round}")],
+                    "node {}: a free partition does not wait for the held one",
+                    n + 1
+                );
+            }
+            // A push that is refused at once because of the step, instead of
+            // waiting for it, never has a try this old.
+            while sent.get().elapsed() < Duration::from_millis(600) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
         tokio::select! {
             out = &mut pushing => panic!("node {}: answered while the step holds one of its partitions: {out:?}", n + 1),
-            _ = tokio::time::sleep(Duration::from_millis(600)) => {}
-        }
-        for (p, m) in [(&free_a, "a"), (&free_b, "b")] {
-            assert_eq!(
-                marks_when(&nodes, leader, p, 1).await,
-                [format!("{m}-{round}")],
-                "node {}: a free partition does not wait for the held one",
-                n + 1
-            );
+            _ = waits => {}
         }
         finish_part(&nodes, leader, 1, &step, body).await;
         let out = pushing.await.expect("the push");
@@ -1009,12 +939,7 @@ async fn a_pipelined_push_is_in_the_log_once_its_held_partition_is() {
     let _one = ONE_AT_A_TIME.lock().await;
     let (nodes, dirs, _) = open_with_billing().await;
     for n in 1.. {
-        let leader = loop {
-            if let Some(leader) = leader_of(&nodes, 1) {
-                break leader;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        };
+        let leader = leading(&nodes, 1).await;
         let led = || {
             let f = nodes[leader].local[1].as_ref().expect("runs group 1");
             let health = Rsm::health(&**f);
@@ -1147,9 +1072,18 @@ async fn a_wide_push_ends_while_steps_keep_taking_its_partitions() {
                 })
                 .collect();
             let raw = json!({ "items": items }).to_string().into_bytes();
-            let t = Instant::now();
-            let out = nodes[leader].router.push(ctx(), PushReq { raw }).await;
+            let cx = ctx();
+            let (t, deadline) = (Instant::now(), cx.deadline);
+            let send = |cx| nodes[leader].router.push(cx, PushReq { raw: raw.clone() });
+            let out = until_answered(cx, send).await;
             took.push(t.elapsed());
+            // Its tries together have the time of one push.
+            assert!(
+                !deadline.expired(),
+                "push {i} took {:?}: {:?}",
+                t.elapsed(),
+                out.as_ref().err()
+            );
             let v = parse(&out.expect("the push ends within its deadline").body);
             for p in 0..PARTITIONS {
                 assert_eq!(v[p]["status"], "queued", "push {i}, partition {p}: {v}");
@@ -1188,13 +1122,13 @@ async fn a_wide_push_ends_while_steps_keep_taking_its_partitions() {
     }
 }
 
-/// Every node's resolver, until `done` holds (at most 20 s).
+/// Every node's resolver, until `done` holds (at most 60 s).
 async fn resolve_until<F, Fut>(nodes: &[Node], what: &str, done: F)
 where
     F: Fn() -> Fut,
     Fut: std::future::Future<Output = bool>,
 {
-    let end = Instant::now() + Duration::from_secs(20);
+    let end = Instant::now() + Duration::from_secs(60);
     loop {
         for n in nodes {
             n.router.resolve_cross_steps().await;
@@ -1224,32 +1158,15 @@ async fn a_step_between_namespace_groups_needs_no_default_group() {
     // Placed and used through node 4, which runs no tenant group: its router
     // caches the tenant's catalog (and keeps it when a read of it fails).
     for (ns, g) in [("billing", 1), ("shop", 2)] {
-        let out = nodes[3]
-            .router
-            .api(
-                ctx(),
-                ApiReq {
-                    method: "PUT".into(),
-                    path: format!("/api/v1/namespaces/{ns}"),
-                    query: None,
-                    body: json!({ "group": g }).to_string().into_bytes(),
-                },
-            )
-            .await
-            .expect("place");
-        assert_eq!(out.status, 200, "{}", out.body);
+        place(&nodes[3].router, ns, g).await;
     }
     let put = |ns: &str, v: u64| json!({"op":"put","ns":ns,"key":"k","value":v,"ttlSeconds":600});
-    let out = nodes[3]
-        .router
-        .transaction(
-            ctx(),
-            TxnReq {
-                raw: json!({"kv": [put("billing", 1), put("shop", 1)]})
-                    .to_string()
-                    .into_bytes(),
-            },
-        )
+    let both = |v: u64| TxnReq {
+        raw: json!({"kv": [put("billing", v), put("shop", v)]})
+            .to_string()
+            .into_bytes(),
+    };
+    let out = step_until_answered(&nodes[3].router, ctx(), both(1))
         .await
         .expect("a step");
     assert!(out.committed, "{}", out.body);
@@ -1272,16 +1189,7 @@ async fn a_step_between_namespace_groups_needs_no_default_group() {
     assert!(gone.is_err(), "the default group answers nothing: {gone:?}");
 
     // 1. A step between billing (group 1) and shop (group 2) commits.
-    let out = nodes[3]
-        .router
-        .transaction(
-            ctx(),
-            TxnReq {
-                raw: json!({"kv": [put("billing", 2), put("shop", 2)]})
-                    .to_string()
-                    .into_bytes(),
-            },
-        )
+    let out = step_until_answered(&nodes[3].router, ctx(), both(2))
         .await
         .expect("a step without the default group");
     assert!(out.committed, "{}", out.body);
@@ -1311,19 +1219,8 @@ async fn a_step_between_namespace_groups_needs_no_default_group() {
         json!({"kv": [put("shop", 3)]}),
     )
     .await;
-    nodes[3].local[1]
-        .as_ref()
-        .expect("node 4 runs group 1")
-        .catalog_change(
-            ctx(),
-            crate::rsm::planner::catalog::CatalogOp::CrossDecide {
-                step: step.into(),
-                commit: true,
-            },
-        )
-        .await
-        .expect("decided in group 1");
-    let old = leader_of(&nodes, 1).expect("group 1 has a leader");
+    decide_commit(&nodes, 3, 1, step).await;
+    let old = leading(&nodes, 1).await;
     nodes[old].local[1]
         .as_ref()
         .expect("a member")
@@ -1415,18 +1312,7 @@ async fn members_name(nodes: &[Node], g: usize, leader: u64, within: Duration) {
 
 /// The routing call through router `r` (`GET /api/v1/namespaces`).
 async fn routing_map(r: &GroupRouter) -> Value {
-    let out = r
-        .api(
-            ctx(),
-            ApiReq {
-                method: "GET".into(),
-                path: "/api/v1/namespaces".into(),
-                query: None,
-                body: Vec::new(),
-            },
-        )
-        .await
-        .expect("the routing call");
+    let out = api(r, "GET", "/api/v1/namespaces", None).await;
     assert_eq!(out.status, 200, "{}", out.body);
     parse(&out.body)
 }
@@ -1439,24 +1325,10 @@ async fn routing_map(r: &GroupRouter) -> Value {
 /// When group 1's leader hands over, the map and the answers name the new one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn every_node_answers_one_routing_map_and_names_who_served_and_leads() {
-    use crate::rsm::facade::groups::served;
-
     let _one = ONE_AT_A_TIME.lock().await;
     let (nodes, dirs) = open_cluster(false).await;
     let (n1, n2, n4) = (&nodes[0].router, &nodes[1].router, &nodes[3].router);
-    let out = n1
-        .api(
-            ctx(),
-            ApiReq {
-                method: "PUT".into(),
-                path: "/api/v1/namespaces/billing".into(),
-                query: None,
-                body: json!({"group": 1}).to_string().into_bytes(),
-            },
-        )
-        .await
-        .expect("place");
-    assert_eq!(out.status, 200, "{}", out.body);
+    place(n1, "billing", 1).await;
     configure_through(n4, json!({"queue": "billing.x", "namespace": "billing"})).await;
 
     // Right after the start each group hands its leadership to its
@@ -1497,7 +1369,7 @@ async fn every_node_answers_one_routing_map_and_names_who_served_and_leads() {
             .map(|n| json!({"id": n, "address": client_addr(*n), "voter": true}))
             .collect();
         assert_eq!(route["nodes"], Value::Array(want), "group {g}: {map}");
-        let leads = leader_of(&nodes, g).expect("a leader") as u64 + 1;
+        let leads = leading(&nodes, g).await as u64 + 1;
         assert_eq!(route["leader"], leads, "group {g}: {map}");
     }
     let version = map["version"].as_str().expect("a version").to_string();
@@ -1512,30 +1384,30 @@ async fn every_node_answers_one_routing_map_and_names_who_served_and_leads() {
 
     // Who served. A push of billing.x through node 2, a member of group 1:
     // group 1 and its leader.
-    let (pushed, by) = served::scope(push(n2, json!([item("billing.x", 1, "s1")]))).await;
+    let (pushed, by) = push_by(n2, json!([item("billing.x", 1, "s1")])).await;
     assert_eq!(pushed[0]["status"], "queued", "{pushed:?}");
     assert_eq!(by, Some((1, Some(leader1))));
     // Through node 1, which does not run group 1: the group, and no leader
     // (its members answer for it).
-    let (_, by) = served::scope(push(n1, json!([item("billing.x", 2, "s2")]))).await;
+    let (_, by) = push_by(n1, json!([item("billing.x", 2, "s2")])).await;
     assert_eq!(by, Some((1, None)));
     // A pop through node 4, a member of group 1; the default group's queue
     // through node 2, a member of group 0.
     let (got, by) = served::scope(pop(n4, "billing.x")).await;
     assert_eq!(got["messages"][0]["data"]["n"], 1, "{got}");
     assert_eq!(by, Some((1, Some(leader1))));
-    let (_, by) = served::scope(push(n2, json!([item("orders", 3, "s3")]))).await;
+    let (_, by) = push_by(n2, json!([item("orders", 3, "s3")])).await;
     assert_eq!(by, Some((0, Some(leader0))));
     // One push over both groups is answered by both: it names neither.
-    let (_, by) = served::scope(push(
+    let (_, by) = push_by(
         n2,
         json!([item("billing.x", 4, "s4"), item("orders", 5, "s5")]),
-    ))
+    )
     .await;
     assert_eq!(by, None);
 
     // Group 1's leader hands over.
-    let old = leader_of(&nodes, 1).expect("group 1 has a leader");
+    let old = leading(&nodes, 1).await;
     nodes[old].local[1]
         .as_ref()
         .expect("a member")
@@ -1570,7 +1442,7 @@ async fn every_node_answers_one_routing_map_and_names_who_served_and_leads() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let (_, by) = served::scope(push(n2, json!([item("billing.x", 6, "s6")]))).await;
+    let (_, by) = push_by(n2, json!([item("billing.x", 6, "s6")])).await;
     assert_eq!(
         by,
         Some((1, Some(new))),

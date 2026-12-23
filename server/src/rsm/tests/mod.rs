@@ -63,6 +63,8 @@
 //!   applied there or not.
 //! - [`ports`] the ports of the tests' nodes: none that the system or another
 //!   test takes before the node binds it.
+//! - [`retry`] a call to a cluster, sent again while the cluster cannot take
+//!   it.
 
 pub(crate) mod apply;
 mod apply_crash;
@@ -122,6 +124,7 @@ mod replicator;
 mod replicator_crash;
 mod retention_per_file;
 mod retention_scan;
+mod retry;
 mod roundtrip;
 mod routing;
 mod rowless;
