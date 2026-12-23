@@ -18,8 +18,8 @@
 
   Ops: :enqueue (one push), :dequeue (one pop, then ONE batch ack of what it
   delivered, each item with its fate's status), and in the final phase, after
-  every thread drained the queue, :read-dlq (the whole DLQ of the group, from
-  the client's own node).
+  every thread drained the queue or the time for that was up, :read-dlq (the
+  whole DLQ of the group, from the client's own node).
 
   Checker, rules that hold whatever the budget did:
     - every acknowledged push ends exactly once: completed (an ack `completed`
@@ -35,7 +35,18 @@
       again (W2's rule). An ack that releases a `failed` head with budget left
       settles nothing behind it: those messages come back with it (the cursor
       only moves over a contiguous prefix), although the ack answered
-      success:true for them. That is counted, not judged."
+      success:true for them. That is counted, not judged;
+    - an ack inside its lease is not refused for ever. A message that the
+      final drain gets 3 times or more, every ack of it refused, never ends,
+      and all that is behind it in its partition waits with it. The faults are
+      over by then, so nothing excuses it;
+    - no ack is refused because the broker has no partition of the id it had
+      just delivered the message from, not even once (W2's rule,
+      queue/no-partition-refusals).
+
+  What a history cannot say, the checker does not guess: without a read of the
+  DLQ, or when the final drain did not reach the end of the queue, the verdict
+  is :unknown (:not-judged says why), unless another rule is broken."
   (:require [clojure.tools.logging :refer [info warn]]
             [jepsen [checker :as checker]
                     [client :as client]
@@ -53,6 +64,14 @@
 (def queue-name "jepsen-dlq")
 (def retry-limit 2)
 (def partitions 6)
+
+(def lease-s
+  "The lease every pop asks for, in seconds."
+  3)
+
+(def drain-empties
+  "Empty pops in a row that end a thread's final drain."
+  8)
 
 (def queue-options
   {:leaseTime                 5
@@ -131,7 +150,7 @@
        (when pinned (str "/partition/" (enc (str "d" pinned))))
        "?consumerGroup=" group
        "&batch=" batch
-       "&leaseSeconds=3"
+       "&leaseSeconds=" lease-s
        "&subscriptionMode=all"
        (if wait-ms (str "&wait=true&timeout=" wait-ms) "&wait=false")))
 
@@ -271,6 +290,36 @@
 ;; ---------------------------------------------------------------------------
 ;; Checker
 
+(defn- drained?
+  "Did the final drain, given its completed ops, reach the end of the queue?
+  It did when one client got `drain-empties` empty pops after the last message
+  that anybody got. One that the time limit cut did not: what it left may
+  still be in the queue. A history without a drain counts as drained."
+  [drain-ops]
+  (let [last-msg (->> drain-ops (filter (comp seq :msgs)) (map :time) (reduce max -1))]
+    (or (empty? drain-ops)
+        (boolean (->> drain-ops
+                      (filter #(and (= :ok (:type %)) (empty? (:msgs %))
+                                    (< last-msg (:time %))))
+                      (map :process) frequencies vals
+                      (some #(<= drain-empties %)))))))
+
+(defn- refused-for-good
+  "Of the deliveries `ds`, the messages whose every ack in the final drain was
+  refused, 3 times or more inside the lease (pop and ack together took less
+  than the lease lasts)."
+  [ds]
+  (let [in-lease? #(< (- (:comp-time %) (:inv-time %)) (* lease-s 1000000000))]
+    (->> (filter :drain? ds)
+         (group-by :v)
+         (keep (fn [[v gs]]
+                 (when (and (every? #(= :rejected (:ack %)) gs)
+                            (<= 3 (count (filter in-lease? gs))))
+                   (assoc (select-keys (first gs) [:pid :offset :ack-error])
+                          :v v, :times (count gs)))))
+         (sort-by :v)
+         vec)))
+
 (defn dlq-checker
   []
   (reify checker/Checker
@@ -284,7 +333,7 @@
             ds        (vec (mapcat (fn [op]
                                      (let [inv (h/invocation history op)]
                                        (map #(assoc % :op (:index op), :inv-time (:time inv)
-                                                    :comp-time (:time op))
+                                                    :comp-time (:time op), :drain? (:drain? op))
                                             (:msgs op))))
                                    dq-ops))
             done      (filter #(and (= "completed" (:sent %)) (= :acked (:ack %))) ds)
@@ -322,20 +371,44 @@
                                       (when (seq d) [n (vec (take 16 d))])))
                                   per-node))
             views     (distinct (map (comp set keys val) per-node))
-            lost      (sort (remove #(or (completed %) (dlq %) (maybe-done %)) pushed))
+            refused   (refused-for-good ds)
+            no-part   (queue/no-partition-refusals ds)
+            ; What this history cannot say. Until 2026-12-23 a run whose DLQ
+            ; was never read had nil for a verdict (mv-home-dlq-move: every ack
+            ; refused, so the drain had no end).
+            not-judged (cond-> []
+                         (empty? reads)
+                         (conj "the dead letters: no read of the DLQ succeeded")
+
+                         (not (drained? (filter :drain? dq-ops)))
+                         (conj "lost messages: the final drain did not reach the end of the queue"))
+            ; Acknowledged, and seen neither completed nor in the DLQ: lost,
+            ; once the queue is empty and the DLQ was read.
+            open      (sort (remove #(or (completed %) (dlq %) (maybe-done %)) pushed))
+            lost      (if (empty? not-judged) open [])
             both      (sort (filter dlq completed))
             normal    (sort (filter #(= :normal (fate %)) dlq))
             wrong-done (sort (filter #(#{:poison :forced} (fate %)) completed))
-            missing   (sort (remove dlq flagged))
+            missing   (if (empty? reads) [] (sort (remove dlq flagged)))
             unexpected (sort (remove #(or (pushed %) (maybe %)) dlq))
             bad-txn   (->> reads (mapcat :entries)
                            (remove #(= (:txn %) (txn (:v %))))
                            (take 8) vec)]
-        {:valid?             (and (seq reads) (empty? no-data)
-                                  (empty? lost) (empty? both) (empty? normal)
-                                  (empty? wrong-done) (empty? missing) (empty? unexpected)
-                                  (empty? dups) (<= (count views) 1)
-                                  (empty? after) (empty? bad-txn))
+        {:valid?             (cond (not (and (empty? no-data)
+                                             (empty? lost) (empty? both) (empty? normal)
+                                             (empty? wrong-done) (empty? missing) (empty? unexpected)
+                                             (empty? dups) (<= (count views) 1)
+                                             (empty? after) (empty? bad-txn) (empty? refused)
+                                             (empty? no-part)))
+                                   false
+                                   (seq not-judged) :unknown
+                                   :else            true)
+         :not-judged         not-judged
+         :acks               (frequencies (map :ack ds))
+         :refused-for-good   (take 16 refused)
+         :refused-for-good-count (count refused)
+         :ack-no-partition       (take 16 no-part)
+         :ack-no-partition-count (count no-part)
          :dlq-without-payload (take 16 no-data)
          :dlq-without-payload-count (count no-data)
          :pushed             (count pushed)
@@ -347,6 +420,8 @@
          :nodes-disagree?    (< 1 (count views))
          :lost               (take 16 lost)
          :lost-count         (count lost)
+         ; Lost when :lost has them, else perhaps still in the queue.
+         :not-ended-count    (count (remove flagged open))
          :completed-and-dead (take 16 both)
          :normal-dead        (take 16 normal)
          :poison-completed   (take 16 wrong-done)
@@ -364,7 +439,7 @@
    :generator       (gen/mix [(map (fn [v] {:f :enqueue, :value v}) (range))
                               (repeat {:f :dequeue, :value nil})])
    :settle-s        qh/settle-s
-   :final-generator (gen/phases
-                      (gen/each-thread (queue/->DrainUntilEmpty 8 0))
+   :final-generator (gen/each-thread (queue/->DrainUntilEmpty drain-empties 0))
+   :final-reads     (gen/phases
                       (gen/sleep 5)
                       (gen/each-thread {:f :read-dlq, :value nil}))})

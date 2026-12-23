@@ -50,7 +50,8 @@
   read. The checker rejects: an acknowledged push not in jepsen-1 exactly
   once; anything in jepsen-1 nothing pushed; a target message whose id,
   payload or headers (the source's, then hop=1) differ; a repeated link that
-  committed without duplicate: true."
+  committed without duplicate: true; a transaction rolled back because the
+  broker has no partition of the id it had just delivered the message from."
   (:require [clojure.string :as str]
             [clojure.tools.logging :refer [info warn]]
             [jepsen [checker :as checker]
@@ -61,6 +62,7 @@
                     [util :as util]]
             [jepsen.queen.http :as qh]
             [jepsen.queen.binary :as bin]
+            [jepsen.queen.verdict :as verdict]
             [jepsen.queen.workload.log :as log]
             [jepsen.queen.workload.queue :as queue])
   (:import (java.net URLEncoder)))
@@ -235,7 +237,8 @@
                                       (assoc m :ack (cond (nil? a)                     :missing
                                                           (and (:success a) (:noop a)) :noop
                                                           (:success a)                 :acked
-                                                          :else                        :rejected))))
+                                                          :else                        :rejected)
+                                             :ack-error (:error a))))
                                   msgs))
                     acked  (filterv #(= :acked (:ack %)) msgs)]
                 (assoc op
@@ -492,7 +495,7 @@
                                   :setup-fn  (fn [client test]
                                                (when (= (:node client) (first (:nodes test)))
                                                  (cluster-version-8! test)))})
-   :checker         (checker/compose {:groups (filtered-checker), :framed (framed-checker)})
+   :checker         (verdict/compose {:groups (filtered-checker), :framed (framed-checker)})
    :generator       (gen/mix [(enqueue-gen)
                               (fn [] {:f :dequeue, :value nil
                                       :group (:group (rand/nth filtered-groups))})])
@@ -757,6 +760,7 @@
                                 :consumer      (select-keys qc [:valid? :acked-twice-count
                                                                 :redelivered-after-ack-count
                                                                 :lease-overlap-count :pop-skip-count
+                                                                :ack-no-partition-count
                                                                 :deliveries :acked])
                                 :unconsumed    (take 16 unconsumed)
                                 :unconsumed-count (count unconsumed)}])))]
@@ -804,7 +808,7 @@
                                     :made      made
                                     :asked     asked
                                     :again     again})
-     :checker         (checker/compose {:readers (reading-checker), :framed (framed-checker)})
+     :checker         (verdict/compose {:readers (reading-checker), :framed (framed-checker)})
      :generator       (gen/mix [(enqueue-gen ["jepsen-0" "jepsen-1"])
                                 (fn [] (if (due?)
                                          {:f :make-reader, :value nil, :reader "jepsen-r3"}
@@ -931,10 +935,12 @@
             relinks (->> hist (h/filter #(and (= :relink (:f %)) (= :ok (:type %)))) vec)
             not-dup (->> relinks
                          (remove #(every? (comp true? :duplicate) (:links %)))
-                         (mapv #(select-keys % [:index :value :links])))]
+                         (mapv #(select-keys % [:index :value :links])))
+            ; W2's rule: the ack of a message just popped finds its partition.
+            no-part (queue/no-partition-rollbacks hist)]
         {:valid?          (boolean (and (seq reads) (empty? differ) (empty? missing) (empty? twice)
                                         (empty? extra) (empty? placed) (empty? hdrs) (empty? pays)
-                                        (empty? not-dup)))
+                                        (empty? not-dup) (empty? no-part)))
          :final-reads     (count reads)
          :nodes-differ    differ
          :held            (count counts)
@@ -949,6 +955,8 @@
          :payload-mismatch (take 16 pays)
          :relinks         (count relinks)
          :relink-not-duplicate (take 16 not-dup)
+         :ack-no-partition       (take 16 no-part)
+         :ack-no-partition-count (count no-part)
          :forwards        (->> hist (h/filter #(= :forward (:f %))) (map :type) frequencies)
          :forward-errors  (->> hist (h/filter #(and (= :forward (:f %)) (:error %)))
                                (map #(let [e (:error %)] (if (vector? e) (vec (take 2 e)) e)))

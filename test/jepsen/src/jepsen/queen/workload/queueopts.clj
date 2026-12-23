@@ -32,6 +32,7 @@
                     [history :as h]]
             [jepsen.queen.http :as qh]
             [jepsen.queen.db :as qdb]
+            [jepsen.queen.verdict :as verdict]
             [jepsen.queen.workload.queue :as queue]))
 
 (def s 1000000000)
@@ -132,7 +133,7 @@
     {:client          (->Client (:client inner))
      :test-opts       {:queue-opt opt}
      :db-env          (db-env opt)
-     :checker         (checker/compose
+     :checker         (verdict/compose
                         (cond-> {:timing (timing-checker)
                                  :queue  (queue/queue-checker
                                            (if (= :maxwait opt)

@@ -17,7 +17,8 @@
                           [http :as qh]
                           [moves :as moves]
                           [namespaces :as nsm]
-                          [nemesis :as qn]]
+                          [nemesis :as qn]
+                          [verdict :as verdict]]
             [jepsen.queen.workload [bank :as bank]
                                    [dedup :as dedup]
                                    [duppush :as duppush]
@@ -450,9 +451,14 @@
 
 (defn phases
   "A test's generator: the workload under the faults for --time-limit, the
-  faults healed, then the final polls. Between the heal and the polls,
-  --recovery-time, or the workload's :settle-s when that is longer
-  (`qh/settle-s`)."
+  faults healed, then the final polls, then the workload's :final-reads when
+  it has them apart. Between the heal and the polls, --recovery-time, or the
+  workload's :settle-s when that is longer (`qh/settle-s`).
+
+  The final reads have a --final-time-limit of their own, so they run however
+  the polls end. Until 2026-12-23 they were the last part of the polls: a
+  drain that the broker gave the same messages again and again used up the
+  time, nothing was read, and the test had no verdict (mv-home-dlq-move)."
   [opts workload nemesis]
   (gen/phases
     (->> (:generator workload)
@@ -463,7 +469,9 @@
     (gen/log "Healed; waiting for recovery")
     (gen/sleep (max (:recovery-time opts) (:settle-s workload 0)))
     (gen/time-limit (:final-time-limit opts)
-                    (gen/clients (:final-generator workload)))))
+                    (gen/clients (:final-generator workload)))
+    (when-let [reads (:final-reads workload)]
+      (gen/time-limit (:final-time-limit opts) (gen/clients reads)))))
 
 (defn queen-test
   "A test map from parsed CLI options."
@@ -600,7 +608,7 @@
             :client-timeout-ms (+ (:server-timeout-ms opts) 5000)
             :generator
             ((:wrap-generator workload identity) (phases opts workload nemesis))
-            :checker     (checker/compose
+            :checker     (verdict/compose
                            {:stats    (stats-checker-without (:refused-by-design workload #{}))
                             :perf     (perf-checker {:nemeses (:perf nemesis)})
                             :clock    (checker/clock-plot)
@@ -693,7 +701,7 @@
                      (map #(str/split % #"=" 2))
                      (into (sorted-map))))]
 
-   [nil "--final-time-limit SECONDS" "Upper bound on the final polls."
+   [nil "--final-time-limit SECONDS" "Upper bound on the final polls, and once more on the final reads of a workload that has them apart."
     :default 120
     :parse-fn read-string]
 

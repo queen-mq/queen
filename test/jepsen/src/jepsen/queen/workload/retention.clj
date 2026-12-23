@@ -20,6 +20,7 @@
                     [util :as util]]
             [jepsen.queen.db :as db]
             [jepsen.queen.http :as qh]
+            [jepsen.queen.verdict :as verdict]
             [jepsen.queen.workload.queue :as queue]))
 
 (def completed-retention-s 2)
@@ -117,7 +118,10 @@
                                                          (< (:hwm w) (:log-start w)))]
                                           {:node (:node op), :partition p, :w w})))
                        vec)]
-        {:valid?     (and (seq reads) (pos? moved) (empty? past))
+        ; Without a read nothing says whether retention ran.
+        {:valid?     (if (empty? reads)
+                       :unknown
+                       (and (pos? moved) (empty? past)))
          :reads      (into (sorted-map) (map (juxt :node :value) reads))
          :partitions-moved moved
          :log-start-past-hwm past}))))
@@ -127,10 +131,10 @@
   (let [w2 (queue/workload opts)]
     {:client          (map->Client {})
      :db-env          db-env
-     :checker         (checker/compose {:w2        (:checker w2)
+     :checker         (verdict/compose {:w2        (:checker w2)
                                         :retention (retention-checker)})
      :generator       (:generator w2)
-     :final-generator (gen/phases
-                        (:final-generator w2)
+     :final-generator (:final-generator w2)
+     :final-reads     (gen/phases
                         (gen/sleep (+ 6 completed-retention-s))
                         (gen/each-thread {:f :watermarks, :value nil}))}))

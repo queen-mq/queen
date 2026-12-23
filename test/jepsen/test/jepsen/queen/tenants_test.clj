@@ -58,7 +58,18 @@
   (testing "a tenant's acknowledged push never dequeued"
     (let [res (run (concat (enq A 5 "w1") clean))]
       (is (not (:valid? res)))
-      (is (not (get-in res [:per-tenant A :valid?]))))))
+      (is (not (get-in res [:per-tenant A :valid?])))))
+  (testing "an ack refused for the partition its message had just come from"
+    ; The push was never answered: only the refusal's text tells the two apart.
+    (let [res (fn [error]
+                (run (concat clean
+                             (assoc-in (enq A 7 "w1") [1 :type] :info)
+                             (deq A [{:v 7, :partition "w1", :offset 0
+                                      :ack :rejected, :ack-error error}]))))
+          bad (res "no partition pw1")]
+      (is (not (:valid? bad)))
+      (is (= 1 (get-in bad [:per-tenant A :queue :ack-no-partition-count])))
+      (is (:valid? (res "invalid or expired lease"))))))
 
 (deftest w21-env
   (testing "tenants alone: the header, a trusted proxy declared, grants open"

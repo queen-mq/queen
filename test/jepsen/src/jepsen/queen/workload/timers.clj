@@ -23,7 +23,9 @@
       invoked (less a 300 ms margin); not judged under clock faults, where the
       cluster's clock itself jumps;
     - no message on the queue that no schedule sent, and none from a schedule
-      that definitely failed."
+      that definitely failed;
+    - no ack is refused because the broker has no partition of the id it had
+      just delivered the message from (W2's rule)."
   (:require [clojure.data.json :as json]
             [jepsen [checker :as checker]
                     [client :as client]
@@ -169,7 +171,7 @@
                      (:client-timeout-ms test))]
         ; Whatever became of the ack, the pop delivered these: the checker
         ; counts deliveries, not acks.
-        (assoc op :type :ok, :msgs msgs
+        (assoc op :type :ok, :msgs (queue/ack-outcomes msgs ar)
                :acked? (= 200 (:status ar)))))))
 
 (defrecord Client [node base http]
@@ -291,10 +293,16 @@
                                               (< (+ f c ci) created))
                                       {:k k, :created created, :maybe-created maybe
                                        :fired f, :cancelled c, :maybe-cancelled ci}))))
-                          (sort-by :k) vec)]
-        {:valid?            (and (seq dels) (empty? twice) (empty? unknown) (empty? bad-txn)
-                                 (empty? cancelled-fired) (empty? failed-fired)
-                                 (empty? early) (empty? books))
+                          (sort-by :k) vec)
+            no-part  (queue/no-partition-refusals (map #(assoc % :v (:ver %)) dels))]
+        {:valid?            (cond (not (and (empty? twice) (empty? unknown) (empty? bad-txn)
+                                            (empty? cancelled-fired) (empty? failed-fired)
+                                            (empty? early) (empty? books) (empty? no-part)))
+                                  false
+                                  ; Not one timer's message came, and none was
+                                  ; missed: the run showed nothing.
+                                  (empty? dels) :unknown
+                                  :else         true)
          :schedules         (count (filter #(= :ok (:type %)) scheds))
          :rescheduled       (count (filter #(= "rescheduled" (:status %)) scheds))
          :cancelled         (count removed)
@@ -308,7 +316,9 @@
          :early-fires       early
          :early-judged?     (not clock?)
          :accounting-errors (take 16 books)
-         :accounting-error-count (count books)}))))
+         :accounting-error-count (count books)
+         :ack-no-partition       (take 16 no-part)
+         :ack-no-partition-count (count no-part)}))))
 
 (defn workload
   [opts]

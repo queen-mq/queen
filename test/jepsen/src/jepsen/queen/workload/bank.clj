@@ -38,7 +38,8 @@
                     [util :as util]]
             [jepsen.tests.bank :as bank]
             [jepsen.queen [http :as qh]
-                          [kv :as kv]]))
+                          [kv :as kv]
+                          [verdict :as verdict]]))
 
 (def opening
   "Each account's balance at setup."
@@ -254,7 +255,7 @@
   [opts]
   (let [accounts (vec (range (:bank-accounts opts 8)))]
     {:client          (->Client nil nil nil)
-     :checker         (checker/compose
+     :checker         (verdict/compose
                         {:bank  (bank/checker {:negative-balances? false})
                          :final (final-checker)})
      :generator       (bank/generator)

@@ -40,7 +40,8 @@
             [jepsen.tests.kafka :as kafka]
             [jepsen.tests.cycle.append :as append]
             [jepsen.queen.binary :as bin]
-            [jepsen.queen.http :as qh]))
+            [jepsen.queen.http :as qh]
+            [jepsen.queen.verdict :as verdict]))
 
 ;; ---------------------------------------------------------------------------
 ;; Key mapping
@@ -661,7 +662,7 @@
                           :else        ops)
         max-offsets (atom (sorted-map))]
     {:client          (client)
-     :checker         (checker/compose {:kafka (strict-checker)
+     :checker         (verdict/compose {:kafka (strict-checker)
                                         :fetch (fetch-checker)})
      :generator       (gen/any
                         (kafka/crash-client-gen opts)

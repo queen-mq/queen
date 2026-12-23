@@ -54,7 +54,16 @@
       (is (seq (:kv-foreign res)))))
   (testing "an acknowledged own push missing from the log"
     (let [res (run (concat (op :push-own :ok :value 8 :device "d1" :to "d1") clean))]
-      (is (= [8] (:lost-own res))))))
+      (is (= [8] (:lost-own res)))))
+  (testing "an ack refused for the partition its message had just come from"
+    (let [res (fn [error]
+                (run (concat (op :pop-own :ok :value [0] :device "d0"
+                                 :msgs [{:v 0, :pid "1", :offset 0, :ack :rejected, :ack-error error}])
+                             clean)))
+          bad (res "no partition 1")]
+      (is (not (:valid? bad)))
+      (is (= 1 (:ack-no-partition-count bad)))
+      (is (:valid? (res "invalid or expired lease"))))))
 
 (deftest refused-by-design-is-not-a-stats-failure
   ; Every :push-other refused, as it must be: Jepsen's stats checker calls an

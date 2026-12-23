@@ -32,7 +32,8 @@
   letter still in the DLQ at the end, its copy delivered at two offsets, or
   never completed; a deleted dead letter still in the DLQ; an acknowledged
   push that ended neither completed, nor in the DLQ, nor replayed, nor
-  deleted."
+  deleted; an ack refused because the broker has no partition of the id it had
+  just delivered the message from (W2's rule)."
   (:require [clojure.string :as str]
             [clojure.tools.logging :refer [info warn]]
             [jepsen [checker :as checker]
@@ -42,7 +43,8 @@
                     [random :as rand]
                     [util :as util]]
             [jepsen.queen.http :as qh]
-            [jepsen.queen.workload.log :as log])
+            [jepsen.queen.workload.log :as log]
+            [jepsen.queen.workload.queue :as w2])
   (:import (java.net URLEncoder)))
 
 (def queue "jepsen-dq")
@@ -131,7 +133,8 @@
                             (if-let [i (ix (:txn m))]
                               (assoc m :ack (cond (not known)            :unknown
                                                   (:success (res i))     :acked
-                                                  :else                  :rejected))
+                                                  :else                  :rejected)
+                                     :ack-error (:error (get res i)))
                               m))
                           plan))]
         (assoc op :type :ok, :msgs plan)))))
@@ -338,10 +341,13 @@
                            (some #(and (= v (:value %)) (#{:ok :info} (:type %))) deletes)
                            ; an ack whose answer was lost may have applied
                            (some #(and (= v (:v %)) (= :unknown (:ack %))) ds)))
-            lost     (->> pushed (remove ended?) sort vec)]
+            lost     (->> pushed (remove ended?) sort vec)
+            no-part  (w2/no-partition-refusals ds)]
         {:valid?          (boolean (and dlq (empty? retry-dlq) (empty? twice) (empty? unasked)
                                         (empty? replay-bad) (empty? refused-moved)
-                                        (empty? after-del) (empty? lost)))
+                                        (empty? after-del) (empty? lost) (empty? no-part)))
+         :ack-no-partition       (take 16 no-part)
+         :ack-no-partition-count (count no-part)
          :replay-refused-but-moved (take 16 refused-moved)
          :replays         (count replays)
          :replays-unknown-applied (- (count applied) (count replays))
@@ -380,5 +386,5 @@
                               (repeat {:f :dequeue, :value nil})
                               (repeat {:f :replay, :value nil})
                               (repeat {:f :delete-dlq, :value nil})])
-   :final-generator (gen/phases (gen/each-thread (->Drain 6 0))
-                                (gen/once {:f :read-dlq, :value nil}))})
+   :final-generator (gen/each-thread (->Drain 6 0))
+   :final-reads     (gen/once {:f :read-dlq, :value nil})})

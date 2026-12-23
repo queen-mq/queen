@@ -377,24 +377,105 @@
   (try (c/exec :test :-e seed-marker) true
        (catch Exception _ false)))
 
+(def node-process
+  "What start-script and kill-script know of a node: its run.sh, the log, the
+  pgrep arguments that find a broker and nothing else, and how many seconds
+  they wait for a run.sh or a broker that is starting or dying."
+  {:run-sh run-sh, :log log-file, :broker "-x queen", :wait-s 30})
+
+(defn- process-looks
+  "The shell functions of both scripts: run_sh and broker print the pids of
+  the node's run.sh and of its brokers, stuck what is still there when the
+  wait is over (script-answer throws it). They ask the process table, not the
+  pid files: those can name a process that is gone, and are empty on a full
+  disk."
+  [{:keys [run-sh broker]}]
+  (str "run_sh() { pgrep -f 'bash " run-sh "$' | tr '\\n' ' '; }\n"
+       "broker() { pgrep " broker " | tr '\\n' ' '; }\n"
+       "stuck() {\n"
+       "  echo \"stuck: $1\"\n"
+       "  ps -ww -o pid,ppid,stat,etime,args -p \"$(echo $r $b | tr ' ' ',')\"\n"
+       "  exit 0\n"
+       "}\n"))
+
+(defn start-script
+  "Starts a node's run.sh, but never a second broker while one lives or dies.
+  Says `already-running` or `started`.
+
+  run.sh starts the broker again by itself after exit 75 and after a fired
+  crash point: for some milliseconds the node then has a run.sh and no broker,
+  and the answer is run.sh's next broker. A broker without a run.sh is one that
+  was killed and is not gone yet: the start comes after its end.
+
+  Until 2026-12-23 a start looked for a broker only. In campaign 15,
+  mv-timers-lz-crash-r3, one looked in the 15 ms between a crash point and
+  run.sh's own restart, and started a second run.sh: its broker opened the
+  data directory of the first one and ended on its port (`Address already in
+  use`). The pid file then named the second run.sh, and the next kill -9
+  missed the one that lived."
+  [{:keys [run-sh log wait-s] :as node}]
+  (str (process-looks node)
+       "end=$((SECONDS + " wait-s "))\n"
+       "while :; do\n"
+       "  r=$(run_sh); b=$(broker)\n"
+       "  if [ -n \"$r\" ] && [ -n \"$b\" ]; then echo already-running; exit 0; fi\n"
+       "  [ -n \"$r$b\" ] || break\n"
+       "  if [ $SECONDS -ge $end ]; then\n"
+       "    [ -n \"$r\" ] && stuck \"run.sh lives and has had no broker for " wait-s
+       " s: it neither starts one nor ends. Not started; the end of " log " says where it is\"\n"
+       "    stuck \"a broker whose run.sh is gone is still there after " wait-s
+       " s. No second one is started beside it: kill it first\"\n"
+       "  fi\n"
+       "  sleep 0.1\n"
+       "done\n"
+       "setsid nohup " run-sh " >> " log " 2>&1 < /dev/null &\n"
+       ; Until it is run.sh by name (setsid and nohup come first), or has ended
+       ; already: from there the next start or kill finds it.
+       "while [ $SECONDS -lt $end ] && kill -0 $! 2>/dev/null; do\n"
+       "  case \" $(run_sh)\" in *\" $! \"*) break ;; esac\n"
+       "  sleep 0.02\n"
+       "done\n"
+       "echo started\n"))
+
+(defn kill-script
+  "kill -9 a node's run.sh and its broker, and wait until both are gone. Says
+  `killed`. The kill takes run.sh's whole process group (setsid made it one):
+  so also a broker that run.sh is starting right now. The pkill is for a
+  broker whose run.sh is gone."
+  [{:keys [broker wait-s] :as node}]
+  (str (process-looks node)
+       "end=$((SECONDS + " wait-s "))\n"
+       "while :; do\n"
+       "  for p in $(run_sh); do kill -9 -- \"-$p\" \"$p\" 2>/dev/null; done\n"
+       "  pkill -9 " broker "\n"
+       "  r=$(run_sh); b=$(broker)\n"
+       "  [ -n \"$r$b\" ] || break\n"
+       "  [ $SECONDS -ge $end ] && stuck \"still there " wait-s
+       " s after kill -9 (a process in state D waits for its disk)\"\n"
+       "  sleep 0.1\n"
+       "done\n"
+       "echo killed\n"))
+
+(defn script-answer
+  "The word start-script or kill-script said, as a keyword. When something
+  was still there at the deadline: an exception that says what."
+  [node out]
+  (let [out (str/trim (str out))]
+    (if-let [[_ why] (re-find #"(?s)^stuck: (.*)" out)]
+      (throw (ex-info (str node ": " why) {:type ::stuck, :node node}))
+      (keyword out))))
+
 (defn start-node!
-  "Starts the wrapper unless queen already runs here. --standby-seed: a node
-  of the standby stays down until the failover nemesis seeds the standby,
-  whichever fault would start it before (a start of the kill nemesis, a
-  restart, an upgrade)."
+  "Starts run.sh unless queen already runs here, or run.sh is about to start
+  it again (start-script). --standby-seed: a node of the standby stays down
+  until the failover nemesis seeds the standby, whichever fault would start
+  it before (a start of the kill nemesis, a restart, an upgrade)."
   [test node]
   (c/su
-    (cond
-      (running?)
-      :already-running
-
-      (and (:standby-seed test) (standby? test node) (not (seed-started?)))
+    (if (and (:standby-seed test) (standby? test node) (not (seed-started?))
+             (not (running?)))
       :waits-for-the-seed
-
-      :else
-      (do (c/exec :bash :-c (str "setsid nohup " run-sh " >> " log-file
-                                 " 2>&1 < /dev/null &"))
-          :started))))
+      (script-answer node (c/exec :bash :-c (start-script node-process))))))
 
 (defn wipe-data!
   "Deletes everything under the data and buffer directories. The directories
@@ -412,20 +493,12 @@
     (qlazyfs/lazyfs-map test data-dir)))
 
 (defn kill-node!
-  "kill -9 the wrapper, then every queen process. With --lazyfs the kill is a
-  power loss: lazyfs then forgets every write the node had not fsynced."
+  "kill -9 run.sh and every queen process, and wait until they are gone
+  (kill-script); an exception when they are not. With --lazyfs the kill is a
+  power loss: lazyfs then forgets every write the node had not fsynced, which
+  must not happen under a broker that still runs."
   [test node]
-  (c/su
-    (meh (c/exec :bash :-c (str "test -f " wrapper-pid-file
-                                " && kill -9 $(cat " wrapper-pid-file
-                                ") 2>/dev/null; true")))
-    (meh (c/exec :pkill :-9 :-x :queen))
-    ; Wait until the processes are really gone (they may be stopped).
-    (loop [i 0]
-      (when (and (running?) (< i 50))
-        (meh (c/exec :pkill :-9 :-x :queen))
-        (Thread/sleep 100)
-        (recur (inc i)))))
+  (c/su (script-answer node (c/exec :bash :-c (kill-script node-process))))
   (if-let [lfs (lazyfs test)]
     (if (qlazyfs/mounted? lfs)
       {:killed true, :power-loss (qlazyfs/power-loss! lfs)}
@@ -754,8 +827,12 @@
     (stop-disk-hog!)
     (stop-state-loop!)
     ; Always unmount a lazyfs left over from an earlier test, whatever this
-    ; test's options: the data directory may be its mount point.
-    (kill-node! (dissoc test :lazyfs) node)
+    ; test's options: the data directory may be its mount point. Also under a
+    ; broker that does not end: the unmount is what frees one that waits for
+    ; a lazyfs that is gone, and the next start says if it did not.
+    (try (kill-node! (dissoc test :lazyfs) node)
+         (catch Exception e
+           (warn "the teardown goes on:" (ex-message e))))
     (qlazyfs/umount! (qlazyfs/lazyfs-map test data-dir))
     (c/su (c/exec :rm :-rf data-dir buf-dir log-file ls-file state-file
                   pid-file wrapper-pid-file proxy-spool seed-marker)))

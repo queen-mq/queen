@@ -135,7 +135,8 @@
                                       (assoc m :ack (cond (nil? a) :missing
                                                           (and (:success a) (:noop a)) :noop
                                                           (:success a) :acked
-                                                          :else :rejected))))
+                                                          :else :rejected)
+                                             :ack-error (:error a))))
                                   msgs))
                     acked  (filterv #(= :acked (:ack %)) msgs)]
                 (assoc op :type (if (and (empty? acked) (seq msgs)) :fail :ok)

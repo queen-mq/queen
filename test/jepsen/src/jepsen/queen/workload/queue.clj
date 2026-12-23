@@ -23,7 +23,10 @@
       (lease windows: [pop completed, pop invoked + leaseSeconds]);
     - per partition: one offset delivered with different values; a pop with a
       gap inside its own messages; a pop that starts past (the highest offset
-      acked, or possibly acked, before it) + 1.
+      acked, or possibly acked, before it) + 1;
+    - an ack refused because the broker has no such partition, for a message
+      just delivered from that partition (counted, not judged, in a history
+      that deletes the queue).
   The final phase drains the queue from every node."
   (:require [clojure.string :as str]
             [clojure.tools.logging :refer [info warn]]
@@ -34,6 +37,7 @@
                     [random :as rand]]
             [jepsen.queen.binary :as bin]
             [jepsen.queen.http :as qh]
+            [jepsen.queen.verdict :as verdict]
             [jepsen.queen.workload.log :as log])
   (:import (java.net URLEncoder)))
 
@@ -110,6 +114,27 @@
   "The completion type for an ack that did not answer 200."
   [test status body]
   (log/push-failure test status body))
+
+(defn ack-outcomes
+  "For the workloads that judge deliveries whatever became of their acks (W10,
+  W22): the messages `msgs`, each with what `ar`, the answer to ONE batch ack of
+  them in this order, says of it. :ack is :acked, :noop, :rejected, :missing (no
+  such item in the answer) or :unknown (no answer, or not 200), and :ack-error
+  is why it was refused."
+  [msgs ar]
+  (let [items (when (= 200 (:status ar))
+                (into {} (map (juxt :index identity)) (:body ar)))]
+    (vec (map-indexed
+           (fn [i m]
+             (let [a (get items i)]
+               (assoc m
+                      :ack       (cond (nil? items)                 :unknown
+                                       (nil? a)                     :missing
+                                       (and (:success a) (:noop a)) :noop
+                                       (:success a)                 :acked
+                                       :else                        :rejected)
+                      :ack-error (:error a))))
+           msgs))))
 
 (defn- extend-lease!
   "--w2-extend: work past the lease. Sleep until 1 s before it ends, renew it
@@ -326,11 +351,52 @@
             (+ (:inv-time d) (- (:invoked-ns e) (:pop-inv-nano e)) (* 1000000000 (long (:seconds e)))))]
       base)))
 
+(defn no-partition-refusals
+  "Of the deliveries `ds` (maps with :pid, :ack and :ack-error), those whose ack
+  was refused because the broker has no partition of the id it had just
+  delivered the message from. That is never right while nothing deletes the
+  queue, whatever the fault: the partition was committed before a message of it
+  could be delivered, a namespace that moves takes it along with its id, and an
+  idle one is deleted after 30 days (no test sets PARTITION_CLEANUP_*). A
+  refusal for another reason (a lease that ran out, a leader that changed) can
+  be right: it is not looked at.
+
+  mv-home-seek-move and mv-home-dlq-move, 2026-12-23: once the tenant's home had
+  moved, every ack of a namespace that stayed behind was refused so, twice for
+  40 s in the first, for the last 185 s in the second. Until then queue-checker
+  counted the refused acks and never read why."
+  [ds]
+  (->> ds
+       (filter #(and (= :rejected (:ack %))
+                     (= (str "no partition " (:pid %)) (:ack-error %))))
+       ; The last three: the pop's index, by the name each checker gives it.
+       (mapv #(select-keys % [:v :pid :partition :offset :op-index :op :index]))))
+
+(defn no-partition-rollbacks
+  "The same refusal of an ack inside a transaction, for the workloads that ack
+  what they popped in one: of the completed operations `ops`, those whose
+  transaction rolled back for it (:error is [:rolled-back {:reason :error}])."
+  [ops]
+  (->> ops
+       (filter (fn [{:keys [error]}]
+                 (let [[what why] (when (sequential? error) error)]
+                   (and (= :rolled-back what)
+                        (= "rejected_ack" (:reason why))
+                        (re-find #"\bno partition \d" (str (:error why)))))))
+       (mapv #(select-keys % [:index :value :error]))))
+
+(def deletes-its-queue
+  "The client operations that delete a queue, and its partitions with it: W27's
+  :recreate. The ack of a message popped before one is refused rightly."
+  #{:recreate})
+
 (defn queue-checker
   "W2's rules over the deliveries. `skip-excused?` (history, the pop op, its
   partition, the pop's first offset there, the highest offset acked before
   it) excuses a pop that starts past the next offset: W24 maxwait, whose
-  skipped messages may have been removed."
+  skipped messages may have been removed. In a history that deletes its queue
+  (`deletes-its-queue`) the acks refused with \"no partition\" are counted, not
+  judged."
   ([] (queue-checker {}))
   ([{:keys [skip-excused?] :or {skip-excused? (constantly false)}}]
   (reify checker/Checker
@@ -410,6 +476,9 @@
                            (remove #(= (:txn %) (str "w" (:v %))))
                            (mapv #(select-keys % [:v :txn :partition :offset :op-index])))
             rejected  (count (filter #(= :rejected (:ack %)) ds))
+            ; An ack refused for a partition the broker had just delivered from.
+            no-part   (no-partition-refusals ds)
+            deleted?  (boolean (some (comp deletes-its-queue :f) (h/client-ops history)))
             partial   (count (filter :partial-ack? ops))
             ; --w2-extend: an ack refused although the broker had just
             ; renewed its lease (answered success) for longer than the work,
@@ -426,7 +495,10 @@
             refused-late (count (remove inside? renewed))]
         {:valid?             (and (empty? twice) (empty? redeliv) (empty? overlaps)
                                   (empty? mismatch) (empty? internal) (empty? skips)
-                                  (empty? payload) (empty? renewed-refused))
+                                  (empty? payload) (empty? renewed-refused)
+                                  (or deleted? (empty? no-part)))
+         :ack-no-partition       (take 16 no-part)
+         :ack-no-partition-count (count no-part)
          :renewals           (->> ds (keep :extend) distinct (map :renewed) frequencies)
          :ack-refused-under-renewal (take 16 renewed-refused)
          :ack-refused-after-renewal refused-late
@@ -513,10 +585,12 @@
                          (let [ops (h/filter #(or (= :enqueue (:f %))
                                                   (and (= :dequeue (:f %)) (= g (:group %))))
                                              hist)]
-                           [g (checker/check (checker/compose {:total-queue (total-queue-checker)
+                           [g (checker/check (verdict/compose {:total-queue (total-queue-checker)
                                                                :queue       (queue-checker)})
                                              test ops opts)])))]
-        {:valid? (every? :valid? (vals res))
+        ; Until 2026-12-23 a group whose check broke off (:unknown) counted as
+        ; valid here.
+        {:valid? (checker/merge-valid (map :valid? (vals res)))
          :groups res}))))
 
 (defn workload
@@ -529,7 +603,7 @@
                                   (fn [] {:f :dequeue, :value nil, :group (rand/nth gs)})])
        :final-generator (gen/each-thread (->DrainGroups gs 8 {}))}
       {:client          (client)
-       :checker         (checker/compose {:total-queue (total-queue-checker)
+       :checker         (verdict/compose {:total-queue (total-queue-checker)
                                           :queue       (queue-checker)})
        :generator       (gen/mix [(map (fn [v] {:f :enqueue, :value v}) (range))
                                   (repeat {:f :dequeue, :value nil})])

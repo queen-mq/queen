@@ -249,6 +249,23 @@
           r (checker/check (pipeline/checker) (assoc test-map :faults #{:clock}) (hist h) {})]
       (is (false? (:valid? r)))
       (is (= 1 (:phantom-count r)))))
+  (testing "a transaction rolled back for the partition its input had just come from"
+    ; The input is processed by the next one: no other rule is broken.
+    (let [res (fn [why]
+                (w5 (flat (w5-history
+                            {:extra-enq   [2]
+                             :extra-procs [(proc 4 2 0 "f" :fail :error
+                                                 [:rolled-back
+                                                  {:reason "rejected_ack"
+                                                   :error  (str "QTXN " why "; the transaction rolled back")}])
+                                           (proc 5 2 0 "g" :ok)]
+                             :out         [{:m 0, :k 0, :id "a"} {:m 1, :k 1, :id "c"}
+                                           {:m 2, :k 0, :id "g"}]
+                             :counters    {0 2, 1 1}}))))
+          bad (res "no partition 1")]
+      (is (false? (:valid? bad)))
+      (is (= 1 (:ack-no-partition-count bad)))
+      (is (true? (:valid? (res "invalid or expired lease"))))))
   (testing "phantom: a record no transaction wrote"
     (let [r (w5 (flat (w5-history {:out [{:m 0, :k 0, :id "zzz"} {:m 1, :k 1, :id "c"}]})))]
       (is (false? (:valid? r)))

@@ -14,8 +14,9 @@
 (defn enq [v] [{:process 0, :type :invoke, :f :enqueue, :value v}
                {:process 0, :type :ok, :f :enqueue, :value v}])
 
-(defn m [v offset action & {:keys [ack txn pid] :or {ack :acked, pid "1"}}]
-  {:v v, :txn (or txn (str "q" v)), :pid pid, :offset offset, :lease "l", :action action, :ack ack})
+(defn m [v offset action & {:keys [ack txn pid error] :or {ack :acked, pid "1"}}]
+  {:v v, :txn (or txn (str "q" v)), :pid pid, :offset offset, :lease "l", :action action, :ack ack
+   :ack-error error})
 
 (defn deq [& ms] [{:process 1, :type :invoke, :f :dequeue, :value nil}
                   {:process 1, :type :ok, :f :dequeue, :value nil, :msgs (vec ms)}])
@@ -110,6 +111,24 @@
   (testing "no answer: unknown; a refused connection: nothing sent"
     (is (= :info (w/replay-outcome {:exception {:type :jepsen.queen.http/timeout}})))
     (is (= :fail (w/replay-outcome {:exception {:type :jepsen.queen.http/refused}})))))
+
+;; Until 2026-12-23 the client did not record why an ack was refused, and a
+;; message that was acked in the end excused every refusal before it.
+(deftest an-ack-refused-for-a-partition-the-broker-had-just-delivered-from
+  (let [refused (fn [error]
+                  (run (concat (enq 3)
+                               (deq (m 3 9 :completed :ack :rejected :error error))
+                               (deq (m 3 9 :completed))
+                               clean)))]
+    (testing "the partition is said not to exist"
+      (let [r (refused "no partition 1")]
+        (is (false? (:valid? r)))
+        (is (= 1 (:ack-no-partition-count r)))
+        (is (= [3] (map :v (:ack-no-partition r))))))
+    (testing "a lease that is refused can be over"
+      (let [r (refused "invalid or expired lease")]
+        (is (true? (:valid? r)) (pr-str r))
+        (is (= 0 (:ack-no-partition-count r)))))))
 
 (deftest a-copy-whose-ack-answer-was-lost
   ; Rerun of campaign 3, dlqops-lz-kill: the copy dlq:<id> of a replay was

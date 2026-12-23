@@ -22,9 +22,28 @@
     :msgs (mapv (fn [v] {:v v, :txn (str "w" v), :pid "1", :partition "w0", :offset v
                          :lease (str "l" t), :attempt 1, :ack :acked}) vs)}])
 
-(defn seek-op [v t & {:keys [point]}]
+(defn refused
+  "A pop at t whose every ack was refused, answered `took` later; `error` is
+  why. W2's client records it as :fail, with what the pop delivered. :drain?
+  true is a pop of the final drain."
+  [t vs & {:keys [took drain? error] :or {took 1000, error "invalid or expired lease"}}]
+  (let [op (cond-> {:process 1, :f :dequeue, :value nil} drain? (assoc :drain? true))]
+    [(assoc op :type :invoke, :time t)
+     (assoc op :type :fail, :value [], :time (+ t took), :lease-s 3
+            :msgs (mapv (fn [v] {:v v, :txn (str "w" v), :pid "1", :partition "w0", :offset v
+                                 :lease (str "l" t), :attempt 1
+                                 :ack :rejected, :ack-error error}) vs))]))
+
+(defn drain-pop
+  "A pop of the final drain at t that got nothing: :ok when the queue was
+  empty, :fail when the broker did not serve it."
+  [t type]
+  [{:process 1, :type :invoke, :f :dequeue, :value nil, :drain? true, :time t}
+   {:process 1, :type type, :f :dequeue, :value [], :msgs [], :drain? true, :time (+ t 1000)}])
+
+(defn seek-op [v t & {:keys [point type] :or {type :ok}}]
   [{:process 2, :type :invoke, :f :seek, :value v, :time t}
-   {:process 2, :type :ok, :f :seek, :value v, :time (+ t 1000), :point point}])
+   {:process 2, :type type, :f :seek, :value v, :time (+ t 1000), :point point}])
 
 ;; 0 and 1 before the seek to the end (t=10 s); 2 and 3 after; the seek back
 ;; at t=30 s points at t=25 s: 3 (pushed at 26 s) must come again.
@@ -59,6 +78,130 @@
   (testing "a pop in flight while the seek applied, first delivery: no proof, must come again"
     (let [r (run #{} (enq 4 (+ (* 26 s) (quot s 2))) (deq (+ (* 30 s) 500) [3 4]))]
       (is (= [4] (:not-read-again r))))))
+
+(defn check
+  "The checker's answer to a history of these ops alone, in the order of their
+  times."
+  [faults & ops]
+  (checker/check (w/checker) (tm faults) (h/history (vec (sort-by :time (flatten ops)))) {}))
+
+(def to-end (seek-op :end (* 10 s)))
+(def to-25 (seek-op :time (* 30 s) :point (* 25 s)))
+
+;; mv-home-seek-move, 2026-12-23: the group was 39 s behind when it was sent to
+;; the point 5 s back, and skipped 938 messages. They counted as lost.
+(deftest the-seek-back-skips-what-the-group-had-not-read-yet
+  (let [behind [to-end (enq 5 (* 12 s)) (enq 6 (* 13 s)) (enq 7 (* 27 s))]
+        read-7 (deq (* 31 s) [7])]
+    (testing "a backlog from before its point"
+      (let [r (check #{} behind to-25 read-7)]
+        (is (true? (:valid? r)) (pr-str r))
+        (is (= [] (:lost-after-seek-to-end r)))
+        (is (= [5 6] (:skipped-by-seek-back r)))
+        (is (= 2 (:skipped-by-seek-back-count r)))))
+    (testing "popped before it, and not acked"
+      (let [r (check #{} behind (refused (* 29 s) [5 6]) to-25 read-7)]
+        (is (true? (:valid? r)) (pr-str r))
+        (is (= [5 6] (:skipped-by-seek-back r)))))
+    (testing "a seek back without an answer may have applied"
+      (let [r (check #{} behind (seek-op :time (* 30 s) :point (* 25 s) :type :info) read-7)]
+        (is (true? (:valid? r)) (pr-str r))
+        (is (= [5 6] (:skipped-by-seek-back r)))))
+    (testing "with clock faults, all that was pushed before its answer"
+      (let [r (check #{:clock} behind to-25)]
+        (is (true? (:valid? r)) (pr-str r))
+        (is (= [5 6 7] (:skipped-by-seek-back r)))))))
+
+(deftest a-seek-back-does-not-excuse-a-lost-message
+  (testing "the group had gone past it before"
+    (let [r (check #{} to-end (enq 5 (* 12 s)) (enq 6 (* 13 s)) (deq (* 14 s) [6]) to-25)]
+      (is (false? (:valid? r)))
+      (is (= [5] (:lost-after-seek-to-end r)))
+      (is (= [] (:skipped-by-seek-back r)))))
+  (testing "it came after the seek back, its ack was refused, and it never came again"
+    (let [r (check #{} to-end (enq 5 (* 12 s)) to-25 (refused (* 31 s) [5]))]
+      (is (false? (:valid? r)))
+      (is (= [5] (:lost-after-seek-to-end r)))))
+  (testing "it was pushed after the point"
+    (let [r (check #{} to-end (enq 5 (* 28 s)) to-25)]
+      (is (false? (:valid? r)))
+      (is (= [5] (:lost-after-seek-to-end r)))))
+  (testing "with clock faults, it was pushed after the seek back was answered"
+    (let [r (check #{:clock} to-end to-25 (enq 5 (* 31 s)))]
+      (is (false? (:valid? r)))
+      (is (= [5] (:lost-after-seek-to-end r))))))
+
+;; A message whose ack was refused must come again, also when the pop's other
+;; acks succeeded. Until 2026-12-23 such a pop counted as the end of all it
+;; had delivered.
+(deftest a-message-whose-only-ack-was-refused-has-not-ended
+  (let [[sent done] (deq (* 14 s) [5 6])
+        r (check #{} to-end (enq 5 (* 12 s)) (enq 6 (* 13 s))
+                 [sent (assoc-in done [:msgs 0 :ack] :rejected)])]
+    (is (false? (:valid? r)))
+    (is (= [5] (:lost-after-seek-to-end r)))))
+
+;; mv-home-seek-move, 2026-12-23: while the tenant's home was in the other
+;; sub-cluster, every ack was refused ("no partition ..."), up to 16 times in a
+;; row for one message, and no rule said so.
+(deftest an-ack-refused-again-and-again
+  (let [start [to-end (enq 5 (* 12 s))]
+        times (fn [n from & opts]
+                (for [i (range n)] (apply refused (* s (+ from (* 3 i))) [5] opts)))]
+    (testing "three times in a row, then accepted"
+      (let [r (check #{} start (times 3 13) (deq (* 23 s) [5]))]
+        (is (false? (:valid? r)))
+        (is (= [{:v 5, :partition "w0", :offset 5, :pid "1", :times 3
+                 :ack-error "invalid or expired lease"}]
+               (:ack-refused-in-a-row r)))
+        (is (= 1 (:ack-refused-in-a-row-count r)))
+        (is (= [] (:lost-after-seek-to-end r)))))
+    (testing "twice, then accepted, before the seek back and after it"
+      (let [r (check #{} start (times 2 13) (deq (* 19 s) [5])
+                     (seek-op :time (* 20 s) :point (* 11 s))
+                     (times 2 21) (deq (* 27 s) [5]))]
+        (is (true? (:valid? r)) (pr-str r))
+        (is (= [] (:ack-refused-in-a-row r)))))
+    (testing "after the lease ran out, however often"
+      (let [r (check #{} start
+                     (for [i (range 4)] (refused (* s (+ 13 (* 5 i))) [5] :took (* 4 s)))
+                     (deq (* 40 s) [5]))]
+        (is (true? (:valid? r)) (pr-str r))))
+    (testing "with clock faults, which end leases early: judged in the final drain only"
+      (is (true? (:valid? (check #{:clock} start (times 3 13) (deq (* 23 s) [5])))))
+      (is (false? (:valid? (check #{:clock} start (times 3 40 :drain? true))))))))
+
+;; What those refusals said is wrong by itself: the broker had just delivered
+;; the message from that partition. One is enough, with clock faults too.
+(deftest an-ack-refused-for-a-partition-the-broker-had-just-delivered-from
+  (doseq [faults [#{} #{:clock}]]
+    (testing (str "faults " faults)
+      (let [r (check faults to-end (enq 5 (* 12 s))
+                     (refused (* 13 s) [5] :error "no partition 1")
+                     (deq (* 17 s) [5]))]
+        (is (false? (:valid? r)))
+        (is (= 1 (:ack-no-partition-count r)))
+        (is (= [5] (map :v (:ack-no-partition r))))
+        (is (= [] (:ack-refused-in-a-row r)) "no other rule rejects it")))))
+
+(deftest a-drain-that-did-not-reach-the-end-loses-nothing
+  (let [start [to-end (enq 5 (* 12 s)) (enq 6 (* 13 s))]]
+    (testing "every ack refused: 6 waits behind 5"
+      (let [r (check #{} start (for [i (range 4)] (refused (* s (+ 40 (* 3 i))) [5] :drain? true)))]
+        (is (false? (:valid? r)))
+        (is (= [4] (map :times (:ack-refused-in-a-row r))))
+        (is (= [] (:lost-after-seek-to-end r)))
+        (is (= 2 (:not-ended-count r)))
+        (is (= 1 (count (:not-judged r))))))
+    (testing "no pop served: what is in the queue is not known"
+      (let [r (check #{} start (for [i (range 8)] (drain-pop (* s (+ 40 i)) :fail)))]
+        (is (= :unknown (:valid? r)) (pr-str r))
+        (is (= [] (:lost-after-seek-to-end r)))))
+    (testing "the end reached: they are lost"
+      (let [r (check #{} start (for [i (range 8)] (drain-pop (* s (+ 40 i)) :ok)))]
+        (is (false? (:valid? r)))
+        (is (= [] (:not-judged r)))
+        (is (= [5 6] (:lost-after-seek-to-end r)))))))
 
 (deftest a-seek-that-fails-for-sure-is-sent-again-until-one-is-answered
   ; Campaign 4, seek-kill (2026-11-16): the test's only two seeks met killed

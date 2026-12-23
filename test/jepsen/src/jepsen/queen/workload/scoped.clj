@@ -20,7 +20,9 @@
   The checker rejects: a refused-by-design op that was answered as
   accepted; a record of a :push-other in the log, or a KV value written by
   another device than its key's, whatever the answer was (a timeout is no
-  excuse); an acknowledged own push missing from the log."
+  excuse); an acknowledged own push missing from the log; an ack refused
+  because the broker has no partition of the id it had just delivered the
+  message from (W2's rule)."
   (:require [clojure.data.json :as json]
             [clojure.tools.logging :refer [info warn]]
             [jepsen [checker :as checker]
@@ -31,6 +33,7 @@
                     [util :as util]]
             [jepsen.queen.http :as qh]
             [jepsen.queen.workload.log :as log]
+            [jepsen.queen.workload.queue :as w2]
             [jepsen.queen.workload.routing :as routing])
   (:import (java.net URLEncoder)
            (java.security MessageDigest)))
@@ -150,7 +153,11 @@
                                                           msgs)}
                                   (:client-timeout-ms test) token))]
               (assoc op :type :ok, :device d, :value (mapv #(get-in % [:data :v]) msgs)
-                     :ack-status (:status ar)))
+                     :ack-status (:status ar)
+                     :msgs (w2/ack-outcomes (mapv (fn [m] {:v (get-in m [:data :v]), :pid (:partitionId m)
+                                                           :offset (:offset m)})
+                                                  msgs)
+                                            ar)))
             (merge (assoc op :device d) (outcome :pop-own r #{204}) {:value []})))
 
         (:kv-own :kv-other)
@@ -201,9 +208,12 @@
                             vec)
             own-ok   (->> done (filter #(and (= :push-own (:f %)) (= :ok (:type %)))) (map :value) set)
             in-log   (set (keep #(get-in % [:data :v]) recs))
-            lost     (->> own-ok (remove in-log) sort vec)]
+            lost     (->> own-ok (remove in-log) sort vec)
+            no-part  (w2/no-partition-refusals (mapcat :msgs done))]
         {:valid?            (boolean (and read (empty? accepted) (empty? landed)
-                                          (empty? kv-foreign) (empty? lost)))
+                                          (empty? kv-foreign) (empty? lost) (empty? no-part)))
+         :ack-no-partition       (take 16 no-part)
+         :ack-no-partition-count (count no-part)
          :refusals          (->> done (filter #(#{:push-other :kv-other} (:f %)))
                                  (map (juxt :f :type)) frequencies)
          :accepted-forbidden (take 16 accepted)

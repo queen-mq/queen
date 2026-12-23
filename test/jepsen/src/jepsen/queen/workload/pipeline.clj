@@ -36,7 +36,9 @@
     4. every final counter equals the number of `out` records of its key;
     5. counter bounds: every read of c:<k> lies between the transactions of k
        known to have committed before the read began and those that may have
-       committed before it ended."
+       committed before it ended;
+    6. no transaction rolled back because the broker has no partition of the id
+       it had just delivered the input from (queue/no-partition-rollbacks)."
   (:require [clojure.tools.logging :refer [info warn]]
             [jepsen [checker :as checker]
                     [client :as client]
@@ -306,9 +308,14 @@
                                           :when (not (<= lower v upper))]
                                       {:k k, :read v, :lower lower, :upper upper
                                        :op (:index rd)}))))
-                              vec)]
+                              vec)
+                ; 6. an ack refused for the partition its message came from
+                no-part  (queue/no-partition-rollbacks procs)]
             {:valid?            (and (empty? lost) (empty? twice) (empty? phantom)
-                                     (empty? missing) (empty? counts) (empty? bounds))
+                                     (empty? missing) (empty? counts) (empty? bounds)
+                                     (empty? no-part))
+             :ack-no-partition       (take 16 no-part)
+             :ack-no-partition-count (count no-part)
              :inputs            (count enq-ok)
              :out-records       (count out)
              :transactions-ok   (count (filter #(= :ok (:type %)) procs))

@@ -102,7 +102,19 @@
                      (concat (enq 0 9 "w4")
                              (deq 1 "ga" [(delivery 9 "w4" 0 :headers {:region "x"})])))]
       (is (not (:valid? res)))
-      (is (seq (get-in res [:groups "ga" :header-mismatch]))))))
+      (is (seq (get-in res [:groups "ga" :header-mismatch])))))
+
+  (testing "an ack refused for the partition its message had just come from"
+    ; The push was never answered: only the refusal's text tells the two apart.
+    (let [res (fn [error]
+                (check (r/filtered-checker)
+                       (concat w15-clean
+                               (pair {:process 0, :f :enqueue, :value 6} :info {:partition "w3"})
+                               (deq 1 "ga" [(delivery 6 "w3" 0 :ack :rejected, :ack-error error)]))))
+          bad (res "no partition p-w3")]
+      (is (not (:valid? bad)))
+      (is (= 1 (get-in bad [:groups "ga" :consumer :queue :ack-no-partition-count])))
+      (is (:valid? (res "invalid or expired lease"))))))
 
 ;; ---------------------------------------------------------------------------
 ;; W16 reading queues
@@ -304,7 +316,21 @@
     (let [res (check (r/link-checker)
                      (w17-history w17-target :relinks [[{:success true}]]))]
       (is (not (:valid? res)))
-      (is (seq (:relink-not-duplicate res))))))
+      (is (seq (:relink-not-duplicate res)))))
+
+  (testing "a transaction rolled back for the partition its message had just come from"
+    (let [res (fn [why]
+                (check (r/link-checker)
+                       (concat (pair {:process 1, :f :forward, :value nil} :fail
+                                     {:value 0, :msgs [{:v 0}], :links []
+                                      :error [:rolled-back
+                                              {:reason "rejected_ack"
+                                               :error  (str "QTXN " why "; the transaction rolled back")}]})
+                               (w17-history w17-target))))
+          bad (res "no partition 1")]
+      (is (not (:valid? bad)))
+      (is (= 1 (:ack-no-partition-count bad)))
+      (is (:valid? (res "invalid or expired lease"))))))
 
 ;; ---------------------------------------------------------------------------
 ;; --binary: framed pops on W15/W16

@@ -497,9 +497,14 @@
                                            :when (not= w (merge (assoc (agg-of []) :flushes 0) got))]
                                        {:node (:node op), :partition p, :state got, :sink w})))
                            (take 16) vec)]
-        {:valid?          (and (seq sinks) (seq states)
-                               (empty? dup) (empty? lost) (empty? unexp) (empty? foreign)
-                               (empty? bad-state) (<= (count views) 1))
+        ; Without a read of the sink nothing below was seen: every push would
+        ; count as lost. Without one of the state, the state was not.
+        {:valid?          (cond (empty? sinks) :unknown
+                                (not (and (empty? dup) (empty? lost) (empty? unexp) (empty? foreign)
+                                          (empty? bad-state) (<= (count views) 1)))
+                                false
+                                (empty? states) :unknown
+                                :else           true)
          :pushed          (count pushed)
          :in-sink         (count in-sink)
          :sink-records    (count recs)
