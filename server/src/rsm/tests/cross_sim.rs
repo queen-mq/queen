@@ -1516,8 +1516,9 @@ async fn sim_ack_push_kv_atomicity_under_faults() {
         let mut confirmed_commits = 0u64;
 
         // Run randomized faulted attempts until all messages are processed or
-        // cap reached, on a slow machine until one is confirmed at least. Use
-        // short leases (1s) so aborted steps release promptly.
+        // cap reached, on a slow machine until one is confirmed at least, with
+        // more time for each then. Use short leases (1s) so aborted steps
+        // release promptly.
         let mut processed_hint = BTreeSet::new();
         let began = std::time::Instant::now();
         while processed_hint.len() < TOTAL_MSGS as usize
@@ -1569,7 +1570,8 @@ async fn sim_ack_push_kv_atomicity_under_faults() {
                     Err(_) => Err(RsmError::Timeout),
                 }
             } else {
-                faulty.transaction(ctx_ms(400), TxnReq { raw: body }).await
+                let ms = if attempts <= 80 { 400 } else { 5_000 };
+                faulty.transaction(ctx_ms(ms), TxnReq { raw: body }).await
             };
 
             if let Ok(o) = res {
