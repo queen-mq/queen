@@ -31,7 +31,7 @@
 //! ([`OwnerStates`]). While the list is empty the guard costs one atomic load.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
@@ -380,6 +380,9 @@ pub struct OwnerStates {
     /// that name it.
     held: AtomicBool,
     sets: RwLock<Sets>,
+    /// The backstop's hits in this group since the process began: a metric
+    /// that must stay at zero (`queen_namespace_guard_backstop_hits_total`).
+    backstop_hits: AtomicU64,
 }
 
 impl std::fmt::Debug for OwnerStates {
@@ -417,6 +420,15 @@ impl OwnerStates {
     /// Whether the restore hold is on.
     pub fn held(&self) -> bool {
         self.held.load(Ordering::Acquire)
+    }
+
+    /// The backstop refused an effect: a path skipped the guard.
+    pub fn note_backstop_hit(&self) {
+        self.backstop_hits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn backstop_hits(&self) -> u64 {
+        self.backstop_hits.load(Ordering::Relaxed)
     }
 
     fn refresh_any(&self, s: &Sets) {
@@ -1699,18 +1711,6 @@ pub fn survey<R: Reads + ?Sized>(r: &R, k: &NsKey, extra_kv: &[String]) -> Store
         applied_index: r.applied_index()?,
         aliases,
     })
-}
-
-/// The backstop's hits since this process began: a metric that must stay at
-/// zero (`queen_move_guard_backstop_total`).
-static BACKSTOP_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-pub fn note_backstop_hit() {
-    BACKSTOP_HITS.fetch_add(1, Ordering::Relaxed);
-}
-
-pub fn backstop_hits() -> u64 {
-    BACKSTOP_HITS.load(Ordering::Relaxed)
 }
 
 // ---------------------------------------------------------------------------

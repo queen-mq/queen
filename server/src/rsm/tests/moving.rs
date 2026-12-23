@@ -6700,7 +6700,7 @@ async fn a_queue_configured_at_home_keeps_its_catalog_row_after_move_and_cleanup
 #[test]
 fn import_rows_in_flight_is_seen_by_the_guard_and_matches_kept_overlay_rebuild() {
     use crate::namespaces::GroupPlace;
-    use crate::rsm::apply::{Applier, Committed as ApplyCommitted, NoNotify};
+    use crate::rsm::apply::{Applier, Committed as ApplyCommitted};
     use crate::rsm::batcher::{plan_cycle_blocking, Command, KeepCfg, PlannerState, Slot};
     use crate::rsm::dedup::DedupFront;
     use crate::rsm::effect::{Effect, GroupMeta, QueueConfig, SubscriptionMode};
@@ -6937,13 +6937,24 @@ fn import_rows_in_flight_is_seen_by_the_guard_and_matches_kept_overlay_rebuild()
         state.stats.mismatches
     );
 
-    // Apply entry 1 and verify KeptOverlay cleanly unfolds ImportRows on landing.
-    let before_hits = crate::rsm::moving::backstop_hits();
+    // Apply entry 1 and verify KeptOverlay cleanly unfolds ImportRows on
+    // landing. With an engine, as on a running node: its list is what apply's
+    // backstop judges by.
+    struct WithEngine(Arc<crate::rsm::consume::Engine>);
+    impl crate::rsm::apply::Notify for WithEngine {
+        fn applied(&self, _: u64, _: u64, _: &[crate::rsm::entry::CommandRecord]) {}
+        fn wake(&self, _: &str, _: &str, _: Option<&str>) {}
+        fn durable(&self, _: u64) {}
+        fn engine(&self) -> Option<Arc<crate::rsm::consume::Engine>> {
+            Some(self.0.clone())
+        }
+    }
+    let engine = crate::rsm::consume::Engine::new(cell.node.store_arc().clone());
     let (mut applier, _) = Applier::open(
         cell.node.store(),
         cell.node.path(),
         apply_cfg(),
-        Arc::new(NoNotify),
+        Arc::new(WithEngine(engine.clone())),
     )
     .expect("open applier");
     applier
@@ -6954,11 +6965,8 @@ fn import_rows_in_flight_is_seen_by_the_guard_and_matches_kept_overlay_rebuild()
         })
         .expect("apply entry 1 cleanly");
     applier.durable_point().expect("durable point");
-    assert_eq!(
-        crate::rsm::moving::backstop_hits(),
-        before_hits,
-        "apply backstop must not fire"
-    );
+    assert!(engine.owners().any_applied(), "apply judged the import");
+    assert_eq!(engine.owners().backstop_hits(), 0, "and refused nothing");
 
     // Advance kept overlay past entry 1 and compare against a clean rebuild.
     let (base_pid, base_kv) = cell

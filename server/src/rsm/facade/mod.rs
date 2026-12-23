@@ -1567,6 +1567,12 @@ pub trait Rsm: Send + Sync {
         [("arriving", 0), ("frozen", 0), ("moved", 0)]
     }
 
+    /// How often the namespace guard's backstop refused an effect in this
+    /// group since the process began (local groups only).
+    fn backstop_hits(&self) -> u64 {
+        0
+    }
+
     /// Each namespace this group holds, with its size and the messages ever
     /// pushed to it (the node report's loads; local groups only).
     fn namespace_loads(&self) -> Vec<crate::rsm::catalog::NsLoad> {

@@ -2353,7 +2353,11 @@ impl GroupRouter {
             "# HELP queen_namespace_guard_backstop_hits_total Effects of a namespace that is not active here that reached the propose or apply check: a path that skipped the guard. Must stay 0.\n\
              # TYPE queen_namespace_guard_backstop_hits_total counter\n\
              queen_namespace_guard_backstop_hits_total {}",
-            crate::rsm::moving::backstop_hits()
+            self.table()
+                .groups
+                .iter()
+                .map(|h| h.backstop_hits())
+                .sum::<u64>()
         );
         let _ = writeln!(
             out,

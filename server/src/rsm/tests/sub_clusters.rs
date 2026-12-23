@@ -2656,8 +2656,6 @@ async fn a_tenant_home_moves_between_sub_clusters_and_undoes_cleanly() {
     report_all(&all).await;
     report_all(&all).await;
 
-    let before_backstop = crate::rsm::moving::backstop_hits();
-
     // 1. Seed rich tenant state on `TENANT` (`acme`) whose home starts on sub-cluster 0:
     //    - `plain` configured in default namespace ""
     //    - `orders` created by implicit first-contact push (stamped label "orders", unplaced!)
@@ -3011,8 +3009,8 @@ async fn a_tenant_home_moves_between_sub_clusters_and_undoes_cleanly() {
         .expect("analytics still readable after home undo");
     assert_eq!(check_after_undo.results[0]["value"], 99);
     assert_eq!(
-        crate::rsm::moving::backstop_hits(),
-        before_backstop,
+        all.iter().map(|n| n.data.backstop_hits()).sum::<u64>(),
+        0,
         "zero namespace guard backstop hits across home move + undo"
     );
 

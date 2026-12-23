@@ -3713,7 +3713,7 @@ impl<'s, S: Store> Applier<'s, S> {
         match backstop_judge(owners, &crate::rsm::owner::StoreOwner(&self.writes), e) {
             None => Ok(()),
             Some(detail) => {
-                crate::rsm::moving::note_backstop_hit();
+                owners.note_backstop_hit();
                 Err(ApplyError::Inconsistent {
                     what: "the namespace guard",
                     detail,

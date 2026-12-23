@@ -941,7 +941,7 @@ impl Command {
                 Ok(Plan::Logged { effects, .. }) => {
                     if let Some(detail) = p.pre_propose_backstop(ov, &saved, effects) {
                         ov.restore(saved);
-                        crate::rsm::moving::note_backstop_hit();
+                        p.owners().note_backstop_hit();
                         tracing::error!(
                             target: "rsm",
                             detail,

@@ -7151,6 +7151,10 @@ impl Rsm for RaftFacade {
         self.engine.owners().release_hold();
     }
 
+    fn backstop_hits(&self) -> u64 {
+        self.engine.owners().backstop_hits()
+    }
+
     fn owner_counts(&self) -> [(&'static str, u64); 3] {
         use crate::rsm::moving::OwnerState;
         self.engine.owners().counts().map(|(s, n)| {

@@ -1009,7 +1009,7 @@ fn plan_group<R: Reads + ?Sized>(
                                     planner.pre_propose_backstop(&ov, &saved, &effects)
                                 {
                                     ov.restore(saved);
-                                    crate::rsm::moving::note_backstop_hit();
+                                    planner.owners().note_backstop_hit();
                                     tracing::error!(
                                         target: "rsm",
                                         detail,
