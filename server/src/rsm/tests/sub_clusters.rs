@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use futures_util::future::join_all;
 use serde_json::{json, Value};
 
 use crate::rsm::batcher::BatcherConfig;
@@ -1452,13 +1453,34 @@ async fn write_move(nodes: &[Node], row: &cat::MoveRow, version: u64) {
     }
 }
 
-/// A router of the catalog leader's node, over `way`, that takes every move
-/// not over yet for one whose driver is gone.
-async fn supervisor_over(nodes: &[Node], way: &Arc<Way>) -> Arc<GroupRouter> {
-    let r = router_over(catalog_leader(nodes).await, way).await;
-    let view = r.cluster_view().expect("a view");
-    view.stale_move_us.store(0, Ordering::Relaxed);
-    r
+/// Routers of the catalog's nodes. Each looks after the moves, as its node
+/// does: the one whose node leads the catalog then ends those with no driver.
+#[derive(Clone)]
+struct Supervisors(Vec<Arc<GroupRouter>>);
+
+impl Supervisors {
+    /// Over `way`, each taking a move for one with no driver after a minute.
+    async fn over(nodes: &[Node], way: &Arc<Way>) -> Supervisors {
+        let members = nodes.iter().filter(|n| n.catalog.is_some());
+        Supervisors(join_all(members.map(|n| router_over(n, way))).await)
+    }
+
+    /// They take every move that is not over for one with no driver.
+    fn at_once(self) -> Supervisors {
+        for r in &self.0 {
+            let view = r.cluster_view().expect("a view");
+            view.stale_move_us.store(0, Ordering::Relaxed);
+        }
+        self
+    }
+
+    /// One look: how many moves had no driver.
+    async fn look(&self) -> usize {
+        join_all(self.0.iter().map(|r| r.supervise_moves()))
+            .await
+            .into_iter()
+            .sum()
+    }
 }
 
 /// The driver of a move started at node `n` died after `step`, as if its node
@@ -1502,8 +1524,8 @@ async fn the_catalogs_end_of_a_move_does_not_replace_its_drivers() {
         true => Fate::OnItsWay,
         false => Fate::Lands,
     });
-    let catalog = supervisor_over(&nodes, &way).await;
-    catalog.supervise_moves().await;
+    let catalog = Supervisors::over(&nodes, &way).await.at_once();
+    catalog.look().await;
     way.saw(1, ends, "the catalog ends the move").await;
     let last = drivers_last_row(&nodes, &id).await;
     let stored = way.deliver().await;
@@ -1519,7 +1541,7 @@ async fn the_catalogs_end_of_a_move_does_not_replace_its_drivers() {
     way.set(|_| Fate::Lands);
     let (read, go) = way.stop_a_read();
     let c = catalog.clone();
-    let look = tokio::spawn(async move { c.supervise_moves().await });
+    let look = tokio::spawn(async move { c.look().await });
     tokio::time::timeout(Duration::from_secs(30), read)
         .await
         .expect("the catalog reads its rows")
@@ -1557,7 +1579,7 @@ async fn a_move_whose_give_away_goes_unanswered_is_ended_by_the_catalog() {
     let (root, nodes) = two_sub_clusters("unanswered").await;
     billing_at_home(&nodes).await;
     // It takes a move for one with no driver after a minute, as it always does.
-    let catalog = router_over(catalog_leader(&nodes).await, &Way::new(|_| Fate::Lands)).await;
+    let catalog = Supervisors::over(&nodes, &Way::new(|_| Fate::Lands)).await;
     let mut orders = 0;
     for given in [false, true] {
         for _ in 0..3 {
@@ -1602,7 +1624,7 @@ async fn a_move_whose_give_away_goes_unanswered_is_ended_by_the_catalog() {
         );
         let end = Instant::now() + Duration::from_secs(30);
         let ended = loop {
-            catalog.supervise_moves().await;
+            catalog.look().await;
             let row = move_row(&nodes, &id, |_| true).await;
             if row.ended() {
                 break row;
@@ -1619,23 +1641,29 @@ async fn a_move_whose_give_away_goes_unanswered_is_ended_by_the_catalog() {
         // One sub-cluster has every order, and takes the next one.
         orders += 1;
         assert!(push_order(&nodes[1].router, orders).await, "given: {given}");
-        let all = crate::rsm::facade::PopReq {
-            queue: "billing.orders".into(),
-            group: Some(format!("given-{given}")),
-            batch: 50,
-            auto_ack: false,
-            wait: false,
-            timeout_ms: 1000,
-            options: Default::default(),
-        };
-        let got = nodes[2].router.pop_wildcard(ctx(), all).await.expect("pop");
+        // A pop may answer before an order of the last push is among those it
+        // can claim; one that says that nothing is there knows of every order.
+        let mut got = String::new();
+        loop {
+            let all = crate::rsm::facade::PopReq {
+                queue: "billing.orders".into(),
+                group: Some(format!("given-{given}")),
+                batch: 50,
+                auto_ack: true,
+                wait: false,
+                timeout_ms: 1000,
+                options: Default::default(),
+            };
+            let more = nodes[2].router.pop_wildcard(ctx(), all).await.expect("pop");
+            if !more.body.contains("\"o-") {
+                break;
+            }
+            got += &more.body;
+        }
         for n in 1..=orders {
             let order = format!("\"o-{n}\"");
-            assert!(
-                got.body.contains(&order),
-                "given: {given}: {order} of {orders}: {}",
-                got.body
-            );
+            let times = got.matches(&order).count();
+            assert_eq!(times, 1, "given: {given}: {order} of {orders}: {got}");
         }
     }
     drop(catalog);
@@ -1788,10 +1816,12 @@ async fn a_move_the_catalog_ended_stays_ended_while_its_driver_lives() {
     let id = start_billing(&driver).await;
     let copied = move_row(&nodes, &id, |m| m.step == "following").await;
     assert_eq!(copied.step, "following", "{copied:?}");
-    let catalog = supervisor_over(&nodes, &Way::new(|_| Fate::Lands)).await;
+    let catalog = Supervisors::over(&nodes, &Way::new(|_| Fate::Lands))
+        .await
+        .at_once();
     let end = Instant::now() + Duration::from_secs(30);
     let ended = loop {
-        catalog.supervise_moves().await;
+        catalog.look().await;
         let row = move_row(&nodes, &id, |_| true).await;
         if row.ended() {
             break row;
@@ -1894,15 +1924,15 @@ async fn a_tenants_new_home_is_recorded_once_the_catalog_takes_writes_again() {
         true => Fate::Refused,
         false => Fate::Lands,
     });
-    let catalog = supervisor_over(&nodes, &refused).await;
-    catalog.supervise_moves().await;
+    let catalog = Supervisors::over(&nodes, &refused).await.at_once();
+    catalog.look().await;
     refused
         .saw(CATALOG.len(), homes, "the catalog records the home")
         .await;
     let meanwhile = move_row(&nodes, &back, |_| true).await;
     assert!(!meanwhile.ended(), "over with no home: {meanwhile:?}");
     refused.set(|_| Fate::Lands);
-    catalog.supervise_moves().await;
+    catalog.look().await;
     let last = move_row(&nodes, &back, cat::MoveRow::ended).await;
     assert_eq!((last.step.as_str(), home().await), ("keeping", Some(0)));
     // The first move's write of the home arrives now.
