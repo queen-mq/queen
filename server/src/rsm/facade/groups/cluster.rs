@@ -560,9 +560,18 @@ impl GroupRouter {
                 // another node; each node releases its own hold.
                 let ops = self.move_groups(&view, &copy, "", me, me).source;
                 let of = |m: &MoveRow| self.move_groups(&view, &copy, &m.tenant, m.from, m.to);
-                match super::mover::check_after_restore(&*ops, &*local, me, &moves, &of).await {
+                let up = |s: &&cat::SubClusterRow| s.id != me && s.state == SubState::Active;
+                let others = copy.subs.values().filter(up).map(|s| s.id);
+                let others: Vec<(usize, Arc<dyn Rsm>)> = others
+                    .map(|g| (g, self.move_groups(&view, &copy, "", g, g).source))
+                    .collect();
+                let home = |tenant: &str| self.default_group(tenant) == me;
+                let checked = super::mover::check_after_restore(
+                    &*ops, &*local, me, &moves, &of, &others, &home,
+                );
+                match checked.await {
                     Ok(c) => {
-                        tracing::warn!(target: "rsm", away = ?c.away, held = ?c.held, "cluster: the restore check is done; namespaces that left are marked, namespaces that came after the restore stay frozen")
+                        tracing::warn!(target: "rsm", away = ?c.away, held = ?c.held, elsewhere = ?c.elsewhere, "cluster: the restore check is done; namespaces that left are marked, namespaces that came after the restore stay frozen")
                     }
                     Err(e) => {
                         tracing::warn!(target: "rsm", code = %e.code, error = %e.message, "cluster: the restore check failed; the group stays held, again at the next report")

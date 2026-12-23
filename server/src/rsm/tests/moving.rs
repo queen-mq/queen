@@ -4783,6 +4783,83 @@ async fn a_restored_default_group_names_the_last_owner_of_a_namespace() {
     );
 }
 
+/// A tenant's home restored from a backup that is older than where its
+/// namespaces live: `billing` went from one other group to another since, or was
+/// placed there at all. No move that names the home's group tells it. Until
+/// 2026-12-23 it went on naming the group `billing` had left, which answered
+/// "no such queue" for good, or took `billing` for its own and would have made
+/// its queues a second time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restored_home_learns_where_its_namespaces_live_now() {
+    for backup in ["before the move", "before the placement"] {
+        let dir = scratch("restored-home");
+        let gs = open_groups(&dir, 50).await;
+        let r = router_of(&gs);
+        super::cross_sim::place(&r, "billing", 1).await;
+        super::cross_sim::configure(&r, "billing.orders", "billing").await;
+        let sent = push(&r, json!([item("billing.orders", "p0", 1)])).await;
+        assert_eq!(sent.expect("push")[0]["status"], "queued");
+        let placed = owner_row(&*gs[0], "billing").await.expect("placed");
+        moves(&gs, "m-two", 1, 2).await;
+        keep_time_over(&gs[1], "billing").await;
+        copy_goes(&gs, 1, "billing").await;
+        let lives = owner_row(&*gs[2], "billing").await.expect("it lives there");
+        drop(r);
+
+        let old = (backup == "before the move").then(|| placed.to_json());
+        set_owner_row(&gs[0], "billing", |_| old.clone()).await;
+        gs[0].hold_for_restore();
+        let out = checked(&gs, 0, &[given_away("m-two", 1, 2)]).await;
+        assert_eq!(out.elsewhere, ["billing"], "{backup}: {out:?}");
+        assert!(!gs[0].restore_held(), "{backup}");
+        let told = owner_row(&*gs[0], "billing").await.expect("a row");
+        assert_eq!(
+            (told.group, told.version),
+            (2, lives.version),
+            "{backup}: {told:?}"
+        );
+        // Asked again (each node of the group checks): nothing to do.
+        gs[0].hold_for_restore();
+        let again = checked(&gs, 0, &[given_away("m-two", 1, 2)]).await;
+        assert_eq!(again, mover::RestoreChecked::default(), "{backup}");
+
+        let r = router_of(&gs);
+        let sent = push(&r, json!([item("billing.orders", "p0", 2)])).await;
+        assert_eq!(sent.expect("push")[0]["status"], "queued", "{backup}");
+        let got = pop(&r, "billing.orders", None, 5).await.expect("pop");
+        assert_eq!(
+            got["messages"].as_array().map(Vec::len),
+            Some(2),
+            "{backup}: {got}"
+        );
+        drop(r);
+        close(gs).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// While another group does not say what lives there, the restored home does
+/// not know: it stays held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restored_home_waits_for_every_group_to_say_what_lives_there() {
+    let dir = scratch("restored-home-waits");
+    let gs = open_groups(&dir, 50).await;
+    billing_workload(&*gs[0]).await;
+    gs[0].hold_for_restore();
+    let g: &dyn Rsm = &*gs[0];
+    let of = |m: &crate::rsm::catalog::MoveRow| groups_of(&gs, m.from, m.to);
+    let mut mute = others(&gs, 0);
+    mute[1].1 = unreachable(&gs[2]);
+    let out = mover::check_after_restore(g, g, 0, &[], &of, &mute, &|_| true).await;
+    assert!(out.is_err() && gs[0].restore_held(), "{out:?}");
+    checked(&gs, 0, &[]).await;
+    assert!(!gs[0].restore_held());
+    serves(&gs, 0, "once all have said").await;
+    drop(mute);
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// [`write`], given up after half a second: a held group answers "retry".
 async fn write_briefly(g: &dyn Rsm, op: MoveOp) -> Result<MoveOut, RsmError> {
     let ctx = ReqCtx::new(TENANT, Deadline::after(Duration::from_millis(500)));
@@ -4846,7 +4923,9 @@ async fn a_restored_target_does_not_take_half_a_copy() {
                 ..groups_of(&gs, 0, 1)
             };
             let moves = std::slice::from_ref(&row);
-            let out = mover::check_after_restore(g, g, 1, moves, &mute).await;
+            let out =
+                mover::check_after_restore(g, g, 1, moves, &mute, &others(&gs, 1), &|_| false)
+                    .await;
             assert!(out.is_err() && gs[1].restore_held(), "{what}: {out:?}");
         }
         let out = checked(&gs, 1, &[row]).await;
@@ -5676,6 +5755,12 @@ fn restore_dir(snap: &Path, dir: &Path, keep: &[&str]) {
     copy_dir(snap, dir, &[]);
 }
 
+/// Every group but `me`, with its number.
+fn others(gs: &[Arc<RaftFacade>], me: usize) -> Vec<(usize, Arc<dyn Rsm>)> {
+    let all = gs.iter().map(|g| g.clone() as Arc<dyn Rsm>).enumerate();
+    all.filter(|(g, _)| *g != me).collect()
+}
+
 /// Group `me`, restored, checks the catalog's `moves`.
 async fn checked(
     gs: &[Arc<RaftFacade>],
@@ -5684,7 +5769,8 @@ async fn checked(
 ) -> mover::RestoreChecked {
     let g: &dyn Rsm = &*gs[me];
     let of = |m: &crate::rsm::catalog::MoveRow| groups_of(gs, m.from, m.to);
-    mover::check_after_restore(g, g, me, moves, &of)
+    let home = |_: &str| me == 0;
+    mover::check_after_restore(g, g, me, moves, &of, &others(gs, me), &home)
         .await
         .unwrap_or_else(|e| panic!("check: {} {}", e.code, e.message))
 }

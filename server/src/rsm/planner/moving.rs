@@ -104,10 +104,11 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
         }
         // Restored or recovered, and not checked yet: the rows here say what
         // was so then. Judged by them, a target takes half a copy, and a
-        // source calls off a move that it made.
+        // source calls off a move that it made. What the check itself writes
+        // is taken, and a newer owner of a namespace that lives elsewhere.
         let check = matches!(
             op,
-            MoveOp::RestoredAway { .. } | MoveOp::RestoredHold { .. }
+            MoveOp::RestoredAway { .. } | MoveOp::RestoredHold { .. } | MoveOp::Record { .. }
         );
         if self.cfg.owners.held() && !check {
             return Err(Refusal::retry(

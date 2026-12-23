@@ -113,6 +113,22 @@ impl RaftFacade {
                 self.lead_for_move(&ctx).await?;
                 Ok(MoveOut::Owner(self.owner_row(&tenant, &namespace)?))
             }
+            MoveReq::Living => {
+                self.lead_for_move(&ctx).await?;
+                let me = self.engine.place().group;
+                let living = self.store.read(|r| mv::living_in(r, me));
+                let rows = living.map_err(store_err)?.into_iter();
+                Ok(MoveOut::Listed {
+                    now_us: wall_micros(),
+                    rows: rows
+                        .map(|(k, row)| mv::ListedOwner {
+                            tenant: k.tenant,
+                            namespace: k.namespace,
+                            row,
+                        })
+                        .collect(),
+                })
+            }
             MoveReq::Listed => {
                 // Nothing moves here (one atomic load): no read of the store,
                 // no read index. The watcher asks every second.

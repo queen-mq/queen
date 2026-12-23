@@ -1301,6 +1301,9 @@ pub struct RestoreChecked {
     pub away: Vec<String>,
     /// Namespaces held frozen: they arrived after the restored state.
     pub held: Vec<String>,
+    /// Namespaces of the tenants whose home is here that live elsewhere since:
+    /// the restored directory did not say so.
+    pub elsewhere: Vec<String>,
 }
 
 /// Whether move `m`, as its row in the catalog has it, gave its namespace away.
@@ -1361,6 +1364,18 @@ async fn gave_away_open(
     })
 }
 
+/// The namespaces that live in group `g` under a row of their own.
+async fn living(g: usize, other: &dyn Rsm) -> Result<Vec<mv::ListedOwner>, MoveFailed> {
+    let ctx = ReqCtx::new("", Deadline::after(ASK_WAIT));
+    match other.moving(ctx, MoveReq::Living).await {
+        Ok(MoveOut::Listed { rows, .. }) => Ok(rows),
+        out => Err(MoveFailed::of(
+            "unavailable",
+            format!("sub-cluster {g} does not say which namespaces live there: {out:?}"),
+        )),
+    }
+}
+
 /// Rule 4 for group `me` (`here`), restored or recovered: from the catalog's
 /// moves, for each namespace the latest move that gave it away and named
 /// `me`. Left from here: marked as the group's where it lives now, by the
@@ -1371,15 +1386,26 @@ async fn gave_away_open(
 /// Moves called off, and moves before their give-away, change nothing: the
 /// restored state is theirs. For a move that is not over in the catalog, the
 /// other group says which it is ([`gave_away_open`]).
+///
+/// The directory of a tenant whose home is here (`home`) is as old as the
+/// restored state too. What went from one other group to another since, or was
+/// placed since, no move that names this group tells: each of the `others`
+/// says which namespaces live there, and the directory takes what is newer.
+/// Until 2026-12-23 it did not: the restored home sent every call of such a
+/// namespace, for good, to the group it had left, or served it itself.
+///
 /// `here` reaches the group's leader (its rows are read and written there);
 /// `local` is this node's own facade of it, whose hold is released; `groups`
-/// gives the groups of a move.
+/// gives the groups of a move. A group that does not answer: an error, and the
+/// hold stays.
 pub async fn check_after_restore(
     here: &dyn Rsm,
     local: &dyn Rsm,
     me: usize,
     moves: &[MoveRow],
     groups: &(dyn Fn(&MoveRow) -> MoveGroups + Send + Sync),
+    others: &[(usize, Arc<dyn Rsm>)],
+    home: &(dyn Fn(&str) -> bool + Send + Sync),
 ) -> Result<RestoreChecked, MoveFailed> {
     let spec_of = |m: &MoveRow| MoveSpec {
         id: m.id.clone(),
@@ -1415,10 +1441,10 @@ pub async fn check_after_restore(
         }
     }
     let mut out = RestoreChecked::default();
-    for (k, m) in named {
+    for (k, m) in &named {
         let row = owner_in(here, &spec_of(m)).await?;
         if m.from == me {
-            let now = last[&k];
+            let now = last[k];
             let knows = row.as_ref().is_some_and(|o| {
                 matches!(o.here(me), mv::Here::Moved { to } | mv::Here::Elsewhere { group: to } if to == now.to)
             });
@@ -1439,6 +1465,39 @@ pub async fn check_after_restore(
                 out.held.push(m.namespace.clone());
             }
         }
+    }
+    let said = others.iter().map(|(g, other)| living(*g, &**other));
+    let said = futures_util::future::try_join_all(said).await?;
+    for ((g, _), l) in others
+        .iter()
+        .zip(said)
+        .flat_map(|(o, ls)| ls.into_iter().map(move |l| (o, l)))
+    {
+        let (tenant, ns) = (l.tenant.as_str(), l.namespace.as_str());
+        // A home that came here or left since is held, or gone from here.
+        let known = named.contains_key(&(tenant, ns)) || named.contains_key(&(tenant, ""));
+        if ns.is_empty() || known || !home(tenant) {
+            continue;
+        }
+        let spec = MoveSpec {
+            id: String::new(),
+            tenant: l.tenant.clone(),
+            namespace: l.namespace.clone(),
+            from: *g,
+            to: *g,
+            version: l.row.version,
+        };
+        let row = owner_in(here, &spec).await?;
+        if row.is_some_and(|o| o.version >= l.row.version) {
+            continue;
+        }
+        let op = MoveOp::Record {
+            namespace: l.namespace.clone(),
+            group: *g,
+            version: l.row.version,
+        };
+        write(here, &l.tenant, op).await?;
+        out.elsewhere.push(l.namespace);
     }
     local.release_restore_hold();
     Ok(out)

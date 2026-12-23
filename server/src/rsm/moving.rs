@@ -41,7 +41,7 @@ use crate::obs::panic_policy::RwLockExt;
 use crate::rsm::effect::{ImportedRow, Pid};
 use crate::rsm::owner::{self, NsKey};
 use crate::rsm::store::keys::{self, CounterScope};
-use crate::rsm::store::{rows, Keyspace, Reads, Result as StoreResult, TypedReads};
+use crate::rsm::store::{rows, Keyspace, Reads, Result as StoreResult, StoreError, TypedReads};
 
 /// The prefix of the group flags that list the namespaces whose owner row is
 /// not plainly active here: one flag a namespace, `moving/<tenant>␟<namespace>`,
@@ -96,6 +96,52 @@ pub fn listed_in<R: Reads + ?Sized>(r: &R) -> StoreResult<Vec<(NsKey, OwnerState
         },
     )?;
     Ok(out)
+}
+
+/// Every namespace that lives in group `me` under a row of its own (a tenant's
+/// home, namespace "", among them), with that row; a frozen one too, which
+/// still lives here. Of each tenant's KV rows its `ns/` ones alone are read,
+/// the others are passed over.
+pub fn living_in<R: Reads + ?Sized>(r: &R, me: usize) -> StoreResult<Vec<(NsKey, OwnerRow)>> {
+    let mut out = Vec::new();
+    let mut from: Vec<u8> = Vec::new();
+    loop {
+        let mut next = None;
+        r.scan_raw(Keyspace::Kv, &from, &[], 1, &mut |k, _| {
+            next = Some(keys::read_name(k, 0));
+            false
+        })?;
+        let tenant = match next {
+            None => return Ok(out),
+            Some(Some((tenant, _))) => tenant,
+            Some(None) => return Err(StoreError::corrupt(Keyspace::Kv, "kv key")),
+        };
+        r.scan_kv(
+            &tenant,
+            crate::namespaces::CATALOG_KV_NS,
+            "ns/",
+            None,
+            usize::MAX,
+            &mut |key, row| {
+                let row = serde_json::from_slice(&row.value)
+                    .ok()
+                    .and_then(|v: serde_json::Value| OwnerRow::from_json(&v))
+                    .filter(|o: &OwnerRow| {
+                        matches!(o.here(me), Here::Active | Here::Frozen { .. })
+                    });
+                if let (Some(ns), Some(row)) = (key.strip_prefix("ns/"), row) {
+                    out.push((NsKey::new(&tenant, ns), row));
+                }
+                true
+            },
+        )?;
+        // Past every row of the tenant: its prefix ends with a name's
+        // terminator, 00 00, and no key of it is above 00 01.
+        from = keys::kv_tenant_prefix(&tenant);
+        if let Some(last) = from.last_mut() {
+            *last = 0x01;
+        }
+    }
 }
 
 /// The namespaces whose rows sleep in this group: a copy not yet taken
@@ -834,9 +880,13 @@ pub enum MoveReq {
     /// Source: for a move that copies only what consumers still need, the
     /// first offset of each partition the target needs ([`floors`]).
     Floors { tenant: String, namespace: String },
+    /// Any group: every namespace that lives here under a row of its own
+    /// ([`living_in`]), with its row ([`MoveOut::Listed`]). Asked for a
+    /// tenant's home that was restored: its directory is as old as its backup.
+    Living,
 }
 
-/// A namespace that is not active in a group, and its owner row there.
+/// A namespace, and its owner row in the group that lists it.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct ListedOwner {
     pub tenant: String,
