@@ -58,6 +58,8 @@ pub(crate) mod nsroute;
 pub mod remote;
 /// Which group served a request and who leads it: the answer's headers.
 pub mod served;
+/// Streams (`/streams/v1/*`) over the groups.
+mod streams;
 
 /// `QUEEN_RAFT_GROUPS`: how many Raft groups this node runs (default 1, at
 /// most 64). Every node of a cluster must use the same value.
@@ -253,6 +255,8 @@ pub struct GroupRouter {
     /// Every tenant's namespace catalog as this node last read it
     /// ([`nsroute`]): used only with namespace groups.
     catalogs: Arc<nsroute::Catalogs>,
+    /// Which group had each stream query last.
+    queries: streams::Queries,
     /// Steps across namespaces this node ran, by how they ended, and the
     /// ones its resolver finished for a router that went away.
     steps: nsroute::StepCounters,
@@ -348,6 +352,7 @@ impl GroupRouter {
             notifier,
             overrides,
             catalogs: Default::default(),
+            queries: Default::default(),
             steps: Default::default(),
             cluster: None,
         }
@@ -914,7 +919,9 @@ impl Rsm for GroupRouter {
         let out = if self.namespaces_on() || nsroute::is_routing_call(&req) {
             self.ns_api(ctx, req).await?
         } else {
-            self.serve(&ctx.tenant).api(ctx, req).await?
+            let g = self.default_group(&ctx.tenant);
+            self.note(g);
+            self.api_in(g, ctx, req).await?
         };
         // Mirror cluster-wide ephemeral controls (kill switch and tenant
         // grants) into the catalog group so every sub-cluster converges on its

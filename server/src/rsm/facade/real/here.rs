@@ -34,7 +34,7 @@ use std::collections::HashSet;
 use super::phase2::read_error;
 use super::{ApiReq, RaftFacade, ReqCtx, RsmError};
 use crate::namespaces::{WrongGroup, WRONG_GROUP};
-use crate::rsm::effect::Pid;
+use crate::rsm::effect::{Pid, StreamsQueryRow};
 use crate::rsm::owner::{namespace_of_config, NsKey};
 use crate::rsm::planner::catalog::{
     absent_queue_committed, namespace_read_at, rows_served_at, AbsentQueue,
@@ -126,6 +126,32 @@ impl RaftFacade {
             })?;
         }
         Ok(pid)
+    }
+
+    /// The stream query `id` names, when its source queue is served here: a
+    /// stream lives where its source does. `None` for one this group does not
+    /// have: no catalog says where a stream is, so the router asks the other
+    /// groups (`facade/groups/streams.rs`).
+    pub(super) async fn stream_served(
+        &self,
+        ctx: &ReqCtx,
+        id: [u8; 16],
+    ) -> Result<Option<StreamsQueryRow>, RsmError> {
+        self.up_to_date(ctx).await?;
+        let read = || {
+            let row = self.store.read(|r| r.streams_query(&ctx.tenant, &id));
+            row.map_err(read_error)
+        };
+        let mut row = read()?;
+        if row.is_none() {
+            // Registered a moment ago, through a node ahead of this one.
+            self.linearizable(ctx).await?;
+            row = read()?;
+        }
+        if let Some(row) = &row {
+            self.serves_now(ctx, [row.source_queue.as_str()])?;
+        }
+        Ok(row)
     }
 
     /// The refusal for the group `at` names, read off this group's rows.

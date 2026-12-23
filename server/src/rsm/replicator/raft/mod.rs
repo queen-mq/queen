@@ -2429,6 +2429,12 @@ impl<S: Store + 'static> RaftReplicator<S> {
             .map(str::to_string)
     }
 
+    /// [`Self::leader_raft`] with the cluster's token.
+    pub fn leader_rpc(&self) -> Option<(String, Option<String>)> {
+        let (_, token) = self.rpc.as_ref()?;
+        Some((self.leader_raft()?, token.as_deref().map(str::to_string)))
+    }
+
     /// POST `body` to the leader's `path` (`/raft/v1/...`) and return the
     /// answer's bytes. At most `QUEEN_RAFT_FWD_INFLIGHT` calls are in flight.
     async fn call_leader(

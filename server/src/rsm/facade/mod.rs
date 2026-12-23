@@ -1367,6 +1367,13 @@ pub trait Rsm: Send + Sync {
         self.route()
     }
 
+    /// The node that leads this group, when another one does: where a node of
+    /// several groups sends what only the leader serves, once it has read
+    /// which group the call is for ([`Rsm::leader_route`] is asked before).
+    fn at_leader(&self) -> Option<Arc<dyn Rsm>> {
+        None
+    }
+
     /// The memory guard's level on this node ([`crate::memguard::level`]; a
     /// facade test's probe where one is set): a pop that asks to wait does
     /// not wait at the hard level (`handlers::raft::pop_skips_wait`).

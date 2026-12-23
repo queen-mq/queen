@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::namespaces::{WrongGroup, WRONG_GROUP};
-use crate::rsm::batcher::BatcherConfig;
+use crate::rsm::batcher::{BatcherConfig, Reply};
 use crate::rsm::facade::groups::mover::{self, MoveGroups, MoveOptions};
 use crate::rsm::facade::groups::{group_place, placement_with};
 use crate::rsm::facade::real::RaftFacade;
@@ -1205,6 +1205,277 @@ fn router_of(gs: &[Arc<RaftFacade>]) -> crate::rsm::facade::groups::GroupRouter 
         TENANT_GROUPS,
         HashMap::new(),
     )
+}
+
+/// A stream as a client runs it: the numbers of its source queue added up by
+/// partition, each new sum sent to its sink.
+struct Sums {
+    id: String,
+    source: &'static str,
+    sink: &'static str,
+}
+
+/// The consumer group of [`Sums`].
+const SUMS: &str = "streams.sums";
+
+/// Ask `r` to register [`Sums`] from `source` to `sink`.
+async fn sums_registered(r: &dyn Rsm, source: &str, sink: &str) -> Result<Value, String> {
+    let body = json!({"name": "sums", "source_queue": source, "sink_queue": sink,
+                      "config_hash": "h1"});
+    asked(r, "POST", "/streams/v1/queries", &body).await
+}
+
+impl Sums {
+    async fn of(r: &dyn Rsm, source: &'static str, sink: &'static str) -> Sums {
+        let out = sums_registered(r, source, sink).await.expect("registered");
+        let id = out["query_id"].as_str().expect("an id").to_string();
+        Sums { id, source, sink }
+    }
+
+    /// The sum of partition `pid`, as its state says.
+    async fn state(&self, r: &dyn Rsm, pid: &str) -> Result<u64, String> {
+        let body = json!({"query_id": self.id, "partition_id": pid, "keys": ["sum"]});
+        let out = asked(r, "POST", "/streams/v1/state/get", &body).await?;
+        Ok(out["rows"][0]["value"]["n"].as_u64().unwrap_or(0))
+    }
+
+    /// One cycle under `lease`: `count` messages of `pid` acked, the new sum
+    /// written and sent on.
+    async fn cycle(
+        &self,
+        r: &dyn Rsm,
+        (pid, lease): (&str, &str),
+        count: usize,
+        sum: u64,
+    ) -> Result<Value, String> {
+        let body = json!({"query_id": self.id, "partition_id": pid, "consumer_group": SUMS,
+            "state_ops": [{"type": "upsert", "key": "sum", "value": {"n": sum}}],
+            "push_items": [{"queue": self.sink, "partition": "p0", "payload": {"n": sum}}],
+            "ack": {"leaseId": lease, "status": "completed", "count": count}});
+        asked(r, "POST", "/streams/v1/cycle", &body).await
+    }
+
+    /// Read through `r` what waits and commit its sum: the partition's id and
+    /// the sum.
+    async fn step(&self, r: &dyn Rsm) -> Result<(String, u64), String> {
+        let popped = pop(r, self.source, Some(SUMS), 100).await;
+        let popped = popped.map_err(|e| format!("pop: {e:?}"))?;
+        let text = |k: &str| popped[k].as_str().ok_or("nothing to read");
+        let (pid, lease) = (text("partitionId")?, text("leaseId")?);
+        let news: Vec<u64> = popped["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|m| m["data"]["n"].as_u64().expect("a number"))
+            .collect();
+        let sum = self.state(r, pid).await? + news.iter().sum::<u64>();
+        let out = self.cycle(r, (pid, lease), news.len(), sum).await?;
+        match out["success"] == true {
+            true => Ok((pid.to_string(), sum)),
+            false => Err(format!("cycle: {out}")),
+        }
+    }
+
+    /// Close a quiet partition as a runner does: claim it, then one cycle that
+    /// reads nothing.
+    async fn close_quiet(&self, r: &dyn Rsm, pid: &str, sum: u64) -> Result<(), String> {
+        let body = json!({"query_id": self.id, "partition_ids": [pid], "consumer_group": SUMS});
+        let out = asked(r, "POST", "/streams/v1/claim", &body).await?;
+        if out["partitions"][0]["status"] != "claimed" {
+            return Err(format!("claim: {out}"));
+        }
+        let lease = out["lease_id"].as_str().expect("a lease").to_string();
+        let out = self.cycle(r, (pid, &lease), 0, sum).await?;
+        match out["success"] == true {
+            true => Ok(()),
+            false => Err(format!("cycle of a claim: {out}")),
+        }
+    }
+
+    /// The partitions with state, and every stream `r` lists, by its id and
+    /// the partitions its state has.
+    async fn seen(&self, r: &dyn Rsm) -> (Value, Vec<(String, u64)>) {
+        let body = json!({"query_id": self.id});
+        let parts = asked(r, "POST", "/streams/v1/state/partitions", &body).await;
+        let list = asked(r, "GET", "/streams/v1/queries", &Value::Null).await;
+        let list = list.expect("the list");
+        let rows = list["queries"].as_array().expect("queries").iter();
+        let listed = rows.map(|q| {
+            let id = q["query_id"].as_str().expect("an id").to_string();
+            (id, q["state"]["partitions"].as_u64().expect("a count"))
+        });
+        let parts = parts.expect("the partitions");
+        (
+            parts["partitions"][0]["partition_id"].clone(),
+            listed.collect(),
+        )
+    }
+}
+
+/// `TENANT` may run streams, in each of `gs`.
+async fn grant_streams(gs: &[Arc<RaftFacade>]) {
+    for g in gs {
+        let body = json!({"tenant": TENANT, "kind": "streams", "enabled": true});
+        let (st, out) = api(&**g, "POST", "/api/v1/resources/quota", body).await;
+        assert!(st < 300, "a grant: {st} {out}");
+    }
+}
+
+/// A stream runs where its source queue lives: registered, read, committed,
+/// claimed and listed there, and after a move where the queue went, through a
+/// node that knew it, one that did not, and with the copy left behind whole or
+/// gone. Until 2026-12-23 each of its calls went to the tenant's home: the
+/// stream was registered, and its first cycle answered 404.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stream_runs_where_its_source_queue_lives() {
+    let dir = scratch("stream-placed");
+    let gs = open_groups(&dir, 50).await;
+    grant_streams(&gs).await;
+    let r = router_of(&gs);
+    super::cross_sim::place(&r, "billing", 1).await;
+    for q in ["billing.orders", "billing.sums"] {
+        super::cross_sim::configure(&r, q, "billing").await;
+    }
+    let two = |a: u64| {
+        json!([
+            item("billing.orders", "p0", a),
+            item("billing.orders", "p0", a + 1)
+        ])
+    };
+    push(&r, two(1)).await.expect("push");
+    let s = Sums::of(&r, "billing.orders", "billing.sums").await;
+    let (pid, sum) = s.step(&r).await.expect("the first cycle");
+    assert_eq!(sum, 3);
+    s.close_quiet(&r, &pid, sum)
+        .await
+        .expect("a quiet partition");
+    let all = (json!(pid), vec![(s.id.clone(), 1)]);
+    assert_eq!(s.seen(&r).await, all);
+
+    let mut sum = sum;
+    let mut next = 10;
+    for (i, (from, to)) in [(1, 2), (2, 0), (0, 1)].into_iter().enumerate() {
+        moves(&gs, &format!("m-stream-{i}"), from, to).await;
+        // A claim that was on its way to the group it left: no lease there.
+        let claim = crate::rsm::consume::IdleClaimCommand {
+            tenant: TENANT.into(),
+            queue: "billing.orders".into(),
+            group: SUMS.into(),
+            pids: vec![pid.parse().expect("a partition id")],
+            worker: "late".into(),
+            lease_seconds: 30,
+        };
+        let now = crate::util::now_epoch_ms() * 1_000;
+        let late = gs[from].engine_for_test().claim_idle(&claim, now);
+        let (claimed, served) = late.unwrap_or_else(|r| panic!("{r:?}"));
+        assert_eq!(claimed, [], "{from} to {to}");
+        match served {
+            crate::rsm::consume::Served::Now(Reply::Refused(r)) => {
+                assert_eq!(r.code, WRONG_GROUP, "{r:?}")
+            }
+            _ => panic!("{from} to {to}: a claim of a namespace that left"),
+        }
+        for (what, gone) in [("whole", false), ("gone", true)] {
+            if gone {
+                keep_time_over(&gs[from], "billing").await;
+                copy_goes(&gs, from, "billing").await;
+            }
+            // One that ran the stream before, and one that has read nothing.
+            for node in [&r, &router_of(&gs)] {
+                let n = next;
+                next += 2;
+                let at = format!("{from} to {to}, the copy {what}, node {n}");
+                push(node, two(n)).await.expect("push");
+                sum += 2 * n + 1;
+                let got = s.step(node).await.unwrap_or_else(|e| panic!("{at}: {e}"));
+                assert_eq!(got, (pid.clone(), sum), "{at}");
+                let closed = s.close_quiet(node, &pid, sum).await;
+                closed.unwrap_or_else(|e| panic!("{at}: {e}"));
+                assert_eq!(s.seen(node).await, all, "{at}");
+            }
+        }
+    }
+    drop(r);
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A cycle commits in one group, so a stream whose source and sink live in two
+/// is refused when it is registered, with the reason; a move that would part
+/// them is refused too, whichever of the two namespaces it moves; and a cycle
+/// that names another group's queue is refused whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stream_has_its_source_and_its_sink_in_one_group() {
+    let dir = scratch("stream-parted");
+    let gs = open_groups(&dir, 50).await;
+    grant_streams(&gs).await;
+    let r = router_of(&gs);
+    for (ns, g) in [("billing", 1), ("reports", 1), ("far", 2)] {
+        super::cross_sim::place(&r, ns, g).await;
+    }
+    // Read before the queues are made: what it knows of them is old.
+    let old = router_of(&gs);
+    let other = json!([item("other", "p0", 1)]);
+    push(&old, other).await.expect("push");
+    super::cross_sim::configure(&r, "billing.orders", "billing").await;
+    super::cross_sim::configure(&r, "reports.sums", "reports").await;
+    super::cross_sim::configure(&r, "far.sums", "far").await;
+
+    for sink in ["far.sums", "never.made"] {
+        let refused = sums_registered(&r, "billing.orders", sink).await;
+        let refused = refused.expect_err("two groups");
+        for word in ["cross_namespace", "billing.orders", sink] {
+            assert!(refused.contains(word), "{word} in {refused}");
+        }
+    }
+    // Two namespaces of one group, through the node that did not know them.
+    let s = Sums::of(&old, "billing.orders", "reports.sums").await;
+    let order = |n| json!([item("billing.orders", "p0", n)]);
+    push(&r, order(1)).await.expect("push");
+    s.step(&r).await.expect("a cycle over two namespaces");
+
+    for (ns, names) in [("billing", "reports.sums"), ("reports", "billing.orders")] {
+        let sp = spec(&format!("m-{ns}"), ns, 1, 2);
+        let refused = mover::run(&groups_of(&gs, 1, 2), sp, MoveOptions::default(), &|_| {}).await;
+        let refused = refused.expect_err("it would part the stream");
+        assert_eq!(refused.code, "splits_a_route", "{ns}: {refused:?}");
+        assert!(refused.message.contains(names), "{ns}: {refused:?}");
+    }
+
+    // A runner that sends to a queue of its own choice, from a stream of a
+    // namespace group and from one of the home: which knows where that queue is.
+    let home = Sums::of(&r, "other", "others").await;
+    push(&r, order(2)).await.expect("push");
+    for (s, why) in [(&s, "queue_not_configured"), (&home, "cross_namespace")] {
+        let popped = pop(&r, s.source, Some(SUMS), 10).await.expect("pop");
+        let text = |k: &str| popped[k].as_str().expect("a batch").to_string();
+        let (pid, lease) = (text("partitionId"), text("leaseId"));
+        let at = (pid.as_str(), lease.as_str());
+        let was = s.state(&r, &pid).await;
+        let far = Sums {
+            id: s.id.clone(),
+            source: s.source,
+            sink: "far.sums",
+        };
+        let out = far.cycle(&r, at, 1, 99).await.expect("an answer");
+        assert_eq!(out["success"], false, "{out}");
+        assert_eq!(out["reason"], why, "{out}");
+        assert!(
+            out["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("far.sums")),
+            "{out}"
+        );
+        assert_eq!(s.state(&r, &pid).await, was, "nothing of it was written");
+        let out = s
+            .cycle(&r, at, 1, 3)
+            .await
+            .expect("the same batch, to its sink");
+        assert_eq!(out["success"], true, "{out}");
+    }
+    drop((r, old));
+    close(gs).await;
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `n` nodes whose catalog is from now: each has read it, for one call each
@@ -7455,7 +7726,7 @@ fn a_drop_of_a_copy_takes_what_was_on_its_way() {
 fn an_import_out_of_order_is_refused_and_the_group_applies_on() {
     use crate::namespaces::GroupPlace;
     use crate::rsm::apply::{Applier, Committed as ApplyCommitted, NoNotify};
-    use crate::rsm::batcher::{plan_cycle_blocking, Command, KeepCfg, PlannerState, Reply, Slot};
+    use crate::rsm::batcher::{plan_cycle_blocking, Command, KeepCfg, PlannerState, Slot};
     use crate::rsm::dedup::DedupFront;
     use crate::rsm::effect::{Effect, QueueConfig};
     use crate::rsm::moving::{ImportAppend, OwnerStates, WireRow};

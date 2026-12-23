@@ -1563,6 +1563,21 @@ async fn the_catalogs_end_of_a_move_does_not_replace_its_drivers() {
 }
 
 /// Push order `n` of `billing` through router `r`: whether it was taken.
+/// A pop of everything queue `queue` holds for `group`.
+fn pop_all(queue: &str, group: &str) -> PopReq {
+    let mut req = PopReq {
+        queue: queue.into(),
+        group: Some(group.into()),
+        batch: 50,
+        auto_ack: false,
+        wait: false,
+        timeout_ms: 1000,
+        options: Default::default(),
+    };
+    req.options.subscription_mode = "all".into();
+    req
+}
+
 async fn push_order(r: &GroupRouter, n: u64) -> bool {
     let raw = json!({"items": [{"queue": "billing.orders", "partition": "p0",
                                 "payload": {"n": n}, "transactionId": format!("o-{n}")}]})
@@ -2138,6 +2153,97 @@ async fn a_namespace_placed_away_from_home_takes_pushes_after_its_move() {
         }
     }
     close(vec![n1, n2, n3, n4, n5, n6]).await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A stream of a namespace of sub-cluster 1, run through each of the six nodes
+/// in turn: its leader, its followers, and the nodes of sub-cluster 0. A claim
+/// is the leader's to give: a node of several groups sends it there itself
+/// (`Rsm::at_leader`), as the HTTP layer does before it when there is one
+/// group. Until 2026-12-23 the calls went to sub-cluster 0, which answered
+/// 404, and a follower asked for a claim answered 503 for ever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_stream_is_run_through_any_node_of_any_sub_cluster() {
+    let (root, nodes) = two_sub_clusters("stream-sc").await;
+    for g in [0, 1] {
+        let body = json!({"tenant": TENANT, "kind": "streams", "enabled": true});
+        let at = group_through(&nodes, g);
+        let (s, b) = api(&at, "POST", "/api/v1/resources/quota", body).await;
+        assert!(s < 300, "a grant in {g}: {s} {b}");
+    }
+    let r = &nodes[0].router;
+    let (s, b) = api(
+        &**r,
+        "PUT",
+        "/api/v1/namespaces/billing",
+        json!({"subCluster": 1}),
+    )
+    .await;
+    assert!(s < 300, "{s} {b}");
+    let end = Instant::now() + Duration::from_secs(60);
+    for queue in ["billing.orders", "billing.sums"] {
+        let body = json!({"queue": queue, "namespace": "billing"});
+        // Refused while the namespace is on its way.
+        while api(&**r, "POST", "/api/v1/configure", body.clone()).await.0 >= 300 {
+            assert!(Instant::now() < end, "{queue} was not made");
+            report_all(&nodes.iter().collect::<Vec<_>>()).await;
+        }
+    }
+    let body = json!({"name": "sums", "source_queue": "billing.orders",
+                      "sink_queue": "billing.sums", "config_hash": "h1"});
+    let (s, b) = api(&**r, "POST", "/streams/v1/queries", body).await;
+    assert_eq!(s, 200, "{b}");
+    let id = b["query_id"].as_str().expect("an id").to_string();
+
+    for (k, n) in nodes.iter().enumerate() {
+        let (r, k, via) = (&n.router, k as u64, format!("via node {}", n.id));
+        assert!(push_order(r, k).await, "{via}");
+        // Its message, popped here, or by an earlier call whose answer was lost.
+        let popped = loop {
+            let mut req = pop_all("billing.orders", "streams.sums");
+            req.wait = true;
+            match r.pop_wildcard(ctx(), req).await {
+                Ok(out) if !out.empty => {
+                    break serde_json::from_str::<Value>(&out.body).expect("json")
+                }
+                out => assert!(Instant::now() < end, "{via}: no message: {:?}", out.err()),
+            }
+        };
+        let pid = popped["partitionId"]
+            .as_str()
+            .expect("a partition")
+            .to_string();
+        let cycle = |lease: &Value, count: usize| {
+            json!({"query_id": id, "partition_id": pid, "consumer_group": "streams.sums",
+                "state_ops": [{"type": "upsert", "key": "last", "value": {"n": k}}],
+                "push_items": [{"queue": "billing.sums", "partition": "p0", "payload": {"n": k}}],
+                "ack": {"leaseId": lease, "status": "completed", "count": count}})
+        };
+        let (s, b) = api(
+            &**r,
+            "POST",
+            "/streams/v1/cycle",
+            cycle(&popped["leaseId"], 1),
+        )
+        .await;
+        assert_eq!((s, &b["success"]), (200, &json!(true)), "{via}: {b}");
+        // The quiet partition, claimed and closed through the same node.
+        let ask = json!({"query_id": id, "partition_ids": [pid], "consumer_group": "streams.sums"});
+        let (s, b) = api(&**r, "POST", "/streams/v1/claim", ask).await;
+        assert_eq!(b["partitions"][0]["status"], "claimed", "{via}: {s} {b}");
+        let (s, b) = api(&**r, "POST", "/streams/v1/cycle", cycle(&b["lease_id"], 0)).await;
+        assert_eq!((s, &b["success"]), (200, &json!(true)), "{via}: {b}");
+        let ask = json!({"query_id": id, "partition_id": pid, "keys": ["last"]});
+        let (s, b) = api(&**r, "POST", "/streams/v1/state/get", ask).await;
+        assert_eq!(b["rows"][0]["value"]["n"], k, "{via}: {s} {b}");
+        let (s, b) = api(&**r, "GET", "/streams/v1/queries", Value::Null).await;
+        assert_eq!(
+            b["queries"].as_array().map(Vec::len),
+            Some(1),
+            "{via}: {s} {b}"
+        );
+    }
+    close(nodes).await;
     let _ = std::fs::remove_dir_all(&root);
 }
 

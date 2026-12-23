@@ -836,7 +836,15 @@ impl GroupRouter {
     {
         let mut way = self.way(ctx).await;
         loop {
-            let g = route(self, &way.cat)?;
+            let g = match route(self, &way.cat) {
+                // The cached catalog may be older than what the call names: a
+                // queue made a moment ago, or moved, read as in two groups.
+                Err(_) if !way.ctx.placed_here => {
+                    way.look_up().await;
+                    route(self, &way.cat)?
+                }
+                g => g?,
+            };
             let out = call(self.group(g), way.ctx.clone()).await;
             let Some(w) = out.as_ref().err().and_then(Elsewhere::elsewhere) else {
                 self.note(g);
@@ -845,7 +853,8 @@ impl GroupRouter {
             // What the refusal taught may not change this call's route (an
             // alias that gives its KV namespace to another namespace is new,
             // another of its queues moved): the whole catalog, then.
-            if way.learn(&[w]).await? || route(self, &way.cat)? == g {
+            let again = |cat: &Catalog| matches!(route(self, cat), Ok(h) if h == g);
+            if way.learn(&[w]).await? || again(&way.cat) {
                 way.look_up().await;
             }
         }
@@ -2205,6 +2214,9 @@ impl GroupRouter {
         if req.path.trim_matches('/').starts_with("api/v1/namespaces") {
             return self.namespaces_api(ctx, req).await;
         }
+        if req.path.trim_matches('/').starts_with("streams/v1/") {
+            return self.streams_api(ctx, req).await;
+        }
         if req.method == "POST" && req.path.trim_matches('/') == "api/v1/configure" {
             return self.ns_configure(ctx, req).await;
         }
@@ -2273,6 +2285,16 @@ impl GroupRouter {
         req: ApiReq,
         first: usize,
     ) -> Result<ApiOut, RsmError> {
+        Ok(self.where_found(ctx, req, first).await?.1)
+    }
+
+    /// [`GroupRouter::api_where_found`] with the group that answered.
+    pub(super) async fn where_found(
+        &self,
+        ctx: ReqCtx,
+        req: ApiReq,
+        first: usize,
+    ) -> Result<(usize, ApiOut), RsmError> {
         let others = self.group_order(&ctx.tenant);
         let mut left: std::collections::VecDeque<usize> = std::iter::once(first)
             .chain(others.into_iter().filter(|g| *g != first))
@@ -2283,9 +2305,9 @@ impl GroupRouter {
             ctx,
             refused: 0,
         };
-        let mut miss: Option<Result<ApiOut, RsmError>> = None;
+        let mut miss: Option<Result<(usize, ApiOut), RsmError>> = None;
         while let Some(g) = left.pop_front() {
-            let out = self.group(g).api(way.ctx.clone(), req.clone()).await;
+            let out = self.api_in(g, way.ctx.clone(), req.clone()).await;
             if let Some(w) = out.as_ref().err().and_then(wrong_of_rsm) {
                 way.learn(std::slice::from_ref(&w)).await?;
                 way.ctx.placed_here = true;
@@ -2295,11 +2317,14 @@ impl GroupRouter {
                 }
                 continue;
             }
+            let out = out.map(|o| (g, o));
             match &out {
-                Ok(o) if o.status != 404 => {
+                Ok((_, o)) if o.status != 404 => {
                     self.note(g);
                     return out;
                 }
+                // It may have run there, and must not run twice.
+                Err(RsmError::Timeout | RsmError::InDoubt) => return out,
                 // An error outlives a "not found": the thing may be there.
                 Err(_) if !matches!(miss, Some(Err(_))) => miss = Some(out),
                 _ => {
@@ -2750,7 +2775,7 @@ impl GroupRouter {
     /// group answered with success, its body merged with every other
     /// successful one ([`merge_json`]). `write`: every group must succeed,
     /// and the first other status is the answer's.
-    async fn api_everywhere(
+    pub(super) async fn api_everywhere(
         &self,
         ctx: ReqCtx,
         req: ApiReq,

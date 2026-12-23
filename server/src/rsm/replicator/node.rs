@@ -256,6 +256,15 @@ impl<S: Store + 'static> NodeReplicator<S> {
         }
     }
 
+    /// The Raft RPC address of the leader and the cluster's token, when
+    /// another node leads ([`Self::leader_http`]).
+    pub fn leader_rpc(&self) -> Option<(String, Option<String>)> {
+        match self {
+            NodeReplicator::Local(_) => None,
+            NodeReplicator::Raft(r) => r.leader_rpc(),
+        }
+    }
+
     /// Whether client commands received here go to the leader as prepared
     /// commands (a follower of a multi-node cluster with
     /// `QUEEN_RAFT_CLIENT_OFFLOAD` on, the default).

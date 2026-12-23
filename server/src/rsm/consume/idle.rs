@@ -33,7 +33,7 @@ use crate::rsm::store::{Store, TypedReads};
 use super::checkpoint::Deps;
 use super::load::Seed;
 use super::state::{lock, read, shard_of, Lease};
-use super::{Engine, Served, SEC_US};
+use super::{Engine, Served, Touched, SEC_US};
 
 /// What a runner asks: these partitions of one queue, for one group.
 #[derive(Clone, Debug)]
@@ -98,6 +98,11 @@ impl Engine {
                     .load(std::sync::atomic::Ordering::Acquire)
         {
             return retry();
+        }
+        // Under `serving`, as every claim: a namespace that leaves waits for
+        // this one, and is refused after.
+        if let Some(r) = self.guard(|| vec![Touched::Queue(&c.tenant, &c.queue)]) {
+            return Ok((Vec::new(), Served::Now(Reply::Refused(r))));
         }
         let qlog = self.log_reader();
         let grace = self.grace();

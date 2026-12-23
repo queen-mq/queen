@@ -1075,6 +1075,10 @@ impl RaftFacade {
             .and_then(Value::as_str)
             .map(str::to_string);
         let reset = root.get("reset").and_then(Value::as_bool).unwrap_or(false);
+        self.serves_now(
+            &ctx,
+            std::iter::once(source.as_str()).chain(sink.as_deref()),
+        )?;
         let store = self.store.clone();
         let tenant = ctx.tenant.clone();
         let name2 = name.clone();
@@ -1228,6 +1232,9 @@ impl RaftFacade {
             .unwrap_or("")
             .to_string();
         let ripe_at_or_before = root.get("ripe_at_or_before").and_then(Value::as_i64);
+        if self.stream_served(&ctx, qid).await?.is_none() {
+            return Ok(ApiOut::json(404, json!({"error":"not found"}).to_string()));
+        }
         let store = self.store.clone();
         let tenant = ctx.tenant.clone();
         // 2.12: a state has no total, and a part of it would be taken for the
@@ -1240,9 +1247,6 @@ impl RaftFacade {
             let mut short = false;
             store
                 .read(|r| {
-                    if r.streams_query(&tenant, &qid)?.is_none() {
-                        return Ok(None);
-                    }
                     let mut pid = match partition_id.parse::<u64>() {
                         Ok(pid) => r
                             .partition(pid)?
@@ -1380,13 +1384,13 @@ impl RaftFacade {
         };
         let cutoff_us = (untouched_for_ms > 0)
             .then(|| super::wall_micros().saturating_sub(untouched_for_ms.saturating_mul(1000)));
+        if self.stream_served(&ctx, qid).await?.is_none() {
+            return Ok(ApiOut::json(404, json!({"error":"not found"}).to_string()));
+        }
         let store = self.store.clone();
         let tenant = ctx.tenant.clone();
         let page = tokio::task::spawn_blocking(move || {
             store.read(|r| {
-                if r.streams_query(&tenant, &qid)?.is_none() {
-                    return Ok(None);
-                }
                 let prefix = keys::streams_query_state_prefix(&qid);
                 let from = match after {
                     None => prefix.clone(),
@@ -1524,14 +1528,7 @@ impl RaftFacade {
                     )
                 })?,
         } as i32;
-        let store = self.store.clone();
-        let tenant = ctx.tenant.clone();
-        let query =
-            tokio::task::spawn_blocking(move || store.read(|r| r.streams_query(&tenant, &qid)))
-                .await
-                .map_err(|e| RsmError::Internal(format!("streams claim read: {e}")))?
-                .map_err(read_error)?;
-        let Some(query) = query else {
+        let Some(query) = self.stream_served(&ctx, qid).await? else {
             return Ok(ApiOut::json(404, json!({"error":"not found"}).to_string()));
         };
         let group = root
@@ -1570,6 +1567,13 @@ impl RaftFacade {
                 return Err(RsmError::Retry {
                     leader_hint: hint.map(|h| h.to_string()),
                 })
+            }
+            // The stream's namespace is on its way to another group, or there.
+            Reply::Refused(r) if Self::retries_refusal(&r) => {
+                return Err(RsmError::Retry { leader_hint: None })
+            }
+            Reply::Refused(r) if r.code == crate::namespaces::WRONG_GROUP => {
+                return Err(reject(&r.code, r.message))
             }
             Reply::Refused(r) => {
                 return Ok(ApiOut::json(

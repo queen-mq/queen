@@ -10,10 +10,13 @@ use serde_json::{json, Value};
 use super::super::txn;
 use super::{ApiOut, Effect, RaftFacade, Reply, ReqCtx, RsmError};
 use crate::frames::{pack_frames, uuid_bytes_to_string, uuid_string_to_bytes, FrameIn};
+use crate::namespaces::{WrongGroup, CROSS_NAMESPACE, WRONG_GROUP};
 use crate::rsm::batcher::Command;
 use crate::rsm::entry::PushVerdict;
+use crate::rsm::moving::Asleep;
+use crate::rsm::owner::namespace_of_config;
 use crate::rsm::planner::txn::TxnCommand;
-use crate::rsm::planner::{AckPositionalCommand, PushCommand, PushItem};
+use crate::rsm::planner::{AckPositionalCommand, PushCommand, PushItem, Refusal};
 use crate::rsm::store::{Reads, Store, TypedReads};
 use crate::util::{txn_hash128, uuidv7_bytes};
 
@@ -274,14 +277,20 @@ impl RaftFacade {
             .filter(|s| !s.is_empty())
             .unwrap_or("__QUEUE_MODE__")
             .to_string();
+        let nowhere = || {
+            Ok(ApiOut::json(
+                404,
+                json!({"success":false,"error":"query or partition not found"}).to_string(),
+            ))
+        };
+        if self.stream_served(&ctx, qid).await?.is_none() {
+            return nowhere();
+        }
         let store = self.store.clone();
         let tenant = ctx.tenant.clone();
         let partition_lookup = partition_id.clone();
         let resolved = tokio::task::spawn_blocking(move || {
             store.read(|r| {
-                if r.streams_query(&tenant, &qid)?.is_none() {
-                    return Ok(None);
-                }
                 if let Ok(pid) = partition_lookup.parse::<u64>() {
                     return Ok(r
                         .partition(pid)?
@@ -317,10 +326,7 @@ impl RaftFacade {
         .map_err(|e| RsmError::Internal(format!("streams cycle lookup: {e}")))?
         .map_err(super::read_error)?;
         let Some((pid, source)) = resolved else {
-            return Ok(ApiOut::json(
-                404,
-                json!({"success":false,"error":"query or partition not found"}).to_string(),
-            ));
+            return nowhere();
         };
 
         let mut pushes = Vec::new();
@@ -537,6 +543,14 @@ impl RaftFacade {
                 .ok_or_else(|| {
                     RsmError::Internal("streams cycle got non-transaction outcome".into())
                 })?,
+            // Nothing was written: the namespace pauses to move, and the same
+            // cycle runs where it goes.
+            Reply::Refused(r) if Self::retries_refusal(&r) => {
+                return Err(RsmError::Retry { leader_hint: None })
+            }
+            Reply::Refused(r) if r.code == WRONG_GROUP => {
+                return self.cycle_elsewhere(&ctx, &source.queue, r)
+            }
             Reply::Refused(r) => {
                 return Ok(ApiOut::json(
                     200,
@@ -820,6 +834,35 @@ struct StateSummary {
 }
 
 impl RaftFacade {
+    /// A cycle that names something of another group. The stream's whole
+    /// namespace went there: the router sends the cycle after it. The sink
+    /// alone lives there: no group can commit the cycle, and the runner is
+    /// told why.
+    fn cycle_elsewhere(&self, ctx: &ReqCtx, source: &str, r: Refusal) -> Result<ApiOut, RsmError> {
+        let cfg = self
+            .store
+            .read(|s| s.queue(&ctx.tenant, source))
+            .map_err(super::read_error)?;
+        let mine = cfg.as_ref().map(namespace_of_config);
+        let to = WrongGroup::parse(&r.message);
+        let sink = to
+            .as_ref()
+            .filter(|w| w.queue.as_deref() != Some(source) && w.namespace.as_deref() != mine);
+        let Some(sink) = sink else {
+            return Err(super::reject(r.code, r.message));
+        };
+        let error = format!(
+            "a stream reads and writes in one sub-cluster: queue {:?} is not where the stream's \
+             source queue {source:?} lives. Give both queues one namespace, or two that live in \
+             the same sub-cluster",
+            sink.queue.as_deref().unwrap_or_default()
+        );
+        Ok(ApiOut::json(
+            200,
+            json!({"success": false, "error": error, "reason": CROSS_NAMESPACE}).to_string(),
+        ))
+    }
+
     /// `GET /streams/v1/queries`: the tenant's registered streams, each with
     /// its source and sink and what its state holds now: the partitions with
     /// state, the open windows (rows whose document has a `windowEnd`), and
@@ -844,6 +887,20 @@ impl RaftFacade {
                     found.push((id, row));
                     true
                 })?;
+                // Not the copy of a stream that moved away: the group that has
+                // it now lists it. While a copy is deleted its queue goes
+                // first, so a stream whose queue is not here is left out then.
+                let asleep = Asleep::of(r, &tenant)?;
+                if !asleep.nothing() {
+                    let mut here = Vec::with_capacity(found.len());
+                    for (id, row) in found {
+                        let cfg = r.queue(&tenant, &row.source_queue)?;
+                        if cfg.is_some_and(|c| !asleep.has(namespace_of_config(&c))) {
+                            here.push((id, row));
+                        }
+                    }
+                    found = here;
+                }
                 found.sort_by(|a, b| a.1.name.cmp(&b.1.name));
                 let mut budget = LIST_STATE_SCAN_ROWS;
                 let mut out = Vec::with_capacity(found.len());

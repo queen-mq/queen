@@ -1743,6 +1743,22 @@ pub fn survey<R: Reads + ?Sized>(r: &R, k: &NsKey, extra_kv: &[String]) -> Store
             }
         }
     }
+    // A stream of another namespace that writes into this one: its cycles
+    // commit in one group.
+    let mut from: Vec<String> = Vec::new();
+    r.scan_streams_queries(&k.tenant, usize::MAX, &mut |_, row| {
+        let into = row.sink_queue.is_some_and(|sink| queues.contains(&sink));
+        if into && !queues.contains(&row.source_queue) {
+            from.push(row.source_queue);
+        }
+        true
+    })?;
+    for source in from {
+        // One whose source is gone reads nothing any more.
+        if !outside.contains(&source) && r.queue(&k.tenant, &source)?.is_some() {
+            outside.push(source);
+        }
+    }
     let (mut rows_n, mut bytes) = (0u64, 0u64);
     owner::move_for_each_row(r, k, extra_kv, true, &mut |_ks, key, v| {
         rows_n += 1;

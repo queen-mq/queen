@@ -7226,6 +7226,15 @@ impl Rsm for RaftFacade {
         }
     }
 
+    fn at_leader(&self) -> Option<Arc<dyn Rsm>> {
+        let (addr, token) = self.repl.leader_rpc()?;
+        Some(Arc::new(super::groups::remote::RemoteGroup::new(
+            self.place.group,
+            vec![addr],
+            token,
+        )))
+    }
+
     fn feed_followers(&self, _tenant: &str) -> Vec<String> {
         self.feed_relay_followers()
     }
