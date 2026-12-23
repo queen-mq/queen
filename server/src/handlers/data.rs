@@ -511,14 +511,29 @@ pub async fn handle_ack_batch(
 // ----------------------------------------------------------- lease renew
 // ---------------------------------------------------------------- lease/extend
 // POST /api/v1/lease/:leaseId/extend  body {"seconds":60} (default 60).
-// Renews every lease held by :leaseId (= the worker id minted at pop). Always
-// HTTP 200 (best-effort renewal). The response carries every key the clients
-// read:
+// Renews every lease held by :leaseId (= the worker id minted at pop). HTTP 200
+// also when it renewed nothing (`success: false`). The response carries every
+// key the clients read:
 //   JS:  result.leaseId ? result.newExpiresAt : result.lease_expires_at
 //   Go:  result["newExpiresAt"] (RFC3339 string)
-#[derive(Deserialize)]
-struct RenewBody {
-    seconds: Option<i32>,
+
+/// How long a renewal asks for, in whole seconds: `seconds`, a part of one
+/// counted as one; 60 when the body names none (`{}`, or the `[]` the PHP
+/// client sends). A `seconds` that is no number is refused: read as 60, a
+/// worker that asked for more lost its messages while it still worked.
+fn renew_seconds(body: &[u8]) -> Result<i64, String> {
+    const DEFAULT: i64 = 60;
+    if body.is_empty() {
+        return Ok(DEFAULT);
+    }
+    let body: serde_json::Value =
+        serde_json::from_slice(body).map_err(|e| format!("bad body: {e}"))?;
+    match body.get("seconds") {
+        None | Some(serde_json::Value::Null) => Ok(DEFAULT),
+        // A float cast to an integer stops at the integer's ends.
+        Some(serde_json::Value::Number(n)) => Ok(n.as_f64().unwrap_or(0.0).ceil() as i64),
+        Some(other) => Err(format!("seconds must be a number, got {other}")),
+    }
 }
 
 pub async fn handle_lease_extend(
@@ -527,17 +542,17 @@ pub async fn handle_lease_extend(
     Path(lease_id): Path<String>,
     body: Bytes,
 ) -> Response {
-    let seconds = if body.is_empty() {
-        60
-    } else {
-        serde_json::from_slice::<RenewBody>(&body)
-            .ok()
-            .and_then(|b| b.seconds)
-            .unwrap_or(60)
+    let seconds = match renew_seconds(&body) {
+        Ok(s) => s,
+        Err(error) => {
+            return json(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({"success": false, "error": error, "code": "bad_request"})
+                    .to_string(),
+            )
+        }
     };
-
-    crate::handlers::raft::dispatch_lease_extend(&st, tenant.as_str(), lease_id, seconds as i64)
-        .await
+    crate::handlers::raft::dispatch_lease_extend(&st, tenant.as_str(), lease_id, seconds).await
 }
 
 // ------------------------------------------------------------ transaction
@@ -565,3 +580,29 @@ pub async fn handle_transaction(
 #[cfg(test)]
 #[path = "../tests_unit/pop_commit_on_delivery.rs"]
 mod pop_commit_on_delivery_tests;
+
+#[cfg(test)]
+mod renew_seconds_tests {
+    use super::renew_seconds;
+
+    /// A renewal lasts what it asks for, or is refused. 90.5 and 5,000,000,000
+    /// were read as 60, and so was a text.
+    #[test]
+    fn a_renewal_lasts_what_it_asks_for() {
+        for (body, want) in [
+            ("", 60),
+            ("{}", 60),
+            ("[]", 60),
+            (r#"{"seconds":null}"#, 60),
+            (r#"{"seconds":5}"#, 5),
+            (r#"{"seconds":90.5}"#, 91),
+            (r#"{"seconds":5000000000}"#, 5_000_000_000),
+            (r#"{"seconds":1e300}"#, i64::MAX),
+        ] {
+            assert_eq!(renew_seconds(body.as_bytes()), Ok(want), "{body}");
+        }
+        for body in [r#"{"seconds":"90"}"#, r#"{"seconds":true}"#, "seconds=90"] {
+            assert!(renew_seconds(body.as_bytes()).is_err(), "{body}");
+        }
+    }
+}
