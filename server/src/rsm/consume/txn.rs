@@ -127,7 +127,7 @@ impl Engine {
                 ($g:expr, $pid:expr) => {{
                     let key = ($pid, $g.id);
                     if !shadows.contains_key(&key) {
-                        let sh = lock(&self.shards[shard_of($pid)]);
+                        let sh = self.shard(shard_of($pid));
                         let Some(p) = sh.groups.get(&$g.id).and_then(|gs| gs.parts.get(&$pid))
                         else {
                             return Ok(Err(Refusal::retry("unavailable", "part not loaded")));
@@ -154,7 +154,7 @@ impl Engine {
                 };
                 let cfg = g.cfg();
                 let txns_start = {
-                    let sh = lock(&self.shards[shard_of(t.pid)]);
+                    let sh = self.shard(shard_of(t.pid));
                     sh.pids.get(&t.pid).map_or(0, |pi| pi.txns_start)
                 };
                 let s = shadow!(g, t.pid);
@@ -301,7 +301,7 @@ impl Engine {
             for key in &order {
                 let (pid, gid) = *key;
                 let (cur, has_row, delete, dlq, ver) = shadows.remove(key).expect("ordered");
-                let mut sh = lock(&self.shards[shard_of(pid)]);
+                let mut sh = self.shard(shard_of(pid));
                 let Some(p) = sh
                     .groups
                     .get_mut(&gid)
@@ -417,7 +417,7 @@ impl Engine {
         let grace = self.grace();
         let mut woken = Vec::new();
         for (pid, gid) in keys {
-            let mut sh = lock(&self.shards[shard_of(*pid)]);
+            let mut sh = self.shard(shard_of(*pid));
             let sh = &mut *sh;
             if let Some(p) = sh.groups.get_mut(gid).and_then(|gs| gs.parts.get_mut(pid)) {
                 if p.reserved == Some(*id) {
@@ -467,7 +467,7 @@ impl Engine {
                 .map(|s| (s.0, s.1, (), (), true))
                 .collect();
             for (pid, gid, cur, has_row, delete) in res.shadows {
-                let mut sh = lock(&self.shards[shard_of(pid)]);
+                let mut sh = self.shard(shard_of(pid));
                 let sh = &mut *sh;
                 let (old_worker, new_worker) = {
                     let Some(p) = sh
@@ -536,7 +536,7 @@ impl Engine {
             // by the group's policy when it is next needed.
             for (pid, gid, _, _, delete) in deleted {
                 let g = {
-                    let mut sh = lock(&self.shards[shard_of(pid)]);
+                    let mut sh = self.shard(shard_of(pid));
                     let sh = &mut *sh;
                     let g = sh.groups.get(&gid).map(|gs| gs.g.clone());
                     if let Some(gs) = sh.groups.get_mut(&gid) {

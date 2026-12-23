@@ -96,7 +96,7 @@ impl Engine {
         // A change this answer waits on is in no checkpoint yet.
         let mut untaken = false;
         for (pid, gid, ver) in &deps.rows {
-            let mut sh = lock(&self.shards[shard_of(*pid)]);
+            let mut sh = self.shard(shard_of(*pid));
             match sh.groups.get_mut(gid).and_then(|gs| gs.parts.get_mut(pid)) {
                 Some(p) if p.durable_ver < *ver => {
                     p.waiters.push((id, *ver));
@@ -186,7 +186,7 @@ impl Engine {
         let grace = self.grace();
         let mut woken: Vec<Gid> = Vec::new();
         for (pid, gid, worker, end) in claims {
-            let mut sh = lock(&self.shards[shard_of(*pid)]);
+            let mut sh = self.shard(shard_of(*pid));
             let sh = &mut *sh;
             let Some(p) = sh.groups.get_mut(gid).and_then(|gs| gs.parts.get_mut(pid)) else {
                 continue;
@@ -435,7 +435,7 @@ impl Engine {
         let mut gone: Vec<Pid> = Vec::new();
         let mut settled: Vec<u64> = Vec::new();
         for (pid, gid, ver) in &t.rows {
-            let mut sh = lock(&self.shards[shard_of(*pid)]);
+            let mut sh = self.shard(shard_of(*pid));
             let super::state::Shard {
                 groups,
                 dirty,

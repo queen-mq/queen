@@ -124,7 +124,7 @@ impl Engine {
                     out.push(IdleClaim::Missing { pid });
                     continue;
                 }
-                let mut sh = lock(&self.shards[shard_of(pid)]);
+                let mut sh = self.shard(shard_of(pid));
                 let sh = &mut *sh;
                 let Some(tail) = sh.pids.get(&pid).map(|pi| pi.tail) else {
                     out.push(IdleClaim::Missing { pid });

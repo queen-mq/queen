@@ -846,7 +846,7 @@ impl Engine {
                     break;
                 }
                 let si = (start + i) % SHARDS;
-                let mut guard = lock(&self.shards[si]);
+                let mut guard = self.shard(si);
                 let Some(gs) = guard.groups.get_mut(&g.id) else {
                     continue;
                 };
@@ -873,7 +873,7 @@ impl Engine {
                         // leaves the list and is armed as usual.
                         drop(guard);
                         let ok = self.ensure_part(fr.r, fr, g, pid, Seed::Policy, now)?;
-                        guard = lock(&self.shards[si]);
+                        guard = self.shard(si);
                         // One visit of a slot always makes progress: a pid
                         // still cold here (gone: deleted, or the group was
                         // dropped; or, a bug, a part inserted somewhere that
@@ -1081,7 +1081,7 @@ impl Engine {
                 let before = walk.cold.len();
                 let claims = walk.claims.len();
                 {
-                    let mut sh = lock(&self.shards[shard_of(n.pid)]);
+                    let mut sh = self.shard(shard_of(n.pid));
                     self.claim_into(fr, &mut sh, gid, n.pid, cfg, req, budget, now, grace, walk)?;
                 }
                 if walk.claims.len() > claims {
@@ -1144,7 +1144,7 @@ impl Engine {
             // partition itself has no cursor yet (the outer first-contact
             // guard). It registers the group and bulk-seeds the queue.
             let held_row = {
-                let sh = lock(&self.shards[shard_of(pid)]);
+                let sh = self.shard(shard_of(pid));
                 sh.groups
                     .get(&g.id)
                     .and_then(|gs| gs.parts.get(&pid))
@@ -1210,7 +1210,7 @@ impl Engine {
         };
         let mut budget = budget_of(c.budget);
         {
-            let mut sh = lock(&self.shards[shard_of(pid)]);
+            let mut sh = self.shard(shard_of(pid));
             self.claim_into(
                 fr,
                 &mut sh,
@@ -1399,7 +1399,7 @@ impl Engine {
                 };
                 let mut budget = budget_of(w.cmd.budget);
                 {
-                    let mut sh = lock(&self.shards[shard_of(pid)]);
+                    let mut sh = self.shard(shard_of(pid));
                     self.claim_into(
                         &fr,
                         &mut sh,

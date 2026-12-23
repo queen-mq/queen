@@ -324,8 +324,18 @@ fn mono_us() -> i64 {
 
 pub(crate) const SEC_US: i64 = 1_000_000;
 
-/// Appends a busy shard queued for the serve thread: `(pid, last offset)`.
-pub(crate) type QueuedAppends = Vec<(crate::rsm::effect::Pid, i64)>;
+/// What apply could not tell a shard while it was busy
+/// ([`Engine::hook_append`]), for its next holder ([`Engine::shard`]). On cache
+/// lines of its own: every holder of the shard reads `owed`.
+#[repr(align(128))]
+#[derive(Default)]
+pub(crate) struct QueuedAppends {
+    /// Appends wait here, or groups they made claimable wait in the shard to
+    /// be woken, which the serve thread does. Written under `queue`'s lock.
+    pub owed: AtomicBool,
+    /// `(pid, last offset)`.
+    pub queue: Mutex<Vec<(crate::rsm::effect::Pid, i64)>>,
+}
 
 /// The engine. One per facade; it serves only while this node leads.
 pub struct Engine {
@@ -399,10 +409,10 @@ pub struct Engine {
     pub(crate) cluster: AtomicU32,
     pub(crate) reg: RwLock<Registry>,
     pub(crate) shards: Box<[Mutex<Shard>]>,
-    /// Per shard: appends apply reported while the shard was busy, for the
-    /// serve thread ([`Engine::drain_appends`]); `appends_pending` says some
-    /// wait.
-    pub(crate) appends: Box<[Mutex<QueuedAppends>]>,
+    /// Per shard: appends apply reported while the shard was busy, for its
+    /// next holder ([`Engine::shard`]); `appends_pending` calls the serve
+    /// thread for them ([`Engine::drain_appends`]).
+    pub(crate) appends: Box<[QueuedAppends]>,
     pub(crate) appends_pending: AtomicBool,
     pub(crate) answers: Mutex<Answers>,
     pub(crate) tickets: Mutex<Tickets>,
@@ -505,7 +515,7 @@ impl Engine {
                     })
                 })
                 .collect(),
-            appends: (0..SHARDS).map(|_| Mutex::new(Vec::new())).collect(),
+            appends: (0..SHARDS).map(|_| QueuedAppends::default()).collect(),
             appends_pending: AtomicBool::new(false),
             answers: Mutex::new(Answers::default()),
             tickets: Mutex::new(Tickets {
@@ -1393,7 +1403,9 @@ impl Engine {
             }
         }
         for a in self.appends.iter() {
-            lock(a).clear();
+            let mut queue = lock(&a.queue);
+            queue.clear();
+            a.owed.store(false, Ordering::Release);
         }
         // Their groups are dead and their held commands answered above.
         lock(&self.load_wait).clear();

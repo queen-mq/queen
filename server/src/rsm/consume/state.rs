@@ -486,6 +486,9 @@ pub(crate) struct Shard {
     pub workers: HashMap<Arc<str>, HashSet<(Pid, Gid)>>,
     /// Parts to checkpoint (`Part::dirty` dedups).
     pub dirty: Vec<(Pid, Gid)>,
+    /// Groups that queued appends made claimable, for the serve thread to wake
+    /// ([`super::Engine::shard`]).
+    pub woken: Vec<Gid>,
 }
 
 impl Shard {

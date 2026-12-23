@@ -167,7 +167,7 @@ impl Engine {
         // whoever made it so may have found nobody waiting.
         if g.wake_seq.load(Ordering::SeqCst) != seq {
             if let Some(pid) = pinned {
-                if let Some(gs) = lock(&self.shards[shard_of(pid)]).groups.get_mut(&g.id) {
+                if let Some(gs) = self.shard(shard_of(pid)).groups.get_mut(&g.id) {
                     gs.woken.push(pid);
                 }
             }
@@ -193,7 +193,7 @@ impl Engine {
             g.waiting.store(st.waiters.len(), Ordering::SeqCst);
             return Some(out);
         };
-        let mut sh = lock(&self.shards[shard_of(pid)]);
+        let mut sh = self.shard(shard_of(pid));
         let gs = sh.groups.get_mut(&g.id)?;
         let q = gs.pinned.entry(pid).or_default();
         let before = q.len();
@@ -382,7 +382,7 @@ impl Engine {
         let full = self.k.idle_unload_us.max(0);
         let win = self.idle_window_now();
         for si in 0..SHARDS {
-            let mut sh = lock(&self.shards[si]);
+            let mut sh = self.shard(si);
             let sh = &mut *sh;
             while let Some(std::cmp::Reverse((due, gid, pid))) = sh.timers.peek().copied() {
                 if due > now {

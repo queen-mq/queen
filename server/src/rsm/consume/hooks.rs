@@ -13,14 +13,14 @@
 //! Nothing here reads the store: apply may hold the writer.
 
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, MutexGuard};
 
 use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
 use crate::rsm::effect::{Effect, GarbageScope, Pid};
 
-use super::state::{lock, read, shard_of, write, Gid, Group, GroupCfg, Load};
+use super::state::{lock, read, shard_of, write, Gid, Group, GroupCfg, Load, Shard};
 use super::Engine;
 
 /// What [`Engine::drop_group_with`] does with the answers waiting on the
@@ -87,10 +87,10 @@ pub(crate) fn note_hook(d: Duration) {
 impl Engine {
     /// A partition's tail moved (apply). Apply never waits for the engine:
     /// when the partition's shard is busy (a pop claiming, a checkpoint being
-    /// taken) the append is queued for the serve thread, which applies it
-    /// under the lock at once ([`Engine::drain_appends`]). Waiting there cost
-    /// the leader's apply 10-15% of its time at 10k queues (2026-09-30), and
-    /// apply is the one thread every answer waits behind.
+    /// taken) the append is queued for the shard's next holder
+    /// ([`Engine::shard`]), and the serve thread is called to be one. Waiting
+    /// there cost the leader's apply 10-15% of its time at 10k queues
+    /// (2026-09-30), and apply is the one thread every answer waits behind.
     pub(crate) fn hook_append(&self, pid: Pid, last: i64) {
         if !self.leader.load(Ordering::Acquire) {
             return;
@@ -100,7 +100,11 @@ impl Engine {
             Ok(sh) => sh,
             Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => {
-                lock(&self.appends[si]).push((pid, last));
+                {
+                    let mut queue = lock(&self.appends[si].queue);
+                    queue.push((pid, last));
+                    self.appends[si].owed.store(true, Ordering::Release);
+                }
                 HOOKS.deferred.fetch_add(1, Ordering::Relaxed);
                 if !self.appends_pending.swap(true, Ordering::AcqRel) {
                     self.nudge();
@@ -120,24 +124,56 @@ impl Engine {
             .fetch_add(t_wake.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
 
-    /// Apply the appends queued while their shards were busy: the serve
-    /// thread, every pass it finds some.
+    /// Shard `si`, with every append apply has reported to it: the ones that
+    /// met a busy shard go in here first. A pop that finds nothing looks again
+    /// once every push answered before it has applied
+    /// ([`crate::rsm::facade`]'s intake), and finds their messages here. (Until
+    /// 2026-12-23 only the serve thread took the queued ones in: a pop right
+    /// behind a push could still answer "empty".) The groups they make
+    /// claimable are the serve thread's to wake, which apply has called: a
+    /// shard is held here, and waking reads the registry.
+    pub(crate) fn shard(&self, si: usize) -> MutexGuard<'_, Shard> {
+        let mut sh = lock(&self.shards[si]);
+        if self.appends[si].owed.load(Ordering::Acquire) {
+            let queued = std::mem::take(&mut *lock(&self.appends[si].queue));
+            self.append_queued(&mut sh, queued);
+        }
+        sh
+    }
+
+    /// What was queued for shard `sh`, into it.
+    fn append_queued(&self, sh: &mut Shard, queued: Vec<(Pid, i64)>) {
+        if queued.is_empty() {
+            return;
+        }
+        let (now, grace) = (self.now_us(), self.grace());
+        let mut woken = std::mem::take(&mut sh.woken);
+        for (pid, last) in queued {
+            self.append_locked(sh, pid, last, now, grace, &mut woken);
+        }
+        sh.woken = woken;
+    }
+
+    /// The serve thread, every pass apply called it for: the shards that were
+    /// busy take in what was queued for them, and the groups that made
+    /// claimable wake, whoever took it in.
     pub(crate) fn drain_appends(&self) {
         if !self.appends_pending.swap(false, Ordering::AcqRel) {
             return;
         }
-        let now = self.now_us();
-        let grace = self.grace();
         let mut woken: Vec<Gid> = Vec::new();
-        for si in 0..self.appends.len() {
-            let queued = std::mem::take(&mut *lock(&self.appends[si]));
-            if queued.is_empty() {
+        for (si, a) in self.appends.iter().enumerate() {
+            if !a.owed.load(Ordering::Acquire) {
                 continue;
             }
             let mut sh = lock(&self.shards[si]);
-            for (pid, last) in queued {
-                self.append_locked(&mut sh, pid, last, now, grace, &mut woken);
-            }
+            let queued = {
+                let mut queue = lock(&a.queue);
+                a.owed.store(false, Ordering::Release);
+                std::mem::take(&mut *queue)
+            };
+            self.append_queued(&mut sh, queued);
+            woken.append(&mut sh.woken);
         }
         woken.sort_unstable();
         woken.dedup();
@@ -310,7 +346,7 @@ impl Engine {
                 txns_start,
                 rows,
             } => {
-                let mut sh = lock(&self.shards[shard_of(*pid)]);
+                let mut sh = self.shard(shard_of(*pid));
                 if let Some(pi) = sh.pids.get_mut(pid) {
                     pi.log_start = *log_start;
                     pi.txns_start = *txns_start;
@@ -328,7 +364,7 @@ impl Engine {
                 let grace = self.grace();
                 let mut woken = None;
                 {
-                    let mut guard = lock(&self.shards[shard_of(*pid)]);
+                    let mut guard = self.shard(shard_of(*pid));
                     let sh = &mut *guard;
                     let Some(gid) = sh.pids.get(pid).and_then(|pi| {
                         pi.watchers
@@ -437,7 +473,7 @@ impl Engine {
                 }
             }
             Effect::CursorDelete { pid, group } => {
-                let mut guard = lock(&self.shards[shard_of(*pid)]);
+                let mut guard = self.shard(shard_of(*pid));
                 let sh = &mut *guard;
                 let found = {
                     let Some(gid) = sh.pids.get(pid).and_then(|pi| {
@@ -526,7 +562,7 @@ impl Engine {
     /// Forget a partition (for every group, or only `group`'s part of it).
     pub(crate) fn drop_pid(&self, pid: Pid, group: Option<&str>) {
         let settled = {
-            let mut sh = lock(&self.shards[shard_of(pid)]);
+            let mut sh = self.shard(shard_of(pid));
             let sh = &mut *sh;
             let Some(pi) = sh.pids.get(&pid) else {
                 return;
@@ -571,7 +607,7 @@ impl Engine {
         }
         let mut settled = Vec::new();
         for (s, list) in by_shard {
-            let mut sh = lock(&self.shards[s]);
+            let mut sh = self.shard(s);
             let sh = &mut *sh;
             let mut unready: std::collections::HashMap<Gid, std::collections::HashSet<Pid>> =
                 std::collections::HashMap::new();

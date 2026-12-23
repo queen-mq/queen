@@ -817,7 +817,7 @@ impl Engine {
             for t in &c.targets {
                 let g = self.target_part(r, &fr, &t.tenant, &t.queue, &t.group, t.pid, now)?;
                 if let Some(g) = &g {
-                    let sh = lock(&self.shards[shard_of(t.pid)]);
+                    let sh = self.shard(shard_of(t.pid));
                     if sh
                         .groups
                         .get(&g.id)
@@ -854,7 +854,7 @@ impl Engine {
                     continue;
                 };
                 let cfg = g.cfg();
-                let mut sh = lock(&self.shards[shard_of(t.pid)]);
+                let mut sh = self.shard(shard_of(t.pid));
                 let sh = &mut *sh;
                 let txns_start = sh.pids.get(&t.pid).map_or(0, |pi| pi.txns_start);
                 let Some(p) = sh
@@ -956,7 +956,7 @@ impl Engine {
             else {
                 return Ok(Ok((None, Deps::default())));
             };
-            let mut sh = lock(&self.shards[shard_of(c.pid)]);
+            let mut sh = self.shard(shard_of(c.pid));
             let sh = &mut *sh;
             let Some(p) = sh
                 .groups
@@ -1020,7 +1020,7 @@ impl Engine {
             else {
                 return Ok(Ok((None, Deps::default())));
             };
-            let mut sh = lock(&self.shards[shard_of(c.pid)]);
+            let mut sh = self.shard(shard_of(c.pid));
             let sh = &mut *sh;
             let Some(p) = sh
                 .groups
@@ -1206,7 +1206,7 @@ impl Engine {
             else {
                 return Ok(Ok((None, Deps::default())));
             };
-            let mut sh = lock(&self.shards[shard_of(c.pid)]);
+            let mut sh = self.shard(shard_of(c.pid));
             let sh = &mut *sh;
             let Some(p) = sh
                 .groups
@@ -1335,7 +1335,7 @@ impl Engine {
                 let Some(g) = self.target_part(r, &fr, &t, &q, group, *pid, now)? else {
                     continue;
                 };
-                let mut sh = lock(&self.shards[shard_of(*pid)]);
+                let mut sh = self.shard(shard_of(*pid));
                 let sh = &mut *sh;
                 if sh
                     .groups

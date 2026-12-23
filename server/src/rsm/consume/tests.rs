@@ -1001,6 +1001,101 @@ fn an_append_to_a_busy_shard_is_queued_not_waited_for() {
     assert_eq!((c[0].start_offset, c[0].end_offset), (1, 1));
 }
 
+/// A push has applied, but its append met a busy shard and waits for the serve
+/// thread, which has other groups to serve. A pop finds the message all the
+/// same, whichever way it asks, and an idle claim does not call its partition
+/// idle. The parked pops of the other groups there are still woken, though the
+/// serve thread finds the append taken in. (Until 2026-12-23 only that thread
+/// took it in, and those pops found nothing.)
+#[test]
+fn a_pop_right_behind_a_push_to_a_busy_shard_finds_it() {
+    use super::idle::{IdleClaim, IdleClaimCommand};
+    use super::state::{lock, read, shard_of};
+    let mut k = knobs();
+    k.fast = true;
+    let mut h = H::with("behind-a-push", k);
+    let mut cfg = qcfg();
+    cfg.namespace = Some("ns".into());
+    h.queue("q", cfg);
+    h.create_partition("other", "p0");
+    let parts = ["wildcard", "pinned", "discover", "idle"];
+    for p in parts {
+        h.push("q", p, &["a"]);
+    }
+    for g in ["g", "waits"] {
+        while !h.wildcard("q", g, "w").is_empty() {}
+        for p in parts {
+            let pid = h.pid_of("q", p);
+            h.ack(pid, "q", g, "w", &[("a", AckStatus::Ok)]);
+        }
+    }
+    let mut parked = Vec::new();
+    for (q, g) in [("q", "waits"), ("other", "slow")] {
+        let mut c = h.pop_cmd(q, g, "parked");
+        c.wait = true;
+        c.deadline_us = h.now + 60_000_000;
+        parked.push(h.later(Command::PopWildcard(c)));
+    }
+
+    // The serve thread is at work on group `slow` until this lets go.
+    let e = h.e.clone();
+    let slow = {
+        let reg = read(&e.reg);
+        let g = reg.by_id.values().find(|g| g.name == "slow");
+        g.expect("the group").clone()
+    };
+    let at_work = lock(&slow.st);
+    h.push("other", "p0", &["a"]);
+    while !lock(&e.waking.q).gids.is_empty() {
+        std::thread::yield_now();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(100));
+
+    for p in parts {
+        let pid = h.pid_of("q", p);
+        let busy = lock(&e.shards[shard_of(pid)]);
+        h.push("q", p, &["b"]);
+        drop(busy);
+        if p == "idle" {
+            let c = IdleClaimCommand {
+                tenant: T.into(),
+                queue: "q".into(),
+                group: "g".into(),
+                pids: vec![pid],
+                worker: "w".into(),
+                lease_seconds: 60,
+            };
+            let (said, _) = e.claim_idle(&c, h.now).expect("an answer");
+            assert_eq!(said, [IdleClaim::Backlog { pid }]);
+            continue;
+        }
+        let mut c = h.pop_cmd("q", "g", "w");
+        let pop = match p {
+            "wildcard" => Command::PopWildcard(c),
+            "pinned" => {
+                c.partition = Some(p.into());
+                Command::PopPinned(c)
+            }
+            _ => {
+                c.queue = String::new();
+                c.namespace = "ns".into();
+                Command::PopDiscover(c)
+            }
+        };
+        let Served::Now(Reply::Done { outcome, .. }) = e.serve(&pop, h.now) else {
+            panic!("{p}: fast mode answers now");
+        };
+        let got = claims(&outcome);
+        let got: Vec<_> = got.iter().map(|c| (c.pid, c.start_offset)).collect();
+        assert_eq!(got, [(pid, 1)], "{p}");
+    }
+    drop(at_work);
+    for mut rx in parked {
+        let got = claims_within(&mut h, &mut rx, 10_000);
+        assert!(got.is_some_and(|c| !c.is_empty()), "a parked pop is woken");
+    }
+}
+
 #[test]
 fn fast_mode_answers_at_once_and_still_checkpoints() {
     let mut k = knobs();

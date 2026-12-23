@@ -220,7 +220,7 @@ impl Engine {
     ) -> Result<bool> {
         let si = shard_of(pid);
         {
-            let sh = lock(&self.shards[si]);
+            let sh = self.shard(si);
             if sh
                 .groups
                 .get(&g.id)
@@ -288,7 +288,7 @@ impl Engine {
                 }
             }
         }
-        let mut guard = lock(&self.shards[si]);
+        let mut guard = self.shard(si);
         let sh = &mut *guard;
         if g.dead.load(Ordering::Acquire) {
             return Ok(false);
@@ -441,7 +441,7 @@ impl Engine {
     ) -> Result<Light> {
         let si = shard_of(pid);
         {
-            let sh = lock(&self.shards[si]);
+            let sh = self.shard(si);
             if sh
                 .groups
                 .get(&g.id)
@@ -484,7 +484,7 @@ impl Engine {
             self.ensure_part(r, fr, g, pid, Seed::Policy, now_us)?;
             return Ok(Light::Built);
         };
-        let mut guard = lock(&self.shards[si]);
+        let mut guard = self.shard(si);
         let sh = &mut *guard;
         if g.dead.load(Ordering::Acquire) {
             return Ok(Light::Skip);
@@ -532,7 +532,7 @@ impl Engine {
             if list.is_empty() {
                 continue;
             }
-            let mut guard = lock(&self.shards[si]);
+            let mut guard = self.shard(si);
             let sh = &mut *guard;
             let mut gone: std::collections::HashSet<Pid> = std::collections::HashSet::new();
             for pid in list {

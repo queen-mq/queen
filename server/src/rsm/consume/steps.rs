@@ -218,7 +218,7 @@ impl Engine {
     pub(crate) fn part_for_test(&self, pid: Pid, group: &str) -> String {
         let now = self.now_us();
         let leads = self.leader.load(Ordering::Acquire);
-        let sh = lock(&self.shards[shard_of(pid)]);
+        let sh = self.shard(shard_of(pid));
         let tail = sh.pids.get(&pid).map(|pi| (pi.tail, pi.watchers.clone()));
         let part = sh
             .groups
@@ -348,7 +348,7 @@ impl Engine {
         // the step; the rest are built from the finish's row when needed.
         let mut built: Vec<(Pid, Gid, Option<CursorRow>)> = Vec::new();
         for (pid, group) in keys {
-            let sh = lock(&self.shards[shard_of(pid)]);
+            let sh = self.shard(shard_of(pid));
             let gid = sh.pids.get(&pid).and_then(|pi| {
                 pi.watchers
                     .iter()
