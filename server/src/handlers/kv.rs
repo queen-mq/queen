@@ -48,6 +48,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use super::{json, AppState};
+use crate::quota::Running;
 use crate::switches::{decide, Origin, Surface};
 use crate::tenant::Tenant;
 
@@ -101,22 +102,29 @@ fn note_reject(st: &AppState, answer: crate::switches::Answer) {
     });
 }
 
-/// Render a ladder answer, or `None` when the call may proceed.
+/// The call as the gate has charged it when it may proceed: keep it until the
+/// call has answered. Else the rendered ladder answer.
+#[allow(clippy::result_large_err)]
 pub(super) fn gated(
     st: &AppState,
     tenant: &str,
     surface: Surface,
     rows: i64,
     bytes: i64,
-) -> Option<Response> {
-    let a = decide(&st.switches, &st.quota, tenant, surface, rows, bytes);
-    let h = a.http(Origin::Route, surface)?;
+) -> Result<Running, Response> {
+    let a = match decide(&st.switches, &st.quota, tenant, surface, rows, bytes) {
+        Ok(running) => return Ok(running),
+        Err(a) => a,
+    };
+    let Some(h) = a.http(Origin::Route, surface) else {
+        return Ok(Running::default());
+    };
     note_reject(st, a);
     let status = StatusCode::from_u16(h.status).unwrap_or(StatusCode::FORBIDDEN);
     // `reason` carries the same stable identifier the code does when the taxonomy
     // has nothing finer to say: clients branch on `error`, never on prose (§13.5).
     let body = err(h.code, Some(h.code), None);
-    Some(match h.retry_after {
+    Err(match h.retry_after {
         Some(secs) => json_retry(status, body, secs),
         None => json(status, body),
     })
@@ -383,9 +391,8 @@ async fn apply_ops(
     } else {
         Surface::KvRead
     };
-    if let Some(resp) = gated(st, tenant, surface, add_rows, add_bytes) {
-        return Err(resp);
-    }
+    // Charged until the call has answered: no count takes it out before.
+    let _running = gated(st, tenant, surface, add_rows, add_bytes)?;
 
     // The op kinds are kept for the metrics: on failure the planner tells us nothing
     // per-op, and a batch whose ops all read as `get` would misattribute the
@@ -477,7 +484,7 @@ async fn raft_apply(
     kinds: &[crate::metrics::KvOp],
     bytes_in: u64,
 ) -> Result<Vec<Value>, Response> {
-    use crate::rsm::facade::{Deadline, KvFailure, KvReq, ReqCtx, RsmError};
+    use crate::rsm::facade::{Deadline, KvFailure, KvReq, ReqCtx};
     // A scoped caller's namespaces and keys are checked by the facade, on the
     // ops it parsed (`check_kv_scope`).
     let ctx = ReqCtx::new(tenant, Deadline::after(st.stmt_timeout)).with_scope(scope);
@@ -499,19 +506,23 @@ async fn raft_apply(
             };
             record_all(st, kinds, outcome, ms);
             // Nothing was written — refund the charge — EXCEPT when the
-            // outcome is unknown: a timeout or a retry may have committed, and
-            // over-counting blocks early where under-counting blocks late
-            // (§9.3).
-            let unknown = matches!(
-                f,
-                KvFailure::Rsm(RsmError::Timeout) | KvFailure::Rsm(RsmError::Retry { .. })
-            );
-            if !unknown {
+            // outcome is unknown: over-counting blocks early where
+            // under-counting blocks late (§9.3).
+            if !may_have_run(&f) {
                 st.quota.refund(tenant, add_rows, add_bytes, 0);
             }
             Err(raft_failure(f))
         }
     }
+}
+
+/// Whether a call that failed like this may have been carried out all the same.
+fn may_have_run(f: &crate::rsm::facade::KvFailure) -> bool {
+    use crate::rsm::facade::{KvFailure, RsmError};
+    matches!(
+        f,
+        KvFailure::Rsm(RsmError::Timeout | RsmError::Retry { .. } | RsmError::InDoubt)
+    )
 }
 
 /// `putIfAbsent` is NOT a label of its own: it desugars to `put` with `expect:0`
@@ -1090,7 +1101,7 @@ pub async fn handle_kv_namespaces(
     // The ladder next, before a connection is spent (§8.4 point 3). A read
     // passes rows and bytes 0: occupancy never refuses a read (§9.5), and this
     // call adds neither.
-    if let Some(resp) = gated(&st, tenant.as_str(), Surface::KvRead, 0, 0) {
+    if let Err(resp) = gated(&st, tenant.as_str(), Surface::KvRead, 0, 0) {
         return resp;
     }
 
@@ -1121,7 +1132,7 @@ pub async fn handle_kv_list(
     if let Some(r) = reject_query(&q) {
         return r;
     }
-    if let Some(resp) = gated(&st, tenant.as_str(), Surface::KvRead, 0, 0) {
+    if let Err(resp) = gated(&st, tenant.as_str(), Surface::KvRead, 0, 0) {
         return resp;
     }
     let req: KvListBody = match serde_json::from_slice(&body) {
@@ -1168,6 +1179,21 @@ mod tests {
         // A small one is not charged and is the plain answer.
         let small = charged_json("{}".to_string()).await;
         assert_eq!(small.status(), StatusCode::OK);
+    }
+
+    /// A write that may be in the store stays charged to its tenant until a
+    /// count says what is there. Until 2026-12-23 one whose answer was lost on
+    /// its way from the leader (`outcome_unknown`) was given back.
+    #[test]
+    fn a_write_that_may_have_landed_stays_charged() {
+        use crate::rsm::facade::{KvFailure, RsmError};
+        let retry = RsmError::Retry { leader_hint: None };
+        for e in [RsmError::Timeout, retry, RsmError::InDoubt] {
+            assert!(may_have_run(&KvFailure::Rsm(e)));
+        }
+        for e in [RsmError::NoLeader, RsmError::StorageFull] {
+            assert!(!may_have_run(&KvFailure::Rsm(e)));
+        }
     }
 
     // The two rules of this file that are cheap to break and silent when broken.

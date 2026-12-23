@@ -279,10 +279,18 @@ pub struct Config {
     /// Release band, as a percentage of the cap. Block above the cap, release only
     /// under this — the same number and the same hysteresis as the proxy's
     /// `STORAGE_RELEASE_PERCENT` (`proxy/src/registry.rs:44`). Without a band a tenant
-    /// oscillates in and out of the block on every refresh.
+    /// oscillates in and out of the block on every refresh. It is for a tenant that a
+    /// count found full, not for one that only looked full (`quota::Block`).
     pub kv_quota_release_percent: i64,
-    /// The watermark, in percent, above which a tenant makes the cell "hot" and the
-    /// usage rollup drops to the refresh cadence (§9.3). 80, because §14.3 point 5
+    /// `QUEEN_KV_QUOTA_COUNT_S`: how old, in seconds, a broker's count of a
+    /// tenant's KV rows, bytes and timers may be while the tenant writes through
+    /// that broker. Only a tenant with a limit on one of them is counted. Lower:
+    /// what the other brokers wrote and what expired shows earlier, and every
+    /// broker walks those rows more often.
+    pub kv_quota_count_s: u64,
+    /// The watermark, in percent of a limit (§9.3). A tenant above it is counted
+    /// every `kv_quota_count_s` also while it writes nothing, and it is one of
+    /// `quotaHot` in `GET /api/v1/system/kv-timers`. 80, because §14.3 point 5
     /// says that with a soft quota 80% is already late.
     pub kv_quota_hot_percent: i64,
     // --- Ephemeral queues (EPHEMERAL_QUEUES.md §3.8). RAM-class queues whose
@@ -770,8 +778,8 @@ pub fn log_effective(cfg: &Config) {
         kv_max_tenants = cfg.kv_max_tenants,
         kv_max_value_bytes = crate::rsm::planner::kv::max_value_bytes(),
         kv_quota = %format!(
-            "release {}% / hot above {}%",
-            cfg.kv_quota_release_percent, cfg.kv_quota_hot_percent),
+            "release {}% / hot above {}% / count every {}s",
+            cfg.kv_quota_release_percent, cfg.kv_quota_hot_percent, cfg.kv_quota_count_s),
         "config: kv_timers"
     );
     // EPHEMERAL_QUEUES.md §3.8: the three CEILINGS — the only feature in the
@@ -961,6 +969,7 @@ const NUMBER_KEYS: &[(&str, Number)] = &[
     ("QUEEN_KV_MAX_OPS_PER_CALL", Number::Whole),
     ("QUEEN_KV_MAX_TENANTS", Number::Signed),
     ("QUEEN_KV_MAX_VALUE_BYTES", Number::Whole),
+    ("QUEEN_KV_QUOTA_COUNT_S", Number::Signed),
     ("QUEEN_KV_QUOTA_HOT_PERCENT", Number::Signed),
     ("QUEEN_KV_QUOTA_RELEASE_PERCENT", Number::Signed),
     ("QUEEN_KV_READ_BURST", Number::Signed),
@@ -1238,6 +1247,7 @@ pub fn load() -> Config {
         // band and the oscillation the band exists to remove; 0 would mean a tenant
         // that ever blocked can only be released by emptying itself completely.
         kv_quota_release_percent: env_int("QUEEN_KV_QUOTA_RELEASE_PERCENT", 90).clamp(1, 99),
+        kv_quota_count_s: env_int("QUEEN_KV_QUOTA_COUNT_S", 10).clamp(1, 86_400) as u64,
         kv_quota_hot_percent: env_int("QUEEN_KV_QUOTA_HOT_PERCENT", 80).clamp(1, 100),
         // ------------------------------------- ephemeral (EPHEMERAL_QUEUES.md §3.8)
         // `.max(1)` and not `.max(0)` on the three budgets: 0 in this engine means

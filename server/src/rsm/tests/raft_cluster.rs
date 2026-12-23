@@ -37,6 +37,8 @@ use crate::rsm::store::{HeedStore, Store};
 use super::apply::{cfg, run_workload, store_opts, Node, Workload};
 use super::ports::free_ports;
 use super::retry::{api_until_answered, until_answered};
+
+mod kv_control;
 mod taken_port;
 
 static SEQ: AtomicU64 = AtomicU64::new(0);

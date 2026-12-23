@@ -42,6 +42,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use super::{json, AppState};
+use crate::quota::Running;
 use crate::tenant::Tenant;
 
 // ---------------------------------------------------------------------------
@@ -195,16 +196,25 @@ struct Counted;
 ///     a cancel sent there inherits the schedule's authorization;
 ///   * `TimerRead` likewise, so a caller can always find out whether a timer it
 ///     can no longer schedule is still pending.
+///
+/// `Ok` is the call as the gate has charged it: keep it until the call has
+/// answered.
+#[allow(clippy::result_large_err)]
 fn gated(
     st: &AppState,
     tenant: &str,
     surface: crate::switches::Surface,
     n: i64,
-) -> Option<Response> {
+) -> Result<Running, Response> {
     use crate::metrics::ScheduleReject::*;
     use crate::switches::{decide, Origin};
-    let a = decide(&st.switches, &st.quota, tenant, surface, n, 0);
-    let h = a.http(Origin::Route, surface)?;
+    let a = match decide(&st.switches, &st.quota, tenant, surface, n, 0) {
+        Ok(running) => return Ok(running),
+        Err(a) => a,
+    };
+    let Some(h) = a.http(Origin::Route, surface) else {
+        return Ok(Running::default());
+    };
     if surface == crate::switches::Surface::TimerSchedule {
         st.metrics.kvt.timers_schedule_rejected(match h.code {
             "timers_quota_exceeded" => Quota,
@@ -221,7 +231,7 @@ fn gated(
         None => json(status, body),
     };
     resp.extensions_mut().insert(Counted);
-    Some(resp)
+    Err(resp)
 }
 
 // ---------------------------------------------------------------------------
@@ -619,13 +629,20 @@ async fn timers_batch_inner(
             )
         })
         .count() as i64;
-    if schedules > 0 {
-        if let Some(mut resp) = gated(
+    let call = if schedules > 0 {
+        gated(
             st,
             tenant.as_str(),
             crate::switches::Surface::TimerSchedule,
             schedules,
-        ) {
+        )
+    } else {
+        Ok(Running::default())
+    };
+    // Charged until the call has answered: no count takes it out before.
+    let _running = match call {
+        Ok(running) => running,
+        Err(mut resp) => {
             if schedules < ops.len() as i64 {
                 tracing::debug!(
                     target: "timers",
@@ -643,7 +660,7 @@ async fn timers_batch_inner(
             }
             return resp;
         }
-    }
+    };
 
     // The sweeper wake (§7.4) rang inside `apply_ops`, after the commit. Raft
     // mode has no sweeper to wake: the leader's fire step runs on its own tick
@@ -693,7 +710,7 @@ pub async fn handle_timer_cancel(
     // operator's schedule pause, not a missing grant, not a full quota. A tenant
     // that cannot cancel keeps producing messages it cannot stop, because the
     // fire never switches itself off (§12).
-    if let Some(resp) = gated(
+    if let Err(resp) = gated(
         &st,
         tenant.as_str(),
         crate::switches::Surface::TimerCancel,
@@ -728,7 +745,7 @@ pub async fn handle_timer_peek(
     scope: Option<Extension<crate::scope::ClientScope>>,
     Path((queue, timer_key)): Path<(String, String)>,
 ) -> Response {
-    if let Some(resp) = gated(&st, tenant.as_str(), crate::switches::Surface::TimerRead, 0) {
+    if let Err(resp) = gated(&st, tenant.as_str(), crate::switches::Surface::TimerRead, 0) {
         return resp;
     }
     let req = crate::rsm::facade::TimerPeekReq { queue, timer_key };
@@ -832,7 +849,7 @@ pub async fn handle_timers_list(
     Path(queue): Path<String>,
     Query(q): Query<TimerReadParams>,
 ) -> Response {
-    if let Some(resp) = gated(&st, tenant.as_str(), crate::switches::Surface::TimerRead, 0) {
+    if let Err(resp) = gated(&st, tenant.as_str(), crate::switches::Surface::TimerRead, 0) {
         return resp;
     }
     let query = match timer_read_query(&q) {
@@ -876,7 +893,7 @@ pub async fn handle_timers_list_all(
     scope: Option<Extension<crate::scope::ClientScope>>,
     Query(q): Query<TimersAllParams>,
 ) -> Response {
-    if let Some(resp) = gated(&st, tenant.as_str(), crate::switches::Surface::TimerRead, 0) {
+    if let Err(resp) = gated(&st, tenant.as_str(), crate::switches::Surface::TimerRead, 0) {
         return resp;
     }
     let per_queue = q

@@ -6633,6 +6633,54 @@ impl Rsm for RaftFacade {
     ) -> Result<(), RsmError> {
         self.limits_put(&ctx, &limits).await
     }
+
+    fn kv_control(&self) -> Option<super::KvControl> {
+        self.store
+            .read(|r| {
+                let flag = |key: &str| -> crate::rsm::store::Result<bool> {
+                    Ok(r.flag(key)?
+                        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                        .and_then(|v| v.get("enabled").and_then(serde_json::Value::as_bool))
+                        .unwrap_or(true))
+                };
+                // The KV grants only: a quota key starts with its kind.
+                let kind = [crate::rsm::effect::QuotaKind::Kv as u8];
+                let mut grants = Vec::new();
+                let mut bad_quota = false;
+                r.scan_raw(
+                    crate::rsm::store::Keyspace::Quotas,
+                    &kind,
+                    &kind,
+                    usize::MAX,
+                    &mut |key, value| {
+                        if let (Some((_, tenant)), Ok(grant)) = (
+                            crate::rsm::store::keys::quota_parts(key),
+                            crate::rsm::store::rows::quota_decode(value),
+                        ) {
+                            grants.push((tenant, grant));
+                        } else {
+                            bad_quota = true;
+                        }
+                        !bad_quota
+                    },
+                )?;
+                // Not a list without it: the tenant would lose its limit.
+                if bad_quota {
+                    return Err(crate::rsm::store::StoreError::corrupt(
+                        crate::rsm::store::Keyspace::Quotas,
+                        "quota row",
+                    ));
+                }
+                Ok(super::KvControl {
+                    kv_enabled: flag(crate::switches::Switches::KEY_KV)?,
+                    timers_schedule_enabled: flag(crate::switches::Switches::KEY_TIMERS_SCHEDULE)?,
+                    timers_fire_enabled: flag(crate::switches::Switches::KEY_TIMERS_FIRE)?,
+                    grants,
+                })
+            })
+            .ok()
+    }
+
     fn ephemeral_home(&self, tenant: &str, queue: &str, namespace: Option<&str>) -> super::EphHome {
         use crate::rsm::moving::Here;
         use crate::rsm::owner::NsKey;
@@ -6751,27 +6799,8 @@ impl Rsm for RaftFacade {
             for (kind, tenant, grant) in grants {
                 match kind {
                     crate::rsm::effect::QuotaKind::Kv => {
-                        let mut kv_rows = 0i64;
-                        let mut kv_bytes = 0i64;
-                        r.scan_kv_tenant(&tenant, usize::MAX, &mut |_ns, _key, row| {
-                            if row.live(now_us) {
-                                kv_rows += 1;
-                                kv_bytes = kv_bytes.saturating_add(row.value.len() as i64);
-                            }
-                            true
-                        })?;
-                        let mut timer_rows = 0i64;
-                        r.scan_raw(
-                            crate::rsm::store::Keyspace::Timers,
-                            &crate::rsm::store::keys::queues_prefix(&tenant),
-                            &crate::rsm::store::keys::queues_prefix(&tenant),
-                            usize::MAX,
-                            &mut |_key, _value| {
-                                timer_rows += 1;
-                                true
-                            },
-                        )?;
-                        kv_grants.push((tenant, grant, kv_rows, kv_bytes, timer_rows));
+                        let held = kv::usage_of(r, &tenant, now_us, super::KvCaps::of(&grant))?;
+                        kv_grants.push((tenant, grant, held.rows, held.bytes, held.timers));
                     }
                     crate::rsm::effect::QuotaKind::Ephemeral => {
                         ephemeral_grants.push((tenant, grant));
@@ -7163,6 +7192,10 @@ impl Rsm for RaftFacade {
 
     async fn kv_namespaces(&self, ctx: ReqCtx) -> Result<String, KvFailure> {
         self.kv_namespaces_impl(ctx).await
+    }
+
+    async fn kv_usage(&self, ctx: ReqCtx, caps: super::KvCaps) -> Result<super::KvUsage, RsmError> {
+        self.kv_usage_impl(ctx, caps).await
     }
 
     async fn catalog_change(

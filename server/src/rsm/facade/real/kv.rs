@@ -40,9 +40,9 @@
 use crate::rsm::batcher::{Command, Reply};
 use crate::rsm::entry::{KvOpOutcome, Outcome};
 use crate::rsm::planner::kv::{self as kvp, KvCommand, KvInvalid, KvOp};
-use crate::rsm::store::{Reads, Store, TypedReads};
+use crate::rsm::store::{keys, rows, Keyspace, Reads, Store, StoreError, TypedReads};
 
-use super::super::{KvFailure, KvListReq, KvOut, KvReq, ReqCtx, RsmError};
+use super::super::{KvCaps, KvFailure, KvListReq, KvOut, KvReq, KvUsage, ReqCtx, RsmError};
 use super::{reply_error, wall_micros, RaftFacade};
 
 /// The answer apply rendered for a registered call (a KV call, or a
@@ -197,6 +197,104 @@ fn held_read(
 /// doubling, at most 200 ms (as the facade sends a refused write again).
 fn next_wait(wait: std::time::Duration) -> std::time::Duration {
     (wait * 2).min(std::time::Duration::from_millis(200))
+}
+
+/// What `tenant` holds in this group ([`super::super::Rsm::kv_usage`]).
+///
+/// Not counted: the broker's own rows (the tenant's directory, the steps
+/// across namespaces), and the rows of a namespace that sleeps here, which are
+/// a move's copy: the group that serves the namespace counts them.
+pub(super) fn usage_of<R: Reads + ?Sized>(
+    r: &R,
+    tenant: &str,
+    now_us: i64,
+    caps: KvCaps,
+) -> crate::rsm::store::Result<KvUsage> {
+    use crate::namespaces::{lock_name_of_key, LOCKS_KV_NS};
+    use crate::rsm::owner::{kv_owner, queue_owner, Owner, StoreOwner};
+    let began = std::time::Instant::now();
+    let asleep = crate::rsm::moving::Asleep::of(r, tenant)?;
+    let owners = StoreOwner(r);
+    let served = |owner: Owner| match owner {
+        Owner::Namespace(k) => !asleep.has(&k.namespace),
+        Owner::Tenant(_) | Owner::Group | Owner::Node => false,
+    };
+    // Nothing more to learn about `n`. The walk goes on until that is so of all
+    // it counts, so what it finds under a limit is exact.
+    let enough = |n: i64, cap: Option<i64>| cap.is_none_or(|max| n > max);
+    let mut out = KvUsage::default();
+    let mut bad: Option<StoreError> = None;
+    if caps.rows.is_some() || caps.bytes.is_some() {
+        // How the keys of the owner the walk is at start, and whether its rows
+        // count: they follow each other, so it is looked up once.
+        let mut run: (Vec<u8>, bool) = (Vec::new(), false);
+        let all = keys::kv_tenant_prefix(tenant);
+        r.scan_raw(Keyspace::Kv, &[], &all, usize::MAX, &mut |key, value| {
+            if run.0.is_empty() || !key.starts_with(&run.0) {
+                let Some((_, kv_ns, name)) = keys::kv_parts(key) else {
+                    bad = Some(StoreError::corrupt(Keyspace::Kv, "kv key"));
+                    return false;
+                };
+                // An alias can give one lock of the default namespace to
+                // another one, which may sleep while the rest does not: the
+                // permits of each lock are looked up.
+                let start = if kv_ns != LOCKS_KV_NS || asleep.nothing() {
+                    keys::kv_ns_prefix(tenant, &kv_ns)
+                } else {
+                    match lock_name_of_key(&name) {
+                        Some(lock) => {
+                            let permits = format!("{lock}{}", crate::locks::SLOT_SEP);
+                            keys::kv(tenant, &kv_ns, &permits)
+                        }
+                        None => Vec::new(),
+                    }
+                };
+                run = (
+                    start,
+                    served(kv_owner(&owners, tenant, &kv_ns, Some(&name))),
+                );
+            }
+            if !run.1 {
+                return true;
+            }
+            match rows::kv_size(value) {
+                Ok((bytes, expires)) => {
+                    if expires.is_none_or(|at| at > now_us) {
+                        out.rows += 1;
+                        out.bytes = out.bytes.saturating_add(bytes as i64);
+                    }
+                }
+                Err(e) => {
+                    bad = Some(StoreError::corrupt(Keyspace::Kv, format!("{e}")));
+                    return false;
+                }
+            }
+            !(enough(out.rows, caps.rows) && enough(out.bytes, caps.bytes))
+        })?;
+    }
+    if caps.timers.is_some() {
+        let mut run: (Vec<u8>, bool) = (Vec::new(), true);
+        let all = keys::timers_tenant_prefix(tenant);
+        r.scan_raw(Keyspace::Timers, &[], &all, usize::MAX, &mut |key, _| {
+            if !asleep.nothing() && (run.0.is_empty() || !key.starts_with(&run.0)) {
+                let Some((_, queue, _)) = keys::timers_parts(key) else {
+                    bad = Some(StoreError::corrupt(Keyspace::Timers, "timer key"));
+                    return false;
+                };
+                run = (
+                    keys::timers_prefix(tenant, &queue),
+                    served(queue_owner(&owners, tenant, &queue)),
+                );
+            }
+            out.timers += i64::from(run.1);
+            !enough(out.timers, caps.timers)
+        })?;
+    }
+    if let Some(e) = bad {
+        return Err(e);
+    }
+    out.took = began.elapsed();
+    Ok(out)
 }
 
 fn refused_kv(r: crate::rsm::planner::Refusal) -> KvFailure {
@@ -521,6 +619,42 @@ impl RaftFacade {
             Ok(kvp::namespaces_of(r, tenant)?.to_string())
         })
         .await
+    }
+
+    /// What the tenant holds in this group ([`usage_of`]), after every write
+    /// that was answered before the call.
+    pub(super) async fn kv_usage_impl(
+        &self,
+        ctx: ReqCtx,
+        caps: KvCaps,
+    ) -> Result<KvUsage, RsmError> {
+        // How many counts walk rows on this node at a time, whoever asked. The
+        // clients' reads run on the same threads.
+        static WALKS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+        self.linearizable(&ctx).await?;
+        // The restore hold (rule 4): a namespace that left may still look here,
+        // and would count twice. So may one that was taken back while this node
+        // was down.
+        let owners = self.engine.owners();
+        if owners.held() || owners.unconfirmed_of(&ctx.tenant) {
+            return Err(RsmError::Retry { leader_hint: None });
+        }
+        let turn = match tokio::time::timeout(ctx.deadline.remaining(), WALKS.acquire()).await {
+            Ok(Ok(turn)) => turn,
+            Ok(Err(e)) => return Err(RsmError::Internal(format!("kv usage: {e}"))),
+            Err(_) => return Err(RsmError::Timeout),
+        };
+        let counted = self
+            .kv_read(&ctx, false, move |r, tenant, now| {
+                // To the end of the walk, also when nobody waits for it any more.
+                let _turn = turn;
+                usage_of(r, tenant, now, caps)
+            })
+            .await;
+        counted.map_err(|e| match e {
+            KvFailure::Rsm(e) => e,
+            e => RsmError::Internal(format!("kv usage: {e:?}")),
+        })
     }
 
     /// Run `f` over ONE read transaction on the blocking pool (pin 2, I15),

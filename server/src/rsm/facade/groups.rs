@@ -808,6 +808,12 @@ impl Rsm for GroupRouter {
         }
         self.serve(&ctx.tenant).kv_namespaces(ctx).await
     }
+    async fn kv_usage(&self, ctx: ReqCtx, caps: KvCaps) -> Result<KvUsage, RsmError> {
+        if self.namespaces_on() {
+            return self.ns_kv_usage(ctx, caps).await;
+        }
+        self.pick(&ctx.tenant).kv_usage(ctx, caps).await
+    }
     async fn timers_apply(&self, ctx: ReqCtx, req: TimersReq) -> Result<TimersOut, RsmError> {
         if self.namespaces_on() {
             return self.ns_timers_apply(ctx, req).await;
@@ -1285,6 +1291,10 @@ impl Rsm for GroupRouter {
 
     fn members(&self) -> Option<crate::rsm::replicator::ClusterMembers> {
         self.first_local().members()
+    }
+
+    fn kv_control(&self) -> Option<super::KvControl> {
+        self.first_local().kv_control()
     }
 
     fn ephemeral_control(&self) -> Option<EphControl> {

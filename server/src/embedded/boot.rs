@@ -118,6 +118,9 @@ pub(super) async fn boot(bc: &BrokerConfig) -> Result<Booted, StartError> {
     // facade (first-write-wins; KEEP IN SYNC with `run_raft`).
     crate::rsm::facade::set_builder(crate::rsm::facade::real::real_builder);
     let st = crate::handlers::raft::build_raft_state(&cfg).map_err(StartError::Config)?;
-    let tasks = vec![crate::ephemeral::spawn_backstop(st.ephemeral.clone())];
+    let tasks = vec![
+        crate::ephemeral::spawn_backstop(st.ephemeral.clone()),
+        crate::handlers::spawn_kv_control(&st),
+    ];
     Ok(Booted { st, tasks, lock })
 }

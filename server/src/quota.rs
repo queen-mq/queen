@@ -42,7 +42,9 @@
 //!   * the RELEASE looks only at the true measurement, with the hysteresis of
 //!     `proxy/src/registry.rs:441-449`: block above the cap, release only under
 //!     `release_percent` of it. Fast block, slow release. The other way round is
-//!     a tenant that oscillates in and out of the block on every refresh;
+//!     a tenant that oscillates in and out of the block on every refresh. That
+//!     is for a tenant that a measurement found full. A block that the delta
+//!     alone made ends with the next measurement that finds room (`Block`);
 //!   * the write path pays ONE HASHMAP LOOKUP. That is the property that makes
 //!     this legal at all.
 //!
@@ -58,6 +60,40 @@
 //! inflated every delta would turn a cell fault (503, "not your fault") into a
 //! plan verdict (403, "yours"), and §12 says a stale or failed rollup must block
 //! nothing.
+//!
+//! ---------------------------------------------------------------------------
+//! WHO MEASURES, AND WHEN
+//!
+//! Every broker does, for itself: it counts the tenant's rows in the store
+//! ([`crate::rsm::facade::Rsm::kv_usage`], called by `handlers/kv_control.rs`).
+//! The store keeps no count per tenant, so a count walks the rows, and it stops
+//! once it is past the limits. That is why only a tenant with a limit on rows,
+//! bytes or timers is ever counted, and only when the answer matters:
+//!
+//!   * it writes through this broker, and its last count is older than
+//!     `QUEEN_KV_QUOTA_COUNT_S` (10 s): what the other brokers let in since,
+//!     and what expired or was deleted, shows then;
+//!   * its delta took half of the room the last count left, or is why a call is
+//!     refused. The delta takes a `put` over an existing key for a new row, so
+//!     a tenant that writes the same ten keys all day looks full and is not;
+//!   * its limits changed;
+//!   * every `QUEEN_KV_QUOTA_COUNT_S`, when it is refused, or wrote here since
+//!     its last count, or was above `QUEEN_KV_QUOTA_HOT_PERCENT` of a limit
+//!     then. Rows expire with no call to say so, and the first call after that
+//!     must not be refused for them.
+//!
+//! A count takes out of the delta what it covers: the calls that had answered
+//! when it began. A call that still runs stays charged ([`Running`]), as the
+//! count may have missed its rows. So a cell of one broker lets nothing in over
+//! the limit, also while it counts. There are two exceptions. What a tenant has
+//! when it gets its first limit is not known until the first count ends. And a
+//! write whose caller timed out or went away can land after the count that
+//! covered it: the next count sees it.
+//!
+//! Until 2026-12-23 the measure was taken when the process started and never
+//! again. Three brokers let 3,000 rows in under a limit of 1,000. And after
+//! 1,000 writes through one broker, all of them to one key, it refused every
+//! further one until it was restarted.
 //!
 //! ---------------------------------------------------------------------------
 //! WHAT IS NEVER BLOCKED, and why each one would be self-defeating
@@ -95,8 +131,9 @@
 //! NEGATIVES precisely so a forged pid cannot grow a map.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 /// Which resource ran out. The three have different remedies, so the client is
 /// told which one rather than a single "quota exceeded".
@@ -106,6 +143,9 @@ pub enum Resource {
     KvBytes,
     Timers,
 }
+
+/// What can have a limit, in the order of every `[_; 3]` in this file.
+const RESOURCES: [Resource; 3] = [Resource::KvRows, Resource::KvBytes, Resource::Timers];
 
 /// The closed verdict set of §9.5. One enum, so the HTTP routes and the
 /// transaction wire cannot answer differently for the same decision.
@@ -175,14 +215,37 @@ pub struct Limits {
     pub max_writes_per_sec: Option<u32>,
 }
 
-/// One tenant's measured occupancy, from `queen.kv_usage` (written by the
-/// rollup, on its own slow clock).
+impl Limits {
+    /// The limits on what the tenant holds: rows, bytes, timers. None for a
+    /// tenant that may not write at all.
+    fn caps(&self) -> [Option<i64>; 3] {
+        if !self.enabled {
+            return [None; 3];
+        }
+        [self.max_rows, self.max_bytes, self.max_timers]
+    }
+
+    /// Is anything the tenant holds limited? Only then are its rows counted.
+    fn capped(&self) -> bool {
+        self.caps() != [None; 3]
+    }
+}
+
+/// What one tenant holds, as a count of its rows in the store found it. Above a
+/// limit it says "at least this much": the count stopped there.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Measure {
     pub kv_rows: i64,
     pub kv_bytes: i64,
     pub timer_rows: i64,
     pub computed_at_ms: i64,
+}
+
+impl Measure {
+    /// Rows, bytes, timers, in the order of [`Limits::caps`].
+    fn held(&self) -> [i64; 3] {
+        [self.kv_rows, self.kv_bytes, self.timer_rows]
+    }
 }
 
 /// One row of a refresh: what the control plane says, and what the rollup saw.
@@ -218,10 +281,13 @@ pub struct Knobs {
     /// `max_writes_per_sec` applies to the routes only.
     pub txn_write_rate: u32,
     pub txn_write_burst: u32,
-    /// The watermark above which a tenant makes the cell "hot" and the rollup
-    /// drops to the refresh cadence (§9.3). 0.8, because with a soft quota 80%
-    /// is already late (§14.3 point 5).
+    /// The watermark above which a tenant makes the cell "hot" (§9.3): it is
+    /// counted every `count_every` also while it writes nothing. 0.8, because
+    /// with a soft quota 80% is already late (§14.3 point 5).
     pub hot_ratio: f64,
+    /// `QUEEN_KV_QUOTA_COUNT_S`: how old a tenant's count may be when it writes
+    /// here, and how often [`Quotas::ask_counts`] is called.
+    pub count_every: Duration,
 }
 
 impl Default for Knobs {
@@ -239,6 +305,7 @@ impl Default for Knobs {
             txn_write_rate: u32::MAX,
             txn_write_burst: u32::MAX,
             hot_ratio: 0.8,
+            count_every: Duration::from_secs(10),
         }
     }
 }
@@ -246,11 +313,18 @@ impl Default for Knobs {
 #[cfg(test)]
 pub(crate) type TestKnobs = Knobs;
 
-/// What the last refresh published for one tenant.
-#[derive(Clone, Copy, Debug)]
+/// One tenant's limits, and what it held when this process started: what its
+/// entry in `live` is made of. What the counts found since is there.
+#[derive(Clone, Copy, Debug, Default)]
 struct Snap {
     limits: Option<Limits>,
     measure: Measure,
+}
+
+impl Snap {
+    fn caps(&self) -> [Option<i64>; 3] {
+        self.limits.map_or([None; 3], |l| l.caps())
+    }
 }
 
 /// Which write bucket a charge spends.
@@ -296,65 +370,219 @@ impl Bucket {
     }
 }
 
-/// What THIS process has done since that refresh, plus the state that must
-/// survive one: the block flags (whose release is hysteretic) and the buckets.
+/// Is a tenant refused more of a resource, and what says that it is full?
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Block {
+    No,
+    /// No count has said so. The calls let in since the last one reach the limit
+    /// by what they were charged, and a `put` over an existing key is charged as
+    /// a new row: there may be room all the same.
+    Assumed,
+    /// A count found the limit reached.
+    Counted,
+}
+
+impl Block {
+    /// What a count that found `held` leaves of it, under the limit `max`.
+    ///
+    /// Block above the cap, release only under the band — `decide_over_storage`
+    /// (`proxy/src/registry.rs:441-449`), including its clause that a subject
+    /// already over on the FIRST pass blocks immediately, because nothing is
+    /// remembered across a restart and the band may only ever delay the RELEASE.
+    ///
+    /// The band is for a tenant that was full. A block that was only assumed ends
+    /// with the first count that finds room: a tenant with 950 rows of 1,000 that
+    /// writes over them all day never is full, and never gets under the band.
+    /// Until 2026-12-23 the band held every block, and refused it for good.
+    fn after(self, held: i64, max: Option<i64>, release_percent: i64) -> Block {
+        let Some(max) = max else { return Block::No };
+        let full = match self {
+            Block::No => held > max,
+            Block::Assumed => held >= max,
+            // i128 so the percentage is exact for any i64 cap, with no overflow
+            // and no float rounding at the boundary this exists to stabilise.
+            Block::Counted => held as i128 > max as i128 * release_percent as i128 / 100,
+        };
+        if full {
+            Block::Counted
+        } else {
+            Block::No
+        }
+    }
+}
+
+/// What a tenant's calls that have not answered yet were charged. Its entry in
+/// `live` and each of those calls share it.
+#[derive(Debug, Default)]
+struct Open([AtomicI64; 3]);
+
+/// What the calls of one tenant are checked against, all of it under one lock:
+/// a charge sees a count that ended with all it changed, or nothing of it.
 #[derive(Debug)]
 struct Live {
-    d_rows: i64,
-    d_bytes: i64,
-    d_timers: i64,
-    blocked_rows: bool,
-    blocked_bytes: bool,
-    blocked_timers: bool,
+    /// The limits on what it holds, as the snapshot has them.
+    caps: [Option<i64>; 3],
+    /// What the last count found. Before the first one it is what the process
+    /// started with, which can be behind and is this node's own group's alone.
+    held: [i64; 3],
+    /// When that count ended. `None`: there was none, and the first write asks
+    /// for one.
+    counted_at: Option<Instant>,
+    /// What the calls let in since then were charged.
+    delta: [i64; 3],
+    /// The part of the delta whose calls have not answered yet: a count that
+    /// begins now can miss their rows.
+    open: Arc<Open>,
+    block: [Block; 3],
+    /// Since when a count is waited for. `None`: none is.
+    due: Option<Instant>,
+    /// A count is under way, or rests before the next one may begin.
+    counting: bool,
     read: Bucket,
     write: Bucket,
     txn_write: Bucket,
 }
 
 impl Live {
-    fn new(k: &Knobs) -> Self {
+    /// The entry of a tenant with the snapshot row `s`, if it has one.
+    fn new(k: &Knobs, s: Option<&Snap>) -> Self {
+        let s = s.copied().unwrap_or_default();
         Live {
-            d_rows: 0,
-            d_bytes: 0,
-            d_timers: 0,
-            blocked_rows: false,
-            blocked_bytes: false,
-            blocked_timers: false,
+            caps: s.caps(),
+            held: s.measure.held(),
+            counted_at: None,
+            delta: [0; 3],
+            open: Arc::default(),
+            block: [Block::No; 3],
+            due: None,
+            counting: false,
             read: Bucket::new(k.read_burst),
             write: Bucket::new(k.write_burst),
             txn_write: Bucket::new(k.txn_write_burst),
         }
     }
+
+    /// Begin anew from `held`. The calls and the count that run now belong to
+    /// what was before: `open` is a new one, so nothing that they do when they
+    /// end touches the calls of after.
+    fn restart(&mut self, held: [i64; 3]) {
+        self.held = held;
+        self.counted_at = None;
+        self.delta = [0; 3];
+        self.open = Arc::default();
+        self.due = None;
+        self.counting = false;
+    }
+
+    fn blocked(&self) -> bool {
+        self.block != [Block::No; 3]
+    }
+
+    /// The part of a delta that a count which begins now covers: what the calls
+    /// that have answered were charged.
+    fn settled(&self, i: usize) -> i64 {
+        // Release in the drop, Acquire here: a call that is seen as ended wrote
+        // before the count reads, and one that is not seen yet stays charged.
+        (self.delta[i] - self.open.0[i].load(Ordering::Acquire)).max(0)
+    }
+
+    /// Charge a call that is let in now with `add`.
+    fn let_in(&mut self, add: [i64; 3]) -> Running {
+        if add == [0; 3] {
+            return Running::default();
+        }
+        for (i, n) in add.into_iter().enumerate().filter(|(_, n)| *n > 0) {
+            self.delta[i] += n;
+            // Relaxed: it is read with `live` locked, as this is done.
+            self.open.0[i].fetch_add(n, Ordering::Relaxed);
+        }
+        Running {
+            open: Some(self.open.clone()),
+            charged: add,
+        }
+    }
+
+    /// Decide the blocks again. It consults the measurement alone: the delta is
+    /// this broker's own and says nothing about whether the tenant as a whole
+    /// has come back under. What has no limit blocks nothing.
+    fn decide(&mut self, release_percent: i64) {
+        self.block = std::array::from_fn(|i| {
+            self.block[i].after(self.held[i], self.caps[i], release_percent)
+        });
+    }
 }
 
 pub struct Quotas {
-    /// Replaced wholesale by each refresh. Read on every gated call, so it is an
-    /// `RwLock` and the write side is one swap per refresh period.
+    /// The limits of each tenant that has a limits row. Read on every gated call,
+    /// before `live` is locked. Written with `live` locked, so an entry there is
+    /// never behind it. Never lock `live` while holding this.
     snapshot: RwLock<HashMap<String, Snap>>,
+    /// Every tenant that called, and every one that is counted.
     live: Mutex<HashMap<String, Live>>,
     k: Knobs,
-    /// Is any tenant above the watermark? Read by the sweeper to decide the
-    /// rollup cadence, so it is an atomic and not a lock.
-    hot: AtomicBool,
-    /// Epoch ms of the last successful refresh, 0 if never. Exposed so an
-    /// operator can see a frozen measurement (§12, "computed_at che invecchia").
-    refreshed_ms: AtomicI64,
-    /// Tenants in the last refresh, for the log line and the gauges.
-    known: AtomicI64,
+    /// The tenants a count was asked for and has not begun, each once.
+    asked: Mutex<Vec<String>>,
+    /// Rung when `asked` gets one more.
+    wake: tokio::sync::Notify,
 }
 
-/// Block above the cap, release only under the band — `decide_over_storage`
-/// (`proxy/src/registry.rs:441-449`) in one line, including its clause that a
-/// subject already over on the FIRST pass blocks immediately, because nothing is
-/// remembered across a restart and the band may only ever delay the RELEASE.
-fn decide_over(blocked: bool, value: i64, max: i64, release_percent: i64) -> bool {
-    if !blocked {
-        return value > max;
+/// One count of a tenant's rows, begun by [`Quotas::start_counts`].
+#[derive(Debug)]
+pub struct Count {
+    pub tenant: String,
+    /// The tenant's limits on rows, bytes and timers: a count may stop once it
+    /// is past all of them.
+    pub caps: [Option<i64>; 3],
+    /// What the calls that had answered when the count began were charged.
+    covers: [i64; 3],
+    /// From the entry it began for ([`Count::is_of`]).
+    open: Arc<Open>,
+}
+
+impl Count {
+    /// Did it begin for `e`? Not when the tenant was deleted and made again
+    /// since: it says nothing then of the calls that `e` has charged.
+    fn is_of(&self, e: &Live) -> bool {
+        Arc::ptr_eq(&self.open, &e.open)
     }
-    // i128 so the percentage is exact for any i64 cap, with no overflow and no
-    // float rounding at the boundary this exists to stabilise.
-    let release_at = (max as i128 * release_percent as i128 / 100) as i64;
-    value > release_at
+}
+
+/// A call that was let in. Keep it until the call has answered and its refund,
+/// if any, is made. Until then no count takes the charge out of the delta: it
+/// may have read the store before the call wrote there.
+///
+/// The end of a call takes no lock and looks up no tenant: it is in the path of
+/// every KV write.
+#[must_use = "the call is taken as answered once this is dropped"]
+#[derive(Debug, Default)]
+pub struct Running {
+    /// `None` for a call that adds nothing.
+    open: Option<Arc<Open>>,
+    charged: [i64; 3],
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let Some(open) = &self.open else { return };
+        for (open, n) in open.0.iter().zip(self.charged) {
+            if n > 0 {
+                open.fetch_sub(n, Ordering::Release);
+            }
+        }
+    }
+}
+
+/// What `GET /api/v1/system/kv-timers` shows of this node's gate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GateStatus {
+    /// Tenants with a limits row.
+    pub tenants: usize,
+    /// Those of them at or above the watermark, by their last count.
+    pub hot: usize,
+    /// How long the oldest count that is due has been waited for, 0 when none
+    /// is: a value that keeps growing means that the counts fail. `None`: no
+    /// tenant has a limit on what it holds, so none is ever counted.
+    pub waited_ms: Option<i64>,
 }
 
 impl Quotas {
@@ -363,9 +591,8 @@ impl Quotas {
             snapshot: RwLock::new(HashMap::new()),
             live: Mutex::new(HashMap::new()),
             k,
-            hot: AtomicBool::new(false),
-            refreshed_ms: AtomicI64::new(0),
-            known: AtomicI64::new(0),
+            asked: Mutex::new(Vec::new()),
+            wake: tokio::sync::Notify::new(),
         })
     }
 
@@ -375,15 +602,15 @@ impl Quotas {
             snapshot: RwLock::new(HashMap::new()),
             live: Mutex::new(HashMap::new()),
             k,
-            hot: AtomicBool::new(false),
-            refreshed_ms: AtomicI64::new(0),
-            known: AtomicI64::new(0),
+            asked: Mutex::new(Vec::new()),
+            wake: tokio::sync::Notify::new(),
         }
     }
 
     // -----------------------------------------------------------------------
-    // The refresh: the only writer of the snapshot, and the only thing that
-    // resets a delta.
+    // The refresh: the limits and the measurement of every tenant at once, when
+    // the process starts. After that `set_limits` brings the limits, and a
+    // count brings one tenant's measurement.
     // -----------------------------------------------------------------------
 
     /// Adopt a measurement.
@@ -409,157 +636,292 @@ impl Quotas {
     /// whose rollup has stopped keeps a frozen `computed_at`, and that is
     /// precisely when the delta must keep accumulating.
     pub fn refresh(&self, rows: Vec<TenantRow>) {
-        let prev: HashMap<String, Measure> = match self.snapshot.read() {
-            Ok(g) => g.iter().map(|(k, v)| (k.clone(), v.measure)).collect(),
-            Err(p) => p
-                .into_inner()
-                .iter()
-                .map(|(k, v)| (k.clone(), v.measure))
-                .collect(),
-        };
         let mut next: HashMap<String, Snap> = HashMap::with_capacity(rows.len());
-        let mut hot = false;
-        {
-            let mut live = match self.live.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
+        for r in rows {
+            let s = Snap {
+                limits: r.limits,
+                measure: r.measure,
             };
-            for r in rows {
-                if let Some(e) = live.get_mut(&r.tenant) {
-                    // The RELEASE half, and it consults the measurement alone:
-                    // the delta is this broker's own and says nothing about
-                    // whether the tenant as a whole has come back under.
-                    if let Some(l) = r.limits {
-                        if let Some(max) = l.max_rows {
-                            e.blocked_rows = decide_over(
-                                e.blocked_rows,
-                                r.measure.kv_rows,
-                                max,
-                                self.k.release_percent,
-                            );
-                        }
-                        if let Some(max) = l.max_bytes {
-                            e.blocked_bytes = decide_over(
-                                e.blocked_bytes,
-                                r.measure.kv_bytes,
-                                max,
-                                self.k.release_percent,
-                            );
-                        }
-                        if let Some(max) = l.max_timers {
-                            e.blocked_timers = decide_over(
-                                e.blocked_timers,
-                                r.measure.timer_rows,
-                                max,
-                                self.k.release_percent,
-                            );
-                        }
-                    } else {
-                        e.blocked_rows = false;
-                        e.blocked_bytes = false;
-                        e.blocked_timers = false;
-                    }
-                    if prev.get(&r.tenant) != Some(&r.measure) {
-                        e.d_rows = 0;
-                        e.d_bytes = 0;
-                        e.d_timers = 0;
-                    }
-                }
-                hot |= is_hot(&r, self.k.hot_ratio);
-                next.insert(
-                    r.tenant,
-                    Snap {
-                        limits: r.limits,
-                        measure: r.measure,
-                    },
-                );
+            next.insert(r.tenant, s);
+        }
+        let mut live = self.live.lock().unwrap_or_else(|p| p.into_inner());
+        let mut snapshot = self.snapshot.write().unwrap_or_else(|p| p.into_inner());
+        for (tenant, e) in live.iter_mut() {
+            let s = next.get(tenant).copied();
+            let prev = snapshot.get(tenant).map(|s| s.measure);
+            if let Some(s) = s.filter(|s| prev != Some(s.measure)) {
+                e.restart(s.measure.held());
             }
+            // One without a row any more has no limits.
+            e.caps = s.unwrap_or_default().caps();
+            e.decide(self.k.release_percent);
         }
-        self.known.store(next.len() as i64, Ordering::Relaxed);
-        if let Ok(mut g) = self.snapshot.write() {
-            *g = next;
-        }
-        self.hot.store(hot, Ordering::Relaxed);
-        self.refreshed_ms
-            .store(crate::util::now_epoch_ms(), Ordering::Relaxed);
+        *snapshot = next;
     }
 
     /// Update one durable RSM grant without replacing every other tenant's
     /// snapshot.  The admin endpoint calls this only after its replicated
     /// `QuotaSet` has applied; boot uses the ordinary wholesale refresh.
     pub fn upsert_limits(&self, tenant: &str, limits: Limits) {
-        let measure = match self.snapshot.read() {
-            Ok(g) => g.get(tenant).map(|s| s.measure).unwrap_or_default(),
-            Err(p) => p
-                .into_inner()
-                .get(tenant)
-                .map(|s| s.measure)
-                .unwrap_or_default(),
-        };
-        match self.snapshot.write() {
-            Ok(mut g) => {
-                g.insert(
-                    tenant.to_string(),
-                    Snap {
-                        limits: Some(limits),
-                        measure,
-                    },
-                );
-                self.known.store(g.len() as i64, Ordering::Relaxed);
-            }
-            Err(p) => {
-                let mut g = p.into_inner();
-                g.insert(
-                    tenant.to_string(),
-                    Snap {
-                        limits: Some(limits),
-                        measure,
-                    },
-                );
-                self.known.store(g.len() as i64, Ordering::Relaxed);
+        let mut live = self.live.lock().unwrap_or_else(|p| p.into_inner());
+        let mut snapshot = self.snapshot.write().unwrap_or_else(|p| p.into_inner());
+        self.adopt(&mut live, &mut snapshot, tenant, limits);
+    }
+
+    /// The limits as the replicated rows say them now: `now` is every tenant
+    /// that has a row. A tenant whose row is gone was deleted, and is forgotten
+    /// as by [`Quotas::remove_tenant`].
+    ///
+    /// Every broker calls this each second with the rows of its own store
+    /// (`handlers/kv_control.rs`), so a limit set through one of them holds on
+    /// all. Until 2026-12-23 the others read the rows when they started and not
+    /// again. Nearly always nothing changed, and this only reads the map.
+    pub fn set_limits(&self, now: Vec<(String, Limits)>) {
+        {
+            let known = self.snapshot.read().unwrap_or_else(|p| p.into_inner());
+            let same =
+                |(t, l): &(String, Limits)| known.get(t).is_some_and(|s| s.limits == Some(*l));
+            if known.len() == now.len() && now.iter().all(same) {
+                return;
             }
         }
-        self.refreshed_ms
-            .store(crate::util::now_epoch_ms(), Ordering::Relaxed);
+        let now: HashMap<String, Limits> = now.into_iter().collect();
+        let mut live = self.live.lock().unwrap_or_else(|p| p.into_inner());
+        let mut snapshot = self.snapshot.write().unwrap_or_else(|p| p.into_inner());
+        snapshot.retain(|tenant, _| {
+            let stays = now.contains_key(tenant);
+            if !stays {
+                live.remove(tenant);
+            }
+            stays
+        });
+        for (tenant, limits) in &now {
+            self.adopt(&mut live, &mut snapshot, tenant, *limits);
+        }
+    }
+
+    /// `tenant`'s limits are `l` from now on. When a limit on what it holds
+    /// changed, its block is decided again and the tenant's rows are counted
+    /// right away. Until 2026-12-23 a tenant that was full stayed refused after
+    /// its limit was raised.
+    fn adopt(
+        &self,
+        live: &mut HashMap<String, Live>,
+        snapshot: &mut HashMap<String, Snap>,
+        tenant: &str,
+        l: Limits,
+    ) {
+        let s = snapshot.entry(tenant.to_string()).or_default();
+        let before = *s;
+        s.limits = Some(l);
+        let (was, caps) = (before.caps(), l.caps());
+        if caps == was {
+            return;
+        }
+        if !l.capped() && !live.contains_key(tenant) {
+            return;
+        }
+        let e = live
+            .entry(tenant.to_string())
+            .or_insert_with(|| Live::new(&self.k, Some(&before)));
+        e.caps = caps;
+        for i in (0..3).filter(|&i| caps[i] != was[i]) {
+            // What had no limit was never counted: its delta is everything
+            // written here since the process started, and says nothing. It begins
+            // with the calls that run now, and the count that follows says the
+            // rest.
+            if was[i].is_none() {
+                e.held[i] = 0;
+                e.delta[i] -= e.settled(i);
+            }
+            e.block[i] = match (was[i], caps[i]) {
+                // The count stopped at the old limit, and says nothing of what is
+                // above it: the tenant stays refused until the next one.
+                (Some(old), Some(max)) if e.held[i] > old && e.held[i] <= max => Block::Assumed,
+                // The band was the old limit's. Under the new one the last count
+                // decides alone, so a raise of a few percent helps at once too.
+                _ => Block::No.after(e.held[i], caps[i], self.k.release_percent),
+            };
+        }
+        if l.capped() {
+            self.ask(tenant, e);
+        }
     }
 
     pub fn remove_tenant(&self, tenant: &str) {
-        match self.snapshot.write() {
-            Ok(mut g) => {
-                g.remove(tenant);
-                self.known.store(g.len() as i64, Ordering::Relaxed);
-            }
-            Err(p) => {
-                let mut g = p.into_inner();
-                g.remove(tenant);
-                self.known.store(g.len() as i64, Ordering::Relaxed);
-            }
+        let mut live = self.live.lock().unwrap_or_else(|p| p.into_inner());
+        let mut snapshot = self.snapshot.write().unwrap_or_else(|p| p.into_inner());
+        snapshot.remove(tenant);
+        live.remove(tenant);
+    }
+
+    // -----------------------------------------------------------------------
+    // The counts: "WHO MEASURES, AND WHEN" at the top of this file.
+    // -----------------------------------------------------------------------
+
+    /// Ask for a count of `tenant`'s rows, unless one is waited for already.
+    fn ask(&self, tenant: &str, e: &mut Live) {
+        if e.due.is_some() {
+            return;
         }
-        match self.live.lock() {
-            Ok(mut g) => {
-                g.remove(tenant);
+        e.due = Some(Instant::now());
+        // One that is over rests first: `count_ended` puts the tenant in line.
+        if !e.counting {
+            self.line_up(tenant);
+        }
+    }
+
+    fn line_up(&self, tenant: &str) {
+        self.asked
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(tenant.to_string());
+        self.wake.notify_one();
+    }
+
+    /// The slow clock, once every [`Quotas::count_every`]: ask for a count of
+    /// each tenant that is refused, wrote here since its last count, or was
+    /// above the watermark then. It reads the limits and nothing else when no
+    /// tenant has one on what it holds.
+    pub fn ask_counts(&self) {
+        let mut live = self.live.lock().unwrap_or_else(|p| p.into_inner());
+        let snapshot = self.snapshot.read().unwrap_or_else(|p| p.into_inner());
+        for (tenant, s) in snapshot.iter() {
+            if s.limits.filter(Limits::capped).is_none() {
+                continue;
             }
-            Err(p) => {
-                p.into_inner().remove(tenant);
+            // One that has not called yet has what the process started with.
+            if !live.contains_key(tenant) && self.is_hot(s.caps(), s.measure.held()) {
+                live.insert(tenant.clone(), Live::new(&self.k, Some(s)));
+            }
+            if let Some(e) = live.get_mut(tenant) {
+                let wrote = (0..3).any(|i| e.settled(i) > 0);
+                if wrote || e.blocked() || self.is_hot(e.caps, e.held) {
+                    self.ask(tenant, e);
+                }
             }
         }
     }
 
-    /// Is any tenant at or above the watermark? The sweeper reads this to decide
-    /// whether the rollup runs on its slow clock or on the refresh clock (§9.3).
+    /// How often [`Quotas::ask_counts`] is to be called.
+    pub fn count_every(&self) -> Duration {
+        self.k.count_every
+    }
+
+    /// Returns once a count was asked for since it last returned.
+    pub async fn count_asked(&self) {
+        self.wake.notified().await;
+    }
+
+    /// The counts that were asked for: each has begun, and is under way until
+    /// [`Quotas::count_ended`].
+    pub fn start_counts(&self) -> Vec<Count> {
+        let asked = std::mem::take(&mut *self.asked.lock().unwrap_or_else(|p| p.into_inner()));
+        if asked.is_empty() {
+            return Vec::new();
+        }
+        let mut live = self.live.lock().unwrap_or_else(|p| p.into_inner());
+        let mut out = Vec::with_capacity(asked.len());
+        for tenant in asked {
+            // Deleted since, or in line twice as it was deleted and made again.
+            let Some(e) = live.get_mut(&tenant).filter(|e| !e.counting) else {
+                continue;
+            };
+            if e.caps == [None; 3] {
+                // Its limit went away since.
+                e.due = None;
+                continue;
+            }
+            e.counting = true;
+            out.push(Count {
+                caps: e.caps,
+                covers: std::array::from_fn(|i| e.settled(i)),
+                open: e.open.clone(),
+                tenant,
+            });
+        }
+        out
+    }
+
+    /// Count `c` found `m`: what it covers leaves the delta, and the blocks are
+    /// decided again. When the limits changed while it ran, it stopped at the
+    /// old ones and says nothing about the new: another one follows.
+    pub fn counted(&self, c: &Count, m: Measure) {
+        let mut live = self.live.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(e) = live.get_mut(&c.tenant).filter(|e| c.is_of(e)) else {
+            return;
+        };
+        if e.caps != c.caps {
+            return;
+        }
+        e.held = m.held();
+        e.counted_at = Some(Instant::now());
+        for (delta, covered) in e.delta.iter_mut().zip(c.covers) {
+            *delta = (*delta - covered).max(0);
+        }
+        e.decide(self.k.release_percent);
+        e.due = None;
+    }
+
+    /// Count `c` is over, and so is the rest after it: the next one of its
+    /// tenant may begin. It does at once when one is due, and after a count that
+    /// failed one is.
+    pub fn count_ended(&self, c: Count) {
+        let mut live = self.live.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(e) = live.get_mut(&c.tenant).filter(|e| c.is_of(e)) {
+            e.counting = false;
+            if e.due.is_some() {
+                self.line_up(&c.tenant);
+            }
+        }
+    }
+
+    /// How long a count of `tenant`'s rows has been waited for: zero when none
+    /// is.
+    pub fn waited(&self, tenant: &str) -> Duration {
+        let live = self.live.lock().unwrap_or_else(|p| p.into_inner());
+        live.get(tenant)
+            .and_then(|e| e.due)
+            .map_or(Duration::ZERO, |due| due.elapsed())
+    }
+
+    /// Is any tenant at or above the watermark (§9.3)?
     pub fn hot(&self) -> bool {
-        self.hot.load(Ordering::Relaxed)
+        self.status().hot > 0
     }
 
-    /// Epoch ms of the last refresh, 0 if the gate has never seen a measurement.
-    pub fn refreshed_ms(&self) -> i64 {
-        self.refreshed_ms.load(Ordering::Relaxed)
+    /// Is a tenant that holds `held` at or above the watermark on any capped
+    /// resource? An unlimited resource has no ratio: 0, never a division by zero
+    /// and never a fake 1.0 (the same rule `kv_usage_step_v1` applies to the
+    /// gauges).
+    fn is_hot(&self, caps: [Option<i64>; 3], held: [i64; 3]) -> bool {
+        caps.into_iter().zip(held).any(|(max, v)| match max {
+            Some(m) if m > 0 => v as f64 / m as f64 >= self.k.hot_ratio,
+            _ => false,
+        })
     }
 
-    /// Tenants in the last snapshot — the log line's number, not a gauge with a
-    /// tenant label (§14.1).
-    pub fn known(&self) -> i64 {
-        self.known.load(Ordering::Relaxed)
+    /// What `GET /api/v1/system/kv-timers` shows of this gate.
+    pub fn status(&self) -> GateStatus {
+        let live = self.live.lock().unwrap_or_else(|p| p.into_inner());
+        let snapshot = self.snapshot.read().unwrap_or_else(|p| p.into_inner());
+        let hot = snapshot
+            .iter()
+            .filter(|(tenant, s)| match live.get(*tenant) {
+                Some(e) => self.is_hot(e.caps, e.held),
+                None => self.is_hot(s.caps(), s.measure.held()),
+            });
+        let counts = snapshot
+            .values()
+            .filter_map(|s| s.limits)
+            .any(|l| l.capped());
+        let oldest = live.values().filter_map(|e| e.due).min();
+        let waited = oldest.map_or(Duration::ZERO, |due| due.elapsed());
+        GateStatus {
+            tenants: snapshot.len(),
+            hot: hot.count(),
+            waited_ms: counts.then_some(waited.as_millis() as i64),
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -580,20 +942,30 @@ impl Quotas {
     /// A KV write, charged at its upper bound. `add_rows`/`add_bytes` are what
     /// the call could ADD; a call that adds neither is a delete or an in-place
     /// update and is never refused on occupancy.
-    pub fn charge_kv_write(&self, tenant: &str, add_rows: i64, add_bytes: i64) -> Verdict {
-        self.charge(tenant, add_rows, add_bytes, 0, Lane::Route)
+    pub fn begin_kv_write(
+        &self,
+        tenant: &str,
+        add_rows: i64,
+        add_bytes: i64,
+    ) -> Result<Running, Verdict> {
+        self.charge(tenant, [add_rows, add_bytes, 0], Lane::Route)
     }
 
     /// The KV writes of one transaction: the same grant and occupancy as
-    /// [`Quotas::charge_kv_write`], the transaction bucket's rate.
-    pub fn charge_kv_txn_write(&self, tenant: &str, add_rows: i64, add_bytes: i64) -> Verdict {
-        self.charge(tenant, add_rows, add_bytes, 0, Lane::Txn)
+    /// [`Quotas::begin_kv_write`], the transaction bucket's rate.
+    pub fn begin_kv_txn_write(
+        &self,
+        tenant: &str,
+        add_rows: i64,
+        add_bytes: i64,
+    ) -> Result<Running, Verdict> {
+        self.charge(tenant, [add_rows, add_bytes, 0], Lane::Txn)
     }
 
     /// A timer schedule, `n` timers. A reschedule counts as a schedule: it is the
     /// same upsert and, at schedule time, indistinguishable (§9.7).
-    pub fn charge_timers(&self, tenant: &str, n: i64) -> Verdict {
-        self.charge(tenant, 0, 0, n, Lane::Route)
+    pub fn begin_timers(&self, tenant: &str, n: i64) -> Result<Running, Verdict> {
+        self.charge(tenant, [0, 0, n], Lane::Route)
     }
 
     /// §9.6 — never blocked, by anything, ever. Not by quota, not by a grant, not
@@ -624,14 +996,18 @@ impl Quotas {
     /// refund that could take a delta negative would be a credit the tenant
     /// could bank against a later burst.
     pub fn refund(&self, tenant: &str, rows: i64, bytes: i64, timers: i64) {
+        let back = [rows, bytes, timers];
+        if back == [0; 3] {
+            return;
+        }
         let mut live = match self.live.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
         if let Some(e) = live.get_mut(tenant) {
-            e.d_rows = (e.d_rows - rows).max(0);
-            e.d_bytes = (e.d_bytes - bytes).max(0);
-            e.d_timers = (e.d_timers - timers).max(0);
+            for (delta, n) in e.delta.iter_mut().zip(back) {
+                *delta = (*delta - n).max(0);
+            }
         }
     }
 
@@ -639,39 +1015,30 @@ impl Quotas {
     // Internals.
     // -----------------------------------------------------------------------
 
-    fn charge(
-        &self,
-        tenant: &str,
-        add_rows: i64,
-        add_bytes: i64,
-        add_timers: i64,
-        lane: Lane,
-    ) -> Verdict {
+    /// `add`: rows, bytes, timers. Every write of every tenant comes through
+    /// here, one at a time once `live` is locked. So nothing is done under that
+    /// lock that can be done before it, and the end of the call does not take it
+    /// a second time ([`Running`]).
+    fn charge(&self, tenant: &str, add: [i64; 3], lane: Lane) -> Result<Running, Verdict> {
         // Rung 3, before anything else is spent: no grant, no answer.
         let snap = match self.snapshot.read() {
             Ok(g) => g.get(tenant).copied(),
             Err(p) => p.into_inner().get(tenant).copied(),
         };
         match snap.map(|s| s.limits) {
-            None if self.k.require_grant => return Verdict::NotGranted,
-            Some(Some(l)) if !l.enabled => return Verdict::NotGranted,
+            None if self.k.require_grant => return Err(Verdict::NotGranted),
+            Some(Some(l)) if !l.enabled => return Err(Verdict::NotGranted),
             _ => {}
         }
+        let now = Instant::now();
 
         let mut live = match self.live.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        // Rung 2 of §9.4: the cap denies. A tenant the control plane knows about
-        // is exempt — the map is bounded for it by whoever wrote the row, and the
-        // attack this defends against is an INVENTED id, not a configured one.
-        let known = snap.is_some();
-        if !live.contains_key(tenant) && !known && live.len() >= self.k.cap {
-            return Verdict::NoRoom;
-        }
-        let e = live
-            .entry(tenant.to_string())
-            .or_insert_with(|| Live::new(&self.k));
+        let Some(e) = self.entry(&mut live, tenant) else {
+            return Err(Verdict::NoRoom);
+        };
 
         // Rung 1: the bucket, before the occupancy test, because a client over
         // its rate must hear 429 ("slow down") and not 403 ("you are full").
@@ -685,7 +1052,7 @@ impl Quotas {
                 .take(self.k.txn_write_rate, self.k.txn_write_burst),
         };
         if v != Verdict::Allow {
-            return v;
+            return Err(v);
         }
 
         // Rung 6: occupancy, and it is ONLY ever the blocking half.
@@ -698,33 +1065,46 @@ impl Quotas {
         // and the gate would then oscillate, admitting one more write per call
         // for ever. That failure passes every static reading of the code and
         // shows up only as a quota that leaks; `quota_overshoot.rs` case 2 is
-        // what pins it. The release lives in `refresh`, against the true
-        // measurement, with the band.
+        // what pins it. The release lives in `counted`, against the true
+        // measurement (`Block::after`). All a charge does for it is ask for the
+        // count.
         //
         // A call that adds nothing cannot take anyone over, so deletes and
         // in-place updates never reach this test at all (§9.5).
-        if let Some(Some(l)) = snap.map(|s| s.limits) {
-            let m = snap.map(|s| s.measure).unwrap_or_default();
-            let held = (
-                m.kv_rows + e.d_rows,
-                m.kv_bytes + e.d_bytes,
-                m.timer_rows + e.d_timers,
-            );
-            if over(&mut e.blocked_rows, add_rows, held.0, l.max_rows) {
-                return Verdict::OverQuota(Resource::KvRows);
-            }
-            if over(&mut e.blocked_bytes, add_bytes, held.1, l.max_bytes) {
-                return Verdict::OverQuota(Resource::KvBytes);
-            }
-            if over(&mut e.blocked_timers, add_timers, held.2, l.max_timers) {
-                return Verdict::OverQuota(Resource::Timers);
-            }
+        let add = add.map(|n| n.max(0));
+        let was_blocked = e.blocked();
+        let full =
+            (0..3).find(|&i| over(&mut e.block[i], add[i], e.held[i], e.delta[i], e.caps[i]));
+        let old = e
+            .counted_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= self.k.count_every);
+        let just_blocked = full.is_some() && !was_blocked;
+        if count_helps(e, add, old || just_blocked) {
+            self.ask(tenant, e);
         }
+        match full {
+            Some(i) => Err(Verdict::OverQuota(RESOURCES[i])),
+            None => Ok(e.let_in(add)),
+        }
+    }
 
-        e.d_rows += add_rows.max(0);
-        e.d_bytes += add_bytes.max(0);
-        e.d_timers += add_timers.max(0);
-        Verdict::Allow
+    /// `tenant`'s entry, made with its first call. `None`: there is no room for
+    /// one more.
+    fn entry<'a>(&self, live: &'a mut HashMap<String, Live>, tenant: &str) -> Option<&'a mut Live> {
+        if !live.contains_key(tenant) {
+            // Read with `live` locked: a limit that changes now finds the entry.
+            let snapshot = self.snapshot.read().unwrap_or_else(|p| p.into_inner());
+            let known = snapshot.get(tenant);
+            // Rung 2 of §9.4: the cap denies. A tenant the control plane knows
+            // about is exempt — the map is bounded for it by whoever wrote the
+            // row, and the attack this defends against is an INVENTED id, not a
+            // configured one.
+            if known.is_none() && live.len() >= self.k.cap {
+                return None;
+            }
+            live.insert(tenant.to_string(), Live::new(&self.k, known));
+        }
+        live.get_mut(tenant)
     }
 
     /// Shared preamble for the read gate: resolve the snapshot, honour the cap,
@@ -741,13 +1121,10 @@ impl Quotas {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        if !live.contains_key(tenant) && snap.is_none() && live.len() >= self.k.cap {
-            return Verdict::NoRoom;
+        match self.entry(&mut live, tenant) {
+            Some(e) => f(&self.k, &snap, e),
+            None => Verdict::NoRoom,
         }
-        let e = live
-            .entry(tenant.to_string())
-            .or_insert_with(|| Live::new(&self.k));
-        f(&self.k, &snap, e)
     }
 
     // ---- test-only introspection ------------------------------------------
@@ -762,8 +1139,43 @@ impl Quotas {
         self.live
             .lock()
             .ok()
-            .and_then(|g| g.get(tenant).map(|e| (e.d_rows, e.d_bytes, e.d_timers)))
+            .and_then(|g| g.get(tenant).map(|e| (e.delta[0], e.delta[1], e.delta[2])))
             .unwrap_or((0, 0, 0))
+    }
+
+    /// Run `f` while a call that begins, or anything else that needs the gate's
+    /// lock, has to wait.
+    #[cfg(test)]
+    pub(crate) fn while_locked<T>(&self, f: impl FnOnce() -> T) -> T {
+        let _live = self.live.lock().unwrap_or_else(|p| p.into_inner());
+        f()
+    }
+
+    /// [`Quotas::begin_kv_write`], by a call that has answered when this returns.
+    #[cfg(test)]
+    pub(crate) fn charge_kv_write(&self, tenant: &str, add_rows: i64, add_bytes: i64) -> Verdict {
+        let call = self.begin_kv_write(tenant, add_rows, add_bytes);
+        call.err().unwrap_or(Verdict::Allow)
+    }
+
+    /// [`Quotas::begin_kv_txn_write`], by a call that has answered when this
+    /// returns.
+    #[cfg(test)]
+    pub(crate) fn charge_kv_txn_write(
+        &self,
+        tenant: &str,
+        add_rows: i64,
+        add_bytes: i64,
+    ) -> Verdict {
+        let call = self.begin_kv_txn_write(tenant, add_rows, add_bytes);
+        call.err().unwrap_or(Verdict::Allow)
+    }
+
+    /// [`Quotas::begin_timers`], by a call that has answered when this returns.
+    #[cfg(test)]
+    pub(crate) fn charge_timers(&self, tenant: &str, n: i64) -> Verdict {
+        let call = self.begin_timers(tenant, n);
+        call.err().unwrap_or(Verdict::Allow)
     }
 
     /// THE REJECTED DESIGN, kept only so `quota_overshoot.rs` can measure it.
@@ -786,36 +1198,43 @@ impl Quotas {
     }
 }
 
-/// One resource's blocking half: already blocked stays blocked (only a refresh
+/// One resource's blocking half: already blocked stays blocked (only a count
 /// releases), and otherwise the test is "would THIS call take the tenant over?".
 /// A call that adds nothing, or a resource with no cap, never blocks.
-fn over(blocked: &mut bool, add: i64, held: i64, max: Option<i64>) -> bool {
+fn over(block: &mut Block, add: i64, held: i64, delta: i64, max: Option<i64>) -> bool {
     if add <= 0 {
         return false;
     }
     let Some(max) = max else { return false };
-    if *blocked {
+    if *block != Block::No {
         return true;
     }
-    if held + add > max {
-        *blocked = true;
+    if held + delta + add > max {
+        *block = if held >= max {
+            Block::Counted
+        } else {
+            Block::Assumed
+        };
         return true;
     }
     false
 }
 
-/// Is this tenant at or above the watermark on any capped resource? An
-/// unlimited resource has no ratio: 0, never a division by zero and never a
-/// fake 1.0 (the same rule `kv_usage_step_v1` applies to the gauges).
-fn is_hot(r: &TenantRow, ratio: f64) -> bool {
-    let Some(l) = r.limits else { return false };
-    let over = |v: i64, max: Option<i64>| match max {
-        Some(m) if m > 0 => v as f64 / m as f64 >= ratio,
+/// Is a count of this tenant's rows worth asking for, now that a call wants to
+/// add `add`? Only for what is limited and added to. `anyway`: there is a reason
+/// whatever the delta is. Else the delta decides: it took half of the room the
+/// last count left, or leaves too little of it for this call. A delta of calls
+/// that all still run is no reason, as a count takes none of them out.
+fn count_helps(e: &Live, add: [i64; 3], anyway: bool) -> bool {
+    (0..3).any(|i| match e.caps[i] {
+        Some(max) if add[i] > 0 => {
+            let room = max.saturating_sub(e.held[i]);
+            let half = e.delta[i].saturating_mul(2) >= room;
+            let too_much = e.delta[i].saturating_add(add[i]) > room;
+            anyway || ((half || too_much) && e.settled(i) > 0)
+        }
         _ => false,
-    };
-    over(r.measure.kv_rows, l.max_rows)
-        || over(r.measure.kv_bytes, l.max_bytes)
-        || over(r.measure.timer_rows, l.max_timers)
+    })
 }
 
 fn read_rate(k: &Knobs, snap: &Option<Snap>) -> (u32, u32) {
@@ -839,7 +1258,8 @@ fn write_rate(k: &Knobs, snap: &Option<Snap>) -> (u32, u32) {
 }
 
 // ===========================================================================
-// The refresh loop (§9.3): one read, on its own clock, on EVERY broker.
+// The loop that brings the limits and takes the counts runs on EVERY broker:
+// `handlers/kv_control.rs`.
 // ===========================================================================
 
 /// Build the gate from the resolved configuration.
@@ -855,6 +1275,7 @@ pub fn from_config(cfg: &crate::config::Config) -> Arc<Quotas> {
         txn_write_rate: cfg.kv_txn_write_rate,
         txn_write_burst: cfg.kv_txn_write_burst,
         hot_ratio: cfg.kv_quota_hot_percent as f64 / 100.0,
+        count_every: Duration::from_secs(cfg.kv_quota_count_s),
     })
 }
 

@@ -1127,6 +1127,39 @@ impl GroupRouter {
         Ok(Value::Array(all).to_string())
     }
 
+    /// What the tenant holds in every group it has a namespace in, added up:
+    /// each group counts what it serves. A group that cannot be asked fails
+    /// the whole count, as a sum without it would be too low.
+    pub(super) async fn ns_kv_usage(&self, ctx: ReqCtx, caps: KvCaps) -> Result<KvUsage, RsmError> {
+        // The tenant's catalog is read now: this node's copy of it can be older
+        // than a move, and would name the group the namespace left.
+        let Some(cat) = self.read_home(&next_ctx(&ctx)).await else {
+            return Err(RsmError::Retry { leader_hint: None });
+        };
+        let mut numbers: Vec<usize> = cat.namespaces.values().copied().collect();
+        numbers.push(self.default_group(&ctx.tenant));
+        numbers.sort_unstable();
+        numbers.dedup();
+        let mut groups = Vec::with_capacity(numbers.len());
+        for g in numbers {
+            // A sub-cluster this node has not learned of yet.
+            let Some(group) = self.group_opt(g) else {
+                return Err(RsmError::Retry { leader_hint: None });
+            };
+            groups.push(group);
+        }
+        let counts = groups.iter().map(|g| g.kv_usage(next_ctx(&ctx), caps));
+        let mut sum = KvUsage::default();
+        for count in futures_util::future::join_all(counts).await {
+            let count = count?;
+            sum.rows = sum.rows.saturating_add(count.rows);
+            sum.bytes = sum.bytes.saturating_add(count.bytes);
+            sum.timers = sum.timers.saturating_add(count.timers);
+            sum.took = sum.took.max(count.took);
+        }
+        Ok(sum)
+    }
+
     /// The one group every op of a timer call lives in: its queue's.
     fn timers_group(&self, cat: &Catalog, tenant: &str, ops: &[Value]) -> Result<usize, RsmError> {
         let mut group: Option<usize> = None;

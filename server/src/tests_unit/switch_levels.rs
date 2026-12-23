@@ -53,6 +53,19 @@ fn full_quotas() -> Quotas {
     q
 }
 
+/// What `decide` says to a call that has answered as soon as it began.
+fn decide(
+    sw: &Switches,
+    q: &Quotas,
+    tenant: &str,
+    surface: Surface,
+    add_rows: i64,
+    add_bytes: i64,
+) -> Answer {
+    let call = super::decide(sw, q, tenant, surface, add_rows, add_bytes);
+    call.err().unwrap_or(Answer::Allow)
+}
+
 /// A FRESH PROCESS SERVES EVERY SURFACE. This is what replaces the old rung-one
 /// test: there is no configuration, no argument to `Switches` and no
 /// environment variable that can produce a broker where one of these is missing,

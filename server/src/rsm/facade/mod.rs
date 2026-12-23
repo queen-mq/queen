@@ -1085,8 +1085,9 @@ pub struct RsmBootstrap {
     pub ephemeral_enabled: bool,
     pub ephemeral_configs: Vec<(String, String, serde_json::Value)>,
     /// Durable grants restored before the HTTP listener opens.  KV tuples also
-    /// carry the exact live occupancy at this checkpoint, which seeds the
-    /// existing admission gate's measurement.
+    /// carry what the tenant holds in this group at this checkpoint (rows,
+    /// bytes, timers: what the grant limits, as [`KvUsage`] counts it), which
+    /// seeds the admission gate's measurement.
     pub kv_grants: Vec<(String, crate::rsm::effect::QuotaGrant, i64, i64, i64)>,
     pub ephemeral_grants: Vec<(String, crate::rsm::effect::QuotaGrant)>,
 }
@@ -1493,6 +1494,16 @@ pub trait Rsm: Send + Sync {
         Err(KvFailure::Rsm(RsmError::Unsupported))
     }
 
+    /// How much the tenant holds now, in every sub-cluster it has a namespace
+    /// in: KV rows that have not expired, the bytes of their values, pending
+    /// timers. It covers every write that was answered before the call,
+    /// through any node. The store keeps no such counts, so this walks the
+    /// tenant's rows: the quota gate asks for it (`handlers/kv_control.rs`),
+    /// and only for a tenant with a limit.
+    async fn kv_usage(&self, _ctx: ReqCtx, _caps: KvCaps) -> Result<KvUsage, RsmError> {
+        Err(RsmError::Unsupported)
+    }
+
     /// A membership change of raft group `group` alone (`?group=g` on the
     /// membership routes): the group router's, on a node of several groups.
     /// The default is the whole node's change.
@@ -1759,6 +1770,13 @@ pub trait Rsm: Send + Sync {
         None
     }
 
+    /// The KV and timer control rows as THIS node has applied them: the three
+    /// switches and the limits. Read every second by every node, so a switch
+    /// or a limit set through another node holds on this one too. It reads
+    /// these rows only, never the KV rows. `None`: nothing stored to read.
+    fn kv_control(&self) -> Option<KvControl> {
+        None
+    }
 
     /// Every grant and switch of this node's group, with every change the group
     /// has taken until now (`rsm/limits.rs`). A report compares them with the
@@ -1920,6 +1938,51 @@ pub struct EphControl {
     pub enabled_at_us: i64,
     pub configs: Vec<(String, String, serde_json::Value)>,
     pub grants: Vec<(String, crate::rsm::effect::QuotaGrant)>,
+}
+
+
+/// [`Rsm::kv_control`]'s answer.
+#[derive(Clone, Debug)]
+pub struct KvControl {
+    pub kv_enabled: bool,
+    pub timers_schedule_enabled: bool,
+    pub timers_fire_enabled: bool,
+    pub grants: Vec<(String, crate::rsm::effect::QuotaGrant)>,
+}
+
+/// The limits [`Rsm::kv_usage`] counts for: rows are walked only for what has
+/// one, and the walk stops once it is past all of them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KvCaps {
+    pub rows: Option<i64>,
+    pub bytes: Option<i64>,
+    pub timers: Option<i64>,
+}
+
+impl KvCaps {
+    /// What `grant` limits. One that is switched off lets nothing in, so there
+    /// is nothing to count for it.
+    pub fn of(grant: &crate::rsm::effect::QuotaGrant) -> KvCaps {
+        if !grant.enabled {
+            return KvCaps::default();
+        }
+        KvCaps {
+            rows: grant.max_rows,
+            bytes: grant.max_bytes,
+            timers: grant.max_timers,
+        }
+    }
+}
+
+/// [`Rsm::kv_usage`]'s answer. Past a limit it means "at least this much", and
+/// what has no limit is not counted to its end.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KvUsage {
+    pub rows: i64,
+    pub bytes: i64,
+    pub timers: i64,
+    /// How long the walk over the rows took, without the waits before it.
+    pub took: Duration,
 }
 
 // ---------------------------------------------------------------------------

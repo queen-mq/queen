@@ -292,6 +292,13 @@ enum Call {
     ChangeMembership {
         change: String,
     },
+    /// What the tenant holds in the group, counted up to these limits
+    /// ([`KvCaps`]).
+    KvUsage {
+        rows: Option<i64>,
+        bytes: Option<i64>,
+        timers: Option<i64>,
+    },
 }
 
 impl Call {
@@ -580,6 +587,13 @@ enum Answer {
     Moving(serde_bytes::ByteBuf),
     /// The catalog's answer (`crate::rsm::catalog::ClusterOut`, JSON text).
     Cluster(String),
+    /// [`KvUsage`].
+    KvUsage {
+        rows: i64,
+        bytes: i64,
+        timers: i64,
+        took_us: u64,
+    },
 }
 
 fn encode<T: Serialize>(v: &T) -> Result<Vec<u8>, String> {
@@ -998,6 +1012,26 @@ async fn run(g: &dyn Rsm, ctx: ReqCtx, call: Call) -> Answer {
             },
             Err(e) => err(e),
         },
+        Call::KvUsage {
+            rows,
+            bytes,
+            timers,
+        } => {
+            let caps = KvCaps {
+                rows,
+                bytes,
+                timers,
+            };
+            match g.kv_usage(ctx, caps).await {
+                Ok(u) => Answer::KvUsage {
+                    rows: u.rows,
+                    bytes: u.bytes,
+                    timers: u.timers,
+                    took_us: u.took.as_micros() as u64,
+                },
+                Err(e) => err(e),
+            }
+        }
     }
 }
 
@@ -1482,6 +1516,28 @@ impl Rsm for RemoteGroup {
         match self.kv_call(&ctx, Call::KvNamespaces).await? {
             Answer::Body(b) => Ok(b),
             other => Err(KvFailure::Rsm(unexpected(&other))),
+        }
+    }
+    async fn kv_usage(&self, ctx: ReqCtx, caps: KvCaps) -> Result<KvUsage, RsmError> {
+        let call = Call::KvUsage {
+            rows: caps.rows,
+            bytes: caps.bytes,
+            timers: caps.timers,
+        };
+        match self.send(&ctx, call).await? {
+            Answer::KvUsage {
+                rows,
+                bytes,
+                timers,
+                took_us,
+            } => Ok(KvUsage {
+                rows,
+                bytes,
+                timers,
+                took: Duration::from_micros(took_us),
+            }),
+            Answer::Err(e) => Err(e.error()),
+            other => Err(unexpected(&other)),
         }
     }
     async fn cluster(

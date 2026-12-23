@@ -108,6 +108,9 @@ mod connectors;
 mod data;
 // PLAN_KV_TIMERS.md §8.1 — the KV and timer HTTP surfaces.
 mod kv;
+// Their limits and switches on every node, and what the limits are checked
+// against.
+pub(crate) mod kv_control;
 // `POST /api/v1/locks`: locks and semaphores, as KV calls (`crate::locks`).
 mod locks;
 // EPHEMERAL_QUEUES.md §3.3 — the three hot verbs of the RAM-class queues.
@@ -131,6 +134,7 @@ pub use connectors::*;
 pub use data::*;
 pub use ephemeral::*;
 pub use kv::*;
+pub use kv_control::spawn_kv_control;
 pub use locks::*;
 // The embedded API (src/embedded) calls these; the binary serves the same
 // routes through the facade fallback (`handlers::raft::raft_fallback`).

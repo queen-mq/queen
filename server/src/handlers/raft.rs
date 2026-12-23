@@ -495,16 +495,18 @@ pub(crate) async fn dispatch_transaction(
     let kv_charge = match transaction_kv_ops(&body) {
         Some(ops) if !facade && kv_ops_write(&ops) => {
             let (rows, bytes) = super::kv::write_footprint(&ops);
-            if let Some(resp) = super::kv::gated(
+            match super::kv::gated(
                 st,
                 tenant,
                 crate::switches::Surface::KvTxnWrite,
                 rows,
                 bytes,
             ) {
-                return resp;
+                // Charged until the call has answered: no count takes it out
+                // before.
+                Ok(running) => Some((running, rows, bytes)),
+                Err(resp) => return resp,
             }
-            Some((rows, bytes))
         }
         _ => None,
     };
@@ -516,9 +518,9 @@ pub(crate) async fn dispatch_transaction(
         Ok(out) => {
             // A refused body or a rolled-back bundle wrote nothing: the
             // charge goes back, as on the KV route.
-            if let Some((rows, bytes)) = kv_charge {
+            if let Some((_, rows, bytes)) = &kv_charge {
                 if out.status != 200 || txn_rolled_back(&out.body) {
-                    st.quota.refund(tenant, rows, bytes, 0);
+                    st.quota.refund(tenant, *rows, *bytes, 0);
                 }
             }
             json(
@@ -533,8 +535,8 @@ pub(crate) async fn dispatch_transaction(
                 e,
                 RsmError::Timeout | RsmError::Retry { .. } | RsmError::InDoubt
             );
-            if let (Some((rows, bytes)), false) = (kv_charge, unknown) {
-                st.quota.refund(tenant, rows, bytes, 0);
+            if let (Some((_, rows, bytes)), false) = (&kv_charge, unknown) {
+                st.quota.refund(tenant, *rows, *bytes, 0);
             }
             err_response(e)
         }
@@ -2197,12 +2199,15 @@ pub(crate) async fn dispatch_api(
         body: body.to_vec(),
     };
     match st.rsm.api(ctx, req).await {
-        Ok(out) => {
+        Ok(mut out) => {
             let status =
                 StatusCode::from_u16(out.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
             if status.is_success() {
                 #[cfg(feature = "server")]
                 apply_local_control(st, method, path, tenant, &body, &out.body).await;
+                if path == "/api/v1/system/kv-timers" {
+                    out.body = super::kv_control::with_gate_status(&st.quota, out.body);
+                }
             }
             api_body(status, out)
         }
@@ -2334,7 +2339,7 @@ pub(crate) fn percent_encode(value: &str) -> String {
     out
 }
 
-fn quota_limits(grant: &crate::rsm::effect::QuotaGrant) -> crate::quota::Limits {
+pub(super) fn quota_limits(grant: &crate::rsm::effect::QuotaGrant) -> crate::quota::Limits {
     crate::quota::Limits {
         enabled: grant.enabled,
         max_rows: grant.max_rows,

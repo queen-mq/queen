@@ -295,6 +295,15 @@ fn the_block_is_immediate_and_the_release_waits_for_the_band() {
         Verdict::OverQuota(Resource::KvRows)
     );
 
+    // The next measurement finds it full. One that found room would end the
+    // block: until then only this broker's own count of its writes says that
+    // the tenant is full (`tests_unit/kv_control.rs`).
+    q.refresh(vec![row(
+        T,
+        Some(limits(Some(100), None, None)),
+        measure(100, 0, 0),
+    )]);
+
     // A measurement that merely dips under the cap does NOT release: 95 > 90.
     q.refresh(vec![row(
         T,

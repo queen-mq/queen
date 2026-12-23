@@ -154,9 +154,11 @@ pub async fn handle_locks_batch(
     } else {
         Surface::KvRead
     };
-    if let Some(resp) = gated(&st, tenant.as_str(), surface, rows, bytes) {
-        return resp;
-    }
+    // Charged until the call has answered: no count takes it out before.
+    let _running = match gated(&st, tenant.as_str(), surface, rows, bytes) {
+        Ok(running) => running,
+        Err(resp) => return resp,
+    };
 
     use crate::metrics::KvResult;
     use crate::rsm::facade::Deadline;

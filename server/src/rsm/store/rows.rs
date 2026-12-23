@@ -961,6 +961,17 @@ pub fn kv_decode(b: &[u8]) -> Result<KvRow, CodecError> {
     Ok(row)
 }
 
+/// The length of a KV row's value, and when the row expires: all that a count
+/// of a tenant's rows needs, read without copying the value.
+pub fn kv_size(b: &[u8]) -> Result<(usize, Option<i64>), CodecError> {
+    let mut r = Reader::new(b);
+    expect_v1(&mut r, "kv row version")?;
+    let len = r.u32("value")? as usize;
+    r.skip(len, "value")?;
+    r.u64("version")?;
+    Ok((len, r.opt_i64("expires_at")?))
+}
+
 /// The value of a `kv_expiry` row: the [`super::keys::kv`] key of the row it
 /// indexes, so the sweep can name the row without a reverse index.
 pub fn kv_expiry_encode(kv_key: &[u8]) -> Vec<u8> {

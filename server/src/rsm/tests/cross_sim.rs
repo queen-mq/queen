@@ -575,6 +575,9 @@ impl Rsm for FaultyRsm {
     async fn kv_namespaces(&self, ctx: ReqCtx) -> Result<String, KvFailure> {
         self.inner.kv_namespaces(ctx).await
     }
+    async fn kv_usage(&self, ctx: ReqCtx, caps: KvCaps) -> Result<KvUsage, RsmError> {
+        self.inner.kv_usage(ctx, caps).await
+    }
     async fn raft_change_group_membership(
         &self,
         ctx: ReqCtx,
@@ -751,6 +754,9 @@ impl Rsm for FaultyRsm {
     }
     fn ephemeral_control(&self) -> Option<EphControl> {
         self.inner.ephemeral_control()
+    }
+    fn kv_control(&self) -> Option<KvControl> {
+        self.inner.kv_control()
     }
 }
 

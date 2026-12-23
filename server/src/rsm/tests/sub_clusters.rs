@@ -39,6 +39,8 @@ use super::ports::free_port_runs;
 use super::retry::{api_until_answered, until_answered};
 mod retired;
 mod subscription;
+mod taken_back;
+mod usage;
 
 const TENANT: &str = "acme";
 const TOKEN: &str = "the-sub-clusters-token";

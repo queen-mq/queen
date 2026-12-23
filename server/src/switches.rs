@@ -73,7 +73,7 @@ use std::sync::Arc;
 
 #[cfg(test)]
 use crate::quota::{Limits, Measure, TenantRow, TestKnobs};
-use crate::quota::{Quotas, Verdict};
+use crate::quota::{Quotas, Running, Verdict};
 
 pub struct Switches {
     kv_on: AtomicBool,
@@ -385,6 +385,9 @@ impl Answer {
 ///
 /// `add_rows` / `add_bytes` are the upper bound this call could add, and are
 /// ignored for every surface but `KvWrite` and `KvTxnWrite`.
+///
+/// `Ok` is the call as the quota gate has charged it: keep it until the call has
+/// answered. `Err` is what refuses the call.
 pub fn decide(
     sw: &Switches,
     q: &Quotas,
@@ -392,7 +395,7 @@ pub fn decide(
     surface: Surface,
     add_rows: i64,
     add_bytes: i64,
-) -> Answer {
+) -> Result<Running, Answer> {
     // RUNG 1 — the operator's runtime switch. The cancel and the timer reads are
     // NOT on it: §9.6 makes the cancel unblockable, and a peek that answered 503
     // would stop a caller finding out whether a timer it can no longer cancel is
@@ -411,30 +414,30 @@ pub fn decide(
                 false,
                 "ephemeral surfaces go through switches::decide_ephemeral"
             );
-            return Answer::Paused;
+            return Err(Answer::Paused);
         }
     };
     if !runtime_on {
-        return Answer::Paused;
+        return Err(Answer::Paused);
     }
 
     // RUNGS 2 and 3 — the grant and the occupancy, both from the quota gate.
-    let v = match surface {
-        Surface::KvRead => q.check_kv_read(tenant),
-        Surface::KvWrite => q.charge_kv_write(tenant, add_rows, add_bytes),
-        Surface::KvTxnWrite => q.charge_kv_txn_write(tenant, add_rows, add_bytes),
-        Surface::TimerSchedule => q.charge_timers(tenant, add_rows.max(1)),
-        Surface::TimerCancel => q.check_timers_cancel(tenant),
-        Surface::TimerRead => Verdict::Allow,
+    let adds_nothing = |v: Verdict| match v {
+        Verdict::Allow => Ok(Running::default()),
+        refused => Err(refused),
+    };
+    match surface {
+        Surface::KvRead => adds_nothing(q.check_kv_read(tenant)),
+        Surface::KvWrite => q.begin_kv_write(tenant, add_rows, add_bytes),
+        Surface::KvTxnWrite => q.begin_kv_txn_write(tenant, add_rows, add_bytes),
+        Surface::TimerSchedule => q.begin_timers(tenant, add_rows.max(1)),
+        Surface::TimerCancel => adds_nothing(q.check_timers_cancel(tenant)),
+        Surface::TimerRead => adds_nothing(Verdict::Allow),
         Surface::EphPush | Surface::EphPop | Surface::EphAck | Surface::EphAdmin => {
             unreachable!("returned on rung 1 above")
         }
-    };
-    if v == Verdict::Allow {
-        Answer::Allow
-    } else {
-        Answer::Refused(v)
     }
+    .map_err(Answer::Refused)
 }
 
 /// THE SAME THREE RUNGS, FOR A FAMILY WHOSE THIRD ONE IS NOT IN A DATABASE

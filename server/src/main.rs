@@ -346,6 +346,9 @@ async fn run_raft(cfg: config::Config) {
     // Ephemeral partitions across the raft nodes: placement over the members'
     // view, hand-over when ownership moves, control rows converged each second.
     handlers::spawn_ephemeral_placement(state.clone());
+    // The KV and timer limits and switches, whichever node a change went
+    // through, and the counts the limits are checked against.
+    handlers::spawn_kv_control(&state);
 
     // On SIGTERM a node that leads first hands its leadership to a caught-up
     // peer, and only then does the listener drain: stopping the leader (a
