@@ -1623,12 +1623,18 @@ pub(crate) fn named<'k>(owner_rows: &[u8], ks: Keyspace, key: &'k [u8]) -> Optio
 
 /// What owner row `v` (as stored) says to another group, with the stored row:
 /// where the namespace lives, and at which version. The rest is about the
-/// group that holds the row: a copy it keeps, a move it takes part in.
+/// group that holds the row: a copy it keeps, a move it takes part in. One
+/// that arrives there lives where it comes from, at the version before the one
+/// its move gives it.
 pub(crate) fn told(v: &[u8]) -> Option<(rows::KvRow, OwnerRow)> {
     let row = rows::kv_decode(v).ok()?;
     let v: serde_json::Value = serde_json::from_slice(&row.value).ok()?;
     let o = OwnerRow::from_json(&v)?;
-    Some((row, OwnerRow::active(o.group, o.version)))
+    let version = match o.state {
+        Some(OwnerState::Arriving) => o.version.saturating_sub(1),
+        _ => o.version,
+    };
+    Some((row, OwnerRow::active(o.group, version)))
 }
 
 /// What a source says of namespace `k` before a move ([`Survey`]), its

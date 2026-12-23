@@ -2513,6 +2513,44 @@ async fn a_home_move_leaves_the_rows_of_those_that_live_where_it_goes() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A namespace moves to the group of its tenant's home, while the home moves to
+/// the group it leaves. Until the namespace is there, its row at home says that
+/// it comes, at the version it will have: it still lives where it was, at the
+/// version before, and the home tells the other group nothing new. Until
+/// 2026-12-23 the home's word went over that group's own row: of a namespace it
+/// had given away it said "gone to this very group", and its copy stayed for
+/// good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_home_and_a_namespace_that_cross_keep_the_rows_of_the_group_it_leaves() {
+    for dies in ["following", "givenAway"] {
+        let dir = scratch("crossing");
+        let gs = open_groups(&dir, 50).await;
+        billing_in(&gs, 1).await;
+        let stops_after = |step| MoveOptions {
+            die_after: Some(step),
+            ..MoveOptions::default()
+        };
+        let own = spec("m-billing", "billing", 1, 0);
+        let groups = groups_of(&gs, 1, 0);
+        let out = mover::run(&groups, own.clone(), stops_after(dies), &|_p| {}).await;
+        out.expect_err("its driver dies");
+        let before = owner_row(&*gs[1], "billing").await;
+
+        let home = spec("m-home", "", 0, 1);
+        let there = groups_of(&gs, 0, 1);
+        let out = mover::run(&there, home, stops_after("following"), &|_p| {}).await;
+        out.expect_err("its driver dies");
+        let row = owner_row(&*gs[1], "billing").await;
+        assert_eq!(
+            row, before,
+            "billing's row in the group it leaves, after {dies}"
+        );
+        drop((groups, there));
+        close(gs).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// `billing.orders` counted before and after namespace `ns` moves from group 0
 /// to 1.
 async fn counted_once(ns: &str) {
