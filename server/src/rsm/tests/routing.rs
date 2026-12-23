@@ -13,7 +13,8 @@ use serde_json::{json, Value};
 
 use crate::rsm::facade::real::RaftFacade;
 use crate::rsm::facade::{
-    AckReq, ApiReq, Deadline, PopOptions, PopReq, PushReq, ReqCtx, Rsm, RsmBuildCtx, TxnReq,
+    AckReq, ApiReq, Deadline, PopOptions, PopReq, PushReq, ReqCtx, Rsm, RsmBuildCtx, TimersReq,
+    TxnReq,
 };
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1742,6 +1743,89 @@ async fn a_filtered_groups_dead_letters_are_its_queues() {
         (&d["total"], &d["messages"][0]["queue"]),
         (&json!(1), &json!("other")),
         "{d}"
+    );
+}
+
+/// A queue name with the separator of filtered groups is refused on every way
+/// in, with one answer: a push, a transaction, a timer, `configure`, a pop.
+/// Until 2026-12-23 the first three made a queue that nothing could read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn no_way_in_takes_a_hidden_queues_name() {
+    let (facade, _dir) = open("hiddenname").await;
+    let name = crate::rsm::route::hidden_queue("src", "g");
+    let mut wrong: Vec<String> = Vec::new();
+    let mut refused = |what: &str, answer: Result<Value, String>| match answer {
+        Err(e) if e.contains("may not contain U+0001") => {}
+        other => wrong.push(format!("{what}: {other:?}")),
+    };
+    refused(
+        "push",
+        try_push(
+            &facade,
+            json!([{"queue":"fine","payload":1},{"queue":name,"payload":1}]),
+        )
+        .await,
+    );
+    refused(
+        "pop",
+        pop(&facade, &name, None, PopOptions::default()).await,
+    );
+    let said = |(status, v): (u16, Value)| match status {
+        200 | 201 => Ok(v),
+        _ => Err(v.to_string()),
+    };
+    refused(
+        "configure",
+        said(configure(&facade, json!({"queue":name,"options":{}})).await),
+    );
+    let op = json!({"op":"schedule","queue":name,"partition":"p","timerKey":"k",
+        "delayMs":0,"txn":"t","payload":"MQ=="});
+    refused(
+        "timer",
+        facade
+            .timers_apply(
+                ctx(),
+                TimersReq {
+                    ops: vec![op],
+                    producer_sub: None,
+                },
+            )
+            .await
+            .map(|o| json!(o.results))
+            .map_err(|e| e.to_string()),
+    );
+    let raw = json!({"operations":[{"type":"push","items":[{"queue":name,"payload":1}]}]});
+    refused(
+        "transaction",
+        facade
+            .transaction(
+                ctx(),
+                TxnReq {
+                    raw: raw.to_string().into_bytes(),
+                },
+            )
+            .await
+            .map(|o| parse(&o.body))
+            .map_err(|e| e.to_string()),
+    );
+    let (_, queues) = api(
+        &facade,
+        "GET",
+        "/api/v1/resources/queues",
+        None,
+        Value::Null,
+    )
+    .await;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(!shows_hidden(&queues), "{queues}");
+    // Not a message of the refused push stayed behind.
+    assert!(
+        facade
+            .queue_config_of(crate::config::DEFAULT_TENANT, "fine")
+            .await
+            .expect("read")
+            .is_none(),
+        "{queues}"
     );
 }
 

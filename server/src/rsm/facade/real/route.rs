@@ -572,7 +572,7 @@ impl RaftFacade {
     /// The queue a pop reads: a filtered group's hidden queue
     /// ([`Self::filtered_queue`]) for a named group with a `where`, or one
     /// registered with one; else the queue named. A client never names a
-    /// hidden queue itself.
+    /// hidden queue itself ([`crate::rsm::facade::check_message_key_names`]).
     pub(super) async fn pop_target(
         &self,
         ctx: &ReqCtx,

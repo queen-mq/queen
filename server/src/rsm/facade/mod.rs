@@ -75,13 +75,34 @@ pub const KEY_OVERHEAD_BYTES: usize = 64;
 /// the longer of the two).
 pub const NAME_BUDGET_BYTES: usize = MAX_STORE_KEY_BYTES - KEY_OVERHEAD_BYTES;
 
-/// Reject a message-path command whose composite store key would exceed
+/// Check the names a client sent with a message-path command: no hidden queue
+/// ([`crate::rsm::route::HIDDEN_SEP`]), and a composite store key within
 /// [`MAX_STORE_KEY_BYTES`]. `group` and `partition` are the two mutually
 /// exclusive third components; pass whichever the command carries (or both, and
 /// the wider one binds). On overflow the returned [`RsmError::NameTooLong`]
 /// names the single longest offending user field so the client is told what to
 /// shorten.
+///
+/// Until 2026-12-23 only a pop and `configure` refused a hidden name: a push,
+/// a transaction or a timer made a queue of it that nothing could then read.
 pub fn check_message_key_names(
+    tenant: &str,
+    queue: &str,
+    group: Option<&str>,
+    partition: Option<&str>,
+) -> Result<(), RsmError> {
+    if crate::rsm::route::is_hidden(queue) {
+        return Err(RsmError::Rejected {
+            code: "bad_request".into(),
+            message: "a queue name may not contain U+0001 (the separator of filtered groups)"
+                .into(),
+        });
+    }
+    check_name_budget(tenant, queue, group, partition)
+}
+
+/// The length half of [`check_message_key_names`].
+fn check_name_budget(
     tenant: &str,
     queue: &str,
     group: Option<&str>,
@@ -120,9 +141,10 @@ pub fn check_message_key_names(
 /// 70 KB group, answered `500 internal`. Refused here instead, before the
 /// read, with the answer a pop of such a name always had: `413
 /// name_too_long` ([`RsmError::NameTooLong`]), naming the field and the room
-/// names have. One answer on every route: the SDKs already know it.
+/// names have. One answer on every route: the SDKs already know it. Lengths
+/// alone: the broker reads its own hidden queues through here.
 pub fn check_read_names(tenant: &str, queue: &str, group: Option<&str>) -> Result<(), RsmError> {
-    check_message_key_names(tenant, queue, group, None)
+    check_name_budget(tenant, queue, group, None)
 }
 
 /// [`streams_max_state_bytes`]'s default: 16 MiB.

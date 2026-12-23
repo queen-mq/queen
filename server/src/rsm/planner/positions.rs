@@ -165,7 +165,10 @@ pub fn parse_position_ops(
         };
         crate::rsm::facade::check_message_key_names(tenant, queue, Some(group), Some(partition))
             .map_err(|e| PositionInvalid {
-                reason: "name_too_long",
+                reason: match e {
+                    crate::rsm::facade::RsmError::NameTooLong { .. } => "name_too_long",
+                    _ => "bad_request",
+                },
                 detail: format!("positions[{i}]: {e}"),
             })?;
         out.push(PositionOp {
