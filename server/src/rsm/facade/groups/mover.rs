@@ -1364,15 +1364,31 @@ async fn gave_away_open(
     })
 }
 
-/// The namespaces that live in group `g` under a row of their own.
-async fn living(g: usize, other: &dyn Rsm) -> Result<Vec<mv::ListedOwner>, MoveFailed> {
-    let ctx = ReqCtx::new("", Deadline::after(ASK_WAIT));
-    match other.moving(ctx, MoveReq::Living).await {
-        Ok(MoveOut::Listed { rows, .. }) => Ok(rows),
-        out => Err(MoveFailed::of(
-            "unavailable",
-            format!("sub-cluster {g} does not say which namespaces live there: {out:?}"),
-        )),
+/// The namespaces that live in group `g` under a row of their own, or arrive
+/// there.
+pub(super) async fn living(g: usize, other: &dyn Rsm) -> Result<Vec<mv::ListedOwner>, MoveFailed> {
+    let what = "which namespaces live there";
+    match directory::ask(g, other, "", MoveReq::Living, what).await? {
+        MoveOut::Listed { rows, .. } => Ok(rows),
+        out => Err(directory::unexpected(g, &out)),
+    }
+}
+
+/// How many of those that live in a sub-cluster are named to the person who
+/// wants to retire it.
+const STILL_NAMED: usize = 20;
+
+/// What lives in group `g`, a tenant's home without a row among it: the first
+/// [`STILL_NAMED`] by tenant and namespace (`""`: the tenant's home), and how
+/// many there are.
+pub(super) async fn still_in(
+    g: usize,
+    other: &dyn Rsm,
+) -> Result<(Vec<(String, String)>, usize), MoveFailed> {
+    let req = MoveReq::StillHere { first: STILL_NAMED };
+    match directory::ask(g, other, "", req, "what still lives there").await? {
+        MoveOut::StillHere { first, total } => Ok((first, total)),
+        out => Err(directory::unexpected(g, &out)),
     }
 }
 
@@ -1392,7 +1408,16 @@ async fn living(g: usize, other: &dyn Rsm) -> Result<Vec<mv::ListedOwner>, MoveF
 /// placed since, no move that names this group tells: each of the `others`
 /// says which namespaces live there, and the directory takes what is newer.
 /// Until 2026-12-23 it did not: the restored home sent every call of such a
-/// namespace, for good, to the group it had left, or served it itself.
+/// namespace, for good, to the group it had left, or served it itself. They say
+/// as well which queues, ephemeral declarations and aliases these namespaces
+/// have, and the directory names those, and no other of them ([`directory`]).
+///
+/// No move tells either which namespaces were placed in `me` itself since: the
+/// directories in the `others` do ([`placed_since`]). Until 2026-12-23 nobody
+/// asked them. Such a namespace counted as a part of its tenant's home as the
+/// backup has it. When that home had left since, what there was of the
+/// namespace was deleted with the home's stale rows, and the calls for it, that
+/// the home sent here, were sent back.
 ///
 /// `here` reaches the group's leader (its rows are read and written there);
 /// `local` is this node's own facade of it, whose hold is released; `groups`
@@ -1441,7 +1466,14 @@ pub async fn check_after_restore(
         }
     }
     let mut out = RestoreChecked::default();
-    for (k, m) in &named {
+    // For the same reason the homes come last: a namespace that a move brought
+    // here after the backup has its own row once it is held. Until 2026-12-23 a
+    // tenant's home was judged first. When it had left, its stale rows took
+    // those of such a namespace with them out of the indexes the sweeps walk:
+    // released later, its timers never fired and its KV rows never expired.
+    let (homes, namespaces): (Vec<_>, Vec<_>) =
+        named.iter().partition(|((_, ns), _)| ns.is_empty());
+    for (k, m) in namespaces.into_iter().chain(homes) {
         let row = owner_in(here, &spec_of(m)).await?;
         if m.from == me {
             let now = last[k];

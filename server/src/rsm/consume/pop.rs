@@ -716,6 +716,19 @@ impl Engine {
                 };
                 let mut q = create.clone();
                 q.created_at_us = now;
+                // A queue's label is its namespace: never one that is not
+                // active here, as for the queue a push makes. Until 2026-12-23
+                // it was, and with the label of a namespace whose moved copy is
+                // still kept here the guard refused this group's registration
+                // at every checkpoint. A checkpoint settles as one: what else
+                // it carried, acks of other tenants too, was not answered
+                // either.
+                q.namespace = crate::rsm::planner::catalog::first_contact_label_committed(
+                    r,
+                    &self.place(),
+                    &c.tenant,
+                    q.namespace.take(),
+                )?;
                 let g = self.intern(
                     &c.tenant,
                     queue,

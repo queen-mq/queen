@@ -56,7 +56,8 @@ pub struct ClusterView {
     /// Tests: told once a move started here died at `test_die_after`.
     #[doc(hidden)]
     pub test_driver_died: tokio::sync::Notify,
-    /// Tests: how the driver of a move started here reaches its groups.
+    /// Tests: how the driver of a move started here reaches its groups, and a
+    /// retirement asked here its sub-cluster (the source).
     #[doc(hidden)]
     pub test_move_groups: Mutex<Option<TestGroups>>,
     /// A move whose row has not changed for this long has lost its driver
@@ -278,6 +279,28 @@ impl ClusterView {
             ClusterOut::Rows(out) => Ok(out.rows.into_iter().find(|r| r.key == key)),
             other => Err(RsmError::Internal(format!("rows: {other:?}"))),
         }
+    }
+
+    /// The whole catalog as it is now.
+    async fn catalog_now(&self) -> Result<CatalogCopy, RsmError> {
+        match self.call(ClusterReq::Rows { since: 0 }).await? {
+            ClusterOut::Rows(out) => {
+                let mut copy = CatalogCopy::default();
+                copy.apply(&out.rows);
+                Ok(copy)
+            }
+            other => Err(RsmError::Internal(format!("rows: {other:?}"))),
+        }
+    }
+
+    /// Whether a namespace can go to sub-cluster `n`: it is active, by the
+    /// catalog as it is now. Whoever brings one there asks after it has written
+    /// so, in the catalog or in `n`. A retirement writes its state and then
+    /// looks for both ([`GroupRouter::retire`]): one of the two sees the other.
+    async fn takes(&self, n: usize) -> Result<bool, RsmError> {
+        let copy = self.catalog_now().await?;
+        let sub = copy.subs.get(&n);
+        Ok(sub.is_some_and(|s| s.state == SubState::Active))
     }
 
     /// The calls to each sub-cluster begin with the node that the reports name
@@ -1361,7 +1384,19 @@ impl GroupRouter {
         }
     }
 
-    /// `POST /api/v1/cluster/sub-clusters/<n>/retire`.
+    /// `POST /api/v1/cluster/sub-clusters/<n>/retire`. A `200` says that
+    /// nothing lives there: its nodes can go, and their disks with them.
+    ///
+    /// The sub-cluster says itself what lives there ([`lives_there`]). Until
+    /// 2026-12-23 it was read from its leader's last report, which is some
+    /// seconds old and names queues alone: a namespace with KV rows, locks or
+    /// timers and no queue was not in it, nor one placed there without data,
+    /// and what they held went with the disks.
+    ///
+    /// It is asked before the state is written, and once more after
+    /// ([`mark_retired`]): something can come there in between, and then the
+    /// state is put back. What comes later sees the state
+    /// ([`ClusterView::takes`]).
     async fn retire(&self, n: &str) -> Result<ApiOut, RsmError> {
         let Ok(n) = n.parse::<usize>() else {
             return Ok(refusal(
@@ -1371,7 +1406,7 @@ impl GroupRouter {
                 Value::Null,
             ));
         };
-        let view = self.cluster.as_ref().expect("checked");
+        let view = self.cluster.clone().expect("checked");
         // The copy as fresh as the catalog's.
         let rows = match self.ask_catalog(ClusterReq::Rows { since: 0 }).await? {
             ClusterOut::Rows(out) => out.rows,
@@ -1387,12 +1422,87 @@ impl GroupRouter {
                 Value::Null,
             ));
         };
-        if sub.state == SubState::Retired {
-            return Ok(ApiOut::json(
-                200,
-                &serde_json::to_string(&sub).unwrap_or_default(),
-            ));
+        let at = rows
+            .iter()
+            .find(|r| r.key == cat::sub_key(n))
+            .map_or(0, |r| r.version);
+        // Through its members, its own node's too: its leader answers.
+        let mut groups = self.move_groups(&view, &copy, "", n, n);
+        if let Some(way) = &*view
+            .test_move_groups
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+        {
+            groups = way(groups);
         }
+        let group = groups.source;
+        // A task of its own for the rest: a client that hangs up once the state
+        // is written takes no second look with it.
+        let rest = if sub.state == SubState::Retired {
+            tokio::spawn(stays_retired(view, copy, group, sub, at))
+        } else {
+            let kept = match Self::needed_by_the_catalog(&copy, n) {
+                None => lives_there(&copy, n, &*group).await.unwrap_or_else(Some),
+                needed => needed,
+            };
+            if let Some(out) = kept {
+                return Ok(out);
+            }
+            tokio::spawn(mark_retired(view, group, sub, at))
+        };
+        match tokio::time::timeout(RETIRE_WAIT, rest).await {
+            Ok(out) => out.unwrap_or_else(|e| Err(RsmError::Internal(format!("retire: {e}")))),
+            // It goes on to its end.
+            Err(_) => Ok(refusal(
+                504,
+                "timeout",
+                format!(
+                    "it is not known yet whether sub-cluster {n} is retired: the catalog or the \
+                     sub-cluster is slow to answer. Keep its nodes and send the call again"
+                ),
+                Value::Null,
+            )),
+        }
+    }
+
+    /// Whether a namespace can be placed in group `n` by its number, without a
+    /// move ([`ClusterView::takes`]). Asked before `n` accepts it, so that a
+    /// retired one is given none, and again before the tenant's home names `n`.
+    /// The groups of a cluster without sub-clusters are never retired.
+    pub(super) async fn takes(&self, n: usize) -> Result<bool, RsmError> {
+        match &self.cluster {
+            Some(view) => view.takes(n).await,
+            None => Ok(true),
+        }
+    }
+
+    /// The answer to a placement in group `n` when it takes none
+    /// ([`GroupRouter::takes`]).
+    pub(super) async fn takes_none(&self, n: usize) -> Option<ApiOut> {
+        match self.takes(n).await {
+            Ok(true) => None,
+            Ok(false) => Some(refusal(
+                409,
+                "sub_cluster_not_active",
+                format!("sub-cluster {n} is not active"),
+                Value::Null,
+            )),
+            Err(e) => Some(refusal(
+                503,
+                e.code(),
+                format!(
+                    "the catalog does not say whether sub-cluster {n} is active: {e}. Send the \
+                     call again once it answers"
+                ),
+                Value::Null,
+            )),
+        }
+    }
+
+    /// What keeps sub-cluster `n` from being retired by the catalog's rows, as
+    /// the answer that says so: it is a home, a move needs it, or a node of it
+    /// is a member of the catalog.
+    fn needed_by_the_catalog(copy: &CatalogCopy, n: usize) -> Option<ApiOut> {
         let home_tenants: Vec<String> = copy
             .homes
             .values()
@@ -1400,7 +1510,7 @@ impl GroupRouter {
             .map(|h| h.tenant.clone())
             .collect();
         if copy.default_home == n || !home_tenants.is_empty() {
-            return Ok(refusal(
+            return Some(refusal(
                 409,
                 "is_home",
                 if copy.default_home == n {
@@ -1422,7 +1532,7 @@ impl GroupRouter {
             .values()
             .find(|m| (m.from == n || m.to == n) && (!m.ended() || m.keeps_copy(wall_us())))
         {
-            return Ok(refusal(
+            return Some(refusal(
                 409,
                 "move_running",
                 format!(
@@ -1437,75 +1547,258 @@ impl GroupRouter {
             .values()
             .any(|x| x.sub_cluster == n && x.catalog_member)
         {
-            return Ok(refusal(
+            return Some(refusal(
                 409,
                 "holds_catalog",
                 format!("a node of sub-cluster {n} is a catalog member: move the member first"),
                 Value::Null,
             ));
         }
-        // What it holds, by its leader's last report.
-        let o = self.overview_json().await?;
-        let held: Vec<Value> = o["namespaces"]["shown"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|x| x["subCluster"] == n)
-            .map(|x| x["name"].clone())
-            .collect();
-        let s = o["subClusters"]
-            .as_array()
-            .and_then(|a| a.iter().find(|x| x["id"] == n).cloned())
-            .unwrap_or(Value::Null);
-        if s["leader"].is_null() {
-            return Ok(refusal(
+        None
+    }
+}
+
+/// How long a retirement waits for its end ([`GroupRouter::retire`]) before it
+/// answers that the end is not known yet. Clients wait 30 s for an answer, and
+/// the first look at the sub-cluster takes some of that.
+const RETIRE_WAIT: Duration = Duration::from_secs(20);
+
+/// What keeps sub-cluster `n` from being retired by its own word (`group`), as
+/// the answer that says so: what lives there, or that it cannot say. `Err`: the
+/// answer when none of its nodes gives one.
+///
+/// One without a node in the catalog as it is now (`copy`) is not asked, and
+/// holds nothing: no node's row is ever deleted, so it never had one. Its first
+/// node was refused by its name, once the row of the sub-cluster was written.
+async fn lives_there(
+    copy: &CatalogCopy,
+    n: usize,
+    group: &dyn Rsm,
+) -> Result<Option<ApiOut>, ApiOut> {
+    if !copy.nodes.values().any(|x| x.sub_cluster == n) {
+        return Ok(None);
+    }
+    let (first, total) = match super::mover::still_in(n, group).await {
+        Ok(found) => found,
+        Err(e) => {
+            let silent = matches!(e.code.as_str(), "retry" | "no_leader" | "timeout");
+            let code = if silent { "no_leader" } else { e.code.as_str() };
+            let out = refusal(
                 503,
-                "no_leader",
-                format!("sub-cluster {n} has no leader reporting: what it holds is not known"),
+                code,
+                format!(
+                    "{}. It is not retired: send the call again once it answers",
+                    e.message
+                ),
                 Value::Null,
-            ));
+            );
+            return if silent { Err(out) } else { Ok(Some(out)) };
         }
-        if !held.is_empty() {
-            return Ok(refusal(
-                409,
-                "not_empty",
-                format!("sub-cluster {n} still holds namespaces: move them first"),
-                json!({"namespaces": held, "holdsHistoryFor": []}),
-            ));
+    };
+    if total == 0 {
+        return Ok(None);
+    }
+    let named = first.iter().map(|(tenant, ns)| match ns.as_str() {
+        "" => format!("the home of tenant {tenant:?}"),
+        ns => format!("namespace {ns:?} of tenant {tenant:?}"),
+    });
+    let mut why = format!(
+        "sub-cluster {n} still holds {}",
+        named.collect::<Vec<_>>().join(", ")
+    );
+    if total > first.len() {
+        why += &format!(" and {} more", total - first.len());
+    }
+    // One that was accepted here and never placed lives elsewhere: no move
+    // takes it away (`GroupRouter::place_by_home`).
+    why += ": move them away first, a namespace with POST /api/v1/cluster/moves (one whose \
+            placement there was refused or not answered: send that PUT again instead), a home with \
+            POST /api/v1/cluster/homes/move";
+    // Such a home has no row in the catalog: it is taken for one of the default
+    // home, and a move starts from there.
+    if first.iter().any(|(_, ns)| ns.is_empty()) {
+        why += &format!(
+            ". A home that GET /api/v1/cluster/homes does not list can only be moved while \
+             sub-cluster {n} is the default home: make it that with PUT \
+             /api/v1/cluster/homes/default, move the home, then change the default home again"
+        );
+    }
+    let names: std::collections::BTreeSet<&str> = first.iter().map(|(_, ns)| ns.as_str()).collect();
+    let holds: Vec<Value> = first
+        .iter()
+        .map(|(tenant, ns)| json!({"tenant": tenant, "namespace": ns}))
+        .collect();
+    Ok(Some(refusal(
+        409,
+        "not_empty",
+        why,
+        json!({
+            "subCluster": n,
+            "namespaces": names,
+            "holds": holds,
+            "total": total,
+            "holdsHistoryFor": [],
+        }),
+    )))
+}
+
+/// The rest of [`GroupRouter::retire`] for the sub-cluster of row `sub`, which
+/// the catalog holds at version `at`: its state is written, and it is looked at
+/// again. With something there, or no answer, `sub` is put back.
+async fn mark_retired(
+    view: Arc<ClusterView>,
+    group: Arc<dyn Rsm>,
+    sub: cat::SubClusterRow,
+    at: u64,
+) -> Result<ApiOut, RsmError> {
+    let mark = cat::SubClusterRow {
+        state: SubState::Retired,
+        retired_us: Some(wall_us()),
+        ..sub.clone()
+    };
+    let (mark, at) = match put_sub(&view, &mark, at).await {
+        Ok((held, version)) if held.state == SubState::Retired => (held, version),
+        Ok(_) => return Ok(sub_cluster_changed()),
+        Err(e) => {
+            // It may be stored, now or later.
+            put_back(view, &sub, &mark, at).await;
+            return Err(e);
         }
-        let version = rows
-            .iter()
-            .find(|r| r.key == cat::sub_key(n))
-            .map(|r| r.version);
-        let retired = cat::SubClusterRow {
-            state: SubState::Retired,
-            retired_us: Some(wall_us()),
-            ..sub
-        };
-        let w = CatalogWrite {
-            key: cat::sub_key(n),
-            value: serde_json::to_value(&retired).map_err(|e| RsmError::Internal(e.to_string()))?,
-            if_version: version,
-        };
-        match self.write_catalog(w).await? {
-            Some(_) => {
-                view.copy
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .subs
-                    .insert(n, retired.clone());
-                Ok(ApiOut::json(
-                    200,
-                    &serde_json::to_string(&retired).unwrap_or_default(),
-                ))
+    };
+    match look_again(&view, sub.id, &*group).await {
+        None => Ok(retired(&mark)),
+        Some(out) => {
+            put_back(view, &sub, &mark, at).await;
+            Ok(out)
+        }
+    }
+}
+
+/// [`mark_retired`] for a sub-cluster whose row `sub` says already that it is
+/// retired. The call that wrote it can have been cut off before its second look
+/// (its node stopped), so this one looks as well. The sub-cluster is active
+/// again when something lives there, when it answers and cannot say what does,
+/// or when the catalog (`copy`) needs it. When none of its nodes answers, they
+/// are gone, as they may be.
+async fn stays_retired(
+    view: Arc<ClusterView>,
+    copy: CatalogCopy,
+    group: Arc<dyn Rsm>,
+    sub: cat::SubClusterRow,
+    at: u64,
+) -> Result<ApiOut, RsmError> {
+    let kept = match lives_there(&copy, sub.id, &*group).await {
+        Ok(there) => there.or_else(|| GroupRouter::needed_by_the_catalog(&copy, sub.id)),
+        Err(_) => None,
+    };
+    let Some(out) = kept else {
+        return Ok(retired(&sub));
+    };
+    let back = cat::SubClusterRow {
+        state: SubState::Active,
+        retired_us: None,
+        ..sub.clone()
+    };
+    put_back(view, &back, &sub, at).await;
+    Ok(out)
+}
+
+/// The answer for a sub-cluster that is retired: its row.
+fn retired(sub: &cat::SubClusterRow) -> ApiOut {
+    ApiOut::json(200, serde_json::to_string(sub).unwrap_or_default())
+}
+
+/// What keeps sub-cluster `n` from staying retired, now that its state says
+/// so: what the catalog says since, and what lives there.
+async fn look_again(view: &ClusterView, n: usize, group: &dyn Rsm) -> Option<ApiOut> {
+    let copy = match view.catalog_now().await {
+        Ok(copy) => copy,
+        Err(e) => {
+            return Some(refusal(
+                503,
+                e.code(),
+                format!(
+                    "the catalog does not say whether something goes to sub-cluster {n}: {e}. It \
+                     is not retired: send the call again"
+                ),
+                Value::Null,
+            ))
+        }
+    };
+    let state = copy.subs.get(&n).map(|s| s.state);
+    if state != Some(SubState::Retired) {
+        // Another call has put it back.
+        return Some(sub_cluster_changed());
+    }
+    match GroupRouter::needed_by_the_catalog(&copy, n) {
+        None => lives_there(&copy, n, group).await.unwrap_or_else(Some),
+        needed => needed,
+    }
+}
+
+fn sub_cluster_changed() -> ApiOut {
+    refusal(
+        409,
+        "changed",
+        "the sub-cluster changed meanwhile; try again",
+        Value::Null,
+    )
+}
+
+/// [`put_move`] for the row of a sub-cluster.
+async fn put_sub(
+    view: &ClusterView,
+    row: &cat::SubClusterRow,
+    over: u64,
+) -> Result<(cat::SubClusterRow, u64), RsmError> {
+    let bad = |e: serde_json::Error| RsmError::Internal(format!("sub-cluster {}: {e}", row.id));
+    let key = cat::sub_key(row.id);
+    let value = serde_json::to_value(row).map_err(bad)?;
+    let w = CatalogWrite {
+        key: key.clone(),
+        value: value.clone(),
+        if_version: Some(over),
+    };
+    let held = match view.write(w).await? {
+        Some(version) => cat::CatalogRow {
+            key,
+            value,
+            version,
+        },
+        None => view.row(&key).await?.ok_or_else(|| {
+            RsmError::Internal(format!("the catalog holds no sub-cluster {}", row.id))
+        })?,
+    };
+    let version = held.version;
+    let row = serde_json::from_value(held.value.clone()).map_err(bad)?;
+    view.note(held);
+    Ok((row, version))
+}
+
+/// Write row `sub` over `mark`, which says that the sub-cluster is retired, and
+/// which the catalog holds at version `at` or takes only now: sent again every
+/// second until the catalog says that `mark` is gone. A node that closes
+/// meanwhile is not held open for it.
+async fn put_back(
+    view: Arc<ClusterView>,
+    sub: &cat::SubClusterRow,
+    mark: &cat::SubClusterRow,
+    mut at: u64,
+) {
+    let weak = Arc::downgrade(&view);
+    drop(view);
+    let mut warned = false;
+    while let Some(view) = weak.upgrade() {
+        match put_sub(&view, sub, at).await {
+            Ok((held, version)) if held == *mark => at = version,
+            Ok(_) => return,
+            Err(e) => {
+                if !std::mem::replace(&mut warned, true) {
+                    tracing::warn!(target: "rsm", sub_cluster = sub.id, error = %e, "cluster: a sub-cluster that is not empty may be marked retired: do not remove its nodes; the catalog does not take the state back, sent again every second until it does");
+                }
+                drop(view);
+                tokio::time::sleep(Duration::from_secs(1)).await;
             }
-            None => Ok(refusal(
-                409,
-                "changed",
-                "the sub-cluster changed meanwhile; try again",
-                Value::Null,
-            )),
         }
     }
 }
@@ -1543,6 +1836,37 @@ fn advance(row: &mut MoveRow, p: &super::mover::Progress) {
     row.estimated_pause_ms = p.estimated_pause_ms;
     row.paused_ms = p.paused_ms;
     row.updated_us = wall_us();
+}
+
+/// Why the move to sub-cluster `to` whose row the catalog has just taken cannot
+/// begin: `to` is not active any more. A retirement that has not seen the row
+/// is seen here ([`ClusterView::takes`]). A catalog that does not answer is
+/// asked again for as long as a group is for a step of a move.
+async fn shut(view: &ClusterView, to: usize) -> Option<super::mover::MoveFailed> {
+    let end = Instant::now() + Duration::from_secs(30);
+    loop {
+        match view.takes(to).await {
+            Ok(true) => return None,
+            Ok(false) => {
+                return Some(super::mover::MoveFailed::of(
+                    "sub_cluster_not_active",
+                    format!("sub-cluster {to} is not active"),
+                ))
+            }
+            Err(e) if super::mover::retryable(&e) && Instant::now() < end => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(e) => {
+                return Some(super::mover::MoveFailed::of(
+                    e.code(),
+                    format!(
+                        "the catalog does not say whether sub-cluster {to} is active: {e}. Start \
+                         the move again once it answers"
+                    ),
+                ))
+            }
+        }
+    }
 }
 
 /// Write move row `row` over the one the catalog holds at version `over`:
@@ -1727,8 +2051,8 @@ impl GroupRouter {
             let value =
                 serde_json::to_value(&pin).map_err(|e| RsmError::Internal(e.to_string()))?;
             let w_pin = CatalogWrite {
-                key: cat::home_key(def_tenant),
-                value: serde_json::to_value(&pin).map_err(|e| RsmError::Internal(e.to_string()))?,
+                key: key.clone(),
+                value: value.clone(),
                 if_version: Some(0),
             };
             let pinned = match self.write_catalog(w_pin).await? {
@@ -1747,8 +2071,8 @@ impl GroupRouter {
         let key = cat::DEFAULT_HOME_KEY.to_string();
         let value = json!({"subCluster": sc});
         let w = CatalogWrite {
-            key: cat::DEFAULT_HOME_KEY.to_string(),
-            value: json!({"subCluster": sc}),
+            key: key.clone(),
+            value: value.clone(),
             if_version: None,
         };
         if let Some(version) = self.write_catalog(w).await? {
@@ -2008,8 +2332,9 @@ impl GroupRouter {
                     }
                 }
             });
-            let out = match &undoes {
-                Some(u) => {
+            let out = match (shut(&view, to).await, &undoes) {
+                (Some(e), _) => Err(e),
+                (None, Some(u)) => {
                     let original = crate::rsm::moving::MoveSpec {
                         id: u.id.clone(),
                         tenant: u.tenant.clone(),
@@ -2025,7 +2350,7 @@ impl GroupRouter {
                     };
                     super::mover::undo(&g, &original, &spec.id, opts, &report).await
                 }
-                None => super::mover::run(&groups, spec, opts, &report).await,
+                (None, None) => super::mover::run(&groups, spec, opts, &report).await,
             };
             writer.abort();
             let _ = writer.await;
@@ -2344,8 +2669,9 @@ impl GroupRouter {
 
 impl GroupRouter {
     /// `PUT /api/v1/namespaces/<ns>` with `{"subCluster": n | "auto"}`:
-    /// `200` when it lives there already, else `202 {"move": id}`: placing a
-    /// namespace elsewhere is a move, whatever it holds.
+    /// `200` when it lives there already, and stays there from now on
+    /// ([`GroupRouter::place_where_it_lives`]), else `202 {"move": id}`:
+    /// placing a namespace elsewhere is a move, whatever it holds.
     pub(super) async fn place_by_move(
         &self,
         ctx: &ReqCtx,

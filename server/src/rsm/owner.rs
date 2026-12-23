@@ -43,7 +43,7 @@ use std::collections::HashMap;
 use crate::namespaces::{self, CATALOG_KV_NS, CROSS_KV_NS};
 use crate::rsm::effect::{Effect, ImportedRow, Pid, QueueConfig};
 use crate::rsm::store::keys::{self, CounterScope};
-use crate::rsm::store::{rows, Keyspace, Reads, Result as StoreResult, TypedReads};
+use crate::rsm::store::{rows, Keyspace, Reads, Result as StoreResult, StoreError, TypedReads};
 
 /// One namespace of one tenant.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -794,8 +794,20 @@ pub fn is_unplaced(placed: &std::collections::HashSet<String>, ns: &str) -> bool
     ns.is_empty() || !placed.contains(ns)
 }
 
-/// All queues of `tenant` that belong to its home move: default-namespace
-/// queues plus any queue whose label has no explicit `ns/<label>` placement.
+/// All queues of `tenant` that belong to its home move, sorted:
+/// default-namespace queues, any queue whose label has no explicit
+/// `ns/<label>` placement, and each queue without a row that has timers. The
+/// first of them to fire makes the queue in the home ([`queue_owner`]). One
+/// that the tenant's directory lists in a namespace with a placement is left
+/// out: that namespace, and the queue's row, can be in the very group the home
+/// goes to, where its timers are not the home's.
+///
+/// Until 2026-12-23 every queue without a row was left out. The home moved, and
+/// its timers for such a queue stayed behind, where nothing fired or deleted
+/// them. Both sides of the move left them out, so the compare said nothing.
+///
+/// One seek for each queue that has timers, whatever their number: a tenant can
+/// have millions of them.
 pub fn home_queues_of<R: Reads + ?Sized>(r: &R, tenant: &str) -> StoreResult<Vec<String>> {
     let placed = placed_namespaces(r, tenant)?;
     let mut out = Vec::new();
@@ -805,6 +817,30 @@ pub fn home_queues_of<R: Reads + ?Sized>(r: &R, tenant: &str) -> StoreResult<Vec
         }
         true
     })?;
+    let all = keys::timers_tenant_prefix(tenant);
+    let mut from = all.clone();
+    loop {
+        let mut key: Option<Vec<u8>> = None;
+        r.scan_raw(Keyspace::Timers, &from, &all, 1, &mut |k, _| {
+            key = Some(k.to_vec());
+            false
+        })?;
+        let Some(key) = key else { break };
+        let (q, _) = keys::read_name(&key, all.len())
+            .ok_or_else(|| StoreError::corrupt(Keyspace::Timers, "timer key"))?;
+        from = crate::rsm::moving::past(keys::timers_prefix(tenant, &q));
+        if r.queue(tenant, &q)?.is_some() {
+            continue;
+        }
+        let listed = r
+            .kv(tenant, CATALOG_KV_NS, &namespaces::queue_key(&q))?
+            .and_then(|row| serde_json::from_slice::<serde_json::Value>(&row.value).ok())
+            .and_then(|v| namespaces::QueueRow::from_json(&v));
+        if listed.is_none_or(|l| is_unplaced(&placed, &l.namespace)) {
+            out.push(q);
+        }
+    }
+    out.sort();
     Ok(out)
 }
 
@@ -912,13 +948,7 @@ pub fn move_for_each_row<R: Reads + ?Sized>(
     let placed_locks = placed_lock_aliases(r, &k.tenant, &placed)?;
     let mut go = true;
     let queues = home_queues_of(r, &k.tenant)?;
-    let mut query_ids: Vec<[u8; 16]> = Vec::new();
-    r.scan_streams_queries(&k.tenant, usize::MAX, &mut |id, row| {
-        if queues.iter().any(|q| *q == row.source_queue) {
-            query_ids.push(id);
-        }
-        true
-    })?;
+    let query_ids = crate::rsm::moving::query_ids_of(r, k, &queues)?;
     for q in &queues {
         let qk = keys::queues(&k.tenant, q);
         one(r, Keyspace::Queues, &qk, f, &mut go)?;

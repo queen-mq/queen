@@ -1210,6 +1210,9 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
             None => {
                 if self.queue_cfg(ov, tenant, queue)?.is_none() {
                     let mut cfg = implicit_queue_config_for(queue);
+                    // As the push it stands for (`planner/push.rs`).
+                    cfg.namespace =
+                        self.first_contact_label(ov, tenant, cfg.namespace.as_deref())?;
                     cfg.created_at_us = now;
                     effs.push(Effect::QueueUpsert {
                         tenant: tenant.to_string(),

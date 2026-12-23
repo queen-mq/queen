@@ -37,7 +37,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::obs::panic_policy::RwLockExt;
+use crate::namespaces::GroupPlace;
+use crate::obs::panic_policy::{LockExt, RwLockExt};
 use crate::rsm::effect::{ImportedRow, Pid};
 use crate::rsm::owner::{self, NsKey};
 use crate::rsm::store::keys::{self, CounterScope};
@@ -142,6 +143,100 @@ pub fn living_in<R: Reads + ?Sized>(r: &R, me: usize) -> StoreResult<Vec<(NsKey,
             *last = 0x01;
         }
     }
+}
+
+/// The keyspaces of a namespace's rows whose keys begin with the tenant's name.
+/// A tenant that has nothing in them has nothing in the others: a partition is
+/// of a queue, and a cursor, a counter or a stream's state is of a partition.
+const BY_TENANT: [Keyspace; 7] = [
+    Keyspace::Queues,
+    Keyspace::Groups,
+    Keyspace::Dlq,
+    Keyspace::Kv,
+    Keyspace::Timers,
+    Keyspace::StreamsQueries,
+    Keyspace::EphConfig,
+];
+
+/// What lives in the group of `place`, by tenant and namespace: every namespace
+/// with a row of its own here ([`living_in`]), and the home (`""`) of each
+/// tenant that has something here and no row of its home. Such a home is here
+/// by rule ([`GroupPlace::default_group`]): it never moved, and no row of the
+/// cluster's catalog says where it is. A home that moved away has its row here,
+/// which names another group: what is left of it is a copy, and does not count.
+///
+/// Of each tenant one row a keyspace is read, whatever it holds.
+pub fn still_here<R: Reads + ?Sized>(r: &R, place: &GroupPlace) -> StoreResult<Vec<NsKey>> {
+    let living = living_in(r, place.group)?;
+    let mut out: Vec<NsKey> = living.into_iter().map(|(k, _)| k).collect();
+    // By rule no tenant's home is in a namespace group.
+    if place.is_namespace_group() {
+        return Ok(out);
+    }
+    let home = crate::namespaces::DEFAULT;
+    let mut from: Vec<u8> = Vec::new();
+    loop {
+        let mut next: Option<String> = None;
+        for ks in BY_TENANT {
+            if let Some(t) = first_tenant(r, ks, &from)? {
+                if next.as_ref().is_none_or(|n| t < *n) {
+                    next = Some(t);
+                }
+            }
+        }
+        let Some(tenant) = next else {
+            out.sort();
+            return Ok(out);
+        };
+        if place.default_group(&tenant) == place.group
+            && crate::rsm::planner::catalog::owner_row_committed(r, &tenant, home)?.is_none()
+        {
+            out.push(NsKey::new(&tenant, home));
+        }
+        from = past(keys::queues_prefix(&tenant));
+    }
+}
+
+/// The tenant of the first row of `ks` at key `from` or after it. The rows of
+/// [`Keyspace::Kv`] that are the group's own ([`owner::kv_owner`]) are passed
+/// over: its parts of steps across namespaces, and the operator's probe.
+fn first_tenant<R: Reads + ?Sized>(
+    r: &R,
+    ks: Keyspace,
+    from: &[u8],
+) -> StoreResult<Option<String>> {
+    let mut from = from.to_vec();
+    loop {
+        let mut key: Option<Vec<u8>> = None;
+        r.scan_raw(ks, &from, &[], 1, &mut |k, _| {
+            key = Some(k.to_vec());
+            false
+        })?;
+        let Some(key) = key else {
+            return Ok(None);
+        };
+        let bad = || StoreError::corrupt(ks, "a key that does not name its tenant");
+        let (tenant, at) = keys::read_name(&key, 0).ok_or_else(bad)?;
+        if ks != Keyspace::Kv {
+            return Ok(Some(tenant));
+        }
+        let (kv_ns, _) = keys::read_name(&key, at).ok_or_else(bad)?;
+        let of_the_group = kv_ns == crate::namespaces::CROSS_KV_NS
+            || crate::namespaces::is_probe_kv(&tenant, &kv_ns);
+        if !of_the_group {
+            return Ok(Some(tenant));
+        }
+        from = past(keys::kv_ns_prefix(&tenant, &kv_ns));
+    }
+}
+
+/// The first key after all those that begin with `prefix`. It ends with a
+/// name's terminator, 00 00, and no key of it is above 00 01.
+pub(crate) fn past(mut prefix: Vec<u8>) -> Vec<u8> {
+    if let Some(last) = prefix.last_mut() {
+        *last = 0x01;
+    }
+    prefix
 }
 
 /// The namespaces whose rows sleep in this group: a copy not yet taken
@@ -941,6 +1036,12 @@ pub enum MoveOut {
     },
     /// The partitions a move may cut, each with the first offset it copies.
     Floors(Vec<(Pid, u64)>),
+    /// What lives in the group: the first ones by tenant and namespace (`""`:
+    /// the tenant's home), and how many there are.
+    StillHere {
+        first: Vec<(String, String)>,
+        total: usize,
+    },
 }
 
 /// The commands of a move, planned by `planner/moving.rs` in the group they
@@ -1004,6 +1105,11 @@ pub enum MoveOp {
     /// Target, before the two sides are compared: the copy is whole. From
     /// here on it takes no import and no clear of this move.
     Close { spec: MoveSpec },
+    /// A group restored and not checked yet: namespaces that the tenant's
+    /// directory places here, each with the version of its row there. One that
+    /// this group does not know, or knows by an older row, was placed here
+    /// after the backup: it lives here from now on.
+    RestoredHere { placed: Vec<(String, u64)> },
 }
 
 impl MoveOp {
@@ -1122,19 +1228,28 @@ fn rest_jobs(k: &NsKey, query_ids: &[[u8; 16]], kv_scopes: &[(String, String)]) 
     jobs
 }
 
-/// The stream queries whose source is one of `queues`.
-fn query_ids_of<R: Reads + ?Sized>(
+/// The stream queries whose source is one of `queues` and has a row. One of a
+/// source without a row does not go with the move, whether the queue has timers
+/// ([`owner::home_queues_of`]) or not: the last of them can fire or be
+/// cancelled between two pages, and a cursor counts these.
+pub(crate) fn query_ids_of<R: Reads + ?Sized>(
     r: &R,
     k: &NsKey,
     queues: &[String],
 ) -> StoreResult<Vec<[u8; 16]>> {
-    let mut ids = Vec::new();
+    let mut of = Vec::new();
     r.scan_streams_queries(&k.tenant, usize::MAX, &mut |id, row| {
-        if queues.iter().any(|q| *q == row.source_queue) {
-            ids.push(id);
+        if queues.contains(&row.source_queue) {
+            of.push((id, row.source_queue));
         }
         true
     })?;
+    let mut ids = Vec::new();
+    for (id, source) in of {
+        if r.queue(&k.tenant, &source)?.is_some() {
+            ids.push(id);
+        }
+    }
     Ok(ids)
 }
 
@@ -1982,6 +2097,17 @@ impl crate::rsm::store::watch::WriteWatch for MoveWatch {
             Keyspace::Queues => {
                 if let Some((t, at)) = keys::read_name(key, 0) {
                     if let Some((q, _)) = keys::read_name(key, at) {
+                        // A queue's timers are its namespace's, and the home's
+                        // while it has no row: its row that comes or goes can
+                        // change whose they are, and nothing writes them then.
+                        let home = self.key.namespace.is_empty() && t == self.key.tenant;
+                        if old.is_some() != new.is_some() && (hit || home) {
+                            let (ks, of) = (Keyspace::Timers, keys::timers_prefix(&t, &q));
+                            let _ = r.scan_raw(ks, &[], &of, usize::MAX, &mut |k, _| {
+                                self.changed.insert((ks.slot() as u8, k.to_vec()));
+                                true
+                            });
+                        }
                         let label = new
                             .and_then(|v| rows::queue_decode(v).ok())
                             .map(|c| c.namespace);
@@ -2125,6 +2251,41 @@ pub fn rows_at<R: Reads + ?Sized>(r: &R, at: Vec<(u8, Vec<u8>)>) -> StoreResult<
     Ok(out)
 }
 
+/// [`rows_at`] for the move of `k`: the timers of a queue that has its row in
+/// another namespace are gone from what the target is to hold.
+///
+/// A home takes along the timers of queues without a row
+/// ([`owner::home_queues_of`]). One of these queues can be made while the home
+/// is copied, in a namespace that stays: its timers fire here from then on.
+/// Their copies would wait in the target, and fire a second time there once
+/// the queue is deleted.
+pub fn changed_rows<R: Reads + ?Sized>(
+    r: &R,
+    k: &NsKey,
+    at: Vec<(u8, Vec<u8>)>,
+) -> StoreResult<Vec<WireRow>> {
+    let mut rows = rows_at(r, at)?;
+    for row in &mut rows {
+        if row.ks != Keyspace::Timers.slot() as u8 {
+            continue;
+        }
+        let Some((tenant, queue, _)) = keys::timers_parts(&row.key) else {
+            continue;
+        };
+        let Some(cfg) = r.queue(&tenant, &queue)? else {
+            continue;
+        };
+        let ns = owner::namespace_of_config(&cfg);
+        let stays = match k.namespace.is_empty() {
+            true => owner::OwnerReads::has_placement(&owner::StoreOwner(r), &tenant, ns),
+            false => ns != k.namespace,
+        };
+        if stays {
+            row.value = None;
+        }
+    }
+    Ok(rows)
+}
 /// An owner row on the wire of a move's calls (postcard) as its JSON text:
 /// the row skips its empty fields, which only a self-describing format
 /// reads back.

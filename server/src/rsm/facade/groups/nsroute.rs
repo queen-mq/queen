@@ -2826,9 +2826,14 @@ impl GroupRouter {
             group: target as u32,
         };
         if target != d {
+            // Retired since this node's last report: the next report names the
+            // sub-clusters to choose from.
+            if !self.takes(target).await? {
+                return Err(RsmError::Retry { leader_hint: None });
+            }
             match self
                 .group(target)
-                .catalog_change(next_ctx(&ctx), place.clone())
+                .catalog_change(next_ctx(&ctx), place)
                 .await
             {
                 Ok(()) => {}
@@ -2841,8 +2846,12 @@ impl GroupRouter {
                 }
                 Err(e) => return Err(e),
             }
+            // A retirement that has not seen the acceptance is seen here.
+            if !self.takes(target).await? {
+                return Err(RsmError::Retry { leader_hint: None });
+            }
         }
-        match self.group(d).catalog_change(next_ctx(&ctx), place).await {
+        match self.place_by_home(&ctx, &ns, target, d).await {
             Ok(()) => {}
             Err(RsmError::Rejected { code, .. })
                 if code == crate::rsm::planner::catalog::CATALOG_CONFLICT =>
@@ -3409,6 +3418,19 @@ impl GroupRouter {
                         )}),
                     ));
                 }
+                // In a cluster of sub-clusters a namespace that lives in
+                // `group` already is placed as by `{"subCluster": group}`: a
+                // move can be about to take it away, or its home with it. So
+                // is one whose place cannot be read now, and one whose home
+                // has left `group` and this node did not know it yet.
+                if self.cluster.is_some() {
+                    let lives = self.lives_in(&ctx, &name).await;
+                    let elsewhere =
+                        lives.is_some_and(|(at, placed)| at != group && (placed || group != d));
+                    if !elsewhere {
+                        return self.place_by_move(&ctx, &name, &json!(group), false).await;
+                    }
+                }
                 // The acceptance first, in the namespace's group; then the
                 // catalog's row, which every router reads.
                 let place = crate::rsm::planner::catalog::CatalogOp::Place {
@@ -3416,15 +3438,26 @@ impl GroupRouter {
                     group: group as u32,
                 };
                 if group != d {
+                    if let Some(out) = self.takes_none(group).await {
+                        return Ok(out);
+                    }
                     if let Err(e) = self
                         .group(group)
-                        .catalog_change(next_ctx(&ctx), place.clone())
+                        .catalog_change(next_ctx(&ctx), place)
                         .await
                     {
                         return Ok(catalog_refused(&e));
                     }
+                    // A retirement of it that has not seen the acceptance is
+                    // seen here. Until 2026-12-23 a namespace could be placed
+                    // in a sub-cluster that was retired, or about to be, and
+                    // what it got there went with the disks. The acceptance
+                    // stays: a retirement that still looks has to find it.
+                    if let Some(out) = self.takes_none(group).await {
+                        return Ok(out);
+                    }
                 }
-                if let Err(e) = self.group(d).catalog_change(next_ctx(&ctx), place).await {
+                if let Err(e) = self.place_by_home(&ctx, &name, group, d).await {
                     return Ok(catalog_refused(&e));
                 }
                 self.catalogs.learn(
@@ -3546,6 +3579,108 @@ impl GroupRouter {
     pub(super) async fn namespace_group(&self, ctx: &ReqCtx, ns: &str) -> usize {
         let cat = self.catalog(ctx).await;
         self.group_of_ns(&cat, &ctx.tenant, ns)
+    }
+
+    /// The group of namespace `ns` by its tenant's catalog, read now, and
+    /// whether a row of its own places it there: without one it is a part of
+    /// the tenant's home, and goes where the home goes. `None` when the
+    /// catalog cannot be read, or names a group this node has not learned yet.
+    pub(super) async fn lives_in(&self, ctx: &ReqCtx, ns: &str) -> Option<(usize, bool)> {
+        let cat = self.read_home(&next_ctx(ctx)).await?;
+        let placed = cat.namespaces.get(ns).copied();
+        let at = placed
+            .or_else(|| cat.namespaces.get(namespaces::DEFAULT).copied())
+            .unwrap_or_else(|| self.default_group(&ctx.tenant));
+        (at < self.group_count()).then_some((at, placed.is_some()))
+    }
+
+    /// Place namespace `ns` in group `home`, its tenant's home, which it is a
+    /// part of (`CatalogOp::PlaceHere`): `true` once it has a row there.
+    /// `false` when that group says it lives elsewhere by now: the caller
+    /// reads the catalog again ([`GroupRouter::lives_in`]).
+    pub(super) async fn place_here(
+        &self,
+        ctx: &ReqCtx,
+        ns: &str,
+        home: usize,
+    ) -> Result<bool, RsmError> {
+        let op = crate::rsm::planner::catalog::CatalogOp::PlaceHere {
+            namespace: ns.to_string(),
+        };
+        let placed = WrongGroup {
+            group: home,
+            namespace: Some(ns.to_string()),
+            queue: None,
+            placed: true,
+            version: None,
+        };
+        match self.group(home).catalog_change(next_ctx(ctx), op).await {
+            Ok(()) => {
+                self.catalogs.learn(&ctx.tenant, &placed);
+                Ok(true)
+            }
+            Err(e) => match wrong_of_rsm(&e) {
+                Some(w) => {
+                    self.learn(ctx, &w).await;
+                    Ok(false)
+                }
+                None => Err(e),
+            },
+        }
+    }
+
+    /// The second half of placing namespace `ns` in group `group`, which has
+    /// accepted it: the tenant's home, group `d`, names it there.
+    ///
+    /// When the home refuses for good, as the namespace has data there or lives
+    /// elsewhere, the acceptance goes again (`CatalogOp::Unplace`). Until
+    /// 2026-12-23 it stayed, and no call took it away: the sub-cluster could
+    /// not be retired any more, and a restored home was told that the namespace
+    /// lives there. After any other error it is not known what the home did:
+    /// the acceptance stays, and the same call sent again places the namespace
+    /// or clears it.
+    ///
+    /// Another call can place `ns` there at that moment, once the home has lost
+    /// what it had of it. So a call that was refused asks the home afterwards,
+    /// and one that was not has `group` accept it once more: whichever of the
+    /// two is the last leaves the acceptance there.
+    async fn place_by_home(
+        &self,
+        ctx: &ReqCtx,
+        ns: &str,
+        group: usize,
+        d: usize,
+    ) -> Result<(), RsmError> {
+        use crate::rsm::planner::catalog::{CatalogOp, CATALOG_CONFLICT, NAMESPACE_HAS_DATA};
+        let place = CatalogOp::Place {
+            namespace: ns.to_string(),
+            group: group as u32,
+        };
+        let placed = self
+            .group(d)
+            .catalog_change(next_ctx(ctx), place.clone())
+            .await;
+        let refused = matches!(&placed, Err(RsmError::Rejected { code, .. })
+            if code == NAMESPACE_HAS_DATA || code == CATALOG_CONFLICT);
+        if group == d || !(refused || placed.is_ok()) {
+            return placed;
+        }
+        let there = self.group(group);
+        if refused {
+            let back = CatalogOp::Unplace {
+                namespace: ns.to_string(),
+            };
+            if let Err(e) = there.catalog_change(next_ctx(ctx), back).await {
+                tracing::debug!(target: "rsm", tenant = %ctx.tenant, namespace = ns, group, error = %e, "namespaces: the acceptance of a refused placement stays");
+            }
+            if self.lives_in(ctx, ns).await != Some((group, true)) {
+                return placed;
+            }
+        }
+        if let Err(e) = there.catalog_change(next_ctx(ctx), place).await {
+            tracing::debug!(target: "rsm", tenant = %ctx.tenant, namespace = ns, group, error = %e, "namespaces: a placement was not accepted once more");
+        }
+        placed
     }
 }
 

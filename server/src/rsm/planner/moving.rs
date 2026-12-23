@@ -480,18 +480,43 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
         Ok(Some(plan.effects))
     }
 
-    /// Whether this group holds data rows of namespace `k` (committed). For a
-    /// tenant home move (`k.namespace.is_empty()`), checks only data rows
+    /// Whether this group holds data rows of namespace `k` (committed), and
+    /// then why it cannot come. For a tenant home move
+    /// (`k.namespace.is_empty()`), checks only data rows
     /// (`include_catalog = false`) so `ns/<x>` rows of namespaces already
     /// placed on the target sub-cluster do not block arrival.
-    fn holds_rows(&self, k: &NsKey) -> Result<bool, Refusal> {
-        let mut any = false;
-        owner::move_for_each_row(self.reads(), k, &[], false, &mut |_ks, _k, _v| {
-            any = true;
-            false
+    ///
+    /// Timers met first are of a queue without a row, for the walk gives a
+    /// queue's row before them. A namespace that lives here had the queue, and
+    /// can have it again, but the home's copy would begin with the delete of
+    /// its timers. Where no namespace of the tenant lives, nothing can reach
+    /// such timers any more, and they do go.
+    fn holds_rows(&self, k: &NsKey) -> Result<Option<String>, Refusal> {
+        use crate::rsm::store::{keys, Keyspace};
+        let r = self.reads();
+        let alone = owner::placed_namespaces(r, &k.tenant)
+            .map_err(store_err)?
+            .is_empty();
+        let mut held = None;
+        owner::move_for_each_row(r, k, &[], false, &mut |ks, key, _v| {
+            let of = (ks == Keyspace::Timers).then(|| keys::timers_parts(key));
+            held = match of.flatten() {
+                Some(_) if alone => None,
+                Some((_, queue, _)) => Some(format!(
+                    "sub-cluster {} has timers of queue {queue:?}, which is not there any more: \
+                     configure the queue again in a namespace that lives in that sub-cluster, or \
+                     move the tenant's namespaces away from it (these timers are then deleted), \
+                     and start the move again",
+                    self.me()
+                )),
+                None => {
+                    Some("this group holds rows of the namespace though it does not own it".into())
+                }
+            };
+            held.is_none()
         })
         .map_err(store_err)?;
-        Ok(any)
+        Ok(held)
     }
 
     // --------------------------------------------------------------- target
@@ -553,11 +578,8 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
                  move is over",
             ));
         }
-        if self.holds_rows(&k)? {
-            return Err(refuse(
-                NAMESPACE_HAS_DATA,
-                "this group holds rows of the namespace though it does not own it",
-            ));
+        if let Some(held) = self.holds_rows(&k)? {
+            return Err(refuse(NAMESPACE_HAS_DATA, held));
         }
         let row = OwnerRow {
             group: spec.from,
@@ -1085,7 +1107,9 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
                 MOVE_NOT_HERE,
                 format!(
                     "the move takes the namespace at version {}, and it is at {version} here: \
-                     the move was called off, or another one went first",
+                     the move was called off, another one went first, or a namespace was placed \
+                     in this sub-cluster since it started; start the move again if it is still \
+                     wanted",
                     spec.version
                 ),
             ));
@@ -1274,6 +1298,59 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
         self.logged(ov, effects)
     }
 
+    /// [`MoveOp::RestoredHere`]: a namespace that was placed in this group
+    /// after its backup gets its row again. Without one it is a part of the
+    /// tenant's home as the backup has it: when that home has left since, what
+    /// is here of the namespace goes with the home's stale rows
+    /// ([`Planner::plan_restored_away`]). And when the home was never here,
+    /// this group sends the calls for the namespace back to it, for good.
+    ///
+    /// Taken only while this group is held. Once it serves, its own rows say
+    /// what lives here, and what a check has read before is old. The row of a
+    /// move stays as it is: the check judges the moves after this.
+    fn plan_restored_here(
+        &self,
+        ov: &mut Overlay,
+        tenant: &str,
+        placed: &[(String, u64)],
+    ) -> Planned {
+        if !self.cfg.owners.held() {
+            return Ok(Plan::Empty(Outcome::Empty));
+        }
+        let mut ops: Vec<KvOp> = Vec::new();
+        let mut back: Vec<&str> = Vec::new();
+        for (ns, version) in placed {
+            let (row, _) = self.owner_row(ov, tenant, ns)?;
+            if row.is_some_and(|r| r.guarded() || r.version >= *version) {
+                continue;
+            }
+            let row = OwnerRow::active(self.me(), *version);
+            ops.push(KvOp::Put {
+                ns: CATALOG_KV_NS.to_string(),
+                key: namespaces::namespace_key(ns),
+                value: serde_json::to_vec(&row.to_json()).expect("json"),
+                expiry: KvExpiry::Forever,
+                expect: None,
+                required: false,
+                if_absent: false,
+            });
+            back.push(ns);
+        }
+        if ops.is_empty() {
+            return Ok(Plan::Empty(Outcome::Empty));
+        }
+        tracing::warn!(
+            target: "rsm",
+            tenant,
+            namespaces = back.len(),
+            first = ?&back[..back.len().min(5)],
+            "restore: the tenant's directory places namespaces here that this sub-cluster's \
+             backup does not know; they live here, with what the backup has of them"
+        );
+        let plan = self.plan_kv_writes(ov, tenant, &ops)?;
+        self.logged(ov, plan.effects)
+    }
+
     /// The move is off, for good: the namespace is active here, at the version
     /// the move would have given it. Each move takes the version after its
     /// source's, so this one's is used up: its freeze is refused from here on
@@ -1423,6 +1500,59 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
         };
         self.logged(ov, effects)
     }
+
+    /// Place namespace `ns` of `tenant` in this group, where it lives as a
+    /// part of the tenant's home: from now on it has a row of its own, and a
+    /// move of the home leaves it here. One that has a row has its place
+    /// already: nothing to write.
+    ///
+    /// A move that is copying was surveyed before this row: a home's copy
+    /// holds what `ns` has, which nothing at its target would count or drop
+    /// again, and a move of `ns` itself would take it away. Both must be
+    /// called off, and a move takes its namespace at the version after the one
+    /// its survey found. So both versions go up with this row, in one entry:
+    /// `ns`, at version 1 without a row, is at 2, and the home at its next.
+    /// The freeze of a move surveyed before is then refused
+    /// ([`Planner::plan_freeze`]), its target drops the copy, and a move
+    /// started from now on finds the row.
+    pub(crate) fn plan_place_here(&self, ov: &mut Overlay, tenant: &str, ns: &str) -> Planned {
+        // The home itself, the empty name, is moved and never placed.
+        if !namespaces::valid_name(ns) {
+            return Err(refuse(
+                "bad_request",
+                format!("namespace {ns:?} is not a valid name"),
+            ));
+        }
+        self.guard_owner(ov, tenant, ns)?;
+        self.namespace_here(ov, tenant, ns, None)?;
+        if self.owner_row(ov, tenant, ns)?.0.is_some() {
+            return Ok(Plan::Empty(Outcome::Empty));
+        }
+        let me = self.me();
+        let home = self
+            .owner_row(ov, tenant, namespaces::DEFAULT)?
+            .0
+            .unwrap_or_else(|| OwnerRow::active(me, 1));
+        let home = OwnerRow {
+            version: home.version + 1,
+            ..home
+        };
+        let put = |ns: &str, row: &OwnerRow| KvOp::Put {
+            ns: CATALOG_KV_NS.to_string(),
+            key: namespaces::namespace_key(ns),
+            value: serde_json::to_vec(&row.to_json()).expect("json"),
+            expiry: KvExpiry::Forever,
+            expect: None,
+            required: false,
+            if_absent: false,
+        };
+        let ops = [
+            put(ns, &OwnerRow::active(me, 2)),
+            put(namespaces::DEFAULT, &home),
+        ];
+        let plan = self.plan_kv_writes(ov, tenant, &ops)?;
+        self.logged(ov, plan.effects)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1545,10 +1675,17 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
         label: Option<&str>,
     ) -> Result<Option<String>, Refusal> {
         let Some(l) = label.filter(|l| !l.is_empty()) else {
-            return Ok(None);
+            return Ok(label.map(str::to_string));
         };
         if self.cfg.owners.might(&NsKey::new(tenant, l)) && self.guard_owner(ov, tenant, l).is_err()
         {
+            return Ok(None);
+        }
+        // The flags do not list a namespace that lives elsewhere and has no
+        // copy here: its row in the directory says so.
+        let row = self.owner_row(ov, tenant, l)?.0;
+        let home = self.owner_row(ov, tenant, namespaces::DEFAULT)?.0;
+        if super::catalog::label_not_here(row.as_ref(), home.as_ref(), self.me()) {
             return Ok(None);
         }
         Ok(Some(l.to_string()))

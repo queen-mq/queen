@@ -131,6 +131,17 @@ pub enum CatalogOp {
     /// A command of a namespace move (catalogue version 10,
     /// `planner/moving.rs`).
     Move(crate::rsm::moving::MoveOp),
+    /// Namespace `namespace`, a part of the tenant's home until now, is placed
+    /// in this group, the home's own: from now on it stays here when the home
+    /// moves (`Planner::plan_place_here`). Sent in a cluster of sub-clusters
+    /// alone. A leader of a release before 2026-12-23 cannot read it and
+    /// refuses it: nothing is written then.
+    PlaceHere { namespace: String },
+    /// The tenant's home did not take the placement of namespace `namespace`
+    /// that this group had accepted: the acceptance goes again
+    /// (`Planner::plan_unplace`). A leader of a release before 2026-12-23
+    /// cannot read it and refuses it: the acceptance stays then.
+    Unplace { namespace: String },
 }
 
 /// What [`Planner::check_queue_upsert`] lets through: the label to give the
@@ -707,6 +718,10 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
             }
             CatalogOp::CrossForget { step } => return self.plan_cross_forget(ov, &c.tenant, step),
             CatalogOp::Move(op) => return self.plan_move(ov, &c.tenant, op),
+            CatalogOp::PlaceHere { namespace } => {
+                return self.plan_place_here(ov, &c.tenant, namespace)
+            }
+            CatalogOp::Unplace { namespace } => return self.plan_unplace(ov, &c.tenant, namespace),
             CatalogOp::CrossDecide { step, commit } => {
                 return self.plan_cross_decide(ov, &c.tenant, step, *commit)
             }
@@ -988,7 +1003,9 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
             | CatalogOp::UnassignQueue { .. }
             | CatalogOp::UnassignEphQueue { .. }
             | CatalogOp::CrossForget { .. }
-            | CatalogOp::Move(_) => unreachable!("planned above"),
+            | CatalogOp::Move(_)
+            | CatalogOp::PlaceHere { .. }
+            | CatalogOp::Unplace { .. } => unreachable!("planned above"),
         };
         let (row, _) = self.catalog_row(ov, &c.tenant, &key)?;
         match row {
@@ -1081,6 +1098,39 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         if plan.effects.is_empty() {
             return Ok(Plan::Empty(Outcome::Empty));
         }
+        self.check_effect_keys(ov, &plan.effects)?;
+        ov.apply_effects(&plan.effects);
+        Ok(Plan::logged(plan.effects, Outcome::Empty))
+    }
+
+    /// [`CatalogOp::Unplace`]: the acceptance of `namespace` goes, the plain
+    /// row of a placement. It is refused while anything of the namespace is
+    /// here, which lives here then. Any other row is left as it is: a move
+    /// writes more into its own, and in the tenant's home, or where the home
+    /// is on its way to, the row is one of the directory.
+    fn plan_unplace(&self, ov: &mut Overlay, tenant: &str, namespace: &str) -> Planned {
+        let key = namespaces::namespace_key(namespace);
+        let group = self.place().group;
+        let accepted = Some(PlacementRow { group }.to_json());
+        let home = self.is_home_here(ov, tenant)? || self.home_moves_here(ov, tenant)?;
+        if home || self.catalog_row(ov, tenant, &key)?.0 != accepted {
+            return Ok(Plan::Empty(Outcome::Empty));
+        }
+        self.check_namespace_empty_here(ov, tenant, namespace)?;
+        let aliases = crate::rsm::owner::aliases_to(self.reads(), tenant, namespace);
+        if !aliases.map_err(store_err)?.is_empty() || self.open_parts(ov, tenant, namespace)? > 0 {
+            return Err(Refusal::client(
+                NAMESPACE_HAS_DATA,
+                format!("group {group} has an alias or an open step of namespace {namespace:?}"),
+            ));
+        }
+        let op = KvOp::Delete {
+            ns: CATALOG_KV_NS.to_string(),
+            key,
+            expect: None,
+            required: false,
+        };
+        let plan = self.plan_kv_writes(ov, tenant, std::slice::from_ref(&op))?;
         self.check_effect_keys(ov, &plan.effects)?;
         ov.apply_effects(&plan.effects);
         Ok(Plan::logged(plan.effects, Outcome::Empty))
@@ -1358,6 +1408,48 @@ pub(crate) fn owner_row_committed<R: Reads + ?Sized>(
     Ok(committed_row(r, tenant, &namespaces::namespace_key(ns))?
         .as_ref()
         .and_then(crate::rsm::moving::OwnerRow::from_json))
+}
+
+/// Whether a queue that a first contact makes in group `me` goes without its
+/// name's label: `row`, the directory's row of the namespace that label names,
+/// does not put it here, so the queue is not one of its queues. `home` is the
+/// row of the tenant's home here.
+///
+/// Until 2026-12-23 a push asked only the flags, which list what a move left
+/// or froze here, and a pop asked nothing. A queue made in the home under the
+/// name of a namespace that lives elsewhere was labelled as that namespace's:
+/// the home's next move left the queue behind, where no router looks for it.
+///
+/// A row of version 1 beside a home without a row was written by group number
+/// where nothing has moved (`QUEEN_NAMESPACE_GROUPS`): the label stays as it
+/// always was there.
+pub(crate) fn label_not_here(
+    row: Option<&crate::rsm::moving::OwnerRow>,
+    home: Option<&crate::rsm::moving::OwnerRow>,
+    me: usize,
+) -> bool {
+    row.is_some_and(|r| {
+        (r.version > 1 || home.is_some()) && r.here(me) != crate::rsm::moving::Here::Active
+    })
+}
+
+/// [`Planner::first_contact_label`] on committed rows, for the consumption
+/// engine: the label of a queue that a pop makes here.
+pub(crate) fn first_contact_label_committed<R: Reads + ?Sized>(
+    r: &R,
+    place: &GroupPlace,
+    tenant: &str,
+    label: Option<String>,
+) -> crate::rsm::store::Result<Option<String>> {
+    let (row, home) = match label.as_deref() {
+        None | Some("") => return Ok(label),
+        Some(l) => (
+            owner_row_committed(r, tenant, l)?,
+            owner_row_committed(r, tenant, namespaces::DEFAULT)?,
+        ),
+    };
+    let away = label_not_here(row.as_ref(), home.as_ref(), place.group);
+    Ok(label.filter(|_| !away))
 }
 
 /// What this group's committed rows say of a queue it does not have.

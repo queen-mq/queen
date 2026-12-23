@@ -84,7 +84,7 @@ impl RaftFacade {
                                 at.push((Keyspace::Counters.slot() as u8, key.clone()));
                             }
                         }
-                        let mut rows = mv::rows_at(r, at)?;
+                        let mut rows = mv::changed_rows(r, &k, at)?;
                         if !cut.is_empty() {
                             for row in &mut rows {
                                 let ks = Keyspace::ALL.get(row.ks as usize).copied();
@@ -161,11 +161,22 @@ impl RaftFacade {
                 self.lead_for_move(&ctx).await?;
                 mv::asked(self.store.watches(), &tenant);
                 let k = NsKey::new(&tenant, &namespace);
+                // The owner row first, and between two entries: apply goes on
+                // while the rest is read. The move takes the namespace at the
+                // version after this one, and a namespace placed here raises
+                // it in the entry that places it (`Planner::plan_place_here`).
+                // So what is read below leaves that namespace out, or the
+                // move's freeze is refused. Until 2026-12-23 the row was read
+                // last.
+                let owner = {
+                    let _whole = self.store.entry_gate().whole();
+                    self.owner_row(&tenant, &namespace)?
+                };
                 let mut s: Survey = self
                     .store
                     .read(|r| mv::survey(r, &k, &[]))
                     .map_err(store_err)?;
-                s.owner = self.owner_row(&tenant, &namespace)?;
+                s.owner = owner;
                 s.now_us = wall_micros();
                 Ok(MoveOut::Survey(s))
             }

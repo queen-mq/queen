@@ -112,10 +112,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                 let mut c = cmd.create_cfg.clone();
                 // A queue's label is its namespace: never one that is not
                 // active here (`planner/moving.rs`).
-                if self.owners().any() {
-                    c.namespace =
-                        self.first_contact_label(ov, &cmd.tenant, c.namespace.as_deref())?;
-                }
+                c.namespace = self.first_contact_label(ov, &cmd.tenant, c.namespace.as_deref())?;
                 // The planner stamps the creation time (D5); the receiver only
                 // minted the id.
                 c.created_at_us = self.now_us;
