@@ -96,6 +96,38 @@
     (is (false? (:valid? (owners (put-op 3 5 6 "jns2" 1)))))
     (is (false? (:valid? (owners (put-op 3 5 6 "jepsen" 1)))))))
 
+(deftest owner-check-of-a-home-move
+  (testing "the names no row places go with the tenant's home; the placed ones stay"
+    (let [moved (concat (nem 10 :start-move {:id "m1", :ns m/home, :from 0, :to 1})
+                        (nem 30 :poll-move {:id "m1", :ns m/home, :step "keeping", :ended? true
+                                            :from 0, :to 1}))]
+      (is (true? (:valid? (owners (concat moved
+                                          (put-op 0 5 6 "jepsen" 0)
+                                          (put-op 1 12 13 nil 1)
+                                          (put-op 2 35 36 "jepsen" 1)
+                                          (put-op 3 37 38 nil 1)
+                                          (put-op 4 40 41 "jns1" 1)
+                                          (put-op 0 42 43 "jns2" 0))))))
+      (is (= 1 (:homes-took (owners moved))))
+      (is (false? (:valid? (owners (concat moved (put-op 3 35 36 "jepsen" 0))))))
+      (is (false? (:valid? (owners (concat moved (put-op 3 35 36 "jns2" 1))))))))
+  (testing "a Kafka bucket goes with the home until a move of its own takes it"
+    (let [move  (fn [t id ns from to step]
+                  (concat (nem t :start-move {:id id, :ns ns, :from from, :to to})
+                          (nem (+ t 5) :poll-move {:id id, :ns ns, :step step, :ended? true
+                                                   :from from, :to to})))
+          moves (concat (move 10 "m1" m/home 0 1 "keeping")
+                        (move 20 "m2" "kafka-7" 1 0 "calledOff")
+                        (move 30 "m3" m/home 1 0 "keeping")
+                        (move 40 "m4" "kafka-7" 0 1 "keeping")
+                        (move 50 "m5" m/home 0 1 "keeping")
+                        (move 60 "m6" m/home 1 0 "keeping"))
+          at    (fn [t served] (put-op 0 t (inc t) "kafka-7" served))]
+      (is (true? (:valid? (owners (concat moves (at 5 0) (at 17 1) (at 27 1) (at 37 0)
+                                          (at 47 1) (at 70 1))))))
+      (is (false? (:valid? (owners (concat moves (at 37 1))))))
+      (is (false? (:valid? (owners (concat moves (at 70 0)))))))))
+
 (deftest owner-check-without-moves
   (testing "namespace groups: jns<g> answered by group g, the default namespace by group 0"
     (let [t {:namespace-groups 2}]

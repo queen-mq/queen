@@ -407,6 +407,7 @@
          (str "_sc=" (str/join "." (:sub-clusters opts))
               (when (not= 2 (long (:move-namespaces opts 2)))
                 (str "_movens=" (:move-namespaces opts)))
+              (when (:move-home opts) "_movehome")
               (when (:skip-consumed opts) "_skipconsumed")))
        (when (pos? (long (:namespace-groups opts 0)))
          (str "_ns=" (:namespace-groups opts)
@@ -795,6 +796,9 @@
     :default 2
     :parse-fn parse-long
     :validate [#(<= 1 % 16) "1 to 16"]]
+
+   [nil "--move-home" "--nemesis move / move-step: two moves in five take the tenant's home (the default namespace and all that no row places) instead of a namespace."
+    :default false]
 
    [nil "--skip-consumed" "--nemesis move / move-step: pass skipConsumed=true on every move (copy only what consumers still need, PLAN_GROUPS_AND_MOVES.md part 10 option B)."
     :default false]

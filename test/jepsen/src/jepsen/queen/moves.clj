@@ -15,6 +15,12 @@
   still be cancelled at; one in ten that took the namespace is undone (a
   move back, polled the same way).
 
+  --move-home: two moves in five take the tenant's home instead (POST
+  /api/v1/cluster/homes/move): the default namespace, every name that no
+  row places (the workloads' own KV namespaces), and the tenant's catalog.
+  The broker refuses one while a namespace still has a kept copy: the next
+  move is then the home's again, until it starts.
+
   --nemesis move-step: the same, and each move picks a step (registered,
   copyingMessages, copyingRows, following, frozen, givenAway, taken,
   keeping), a role (the source sub-cluster's leader, the target's, which
@@ -34,6 +40,7 @@
   moves' own ops, all on the control node's clock: before a move's start
   is invoked, its source; until a poll sees it end, its source or its
   target; after, the target if it took the namespace, the source if not.
+  A name that no row places is where the home is.
   Without moves, each namespace has its placement's owner throughout: the
   check then proves the routing (jns<g> served by its group or sub-cluster,
   the default namespace by group 0)."
@@ -95,22 +102,33 @@
             ls (nsm/leaders http (nsm/node-of test (:nodes test)) (:nodes test) 1000)]
         (or (get ls g) (rand/nth (get scs g)))))))
 
+(def home
+  "What a move of the tenant's home names as its namespace."
+  "")
+
 (defn- start!
-  "Starts a move of a random movable namespace to another sub-cluster. Back
+  "Starts a move of a random movable namespace, or of the tenant's home
+  (--move-home), to another sub-cluster. Back
   to where an earlier move left a kept copy (`last-took`), half the time as
   an undo of that move (POST /api/v1/cluster/moves/<id>/undo); a fresh move
   there is called off (kept_copy) until the copy is cleaned. The value:
-  {:id :ns :from :to :via}, or {:refused ...}."
-  [test http last-took]
-  (let [ns   (rand/nth (nsm/movable-now test))
-        from (any-node test #(nsm/namespace-group http % ns 2000))
+  {:id :ns :from :to :via}, or {:refused ...}. `home-due?`: the last one was
+  the home's, and refused."
+  [test http last-took home-due?]
+  (let [ns   (if (or home-due? (and (:move-home test) (< (rand/double) 0.4)))
+               home
+               (rand/nth (nsm/movable-now test)))
+        from (any-node test #(if (= home ns)
+                               (nsm/home-sub-cluster http % 2000)
+                               (nsm/namespace-group http % ns 2000)))
         subs (range (count (:sub-clusters test)))
         to   (when from (rand/nth (vec (remove #{from} subs))))
         prev (get last-took ns)
         skip? (boolean (:skip-consumed test))
-        via  (if (and prev (= to (:from prev)) (< (rand/double) 0.5))
-               :undo
-               (rand/nth [:post :put]))]
+        via  (cond
+               (and prev (= to (:from prev)) (< (rand/double) 0.5)) :undo
+               (= home ns)                                          :home
+               :else (rand/nth [:post :put]))]
     (if-not to
       {:refused :no-routing-map, :ns ns}
       (let [r (any-node test
@@ -118,6 +136,7 @@
                           (answer
                             #(case via
                                :post (nsm/move! http node ns to 10000 skip?)
+                               :home (nsm/move-home! http node to 10000 skip?)
                                :put  (qh/request! http :put
                                                   (str (qh/broker-url node) "/api/v1/namespaces/" ns)
                                                   (cond-> {:subCluster to}
@@ -189,7 +208,8 @@
           :start-move
           (if (:current @state)
             (assoc op :value {:skipped :a-move-is-in-flight})
-            (let [v (start! test @http (:last-took @state))]
+            (let [v (start! test @http (:last-took @state) (:home-due? @state))]
+              (swap! state assoc :home-due? (boolean (and (:refused v) (= home (:ns v)))))
               (when (:id v)
                 (swap! state assoc :current (assoc v
                                                    :plan (plan-move (:faults test))
@@ -374,6 +394,20 @@
   (let [g (some (fn [g] (when (= ns (nsm/group-namespace g)) g)) (nsm/namespace-group-ids test))]
     (if g (nsm/home-of test g) 0)))
 
+(defn- moves-with
+  "The moves that took namespace `ns` along, in order. A jns<g> has a place of
+  its own from the start; any other name goes where the home goes, until a move
+  of its own takes it (a Kafka bucket's)."
+  [test by-ns ns]
+  (let [own  (sort-by :start (by-ns ns))
+        away (first (remove #(and (:end %) (not (:took? %))) own))]
+    (if (or (= home ns) (some #{ns} (nsm/movable test)))
+      own
+      (->> (by-ns home)
+           (filter #(or (nil? away) (< (long (:start %)) (long (:start away)))))
+           (concat own)
+           (sort-by :start)))))
+
 (defn check-owners
   "See the namespace doc."
   [test history]
@@ -392,7 +426,8 @@
                                      (and (integer? (:process op)) (some? (:served op)))
                                      [(:index op) (get @last-inv (:process op))])))
                         history))
-        segs    (memoize (fn [ns] (segments (owner-of-namespace test ns) (by-ns ns))))
+        segs    (memoize (fn [ns] (segments (owner-of-namespace test ns)
+                                            (moves-with test by-ns ns))))
         bad     (->> ops
                      (keep (fn [op]
                              (let [ns  (:ns op)
@@ -410,6 +445,7 @@
      :by-namespace    (frequencies (map (juxt :ns :served) ops))
      :moves           (count moves)
      :moves-took      (count (filter :took? moves))
+     :homes-took      (count (filter :took? (by-ns home)))
      :moves-called-off (count (filter #(and (:end %) (not (:took? %))) moves))
      :moves-unended   (count (remove :end moves))
      :wrong-owner     (take 16 bad)

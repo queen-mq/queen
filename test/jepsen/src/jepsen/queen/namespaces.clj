@@ -290,6 +290,25 @@
                   skip-consumed? (assoc :skipConsumed true))
                 timeout-ms)))
 
+(defn move-home!
+  "POST /api/v1/cluster/homes/move {to[, skipConsumed]} via node, for the
+  request's own tenant: the answer."
+  [http node to timeout-ms skip-consumed?]
+  (qh/request! http :post (str (qh/broker-url node) "/api/v1/cluster/homes/move")
+               (cond-> {:to to}
+                 skip-consumed? (assoc :skipConsumed true))
+               timeout-ms))
+
+(defn home-sub-cluster
+  "The sub-cluster of the test's one tenant's home, as the catalog says it
+  through node (GET /api/v1/cluster/homes), or nil."
+  [http node timeout-ms]
+  (try (let [r (qh/request! http :get (str (qh/broker-url node) "/api/v1/cluster/homes")
+                            nil timeout-ms)]
+         (when (= 200 (:status r))
+           (get-in r [:body :homes 0 :subCluster])))
+       (catch clojure.lang.ExceptionInfo _ nil)))
+
 (defn move-status
   "GET /api/v1/cluster/moves/<id> via node: the answer."
   [http node id timeout-ms]
