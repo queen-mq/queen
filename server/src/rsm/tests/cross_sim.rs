@@ -1500,9 +1500,14 @@ async fn sim_ack_push_kv_atomicity_under_faults() {
         let mut confirmed_commits = 0u64;
 
         // Run randomized faulted attempts until all messages are processed or
-        // cap reached. Use short leases (1s) so aborted steps release promptly.
+        // cap reached, on a slow machine until one is confirmed at least. Use
+        // short leases (1s) so aborted steps release promptly.
         let mut processed_hint = BTreeSet::new();
-        while processed_hint.len() < TOTAL_MSGS as usize && attempts < 80 {
+        let began = std::time::Instant::now();
+        while processed_hint.len() < TOTAL_MSGS as usize
+            && (attempts < 80
+                || (confirmed_commits == 0 && began.elapsed() < Duration::from_secs(60)))
+        {
             attempts += 1;
             let got = pop(&clean, "billing.in", Some(1)).await;
             if got.is_null() {
@@ -1610,6 +1615,11 @@ async fn sim_ack_push_kv_atomicity_under_faults() {
         assert!(
             redelivered.is_empty(),
             "seed {seed:#x}: acked messages were redelivered! {redelivered:?}"
+        );
+        // A step that was confirmed is there.
+        assert!(
+            processed_hint.is_subset(&out_seen),
+            "seed {seed:#x}: confirmed {processed_hint:?}, committed {out_seen:?}"
         );
         // (c) Union equals 0..TOTAL_MSGS (zero lost messages!)
         let union: BTreeSet<u64> = out_seen.union(&in_remaining).copied().collect();
