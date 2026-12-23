@@ -315,31 +315,15 @@ async fn api(r: &dyn Rsm, method: &str, path: &str, body: Value) -> (u16, Value)
         Some((p, q)) => (p, Some(q.to_string())),
         None => (path, None),
     };
-    let end = Instant::now() + Duration::from_secs(30);
-    let out = loop {
-        let out = r
-            .api(
-                ctx(),
-                ApiReq {
-                    method: method.into(),
-                    path: path.into(),
-                    query: query.clone(),
-                    body: if body.is_null() {
-                        Vec::new()
-                    } else {
-                        body.to_string().into_bytes()
-                    },
-                },
-            )
-            .await;
-        match out {
-            Err(RsmError::Retry { .. } | RsmError::NoLeader | RsmError::Timeout)
-                if Instant::now() < end =>
-            {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-            other => break other.unwrap_or_else(|e| panic!("{method} {path}: {e}")),
-        }
+    let req = ApiReq {
+        method: method.into(),
+        path: path.into(),
+        query,
+        body: if body.is_null() {
+            Vec::new()
+        } else {
+            body.to_string().into_bytes()
+        },
     };
     let out = api_until_answered(r, ctx(), req)
         .await

@@ -34,6 +34,15 @@ use crate::rsm::moving::{MoveOp, MoveOut, MoveReq, MoveSpec};
 use crate::rsm::owner::{for_each_row, NsKey};
 
 use super::retry::until_answered;
+
+mod given_names;
+mod home_timers;
+mod restored_placed;
+mod restored_queues;
+mod seeks;
+mod unplaced;
+mod usage;
+
 const TENANT: &str = "acme";
 const TENANT_GROUPS: usize = 1;
 const NS_GROUPS: usize = 2;

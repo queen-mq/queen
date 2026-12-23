@@ -101,8 +101,9 @@ pub fn listed_in<R: Reads + ?Sized>(r: &R) -> StoreResult<Vec<(NsKey, OwnerState
 
 /// Every namespace that lives in group `me` under a row of its own (a tenant's
 /// home, namespace "", among them), with that row; a frozen one too, which
-/// still lives here. Of each tenant's KV rows its `ns/` ones alone are read,
-/// the others are passed over.
+/// still lives here. One that arrives is listed as well: it lives here once
+/// its source has given it away, which that group says. Of each tenant's KV
+/// rows its `ns/` ones alone are read, the others are passed over.
 pub fn living_in<R: Reads + ?Sized>(r: &R, me: usize) -> StoreResult<Vec<(NsKey, OwnerRow)>> {
     let mut out = Vec::new();
     let mut from: Vec<u8> = Vec::new();
@@ -128,7 +129,10 @@ pub fn living_in<R: Reads + ?Sized>(r: &R, me: usize) -> StoreResult<Vec<(NsKey,
                     .ok()
                     .and_then(|v: serde_json::Value| OwnerRow::from_json(&v))
                     .filter(|o: &OwnerRow| {
-                        matches!(o.here(me), Here::Active | Here::Frozen { .. })
+                        matches!(
+                            o.here(me),
+                            Here::Active | Here::Frozen { .. } | Here::Arriving { .. }
+                        )
                     });
                 if let (Some(ns), Some(row)) = (key.strip_prefix("ns/"), row) {
                     out.push((NsKey::new(&tenant, ns), row));
@@ -1072,10 +1076,51 @@ pub enum MoveReq {
     /// Source: for a move that copies only what consumers still need, the
     /// first offset of each partition the target needs ([`floors`]).
     Floors { tenant: String, namespace: String },
-    /// Any group: every namespace that lives here under a row of its own
-    /// ([`living_in`]), with its row ([`MoveOut::Listed`]). Asked for a
-    /// tenant's home that was restored: its directory is as old as its backup.
+    /// Any group: every namespace that lives here under a row of its own, or
+    /// arrives here ([`living_in`]), with its row ([`MoveOut::Listed`]). Asked
+    /// for a tenant's home that was restored: its directory is as old as its
+    /// backup.
     Living,
+    /// Any group, for the same reason: what the directory has to say of
+    /// `namespaces`, by the rows this group has of them ([`names_in`]): the
+    /// page after key `after` (empty: the first), of at most `limit` rows
+    /// looked at. Refused when one of the namespaces is not here.
+    Names {
+        tenant: String,
+        namespaces: Vec<String>,
+        after: String,
+        limit: usize,
+    },
+    /// The tenant's home, restored and not checked yet, or one that does not
+    /// serve yet ([`OwnerRow::has_old_directory`]): at most `limit` rows of its
+    /// directory after key `after` (empty: the first) ([`directory_in`]).
+    Directory {
+        tenant: String,
+        after: String,
+        limit: usize,
+    },
+    /// Any group, asked for `group`, which was restored: every namespace that
+    /// a directory here places in it, a tenant's home left out, with the row
+    /// that says so ([`MoveOut::Listed`]). A namespace can have been placed
+    /// there after the backup, and no move tells that. The rows of moves are
+    /// left out: the catalog's register of moves tells those.
+    PlacedIn { group: usize },
+    /// Any group, before its sub-cluster is retired and its disks go: what
+    /// lives here ([`still_here`]), the `first` ones by name.
+    StillHere { first: usize },
+}
+
+/// A row of a tenant's directory (`queen-catalog`), in the tenant's home.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct DirectoryRow {
+    pub key: String,
+    /// Its JSON text.
+    pub value: String,
+    pub version: u64,
+    /// Written less than [`MAKING_US`] ago under an earlier leader of the
+    /// group: that one may have served, and given the name to a queue that is
+    /// being made right now.
+    pub fresh: bool,
 }
 
 /// A namespace, and its owner row in the group that lists it.
@@ -1133,6 +1178,21 @@ pub enum MoveOut {
     },
     /// The partitions a move may cut, each with the first offset it copies.
     Floors(Vec<(Pid, u64)>),
+    /// Keys of the directory, each with the namespace it names. `next`: the
+    /// last key looked at, when there is more after it.
+    Names {
+        names: Vec<(String, String)>,
+        next: Option<String>,
+    },
+    /// Rows of the directory. `held`: this group is the tenant's home, and
+    /// serves nothing until it is checked, or until the directory is put right
+    /// ([`OwnerRow::has_old_directory`]). Without it no row is given: a home
+    /// that serves keeps its directory itself. `next`: as for `Names`.
+    Directory {
+        held: bool,
+        rows: Vec<DirectoryRow>,
+        next: Option<String>,
+    },
     /// What lives in the group: the first ones by tenant and namespace (`""`:
     /// the tenant's home), and how many there are.
     StillHere {
@@ -1202,6 +1262,15 @@ pub enum MoveOp {
     /// Target, before the two sides are compared: the copy is whole. From
     /// here on it takes no import and no clear of this move.
     Close { spec: MoveSpec },
+    /// The same homes as for [`MoveReq::Directory`]: the directory says of the
+    /// namespaces of other groups what these groups say. `set`: a key and
+    /// the namespace it names. `gone`: the key of a queue, of an ephemeral
+    /// declaration or of an alias that is there no more, with the version of
+    /// its row: a newer row stays.
+    Directory {
+        set: Vec<(String, String)>,
+        gone: Vec<(String, u64)>,
+    },
     /// Source of move `undoes`, whose target is lost for good: the copy it
     /// kept is taken back. `spec` is that as a move of its own, from the lost
     /// group to this one. From here on the copy is not deleted. It serves
@@ -1230,8 +1299,9 @@ impl MoveOp {
             | MoveOp::RestoredAway { spec }
             | MoveOp::RestoredHold { spec }
             | MoveOp::Cleanup { spec, .. }
-            | MoveOp::Close { spec } => Some(spec),
-            MoveOp::Record { .. } => None,
+            | MoveOp::Close { spec }
+            | MoveOp::TakeBack { spec, .. } => Some(spec),
+            MoveOp::Record { .. } | MoveOp::Directory { .. } | MoveOp::RestoredHere { .. } => None,
         }
     }
 }
@@ -2389,6 +2459,168 @@ pub fn changed_rows<R: Reads + ?Sized>(
     }
     Ok(rows)
 }
+
+// ---------------------------------------------------------------------------
+// A tenant's directory, for its home restored from a backup
+// ---------------------------------------------------------------------------
+
+/// One call writes a queue's row in the directory and then makes the queue in
+/// its group. No call runs longer than 60 s (`handlers/raft.rs`), and ten more
+/// are for what it sent at its end, and for two nodes' clocks that differ: a
+/// queue that is not there this long after its row is not being made.
+pub const MAKING_US: i64 = 70_000_000;
+
+/// Whether `key` of a directory is that of a queue, of an ephemeral
+/// declaration or of an alias: its row names the namespace this is in. The
+/// others are the namespaces' owner rows.
+pub fn is_name(key: &str) -> bool {
+    owner::is_home_catalog_key(key) && !key.starts_with("ns/")
+}
+
+/// One page of [`names_in`].
+struct NamesPage<'a> {
+    namespaces: HashSet<&'a str>,
+    limit: usize,
+    names: Vec<(String, String)>,
+    looked: usize,
+    last: String,
+    more: bool,
+}
+
+impl NamesPage<'_> {
+    /// Take in the row that has `key` in the directory, of something in
+    /// namespace `ns`. `false`: the page is full, and there is more.
+    fn look(&mut self, key: String, ns: &str) -> bool {
+        self.more = self.looked == self.limit;
+        if self.more {
+            return false;
+        }
+        self.looked += 1;
+        if self.namespaces.contains(ns) {
+            self.names.push((key.clone(), ns.to_string()));
+        }
+        self.last = key;
+        true
+    }
+}
+
+/// The namespace that a row of the directory names.
+fn named_by(value: &[u8]) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(value).ok()?;
+    Some(v.get("namespace")?.as_str()?.to_string())
+}
+
+/// What the directory of `tenant` has to say of `namespaces`, by the rows of
+/// this group: the key of each of their queues, ephemeral declarations and
+/// aliases, with its namespace, in the order of the keys. The page after key
+/// `after` (empty: the first), of at most `limit` rows looked at, whichever
+/// namespace they are of; with the last key looked at, when there is more.
+///
+/// Hidden queues are among them: a give-away writes a row for each too.
+pub fn names_in<R: Reads + ?Sized>(
+    r: &R,
+    tenant: &str,
+    namespaces: &[String],
+    after: &str,
+    limit: usize,
+) -> StoreResult<(Vec<(String, String)>, Option<String>)> {
+    let mut page = NamesPage {
+        namespaces: namespaces.iter().map(String::as_str).collect(),
+        limit: limit.max(1),
+        names: Vec::new(),
+        looked: 0,
+        last: String::new(),
+        more: false,
+    };
+    // The three kinds of keys are walked in the order they sort in: a kind
+    // before the one of `after` was in the pages before.
+    let to_walk = |kind: &str| after <= kind || after.starts_with(kind);
+    if to_walk("alias/") {
+        r.scan_kv(
+            tenant,
+            crate::namespaces::CATALOG_KV_NS,
+            "alias/",
+            after.starts_with("alias/").then_some(after),
+            usize::MAX,
+            &mut |key, row| {
+                let ns = named_by(&row.value).unwrap_or_default();
+                page.look(key.to_string(), &ns)
+            },
+        )?;
+    }
+    for (kind, ks) in [("eph/", Keyspace::EphConfig), ("q/", Keyspace::Queues)] {
+        if page.more || !to_walk(kind) {
+            continue;
+        }
+        let before = after.strip_prefix(kind).unwrap_or_default();
+        // Both keyspaces hold one row a queue, by tenant and name.
+        let prefix = keys::queues_prefix(tenant);
+        let from = keys::queues(tenant, before);
+        let mut bad = None;
+        r.scan_raw(ks, &from, &prefix, usize::MAX, &mut |k, v| {
+            let Some((queue, _)) = keys::read_name(k, prefix.len()) else {
+                bad = Some("queue name in key".to_string());
+                return false;
+            };
+            // The last one of the page before.
+            if queue == before {
+                return true;
+            }
+            let ns = match ks {
+                Keyspace::EphConfig => rows::eph_config_decode(v)
+                    .map(|row| owner::namespace_of_eph_options(&row.options)),
+                _ => rows::queue_decode(v).map(|cfg| cfg.namespace.unwrap_or_default()),
+            };
+            match ns {
+                Ok(ns) => page.look(format!("{kind}{queue}"), &ns),
+                Err(e) => {
+                    bad = Some(e.to_string());
+                    false
+                }
+            }
+        })?;
+        if let Some(why) = bad {
+            return Err(StoreError::corrupt(ks, why));
+        }
+    }
+    Ok((page.names, page.more.then_some(page.last)))
+}
+
+/// The rows of `tenant`'s directory after key `after` (empty: from the
+/// first), at most `limit`; with the last key, when there is more. `fresh`:
+/// whether a row written at a time (µs) is [`DirectoryRow::fresh`].
+pub fn directory_in<R: Reads + ?Sized>(
+    r: &R,
+    tenant: &str,
+    after: &str,
+    limit: usize,
+    fresh: &dyn Fn(i64) -> bool,
+) -> StoreResult<(Vec<DirectoryRow>, Option<String>)> {
+    let mut out: Vec<DirectoryRow> = Vec::new();
+    let mut more = false;
+    r.scan_kv(
+        tenant,
+        crate::namespaces::CATALOG_KV_NS,
+        "",
+        (!after.is_empty()).then_some(after),
+        usize::MAX,
+        &mut |key, row| {
+            more = out.len() == limit.max(1);
+            if !more {
+                out.push(DirectoryRow {
+                    key: key.to_string(),
+                    value: String::from_utf8_lossy(&row.value).into_owned(),
+                    version: row.version,
+                    fresh: fresh(row.updated_at_us),
+                });
+            }
+            !more
+        },
+    )?;
+    let next = out.last().filter(|_| more).map(|row| row.key.clone());
+    Ok((out, next))
+}
+
 /// An owner row on the wire of a move's calls (postcard) as its JSON text:
 /// the row skips its empty fields, which only a self-describing format
 /// reads back.

@@ -39,6 +39,8 @@ use crate::rsm::moving::{
 };
 use crate::rsm::store::{keys, rows, Keyspace};
 
+mod directory;
+
 /// The groups of a move.
 pub struct MoveGroups {
     pub source: Arc<dyn Rsm>,
@@ -1357,6 +1359,12 @@ pub struct RestoreChecked {
     /// Namespaces of the tenants whose home is here that live elsewhere since:
     /// the restored directory did not say so.
     pub elsewhere: Vec<String>,
+    /// Queues, ephemeral declarations and aliases of the namespaces that live
+    /// elsewhere, made since: the restored directory did not name them, or
+    /// named another namespace for them.
+    pub written: usize,
+    /// Those that it named and that are gone since.
+    pub removed: usize,
 }
 
 /// Whether move `m`, as its row in the catalog has it, gave its namespace away.
@@ -1445,6 +1453,46 @@ pub(super) async fn still_in(
     }
 }
 
+/// The namespaces that the directories in group `g` place in group `me`.
+pub(super) async fn placed_in(
+    me: usize,
+    g: usize,
+    other: &dyn Rsm,
+) -> Result<Vec<mv::ListedOwner>, MoveFailed> {
+    let what = format!("which namespaces it places in sub-cluster {me}");
+    let req = MoveReq::PlacedIn { group: me };
+    match directory::ask(g, other, "", req, &what).await? {
+        MoveOut::Listed { rows, .. } => Ok(rows),
+        out => Err(directory::unexpected(g, &out)),
+    }
+}
+
+/// Namespaces that one [`MoveOp::RestoredHere`] names, at most: it is one log
+/// entry, of about 100 bytes each.
+const PLACED_AT_ONCE: usize = 1_000;
+
+/// Give the namespaces that were placed in group `me` (`here`) after its
+/// backup their rows again, as the directories in the `others` have them.
+async fn placed_since(
+    here: &dyn Rsm,
+    me: usize,
+    others: &[(usize, Arc<dyn Rsm>)],
+) -> Result<(), MoveFailed> {
+    let said = others.iter().map(|(g, other)| placed_in(me, *g, &**other));
+    for rows in futures_util::future::try_join_all(said).await? {
+        for of_tenant in rows.chunk_by(|a, b| a.tenant == b.tenant) {
+            for some in of_tenant.chunks(PLACED_AT_ONCE) {
+                let placed = some.iter().map(|l| (l.namespace.clone(), l.row.version));
+                let op = MoveOp::RestoredHere {
+                    placed: placed.collect(),
+                };
+                write(here, &some[0].tenant, op).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Rule 4 for group `me` (`here`), restored or recovered: from the catalog's
 /// moves, for each namespace the latest move that gave it away and named
 /// `me`. Left from here: marked as the group's where it lives now, by the
@@ -1518,6 +1566,9 @@ pub async fn check_after_restore(
             }
         }
     }
+    // Before a home that left is marked: its stale rows are those of every
+    // namespace here that has no row of its own.
+    placed_since(here, me, others).await?;
     let mut out = RestoreChecked::default();
     // For the same reason the homes come last: a namespace that a move brought
     // here after the backup has its own row once it is held. Until 2026-12-23 a
@@ -1551,39 +1602,7 @@ pub async fn check_after_restore(
             }
         }
     }
-    let said = others.iter().map(|(g, other)| living(*g, &**other));
-    let said = futures_util::future::try_join_all(said).await?;
-    for ((g, _), l) in others
-        .iter()
-        .zip(said)
-        .flat_map(|(o, ls)| ls.into_iter().map(move |l| (o, l)))
-    {
-        let (tenant, ns) = (l.tenant.as_str(), l.namespace.as_str());
-        // A home that came here or left since is held, or gone from here.
-        let known = named.contains_key(&(tenant, ns)) || named.contains_key(&(tenant, ""));
-        if ns.is_empty() || known || !home(tenant) {
-            continue;
-        }
-        let spec = MoveSpec {
-            id: String::new(),
-            tenant: l.tenant.clone(),
-            namespace: l.namespace.clone(),
-            from: *g,
-            to: *g,
-            version: l.row.version,
-        };
-        let row = owner_in(here, &spec).await?;
-        if row.is_some_and(|o| o.version >= l.row.version) {
-            continue;
-        }
-        let op = MoveOp::Record {
-            namespace: l.namespace.clone(),
-            group: *g,
-            version: l.row.version,
-        };
-        write(here, &l.tenant, op).await?;
-        out.elsewhere.push(l.namespace);
-    }
+    directory::correct(here, me, others, home, &mut out).await?;
     local.release_restore_hold();
     Ok(out)
 }

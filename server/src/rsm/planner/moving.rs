@@ -125,7 +125,11 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
         // is taken, and a newer owner of a namespace that lives elsewhere.
         let check = matches!(
             op,
-            MoveOp::RestoredAway { .. } | MoveOp::RestoredHold { .. } | MoveOp::Record { .. }
+            MoveOp::RestoredAway { .. }
+                | MoveOp::RestoredHold { .. }
+                | MoveOp::Record { .. }
+                | MoveOp::Directory { .. }
+                | MoveOp::RestoredHere { .. }
         );
         if self.cfg.owners.held() && !check {
             return Err(Refusal::retry(
@@ -170,6 +174,9 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
             } => self.plan_record(ov, tenant, namespace, *group, *version),
             MoveOp::Cleanup { spec, limit } => self.plan_cleanup(ov, spec, *limit),
             MoveOp::Close { spec } => self.plan_close(ov, spec),
+            MoveOp::Directory { set, gone } => self.plan_directory(ov, tenant, set, gone),
+            MoveOp::TakeBack { spec, undoes } => self.plan_take_back(ov, spec, undoes),
+            MoveOp::RestoredHere { placed } => self.plan_restored_here(ov, tenant, placed),
         }
     }
 
@@ -1553,10 +1560,11 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
         }
         let saved = ov.save();
         let res = (|| -> Planned {
-            // Defense in depth for kept copies moved before `plan_give_away`
-            // wrote `q/<queue>` rows: record every queue before `MoveDrop`
-            // removes `Keyspace::Queues`.
-            let mut prefix = self.assign_home_queues(ov, &k)?;
+            // The copy's queues are in the tenant's directory since the
+            // give-away wrote them there, and their group keeps the list from
+            // then on. Until 2026-12-23 each step of the cleanup wrote them
+            // again, from the copy: a queue deleted since the give-away was
+            // back in the list, and calls for it went where it no longer is.
             match self.drop_next(&k, limit)? {
                 DropNext::Effects(effects) => {
                     // The row says so with the first chunk: a copy that lacks
@@ -1574,7 +1582,9 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
                     all.extend(effects);
                     Ok(Plan::logged(all, Outcome::Empty))
                 }
+                DropNext::Wait => Err(cleanup_waits()),
                 DropNext::Done => {
+                    let mut prefix: Vec<Effect> = Vec::new();
                     // Nothing kept any more: the row stays as a placement that
                     // names the new owner (routers learn from it), the flag goes.
                     // The KV counter stays with it, for a target that was down
@@ -1670,6 +1680,87 @@ impl<R: Reads + ?Sized> Planner<'_, R> {
             _ => self.owner_effects(ov, &k, Some(&OwnerRow::active(group, version)))?,
         };
         self.logged(ov, effects)
+    }
+
+    /// [`MoveOp::Directory`]: rows of this home's directory, corrected by what
+    /// the groups of these namespaces say. Taken only while this group is held
+    /// after a restore, or while the home does not serve yet
+    /// ([`Planner::home_has_old_directory`]): a home that serves keeps its
+    /// directory itself, and what was read before it did is old.
+    fn plan_directory(
+        &self,
+        ov: &mut Overlay,
+        tenant: &str,
+        set: &[(String, String)],
+        gone: &[(String, u64)],
+    ) -> Planned {
+        let restored = self.cfg.owners.held() && self.is_home_here(ov, tenant)?;
+        if !restored && !self.home_has_old_directory(ov, tenant)? {
+            return Ok(Plan::Empty(Outcome::Empty));
+        }
+        let mut keys = set
+            .iter()
+            .map(|(key, _)| key)
+            .chain(gone.iter().map(|(key, _)| key));
+        if let Some(key) = keys.find(|key| !crate::rsm::moving::is_name(key)) {
+            return Err(refuse(
+                "bad_request",
+                format!(
+                    "{key:?} is not the key of a queue, of an ephemeral declaration or of an alias"
+                ),
+            ));
+        }
+        let mut ops: Vec<KvOp> = Vec::with_capacity(set.len() + gone.len());
+        let mut covered: Vec<&str> = Vec::new();
+        for (key, ns) in set {
+            let (row, _) = self.catalog_row_pub(ov, tenant, key)?;
+            let named = row.as_ref().and_then(namespaces::QueueRow::from_json);
+            if named.is_some_and(|row| row.namespace == *ns) {
+                continue;
+            }
+            if let Some(queue) = key.strip_prefix("q/") {
+                let here = self.queue_cfg(ov, tenant, queue)?;
+                if here.is_some_and(|cfg| owner::namespace_of_config(&cfg) != ns.as_str()) {
+                    covered.push(queue);
+                }
+            }
+            let row = namespaces::QueueRow {
+                namespace: ns.clone(),
+            };
+            ops.push(KvOp::Put {
+                ns: CATALOG_KV_NS.to_string(),
+                key: key.clone(),
+                value: serde_json::to_vec(&row.to_json()).expect("json"),
+                expiry: KvExpiry::Forever,
+                expect: None,
+                required: false,
+                if_absent: false,
+            });
+        }
+        ops.extend(gone.iter().map(|(key, version)| KvOp::Delete {
+            ns: CATALOG_KV_NS.to_string(),
+            key: key.clone(),
+            expect: Some(*version),
+            required: false,
+        }));
+        // A queue is made in another group only while the home has none of its
+        // name: the one here was deleted after the backup.
+        if !covered.is_empty() {
+            tracing::warn!(
+                target: "rsm",
+                tenant,
+                queues = covered.len(),
+                first = ?&covered[..covered.len().min(5)],
+                "restore: queues of this sub-cluster's backup have the names of queues that a \
+                 namespace of another sub-cluster has now; calls by name go to those, and these \
+                 are no longer reached"
+            );
+        }
+        let plan = self.plan_kv_writes(ov, tenant, &ops)?;
+        if plan.effects.is_empty() {
+            return Ok(Plan::Empty(Outcome::Empty));
+        }
+        self.logged(ov, plan.effects)
     }
 
     /// Place namespace `ns` of `tenant` in this group, where it lives as a

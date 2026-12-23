@@ -672,13 +672,33 @@ impl RaftFacade {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| super::reject("bad_request", "queue is required"))?;
         let mut opts = v.get("options").cloned().unwrap_or_else(|| json!({}));
-        let ns = v
+        let mut ns = v
             .get("namespace")
             .and_then(Value::as_str)
             .or_else(|| opts.get("namespace").and_then(Value::as_str))
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        if ctx.placed_here {
+            // The router goes by its copy of the home's list, which can be
+            // old, and has not asked the home for the name. So the queue has
+            // to be declared here, in the namespace that the body names. A
+            // body that names none leaves it in the one it has, as a
+            // configure of a durable queue does. Until 2026-12-23 such a body
+            // stood for the default namespace, which lives in the home, and
+            // was refused at every try.
+            self.linearizable(&ctx).await?;
+            let row = self.store.read(|r| r.eph_config(&ctx.tenant, queue));
+            let has = row
+                .map_err(read_error)?
+                .map(|row| crate::rsm::owner::namespace_of_eph_options(&row.options))
+                .filter(|has| ns.as_ref().is_none_or(|ns| ns == has));
+            let Some(has) = has else {
+                let error = format!("ephemeral queue {queue:?} is not declared here");
+                return Ok(ApiOut::json(404, json!({ "error": error }).to_string()));
+            };
+            ns = Some(has).filter(|has| !has.is_empty());
+        }
         if let Some(ref ns) = ns {
             if !crate::namespaces::valid_name(ns) {
                 return Err(super::reject(

@@ -299,6 +299,12 @@ pub struct ReqCtx {
     /// committed so far; what it does not have then exists nowhere. Without
     /// it a group says that it cannot tell (`real/here.rs`), as the router
     /// may go by a catalog from before a move. Never set by the HTTP layer.
+    ///
+    /// A configure goes by the router's copy of the catalog, and asks with it
+    /// whether the queue is there (`groups/nsroute/names.rs`). For an ephemeral
+    /// queue the configure itself is that question: where the queue is not
+    /// declared, the answer is 404 and none is made. (A member of a release
+    /// before 2026-12-23 makes one.)
     pub placed_here: bool,
 }
 

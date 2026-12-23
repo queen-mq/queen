@@ -49,12 +49,13 @@
 //! group, the way locks live in `queen-locks` (`crate::locks`): an operator
 //! reads them through the KV routes. [`namespace_key`] names a declared
 //! namespace's row, whose value is its group ([`PlacementRow`]); [`queue_key`]
-//! names a queue's row, whose value is its namespace ([`QueueRow`]). Catalog
-//! rows are written once and never change: moving a namespace is phase 4 of the
-//! plan. That is what lets a router cache them without a protocol: a cache can
-//! only be stale by MISSING a row, and the default group's planner refuses a
-//! write to an object whose namespace lives elsewhere ([`WRONG_GROUP`]), which
-//! sends the router back to the catalog.
+//! names a queue's row, whose value is its namespace ([`QueueRow`]). A
+//! namespace's row changes when the namespace moves, and a queue's row goes
+//! with the queue. A router caches them, and what it has can be old by any age:
+//! it only sends a call by them, and a group refuses a write to an object that
+//! lives elsewhere ([`WRONG_GROUP`]), which sends the router back to the
+//! catalog. For the name of a queue that is made, a router asks the default
+//! group (`rsm/facade/groups/nsroute/names.rs`).
 
 use std::collections::HashMap;
 use std::sync::Arc;

@@ -3245,6 +3245,13 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                     if let Some(label) = fence.label {
                         cfg.namespace = Some(label);
                     }
+                    if fence.made {
+                        // Whoever sent this can have read a queue of that name
+                        // that was deleted since. Until 2026-12-23 the new one
+                        // then had the id of the old one, and nothing told them
+                        // apart.
+                        cfg.id = crate::util::uuidv7_bytes();
+                    }
                     if self.is_home_here(ov, tenant)? {
                         if let Some(existing) = self.queue_row(ov, tenant, queue)?.0 {
                             let label = cfg.namespace.as_deref().unwrap_or("");

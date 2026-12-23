@@ -1746,18 +1746,13 @@ async fn the_feed_is_served_by_followers_and_refused_by_the_leader() {
             .expect("push");
     }
     let feed = |f: Arc<RaftFacade>, body: serde_json::Value| async move {
-        let out = f
-            .api(
-                ctx(),
-                ApiReq {
-                    method: "POST".into(),
-                    path: "/api/v1/feed".into(),
-                    query: None,
-                    body: body.to_string().into_bytes(),
-                },
-            )
-            .await
-            .expect("feed");
+        let req = ApiReq {
+            method: "POST".into(),
+            path: "/api/v1/feed".into(),
+            query: None,
+            body: body.to_string().into_bytes(),
+        };
+        let out = api_until_answered(&*f, ctx(), req).await.expect("feed");
         let v: serde_json::Value = serde_json::from_str(&out.body).expect("json");
         (out.status, v)
     };

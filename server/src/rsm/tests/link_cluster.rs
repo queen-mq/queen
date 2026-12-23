@@ -374,16 +374,13 @@ async fn ack(node: &RaftFacade, popped: &Value) {
 }
 
 async fn api(node: &RaftFacade, method: &str, path: &str) -> (u16, Value) {
-    let out = node
-        .api(
-            ctx(),
-            ApiReq {
-                method: method.into(),
-                path: path.into(),
-                query: None,
-                body: Vec::new(),
-            },
-        )
+    let req = ApiReq {
+        method: method.into(),
+        path: path.into(),
+        query: None,
+        body: Vec::new(),
+    };
+    let out = api_until_answered(node, ctx(), req)
         .await
         .unwrap_or_else(|e| panic!("{method} {path}: {e}"));
     let body = serde_json::from_str(&out.body).unwrap_or(Value::Null);
@@ -1697,16 +1694,13 @@ async fn drain_as(node: &dyn Rsm, tenant: &str, want: usize) -> Vec<u64> {
 }
 
 async fn api_as(node: &dyn Rsm, tenant: &str, method: &str, path: &str) -> (u16, Value) {
-    let out = node
-        .api(
-            ctx_of(tenant),
-            ApiReq {
-                method: method.into(),
-                path: path.into(),
-                query: None,
-                body: Vec::new(),
-            },
-        )
+    let req = ApiReq {
+        method: method.into(),
+        path: path.into(),
+        query: None,
+        body: Vec::new(),
+    };
+    let out = api_until_answered(node, ctx_of(tenant), req)
         .await
         .unwrap_or_else(|e| panic!("{method} {path}: {e}"));
     let body = serde_json::from_str(&out.body).unwrap_or(Value::Null);

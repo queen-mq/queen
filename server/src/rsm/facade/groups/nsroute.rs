@@ -64,6 +64,8 @@ use super::super::real::{
 use super::super::txn_body::{self, FrameGroup, TxnBody};
 use super::GroupRouter;
 
+use names::Named;
+
 /// How long a tenant's cached catalog is used before it is read again (in
 /// the background: the stale copy keeps routing meanwhile).
 pub(super) const CATALOG_TTL: Duration = Duration::from_secs(10);
@@ -883,6 +885,22 @@ impl GroupRouter {
         F: Fn(Arc<dyn Rsm>, ReqCtx) -> Fut,
         Fut: std::future::Future<Output = Result<T, E>>,
     {
+        let answered = self.routed_at(ctx, route, call).await;
+        answered.map(|(_, out)| out)
+    }
+
+    /// [`GroupRouter::routed`] with the group that answered.
+    async fn routed_at<T, E, F, Fut>(
+        &self,
+        ctx: &ReqCtx,
+        route: impl Fn(&GroupRouter, &Catalog) -> Result<usize, E>,
+        call: F,
+    ) -> Result<(usize, T), E>
+    where
+        E: Elsewhere,
+        F: Fn(Arc<dyn Rsm>, ReqCtx) -> Fut,
+        Fut: std::future::Future<Output = Result<T, E>>,
+    {
         let mut way = self.way(ctx).await;
         loop {
             let g = match route(self, &way.cat) {
@@ -897,7 +915,7 @@ impl GroupRouter {
             let out = call(self.group(g), way.ctx.clone()).await;
             let Some(w) = out.as_ref().err().and_then(Elsewhere::elsewhere) else {
                 self.note(g);
-                return out;
+                return out.map(|out| (g, out));
             };
             // What the refusal taught may not change this call's route (an
             // alias that gives its KV namespace to another namespace is new,
@@ -2532,28 +2550,30 @@ impl GroupRouter {
         req: ApiReq,
         queue: &str,
     ) -> Result<ApiOut, RsmError> {
-        let mut out = self.api_at_queue(&ctx, &req, queue).await?;
+        let (mut g, mut out) = self.api_at_queue(&ctx, &req, queue).await?;
         if out.status == 404 {
-            let before = self.queue_group(&ctx, queue).await;
             let fresh = self.reload_catalog(&ctx).await;
-            if self.group_of_queue(&fresh, &ctx.tenant, queue) != before {
-                out = self.api_at_queue(&ctx, &req, queue).await?;
+            if self.group_of_queue(&fresh, &ctx.tenant, queue) != g {
+                (g, out) = self.api_at_queue(&ctx, &req, queue).await?;
             }
         }
-        if is_ok(out.status) && is_queue_delete(&req) {
-            self.unassign_deleted(&ctx, queue).await;
+        // The home deletes a queue of its own with its row, in one entry. A 202
+        // is of a delete that goes on: the queue is there, and keeps its row.
+        let gone = out.status == 200 && is_queue_delete(&req);
+        if gone && g != self.default_group(&ctx.tenant) {
+            out = self.queue_deleted(&ctx, queue, out).await;
         }
         Ok(out)
     }
 
-    /// `req` sent to the group of `queue`.
+    /// `req` sent to the group of `queue`, with the group that answered.
     async fn api_at_queue(
         &self,
         ctx: &ReqCtx,
         req: &ApiReq,
         queue: &str,
-    ) -> Result<ApiOut, RsmError> {
-        self.routed(
+    ) -> Result<(usize, ApiOut), RsmError> {
+        self.routed_at(
             ctx,
             |r, cat| Ok(r.group_of_queue(cat, &ctx.tenant, queue)),
             |g, ctx| {
@@ -2621,7 +2641,6 @@ impl GroupRouter {
             .get("queue")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
-            .map(str::to_string)
         else {
             return self.serve(&tenant).api(ctx, req).await;
         };
@@ -2634,87 +2653,9 @@ impl GroupRouter {
                     .and_then(Value::as_str)
             })
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let d = self.default_group(&tenant);
-        let mut cat = self.catalog(&ctx).await;
-        for _ in 0..REROUTES {
-            if let Some(home) = &label {
-                let g = self.group_of_ns(&cat, &tenant, home);
-                if g != d && cat.eph_queues.get(&queue) != Some(home) {
-                    let op = crate::rsm::planner::catalog::CatalogOp::AssignEphQueue {
-                        queue: queue.clone(),
-                        namespace: home.clone(),
-                    };
-                    if let Err(e) = self.group(d).catalog_change(next_ctx(&ctx), op).await {
-                        return Ok(catalog_refused(&e));
-                    }
-                    cat = self.reload_catalog(&ctx).await;
-                }
-            }
-            let target_ns = cat
-                .eph_queues
-                .get(&queue)
-                .map(String::as_str)
-                .or(label.as_deref())
-                .unwrap_or(namespaces::DEFAULT);
-            let g = self.group_of_ns(&cat, &tenant, target_ns);
-            match self.group(g).api(ctx.clone(), req.clone()).await {
-                Err(e) => match wrong_of_rsm(&e) {
-                    Some(w) => cat = self.learn(&ctx, &w).await,
-                    None => {
-                        self.note(g);
-                        return Err(e);
-                    }
-                },
-                ok => {
-                    self.note(g);
-                    return ok;
-                }
-            }
-        }
-        Err(lost_its_way())
-    }
-
-    /// `DELETE /api/v1/ephemeral/queue/:queue`: route to the ephemeral queue's
-    /// sub-cluster and remove its `eph/<queue>` catalog row from the default
-    /// group once deleted.
-    async fn ns_ephemeral_delete(
-        &self,
-        ctx: ReqCtx,
-        req: ApiReq,
-        queue: &str,
-    ) -> Result<ApiOut, RsmError> {
-        let tenant = ctx.tenant.clone();
-        let out = self
-            .routed(
-                &ctx,
-                |r, cat| Ok(r.group_of_eph_queue(cat, &tenant, queue)),
-                |g, ctx| {
-                    let req = req.clone();
-                    async move { g.api(ctx, req).await }
-                },
-            )
-            .await?;
-        if is_ok(out.status) {
-            let cat = self.catalog(&ctx).await;
-            if let Some(home) = cat.eph_queues.get(queue).cloned() {
-                let d = self.default_group(&tenant);
-                let op = crate::rsm::planner::catalog::CatalogOp::UnassignEphQueue {
-                    queue: queue.to_string(),
-                    namespace: home,
-                };
-                if self
-                    .group(d)
-                    .catalog_change(next_ctx(&ctx), op)
-                    .await
-                    .is_ok()
-                {
-                    self.catalogs.forget(&tenant);
-                }
-            }
-        }
-        Ok(out)
+            .filter(|s| !s.is_empty());
+        self.configure_named(ctx, req, Named::Ephemeral, queue, label)
+            .await
     }
 
     /// HTTP base URLs of the sub-cluster that owns ephemeral queue `queue`
@@ -3207,37 +3148,16 @@ impl GroupRouter {
     // Configure: the queue goes to its home's group
     // -----------------------------------------------------------------------
 
-    /// Where a configure of `queue` with label `label` puts the queue: its
-    /// home namespace and that namespace's group. A queue with a row stays
-    /// in its row's namespace. Without one, its name's namespace — unless the
-    /// label lives in another group, which the queue then joins.
-    /// Where a configure of `queue` naming namespace `label` goes: where the
-    /// queue is (its row), else where the namespace it names lives (none: the
-    /// default namespace, the default group).
-    fn configure_target(
-        &self,
-        cat: &Catalog,
-        tenant: &str,
-        queue: &str,
-        label: Option<&str>,
-    ) -> (String, usize) {
-        if let Some(home) = cat.queues.get(queue) {
-            return (home.clone(), self.group_of_ns(cat, tenant, home));
-        }
-        let home = label.unwrap_or(namespaces::DEFAULT);
-        (home.to_string(), self.group_of_ns(cat, tenant, home))
-    }
-
+    /// `POST /api/v1/configure`. A queue that is made in another group than
+    /// the tenant's home has its row there first: so no router, and no first
+    /// contact, makes the queue anywhere else meanwhile (the home refuses to,
+    /// and the routers learn where it is; [`GroupRouter::configure_named`]).
     async fn ns_configure(&self, ctx: ReqCtx, req: ApiReq) -> Result<ApiOut, RsmError> {
         let tenant = ctx.tenant.clone();
         let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
             return self.serve(&tenant).api(ctx, req).await;
         };
-        let Some(queue) = body
-            .get("queue")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-        else {
+        let Some(queue) = body.get("queue").and_then(Value::as_str) else {
             return self.serve(&tenant).api(ctx, req).await;
         };
         let label = body
@@ -3245,107 +3165,9 @@ impl GroupRouter {
             .and_then(|o| o.get("namespace"))
             .or_else(|| body.get("namespace"))
             .and_then(Value::as_str)
-            .map(str::to_string);
-        // A queue configured into a namespace of another group than the
-        // default: the default group's catalog row FIRST, so no router and no
-        // first contact makes the queue anywhere else meanwhile (the default
-        // group refuses to, and the routers learn where it is).
-        let cat = self.catalog(&ctx).await;
-        let d = self.default_group(&tenant);
-        let label = label.filter(|l| !l.is_empty());
-        if let Some(old) = cat.queues.get(&queue).cloned() {
-            // A row of a queue that is gone (its delete's row removal did not
-            // happen): the name is free again.
-            if label.as_deref() != Some(old.as_str()) && !self.queue_exists(&ctx, &queue).await? {
-                let op = crate::rsm::planner::catalog::CatalogOp::UnassignQueue {
-                    queue: queue.clone(),
-                    namespace: old,
-                };
-                if let Err(e) = self.group(d).catalog_change(next_ctx(&ctx), op).await {
-                    return Ok(catalog_refused(&e));
-                }
-                self.catalogs.forget(&tenant);
-            }
-        }
-        let mut way = self.way(&ctx).await;
-        loop {
-            let cat = &mut way.cat;
-            if let Some(home) = &label {
-                let g = self.group_of_ns(cat, &tenant, home);
-                if g != d && cat.queues.get(&queue) != Some(home) {
-                    let op = crate::rsm::planner::catalog::CatalogOp::AssignQueue {
-                        queue: queue.clone(),
-                        namespace: home.clone(),
-                    };
-                    if let Err(e) = self.group(d).catalog_change(next_ctx(&ctx), op).await {
-                        return Ok(catalog_refused(&e));
-                    }
-                    *cat = self.catalogs.learn(
-                        &tenant,
-                        &WrongGroup {
-                            group: g,
-                            namespace: Some(home.clone()),
-                            queue: Some(queue.clone()),
-                            placed: true,
-                            version: None,
-                        },
-                    );
-                }
-            }
-            let to = |cat: &Catalog| {
-                self.configure_target(cat, &tenant, &queue, label.as_deref())
-                    .1
-            };
-            let g = to(cat);
-            let out = self.group(g).api(ctx.clone(), req.clone()).await;
-            let Some(w) = out.as_ref().err().and_then(wrong_of_rsm) else {
-                self.note(g);
-                return out;
-            };
-            if way.learn(&[w]).await? || to(&way.cat) == g {
-                way.look_up().await;
-            }
-        }
-    }
-
-    /// A queue deleted in a namespace group: its catalog row on the default
-    /// group goes too, so its name is free again, in any namespace. A row that
-    /// stays (this call failed) is taken away by the next configure of the
-    /// name ([`Self::ns_configure`]).
-    async fn unassign_deleted(&self, ctx: &ReqCtx, queue: &str) {
-        let tenant = ctx.tenant.clone();
-        let cat = self.catalog(ctx).await;
-        let Some(home) = cat.queues.get(queue).cloned() else {
-            return;
-        };
-        let d = self.default_group(&tenant);
-        let op = crate::rsm::planner::catalog::CatalogOp::UnassignQueue {
-            queue: queue.to_string(),
-            namespace: home,
-        };
-        match self.group(d).catalog_change(next_ctx(ctx), op).await {
-            Ok(()) => self.catalogs.forget(&tenant),
-            Err(e) => {
-                tracing::debug!(target: "rsm", tenant = %tenant, queue, error = ?e, "namespaces: a deleted queue's catalog row stays until its name is configured again")
-            }
-        }
-    }
-
-    /// Whether queue `queue` of `ctx.tenant` exists, asked where its catalog
-    /// row says it is. Until 2026-12-22 it was asked once where the cached
-    /// catalog said: after a move, once the copy the move left was deleted, a
-    /// configure through a node with the old catalog took the row of a queue
-    /// full of messages for a leftover, removed it, and made a second, empty
-    /// queue of that name in the default group.
-    async fn queue_exists(&self, ctx: &ReqCtx, queue: &str) -> Result<bool, RsmError> {
-        let req = ApiReq {
-            method: "GET".into(),
-            path: format!("/api/v1/resources/queues/{}", percent_encode(queue)),
-            query: None,
-            body: Vec::new(),
-        };
-        let out = self.api_at_queue(&next_ctx(ctx), &req, queue).await?;
-        Ok(out.status != 404)
+            .filter(|l| !l.is_empty());
+        self.configure_named(ctx, req, Named::Queue, queue, label)
+            .await
     }
 
     // -----------------------------------------------------------------------

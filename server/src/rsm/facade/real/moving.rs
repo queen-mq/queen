@@ -241,12 +241,129 @@ impl RaftFacade {
                 let floors = self.store.read(|r| mv::floors(r, &k)).map_err(store_err)?;
                 Ok(MoveOut::Floors(floors))
             }
+            MoveReq::Names {
+                tenant,
+                namespaces,
+                after,
+                limit,
+            } => {
+                self.lead_for_move(&ctx).await?;
+                self.names(&tenant, &namespaces, &after, limit)
+            }
+            MoveReq::Directory {
+                tenant,
+                after,
+                limit,
+            } => {
+                self.lead_for_move(&ctx).await?;
+                self.directory(&tenant, &after, limit)
+            }
+            MoveReq::PlacedIn { group } => {
+                self.lead_for_move(&ctx).await?;
+                // By any row that says so, also one in the copy of a home that
+                // moves or has moved: while a home goes from one group to
+                // another, neither says that it has it. A row can be old then.
+                // A namespace leaves `group` by a move alone, and the group
+                // checks the moves after this.
+                let said = self.store.read(|r| mv::living_in(r, group));
+                let mut rows = Vec::new();
+                for (k, row) in said.map_err(store_err)? {
+                    if !k.namespace.is_empty() && !row.guarded() {
+                        rows.push(mv::ListedOwner {
+                            tenant: k.tenant,
+                            namespace: k.namespace,
+                            row,
+                        });
+                    }
+                }
+                Ok(MoveOut::Listed {
+                    now_us: wall_micros(),
+                    rows,
+                })
+            }
+            MoveReq::StillHere { first } => {
+                self.lead_for_move(&ctx).await?;
+                let place = self.engine.place();
+                let here = self.store.read(|r| mv::still_here(r, &place));
+                let here = here.map_err(store_err)?;
+                Ok(MoveOut::StillHere {
+                    total: here.len(),
+                    first: here
+                        .into_iter()
+                        .take(first)
+                        .map(|k| (k.tenant, k.namespace))
+                        .collect(),
+                })
+            }
         }
     }
 
+    /// A page of what this group has of `namespaces` ([`mv::names_in`]).
+    /// Refused when one of them is not here: what a group still keeps of a
+    /// namespace that left says nothing about it. Apply waits while the page
+    /// is read, so no namespace leaves in the middle of it.
+    fn names(
+        &self,
+        tenant: &str,
+        namespaces: &[String],
+        after: &str,
+        limit: usize,
+    ) -> Result<MoveOut, RsmError> {
+        let me = self.engine.place().group;
+        let _whole = self.store.entry_gate().whole();
+        for ns in namespaces {
+            let here = self.owner_row(tenant, ns)?.map(|o| o.here(me));
+            if !matches!(
+                here,
+                Some(mv::Here::Active | mv::Here::Frozen { .. } | mv::Here::Arriving { .. })
+            ) {
+                return Err(RsmError::Rejected {
+                    code: crate::rsm::planner::moving::MOVE_NOT_HERE.into(),
+                    message: format!("namespace {ns:?} does not live in sub-cluster {me}"),
+                });
+            }
+        }
+        let (names, next) = self
+            .store
+            .read(|r| mv::names_in(r, tenant, namespaces, after, limit))
+            .map_err(store_err)?;
+        Ok(MoveOut::Names { names, next })
+    }
 
     /// A page of `tenant`'s directory ([`mv::directory_in`]), while it is put
     /// right: the tenant's home is here, and this group is held after a restore,
+    /// or the home does not serve yet ([`OwnerRow::has_old_directory`]). A home
+    /// that does not serve gives no name out, so no row of it is that of a queue
+    /// being made. In another home of a restored group one can be: another
+    /// member of the group, checked already, may have led it until a moment ago.
+    /// This one gives no name out while it is held, so no row written since it
+    /// leads is one.
+    fn directory(&self, tenant: &str, after: &str, limit: usize) -> Result<MoveOut, RsmError> {
+        let place = self.engine.place();
+        let owners = self.engine.owners();
+        // By the leader's clock, which stamps the rows too.
+        let began = &self.engine.term_start_us;
+        let began = began.load(std::sync::atomic::Ordering::Acquire);
+        let lately = self.engine.now_us() - mv::MAKING_US;
+        let (held, (rows, next)) = self
+            .store
+            .read(|r| {
+                let home = owner_row_committed(r, tenant, crate::namespaces::DEFAULT)?;
+                let old = home.is_some_and(|o| o.has_old_directory());
+                let fresh = |at: i64| !old && (lately..=began).contains(&at);
+                let held = old
+                    || (owners.held()
+                        && namespace_here_committed(r, &place, tenant, "", None)?.is_ok());
+                let page = match held {
+                    true => mv::directory_in(r, tenant, after, limit, &fresh)?,
+                    false => (Vec::new(), None),
+                };
+                Ok((held, page))
+            })
+            .map_err(store_err)?;
+        Ok(MoveOut::Directory { held, rows, next })
+    }
+
     /// The owner row of `namespace` of `tenant` here, committed.
     pub(super) fn owner_row(
         &self,

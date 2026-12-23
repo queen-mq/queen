@@ -37,10 +37,11 @@
 //! in this order: the acceptance in the namespace's group, then the row in
 //! the tenant's default group, refused while the default group still holds
 //! data of that namespace — a queue configured in it, a KV row, a lock. A
-//! queue joins a namespace of another group by its configure there (which
-//! writes the group's own row for it, [`Planner::check_queue_upsert`]), then
-//! its row in the default group, refused while the queue exists there. Rows
-//! are written once and never change; a repeat answers as the first did.
+//! queue joins a namespace of another group by its row in the default group,
+//! refused while the queue exists there, then its configure in the
+//! namespace's group. A row is never written over by another one: a repeat
+//! answers as the first did. A queue's row goes when the queue is gone, and an
+//! acceptance when the default group refused the namespace's row.
 
 use std::collections::HashMap;
 
@@ -145,11 +146,11 @@ pub enum CatalogOp {
 }
 
 /// What [`Planner::check_queue_upsert`] lets through: the label to give the
-/// queue instead of the configured one, and the catalog row to write with
-/// it.
+/// queue instead of the configured one, and whether the queue is made by it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct QueueFence {
     pub label: Option<String>,
+    pub made: bool,
 }
 
 /// The refusal of a catalog command before the whole cluster reads
@@ -645,6 +646,7 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                 if label.is_empty() || label == old_label {
                     return Ok(QueueFence {
                         label: label.is_empty().then_some(old_label),
+                        made: false,
                     });
                 }
                 return Err(Refusal::client(
@@ -684,7 +686,10 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         if let Some(home) = row.filter(|h| *h != label) {
             self.namespace_here_given(ov, tenant, &home, queue, settled)?;
         }
-        Ok(QueueFence::default())
+        Ok(QueueFence {
+            label: None,
+            made: true,
+        })
     }
 
     /// The catalog command ([`CatalogCommand`]).
@@ -796,6 +801,19 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
             }
             (HomeHere::Elsewhere { placed: false, .. }, _) => false,
         };
+        // Restored or recovered, and not checked yet: the directory is as old
+        // as the backup until `MoveOp::Directory` has corrected it. A name
+        // given out by it could be one that a queue of another sub-cluster has
+        // since. Until 2026-12-23 the home took these writes while it served
+        // nothing else.
+        if home && self.cfg.owners.held() {
+            return Err(Refusal::retry(
+                "unavailable",
+                "this sub-cluster was restored or recovered: its list of namespaces and queues \
+                 changes again once the other sub-clusters have said which they have; send this \
+                 again then",
+            ));
+        }
         // Taken back by the sub-cluster it came from while this node was down,
         // perhaps: a name given out here would be in no list then.
         let home_key = crate::rsm::owner::NsKey::new(&c.tenant, namespaces::DEFAULT);
@@ -876,14 +894,19 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                     return Ok(Plan::Empty(Outcome::Empty));
                 }
                 self.check_not_deleting(&c.tenant, queue)?;
-                if self.queue_cfg(ov, &c.tenant, queue)?.is_some() {
-                    return Err(Refusal::client(
-                        NAMESPACE_HAS_DATA,
-                        format!(
-                            "queue {queue} exists in the tenant's default group: moving it into \
-                             namespace {namespace:?} is a move, which this release does not do"
-                        ),
-                    ));
+                if let Some(cfg) = self.queue_cfg(ov, &c.tenant, queue)? {
+                    let ns = crate::rsm::owner::namespace_of_config(&cfg);
+                    if !self.sleeps_here(ov, &c.tenant, ns)? {
+                        return Err(Refusal::client(
+                            NAMESPACE_HAS_DATA,
+                            format!(
+                                "queue {queue} exists in the tenant's default group: moving it \
+                                 into namespace {namespace:?} is a move, which this release does \
+                                 not do. To have a queue of that name there, delete this one \
+                                 first: its messages go with it"
+                            ),
+                        ));
+                    }
                 }
                 (
                     namespaces::queue_key(queue),
@@ -930,7 +953,9 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                 {
                     let existing_ns =
                         crate::rsm::owner::namespace_of_eph_options(&existing.options);
-                    if existing_ns != *namespace {
+                    if existing_ns != *namespace
+                        && !self.sleeps_here(ov, &c.tenant, &existing_ns)?
+                    {
                         return Err(Refusal::client(
                             NAMESPACE_HAS_DATA,
                             format!(
@@ -1071,6 +1096,23 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
         self.check_effect_keys(ov, &plan.effects)?;
         ov.apply_effects(&plan.effects);
         Ok(Plan::logged(plan.effects, Outcome::Empty))
+    }
+
+    /// Whether the rows of namespace `ns` only sleep in this group: the copy
+    /// that a move left here, or one that is not taken yet. A queue in it is
+    /// not here: it was in the group that serves the namespace, and a name
+    /// that is free there is free. Until 2026-12-23 it counted as one of this
+    /// group: a queue deleted after its namespace had left the tenant's home
+    /// could not be configured again while the copy was kept, an hour by
+    /// default.
+    fn sleeps_here(&self, ov: &Overlay, tenant: &str, ns: &str) -> Result<bool, Refusal> {
+        use crate::rsm::moving::Here;
+        let row = self.owner_row(ov, tenant, ns)?.0;
+        let here = row.map(|r| r.here(self.place().group));
+        Ok(matches!(
+            here,
+            Some(Here::Moved { .. } | Here::Arriving { .. })
+        ))
     }
 
     /// [`CatalogOp::UnassignQueue`] and [`CatalogOp::UnassignEphQueue`]: the

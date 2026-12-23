@@ -1159,8 +1159,9 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
                 return;
             }
             // The dead letter itself could not be planned (a store read
-            // failed): fall through to a backoff, and the next attempt tries
-            // the archive again — nothing is lost.
+            // failed, or the timer's queue is gone and is not made here): fall
+            // through to a backoff, and the next attempt tries the archive
+            // again — nothing is lost.
         }
         // `min(min_ms * 2^attempts, max_ms)` on the attempts BEFORE this
         // failure.
@@ -1209,6 +1210,11 @@ impl<'a, R: Reads + ?Sized> Planner<'a, R> {
             Some(pid) => pid,
             None => {
                 if self.queue_cfg(ov, tenant, queue)?.is_none() {
+                    // Only a configure makes a queue outside the tenant's home.
+                    // Until 2026-12-23 the dead letter of a timer whose queue
+                    // was deleted made it again in its namespace's group. The
+                    // home had no row for it, so no call by its name found it.
+                    self.admit_implicit_queue(ov, tenant, queue)?;
                     let mut cfg = implicit_queue_config_for(queue);
                     // As the push it stands for (`planner/push.rs`).
                     cfg.namespace =
